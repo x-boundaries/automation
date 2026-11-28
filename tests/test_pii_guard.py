@@ -1787,10 +1787,10 @@ class FuzzDifferentialTests(unittest.TestCase):
         cases = [
             ("a.xml", ("<" + hash_line + "\nline 1\n").encode("utf-8"), b"line 1\n"),
             ("notes.txt", ("x " + _email() + "\n").encode("utf-8"), b""),
-            ("notes.txt", ("tel " + local + "\n").encode("utf-8"), b""),
+            ("notes.txt", ("tel " + _sg_local("") + "\n").encode("utf-8"), b""),
         ]
         real = head.load_allowlist(ALLOWLIST)
-        widened = {"emails": real["emails"] + [_email().lower()], "phones": real["phones"] | {"65" + local}}
+        widened = {"emails": real["emails"] + [_email().lower()], "phones": real["phones"] | {"65" + _sg_local("")}}
         with mock.patch.object(head, "load_allowlist", lambda path: widened), mock.patch.object(sys.modules[__name__], "_fuzz_case", lambda seed: cases[seed]):
             stats, regressions, crashes = _fuzz_differential(head, base, len(cases), seed=0)
         self.assertEqual(stats["accepted miss: number starting a hash (#366)"], len(FUZZ_MODES))
