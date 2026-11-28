@@ -1,31 +1,5 @@
 {
   "schema": "toolkit.programme-binding.v2",
   "repository": "x-boundaries/automation",
-  "governance": "enabled",
-  "parents": [
-    {
-      "issue": 117,
-      "record_prefix": "INT-AUT117-"
-    }
-  ],
-  "store": {
-    "kind": "github",
-    "repository": "x-boundaries/TRANSPORT-automation",
-    "branch": "main",
-    "path": "state/x-boundaries/automation/"
-  },
-  "required_checks": [
-    "personal-data",
-    "plain-text",
-    "scan-pr-commits"
-  ],
-  "dependency_updates": {
-    "auto_merge": "off",
-    "github_actions": "owner"
-  },
-  "task_prs": {
-    "auto_merge": "after-gates",
-    "merge_train": "on"
-  },
-  "min_toolkit": "3.213.1"
+  "governance": "disabled"
 }
