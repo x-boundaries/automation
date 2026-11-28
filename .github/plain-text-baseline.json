@@ -1,0 +1,1092 @@
+{
+  "schema": "toolkit-plain-references-baseline/v2",
+  "description": "Existing findings, allowed up to each count until rewritten. This list only shrinks: rewrite an entry, then run with --prune-baseline. Never add entries. Fingerprints replace matched text.",
+  "allowed": [
+    {
+      "file": "AGENTS.md",
+      "rule": "number-reference",
+      "fingerprint": "baaa5ebceed60fec9a0df2ef925406c0168238a7e73f81eacdfc790b3723f24e",
+      "count": 3
+    },
+    {
+      "file": "docs/autocount_stock_extraction.md",
+      "rule": "number-reference",
+      "fingerprint": "2136413222540129eee4e42cf2953bb58bccaa57602f71f4fb1560c377bf581e",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/ac1_sales_history_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "fbfb711ead9db6946b018ad6087d075bee70d0574f2515458d16a27cefbe522e",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "025c4554312449cfa2326cab597825cebc054fdd3ab907ffdd3754a6d7141ec5",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "29b2b5ccdc4556439d675d3767c5b706e92f3440fbadadcfb4744b9536b4464f",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "39c41efe3d5d727ebe6bc3e5fcb6c83501730b710471bf7790ed05019eaa1956",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "543d387b3718c1c8015b5d6d5c0b270b5cc55a8c9cfb6d10e9502630fe65f58e",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "55000fd17613cfa15266abb461547083419188706ef956634a07de4e497a1364",
+      "count": 4
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "5548646bfebf699d072aca8287162fa4be7aa5544b8d38fe759e86dade875004",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "5757a4eda45c23790f5d6f83e466f5f30b10795b7290c08c3c478a4be93cfdb4",
+      "count": 6
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "68a61c4bb9ec6e41a66e078ba61f4956abe8ca8dae8637776c64f4fcb28b4e35",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "aecda4a8426a151ea96560845f714d3e842b4ab5e6951e311fe052dd1bd4382e",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
+      "rule": "number-reference",
+      "fingerprint": "c223adb150569eee48dd5aa5861a826caaaad9500215bc0acd8f95bf8d3f2c9b",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/arap_aging_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "09ac907b57195b3468af75135befd6f8e204273b393044b5c22147b219a6de46",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/arap_aging_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "1df9d016c398e5c2df25e728114bd8ffd9cd6161d45544c74a157ecc7a5e9bb8",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/arap_aging_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "5f114a05b2c25dcea9c0020a0b945f1b989d14b1fc2bccc2709ee0eb0d196e69",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/architecture.md",
+      "rule": "number-reference",
+      "fingerprint": "fa254180bf92fa8ee5d0bc4a5e44287c026aa62cba7c16d431998368b1a9402d",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/extraction_surface_decision.md",
+      "rule": "number-reference",
+      "fingerprint": "4aee27c3a8d6de9606565e3fa7d759e77c465ccf3db818a5ca1d0436643b90a4",
+      "count": 3
+    },
+    {
+      "file": "docs/autocount2-automation/inventory_operation_aggregate_validation_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "96815a3ac585aa40910663963d8d3eae46ece2fd9909c40364080769d997a106",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/inventory_operation_selected_profile_draft.md",
+      "rule": "number-reference",
+      "fingerprint": "7a0b71c63f6b025b6468cc6a7e1a8ef1534f3164e3ea3ae045bc7a242e6f8132",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/inventory_operation_staging_blueprint.md",
+      "rule": "number-reference",
+      "fingerprint": "464b4d170c8bb4a2440aab3f3139dbc7520287202f54b81cb6d4395de0b37263",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/inventory_operation_staging_build_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "bb7a5226351af6dc70afef0d0fa54f644b24742132adcb379669416550f0a844",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/inventory_operation_staging_readiness_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "e9732badd7d5936e04183b9851ccf574ba702ad27e3d753a2983c6afbf88fbcb",
+      "count": 3
+    },
+    {
+      "file": "docs/autocount2-automation/member_benefits_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "05d31b0c73377b069b0f55abbcb1b2d211d883e7e48a90261da96c800dabf1d3",
+      "count": 5
+    },
+    {
+      "file": "docs/autocount2-automation/member_benefits_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "67e43cb5e1907986f9fe429d8e154921d967d6c61e4d9e6b8515d75fa7c02d52",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_benefits_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "89ccaed2a269ea9bd56ff74f246aa1cbbb70a206e9445859f8a1b7c7f46e884a",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_benefits_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "ca632d5edcb01cb52d7d885f75a6d362f99e1b7a63bd5aa4fa861febb429cead",
+      "count": 25
+    },
+    {
+      "file": "docs/autocount2-automation/member_benefits_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "dfa8940267a3a191336376c6c07b2955a060aeec2a12992feca7c2d3a24f8d3e",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_directlocal_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "2ed8d244a7e1877fac409b0429100171dea813de20e47227a5d641597300157a",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_directlocal_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "5f52498b31aa3f0daf9a64a4a6cfb650ccf7363a208563572394b9dadb921d01",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_directlocal_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "ea5cdec731fa74f36d333e4cff255b410a17f1a6726c0182def2b8165d080806",
+      "count": 15
+    },
+    {
+      "file": "docs/autocount2-automation/member_directlocal_shopify_poller.md",
+      "rule": "number-reference",
+      "fingerprint": "a95fc4e75f0e87f6b174b84c8b49f03ed054daf28b752058329c81e724b99733",
+      "count": 4
+    },
+    {
+      "file": "docs/autocount2-automation/member_directlocal_uat_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "621ff6401d53bbc2ac2f4d6ddc0b9a77b6c8052cee7578131726be3dadd350c8",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_form_intake_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "c30e1a66e687ced49aa8dc3b57512c48dd76acf89ef2474b0e502d24f2915d0b",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_gateway_production_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "b89617a6aab66e2ed11486d38cfe37e2174fc8d40e2c08a5f3770617b75e267e",
+      "count": 3
+    },
+    {
+      "file": "docs/autocount2-automation/member_gateway_production_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "af8e109faa2c3b7f344db5a6f2ccd0f3dd5d95ebc74942b0c353e6f54b280138",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_api_research.md",
+      "rule": "number-reference",
+      "fingerprint": "213d6e7f00b9f37bff7428712bd80d7586386072ed75fc54725910ce39e32054",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_api_research.md",
+      "rule": "number-reference",
+      "fingerprint": "261e960900d8793e853755fbfbecd76f24b562781c435df316b5aec605db24bb",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_api_research.md",
+      "rule": "number-reference",
+      "fingerprint": "37d6c798650d900ca91bb4b2d03051cdfcfc8dec52ead307275009a75b3c2c43",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_api_research.md",
+      "rule": "number-reference",
+      "fingerprint": "4ad13dda6df65c52c98dcf8c15ab09aa658a2699c747b4b630a03c770fef7793",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_api_research.md",
+      "rule": "number-reference",
+      "fingerprint": "f85d19e06b05baa4c7da07cf085a375c84637c0cb6a33d97c68bb1316e7af21a",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_bootstrap_probe_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "eb51f7ef36e5ba7174c6ed33456218a67cb4f9564323073a4ff163dcf3cfa469",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_field_mapping.md",
+      "rule": "number-reference",
+      "fingerprint": "36a69050d3d2989434be18ebaa7d67e8832a63a9af9e5ae56c1a80f4838c1254",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_field_mapping.md",
+      "rule": "number-reference",
+      "fingerprint": "6f00621ddff2ba9732499f10f2a059fefbd32b0c4578950e3c01abc5d9a1460d",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_field_mapping.md",
+      "rule": "number-reference",
+      "fingerprint": "848ca5b955117c4c4a0c6eb1f291c34cc92e56b156e6e24ea9f680ff38ff2eab",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_field_mapping.md",
+      "rule": "number-reference",
+      "fingerprint": "e18c3ecc6b54ac561feb5445b8e972dd5cb17d23ce525390597914f60f50d82b",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_local_bridge_design.md",
+      "rule": "number-reference",
+      "fingerprint": "7691f890d2bbe5add5e33e899a05c6e968f2470afeb6cdf4007f19f835c92619",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_local_bridge_design.md",
+      "rule": "number-reference",
+      "fingerprint": "ececa4ac98ba639162e84ac71085d8e86db0f6548d2e50330e4d8df3476c3545",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_local_lookup_bridge_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "f49411bc1ac6f7b2f53cb9b05f490d381809c144229467a4adbf52bc958a3dd8",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_n8n_gate5a_manual_result_mapping_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "9ef92bb7452d91ad4721607f272b356768754f79ad4e1660573458ea5f0d6c17",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_intake_n8n_gate5a_manual_result_mapping_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "f4fc3c528038bafe8a6038fcdcc8b7374377e7f88484a58a09771a03c45ea2fd",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_pos_exceptions_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "013b703dd2eeabd82228d98755c557b3640df6b417a5217cc4267769702528a7",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_removals_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "1335b777e2f3fb715f43f5500c217bfbb7035a31d6093a081e5621ab09bac7de",
+      "count": 5
+    },
+    {
+      "file": "docs/autocount2-automation/member_removals_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "8fc7967692122fce757a9c81f5db711f2d02840ecb7da2c604c3e96913e0923a",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_removals_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "911f29d430871fb9dfb8201bbec3372b05f1a3aa92ea93b4ea950230cb0a5888",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_sync_phase1.md",
+      "rule": "number-reference",
+      "fingerprint": "304cc524c831c2abb4c8b5351e1329e17e4b2262fe7e68ee4cb910f10b5315c2",
+      "count": 60
+    },
+    {
+      "file": "docs/autocount2-automation/member_sync_phase1.md",
+      "rule": "number-reference",
+      "fingerprint": "5f1ad8439f162bf4e3b3a31160b8390fd48e915eb5b4f64f635a676ed8c8dca5",
+      "count": 6
+    },
+    {
+      "file": "docs/autocount2-automation/member_sync_phase1.md",
+      "rule": "number-reference",
+      "fingerprint": "64797238c2da5543b472014848898562d49594755813af474d5e7c0a4b055dcf",
+      "count": 6
+    },
+    {
+      "file": "docs/autocount2-automation/member_sync_phase1.md",
+      "rule": "number-reference",
+      "fingerprint": "7d640f14d33781b865519e84fd62be4d5a4a1de0f9f61d86e9c6954808d9e65e",
+      "count": 9
+    },
+    {
+      "file": "docs/autocount2-automation/member_sync_phase1.md",
+      "rule": "number-reference",
+      "fingerprint": "9573d11ea1db99a888b0966d2a43061ecf2cc36c10bbf48d19e1a4989fa99cf7",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_tags_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "739dcbfc32136fdbab219aa3f4c0c21567b4cff372230dc52fc1230e6a17a26f",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/member_tags_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "96583f713aba9833e93aa783f6694a741d56343c4ebda6dca7466b0ba95537c5",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_tags_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "e5c2487017fe163afe2027d79b66f7fef38fb8f71ab08faef839282e7e9cecb3",
+      "count": 2
+    },
+    {
+      "file": "docs/autocount2-automation/member_type_move_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "1213d5bbdf1629a80028f9059393f3f423a03f5dd2250479cbeb92a278f83462",
+      "count": 3
+    },
+    {
+      "file": "docs/autocount2-automation/member_type_move_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "7d8a322446b978b52d0d1f62dd24d96389baa14dd2e845222e1b036182b1ae00",
+      "count": 11
+    },
+    {
+      "file": "docs/autocount2-automation/selected_surface_extract_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "f87d727d05db11d02ee39d1577f5ce2f6bbd87fdb90f9c7e585660da11142f26",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/selected_surface_reconciliation_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "560e03974bfc946b6b1c9184f6790add7cbc710eb75e7d90a5ce78609071586d",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/stock_balance_hourly_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "40aef8f8b9e5dc601570ee82359a731c8e7e1014b91633099b5630a626cce1a4",
+      "count": 7
+    },
+    {
+      "file": "docs/autocount2-automation/stock_balance_hourly_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "446d62fe2128bb9a434a4e068158a0a60313e7ff8ea4bde6fa071cfeb876a24e",
+      "count": 15
+    },
+    {
+      "file": "docs/autocount2-automation/stock_balance_hourly_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "93a3d82a220c491e66a298fa4406e8cb724372a317794861719c4971defae8c6",
+      "count": 1
+    },
+    {
+      "file": "docs/autocount2-automation/stock_balance_hourly_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "a15e04d40885c79924a7f17ffe4194c47a3aefeb50c946702336fe610d768471",
+      "count": 3
+    },
+    {
+      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+      "rule": "number-reference",
+      "fingerprint": "14d99565b6696ef6040c13976d097b3f03c0a13d1aee6af426b341a5a238426d",
+      "count": 1
+    },
+    {
+      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+      "rule": "number-reference",
+      "fingerprint": "25322d82f9f619d7542f9143aff4035ccddba8dfae5f23767bc9cdc27b2cdd08",
+      "count": 1
+    },
+    {
+      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+      "rule": "number-reference",
+      "fingerprint": "497254e4864264ed76efca629b6ae9ddc976880d8b87303d8dfa6c4d4d3dddb7",
+      "count": 1
+    },
+    {
+      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+      "rule": "number-reference",
+      "fingerprint": "9dfcaf16724691c0b31b81225e73222df8a10c149b2017fac455a2ae387e381b",
+      "count": 5
+    },
+    {
+      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+      "rule": "number-reference",
+      "fingerprint": "a35e2d5629f7871663d8810be505c4ee21e8254f5267a3493b1817fcdd4748c5",
+      "count": 1
+    },
+    {
+      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+      "rule": "number-reference",
+      "fingerprint": "a6317288e46d892feda4b8e9a5346dcce8e9afd5c412067ecb26c33e5768ae03",
+      "count": 2
+    },
+    {
+      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+      "rule": "number-reference",
+      "fingerprint": "e93c5270d002ce504ff53d36b385876719a3e11a194e33b6bffe71829883a7f4",
+      "count": 3
+    },
+    {
+      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+      "rule": "number-reference",
+      "fingerprint": "f20b15693b72c5b12da34d055e322e13a0883e5722d6ae734f1cd307c32c90e4",
+      "count": 1
+    },
+    {
+      "file": "docs/daily_health_check.md",
+      "rule": "number-reference",
+      "fingerprint": "257d355ab98c6853dc4200696cd5d23dab055412e3032974a17de80d77eecdad",
+      "count": 1
+    },
+    {
+      "file": "docs/daily_health_check.md",
+      "rule": "number-reference",
+      "fingerprint": "51ef030448c59c34b3ee400deead3daf35974becbd2022bcc205352ad9188176",
+      "count": 2
+    },
+    {
+      "file": "docs/daily_health_check.md",
+      "rule": "number-reference",
+      "fingerprint": "6312e2ebceb6c61793f46f0e086de82dec5040bb5751a689cdcc3ae6ccc4f5b6",
+      "count": 1
+    },
+    {
+      "file": "docs/daily_health_check.md",
+      "rule": "number-reference",
+      "fingerprint": "97cfb947d1fda9349dc3687ebb0547d40e388fa67986ea453dd0fde7e033faef",
+      "count": 1
+    },
+    {
+      "file": "docs/daily_health_check.md",
+      "rule": "number-reference",
+      "fingerprint": "b187a97207eac0d0c27dc891436744e208267773505d6a4b4da65019ae10be2b",
+      "count": 13
+    },
+    {
+      "file": "docs/daily_health_check.md",
+      "rule": "number-reference",
+      "fingerprint": "cc8a4e958e731a756400c00de8e5ebd66790f7d2d84e8d9502811de6e7da4b55",
+      "count": 2
+    },
+    {
+      "file": "docs/data_policy.md",
+      "rule": "number-reference",
+      "fingerprint": "6200ca206b8e91aa4645ff6e794012f78f11a38cd2575512669c6244f0b64580",
+      "count": 1
+    },
+    {
+      "file": "docs/data_policy.md",
+      "rule": "number-reference",
+      "fingerprint": "92765e276720661da7cbfad3d20a22f38eaac3f6d88c7f2c2b8be35e51df2ca2",
+      "count": 1
+    },
+    {
+      "file": "docs/data_policy.md",
+      "rule": "number-reference",
+      "fingerprint": "f606d009cf898a3ebb346bbe0573b93bf77f7679b8cdf796b311c302e73ae77d",
+      "count": 18
+    },
+    {
+      "file": "docs/drive_mirror_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "7458cf9a4213362ccaf5b38f988e5b9f179ed0349150a2d4de13b78b649061b4",
+      "count": 1
+    },
+    {
+      "file": "docs/drive_mirror_runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "e9810b82c69d2626151eb7360990bc7b7732ef4024c7141ee02c46bfc6b866e3",
+      "count": 1
+    },
+    {
+      "file": "docs/ops_alert_email_log.md",
+      "rule": "number-reference",
+      "fingerprint": "1bb65f98d99e5d7169d635b5a641e01d3918a09ae525fa1e0a9fae090bc64f69",
+      "count": 1
+    },
+    {
+      "file": "docs/ops_alert_email_log.md",
+      "rule": "number-reference",
+      "fingerprint": "558e6212f87f3b605a74b972f551fedcf51d194b3b10bd116c10b415c8f76954",
+      "count": 1
+    },
+    {
+      "file": "docs/ops_alert_email_log.md",
+      "rule": "number-reference",
+      "fingerprint": "6f3504a40b3b1621ff423443d1b541c3731d797413839bda65a83fbe39fb250a",
+      "count": 1
+    },
+    {
+      "file": "docs/ops_alert_email_log.md",
+      "rule": "number-reference",
+      "fingerprint": "a41d4aaf3e259621dac8a742f462eaa278b558aef9a4a1a5d6594edacc63dd0d",
+      "count": 3
+    },
+    {
+      "file": "docs/ops_alert_email_log.md",
+      "rule": "number-reference",
+      "fingerprint": "a7ef9bbd03c8ca3e08d5151beb6b790698f92ef372da5acb797c8f7d004524fa",
+      "count": 1
+    },
+    {
+      "file": "docs/ops_alert_email_log.md",
+      "rule": "number-reference",
+      "fingerprint": "e58cfc6b2b6eee60822f5fd7f7ce8b519f2893c38665ae57b9d75806aa8ca3dc",
+      "count": 2
+    },
+    {
+      "file": "docs/simba_invoice_intake.md",
+      "rule": "number-reference",
+      "fingerprint": "64b815031cb95ec5afe248319adbec16a5d8c79e6e6ae683669e0b2809b67071",
+      "count": 1
+    },
+    {
+      "file": "docs/simba_invoice_intake.md",
+      "rule": "number-reference",
+      "fingerprint": "c10fa10f3bfcbae55ae727479a00f205cdb87f2ff8a960b615bb22b39cac5a6f",
+      "count": 1
+    },
+    {
+      "file": "docs/simba_invoice_intake.md",
+      "rule": "number-reference",
+      "fingerprint": "c3f3fb77a6e09eaa5ca92d78a115a3fd7f41b45036187d32eadd8ce0092d9cdf",
+      "count": 1
+    },
+    {
+      "file": "docs/xb_kit_retagger.md",
+      "rule": "number-reference",
+      "fingerprint": "5b15460d76811471be2c6905cbd1c7ffb553a3ac4b7a1e826884f59f66b378d9",
+      "count": 1
+    },
+    {
+      "file": "docs/xb_kit_retagger.md",
+      "rule": "number-reference",
+      "fingerprint": "6229aa6f950f5c0e35bab479458229cf6f479183da4b9ff2ac0fc20421e63fdc",
+      "count": 1
+    },
+    {
+      "file": "docs/xb_kit_retagger.md",
+      "rule": "number-reference",
+      "fingerprint": "b347c8daf9b22280937811283675da0ca7986115c774ba29f5d0d2e4444e352a",
+      "count": 3
+    },
+    {
+      "file": "docs/xt_trip_discount_codes.md",
+      "rule": "number-reference",
+      "fingerprint": "ac39b978573ea1edf422319e17bf685fdfae1584f1ea0ede5da2439a19280778",
+      "count": 1
+    },
+    {
+      "file": "docs/xt_trip_discount_codes.md",
+      "rule": "number-reference",
+      "fingerprint": "c0c8291086617adfbd1ace446edf1b914ea902c83b8862c185272b8b612a5b86",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/native_connector_bridge.md",
+      "rule": "number-reference",
+      "fingerprint": "3eeef4c525b2fd5efd829ded6815962f9e4617fb802fcaa404ed451685377602",
+      "count": 7
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/native_daily_claude_free.md",
+      "rule": "number-reference",
+      "fingerprint": "29befe5d9b902f2abdb8a7c248e7e2e1d7c524f2aa645bd870eb993b334bf63c",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/native_daily_claude_free.md",
+      "rule": "number-reference",
+      "fingerprint": "773379a1128992e892fd9bff566bc2cdff903bafd29ea8d55d3cfa42e8bbff19",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/native_daily_claude_free.md",
+      "rule": "number-reference",
+      "fingerprint": "b5b1a47336a16aa3645fd9de82e0aab8e544fa7f0bbc2e750373de457857848d",
+      "count": 2
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/native_daily_claude_free.md",
+      "rule": "number-reference",
+      "fingerprint": "b88e0a732115b5cf427c84e600144beb77b80b6fb20c0c2a032de8a0504d39e2",
+      "count": 14
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/offline_dualstream_v4_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "4a3830018f6a3962cb6b69a56c89d0f1ea6953cfdb08b2db96e45cb919b4a708",
+      "count": 4
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/run_log_retention.md",
+      "rule": "number-reference",
+      "fingerprint": "612aeb8a9f37f258a0181d8307d7e35d564a3c550a2b9a39959e1597c07dd619",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/run_log_retention.md",
+      "rule": "number-reference",
+      "fingerprint": "f7ed553ad1dcf34c58b813c66a266bd3ffa9b6b3de1fbd40a54e70ec47922153",
+      "count": 2
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "067a2b4838eb433f8c342dd9b17120550ce8e8951a54739c4149ceb9489391e9",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "37bd30d82a4d2c0ca11a23ca2ba0637995d107dd2cab981c15858596c4c71d97",
+      "count": 2
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/runbook.md",
+      "rule": "number-reference",
+      "fingerprint": "9f643c7e673b11375f05998b2704ba43624bacf394a12d15c67e1c8033792818",
+      "count": 5
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/runtime_source_durability_design.md",
+      "rule": "number-reference",
+      "fingerprint": "0381813bb2439be9f8e99b64584d30dbb3be8bd379229ed23055f620252ef841",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/runtime_source_durability_design.md",
+      "rule": "number-reference",
+      "fingerprint": "5fdec426605a4b08721ad1c4f9c0714a128d60797afff7a1c0cf9bddba39eb7d",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/runtime_source_durability_implementation_plan.md",
+      "rule": "number-reference",
+      "fingerprint": "1631caa306d93e8000d1a6b03c62c971848e7f0481e42c3d5ab2a38a6329d296",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "0d4ff6c243a392de9b6e3f5d385561d3731dc406f759da1857db57eb2628c797",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "297326374091d5fd73ad46556260404e35e55c676a5d0df57893100dd84e99e7",
+      "count": 3
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "362851182f89722a4e8709da9c88407a1bfe352e36e2e69fed3c0be8409ea2dd",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/docs/v3_claude_n8n_drive_contract.md",
+      "rule": "number-reference",
+      "fingerprint": "bc6f64440ba4fe761d518e760391333ef20b6fbb6483532e5e2ae795d90e26f8",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/README.md",
+      "rule": "number-reference",
+      "fingerprint": "547accb6f1345a6a0f4697017ee379a8e0375b92638a9b2209eb9ba2f12aaa6b",
+      "count": 3
+    },
+    {
+      "file": "energygrid-bill-downloader/README.md",
+      "rule": "number-reference",
+      "fingerprint": "8c88f23584cae1f3eb944553319bf16240948f38dba2607b0d8acd21a6d543c1",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/README.md",
+      "rule": "number-reference",
+      "fingerprint": "bd62abe1b926d572de6872256f6b6b41e7cd5929ff91c73a0c8408e6617425df",
+      "count": 1
+    },
+    {
+      "file": "energygrid-bill-downloader/runtime/README.md",
+      "rule": "number-reference",
+      "fingerprint": "bdd7d6aa4962792b22fd7b06508c31809de0ca3105485925348153eed4623a48",
+      "count": 2
+    },
+    {
+      "file": "n8n-workflows/energygrid_local_failure_monitor/LOCAL_EXECUTOR_ONE_SHOT.md",
+      "rule": "number-reference",
+      "fingerprint": "65ceac35bcb680a68c6305c37cf7d5a97a90ea3c8311fa06d1d74d8a1738c4f4",
+      "count": 2
+    },
+    {
+      "file": "n8n-workflows/energygrid_local_failure_monitor/LOCAL_EXECUTOR_ONE_SHOT.md",
+      "rule": "number-reference",
+      "fingerprint": "e111daf1215775b2c30e07f77d44b4de3332c821b93bfd002d5c9fcd535863dd",
+      "count": 1
+    },
+    {
+      "file": "n8n-workflows/energygrid_local_failure_monitor/LOCAL_EXECUTOR_ONE_SHOT.md",
+      "rule": "number-reference",
+      "fingerprint": "e4e930dbc4de825d84403eaf1093ad9d91b8855a5b7c6e3a91e6f8ddeae87a90",
+      "count": 2
+    },
+    {
+      "file": "n8n-workflows/energygrid_local_failure_monitor/README.md",
+      "rule": "number-reference",
+      "fingerprint": "8206e218525b88de07a64ad5ffa030067872b6d581111db96fe7242b4baa96f4",
+      "count": 4
+    },
+    {
+      "file": "n8n-workflows/energygrid_local_failure_monitor/README.md",
+      "rule": "number-reference",
+      "fingerprint": "f0466424a0c7c40ac324fc17ddf404d083d65490f2f4339ce85fe660ff58c273",
+      "count": 1
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "1225b0552cd2ad2a749f6489af8279f95b6cab87a08e869aac532e3559b64836",
+      "count": 6
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "287b7997e27a4dbd67aed6cec660478a8e262d9fd298a5be572b1d12b72a5efd",
+      "count": 7
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "3a00b3d4c9ef455e2257f42784177837851cbbf875426ba9221d022bb0eb72c8",
+      "count": 1
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "3b36182803d5660cb15c1a7dcc84a3d595fe0c9415e8c884c3a43e7c2c6629bb",
+      "count": 1
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "5765ff44e65d10bcdd4fcf9c534126a4bfdc57829fdd5135fcc27e6a9f37d807",
+      "count": 4
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "5902906bea79e46813d4dc509cb4a21bcf006514812117295c414826d78966b1",
+      "count": 22
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "5cf4e717cb7f5812b4bf1ce404877dde3575585eea638fb8c0f9f96e2319265a",
+      "count": 2
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "6364b25674e25c4a6c680d225871746ccda9ed145e3b13d749b57400748c71b6",
+      "count": 1
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "6e17b040c154d650480e7287d0172b4e72f2e917a0db3fea3f00526d7ef5311b",
+      "count": 2
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "7e2117e2aefd337e98e7308e7924d42a34fca85010c015b7e362dfe516da139c",
+      "count": 4
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "880b8e90eb1f7e216b3f0bc64e2d13b8f623ea6766d5b2ab07984a99a9476837",
+      "count": 2
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "dbfbb2aa984a88af031c6518613af5aa6c4c0f0e09f696b21e3df129f98f8e62",
+      "count": 2
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "e22e392150df3ba8621ac80f175997a574cfc90baaa954760fbcd9e7fb565a36",
+      "count": 4
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "e5be76198c2e8ad333c98e943c4637aba73828e0a731f1a585a84d8f6fa6f39a",
+      "count": 4
+    },
+    {
+      "file": "n8n-workflows/README.md",
+      "rule": "number-reference",
+      "fingerprint": "fb6568943720cad0e42f8fd38da5ff4850af06ac3da29455be76fbcc9bb5f31c",
+      "count": 5
+    },
+    {
+      "file": "n8n-workflows/scripts/README.md",
+      "rule": "number-reference",
+      "fingerprint": "375ab184dee0329620c8bf0568b258f5e777078538071e4f6ab3e64ac8e9296e",
+      "count": 3
+    },
+    {
+      "file": "n8n-workflows/scripts/README.md",
+      "rule": "number-reference",
+      "fingerprint": "787927b2f5989b34c171107da492860151125ab6265ef7afb2a30cc8d19adcbb",
+      "count": 1
+    },
+    {
+      "file": "n8n-workflows/scripts/README.md",
+      "rule": "number-reference",
+      "fingerprint": "8a9c28d120e46494b7b18fb632a819c50f67e4add3dc73f598e9e570c357f2de",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "03408816336bb87180a1f61d6c276a8766cbe88100926ff8e268336ece2fb8d3",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "165352fcb793a385fdb012efdf2bf460f937ea43a37a504a190fdd173f3d8c90",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "1b04463de1284984c549a0e02f0a589fbbfa6a12f73d8090f926885f12bdd651",
+      "count": 5
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "85967db3689f1d709314ad2dceffbf795353bf96b373725422bf7b188b26b377",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "949f7b5cac5b93ab97faf64c4631eb8b5f6d26b2b46154c529f854ac88a68596",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "9f16278f7155027c0ebc68882de79499c9a052fd2556daab8e21f540ba595bdd",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "b2b588ed019258f4cd5ce872bfea9601dcf7a5c1e32aabb10f6dbfa483a4c1cd",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "b48b349d193d42a41a04de36469d58e9ab10eed2a728471710f1cb0af0a28a05",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "c545c6a6ca93096aea13f1d986ddec0914a31a21b69022403d7cd362e07ae4de",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "c68e2419efbfccc6ec40a5c943802583bb2279227aa51c1f12fc8d471e61988e",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "github-link",
+      "fingerprint": "cddf0dda7502c2cd02eb0f44d077b520fee5205cc5d50dbec087973cebadfa8b",
+      "count": 2
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "0303bef76f0f16a2a41021519184aa4b2fe847f8831235dd6fa514428c2501c0",
+      "count": 5
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "0397c735bfd6785aacaaf5e3ec605eb3855a703bac65abbeea0c6640146b77e6",
+      "count": 2
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "061f1fe5e39a9ba6265bca4cf39a5e6e459c303272ce0c88fb828b32be4ac72f",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "0c18a3a3e5f8178716c6a248465b0b5eb42e4cf95f432541378589e87a738750",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "1ef0687e0908e6a05b10708befe92c9ea264234afee02c0fa7e4184767075f58",
+      "count": 10
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "2bbcb319744645d4b5d4bff1a054414e697fa4b4bd411eaa6f33b5c57a7568fe",
+      "count": 2
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "32dfee8ff8e5f501e86d30f1e5750ff40b151634c9321c5cea6a0ad047a4e02d",
+      "count": 2
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "3804cdb83863db430e4e08cb688e4b6b57120ef52490fcc850d4fd26a290d7fe",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "399b322e688f35708de65a11149116cd6516986a3b60386c642e61232fc8edce",
+      "count": 6
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "3f174fa3af6c80e58f825b232d7f8e285544a0568c16f4eabe1a97599b9f20b8",
+      "count": 19
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "40e587e22011201a7e5794d8ce218d2152452ccae43d64d905618029e8362707",
+      "count": 5
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "4ee0fcb58c986b2634410622af0fca8746718df9f2941779ec71575a63c4b0bc",
+      "count": 3
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "6a294dc23b154e9909a9736bd5dcdc0205245aad2e92ce055595c1781c8d0bfc",
+      "count": 2
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "6d869be9ef145c8c74ab8d7349897d4e8201a152e58f8e6472abfc477bf671b5",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "71a2eeff91657e9f8838fbc2b17a2e6d37b4c2c3183b045bd11962e88eb6a8a8",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "8269ed0ec37a9f94725c69a41a0e651e7beb1fb61c1ab7ab3f3bdc6772c6659f",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "9f110f760741f6aa9f32e27f3ad38bd5d8dee5a6dc49be72490166dddb7ff478",
+      "count": 4
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "c52369f33f42dbc646eaa4640769020afbc69f0af9ef5827ff7687815f7eec70",
+      "count": 8
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "e03c17d25429cbafb8e57cafcbeb93a1e39def040b7073c39bd822744abcb065",
+      "count": 1
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "eb3012a0fd728f1e7d3802db2b38108cda841176a3e892ea0fd101ff91a0e477",
+      "count": 6
+    },
+    {
+      "file": "README.md",
+      "rule": "number-reference",
+      "fingerprint": "f94eede28fb453c183a767f399abeadf1af856297e4a30a98baf32141c53c46c",
+      "count": 1
+    }
+  ]
+}
