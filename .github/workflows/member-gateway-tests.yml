@@ -282,7 +282,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install pinned Shopify protected-payload AEAD (PyCA cryptography)
@@ -316,7 +316,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: DirectLocal state-root ACL diagnostic (sanitised classes; never fails)
@@ -358,7 +358,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Run worker tooling offline tests
@@ -380,7 +380,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Run bounded import security regressions
@@ -411,7 +411,7 @@ jobs:
       - name: Validate repository n8n exports offline
         shell: bash
         run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Validate inactive export shape
@@ -433,7 +433,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Run relevant synthetic member regression tests
@@ -460,7 +460,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install tzdata (Windows Python has no system zoneinfo database)

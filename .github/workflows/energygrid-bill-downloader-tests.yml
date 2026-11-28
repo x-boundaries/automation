@@ -95,7 +95,7 @@ jobs:
           Write-Host ("candidate head=" + (git rev-parse HEAD).Trim())
           Write-Host ("windows_version=" + [Environment]::OSVersion.Version)
           Write-Host ("powershell_version=" + $PSVersionTable.PSVersion)
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Install pinned test dependency

@@ -197,7 +197,7 @@ jobs:
             echo "checked-out commit is not the literal event head"
             exit 1
           fi
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install tzdata (Windows Python has no system zoneinfo database)
@@ -250,7 +250,7 @@ jobs:
             echo "checked-out commit is not the literal event head"
             exit 1
           fi
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: PowerShell parse check (no execution)

@@ -34,7 +34,7 @@ jobs:
           echo "actual:   ${ACTUAL_SHA}"
           test -n "${EXPECTED_SHA}"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Scan every commit in the pull-request range

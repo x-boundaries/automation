@@ -45,7 +45,7 @@ jobs:
           echo "actual:   ${ACTUAL_SHA}"
           test -n "${EXPECTED_SHA}"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: No Telegram node and no Always Output Data on a multi-output node
@@ -72,7 +72,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Live-import helper offline contract (Docker stubbed), no test skipped
