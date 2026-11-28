@@ -254,6 +254,9 @@ class ScanLineTests(unittest.TestCase):
             _email("x", "eu-west-1.amazonses", "com"),
             _email("pass", "reviewed.gateway", "internal"),
             _email("noreply", "anthropic", "com"),
+            _email("a", "b", "com"),
+            _email("logo", "2x", "png"),
+            _email("Icon", "2x", "PNG"),
         ):
             self.assertEqual(self.kinds("x " + address + " y"), [], address)
 
@@ -264,6 +267,10 @@ class ScanLineTests(unittest.TestCase):
         self.assertEqual(self.kinds(_email("someone", "my.simba", "sg")), ["email"])
         self.assertEqual(self.kinds(_email("x", "us-east-1.amazonses", "com")), ["email"])
         self.assertEqual(self.kinds(_email("x", "other.gateway", "internal")), ["email"])
+        self.assertEqual(self.kinds(_email("ab", "b", "com")), ["email"])
+        self.assertEqual(self.kinds(_email("a", "bc", "com")), ["email"])
+        self.assertEqual(self.kinds(_email("logo", "2x.png", "sg")), ["email"])
+        self.assertEqual(self.kinds(_email("logo", "3x", "png")), ["email"])
 
     def test_not_emails(self):
         for text in ("uses: actions/checkout" + AT + "v4", "react" + AT + "18.3.1", AT + "decorator", "a " + AT + " b.com"):
@@ -318,6 +325,19 @@ class ScanLineTests(unittest.TestCase):
             "+" + "1 2 3",  # too few digits
         ):
             self.assertEqual(self.kinds(text), [], text)
+
+    def test_digits_at_the_start_of_a_hash_are_not_a_phone(self):
+        # A SHA-256 fingerprint (such as one in .github/plain-text-baseline.json) can start with 8 digits.
+        local, stored = "6" + "000" + "0042", "65" + "9" + "000" + "0017"
+        for run in (local + "c2da" + "5" * 52, local + "c" + "0" * 23, (local + "ab").ljust(40, "f"), stored + "e" * 22):
+            with self.subTest(run=run):
+                self.assertEqual(self.kinds('"fingerprint": "' + run + '",'), [])
+                self.assertEqual(self.kinds("sha256 " + run.upper()), [])
+        # Shorter hex runs, ordinary words and a hash elsewhere on the line still leave the number flagged.
+        for text in (local + "c" + "0" * 22, local + "abc", local + "ok", local + " " + "a" * 64, local + "c" + "0" * 23 + "g"):
+            self.assertEqual(self.kinds("tel " + text), ["sg_phone_local"], text)
+        self.assertEqual(self.kinds("tel " + stored + "e" * 21), ["sg_phone"])
+        self.assertEqual(self.kinds('"tel": "' + _sg_local() + '", "fp": "' + "a1" * 32 + '"'), ["sg_phone_local"])
 
     def test_overlap_reports_one_hit(self):
         self.assertEqual(self.kinds(_sg_local("") + AT + "synthetic-mail.sg"), ["email"])
@@ -392,6 +412,8 @@ class AllowlistTests(unittest.TestCase):
         "*" + AT + "eu-west-1.amazonses.com",
         "*" + AT + "reviewed.gateway.internal",
         "noreply" + AT + "anthropic.com",
+        "a" + AT + "b.com",
+        "*" + AT + "2x.png",
     ]
 
     def setUp(self):
