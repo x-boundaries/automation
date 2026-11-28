@@ -117,6 +117,9 @@ FLOOR_PHONE_PATTERNS = (
     ("sg_phone_local", re.compile(r"(?<![\w.])[689]\d{3}[ -]?\d{4}(?!\d|\.\d)")),
     ("phone", re.compile(r"(?<![\w+])\+[1-9](?:[ .-]?\(?\d+\)?){2,7}")),
 )
+# A run of 32 or more hex digits standing alone (an MD5, SHA-1 or SHA-256 style hash or
+# fingerprint) is one token: digits at its start are part of the hash, not a phone number.
+HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z_])[0-9A-Fa-f]{32,}(?![0-9A-Za-z_])")
 ALLOW_MARKER_RE = re.compile(r"pii-guard:\s*allow\s*\(\s*[^)\s][^)]*\)")
 
 ALLOWLIST_KEYS = {"emails", "phones"}
@@ -335,10 +338,13 @@ def _line_hits(text, phone_patterns, allowlist):
     spans = []
     for match in EMAIL_RE.finditer(text):
         spans.append((match.start(), match.end(), "email", match.group(0)))
+    hex_runs = [match.span() for match in HEX_RUN_RE.finditer(text)]
     for kind, regex in phone_patterns:
         for match in regex.finditer(text):
             value = match.group(0)
             if kind == "phone" and not 8 <= len(re.sub(r"\D", "", value)) <= 15:
+                continue
+            if any(left <= match.start() and match.end() <= right for left, right in hex_runs):
                 continue
             spans.append((match.start(), match.end(), kind, value))
     # Keep the first, longest match where matches overlap (an email wins over digits inside it).
