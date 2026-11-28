@@ -187,6 +187,14 @@ Known limits (accepted, #270):
 - An international number directly followed by more digit groups with plain
   spaces, dots or hyphens (for example a date), so that the groups add up to
   more than 15 digits, is not reported (as before #270).
+- An unseparated 8-digit local number, or a 10-digit `65` number, that starts
+  a standalone run of 32 or more hex characters (any case, with no letter,
+  digit or underscore on either side) is not reported (#366). Reason: such a
+  run is an MD5, SHA-1 or SHA-256 style hash or fingerprint, and its leading
+  digits are part of it. The same number with a separator (space, hyphen,
+  no-break space), with `+65` or `+`, or before a run shorter than 32 hex
+  characters is still reported. The fuzz differential expects exactly this
+  shape and nothing else.
 - Separators written other ways are not seen (LATER, #270 G2 L1): numeric
   character references (`&#160;`, `&#xa0;`, `&#8211;`), the `&ndash;` entity
   and the non-breaking hyphen U+2011 in text, and in raw bytes or PDF streams

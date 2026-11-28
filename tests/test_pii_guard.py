@@ -257,6 +257,7 @@ class ScanLineTests(unittest.TestCase):
             _email("a", "b", "com"),
             _email("logo", "2x", "png"),
             _email("Icon", "2x", "PNG"),
+            _email("pkg", "1.0.0-rc", "beta"),
         ):
             self.assertEqual(self.kinds("x " + address + " y"), [], address)
 
@@ -271,6 +272,9 @@ class ScanLineTests(unittest.TestCase):
         self.assertEqual(self.kinds(_email("a", "bc", "com")), ["email"])
         self.assertEqual(self.kinds(_email("logo", "2x.png", "sg")), ["email"])
         self.assertEqual(self.kinds(_email("logo", "3x", "png")), ["email"])
+        self.assertEqual(self.kinds(_email("pkgs", "1.0.0-rc", "beta")), ["email"])
+        self.assertEqual(self.kinds(_email("pkg", "1.0.1-rc", "beta")), ["email"])
+        self.assertEqual(self.kinds(_email("pkg", "1.0.0-rc.beta", "sg")), ["email"])
 
     def test_not_emails(self):
         for text in ("uses: actions/checkout" + AT + "v4", "react" + AT + "18.3.1", AT + "decorator", "a " + AT + " b.com"):
@@ -414,6 +418,7 @@ class AllowlistTests(unittest.TestCase):
         "noreply" + AT + "anthropic.com",
         "a" + AT + "b.com",
         "*" + AT + "2x.png",
+        "pkg" + AT + "1.0.0-rc.beta",
     ]
 
     def setUp(self):
@@ -1446,6 +1451,9 @@ class BinaryFormatTests(unittest.TestCase):
 # from before #270 flags or fails closed may pass this scanner clean, in tree mode or in
 # range/staged mode (an added file, or a changed file against a parent blob). CI runs
 # FUZZ_CASES inputs; set PII_GUARD_FUZZ_CASES for a longer run (it prints the counts).
+# One accepted miss is excused, and nothing else (#366, docs/data_policy.md Known limits):
+# an unseparated 8-digit local or 10-digit 65 number at the start of a standalone run of
+# 32 or more hex characters, which the scanner reads as part of a hash or fingerprint.
 
 BASE_COMMIT = "4a73583d596f1e8680b9fa3787bfc2c537397c82"
 FUZZ_SEED = int(os.environ.get("PII_GUARD_FUZZ_SEED", "270"))
@@ -1675,6 +1683,38 @@ def _fuzz_outcomes(g, allow, path, new, old):
     return outcomes
 
 
+# The #366 accepted miss, written out here rather than taken from the scanner so the excuse
+# cannot widen along with the guard.
+HASH_START_NUMBER_RE = re.compile(r"(?:[689]\d{7}|65[689]\d{7})")
+HASH_START_NUMBER_KINDS = ("sg_phone_local", "sg_phone")
+
+
+def _fuzz_lines(g, path, new):
+    """The text lines ``g`` scans for one blob."""
+    if g.needs_blob_scan(path, new):
+        return [line for _, lines in g.blob_documents(path, new) for line in lines]
+    return g._text(new).splitlines()
+
+
+def _hash_start_miss(hits, lines):
+    """True only when every hit is an unseparated number and each place it occurs starts a hash.
+
+    A hash here is a standalone run of 32 or more hex characters (no letter, digit or
+    underscore on either side). Any other hit, or the same digits anywhere outside such a run,
+    makes the drop a regression.
+    """
+    if not hits:
+        return False
+    for kind, value in hits:
+        if kind not in HASH_START_NUMBER_KINDS or not HASH_START_NUMBER_RE.fullmatch(value):
+            return False
+        run = re.compile(r"(?<![0-9A-Za-z_])%s[0-9A-Fa-f]{%d,}(?![0-9A-Za-z_])" % (value, 32 - len(value)))
+        places = [(line, match.start()) for line in lines for match in re.finditer(r"(?<!\d)%s(?!\d)" % value, line)]
+        if not places or not all(run.match(line, start) for line, start in places):
+            return False
+    return True
+
+
 def _fuzz_differential(head, base, count, seed=FUZZ_SEED):
     """Counts over ``count`` inputs, with the inputs where base flags or fails and head passes clean."""
     head_allow, base_allow = head.load_allowlist(ALLOWLIST), base.load_allowlist(ALLOWLIST)
@@ -1692,20 +1732,73 @@ def _fuzz_differential(head, base, count, seed=FUZZ_SEED):
             if ours[0] == "fail" and ours[1] != "GuardError":
                 crashes.append((case, mode, path, ours[1]))
             if (theirs[0] == "fail" or theirs[1]) and ours == ("hits", frozenset()):
-                regressions.append((case, mode, path, theirs))
+                if theirs[0] == "hits" and _hash_start_miss(theirs[1], _fuzz_lines(head, path, new)):
+                    stats["accepted miss: number starting a hash (#366)"] += 1
+                else:
+                    regressions.append((case, mode, path, theirs))
             elif theirs[0] == "hits" and ours[0] == "hits" and not theirs[1] <= ours[1]:
                 stats["base value not in head (both flag)"] += 1
     return stats, regressions, crashes
 
 
 class FuzzDifferentialTests(unittest.TestCase):
-    def test_no_input_main_flags_or_fails_passes_clean(self):
+    def base_scanner(self):
         base = _load_base_scanner()
         if base is None:
             # Shallow CI checkouts lack main's commit; the pii-guard job fetches full history.
             if os.environ.get("GITHUB_WORKFLOW") == "pii-guard":
                 self.fail("commit %s is missing from the pii-guard checkout" % BASE_COMMIT)
             self.skipTest("main's scanner (%s) is not in this checkout" % BASE_COMMIT[:7])
+        return base
+
+    def test_number_starting_a_hash_is_the_one_accepted_miss(self):
+        base, head = self.base_scanner(), _load_scanner()
+        local, stored = "6" + "000" + "0042", "65" + "9" + "000" + "0017"
+        # Fuzz case 165382 of seed 270 has this shape: "<" then a number glued to 24 hex characters.
+        for new in ("<" + local + "c" * 24, "fp " + local + "AB" * 12, stored + "e" * 22 + ",", local + "c" * 24 + " " + local + "d" * 24):
+            with self.subTest(new=new):
+                data = (new + "\nline 1\n").encode("utf-8")
+                base_out = _fuzz_outcomes(base, base.load_allowlist(ALLOWLIST), "a.xml", data, b"line 1\n")
+                head_out = _fuzz_outcomes(head, head.load_allowlist(ALLOWLIST), "a.xml", data, b"line 1\n")
+                for mode in FUZZ_MODES:
+                    self.assertEqual(base_out[mode][0], "hits", mode)
+                    self.assertTrue(base_out[mode][1], mode)
+                    self.assertEqual(head_out[mode], ("hits", frozenset()), mode)
+                    self.assertTrue(_hash_start_miss(base_out[mode][1], _fuzz_lines(head, "a.xml", data)), mode)
+        # Any other drop stays a regression: other kinds, separated digits, a short run, or the
+        # same digits also outside a hash.
+        hash_line = local + "c" * 24
+        for hits, lines in (
+            ((), [hash_line]),
+            ((("email", _email()),), [hash_line]),
+            ((("phone", local),), [hash_line]),
+            ((("sg_phone_local", local[:4] + " " + local[4:]),), [local[:4] + " " + local[4:] + "c" * 24]),
+            ((("sg_phone_local", local),), [local + "c" * 23]),
+            ((("sg_phone_local", local),), [local + "c" * 24 + "g"]),
+            ((("sg_phone_local", local),), ["x" + hash_line]),
+            ((("sg_phone_local", local),), [hash_line, "tel " + local]),
+            ((("sg_phone_local", local),), []),
+            ((("sg_phone_local", local), ("email", _email())), [hash_line]),
+        ):
+            with self.subTest(hits=hits, lines=lines):
+                self.assertFalse(_hash_start_miss(frozenset(hits), lines))
+        # Through the differential: the hash case is counted as the accepted miss, while an email
+        # or a phone number head drops for any other reason (here a widened allowlist) is reported.
+        cases = [
+            ("a.xml", ("<" + hash_line + "\nline 1\n").encode("utf-8"), b"line 1\n"),
+            ("notes.txt", ("x " + _email() + "\n").encode("utf-8"), b""),
+            ("notes.txt", ("tel " + local + "\n").encode("utf-8"), b""),
+        ]
+        real = head.load_allowlist(ALLOWLIST)
+        widened = {"emails": real["emails"] + [_email().lower()], "phones": real["phones"] | {"65" + local}}
+        with mock.patch.object(head, "load_allowlist", lambda path: widened), mock.patch.object(sys.modules[__name__], "_fuzz_case", lambda seed: cases[seed]):
+            stats, regressions, crashes = _fuzz_differential(head, base, len(cases), seed=0)
+        self.assertEqual(stats["accepted miss: number starting a hash (#366)"], len(FUZZ_MODES))
+        self.assertEqual({(case, mode) for case, mode, _, _ in regressions}, {(case, mode) for case in (1, 2) for mode in FUZZ_MODES})
+        self.assertEqual(crashes, [])
+
+    def test_no_input_main_flags_or_fails_passes_clean(self):
+        base = self.base_scanner()
         stats, regressions, crashes = _fuzz_differential(_load_scanner(), base, FUZZ_CASES)
         if "PII_GUARD_FUZZ_CASES" in os.environ:
             sys.stderr.write("\nfuzz differential (seed %d): %s\n" % (FUZZ_SEED, dict(sorted(stats.items()))))
