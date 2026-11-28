@@ -69,7 +69,7 @@ jobs:
           echo "actual:   ${ACTUAL_SHA}"
           test -n "${EXPECTED_SHA}"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
       - uses: actions/setup-python@v5
