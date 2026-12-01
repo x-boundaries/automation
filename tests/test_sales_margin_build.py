@@ -390,7 +390,10 @@ class HardErrorTest(TempDirCase):
 
     def test_view_with_no_source_cannot_carry_a_filter(self):
         def bad(raw):
-            next(v for v in raw["views"] if v["name"] == "jbm_pos")["locations"] = ["FAKE-LOC-JBM"]
+            jbm = next(v for v in raw["views"] if v["name"] == "jbm_pos")
+            jbm.clear()
+            jbm.update(name="jbm_pos", label="JBM store (till)", match="none", locations=["FAKE-LOC-JBM"])
+            raw["weekly_report_views"].remove("jbm_pos")
         self.assert_fails(self.build(settings=self.settings_with(bad)), "settings")
 
     def test_part_cent_subtotal_stops(self):
@@ -563,7 +566,7 @@ class SalesFilesTest(TempDirCase):
         # 90 + 18 + 70 - 9 (return); two sale receipts (108 and 70), one return receipt.
         self.assertEqual((mg["sales"], mg["documents"], mg["returns_documents"], mg["units"], mg["average_basket"]),
                          (169.0, 2, 1, 3.0, 89.0))
-        self.assertNotIn("jbm_pos", week["views"], "a store with no known source is left out")
+        self.assertEqual(week["views"]["jbm_pos"]["sales"], 0.0, "no JBM till receipt in the fixture")
         self.assertEqual(week["views"]["shopify"]["sales"], 95.0)
         self.assertEqual(self.run_.feed["stores"]["weeks"][1]["views"]["mg_pos"]["sales"], 90.0)
 
@@ -604,21 +607,37 @@ class SalesFilesTest(TempDirCase):
         self.assertEqual({r["channel"] for r in ded}, {"marketplace"})
         self.assertAlmostEqual(sum(float(r["amount"]) for r in ded if r["kind"] == "fee"), -40.31)
 
-    def test_store_view_by_location_once_its_source_is_known(self):
-        def set_jbm(raw):
-            jbm = next(v for v in raw["views"] if v["name"] == "jbm_pos")
-            jbm.pop("match")
-            jbm.update(doc_types=["IV", "CN"], locations=["FAKE-LOC-JBM"])
-            raw["weekly_report_views"].insert(1, "jbm_pos")
+    def test_jbm_till_receipts_on_the_marketplace_location(self):
+        # The JBM till posts as its own outlet and sells from the marketplace stock location (owner,
+        # 1 Dec 2026). Its receipt lands in jbm_pos only: not in the marketplace view (invoices and
+        # credit notes only), and the marketplace-location overlay shows it as its own channel.
         tmp = tempfile.mkdtemp(prefix="sales_margin_jbm_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        raw = json.loads(SETTINGS.read_text(encoding="utf-8"))
-        set_jbm(raw)
-        path = Path(tmp) / "settings.json"
-        path.write_text(json.dumps(raw), encoding="utf-8")
-        run = BuildRun(tmp, settings=path)
+        with LINES.open(encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            header, rows = reader.fieldnames, list(reader)
+        till = next(r for r in rows if r["doc_type"] == "POS")
+        rows.append(dict(till, doc_no="POS-JBM-0001", doc_date="2026-11-27", location="FAKE-LOC-MKT",
+                         outlet="FAKE-OUTLET-JBM", qty="1", subtotal="55.00", cost="20.00",
+                         last_modified="2026-11-27T15:00:00"))
+        path = Path(tmp) / "lines.csv"
+        with path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=header)
+            writer.writeheader()
+            writer.writerows(rows)
+        run = BuildRun(tmp, lines=(path,))
         self.assertEqual(run.proc.returncode, 0, run.proc.stdout)
-        self.assertEqual(run.feed["stores"]["weeks"][0]["views"]["jbm_pos"]["sales"], 70.0)
+        week = run.feed["stores"]["weeks"][0]["views"]
+        self.assertEqual((week["jbm_pos"]["sales"], week["jbm_pos"]["documents"]), (55.0, 1))
+        self.assertEqual(week["mg_pos"]["sales"], self.run_.feed["stores"]["weeks"][0]["views"]["mg_pos"]["sales"])
+        self.assertEqual(week["marketplace"], self.run_.feed["stores"]["weeks"][0]["views"]["marketplace"])
+        nov = next(m for m in run.feed["months"] if m["month"] == "2026-11")
+        self.assertEqual(nov["whole"], self.run_.month("2026-11")["whole"], "marketplace figures unchanged")
+        with open(run.out / "sales" / "sales_lines_2026-11.csv", newline="", encoding="utf-8") as fh:
+            channels = {r["doc_no"]: r["channel"] for r in csv.DictReader(fh)}
+        self.assertEqual(channels["POS-JBM-0001"], "jbm_pos")
+        overlay = next(m for m in run.feed["location_views"][0]["months"] if m["month"] == "2026-11")
+        self.assertEqual(overlay["by_channel"]["jbm_pos"]["sales"], 55.0)
         cells = read_xlsx(run.out / "sales" / run.feed["stores"]["weekly_file"])["Summary"]
         self.assertIn("JBM store (till)", cells.values())
 
