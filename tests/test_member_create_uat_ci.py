@@ -30,9 +30,9 @@ WINDOWS_HEAD = (
     "    steps:\n"
 )
 WINDOWS_STEPS = [
-    "uses: actions/checkout@v4",
+    "uses: actions/checkout@v7",
     "name: Assert literal exact-head checkout",
-    "uses: actions/setup-python@v5",
+    "uses: actions/setup-python@v7",
     "name: Install tzdata (Windows Python has no system zoneinfo database)",
     "name: PowerShell parse check (no execution)",
     "name: " + SHARD_STEP,
