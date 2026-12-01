@@ -449,8 +449,6 @@ class ArapTracker:
                 return SUMMARY_NOT_DUE, None
             lines = summary_lines(feed, rows["ar"], rows["ap"], self.summary, this_week)
             payload = summary_payload(run_id, this_week, lines)
-            if tuple(payload) != SUMMARY_PAYLOAD_KEYS:
-                return SUMMARY_ERROR, None
             body = json.dumps(payload, ensure_ascii=True).encode("ascii")
             headers = {
                 "Content-Type": "application/json",

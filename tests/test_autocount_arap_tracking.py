@@ -78,6 +78,23 @@ def paid_book():
     return data
 
 
+def cleared_book():
+    """A week after the base book: DEBT-A04 paid to exactly zero (its unapplied 50.00 applied and the
+    rest paid), and a new 400.00 overdue invoice for the online-shop customer."""
+    data = base.fixture_data()
+    data["ar_invoice"] = [
+        dict(row, Outstanding=D("0"), KnockedOffAmt=row["OriginalAmt"], LocalKnockedOffAmt=row["LocalOriginalAmt"])
+        if row["DocKey"] == 104 else row
+        for row in data["ar_invoice"]
+    ] + [base.debit(108, "DEBT-WEB", "2026-11-18", "2026-11-20", "400.00")]
+    data["ar_payment"] = [base.payment(204, "DEBT-A04", "2026-02-01", "50.00", ko="50.00") if row["DocKey"] == 204
+                          else row for row in data["ar_payment"]]
+    data["ar_payment"].append(base.payment(206, "DEBT-A04", "2026-11-20", "250.00", ko="250.00"))
+    data["ar_knockoffs"] = data["ar_knockoffs"] + [base.knockoff("RI", 104, "50.00", "2026-11-20"),
+                                                   base.knockoff("RI", 104, "250.00", "2026-11-20")]
+    return data
+
+
 def read_csv(path):
     return list(csv.DictReader(io.StringIO(Path(path).read_text(encoding="utf-8-sig"))))
 
@@ -244,6 +261,25 @@ class TrackerTests(TrackingTestCase):
         self.assertEqual((a04["outstanding"], a04["overdue"], a04["overdue_change"]), ("-50.00", "0.00", "-300.00"))
         self.assertEqual(list(self.state()["weeks"]), ["2026-11-16", "2026-11-23"])
 
+    def test_a_party_paid_to_zero_stays_listed_with_its_change(self):
+        self.run_at(TUE)
+        self.run_at(datetime(2026, 11, 24, 10, 30, 5, tzinfo=SGT), data=cleared_book())
+        a04 = self.rows("ar")["DEBT-A04"]
+        self.assertEqual((a04["outstanding"], a04["overdue"], a04["unapplied"]), ("0.00", "0.00", "0.00"))
+        self.assertEqual((a04["overdue_then"], a04["overdue_change"]), ("300.00", "-300.00"))
+        # Cleared now, so it is not in this week's snapshot.
+        self.assertNotIn("DEBT-A04", self.state()["weeks"]["2026-11-23"]["ar"])
+
+    def test_a_party_whose_debts_and_unapplied_credit_net_to_zero_is_tracked(self):
+        data = base.fixture_data()
+        data["ar_parties"].append(base.party("DEBT-A05", "Example Club E"))
+        data["ar_invoice"].append(base.debit(109, "DEBT-A05", "2026-10-01", "2026-10-01", "100.00"))
+        data["ar_payment"].append(base.payment(207, "DEBT-A05", "2026-11-02", "100.00"))
+        self.run_at(TUE, data=data)
+        a05 = self.rows("ar")["DEBT-A05"]
+        self.assertEqual((a05["outstanding"], a05["overdue"], a05["unapplied"]), ("0.00", "100.00", "-100.00"))
+        self.assertEqual(self.state()["weeks"]["2026-11-16"]["ar"]["DEBT-A05"], [0.0, 100.0])
+
     def test_the_week_snapshot_is_the_first_run_of_the_week(self):
         self.run_at(TUE)
         first = copy.deepcopy(self.state()["weeks"]["2026-11-16"])
@@ -255,6 +291,13 @@ class TrackerTests(TrackingTestCase):
     def test_a_missed_week_compares_with_the_latest_earlier_week(self):
         self.run_at(TUE)
         self.run_at(datetime(2026, 12, 1, 10, 30, 5, tzinfo=SGT), data=paid_book())
+        self.assertEqual(self.rows("ar")["DEBT-A01"]["compared_with_as_at"], "2026-11-17T14:30:05+08:00")
+
+    def test_the_comparison_is_the_latest_earlier_week_not_the_oldest(self):
+        self.run_at(datetime(2026, 11, 10, 9, 30, 5, tzinfo=SGT))
+        self.run_at(TUE)
+        self.run_at(datetime(2026, 11, 24, 10, 30, 5, tzinfo=SGT), data=paid_book())
+        self.assertEqual(list(self.state()["weeks"]), ["2026-11-09", "2026-11-16", "2026-11-23"])
         self.assertEqual(self.rows("ar")["DEBT-A01"]["compared_with_as_at"], "2026-11-17T14:30:05+08:00")
 
     def test_only_the_last_weeks_are_kept(self):
@@ -343,6 +386,20 @@ class SummaryTests(TrackingTestCase):
         self.assertEqual(len(transport.calls), 2)
         self.assertEqual(self.state()["summary_sent_week"], "2026-11-23")
 
+    def test_switched_off_with_its_url_and_secret_kept_sends_nothing(self):
+        # The rollback state of step W4: only "enabled" goes back to false.
+        transport = Transport()
+        self.assertEqual(self.run_summary(TUE, transport)["summary_status"], "sent")
+        off = self.settings(summary_on=True, summary={"enabled": False})
+        self.assertEqual((off["summary"]["webhook_url"], off["summary"]["secret_env_var"]),
+                         (SUMMARY_URL, SUMMARY_ENV_VAR))
+        for hour in (9, 10):
+            result = self.run_at(self.MON_0930.replace(hour=hour), settings=off, transport=transport)
+            self.assertEqual((result["tracker_status"], result["summary_status"], result["summary_http_status"]),
+                             ("updated", "disabled", None))
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(self.state()["summary_sent_week"], "2026-11-16")
+
     def test_a_failed_send_is_retried_next_hour_and_later_in_the_week(self):
         transport = Transport([502, OSError("fake timeout"), 200])
         self.assertEqual(self.run_summary(self.MON_0930, transport)["summary_http_status"], 502)
@@ -426,6 +483,29 @@ class SummaryTests(TrackingTestCase):
         self.assertIn("- DEBT-A04 Example Retail D: SGD 300.00 overdue, oldest 312 days, last paid 2026-02-01 SGD 50.00",
                       text)
         self.assertIn("no earlier week to compare yet", text)
+
+    def test_a_customer_exactly_at_the_threshold_is_listed_and_max_parties_cuts_the_list(self):
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, ar_overdue_min_amount=300, max_parties=1)
+        lines = json.loads(transport.calls[-1]["body"])["lines"]
+        text = "\n".join(lines)
+        # DEBT-A04 is overdue exactly SGD 300.00: it counts, but only one customer fits the list.
+        self.assertIn("Overdue SGD 300.00 or more (2), largest first; online-shop customers left out:", text)
+        self.assertEqual(sum(line.startswith("- DEBT-") for line in lines), 1)
+        self.assertIn("- DEBT-A01 Example Trading A:", text)
+        self.assertIn("- +1 more: see ar_tracker_latest.csv", text)
+        self.assertIn("  - +2 more: see ap_tracker_latest.csv", text)
+
+    def test_online_shop_changes_stay_out_of_the_customer_change(self):
+        transport = Transport()
+        self.run_summary(TUE, transport)
+        self.run_summary(self.MON_0930, transport, data=cleared_book())
+        web = self.rows("ar")["DEBT-WEB"]
+        self.assertEqual((web["online_shop"], web["overdue_change"]), ("true", "400.00"))
+        text = "\n".join(json.loads(transport.calls[-1]["body"])["lines"])
+        # Only DEBT-A04's cleared 300.00 moves the line; it is no longer open, yet its change counts.
+        self.assertIn("CUSTOMERS (AR): SGD 1,450.00 overdue in total, 1 customer; change since 2026-11-17: -SGD 300.00.",
+                      text)
 
     def test_long_lists_fit_the_sender_limits(self):
         data = base.fixture_data()
