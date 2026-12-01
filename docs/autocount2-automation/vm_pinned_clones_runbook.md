@@ -1,6 +1,6 @@
 # Pinned clones for the AC2 server's scheduled tasks
 
-Every scheduled task on the AC2 server (the AutoCount VM) runs its code from its own fixed copy of this repository, a **pinned clone**. A pinned clone changes only through the approved steps below. (#117, 24 Nov 2026.)
+Every scheduled task on the AC2 server (the AutoCount VM) runs its code from its own fixed copy of this repository, a **pinned clone**. A pinned clone changes only through the approved steps below. (Automation programme, 24 Nov 2026.)
 
 ## Why
 
