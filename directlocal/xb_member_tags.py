@@ -340,7 +340,6 @@ def customer_number(gid: str) -> int:
 # --------------------------------------------------------------------------
 
 LINK_CONFLICT_CODES = ("link_conflict_customer", "link_conflict_member", "link_voided_pair_active_in_sync")
-SYNC_LINKS_SQL = "SELECT customer_gid, member_no, member_no_key FROM links"
 ACTIVE_CLAIMS_SQL = "SELECT customer_gid, member_no, member_no_key FROM active_claim_links"
 # G2 M2 (#155 recheck 1): the one text in this module that reads the member
 # core's raw claim_links. A voided pair is history, never a basis.
@@ -384,10 +383,14 @@ def _read_input(path: Path, prefix: str, versions: tuple[int, ...], config: Tags
 
 
 def read_sync_links(config: TagsConfig) -> list[tuple[str, str]]:
-    """The #155 sync ledger's links ``(customer_gid, member_no)``."""
+    """The #155 sync ledger's links ``(customer_gid, member_no)``. #268 PR-B:
+    through the sync's own reader, so a voided import link (its customer was
+    deleted) is no basis and a relink is; with no void sidecar it is the
+    ``links`` table as it is."""
 
-    return _read_input(Path(config.member_sync_state_root) / SYNC_LEDGER_FILE, "sync_ledger", SYNC_LEDGER_VERSIONS, config, None,
-                       lambda conn: [(row["customer_gid"], row["member_no"]) for row in conn.execute(SYNC_LINKS_SQL)])
+    root = Path(config.member_sync_state_root)
+    return _read_input(root / SYNC_LEDGER_FILE, "sync_ledger", SYNC_LEDGER_VERSIONS, config, None,
+                       lambda conn: [(row[0], row[1]) for row in sync.read_effective_links(conn, root)])
 
 
 def read_member_core(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:

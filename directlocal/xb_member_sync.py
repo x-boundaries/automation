@@ -47,6 +47,17 @@ Scope (Owner decisions, #155 build step 2)
   AC2 -> Shopify path (S6) uses the same create rules: the "separate
   customer without the phone" path is gone (held), phone-only members are
   not created, and email-only members are linked or created by email.
+* #268 AC member import, PR-B (G0 design 3-5, I3): ``void-import-link``
+  records, in the sidecar ``link_voids.sqlite3`` beside the ledger, that a
+  customer the import created was deleted by the owner (undo). Only after
+  ``link-void-readers-ready`` (the VM step once every reader runs this
+  code), only for an import link, and only when Shopify answers that the
+  customer no longer exists. Every reader (this sync, the digest, coverage,
+  the undo report, the tags tool, the member core and the probe) then treats
+  the member as unlinked, so a later sign-up or import pass may link or
+  create again; that new link is kept in the same sidecar (the ``links``
+  table keeps one row per MemberNo and is never changed). No sidecar: no
+  voids, and every reader works exactly as before.
 * Loop prevention both ways through the ledger mapping (customer GID <->
   MemberNo, both unique): a member this sync created in AC2 never comes back
   to Shopify as new, and a customer it created in Shopify never goes back to
@@ -1769,6 +1780,97 @@ _LEDGER_V2_MIGRATION = (
 )
 
 
+# #268 AC member import, PR-B (G0 design 3.4 and 5, I3): the link void
+# sidecar. Its own file beside the ledger (never a ledger schema bump: a
+# reader on an older commit never opens it and keeps seeing the link, the
+# status quo). It holds the readers-ready mark (meta), one row per void and
+# the links made again for a voided member (``relinks``: the ledger's
+# ``links`` keeps one row per MemberNo and is never updated or deleted).
+# Nothing in it is ever changed or deleted. Missing file = no voids.
+LINK_VOIDS_FILE = "link_voids.sqlite3"
+LINK_VOIDS_VERSION = 1
+LINK_VOID_READER_VERSION = 1  # the readers this code ships (sync, digest, coverage, report, tags, member core, probe)
+LINK_VOIDS_SCHEMA = """
+CREATE TABLE meta(
+  id INTEGER PRIMARY KEY CHECK (id = 1), sync_ledger_id TEXT NOT NULL, reader_version INTEGER NOT NULL,
+  readers_ready_at TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE link_voids(
+  void_id TEXT PRIMARY KEY, customer_gid TEXT NOT NULL UNIQUE, member_no TEXT NOT NULL, member_no_key TEXT NOT NULL,
+  link_origin TEXT NOT NULL, link_code TEXT NOT NULL, link_source TEXT NOT NULL CHECK (link_source IN ('links', 'relinks')),
+  customer_read TEXT NOT NULL CHECK (customer_read = 'not_found'), created_at TEXT NOT NULL);
+CREATE TABLE relinks(
+  customer_gid TEXT NOT NULL UNIQUE, member_no TEXT NOT NULL, member_no_key TEXT NOT NULL,
+  origin TEXT NOT NULL CHECK (origin IN ('created_in_ac2', 'created_in_shopify', 'matched')),
+  code TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TRIGGER meta_immutable BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'meta_immutable'); END;
+CREATE TRIGGER meta_no_delete BEFORE DELETE ON meta BEGIN SELECT RAISE(ABORT, 'meta_immutable'); END;
+CREATE TRIGGER link_voids_immutable BEFORE UPDATE ON link_voids BEGIN SELECT RAISE(ABORT, 'link_void_immutable'); END;
+CREATE TRIGGER link_voids_no_delete BEFORE DELETE ON link_voids BEGIN SELECT RAISE(ABORT, 'link_void_immutable'); END;
+CREATE TRIGGER relinks_immutable BEFORE UPDATE ON relinks BEGIN SELECT RAISE(ABORT, 'link_immutable'); END;
+CREATE TRIGGER relinks_no_delete BEFORE DELETE ON relinks BEGIN SELECT RAISE(ABORT, 'link_immutable'); END;
+"""
+LINK_COLUMNS = "customer_gid, member_no, member_no_key, origin, code, created_at"
+# Every link a reader may use: the ledger's links and the relinks, less every
+# voided customer. With no sidecar a reader runs LINKS_SQL, exactly as before.
+LINKS_SQL = f"SELECT {LINK_COLUMNS} FROM links"
+EFFECTIVE_LINKS_SQL = (
+    f"SELECT {LINK_COLUMNS} FROM main.links WHERE customer_gid NOT IN (SELECT customer_gid FROM lv.link_voids) "
+    f"UNION ALL SELECT {LINK_COLUMNS} FROM lv.relinks WHERE customer_gid NOT IN (SELECT customer_gid FROM lv.link_voids)"
+)
+# Import links a void may cover: exactly what the undo report lists (a create
+# by backfill-members, or its uncertain create later found and linked).
+IMPORT_LINK_CODES = frozenset({"bf2_created", "uncertain_write_found"})
+
+
+def _check_link_voids(conn: sqlite3.Connection) -> None:
+    """The attached sidecar ``lv``: this version, one meta row, and bound to
+    this sync ledger (a sidecar copied from another state root is refused)."""
+
+    if conn.execute("PRAGMA lv.user_version").fetchone()[0] != LINK_VOIDS_VERSION:
+        raise dl.DirectLocalError("link_voids_version_unknown")
+    sidecar = conn.execute("SELECT sync_ledger_id FROM lv.meta WHERE id = 1").fetchone()
+    ledger = conn.execute("SELECT ledger_id FROM main.meta WHERE id = 1").fetchone()
+    if sidecar is None or ledger is None or sidecar[0] != ledger[0]:
+        raise dl.DirectLocalError("link_voids_binding_mismatch")
+
+
+def attach_link_voids_read_only(conn: sqlite3.Connection, root: str | Path) -> bool:
+    """For a reader's ``mode=ro`` ledger connection (another tool's, the
+    digest's, the report's): attach the sidecar as ``lv``, also ``mode=ro``,
+    and check it. False when there is no sidecar (no voids). Any other
+    problem is a refusal, never "no voids"."""
+
+    path = Path(root) / LINK_VOIDS_FILE
+    if not path.is_file():
+        return False
+    try:
+        conn.execute("ATTACH DATABASE ? AS lv", (path.resolve().as_uri() + "?mode=ro",))
+    except sqlite3.Error:
+        raise dl.DirectLocalError("link_voids_unreadable") from None
+    try:
+        _check_link_voids(conn)
+    except sqlite3.Error:
+        raise dl.DirectLocalError("link_voids_unreadable") from None
+    return True
+
+
+def read_effective_links(conn: sqlite3.Connection, root: str | Path) -> list[tuple[str, str, str, str, str, str]]:
+    """Every link a reader may use, as ``(customer_gid, member_no,
+    member_no_key, origin, code, created_at)``, from a ``mode=ro`` ledger
+    connection whose meta the caller has already checked. No sidecar: the
+    ledger's ``links`` as they are. One statement, so the two files are read
+    together."""
+
+    if not attach_link_voids_read_only(conn, root):
+        return [tuple(row) for row in conn.execute(LINKS_SQL)]
+    try:
+        return [tuple(row) for row in conn.execute(EFFECTIVE_LINKS_SQL)]
+    except sqlite3.Error:
+        raise dl.DirectLocalError("link_voids_unreadable") from None
+    finally:
+        conn.execute("DETACH DATABASE lv")
+
+
 def normalised_name(value: Any) -> str:
     """The name's words in order, from the same normalisation as the name rule
     (for the identity digest only). Exact: "Ann Lee" is not "Mary Ann Lee"."""
@@ -1817,9 +1919,30 @@ class SyncLedger:
                     raise
             elif version != SCHEMA_VERSION:
                 raise dl.DirectLocalError("sync_ledger_schema_unsupported")
+            # #268 PR-B: the link void sidecar, when it exists (made only by
+            # link-void-readers-ready, under this same lock). Attached to this
+            # connection, so a relink commits or rolls back with the rest of
+            # its transaction; without it every method below runs its old SQL.
+            self.voids_attached = self._attach_link_voids()
         except BaseException:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
             self._lock.release()
             raise
+
+    def _attach_link_voids(self) -> bool:
+        path = self.root / LINK_VOIDS_FILE
+        if not path.is_file():
+            return False
+        try:
+            self.conn.execute("ATTACH DATABASE ? AS lv", (str(path),))
+            self.conn.execute("PRAGMA lv.synchronous=FULL")
+            _check_link_voids(self.conn)
+        except sqlite3.Error:
+            raise dl.DirectLocalError("link_voids_unreadable") from None
+        return True
 
     def now(self) -> datetime:
         value = self.clock()
@@ -1887,15 +2010,29 @@ class SyncLedger:
         return "sha256:" + hmac.new(bytes.fromhex(self.meta()["ref_key"]), body.encode("ascii"), hashlib.sha256).hexdigest()
 
     # -- mapping ------------------------------------------------------------
+    # #268 PR-B: with the sidecar attached, a voided customer has no link and
+    # a relink counts as the member's link; without it, the old SQL.
     def link_for_gid(self, gid: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM links WHERE customer_gid = ?", (gid,)).fetchone()
+        if not self.voids_attached:
+            return self.conn.execute("SELECT * FROM links WHERE customer_gid = ?", (gid,)).fetchone()
+        return self.conn.execute(f"SELECT * FROM ({EFFECTIVE_LINKS_SQL}) WHERE customer_gid = ?", (gid,)).fetchone()
 
     def link_for_member(self, member_no: str) -> sqlite3.Row | None:
-        return self.conn.execute("SELECT * FROM links WHERE member_no_key = ?", (member_no_key(member_no),)).fetchone()
+        if not self.voids_attached:
+            return self.conn.execute("SELECT * FROM links WHERE member_no_key = ?", (member_no_key(member_no),)).fetchone()
+        return self.conn.execute(f"SELECT * FROM ({EFFECTIVE_LINKS_SQL}) WHERE member_no_key = ?", (member_no_key(member_no),)).fetchone()
 
     def open_write_for_member(self, member_no: str) -> sqlite3.Row | None:
+        if not self.voids_attached:
+            return self.conn.execute(
+                "SELECT * FROM writes WHERE member_no_key = ? AND state IN ('INTENT', 'UNCERTAIN', 'DONE') ORDER BY created_at DESC LIMIT 1",
+                (member_no_key(member_no),),
+            ).fetchone()
+        # A DONE create whose customer was deleted and voided no longer holds
+        # the member (an INTENT or UNCERTAIN write always does).
         return self.conn.execute(
-            "SELECT * FROM writes WHERE member_no_key = ? AND state IN ('INTENT', 'UNCERTAIN', 'DONE') ORDER BY created_at DESC LIMIT 1",
+            "SELECT * FROM writes WHERE member_no_key = ? AND state IN ('INTENT', 'UNCERTAIN', 'DONE') "
+            "AND NOT (state = 'DONE' AND customer_gid IN (SELECT customer_gid FROM lv.link_voids)) ORDER BY created_at DESC LIMIT 1",
             (member_no_key(member_no),),
         ).fetchone()
 
@@ -1908,10 +2045,113 @@ class SyncLedger:
         ).fetchone()
 
     def add_link(self, conn: sqlite3.Connection, gid: str, member_no: str, origin: str, code: str) -> None:
+        key = member_no_key(member_no)
+        if self.voids_attached:
+            held = conn.execute("SELECT customer_gid FROM main.links WHERE member_no_key = ?", (key,)).fetchone()
+            if held is not None and conn.execute("SELECT 1 FROM lv.link_voids WHERE customer_gid = ?", (held[0],)).fetchone():
+                # #268 PR-B: the member's ledger link was voided; the new link
+                # goes to the sidecar, in this same transaction. Still one live
+                # link per member and per customer; a voided customer is never
+                # linked again (it stays in links or relinks, both UNIQUE).
+                if (conn.execute(f"SELECT 1 FROM ({EFFECTIVE_LINKS_SQL}) WHERE member_no_key = ? OR customer_gid = ?", (key, gid)).fetchone()
+                        or conn.execute("SELECT 1 FROM main.links WHERE customer_gid = ?", (gid,)).fetchone()):
+                    raise sqlite3.IntegrityError("relink_conflict")
+                conn.execute(f"INSERT INTO lv.relinks({LINK_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?)",
+                             (gid, member_no, key, origin, code, dl.ts(self.now())))
+                return
         conn.execute(
             "INSERT INTO links(customer_gid, member_no, member_no_key, origin, code, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (gid, member_no, member_no_key(member_no), origin, code, dl.ts(self.now())),
+            (gid, member_no, key, origin, code, dl.ts(self.now())),
         )
+        if self.voids_attached and conn.execute("SELECT 1 FROM lv.relinks WHERE customer_gid = ?", (gid,)).fetchone():
+            raise sqlite3.IntegrityError("relink_conflict")  # the insert rolls back with the transaction
+
+    # -- #268 PR-B: link voids (design 3.4 and 5, I3) -------------------------
+    def readers_ready(self) -> sqlite3.Row | None:
+        if not self.voids_attached:
+            return None
+        return self.conn.execute("SELECT reader_version, readers_ready_at FROM lv.meta WHERE id = 1").fetchone()
+
+    def mark_readers_ready(self) -> dict[str, Any]:
+        """Make the sidecar with the readers-ready mark (the VM step once the
+        live sync, its daily summary, the tags tool and the member core run
+        this code). Built under another name and renamed into place, so a
+        reader never sees half a file; then attached here. Never changed
+        after."""
+
+        meta = self.meta()
+        if self.voids_attached:
+            return {"status": "existing"}
+        path = self.root / LINK_VOIDS_FILE
+        if path.exists():
+            raise dl.DirectLocalError("link_voids_unreadable")  # a file this ledger could not attach
+        temp = self.root / f"{LINK_VOIDS_FILE}.{uuid.uuid4().hex}.tmp"
+        try:
+            build = sqlite3.connect(temp, isolation_level=None)
+            try:
+                build.execute("PRAGMA journal_mode=WAL")
+                build.execute("BEGIN IMMEDIATE")
+                for statement in dl._split_sql(LINK_VOIDS_SCHEMA):
+                    build.execute(statement)
+                build.execute(f"PRAGMA user_version={LINK_VOIDS_VERSION}")
+                stamp = dl.ts(self.now())
+                build.execute("INSERT INTO meta(id, sync_ledger_id, reader_version, readers_ready_at, created_at) VALUES (1, ?, ?, ?, ?)",
+                              (meta["ledger_id"], LINK_VOID_READER_VERSION, stamp, stamp))
+                build.execute("COMMIT")
+                build.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                build.close()
+            for suffix in ("-wal", "-shm"):
+                if Path(str(temp) + suffix).exists():
+                    raise dl.DirectLocalError("link_voids_unreadable")
+            os.replace(temp, path)
+        finally:
+            for leftover in (temp, Path(str(temp) + "-wal"), Path(str(temp) + "-shm")):
+                if leftover.exists():
+                    leftover.unlink()
+        self.voids_attached = self._attach_link_voids()
+        return {"status": "created"}
+
+    def void_candidate(self, customer_ref: str) -> sqlite3.Row:
+        """The import link whose keyed customer ref is ``customer_ref``, with
+        its source table; each refusal is its own code (design 3.4, void row)."""
+
+        if not isinstance(customer_ref, str) or not re.fullmatch(r"c-[0-9a-f]{%d}" % dl.MEMBER_REF_HEX, customer_ref):
+            raise dl.DirectLocalError("link_void_ref_invalid")
+        if self.readers_ready() is None:
+            raise dl.DirectLocalError("link_void_readers_not_ready")
+        rows = self.conn.execute(
+            f"SELECT {LINK_COLUMNS}, 'links' AS source FROM main.links UNION ALL SELECT {LINK_COLUMNS}, 'relinks' AS source FROM lv.relinks").fetchall()
+        found = [row for row in rows if hmac.compare_digest(self.ref("c", row["customer_gid"]), customer_ref)]
+        if not found:
+            raise dl.DirectLocalError("link_void_link_unknown")
+        row = found[0]
+        if self.conn.execute("SELECT 1 FROM lv.link_voids WHERE customer_gid = ?", (row["customer_gid"],)).fetchone():
+            raise dl.DirectLocalError("link_void_already_voided")
+        if row["origin"] != "created_in_shopify" or row["code"] not in IMPORT_LINK_CODES:
+            raise dl.DirectLocalError("link_void_not_import_link")
+        if self.conn.execute("SELECT 1 FROM writes WHERE member_no_key = ? AND state IN ('INTENT', 'UNCERTAIN')", (row["member_no_key"],)).fetchone():
+            raise dl.DirectLocalError("link_void_open_write")
+        return row
+
+    def record_void(self, customer_ref: str, gid: str) -> None:
+        """One void row, after Shopify answered no customer for ``gid``. The
+        candidate is checked again inside the transaction."""
+
+        with self.tx() as conn:
+            row = self.void_candidate(customer_ref)
+            if row["customer_gid"] != gid:
+                raise dl.DirectLocalError("link_void_link_unknown")
+            conn.execute(
+                "INSERT INTO lv.link_voids(void_id, customer_gid, member_no, member_no_key, link_origin, link_code, link_source, customer_read, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'not_found', ?)",
+                (f"void-{uuid.uuid4().hex}", gid, row["member_no"], row["member_no_key"], row["origin"], row["code"], row["source"], dl.ts(self.now())))
+
+    def void_counts(self) -> dict[str, int] | None:
+        if not self.voids_attached:
+            return None
+        return {"voids": int(self.conn.execute("SELECT COUNT(*) FROM lv.link_voids").fetchone()[0]),
+                "relinks": int(self.conn.execute("SELECT COUNT(*) FROM lv.relinks").fetchone()[0])}
 
     def watermark(self, name: str) -> str | None:
         row = self.conn.execute("SELECT value FROM watermarks WHERE name = ?", (name,)).fetchone()
@@ -1980,6 +2220,9 @@ class SyncEngine:
         self.ledger = ledger
         self.config = config
         self.shopify = shopify
+        # PR-A G2 L2: while a backfill call settles, the creates it finds
+        # (customer GID, member ref, MemberNo, whether a phone was sent).
+        self._bf2_settled: list[tuple[str, str, str, bool]] | None = None
         self.ac2 = ac2
         check_binding(ledger.meta(), config)
         self.summary = RunSummary()
@@ -2682,10 +2925,21 @@ class SyncEngine:
 
         stopped = None
         if apply:
+            self._bf2_settled = []
             try:
                 self._resolve_uncertain("ac2_to_shopify")  # design 2.8: settle before any decision
             except dl.DirectLocalError:
                 stopped = "bf2_read_incomplete"
+            settled, self._bf2_settled = self._bf2_settled, None
+            for gid, ref, member_no, phone_sent in settled:
+                # PR-A G2 L2: a create found by the settle gets the same
+                # consent read-back as a DONE create (C1), and stops the call.
+                issue = self._bf2_consent_issue(gid, phone_sent=phone_sent)
+                if issue is not None:
+                    self.summary.count(issue)
+                    self.summary.count("bf2_created_consent_unexpected", ref, "create", member_no=member_no)
+                    stopped = "bf2_created_consent_unexpected"
+                    break
         cursor_name = BF2_CURSORS[apply]
         floor = self.ledger.watermark(cursor_name)
         finished = False
@@ -3024,6 +3278,9 @@ class SyncEngine:
                     conn.execute("UPDATE ac2_pending SET state = 'DONE', code = 'uncertain_write_found', updated_at = ? WHERE member_no_key = ?",
                                  (dl.ts(self.ledger.now()), row["member_no_key"]))
                 self.summary.count("uncertain_write_resolved_linked", ref, "link")
+                if self._bf2_settled is not None:
+                    # The identity digest matched, so the found phone is the one sent.
+                    self._bf2_settled.append((found.gid, ref, members[0].member_no, phone_member_no(found.phone)[0] is not None))
             return
         if not hmac.compare_digest(self.ledger.customer_identity_digest((members[0].name or "").strip(), email, _ac2_phone(members[0])),
                                    row["intent_digest"]):
@@ -4475,7 +4732,7 @@ def coverage_report(root: Path, config: SyncConfig, *, shopify: Any, claims: Cla
             raise dl.DirectLocalError("sync_ledger_not_initialised")
         check_binding(meta, config)
         ref_key = meta["ref_key"]
-        links = {row["customer_gid"]: row["member_no_key"] for row in conn.execute("SELECT customer_gid, member_no_key FROM links")}
+        links = {row[0]: row[2] for row in read_effective_links(conn, root)}  # #268 PR-B: voids and relinks
         open_writes = {row[0] for row in conn.execute(
             "SELECT customer_gid FROM writes WHERE direction = 'shopify_to_ac2' AND state IN ('INTENT', 'UNCERTAIN') AND customer_gid IS NOT NULL")}
         # The latest person code per customer ref from the applied backfill
@@ -4819,6 +5076,12 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: SyncConfig) 
         def total(sql: str) -> int:
             return int(conn.execute(sql).fetchone()[0])
 
+        # #268 PR-B: the link count every reader uses (voids out, relinks in);
+        # the void block only when the sidecar exists, so a digest without
+        # one is exactly as before.
+        effective_links = len(read_effective_links(conn, root))
+        voids = _digest_link_voids(conn, root)
+
         import xb_member_sync_probe as probe  # the probe module reads only its status file here
 
         backfill = _digest_backfill_members(conn, runs, since=since, now=now, per_hour=per_hour, live_counts=counts)  # BF2d: may add to counts
@@ -4836,7 +5099,7 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: SyncConfig) 
                 "ac2_pending": total("SELECT COUNT(*) FROM ac2_pending WHERE state = 'PENDING'"),
                 "ac2_pending_would_create": total("SELECT COUNT(*) FROM ac2_pending WHERE state = 'PENDING' AND code = 'would_create'"),
                 "uncertain_writes": total("SELECT COUNT(*) FROM writes WHERE state = 'UNCERTAIN'"),
-                "links": total("SELECT COUNT(*) FROM links"),
+                "links": effective_links,
             },
             # #155 P1 / P2 (G0 r2 monitoring): latency is recorded only while
             # immediate_create_enabled is on; the probe figures come from its
@@ -4852,11 +5115,26 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: SyncConfig) 
             # so a digest without one is exactly as before.
             **({"backfill_members": backfill} if backfill is not None else {}),
             **({"forms": forms} if forms is not None else {}),
+            **({"link_voids": voids} if voids is not None else {}),
         }
     except sqlite3.Error:
         raise dl.DirectLocalError("sync_ledger_unreadable") from None
     finally:
         conn.close()
+
+
+def _digest_link_voids(conn: sqlite3.Connection, root: Path) -> dict[str, int] | None:
+    """#268 PR-B: the sidecar's counts (voids, relinks), or None without one."""
+
+    if not attach_link_voids_read_only(conn, root):
+        return None
+    try:
+        return {"voids": int(conn.execute("SELECT COUNT(*) FROM lv.link_voids").fetchone()[0]),
+                "relinks": int(conn.execute("SELECT COUNT(*) FROM lv.relinks").fetchone()[0])}
+    except sqlite3.Error:
+        raise dl.DirectLocalError("link_voids_unreadable") from None
+    finally:
+        conn.execute("DETACH DATABASE lv")
 
 
 # --------------------------------------------------------------------------
@@ -4981,13 +5259,23 @@ def _import_selector(run: str | None, since: datetime | None, until: datetime | 
 # uncertain_write_found), joined to their link on BOTH the customer and the
 # MemberNo. Never by the link's own time (a link the call did not create
 # could fall inside its span).
-_IMPORT_UNDO_SQL = (
-    "SELECT l.customer_gid, l.member_no, l.member_no_key, l.code AS link_code, w.created_at FROM writes w "
-    "JOIN links l ON l.customer_gid = w.customer_gid AND l.member_no_key = w.member_no_key "
+# #268 PR-B: with the sidecar, relinks join too (a member created again after
+# a void), and a voided customer stays on its call's list marked as voided.
+_IMPORT_UNDO_WHERE = (
     "WHERE w.direction = 'ac2_to_shopify' AND l.origin = 'created_in_shopify' "
     "AND ((w.state = 'DONE' AND w.code = 'created' AND l.code = 'bf2_created') "
     "OR (w.state = 'RESOLVED' AND w.code = 'uncertain_write_found' AND l.code = 'uncertain_write_found')) "
     "AND w.created_at >= ? AND w.created_at <= ? ORDER BY w.created_at, l.member_no_key"
+)
+_IMPORT_UNDO_SQL = (
+    "SELECT l.customer_gid, l.member_no, l.member_no_key, l.code AS link_code, w.created_at, 0 AS voided FROM writes w "
+    "JOIN links l ON l.customer_gid = w.customer_gid AND l.member_no_key = w.member_no_key " + _IMPORT_UNDO_WHERE
+)
+_IMPORT_UNDO_SQL_WITH_VOIDS = (
+    "SELECT l.customer_gid, l.member_no, l.member_no_key, l.code AS link_code, w.created_at, "
+    "EXISTS (SELECT 1 FROM lv.link_voids v WHERE v.customer_gid = l.customer_gid) AS voided FROM writes w "
+    f"JOIN (SELECT {LINK_COLUMNS} FROM main.links UNION ALL SELECT {LINK_COLUMNS} FROM lv.relinks) l "
+    "ON l.customer_gid = w.customer_gid AND l.member_no_key = w.member_no_key " + _IMPORT_UNDO_WHERE
 )
 
 
@@ -5023,18 +5311,21 @@ def backfill_members_report(root: Path, config: SyncConfig, *, now: datetime, ru
         if meta is None:
             raise dl.DirectLocalError("sync_ledger_not_initialised")
         check_binding(meta, config)
+        voids = attach_link_voids_read_only(conn, root)  # #268 PR-B
         runs = conn.execute("SELECT run_id, started_at, finished_at FROM runs ORDER BY started_at, run_id").fetchall()
         starts = [dl.parse_created_at(row["started_at"]) for row in runs]
         spans: dict[str, tuple[str, str]] = {}
+        all_spans: dict[str, tuple[str, str]] = {}
         for index, row in enumerate(runs):
             if not str(row["run_id"]).startswith(BF2_RUN_PREFIX) or starts[index] is None:
-                continue
-            if run is None and not since <= starts[index] <= until:
                 continue
             # A call that stored no end ends where the next run starts (runs share the lock), or now.
             later = [s for s in starts[index + 1:] if s is not None and s > starts[index]]
             end = row["finished_at"] or dl.ts(later[0] if later else now)
-            spans[row["run_id"]] = (row["started_at"], end)
+            all_spans[row["run_id"]] = (row["started_at"], end)
+            if run is None and not since <= starts[index] <= until:
+                continue
+            spans[row["run_id"]] = all_spans[row["run_id"]]
         if run is not None:
             calls = [run]
             if run.startswith(BF2_RUN_PREFIX) and run not in spans:
@@ -5043,13 +5334,22 @@ def backfill_members_report(root: Path, config: SyncConfig, *, now: datetime, ru
                 raise dl.DirectLocalError("import_report_run_unknown")  # a dry call leaves no other record
         else:
             calls = sorted(spans, key=lambda call: spans[call]) + store.dry_calls(since, until)
-        undo: dict[str, dict[str, str]] = {}
-        for call in calls:
-            if call not in spans:
-                continue
-            for row in conn.execute(_IMPORT_UNDO_SQL, spans[call]):
-                undo[row["customer_gid"]] = {"call_id": call, "customer_gid": row["customer_gid"], "member_no": row["member_no"],
-                                             "link_code": row["link_code"], "write_created_at": row["created_at"]}
+        # PR-A G2 L3: spans include both ends (seconds), so a create in the
+        # second one call ends and the next starts falls in both. Each create
+        # belongs to the oldest call whose span holds it (every call is
+        # walked, selected or not), and is listed only under that call.
+        undo_sql = _IMPORT_UNDO_SQL_WITH_VOIDS if voids else _IMPORT_UNDO_SQL
+        owner: dict[str, str] = {}
+        undo: dict[str, dict[str, Any]] = {}
+        selected = set(calls)
+        for call in sorted(all_spans, key=lambda call: (all_spans[call], call)):
+            for row in conn.execute(undo_sql, all_spans[call]):
+                if row["customer_gid"] in owner:
+                    continue
+                owner[row["customer_gid"]] = call
+                if call in selected:
+                    undo[row["customer_gid"]] = {"call_id": call, "customer_gid": row["customer_gid"], "member_no": row["member_no"],
+                                                 "link_code": row["link_code"], "write_created_at": row["created_at"], "voided": bool(row["voided"])}
         ref_key = meta["ref_key"]
     except sqlite3.Error:
         raise dl.DirectLocalError("sync_ledger_unreadable") from None
@@ -5057,13 +5357,22 @@ def backfill_members_report(root: Path, config: SyncConfig, *, now: datetime, ru
         conn.close()
     held: dict[str, dict[str, str]] = {}
     missing = []
-    for call in calls:  # oldest first: a later call's code for a member wins
+    values = {}
+    for call in calls:
         value = store.held(call)
         if value is None:
             missing.append(call)
-            continue
-        for row in value["held"]:
-            held[member_no_key(row["member_no"])] = {"member_no": row["member_no"], "code": row["code"], "call_id": call, "mode": value["mode"]}
+        else:
+            values[call] = value
+    # PR-A G2 L4: oldest first by each call's own start (applied and dry calls
+    # mixed), so a later call's code for a member wins; a member on the undo
+    # list is not also on the held list.
+    created = {member_no_key(row["member_no"]) for row in undo.values()}
+    for call in sorted(values, key=lambda call: (dl.parse_created_at(values[call]["started_at"]), call)):
+        for row in values[call]["held"]:
+            key = member_no_key(row["member_no"])
+            if key not in created:
+                held[key] = {"member_no": row["member_no"], "code": row["code"], "call_id": call, "mode": values[call]["mode"]}
     undo_rows = sorted(undo.values(), key=lambda row: (row["write_created_at"], member_no_key(row["member_no"])))
     held_rows = sorted(held.values(), key=lambda row: (member_no_key(row["member_no"]), row["member_no"]))
     store.write_report(path, {
@@ -5077,9 +5386,44 @@ def backfill_members_report(root: Path, config: SyncConfig, *, now: datetime, ru
     return {
         "status": "ok", "report": path.name, "calls": len(calls), "undo_count": len(undo_rows), "held_count": len(held_rows),
         "held_by_code": dict(sorted(held_by_code.items())), "held_files_missing": len(missing),
-        "undo_refs": [{"ref": _keyed_ref(ref_key, "m", member_no_key(row["member_no"])), "member_no_masked": mask_last3(row["member_no"])}
+        # #268 PR-B: the customer ref is what void-import-link takes (a keyed
+        # ref, never the GID); a voided create stays listed, marked.
+        "undo_refs": [{"ref": _keyed_ref(ref_key, "m", member_no_key(row["member_no"])), "member_no_masked": mask_last3(row["member_no"]),
+                       "customer_ref": _keyed_ref(ref_key, "c", row["customer_gid"]), **({"voided": True} if row["voided"] else {})}
                       for row in undo_rows],
+        **({"voided_count": sum(1 for row in undo_rows if row["voided"])} if any(row["voided"] for row in undo_rows) else {}),
     }
+
+
+# --------------------------------------------------------------------------
+# #268 AC member import, PR-B (design 3.4, 4 U4 and 5, I3): void an import
+# link after the owner deleted its customer
+# --------------------------------------------------------------------------
+
+def void_import_link(ledger: SyncLedger, *, shopify: Any, customer_ref: str, apply: bool) -> dict[str, Any]:
+    """Void the import link whose keyed customer ref (``c-...`` from the
+    undo report's screen) is ``customer_ref``, so the member counts as
+    unlinked for every reader and a later pass may link or create again.
+    Refused before readers-ready, for a link the import did not make, while
+    a write for the member is open, and unless Shopify answers that the
+    customer no longer exists (the pinned ``customer(id)`` read; a read
+    failure refuses too). Dry run by default; ``apply`` writes one sidecar
+    row. Never writes to Shopify or AutoCount. Output: keyed refs and a
+    masked MemberNo only."""
+
+    row = ledger.void_candidate(customer_ref)
+    gid = row["customer_gid"]
+    try:
+        found = shopify.consent_states(gid)
+    except dl.DirectLocalError:
+        raise dl.DirectLocalError("link_void_customer_read_failed") from None
+    if found is not None:
+        raise dl.DirectLocalError("link_void_customer_exists")
+    if apply:
+        ledger.record_void(customer_ref, gid)
+    return {"status": "ok", "mode": "apply" if apply else "dry_run", "result": "voided" if apply else "would_void",
+            "customer_ref": customer_ref, "member_ref": ledger.ref("m", row["member_no_key"]), "member_no_masked": mask_last3(row["member_no"]),
+            "link_code": row["code"]}
 
 
 def _report_time(value: str | None) -> datetime | None:
@@ -5096,11 +5440,12 @@ def _report_time(value: str | None) -> datetime | None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="#155 phase 1 two-way member create sync")
     parser.add_argument("command", choices=("check-config", "init", "run", "status", "check-credential", "initial-link", "digest", "probe",
-                                            "backfill-registrations", "coverage", "backfill-members", "backfill-members-report"))
+                                            "backfill-registrations", "coverage", "backfill-members", "backfill-members-report",
+                                            "link-void-readers-ready", "void-import-link"))
     parser.add_argument("--config", required=True)
     parser.add_argument("--apply", action="store_true", help="initial-link (needs initial_link_enabled), backfill-registrations (needs "
-                        "backfill_registrations_enabled) or backfill-members (needs backfill_members_enabled and "
-                        "shopify_create_enabled): write; default is a dry run")
+                        "backfill_registrations_enabled), backfill-members (needs backfill_members_enabled and "
+                        "shopify_create_enabled), link-void-readers-ready or void-import-link: write; default is a dry run")
     parser.add_argument("--direction", default="both", choices=("both", "shopify_to_ac2", "ac2_to_shopify"))
     parser.add_argument("--hours", type=int, default=24, help="digest only: the last N hours of runs (1-720)")
     parser.add_argument("--max", type=int, default=1, dest="max_creates",
@@ -5110,6 +5455,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--since", help="backfill-members-report: a sitting's start, YYYY-MM-DDTHH:MM:SSZ (with --until; at most 31 days)")
     parser.add_argument("--until", help="backfill-members-report: a sitting's end, YYYY-MM-DDTHH:MM:SSZ")
     parser.add_argument("--out", help="backfill-members-report: the report's file name inside the state root's import_reports folder (never a path or stdout)")
+    # #268 PR-B (I3).
+    parser.add_argument("--customer-ref", help="void-import-link: the c-... ref of one created customer, from backfill-members-report's screen")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
@@ -5182,7 +5529,24 @@ def main(argv: list[str] | None = None) -> int:
             elif args.command == "status":
                 check_binding(ledger.meta(), config)  # go-live L4
                 counts = {name: ledger.conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in ("links", "writes", "ac2_pending", "shopify_pending")}
-                _emit({"status": "ok", "counts": counts, "uncertain_writes": ledger.conn.execute("SELECT COUNT(*) FROM writes WHERE state = 'UNCERTAIN'").fetchone()[0]})
+                voids = ledger.void_counts()  # #268 PR-B: only when the sidecar exists
+                _emit({"status": "ok", "counts": counts, "uncertain_writes": ledger.conn.execute("SELECT COUNT(*) FROM writes WHERE state = 'UNCERTAIN'").fetchone()[0],
+                       **({"link_voids": voids} if voids is not None else {})})
+            elif args.command == "link-void-readers-ready":
+                # #268 PR-B: the VM step once the live sync, its summary, the
+                # tags tool and the member core run this code. No login.
+                check_binding(ledger.meta(), config)
+                ready = ledger.readers_ready()
+                if args.apply:
+                    _emit(ledger.mark_readers_ready())
+                else:
+                    _emit({"status": "ok", "mode": "dry_run", "readers_ready": ready is not None})
+            elif args.command == "void-import-link":
+                # #268 PR-B (I3): every ledger refusal before the Shopify login.
+                check_binding(ledger.meta(), config)
+                ledger.void_candidate(args.customer_ref)
+                _emit(void_import_link(ledger, shopify=build_read_only_shopify(config, root, environ=os.environ),
+                                       customer_ref=args.customer_ref, apply=args.apply))
             elif args.command == "initial-link":
                 result = build_real_engine(config, ledger, environ=os.environ).initial_link(apply=args.apply)
                 _emit(result)
