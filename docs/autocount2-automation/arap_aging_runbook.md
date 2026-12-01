@@ -561,7 +561,7 @@ The task runs from a pinned clone (root README), so merging this change does not
 "Update one job" in the [pinned clones runbook](vm_pinned_clones_runbook.md): Windows PowerShell 5.1
 as administrator, from `C:\XB\vm-work`; never the AutoCount `sa` login. Write down the absolute
 settings path from the task's `--config` argument (on 1 Dec 2026:
-`C:\XB\automation\config\autocount_arap_aging.local.json`) and use it in every step: a relative
+`C:\XB\automation-arap\config\autocount_arap_aging.local.json`) and use it in every step: a relative
 `config\...` path inside a pinned clone is not the live settings file, and nothing is ever copied
 into a pinned clone.
 
@@ -574,7 +574,9 @@ into a pinned clone.
 2. **Re-point.** Dry run `xb_repoint_task_clone.ps1 -TaskName "AC2 ARAP Aging" -NewRepoRoot <new clone>`
    (only the script path and the folder change), then apply it with
    `-BackupDir C:\XB\vm-work\task-backups -Apply` between :36 and :50, and prove the printed rollback
-   line plans back to the old action (runbook steps 5-6). Keep the old clone.
+   line plans back to the old action (runbook steps 5-6). `-Apply` needs an elevated PowerShell
+   (on 1 Dec 2026 the VM chat's was not, so the owner ran it in an Administrator window). Keep the
+   old clone.
 3. **One green run, tracker still off.** At the next :30: Task Scheduler's last result `0`, and
    `last_run_status.json` shows `status: success`, `tracker_status: disabled`,
    `summary_status: disabled`.
