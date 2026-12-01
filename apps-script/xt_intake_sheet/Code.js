@@ -1,9 +1,10 @@
 // XT intake (Travellers tab): fills Row no. once when a Guest name is entered, and stamps Participant no. once when an Invoice no. is entered (next number for that invoice, never reused); neither changes afterwards, except a row with no Discount code whose invoice is changed gets a new Participant no.; the n8n XT workflow does not depend on this script.
-// One run at a time: every run takes the document lock before it reads or writes, so two quick edits can never stamp the same row twice. A run that cannot get the lock writes no number; it leaves a note on the blank cell, and the next edit of that row fills it.
+// One run at a time: every run takes the document lock before it reads or writes, so two quick edits can never stamp the same row twice. A run that cannot get the lock writes no number; it leaves a note on the cell it would have filled or re-stamped, and the next edit of any cell in that row does it.
 var XT_HEADERS = { rowNo: 'Row no.', name: 'Guest name', invoice: 'Invoice no. (deposit)', part: 'Participant no. on booking', code: 'Discount code' };
 // Simple triggers stop after 30 s; runs take about 3-7 s, so a run waits at most 15 s for the one before it.
 var XT_LOCK_WAIT_MS = 15000;
 var XT_BUSY_NOTE = 'Not filled yet: the sheet was busy. Edit any cell in this row again to fill it. This note clears itself once the number is filled.';
+var XT_BUSY_RESTAMP_NOTE = 'Not updated yet: the invoice changed while the sheet was busy, so this number is still for the old invoice. Edit any cell in this row again to update it. This note clears itself once updated.';
 
 function onEdit(e) {
   if (!e || !e.range) return;
@@ -14,7 +15,7 @@ function onEdit(e) {
   if (lastRow < firstRow) return;
   var lock = LockService.getDocumentLock();
   if (!lock || !lock.tryLock(XT_LOCK_WAIT_MS)) {
-    xtMarkBusy_(sheet, firstRow, lastRow);
+    xtMarkBusy_(e, sheet, firstRow, lastRow);
     return;
   }
   try {
@@ -70,8 +71,8 @@ function xtStamp_(e, sheet, firstRow, lastRow) {
   }
 
   // 2. Participant no.: stamped once per row; a row that already has one keeps it.
-  var rowKey = function (r) { return typeof r[col.rowNo] === 'number' ? 'inv|' + r[col.rowNo] : ''; };
-  var invoiceEdited = e.range.getColumn() <= col.invoice + 1 && e.range.getLastColumn() >= col.invoice + 1;
+  var rowKey = function (r) { return xtRowKey_(r, col); };
+  var invoiceEdited = xtInvoiceEdited_(e, col);
   var singleCell = e.range.getNumRows() === 1 && e.range.getNumColumns() === 1;
   var todo = [];
   for (var row2 = firstRow; row2 <= lastEdited; row2++) {
@@ -79,18 +80,24 @@ function xtStamp_(e, sheet, firstRow, lastRow) {
     var inv2 = invoiceOf(r2);
     if (inv2 === '') continue;
     if (blank(r2[col.part])) { todo.push(row2); continue; }
-    if (!invoiceEdited || !blank(r2[col.code])) continue; // a row with a Discount code is never re-stamped
-    // Another row already has this invoice and number (a row outside this edit, or an earlier Row no. inside
-    // it), so a sort or a paste of the same values changes nothing.
-    var clash = data.some(function (o, i) {
-      var inEdit = i + 2 >= firstRow && i + 2 <= lastRow;
-      return i !== row2 - 2 && invoiceOf(o) === inv2 && String(o[col.part]).trim() === String(r2[col.part]).trim()
-        && (!inEdit || Number(o[col.rowNo]) < Number(r2[col.rowNo]));
-    });
-    var k2 = rowKey(r2), changed;
-    if (k2 && given[k2] !== undefined) changed = given[k2] !== inv2 || clash;
-    else if (singleCell && e.oldValue !== undefined) changed = String(e.oldValue).trim() !== inv2 || clash;
-    else changed = clash; // nothing remembered yet and no old value (a paste)
+    if (!blank(r2[col.code])) continue; // a row with a Discount code is never re-stamped
+    var k2 = rowKey(r2), known2 = k2 ? given[k2] : undefined, changed;
+    if (!invoiceEdited) {
+      // Another cell of the row: re-stamp only if the invoice is not the one its number was given for
+      // (an invoice change whose own run found the sheet busy).
+      changed = known2 !== undefined && known2 !== inv2;
+    } else {
+      // Another row already has this invoice and number (a row outside this edit, or an earlier Row no. inside
+      // it), so a sort or a paste of the same values changes nothing.
+      var clash = data.some(function (o, i) {
+        var inEdit = i + 2 >= firstRow && i + 2 <= lastRow;
+        return i !== row2 - 2 && invoiceOf(o) === inv2 && String(o[col.part]).trim() === String(r2[col.part]).trim()
+          && (!inEdit || Number(o[col.rowNo]) < Number(r2[col.rowNo]));
+      });
+      if (known2 !== undefined) changed = known2 !== inv2 || clash;
+      else if (singleCell && e.oldValue !== undefined) changed = String(e.oldValue).trim() !== inv2 || clash;
+      else changed = clash; // nothing remembered yet and no old value (a paste)
+    }
     if (changed) { r2[col.part] = ''; todo.push(row2); }
   }
   var top = {};
@@ -121,18 +128,28 @@ function xtStamp_(e, sheet, firstRow, lastRow) {
   });
   if (Object.keys(save).length) props.setProperties(save);
 
-  // 3. A "sheet was busy" note left by a run that could not get the lock goes once its cell is filled.
+  // 3. A note left by a run that could not get the lock goes once its cell is filled, or once the row's
+  // Participant no. is for its current invoice.
+  var known = function (r) { var k = rowKey(r); return save[k] !== undefined ? save[k] : given[k]; };
   [col.rowNo, col.part].forEach(function (c) {
     var notes = sheet.getRange(2, c + 1, count, 1).getNotes();
     for (var i = 0; i < count; i++) {
-      if (notes[i][0] === XT_BUSY_NOTE && !blank(data[i][c])) sheet.getRange(i + 2, c + 1).setNote('');
+      var r = data[i], note = notes[i][0];
+      var done = note === XT_BUSY_NOTE ? !blank(r[c])
+        : note === XT_BUSY_RESTAMP_NOTE && c === col.part && (!rowKey(r) || invoiceOf(r) === '' || known(r) === invoiceOf(r));
+      if (done) sheet.getRange(i + 2, c + 1).setNote('');
     }
   });
 }
 
-// No lock: write no number. Note each blank Row no. or Participant no. this edit would have filled, so the
-// consultant sees it and edits the row again; an existing note is never overwritten.
-function xtMarkBusy_(sheet, firstRow, lastRow) {
+function xtRowKey_(r, col) { return typeof r[col.rowNo] === 'number' ? 'inv|' + r[col.rowNo] : ''; }
+
+function xtInvoiceEdited_(e, col) { return e.range.getColumn() <= col.invoice + 1 && e.range.getLastColumn() >= col.invoice + 1; }
+
+// No lock: write no number. Note each blank Row no. or Participant no. this edit would have filled, and each
+// codeless row whose invoice this edit changed away from the one its number was given for, so the consultant
+// sees it and edits the row again; an existing note is never overwritten. Reading needs no lock.
+function xtMarkBusy_(e, sheet, firstRow, lastRow) {
   var col = xtColumns_(sheet);
   if (!col) return;
   var last = Math.min(lastRow, sheet.getLastRow());
@@ -140,11 +157,16 @@ function xtMarkBusy_(sheet, firstRow, lastRow) {
   var n = last - firstRow + 1;
   var rows = sheet.getRange(firstRow, 1, n, col.lastCol).getValues();
   var blank = function (v) { return String(v).trim() === ''; };
-  var want = [[col.rowNo, col.name], [col.part, col.invoice]]; // [cell to fill, cell that asks for it]
-  want.forEach(function (w) {
-    var notes = sheet.getRange(firstRow, w[0] + 1, n, 1).getNotes();
-    for (var i = 0; i < n; i++) {
-      if (!blank(rows[i][w[1]]) && blank(rows[i][w[0]]) && notes[i][0] === '') sheet.getRange(firstRow + i, w[0] + 1).setNote(XT_BUSY_NOTE);
-    }
-  });
+  var notes = {};
+  notes[col.rowNo] = sheet.getRange(firstRow, col.rowNo + 1, n, 1).getNotes();
+  notes[col.part] = sheet.getRange(firstRow, col.part + 1, n, 1).getNotes();
+  var given = xtInvoiceEdited_(e, col) ? PropertiesService.getDocumentProperties().getProperties() : null;
+  for (var i = 0; i < n; i++) {
+    var r = rows[i], inv = String(r[col.invoice]).trim(), k = xtRowKey_(r, col), note = null;
+    if (!blank(r[col.name]) && blank(r[col.rowNo]) && notes[col.rowNo][i][0] === '') sheet.getRange(firstRow + i, col.rowNo + 1).setNote(XT_BUSY_NOTE);
+    if (inv === '') continue;
+    if (blank(r[col.part])) note = XT_BUSY_NOTE;
+    else if (given && blank(r[col.code]) && k && given[k] !== undefined && given[k] !== inv) note = XT_BUSY_RESTAMP_NOTE;
+    if (note && notes[col.part][i][0] === '') sheet.getRange(firstRow + i, col.part + 1).setNote(note);
+  }
 }

@@ -14,6 +14,7 @@ const NEW = fs.readFileSync(path.join(__dirname, '..', 'Code.js'), 'utf8');
 const OLD = fs.readFileSync(path.join(__dirname, 'onedit_before_lock.js'), 'utf8');
 
 const BUSY = 'Not filled yet: the sheet was busy. Edit any cell in this row again to fill it. This note clears itself once the number is filled.';
+const RESTAMP = 'Not updated yet: the invoice changed while the sheet was busy, so this number is still for the old invoice. Edit any cell in this row again to update it. This note clears itself once updated.';
 // Columns: A Ready, B Row no., C Guest name, D Email, E Invoice, F Participant no., G Discount code.
 const C = { ready: 1, rowNo: 2, name: 3, email: 4, invoice: 5, part: 6, code: 7 };
 const HEADER = ['Ready', 'Row no.', 'Guest name', 'Email', 'Invoice no. (deposit)', 'Participant no. on booking', 'Discount code'];
@@ -125,6 +126,35 @@ test('new script: lock not available never overwrites an existing note on the bl
   assert.equal(world.notes['4,' + C.rowNo], BUSY);
 });
 
+test('new script: an invoice change on a codeless stamped row while the lock is busy is noted, and the next edit of the row re-stamps it', async () => {
+  // INV-900003 already has participants 1 and 2 (rows 4 and 5); row 3 (INV-900001, participant 2, no code)
+  // has its invoice typed over as INV-900003.
+  const world = baseWorld({
+    3: { invoice: 'INV-900003' },
+    4: { rowNo: 3, name: 'Guest Charlie', invoice: 'INV-900003', part: 1 },
+    5: { rowNo: 4, name: 'Guest Delta', invoice: 'INV-900003', part: 2 },
+  });
+  Object.assign(world.props, { 'pmax|INV-900003': '2', 'inv|3': 'INV-900003', 'inv|4': 'INV-900003' });
+  world.lockHolder = 'external';
+  noErrors(await runEdits({ source: NEW, world, edits: [{ row: 3, column: C.invoice, oldValue: 'INV-900001' }] }));
+  assert.equal(cell(world, 3, 'part'), 2, 'no number written without the lock');
+  assert.equal(world.props['inv|2'], 'INV-900001');
+  assert.equal(world.notes['3,' + C.part], RESTAMP);
+
+  // The lock is free again. An edit of another row must not clear the note: row 3 is not fixed yet.
+  world.lockHolder = null;
+  noErrors(await runEdits({ source: NEW, world, edits: [{ row: 5, column: C.email }] }));
+  assert.equal(cell(world, 3, 'part'), 2);
+  assert.equal(world.notes['3,' + C.part], RESTAMP);
+
+  // The next edit of any cell in row 3 (here its Email) re-stamps it for its current invoice and clears the note.
+  noErrors(await runEdits({ source: NEW, world, edits: [{ row: 3, column: C.email, oldValue: 'bravo@example.com' }] }));
+  assert.equal(cell(world, 3, 'part'), 3);
+  assert.equal(world.props['inv|2'], 'INV-900003');
+  assert.equal(world.props['pmax|INV-900003'], '3');
+  assert.deepEqual(world.notes, {});
+});
+
 test('new script: a row that already has a Participant no. is never stamped again', async () => {
   const cases = [
     { name: 'email edit', edits: [{ row: 3, column: C.email, oldValue: 'old@example.com' }] },
@@ -142,6 +172,19 @@ test('new script: a row that already has a Participant no. is never stamped agai
       assert.equal(world.history.length, 0, `${c.name}: no cell written`);
       assert.equal(world.props['pmax|INV-900001'], '2', c.name);
     }
+  }
+  // Only an edit of the invoice cell uses the old value or a clash to decide a re-stamp; an edit of another
+  // cell goes by the remembered invoice alone (here none is remembered yet, as before the first locked run).
+  const forgotten = [
+    { name: 'email edit, nothing remembered', rows: {}, edit: { row: 3, column: C.email, oldValue: 'old@example.com' } },
+    { name: 'email edit on a row that clashes with another', rows: { 4: { rowNo: 3, name: 'Guest Charlie', invoice: 'INV-900001', part: 2 } },
+      edit: { row: 4, column: C.email, oldValue: 'old@example.com' } },
+  ];
+  for (const c of forgotten) {
+    const world = baseWorld(c.rows);
+    for (const k of Object.keys(world.props)) if (k.startsWith('inv|')) delete world.props[k];
+    noErrors(await runEdits({ source: NEW, world, edits: [c.edit] }));
+    assert.equal(world.history.length, 0, `${c.name}: no cell written`);
   }
 });
 
