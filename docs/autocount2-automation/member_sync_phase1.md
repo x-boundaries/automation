@@ -1095,7 +1095,11 @@ or a shared phone, a person decides whether to key or link by hand.
 
 ### Backfill of AutoCount members to Shopify (#155 slice BF2a, one-off)
 
-**Cancelled by the owner on 22 Nov 2026; not run.** Kept as the record of the built, switched-off code.
+**Cancelled by the owner on 22 Nov 2026; not run.** On 1 Dec 2026 the owner
+approved importing existing AutoCount members with this same command, clean
+matches only (member journey): see [AutoCount member import](#autocount-member-import-clean-matches-only)
+below, which tightens the rules in this table and replaces the procedure at
+the end of this section. S6 (creates from the live 15-minute run) stays off.
 
 `backfill-members` brings every in-scope AutoCount member to Shopify: linked
 to the customer they already are, created (only with an email), or held for
@@ -1124,12 +1128,16 @@ created, a link is permanent):
 | A8 | Both forms of the number are MemberNos (or two MemberNos with the same key) | person | `bf2_memberno_conflict` |
 | A7 | Phone shared with another member (the sync's phone rule) | person | `bf2_phone_shared_in_ac2` |
 | A9 | Name blank, over 255 characters or with a control character | person | `bf2_no_name` |
+| H7 | A `MEMBER` whose expiry is blank, not a date, or before 2020-01-01 (member import; checked right after the type and active checks, before the expiry rule) | person | `bf2_member_expiry_unreadable` |
+| H5 | A placeholder email: local part (any case) `na`, `nil`, `none`, `no`, `noemail`, `nomail`, `null`, `test`, `xxx`, `abc`, `-` or `.`, or a domain listed in `import_refused_email_domains` (member import) | person; never linked or created on it | `bf2_email_placeholder` |
+| H6 | A placeholder name (any case, spaces collapsed): `cash`, `cash sales`, `walk in`, `walkin`, `customer`, `guest`, `member`, `test`, `staff`, `na`, `nil` (member import) | person | `bf2_name_placeholder` |
 | A10 | Shopify refused an earlier create for exactly this member's current name, email and phone (BF2b, G2 LATER 3) | person, never re-sent; the class is counted (`shopify_user_errors_email`, `_phone`, `_metafield`, `_other`) | `bf2_create_rejected_held` |
 | B1 | Phone on more than one customer | person | `bf2_phone_on_multiple_customers` |
 | B2/C1 | The customer found is linked to someone else (either ledger, or used earlier in this call) | person | `bf2_customer_linked_elsewhere` |
 | B3/C1 | Staff unlinked exactly this pair in the member core | person | `bf2_claim_pair_unlinked` |
 | B4/C3 | The customer to link has an open Shopify -> AC2 write (INTENT or UNCERTAIN), as `initial-link` and BF1 | hold, never linked meanwhile | `bf2_customer_held_by_open_write` |
-| B4 | One customer by phone, the two-word name rule matches | **link** | `bf2_linked` + `bf2_phone_and_name` (note `bf2_link_email_differs`) |
+| B4 | One customer by phone, the two-word name rule matches, and the emails agree or one side has none | **link** | `bf2_linked` + `bf2_phone_and_name` |
+| H1 | As B4, but both have a usable email and they differ (member import; was a link with the note `bf2_link_email_differs`) | person | `bf2_phone_link_email_differs` |
 | B5 | One customer by phone, another name | person; the email is not tried | `bf2_phone_other_name` |
 | C2 | Nobody by phone; the email customer has another phone | person | `bf2_email_customer_other_phone` |
 | C3 | Nobody by phone; one customer by email, the name rule matches | **link** | `bf2_linked` + `bf2_email_and_name` |
@@ -1140,6 +1148,7 @@ created, a link is permanent):
 | D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created` |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
+| C1 | After a create is DONE, one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3) and so does the next daily summary (`shopify_write`, shown as `backfill_members_consent_unexpected`) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
 
 A member with the decline marker found by B4 or C3 **is linked** (Controller
 Q1, 13 Nov 2026: the link writes nothing to Shopify; counted
@@ -1276,6 +1285,84 @@ phone for the probe (design 6.1).
 `shopify_token_scope_not_expected`: safe but stopped). Customers the
 backfill made carry the tag `ac2-backfill` and can be deleted by hand while
 they have no orders.
+
+### AutoCount member import (clean matches only)
+
+The owner approved on 1 Dec 2026 importing existing AutoCount members into
+the live Shopify store with `backfill-members`: clean matches only, anything
+doubtful held for staff, every imported customer "not subscribed", phone-only
+members never created, and every live step its own owner OK. Design: the
+import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; nothing in the live
+15-minute run changes.
+
+**What the first slice adds**
+
+- Clean-only rules H1, H5, H6 and H7 (rows above). A held member is on the
+  staff list with its code and is decided again on the next pass, so a staff
+  fix in AutoCount clears it.
+- The consent read-back C1 (row above): `customer(id)` with
+  `defaultEmailAddress.marketingState` and `defaultPhoneNumber.marketingState`
+  (a read; the create still sends no consent key).
+- `population_by_type` and `counts_by_type` in every call's output: the same
+  classes split by member type (a configured type by name, any other type
+  `other`); each adds up to its total.
+- `call_id` in every call's output (`bf2-...` for an applied call, its run
+  id; `bf2dry-...` for a dry run) and `held_file` (`written` or
+  `unwritten`). Each call writes `<state root>\import_reports\<call id>.held.json`:
+  the full MemberNo and code of every member it held. Private (the state
+  root's own access rule); never printed, never in the ledger.
+- `backfill-members-report --config <copy> --run <call id>` (one call) or
+  `--since <UTC time> --until <UTC time>` (a sitting, at most 31 days;
+  `YYYY-MM-DDTHH:MM:SSZ`), optional `--out <file name>`: writes one new file
+  in `<state root>\import_reports` with the **undo list** (customer GID and
+  MemberNo of every customer those calls created: joined on the calls' own
+  create rows, never on time alone; an uncertain create found later belongs
+  to the call that sent it) and the **held list** (MemberNo and code). The
+  screen shows counts, codes, keyed refs and masked MemberNos only; `--out -`
+  (stdout), a path, another folder or an existing file is refused. A call
+  whose held file is missing is counted in `held_files_missing`, never
+  skipped silently. Read-only ledger, no lock, no Shopify or AutoCount call.
+- `import_refused_email_domains`: the shop's own email domains (lowercase,
+  at most 20; to be confirmed from the R0 counts). On the live book
+  `backfill-members --apply` is refused (`import_refused_email_domains_unset`)
+  until the key is stated; `[]` states "none".
+
+**Separate Shopify app.** The import uses its own app ("XB Member Import",
+`read_customers` and `write_customers`), created and installed by the owner
+(step O1), never `write_customers` on the live sync app: the live run's scope
+check is exact, so adding the scope there would stop it or force S6 on.
+`config/member_import.live.example.json` is the import's config copy: the
+live config plus the import app's variable names
+(`XB_SHOPIFY_IMPORT_CLIENT_ID` / `_SECRET`, set by the owner on the VM, never
+in chat), `token_cache` `none` (the shared state root keeps the live sync's
+cached token; a second app's cache would replace it), `shopify_create_enabled`
+true, `backfill_members_enabled` false until a batch, types `["MEMBER"]`,
+the member core's root, the backfill caps and the domain list. The live
+task's config is never changed. Uninstalling the app at the end removes all
+write power.
+
+**Steps after merge (each with its own owner OK; design section 6):** R0
+read-only counts; O1 the app; V1 a pinned clone and the config copy
+(`check-config`; the live config's sha256 unchanged); D1 a full dry run with
+`XB-MemberSync` and `XB-MemberBenefits` paused (resumed in `finally`), then
+`backfill-members-report --since/--until` for the hold list; W1 the summary's
+`backfill_members_window`; P0 the probe (as BF2 step 4, now also C1 passing);
+L1 `--apply --max 5`, one call, then the report and the owner's admin check;
+L2 the rest in sittings (after the second slice, the link void); L3 a last dry run,
+switches off, window removed, the app uninstalled, the hold list to staff.
+
+**Undo for a batch:** U0 the stop file `STOP-backfill-members`; U1
+`backfill_members_enabled` false in the copy; U2 `backfill-members-report`
+for the call or sitting (the undo list); U3 the owner deletes those customers
+in the Shopify admin (only while they have no orders); U4 (second slice) void their
+links so the members can be linked or created again later; U5 uninstall the
+app. Until the second slice, a deleted import customer's member stays "linked" in the
+ledger; their later online sign-up is held for staff.
+
+**Exit 3 `bf2_created_consent_unexpected`:** the customer was created and is
+linked. Open it in the admin: if email or SMS is not "not subscribed", the
+owner decides (set it back, or delete the customer: U3). Do not run another
+call until the Controller says.
 
 ### Releasing a customer held by an open write
 

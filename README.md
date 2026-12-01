@@ -6,6 +6,8 @@ This page lists the automations that are running today, what is built but waitin
 
 No runtime below uses an AI model. Every live change (installing, importing, switching on, scheduling) needs the owner's OK for that step, as each runbook says.
 
+Each task on the AC2 server runs its code from its own **pinned clone** (`C:\XB\golive\automation-<purpose>-<sha7>`), updated only by an approved step; the installers refuse any other folder. See [pinned clones runbook](docs/autocount2-automation/vm_pinned_clones_runbook.md). The hourly stock export and AR/AP aging still run from the shared `C:\XB\automation` until their move step, which is tracked on the automation programme's parent issue.
+
 ## Live automations
 
 | Automation | Where it runs | When | Issue |
@@ -135,12 +137,13 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 | Member removals (expired `MEMBER` to `GUEST`, refund revoke, undo) | [#268](https://github.com/x-boundaries/automation/issues/268) | Built, off: every write switch is off and nothing is installed. Waiting for the test-book rehearsal, an observe install and the daily summary block (slice E3), then the owner's OK for each pilot ([member removals runbook](docs/autocount2-automation/member_removals_runbook.md)). |
 | Member tags `member-qualified` and `member-bday-month` | [#268](https://github.com/x-boundaries/automation/issues/268) | Scheduled observe runs, then the owner's OK for the write switches ([member tags runbook](docs/autocount2-automation/member_tags_runbook.md)). |
 | Monthly in-store member discount check (member rate keyed at the till for a member record that does not qualify) | [#268](https://github.com/x-boundaries/automation/issues/268) | Built, switched off. Install on the AC2 server, import its email workflow and switch the email on, each with its own owner OK ([runbook](docs/autocount2-automation/member_pos_exceptions_runbook.md)). Read-only; emails (system `MEMBER-POS`) only when there is something to act on. |
-| XT trip discount codes (15% Shopify code per X-Trekkers traveller, from the intake sheet) | [#355](https://github.com/x-boundaries/automation/issues/355) | Built, off: the n8n workflow is inactive and not imported. Waiting for the owner's Shopify app and Google Sheets credentials, then import, a dry run, a one-row capped run and activation, each with its own owner OK ([runbook](docs/xt_trip_discount_codes.md)). Never creates Shopify customers; errors (system `XT-CODES`) go to the daily health check. |
+| XT trip discount codes (15% Shopify code per X-Trekkers traveller, from the intake sheet) | [#355](https://github.com/x-boundaries/automation/issues/355) | Built, off: imported inactive with dry run on; the dry run and a one-row capped run passed on 1 Dec 2026. The sheet uses layout v3 (the consultant's columns on the left, the automation's on the right with warning-only protection). Activation needs its own owner OK ([runbook](docs/xt_trip_discount_codes.md)). Never creates Shopify customers; errors (system `XT-CODES`) go to the daily health check. |
+| AutoCount member import into Shopify, clean matches only (existing members linked or created; doubtful ones held for staff; phone-only members never created; every imported customer "not subscribed") | Member journey | First slice built (clean-only rules, consent read-back, undo and hold report), switched off. Waiting for the link-void slice, then the owner's own import app, a dry run, a probe and a batch of 5, each with its own owner OK ([runbook section](docs/autocount2-automation/member_sync_phase1.md#autocount-member-import-clean-matches-only)). |
 | SIMBA invoice intake (email to Drive) | [#244](https://github.com/x-boundaries/automation/issues/244) | On hold until the intake mailbox is set up; redesign in [PR #265](https://github.com/x-boundaries/automation/pull/265). Runbook: [SIMBA intake](docs/simba_invoice_intake.md). |
 
 ## Cancelled
 
-- **Member backfill and Shopify creates from AutoCount** ([#155](https://github.com/x-boundaries/automation/issues/155), BF2 and S6): cancelled by the owner on 22 Nov 2026. The sync stays one way (Shopify to AutoCount); the code stays in the repository, switched off. Store-only members get the online member code by signing up online with the same mobile number, and the live sync links them.
+- **Shopify creates from AutoCount in the live sync** ([#155](https://github.com/x-boundaries/automation/issues/155), S6): cancelled by the owner on 22 Nov 2026. The live sync stays one way (Shopify to AutoCount); the code stays in the repository, switched off. The one-off import of existing members (BF2) was cancelled the same day and re-approved on 1 Dec 2026 as the clean-only member import (above).
 
 ## In progress
 
@@ -250,10 +253,11 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `directlocal/xb_member_type_move.py` (with `scripts/ac2_member_type_move_bridge.ps1` and `scripts/ac2_member_type_move.ps1`): the attended one-off move of existing members from type `Default` to `MEMBER` / `GUEST` (#268); no standing schedule. See [member type move runbook](docs/autocount2-automation/member_type_move_runbook.md).
 - `scripts/xb_daily_health.py` (installer `scripts/install_daily_health_task.ps1`, workflow `n8n-workflows/xb_daily_health.workflow.json`): the read-only daily health check (#325, **live**, 07:30 SGT on the server PC). See [daily health check](docs/daily_health_check.md).
 - `n8n-workflows/xb_kit_retagger.workflow.json`: the daily Shopify kit re-tagger (#269 Part A, **live**, 03:00 SGT in n8n on the server PC). See [kit re-tagger runbook](docs/xb_kit_retagger.md).
-- `n8n-workflows/xt_trip_discount_codes.workflow.json`: the daily XT trip discount codes (#355, **built, off**: inactive, not imported). See [XT trip discount codes runbook](docs/xt_trip_discount_codes.md).
+- `n8n-workflows/xt_trip_discount_codes.workflow.json`: the daily XT trip discount codes (#355, **built, off**: imported inactive, dry run on). See [XT trip discount codes runbook](docs/xt_trip_discount_codes.md).
 - `n8n-workflows/ops_alert_email.workflow.json`: the shared alert email sub-workflow `XB Ops Alert Email` (#288, **live**) that every job above sends its errors through. See [n8n-workflows/README.md](n8n-workflows/README.md) and [alert log table](docs/ops_alert_email_log.md).
 - `scripts/mirror_main_to_drive.py`: weekly read-only copy of GitHub `main` into one marked company Drive folder (#273, **live**); no-op when `main` has not moved, never writes outside the marked folder.
 - `scripts/install_mirror_main_to_drive_task.ps1`: registers the Sunday 03:00 mirror task for the signed-in user; registering needs a separate owner OK.
+- `scripts/xb_pinned_clone.ps1` and `scripts/xb_repoint_task_clone.ps1`: the pinned-clone check every AC2 server installer runs before registering, and the tool that re-points an existing task to a new pinned clone (dry run by default; backup, readback and a rollback line). See [pinned clones runbook](docs/autocount2-automation/vm_pinned_clones_runbook.md).
 - `scripts/pii_guard.py`: CI guard that blocks personal data in added lines (#211, #270).
 
 ## Configuration Templates
@@ -271,6 +275,7 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `config/mirror_main_to_drive.example.json` (Drive mirror settings with placeholder folders; copy to the gitignored `config/mirror_main_to_drive.local.json`)
 - `config/autocount_arap_aging.example.json` (#321 AR/AP aging export)
 - `config/member_sync.example.json`, `config/member_sync.live.example.json` and `config/member_sync_daily_summary.example.json` (#155 member sync and its daily summary)
+- `config/member_import.live.example.json` (member import: the import's own config copy with its own Shopify app)
 - `config/member_benefits.example.json` and `config/member_benefits.live.example.json` (#268 member core)
 - `config/member_tags.example.json` and `config/member_tags.live.example.json` (#268 member tags)
 - `config/member_removals.example.json` and `config/member_removals.live.example.json` (#268 slice E member removals)
@@ -304,6 +309,7 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [SQL Server local probe runbook](docs/autocount_sql_probe.md)
 - [AutoCount stock extraction runbook](docs/autocount_stock_extraction.md)
 - [AC2 data guide for people and AI agents](docs/autocount2-automation/AC2_DATA_GUIDE.md) (what each AC2 data file is, where, how fresh, traps; #292, #321)
+- [Pinned clones for the AC2 server's scheduled tasks](docs/autocount2-automation/vm_pinned_clones_runbook.md)
 - [AC2 hourly stock balance export runbook](docs/autocount2-automation/stock_balance_hourly_runbook.md) (#245)
 - [AC1 sales history build runbook](docs/autocount2-automation/ac1_sales_history_runbook.md) (#292)
 - [AC2 AR/AP aging runbook](docs/autocount2-automation/arap_aging_runbook.md) (#321)

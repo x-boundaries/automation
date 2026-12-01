@@ -1573,6 +1573,43 @@ class Bf2cUnfinishedBackfillTests(SummaryTestCase):
 SUMMARY_GOLDEN_SHA256 = "72b3b53bdc8084f7d12964dda26ed8ed1c832dab66c1e0d80b07b5c0e49b2bb0"
 
 
+class ImportConsentStopTests(SummaryTestCase):
+    """#268 PR-A (import design 2.2 C1, N3): a backfill create whose consent read-back was not
+    NOT_SUBSCRIBED stops the summary as shopify_write (the closed STOP list and the n8n event are
+    unchanged), inside a window or not, with or without the BF2b settings; shown by name."""
+
+    run_with = Bf2bDecisionTests.run_with
+
+    def test_a_consent_stop_stops_everywhere(self):
+        part = backfill_part(consent_unexpected=1)
+        for name, kwargs in (("window", dict(expected=True, window=dict(WINDOW))), ("window_not_expected", dict(expected=False, window=dict(WINDOW))),
+                             ("expected_no_window", dict(expected=True, window=None))):
+            with self.subTest(name=name):
+                event = self.run_with(creates_digest(created=41, backfill=part, hour_max=41), **kwargs)
+                self.assertIn("shopify_write", event["stop_reasons"])
+                self.assertEqual(event["digest"]["alerts"][summary.BACKFILL_CONSENT_SHOWN], 1)
+                summary.check_event(event)
+        plain = self.run_daily(runner=FakeRunner(digest=creates_digest(backfill=backfill_part(creates=0, writes=0, writes_per_call_max=0,
+                                                                                                  writes_per_hour_max=0, consent_unexpected=2))))
+        self.assertEqual(plain["stop_reasons"], ["shopify_write"])
+        self.assertEqual(plain["digest"]["alerts"][summary.BACKFILL_CONSENT_SHOWN], 2)
+
+    def test_without_a_consent_stop_nothing_changes(self):
+        for part in (backfill_part(), backfill_part(consent_unexpected=0)):
+            with self.subTest(part=part):
+                event = self.run_with(creates_digest(created=41, backfill=part, hour_max=41), expected=True, window=dict(WINDOW))
+                self.assertEqual(event["stop_reasons"], [])
+                self.assertNotIn(summary.BACKFILL_CONSENT_SHOWN, event["digest"]["alerts"])
+        self.assertNotIn("bf2_created_consent_unexpected", summary.STOP_CODES)  # the closed list is unchanged
+
+    def test_the_reader_is_bounded_and_fails_to_zero(self):
+        for raw, expected in ((None, 0), ({}, 0), ({"backfill_members": None}, 0), ({"backfill_members": {}}, 0),
+                              ({"backfill_members": {"consent_unexpected": "1"}}, 0), ({"backfill_members": {"consent_unexpected": True}}, 0),
+                              ({"backfill_members": {"consent_unexpected": -1}}, 0), ({"backfill_members": {"consent_unexpected": 3}}, 3), ("x", 0)):
+            with self.subTest(raw=raw):
+                self.assertEqual(summary.backfill_consent_unexpected(raw), expected)
+
+
 def summary_golden_cases():
     return (
         ("clean", {}),
