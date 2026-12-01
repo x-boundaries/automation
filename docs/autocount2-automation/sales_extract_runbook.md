@@ -50,7 +50,7 @@ Lines with no item code keep their amounts as item `NO-ITEM-CODE` ("Line without
 - **Read-only.** `SELECT` only (each text is checked for write, DDL, `INTO`, `EXEC`, separators and comments before use), `ApplicationIntent=ReadOnly`, `READ COMMITTED`, `SET LOCK_TIMEOUT`, a query timeout, one connection per attempt.
 - **Identity**, on every connection before any business query (the stock export's check): the `sa` login is always refused; `DB_NAME()` must be `source.expected_database`; login, user and database must equal the machine's `AUTOCOUNT_EXPECTED_SQL_*` variables (the ones the stock export already uses); a sysadmin or db_owner identity only with `identity.allow_privileged_identity: true` (a warning is recorded).
 - **Fail closed:** two documents with one number in a month (`duplicate_document`), a row outside its month, a non-number in a number column, cash sales or debit notes, an unreadable archived feed, a builder stop or a failed archive write publish nothing.
-- **Privacy:** the console output, `last_run_status.json` and `latest_manifest.json` carry counts, sums per month, file hashes, status texts and month reasons only: never a customer name or code, a document number or an item. The line files (with cost, customer codes and document numbers) stay in the VM archive and are never copied to Drive. The finance folder holds cost and margin (finance team and owner only); the sales folder holds no cost.
+- **Privacy:** the console output, `last_run_status.json` and `latest_manifest.json` carry counts, sums per month, file hashes, status texts, month reasons and the builder's warnings (item codes only): never a customer name or code or a document number. The line files (with cost, customer codes and document numbers) stay in the VM archive and are never copied to Drive. The finance folder holds cost and margin (finance team and owner only); the sales folder holds no cost.
 - A lock (`.ac2_sales.lock`, the stock export's rule) stops a second run from overlapping.
 
 ## Settings
@@ -78,7 +78,7 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 - `0`: success, and each configured Drive folder got its files.
 - `1`: anything else (failed run, or a Drive copy failed). Task Scheduler shows the code; `last_run_status.json` says why.
 
-`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
+`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
 
 `latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256 (or `"source": "kept"`); the query and settings hashes; every output file's SHA-256.
 

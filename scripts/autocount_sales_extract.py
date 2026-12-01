@@ -31,7 +31,8 @@ Safety contract (docs/autocount2-automation/sales_extract_runbook.md):
 * Fail closed: two documents with one number, cash sales or debit notes in a window (not yet
   supported), a builder failure or a failed archive write publish nothing.
 * Console output, the manifest and last_run_status.json carry counts, sums per month, hashes and
-  status texts only: never a customer name or code, a document number or an item.
+  status texts and the builder's warnings (item codes only): never a customer name or code or a
+  document number.
 * Error alerts are off by default. When on, a failed run or a failed Drive delivery POSTs at most
   one sanitized xb.ac2.sales_alert.v1 event (closed codes only) to an n8n webhook that emails it
   through the shared XB Ops Alert Email sub-workflow (system AC2-SALES). A still-open problem
@@ -985,6 +986,7 @@ class SalesExtractRun:
             "status": "failed",
             "failure_class": None,
             "build_failure_class": None,
+            "build_warnings": None,
             "message": None,
             "started_at": started.isoformat(),
             "finished_at": None,
@@ -1059,6 +1061,11 @@ class SalesExtractRun:
                 status["build_failure_class"] = cls if cls in BUILD_FAILURE_CLASSES else "crashed"
                 raise RunFailure(FAILURE_BUILD, "The sales margin builder stopped (%s)" % status["build_failure_class"])
             status["month_status"] = summary.get("status_by_month")
+            # The builder's warnings (for example a fee-group item nobody listed, shared as a
+            # discount) name item codes only; they go into the status and the manifest.
+            build_warnings = [w[:300] for w in (summary.get("warnings") or []) if isinstance(w, str)]
+            status["build_warnings"] = build_warnings
+            self.warnings.extend("builder: " + w for w in build_warnings)
             outputs = {"finance": tree_files(out_dir / "finance"), "sales": tree_files(out_dir / "sales")}
             feed_bytes = dict(outputs["finance"]).get(FEED_NAME)
             if feed_bytes is None:

@@ -55,8 +55,9 @@ Example: `config/sales_margin.example.json` (fake codes). The real file lives wi
 | --- | --- |
 | `platforms` | Marketplace customer account -> platform name (`Shopee`, `Lazada`), in display order |
 | `fee_item_codes` | The marketplace fee item codes (17 in October 2026). Fee lines are left out of the margin view |
-| `fee_item_group` | Any item in this group that is **not** in `fee_item_codes` stops the run (`unknown_fee_item`): a new charge must be classified, never counted as a product |
+| `fee_item_group` | An item in this group that is in neither `fee_item_codes` nor `discount_item_codes` is never counted as a product. On a document with product lines it is shared over them as a discount or adjustment, and the run's `warnings` name its code (list it in one of the two lists). On a document with no product line it stops the run (`unknown_fee_item`): a new charge must be classified, never guessed |
 | `discount_item_groups` | Voucher and discount items (bundle, seller voucher, coin discount ...): kept in the margin view, shared over the products |
+| `discount_item_codes` | Discount and adjustment item codes, on every channel: a manual adjustment or customer discount kept in the fee group, and the extract's `NO-ITEM-CODE` placeholder (an invoice line with no item, for example a wholesale trade discount). Shared over their own document's products, never an item sale. Must not overlap `fee_item_codes` |
 | `views` | Channel views, tried in order, first match wins: every line lands in exactly one. One view has `allocate: true` (the marketplace, IV and CN only). `match: "rest"` takes what is left; `match: "none"` takes nothing (a store whose source is not known yet). `group: "overlay"` views are an extra cut of the same lines (for example one stock location) |
 | `double_count_guard` | Stops the run when a cash sale or invoice repeats a till receipt of the guarded views (`source_ref`) |
 | `final_rules` | Per platform: `date` (Shopee) or `settlement` (Lazada); see below |
@@ -79,7 +80,7 @@ Till receipts that match no store view land in the rest view (`other`). A till t
 
 ## Allocation
 
-Per document (one invoice or one credit note) of the marketplace view:
+Per document (one invoice or one credit note) of the marketplace view (discounts and adjustments on the other channels: see [Discounts on every channel](#discounts-on-every-channel)):
 
 1. **Product lines** are everything that is not a fee or a voucher/discount item.
 2. Each product's weight is its SubTotal over the document's product SubTotal.
@@ -98,6 +99,10 @@ Margins use the finance team's denominators: net margin = (net sale - cost) / ne
 | Products with mixed signs | Weights by absolute SubTotal, document flagged `mixed_sign` |
 
 The run checks that every cent of every voucher and fee landed on a product or in "unallocated" (`allocation_mismatch` otherwise).
+
+### Discounts on every channel
+
+A discount or adjustment line on any channel (a voucher, a listed discount code, a fee-group item nobody listed, a line with no item code) is a non-product line of its own document. Its amount is shared over that document's product lines with the same rule (pro rata to SubTotal, absolute values, whole cents), so every item of the document gives up the same percentage. It is never an item sale: the store figures' top items and brands show each item's net sale, and the channel total still includes the discount, so totals equal AutoCount. A document with discounts but no product line (or only zero-SubTotal products) keeps them where they are: counted in the channel total, in no item. Fees are marketplace deductions, never sales, on every channel.
 
 ## Final or Provisional
 
@@ -125,7 +130,7 @@ Under `--out-dir`:
 | `finance/sales_margin_feed.json` | finance only | The dashboard feed (below). Holds cost and margin |
 | `finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | finance only | Summary tab + the margin view (no fee lines) |
 | `finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | finance only | Expense Summary tab + every line with Platform and Expense Type |
-| `sales/sales_lines_<YYYY-MM>.csv` | sales | Every line of every view: date, document, order, channel, platform, location, outlet, item, kind, qty, SubTotal. **No cost** |
+| `sales/sales_lines_<YYYY-MM>.csv` | sales | Every line of every view: date, document, order, channel, platform, location, outlet, item, kind, qty, SubTotal, `allocated_discount` (a product's share of its document's discounts; a discount line gives its own amount away) and `net_subtotal` (SubTotal + allocated). Fee lines leave both blank. **No cost** |
 | `sales/marketplace_deductions_<YYYY-MM>.csv` | sales | Marketplace vouchers (`discount`) and fees (`fee`) per document and item, with `channel`. **No cost** |
 | `sales/marketplace_held_orders.csv` | sales | Orders Unicart+ has not posted (only with `--pending-orders`) |
 | `sales/store_sales_week_ending_<YYYY-MM-DD>.xlsx` | sales | The last complete Monday-Sunday week per store: sales ex-GST (marketplace fees are deductions, not sales, so the marketplace row matches the finance workbooks), documents, returns, units, average basket, against the previous week and the same week last year ("n/a" without data), top items and brands. **No cost** |
@@ -162,7 +167,7 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 | `line_value` | A cell is not a number or date, a SubTotal not in whole cents, a time with a time zone (times are local), an unknown document type, a blank document number or item code | Read the named row |
 | `credit_note_sign` | A credit note's products add up above zero: the extract did not store it negative | Fix the extract's credit-note sign |
 | `no_lines` | The line files are empty | Check the extract ran |
-| `unknown_fee_item` | An item in the fee group is not a listed fee | Ask the finance team whether it is a fee; add it to `fee_item_codes` |
+| `unknown_fee_item` | An item in the fee group, in neither list, sits on a document with no product line | Ask the finance team what it is; add it to `fee_item_codes` or `discount_item_codes` |
 | `fee_with_cost` | A fee line carries a cost | Check the item in AutoCount |
 | `document_header_mismatch` | Lines of one document disagree on date, order or customer | Check the extract |
 | `missing_order_id` | A marketplace document has no Order ID | Check the document in AutoCount |

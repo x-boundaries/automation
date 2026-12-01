@@ -11,6 +11,7 @@
   "fee_item_codes": ["ZF001", "ZF002", "ZF003", "ZF004", "ZF005"],
   "fee_item_group": "FAKE-FEE-GROUP",
   "discount_item_groups": ["FAKE-VOUCHER-GROUP"],
+  "discount_item_codes": ["ZA003", "NO-ITEM-CODE"],
   "views": [
     {
       "name": "marketplace",

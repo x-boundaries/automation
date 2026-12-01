@@ -430,9 +430,11 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(run(self.settings, FakeSource())["status"], "success")
         before = self.snapshot()
         source = FakeSource()
-        # An item in the fee group that is not a listed fee: the builder stops (exit 2).
-        source.rows.append(dict(source.rows[0], ItemCode="ZF999", ItemDescription="New Fee", ItemGroup="FAKE-FEE-GROUP",
-                                SubTotal=Decimal("-1.00"), Cost=Decimal(0), Qty=Decimal(1)))
+        # An item in the fee group that is not listed, alone on its own document (no product to
+        # share it over): the builder stops (exit 2).
+        source.rows.append(dict(source.rows[0], DocNo="IV-2610-0999", DocKey=999999, OrderId="5999",
+                                MpOrderId="261001ZZTEST99", ItemCode="ZF999", ItemDescription="New Fee",
+                                ItemGroup="FAKE-FEE-GROUP", SubTotal=Decimal("-1.00"), Cost=Decimal(0), Qty=Decimal(1)))
         result = run(self.settings, source)
         self.assertEqual((result["failure_class"], result["build_failure_class"]), (ext.FAILURE_BUILD, "unknown_fee_item"))
         self.assert_nothing_published(result, *before)
@@ -440,6 +442,20 @@ class EndToEndTests(unittest.TestCase):
         status = json.loads((self.archive / "last_run_status.json").read_text(encoding="utf-8"))
         self.assertEqual(status["failure_class"], ext.FAILURE_BUILD)
         self.assertEqual(ext.main_exit_code(result), ext.EXIT_FAILED)
+
+    def test_unlisted_fee_group_item_with_products_passes_with_a_named_warning(self):
+        # Controller ruling, 1 Dec 2026: a fee-group item nobody listed, on a document with product
+        # lines, is shared over them as a discount; the run passes and names the code.
+        source = FakeSource()
+        source.rows.append(dict(source.rows[0], ItemCode="ZF999", ItemDescription="New Fee", ItemGroup="FAKE-FEE-GROUP",
+                                SubTotal=Decimal("-1.00"), Cost=Decimal(0), Qty=Decimal(1)))
+        result = run(self.settings, source)
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(len(result["build_warnings"]), 1)
+        self.assertIn("ZF999", result["build_warnings"][0])
+        manifest = json.loads((self.archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(any("ZF999" in w for w in manifest["warnings"]))
+        self.assertEqual(result["warning_count"], len(manifest["warnings"]))
 
     def test_builder_crash_or_timeout_is_a_failure(self):
         for code, summary, expected in ((1, None, "crashed"), (None, {"failure_class": "timeout"}, "timeout"),
