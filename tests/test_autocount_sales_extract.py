@@ -443,7 +443,9 @@ class EndToEndTests(unittest.TestCase):
 
     def test_builder_crash_or_timeout_is_a_failure(self):
         for code, summary, expected in ((1, None, "crashed"), (None, {"failure_class": "timeout"}, "timeout"),
-                                        (0, {"status": "failed"}, "crashed"), (0, None, "crashed")):
+                                        (0, {"status": "failed"}, "crashed"), (0, None, "crashed"),
+                                        (2, {"status": "success"}, "crashed"),
+                                        (2, {"status": "failed", "failure_class": "line_value"}, "line_value")):
             before = self.snapshot()
             result = run(self.settings, FakeSource(), builder_runner=lambda *a, c=code, s=summary: (c, s))
             self.assertEqual((result["failure_class"], result["build_failure_class"]), (ext.FAILURE_BUILD, expected))

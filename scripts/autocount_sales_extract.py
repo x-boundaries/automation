@@ -852,8 +852,9 @@ def combined_delivery(statuses):
 
 
 def run_builder(python, settings_path, line_paths, out_dir, as_of, data_from, previous_feed, timeout):
-    """Run the builder as a child process. Returns (exit code, parsed JSON summary or None)."""
-    argv = [python, str(BUILDER_SCRIPT), "--settings", str(settings_path), "--out-dir", str(out_dir),
+    """Run the builder as a child process. Returns (exit code, parsed JSON summary or None).
+    -I: isolated mode, so no module is picked up from the working folder or PYTHONPATH."""
+    argv = [python, "-I", str(BUILDER_SCRIPT), "--settings", str(settings_path), "--out-dir", str(out_dir),
             "--as-of", as_of, "--data-from", data_from, "--previous-feed", str(previous_feed)]
     for path in line_paths:
         argv += ["--lines", str(path)]
