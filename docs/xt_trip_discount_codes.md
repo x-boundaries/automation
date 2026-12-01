@@ -4,7 +4,7 @@ The n8n workflow `XT Trip Discount Codes` ([`n8n-workflows/xt_trip_discount_code
 
 Owner rules (24 Nov 2026): the workflow never creates, edits or tags a Shopify customer; a code is made only for an existing customer whose email matches exactly, otherwise the row says why; errors go to the daily health check and row problems stay in the sheet; dry run is the default, with a brake of 30 code writes per run.
 
-**Status:** built, off. Committing the workflow changes nothing live. Every live step below needs the owner's OK in the words shown.
+**Status:** built, off. Committing the workflow changes nothing live. Every live step below needs the owner's OK in the words shown. On 1 Dec 2026 X2 to X6 were done (imported inactive, a dry run, one adopted row); the workflow stays inactive with `DRY_RUN` on until X7.
 
 ## For the owner
 
@@ -64,7 +64,7 @@ The brakes (300 lookups, 30 code writes) are fixed in the Code nodes on purpose:
 
 ### Sheet layout (`SHEET_LAYOUT`)
 
-`SHEET_LAYOUT` is the only place the sheet's columns are named (Controller, 24 Nov 2026: the sheet follows the consultant's own layout). Each role maps to the exact header text in row 1; the workflow finds the columns by header at run time, so columns may sit anywhere, in any order, among other columns. No Code node holds a column name or letter (a test checks this).
+`SHEET_LAYOUT` is the only place the sheet's columns are named (Controller, 24 Nov 2026: the sheet follows the consultant's own layout). Each role maps to the exact header text in row 1; the workflow finds the columns by header at run time, so columns may sit in any order among other columns, with one rule (layout v3, owner, 1 Dec 2026): every column the workflow writes sits right of every column it only reads. The consultant's columns are the left block; the automation's columns are the right block, protected with a warning in the sheet. No Code node holds a column name or letter (a test checks this).
 
 | Role | Read or written | Required |
 | --- | --- | --- |
@@ -75,10 +75,14 @@ The brakes (300 lookups, 30 code writes) are fixed in the Code nodes on purpose:
 | `code`, `message` | written | yes |
 | `ends`, `valid_until` (ruling F2: the same end date), `customer`, `checked`, `made` | written | no (`''` = no such column) |
 
+- `version`: `3`. Any other value stops the run as `settings_invalid`.
 - `tab`: the tab name. `last_row`: the last sheet row processed (1000 today: 999 data rows). The read covers columns A to ZZ and rows 1 to `last_row` + 1, so a row past `last_row` is seen and stops the run as `sheet_too_long` instead of being skipped (G2 L6); raise `last_row` by a reviewed PR before the sheet gets that long. `invoice_pattern`: a regular expression whose first group captures the invoice digits used in the code name.
-- A header the layout names that is missing or appears twice stops the run (`sheet_layout_changed`); a layout that is not valid (a required role empty, two roles on one header, an unknown role) stops it as `settings_invalid`.
+- A header the layout names that is missing or appears twice, or a written column that sits left of a read-only one (a column dragged into the wrong block), stops the run (`sheet_layout_changed`); at write time the same check on the re-read writes nothing (`sheet_reread_failed`). Columns the layout does not name (`Row no.`, `Email sent`, notes, the consultant's end-date check) may sit anywhere. A layout that is not valid (a required role empty, two roles on one header, an unknown role, `version` not `3`) stops it as `settings_invalid`.
 - Renaming a header in the sheet means changing `SHEET_LAYOUT` in a reviewed PR and re-importing; until then runs stop safely.
-- **Layout v2.1** (`mailbox/355/20261124-1430-xt-sheet-layout-v2-1.md`, private): tab `Travellers`; read `Ready`, `Invoice no. (deposit)`, `Email`, `Trip`, `Deposit date`, `Departure date`, `Code status`; written `Discount code`, `Code status`, `Code created in Shopify (SGT)`, `Shopify end date (SGT)`, `Code valid until` (ruling F2), `Message`, `Shopify customer ID` (K, L, M, N, O, S and T today); no traveller and no last-checked column. The workflow never writes the consultant's other columns.
+- **Layout v3** (owner, 1 Dec 2026; same headers as v2.1, `mailbox/355/20261124-1430-xt-sheet-layout-v2-1.md`, private, only the order and the protection change): tab `Travellers`.
+  - Left, the consultant fills: A `Ready`, B `Row no.`, C `Guest name`, D `Email`, E `Trip`, F `Trip code`, G `Invoice no. (deposit)`, H `Deposit date`, I `Deposit paid by`, J `Departure date`, K `Email sent`, L `Data check / notes`. The workflow reads A, D, E, G, H and J.
+  - Right, the automation fills (grey headers, protected "warning only"): M `Code valid until` (ruling F2), N `Discount code`, O `Code status` (also read), P `Code created in Shopify (SGT)`, Q `Shopify end date (SGT)`, R `Shopify end date check` (the consultant's formula, never written), S `Message`, T `Shopify customer ID`. The workflow writes M, N, O, P, Q, S and T.
+  - No traveller and no last-checked column. The workflow never writes the consultant's other columns.
 - **Write rules:** `DONE` and `ADOPTED` write the code, status, created time (`d mmm yyyy hh:mm` SGT, written as text: a Sheets date-time number would show as a bare number unless the column's format is changed in the sheet, a live sheet edit; the column's warn-only `ISDATE` check therefore marks these cells, G2 L5), the end date into both `Shopify end date (SGT)` and `Code valid until` (real Sheets dates, plain values, so the consultant's `Shopify end date check` shows OK) and the customer ID, and clear the message. Every other status writes only the status and message (and the customer ID when one customer matched), so the consultant's own code, created and end-date values stay until a code is made.
 - **End-date rule (ruling F2):** codes end by the owner's later rule. Old rows keep the consultant's own `Code valid until` (his earlier rule) until the row is processed or adopted; the how-it-works note tells him the rule.
 
@@ -90,7 +94,7 @@ At most one ERROR email per run, built by `Build Error Alert` from fixed English
 | --- | --- | --- |
 | `settings_invalid` | `VALIDITY_RULE` is not `later` or `earlier` | nothing |
 | `sheet_read_failed` | the sheet could not be read after 3 tries | nothing |
-| `sheet_layout_changed` | a header `SHEET_LAYOUT` names is missing or appears twice in row 1 | nothing |
+| `sheet_layout_changed` | a header `SHEET_LAYOUT` names is missing or appears twice in row 1, or a written column sits left of a read-only one | nothing |
 | `sheet_too_long` | the sheet has a row past `last_row` | nothing |
 | `token_failed` | the Shopify sign-in failed after 3 tries | nothing |
 | `too_many_rows` | more than 300 rows to look up | those rows `HELD` in the sheet; nothing in Shopify |
@@ -120,9 +124,9 @@ A dry run sends an email only for the first five (the run could not start).
 
 - **n8n credential:** type **Google Sheets OAuth2 API** (`googleSheetsOAuth2Api`), created by the owner in the n8n UI and signed in with a Google account that can edit `XT discount codes - intake`.
 - **Google Cloud project behind n8n's Google OAuth client** (G2 L4): the **Google Sheets API** must be enabled there. If the OAuth consent screen is External and still in **Testing**, Google expires the refresh token after 7 days and the daily run fails with `sheet_read_failed`; publish the consent screen (or use an Internal one) first.
-- Bind it on **Read Intake Sheet**, **Re-read Row Keys** and **Write Back To Sheet** only. The workflow reads the layout's tab (columns A:ZZ, rows 1 to `last_row` + 1) and writes only the cells of the roles `SHEET_LAYOUT` writes (today K, L, M, N, O, S and T), in the rows it decided.
+- Bind it on **Read Intake Sheet**, **Re-read Row Keys** and **Write Back To Sheet** only. The workflow reads the layout's tab (columns A:ZZ, rows 1 to `last_row` + 1) and writes only the cells of the roles `SHEET_LAYOUT` writes (today M, N, O, P, Q, S and T), in the rows it decided.
 - Reach: an OAuth sign-in can reach every sheet that account can open. To limit it to this one sheet, sign in with a Google account that has only this sheet (or its folder) shared with it; the workflow itself never addresses another file (the sheet ID is fixed in `Run Settings`). Which account to use is the owner's choice at O4.
-- Protection on the automation's columns must be "warning only" (or the credential's account an editor of them), so API writes go through; data validation on the status column, if any, must list every status the workflow writes.
+- Protection on the automation's columns (`Travellers!M1:T1000` in layout v3) must be "warning only" (or the credential's account an editor of them), so API writes go through; data validation on the status column, if any, must list every status the workflow writes.
 
 ## Reading a dry run (Claude)
 
@@ -146,7 +150,7 @@ A dry run sends no email and saves no execution. Its plan is the output item of 
 | X3 | Work Claude | Import `XT Trip Discount Codes` INACTIVE through the local API (`http://127.0.0.1:5678/api/v1`) from a local `.tmp` copy with `SHOP_DOMAIN`, `SHEET_ID` and the alert workflow id set; bind the two credentials (O2 on the token node, O4 on the three sheet nodes); read the nodes back in the editor. | "OK XT CODES IMPORT INACTIVE" | Archive the imported workflow (it never ran). |
 | X4 | Work Claude | One manual dry run in the open editor, read as above: reads the sheet and Shopify, writes nothing, sends nothing, saves no execution. Report the summary and plan (statuses and counts only) to the Controller. | "OK XT CODES DRY RUN" | Nothing to roll back. |
 | X5 | Controller | Review the plan. Stop if the sign-in or the lookup query failed, a brake would fire, or a status looks wrong. | (Controller) | Nothing to roll back. |
-| X6 | Work Claude | Capped first real run on one row (preferably an adopt of a hand-made code, addendum section 3). Before it: note row `<n>`'s values in the written columns (K, L, M, N, O, S, T today) for the rollback; tick Ready on row `<n>` only if the owner's OK names it. Stop (and untick row `<n>`) if any other row is ticked Ready, or if a dry run just before does not plan exactly one write, for row `<n>` only (G2 L3). Then `DRY_RUN` `false` in the live copy, one manual run, `DRY_RUN` back to `true`. Check the real run decided row `<n>` only; read back in Shopify admin (the code's uses, end date, combinations and customer) and row `<n>`'s written columns. | "OK XT CODES CAPPED RUN ROW <n>" | In Shopify admin, put an adopted code back to its noted settings or delete a new code. In row `<n>`, restore K, L, N and O to the values noted before the run and clear M, S and T. Never touch the consultant's other columns (P, Q, R and the rest). |
+| X6 | Work Claude | Capped first real run on one row (preferably an adopt of a hand-made code, addendum section 3). Before it: note row `<n>`'s values in the written columns (M, N, O, P, Q, S, T today) for the rollback; tick Ready on row `<n>` only if the owner's OK names it. Stop (and untick row `<n>`) if any other row is ticked Ready, or if a dry run just before does not plan exactly one write, for row `<n>` only (G2 L3). Then `DRY_RUN` `false` in the live copy, one manual run, `DRY_RUN` back to `true`. Check the real run decided row `<n>` only; read back in Shopify admin (the code's uses, end date, combinations and customer) and row `<n>`'s written columns. | "OK XT CODES CAPPED RUN ROW <n>" | In Shopify admin, put an adopted code back to its noted settings or delete a new code. In row `<n>`, restore M, N, P and Q to the values noted before the run and clear O, S and T. Never touch the consultant's other columns (A to L, R and the rest). |
 | X7 | Work Claude | Activate: `DRY_RUN` `false` in the live copy, activate, read back that the schedule is registered. Then bind the live `XB Daily Health` `WATCH` entry `REPLACE_WITH_XT_CODES_WORKFLOW_ID` to this workflow's id by the health workflow's own update procedure. Then hand the "how it works" note for the consultant to the Controller (the owner sends it). | "OK XT CODES ACTIVATE" | Deactivate; re-apply the health workflow backup; read back. |
 
 Agent UAT after X6 (Controller decides who): checkout tests on an existing staff test customer account (not logged in with the matching email, logged in, a different email must fail, a 4th use must fail, with the member code must not combine). Owner UAT after X7: the consultant adds a real row, and the next morning its code is in the sheet.
@@ -162,7 +166,7 @@ Agent UAT after X6 (Controller decides who): checkout tests on an existing staff
 - First look for any email or health WARN: run it by hand with `DRY_RUN` on (above) and read the plan and `problems`.
 - `token_failed`: the Shopify app is uninstalled, its secret was rotated, or the credential shape is wrong (above).
 - `sheet_read_failed` or `sheet_write_failed`: the Google credential lost access, or the sheet moved; check the sheet ID and the account's access.
-- `sheet_layout_changed`: a header named in `SHEET_LAYOUT` was renamed, deleted or doubled. Put it back, or change `SHEET_LAYOUT` in a reviewed PR; moving or adding other columns is fine. The workflow does not guess columns.
+- `sheet_layout_changed`: a header named in `SHEET_LAYOUT` was renamed, deleted or doubled, or one of the automation's columns was moved in among the consultant's columns (or one of his into the automation's block). Put it back, or change `SHEET_LAYOUT` in a reviewed PR; moving columns within their own block or adding other columns is fine. The workflow does not guess columns.
 - `lookup_failed` with `graphql_errors` on every row after a Shopify API change: the lookup query in `Check Intake Rows` needs a reviewed fix; nothing was written meanwhile.
 - `write_failed`: read the row's code in Shopify admin. If it exists, the next run adopts it; if Shopify refused it, the row stays `ERROR` each morning until fixed.
 

@@ -54,11 +54,15 @@ OTHER_SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "HEALTH",
 # 24 Nov 2026 10:00 SGT, a fixed clock for every Code run.
 NOW_MS = int(datetime(2026, 11, 24, 2, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
 FAKE_TOKEN = "fake-access-token-0000000000"
-# Sheet layout v2.1 (mailbox/355/20261124-1430), columns A-T.
+# Sheet layout v3 (owner, 1 Dec 2026), columns A-T: the consultant's columns A-L on the left, the automation's
+# columns M-T on the right (warning-only protection in the sheet; "Shopify end date check" is his formula).
 HEADERS = ["Ready", "Row no.", "Guest name", "Email", "Trip", "Trip code", "Invoice no. (deposit)", "Deposit date",
-           "Deposit paid by", "Departure date", "Code valid until", "Discount code", "Code status",
-           "Code created in Shopify (SGT)", "Shopify end date (SGT)", "Shopify end date check", "Email sent",
-           "Data check / notes", "Message", "Shopify customer ID"]
+           "Deposit paid by", "Departure date", "Email sent", "Data check / notes", "Code valid until",
+           "Discount code", "Code status", "Code created in Shopify (SGT)", "Shopify end date (SGT)",
+           "Shopify end date check", "Message", "Shopify customer ID"]
+# A traveller-number column, when a layout has one, sits at the end of the consultant's block (before M).
+PAX_AT = 12
+PAX_HEADERS = HEADERS[:PAX_AT] + ["Pax no."] + HEADERS[PAX_AT:]
 STATUSES = ["CHECK_ROW", "NEEDS_EMAIL", "NEEDS_SHOPIFY_ACCOUNT", "CHECK_EMAIL", "CONFLICT", "HELD", "ERROR", "DONE",
             "ADOPTED", "EXPIRED_NO_ACCOUNT"]
 NODE_TYPES = {
@@ -153,13 +157,13 @@ def layout(**columns):
 
 def row(ready=True, invoice="INV-000123", email="traveller1@example.com", trip="Fake Trip", deposit=None,
         departure=None, status="", code="", created="", ends="", pax=None, name="Fake Traveller"):
-    """One fake row in layout v2.1 order (A-T); `pax` adds a 21st cell for layouts with a traveller column."""
+    """One fake row in layout v3 order (A-T); `pax` inserts a traveller cell at PAX_AT (see PAX_HEADERS)."""
     deposit = serial(2026, 11, 3) if deposit is None else deposit
     departure = serial(2027, 5, 1) if departure is None else departure
-    cells = [ready, 7, name, email, trip, "FT-01", invoice, deposit, "Fake Payer", departure,
-             departure, code, status, created, ends, "", "No", "", "", ""]
+    cells = [ready, 7, name, email, trip, "FT-01", invoice, deposit, "Fake Payer", departure, "No", "",
+             departure, code, status, created, ends, "", "", ""]
     if pax is not None:
-        cells.append(pax)
+        cells.insert(PAX_AT, pax)
     while cells and cells[-1] == "":
         cells.pop()  # the Sheets API drops trailing empty cells
     return cells
@@ -348,7 +352,7 @@ class XtShapeTests(XtBase):
                                   "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
                                   "SHEET_ID": "REPLACE_WITH_XT_INTAKE_SHEET_ID"})
         self.assertTrue(layout_expr.startswith("={{ ({") and layout_expr.endswith("}) }}"))
-        self.assertEqual(sorted(LAYOUT), ["columns", "invoice_pattern", "last_row", "tab"])
+        self.assertEqual(sorted(LAYOUT), ["columns", "invoice_pattern", "last_row", "tab", "version"])
         self.assertEqual(sorted(LAYOUT["columns"]), sorted(["ready", "invoice", "traveller", "email", "trip", "deposit",
                                                             "departure", "code", "ends", "valid_until", "status",
                                                             "message", "customer", "checked", "made"]))
@@ -452,7 +456,7 @@ class XtShapeTests(XtBase):
         # consultant's own columns; G2 L3: X6 stops when any other row is ticked Ready.
         self.assertNotRegex(runbook, r"L:R|L<row>|R<row>")
         x6 = next(line for line in runbook.splitlines() if line.startswith("| X6 |"))
-        for text in ("K, L, M, N, O, S, T", "restore K, L, N and O", "clear M, S and T",
+        for text in ("M, N, O, P, Q, S, T", "restore M, N, P and Q", "clear O, S and T",
                      "Never touch the consultant's other columns", "if any other row is ticked Ready",
                      "for row `<n>` only"):
             self.assertIn(text, x6)
@@ -504,7 +508,8 @@ class XtCheckRowsTests(XtBase):
         self.assertEqual(self.check(sheet(row()), token={"access_token": ""})["problems"][0]["code"], "token_failed")
         bad_layouts = [None, "x", layout(email=""), layout(email="Discount code"), layout(extra="X"),
                        layout() | {"tab": "a'b"}, layout() | {"last_row": 1}, layout() | {"invoice_pattern": "^INV-[0-9]+$"},
-                       layout() | {"invoice_pattern": "(["}, layout(trip=5)]
+                       layout() | {"invoice_pattern": "(["}, layout(trip=5), layout() | {"version": 2},
+                       layout() | {"version": "3"}, {k: v for k, v in layout().items() if k != "version"}]
         for bad in bad_layouts:
             out = self.check(sheet(row()), settings(SHEET_LAYOUT=bad))
             self.assertEqual(out["problems"], [{"code": "settings_invalid", "count": 1}], bad)
@@ -588,16 +593,16 @@ class XtCheckRowsTests(XtBase):
     def test_a_traveller_column_gives_numbered_codes(self):
         run = settings(SHEET_LAYOUT=layout(traveller="Pax no."))
         out = self.check(sheet(row(pax=1), row(pax=12, email="t12@example.com"), row(pax="x", email="tx@example.com"),
-                               header=HEADERS + ["Pax no."]), run)
+                               header=PAX_HEADERS), run)
         first, other = out["lookups"]
         self.assertEqual((first["code"], first["legacy"], first["variables"]["withLegacy"]),
                          ("XT-INV000123-01", "XT-INV000123", True))
         self.assertEqual((other["code"], other["legacy"], other["variables"]["withLegacy"]), ("XT-INV000123-12", "", False))
         (bad,) = out["decided"]
         self.assertEqual((bad["status"], bad["message"]), ("CHECK_ROW", "Check: Pax no.."))
-        self.assertEqual(self.check(sheet(row(pax="7"), header=HEADERS + ["Pax no."]), run)["lookups"][0]["code"],
+        self.assertEqual(self.check(sheet(row(pax="7"), header=PAX_HEADERS), run)["lookups"][0]["code"],
                          "XT-INV000123-07")
-        twins = self.check(sheet(row(pax=2), row(pax=2, email="b@example.com"), header=HEADERS + ["Pax no."]), run)
+        twins = self.check(sheet(row(pax=2), row(pax=2, email="b@example.com"), header=PAX_HEADERS), run)
         self.assertEqual(twins["updates"][0]["message"], "Check: Invoice no. (deposit) and Pax no. (same as row 3).")
 
     def test_end_date_rule(self):
@@ -646,7 +651,7 @@ class XtDecideTests(XtBase):
         return self.check(sheet(*(rows or (row(),))), settings(**run))
 
     def numbered(self, *rows):
-        return self.check(sheet(*rows, header=HEADERS + ["Pax no."]), settings(SHEET_LAYOUT=layout(traveller="Pax no.")))
+        return self.check(sheet(*rows, header=PAX_HEADERS), settings(SHEET_LAYOUT=layout(traveller="Pax no.")))
 
     def test_no_account_yet(self):
         out = self.decide(self.base(), [answer()])
@@ -880,7 +885,7 @@ class XtSheetTests(XtBase):
     def cells(self, trail):
         return [(d["range"], d["values"][0][0]) for d in trail["built"]["body"]["data"]]
 
-    def test_layout_v2_write_rules(self):
+    def test_write_rules_in_layout_v3(self):
         # DONE: code, end date (a Sheets date number), the same date in "Code valid until" (ruling F2), status, empty
         # message, customer ID, created time.
         # Any other status: status and message only (plus the customer ID when one matched).
@@ -888,10 +893,10 @@ class XtSheetTests(XtBase):
         trail = self.full_run(value, lambda l: answer(customer(7001, "traveller1@example.com")))
         self.assertEqual(trail["built"]["body"]["valueInputOption"], "RAW")
         self.assertEqual(self.cells(trail), [
-            ("'Travellers'!M3", "NEEDS_EMAIL"), ("'Travellers'!S3", "Add this traveller's own email."),
-            ("'Travellers'!L2", "XT-INV000123"), ("'Travellers'!O2", serial(2027, 11, 3)),
-            ("'Travellers'!K2", serial(2027, 11, 3)), ("'Travellers'!M2", "DONE"),
-            ("'Travellers'!S2", ""), ("'Travellers'!T2", "7001"), ("'Travellers'!N2", "24 Nov 2026 10:00")])
+            ("'Travellers'!O3", "NEEDS_EMAIL"), ("'Travellers'!S3", "Add this traveller's own email."),
+            ("'Travellers'!N2", "XT-INV000123"), ("'Travellers'!Q2", serial(2027, 11, 3)),
+            ("'Travellers'!M2", serial(2027, 11, 3)), ("'Travellers'!O2", "DONE"),
+            ("'Travellers'!S2", ""), ("'Travellers'!T2", "7001"), ("'Travellers'!P2", "24 Nov 2026 10:00")])
         self.assertEqual(trail["final"]["problems"], [])
         self.assertIs(self.expr(self.nodes[TO_EMAIL]["parameters"]["conditions"]["conditions"][0]["leftValue"],
                                 trail["final"]), False)
@@ -902,9 +907,9 @@ class XtSheetTests(XtBase):
         trail = self.full_run(value, lambda l: answer(customer(7001, l["email"]) if l["row"] == 3 else None,
                                                       code_node(owners=(7999,)) if l["row"] == 3 else None))
         self.assertEqual(self.cells(trail), [
-            ("'Travellers'!M2", "NEEDS_SHOPIFY_ACCOUNT"), ("'Travellers'!S2", self.status_of(
+            ("'Travellers'!O2", "NEEDS_SHOPIFY_ACCOUNT"), ("'Travellers'!S2", self.status_of(
                 trail["decide"]["updates"], 2)["message"]),
-            ("'Travellers'!M3", "CONFLICT"), ("'Travellers'!S3", self.status_of(trail["decide"]["updates"], 3)["message"]),
+            ("'Travellers'!O3", "CONFLICT"), ("'Travellers'!S3", self.status_of(trail["decide"]["updates"], 3)["message"]),
             ("'Travellers'!T3", "7001")])
 
     def test_a_row_that_moved_is_not_written(self):
@@ -944,7 +949,7 @@ class XtSheetTests(XtBase):
     def test_brakes_still_write_held_and_alert(self):
         rows = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(31)]
         trail = self.full_run(sheet(*rows), lambda l: answer(customer(8000 + l["row"], l["email"])))
-        self.assertEqual({v for r, v in self.cells(trail) if r.startswith("'Travellers'!M")}, {"HELD"})
+        self.assertEqual({v for r, v in self.cells(trail) if r.startswith("'Travellers'!O")}, {"HELD"})
         self.assertEqual(trail["final"]["problems"], [{"code": "too_many_codes", "count": 31}])
 
 
@@ -953,8 +958,9 @@ class XtLayoutTests(XtBase):
 
     def other_layout(self):
         # Another fake layout: other names, another order, extra columns, a traveller column, no customer column.
-        header = ["No.", "Trip", "Lead booker", "Participant", "Invoice", "Pax no.", "Email address", "Deposit paid",
-                  "Departure", "Discount code", "Code status", "Code expiry", "Code created", "Remarks", "Ready",
+        # Every written column still sits right of every read-only one (the v3 rule); unnamed columns anywhere.
+        header = ["Ready", "No.", "Trip", "Lead booker", "Participant", "Invoice", "Pax no.", "Email address",
+                  "Deposit paid", "Departure", "Remarks", "Discount code", "Code status", "Code expiry", "Code created",
                   "Message", "Last run"]
         lay = copy.deepcopy(LAYOUT)
         lay.update(tab="XT intake", invoice_pattern="^INV-?([0-9]{1,12})$")
@@ -964,8 +970,8 @@ class XtLayoutTests(XtBase):
                           "customer": "", "checked": "Last run", "made": "Code created"}
 
         def other_row(invoice="INV000123", pax=1, email="traveller1@example.com", ready=True, status=""):
-            return [7, "Fake Trip", "Fake Lead", "Fake Traveller", invoice, pax, email, serial(2026, 11, 3),
-                    serial(2027, 5, 1), "", status, "", "", "", ready]
+            return [ready, 7, "Fake Trip", "Fake Lead", "Fake Traveller", invoice, pax, email, serial(2026, 11, 3),
+                    serial(2027, 5, 1), "", "", status]
         return header, lay, other_row
 
     def test_any_layout_reads_and_writes_by_header(self):
@@ -977,10 +983,10 @@ class XtLayoutTests(XtBase):
                               run=run)
         self.assertEqual([l["code"] for l in trail["check"]["lookups"]], ["XT-INV000123-01"])
         self.assertEqual([(d["range"], d["values"][0][0]) for d in trail["built"]["body"]["data"]], [
-            ("'XT intake'!K3", "NEEDS_EMAIL"), ("'XT intake'!P3", "Add this traveller's own email."),
+            ("'XT intake'!M3", "NEEDS_EMAIL"), ("'XT intake'!P3", "Add this traveller's own email."),
             ("'XT intake'!Q3", "24 Nov 2026 10:00"),
-            ("'XT intake'!J2", "XT-INV000123-01"), ("'XT intake'!L2", serial(2027, 11, 3)), ("'XT intake'!K2", "DONE"),
-            ("'XT intake'!P2", ""), ("'XT intake'!Q2", "24 Nov 2026 10:00"), ("'XT intake'!M2", "24 Nov 2026 10:00")])
+            ("'XT intake'!L2", "XT-INV000123-01"), ("'XT intake'!N2", serial(2027, 11, 3)), ("'XT intake'!M2", "DONE"),
+            ("'XT intake'!P2", ""), ("'XT intake'!Q2", "24 Nov 2026 10:00"), ("'XT intake'!O2", "24 Nov 2026 10:00")])
         self.assertEqual(trail["final"]["problems"], [])
         (u,) = self.check(sheet(other_row(pax="x"), header=header), run)["updates"]
         self.assertEqual(u["message"], "Check: Pax no..")
@@ -989,7 +995,7 @@ class XtLayoutTests(XtBase):
         header, lay, other_row = self.other_layout()
         value = sheet(other_row(email=""), header=header)
         renamed = copy.deepcopy(value)
-        renamed["values"][0][10] = "Status"
+        renamed["values"][0][12] = "Status"
         trail = self.full_run(value, lambda l: None, run=settings(SHEET_LAYOUT=lay), reread=renamed)
         self.assertEqual((trail["built"]["expected"], trail["final"]["problems"]),
                          (0, [{"code": "sheet_reread_failed", "count": 1}]))
@@ -1017,11 +1023,13 @@ class XtLayoutTests(XtBase):
                 self.assertNotIn("'%s'" % name, code, (node, name))
             self.assertNotRegex(code, r"!\$?[A-Z]{1,2}\$?[0-9]+|'[A-Z]{1,2}[0-9]*:[A-Z]{1,2}[0-9]*'", node)
         both = [self.nodes[n]["parameters"]["jsCode"] for n in (CHECK, BUILD_SHEET)]
-        block = lambda code: code[code.index("// ---- the sheet layout"):code.index("const locate")]
-        self.assertEqual(block(both[0]), block(both[1]), "the layout check is the same in both nodes")
+        block = lambda code: code[code.index("// ---- the sheet layout"):code.index("// ---- end of the sheet layout")]
+        self.assertEqual(block(both[0]), block(both[1]), "the layout and header checks are the same in both nodes")
+        self.assertIn("const locate", block(both[0]))
 
-    def test_the_export_layout_is_contract_v2_1(self):
-        self.assertEqual((LAYOUT["tab"], LAYOUT["invoice_pattern"]), ("Travellers", "^INV-([0-9]{1,12})$"))
+    def test_the_export_layout_is_contract_v3(self):
+        self.assertEqual((LAYOUT["version"], LAYOUT["tab"], LAYOUT["invoice_pattern"]),
+                         (3, "Travellers", "^INV-([0-9]{1,12})$"))
         self.assertEqual(LAYOUT["columns"], {
             "ready": "Ready", "invoice": "Invoice no. (deposit)", "traveller": "", "email": "Email", "trip": "Trip",
             "deposit": "Deposit date", "departure": "Departure date", "code": "Discount code", "status": "Code status",
@@ -1029,7 +1037,37 @@ class XtLayoutTests(XtBase):
             "message": "Message", "customer": "Shopify customer ID", "checked": ""})
         written = {v for k, v in LAYOUT["columns"].items()
                    if k in ("code", "status", "made", "ends", "valid_until", "message", "customer")}
-        self.assertEqual(sorted("ABCDEFGHIJKLMNOPQRST"[HEADERS.index(h)] for h in written), list("KLMNOST"))
+        self.assertEqual(sorted("ABCDEFGHIJKLMNOPQRST"[HEADERS.index(h)] for h in written), list("MNOPQST"))
+        read_only = {v for v in LAYOUT["columns"].values() if v and v not in written}
+        self.assertEqual(sorted("ABCDEFGHIJKLMNOPQRST"[HEADERS.index(h)] for h in read_only), list("ADEGHJ"))
+
+    def test_a_written_column_left_of_a_column_the_consultant_fills_stops_the_run(self):
+        # Layout v3: the automation's columns are the protected block on the right. A sheet where a column the
+        # workflow writes sits left of one it only reads (a column dragged into the wrong block) stops the run
+        # before any lookup, and at write time (the re-read) writes nothing.
+        email_moved = [h for h in HEADERS if h != "Email"] + ["Email"]
+
+        def moved(cells):
+            cells = cells + [""] * (20 - len(cells))
+            return cells[:3] + cells[4:] + [cells[3]]
+        out = self.check(sheet(moved(row()), header=email_moved))
+        self.assertEqual((out["mode"], out["updates"], out["lookups"], out["problems"]),
+                         ("failed", [], [], [{"code": "sheet_layout_changed", "count": 1}]))
+        status_left = ["Code status"] + [h for h in HEADERS if h != "Code status"]
+        self.assertEqual(self.check(sheet(header=status_left))["problems"],
+                         [{"code": "sheet_layout_changed", "count": 1}])
+        trail = self.full_run(sheet(row(email="")), lambda l: None,
+                              reread={"values": [email_moved, moved(row(email=""))]})
+        self.assertEqual((trail["built"]["expected"], trail["final"]["problems"]),
+                         (0, [{"code": "sheet_reread_failed", "count": 1}]))
+        # Columns the layout does not name (Row no., Email sent, notes, the end-date check) may sit anywhere.
+        unnamed = ("Shopify end date check", "Data check / notes")
+        free = list(unnamed) + [h for h in HEADERS if h not in unnamed]
+        self.assertEqual(self.check(sheet(header=free))["problems"], [])
+        # The rule is about order only: a sheet still in the old v2.1 order (written columns K-T, all right of J)
+        # passes, because every column is found by its header.
+        v2_1 = HEADERS[:10] + HEADERS[12:17] + HEADERS[10:12] + HEADERS[17:]
+        self.assertEqual(self.check(sheet(header=v2_1))["problems"], [])
 
 
 class XtAlertTests(XtBase):
@@ -1100,11 +1138,11 @@ class XtEndToEndTests(XtBase):
         for d in trail["built"]["body"]["data"]:
             col, num = re.match(r"'Travellers'!([A-Z]+)([0-9]+)$", d["range"]).groups()
             written.setdefault(int(num), {})[col] = d["values"][0][0]
-        self.assertEqual({r: v["M"] for r, v in written.items()},
+        self.assertEqual({r: v["O"] for r, v in written.items()},
                          {2: "DONE", 3: "NEEDS_SHOPIFY_ACCOUNT", 4: "NEEDS_EMAIL", 5: "ADOPTED", 6: "CONFLICT"})
-        self.assertEqual((written[5]["L"], written[5]["O"], written[5]["K"], written[5]["T"]),
+        self.assertEqual((written[5]["N"], written[5]["Q"], written[5]["M"], written[5]["T"]),
                          ("XT-INV000200", serial(2027, 11, 3), serial(2027, 11, 3), "7005"))
-        self.assertNotIn("K", written[3], "his own valid-until stays until a code is made")
+        self.assertNotIn("M", written[3], "his own valid-until stays until a code is made")
         self.assertEqual(trail["final"]["problems"], [])
         self.assertEqual([w["kind"] for w in trail["decide"]["writes"]], ["create", "adopt"])
         # The next morning: the made and adopted rows are final, nothing is written to Shopify again.
