@@ -315,4 +315,4 @@ When this guide changes in the repository, copy the new version over the old one
 - The error alert emails (#288): codes and counts only, no business data.
 - The Shopify kit re-tagger (#269), the read-only Drive mirror of this repository, EnergyGrid bills and SIMBA invoices: not AutoCount data.
 - The older Phase 1 extract and discovery scripts (for example `autocount_stock_extract.py`, `autocount_selected_surface_extract.py`, and the `autocount_inventory_*` and `*_discovery.py` scripts): they write local files on the server only, and nothing from them is in these Drive folders.
-- Money figures for stock and sales (cost, value, margin): not exported; a separate daily money package (#246) is planned.
+- Money figures for stock and sales (cost, value, margin): not exported yet. The sales margin builder (#246) is built but not live, and nothing from it is in Drive; its files are described in the [sales margin runbook](sales_margin_runbook.md) and will be added to this guide when they go live.

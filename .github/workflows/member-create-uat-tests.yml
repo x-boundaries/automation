@@ -171,6 +171,18 @@ on:
       - "n8n-workflows/member_pos_exceptions_alert.workflow.json"
       - "tests/test_member_pos_exceptions.py"
       - "tests/test_member_pos_exceptions_alert_workflow.py"
+      # Sales margin builder (#246 S1). The Windows job's full-repository suite (`rest` shard)
+      # exercises tests/test_sales_margin_build.py (offline, fake fixture, temp folders only), so a
+      # pull request confined to the builder, its modules, example settings, fixture, runbook or
+      # test must still trigger this workflow. Exact entries, not globs.
+      - "scripts/sales_margin_build.py"
+      - "scripts/sales_margin_model.py"
+      - "scripts/sales_margin_outputs.py"
+      - "scripts/sales_margin_xlsx.py"
+      - "config/sales_margin.example.json"
+      - "tests/fixtures/sales_margin_lines.fake.fixture"
+      - "tests/test_sales_margin_build.py"
+      - "docs/autocount2-automation/sales_margin_runbook.md"
   workflow_dispatch: {}
 
 jobs:
