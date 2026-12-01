@@ -60,6 +60,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import autocount_stock_balance_hourly as stock  # noqa: E402
 from autocount_stock_extract import sanitize_error  # noqa: E402
 from csv_safety import safe_csv_row  # noqa: E402
+import autocount_arap_tracking as tracking  # noqa: E402
 
 ConfigError = stock.ConfigError
 TimezoneUnavailableError = stock.TimezoneUnavailableError
@@ -383,10 +384,14 @@ DEFAULT_SETTINGS = {
     # Error alerts (A3). Off by default. Same keys and checks as the stock export's alert block:
     # the shared secret is never a setting, only the name of the variable or target holding it.
     "alert": copy.deepcopy(stock.DEFAULT_SETTINGS["alert"]),
+    # Per-party tracker files and the weekly summary email (#321 tracking). Both off by default;
+    # see scripts/autocount_arap_tracking.py and the runbook.
+    "tracker": copy.deepcopy(tracking.DEFAULT_TRACKER),
+    "summary": copy.deepcopy(tracking.DEFAULT_SUMMARY),
 }
 CLOSED_SECTIONS = (
     "schedule", "source", "identity", "read", "output", "aging", "parties", "knockoff_target_types", "guess_sources",
-    "alert",
+    "alert", "tracker", "summary",
 )
 
 _require_str = stock._require_str
@@ -517,6 +522,7 @@ def validate_settings(raw):
     # plain header name; exactly one secret source when enabled; Credential Manager only with
     # the Password logon (an S4U task cannot read it).
     stock._validate_alert_settings(settings["alert"], schedule["logon_type"])
+    tracking.validate(settings)
     return settings
 
 
@@ -1450,12 +1456,12 @@ def acquire_lock(archive_root, run_id, now, warnings):
 
 
 def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, alert_transport=None,
-             credential_reader=None):
+             credential_reader=None, summary_transport=None):
     """One export. Returns the run status dict (also written as last_run_status.json).
 
     The manifest of a successful run is under the "_manifest" key (not written to the status).
-    alert_transport and credential_reader replace the real POST and Credential Manager read in
-    the offline tests only.
+    alert_transport, summary_transport and credential_reader replace the real POSTs and the
+    Credential Manager read in the offline tests only.
     """
     tz = stock.load_zone(settings["timezone"])
     run_id = uuid.uuid4().hex
@@ -1482,6 +1488,7 @@ def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, 
     lock_path = None
     entries = None
     manifest = None
+    feed = None
     try:
         archive_root.mkdir(parents=True, exist_ok=True)
         lock_path = acquire_lock(archive_root, run_id, started, warnings)
@@ -1562,6 +1569,11 @@ def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, 
     if status["status"] != "success":
         status["ap_payments_recorded"] = None
         status["docs_open"] = None
+    # Tracker files and the weekly summary (#321 tracking), from this run's feed only, after the
+    # latest set is published. Never changes the status, the exit code or a file of the set.
+    status.update(tracking.ArapTracker(
+        settings, archive_root, delivery_root, environ, summary_transport, credential_reader,
+    ).run(feed if status["status"] == "success" else None, started, run_id))
     status["warning_count"] = len(warnings)
     status["finished_at"] = stock._now(tz, clock).isoformat()
     # Last step before the status file, still under the lock: the alert reads the final status, and
@@ -1784,6 +1796,8 @@ def config_failure_status(raw, message, failure_class, clock=None):
         "delivery_status": DELIVERY_SKIPPED, "ap_payments_recorded": None, "docs_open": None,
         # The alert settings cannot be trusted when the settings are invalid: no alert is attempted.
         "alert_status": ALERT_SKIPPED_CONFIG, "alert_http_status": None,
+        "tracker_status": tracking.SKIPPED_CONFIG, "summary_status": tracking.SKIPPED_CONFIG,
+        "summary_http_status": None,
     }
     roots = [root]
     delivery = output.get("delivery_root")
@@ -1798,7 +1812,8 @@ def config_failure_status(raw, message, failure_class, clock=None):
     return status
 
 
-def main(argv=None, source=None, environ=None, clock=None, alert_transport=None, credential_reader=None):
+def main(argv=None, source=None, environ=None, clock=None, alert_transport=None, credential_reader=None,
+         summary_transport=None):
     parser = argparse.ArgumentParser(description="Hourly read-only AC2 AR/AP aging export, latest snapshot only (#321).")
     parser.add_argument("--config", required=True, help="Local settings JSON (config/*.local.json, never committed).")
     mode = parser.add_mutually_exclusive_group()
@@ -1837,6 +1852,8 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
             "scheduled_logon_type": settings["schedule"]["logon_type"],
             "run_minute": settings["schedule"]["run_minute"],
             "queries_sha256": queries_sha256(),
+            "tracker_enabled": settings["tracker"]["enabled"],
+            "summary_enabled": settings["summary"]["enabled"],
         })
         return EXIT_OK
     if args.check_latest:
@@ -1848,7 +1865,7 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
         return code
 
     result = run_once(settings, source=source, environ=environ, clock=clock, alert_transport=alert_transport,
-                      credential_reader=credential_reader)
+                      credential_reader=credential_reader, summary_transport=summary_transport)
     _print({key: value for key, value in result.items() if not key.startswith("_")})
     if result["status"] != "success":
         return EXIT_FAILED

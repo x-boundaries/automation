@@ -18,20 +18,24 @@ A task that runs from a shared checkout runs whatever that checkout holds at the
 - One task, one clone. Updating one task never moves another.
 - Settings files stay where they are, outside the clones. A new clone has no local settings.
 - Untracked files are not checked (Python writes `__pycache__` there). Never copy files into a pinned clone.
-- Chats on the AC2 server never start inside `C:\XB\automation` or a pinned clone. They work from `C:\XB\vm-work`.
+- Chats on the AC2 server never start inside `C:\XB\automation`, `C:\XB\automation-arap` or a pinned clone. They work from `C:\XB\vm-work`.
 
 `scripts/xb_pinned_clone.ps1` checks the rule (`Get-XbPinnedCloneProblem`). Every installer for an AC2 server task refuses to register from a folder that fails the check, and its dry run prints `Pinned clone: yes.` or the reason.
 
-### Settings still in `C:\XB\automation\config` (until they are moved)
+### Settings still in the old checkouts (until they are moved)
 
-The hourly stock export and AR/AP aging read their settings from gitignored `*.local.json` files in `C:\XB\automation\config`. Their move onto pinned clones keeps those settings paths as they are.
+The hourly stock export and AR/AP aging read their settings from gitignored `*.local.json` files in the checkouts they ran from before the move:
+- hourly stock export: `C:\XB\automation\config\autocount_stock_balance_hourly.local.json`;
+- AR/AP aging: `C:\XB\automation-arap\config\autocount_arap_aging.local.json`.
 
-Until a separate approved step moves the settings out, nobody may do any of these to `C:\XB\automation`:
+Their move onto pinned clones (1 Dec 2026) kept those settings paths as they were: each task names its file by absolute path in `--config`.
+
+Until a separate approved step moves the settings out, nobody may do any of these to `C:\XB\automation` or `C:\XB\automation-arap`:
 - run `git clean -x` (or `-X`);
 - re-clone or replace it;
 - archive, move or delete it.
 
-Any of them deletes the settings both live jobs read. A normal `git pull` or fast-forward does not touch ignored files.
+Any of them deletes the settings a live job reads. A normal `git pull` or fast-forward does not touch ignored files.
 
 The installers covered:
 - `install_autocount_stock_balance_hourly_task.ps1`

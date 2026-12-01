@@ -1920,14 +1920,14 @@ TRIGGER_TEXT = "\non:\n  pull_request: {}\n\npermissions:\n  contents: read\n\nj
 JOB = "scan-pr-commits"
 JOB_HEAD = "  scan-pr-commits:\n    runs-on: ubuntu-latest\n    steps:\n"
 STEPS = [
-    "uses: actions/checkout@v4",
+    "uses: actions/checkout@v7",
     "name: Assert literal exact-head checkout",
-    "uses: actions/setup-python@v5",
+    "uses: actions/setup-python@v7",
     "name: Scan every commit in the pull-request range",
     "name: Scanner, hook and workflow drift guards",
 ]
 CHECKOUT_TEXT = (
-    "      - uses: actions/checkout@v4\n"
+    "      - uses: actions/checkout@v7\n"
     "        with:\n"
     "          ref: ${{ github.event.pull_request.head.sha }}\n"
     "          fetch-depth: 0\n"

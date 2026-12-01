@@ -97,6 +97,9 @@ on:
       # trigger this workflow. Exact entries, not globs.
       - "scripts/autocount_arap_aging.py"
       - "tests/test_autocount_arap_aging.py"
+      # Its tracker files and weekly summary (#321 tracking) and their offline test (`rest` shard).
+      - "scripts/autocount_arap_tracking.py"
+      - "tests/test_autocount_arap_tracking.py"
       - "tests/fixtures/arap_dashboard_feed.fake.fixture"
       - "scripts/install_autocount_arap_aging_task.ps1"
       - "config/autocount_arap_aging.example.json"
@@ -125,6 +128,9 @@ on:
       # (`rest` shard), which also reads the README entry and the ARAP runbook. Exact entries.
       - "n8n-workflows/ac2_arap_alert.workflow.json"
       - "tests/test_ac2_arap_alert_workflow.py"
+      # The weekly summary n8n workflow (#321 tracking) and its offline contract test (`rest` shard).
+      - "n8n-workflows/ac2_arap_weekly_summary.workflow.json"
+      - "tests/test_ac2_arap_weekly_summary_workflow.py"
       # Weekly read-only Drive mirror of main (#273). The Windows job's full-repository suite
       # exercises tests/test_mirror_main_to_drive.py (offline, temp folders and a local
       # throwaway git repo only), so a pull request confined to the mirror script, its
@@ -207,7 +213,7 @@ jobs:
       # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
       # tree under test is exactly the reviewed commit. On workflow_dispatch the pull_request
       # context is empty and this falls back to github.sha.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Assert literal exact-head checkout
@@ -222,7 +228,7 @@ jobs:
             echo "checked-out commit is not the literal event head"
             exit 1
           fi
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install tzdata (Windows Python has no system zoneinfo database)
@@ -260,7 +266,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Same literal-head binding as the Windows job: never the merge ref.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Assert literal exact-head checkout
@@ -275,7 +281,7 @@ jobs:
             echo "checked-out commit is not the literal event head"
             exit 1
           fi
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: PowerShell parse check (no execution)
