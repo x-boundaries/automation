@@ -139,11 +139,12 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 | Member tags `member-qualified` and `member-bday-month` | [#268](https://github.com/x-boundaries/automation/issues/268) | Scheduled observe runs, then the owner's OK for the write switches ([member tags runbook](docs/autocount2-automation/member_tags_runbook.md)). |
 | Monthly in-store member discount check (member rate keyed at the till for a member record that does not qualify) | [#268](https://github.com/x-boundaries/automation/issues/268) | Built, switched off. Install on the AC2 server, import its email workflow and switch the email on, each with its own owner OK ([runbook](docs/autocount2-automation/member_pos_exceptions_runbook.md)). Read-only; emails (system `MEMBER-POS`) only when there is something to act on. |
 | XT trip discount codes (15% Shopify code per X-Trekkers traveller, from the intake sheet) | [#355](https://github.com/x-boundaries/automation/issues/355) | Built, off: the n8n workflow is inactive and not imported. Waiting for the owner's Shopify app and Google Sheets credentials, then import, a dry run, a one-row capped run and activation, each with its own owner OK ([runbook](docs/xt_trip_discount_codes.md)). Never creates Shopify customers; errors (system `XT-CODES`) go to the daily health check. |
+| AutoCount member import into Shopify, clean matches only (existing members linked or created; doubtful ones held for staff; phone-only members never created; every imported customer "not subscribed") | Member journey | First slice built (clean-only rules, consent read-back, undo and hold report), switched off. Waiting for the link-void slice, then the owner's own import app, a dry run, a probe and a batch of 5, each with its own owner OK ([runbook section](docs/autocount2-automation/member_sync_phase1.md#autocount-member-import-clean-matches-only)). |
 | SIMBA invoice intake (email to Drive) | [#244](https://github.com/x-boundaries/automation/issues/244) | On hold until the intake mailbox is set up; redesign in [PR #265](https://github.com/x-boundaries/automation/pull/265). Runbook: [SIMBA intake](docs/simba_invoice_intake.md). |
 
 ## Cancelled
 
-- **Member backfill and Shopify creates from AutoCount** ([#155](https://github.com/x-boundaries/automation/issues/155), BF2 and S6): cancelled by the owner on 22 Nov 2026. The sync stays one way (Shopify to AutoCount); the code stays in the repository, switched off. Store-only members get the online member code by signing up online with the same mobile number, and the live sync links them.
+- **Shopify creates from AutoCount in the live sync** ([#155](https://github.com/x-boundaries/automation/issues/155), S6): cancelled by the owner on 22 Nov 2026. The live sync stays one way (Shopify to AutoCount); the code stays in the repository, switched off. The one-off import of existing members (BF2) was cancelled the same day and re-approved on 1 Dec 2026 as the clean-only member import (above).
 
 ## In progress
 
@@ -275,6 +276,7 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `config/mirror_main_to_drive.example.json` (Drive mirror settings with placeholder folders; copy to the gitignored `config/mirror_main_to_drive.local.json`)
 - `config/autocount_arap_aging.example.json` (#321 AR/AP aging export)
 - `config/member_sync.example.json`, `config/member_sync.live.example.json` and `config/member_sync_daily_summary.example.json` (#155 member sync and its daily summary)
+- `config/member_import.live.example.json` (member import: the import's own config copy with its own Shopify app)
 - `config/member_benefits.example.json` and `config/member_benefits.live.example.json` (#268 member core)
 - `config/member_tags.example.json` and `config/member_tags.live.example.json` (#268 member tags)
 - `config/member_removals.example.json` and `config/member_removals.live.example.json` (#268 slice E member removals)

@@ -318,6 +318,12 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     # records of customers updated before it are never read.
     "forms_watch_since": None,
     "forms_watch_max_pages": 4,
+    # #268 AC member import, PR-A (design 2.1 H5): email domains that are the
+    # shop's own (staff or shop addresses), lowercase, at most 20. A member
+    # whose email is on one is held. null: not stated, which the live book
+    # refuses for ``backfill-members --apply`` ([] states "none"). Set only in
+    # the import's own config copy (never in the live task's config).
+    "import_refused_email_domains": None,
 }
 # #155 BF2b: the bounds of the backfill's own caps (design 2.7).
 BACKFILL_MEMBERS_MAX_PER_CALL_LIMIT = 25
@@ -398,6 +404,7 @@ class SyncConfig:
     forms_watch_enabled: bool = False
     forms_watch_since: str | None = None
     forms_watch_max_pages: int = 4
+    import_refused_email_domains: tuple[str, ...] | None = None
 
     @property
     def backfill_members_call_cap(self) -> int:
@@ -453,6 +460,9 @@ class SyncConfig:
             **({"forms_watch_since": self.forms_watch_since} if self.forms_watch_since is not None else {}),
             **({"forms_watch_max_pages": self.forms_watch_max_pages}
                if self.forms_watch_max_pages != _CONFIG_DEFAULTS["forms_watch_max_pages"] else {}),
+            # #268 PR-A: likewise printed only when set (domains are not personal data).
+            **({"import_refused_email_domains": list(self.import_refused_email_domains)}
+               if self.import_refused_email_domains is not None else {}),
         }
 
 
@@ -583,6 +593,7 @@ def parse_config(value: Any) -> SyncConfig:
     if forms_enabled and forms_since is None:
         # #155 FH1: the watch never reads back to the beginning of time.
         raise dl.DirectLocalError("sync_config_forms_watch_since_required")
+    refused_domains = _refused_email_domains(merged["import_refused_email_domains"])
     return SyncConfig(
         state_root=merged["state_root"], autocount_book=book, shopify=shopify, shopify_cutover_utc=cutover,
         ac2_create_enabled=_bool(merged["ac2_create_enabled"], "ac2_create_enabled"),
@@ -597,8 +608,27 @@ def parse_config(value: Any) -> SyncConfig:
         member_core_state_root=core_root,
         backfill_members_enabled=_bool(merged["backfill_members_enabled"], "backfill_members_enabled"),
         shopify_create_member_types=tuple(member_types), **numbers, **caps,
-        forms_watch_enabled=forms_enabled, forms_watch_since=forms_since,
+        forms_watch_enabled=forms_enabled, forms_watch_since=forms_since, import_refused_email_domains=refused_domains,
     )
+
+
+def _refused_email_domains(value: Any) -> tuple[str, ...] | None:
+    """#268 PR-A (design 5, I1b): default-deny reader. None (not stated), or a
+    list of at most 20 distinct lowercase ASCII domains, each 3 to 253
+    characters of ``a-z 0-9 . -`` with a dot, no empty label and no label
+    starting or ending with a hyphen. Anything else is refused."""
+
+    if value is None:
+        return None
+    code = "sync_config_import_refused_email_domains_invalid"
+    if not isinstance(value, list) or len(value) > IMPORT_REFUSED_EMAIL_DOMAINS_MAX or len(set(map(repr, value))) != len(value):
+        raise dl.DirectLocalError(code)
+    for domain in value:
+        labels = domain.split(".") if isinstance(domain, str) else []
+        if (not isinstance(domain, str) or not _IMPORT_DOMAIN_RE.fullmatch(domain) or len(labels) < 2
+                or any(not label or label.startswith("-") or label.endswith("-") for label in labels)):
+            raise dl.DirectLocalError(code)
+    return tuple(value)
 
 
 def _is_date(value: Any) -> bool:
@@ -1136,6 +1166,7 @@ def sync_p1_payload(customer: ShopifyCustomer, name: str, digits: str | None, me
 # held for a person. A link in this ledger is permanent.
 BF2_RUN_KIND = "backfill_members"
 BF2_RUN_PREFIX = "bf2-"  # not "backfill-": coverage reads that prefix as BF1
+BF2_DRY_CALL_PREFIX = "bf2dry-"  # #268 PR-A: a dry-run call's id (it stores no run)
 BF2_CURSORS = {True: "backfill_members_cursor", False: "backfill_members_dry_run_cursor"}
 BF2_DONE_MARK = "backfill_members_completed_at"
 BF2_STOP_FILE = "STOP-backfill-members"  # BF1's STOP stops it too
@@ -1161,7 +1192,7 @@ BF2_COUNT_ONLY = frozenset({
     "bf2_out_of_scope_expired", "bf2_phone_only_not_created",
 })
 # Calls stopped for an operator (exit 3).
-BF2_OPERATOR_STOPS = ("bf2_create_uncertain", "bf2_create_rejected", "bf2_read_incomplete")
+BF2_OPERATOR_STOPS = ("bf2_create_uncertain", "bf2_create_rejected", "bf2_read_incomplete", "bf2_created_consent_unexpected")
 # A Shopify create can carry the AutoCount Name only within these bounds.
 SHOPIFY_NAME_MAX = 255
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -1181,6 +1212,22 @@ CHANGELOG_UNPARSED_SKIP_MAX = 5
 # transaction as the skip.
 CHANGELOG_UNPARSED_SKIP_WINDOW = timedelta(hours=24)
 CHANGELOG_UNPARSED_SKIPS = "changelog_unparsed_skipped_at"
+# #268 AC member import, PR-A (G0 design 1 Dec 2026, section 2: clean matches
+# only). Fixed lists, compared after casefold (names: spaces collapsed too).
+# H5: an email whose local part is one of these, or whose domain is in the
+# config's ``import_refused_email_domains``, is a staff or shop placeholder:
+# the member is held (never linked or created on it).
+IMPORT_PLACEHOLDER_EMAIL_LOCAL_PARTS = frozenset({"na", "nil", "none", "no", "noemail", "nomail", "null", "test", "xxx", "abc", "-", "."})
+# H6: a whole name that is one of these is a till placeholder: held.
+IMPORT_PLACEHOLDER_NAMES = frozenset({"cash", "cash sales", "walk in", "walkin", "customer", "guest", "member", "test", "staff", "na", "nil"})
+# H7: a MEMBER whose expiry is blank, unparseable or before this date is
+# held (the tags tool reads such an expiry as unreadable and never tags it).
+IMPORT_MEMBER_EXPIRY_READABLE_FROM = "2020-01-01"
+IMPORT_EXPIRY_TYPE = "MEMBER"
+IMPORT_REFUSED_EMAIL_DOMAINS_MAX = 20
+_IMPORT_DOMAIN_RE = re.compile(r"^[a-z0-9.-]{3,253}$")
+# C1: the only marketing state an imported customer may have.
+IMPORT_CONSENT_STATE = "NOT_SUBSCRIBED"
 
 
 def usable_email(value: Any) -> str | None:
@@ -1230,6 +1277,38 @@ def member_scope_code(member: Ac2Member, member_types: Iterable[str], today_sgt:
     if expiry < EXPIRY_PLACEHOLDER_BEFORE or expiry >= today_sgt:
         return None
     return "bf2_out_of_scope_expired"
+
+
+def member_expiry_unreadable(member: Ac2Member) -> bool:
+    """#268 PR-A (design 2.1 H7): a ``MEMBER`` whose expiry is blank, not a
+    real ``YYYY-MM-DD`` date, or before 2020-01-01: the tags tool's own
+    "unreadable" line, so the member would get no 15% online. Other types
+    (GUEST) are never caught here."""
+
+    kind = member.member_type.strip() if isinstance(member.member_type, str) else None
+    if kind != IMPORT_EXPIRY_TYPE:
+        return False
+    expiry = member.expiry_date.strip() if isinstance(member.expiry_date, str) else None
+    return not expiry or not _is_date(expiry) or expiry < IMPORT_MEMBER_EXPIRY_READABLE_FROM
+
+
+def email_placeholder(email: Any, refused_domains: Iterable[str] | None) -> bool:
+    """#268 PR-A (design 2.1 H5): a usable email whose local part (casefold)
+    is a placeholder word, or whose domain (casefold) is exactly one of the
+    refused domains (a subdomain is another domain)."""
+
+    key = email_key(email)
+    if key is None:
+        return False
+    local_part, _, domain = key.rpartition("@")
+    return local_part in IMPORT_PLACEHOLDER_EMAIL_LOCAL_PARTS or domain in tuple(refused_domains or ())
+
+
+def name_placeholder(name: Any) -> bool:
+    """#268 PR-A (design 2.1 H6): the whole name (casefold, spaces collapsed)
+    is a till placeholder such as "Cash" or "Walk In"."""
+
+    return isinstance(name, str) and " ".join(name.casefold().split()) in IMPORT_PLACEHOLDER_NAMES
 
 
 def shopify_name_issue(name: Any) -> bool:
@@ -1304,7 +1383,8 @@ class Bf2Decision:
 
 # Classes decided before the contact checks: no "unusable email" note.
 BF2_PRE_SCOPE_CODES = frozenset({"bf2_already_linked", "bf2_claim_linked", "bf2_member_held_by_open_write",
-                                 "bf2_out_of_scope_type", "bf2_out_of_scope_inactive", "bf2_out_of_scope_expired"})
+                                 "bf2_out_of_scope_type", "bf2_out_of_scope_inactive", "bf2_out_of_scope_expired",
+                                 "bf2_member_expiry_unreadable"})
 _SG_WINDOW_RE = re.compile(r"(?=([3689][0-9]{7}))")
 
 
@@ -1391,8 +1471,11 @@ def decide_ac2_to_shopify(member: Ac2Member, phone_customers: list[ShopifyCustom
         if held is not None:
             return held
         if full_name_matches(shopify_full_name(found.first_name, found.last_name), member.name):  # B4
-            notes = ("bf2_link_email_differs",) if email and email_key(found.email) and email_key(found.email) != email.casefold() else ()
-            return _bf2_link(member, found, "bf2_phone_and_name", notes)
+            if email and email_key(found.email) and email_key(found.email) != email.casefold():
+                # #268 PR-A H1 (was the note bf2_link_email_differs on a link):
+                # the second key contradicts the first, so a person decides.
+                return Bf2Decision("HOLD", "bf2_phone_link_email_differs")
+            return _bf2_link(member, found, "bf2_phone_and_name")
         return Bf2Decision("HOLD", "bf2_phone_other_name")  # B5: the email is not tried
     if email is not None and email_customer is NOT_READ:
         return Bf2Decision("READ_EMAIL", "bf2_read_email")
@@ -1699,6 +1782,7 @@ class SyncLedger:
     def __init__(self, state_root: Path, *, clock: Callable[[], datetime] = dl.utc_now, check_custody: bool = True):
         self.root = Path(state_root)
         self.clock = clock
+        self.check_custody = check_custody  # #268 PR-A: the import's private files follow the same rule
         if check_custody:
             dl.verify_private_state(self.root)
         self._lock = dl._OwnerLock(self.root / "member_sync.lock")
@@ -1903,6 +1987,11 @@ class SyncEngine:
         # #155 BF2a (design 2.8): members whose uncertain create was settled
         # as "not made" in this run or call: eligible again only next time.
         self._settled_keys: set[str] = set()
+        # #268 PR-A, per backfill-members call: the held members (key ->
+        # (MemberNo, code), for the private held file only) and each member's
+        # outcome counted by member type.
+        self._bf2_held: dict[str, tuple[str, str]] = {}
+        self._bf2_types: dict[str, dict[str, int]] = {}
 
     def _today_sgt(self) -> str:
         return self.ledger.now().astimezone(SGT).strftime("%Y-%m-%d")
@@ -2545,11 +2634,21 @@ class SyncEngine:
             raise dl.DirectLocalError("shopify_create_disabled")
         if isinstance(max_creates, bool) or not isinstance(max_creates, int) or not 1 <= max_creates <= self.config.backfill_members_call_cap:
             raise dl.DirectLocalError("backfill_members_max_invalid")
+        if apply and self.config.autocount_book == LIVE_BOOK and self.config.import_refused_email_domains is None:
+            # #268 PR-A (H5): the live import never runs without the shop's
+            # own domains stated ([] is a statement).
+            raise dl.DirectLocalError("import_refused_email_domains_unset")
+        started = self.ledger.now()
+        # #268 PR-A (I2): every call has an id (an applied call's is its run
+        # id); its held members (full MemberNo + code) go to a private file in
+        # the state root (``ImportReport``), never to the output or the ledger.
+        call_id = f"{BF2_RUN_PREFIX if apply else BF2_DRY_CALL_PREFIX}{uuid.uuid4().hex}"
+        self._bf2_held, self._bf2_types = {}, {}
         if not apply:
-            return self._bf2_call(apply=False, max_creates=max_creates, claims=claims)
-        run_id = f"{BF2_RUN_PREFIX}{uuid.uuid4().hex}"
+            result = self._bf2_call(apply=False, max_creates=max_creates, claims=claims)
+            return {**result, "call_id": call_id, "held_file": self._write_held(call_id, "dry_run", started)}
         with self.ledger.tx() as conn:
-            conn.execute("INSERT INTO runs(run_id, started_at) VALUES (?, ?)", (run_id, dl.ts(self.ledger.now())))
+            conn.execute("INSERT INTO runs(run_id, started_at) VALUES (?, ?)", (call_id, dl.ts(started)))
         result = None
         try:
             result = self._bf2_call(apply=True, max_creates=max_creates, claims=claims)
@@ -2561,8 +2660,21 @@ class SyncEngine:
             stored = {"kind": BF2_RUN_KIND, "counts": dict(sorted(self.summary.counts.items())), "alerts": [], "refs": self.summary.refs,
                       "stopped": result["stopped"] if result is not None else BF2_CALL_INTERRUPTED}
             with self.ledger.tx() as conn:
-                conn.execute("UPDATE runs SET finished_at = ?, summary = ? WHERE run_id = ?", (dl.ts(self.ledger.now()), json.dumps(stored, sort_keys=True), run_id))
-        return result
+                conn.execute("UPDATE runs SET finished_at = ?, summary = ? WHERE run_id = ?", (dl.ts(self.ledger.now()), json.dumps(stored, sort_keys=True), call_id))
+            held_file = self._write_held(call_id, "apply", started)
+        return {**result, "call_id": call_id, "held_file": held_file}
+
+    def _write_held(self, call_id: str, mode: str, started: datetime) -> str:
+        """#268 PR-A (I2): ``written``, or ``unwritten`` when the private file
+        could not be made (the report then names the call as missing; the
+        ledger, and so the undo list, is complete either way)."""
+
+        try:
+            ImportReport(self.ledger.root, check_custody=self.ledger.check_custody).write_held(
+                call_id=call_id, mode=mode, started=started, finished=self.ledger.now(), held=self._bf2_held.values())
+        except (dl.DirectLocalError, OSError):
+            return "unwritten"
+        return "written"
 
     def _bf2_call(self, *, apply: bool, max_creates: int, claims: "ClaimLinks | None") -> dict[str, Any]:
         """The body of one ``backfill_members`` call (checks done, the run
@@ -2579,6 +2691,7 @@ class SyncEngine:
         finished = False
         last: str | None = None
         population: dict[str, int] = {}
+        population_by_type: dict[str, dict[str, int]] = {}
         members = None
         if stopped is None:
             try:
@@ -2588,7 +2701,7 @@ class SyncEngine:
         if members is not None:
             index = Bf2Index(members)
             if floor is None:
-                population = self._bf2_population(index, claims)
+                population, population_by_type = self._bf2_population(index, claims)
             lookups = creates = 0
             claimed_gids: set[str] = set()
             finished = True
@@ -2633,6 +2746,10 @@ class SyncEngine:
             "max_creates": max_creates, "writes": self.summary.writes,
             "member_core_ledger": "read" if claims is not None else "not_configured",
             "population": dict(sorted(population.items())), "counts": dict(sorted(self.summary.counts.items())), "refs": self.summary.refs,
+            # #268 PR-A (I1f): the same split by member type (a configured
+            # type by name, any other "other"); each adds up to its total.
+            "population_by_type": {kind: dict(sorted(part.items())) for kind, part in sorted(population_by_type.items())},
+            "counts_by_type": {kind: dict(sorted(part.items())) for kind, part in sorted(self._bf2_types.items())},
         }
         return result
 
@@ -2667,6 +2784,11 @@ class SyncEngine:
         if self.ledger.open_write_for_member(member.member_no) is not None:
             return "bf2_member_held_by_open_write"  # A3: never re-sent
         scope = member_scope_code(member, self.config.shopify_create_member_types, self._today_sgt())
+        if scope in (None, "bf2_out_of_scope_expired") and member_expiry_unreadable(member):
+            # #268 PR-A H7: an in-scope, active MEMBER whose expiry is blank,
+            # unparseable or before 2020 (the scope rule counts the last two
+            # as expired): held for staff, never counted away.
+            return "bf2_member_expiry_unreadable"
         if scope is not None:
             return scope  # A4
         digits = _ac2_phone(member)
@@ -2681,6 +2803,10 @@ class SyncEngine:
             return "bf2_phone_shared_in_ac2"  # A7
         if shopify_name_issue(member.name):
             return "bf2_no_name"  # A9
+        if email_placeholder(member.email_address, self.config.import_refused_email_domains):
+            return "bf2_email_placeholder"  # #268 PR-A H5: never linked or created on it
+        if name_placeholder(member.name):
+            return "bf2_name_placeholder"  # #268 PR-A H6
         if self._rejected_create_class(member) is not None:
             # BF2b (G2 LATER 3): Shopify refused a create for exactly these
             # details; held until staff change the email, phone or name.
@@ -2701,21 +2827,39 @@ class SyncEngine:
             "ORDER BY created_at DESC LIMIT 1", (member_no_key(member.member_no), digest)).fetchone()
         return None if row is None else (row["code"] or "shopify_user_errors_other")
 
-    def _bf2_population(self, index: "Bf2Index", claims: "ClaimLinks | None") -> dict[str, int]:
+    def _bf2_population(self, index: "Bf2Index", claims: "ClaimLinks | None") -> tuple[dict[str, int], dict[str, dict[str, int]]]:
         """Every member scanned, by its class before any read (the first
-        call of a pass); the classes add up to ``scanned``."""
+        call of a pass); the classes add up to ``scanned``. #268 PR-A: and
+        the same per member type."""
 
         population: dict[str, int] = {"scanned": len(index.ordered)}
+        by_type: dict[str, dict[str, int]] = {}
         for member in index.ordered:
             code = self._bf2_precheck(member, index, claims) or "bf2_needs_lookup"
             population[code] = population.get(code, 0) + 1
-        return population
+            part = by_type.setdefault(self._bf2_type_label(member), {})
+            for key in ("scanned", code):
+                part[key] = part.get(key, 0) + 1
+        return population, by_type
+
+    def _bf2_type_label(self, member: Ac2Member) -> str:
+        """#268 PR-A (I1f): the member's type when it is a configured type, else ``other``."""
+
+        kind = member.member_type.strip() if isinstance(member.member_type, str) else None
+        return kind if kind in self.config.shopify_create_member_types else "other"
 
     def _bf2_count(self, code: str, member: Ac2Member, action: str | None = None) -> None:
+        """One member's outcome in this call (called once per decided member)."""
+
+        part = self._bf2_types.setdefault(self._bf2_type_label(member), {})
+        part[code] = part.get(code, 0) + 1
         if code in BF2_COUNT_ONLY:
             self.summary.count(code)
-        else:
-            self.summary.count(code, self.ledger.ref("m", member_no_key(member.member_no)), action or "hold", member_no=member.member_no)
+            return
+        self.summary.count(code, self.ledger.ref("m", member_no_key(member.member_no)), action or "hold", member_no=member.member_no)
+        if action is None:
+            # #268 PR-A (I2): a held member for the private held file only.
+            self._bf2_held[member_no_key(member.member_no)] = (member.member_no, code)
 
     def _bf2_one(self, member: Ac2Member, claims: "ClaimLinks | None", claimed_gids: set[str], *, apply: bool, creates: int, max_creates: int) -> str:
         """``done``, ``created``, or the code that stops the call (the cursor
@@ -2766,6 +2910,14 @@ class SyncEngine:
         outcome = self._create_in_shopify(member, digits, email, key, ref, backfill=True)
         if outcome == "created":
             self._bf2_count("bf2_created", member, "create")
+            issue = self._bf2_consent_issue(self.ledger.link_for_member(member.member_no)["customer_gid"], phone_sent=digits is not None)
+            if issue is not None:
+                # #268 PR-A C1: the customer exists and is linked (it is on the
+                # undo list); the call stops for an operator, and so does the
+                # next daily summary.
+                self.summary.count(issue)
+                self.summary.count("bf2_created_consent_unexpected", ref, "create", member_no=member.member_no)
+                return "bf2_created_consent_unexpected"
             return "created"
         if outcome == "rejected":
             self._bf2_count("bf2_create_rejected", member)
@@ -2777,6 +2929,24 @@ class SyncEngine:
             return "backfill_max_reached"
         self._bf2_count("bf2_no_name", member)  # "invalid": nothing sent (the prechecks make this unreachable)
         return "done"
+
+    def _bf2_consent_issue(self, gid: str, *, phone_sent: bool) -> str | None:
+        """#268 PR-A C1 (design 2.2): one read of the new customer's email
+        and SMS marketing state, made only after its create is DONE. None
+        when both are ``NOT_SUBSCRIBED`` (SMS: or absent when no phone was
+        sent); else the class: read failed, email or SMS state unexpected."""
+
+        try:
+            states = self.shopify.consent_states(gid)
+        except dl.DirectLocalError:
+            return "bf2_consent_read_failed"
+        if not isinstance(states, dict):
+            return "bf2_consent_read_failed"  # no such customer
+        if states.get("email") != IMPORT_CONSENT_STATE:
+            return "bf2_consent_email_unexpected"
+        if states.get("sms") != IMPORT_CONSENT_STATE and (phone_sent or states.get("sms") is not None):
+            return "bf2_consent_sms_unexpected"
+        return None
 
     def _recover_crashed_intents(self) -> None:
         """An INTENT left by a crashed run may or may not have been written:
@@ -3762,9 +3932,16 @@ FORMS_QUERY = """query XbMemberSyncFormsWatch($first: Int!, $after: String, $sea
       metafields(namespace: "xb_form", first: 10) { nodes { key value } } } }
   }
 }"""
+# #268 PR-A C1 (design 2.2; shopify.dev Admin GraphQL: CustomerEmailAddress
+# and CustomerPhoneNumber ``marketingState``): the import's read-back of a
+# customer it just created (read_customers). Never a write.
+CONSENT_QUERY = """query XbMemberSyncMarketingStates($id: ID!) {
+  customer(id: $id) { id defaultEmailAddress { marketingState } defaultPhoneNumber { marketingState } }
+}"""
 FORMS_CURSOR_MAX = 1024
 FORMS_SEARCH_RE = re.compile(r"^tag:'xb-form-signup' AND updated_at:>='[0-9]{4}-[0-9]{2}-[0-9]{2}'$")
-SYNC_READ_QUERIES = frozenset({direct.SESSION_QUERY, REGISTRATIONS_QUERY, CUSTOMER_QUERY, PHONE_LOOKUP_QUERY, EMAIL_LOOKUP_QUERY, FORMS_QUERY})
+SYNC_READ_QUERIES = frozenset({direct.SESSION_QUERY, REGISTRATIONS_QUERY, CUSTOMER_QUERY, PHONE_LOOKUP_QUERY, EMAIL_LOOKUP_QUERY, FORMS_QUERY,
+                               CONSENT_QUERY})
 
 
 def forms_search(day: str) -> str:
@@ -3931,6 +4108,29 @@ class SyncShopifyClient(direct.ShopifyDirectClient):
             return None
         found = _customer_from_node({**node, "tags": []})
         return found if email_key(found.email) == wanted else None
+
+    def consent_states(self, gid: str) -> dict[str, str | None] | None:
+        """#268 PR-A C1: ``{"email": state, "sms": state}`` of one customer
+        (a missing address or an unreadable state is None), or None when
+        Shopify answers no customer. Any error, or an answer for another
+        customer, is a read failure (raised)."""
+
+        if not isinstance(gid, str) or not dl.GID_RE.fullmatch(gid):
+            raise dl.DirectLocalError("consent_read_input_invalid")
+        data = self.execute(CONSENT_QUERY, {"id": gid})
+        if "customer" not in data:
+            raise direct.ShopifyDirectError("shopify_response_shape_invalid")
+        node = data["customer"]
+        if node is None:
+            return None
+        if not isinstance(node, dict) or node.get("id") != gid:
+            raise direct.ShopifyDirectError("shopify_response_shape_invalid")
+
+        def state(part: Any) -> str | None:
+            value = part.get("marketingState") if isinstance(part, dict) else None
+            return value if isinstance(value, str) else None
+
+        return {"email": state(node.get("defaultEmailAddress")), "sms": state(node.get("defaultPhoneNumber"))}
 
     def create_customer(self, customer_input: Mapping[str, Any]) -> str:
         if not self.create_enabled:
@@ -4432,7 +4632,7 @@ def _nearest_rank(ordered: list[int], percent: int) -> int | None:
     return ordered[max(-(-len(ordered) * percent // 100), 1) - 1]
 
 
-BF2_DIGEST_CODES = ("shopify_customer_created", "shopify_create_uncertain", "shopify_create_rejected")
+BF2_DIGEST_CODES = ("shopify_customer_created", "shopify_create_uncertain", "shopify_create_rejected", "bf2_created_consent_unexpected")
 
 
 def _digest_backfill_members(conn: sqlite3.Connection, runs: list, *, since: str, now: datetime, per_hour: Mapping[str, int],
@@ -4506,6 +4706,8 @@ def _digest_backfill_members(conn: sqlite3.Connection, runs: list, *, since: str
         "calls": len(spans), "creates": sum(max(n, m) for n, m in zip(stored_creates, landed)), "unfinished": unfinished,
         "uncertain": outcomes["shopify_create_uncertain"],
         "rejected": outcomes["shopify_create_rejected"], "writes": sum(per_call), "writes_per_call_max": max(per_call),
+        # #268 PR-A C1: creates whose consent read-back was not NOT_SUBSCRIBED (a summary stop).
+        "consent_unexpected": outcomes["bf2_created_consent_unexpected"],
         "writes_per_hour_max": max(backfill_hour.values(), default=0),
         "live_writes_per_hour_max": max((n - backfill_hour.get(hour, 0) for hour, n in per_hour.items()), default=0),
     }
@@ -4657,10 +4859,244 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: SyncConfig) 
         conn.close()
 
 
+# --------------------------------------------------------------------------
+# #268 AC member import, PR-A (design 2.4 and 4, I2): the private undo and
+# held report
+# --------------------------------------------------------------------------
+
+IMPORT_REPORT_DIR = "import_reports"
+IMPORT_HELD_SCHEMA = "xb.directlocal.member_import.held.v1"
+IMPORT_REPORT_SCHEMA = "xb.directlocal.member_import.report.v1"
+IMPORT_REPORT_MAX_SPAN = timedelta(days=31)
+IMPORT_HELD_MAX = 20_000  # more than the whole member book; a longer file is unreadable
+_IMPORT_CALL_ID_RE = re.compile(r"^bf2(?:dry)?-[0-9a-f]{32}$")
+_IMPORT_REPORT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,94}\.json$")
+_WINDOWS_DEVICE_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{n}" for n in range(10)), *(f"LPT{n}" for n in range(10))})
+
+
+class ImportReport:
+    """Owner of the import's private files, all in ``<state root>/import_reports``
+    (the state root is private: user, SYSTEM and Administrators only, checked
+    before every write unless ``check_custody`` is off in tests). Each
+    ``backfill-members`` call writes one held file (``<call id>.held.json``:
+    full MemberNo + hold code); ``backfill-members-report`` writes one report
+    file. Files are created new, never overwritten, and never printed."""
+
+    def __init__(self, root: Path, *, check_custody: bool = True):
+        self.root = Path(root)
+        self.check_custody = check_custody
+
+    def __repr__(self) -> str:
+        return "ImportReport()"
+
+    def _folder(self) -> Path:
+        if self.check_custody:
+            dl.verify_private_state(self.root)
+        folder = self.root / IMPORT_REPORT_DIR
+        folder.mkdir(exist_ok=True)
+        if folder.is_symlink() or not folder.is_dir() or folder.resolve().parent != self.root.resolve():
+            raise dl.DirectLocalError("import_report_path_refused")
+        return folder
+
+    @staticmethod
+    def _write_new(path: Path, value: Mapping[str, Any]) -> None:
+        try:
+            with open(path, "x", encoding="utf-8") as handle:
+                handle.write(json.dumps(value, sort_keys=True, indent=1) + "\n")
+        except FileExistsError:
+            raise dl.DirectLocalError("import_report_exists") from None
+
+    def write_held(self, *, call_id: str, mode: str, started: datetime, finished: datetime, held: Iterable[tuple[str, str]]) -> None:
+        if not _IMPORT_CALL_ID_RE.fullmatch(call_id) or mode not in ("apply", "dry_run"):
+            raise dl.DirectLocalError("import_report_call_invalid")
+        rows = sorted(({"member_no": no, "code": code} for no, code in held), key=lambda row: (member_no_key(row["member_no"]), row["member_no"]))
+        self._write_new(self._folder() / f"{call_id}.held.json", {
+            "schema": IMPORT_HELD_SCHEMA, "call_id": call_id, "mode": mode, "started_at": dl.ts(started), "finished_at": dl.ts(finished), "held": rows})
+
+    def held(self, call_id: str) -> dict[str, Any] | None:
+        """The call's held file, or None when it is missing or unreadable."""
+
+        path = self.root / IMPORT_REPORT_DIR / f"{call_id}.held.json"
+        try:
+            value = json.loads(path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            return None
+        if not isinstance(value, dict):
+            return None
+        rows = value.get("held")
+        if (value.get("schema") != IMPORT_HELD_SCHEMA or value.get("call_id") != call_id or value.get("mode") not in ("apply", "dry_run")
+                or not isinstance(rows, list) or len(rows) > IMPORT_HELD_MAX or not isinstance(value.get("started_at"), str)
+                or dl.parse_created_at(value.get("started_at")) is None
+                or any(not isinstance(r, dict) or set(r) != {"member_no", "code"} or not isinstance(r["member_no"], str)
+                       or not isinstance(r["code"], str) or not _DIGEST_CODE_RE.fullmatch(r["code"]) for r in rows)):
+            return None
+        return value
+
+    def dry_calls(self, since: datetime, until: datetime) -> list[str]:
+        """Dry-run call ids whose held file says they started in the period."""
+
+        folder = self.root / IMPORT_REPORT_DIR
+        found = []
+        for path in sorted(folder.glob(f"{BF2_DRY_CALL_PREFIX}*.held.json")) if folder.is_dir() else ():
+            call_id = path.name[: -len(".held.json")]
+            value = self.held(call_id) if _IMPORT_CALL_ID_RE.fullmatch(call_id) else None
+            started = dl.parse_created_at(value["started_at"]) if value else None
+            if started is not None and since <= started <= until:
+                found.append(call_id)
+        return found
+
+    def report_path(self, out: str | None, default: str) -> Path:
+        """The report's path: a plain file name inside the report folder; a
+        path, another folder, stdout (``-``), a device name or an existing
+        file is refused."""
+
+        if out == "-":
+            raise dl.DirectLocalError("import_report_stdout_refused")
+        name = default if out is None else out
+        if not isinstance(name, str) or not _IMPORT_REPORT_NAME_RE.fullmatch(name) or name.split(".")[0].upper() in _WINDOWS_DEVICE_NAMES:
+            raise dl.DirectLocalError("import_report_path_refused")
+        folder = self._folder()
+        path = folder / name
+        if path.resolve().parent != folder.resolve():
+            raise dl.DirectLocalError("import_report_path_refused")
+        if path.exists():
+            raise dl.DirectLocalError("import_report_exists")
+        return path
+
+    def write_report(self, path: Path, value: Mapping[str, Any]) -> None:
+        self._write_new(path, value)
+
+
+def _import_selector(run: str | None, since: datetime | None, until: datetime | None) -> None:
+    if run is not None:
+        if since is not None or until is not None or not isinstance(run, str) or not _IMPORT_CALL_ID_RE.fullmatch(run):
+            raise dl.DirectLocalError("import_report_selector_invalid")
+        return
+    if since is None or until is None or not since < until or until - since > IMPORT_REPORT_MAX_SPAN:
+        raise dl.DirectLocalError("import_report_selector_invalid")
+
+
+# One applied call's creates: Shopify customers whose create INTENT was
+# written in the call's span (DONE, or UNCERTAIN later found: RESOLVED
+# uncertain_write_found), joined to their link on BOTH the customer and the
+# MemberNo. Never by the link's own time (a link the call did not create
+# could fall inside its span).
+_IMPORT_UNDO_SQL = (
+    "SELECT l.customer_gid, l.member_no, l.member_no_key, l.code AS link_code, w.created_at FROM writes w "
+    "JOIN links l ON l.customer_gid = w.customer_gid AND l.member_no_key = w.member_no_key "
+    "WHERE w.direction = 'ac2_to_shopify' AND l.origin = 'created_in_shopify' "
+    "AND ((w.state = 'DONE' AND w.code = 'created' AND l.code = 'bf2_created') "
+    "OR (w.state = 'RESOLVED' AND w.code = 'uncertain_write_found' AND l.code = 'uncertain_write_found')) "
+    "AND w.created_at >= ? AND w.created_at <= ? ORDER BY w.created_at, l.member_no_key"
+)
+
+
+def backfill_members_report(root: Path, config: SyncConfig, *, now: datetime, run: str | None = None, since: datetime | None = None,
+                            until: datetime | None = None, out: str | None = None, check_custody: bool = True) -> dict[str, Any]:
+    """#268 PR-A (I2, design 2.4 and 4 U2): for one ``backfill-members`` call
+    (``run``: its call id) or a sitting (``since``/``until``, at most 31
+    days), write one private file in the state root with the undo list
+    (customer GID + MemberNo of every customer the calls created) and the
+    held list (MemberNo + code from each call's held file). Reads the ledger
+    read-only (no lock, no write) and makes no Shopify or AutoCount call.
+    Returns the screen view: counts, codes, keyed refs and masked MemberNos
+    only. A call with no readable held file is named, never skipped."""
+
+    _import_selector(run, since, until)
+    store = ImportReport(root, check_custody=check_custody)
+    stamp = now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    label = run if run is not None else f"{since.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}-{until.astimezone(timezone.utc):%Y%m%dT%H%M%SZ}"
+    path = store.report_path(out, f"{label}-report-{stamp}.json")
+    ledger_path = Path(root) / LEDGER_FILE
+    if not ledger_path.is_file():
+        raise dl.DirectLocalError("sync_ledger_missing")
+    try:
+        conn = sqlite3.connect(ledger_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        raise dl.DirectLocalError("sync_ledger_unreadable") from None
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        if conn.execute("PRAGMA user_version").fetchone()[0] not in (2, SCHEMA_VERSION):
+            raise dl.DirectLocalError("sync_ledger_schema_unsupported")
+        meta = conn.execute("SELECT autocount_book, store_gid, shop_domain, ref_key FROM meta WHERE id = 1").fetchone()
+        if meta is None:
+            raise dl.DirectLocalError("sync_ledger_not_initialised")
+        check_binding(meta, config)
+        runs = conn.execute("SELECT run_id, started_at, finished_at FROM runs ORDER BY started_at, run_id").fetchall()
+        starts = [dl.parse_created_at(row["started_at"]) for row in runs]
+        spans: dict[str, tuple[str, str]] = {}
+        for index, row in enumerate(runs):
+            if not str(row["run_id"]).startswith(BF2_RUN_PREFIX) or starts[index] is None:
+                continue
+            if run is None and not since <= starts[index] <= until:
+                continue
+            # A call that stored no end ends where the next run starts (runs share the lock), or now.
+            later = [s for s in starts[index + 1:] if s is not None and s > starts[index]]
+            end = row["finished_at"] or dl.ts(later[0] if later else now)
+            spans[row["run_id"]] = (row["started_at"], end)
+        if run is not None:
+            calls = [run]
+            if run.startswith(BF2_RUN_PREFIX) and run not in spans:
+                raise dl.DirectLocalError("import_report_run_unknown")
+            if run.startswith(BF2_DRY_CALL_PREFIX) and store.held(run) is None:
+                raise dl.DirectLocalError("import_report_run_unknown")  # a dry call leaves no other record
+        else:
+            calls = sorted(spans, key=lambda call: spans[call]) + store.dry_calls(since, until)
+        undo: dict[str, dict[str, str]] = {}
+        for call in calls:
+            if call not in spans:
+                continue
+            for row in conn.execute(_IMPORT_UNDO_SQL, spans[call]):
+                undo[row["customer_gid"]] = {"call_id": call, "customer_gid": row["customer_gid"], "member_no": row["member_no"],
+                                             "link_code": row["link_code"], "write_created_at": row["created_at"]}
+        ref_key = meta["ref_key"]
+    except sqlite3.Error:
+        raise dl.DirectLocalError("sync_ledger_unreadable") from None
+    finally:
+        conn.close()
+    held: dict[str, dict[str, str]] = {}
+    missing = []
+    for call in calls:  # oldest first: a later call's code for a member wins
+        value = store.held(call)
+        if value is None:
+            missing.append(call)
+            continue
+        for row in value["held"]:
+            held[member_no_key(row["member_no"])] = {"member_no": row["member_no"], "code": row["code"], "call_id": call, "mode": value["mode"]}
+    undo_rows = sorted(undo.values(), key=lambda row: (row["write_created_at"], member_no_key(row["member_no"])))
+    held_rows = sorted(held.values(), key=lambda row: (member_no_key(row["member_no"]), row["member_no"]))
+    store.write_report(path, {
+        "schema": IMPORT_REPORT_SCHEMA, "generated_at": dl.ts(now), "selector": {"run": run, "since": dl.ts(since) if since else None,
+                                                                                 "until": dl.ts(until) if until else None},
+        "calls": calls, "held_files_missing": missing, "undo": undo_rows, "held": held_rows,
+    })
+    held_by_code: dict[str, int] = {}
+    for row in held_rows:
+        held_by_code[row["code"]] = held_by_code.get(row["code"], 0) + 1
+    return {
+        "status": "ok", "report": path.name, "calls": len(calls), "undo_count": len(undo_rows), "held_count": len(held_rows),
+        "held_by_code": dict(sorted(held_by_code.items())), "held_files_missing": len(missing),
+        "undo_refs": [{"ref": _keyed_ref(ref_key, "m", member_no_key(row["member_no"])), "member_no_masked": mask_last3(row["member_no"])}
+                      for row in undo_rows],
+    }
+
+
+def _report_time(value: str | None) -> datetime | None:
+    """A ``--since`` / ``--until`` value: ``YYYY-MM-DDTHH:MM:SSZ`` (UTC) only."""
+
+    if value is None:
+        return None
+    parsed = dl.parse_created_at(value) if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value) else None
+    if parsed is None:
+        raise dl.DirectLocalError("import_report_selector_invalid")
+    return parsed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="#155 phase 1 two-way member create sync")
     parser.add_argument("command", choices=("check-config", "init", "run", "status", "check-credential", "initial-link", "digest", "probe",
-                                            "backfill-registrations", "coverage", "backfill-members"))
+                                            "backfill-registrations", "coverage", "backfill-members", "backfill-members-report"))
     parser.add_argument("--config", required=True)
     parser.add_argument("--apply", action="store_true", help="initial-link (needs initial_link_enabled), backfill-registrations (needs "
                         "backfill_registrations_enabled) or backfill-members (needs backfill_members_enabled and "
@@ -4669,6 +5105,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hours", type=int, default=24, help="digest only: the last N hours of runs (1-720)")
     parser.add_argument("--max", type=int, default=1, dest="max_creates",
                         help="backfill-registrations / backfill-members only: members or customers created in this call (1 to max_writes_per_run)")
+    # #268 PR-A (I2): backfill-members-report only.
+    parser.add_argument("--run", help="backfill-members-report: one call's id (bf2-... or bf2dry-..., printed by backfill-members)")
+    parser.add_argument("--since", help="backfill-members-report: a sitting's start, YYYY-MM-DDTHH:MM:SSZ (with --until; at most 31 days)")
+    parser.add_argument("--until", help="backfill-members-report: a sitting's end, YYYY-MM-DDTHH:MM:SSZ")
+    parser.add_argument("--out", help="backfill-members-report: the report's file name inside the state root's import_reports folder (never a path or stdout)")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
@@ -4699,6 +5140,14 @@ def main(argv: list[str] | None = None) -> int:
             result = probe.run_probe(config, root, environ=os.environ)
             _emit(result)
             return 3 if result["decision"] == "wake_failed" else 0  # 3: an operator must look
+        if args.command == "backfill-members-report":
+            # #268 PR-A (I2): the ledger read-only (no lock, no write), no
+            # login; one private file in the state root; counts on screen.
+            root = dl.validate_state_root(config.state_root)
+            dl.verify_private_state(root)
+            _emit(backfill_members_report(root, config, now=dl.utc_now(), run=args.run, since=_report_time(args.since),
+                                          until=_report_time(args.until), out=args.out))
+            return 0
         if args.command == "initial-link" and args.apply and not config.initial_link_enabled:
             raise dl.DirectLocalError("initial_link_disabled")  # before any login or read
         if args.command == "coverage":
@@ -4723,6 +5172,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise dl.DirectLocalError("shopify_create_disabled")
             if not 1 <= args.max_creates <= config.backfill_members_call_cap:
                 raise dl.DirectLocalError("backfill_members_max_invalid")
+            if args.apply and config.autocount_book == LIVE_BOOK and config.import_refused_email_domains is None:
+                raise dl.DirectLocalError("import_refused_email_domains_unset")  # #268 PR-A (H5)
         root = _state_root(config)
         ledger = SyncLedger(root)
         try:
