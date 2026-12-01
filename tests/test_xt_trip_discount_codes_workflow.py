@@ -615,9 +615,13 @@ class XtCheckRowsTests(XtBase):
         self.assertEqual((other["code"], other["legacy"], other["variables"]["withLegacy"]), ("XT-INV000123-12", "", False))
         (bad,) = out["decided"]
         self.assertEqual((bad["status"], bad["message"]), ("CHECK_ROW", "Check: Participant no. on booking."))
-        # The consultant's own formula: no suffix when the invoice is on one row only.
-        (single,) = self.check(sheet(row(pax="7"), header=PAX_HEADERS), run)["lookups"]
+        # No suffix only when the invoice is on one row and that row is participant 1 (owner, 1 Dec 2026): a lone
+        # row with another number keeps its -NN, so it never takes the plain name of a deleted participant 1.
+        (single,) = self.check(sheet(row(pax="1"), header=PAX_HEADERS), run)["lookups"]
         self.assertEqual((single["code"], single["legacy"], single["variables"]["withLegacy"]), ("XT-INV000123", "", False))
+        (single,) = self.check(sheet(row(pax="7"), header=PAX_HEADERS), run)["lookups"]
+        self.assertEqual((single["code"], single["legacy"], single["variables"]["withLegacy"]),
+                         ("XT-INV000123-07", "", False))
         pair = self.check(sheet(row(pax=7), row(pax=1, email="b@example.com", ready=False), header=PAX_HEADERS), run)
         self.assertEqual([l["code"] for l in pair["lookups"]], ["XT-INV000123-07"])
         twins = self.check(sheet(row(pax=2), row(pax=2, email="b@example.com"), header=PAX_HEADERS), run)
@@ -1092,10 +1096,11 @@ class XtLayoutTests(XtBase):
         self.assertEqual(trail["final"]["problems"], [])
 
     def test_a_made_code_stays_when_the_participant_numbers_change(self):
-        # Controller guard (1 Dec 2026): the participant no. is a running count, so a deleted or re-sorted row can
-        # change the name a row would get now. A DONE or ADOPTED row keeps its status, code and customer: only its
-        # Message says so, and Shopify is never asked. A row still to do whose name is already on a made row is
-        # CHECK_ROW, so no second code is made or moved.
+        # Controller guard (1 Dec 2026): a participant no. or invoice changed by hand can change the name a row
+        # would get now. A DONE or ADOPTED row keeps its status, code and customer: only its Message says so, and
+        # Shopify is never asked. A row still to do whose name is already on a made row is CHECK_ROW, so no second
+        # code is made or moved. The sheet stamps each participant no. once, so the Messages say that sorting and
+        # deleting rows are safe (owner, 1 Dec 2026).
         run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
         rows = [row(invoice="INV-000400", email="lead@example.com", pax=1, status="DONE", code="XT-INV000400-02"),
                 row(invoice="INV-000400", email="mate@example.com", pax=2),
@@ -1108,11 +1113,13 @@ class XtLayoutTests(XtBase):
         by_row = {d["row"]: d for d in out["decided"]}
         self.assertEqual(sorted(by_row), [2, 3], "a plain single-row code and an adopted old plain name are fine")
         self.assertEqual((by_row[2]["status"], by_row[2]["note_only"], by_row[2]["message"]),
-                         ("DONE", True, "Code XT-INV000400-02 stays. Row order or Participant no. on booking changed after "
-                                        "it was made; don't re-sort or delete rows. Tell XB if the code is on the wrong row."))
+                         ("DONE", True, "Code XT-INV000400-02 stays. Participant no. on booking or Invoice no. (deposit) "
+                                        "changed after it was made. Sorting and deleting rows are safe; never change a "
+                                        "Row no. Tell XB if the code is on the wrong row."))
         self.assertEqual((by_row[3]["status"], by_row[3]["message"]),
                          ("CHECK_ROW", "Code XT-INV000400-02 is already on row 2. Check Invoice no. (deposit) and "
-                                       "Participant no. on booking; don't re-sort or delete rows."))
+                                       "Participant no. on booking. Sorting and deleting rows are safe; never change a "
+                                       "Row no. Tell XB if this stays."))
         trail = self.full_run(value, lambda l: self.fail("no Shopify call"), run=run)
         status_col, message_col = (chr(65 + PAX_HEADERS.index(h)) for h in ("Code status", "Message"))
         self.assertEqual([(d["range"], d["values"][0][0]) for d in trail["built"]["body"]["data"]], [
@@ -1132,6 +1139,66 @@ class XtLayoutTests(XtBase):
         # Without a participant column (ruling F1), a code adopted under another name of the same invoice is fine.
         f1 = self.check(sheet(row(status="ADOPTED", code="XT-INV000123-02")))
         self.assertEqual(f1["decided"], [])
+        # Ruling F1 still names codes by row order, so its texts still ask not to re-sort or delete rows.
+        f1 = self.check(sheet(row(status="DONE", code="XT-INV000999"), row(email="b@example.com", ready=False),
+                              row(email="c@example.com"),
+                              row(invoice="INV-000999", email="d@example.com", status="DONE", code="XT-INV000123-03")))
+        self.assertEqual([(d["row"], d["status"], d["message"]) for d in f1["decided"]], [
+            (4, "CHECK_ROW", "Code XT-INV000123-03 is already on row 5. Check Invoice no. (deposit); don't re-sort or "
+                             "delete rows."),
+            (2, "DONE", "Code XT-INV000999 stays. Row order or rows changed after it was made; don't re-sort or delete "
+                        "rows. Tell XB if the code is on the wrong row."),
+            (5, "DONE", "Code XT-INV000123-03 stays. Row order or rows changed after it was made; don't re-sort or "
+                        "delete rows. Tell XB if the code is on the wrong row.")])
+
+    def test_stamped_participant_numbers_with_gaps_keep_their_own_number(self):
+        # Owner, 1 Dec 2026: the sheet stamps each participant no. once and never reuses one, so after a delete an
+        # invoice can hold 2, 3 or 1, 2, 4, or one row that is not participant 1. Each row keeps -NN by its own number;
+        # only a lone participant 1 takes the plain name. A lone participant 2 must not take the plain name, which a
+        # deleted participant 1 may hold for another customer.
+        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        out = self.check(sheet(row(invoice="INV-000900", email="b@example.com", pax=2),
+                               row(invoice="INV-000900", email="c@example.com", pax=3),
+                               row(invoice="INV-000910", email="d@example.com", pax=2),
+                               row(invoice="INV-000920", email="e@example.com", pax=4),
+                               row(invoice="INV-000920", email="f@example.com", pax=1),
+                               row(invoice="INV-000930", email="g@example.com", pax=1), header=PAX_HEADERS), run)
+        self.assertEqual([(l["row"], l["code"], l["legacy"]) for l in out["lookups"]], [
+            (2, "XT-INV000900-02", ""), (3, "XT-INV000900-03", ""), (4, "XT-INV000910-02", ""),
+            (5, "XT-INV000920-04", ""), (6, "XT-INV000920-01", "XT-INV000920"), (7, "XT-INV000930", "")])
+        self.assertEqual(out["decided"], [])
+        # The lone participant 2 still asks for the plain name and -01 as other names of its invoice.
+        self.assertEqual(out["lookups"][2]["siblings"], ["XT-INV000910", "XT-INV000910-01", "XT-INV000910-03"])
+        # Made rows: a lone participant 2 already DONE as -02, and a lone participant 1 ADOPTED under the plain name,
+        # are final: no lookup, no note.
+        made = self.check(sheet(row(invoice="INV-000910", email="d@example.com", pax=2, status="DONE",
+                                    code="XT-INV000910-02"),
+                                row(invoice="INV-000323", email="lead@example.com", pax=1, status="ADOPTED",
+                                    code="XT-INV000323"),
+                                row(invoice="INV-000323", email="mate@example.com", pax=2, status="DONE",
+                                    code="XT-INV000323-02"), header=PAX_HEADERS), run)
+        self.assertEqual((made["lookups"], made["decided"]), ([], []))
+
+    def test_a_lone_participant_2_makes_its_own_code_beside_a_deleted_participant_1_code(self):
+        # The deleted participant 1 holds the plain code XT-INV000910 for another customer. The lone participant 2
+        # gets XT-INV000910-02 made for its own customer; the plain code is left alone (no CONFLICT, nothing moved).
+        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        codes = {"XT-INV000910": code_node(1, owners=(7301,), limit=3, ends="2027-11-03T15:59:59Z")}
+
+        def shopify(l):
+            data = answer(customer(7302, "d@example.com"), codes.get(l["code"]), codes.get(l["legacy"]),
+                          with_legacy=l["variables"]["withLegacy"])
+            for k, name in enumerate(l["siblings"]):
+                data["data"]["s%d" % (k + 1)] = codes.get(name)
+            return data
+        trail = self.full_run(sheet(row(invoice="INV-000910", email="d@example.com", pax=2), header=PAX_HEADERS),
+                              shopify, run=run)
+        self.assertEqual([(w["kind"], w["code"]) for w in trail["decide"]["writes"]], [("create", "XT-INV000910-02")])
+        cells = {d["range"]: d["values"][0][0] for d in trail["built"]["body"]["data"]}
+        status_col, code_col = (chr(65 + PAX_HEADERS.index(h)) for h in ("Code status", "Discount code"))
+        self.assertEqual((cells["'Travellers'!%s2" % status_col], cells["'Travellers'!%s2" % code_col]),
+                         ("DONE", "XT-INV000910-02"))
+        self.assertEqual(trail["final"]["problems"], [])
 
     def test_v3_a_failed_write_back_then_a_deleted_row_makes_no_second_code(self):
         # G2 review of a2204db (Medium): codes -01 (lead) and -02 (mate) were made, the sheet write-back failed, then
