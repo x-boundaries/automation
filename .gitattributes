@@ -1,2 +1,5 @@
 # The tracked pre-commit hook is a POSIX shell script; CRLF would break it on Windows checkouts.
 /.githooks/** text eol=lf
+
+# The Apps Script source is pasted into the sheet's editor (LF) and checked by sha256 there.
+/apps-script/** text eol=lf
