@@ -130,7 +130,8 @@ remain separate actions requiring their own authority.
 
 - Windows host with Python 3.14.x.
 - The `playwright` version pinned in `requirements.txt`, installed in the approved
-  runtime.
+  runtime. The live runtime may lag this pin until the owner approves a
+  re-provision, which runs both install commands in the project README.
 - Chromium provisioned separately with the official Playwright mechanism. The
   daily job does not install packages or browsers.
 - An external JSON config copied from `config/energygrid.example.json` and
