@@ -59,7 +59,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         line = "        run: " + self.CRYPTO_COMMAND
         self.assertEqual(text.count(self.CRYPTO_COMMAND), 1)
         self.assertEqual(job.count(line), 1)
-        self.assertLess(job.index("      - uses: actions/setup-python@v5"), job.index(line))
+        self.assertLess(job.index("      - uses: actions/setup-python@v7"), job.index(line))
         self.assertLess(job.index(line), job.index("python -m unittest discover -s member_gateway/tests"))
 
     def setUp(self):
@@ -69,7 +69,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         job = text.split("  full-offline-regression:", 1)[1]
         command_line = re.compile(r"(?m)^[ \t]*run:[ \t]*" + re.escape(self.TZDATA_COMMAND) + r"[ \t]*$")
         self.assertEqual(command_line.findall(job), ["        run: " + self.TZDATA_COMMAND])
-        setup_index = job.index("      - uses: actions/setup-python@v5")
+        setup_index = job.index("      - uses: actions/setup-python@v7")
         install_index = job.index("        run: " + self.TZDATA_COMMAND)
         suite_index = job.index("run: python tests/_run_ci_full_suite.py")
         self.assertLess(setup_index, install_index)
