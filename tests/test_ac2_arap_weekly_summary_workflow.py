@@ -49,7 +49,7 @@ RESPONSE_CODES = {
     "Respond Email Failed": 502,
 }
 MONDAY = datetime(2026, 11, 23, 9, 30, 5, tzinfo=base.SGT)
-SECRET_ENV = "XB_FAKE_ARAP_SUMMARY_SECRET"
+SUMMARY_ENV_VAR = "XB_FAKE_ARAP_SUMMARY_SECRET"
 
 HARNESS = r"""
 const fs = require('fs');
@@ -108,11 +108,11 @@ def exporter_event(data=None):
             "parties": {"online_shop_debtor_codes": ["DEBT-WEB"]},
             "tracker": {"enabled": True},
             "summary": {"enabled": True, "webhook_url": "https://n8n.example.com/webhook/fake",
-                        "secret_env_var": SECRET_ENV, "ar_overdue_min_amount": 200},
+                        "secret_env_var": SUMMARY_ENV_VAR, "ar_overdue_min_amount": 200},
         })
         source = base.FakeSource(sessions=[_dated(data or base.fixture_data())])
         with contextlib.redirect_stdout(io.StringIO()):
-            result = arap.run_once(settings, source=source, environ=dict(base.ENV, **{SECRET_ENV: "fake"}),
+            result = arap.run_once(settings, source=source, environ=dict(base.ENV, **{SUMMARY_ENV_VAR: "fake"}),
                                    clock=lambda: MONDAY, sleep=lambda _s: None, summary_transport=transport)
     assert result["summary_status"] == "sent", result
     return json.loads(calls[0].decode("ascii"))

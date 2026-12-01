@@ -465,7 +465,7 @@ log row means the sub-workflow call failed (for example it lacks `AC2-ARAP`: red
 
 ## Tracker and weekly summary
 
-Built offline (#321 tracking; owner, 1 Dec 2026: "we probably need to add in tracking and
+Built offline (owner, 1 Dec 2026: "we probably need to add in tracking and
 notifications feature as well. but of course they only work after cleanup, so maybe we need to
 leave notifications disabled first"). Code: `scripts/autocount_arap_tracking.py`, called by the
 hourly export. Tests: `tests/test_autocount_arap_tracking.py`. Both parts are **off by default**

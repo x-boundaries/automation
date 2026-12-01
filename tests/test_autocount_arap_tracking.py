@@ -26,11 +26,11 @@ import autocount_arap_tracking as tracking  # noqa: E402
 import test_autocount_arap_aging as base  # noqa: E402
 
 SGT = base.SGT
-SECRET_ENV = "XB_FAKE_ARAP_SUMMARY_SECRET"
+SUMMARY_ENV_VAR = "XB_FAKE_ARAP_SUMMARY_SECRET"
 FAKE_SECRET = "fake-summary-secret-not-real"
 SUMMARY_URL = "https://n8n.example.com/webhook/fake-summary-path"
 ALERT_URL = "https://n8n.example.com/webhook/fake-alert-path"
-ENV = dict(base.ENV, **{SECRET_ENV: FAKE_SECRET})
+ENV = dict(base.ENV, **{SUMMARY_ENV_VAR: FAKE_SECRET})
 OLD_FILES = {
     arap.AR_ITEMS_NAME, arap.AP_ITEMS_NAME, arap.AR_PARTIES_NAME, arap.AP_PARTIES_NAME, arap.FEED_NAME,
     arap.LATEST_MANIFEST_NAME, arap.LAST_RUN_STATUS_NAME,
@@ -86,7 +86,7 @@ class TrackingTestCase(base.TempDirTestCase):
     def settings(self, delivery=True, tracker=True, summary_on=False, **overrides):
         raw = {"tracker": {"enabled": tracker}}
         if summary_on:
-            raw["summary"] = {"enabled": True, "webhook_url": SUMMARY_URL, "secret_env_var": SECRET_ENV}
+            raw["summary"] = {"enabled": True, "webhook_url": SUMMARY_URL, "secret_env_var": SUMMARY_ENV_VAR}
         for key, value in overrides.items():
             if isinstance(value, dict) and isinstance(raw.get(key), dict):
                 raw[key].update(value)
@@ -354,7 +354,7 @@ class SummaryTests(TrackingTestCase):
 
     def test_never_sent_from_a_failed_run_or_without_the_secret(self):
         transport = Transport()
-        environ = {k: v for k, v in ENV.items() if k != SECRET_ENV}
+        environ = {k: v for k, v in ENV.items() if k != SUMMARY_ENV_VAR}
         self.assertEqual(self.run_summary(self.MON_0930, transport, environ=environ)["summary_status"],
                          "secret_unavailable")
         source = base.FakeSource(sessions=[base.FakeSession([base.fixture_data()], lock_timeout=True)] * 3)
@@ -379,7 +379,7 @@ class SummaryTests(TrackingTestCase):
         path.write_text(json.dumps({
             "source": {"server": base.FAKE_SERVER, "expected_database": base.FAKE_DB},
             "output": {"archive_root": str(self.archive)}, "tracker": {"enabled": True},
-            "summary": {"enabled": True, "webhook_url": SUMMARY_URL, "secret_env_var": SECRET_ENV},
+            "summary": {"enabled": True, "webhook_url": SUMMARY_URL, "secret_env_var": SUMMARY_ENV_VAR},
         }), encoding="utf-8")
         return path
 
