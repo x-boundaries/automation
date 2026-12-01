@@ -8773,6 +8773,23 @@ class FormsDigestTests(FormsTestCase):
 
 
 class FormsPrivacyTests(FormsTestCase):
+    def masked_text(self, value) -> str:
+        """The JSON text of ``value`` with this ledger's customer refs masked.
+
+        Customer refs (and the ``forms_seen:`` mark names, masked by the caller) are keyed digests under
+        the ledger's random key, so a fixed digit string such as the fake phone prefix "8000" turns up in
+        them by chance (it failed CI once). Only the exact refs this ledger makes for the test's
+        customers are masked, and no other long hex may be left, so a typed or customer value cannot
+        hide behind the mask and new random hex fails here every time instead of now and then."""
+
+        text = json.dumps(value)
+        for n in range(1, 100):
+            ref = self.ledger.ref("c", gid(n))
+            self.assertRegex(ref, rf"\Ac-[0-9a-f]{{{dl.MEMBER_REF_HEX}}}\Z")  # a digest alone, nothing else
+            text = text.replace(ref, "c-<ref>")
+        self.assertIsNone(re.search(r"[0-9a-f]{12,}", text), "unmasked hex: mask it here or keep it out of the output")
+        return text
+
     def test_no_typed_or_customer_value_in_any_output_stored_summary_mark_or_digest(self):
         self.shopify.add(customer(6, email=fe(2), tags=()))
         self.shopify.forms = [forms_customer(1, email=fe(1), tags=("xb-form-signup", "member-mg")), forms_customer(2),
@@ -8781,10 +8798,15 @@ class FormsPrivacyTests(FormsTestCase):
         result = self.run_sync(**FORMS_ON)
         stored = [row[0] for row in self.ledger.conn.execute("SELECT summary FROM runs")]
         marks = [[*row] for row in self.ledger.conn.execute("SELECT name, value FROM watermarks")]
+        seen = [row for row in marks if row[0].startswith(sync.FORMS_SEEN_PREFIX)]
+        self.assertEqual(len(seen), 6)
+        for row in seen:  # the name is the digest alone, nothing else
+            self.assertRegex(row[0], r"\Aforms_seen:[0-9a-f]{64}\Z")
+            row[0] = sync.FORMS_SEEN_PREFIX + "<digest>"
         digest = sync.ledger_digest(self.temp, hours=24, now=self.now, config=make_config(**FORMS_ON))
         for value in (result, stored, marks, digest):
-            self.assert_no_pii(value)
-            text = json.dumps(value)
+            text = self.masked_text(value)
+            self.assert_no_pii(text)
             for needle in ("gid://", "@", "Alpha", "Bravo", "March", "sub-000", "typed0", "8000"):
                 self.assertNotIn(needle, text)
         self.assertEqual(repr(forms_customer(1)), "FormsCustomer()")
