@@ -929,12 +929,6 @@
     {
       "file": "README.md",
       "rule": "github-link",
-      "fingerprint": "9f16278f7155027c0ebc68882de79499c9a052fd2556daab8e21f540ba595bdd",
-      "count": 1
-    },
-    {
-      "file": "README.md",
-      "rule": "github-link",
       "fingerprint": "b2b588ed019258f4cd5ce872bfea9601dcf7a5c1e32aabb10f6dbfa483a4c1cd",
       "count": 1
     },
@@ -1039,18 +1033,6 @@
       "rule": "number-reference",
       "fingerprint": "6a294dc23b154e9909a9736bd5dcdc0205245aad2e92ce055595c1781c8d0bfc",
       "count": 2
-    },
-    {
-      "file": "README.md",
-      "rule": "number-reference",
-      "fingerprint": "6d869be9ef145c8c74ab8d7349897d4e8201a152e58f8e6472abfc477bf671b5",
-      "count": 1
-    },
-    {
-      "file": "README.md",
-      "rule": "number-reference",
-      "fingerprint": "71a2eeff91657e9f8838fbc2b17a2e6d37b4c2c3183b045bd11962e88eb6a8a8",
-      "count": 1
     },
     {
       "file": "README.md",

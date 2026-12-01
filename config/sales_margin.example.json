@@ -1,0 +1,83 @@
+{
+  "notes": [
+    "Example settings for scripts/sales_margin_build.py. Every code here is fake; the real settings file lives on the AutoCount VM only.",
+    "Waits on D1 (read-only VM proof): the mg_store and jbm_store filters, the double_count_guard, and every pending_orders value. See docs/autocount2-automation/sales_margin_runbook.md."
+  ],
+  "platforms": {
+    "FAKE-DEBTOR-SHOPEE": "Shopee",
+    "FAKE-DEBTOR-LAZADA": "Lazada"
+  },
+  "fee_item_codes": ["ZF001", "ZF002", "ZF003", "ZF004", "ZF005"],
+  "fee_item_group": "FAKE-FEE-GROUP",
+  "discount_item_groups": ["FAKE-VOUCHER-GROUP"],
+  "views": [
+    {
+      "name": "marketplace",
+      "label": "Marketplace (Shopee and Lazada)",
+      "doc_types": ["IV", "CN"],
+      "debtor_codes": ["FAKE-DEBTOR-SHOPEE", "FAKE-DEBTOR-LAZADA"],
+      "allocate": true
+    },
+    {
+      "name": "shopify",
+      "label": "Shopify",
+      "doc_types": ["IV", "CN"],
+      "debtor_codes": ["FAKE-DEBTOR-SHOPIFY"]
+    },
+    {
+      "name": "mg_store",
+      "label": "MG store",
+      "doc_types": ["POS"],
+      "outlets": ["FAKE-OUTLET-MG"]
+    },
+    {
+      "name": "jbm_store",
+      "label": "JBM store",
+      "doc_types": ["IV", "CN", "CS"],
+      "locations": ["FAKE-LOC-JBM"]
+    },
+    {
+      "name": "other",
+      "label": "Other and wholesale",
+      "match": "rest"
+    },
+    {
+      "name": "marketplace_location",
+      "label": "Marketplace stock location",
+      "group": "overlay",
+      "locations": ["FAKE-LOC-MKT"]
+    }
+  ],
+  "double_count_guard": {
+    "views": ["mg_store"],
+    "primary_doc_type": "POS",
+    "secondary_doc_types": ["CS", "IV"]
+  },
+  "final_rules": {
+    "Shopee": {"rule": "date", "final_on_day_of_next_month": 10, "stable_days": 3},
+    "Lazada": {
+      "rule": "settlement",
+      "final_on_day_of_month_after_next": 5,
+      "resave_days": 35,
+      "accepted_exception_days": 45,
+      "stable_days": 3
+    }
+  },
+  "pending_orders": {
+    "platform": "Lazada",
+    "columns": {
+      "mp_order_id": "OrderNo",
+      "order_date": "OrderDate",
+      "status": "Status",
+      "posted_at": "PostedAt",
+      "error": "Remark",
+      "amount": "Amount"
+    },
+    "pending_error_prefix": "Lazada payment reconciliation data",
+    "posted_status_values": ["Posted"],
+    "amount_basis": null
+  },
+  "weekly_report_views": ["mg_store", "jbm_store", "shopify", "marketplace"],
+  "sales_feed": {"priority_locations": ["FAKE-LOC-MKT"]},
+  "top_n": 10
+}
