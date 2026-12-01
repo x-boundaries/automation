@@ -1148,7 +1148,7 @@ created, a link is permanent):
 | D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created` |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
-| C1 | After a create is DONE, one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3) and so does the next daily summary (`shopify_write`, shown as `backfill_members_consent_unexpected`) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
+| C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Which clone the daily summary reads" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
 
 A member with the decline marker found by B4 or C3 **is linked** (Controller
 Q1, 13 Nov 2026: the link writes nothing to Shopify; counted
@@ -1348,21 +1348,105 @@ read-only counts; O1 the app; V1 a pinned clone and the config copy
 `backfill-members-report --since/--until` for the hold list; W1 the summary's
 `backfill_members_window`; P0 the probe (as BF2 step 4, now also C1 passing);
 L1 `--apply --max 5`, one call, then the report and the owner's admin check;
-L2 the rest in sittings (after the second slice, the link void); L3 a last dry run,
-switches off, window removed, the app uninstalled, the hold list to staff.
+L2 the rest in sittings (only after R1 below, the readers' move and the
+readers-ready mark); L3 a last dry run, switches off, window removed, the app
+uninstalled, the hold list to staff.
 
 **Undo for a batch:** U0 the stop file `STOP-backfill-members`; U1
 `backfill_members_enabled` false in the copy; U2 `backfill-members-report`
 for the call or sitting (the undo list); U3 the owner deletes those customers
-in the Shopify admin (only while they have no orders); U4 (second slice) void their
-links so the members can be linked or created again later; U5 uninstall the
-app. Until the second slice, a deleted import customer's member stays "linked" in the
-ledger; their later online sign-up is held for staff.
+in the Shopify admin (only while they have no orders); U4 `void-import-link`
+for each deleted customer (below), so the member can be linked or created
+again later; U5 uninstall the app. Before R1 (no readers-ready mark) U4 is
+refused: a deleted import customer's member then stays "linked" in the
+ledger, and their later online sign-up is held for staff.
 
 **Exit 3 `bf2_created_consent_unexpected`:** the customer was created and is
 linked. Open it in the admin: if email or SMS is not "not subscribed", the
-owner decides (set it back, or delete the customer: U3). Do not run another
-call until the Controller says.
+owner decides (set it back, or delete the customer: U3, then U4). Do not run
+another call until the Controller says.
+
+**Which clone the daily summary reads.** The daily summary runs
+`xb_member_sync.py digest` from its own clone: today the live member-sync
+clone the `XB-MemberSync` task runs, not the import's clone. A digest from a
+commit before the import has no `consent_unexpected` count, so on a consent
+stop day the summary stays CLEAN and the exit 3 in the VM chat is the only
+signal. R1 below moves that clone to the link-void commit, after which the
+summary stops on a consent stop as the C1 (consent) row says. Do R1 before
+the probe (P0) and the batch of 5 (L1) where the dates allow; if P0 or L1
+runs before R1, its prompt must say that exit 3 is the only consent signal.
+
+**What the second slice adds (link void)**
+
+The ledger's `links` table keeps exactly one row per MemberNo and per
+customer and is never changed or deleted, so without this slice a member
+whose imported customer the owner deleted stays "linked" to a customer that
+no longer exists.
+
+- A sidecar file `link_voids.sqlite3` beside the ledger, in the same private
+  state root (no ledger schema change; schema 3 stays). It holds the
+  readers-ready mark, one row per void (customer GID, MemberNo, the link's
+  code, `customer_read` `not_found`, time) and the links made again for a
+  voided member (`relinks`). Nothing in it is ever changed or deleted.
+  Missing file = no voids: every reader then works exactly as before.
+- Every reader of the sync's links uses the same view (the ledger's links
+  and the relinks, less every voided customer): the live run and
+  `backfill-members` (link checks, open-write checks, settle), `digest`
+  (the `links` count, plus a `link_voids` block with `voids` and `relinks`
+  only when the sidecar exists), `coverage`, `status` (a `link_voids` block
+  when it exists), `backfill-members-report`, the probe, the tags tool and
+  the member core. Readers open the sidecar `mode=ro`; a sidecar that is
+  unreadable, of another version, or made for another ledger is a refusal
+  (`link_voids_unreadable`, `link_voids_version_unknown`,
+  `link_voids_binding_mismatch`), never "no voids". A reader on an older
+  commit never opens it and keeps seeing the old link (the status quo).
+- A voided member is UNSEEN again: the next import pass may link or create
+  (its old DONE create no longer holds it), and a later online sign-up with
+  the same mobile and name links. That new link goes to `relinks` in the
+  same transaction as the rest of the step; still one live link per member
+  and per customer, and a voided customer is never linked again.
+- `link-void-readers-ready --config <config>` (dry run: shows whether the
+  mark exists) and `--apply`: makes the sidecar with the mark, built under
+  a temporary name and renamed into place; never changes an existing one.
+  No login.
+- `void-import-link --config <import copy> --customer-ref <c-...>`, dry run
+  by default, `--apply` writes the void. The `c-...` ref is on
+  `backfill-members-report`'s screen (`undo_refs[].customer_ref`; a keyed
+  ref, never the GID). Refused, each before any Shopify login:
+  `link_void_readers_not_ready` (no mark), `link_void_ref_invalid`,
+  `link_void_link_unknown`, `link_void_already_voided`,
+  `link_void_not_import_link` (only a link the undo report lists:
+  `bf2_created`, or `uncertain_write_found` made by the import's settle),
+  `link_void_open_write` (an INTENT or UNCERTAIN write for the member).
+  Then one `customer(id)` read with the import app: refused while the
+  customer exists (`link_void_customer_exists`) or when the read fails
+  (`link_void_customer_read_failed`). Output: refs and a masked MemberNo
+  only. Never writes to Shopify or AutoCount.
+- `backfill-members-report`: the undo list includes creates made again
+  after a void and marks a voided one (`voided`, and `voided_count` on the
+  screen); each create is listed under exactly one call, the oldest whose
+  span holds it (two calls can share a second); the held list follows the
+  calls' own start times (the latest call's code wins, dry and applied calls
+  mixed), and a member on the undo list is not also on the held list.
+
+**Crash window (accepted).** The ledger runs in WAL mode, so a power loss
+in the instant a relink commits can keep the ledger's part (a DONE create)
+without the sidecar's (the relink). Effect: that member is held
+(`bf2_member_held_by_open_write`) and the customer is unlinked; no second
+customer is ever created. The next live run links the customer by phone
+and name if the member has a phone; otherwise staff decide from the held
+list. No step edits either file by hand.
+
+**R1: readers' move and the readers-ready mark (after the slice merges;
+its own owner OK; before L2).** Readers before writers: move the live
+member-sync clone (the `XB-MemberSync` task and the daily summary run it),
+the tags tool's clone and the member core's clone to the merge commit, each
+after the usual full-diff check and two clean scheduled runs; then
+`link-void-readers-ready --config <live config> --apply`. Rollback before
+any void: move the clones back (the sidecar then sits unread). After a
+void, moving a reader back makes it see the deleted customer's old link
+again (the status quo before the slice: safe, but the member's later
+sign-up is held for staff).
 
 ### Releasing a customer held by an open write
 

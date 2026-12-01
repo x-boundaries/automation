@@ -3605,7 +3605,7 @@ class _EquivalenceWorld:
     """One ledger, the in-memory fakes and a fake clock; every run's result
     is kept. The ledger ref key is fixed so refs and digests repeat."""
 
-    def __init__(self, module, temp: Path, book: str, settings: dict):
+    def __init__(self, module, temp: Path, book: str, settings: dict, readers_ready: bool = False):
         self.module = module
         self.book = book
         self.settings = settings
@@ -3617,6 +3617,8 @@ class _EquivalenceWorld:
         self.results: list[dict] = []
         with self.ledger.tx() as conn:
             self.ledger.set_watermark(conn, "initial_link_completed_at", dl.ts(CUTOVER))
+        if readers_ready:  # #268 PR-B: the link void sidecar made, with no void in it
+            self.ledger.mark_readers_ready()
 
     def run(self, direction: str = "both", **overrides) -> dict:
         settings = {"ac2_create_enabled": True, "shopify_create_enabled": True, "changelog_xml_column": "Content"}
@@ -3722,7 +3724,7 @@ EQUIVALENCE_SCENARIOS = (
 )
 
 
-def defaults_off_trace(module, settings: dict | None = None) -> dict:
+def defaults_off_trace(module, settings: dict | None = None, *, readers_ready: bool = False) -> dict:
     """Every run result, the final ledger rows (random IDs left out) and the
     fakes' writes of each scenario, for ``module`` (this source, or the
     32e9b31 source when the golden digest is made)."""
@@ -3731,7 +3733,7 @@ def defaults_off_trace(module, settings: dict | None = None) -> dict:
     for name, book, scenario in EQUIVALENCE_SCENARIOS:
         temp = Path(tempfile.mkdtemp(prefix="xb-member-sync-equivalence-"))
         try:
-            world = _EquivalenceWorld(module, temp, book, dict(settings or {}))
+            world = _EquivalenceWorld(module, temp, book, dict(settings or {}), readers_ready)
             try:
                 scenario(world)
                 trace[name] = {"runs": world.results, "ledger": world.dump(), "ac2_creates": [[m, p] for m, p in world.ac2.creates],
@@ -4402,9 +4404,9 @@ class ProbeDecisionTests(ProbeTestCase):
                          "VALUES ('write-edge', 'shopify_to_ac2', 'E1', 'e1', 'DONE', ?, ?)", (dl.ts(self.now - timedelta(minutes=59)),) * 2)
         conn = self.probe._open_read_only(self.temp, live_config())
         try:
-            facts = self.probe.ledger_facts(conn, live_config(), [], self.now)
+            facts = self.probe.ledger_facts(conn, live_config(), [], self.now, root=self.temp)
             self.assertEqual((facts.writes_last_hour, facts.writes_last_day), (1, 1))
-            facts = self.probe.ledger_facts(conn, live_config(), [], self.now + timedelta(minutes=2))
+            facts = self.probe.ledger_facts(conn, live_config(), [], self.now + timedelta(minutes=2), root=self.temp)
             self.assertEqual((facts.writes_last_hour, facts.writes_last_day), (0, 1))
         finally:
             conn.close()
@@ -9660,6 +9662,558 @@ class ImportConfigExampleTests(unittest.TestCase):
         self.assertEqual(config.import_refused_email_domains, ("example.com",))
         self.assertEqual(config.autocount_book, PROD_BOOK)
         self.assertEqual((config.backfill_members_max_per_call, config.backfill_members_max_per_hour), (5, 20))
+
+
+
+# ---------------------------------------------------------------------------
+# #268 AC member import, PR-B (G0 design 3.4, 4 U4 and 5, I3): the link void
+# sidecar and its readers, plus the PR-A G2 Lows L2, L3, L4 and L7. Each class
+# names the closure-matrix row or invariant (N11) it covers. Fake data only.
+# ---------------------------------------------------------------------------
+
+class LinkVoidTestCase(ImportReportTestCase):
+    def created(self, member_no: str, n: int, **kwargs) -> str:
+        """One import create (apply); returns the new customer's GID."""
+
+        self.add(member_no, phone=kwargs.pop("phone", None), email=em(n), expiry=self.today(), **kwargs)
+        result = self.import_call(apply=True)
+        self.assertEqual(result["counts"].get("bf2_created"), 1, result["counts"])
+        return self.ledger.link_for_member(member_no)["customer_gid"]
+
+    def delete(self, gid_value: str) -> None:
+        """The owner deletes the customer in the Shopify admin (U3)."""
+
+        del self.shopify.customers[gid_value]
+
+    def cref(self, gid_value: str) -> str:
+        return self.ledger.ref("c", gid_value)
+
+    def void(self, gid_value: str, *, apply: bool = True, ref: str | None = None) -> dict:
+        return sync.void_import_link(self.ledger, shopify=self.shopify, customer_ref=ref or self.cref(gid_value), apply=apply)
+
+    def code(self, call) -> str:
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            call()
+        return caught.exception.code
+
+    def sidecar(self) -> Path:
+        return self.temp / sync.LINK_VOIDS_FILE
+
+    def sidecar_rows(self) -> dict:
+        if not self.sidecar().is_file():
+            return {}
+        conn = sqlite3.connect(self.sidecar())
+        try:
+            return {name: sorted(tuple(row) for row in conn.execute(f"SELECT * FROM {name}")) for name in ("meta", "link_voids", "relinks")}
+        finally:
+            conn.close()
+
+
+class LinkVoidMatrixTests(LinkVoidTestCase):
+    """Closure matrix (design 3.4), row "void (I3)": one case per member state. Every refusal
+    leaves the ledger and the sidecar unchanged and makes no Shopify read unless the case needs it."""
+
+    def test_before_readers_ready_every_void_is_refused_and_no_sidecar_is_made(self):
+        gid_value = self.created("IMV01", 1)
+        self.delete(gid_value)
+        self.assertEqual(self.code(lambda: self.void(gid_value)), "link_void_readers_not_ready")
+        self.assertFalse(self.sidecar().exists())
+        self.assertEqual(self.shopify.consent_reads, [gid_value])  # only the C1 read after the create
+
+    def test_the_void_row(self):
+        self.ledger.mark_readers_ready()
+        today = self.today()
+        import_gid = self.created("IMV02", 2)  # CREATED
+        self.add("IMV03", phone=plus(sg(3)), email=em(3), expiry=today)
+        self.shop(3, email=em(3))
+        self.import_call(apply=True)  # LINKED (matched)
+        matched_gid = self.ledger.link_for_member("IMV03")["customer_gid"]
+        self.assertEqual(self.ledger.link_for_member("IMV03")["origin"], "matched")
+        with self.ledger.tx() as conn:  # an S6 create (never an import link)
+            self.ledger.add_link(conn, gid(60), "IMV60", "created_in_shopify", "created_from_ac2")
+        open_gid = self.created("IMV04", 4)
+        with self.ledger.tx() as conn:  # INTENT / UNCERTAIN: an open write for the member
+            conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
+                         "VALUES ('write-open', 'shopify_to_ac2', NULL, 'IMV04', ?, 'UNCERTAIN', 'x', ?, ?)",
+                         (sync.member_no_key("IMV04"), dl.ts(self.now), dl.ts(self.now)))
+        for gone in (matched_gid, gid(60), open_gid):
+            self.shopify.customers.pop(gone, None)
+        before = (self.dump(), self.sidecar_rows())
+        cases = (
+            ("bad ref", lambda: self.void(import_gid, ref="m-" + "0" * 20), "link_void_ref_invalid"),
+            ("bad ref shape", lambda: self.void(import_gid, ref="c-XYZ"), "link_void_ref_invalid"),
+            ("UNSEEN: no link", lambda: self.void(gid(99)), "link_void_link_unknown"),
+            ("LINKED: matched", lambda: self.void(matched_gid), "link_void_not_import_link"),
+            ("LINKED: S6 create", lambda: self.void(gid(60)), "link_void_not_import_link"),
+            ("INTENT/UNCERTAIN", lambda: self.void(open_gid), "link_void_open_write"),
+            ("CREATED: customer exists", lambda: self.void(import_gid), "link_void_customer_exists"),
+        )
+        for name, call, code in cases:
+            with self.subTest(name):
+                self.assertEqual(self.code(call), code)
+        self.shopify.consent_answer = direct.ShopifyDirectError("shopify_transport_failed")
+        self.assertEqual(self.code(lambda: self.void(import_gid)), "link_void_customer_read_failed")
+        self.shopify.consent_answer = FakeShopify.CONSENT_DEFAULT
+        self.assertEqual((self.dump(), self.sidecar_rows()), before)
+        # CREATED, deleted by the owner: a dry run writes nothing, apply writes one row.
+        self.delete(import_gid)
+        dry = self.void(import_gid, apply=False)
+        self.assertEqual((dry["result"], dry["mode"]), ("would_void", "dry_run"))
+        self.assertEqual((self.dump(), self.sidecar_rows()), before)
+        done = self.void(import_gid)
+        self.assertEqual(done["result"], "voided")
+        self.assert_private(done)
+        self.assertEqual(done["member_no_masked"], "***V02")
+        voids = self.sidecar_rows()["link_voids"]
+        self.assertEqual([(v[1], v[2], v[4], v[5], v[6], v[7]) for v in voids],
+                         [(import_gid, "IMV02", "created_in_shopify", "bf2_created", "links", "not_found")])
+        self.assertEqual(self.dump(), before[0])  # the ledger itself never changes
+        # VOIDED: refused again.
+        self.assertEqual(self.code(lambda: self.void(import_gid)), "link_void_already_voided")
+
+    def test_the_ledger_rechecks_every_rule_when_it_writes(self):
+        """``record_void`` (the one writer) applies the same rules itself, inside its transaction."""
+
+        import_gid = self.created("IMV07", 7)
+        self.delete(import_gid)
+        self.assertEqual(self.code(lambda: self.ledger.record_void(self.cref(import_gid), import_gid)), "link_void_readers_not_ready")
+        self.ledger.mark_readers_ready()
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(62), "IMV62", "matched", "test")
+        for ref, gid_value, code in ((self.cref(gid(62)), gid(62), "link_void_not_import_link"),
+                                     (self.cref(import_gid), gid(62), "link_void_link_unknown"),
+                                     ("c-1", import_gid, "link_void_ref_invalid")):
+            with self.subTest(code=code):
+                self.assertEqual(self.code(lambda: self.ledger.record_void(ref, gid_value)), code)
+        self.assertEqual(self.sidecar_rows()["link_voids"], [])
+        self.ledger.record_void(self.cref(import_gid), import_gid)
+        self.assertEqual(self.code(lambda: self.ledger.record_void(self.cref(import_gid), import_gid)), "link_void_already_voided")
+
+    def test_a_found_uncertain_create_is_an_import_link(self):
+        """The undo report lists an uncertain create found later (RESOLVED uncertain_write_found);
+        the void covers exactly what the report lists."""
+
+        self.ledger.mark_readers_ready()
+        self.add("IMV05", phone=None, email=em(5), expiry=self.today())
+        self.shopify.create_mode = "uncertain"
+        self.import_call(apply=True)
+        self.shopify.create_mode = "ok"
+        found = self.shopify.add(replace(customer(5, phone=None, email=em(5), tags=()), first_name="Alpha", last_name="Tester"))
+        self.now += timedelta(minutes=5)
+        self.import_call(apply=True)
+        self.assertEqual(self.ledger.link_for_member("IMV05")["code"], "uncertain_write_found")
+        self.delete(found.gid)
+        self.assertEqual(self.void(found.gid)["result"], "voided")
+
+    def test_void_rows_and_relinks_are_never_changed_or_deleted(self):
+        self.ledger.mark_readers_ready()
+        gid_value = self.created("IMV06", 6)
+        self.delete(gid_value)
+        self.void(gid_value)
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(61), "IMV06", "matched", "test")
+        conn = sqlite3.connect(self.sidecar())
+        try:
+            for sql in ("UPDATE link_voids SET member_no = 'X'", "DELETE FROM link_voids", "UPDATE relinks SET code = 'x'", "DELETE FROM relinks",
+                        "UPDATE meta SET reader_version = 9", "DELETE FROM meta"):
+                with self.subTest(sql=sql), self.assertRaises(sqlite3.DatabaseError):
+                    conn.execute(sql)
+        finally:
+            conn.close()
+
+
+class LinkVoidAfterTests(LinkVoidTestCase):
+    """N11 (design 3.3) and the matrix's VOIDED column: after the owner deletes an imported customer
+    and the void is written, the member counts as unlinked for the sync, the next import pass, the
+    report and the readers; the old link stays in the ledger."""
+
+    def setUp(self):
+        super().setUp()
+        self.ledger.mark_readers_ready()
+        self.old = self.created("IMV10", 10, phone=plus(sg(10)))
+        self.delete(self.old)
+        self.void(self.old)
+
+    def test_the_sync_treats_the_member_as_unlinked(self):
+        self.assertIsNone(self.ledger.link_for_member("IMV10"))
+        self.assertIsNone(self.ledger.link_for_gid(self.old))
+        self.assertIsNone(self.ledger.open_write_for_member("IMV10"))  # the old DONE create no longer holds it
+        self.assertEqual(self.ledger.conn.execute("SELECT customer_gid FROM links WHERE member_no = 'IMV10'").fetchone()[0], self.old)
+
+    def test_a_dry_run_would_create_again_and_writes_nothing(self):
+        before = (self.dump(), self.sidecar_rows())
+        result = self.import_call()
+        self.assertEqual(self.codes_for(result, "IMV10"), ["bf2_would_create"])
+        self.assertEqual((self.dump()["links"], self.dump()["writes"], self.sidecar_rows()), (before[0]["links"], before[0]["writes"], before[1]))
+
+    def test_the_next_import_pass_creates_again_and_the_report_lists_both(self):
+        start = self.now - timedelta(minutes=1)
+        self.now += timedelta(minutes=10)
+        result = self.import_call(apply=True)
+        self.assertIn("bf2_created", self.codes_for(result, "IMV10"))
+        new = self.ledger.link_for_member("IMV10")
+        self.assertNotEqual(new["customer_gid"], self.old)
+        self.assertEqual((new["origin"], new["code"]), ("created_in_shopify", "bf2_created"))
+        self.assertEqual(self.sidecar_rows()["relinks"][0][:5], (new["customer_gid"], "IMV10", sync.member_no_key("IMV10"), "created_in_shopify", "bf2_created"))
+        self.assertEqual(self.shopify.consent_reads[-1], new["customer_gid"])  # C1 on the new create too
+        self.assertEqual(len(self.shopify.created), 2)
+        # The rerun is idempotent: linked (through the relink), nothing new.
+        self.now += timedelta(minutes=10)
+        again = self.import_call(apply=True)
+        self.assertEqual((again["counts"].get("bf2_already_linked"), len(self.shopify.created)), (1, 2))
+        screen, private = self.report(since=start, until=self.now + timedelta(minutes=1))
+        self.assertEqual([(u["customer_gid"], u["voided"]) for u in private["undo"]], [(self.old, True), (new["customer_gid"], False)])
+        self.assertEqual(screen["voided_count"], 1)
+        self.assertEqual([r.get("voided", False) for r in screen["undo_refs"]], [True, False])
+        self.assertEqual([r["customer_ref"] for r in screen["undo_refs"]], [self.cref(self.old), self.cref(new["customer_gid"])])
+        self.assert_private(screen)
+        # The new create can be undone the same way.
+        self.delete(new["customer_gid"])
+        self.assertEqual(self.void(new["customer_gid"])["result"], "voided")
+        self.assertEqual([v[6] for v in sorted(self.sidecar_rows()["link_voids"], key=lambda v: v[8])], ["links", "relinks"])
+        self.assertIsNone(self.ledger.link_for_member("IMV10"))
+
+    def test_a_later_online_sign_up_links(self):
+        self.shopify.add(customer(10))  # the member signs up online with the same mobile and name
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual(result["counts"].get("phone_and_name_match"), 1, result["counts"])
+        self.assertEqual(self.ac2.creates, [])
+        link = self.ledger.link_for_member("IMV10")
+        self.assertEqual((link["customer_gid"], link["origin"]), (gid(10), "matched"))
+        self.assertEqual(self.ledger.link_for_gid(gid(10))["member_no"], "IMV10")
+
+    def test_without_the_void_the_sign_up_is_never_linked(self):
+        # The control for the test above: the same sign-up against an unvoided import link.
+        self.add("IMV11", phone=plus(sg(11)), email=em(11), expiry=self.today())
+        self.import_call(apply=True)
+        old = self.ledger.link_for_member("IMV11")["customer_gid"]
+        self.delete(old)
+        self.shopify.add(customer(11))
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.ledger.link_for_member("IMV11")["customer_gid"], old)
+        link = self.ledger.link_for_gid(gid(11))
+        self.assertTrue(link is None or link["member_no"] != "IMV11")
+
+    def test_one_live_link_per_member_and_per_customer(self):
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(70), "IMV10", "matched", "test")
+        for gid_value, member_no in ((gid(71), "IMV10"), (gid(70), "IMV99"), (self.old, "IMV10"), (self.old, "IMV98")):
+            with self.subTest(gid=gid_value, member=member_no), self.assertRaises(sqlite3.IntegrityError):
+                with self.ledger.tx() as conn:
+                    self.ledger.add_link(conn, gid_value, member_no, "matched", "test")
+        self.assertEqual(len(self.sidecar_rows()["relinks"]), 1)
+        with self.ledger.tx() as conn:  # a member never voided still has its own ledger row
+            self.ledger.add_link(conn, gid(72), "IMV12", "matched", "test")
+        self.assertEqual(self.ledger.conn.execute("SELECT member_no FROM links WHERE customer_gid = ?", (gid(72),)).fetchone()[0], "IMV12")
+
+    def test_a_relink_rolls_back_with_its_transaction(self):
+        with self.assertRaises(RuntimeError):
+            with self.ledger.tx() as conn:
+                self.ledger.add_link(conn, gid(73), "IMV10", "matched", "test")
+                raise RuntimeError("stop")
+        self.assertEqual(self.sidecar_rows()["relinks"], [])
+
+    def test_the_sync_reopens_with_the_sidecar_attached(self):
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(74), "IMV10", "matched", "test")
+        self.ledger.close()
+        self.ledger = sync.SyncLedger(self.temp, clock=lambda: self.now, check_custody=False)
+        self.assertTrue(self.ledger.voids_attached)
+        self.assertEqual(self.ledger.link_for_member("IMV10")["customer_gid"], gid(74))
+        self.assertIsNone(self.ledger.link_for_gid(self.old))
+
+
+class LinkVoidReadersTests(LinkVoidTestCase):
+    """Readers (design 5, PR-B): the digest, coverage, the report and the probe use the same view;
+    every reader opens the sidecar mode=ro; a missing sidecar is no voids; a broken or foreign
+    sidecar is a refusal, never "no voids"."""
+
+    def voided_world(self) -> str:
+        self.ledger.mark_readers_ready()
+        old = self.created("IMV20", 20, phone=plus(sg(20)))
+        self.delete(old)
+        self.void(old)
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(20), "IMV20", "matched", "phone_and_name_match")
+        return old
+
+    def ro(self) -> sqlite3.Connection:
+        conn = sqlite3.connect((self.temp / sync.LEDGER_FILE).resolve().as_uri() + "?mode=ro", uri=True)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
+    def test_the_effective_view(self):
+        old = self.voided_world()
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(21), "IMV21", "matched", "test")
+        conn = self.ro()
+        try:
+            rows = sync.read_effective_links(conn, self.temp)
+            self.assertNotIn("lv", [row[1] for row in conn.execute("PRAGMA database_list")])  # detached after the read
+        finally:
+            conn.close()
+        self.assertEqual(sorted((r[0], r[1]) for r in rows), [(gid(20), "IMV20"), (gid(21), "IMV21")])
+        self.assertNotIn(old, [r[0] for r in rows])
+
+    def test_no_sidecar_is_the_links_table_and_no_reader_makes_one(self):
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(22), "IMV22", "matched", "test")
+        self.import_call()
+        self.run_sync()
+        conn = self.ro()
+        try:
+            self.assertEqual(sync.read_effective_links(conn, self.temp), [tuple(r) for r in conn.execute(sync.LINKS_SQL)])
+        finally:
+            conn.close()
+        digest = sync.ledger_digest(self.temp, hours=24, now=self.now, config=make_config())
+        self.assertNotIn("link_voids", digest)
+        self.report(since=self.now - timedelta(hours=1), until=self.now + timedelta(hours=1))
+        self.assertFalse(self.sidecar().exists())
+        self.assertEqual(self.code(lambda: self.void(gid(22))), "link_void_readers_not_ready")
+
+    def test_readers_open_the_sidecar_read_only(self):
+        self.voided_world()
+        conn = self.ro()
+        try:
+            self.assertTrue(sync.attach_link_voids_read_only(conn, self.temp))
+            conn.execute("PRAGMA query_only=OFF")  # only this connection; mode=ro still refuses
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                conn.execute("DELETE FROM lv.relinks")
+            self.assertIn("readonly", str(caught.exception))
+        finally:
+            conn.close()
+        self.ledger.close()  # no writer: the bytes must not move
+        try:
+            before = hashlib.sha256(self.sidecar().read_bytes()).hexdigest()
+            sync.ledger_digest(self.temp, hours=24, now=self.now, config=make_config())
+            self.report(since=self.now - timedelta(hours=1), until=self.now + timedelta(hours=1))
+            self.assertEqual(hashlib.sha256(self.sidecar().read_bytes()).hexdigest(), before)
+        finally:
+            self.ledger = sync.SyncLedger(self.temp, clock=lambda: self.now, check_custody=False)
+
+    def test_the_digest_counts_live_links_and_shows_the_voids(self):
+        self.ledger.mark_readers_ready()
+        old = self.created("IMV23", 23)
+        self.created("IMV24", 24)
+        self.delete(old)
+        self.void(old)
+
+        def digest():
+            return sync.ledger_digest(self.temp, hours=24, now=self.now, config=make_config())
+        self.assertEqual((digest()["open"]["links"], digest()["link_voids"]), (1, {"voids": 1, "relinks": 0}))
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(23), "IMV23", "matched", "phone_and_name_match")
+        self.assertEqual((digest()["open"]["links"], digest()["link_voids"]), (2, {"voids": 1, "relinks": 1}))
+        self.assertEqual(self.ledger.conn.execute("SELECT COUNT(*) FROM links").fetchone()[0], 2)
+
+    def test_coverage_and_the_probe_use_the_same_view(self):
+        old = self.voided_world()
+        shopify = FakeShopify()
+        shopify.add(customer(20))
+        coverage = sync.coverage_report(self.temp, make_config(), shopify=shopify, claims=None)
+        self.assertEqual((coverage["shopify"]["classes"].get("linked"), coverage["ac2"]["linked_members_total"]), (1, 1))
+        probe = _probe_module()
+        conn = probe._open_read_only(self.temp, make_config())
+        try:
+            facts = probe.ledger_facts(conn, make_config(), [gid(20), old], self.now, root=self.temp)
+        finally:
+            conn.close()
+        self.assertEqual(facts.known, frozenset({gid(20)}))
+
+    def test_a_broken_or_foreign_sidecar_is_refused_everywhere(self):
+        self.voided_world()
+        good = self.sidecar().read_bytes()
+        self.ledger.close()
+        other = Path(tempfile.mkdtemp(prefix="xb-member-sync-other-"))
+        self.addCleanup(shutil.rmtree, other, True)
+        ledger = sync.SyncLedger(other, check_custody=False)
+        ledger.init_meta(autocount_book=TEST_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        ledger.mark_readers_ready()
+        ledger.close()
+        foreign = (other / sync.LINK_VOIDS_FILE).read_bytes()
+
+        def readers():
+            conn = self.ro()
+            try:
+                yield "reader", lambda: sync.read_effective_links(conn, self.temp)
+                yield "digest", lambda: sync.ledger_digest(self.temp, hours=24, now=self.now, config=make_config())
+                yield "sync", lambda: sync.SyncLedger(self.temp, check_custody=False).close()
+            finally:
+                conn.close()
+        try:
+            for name, content, code in (("foreign", foreign, "link_voids_binding_mismatch"), ("garbage", b"not a database" * 50, "link_voids_unreadable")):
+                self.sidecar().write_bytes(content)
+                for reader, call in readers():
+                    with self.subTest(name=name, reader=reader):
+                        self.assertEqual(self.code(call), code)
+            self.sidecar().write_bytes(good)
+            conn = sqlite3.connect(self.sidecar())
+            conn.execute("PRAGMA user_version=7")
+            conn.close()
+            for reader, call in readers():
+                with self.subTest(name="version", reader=reader):
+                    self.assertEqual(self.code(call), "link_voids_version_unknown")
+            self.sidecar().write_bytes(good)
+        finally:
+            self.ledger = sync.SyncLedger(self.temp, clock=lambda: self.now, check_custody=False)
+
+
+class LinkVoidReadersReadyTests(LinkVoidTestCase):
+    """The readers-ready mark (design 3.4): the sidecar exists only after it, whole or not at all."""
+
+    def test_made_once_whole_and_attached(self):
+        self.assertIsNone(self.ledger.readers_ready())
+        self.assertEqual(self.ledger.mark_readers_ready(), {"status": "created"})
+        self.assertEqual(self.ledger.mark_readers_ready(), {"status": "existing"})
+        self.assertEqual(self.ledger.readers_ready()["reader_version"], sync.LINK_VOID_READER_VERSION)
+        rows = self.sidecar_rows()
+        self.assertEqual((rows["link_voids"], rows["relinks"], rows["meta"][0][1]), ([], [], self.ledger.meta()["ledger_id"]))
+        self.assertEqual(sorted(p.name for p in self.temp.iterdir() if p.name.startswith(sync.LINK_VOIDS_FILE) and not p.name.endswith(("-wal", "-shm"))),
+                         [sync.LINK_VOIDS_FILE])  # no temp file left behind
+
+    def test_a_file_already_there_is_never_overwritten(self):
+        self.sidecar().write_bytes(b"")  # a file this ledger did not attach
+        self.assertEqual(self.code(self.ledger.mark_readers_ready), "link_voids_unreadable")
+        self.assertEqual(self.sidecar().read_bytes(), b"")
+        self.ledger.close()
+        try:
+            self.assertEqual(self.code(lambda: sync.SyncLedger(self.temp, check_custody=False)), "link_voids_version_unknown")
+            self.assertEqual(self.sidecar().read_bytes(), b"")
+        finally:
+            self.sidecar().unlink()
+            self.ledger = sync.SyncLedger(self.temp, clock=lambda: self.now, check_custody=False)
+
+    def test_a_failed_build_leaves_no_file(self):
+        with mock.patch.object(sync.os, "replace", side_effect=OSError("disk")), self.assertRaises(OSError):
+            self.ledger.mark_readers_ready()
+        self.assertEqual([p.name for p in self.temp.iterdir() if p.name.startswith(sync.LINK_VOIDS_FILE)], [])
+        self.assertIsNone(self.ledger.readers_ready())
+
+
+class LinkVoidCliTests(GoLiveTestCase):
+    """The two commands on a private state root: every ledger refusal comes before any login;
+    output carries refs and a masked MemberNo only."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.private_root()
+        self.config = config_value(**{**LIVE_KEYS, "state_root": str(self.root)})
+        ledger = sync.SyncLedger(self.root, clock=lambda: self.now)
+        ledger.init_meta(autocount_book=PROD_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        with ledger.tx() as conn:
+            ledger.add_link(conn, gid(80), "IMC80", "created_in_shopify", "bf2_created")
+        self.ref = ledger.ref("c", gid(80))
+        ledger.close()
+
+    def test_readers_ready_dry_run_then_apply(self):
+        with mock.patch.object(sync, "build_read_only_shopify", side_effect=AssertionError("login")):
+            self.assertEqual(self.cli("link-void-readers-ready", config=self.config), (0, {"status": "ok", "mode": "dry_run", "readers_ready": False}))
+            self.assertFalse((self.root / sync.LINK_VOIDS_FILE).exists())
+            self.assertEqual(self.cli("link-void-readers-ready", "--apply", config=self.config), (0, {"status": "created"}))
+            self.assertEqual(self.cli("link-void-readers-ready", config=self.config), (0, {"status": "ok", "mode": "dry_run", "readers_ready": True}))
+
+    def test_void_refusals_before_any_login(self):
+        with mock.patch.object(sync, "build_read_only_shopify", side_effect=AssertionError("login")), \
+                mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")):
+            self.assertEqual(self.cli("void-import-link", "--customer-ref", self.ref, "--apply", config=self.config),
+                             (2, {"status": "refused", "code": "link_void_readers_not_ready"}))
+            self.cli("link-void-readers-ready", "--apply", config=self.config)
+            for ref, code in (("c-" + "0" * 20, "link_void_link_unknown"), ("nope", "link_void_ref_invalid")):
+                self.assertEqual(self.cli("void-import-link", "--customer-ref", ref, "--apply", config=self.config), (2, {"status": "refused", "code": code}))
+            self.assertEqual(self.cli("void-import-link", "--apply", config=self.config), (2, {"status": "refused", "code": "link_void_ref_invalid"}))
+
+    def test_void_after_the_delete(self):
+        self.cli("link-void-readers-ready", "--apply", config=self.config)
+        shopify = FakeShopify()  # the customer is gone
+        with mock.patch.object(sync, "build_read_only_shopify", return_value=shopify):
+            code, out = self.cli("void-import-link", "--customer-ref", self.ref, config=self.config)
+            self.assertEqual((code, out["result"]), (0, "would_void"))
+            code, out = self.cli("void-import-link", "--customer-ref", self.ref, "--apply", config=self.config)
+        self.assertEqual((code, out["result"], out["member_no_masked"], out["customer_ref"]), (0, "voided", "***C80", self.ref))
+        self.assertNotIn("IMC80", json.dumps(out))
+        self.assertNotIn("gid://", json.dumps(out))
+        code, status = self.cli("status", config=self.config)
+        self.assertEqual(status["link_voids"], {"voids": 1, "relinks": 0})
+
+
+class LinkVoidUnchangedTests(unittest.TestCase):
+    """Readers before writers (design 5): with the sidecar made and no void in it, every live run
+    decides exactly as before (the same golden trace as with no sidecar)."""
+
+    def test_golden_trace_with_an_empty_sidecar(self):
+        trace = defaults_off_trace(sync, None, readers_ready=True)
+        self.assertEqual(trace_digest(trace), GOLDEN_TRACE_SHA256, json.dumps(trace_outline(trace), sort_keys=True))
+
+    def test_golden_trace_creates_off_with_an_empty_sidecar(self):
+        trace = defaults_off_trace(sync, {"shopify_create_enabled": False}, readers_ready=True)
+        self.assertEqual(trace_digest(trace), GOLDEN_TRACE_SHA256_CREATES_OFF)
+
+
+class ImportLaterFixTests(LinkVoidTestCase):
+    """PR-A G2 Lows folded into PR-B: L2 (consent read on a settled create), L3 (one call per
+    create), L4 (held list order; never on both lists), L7 (H7's scope gate)."""
+
+    def test_L2_a_create_found_by_the_settle_gets_the_consent_read(self):
+        for answer, stopped in (({"email": "SUBSCRIBED", "sms": None}, "bf2_created_consent_unexpected"),
+                                (FakeShopify.CONSENT_DEFAULT, None)):
+            with self.subTest(answer=answer):
+                self.fresh()
+                self.add("IML01", phone=None, email=em(1), expiry=self.today())
+                self.add("IML02", phone=None, email=em(2), expiry=self.today())
+                self.shopify.create_mode = "uncertain"
+                self.import_call(apply=True, max_creates=1)
+                self.shopify.create_mode = "ok"
+                found = self.shopify.add(replace(customer(1, phone=None, email=em(1), tags=()), first_name="Alpha", last_name="Tester"))
+                self.shopify.consent_answer = answer
+                self.now += timedelta(minutes=5)
+                result = self.import_call(apply=True, max_creates=1)
+                self.assertEqual(result["counts"].get("uncertain_write_resolved_linked"), 1)
+                self.assertIn(found.gid, self.shopify.consent_reads)
+                self.assertEqual(result["stopped"], stopped)
+                self.assertEqual(result["counts"].get("bf2_created") or 0, 0 if stopped else 1)  # a stop decides nothing more
+
+    def test_L3_a_create_is_listed_under_one_call_only(self):
+        self.add("IML10", phone=None, email=em(10), expiry=self.today())
+        first = self.import_call(apply=True)
+        # The next call starts in the same second the first one ended in (runs share the lock).
+        later = "bf2-" + "f" * 32
+        with self.ledger.tx() as conn:
+            conn.execute("INSERT INTO runs(run_id, started_at, finished_at, summary) VALUES (?, ?, ?, '{}')",
+                         (later, dl.ts(self.now), dl.ts(self.now + timedelta(minutes=5))))
+        _, private_a = self.report(run=first["call_id"])
+        _, private_b = self.report(run=later)
+        self.assertEqual(([u["member_no"] for u in private_a["undo"]], private_b["undo"]), (["IML10"], []))
+        screen, private = self.report(since=self.now - timedelta(minutes=1), until=self.now + timedelta(minutes=1))
+        self.assertEqual([(u["member_no"], u["call_id"]) for u in private["undo"]], [("IML10", first["call_id"])])
+
+    def test_L4_the_latest_call_wins_and_a_created_member_is_not_held(self):
+        start = self.now - timedelta(minutes=1)
+        self.add("IML20", "Cash", phone=None, email=em(20), expiry=self.today())  # H6, then fixed by staff and created
+        self.add("IML21", "Walk In", phone=None, email=em(21), expiry=self.today())  # H6, then a different hold
+        self.import_call()  # dry: both held
+        self.ac2.members = [m for m in self.ac2.members if m.member_no not in ("IML20", "IML21")]
+        self.add("IML20", "Alpha Tester", phone=None, email=em(20), expiry=self.today())
+        self.add("IML21", "Alpha Tester", phone=None, email=em(21), expiry="")
+        self.now += timedelta(minutes=10)
+        applied = self.import_call(apply=True)
+        self.assertEqual(self.codes_for(applied, "IML21"), ["bf2_member_expiry_unreadable"])
+        _, private = self.report(since=start, until=self.now + timedelta(minutes=1))
+        self.assertEqual([u["member_no"] for u in private["undo"]], ["IML20"])
+        self.assertEqual([(h["member_no"], h["code"]) for h in private["held"]], [("IML21", "bf2_member_expiry_unreadable")])
+
+    def test_L7_H7_holds_only_an_in_scope_member(self):
+        for member, settings, code in (
+            (dict(active="F", expiry=""), {}, "bf2_out_of_scope_inactive"),
+            (dict(active="F", expiry="2019-12-31"), {}, "bf2_out_of_scope_inactive"),
+            (dict(expiry=""), {"shopify_create_member_types": ["GUEST"]}, "bf2_out_of_scope_type"),
+            (dict(expiry="1900-01-01"), {"shopify_create_member_types": ["GUEST"]}, "bf2_out_of_scope_type"),
+            (dict(expiry=""), {}, "bf2_member_expiry_unreadable"),
+        ):
+            with self.subTest(member=member, settings=settings):
+                self.fresh()
+                self.add("IML30", phone=None, email=em(30), **member)
+                result = self.import_call(**settings)
+                self.assertEqual(self.outcome(result, "IML30"), [code])
 
 
 if __name__ == "__main__":
