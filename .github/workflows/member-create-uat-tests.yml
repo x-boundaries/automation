@@ -174,7 +174,7 @@ on:
       - "scripts/sales_margin_outputs.py"
       - "scripts/sales_margin_xlsx.py"
       - "config/sales_margin.example.json"
-      - "tests/fixtures/sales_margin_lines.fake.csv"
+      - "tests/fixtures/sales_margin_lines.fake.fixture"
       - "tests/test_sales_margin_build.py"
       - "docs/autocount2-automation/sales_margin_runbook.md"
   workflow_dispatch: {}

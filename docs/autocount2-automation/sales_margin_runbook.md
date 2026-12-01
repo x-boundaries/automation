@@ -45,7 +45,7 @@ One CSV row per AutoCount document and item code (the AMD report's own row shape
 | `last_modified` | The document header's last save time (local, ISO) |
 | `source_ref` | Optional: the till receipt a cash sale or invoice was made from (double-count guard) |
 
-Fixture: `tests/fixtures/sales_margin_lines.fake.csv`.
+Fixture: `tests/fixtures/sales_margin_lines.fake.fixture`.
 
 ## Settings
 

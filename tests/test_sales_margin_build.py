@@ -1,6 +1,6 @@
 """Offline tests for the sales margin builder (#246 S1).
 
-Fake data only: tests/fixtures/sales_margin_lines.fake.csv and config/sales_margin.example.json.
+Fake data only: tests/fixtures/sales_margin_lines.fake.fixture and config/sales_margin.example.json.
 Every expected figure below was worked out by hand from the fixture, not copied from a run.
 """
 
@@ -27,7 +27,7 @@ import sales_margin_xlsx as xlsx  # noqa: E402
 
 SCRIPT = ROOT / "scripts" / "sales_margin_build.py"
 SETTINGS = ROOT / "config" / "sales_margin.example.json"
-LINES = ROOT / "tests" / "fixtures" / "sales_margin_lines.fake.csv"
+LINES = ROOT / "tests" / "fixtures" / "sales_margin_lines.fake.fixture"
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 AS_OF = "2026-12-01T09:00:00"
 
@@ -613,7 +613,7 @@ class FeedShapeTest(TempDirCase):
         feed = run.feed
         self.assertEqual((feed["schema"], feed["version"]), ("xb.ac2.sales_margin_feed", 1))
         self.assertEqual(feed["platforms"], ["Shopee", "Lazada"])
-        self.assertEqual(feed["inputs"]["lines"][0]["name"], "sales_margin_lines.fake.csv")
+        self.assertEqual(feed["inputs"]["lines"][0]["name"], "sales_margin_lines.fake.fixture")
         self.assertEqual(feed["inputs"]["lines"][0]["rows"], 47)
         self.assertIsNone(feed["inputs"]["pending_orders"])
         self.assertEqual(feed["data_from"], "2026-10-01")
