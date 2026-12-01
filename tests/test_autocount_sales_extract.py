@@ -662,5 +662,105 @@ class BuilderAcceptsCategoryTests(unittest.TestCase):
         self.assertEqual((lines[0].item_category, lines[0].item_brand), ("FAKE-CATEGORY", "FAKE-BRAND"))
 
 
+def strip_ps_comments(text):
+    code = re.sub(r"<#.*?#>", "", text, flags=re.S)
+    return "\n".join(line for line in code.splitlines() if not line.lstrip().startswith("#"))
+
+
+class InstallerStaticTests(unittest.TestCase):
+    def setUp(self):
+        self.text = INSTALLER.read_text(encoding="utf-8")
+        self.code = strip_ps_comments(self.text)
+
+    def test_ascii_name_and_script(self):
+        INSTALLER.read_bytes().decode("ascii")
+        self.assertRegex(self.text, r'\[string\]\$TaskName = "AC2 Sales Extract"\s*,')
+        self.assertRegex(self.text, r'\[string\]\$TaskPath = "\\XB\\"\s*,')
+        self.assertIn('Join-Path $RepoRoot "scripts\\autocount_sales_extract.py"', self.code)
+        self.assertIn("separate owner OK", self.text)
+
+    def test_created_disabled_daily_from_a_pinned_clone(self):
+        self.assertIn("New-ScheduledTaskTrigger -Daily -At $startAt", self.code)
+        self.assertIn("-Disable", self.code)
+        self.assertIn("Disable-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath", self.code)
+        self.assertNotIn("Enable-ScheduledTask -TaskName", self.code)
+        self.assertNotIn("Start-ScheduledTask -TaskName", self.code)
+        self.assertIn("Assert-XbPinnedClone $pinProblem", self.code)
+        self.assertIn("-MultipleInstances IgnoreNew", self.code)
+        self.assertIn("--dry-run-config", self.code)
+        self.assertNotIn("-Force", self.text)
+        # The dry run exits before anything that registers or prompts.
+        dry = self.code.index("if ($DryRun)")
+        for later in ("Register-ScheduledTask", "Get-Credential", "Assert-XbPinnedClone"):
+            self.assertGreater(self.code.index(later), dry, later)
+
+    def test_powershell_parse_only(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell:
+            self.skipTest("Neither pwsh nor powershell is available for the parse-only check")
+        command = (
+            "$errs = $null; "
+            "[System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$errs) | Out-Null; "
+            "if (@($errs).Count -gt 0) { $errs | ForEach-Object { Write-Output $_.Message }; exit 1 } else { exit 0 }"
+        ) % str(INSTALLER).replace("'", "''")
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class InstallerPowerShell51Tests(unittest.TestCase):
+    """The installer under Windows PowerShell 5.1 with -DryRun only (nothing is registered; the
+    task name is a test-only name). A stub pyodbc module stands in for the driver."""
+
+    TASK_NAME = "XB AC2 sales installer test (never registered)"
+
+    def setUp(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows PowerShell 5.1 runs only on Windows")
+        self.shell = shutil.which("powershell")
+        if self.shell is None:
+            self.skipTest("Windows PowerShell is not installed")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stub = self.tmp / "stub"
+        stub.mkdir()
+        (stub / "pyodbc.py").write_text("# test stub: the installer only imports pyodbc\n", encoding="utf-8")
+        import os
+        self.env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (str(stub), os.environ.get("PYTHONPATH")) if p))
+
+    def write_config(self, **overrides):
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        raw["build"]["settings_path"] = str(BUILDER_SETTINGS)
+        raw["output"]["archive_root"] = str(self.tmp / "archive")
+        for key, value in overrides.items():
+            raw[key].update(value)
+        path = self.tmp / ("settings_%d.local.json" % len(list(self.tmp.glob("*.json"))))
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return path
+
+    def run_installer(self, config, *extra):
+        args = [self.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(INSTALLER),
+                "-UserId", "EXAMPLE-PC\\example-user", "-ConfigPath", str(config), "-PythonExe", sys.executable,
+                "-TaskName", self.TASK_NAME, "-DryRun", *extra]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=180, env=self.env, cwd=str(self.tmp))
+        return done.returncode, done.stdout + done.stderr
+
+    def test_dry_run_default_settings(self):
+        code, out = self.run_installer(self.write_config())
+        self.assertEqual(code, 0, out)
+        self.assertIn("Dry run: would register \\XB\\" + self.TASK_NAME + " (disabled)", out)
+        self.assertIn("Runs daily at 02:40, IgnoreNew, 60 minute limit, RunLevel Limited, LogonType S4U (windows_integrated).", out)
+        self.assertIn("Nothing was registered.", out)
+
+    def test_dry_run_takes_the_time_from_the_settings_and_refuses_bad_ones(self):
+        code, out = self.run_installer(self.write_config(schedule={"run_time": "03:15"}))
+        self.assertEqual(code, 0, out)
+        self.assertIn("Runs daily at 03:15,", out)
+        code, out = self.run_installer(self.write_config(schedule={"run_time": "3:15"}))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("The settings are not valid for this python.exe", out)
+        self.assertNotIn("Dry run:", out)
+
+
 if __name__ == "__main__":
     unittest.main()

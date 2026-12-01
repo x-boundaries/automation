@@ -545,38 +545,14 @@
     {
       "file": "docs/ops_alert_email_log.md",
       "rule": "number-reference",
-      "fingerprint": "1bb65f98d99e5d7169d635b5a641e01d3918a09ae525fa1e0a9fae090bc64f69",
-      "count": 1
-    },
-    {
-      "file": "docs/ops_alert_email_log.md",
-      "rule": "number-reference",
-      "fingerprint": "558e6212f87f3b605a74b972f551fedcf51d194b3b10bd116c10b415c8f76954",
-      "count": 1
-    },
-    {
-      "file": "docs/ops_alert_email_log.md",
-      "rule": "number-reference",
-      "fingerprint": "6f3504a40b3b1621ff423443d1b541c3731d797413839bda65a83fbe39fb250a",
-      "count": 1
-    },
-    {
-      "file": "docs/ops_alert_email_log.md",
-      "rule": "number-reference",
       "fingerprint": "a41d4aaf3e259621dac8a742f462eaa278b558aef9a4a1a5d6594edacc63dd0d",
       "count": 3
     },
     {
       "file": "docs/ops_alert_email_log.md",
       "rule": "number-reference",
-      "fingerprint": "a7ef9bbd03c8ca3e08d5151beb6b790698f92ef372da5acb797c8f7d004524fa",
-      "count": 1
-    },
-    {
-      "file": "docs/ops_alert_email_log.md",
-      "rule": "number-reference",
       "fingerprint": "e58cfc6b2b6eee60822f5fd7f7ce8b519f2893c38665ae57b9d75806aa8ca3dc",
-      "count": 2
+      "count": 1
     },
     {
       "file": "docs/simba_invoice_intake.md",
@@ -816,13 +792,13 @@
       "file": "n8n-workflows/README.md",
       "rule": "number-reference",
       "fingerprint": "5765ff44e65d10bcdd4fcf9c534126a4bfdc57829fdd5135fcc27e6a9f37d807",
-      "count": 4
+      "count": 3
     },
     {
       "file": "n8n-workflows/README.md",
       "rule": "number-reference",
       "fingerprint": "5902906bea79e46813d4dc509cb4a21bcf006514812117295c414826d78966b1",
-      "count": 22
+      "count": 19
     },
     {
       "file": "n8n-workflows/README.md",
@@ -846,7 +822,7 @@
       "file": "n8n-workflows/README.md",
       "rule": "number-reference",
       "fingerprint": "7e2117e2aefd337e98e7308e7924d42a34fca85010c015b7e362dfe516da139c",
-      "count": 4
+      "count": 2
     },
     {
       "file": "n8n-workflows/README.md",
@@ -864,19 +840,19 @@
       "file": "n8n-workflows/README.md",
       "rule": "number-reference",
       "fingerprint": "e22e392150df3ba8621ac80f175997a574cfc90baaa954760fbcd9e7fb565a36",
-      "count": 4
+      "count": 2
     },
     {
       "file": "n8n-workflows/README.md",
       "rule": "number-reference",
       "fingerprint": "e5be76198c2e8ad333c98e943c4637aba73828e0a731f1a585a84d8f6fa6f39a",
-      "count": 4
+      "count": 2
     },
     {
       "file": "n8n-workflows/README.md",
       "rule": "number-reference",
       "fingerprint": "fb6568943720cad0e42f8fd38da5ff4850af06ac3da29455be76fbcc9bb5f31c",
-      "count": 5
+      "count": 3
     },
     {
       "file": "n8n-workflows/scripts/README.md",
