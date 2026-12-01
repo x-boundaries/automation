@@ -469,8 +469,16 @@ Built offline (owner, 1 Dec 2026: "we probably need to add in tracking and
 notifications feature as well. but of course they only work after cleanup, so maybe we need to
 leave notifications disabled first"). Code: `scripts/autocount_arap_tracking.py`, called by the
 hourly export. Tests: `tests/test_autocount_arap_tracking.py`. Both parts are **off by default**
-(`tracker.enabled: false`, `summary.enabled: false`): with the old settings a run writes exactly the
-same files as before, and `last_run_status.json` only gains three closed codes (below).
+(`tracker.enabled: false`, `summary.enabled: false`): with the old settings a run writes the same
+data files as before; `last_run_status.json` gains three closed codes (below), and
+`latest_manifest.json` `source.settings_sha256` changes once, because the checked settings now
+include the two off blocks (nothing reads that value).
+
+**Older code refuses these settings.** Code without this change (for example the clone the task ran
+from on 1 Dec 2026, `automation-arap-534d9a0`) rejects any `tracker` or `summary` block, even
+`{"enabled": false}`, and then every hourly run fails as invalid settings. So the task must run this
+code before either block goes into its settings file, and both blocks must come out before the task
+goes back to older code (step T1 below).
 
 ### What the tracker does (`tracker.enabled: true`)
 
@@ -541,11 +549,50 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
 
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
-| T1 | **VM: tracker on (summary stays off).** At a minute clear of :30, make sure the clone the task runs from has this change (the task's working folder; see the root README), add `"tracker": {"enabled": true}` to `config\autocount_arap_aging.local.json`, run `--dry-run-config` with the task's `python.exe` (pass: `"status": "valid"`, `"tracker_enabled": true`, `"summary_enabled": false`), then wait for the next :30 run. Pass: `last_run_status.json` shows `status: success`, `tracker_status: updated`, `summary_status: disabled`; both tracker CSVs are in the archive root and the Drive folder. | "ARAP TRACKER ON" | Set `tracker.enabled` back to `false` (the next run shows `disabled`; the tracker files stay until removed by hand). |
+| T1 | **VM: new pinned clone, re-point, then tracker on (summary stays off).** Four steps in this order; see "Step T1" below. The re-point is part of this one OK. | "ARAP TRACKER ON" | In reverse order: remove the `tracker` and `summary` blocks first, then re-point back (see "Step T1"). |
 | W1 | **n8n: import inactive** `ac2_arap_weekly_summary.workflow.json` (after the AR clean-up). In the local import copy only: a new private path for `REPLACE_WITH_ARAP_SUMMARY_WEBHOOK_PATH`, the sender's ID for `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`; bind the AR/AP alert's Header Auth credential. Read back: inactive, MCP off, no saved executions. | "ARAP SUMMARY IMPORT" | Archive or delete the inactive workflow. |
 | W2 | **n8n: test event** (sends one email). Listen for a test event and POST a fake event (fake codes and names, a Monday `week_start`, first line `Weekly AR/AP summary, week of <that Monday> (test)`) to `http://127.0.0.1:5678/webhook-test/<private path>` with the secret header. Pass: one `[XB daily] AC2-ARAP WEEKLY <date>` email and one `sent` row in `xb_alert_email_log`; an extra key answers 400. | "ARAP SUMMARY TEST" | None needed. |
 | W3 | **n8n: activate**; read back `active: true`. | "ARAP SUMMARY ACTIVATE" | Deactivate it (the VM then records `send_failed`). |
-| W4 | **VM: summary on** (the one setting change). Add to `summary`: `"enabled": true`, `"webhook_url": "https://<n8n host>/webhook/<private path>"`, `"secret_env_var": "XB_AC2_ARAP_ALERT_SECRET"`; run `--dry-run-config` (pass: `"summary_enabled": true`); the next hourly run must show `summary_status: not_due` (or `sent` on the send day). | "ARAP SUMMARY ON" | Set `summary.enabled` back to `false`. |
+| W4 | **VM: summary on** (the one setting change). Add to `summary`: `"enabled": true`, `"webhook_url": "https://<n8n host>/webhook/<private path>"`, `"secret_env_var": "XB_AC2_ARAP_ALERT_SECRET"`; run `--dry-run-config` (pass: `"summary_enabled": true`); the next hourly run must show `summary_status: not_due` (or `sent` on the send day). Then, on the first send day after 10:00, `last_run_status.json` must show `summary_status: sent`; any other code means the email did not go out (`summary_http_status` gives the answer). | "ARAP SUMMARY ON" | Set `summary.enabled` back to `false` (the URL and secret may stay; nothing is sent). Before any re-point to older code, remove both blocks as in "Step T1". |
+
+### Step T1: new pinned clone, re-point, then tracker on
+
+The task runs from a pinned clone (root README), so merging this change does not reach it. Follow
+"Update one job" in the [pinned clones runbook](vm_pinned_clones_runbook.md): Windows PowerShell 5.1
+as administrator, from `C:\XB\vm-work`; never the AutoCount `sa` login. Write down the absolute
+settings path from the task's `--config` argument (on 1 Dec 2026:
+`C:\XB\automation\config\autocount_arap_aging.local.json`) and use it in every step: a relative
+`config\...` path inside a pinned clone is not the live settings file, and nothing is ever copied
+into a pinned clone.
+
+1. **New clone.** Make `C:\XB\golive\automation-arap-<sha7>` at the approved merge commit and check it
+   (runbook steps 2-3). Run `--dry-run-config` from the new clone with the task's `python.exe` and the
+   absolute settings path. Pass: `"status": "valid"`, `"tracker_enabled": false`,
+   `"summary_enabled": false`. The new clone also brings every other change merged since the old
+   clone's commit (for example the shared `autocount_stock_balance_hourly.py` module); only this task
+   runs from it.
+2. **Re-point.** Dry run `xb_repoint_task_clone.ps1 -TaskName "AC2 ARAP Aging" -NewRepoRoot <new clone>`
+   (only the script path and the folder change), then apply it with
+   `-BackupDir C:\XB\vm-work\task-backups -Apply` between :36 and :50, and prove the printed rollback
+   line plans back to the old action (runbook steps 5-6). Keep the old clone.
+3. **One green run, tracker still off.** At the next :30: Task Scheduler's last result `0`, and
+   `last_run_status.json` shows `status: success`, `tracker_status: disabled`,
+   `summary_status: disabled`.
+4. **Only then, tracker on.** Between :36 and :50, back up the settings file, add
+   `"tracker": {"enabled": true}` to it, and run `--dry-run-config` from the new clone. Pass:
+   `"status": "valid"`, `"tracker_enabled": true`, `"summary_enabled": false`. At the next :30:
+   `status: success`, `tracker_status: updated`, `summary_status: disabled`, and both tracker CSVs in
+   the archive root and the Drive folder.
+
+**Rollback, always in this order:**
+
+1. **Tracker off on the new code:** remove the `tracker` and `summary` blocks from the settings file
+   (or restore the backup from step 4), and run `--dry-run-config` from the new clone. Setting
+   `"enabled": false` is enough only while the task stays on this code; the tracker files stay until
+   removed by hand.
+2. **Then, if needed, back to the old code:** re-point to the old clone as in the pinned clones
+   runbook's "Roll back". Never re-point to older code while either block is still in the settings
+   file: every run would fail as invalid settings.
 
 ## What happens next
 
@@ -560,8 +607,13 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
 - **Open owner decision:** whether the exporter or the tracker should also give month buckets that
   match the menus. Not built; until then a V3 rerun compares buckets the same way.
 - **A3:** error alerts, built offline (above). Live steps E1-E6 each need the owner's OK.
-- **Tracking:** tracker files and the weekly summary, built offline, both off (above). T1 can go on
-  now; W1-W4 wait for the AR clean-up.
+- **Tracking:** tracker files and the weekly summary, built offline, both off (above). T1 needs this
+  change merged, then a new pinned clone and a re-point ("Step T1"); W1-W4 wait for the AR clean-up.
+- **Open item before W4:** the daily health check and the error alert read only `status`,
+  `delivery_status` and `alert_status`, so a tracker or summary failure code (`failed`, `error`,
+  `delivery_failed`, `send_failed`, `secret_unavailable`) reaches no one yet. Until the health check
+  counts them as a WARN, check `last_run_status.json` after each T1 or W step and each Monday after
+  10:00.
 
 ## Not in this slice
 
