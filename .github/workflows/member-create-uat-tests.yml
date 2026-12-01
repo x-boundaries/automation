@@ -97,6 +97,9 @@ on:
       # trigger this workflow. Exact entries, not globs.
       - "scripts/autocount_arap_aging.py"
       - "tests/test_autocount_arap_aging.py"
+      # Its tracker files and weekly summary (#321 tracking) and their offline test (`rest` shard).
+      - "scripts/autocount_arap_tracking.py"
+      - "tests/test_autocount_arap_tracking.py"
       - "tests/fixtures/arap_dashboard_feed.fake.fixture"
       - "scripts/install_autocount_arap_aging_task.ps1"
       - "config/autocount_arap_aging.example.json"
@@ -125,6 +128,9 @@ on:
       # (`rest` shard), which also reads the README entry and the ARAP runbook. Exact entries.
       - "n8n-workflows/ac2_arap_alert.workflow.json"
       - "tests/test_ac2_arap_alert_workflow.py"
+      # The weekly summary n8n workflow (#321 tracking) and its offline contract test (`rest` shard).
+      - "n8n-workflows/ac2_arap_weekly_summary.workflow.json"
+      - "tests/test_ac2_arap_weekly_summary_workflow.py"
       # Weekly read-only Drive mirror of main (#273). The Windows job's full-repository suite
       # exercises tests/test_mirror_main_to_drive.py (offline, temp folders and a local
       # throwaway git repo only), so a pull request confined to the mirror script, its

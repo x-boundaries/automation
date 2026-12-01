@@ -1,0 +1,540 @@
+"""Offline tests for the AR/AP tracker files and the weekly summary email (#321 tracking).
+
+In-memory fakes and temporary folders only, through the real hourly export (run_once). No SQL
+Server, AutoCount, Drive, n8n or Gmail is touched. Every code, name and amount is synthetic (the
+fake book of tests/test_autocount_arap_aging.py).
+"""
+
+import contextlib
+import copy
+import csv
+import io
+import json
+import sys
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+for folder in (ROOT / "scripts", ROOT / "tests"):
+    if str(folder) not in sys.path:
+        sys.path.insert(0, str(folder))
+
+import autocount_arap_aging as arap  # noqa: E402
+import autocount_arap_tracking as tracking  # noqa: E402
+import test_autocount_arap_aging as base  # noqa: E402
+
+SGT = base.SGT
+SUMMARY_ENV_VAR = "XB_FAKE_ARAP_SUMMARY_SECRET"
+FAKE_SECRET = "fake-summary-secret-not-real"
+SUMMARY_URL = "https://n8n.example.com/webhook/fake-summary-path"
+ALERT_URL = "https://n8n.example.com/webhook/fake-alert-path"
+ENV = dict(base.ENV, **{SUMMARY_ENV_VAR: FAKE_SECRET})
+OLD_FILES = {
+    arap.AR_ITEMS_NAME, arap.AP_ITEMS_NAME, arap.AR_PARTIES_NAME, arap.AP_PARTIES_NAME, arap.FEED_NAME,
+    arap.LATEST_MANIFEST_NAME, arap.LAST_RUN_STATUS_NAME,
+}
+TRACKER_FILES = {tracking.AR_TRACKER_NAME, tracking.AP_TRACKER_NAME}
+# Tuesday 17 Nov 2026 is the fake book's date; its week starts Monday 16 Nov.
+TUE = datetime(2026, 11, 17, 14, 30, 5, tzinfo=SGT)
+D = base.D
+
+
+class DatedSession(base.FakeSession):
+    def __init__(self, data, now):
+        super().__init__([data])
+        self.now = now
+
+    def read_sql_time(self):
+        return self.now
+
+
+class Transport:
+    def __init__(self, answers=(200,)):
+        self.answers = list(answers)
+        self.calls = []
+
+    def __call__(self, url, headers, body, timeout):
+        self.calls.append({"url": url, "headers": dict(headers), "body": body, "timeout": timeout})
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def paid_book():
+    """The fake book a week later: DEBT-A01's 1,200.00 invoice paid, DEBT-A04's old invoice cleared."""
+    data = base.fixture_data()
+    data["ar_invoice"] = [
+        dict(row, Outstanding=D("0"), KnockedOffAmt=row["OriginalAmt"], LocalKnockedOffAmt=row["LocalOriginalAmt"])
+        if row["DocKey"] in (101, 104) else row
+        for row in data["ar_invoice"]
+    ]
+    data["ar_payment"] = data["ar_payment"] + [base.payment(205, "DEBT-A01", "2026-11-20", "1200.00", ko="1200.00"),
+                                               base.payment(206, "DEBT-A04", "2026-11-20", "300.00", ko="300.00")]
+    data["ar_knockoffs"] = data["ar_knockoffs"] + [base.knockoff("RI", 101, "1200.00", "2026-11-20"),
+                                                   base.knockoff("RI", 104, "300.00", "2026-11-20")]
+    return data
+
+
+def cleared_book():
+    """A week after the base book: DEBT-A04 paid to exactly zero (its unapplied 50.00 applied and the
+    rest paid), and a new 400.00 overdue invoice for the online-shop customer."""
+    data = base.fixture_data()
+    data["ar_invoice"] = [
+        dict(row, Outstanding=D("0"), KnockedOffAmt=row["OriginalAmt"], LocalKnockedOffAmt=row["LocalOriginalAmt"])
+        if row["DocKey"] == 104 else row
+        for row in data["ar_invoice"]
+    ] + [base.debit(108, "DEBT-WEB", "2026-11-18", "2026-11-20", "400.00")]
+    data["ar_payment"] = [base.payment(204, "DEBT-A04", "2026-02-01", "50.00", ko="50.00") if row["DocKey"] == 204
+                          else row for row in data["ar_payment"]]
+    data["ar_payment"].append(base.payment(206, "DEBT-A04", "2026-11-20", "250.00", ko="250.00"))
+    data["ar_knockoffs"] = data["ar_knockoffs"] + [base.knockoff("RI", 104, "50.00", "2026-11-20"),
+                                                   base.knockoff("RI", 104, "250.00", "2026-11-20")]
+    return data
+
+
+def read_csv(path):
+    return list(csv.DictReader(io.StringIO(Path(path).read_text(encoding="utf-8-sig"))))
+
+
+class TrackingTestCase(base.TempDirTestCase):
+    def settings(self, delivery=True, tracker=True, summary_on=False, **overrides):
+        raw = {"tracker": {"enabled": tracker}}
+        if summary_on:
+            raw["summary"] = {"enabled": True, "webhook_url": SUMMARY_URL, "secret_env_var": SUMMARY_ENV_VAR}
+        for key, value in overrides.items():
+            if isinstance(value, dict) and isinstance(raw.get(key), dict):
+                raw[key].update(value)
+            else:
+                raw[key] = value
+        return super().settings(delivery=delivery, **raw)
+
+    def run_at(self, now, data=None, settings=None, transport=None, environ=ENV):
+        settings = settings or self.settings()
+        source = base.FakeSource(sessions=[DatedSession(data or base.fixture_data(), now)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            return arap.run_once(settings, source=source, environ=environ, clock=lambda: now,
+                                 sleep=lambda _s: None, summary_transport=transport)
+
+    @property
+    def archive(self):
+        return self.tmp / "archive"
+
+    @property
+    def drive(self):
+        return self.tmp / "drive"
+
+    def state(self):
+        return json.loads((self.archive / tracking.TRACKER_STATE_NAME).read_text(encoding="utf-8"))
+
+    def rows(self, side, root=None):
+        return {r["party_code"]: r for r in read_csv((root or self.archive) / tracking.TRACKER_FILES[side])}
+
+
+class SettingsTests(TrackingTestCase):
+    def test_both_parts_are_off_by_default_and_in_the_example(self):
+        settings = base.TempDirTestCase.settings(self)
+        self.assertEqual(settings["tracker"], {"enabled": False})
+        self.assertIs(settings["summary"]["enabled"], False)
+        example = json.loads((ROOT / "config" / "autocount_arap_aging.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(example["tracker"], {"enabled": False})
+        self.assertEqual(example["summary"], tracking.DEFAULT_SUMMARY)
+        self.assertEqual(arap.validate_settings(example)["summary"], tracking.DEFAULT_SUMMARY)
+
+    def assert_invalid(self, fragment, **summary):
+        with self.assertRaises(arap.ConfigError) as caught:
+            self.settings(summary_on=True, **{"summary": summary})
+        self.assertIn(fragment, str(caught.exception))
+        self.assertNotIn(FAKE_SECRET, str(caught.exception))
+
+    def test_summary_needs_the_tracker_a_url_and_a_secret_source(self):
+        with self.assertRaises(arap.ConfigError) as caught:
+            self.settings(tracker=False, summary_on=True)
+        self.assertIn("summary.enabled needs tracker.enabled", str(caught.exception))
+        self.assert_invalid("summary.webhook_url is required", webhook_url=None)
+        self.assert_invalid("summary: secret_env_var or secret_credential_target is required", secret_env_var=None)
+        self.assert_invalid("summary.webhook_url must be an https URL", webhook_url="http://n8n.example.com/x")
+        self.assert_invalid("summary.webhook_url must be an https URL", webhook_url="https://u:p@n8n.example.com/x")
+        # An S4U task cannot read Credential Manager (the alert block's rule).
+        self.assert_invalid("summary.secret_credential_target needs schedule.logon_type Password",
+                            secret_env_var=None, secret_credential_target="fake-target")
+
+    def test_bad_values_are_refused_by_name(self):
+        for key, value, fragment in (
+            ("send_weekday", 0, "summary.send_weekday"), ("send_weekday", 8, "summary.send_weekday"),
+            ("send_hour", 24, "summary.send_hour"), ("ar_overdue_min_amount", -1, "summary.ar_overdue_min_amount"),
+            ("ar_overdue_min_amount", "500", "summary.ar_overdue_min_amount"), ("max_parties", 0, "summary.max_parties"),
+            ("max_parties", True, "summary.max_parties"), ("enabled", "yes", "summary.enabled"),
+            ("auth_header_name", "Host", "summary.auth_header_name"),
+        ):
+            with self.subTest(key=key, value=value):
+                self.assert_invalid(fragment, **{key: value})
+        with self.assertRaises(arap.ConfigError):
+            self.settings(tracker="yes")
+        with self.assertRaises(arap.ConfigError):
+            self.settings(summary_on=True, summary={"weekday": 1})
+
+    def test_summary_url_must_not_be_the_error_alerts(self):
+        with self.assertRaises(arap.ConfigError) as caught:
+            self.settings(summary_on=True, summary={"webhook_url": ALERT_URL},
+                          alert={"webhook_url": ALERT_URL})
+        self.assertIn("not the error alert's", str(caught.exception))
+        self.settings(summary_on=True, alert={"webhook_url": ALERT_URL})  # different URLs are fine
+
+    def test_dry_run_config_shows_both_switches(self):
+        path = self.tmp / "settings.json"
+        raw = {"source": {"server": base.FAKE_SERVER, "expected_database": base.FAKE_DB},
+               "output": {"archive_root": str(self.archive)}, "tracker": {"enabled": True}}
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(arap.main(["--config", str(path), "--dry-run-config"]), arap.EXIT_OK)
+        shown = json.loads(out.getvalue())
+        self.assertIs(shown["tracker_enabled"], True)
+        self.assertIs(shown["summary_enabled"], False)
+
+
+class OffPathTests(TrackingTestCase):
+    def test_defaults_write_nothing_new_and_send_nothing(self):
+        transport = Transport()
+        settings = base.TempDirTestCase.settings(self, delivery=True)
+        result = self.run_at(TUE, settings=settings, transport=transport)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual({p.name for p in self.archive.iterdir()}, OLD_FILES)
+        self.assertEqual({p.name for p in self.drive.iterdir()}, OLD_FILES)
+        self.assertEqual(transport.calls, [])
+        written = json.loads((self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((written["tracker_status"], written["summary_status"], written["summary_http_status"]),
+                         ("disabled", "disabled", None))
+
+    def test_invalid_settings_status_names_both_parts_skipped(self):
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps({"output": {"archive_root": str(self.archive)}, "tracker": {"enabled": 1}}),
+                        encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(arap.main(["--config", str(path)]), arap.EXIT_FAILED)
+        written = json.loads((self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((written["tracker_status"], written["summary_status"]),
+                         ("skipped_config_invalid", "skipped_config_invalid"))
+
+
+class TrackerTests(TrackingTestCase):
+    def test_first_run_writes_both_files_to_archive_and_drive(self):
+        result = self.run_at(TUE)
+        self.assertEqual((result["status"], result["tracker_status"]), ("success", "updated"))
+        self.assertEqual({p.name for p in self.archive.iterdir()},
+                         OLD_FILES | TRACKER_FILES | {tracking.TRACKER_STATE_NAME})
+        # The weekly state stays local, like alert_state.json.
+        self.assertEqual({p.name for p in self.drive.iterdir()}, OLD_FILES | TRACKER_FILES)
+        for side in ("ar", "ap"):
+            self.assertEqual((self.archive / tracking.TRACKER_FILES[side]).read_bytes(),
+                             (self.drive / tracking.TRACKER_FILES[side]).read_bytes())
+        ar = read_csv(self.archive / tracking.AR_TRACKER_NAME)
+        # Open parties only (the inactive zero-balance debtor is left out), most overdue first.
+        self.assertEqual([r["party_code"] for r in ar], ["DEBT-A01", "DEBT-A04", "DEBT-WEB", "DEBT-A02"])
+        a01 = ar[0]
+        self.assertEqual((a01["party_name"], a01["outstanding"], a01["overdue"], a01["unapplied"]),
+                         ("Example Trading A", "1370.00", "1450.00", "-80.00"))
+        self.assertEqual((a01["oldest_overdue_days"], a01["last_payment_date"], a01["last_payment_amount"]),
+                         ("99", "2026-09-15", "200.00"))
+        self.assertEqual((a01["compared_with_as_at"], a01["overdue_change"]), ("", ""))
+        self.assertEqual(self.rows("ar")["DEBT-WEB"]["online_shop"], "true")
+        ap = self.rows("ap")
+        self.assertEqual(list(read_csv(self.archive / tracking.AP_TRACKER_NAME)[0])[-3:],
+                         ["due_overdue", "due_this_week", "due_next_week"])
+        self.assertEqual((ap["CRED-B03"]["due_this_week"], ap["CRED-B03"]["due_next_week"]), ("560.00", "210.00"))
+        self.assertEqual(ap["CRED-B01"]["due_overdue"], "1335.00")
+        self.assertEqual(list(self.state()["weeks"]), ["2026-11-16"])
+
+    def test_change_since_last_week_and_cleared_parties(self):
+        self.run_at(TUE)
+        self.run_at(datetime(2026, 11, 24, 10, 30, 5, tzinfo=SGT), data=paid_book())
+        ar = self.rows("ar")
+        a01, a04 = ar["DEBT-A01"], ar["DEBT-A04"]
+        self.assertEqual(a01["compared_with_as_at"], "2026-11-17T14:30:05+08:00")
+        self.assertEqual((a01["overdue_then"], a01["overdue"], a01["overdue_change"]), ("1450.00", "250.00", "-1200.00"))
+        self.assertEqual(a01["outstanding_change"], "-1200.00")
+        # Its overdue invoice paid since last week: still listed, with its change (the unapplied
+        # 50.00 payment keeps it open).
+        self.assertEqual((a04["outstanding"], a04["overdue"], a04["overdue_change"]), ("-50.00", "0.00", "-300.00"))
+        self.assertEqual(list(self.state()["weeks"]), ["2026-11-16", "2026-11-23"])
+
+    def test_a_party_paid_to_zero_stays_listed_with_its_change(self):
+        self.run_at(TUE)
+        self.run_at(datetime(2026, 11, 24, 10, 30, 5, tzinfo=SGT), data=cleared_book())
+        a04 = self.rows("ar")["DEBT-A04"]
+        self.assertEqual((a04["outstanding"], a04["overdue"], a04["unapplied"]), ("0.00", "0.00", "0.00"))
+        self.assertEqual((a04["overdue_then"], a04["overdue_change"]), ("300.00", "-300.00"))
+        # Cleared now, so it is not in this week's snapshot.
+        self.assertNotIn("DEBT-A04", self.state()["weeks"]["2026-11-23"]["ar"])
+
+    def test_a_party_whose_debts_and_unapplied_credit_net_to_zero_is_tracked(self):
+        data = base.fixture_data()
+        data["ar_parties"].append(base.party("DEBT-A05", "Example Club E"))
+        data["ar_invoice"].append(base.debit(109, "DEBT-A05", "2026-10-01", "2026-10-01", "100.00"))
+        data["ar_payment"].append(base.payment(207, "DEBT-A05", "2026-11-02", "100.00"))
+        self.run_at(TUE, data=data)
+        a05 = self.rows("ar")["DEBT-A05"]
+        self.assertEqual((a05["outstanding"], a05["overdue"], a05["unapplied"]), ("0.00", "100.00", "-100.00"))
+        self.assertEqual(self.state()["weeks"]["2026-11-16"]["ar"]["DEBT-A05"], [0.0, 100.0])
+
+    def test_the_week_snapshot_is_the_first_run_of_the_week(self):
+        self.run_at(TUE)
+        first = copy.deepcopy(self.state()["weeks"]["2026-11-16"])
+        self.run_at(datetime(2026, 11, 20, 9, 30, 5, tzinfo=SGT), data=paid_book())
+        self.assertEqual(self.state()["weeks"]["2026-11-16"], first)
+        # Same week: nothing earlier to compare with yet.
+        self.assertEqual(self.rows("ar")["DEBT-A01"]["compared_with_as_at"], "")
+
+    def test_a_missed_week_compares_with_the_latest_earlier_week(self):
+        self.run_at(TUE)
+        self.run_at(datetime(2026, 12, 1, 10, 30, 5, tzinfo=SGT), data=paid_book())
+        self.assertEqual(self.rows("ar")["DEBT-A01"]["compared_with_as_at"], "2026-11-17T14:30:05+08:00")
+
+    def test_the_comparison_is_the_latest_earlier_week_not_the_oldest(self):
+        self.run_at(datetime(2026, 11, 10, 9, 30, 5, tzinfo=SGT))
+        self.run_at(TUE)
+        self.run_at(datetime(2026, 11, 24, 10, 30, 5, tzinfo=SGT), data=paid_book())
+        self.assertEqual(list(self.state()["weeks"]), ["2026-11-09", "2026-11-16", "2026-11-23"])
+        self.assertEqual(self.rows("ar")["DEBT-A01"]["compared_with_as_at"], "2026-11-17T14:30:05+08:00")
+
+    def test_only_the_last_weeks_are_kept(self):
+        for week in range(tracking.WEEKS_KEPT + 3):
+            self.run_at(datetime(2026, 1, 5, 9, 30, 5, tzinfo=SGT) + base.timedelta(weeks=week))
+        weeks = sorted(self.state()["weeks"])
+        self.assertEqual(len(weeks), tracking.WEEKS_KEPT)
+        self.assertEqual(weeks[-1], "2026-04-20")
+
+    def test_a_failed_run_keeps_the_last_tracker_files(self):
+        self.run_at(TUE)
+        before = (self.archive / tracking.AR_TRACKER_NAME).read_bytes()
+        source = base.FakeSource(sessions=[base.FakeSession([base.fixture_data()], lock_timeout=True)] * 3)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = arap.run_once(self.settings(), source=source, environ=ENV, clock=lambda: TUE,
+                                   sleep=lambda _s: None)
+        self.assertEqual((result["status"], result["tracker_status"]), ("failed", "skipped_failed_run"))
+        self.assertEqual((self.archive / tracking.AR_TRACKER_NAME).read_bytes(), before)
+
+    def test_a_run_whose_latest_set_was_not_published_writes_no_tracker_files(self):
+        # The feed was built, but the latest set could not be published: the tracker must not
+        # move ahead of the data the folder shows.
+        def failing(entries, tag):
+            raise OSError("fake disk full")
+
+        with mock.patch.object(tracking.stock, "publish_verified_set", side_effect=failing):
+            result = self.run_at(TUE)
+        self.assertEqual((result["status"], result["failure_class"], result["tracker_status"]),
+                         ("failed", "latest_publish_failed", "skipped_failed_run"))
+        self.assertFalse((self.archive / tracking.TRACKER_STATE_NAME).exists())
+
+    def test_drive_failure_is_recorded_and_changes_nothing_else(self):
+        real = arap.stock.publish_verified_set
+        drive = str(self.drive)
+
+        def failing(entries, tag):
+            if any(tracking.AR_TRACKER_NAME == Path(p).name for p, _ in entries) and str(entries[0][0]).startswith(drive):
+                raise OSError("fake drive failure")
+            return real(entries, tag)
+
+        with mock.patch.object(tracking.stock, "publish_verified_set", side_effect=failing):
+            result = self.run_at(TUE)
+        self.assertEqual((result["status"], result["delivery_status"], result["tracker_status"]),
+                         ("success", "handed_to_drive_sync_folder", "delivery_failed"))
+        self.assertTrue((self.archive / tracking.AR_TRACKER_NAME).exists())
+        self.assertFalse((self.drive / tracking.AR_TRACKER_NAME).exists())
+
+    def test_a_tracker_bug_never_changes_the_export(self):
+        with mock.patch.object(tracking, "tracker_rows", side_effect=RuntimeError("boom")):
+            result = self.run_at(TUE)
+        self.assertEqual((result["status"], result["tracker_status"]), ("success", "error"))
+        status = json.loads((self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(status["status"], "success")
+        self.assertNotIn("boom", json.dumps(status))
+
+    def test_an_unreadable_state_starts_the_weeks_again(self):
+        self.archive.mkdir(parents=True)
+        (self.archive / tracking.TRACKER_STATE_NAME).write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.run_at(TUE)["tracker_status"], "updated")
+        self.assertEqual(list(self.state()["weeks"]), ["2026-11-16"])
+
+    def test_status_carries_codes_only(self):
+        self.run_at(TUE)
+        text = (self.drive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8")
+        for leak in ("DEBT-A01", "Example Trading", "1450", "CRED-B03"):
+            self.assertNotIn(leak, text)
+
+
+class SummaryTests(TrackingTestCase):
+    MON_0830 = datetime(2026, 11, 23, 8, 30, 5, tzinfo=SGT)
+    MON_0930 = datetime(2026, 11, 23, 9, 30, 5, tzinfo=SGT)
+
+    def run_summary(self, now, transport, data=None, environ=ENV, **summary):
+        return self.run_at(now, data=data, transport=transport, environ=environ,
+                           settings=self.settings(summary_on=True, summary=summary) if summary
+                           else self.settings(summary_on=True))
+
+    def test_due_once_a_week_from_the_send_hour(self):
+        transport = Transport()
+        self.assertEqual(self.run_summary(TUE, transport)["summary_status"], "sent")  # a late first week
+        self.assertEqual(self.run_summary(TUE.replace(hour=15), transport)["summary_status"], "not_due")
+        self.assertEqual(self.run_summary(self.MON_0830, transport)["summary_status"], "not_due")
+        result = self.run_summary(self.MON_0930, transport)
+        self.assertEqual((result["summary_status"], result["summary_http_status"]), ("sent", 200))
+        self.assertEqual(self.run_summary(self.MON_0930.replace(hour=10), transport)["summary_status"], "not_due")
+        self.assertEqual(len(transport.calls), 2)
+        self.assertEqual(self.state()["summary_sent_week"], "2026-11-23")
+
+    def test_switched_off_with_its_url_and_secret_kept_sends_nothing(self):
+        # The rollback state of step W4: only "enabled" goes back to false.
+        transport = Transport()
+        self.assertEqual(self.run_summary(TUE, transport)["summary_status"], "sent")
+        off = self.settings(summary_on=True, summary={"enabled": False})
+        self.assertEqual((off["summary"]["webhook_url"], off["summary"]["secret_env_var"]),
+                         (SUMMARY_URL, SUMMARY_ENV_VAR))
+        for hour in (9, 10):
+            result = self.run_at(self.MON_0930.replace(hour=hour), settings=off, transport=transport)
+            self.assertEqual((result["tracker_status"], result["summary_status"], result["summary_http_status"]),
+                             ("updated", "disabled", None))
+        self.assertEqual(len(transport.calls), 1)
+        self.assertEqual(self.state()["summary_sent_week"], "2026-11-16")
+
+    def test_a_failed_send_is_retried_next_hour_and_later_in_the_week(self):
+        transport = Transport([502, OSError("fake timeout"), 200])
+        self.assertEqual(self.run_summary(self.MON_0930, transport)["summary_http_status"], 502)
+        second = self.run_summary(self.MON_0930.replace(hour=10), transport)
+        self.assertEqual((second["summary_status"], second["summary_http_status"]), ("send_failed", None))
+        self.assertEqual(self.run_summary(datetime(2026, 11, 24, 9, 30, 5, tzinfo=SGT), transport)["summary_status"],
+                         "sent")
+        self.assertEqual(len(transport.calls), 3)
+
+    def test_never_sent_from_a_failed_run_or_without_the_secret(self):
+        transport = Transport()
+        environ = {k: v for k, v in ENV.items() if k != SUMMARY_ENV_VAR}
+        self.assertEqual(self.run_summary(self.MON_0930, transport, environ=environ)["summary_status"],
+                         "secret_unavailable")
+        source = base.FakeSource(sessions=[base.FakeSession([base.fixture_data()], lock_timeout=True)] * 3)
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = arap.run_once(self.settings(summary_on=True), source=source, environ=ENV,
+                                   clock=lambda: self.MON_0930, sleep=lambda _s: None, summary_transport=transport)
+        self.assertEqual(result["summary_status"], "skipped_failed_run")
+        self.assertEqual(transport.calls, [])
+
+    def test_a_summary_failure_never_changes_the_export(self):
+        transport = Transport([RuntimeError("boom")])
+        result = self.run_summary(self.MON_0930, transport)
+        self.assertEqual((result["status"], result["summary_status"]), ("success", "error"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = arap.main(["--config", str(self.write_settings())], source=base.FakeSource(
+                sessions=[DatedSession(base.fixture_data(), self.MON_0930)]), environ=ENV,
+                clock=lambda: self.MON_0930, summary_transport=Transport([500]))
+        self.assertEqual(code, arap.EXIT_OK)
+
+    def write_settings(self):
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps({
+            "source": {"server": base.FAKE_SERVER, "expected_database": base.FAKE_DB},
+            "output": {"archive_root": str(self.archive)}, "tracker": {"enabled": True},
+            "summary": {"enabled": True, "webhook_url": SUMMARY_URL, "secret_env_var": SUMMARY_ENV_VAR},
+        }), encoding="utf-8")
+        return path
+
+    def test_the_post_and_the_email_lines(self):
+        transport = Transport()
+        self.run_summary(TUE, transport)
+        self.run_summary(self.MON_0930, transport, data=paid_book())
+        call = transport.calls[-1]
+        self.assertEqual(call["url"], SUMMARY_URL)
+        self.assertEqual(call["headers"]["X-XB-Alert-Token"], FAKE_SECRET)
+        self.assertEqual(call["headers"]["User-Agent"], tracking.SUMMARY_USER_AGENT)
+        payload = json.loads(call["body"].decode("ascii"))
+        self.assertEqual(tuple(payload), tracking.SUMMARY_PAYLOAD_KEYS)
+        self.assertEqual((payload["schema"], payload["event"], payload["week_start"]),
+                         (tracking.SUMMARY_SCHEMA, tracking.SUMMARY_EVENT, "2026-11-23"))
+        self.assertRegex(payload["run_id"], r"^[0-9a-f]{32}$")
+        lines = payload["lines"]
+        self.assertTrue(tracking.fits(lines))
+        text = "\n".join(lines)
+        self.assertEqual(lines[0], "Weekly AR/AP summary, week of 2026-11-23 (AutoCount data as at 2026-11-23 09:30 SGT).")
+        # After the payments only DEBT-A01's part-paid invoice (250.00) is overdue among the regular
+        # customers; the online-shop customer is left out of the list and the totals.
+        self.assertIn("CUSTOMERS (AR): SGD 250.00 overdue in total, 1 customer; change since 2026-11-17: -SGD 1,500.00.",
+                      text)
+        self.assertIn("No customer is overdue SGD 500.00 or more (online-shop customers left out).", text)
+        self.assertNotIn("DEBT-WEB", text)
+        # CRED-B03's 560.00 fell due on Friday 20 Nov, so it is overdue now.
+        self.assertIn("Overdue: SGD 2,565.00, 3 suppliers", text)
+        self.assertIn("  - CRED-B01 Example Supplier Japan: SGD 1,335.00", text)
+        self.assertIn("  - CRED-B03 Example Supplier Local: SGD 560.00", text)
+        self.assertIn("Due this week (2026-11-23 to 2026-11-29): SGD 210.00, 1 supplier", text)
+        self.assertIn("  - CRED-B03 Example Supplier Local: SGD 210.00", text)
+        self.assertIn("Due next week (2026-11-30 to 2026-12-06): SGD 0.00, 0 suppliers", text)
+        self.assertIn("Note: no supplier payments are keyed in AutoCount yet", text)
+        self.assertIn("Note: these figures are not yet checked against the AutoCount aging menus.", text)
+
+    def test_listed_customers_threshold_and_details(self):
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, ar_overdue_min_amount=200)
+        text = "\n".join(json.loads(transport.calls[-1]["body"])["lines"])
+        self.assertIn("Overdue SGD 200.00 or more (2), largest first; online-shop customers left out:", text)
+        self.assertIn("- DEBT-A01 Example Trading A: SGD 1,450.00 overdue, oldest 105 days, last paid 2026-09-15 "
+                      "SGD 200.00; unapplied credit SGD 80.00", text)
+        self.assertIn("- DEBT-A04 Example Retail D: SGD 300.00 overdue, oldest 312 days, last paid 2026-02-01 SGD 50.00",
+                      text)
+        self.assertIn("no earlier week to compare yet", text)
+
+    def test_a_customer_exactly_at_the_threshold_is_listed_and_max_parties_cuts_the_list(self):
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, ar_overdue_min_amount=300, max_parties=1)
+        lines = json.loads(transport.calls[-1]["body"])["lines"]
+        text = "\n".join(lines)
+        # DEBT-A04 is overdue exactly SGD 300.00: it counts, but only one customer fits the list.
+        self.assertIn("Overdue SGD 300.00 or more (2), largest first; online-shop customers left out:", text)
+        self.assertEqual(sum(line.startswith("- DEBT-") for line in lines), 1)
+        self.assertIn("- DEBT-A01 Example Trading A:", text)
+        self.assertIn("- +1 more: see ar_tracker_latest.csv", text)
+        self.assertIn("  - +2 more: see ap_tracker_latest.csv", text)
+
+    def test_online_shop_changes_stay_out_of_the_customer_change(self):
+        transport = Transport()
+        self.run_summary(TUE, transport)
+        self.run_summary(self.MON_0930, transport, data=cleared_book())
+        web = self.rows("ar")["DEBT-WEB"]
+        self.assertEqual((web["online_shop"], web["overdue_change"]), ("true", "400.00"))
+        text = "\n".join(json.loads(transport.calls[-1]["body"])["lines"])
+        # Only DEBT-A04's cleared 300.00 moves the line; it is no longer open, yet its change counts.
+        self.assertIn("CUSTOMERS (AR): SGD 1,450.00 overdue in total, 1 customer; change since 2026-11-17: -SGD 300.00.",
+                      text)
+
+    def test_long_lists_fit_the_sender_limits(self):
+        data = base.fixture_data()
+        names = ["Example École Spört %02d 户外 HEALTH Supplies Group Holdings" % i for i in range(60)]
+        data["ar_parties"] += [base.party("DEBT-L%02d" % i, names[i]) for i in range(60)]
+        data["ar_invoice"] += [base.debit(900 + i, "DEBT-L%02d" % i, "2026-08-01", "2026-08-31", "%d.00" % (600 + i))
+                               for i in range(60)]
+        data["ap_parties"] += [base.party("CRED-L%02d" % i, names[i]) for i in range(40)]
+        data["ap_invoice"] += [base.debit(950 + i, "CRED-L%02d" % i, "2026-11-01", "2026-11-25", "100.00", prefix="PI")
+                               for i in range(40)]
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, data=data, max_parties=20)
+        lines = json.loads(transport.calls[-1]["body"])["lines"]
+        self.assertTrue(tracking.fits(lines), (len(lines), len("\n".join(lines))))
+        text = "\n".join(lines)
+        self.assertRegex(text, r"- \+\d+ more: see ar_tracker_latest.csv")
+        self.assertRegex(text, r"  - \+\d+ more: see ap_tracker_latest.csv")
+        for other in tracking.OTHER_SYSTEMS:
+            self.assertNotIn(other, text)
+        self.assertIn("Example Ecole Sport 59 ?? health", text)
+        self.assertTrue(all(" " <= ch <= "~" for ch in text.replace("\n", "")))
+
+    def test_plain_text_rules(self):
+        self.assertEqual(tracking.plain("  Café\tNoël  ☃ "), "Cafe Noel ?")
+        self.assertEqual(tracking.plain("A" * 60), "A" * 37 + "...")
+        self.assertEqual(tracking.plain("XT-CODES and MEMBER-SYNC and AC2-STOCK"),
+                         "xt-codes and member-sync and ac2-stock")
+        self.assertEqual(tracking.plain(None), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
