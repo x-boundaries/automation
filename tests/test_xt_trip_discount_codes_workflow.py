@@ -456,10 +456,15 @@ class XtShapeTests(XtBase):
         # consultant's own columns; G2 L3: X6 stops when any other row is ticked Ready.
         self.assertNotRegex(runbook, r"L:R|L<row>|R<row>")
         x6 = next(line for line in runbook.splitlines() if line.startswith("| X6 |"))
-        for text in ("M, N, O, P, Q, S, T", "restore M, N, P and Q", "clear O, S and T",
-                     "Never touch the consultant's other columns", "if any other row is ticked Ready",
+        written = ("`Code valid until`, `Discount code`, `Code status`, `Code created in Shopify (SGT)`, "
+                   "`Shopify end date (SGT)`, `Message`, `Shopify customer ID`")
+        for text in (written, "put every written column back to the value noted before the run",
+                     "Never touch the consultant's columns", "if any other row is ticked Ready",
                      "for row `<n>` only"):
             self.assertIn(text, x6)
+        # Layout v3 is two blocks named by header: no fixed column letters in the runbook's layout text.
+        self.assertIn("the last eight columns, in this order", runbook)
+        self.assertNotRegex(x6, r"[A-T], [A-T]")
         self.assertIn("| `traveller` (`''` today: the number comes from row order within the invoice, ruling F1) | read | no |",
                       runbook)
         self.assertIn("`valid_until` (ruling F2: the same end date)", runbook)
