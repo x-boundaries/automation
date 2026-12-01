@@ -117,6 +117,8 @@ def changelog_xml(member_no: str, name: str, mobile: str | None = None, email: s
 
 
 class FakeShopify:
+    CONSENT_DEFAULT = "default"  # what Shopify gives a customer created without consent keys
+
     def __init__(self):
         self.customers: dict[str, sync.ShopifyCustomer] = {}
         self.created: list[dict] = []
@@ -127,6 +129,8 @@ class FakeShopify:
         self.unindexed: set[str] = set()  # round 8: not yet in the phone search
         self.email_reads: list[str] = []  # #155 BF2a
         self.email_read_error = False
+        self.consent_reads: list[str] = []  # #268 PR-A (C1): the read after each create
+        self.consent_answer = self.CONSENT_DEFAULT  # or a {"email", "sms"} answer, None (no customer) or an error, for every read
 
     def add(self, item: sync.ShopifyCustomer) -> sync.ShopifyCustomer:
         self.customers[item.gid] = item
@@ -172,6 +176,18 @@ class FakeShopify:
         created = sync.ShopifyCustomer(gid(self.next_gid), customer_input["firstName"], None, customer_input.get("phone"), customer_input.get("email"), T0, T0, tuple(customer_input["tags"]), None, None, None)
         self.customers[created.gid] = created
         return created.gid
+
+    def consent_states(self, customer_gid):
+        self.consent_reads.append(customer_gid)
+        answer = self.consent_answer
+        if isinstance(answer, Exception):
+            raise answer
+        if answer != self.CONSENT_DEFAULT:
+            return None if answer is None else dict(answer)
+        item = self.customers.get(customer_gid)
+        if item is None:
+            return None
+        return {"email": "NOT_SUBSCRIBED", "sms": "NOT_SUBSCRIBED" if item.phone else None}
 
 
 class FakeAc2:
@@ -5863,7 +5879,8 @@ class Bf2Ac2(FakeAc2):
 
 
 def ac2m(member_no: str, name: str | None = "Alpha Tester", phone: str | None = None, email: str | None = None, dob: str | None = None, *,
-         member_type: str | None = "MEMBER", active: str | None = "T", expiry: str | None = None, no_shopify: bool | None = False) -> sync.Ac2Member:
+         member_type: str | None = "MEMBER", active: str | None = "T", expiry: str | None = "2099-12-31", no_shopify: bool | None = False) -> sync.Ac2Member:
+    # #268 PR-A (H7): a test MEMBER has a readable expiry unless a test says otherwise.
     return sync.Ac2Member(member_no, name, phone, email, dob, member_type=member_type, is_active=active, expiry_date=expiry, no_shopify=no_shopify)
 
 
@@ -6080,10 +6097,12 @@ class Bf2DecisionTests(Bf2TestCase):
         self.assertEqual(self.link_rows(), {})
 
     def test_B4_phone_and_name_links(self):
+        # #268 PR-A H1: a differing email now holds (ImportCleanTableTests); here the customer has none.
         self.add("BF2B06", "MARY ANN TESTER", phone=local(6), email=em(6))
-        self.shop(6, first="Mary", last="Tester", email="someone.else@example.com")
+        self.shop(6, first="Mary", last="Tester")
         dry = self.bf2()
-        self.assertEqual((dry["counts"]["bf2_would_link"], dry["counts"]["bf2_phone_and_name"], dry["counts"]["bf2_link_email_differs"]), (1, 1, 1))
+        self.assertEqual((dry["counts"]["bf2_would_link"], dry["counts"]["bf2_phone_and_name"]), (1, 1))
+        self.assertNotIn("bf2_link_email_differs", dry["counts"])
         self.assertEqual(self.link_rows(), {})
         result = self.bf2(apply=True)
         self.assertEqual(self.link_rows(), {"BF2B06": (gid(6), "matched", "bf2_phone_and_name")})
@@ -6216,7 +6235,7 @@ class Bf2DecisionTests(Bf2TestCase):
         self.assertEqual(self.shopify.created, [])
 
     def test_customer_used_earlier_in_the_same_call_is_never_linked_twice(self):
-        self.add("BF2D12", "Alpha Tester", phone=plus(sg(32)), email=em(32))
+        self.add("BF2D12", "Alpha Tester", phone=plus(sg(32)), email=None)  # #268 PR-A H1: no second email to contradict
         self.add("BF2D13", "Alpha Tester", phone=None, email=em(33))
         self.shop(32, email=em(33))  # holds 12's phone and 13's email
         result = self.bf2()  # dry run: nothing written, the call remembers the customer
@@ -6639,7 +6658,7 @@ class Bf2SwitchCapTests(Bf2TestCase):
         engine = mock.MagicMock()
         engine.shopify.create_enabled = True
         for stopped, exit_code in (("bf2_create_uncertain", 3), ("bf2_create_rejected", 3), ("bf2_read_incomplete", 3), ("stop_file_present", 0),
-                                   ("backfill_max_reached", 0), (None, 0)):
+                                   ("backfill_max_reached", 0), (None, 0), ("bf2_created_consent_unexpected", 3)):  # last: #268 PR-A C1
             engine.backfill_members.return_value = {"stopped": stopped}
             with self.subTest(stopped=stopped), mock.patch.object(sync, "build_real_engine", return_value=engine), \
                     mock.patch.object(sync, "SyncLedger"), mock.patch.object(sync, "_state_root", return_value=self.temp), \
@@ -7591,7 +7610,8 @@ class Bf2bDigestTests(SyncTestCase):
         _insert_writes(self.ledger, 1, hour + timedelta(minutes=30, seconds=20), prefix="live2")
         part = self.digest()["backfill_members"]
         self.assertEqual(part, {"calls": 2, "creates": 3, "unfinished": 1, "uncertain": 0, "rejected": 1, "writes": 6, "writes_per_call_max": 4,
-                                "writes_per_hour_max": 6, "live_writes_per_hour_max": 2})  # BF2c: + unfinished (bf2-b killed)
+                                "writes_per_hour_max": 6, "live_writes_per_hour_max": 2,  # BF2c: + unfinished (bf2-b killed)
+                                "consent_unexpected": 0})  # #268 PR-A C1
         self.assertEqual(self.digest()["creates"]["writes_per_hour_max"], 8)  # the total is unchanged
         self.assert_no_pii(part)
 
@@ -8983,6 +9003,663 @@ class FormsFh1bRecordTests(FormsTestCase):
     def test_tag_member_alone_is_not_member_mg(self):
         item = forms_customer(1, email=fe(1), tags=("member", "xb-form-signup"))
         self.assertEqual(self.outcome(item), {"forms_same_email_tags_missing": 1, "forms_would_heal_tags": 1})
+
+
+
+# ---------------------------------------------------------------------------
+# #268 AC member import, PR-A (G0 design sections 2-3, 5): clean matches only,
+# the consent read-back, counts by member type and the private undo/held report.
+# Each class names the invariant (N1-N10) it covers.
+# ---------------------------------------------------------------------------
+
+IMPORT_DOMAIN = "shop.example.com"  # a fake "own domain" for the refused-domain list
+
+
+class ImportTestCase(Bf2TestCase):
+    def import_call(self, *, apply: bool = False, max_creates: int = 5, claims=None, **overrides) -> dict:
+        return self.bf2(apply=apply, max_creates=max_creates, claims=claims, **overrides)
+
+    def outcome(self, result: dict, member_no: str) -> list[str]:
+        """The member's codes with a ref; a count-only class gives its count code (one member per scenario)."""
+
+        codes = self.codes_for(result, member_no)
+        if codes:
+            return codes
+        return sorted(code for code in result["counts"] if code in sync.BF2_COUNT_ONLY)
+
+    def fresh(self) -> None:
+        self.tearDown()
+        self.setUp()
+
+
+class ImportCleanTableTests(ImportTestCase):
+    """N4 (and N1, N5): one row per line of design 2.1-2.2, H1/H5/H6/H7 included.
+    A dry run decides each row in a fresh ledger; the result is the member's code."""
+
+    def rows(self):
+        today = self.today()
+        yesterday = (self.now.astimezone(SGT_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+        def link_ledger(n, no):
+            with self.ledger.tx() as conn:
+                self.ledger.add_link(conn, gid(n), no, "matched", "test")
+
+        def open_write(no):
+            with self.ledger.tx() as conn:
+                conn.execute("INSERT INTO writes(write_id, direction, member_no, member_no_key, state, created_at, updated_at) "
+                             "VALUES ('write-x', 'ac2_to_shopify', ?, ?, 'UNCERTAIN', ?, ?)", (no, no.casefold(), dl.ts(self.now), dl.ts(self.now)))
+
+        return (
+            # 2.1, before any Shopify read
+            ("A1", lambda: (self.add("IMP01", phone=plus(sg(1)), email=em(1)), link_ledger(1, "IMP01")), {}, ["bf2_already_linked"]),
+            ("A2", lambda: self.add("IMP02", phone=plus(sg(2)), email=em(2)), {"claims": sync.ClaimLinks({gid(2): "imp02"}, {"imp02": gid(2)})},
+             ["bf2_claim_linked"]),
+            ("A3", lambda: (self.add("IMP03", phone=plus(sg(3)), email=em(3)), open_write("IMP03")), {}, ["bf2_member_held_by_open_write"]),
+            ("A4 type", lambda: self.add("IMP04", phone=plus(sg(4)), email=em(4), member_type="Default"), {}, ["bf2_out_of_scope_type"]),
+            ("A4 inactive", lambda: self.add("IMP04", phone=plus(sg(4)), email=em(4), active="F"), {}, ["bf2_out_of_scope_inactive"]),
+            ("A4 expired", lambda: self.add("IMP04", phone=plus(sg(4)), email=em(4), expiry=yesterday), {}, ["bf2_out_of_scope_expired"]),
+            ("A4 MEMBER 2020-01-01 is past: expired", lambda: self.add("IMP04", phone=plus(sg(4)), email=em(4), expiry="2020-01-01"), {},
+             ["bf2_out_of_scope_expired"]),
+            ("H7 MEMBER blank expiry", lambda: self.add("IMP05", phone=plus(sg(5)), email=em(5), expiry=None), {}, ["bf2_member_expiry_unreadable"]),
+            ("H7 MEMBER spaces expiry", lambda: self.add("IMP05", phone=plus(sg(5)), email=em(5), expiry="  "), {}, ["bf2_member_expiry_unreadable"]),
+            ("H7 MEMBER 1900-01-01", lambda: self.add("IMP05", phone=plus(sg(5)), email=em(5), expiry="1900-01-01"), {},
+             ["bf2_member_expiry_unreadable"]),
+            ("H7 MEMBER 2019-12-31", lambda: self.add("IMP05", phone=plus(sg(5)), email=em(5), expiry="2019-12-31"), {},
+             ["bf2_member_expiry_unreadable"]),
+            ("H7 MEMBER unparseable", lambda: self.add("IMP05", phone=plus(sg(5)), email=em(5), expiry="13/11/2026"), {},
+             ["bf2_member_expiry_unreadable"]),
+            ("H7 MEMBER trimmed type", lambda: self.add("IMP05", phone=plus(sg(5)), email=em(5), member_type=" MEMBER ", expiry=None), {},
+             ["bf2_member_expiry_unreadable"]),
+            ("H7 MEMBER today is in", lambda: self.add("IMP06", phone=plus(sg(6)), email=em(6), expiry=today), {}, ["bf2_would_create"]),
+            ("H7 MEMBER future is in", lambda: self.add("IMP06", phone=plus(sg(6)), email=em(6), expiry="2099-12-31"), {}, ["bf2_would_create"]),
+            ("H7 GUEST blank unchanged", lambda: self.add("IMP06", phone=plus(sg(6)), email=em(6), member_type="GUEST", expiry=None), {},
+             ["bf2_would_create"]),
+            ("H7 GUEST 1900-01-01 unchanged", lambda: self.add("IMP06", phone=plus(sg(6)), email=em(6), member_type="GUEST", expiry="1900-01-01"),
+             {}, ["bf2_would_create"]),
+            ("A5", lambda: self.add("IMP07", phone=None, email=None, expiry=today), {}, ["bf2_no_contact"]),
+            ("A6", lambda: (self.add("IMP08", phone=plus(sg(8)), email=em(8), expiry=today),
+                            self.add("IMP09", "Bravo Other", phone=plus(sg(9)), email=em(8), expiry=today)), {}, ["bf2_email_shared_in_ac2"]),
+            ("A7", lambda: (self.add("IMP10", phone=plus(sg(10)), email=em(10), expiry=today),
+                            self.add("IMP11", "Bravo Other", phone=local(10), email=em(11), expiry=today)), {}, ["bf2_phone_shared_in_ac2"]),
+            ("A8", lambda: (self.add(sg(12), phone=None, email=em(12), expiry=today),
+                            self.add(local(12), "Bravo Other", phone=None, email=em(13), expiry=today)), {}, ["bf2_memberno_conflict"]),
+            ("A9", lambda: self.add("IMP14", "  ", phone=plus(sg(14)), email=em(14), expiry=today), {}, ["bf2_no_name"]),
+            # 2.2, the Shopify reads
+            ("B1", lambda: (self.add("IMP15", phone=plus(sg(15)), email=em(15), expiry=today), self.shop(15),
+                            self.shopify.add(replace(customer(16, tags=()), phone=plus(sg(15))))), {}, ["bf2_phone_on_multiple_customers"]),
+            ("B2", lambda: (self.add("IMP17", phone=plus(sg(17)), email=em(17), expiry=today), self.shop(17), link_ledger(17, "OTHER17")), {},
+             ["bf2_customer_linked_elsewhere"]),
+            ("B3", lambda: (self.add("IMP18", phone=plus(sg(18)), email=em(18), expiry=today), self.shop(18)),
+             {"claims": sync.ClaimLinks({}, {}, frozenset({(gid(18), "imp18")}))}, ["bf2_claim_pair_unlinked"]),
+            ("B4 emails agree", lambda: (self.add("IMP19", phone=plus(sg(19)), email=em(19), expiry=today), self.shop(19, email=" M19@Example.COM ")),
+             {}, ["bf2_would_link"]),
+            ("B4 customer has no email", lambda: (self.add("IMP19", phone=plus(sg(19)), email=em(19), expiry=today), self.shop(19)), {},
+             ["bf2_would_link"]),
+            ("B4 member has no email", lambda: (self.add("IMP19", phone=plus(sg(19)), email=None, expiry=today), self.shop(19, email=em(20))), {},
+             ["bf2_would_link"]),
+            ("H1 phone link, both emails usable and different", lambda: (self.add("IMP21", phone=plus(sg(21)), email=em(21), expiry=today),
+                                                                       self.shop(21, email="someone.else@example.com")), {},
+             ["bf2_phone_link_email_differs"]),
+            ("B5", lambda: (self.add("IMP22", phone=plus(sg(22)), email=em(22), expiry=today), self.shop(22, first="Bravo", last="Other")), {},
+             ["bf2_phone_other_name"]),
+            ("C3", lambda: (self.add("IMP23", phone=None, email=em(23), expiry=today), self.shop(23, phone=None, email=em(23))), {},
+             ["bf2_would_link"]),
+            ("C2", lambda: (self.add("IMP24", phone=plus(sg(24)), email=em(24), expiry=today), self.shop(25, email=em(24))), {},
+             ["bf2_email_customer_other_phone"]),
+            ("C4", lambda: (self.add("IMP26", phone=None, email=em(26), expiry=today), self.shop(26, first="Bravo", last="Other", phone=None, email=em(26))),
+             {}, ["bf2_email_other_name"]),
+            ("D1 phone-only never created", lambda: self.add("IMP27", phone=plus(sg(27)), email=None, expiry=today), {}, ["bf2_phone_only_not_created"]),
+            ("D2", lambda: self.add("IMP28", phone=plus(sg(28)), email=em(28), expiry=today, no_shopify=True), {}, ["bf2_declined_not_created"]),
+            ("D4", lambda: self.add("IMP29", phone=plus(sg(29)), email=em(29), expiry=today), {}, ["bf2_would_create"]),
+        )
+
+    def target(self, setup_result) -> str:
+        first = setup_result[0] if isinstance(setup_result, tuple) else setup_result
+        return first.member_no
+
+    def test_each_row_of_the_clean_table(self):
+        for name, setup, kwargs, expected in self.rows():
+            with self.subTest(row=name):
+                self.fresh()
+                member_no = self.target(setup())
+                result = self.import_call(**kwargs)
+                self.assertEqual(self.outcome(result, member_no), expected)
+                self.assertEqual(self.shopify.created, [])  # a dry run never writes
+                self.assert_private(result)
+
+    def test_H5_every_placeholder_local_part_is_held_in_any_case(self):
+        today = self.today()
+        self.assertEqual(sync.IMPORT_PLACEHOLDER_EMAIL_LOCAL_PARTS,
+                         frozenset({"na", "nil", "none", "no", "noemail", "nomail", "null", "test", "xxx", "abc", "-", "."}))
+        for n, local_part in enumerate(sorted(sync.IMPORT_PLACEHOLDER_EMAIL_LOCAL_PARTS), start=1):
+            for variant in (local_part, local_part.upper(), " " + local_part.title()):
+                with self.subTest(variant=variant):
+                    self.fresh()
+                    member = self.add(f"IMH5{n:02d}", phone=plus(sg(n)), email=f"{variant}@example.com", expiry=today)
+                    self.shop(n, email=f"{local_part}@example.com")  # would link by phone (emails agree): still held
+                    self.assertEqual(self.outcome(self.import_call(), member.member_no), ["bf2_email_placeholder"])
+
+    def test_H5_refused_domain_is_held_and_other_domains_pass(self):
+        today = self.today()
+        member = self.add("IMH501", phone=None, email="Real.Person@SHOP.example.com", expiry=today)
+        other = self.add("IMH502", phone=None, email="real.person@example.com", expiry=today)
+        sub = self.add("IMH503", phone=None, email="real.person@mail.shop.example.com", expiry=today)  # exact domain only
+        result = self.import_call(import_refused_email_domains=[IMPORT_DOMAIN])
+        self.assertEqual(self.outcome(result, member.member_no), ["bf2_email_placeholder"])
+        self.assertEqual(self.outcome(result, other.member_no), ["bf2_would_create"])
+        self.assertEqual(self.outcome(result, sub.member_no), ["bf2_would_create"])
+        self.assertEqual(self.outcome(self.import_call(), member.member_no), ["bf2_would_create"])  # no list: the domain passes
+
+    def test_H5_a_real_local_part_containing_a_placeholder_word_passes(self):
+        today = self.today()
+        for n, address in enumerate(("nana@example.com", "test.user@example.com", "no.reply.person@example.com", "abc1@example.com"), start=1):
+            with self.subTest(address=address):
+                self.fresh()
+                member = self.add(f"IMH6{n:02d}", phone=None, email=address, expiry=today)
+                self.assertEqual(self.outcome(self.import_call(), member.member_no), ["bf2_would_create"])
+
+    def test_H6_every_placeholder_name_is_held_with_spacing_and_case_variants(self):
+        today = self.today()
+        self.assertEqual(sync.IMPORT_PLACEHOLDER_NAMES,
+                         frozenset({"cash", "cash sales", "walk in", "walkin", "customer", "guest", "member", "test", "staff", "na", "nil"}))
+        for n, name in enumerate(sorted(sync.IMPORT_PLACEHOLDER_NAMES), start=1):
+            for variant in (name, name.upper(), "  " + name.title().replace(" ", "   ") + " "):
+                with self.subTest(variant=variant):
+                    self.fresh()
+                    member = self.add(f"IMH6{n:02d}", variant, phone=None, email=em(n), expiry=today)
+                    self.assertEqual(self.outcome(self.import_call(), member.member_no), ["bf2_name_placeholder"])
+
+    def test_H6_real_names_pass(self):
+        today = self.today()
+        for n, name in enumerate(("Cash Tan", "Walker In", "Guest Lee", "Alpha Tester", "Na Li"), start=1):
+            with self.subTest(name=name):
+                self.fresh()
+                member = self.add(f"IMH7{n:02d}", name, phone=None, email=em(n), expiry=today)
+                self.assertEqual(self.outcome(self.import_call(), member.member_no), ["bf2_would_create"])
+
+    def test_H1_holds_on_apply_and_writes_nothing(self):
+        member = self.add("IMH101", phone=plus(sg(1)), email=em(1), expiry=self.today())
+        self.shop(1, email="someone.else@example.com")
+        result = self.import_call(apply=True)
+        self.assertEqual(self.outcome(result, member.member_no), ["bf2_phone_link_email_differs"])
+        self.assertEqual((self.link_rows(), self.shopify.created), ({}, []))
+        self.assertNotIn("bf2_link_email_differs", result["counts"])  # the old note is gone with the link
+
+    def test_D3_settled_member_waits_for_the_next_call(self):
+        ctx = sync.Bf2Context(customer_linked=lambda value: False, settled_keys=frozenset({"imp30"}))
+        member = ac2m("IMP30", phone=plus(sg(30)), email=em(30))
+        self.assertEqual(sync.decide_ac2_to_shopify(member, [], None, ctx).code, "bf2_member_linked_elsewhere")
+
+
+class ImportRefusedDomainsConfigTests(unittest.TestCase):
+    """H5's config reader is default-deny (design 5, I1b): a list of at most 20 lowercase domains, each
+    ``^[a-z0-9.-]{3,253}$`` with a dot inside and no empty label; every other value is refused. The
+    hostile values mirror the Toolkit's hostile-inputs families that apply to a JSON string list
+    (line breaks, invisible and look-alike characters, whitespace, case, large input)."""
+
+    CODE = "sync_config_import_refused_email_domains_invalid"
+
+    def test_absent_means_none_and_valid_lists_parse(self):
+        self.assertIsNone(make_config().import_refused_email_domains)
+        self.assertNotIn("import_refused_email_domains", make_config().summary())  # check-config unchanged when absent
+        self.assertEqual(make_config(import_refused_email_domains=[]).import_refused_email_domains, ())
+        value = make_config(import_refused_email_domains=["shop.example.com", "example.org"])
+        self.assertEqual(value.import_refused_email_domains, ("shop.example.com", "example.org"))
+        self.assertEqual(value.summary()["import_refused_email_domains"], ["shop.example.com", "example.org"])
+        self.assertEqual(len(make_config(import_refused_email_domains=[f"d{n}.example.com" for n in range(20)]).import_refused_email_domains), 20)
+
+    def test_hostile_values_are_refused(self):
+        cp = chr
+        hostile = (
+            "shop.example.com", ["Shop.example.com"], ["shop.example.com "], [" shop.example.com"], ["shop.example.com\r"],
+            ["shop.example.com\n"], ["shop.example" + cp(0x85) + "com"], ["shop.example" + cp(0x2028) + "com"],
+            [cp(0xfeff) + "shop.example.com"], ["shop" + cp(0x200b) + ".example.com"], ["shop.example" + cp(0xa0) + ".com"],
+            ["sh" + cp(0x0441) + "op.example.com"], ["shop.ex\tample.com"], ["@shop.example.com"], ["user@shop.example.com"],
+            ["shop_example.com"], ["shop.example.com/"], ["*.example.com"], [".example.com"], ["example.com."], ["shop..example.com"],
+            ["-shop.example.com"], ["localhost"], ["ab"], ["a" * 250 + ".com"], [""], [None], [1], [True], [["shop.example.com"]],
+            [{"domain": "shop.example.com"}], ["shop.example.com", "shop.example.com"], [f"d{n}.example.com" for n in range(21)],
+            {"shop.example.com": True}, 5, True,
+        )
+        for bad in hostile:
+            with self.subTest(bad=repr(bad)[:60]), self.assertRaises(dl.DirectLocalError) as caught:
+                make_config(import_refused_email_domains=bad)
+            self.assertEqual(caught.exception.code, self.CODE)
+
+    def test_live_apply_is_refused_while_the_list_is_not_stated(self):
+        """N7: on the live book an applied call needs the list stated ([] is a statement): the H5
+        domain rule must never be skipped by a forgotten key."""
+
+        config = live_config(backfill_members_enabled=True, shopify_create_enabled=True)
+        ledger_root = Path(tempfile.mkdtemp(prefix="xb-import-live-"))
+        self.addCleanup(shutil.rmtree, ledger_root, True)
+        ledger = sync.SyncLedger(ledger_root, clock=lambda: T0, check_custody=False)
+        self.addCleanup(ledger.close)
+        ledger.init_meta(autocount_book=PROD_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        shopify, ac2 = FakeShopify(), Bf2Ac2()
+        engine = sync.SyncEngine(ledger, config, shopify=shopify, ac2=ac2)
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            engine.backfill_members(apply=True, max_creates=1)
+        self.assertEqual(caught.exception.code, "import_refused_email_domains_unset")
+        self.assertEqual((ac2.scans, shopify.created), ([], []))
+        stated = sync.SyncEngine(ledger, replace(config, import_refused_email_domains=()), shopify=shopify, ac2=ac2)
+        self.assertTrue(stated.backfill_members(apply=True, max_creates=1)["complete"])
+        test_book = make_config(backfill_members_enabled=True, shopify_create_enabled=True)
+        self.assertIsNone(test_book.import_refused_email_domains)  # the test book (P0 probe) is not refused
+
+
+class ImportConsentReadBackTests(ImportTestCase):
+    """N3 (C1): after each DONE create one read of the customer's email and SMS marketing state;
+    anything other than NOT_SUBSCRIBED stops the call (exit 3) and the summary."""
+
+    def create_one(self, *, phone=True, **answer) -> dict:
+        self.add("IMC01", phone=plus(sg(1)) if phone else None, email=em(1), expiry=self.today())
+        self.add("IMC02", phone=plus(sg(2)), email=em(2), expiry=self.today())
+        if answer:
+            self.shopify.consent_answer = answer["value"]
+        return self.import_call(apply=True)
+
+    def test_not_subscribed_passes_and_the_read_is_made_after_done(self):
+        order = []
+        original_create, original_read = self.shopify.create_customer, self.shopify.consent_states
+
+        def create(customer_input):
+            order.append("create")
+            return original_create(customer_input)
+
+        def read(customer_gid):
+            order.append(("read", self.ledger.conn.execute("SELECT state FROM writes WHERE customer_gid = ?", (customer_gid,)).fetchone()[0],
+                          self.ledger.link_for_gid(customer_gid) is not None))
+            return original_read(customer_gid)
+
+        self.shopify.create_customer, self.shopify.consent_states = create, read
+        result = self.create_one()
+        self.assertEqual(order, ["create", ("read", "DONE", True), "create", ("read", "DONE", True)])
+        self.assertEqual((result["stopped"], result["complete"], result["counts"]["bf2_created"]), (None, True, 2))
+        self.assertEqual(len(self.shopify.consent_reads), 2)
+        self.assertNotIn("bf2_created_consent_unexpected", result["counts"])
+
+    def test_email_only_member_needs_no_sms_state(self):
+        result = self.create_one(phone=False)
+        self.assertEqual((result["stopped"], result["counts"]["bf2_created"]), (None, 2))
+
+    def test_anything_but_not_subscribed_stops_the_call(self):
+        cases = (
+            ({"email": "SUBSCRIBED", "sms": "NOT_SUBSCRIBED"}, "bf2_consent_email_unexpected"),
+            ({"email": "PENDING", "sms": "NOT_SUBSCRIBED"}, "bf2_consent_email_unexpected"),
+            ({"email": "UNSUBSCRIBED", "sms": "NOT_SUBSCRIBED"}, "bf2_consent_email_unexpected"),
+            ({"email": "INVALID", "sms": "NOT_SUBSCRIBED"}, "bf2_consent_email_unexpected"),
+            ({"email": None, "sms": "NOT_SUBSCRIBED"}, "bf2_consent_email_unexpected"),
+            ({"email": "not_subscribed", "sms": "NOT_SUBSCRIBED"}, "bf2_consent_email_unexpected"),
+            ({"email": "NOT_SUBSCRIBED", "sms": "SUBSCRIBED"}, "bf2_consent_sms_unexpected"),
+            ({"email": "NOT_SUBSCRIBED", "sms": "PENDING"}, "bf2_consent_sms_unexpected"),
+            ({"email": "NOT_SUBSCRIBED", "sms": None}, "bf2_consent_sms_unexpected"),  # a phone was sent: its state must be there
+            (None, "bf2_consent_read_failed"),  # the customer was not found
+            (direct.ShopifyDirectError("shopify_transport_failed"), "bf2_consent_read_failed"),
+        )
+        for answer, class_code in cases:
+            with self.subTest(answer=repr(answer)):
+                self.fresh()
+                result = self.create_one(value=answer)  # None: Shopify answered no customer
+                self.assertEqual((result["stopped"], result["complete"]), ("bf2_created_consent_unexpected", False))
+                self.assertEqual(result["counts"]["bf2_created"], 1)  # the create landed and is linked (undo list)
+                self.assertEqual(result["counts"][class_code], 1)
+                self.assertEqual(self.codes_for(result, "IMC01"), ["shopify_customer_created", "bf2_created", "bf2_created_consent_unexpected"])
+                self.assertEqual(self.codes_for(result, "IMC02"), [])  # never reached
+                self.assertEqual(len(self.shopify.created), 1)
+                self.assertIn("bf2_created_consent_unexpected", sync.BF2_OPERATOR_STOPS)
+                stored = json.loads(self.ledger.conn.execute("SELECT summary FROM runs").fetchone()[0])
+                self.assertEqual((stored["stopped"], stored["counts"]["bf2_created_consent_unexpected"]), ("bf2_created_consent_unexpected", 1))
+                self.assert_private(result)
+
+    def test_the_digest_counts_the_consent_stop_for_the_daily_summary(self):
+        self.create_one(value={"email": "PENDING", "sms": "NOT_SUBSCRIBED"})
+        digest = sync.ledger_digest(self.temp, hours=24, now=self.now, config=make_config())
+        self.assertEqual(digest["backfill_members"]["consent_unexpected"], 1)
+        self.assert_private(digest)
+
+    def test_a_subscribed_sms_state_stops_an_email_only_create_too(self):
+        result = self.create_one(phone=False, value={"email": "NOT_SUBSCRIBED", "sms": "SUBSCRIBED"})
+        self.assertEqual(result["stopped"], "bf2_created_consent_unexpected")
+
+    def test_no_read_without_a_done_create(self):
+        for mode in ("rejected", "uncertain"):
+            with self.subTest(mode=mode):
+                self.fresh()
+                self.add("IMC03", phone=plus(sg(3)), email=em(3), expiry=self.today())
+                self.shopify.create_mode = mode
+                self.import_call(apply=True)
+                self.assertEqual(self.shopify.consent_reads, [])
+        self.fresh()
+        self.add("IMC04", phone=plus(sg(4)), email=em(4), expiry=self.today())
+        self.shop(4)
+        self.import_call(apply=True)  # a link
+        self.import_call()  # a dry run
+        self.assertEqual(self.shopify.consent_reads, [])
+
+    def test_the_next_call_counts_the_member_as_linked_and_never_creates_again(self):
+        self.create_one(value={"email": "SUBSCRIBED", "sms": "NOT_SUBSCRIBED"})
+        self.shopify.consent_answer = FakeShopify.CONSENT_DEFAULT
+        again = self.import_call(apply=True)
+        self.assertEqual(again["counts"]["bf2_already_linked"], 1)
+        self.assertEqual(len(self.shopify.created), 2)  # IMC02 only
+
+
+class ImportConsentClientTests(unittest.TestCase):
+    """N3: the real client's one pinned consent read (shopify.dev 2026-10: CustomerEmailAddress.marketingState,
+    CustomerPhoneNumber.marketingState)."""
+
+    client = Bf2ShopifyClientTests.client
+
+    def test_pinned_read_only_query(self):
+        self.assertIn(sync.CONSENT_QUERY, sync.SYNC_READ_QUERIES)
+        self.assertTrue(sync.CONSENT_QUERY.startswith("query "))
+        self.assertIn("customer(id: $id) { id defaultEmailAddress { marketingState } defaultPhoneNumber { marketingState } }", sync.CONSENT_QUERY)
+        client, sent = self.client([_graphql({"customer": {"id": gid(1), "defaultEmailAddress": {"marketingState": "NOT_SUBSCRIBED"},
+                                                           "defaultPhoneNumber": {"marketingState": "NOT_SUBSCRIBED"}}})])
+        self.assertEqual(client.consent_states(gid(1)), {"email": "NOT_SUBSCRIBED", "sms": "NOT_SUBSCRIBED"})
+        self.assertEqual((sent[0]["query"], sent[0]["variables"]), (sync.CONSENT_QUERY, {"id": gid(1)}))
+
+    def test_shapes(self):
+        client, _ = self.client([
+            _graphql({"customer": None}),
+            _graphql({"customer": {"id": gid(1), "defaultEmailAddress": {"marketingState": "SUBSCRIBED"}, "defaultPhoneNumber": None}}),
+            _graphql({"customer": {"id": gid(2), "defaultEmailAddress": {"marketingState": "NOT_SUBSCRIBED"}, "defaultPhoneNumber": None}}),
+            _graphql({"customer": {"id": gid(1), "defaultEmailAddress": "x", "defaultPhoneNumber": {"marketingState": 5}}}),
+            _graphql({}),
+            _graphql(errors=[{"message": "x"}]),
+        ])
+        self.assertIsNone(client.consent_states(gid(1)))
+        self.assertEqual(client.consent_states(gid(1)), {"email": "SUBSCRIBED", "sms": None})
+        with self.assertRaises(dl.DirectLocalError):
+            client.consent_states(gid(1))  # another customer's answer
+        self.assertEqual(client.consent_states(gid(1)), {"email": None, "sms": None})  # odd shapes read as unknown (a stop)
+        for _ in range(2):
+            with self.assertRaises(dl.DirectLocalError):
+                client.consent_states(gid(1))
+        with self.assertRaises(dl.DirectLocalError):
+            client.consent_states("not a gid")
+
+    def test_the_module_has_exactly_one_mutation(self):
+        """N2: the import can only create; the consent check is a read."""
+
+        import ast
+
+        tree = ast.parse((ROOT / "directlocal" / "xb_member_sync.py").read_text(encoding="utf-8"))
+        texts = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+        mutations = [t for t in texts if t.lstrip().startswith("mutation ")]
+        self.assertEqual(mutations, [sync.CUSTOMER_CREATE_MUTATION])
+
+
+class ImportNeverOverwriteTests(ImportTestCase):
+    """N2: a link writes the ledger only; nothing is sent to Shopify for an existing customer."""
+
+    def test_links_make_no_shopify_write_or_consent_read(self):
+        self.add("IMN01", phone=plus(sg(1)), email=em(1), expiry=self.today())
+        self.add("IMN02", phone=None, email=em(2), expiry=self.today())
+        self.shop(1, email=em(1))
+        self.shop(2, phone=None, email=em(2))
+        before = dict(self.shopify.customers)
+        result = self.import_call(apply=True)
+        self.assertEqual(result["counts"]["bf2_linked"], 2)
+        self.assertEqual((self.shopify.created, self.shopify.consent_reads, self.shopify.customers), ([], [], before))
+        self.assertEqual(self.ledger.conn.execute("SELECT COUNT(*) FROM writes").fetchone()[0], 0)
+
+
+class ImportIdempotentRerunTests(ImportTestCase):
+    """N6: a second full pass over the same data makes no create, no link and no write row."""
+
+    def test_second_pass_writes_nothing(self):
+        today = self.today()
+        self.add("IMR01", phone=plus(sg(1)), email=em(1), expiry=today)  # create
+        self.add("IMR02", phone=plus(sg(2)), email=em(2), expiry=today)  # link
+        self.add("IMR03", phone=plus(sg(3)), email=em(3), expiry=today)  # held (H1)
+        self.add("IMR04", phone=plus(sg(4)), email=None, expiry=today)  # phone-only
+        self.shop(2)
+        self.shop(3, email="someone.else@example.com")
+        first = self.import_call(apply=True)
+        self.assertEqual((first["counts"]["bf2_created"], first["counts"]["bf2_linked"]), (1, 1))
+        tables = {name: rows for name, rows in self.dump().items() if name not in ("runs", "watermarks")}
+        created = list(self.shopify.created)
+        second = self.import_call(apply=True)
+        self.assertTrue(second["complete"])
+        self.assertEqual({name: rows for name, rows in self.dump().items() if name not in ("runs", "watermarks")}, tables)
+        self.assertEqual((self.shopify.created, self.shopify.consent_reads[1:]), (created, []))
+        self.assertEqual(second["counts"].get("bf2_already_linked"), 2)
+        self.assertNotIn("bf2_created", second["counts"])
+
+
+class ImportCountsByTypeTests(ImportTestCase):
+    """I1f: population and this call's per-member outcomes split by member type; the sums equal the totals."""
+
+    def test_population_and_counts_by_type_add_up(self):
+        today = self.today()
+        self.add("IMT01", phone=plus(sg(1)), email=em(1), expiry=today)
+        self.add("IMT02", phone=plus(sg(2)), email=None, expiry=today)
+        self.add("IMT03", phone=plus(sg(3)), email=em(3), member_type="GUEST")
+        self.add("IMT04", phone=plus(sg(4)), email=em(4), member_type="GUEST", active="F")
+        self.add("IMT05", phone=plus(sg(5)), email=em(5), member_type="Default")
+        self.add("IMT06", phone=plus(sg(6)), email=em(6), expiry=None)  # H7
+        self.shop(3)
+        result = self.import_call()
+        by_type = result["population_by_type"]
+        self.assertEqual(set(by_type), {"MEMBER", "GUEST", "other"})
+        self.assertEqual(by_type["MEMBER"], {"scanned": 3, "bf2_needs_lookup": 2, "bf2_member_expiry_unreadable": 1})
+        self.assertEqual(by_type["GUEST"], {"scanned": 2, "bf2_needs_lookup": 1, "bf2_out_of_scope_inactive": 1})
+        self.assertEqual(by_type["other"], {"scanned": 1, "bf2_out_of_scope_type": 1})
+        for code, total in result["population"].items():
+            self.assertEqual(sum(part.get(code, 0) for part in by_type.values()), total, code)
+        counts = result["counts_by_type"]
+        self.assertEqual(counts["MEMBER"], {"bf2_would_create": 1, "bf2_phone_only_not_created": 1, "bf2_member_expiry_unreadable": 1})
+        self.assertEqual(counts["GUEST"], {"bf2_would_link": 1, "bf2_out_of_scope_inactive": 1})
+        for code in {c for part in counts.values() for c in part}:
+            self.assertEqual(sum(part.get(code, 0) for part in counts.values()), result["counts"][code], code)
+        self.assert_private(result)
+
+    def test_a_configured_type_is_shown_by_name(self):
+        self.add("IMT07", phone=None, email=em(7), member_type="PROBE")
+        result = self.import_call(shopify_create_member_types=["PROBE"])
+        self.assertEqual(result["counts_by_type"], {"PROBE": {"bf2_would_create": 1}})
+
+
+class ImportReportTestCase(ImportTestCase):
+    def report(self, **kwargs) -> tuple[dict, dict]:
+        screen = sync.backfill_members_report(self.temp, make_config(**BF2_KEYS), now=self.now, check_custody=False, **kwargs)
+        path = self.temp / sync.IMPORT_REPORT_DIR / screen["report"]
+        return screen, json.loads(path.read_text(encoding="utf-8"))
+
+
+class ImportReportTests(ImportReportTestCase):
+    """N8/N9 (I2): the undo list is exactly the call's creates (joined on its write rows, never on time
+    alone), the held list is the call's holds; the file sits in the state root only; the screen shows
+    counts and masked refs only."""
+
+    def setup_call(self):
+        today = self.today()
+        self.add("IMU01", phone=plus(sg(1)), email=em(1), expiry=today)  # create
+        self.add("IMU02", phone=None, email=em(2), expiry=today)  # create
+        self.add("IMU03", phone=plus(sg(3)), email=em(3), expiry=today)  # link (never on the undo list)
+        self.add("IMU04", phone=plus(sg(4)), email=em(4), expiry=today)  # held H1
+        self.add("IMU05", "Cash", phone=None, email=em(5), expiry=today)  # held H6
+        self.add("IMU06", phone=plus(sg(6)), email=None, expiry=today)  # phone-only: counted, not held
+        self.shop(3)
+        self.shop(4, email="someone.else@example.com")
+        return self.import_call(apply=True)
+
+    def test_the_call_report(self):
+        result = self.setup_call()
+        self.assertTrue(re.fullmatch(r"bf2-[0-9a-f]{32}", result["call_id"]))
+        screen, private = self.report(run=result["call_id"])
+        links = {row["member_no"]: row["customer_gid"] for row in self.ledger.conn.execute("SELECT * FROM links WHERE origin = 'created_in_shopify'")}
+        self.assertEqual(sorted((u["member_no"], u["customer_gid"]) for u in private["undo"]), sorted(links.items()))
+        self.assertEqual({u["member_no"] for u in private["undo"]}, {"IMU01", "IMU02"})
+        self.assertEqual(sorted((h["member_no"], h["code"]) for h in private["held"]),
+                         [("IMU04", "bf2_phone_link_email_differs"), ("IMU05", "bf2_name_placeholder")])
+        self.assertEqual((screen["undo_count"], screen["held_count"], screen["calls"]), (2, 2, 1))
+        self.assertEqual(screen["held_by_code"], {"bf2_name_placeholder": 1, "bf2_phone_link_email_differs": 1})
+        self.assertEqual(screen.get("held_files_missing", 0), 0)
+        self.assert_private(screen)
+        self.assertNotIn("IMU0", json.dumps(screen))
+        self.assertTrue(all(re.fullmatch(r"\*{3,}[0-9U]{3}", r["member_no_masked"]) and re.fullmatch(r"m-[0-9a-f]+", r["ref"])
+                            for r in screen["undo_refs"]))
+
+    def test_a_dry_run_call_has_a_held_list_and_no_undo_list(self):
+        self.add("IMU07", "Walk In", phone=None, email=em(7), expiry=self.today())
+        result = self.import_call()
+        self.assertTrue(re.fullmatch(r"bf2dry-[0-9a-f]{32}", result["call_id"]))
+        screen, private = self.report(run=result["call_id"])
+        self.assertEqual((private["undo"], [(h["member_no"], h["code"]) for h in private["held"]]), ([], [("IMU07", "bf2_name_placeholder")]))
+
+    def test_undo_is_joined_on_write_rows_not_on_time_alone(self):
+        """A create whose outcome was uncertain in call A and found (linked) in call B belongs to A's
+        undo list. A link made in B's time span that no write of B made is never on B's list."""
+
+        today = self.today()
+        self.add("IMU08", phone=None, email=em(8), expiry=today)
+        self.shopify.create_mode = "uncertain"
+        first = self.import_call(apply=True)
+        self.assertEqual(first["stopped"], "bf2_create_uncertain")
+        # Shopify did make it: the settle read finds it by email in the next call.
+        self.shopify.create_mode = "ok"
+        self.shopify.add(replace(customer(8, phone=None, email=em(8), tags=()), first_name="Alpha", last_name="Tester"))
+        self.now += timedelta(minutes=5)
+        second = self.import_call(apply=True)
+        self.assertEqual(second["counts"].get("uncertain_write_resolved_linked"), 1)
+        # A stray created_in_shopify link inside B's span with no write of B (as a time-only join would list it).
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(40), "IMU40", "created_in_shopify", "bf2_created")
+        self.ledger.conn.execute("UPDATE runs SET finished_at = ? WHERE run_id = ?", (dl.ts(self.now + timedelta(minutes=1)), second["call_id"]))
+        _, private_a = self.report(run=first["call_id"])
+        _, private_b = self.report(run=second["call_id"])
+        self.assertEqual([u["member_no"] for u in private_a["undo"]], ["IMU08"])
+        self.assertEqual(private_b["undo"], [])
+
+    def test_a_sitting_joins_every_call_in_the_period(self):
+        today = self.today()
+        for n in range(1, 4):
+            self.add(f"IMU1{n}", phone=None, email=em(10 + n), expiry=today)
+        start = self.now
+        first = self.import_call(apply=True, max_creates=2)
+        self.now += timedelta(minutes=10)
+        second = self.import_call(apply=True, max_creates=2)
+        self.assertEqual((first["counts"]["bf2_created"], second["counts"]["bf2_created"]), (2, 1))
+        screen, private = self.report(since=start - timedelta(minutes=1), until=self.now + timedelta(minutes=1))
+        self.assertEqual(sorted(u["member_no"] for u in private["undo"]), ["IMU11", "IMU12", "IMU13"])
+        self.assertEqual(screen["calls"], 2)
+        before, _ = self.report(since=start - timedelta(hours=2), until=start - timedelta(hours=1))
+        self.assertEqual((before["calls"], before["undo_count"]), (0, 0))
+
+    def test_a_missing_held_file_is_reported_never_silent(self):
+        result = self.setup_call()
+        (self.temp / sync.IMPORT_REPORT_DIR / f"{result['call_id']}.held.json").unlink()
+        screen, private = self.report(run=result["call_id"])
+        self.assertEqual((screen["held_files_missing"], private["held_files_missing"], private["held"]), (1, [result["call_id"]], []))
+
+    def test_an_unreadable_held_file_counts_as_missing(self):
+        result = self.setup_call()
+        path = self.temp / sync.IMPORT_REPORT_DIR / f"{result['call_id']}.held.json"
+        good = json.loads(path.read_text(encoding="utf-8"))
+        for bad in ("[1]", "null", '"x"', "{", json.dumps({**good, "mode": "other"}), json.dumps({**good, "call_id": "bf2-" + "1" * 32}),
+                    json.dumps({**good, "held": [{"member_no": "IMU04", "code": "Bad Code"}]}), json.dumps({**good, "started_at": 5})):
+            with self.subTest(bad=bad[:40]):
+                path.write_text(bad, encoding="utf-8")
+                screen, _ = self.report(run=result["call_id"], out=f"r{hashlib.sha256(bad.encode()).hexdigest()[:8]}.json")
+                self.assertEqual((screen["held_files_missing"], screen["held_count"]), (1, 0))
+
+    def test_selectors_and_paths_are_refused(self):
+        result = self.setup_call()
+        for kwargs, code in (
+            ({}, "import_report_selector_invalid"),
+            ({"run": "bf2-xyz"}, "import_report_selector_invalid"),
+            ({"run": "backfill-" + "0" * 32}, "import_report_selector_invalid"),
+            ({"run": result["call_id"], "since": self.now, "until": self.now}, "import_report_selector_invalid"),
+            ({"since": self.now}, "import_report_selector_invalid"),
+            ({"since": self.now, "until": self.now - timedelta(seconds=1)}, "import_report_selector_invalid"),
+            ({"since": self.now - timedelta(days=32), "until": self.now}, "import_report_selector_invalid"),
+            ({"run": "bf2-" + "0" * 32}, "import_report_run_unknown"),
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(dl.DirectLocalError) as caught:
+                self.report(**kwargs)
+            self.assertEqual(caught.exception.code, code)
+        outside = Path(tempfile.mkdtemp(prefix="xb-import-outside-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        for out in ("-", "..\\report.json", "../report.json", str(outside / "report.json"), "sub/report.json", "report.txt", ".hidden.json",
+                    "C:report.json", "report.json:stream", "CON.json", "a" * 120 + ".json"):
+            with self.subTest(out=out), self.assertRaises(dl.DirectLocalError) as caught:
+                self.report(run=result["call_id"], out=out)
+            self.assertIn(caught.exception.code, ("import_report_path_refused", "import_report_stdout_refused"))
+        self.assertEqual(list(outside.iterdir()), [])
+        screen, _ = self.report(run=result["call_id"], out="batch-1.json")
+        self.assertEqual(screen["report"], "batch-1.json")
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            self.report(run=result["call_id"], out="batch-1.json")  # never overwritten
+        self.assertEqual(caught.exception.code, "import_report_exists")
+
+    def test_the_report_makes_no_shopify_or_autocount_call_and_no_ledger_write(self):
+        result = self.setup_call()
+        before, scans, reads = self.dump(), list(self.ac2.scans), len(self.shopify.email_reads)
+        self.report(run=result["call_id"])
+        self.assertEqual((self.dump(), self.ac2.scans, len(self.shopify.email_reads)), (before, scans, reads))
+
+
+class ImportReportCliTests(GoLiveTestCase):
+    """N9: the CLI command writes only inside a private state root and prints no personal data."""
+
+    def test_cli_report_prints_counts_only_and_refuses_stdout(self):
+        root = self.private_root()
+        config = config_value(**{**LIVE_KEYS, "state_root": str(root), "backfill_members_enabled": True})
+        ledger = sync.SyncLedger(root, clock=lambda: self.now)
+        ledger.init_meta(autocount_book=PROD_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        ac2 = Bf2Ac2()
+        ac2.add(ac2m("IMK01", "Cash", phone=None, email=em(1), expiry="2099-01-01"))
+        result = sync.SyncEngine(ledger, sync.parse_config(config), shopify=FakeShopify(), ac2=ac2).backfill_members(apply=False, max_creates=1)
+        ledger.close()
+        code, screen = self.cli("backfill-members-report", "--run", result["call_id"], config=config)
+        self.assertEqual((code, screen["status"], screen["held_count"]), (0, "ok", 1))
+        self.assertNotIn("IMK01", json.dumps(screen))
+        self.assertNotIn("example.com", json.dumps(screen))
+        self.assertTrue((root / sync.IMPORT_REPORT_DIR / screen["report"]).is_file())
+        self.assertEqual(self.cli("backfill-members-report", "--run", result["call_id"], "--out", "-", config=config),
+                         (2, {"status": "refused", "code": "import_report_stdout_refused"}))
+
+    def test_cli_report_needs_no_login(self):
+        root = self.private_root()
+        config = config_value(**{**LIVE_KEYS, "state_root": str(root)})
+        ledger = sync.SyncLedger(root, clock=lambda: self.now)
+        ledger.init_meta(autocount_book=PROD_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        ledger.close()
+        with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")), \
+                mock.patch.object(sync, "build_read_only_shopify", side_effect=AssertionError("login")):
+            self.assertEqual(self.cli("backfill-members-report", "--run", "bf2-" + "0" * 32, config=config),
+                             (2, {"status": "refused", "code": "import_report_run_unknown"}))
+
+    def test_cli_live_apply_needs_the_domain_list_before_any_login(self):
+        config = config_value(**{**LIVE_KEYS, "backfill_members_enabled": True, "shopify_create_enabled": True})
+        with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")), \
+                mock.patch.object(sync, "SyncLedger", side_effect=AssertionError("lock")):
+            self.assertEqual(self.cli("backfill-members", "--apply", config=config),
+                             (2, {"status": "refused", "code": "import_refused_email_domains_unset"}))
+
+
+class ImportConfigExampleTests(unittest.TestCase):
+    """Docs: the import config example parses, names only the import app's variables, keeps the
+    import switched off and caches no token in the shared state root."""
+
+    def test_example(self):
+        value = example_config("member_import.live.example.json")
+        live = example_config("member_sync.live.example.json")
+        self.assertEqual({k: v for k, v in value.items() if k in live and k not in ("shopify", "shopify_create_enabled")},
+                         {k: v for k, v in live.items() if k not in ("shopify", "shopify_create_enabled")})
+        self.assertEqual({k: v for k, v in value["shopify"].items() if k not in ("auth", "token_cache")},
+                         {k: v for k, v in live["shopify"].items() if k not in ("auth", "token_cache")})
+        value["shopify_cutover_utc"] = dl.ts(CUTOVER)  # as the operator copies the live value
+        config = sync.parse_config(value)
+        self.assertEqual(config.shopify.auth_env, {"client_id_env": "XB_SHOPIFY_IMPORT_CLIENT_ID", "client_secret_env": "XB_SHOPIFY_IMPORT_CLIENT_SECRET"})
+        self.assertEqual(config.shopify.token_cache, "none")  # the live sync's token cache is never replaced
+        self.assertEqual((config.backfill_members_enabled, config.shopify_create_enabled), (False, True))
+        self.assertEqual(config.shopify_create_member_types, ("MEMBER",))
+        self.assertEqual(config.import_refused_email_domains, ("example.com",))
+        self.assertEqual(config.autocount_book, PROD_BOOK)
+        self.assertEqual((config.backfill_members_max_per_call, config.backfill_members_max_per_hour), (5, 20))
 
 
 if __name__ == "__main__":
