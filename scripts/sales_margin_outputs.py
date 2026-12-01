@@ -359,8 +359,12 @@ def _div(a, b):
 
 
 def store_week_figures(lines, kinds, week_start, week_end, top_n):
-    """Sales figures for one store view and one Monday-Sunday week. Cost never appears."""
-    sel = [l for l in lines if week_start <= l.doc_date <= week_end]
+    """Sales figures for one store view and one Monday-Sunday week. Cost never appears.
+
+    Fee lines are left out: they are marketplace deductions, not sales, so the marketplace row
+    shows the same sales as the finance workbooks (net of vouchers, before fees).
+    """
+    sel = [l for l in lines if week_start <= l.doc_date <= week_end and kinds[l.seq] != "fee"]
     sales = sum((l.subtotal for l in sel), ZERO)
     by_doc = defaultdict(lambda: ZERO)
     for l in sel:
@@ -451,11 +455,11 @@ def store_week_workbook(path, week_end, stores):
 
 
 SALES_LINE_FIELDS = (
-    "doc_date", "doc_type", "doc_no", "order_id", "mp_order_id", "view", "platform", "location", "outlet",
+    "doc_date", "doc_type", "doc_no", "order_id", "mp_order_id", "channel", "platform", "location", "outlet",
     "item_code", "item_description", "kind", "qty", "subtotal",
 )
 DEDUCTION_FIELDS = (
-    "doc_date", "doc_type", "doc_no", "order_id", "mp_order_id", "platform", "location", "kind", "item_code",
+    "doc_date", "doc_type", "doc_no", "order_id", "mp_order_id", "channel", "platform", "location", "kind", "item_code",
     "name", "amount",
 )
 

@@ -24,7 +24,7 @@ python scripts/sales_margin_build.py --settings <settings.json> --lines <lines f
 ```
 
 - Standard library only (the AutoCount VM runs its jobs without extra packages). It reads the given files and writes under `--out-dir`. It never contacts AutoCount, Drive, n8n or the network.
-- `--lines` can be given several times, **oldest first**. Each run of the extract re-reads a window of months, so files overlap: a document is taken whole from the newest file that holds it.
+- `--lines` can be given several times, **oldest first**. Each run of the extract re-reads a window of months, so files overlap: **each month is taken whole from the newest file that holds it**, so a document cancelled or deleted after an earlier read drops out. Every file must therefore hold whole months (one file per month is simplest).
 - `--as-of` is the local time (SGT) the data was read. It is "today" for every age and date rule. Default: now.
 - `--previous-feed` keeps Final months Final (see [Final or Provisional](#final-or-provisional)). On the first run the file does not exist yet; the summary says `previous_feed: "missing (first run)"`.
 - Exit 0 prints a JSON summary (`status: success`, months, files, each month's status). Exit 2 prints `status: failed` with a `failure_class` (see [Hard errors](#hard-errors)); its outputs must not be published.
@@ -125,10 +125,10 @@ Under `--out-dir`:
 | `finance/sales_margin_feed.json` | finance only | The dashboard feed (below). Holds cost and margin |
 | `finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | finance only | Summary tab + the margin view (no fee lines) |
 | `finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | finance only | Expense Summary tab + every line with Platform and Expense Type |
-| `sales/sales_lines_<YYYY-MM>.csv` | sales | Every line of every view: date, document, order, view, platform, location, outlet, item, kind, qty, SubTotal. **No cost** |
-| `sales/marketplace_deductions_<YYYY-MM>.csv` | sales | Marketplace vouchers (`discount`) and fees (`fee`) per document and item. **No cost** |
+| `sales/sales_lines_<YYYY-MM>.csv` | sales | Every line of every view: date, document, order, channel, platform, location, outlet, item, kind, qty, SubTotal. **No cost** |
+| `sales/marketplace_deductions_<YYYY-MM>.csv` | sales | Marketplace vouchers (`discount`) and fees (`fee`) per document and item, with `channel`. **No cost** |
 | `sales/marketplace_held_orders.csv` | sales | Orders Unicart+ has not posted (only with `--pending-orders`) |
-| `sales/store_sales_week_ending_<YYYY-MM-DD>.xlsx` | sales | The last complete Monday-Sunday week per store: sales ex-GST, documents, returns, units, average basket, against the previous week and the same week last year ("n/a" without data), top items and brands. **No cost** |
+| `sales/store_sales_week_ending_<YYYY-MM-DD>.xlsx` | sales | The last complete Monday-Sunday week per store: sales ex-GST (marketplace fees are deductions, not sales, so the marketplace row matches the finance workbooks), documents, returns, units, average basket, against the previous week and the same week last year ("n/a" without data), top items and brands. **No cost** |
 
 **The two workbooks** follow the AMD report layout: rows grouped by Order ID (text order), item description (case-insensitive), date, document; repeated values blank; a `d/m/yyyy Total` row in column C when one date of an item has two or more rows; a `<description> Total` row in column B when an item has rows on two or more dates; an `<Order ID> Total` row after every order (AutoCount sometimes leaves these out; here they are always written) and `Grand Total` last. The summary tabs are the finance team's version: month label `Oct 2026`, SUMIFS formulas over the data sheet (with their values stored, so they read correctly before Excel recalculates), profit after fees as an independent sum of the order Total rows, and a check row that must be 0. The same lines always give byte-identical files.
 
@@ -159,7 +159,8 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 | `settings` | Settings file unreadable, unknown key or invalid value | Fix the settings file |
 | `arguments` | `--as-of` / `--data-from` not an ISO date (or `--as-of` has a time zone) | Fix the command line |
 | `line_columns` | A line file is missing a column or has an unexpected one (the extract changed) | Compare the extract with this runbook |
-| `line_value` | A cell is not a number or date, an unknown document type, a blank document number or item code | Read the named row |
+| `line_value` | A cell is not a number or date, a SubTotal not in whole cents, a time with a time zone (times are local), an unknown document type, a blank document number or item code | Read the named row |
+| `credit_note_sign` | A credit note's products add up above zero: the extract did not store it negative | Fix the extract's credit-note sign |
 | `no_lines` | The line files are empty | Check the extract ran |
 | `unknown_fee_item` | An item in the fee group is not a listed fee | Ask the finance team whether it is a fee; add it to `fee_item_codes` |
 | `fee_with_cost` | A fee line carries a cost | Check the item in AutoCount |
@@ -169,7 +170,7 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 | `double_count` | A cash sale or invoice repeats a guarded till receipt | Check the documents; the store view must use one source |
 | `allocation_mismatch`, `workbook_mismatch` | An internal total check failed | A bug: keep the inputs and report it |
 | `pending_columns` | The Unicart+ status file is missing a named column | Fix `pending_orders.columns` |
-| `previous_feed` | The previous feed is unreadable or another schema | Check the file; drop `--previous-feed` once to start over (Final months will be decided again) |
+| `previous_feed` | The previous feed is unreadable, not a feed object or another schema | Check the file; drop `--previous-feed` once to start over (Final months will be decided again) |
 
 ## Privacy
 

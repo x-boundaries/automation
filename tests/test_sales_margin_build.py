@@ -393,6 +393,26 @@ class HardErrorTest(TempDirCase):
             next(v for v in raw["views"] if v["name"] == "jbm_pos")["locations"] = ["FAKE-LOC-JBM"]
         self.assert_fails(self.build(settings=self.settings_with(bad)), "settings")
 
+    def test_part_cent_subtotal_stops(self):
+        header, rows = self.fixture_rows()
+        rows[0] = dict(rows[0], subtotal="100.005")
+        self.assert_fails(self.build(lines=[self.write_lines("cents.csv", header, rows)]), "line_value")
+
+    def test_last_modified_with_a_time_zone_stops(self):
+        header, rows = self.fixture_rows()
+        rows[0] = dict(rows[0], last_modified="2026-10-05T10:00:00+08:00")
+        self.assert_fails(self.build(lines=[self.write_lines("tz.csv", header, rows)]), "line_value")
+
+    def test_previous_feed_that_is_not_an_object_stops(self):
+        self.assert_fails(self.build("--previous-feed", self.write("prev.json", "[]")), "previous_feed")
+
+    def test_credit_note_with_positive_products_stops(self):
+        # The extract must store credit notes negative; a positive one means the sign was missed.
+        header, rows = self.fixture_rows()
+        rows = [dict(r, subtotal=r["subtotal"].lstrip("-"), cost=r["cost"].lstrip("-"))
+                if r["doc_no"] == "CN-2610-0101" and r["item_code"] == "ZP001" else r for r in rows]
+        self.assert_fails(self.build(lines=[self.write_lines("cn.csv", header, rows)]), "credit_note_sign")
+
     def test_unknown_settings_key_stops(self):
         path = self.settings_with(lambda raw: raw.update(fee_codes=["typo"]))
         self.assert_fails(self.build(settings=path), "settings")
@@ -480,13 +500,22 @@ class FinalRuleTest(TempDirCase):
         first = self.ok(as_of="2026-12-06T09:00:00")
         feed_copy = self.write("prev.json", (first.out / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8"))
         header, rows = self.fixture_rows()
-        rows = [dict(r, cost="41.00") if r["doc_no"] == "IV-2610-0104" and r["item_code"] == "ZP001" else r
+        # AutoCount re-costs an October invoice on 6 Dec: on its own data the month would now be
+        # Provisional (a document changed in the last 3 days), so only the previous feed keeps it Final.
+        rows = [dict(r, cost="41.00", last_modified="2026-12-06T12:00:00")
+                if r["doc_no"] == "IV-2610-0104" and r["item_code"] == "ZP001"
+                else dict(r, last_modified="2026-12-06T12:00:00") if r["doc_no"] == "IV-2610-0104" else r
                 for r in rows]
         changed = self.write_lines("restated.csv", header, rows)
         shutil.rmtree(first.out)
+        alone = self.ok(lines=[changed], as_of="2026-12-07T09:00:00")
+        self.assertEqual(alone.month("2026-10")["status"]["Lazada"]["state"], "provisional",
+                         "without the previous feed the changed month is provisional")
+        shutil.rmtree(alone.out)
         second = self.ok("--previous-feed", feed_copy, lines=[changed], as_of="2026-12-07T09:00:00")
         st = second.month("2026-10")["status"]["Lazada"]
         self.assertEqual((st["state"], st["final_since"]), ("final", "2026-12-06"))
+        self.assertEqual((st["reason"], st["reasons"]), ("Final", []), "no provisional text under Final")
         self.assertEqual(len(st["restated"]), 1)
         self.assertEqual(st["restated"][0]["detected_at"], "2026-12-07T09:00:00")
         feed_copy2 = self.write("prev2.json", (second.out / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8"))
@@ -495,17 +524,25 @@ class FinalRuleTest(TempDirCase):
 
 
 class ReReadWindowTest(TempDirCase):
-    def test_newest_file_replaces_a_document_whole(self):
+    def october(self, change):
         header, rows = self.fixture_rows()
-        later = [r for r in rows if r["doc_no"] == "IV-2610-0102"]
-        later.append(dict(later[0], item_code="ZF001", item_description="Commission Fee",
-                          item_group="FAKE-FEE-GROUP", qty="1", subtotal="-2.40", cost="0"))
-        reread = self.write_lines("reread.csv", header, later)
-        run = self.ok(lines=[LINES, reread])
+        return self.write_lines("reread.csv", header, change([r for r in rows if r["doc_date"].startswith("2026-10")]))
+
+    def test_newest_file_holds_the_whole_month(self):
+        def add_fee(rows):
+            first = next(r for r in rows if r["doc_no"] == "IV-2610-0102")
+            return rows + [dict(first, item_code="ZF001", item_description="Commission Fee",
+                                item_group="FAKE-FEE-GROUP", qty="1", subtotal="-2.40", cost="0")]
+        run = self.ok(lines=[LINES, self.october(add_fee)])
         lazada = run.month("2026-10")["platforms"]["Lazada"]
-        self.assertEqual(lazada["fees"], -22.7)
-        self.assertEqual(lazada["no_fee_orders"]["count"], 0)
-        self.assertEqual(lazada["sales"], 215.0)
+        self.assertEqual((lazada["fees"], lazada["no_fee_orders"]["count"], lazada["sales"]), (-22.7, 0, 215.0))
+        self.assertEqual(run.month("2026-11")["platforms"]["Lazada"]["sales"], 20.0, "November from the older file")
+
+    def test_document_cancelled_after_an_earlier_read_drops_out(self):
+        # The extract reads Cancelled = 'F' only: a cancelled invoice is simply absent from the re-read.
+        run = self.ok(lines=[LINES, self.october(lambda rows: [r for r in rows if r["doc_no"] != "IV-2610-0102"])])
+        lazada = run.month("2026-10")["platforms"]["Lazada"]
+        self.assertEqual((lazada["sales"], lazada["documents"]), (185.0, 7))
 
 
 class SalesFilesTest(TempDirCase):
@@ -530,6 +567,13 @@ class SalesFilesTest(TempDirCase):
         self.assertEqual(week["views"]["shopify"]["sales"], 95.0)
         self.assertEqual(self.run_.feed["stores"]["weeks"][1]["views"]["mg_pos"]["sales"], 90.0)
 
+    def test_marketplace_store_sales_match_the_finance_sales(self):
+        # Fees are deductions, not sales: the Stores figures equal the workbook sales (net of vouchers).
+        months = {m["month"]: m["views"]["marketplace"] for m in self.run_.feed["stores"]["months"]}
+        self.assertEqual(months["2026-10"]["sales"], self.run_.month("2026-10")["whole"]["sales"])
+        self.assertEqual(months["2026-10"]["sales"], 365.0)
+        self.assertEqual(months["2026-11"]["sales"], 120.0)
+
     def test_weekly_workbook_has_no_cost(self):
         name = self.run_.feed["stores"]["weekly_file"]
         self.assertEqual(name, "store_sales_week_ending_2026-11-29.xlsx")
@@ -551,12 +595,13 @@ class SalesFilesTest(TempDirCase):
         with open(self.sales / "sales_lines_2026-11.csv", newline="", encoding="utf-8") as fh:
             rows = list(csv.DictReader(fh))
         self.assertEqual(rows[0]["location"], "FAKE-LOC-MKT")
-        views = {r["doc_no"]: r["view"] for r in rows}
+        views = {r["doc_no"]: r["channel"] for r in rows}
         self.assertEqual((views["POS-0001"], views["IV-2611-0201"], views["IV-2611-0301"], views["IV-2611-0401"]),
                          ("mg_pos", "other", "shopify", "other"))
         with open(self.sales / "marketplace_deductions_2026-10.csv", newline="", encoding="utf-8") as fh:
             ded = list(csv.DictReader(fh))
         self.assertEqual({r["kind"] for r in ded}, {"discount", "fee"})
+        self.assertEqual({r["channel"] for r in ded}, {"marketplace"})
         self.assertAlmostEqual(sum(float(r["amount"]) for r in ded if r["kind"] == "fee"), -40.31)
 
     def test_store_view_by_location_once_its_source_is_known(self):
@@ -583,6 +628,13 @@ class SalesFilesTest(TempDirCase):
         oct_ = next(m for m in view["months"] if m["month"] == "2026-10")
         self.assertEqual(oct_["by_channel"]["marketplace"]["sales"], 365.0)
         self.assertEqual(oct_["by_channel"]["marketplace"]["fees"], -40.31)
+
+
+class MoneyRoundingTest(unittest.TestCase):
+    def test_half_cents_round_up(self):
+        import sales_margin_build as build
+        self.assertEqual((build.money(Decimal("0.125")), build.money(Decimal("-0.125")), build.money(Decimal("2.675"))),
+                         (0.13, -0.13, 2.68))
 
 
 class XlsxWriterTest(TempDirCase):

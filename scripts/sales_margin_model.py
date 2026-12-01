@@ -303,6 +303,13 @@ def _decimal(text, column, where):
     return value
 
 
+def _cents(value, where):
+    """SubTotals are money in whole cents; vouchers and fees are shared out in cents."""
+    if value != value.quantize(CENT):
+        raise BuildError("line_value", f"{where}: subtotal is not in whole cents")
+    return value
+
+
 def _date(text, where):
     try:
         return date.fromisoformat(text.strip()[:10])
@@ -315,9 +322,12 @@ def _datetime(text, column, where):
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text)
+        value = datetime.fromisoformat(text)
     except ValueError:
         raise BuildError("line_value", f"{where}: {column} is not an ISO date-time") from None
+    if value.tzinfo is not None:
+        raise BuildError("line_value", f"{where}: {column} must be local time without a zone")
+    return value
 
 
 def parse_lines(rows, header, source, start_seq=0):
@@ -354,7 +364,7 @@ def parse_lines(rows, header, source, start_seq=0):
             item_description=get("item_description") or get("item_code"),
             item_group=get("item_group"),
             qty=_decimal(get("qty") or "0", "qty", where),
-            subtotal=_decimal(get("subtotal"), "subtotal", where),
+            subtotal=_cents(_decimal(get("subtotal"), "subtotal", where), where),
             cost=_decimal(get("cost") or "0", "cost", where),
             location=get("location"),
             outlet=get("outlet"),
@@ -367,14 +377,15 @@ def parse_lines(rows, header, source, start_seq=0):
 def merge_files(files):
     """Merge the line lists of several input files, given oldest first.
 
-    Files may overlap (each run re-reads a window of months). A document is taken whole from
-    the latest file that holds it, so a re-read that dropped a line drops it here too.
+    Files may overlap (each run re-reads a window of whole months). Each month is taken whole
+    from the latest file that holds it, so a document or line that a re-read no longer returns
+    (cancelled, deleted, changed) drops out too. A file must therefore hold whole months.
     """
     owner = {}
     for index, lines in enumerate(files):
         for line in lines:
-            owner[line.doc_key] = index
-    return [line for index, lines in enumerate(files) for line in lines if owner[line.doc_key] == index]
+            owner[line.month] = index
+    return [line for index, lines in enumerate(files) for line in lines if owner[line.month] == index]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -485,6 +496,18 @@ def build_documents(lines, settings):
         doc.lines.append(line)
         doc.kinds[line.seq] = classify(line, settings)
     return docs
+
+
+def check_credit_note_signs(lines, kinds):
+    """The extract stores credit notes negative (AutoCount keeps them positive). A credit note
+    whose products add up above zero means the sign was not applied: stop, never guess."""
+    totals = defaultdict(lambda: ZERO)
+    for line in lines:
+        if line.doc_type == "CN" and kinds[line.seq] == "product":
+            totals[line.doc_no] += line.subtotal
+    wrong = sorted(doc for doc, total in totals.items() if total > 0)
+    if wrong:
+        raise BuildError("credit_note_sign", f"credit notes with positive products: {wrong[:5]}")
 
 
 def brand_of(description):

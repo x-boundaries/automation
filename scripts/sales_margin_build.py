@@ -32,7 +32,7 @@ import os
 import sys
 from collections import defaultdict
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -50,7 +50,7 @@ MAX_WEEKS_IN_FEED = 8
 
 
 def money(value):
-    return None if value is None else float(Decimal(value).quantize(Decimal("0.01")))
+    return None if value is None else float(Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def rate(value):
@@ -103,7 +103,7 @@ class SalesMarginBuild:
             prev = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise model.BuildError("previous_feed", f"cannot read the previous feed: {exc.__class__.__name__}")
-        if prev.get("schema") != FEED_SCHEMA or prev.get("version") != FEED_VERSION:
+        if not isinstance(prev, dict) or prev.get("schema") != FEED_SCHEMA or prev.get("version") != FEED_VERSION:
             raise model.BuildError("previous_feed", "the previous feed has another schema or version")
         self.previous = {m["month"]: m for m in prev.get("months", [])}
 
@@ -112,6 +112,7 @@ class SalesMarginBuild:
         s = self.settings
         self.channel, self.members = model.assign_views(self.lines, s)
         self.kinds = {l.seq: model.classify(l, s) for l in self.lines}
+        model.check_credit_note_signs(self.lines, self.kinds)
         market_view = next(v for v in s.views if v.allocate)
         self.market_channel = market_view.name
         market_lines = self.members.get(market_view.name, [])
@@ -242,6 +243,7 @@ class SalesMarginBuild:
                 # Final stays final. A later change is shown as "restated", never a new provisional.
                 st["state"] = "final"
                 st["reason"] = "Final"
+                st["reasons"] = []
                 st["final_since"] = prev.get("final_since")
                 if prev.get("fingerprint") != st["fingerprint"]:
                     st["restated"].append({
@@ -533,7 +535,7 @@ class SalesMarginBuild:
             sel.sort(key=lambda l: (priority.get(l.location, len(priority)), l.doc_date, l.doc_no, l.item_code))
             rows = [{
                 "doc_date": l.doc_date.isoformat(), "doc_type": l.doc_type, "doc_no": l.doc_no,
-                "order_id": l.order_id, "mp_order_id": l.mp_order_id, "view": self.channel[l.seq],
+                "order_id": l.order_id, "mp_order_id": l.mp_order_id, "channel": self.channel[l.seq],
                 "platform": s.platforms.get(l.debtor_code, "") if self.channel[l.seq] == market.name else "",
                 "location": l.location, "outlet": l.outlet, "item_code": l.item_code,
                 "item_description": l.item_description, "kind": self.kinds[l.seq], "qty": l.qty,
@@ -560,8 +562,8 @@ class SalesMarginBuild:
                 d, l, kind = info[key]
                 ded_rows.append({
                     "doc_date": d.doc_date.isoformat(), "doc_type": d.doc_type, "doc_no": d.doc_no,
-                    "order_id": d.order_id, "mp_order_id": d.mp_order_id, "platform": d.platform,
-                    "location": l.location, "kind": kind, "item_code": l.item_code, "name": l.item_description,
+                    "order_id": d.order_id, "mp_order_id": d.mp_order_id, "channel": market.name,
+                    "platform": d.platform, "location": l.location, "kind": kind, "item_code": l.item_code, "name": l.item_description,
                     "amount": deductions[key],
                 })
             name = f"marketplace_deductions_{m}.csv"
