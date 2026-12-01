@@ -12,7 +12,7 @@ Nothing runs on merge; the default is `observe`, and both write switches (`tags_
 Does, on each run:
 
 1. Reads two link ledgers read-only, before any network call (SQLite `mode=ro` and `query_only`; never copied, never written, no lock taken):
-   - the #155 sign-up sync ledger `member_sync.sqlite3` (schema v3): its `links`;
+   - the #155 sign-up sync ledger `member_sync.sqlite3` (schema v3): its `links`, through the sync's own reader: when the member import's link void sidecar `link_voids.sqlite3` exists beside it (also opened `mode=ro`), a voided import link (its customer was deleted) is no basis and the member's new link is; without the sidecar, the `links` table as it is;
    - the #268 member core ledger `member_benefits.sqlite3` (schema v2): its **active** claim links (`active_claim_links`) and, separately, its **voided** pairs (a claim link joined to its `claim_unlinks` row), both in one read transaction, so one run sees one state. A voided pair is never a basis.
 2. Checks the Shopify session: store GID, shop domain, and the app's scopes, which must be exactly `{write_customers}` or exactly `{read_customers, write_customers}` (output `scope_set`: `write_only` or `read_write`).
 3. Reads AutoCount read-only through the type move's guarded reads (`ac2_member_type_move_bridge.ps1`, profile `type_move_p1`): a scan of `MEMBER`, `GUEST` and `Default` (MemberNo, IsActive, ExpiryDate, 500 a page), one `type-move-counts` read after the scans (the book's member counts by type and the AutoCount server's local time), and one single read of a linked member found in no scan (at most `max_member_reads_per_run`). The read client admits only those three read operations and refuses every write before any child starts.
