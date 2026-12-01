@@ -988,7 +988,7 @@ class FakeLocator:
     def is_enabled(self, timeout: int | None = None) -> bool:
         """Model the real signature: unlike `is_visible`, this one waits.
 
-        For pinned Playwright 1.61.0 `locator.is_enabled(timeout=...)` carries
+        As recorded on Playwright 1.61.0, `locator.is_enabled(timeout=...)` carries
         a live timeout whose default follows `page.set_default_timeout()`,
         while `locator.is_visible()`'s timeout option is ignored. So a
         readiness check with no explicit timeout inherits the page default,
