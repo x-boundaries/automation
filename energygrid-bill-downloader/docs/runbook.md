@@ -129,7 +129,8 @@ remain separate actions requiring their own authority.
 ## Runtime prerequisites
 
 - Windows host with Python 3.14.x.
-- The pinned `playwright==1.61.0` package installed in the approved runtime.
+- The `playwright` version pinned in `requirements.txt`, installed in the approved
+  runtime.
 - Chromium provisioned separately with the official Playwright mechanism. The
   daily job does not install packages or browsers.
 - An external JSON config copied from `config/energygrid.example.json` and
