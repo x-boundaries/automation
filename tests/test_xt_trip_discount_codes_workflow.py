@@ -474,6 +474,7 @@ class XtShapeTests(XtBase):
                       "ruling F1) | read | no |",
                       runbook)
         self.assertIn("`valid_until` (ruling F2: the same end date)", runbook)
+        self.assertIn("A `DONE` or `ADOPTED` row never gets a new name, a second code or a move", runbook)
         self.assertIn("Google Sheets API", runbook)
         self.assertIn("7 days", runbook)
         for status in STATUSES:
@@ -1089,6 +1090,48 @@ class XtLayoutTests(XtBase):
                          ("XT-INV000300", "XT-INV000400", "XT-INV000400-02"))
         self.assertFalse(any(r.startswith("'Travellers'!M") for r in cells), "the participant no. is never written")
         self.assertEqual(trail["final"]["problems"], [])
+
+    def test_a_made_code_stays_when_the_participant_numbers_change(self):
+        # Controller guard (1 Dec 2026): the participant no. is a running count, so a deleted or re-sorted row can
+        # change the name a row would get now. A DONE or ADOPTED row keeps its status, code and customer: only its
+        # Message says so, and Shopify is never asked. A row still to do whose name is already on a made row is
+        # CHECK_ROW, so no second code is made or moved.
+        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        rows = [row(invoice="INV-000400", email="lead@example.com", pax=1, status="DONE", code="XT-INV000400-02"),
+                row(invoice="INV-000400", email="mate@example.com", pax=2),
+                row(invoice="INV-000500", email="solo@example.com", pax=1, status="ADOPTED", code="XT-INV000500"),
+                row(invoice="INV-000600", email="first@example.com", pax=1, status="ADOPTED", code="XT-INV000600"),
+                row(invoice="INV-000600", email="second@example.com", pax=2, ready=False)]
+        value = sheet(*rows, header=PAX_HEADERS)
+        out = self.check(value, run)
+        self.assertEqual(out["lookups"], [])
+        by_row = {d["row"]: d for d in out["decided"]}
+        self.assertEqual(sorted(by_row), [2, 3], "a plain single-row code and an adopted old plain name are fine")
+        self.assertEqual((by_row[2]["status"], by_row[2]["note_only"], by_row[2]["message"]),
+                         ("DONE", True, "Code XT-INV000400-02 stays. Row order or Participant no. on booking changed after "
+                                        "it was made; don't re-sort or delete rows. Tell XB if the code is on the wrong row."))
+        self.assertEqual((by_row[3]["status"], by_row[3]["message"]),
+                         ("CHECK_ROW", "Code XT-INV000400-02 is already on row 2. Check Invoice no. (deposit) and "
+                                       "Participant no. on booking; don't re-sort or delete rows."))
+        trail = self.full_run(value, lambda l: self.fail("no Shopify call"), run=run)
+        status_col, message_col = (chr(65 + PAX_HEADERS.index(h)) for h in ("Code status", "Message"))
+        self.assertEqual([(d["range"], d["values"][0][0]) for d in trail["built"]["body"]["data"]], [
+            ("'Travellers'!%s3" % status_col, "CHECK_ROW"), ("'Travellers'!%s3" % message_col, by_row[3]["message"]),
+            ("'Travellers'!%s2" % message_col, by_row[2]["message"])])
+        self.assertEqual(trail["final"]["problems"], [])
+        # The next morning the made row is still final: the same note, still no Shopify call, nothing renamed.
+        after = copy.deepcopy(value)
+        for d in trail["built"]["body"]["data"]:
+            col, num = d["range"][-2], int(d["range"][-1])
+            cells = after["values"][num - 1]
+            cells += [""] * (len(PAX_HEADERS) - len(cells))
+            cells[ord(col) - 65] = d["values"][0][0]
+        again = self.check(after, run)
+        self.assertEqual((again["lookups"], [(d["row"], d["status"]) for d in again["decided"]]),
+                         ([], [(3, "CHECK_ROW"), (2, "DONE")]))
+        # Without a participant column (ruling F1), a code adopted under another name of the same invoice is fine.
+        f1 = self.check(sheet(row(status="ADOPTED", code="XT-INV000123-02")))
+        self.assertEqual(f1["decided"], [])
 
     def test_a_written_column_left_of_a_column_the_consultant_fills_stops_the_run(self):
         # Layout v3: the automation's columns are the protected block on the right. A sheet where a column the
