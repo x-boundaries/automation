@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -233,6 +234,33 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ext.ConfigError):
             ext.validate_settings(raw)
 
+    def test_builder_time_limit_stays_well_under_the_task_limit(self):
+        # G2 round 1, Low 4: the task stops a run after 60 minutes; the builder's own limit is at
+        # most 30, so a slow build is a failed run with a status, not a silent kill.
+        raw = self.base()
+        raw["build"]["timeout_seconds"] = 1800
+        self.assertEqual(ext.validate_settings(raw)["build"]["timeout_seconds"], 1800)
+        for too_long in (1801, 3600):
+            raw["build"]["timeout_seconds"] = too_long
+            with self.assertRaisesRegex(ext.ConfigError, "build.timeout_seconds"):
+                ext.validate_settings(raw)
+        installer = INSTALLER.read_text(encoding="utf-8")
+        self.assertIn("-ExecutionTimeLimit (New-TimeSpan -Minutes 60)", installer)
+        self.assertLessEqual(ext.BUILD_TIMEOUT_MAX_SECONDS * 2, 60 * 60)
+
+    def test_builder_settings_must_list_the_no_item_code_placeholder(self):
+        # G2 round 1, Low 8: without it, lines with no item code would count as item sales.
+        builder = json.loads(BUILDER_SETTINGS.read_text(encoding="utf-8"))
+        builder["discount_item_codes"] = [c for c in builder["discount_item_codes"] if c != ext.NO_ITEM_CODE]
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = tmp / "builder.json"
+        path.write_text(json.dumps(builder), encoding="utf-8")
+        raw = self.base()
+        raw["build"]["settings_path"] = str(path)
+        with self.assertRaisesRegex(ext.ConfigError, "NO-ITEM-CODE"):
+            ext.validate_settings(raw)
+
 
 class MonthWindowTests(unittest.TestCase):
     def test_window_is_the_whole_month(self):
@@ -374,6 +402,43 @@ class EndToEndTests(unittest.TestCase):
         self.assertNotIn(b",cost", sales["sales_lines_2026-10.csv"].split(b"\n")[0])
         self.assertEqual(finance["sales_margin_feed.json"], (self.archive / "sales_margin_feed.json").read_bytes())
         self.assertFalse((self.archive / "staging").exists() and any((self.archive / "staging").iterdir()))
+
+    def test_sales_folder_gets_only_the_builders_no_cost_files(self):
+        # G2 round 1, M1: the sales team's folder must hold exactly the builder's sales/ set (built
+        # here independently from the archived month files), no finance-only file, and no cost or
+        # margin in any CSV header or workbook text.
+        settings = copy.deepcopy(self.settings)
+        settings["extract"]["include_pos"] = True
+        result = run(settings, FakeSource())
+        self.assertEqual(result["status"], "success", result)
+        sales = tree(self.tmp / "sales")
+        out = self.tmp / "independent"
+        lines = sorted((self.archive / "lines").glob("ac2_sales_lines_*.csv.gz"))
+        cmd = [sys.executable, "-I", str(ROOT / "scripts" / "sales_margin_build.py"), "--settings", str(BUILDER_SETTINGS),
+               "--out-dir", str(out), "--as-of", result["as_of_local"], "--data-from", "2026-10-01"]
+        for path in lines:
+            cmd += ["--lines", str(path)]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(set(sales), set(tree(out / "sales")))
+        allowed = re.compile(r"\A(sales_lines_\d{4}-\d{2}\.csv|marketplace_deductions_\d{4}-\d{2}\.csv|"
+                             r"marketplace_held_orders\.csv|store_sales_week_ending_\d{4}-\d{2}-\d{2}\.xlsx)\Z")
+        self.assertTrue(sales)
+        for name, data in sales.items():
+            self.assertRegex(name, allowed)
+            self.assertFalse(name.startswith("Mkp") or "/" in name, name)
+            self.assertNotIn(name, ("sales_margin_feed.json", "latest_manifest.json", "last_run_status.json"))
+            if name.endswith(".csv"):
+                header = data.decode("utf-8").splitlines()[0].lower()
+                self.assertNotIn("cost", header, name)
+                self.assertNotIn("margin", header, name)
+                self.assertNotIn("profit", header, name)
+            else:
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    text = " ".join(zf.read(n).decode("utf-8") for n in zf.namelist() if n.endswith(".xml")).lower()
+                text = text.replace("no cost or margin", "")
+                for word in ("cost", "margin", "profit"):
+                    self.assertNotIn(word, text, name)
 
     def test_second_run_rewrites_only_changed_files(self):
         source = FakeSource()

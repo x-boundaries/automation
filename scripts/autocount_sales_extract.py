@@ -80,6 +80,9 @@ CredentialUnavailableError = stock.CredentialUnavailableError
 VerifyError = stock.VerifyError
 
 JOB = "ac2_sales_margin"
+# The task stops a run after 60 minutes (install_autocount_sales_extract_task.ps1); the builder's
+# own limit stays at most half of that, leaving time for the reads and the copies.
+BUILD_TIMEOUT_MAX_SECONDS = 1800
 SCHEMA_VERSION = "1"
 BUILDER_SCRIPT = SCRIPT_DIR / "sales_margin_build.py"
 
@@ -195,9 +198,9 @@ LINE_FILE_RE = re.compile(r"\A" + re.escape(LINE_FILE_PREFIX) + r"(\d{4}-\d{2})\
 
 # ---------------------------------------------------------------------------------------------
 # SQL. Fixed texts: the only parameters are the month window's start and end (datetime), bound
-# with "?" markers. Columns proven by the read-only VM checks of 1 Dec 2026 (D0 and D1), except
-# the till line amount (PosDtl.SubTotalExTax), which the S2 dry run proves before include_pos is
-# switched on. Money is decimal(19,2), cost decimal(25,8).
+# with "?" markers. Columns proven by the read-only VM checks of 1 Dec 2026 (D0 and D1) and the S2
+# dry run (the till line amount PosDtl.SubTotalExTax matched every receipt's ex-GST total).
+# Money is decimal(19,2), cost decimal(25,8).
 # ---------------------------------------------------------------------------------------------
 
 IDENTITY_QUERY = stock.IDENTITY_QUERY
@@ -437,7 +440,9 @@ def validate_settings(raw):
 
     build = settings["build"]
     _require_str(build, "settings_path", "build.")
-    _require_int(build["timeout_seconds"], "build.timeout_seconds", 30, 3600)
+    # Well under the task's 60-minute limit (installer), so a slow build fails as build_failed with
+    # a status and an alert instead of Task Scheduler killing the run silently.
+    _require_int(build["timeout_seconds"], "build.timeout_seconds", 30, BUILD_TIMEOUT_MAX_SECONDS)
     load_builder_settings(build["settings_path"])
 
     stock._validate_alert_settings(settings["alert"], schedule["logon_type"])
@@ -451,9 +456,14 @@ def load_builder_settings(path):
     except (OSError, ValueError) as exc:
         raise ConfigError("build.settings_path is not a readable JSON file") from exc
     try:
-        return model.load_settings(raw)
+        settings = model.load_settings(raw)
     except model.BuildError as exc:
         raise ConfigError("build.settings_path is not valid builder settings (%s)" % exc.failure_class) from exc
+    # The extract writes lines without an item code (for example a trade discount) under
+    # NO_ITEM_CODE; without it in discount_item_codes they would count as item sales.
+    if NO_ITEM_CODE not in settings.discount_item_codes:
+        raise ConfigError("build.settings_path: discount_item_codes must list %s" % NO_ITEM_CODE)
+    return settings
 
 
 def settings_sha256(settings):

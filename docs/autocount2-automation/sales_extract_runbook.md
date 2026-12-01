@@ -40,7 +40,7 @@ Fixed `SELECT` texts with `?` parameter markers for the month window only. Their
 | Query | Source | Proven by |
 | --- | --- | --- |
 | `invoice_lines` | Invoices (`IV`/`IVDTL`) and credit notes (`CN`/`CNDTL`) of **every customer**, `Cancelled = 'F'`, `DocDate` in the month. One row per document, item code and stock location: SubTotal = `LocalSubTotalExTax` (ex-GST), cost = `IVDTL.LocalTotalCost` or `CNDTL.Qty * UnitCost`, credit notes x -1, description from the item master, Order ID and marketplace order number from the header UDFs, the header's `LastModified`, the item's group, category and brand | Read-only VM check of 1 Dec 2026: reproduces the finance team's October AMD export document for document (every difference was a document re-saved after the export) |
-| `pos_lines` | Till receipts (`Pos`/`PosDtl`), `Cancelled = 'F'`, one row per receipt and item code; outlet and stock location from the till terminal (`PosTerminal`); cost from the till's stock-ledger rows (`StockDTL` DocType `OS`, same DocKey) as `-SUM(Qty * Cost)`. **Off** (`extract.include_pos: false`) until the S2 dry run proves the line amount column (`PosDtl.SubTotalExTax`) against the receipts' ex-GST totals | Outlet and `OS` link: read-only VM check of 1 Dec 2026. Line amount: S2 dry run |
+| `pos_lines` | Till receipts (`Pos`/`PosDtl`), `Cancelled = 'F'`, one row per receipt and item code; outlet and stock location from the till terminal (`PosTerminal`); cost from the till's stock-ledger rows (`StockDTL` DocType `OS`, same DocKey) as `-SUM(Qty * Cost)`. Read when `extract.include_pos` is `true` (the setting for install) | Outlet and `OS` link: read-only VM check of 1 Dec 2026. Line amount: the S2 dry run matched every receipt's ex-GST total to the cent, August to November 2026, on both tills |
 | `other_documents` | Counts of cash sales (`CS`) and debit notes (`DN`) in the month. None exist today; one appearing stops the run (`unsupported_documents`) rather than leaving sales out | Read-only VM check of 1 Dec 2026 |
 
 Lines with no item code keep their amounts as item `NO-ITEM-CODE` ("Line without an item code"); the manifest counts them per month (`no_item_code_rows`).
@@ -66,9 +66,9 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 | `output.finance_delivery_root` | The finance Drive for desktop folder (feed, workbooks, manifest, status). `null` = not delivered |
 | `output.sales_delivery_root` | The sales Drive for desktop folder (sales lines, deductions, weekly store file: no cost). `null` = not delivered |
 | `extract.first_month` | The first month ever read (`YYYY-MM`) |
-| `extract.include_pos` | Read till receipts too. `false` until the dry run proves the till line amount |
-| `build.settings_path` | The builder's settings file on the VM ([sales margin runbook, Settings](sales_margin_runbook.md#settings)): real customer codes, fee codes, views |
-| `build.timeout_seconds` | The builder's time limit (default 900) |
+| `extract.include_pos` | Read till receipts too. `true` for install (the dry run proved the till line amount); `false` leaves the store views without till sales |
+| `build.settings_path` | The builder's settings file on the VM ([sales margin runbook, Settings](sales_margin_runbook.md#settings)): real customer codes, fee codes, views. Its `discount_item_codes` must list `NO-ITEM-CODE` (the extract's placeholder for a line with no item code), or the settings check refuses it |
+| `build.timeout_seconds` | The builder's time limit (default 900, at most 1800: half the task's 60-minute limit, so a slow build is a failed run with a status and an alert, not a silent kill) |
 | `alert.*` | Error alerts, below. Off by default |
 
 `--dry-run-config` checks the settings (and the builder settings file) and prints the query hashes; it reads no data.
