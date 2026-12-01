@@ -1366,6 +1366,14 @@ linked. Open it in the admin: if email or SMS is not "not subscribed", the
 owner decides (set it back, or delete the customer: U3, then U4). Do not run
 another call until the Controller says.
 
+**Exit 3 `bf2_create_uncertain`:** the create may or may not have landed.
+When the tasks resume, the live run may find and link that customer
+without any consent read (the read-back runs only for creates DONE in an
+import call or found by an import call's own settle). Once the customer
+shows in the admin (or the next import call or live run counts
+`uncertain_write_resolved_linked`), check its email and SMS marketing
+state there; anything but "not subscribed" goes to the owner as above.
+
 **Which clone the daily summary reads.** The daily summary runs
 `xb_member_sync.py digest` from its own clone: today the live member-sync
 clone the `XB-MemberSync` task runs, not the import's clone. A digest from a
@@ -1415,8 +1423,11 @@ no longer exists.
   ref, never the GID). Refused, each before any Shopify login:
   `link_void_readers_not_ready` (no mark), `link_void_ref_invalid`,
   `link_void_link_unknown`, `link_void_already_voided`,
-  `link_void_not_import_link` (only a link the undo report lists:
-  `bf2_created`, or `uncertain_write_found` made by the import's settle),
+  `link_void_not_import_link` (only a `created_in_shopify` link with code
+  `bf2_created`, or with `uncertain_write_found`: the latter is any found
+  uncertain create, by the import's settle or by the live run's own, since
+  the ledger cannot tell them apart; harmless, as the customer must already
+  be gone),
   `link_void_open_write` (an INTENT or UNCERTAIN write for the member).
   Then one `customer(id)` read with the import app: refused while the
   customer exists (`link_void_customer_exists`) or when the read fails
@@ -1429,18 +1440,28 @@ no longer exists.
   calls' own start times (the latest call's code wins, dry and applied calls
   mixed), and a member on the undo list is not also on the held list.
 
-**Crash window (accepted).** The ledger runs in WAL mode, so a power loss
-in the instant a relink commits can keep the ledger's part (a DONE create)
-without the sidecar's (the relink). Effect: that member is held
-(`bf2_member_held_by_open_write`) and the customer is unlinked; no second
-customer is ever created. The next live run links the customer by phone
-and name if the member has a phone; otherwise staff decide from the held
-list. No step edits either file by hand.
+**Crash window (accepted).** The ledger runs in WAL mode, so the two files
+are not committed as one: a crash, power loss or I/O failure in the instant
+a relink commits can keep the ledger's part (a DONE create) without the
+sidecar's (the relink). Effect: that member is held
+(`bf2_member_held_by_open_write`, which a DONE write never releases) and
+the customer stays unlinked in the sync ledger. Nothing links it
+automatically (the live run's sign-up path only takes customers with the
+registration tag, which an import create does not carry); no second
+customer is ever created. The member stays on the held list until a person
+decides. No step edits either file by hand.
+
+**Keep the two files together.** Never copy, move or restore the ledger
+without the sidecar beside it (or the sidecar without its ledger). A
+ledger found without its sidecar reads as "no voids" with no refusal, so
+voided links would come back and relinks would disappear.
 
 **R1: readers' move and the readers-ready mark (after the slice merges;
 its own owner OK; before L2).** Readers before writers: move the live
 member-sync clone (the `XB-MemberSync` task and the daily summary run it),
-the tags tool's clone and the member core's clone to the merge commit, each
+the tags tool's clone and the member core's clone to the merge commit (the
+member-removals tool, not installed yet, also reads the links through the
+member core: install it at or after this commit), each
 after the usual full-diff check and two clean scheduled runs; then
 `link-void-readers-ready --config <live config> --apply`. Rollback before
 any void: move the clones back (the sidecar then sits unread). After a

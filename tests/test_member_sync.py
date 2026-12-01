@@ -9731,6 +9731,8 @@ class LinkVoidMatrixTests(LinkVoidTestCase):
         self.assertEqual(self.ledger.link_for_member("IMV03")["origin"], "matched")
         with self.ledger.tx() as conn:  # an S6 create (never an import link)
             self.ledger.add_link(conn, gid(60), "IMV60", "created_in_shopify", "created_from_ac2")
+        with self.ledger.tx() as conn:  # G2 L2: a sign-up's AC2 create found by the settle (same code, other origin)
+            self.ledger.add_link(conn, gid(63), "IMV63", "created_in_ac2", "uncertain_write_found")
         open_gid = self.created("IMV04", 4)
         with self.ledger.tx() as conn:  # INTENT / UNCERTAIN: an open write for the member
             conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
@@ -9745,6 +9747,7 @@ class LinkVoidMatrixTests(LinkVoidTestCase):
             ("UNSEEN: no link", lambda: self.void(gid(99)), "link_void_link_unknown"),
             ("LINKED: matched", lambda: self.void(matched_gid), "link_void_not_import_link"),
             ("LINKED: S6 create", lambda: self.void(gid(60)), "link_void_not_import_link"),
+            ("LINKED: AC2 create found by the settle", lambda: self.void(gid(63)), "link_void_not_import_link"),
             ("INTENT/UNCERTAIN", lambda: self.void(open_gid), "link_void_open_write"),
             ("CREATED: customer exists", lambda: self.void(import_gid), "link_void_customer_exists"),
         )
@@ -9895,6 +9898,11 @@ class LinkVoidAfterTests(LinkVoidTestCase):
         self.assertTrue(link is None or link["member_no"] != "IMV11")
 
     def test_one_live_link_per_member_and_per_customer(self):
+        # G2 L3: before the member has a relink, its own voided customer is refused by the customer check alone.
+        with self.subTest("voided customer, same member, no relink yet"), self.assertRaises(sqlite3.IntegrityError):
+            with self.ledger.tx() as conn:
+                self.ledger.add_link(conn, self.old, "IMV10", "matched", "test")
+        self.assertEqual(self.sidecar_rows()["relinks"], [])
         with self.ledger.tx() as conn:
             self.ledger.add_link(conn, gid(70), "IMV10", "matched", "test")
         for gid_value, member_no in ((gid(71), "IMV10"), (gid(70), "IMV99"), (self.old, "IMV10"), (self.old, "IMV98")):
