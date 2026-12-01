@@ -7,7 +7,7 @@ Line dataset (one CSV row per AutoCount document and item code, written by the V
 
     doc_type, doc_no, doc_date, order_id, mp_order_id, debtor_code, company_name,
     item_code, item_description, item_group, qty, subtotal, cost, location, outlet,
-    last_modified[, source_ref]
+    last_modified[, source_ref, item_category, item_brand]
 
 `subtotal` is the ex-GST local SubTotal and `cost` the stock cost, both already signed
 (credit notes and returns negative). See docs/autocount2-automation/sales_margin_runbook.md.
@@ -27,7 +27,10 @@ LINE_COLUMNS = (
     "item_code", "item_description", "item_group", "qty", "subtotal", "cost", "location", "outlet",
     "last_modified",
 )
-OPTIONAL_LINE_COLUMNS = ("source_ref",)
+# Optional: the till receipt a cash sale or invoice came from (double-count guard), and the item
+# master's category and brand (written by the S2 extract for the top-sellers view; carried, not
+# used by the outputs yet).
+OPTIONAL_LINE_COLUMNS = ("source_ref", "item_category", "item_brand")
 DOC_TYPES = ("IV", "CN", "POS", "CS", "DN")
 KINDS = ("product", "discount", "fee")
 CENT = Decimal("0.01")
@@ -283,6 +286,8 @@ class Line:
     outlet: str
     last_modified: object  # datetime or None
     source_ref: str = ""
+    item_category: str = ""
+    item_brand: str = ""
 
     @property
     def month(self):
@@ -370,6 +375,8 @@ def parse_lines(rows, header, source, start_seq=0):
             outlet=get("outlet"),
             last_modified=_datetime(get("last_modified"), "last_modified", where),
             source_ref=get("source_ref"),
+            item_category=get("item_category"),
+            item_brand=get("item_brand"),
         ))
     return lines
 
