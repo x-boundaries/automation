@@ -52,14 +52,14 @@ class MemberGatewayCiTests(unittest.TestCase):
     TZDATA_COMMAND = "python -m pip install --quiet tzdata"
     # The only other permitted install: the exact-pinned PyCA AEAD used by the
     # Shopify M1 protected payload, in the gateway-tests job only.
-    CRYPTO_COMMAND = 'python -m pip install --quiet "cryptography==46.0.7"'
+    CRYPTO_COMMAND = 'python -m pip install --quiet "cryptography==50.0.2"'
 
     def _assert_exact_crypto_allowance(self, text):
         job = text.split("  gateway-tests:", 1)[1].split("\n  powershell-static:", 1)[0]
         line = "        run: " + self.CRYPTO_COMMAND
         self.assertEqual(text.count(self.CRYPTO_COMMAND), 1)
         self.assertEqual(job.count(line), 1)
-        self.assertLess(job.index("      - uses: actions/setup-python@v5"), job.index(line))
+        self.assertLess(job.index("      - uses: actions/setup-python@v7"), job.index(line))
         self.assertLess(job.index(line), job.index("python -m unittest discover -s member_gateway/tests"))
 
     def setUp(self):
@@ -69,7 +69,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         job = text.split("  full-offline-regression:", 1)[1]
         command_line = re.compile(r"(?m)^[ \t]*run:[ \t]*" + re.escape(self.TZDATA_COMMAND) + r"[ \t]*$")
         self.assertEqual(command_line.findall(job), ["        run: " + self.TZDATA_COMMAND])
-        setup_index = job.index("      - uses: actions/setup-python@v5")
+        setup_index = job.index("      - uses: actions/setup-python@v7")
         install_index = job.index("        run: " + self.TZDATA_COMMAND)
         suite_index = job.index("run: python tests/_run_ci_full_suite.py")
         self.assertLess(setup_index, install_index)
@@ -312,8 +312,8 @@ class MemberGatewayCiTests(unittest.TestCase):
     def test_crypto_allowance_is_exact_pinned_and_gateway_job_only(self):
         self._assert_exact_crypto_allowance(self.text)
         for mutated in (
-            self.text.replace("cryptography==46.0.7", "cryptography", 1),
-            self.text.replace("cryptography==46.0.7", "cryptography==46.0.7 requests", 1),
+            self.text.replace("cryptography==50.0.2", "cryptography", 1),
+            self.text.replace("cryptography==50.0.2", "cryptography==50.0.2 requests", 1),
             self.text.replace("  full-offline-regression:\n", "  another-job:\n    steps:\n      - run: " + self.CRYPTO_COMMAND + "\n\n  full-offline-regression:\n", 1),
         ):
             with self.assertRaises(AssertionError):
