@@ -205,7 +205,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Where:** `My Drive/Automation/Report/AC2 ARAP Aging (latest)`.
 
-**Updates:** every hour at :30. **Latest picture only:** no history, no daily files. "What did this customer owe last month?" cannot be answered from these files.
+**Updates:** every hour at :30. **Latest picture only:** no history, no daily files. "What did this customer owe last month?" cannot be answered from these files. The tracker files (when switched on) compare with one earlier week only: "then" is the snapshot named in `compared_with_as_at` (normally last Monday's first run); blank in the first week.
 
 **Freshness:** the data time is `as_at_local` in `latest_manifest.json` (also in the feed and every CSV); the data is stale when it is more than 70 minutes old. A failed run publishes nothing and leaves the previous set. `last_run_status.json` (`status`, `failure_class`, `delivery_status`, `finished_at`, `next_run_local`) only explains a failed or undelivered run: its own `as_at_local` is the latest attempt's read time, not the data's. See [Rules for reading](#rules-for-reading).
 
@@ -217,6 +217,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | `ar_parties_latest.csv`, `ap_parties_latest.csv` | every customer / supplier (active, inactive, zero balance) | `code, name, type, area, agent, terms, currency, credit_limit, aging_on, active, online_shop, outstanding, overdue, unapplied, due_current ... due_over_120, doc_current ... doc_over_120, docs_open, oldest_open_doc_date, oldest_overdue_days, last_payment_date, last_payment_amount` |
 | `arap_dashboard_feed.json.gz` | the run | `as_at_local`, `reconciled_on`, `ap_payments_recorded`, `aging` (`bases`, `boundaries`, `bucket_labels`), `ar` and `ap` each with `totals`, `parties[]`, `docs[]`; `ap.schedule` (`overdue`, `this_week`, `next_week`, `later`, weeks Monday to Sunday); `health` |
 | `latest_manifest.json`, `last_run_status.json` | the run | Counts, checks and status only; no names or amounts |
+| `ar_tracker_latest.csv`, `ap_tracker_latest.csv` (only when the tracker is switched on) | customer / supplier with anything open now or in the compared week | `party_code, party_name, outstanding, overdue, unapplied, oldest_overdue_days, last_payment_date, last_payment_amount, compared_with_as_at, outstanding_then, overdue_then, outstanding_change, overdue_change`; AP also `due_overdue, due_this_week, due_next_week` |
 
 **Document types:** AR `IV` invoice, `CN` credit note, `PM` payment (receipt); AP `PI` supplier invoice, `SC` credit note, `PV` payment. Debit notes and deposits are not exported today (see traps).
 

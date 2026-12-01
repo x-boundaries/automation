@@ -11,7 +11,8 @@ Status: A1 (exporter) merged; its first VM run passed on 18 Nov 2026, with the D
 `delivery_root` set. A2 (the Task Scheduler installer `scripts/install_autocount_arap_aging_task.ps1`,
 see "A2: hourly task") merged, and the task was registered on the VM on 18 Nov 2026. V3 passed
 (`reconciled_on` 2026-11-18). Error alerts (A3) are built offline, off by default; their live
-steps are in "A3: error alerts". See "What happens next".
+steps are in "A3: error alerts". The per-party tracker files and the weekly summary email are built
+offline, both off by default: see "Tracker and weekly summary". See "What happens next".
 
 ## What it does
 
@@ -130,6 +131,7 @@ Unknown keys, bad values, a missing `source.expected_database`, or `schedule.fre
 | `guess_sources.*` | all `false` | See above. |
 | `reconciled_on` | `null` | Date the last V3 compare passed; the tracker shows "not yet proven" while null. |
 | `alert.*` | off | Error alerts (A3): same keys, defaults and checks as the stock export's `alert` block. See "A3: error alerts". |
+| `tracker.*`, `summary.*` | off | Per-party tracker files and the weekly summary email. See "Tracker and weekly summary". |
 
 ## Outputs (all replaced together, every successful run)
 
@@ -139,7 +141,11 @@ Unknown keys, bad values, a missing `source.expected_database`, or `schedule.fre
 | `ar_parties_latest.csv`, `ap_parties_latest.csv` | every debtor / creditor (active, inactive, zero balance) | master fields, `active`, `online_shop`, `outstanding`, `overdue`, `unapplied`, `due_<bucket>` and `doc_<bucket>` totals, `docs_open`, `oldest_open_doc_date`, `oldest_overdue_days`, `last_payment_date`, `last_payment_amount` |
 | `arap_dashboard_feed.json.gz` | the run | schema `xb.ac2.arap_dashboard_feed` v1 (below) |
 | `latest_manifest.json` | the run | status, counts, check counts, file hashes, query hashes, identity flags, warnings; moved last |
-| `last_run_status.json` | every run, failed or not | status, failure class, message (counts only), delivery status, next run |
+| `last_run_status.json` | every run, failed or not | status, failure class, message (counts only), delivery status, next run, `alert_status`, `tracker_status`, `summary_status` |
+
+With `tracker.enabled`, two more files sit beside the set (`ar_tracker_latest.csv`,
+`ap_tracker_latest.csv`, archive and Drive) and `arap_tracker_state.json` in the archive root only.
+They are written after the set and are not in the manifest; see "Tracker and weekly summary".
 
 - Amounts are local currency (SGD) unless named `_doc`; credits are negative. `days_past_due` is
   from the due date (document date when no due date); `days_since_doc` from the document date.
@@ -210,8 +216,11 @@ Delivery results (`delivery_status`): `not_configured`, `handed_to_drive_sync_fo
   connector and is owner-only.
 - Console output, `latest_manifest.json` and `last_run_status.json` carry counts, hashes and flags
   only: no party names or codes, no document numbers, no amounts.
-- Never emailed, never sent to an API, never committed. Alerts (A3) carry closed codes only (failure
+- Never sent to an API, never committed. Alerts (A3) carry closed codes only (failure
   class, delivery status, condition names and the `ap_payments_recorded` flag).
+- **One exception, off by default:** the weekly summary email (`summary.enabled`) carries overdue
+  customers' and due suppliers' codes, names and amounts to the operations inbox. Switching it on
+  is the owner's decision (step W4 in "Tracker and weekly summary").
 
 ## Read identity
 
@@ -454,6 +463,90 @@ own 403 means a missing or wrong secret; 404 means the workflow is inactive or t
 means the email send failed (the `send_failed` row in `xb_alert_email_log` has the code); 500 with no
 log row means the sub-workflow call failed (for example it lacks `AC2-ARAP`: redo E1).
 
+## Tracker and weekly summary
+
+Built offline (#321 tracking; owner, 1 Dec 2026: "we probably need to add in tracking and
+notifications feature as well. but of course they only work after cleanup, so maybe we need to
+leave notifications disabled first"). Code: `scripts/autocount_arap_tracking.py`, called by the
+hourly export. Tests: `tests/test_autocount_arap_tracking.py`. Both parts are **off by default**
+(`tracker.enabled: false`, `summary.enabled: false`): with the old settings a run writes exactly the
+same files as before, and `last_run_status.json` only gains three closed codes (below).
+
+### What the tracker does (`tracker.enabled: true`)
+
+After the latest set is published, from the run's own feed (no extra AutoCount read):
+
+1. **Weekly snapshot.** The first successful run of each Monday-to-Sunday week stores every open
+   party's `outstanding` and `overdue` in `arap_tracker_state.json` in `archive_root` (local only,
+   never in Drive, like `alert_state.json`). The last 13 weeks are kept; later runs that week do
+   not change it.
+2. **Tracker files.** `ar_tracker_latest.csv` and `ap_tracker_latest.csv` are written to
+   `archive_root` and then to `delivery_root` (verified copy, like the latest set). One row per
+   customer or supplier with anything open now, or in the compared week, most overdue first:
+
+   `as_at_local, side, party_code, party_name, active, online_shop, terms, currency, credit_limit,
+   outstanding, overdue, unapplied, oldest_overdue_days, docs_open, last_payment_date,
+   last_payment_amount, compared_with_as_at, outstanding_then, overdue_then, outstanding_change,
+   overdue_change` and, AP only, `due_overdue, due_this_week, due_next_week` (from `ap.schedule`).
+
+   "Then" is the snapshot of the latest earlier week (normally last Monday's first run, at about
+   00:30); `compared_with_as_at` names it, and the comparison columns are blank in the first week.
+   A party whose overdue invoices were paid since then still has a row, with its change.
+3. **`tracker_status`** in `last_run_status.json`: `disabled`, `updated`, `delivery_failed` (archive
+   written, Drive copy failed; the next run tries again), `failed` (the archive files or the state
+   could not be written), `error` (unexpected; report with the run id), `skipped_failed_run`,
+   `skipped_config_invalid`. **It never changes the run's status, exit code or the latest set.**
+
+### What the weekly summary does (`summary.enabled: true`, needs the tracker)
+
+- **When:** from `summary.send_weekday` (1 = Monday) at `summary.send_hour` (9), on the first
+  successful hourly run; if that send fails, the next hourly run tries again, through the end of
+  that week (at most one POST an hour, at most one email a week).
+- **What:** one POST of `xb.ac2.arap_weekly_summary.v1` (`schema`, `event`, `run_id`, `week_start`,
+  `lines`) to its own n8n workflow `AC2 ARAP Export - Weekly Summary`
+  ([`n8n-workflows/ac2_arap_weekly_summary.workflow.json`](../../n8n-workflows/ac2_arap_weekly_summary.workflow.json)),
+  which checks it and sends one email through `XB Ops Alert Email` (system `AC2-ARAP`, key
+  `daily_summary`): subject `[XB daily] AC2-ARAP WEEKLY <week start>`, to the operations inbox. The
+  sender's footer says "Daily summary" (its wording for every summary key; changing it would mean a
+  re-import of the shared sender, so it is left as it is).
+- **Email body** (fixed English lines, printable ASCII, cut to the sender's 30 lines / 4,000
+  characters with "+K more: see <tracker file>"):
+  - customers: total overdue, number of customers and the change since the compared week; then
+    each customer overdue at least `summary.ar_overdue_min_amount` (500 SGD), largest first, with
+    days overdue, last payment and change (at most `summary.max_parties`, 8). Online-shop customers
+    are left out of the list and the totals.
+  - suppliers: overdue, due this week and due next week (from `ap.schedule`), each with its total
+    and suppliers.
+  - notes while `ap_payments_recorded` is false (every supplier invoice reads unpaid) or
+    `reconciled_on` is null.
+- **Privacy:** unlike the error alert, this email carries customer and supplier codes, names and
+  amounts. It goes only to the operations inbox; the n8n workflow saves no executions. Names are
+  folded to plain ASCII and an alert system's name inside a party name is lower-cased (the sender
+  refuses another system's name).
+- **`summary_status`** in `last_run_status.json`: `disabled`, `not_due`, `sent`, `send_failed`,
+  `secret_unavailable` (checked every hour, like the alert secret), `skipped_tracker_failed`,
+  `skipped_failed_run`, `skipped_config_invalid`, `error`; `summary_http_status` is the answer's
+  status or `null`. It never changes the run's status or exit code.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `tracker.enabled` | `false` | Weekly snapshots and the two tracker CSVs. |
+| `summary.enabled` | `false` | The weekly email. Needs `tracker.enabled`, `summary.webhook_url` and a secret source. |
+| `summary.send_weekday` / `summary.send_hour` | `1` / `9` | ISO weekday (1 = Monday) and local hour from which the week's email is due. |
+| `summary.ar_overdue_min_amount` | `500` | Customers overdue at least this (SGD) are listed by name. |
+| `summary.max_parties` | `8` | Most parties per list (1-20); the email is shortened further if needed to fit. |
+| `summary.webhook_url`, `auth_header_name`, `secret_env_var`, `secret_credential_target`, `timeout_seconds` | as `alert` | Same checks as the alert block (https only, no credentials in the URL, one secret source, Credential Manager only with the `Password` logon). The URL must differ from `alert.webhook_url`. The alert's secret variable `XB_AC2_ARAP_ALERT_SECRET` and Header Auth credential may be reused (same VM job, same receiver). |
+
+### Live steps (each with its own owner OK)
+
+| # | Step | OK words | Rollback |
+| --- | --- | --- | --- |
+| T1 | **VM: tracker on (summary stays off).** At a minute clear of :30, make sure the clone the task runs from has this change (the task's working folder; see the root README), add `"tracker": {"enabled": true}` to `config\autocount_arap_aging.local.json`, run `--dry-run-config` with the task's `python.exe` (pass: `"status": "valid"`, `"tracker_enabled": true`, `"summary_enabled": false`), then wait for the next :30 run. Pass: `last_run_status.json` shows `status: success`, `tracker_status: updated`, `summary_status: disabled`; both tracker CSVs are in the archive root and the Drive folder. | "ARAP TRACKER ON" | Set `tracker.enabled` back to `false` (the next run shows `disabled`; the tracker files stay until removed by hand). |
+| W1 | **n8n: import inactive** `ac2_arap_weekly_summary.workflow.json` (after the AR clean-up). In the local import copy only: a new private path for `REPLACE_WITH_ARAP_SUMMARY_WEBHOOK_PATH`, the sender's ID for `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`; bind the AR/AP alert's Header Auth credential. Read back: inactive, MCP off, no saved executions. | "ARAP SUMMARY IMPORT" | Archive or delete the inactive workflow. |
+| W2 | **n8n: test event** (sends one email). Listen for a test event and POST a fake event (fake codes and names, a Monday `week_start`, first line `Weekly AR/AP summary, week of <that Monday> (test)`) to `http://127.0.0.1:5678/webhook-test/<private path>` with the secret header. Pass: one `[XB daily] AC2-ARAP WEEKLY <date>` email and one `sent` row in `xb_alert_email_log`; an extra key answers 400. | "ARAP SUMMARY TEST" | None needed. |
+| W3 | **n8n: activate**; read back `active: true`. | "ARAP SUMMARY ACTIVATE" | Deactivate it (the VM then records `send_failed`). |
+| W4 | **VM: summary on** (the one setting change). Add to `summary`: `"enabled": true`, `"webhook_url": "https://<n8n host>/webhook/<private path>"`, `"secret_env_var": "XB_AC2_ARAP_ALERT_SECRET"`; run `--dry-run-config` (pass: `"summary_enabled": true`); the next hourly run must show `summary_status: not_due` (or `sent` on the send day). | "ARAP SUMMARY ON" | Set `summary.enabled` back to `false`. |
+
 ## What happens next
 
 - **Done (18 Nov 2026):** the hourly task `\XB\AC2 ARAP Aging` is registered on the VM, and V3 passed
@@ -467,6 +560,8 @@ log row means the sub-workflow call failed (for example it lacks `AC2-ARAP`: red
 - **Open owner decision:** whether the exporter or the tracker should also give month buckets that
   match the menus. Not built; until then a V3 rerun compares buckets the same way.
 - **A3:** error alerts, built offline (above). Live steps E1-E6 each need the owner's OK.
+- **Tracking:** tracker files and the weekly summary, built offline, both off (above). T1 can go on
+  now; W1-W4 wait for the AR clean-up.
 
 ## Not in this slice
 
