@@ -30,6 +30,7 @@ HOURLY = ROOT / "scripts" / "install_autocount_stock_balance_hourly_task.ps1"
 VM_INSTALLERS = (
     "install_autocount_stock_balance_hourly_task.ps1",
     "install_autocount_arap_aging_task.ps1",
+    "install_autocount_sales_extract_task.ps1",
     "install_autocount_stock_extract_task.ps1",
     "install_member_pos_exceptions_task.ps1",
     "install_member_sync_task.ps1",
