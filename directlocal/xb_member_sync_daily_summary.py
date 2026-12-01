@@ -198,6 +198,11 @@ SHOPIFY_UNCERTAIN = "shopify_create_uncertain"
 SHOPIFY_REJECTED = "shopify_create_rejected"
 # Shown in the email's alert line (the n8n event is closed: no new key) when a backfill call ran.
 BACKFILL_SHOWN = "backfill_members_creates"
+# #268 PR-A (import design 2.2 C1): a backfill create whose consent read-back was not NOT_SUBSCRIBED.
+# The STOP list is closed (pinned here and in the n8n workflow), so it stops as shopify_write (a
+# Shopify write with an unexpected outcome, as an uncertain or rejected one) and is shown by this
+# name in the alert line, only on a day it happened.
+BACKFILL_CONSENT_SHOWN = "backfill_members_consent_unexpected"
 _SQL_KEYS = {"enabled", "server", "odbc_driver", "encrypt", "trust_server_certificate", "allow_privileged_identity",
              "timeout_seconds"}
 
@@ -834,6 +839,15 @@ def backfill_unfinished(raw: Mapping[str, Any] | None) -> int:
     return (_count(part.get("unfinished")) or 0) if isinstance(part, dict) else 0
 
 
+def backfill_consent_unexpected(raw: Mapping[str, Any] | None) -> int:
+    """#268 PR-A (C1): the backfill-members creates of the period whose consent read-back was not
+    NOT_SUBSCRIBED: the digest's ``backfill_members.consent_unexpected`` (0 when absent or
+    unreadable). Any is a stop, inside a window or not, with or without the BF2b settings."""
+
+    part = raw.get("backfill_members") if isinstance(raw, dict) else None
+    return (_count(part.get("consent_unexpected")) or 0) if isinstance(part, dict) else 0
+
+
 def _instant(value: Any) -> datetime | None:
     """A ``YYYY-MM-DDTHH:MM:SSZ`` time from the digest, else None."""
 
@@ -1040,10 +1054,12 @@ def overall_word(result: str, member_tools: Mapping[str, Any] | None) -> str:
 
 
 def decide(task: Mapping[str, Any], config: Mapping[str, Any], digest: Mapping[str, Any], expected_member_type: str,
-           creates: Mapping[str, Any] | None = None, unfinished_backfill: int = 0) -> tuple[list[str], list[str]]:
+           creates: Mapping[str, Any] | None = None, unfinished_backfill: int = 0, consent_unexpected: int = 0) -> tuple[list[str], list[str]]:
     """Returns (stop_reasons, auto_off_reasons), each in the pinned order of its closed list.
     ``creates`` (#155 BF2b, ``creates_section``): None keeps the BF2a rules exactly.
-    ``unfinished_backfill`` (#155 BF2c, ``backfill_unfinished``): more than 0 stops."""
+    ``unfinished_backfill`` (#155 BF2c, ``backfill_unfinished``): more than 0 stops.
+    ``consent_unexpected`` (#268 PR-A C1, ``backfill_consent_unexpected``): more than 0 stops
+    (``shopify_write``)."""
 
     stops: set[str] = set()
     auto_off: set[str] = set()
@@ -1068,6 +1084,8 @@ def decide(task: Mapping[str, Any], config: Mapping[str, Any], digest: Mapping[s
             stops.add("no_runs")
         if (digest["runs_unfinished"] or 0) > 1 or unfinished_backfill > 0:
             stops.add("unfinished_runs")  # BF2c: an unfinished backfill call is never a pass
+        if consent_unexpected > 0:
+            stops.add("shopify_write")  # #268 PR-A C1: a create that may not be "not subscribed"
         if creates is None:
             if digest["shopify_writes"] > 0:
                 stops.add("shopify_write")
@@ -1134,13 +1152,14 @@ def _create_stops(creates: Mapping[str, Any], config: Mapping[str, Any], auto_of
 def build_event(*, now: datetime, task: Mapping[str, Any], config: Mapping[str, Any], digest: Mapping[str, Any],
                 members: Mapping[str, Any], new_members: Mapping[str, Any], first_create: bool,
                 expected_member_type: str, creates: Mapping[str, Any] | None = None, unfinished_backfill: int = 0,
-                member_tools: Mapping[str, Any] | None = None, forms: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                member_tools: Mapping[str, Any] | None = None, forms: Mapping[str, Any] | None = None,
+                consent_unexpected: int = 0) -> dict[str, Any]:
     """``member_tools`` (#288 wiring, ``tools_part``): None gives the v1 event exactly; otherwise
     the v2 event, the same 15 keys plus ``member_tools`` last. The sync's decision never reads it.
     ``forms`` (#155 FH1, ``forms_section``): None changes nothing; otherwise its counts (and the
     WARN code, with 1) are shown in the email's alert line, added after the decision."""
 
-    stops, auto_off = decide(task, config, digest, expected_member_type, creates, unfinished_backfill)
+    stops, auto_off = decide(task, config, digest, expected_member_type, creates, unfinished_backfill, consent_unexpected)
     local = now.astimezone(SGT)
     new_members = dict(new_members)
     if new_members["available"] and digest["available"]:
@@ -1151,6 +1170,8 @@ def build_event(*, now: datetime, task: Mapping[str, Any], config: Mapping[str, 
         # BF2b: the backfill's creates shown apart in the email (its alert line; the event's
         # shape and the n8n validator are unchanged). Added after the decision: not an alert.
         alerts = {**alerts, BACKFILL_SHOWN: creates["backfill"]["creates"]}
+    if consent_unexpected > 0 and alerts is not None:
+        alerts = {**alerts, BACKFILL_CONSENT_SHOWN: consent_unexpected}  # #268 PR-A: why shopify_write stopped
     if forms is not None and forms["available"] and alerts is not None:
         # #155 FH1: likewise shown, never decided on (no STOP); the WARN as its code with 1.
         alerts = {**alerts, **{code: forms[code] for code in FORMS_SHOWN}, **forms["read"], **{code: 1 for code in forms["warn"]}}
@@ -1430,7 +1451,8 @@ def daily(settings: Mapping[str, Any], *, now: datetime, no_send: bool = False,
     first_create = bool(digest["available"] and digest["ac2_creates"] > 0 and not seen_create and not settings["first_create_already_seen"])
     event = build_event(now=now, task=task, config=config, digest=digest, members=members, new_members=new_members,
                         first_create=first_create, expected_member_type=settings["expected_member_type"], creates=creates,
-                        unfinished_backfill=backfill_unfinished(raw_digest), member_tools=member_tools, forms=forms)
+                        unfinished_backfill=backfill_unfinished(raw_digest), member_tools=member_tools, forms=forms,
+                        consent_unexpected=backfill_consent_unexpected(raw_digest))
     check_event(event)
 
     write_record(out_dir, event, "pending", None, None, creates, forms)
