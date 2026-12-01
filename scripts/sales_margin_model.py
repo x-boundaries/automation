@@ -73,6 +73,8 @@ class View:
     allocate: bool
 
     def matches(self, line):
+        if self.match == "none":
+            return False
         if self.doc_types and line.doc_type not in self.doc_types:
             return False
         if self.debtor_codes and line.debtor_code not in self.debtor_codes:
@@ -153,8 +155,11 @@ def load_settings(raw):
             raise BuildError("settings", "every view needs a name")
         group = item.get("group", "channel")
         match = item.get("match", "filter")
-        if group not in ("channel", "overlay") or match not in ("filter", "rest"):
-            raise BuildError("settings", f"view {name}: group must be channel/overlay, match filter/rest")
+        if group not in ("channel", "overlay") or match not in ("filter", "rest", "none"):
+            raise BuildError("settings", f"view {name}: group must be channel/overlay, match filter/rest/none")
+        if match == "none" and (set(item) & {"doc_types", "debtor_codes", "locations", "outlets", "allocate"}):
+            # A view whose source is not known yet: it takes no lines, so it cannot carry a filter.
+            raise BuildError("settings", f"view {name}: a match none view has no filter")
         doc_types = _str_list(item.get("doc_types", []), f"view {name} doc_types")
         if set(doc_types) - set(DOC_TYPES):
             raise BuildError("settings", f"view {name}: unknown doc types {sorted(set(doc_types) - set(DOC_TYPES))}")
@@ -398,6 +403,7 @@ def assign_views(lines, settings):
     exactly one channel (the marketplace view comes first). The rest view takes what is left; a
     line no channel takes is a hard error.
     """
+    # A "none" view (its source is not known yet) takes no lines.
     channel_views = [v for v in settings.views if v.group == "channel" and v.match == "filter"]
     rest = next((v for v in settings.views if v.match == "rest"), None)
     channel = {}
@@ -678,7 +684,7 @@ class PendingOrder:
 
 
 def parse_pending_orders(rows, header, settings, source):
-    """Read the Unicart+ order status export (column names from settings; they wait on D1)."""
+    """Read a Unicart+ per-order status export (column names from settings). Not stored today: optional."""
     cfg = settings.pending_orders
     if not cfg:
         raise BuildError("settings", "a pending-orders file was given but settings.pending_orders is empty")

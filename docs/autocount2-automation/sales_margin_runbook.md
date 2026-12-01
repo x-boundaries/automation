@@ -57,22 +57,23 @@ Example: `config/sales_margin.example.json` (fake codes). The real file lives wi
 | `fee_item_codes` | The marketplace fee item codes (17 in October 2026). Fee lines are left out of the margin view |
 | `fee_item_group` | Any item in this group that is **not** in `fee_item_codes` stops the run (`unknown_fee_item`): a new charge must be classified, never counted as a product |
 | `discount_item_groups` | Voucher and discount items (bundle, seller voucher, coin discount ...): kept in the margin view, shared over the products |
-| `views` | Channel views, tried in order, first match wins: every line lands in exactly one. One view has `allocate: true` (the marketplace, IV and CN only). `match: "rest"` takes what is left. `group: "overlay"` views are an extra cut of the same lines (for example one stock location) |
+| `views` | Channel views, tried in order, first match wins: every line lands in exactly one. One view has `allocate: true` (the marketplace, IV and CN only). `match: "rest"` takes what is left; `match: "none"` takes nothing (a store whose source is not known yet). `group: "overlay"` views are an extra cut of the same lines (for example one stock location) |
 | `double_count_guard` | Stops the run when a cash sale or invoice repeats a till receipt of the guarded views (`source_ref`) |
 | `final_rules` | Per platform: `date` (Shopee) or `settlement` (Lazada); see below |
 | `pending_orders` | How to read the Unicart+ order status export (column names, the "waiting for reconciliation" error text, the "posted" status, the amount's tax basis) |
 | `weekly_report_views`, `sales_feed.priority_locations`, `top_n` | The stores in the weekly file, the location listed first in the sales files, the length of top-item lists |
 
-### Waits on D1
+### Store views and the Unicart+ status (read-only VM proof, 1 Dec 2026)
 
-These settings are placeholders until the read-only VM proof D1 reports (store coverage, till receipts, Unicart+ status). Each one is a setting, so filling it in is a settings change plus a test, not a code change:
+| Setting | What the proof found | Setting now |
+| --- | --- | --- |
+| `views[mg_store]` | MG sales are the till (POS) receipts of the MG till outlet, proven against the stock ledger every month from August to November 2026. Outlet and stock location come from the till terminal record; the receipt's ex-GST total is the sales figure (its inc-GST total is not used) | `doc_types: ["POS"]`, `outlets: [<MG outlet>]` |
+| `views[shopify]` | Shopify orders are invoices to the online-shop customer account | `debtor_codes: [<Shopify account>]` |
+| `views[jbm_store]` | **Not found.** The JBM till syncs a handful of receipts a month, far below a retail till; where JBM sales are recorded is with the owner | `match: "none"`: the view takes no lines and is left out of `weekly_report_views`. When the source is known, give it a filter and add it back (settings change plus a test) |
+| `double_count_guard` | No cash sale documents exist; no invoice points back to a till receipt | Kept as a guard. The extract leaves `source_ref` blank until a link field is proven |
+| `pending_orders` | Unicart+ keeps only run-level error text, not a per-order status | Not used: the job passes no `--pending-orders`, so each Lazada month turns Final by the re-save window (day 5 of the month after next) with the no-fee and stability checks. The option stays for a later per-order source |
 
-| Setting | What D1 decides |
-| --- | --- |
-| `views[mg_store]` filter | Which document types and till outlet make up the MG store |
-| `views[jbm_store]` filter | Which document types and location make up the JBM store (D1 A3) |
-| `double_count_guard` | Whether till receipts are also posted as cash sales or invoices, and which field links them (D1 A2(f)); S2 fills `source_ref` from that field |
-| `pending_orders.columns`, `pending_error_prefix`, `posted_status_values`, `amount_basis` | Where Unicart+ keeps the Pull Order status, its column names, and whether the amount is ex- or inc-GST (D1 C). If it is not stored, S2 passes no `--pending-orders` and the re-save window rule applies |
+Till receipts that match no store view (for example the JBM till) land in the rest view (`other`).
 
 ## Allocation
 
