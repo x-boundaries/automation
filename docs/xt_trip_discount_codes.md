@@ -14,6 +14,8 @@ Owner rules (24 Nov 2026): the workflow never creates, edits or tags a Shopify c
 - It never makes customer accounts. Travellers sign up on x-boundaries.com themselves, with the email the consultant puts in the sheet.
 - To stop it, ask Claude to switch it off. Codes already made stay valid; nothing else depends on it.
 
+**In-store uses:** Shopify counts only online orders. The separate VM tool [XT till status](xt_till_status.md) (slice S1, built, off) counts the uses at the shop tills from AutoCount receipts and lowers the code's `usageLimit` to 3 minus the in-store uses, closing the code at 3 uses in total. This workflow does not depend on it.
+
 ## What a code is
 
 | Setting | Value |

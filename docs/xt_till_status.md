@@ -1,0 +1,137 @@
+# XT till status: runbook (XT trip codes in store, slice S1 "Count and close")
+
+`directlocal/xb_xt_till_status.py` counts how many times each X-Trekkers trip code was used **in the shops** and strikes those uses off the code in Shopify. Shopify counts only online orders, so without it a traveller could use the code 3 times online and as often again at the till.
+
+**Status:** built, off. Merging changes nothing live. Every switch is off and nothing is installed. Each live step below needs the owner's OK at the time.
+
+## For the owner
+
+- Each hour in shop hours the tool looks at every XT code, counts the traveller's in-store uses from the till receipts, and sets the code's online use limit to 3 minus those uses. At 3 uses in total (online plus in store) it closes the code.
+- It never changes AutoCount, never changes a Shopify customer, never raises a code above 3 uses and never reopens a closed code.
+- You get an email only when something needs a look (system `XT-TILL`), at most once a day per problem. It ends "Ask Claude to check."
+- To stop it: ask Claude to switch it off (the task is disabled, or a `STOP` file is put in its folder). Codes keep the limits they have; nothing else depends on it.
+
+## What counts as one in-store use
+
+One completed till receipt (not cancelled, total above zero) dated from the day the code was made to its end date, that either:
+
+- has the code itself (`XT-INV...`) in the receipt remark (only once the remark column is set, after the VM check V-XT0), or
+- carries the traveller's AutoCount member number and a line with the member rate (15%, a setting), while the traveller was not a `MEMBER`.
+
+| Receipt | Counts? |
+| --- | --- |
+| A sale with the traveller's member number and a 15% line | 1 use, however many items or lines |
+| Two such sales on one day | 2 uses |
+| The code in the remark, with or without a member number | 1 use (once per receipt, even if both match) |
+| Cancelled (`Cancelled` not `F`), a return or a zero receipt | 0, and a return does not give a use back |
+| Member number but no 15% line | 0 (a full-price sale) |
+| The traveller is a `MEMBER` | 0: the member rate, not the XT code (from the day the tool first saw them as `MEMBER`; one way) |
+| Before the code was made or after its end date | 0 |
+| A remark with a longer or broken code (`XT-INV0000125`, `XT-INV000012-0`) | 0 (never guessed) |
+
+- **Recounted every run** from the receipts, never "add one": a receipt voided later drops out by itself.
+- **Two codes for one person** (two trips): a member-number receipt counts for the code that ends first and still has uses left; a remark always counts for the code it names.
+- **Finding the traveller in AutoCount:** the member sign-up sync's link or the member core's claim link (read-only); else the member number equal to the Shopify customer's phone (`65` + 8 digits, or the 8 digits). Both forms present is `memberno_conflict` (no match). No phone, or no record: remark counting only.
+
+## What the tool does with a code
+
+| Situation | Shopify |
+| --- | --- |
+| Open, online + in store below 3 | `usageLimit` = 3 - in-store uses (one more online use is allowed per use left). Written only when it differs. |
+| Online + in store 3 or more | Closed with `discountCodeDeactivate` (status `EXPIRED`). Over 3 is alerted (`over_three_uses`); nothing is taken back. |
+| A counted receipt was voided, code still open | The limit goes back up, never above 3. |
+| A counted receipt was voided after the tool closed the code | Never reopened: alert `closed_then_voided`, the owner decides. |
+| The limit is not what the tool last set (or not 3 before its first change) | Left alone: alert `limit_changed_outside` (someone changed it by hand). |
+| Not the XT shape (not one customer, not 15%, combines with something, the code differs from its title) | Left alone: alert `xt_code_unexpected`. |
+| Ended, closed or deleted in Shopify | Nothing. |
+
+**No Shopify write at all in a run** when any till has not synced within `sync_stale_minutes` (counts could be low), the AutoCount server clock is more than 10 minutes from the VM clock, a read failed, the code search was cut off at its page cap, or the switch is off. Counting and the run record still happen. Only an under-count is accepted; a code is never closed early.
+
+## Safety design
+
+- **Observe is the default.** `observe` reads and records `would_lower`, `would_raise`, `would_close`. `apply` needs `shopify_write_enabled` true and is refused before any sign-in otherwise.
+- **Pinned texts.** Shopify: two reads (session check, XT codes) and two mutations (`discountCodeBasicUpdate` with only `usageLimit`, `discountCodeDeactivate`); a mutation text is accepted only in `apply` with the switch on. SQL: fixed `SELECT` texts with `?` parameters, checked by the POS check's read-only guard and pinned by SHA-256 in the tests (`check-config` prints the hashes). The remark column is one of a fixed list, never free text.
+- **Read-only SQL login.** The stock exporter's identity check runs on every connection first: the `sa` login is always refused; sysadmin or db_owner only with `allow_privileged_identity`; the expected login, user and database must match. No AutoCount sign-in, no SDK, no save child.
+- **No customer write.** The app may hold `write_customers` (slice S2 tags customers), but S1 has no customer mutation; a test pins it.
+- **Ledger.** Private SQLite in its own state root: an `INTENT` row before each mutation; `DONE`, `REJECTED`, `NOT_WRITTEN`, `UNCERTAIN`; an unclear answer stops the run and the next run settles it by reading the code, never by sending again. Database `CHECK`s: only the two code operations, a limit from 1 to 3, a code node ID and an `XT-INV` name.
+- **Caps and brakes:** `max_code_writes_per_run` (20), the `STOP` file in the state root, the run lock (a second run is `busy`, not an error), the task's 15-minute limit.
+
+## Settings (`config/xt_till_status.example.json`, `.live.example.json`)
+
+| Setting | Example | Notes |
+| --- | --- | --- |
+| `shopify_write_enabled` | `false` | The only S1 write switch. |
+| `ac2_write_enabled`, `create_enabled`, `tag_write_enabled` | `false` | Slice S2 switches; S1 refuses them on. |
+| `xt_member_type`, `shopify_customer_tag` | placeholders | The traveller type and its Shopify tag (owner input I1, to confirm with Chris). Used from S2; they live only in the config (a test checks no code text holds them). Never `MEMBER`/`GUEST`/`Default` or a member tag. |
+| `outlets` | `OUT01`, `OUT02` | The till `Location` codes whose sync time must be fresh (V-XT0 item 5). |
+| `member_rates` | `[15]` | The rate texts that count (`15%`, `15.00%`). |
+| `sync_stale_minutes` | `120` | Older till sync: no Shopify write that run. |
+| `code_lookback_days` | `460` | Codes made earlier are not read (15 months). |
+| `sql` | read-only login | Server, database, login and Credential Manager target; `remark_column` `null` until V-XT0. |
+| `alert` | off | The stock exporter's alert block: https webhook, header name, one secret source. |
+| `shopify` | `XB_SHOPIFY_XT_TILL_*` | The app's client ID and secret from the task account's environment; token cached with DPAPI. |
+
+## Commands
+
+```
+python directlocal\xb_xt_till_status.py check-config --config <config>
+python directlocal\xb_xt_till_status.py init --config <config>
+python directlocal\xb_xt_till_status.py observe --config <config>
+python directlocal\xb_xt_till_status.py apply --config <config>
+python directlocal\xb_xt_till_status.py status --config <config>
+python directlocal\xb_xt_till_status.py digest --config <config> --hours 24
+python directlocal\xb_xt_till_status.py undo-shopify --config <config> --max 5
+```
+
+Exit codes: 0 ok, 3 alerts or a stop, 1 a failed run, 2 refused. `undo-shopify` puts the limit back to 3 on open codes whose limit is still what the tool set; codes it closed are listed (`closed_by_tool_left_closed`), never reopened.
+
+## Live steps (each needs the owner's OK at the time)
+
+| Step | What | Who |
+| --- | --- | --- |
+| L0 | V-XT0 read-only facts on the VM (below) and the till look T1 | VM Claude, owner pastes |
+| L1 | Shopify app "XB XT Till Status" with `read_customers`, `write_customers`, `read_discounts`, `write_discounts`, installed on the XB store; client ID and secret into the task account's environment variables (never in chat) | owner |
+| L2 | Pinned clone on the VM, private config (switch off), `init`, one `observe` by hand, then the task with `scripts/install_xt_till_status_task.ps1 -Mode observe` (dry run first: `-DryRun`) | VM Claude |
+| L3 | Import "XT Till Status - Error Email" inactive, re-import `XB Ops Alert Email` with `XT-TILL`, bind credentials, then the alert switch | owner + Controller |
+| L4 | `shopify_write_enabled` true, first `apply` by hand with `max_code_writes_per_run` low, read back each code; then the task in `apply` mode | VM Claude, owner OK |
+
+Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UAT: none in S1 (nothing changes at the till).
+
+## What V-XT0 must confirm before L2
+
+| # | Fact the code relies on | If different |
+| --- | --- | --- |
+| V1 | `dbo.Pos` has `DocKey`, `DocDate`, `Cancelled` (`T`/`F`), `FinalTotal`, `MemberNo`; `dbo.PosDtl` has `DocKey`, `Discount` (text such as `15.00%`) | SQL texts change (new pinned hashes) |
+| V2 | Which `dbo.Pos` (or `dbo.PosDtl`) column holds the remark staff type, and that it is on `dbo.Pos`. Set `sql.remark_column` only if it is one of the listed names on `dbo.Pos` | A remark on `PosDtl` or another name needs a code change |
+| V3 | Staff do type `XT-INV...` there (count of receipts with it) | Remark counting stays off |
+| V4 | `dbo.Member.MemberNo`, `MemberType`; types in the book (`MEMBER`, `GUEST`, `Default`) and the code length for the traveller type | |
+| V5 | `dbo.SyncRegistration` has `Location`, `LastFinishSyncTime`, and the outlet codes for `outlets`; how often each outlet syncs in shop hours | `sync_stale_minutes` |
+| V6 | 15% receipts by member type (how many travellers would count today) | |
+| V7 | The read-only login used for R0 can read these tables and is not sysadmin/db_owner | `allow_privileged_identity` |
+
+## Shopify facts (S0, checked on shopify.dev, Admin GraphQL 2026-10, 1 Dec 2026)
+
+| Fact | Status | What the tool does |
+| --- | --- | --- |
+| `discountCodeDeactivate` needs `write_discounts`; it sets `endsAt` to now (both dates for a future code); example answer status `EXPIRED`. | documented | Used to close; read back status `EXPIRED`. |
+| `asyncUsageCount` is updated asynchronously and may be lower than the real count for a while. | documented | Taken as online uses; the close may come one run late (over-use shown, accepted). |
+| `usageLimit` is the most times the code can be used across all customers; `discountCodeBasicUpdate` can set it on an existing code. | documented | Only `usageLimit` is sent. |
+| Setting `usageLimit` below the current usage count | not stated | Never sent: below 3 total the limit is always above online uses; at 3 the code is closed instead. |
+| `DiscountCodeNode` has metafields (owner type `DISCOUNT`); whether `metafieldsSet` on it works with `write_discounts` alone | not stated | **Not used in S1.** Fallback for the sheet (S5): `Uses in store` = 3 - `usageLimit` (the tool keeps that true while a code is open); `Till status` shows only open or closed. Prove `metafieldsSet` on the test store before S5 wants it. |
+| `codeDiscountNodes` (used to list codes, gives `DiscountCodeNode` IDs) is marked deprecated in favour of `discountNodes` | documented | Works in 2026-10; move to `discountNodes` when the API version is next raised. |
+| The search `title:XT-INV*` (prefix) | not stated | The tag search `tag:'X-Trekkers'` is the main one; the name search catches adopted codes without the tag. Check both on the test store (UAT). |
+
+## Recovery
+
+| Problem | What to do |
+| --- | --- |
+| `write_uncertain` | Nothing: the next run reads the code and settles it. If the code is gone, `write_unresolved` stays; check it in Shopify. |
+| A limit set wrongly | `undo-shopify --max N` (switch on), then fix the cause. |
+| A code closed wrongly | Reopen by hand in Shopify admin (the tool never reopens); then the tool alerts `limit_changed_outside` if its limit is not what it set, and leaves it. |
+| Stop everything | `STOP` file in the state root, or disable the task `\XB\XB-XtTillStatus`. |
+
+## Not in S1 (later slices)
+
+- S2: the traveller member type on and off in AutoCount, creates for new travellers, the Shopify customer tag; `resolve`, `undo` of AutoCount writes, the shared type-move lock.
+- S3: member core and tags tool learn the traveller type. S4: the sign-up sync's link and the daily summary line (`digest` is ready for it). S5: sheet columns.
+- The daily health check on the server PC cannot see VM tasks; until S4 wires `digest` into the member daily summary, a missed run shows only in `digest` and the task's last result.

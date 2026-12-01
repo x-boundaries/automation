@@ -171,6 +171,17 @@ on:
       - "n8n-workflows/member_pos_exceptions_alert.workflow.json"
       - "tests/test_member_pos_exceptions.py"
       - "tests/test_member_pos_exceptions_alert_workflow.py"
+      # XT till status (#355 S1). The `rest` shard runs its tool, installer (-DryRun under Windows
+      # PowerShell 5.1) and alert workflow tests. Exact entries, not globs.
+      - "directlocal/xb_xt_till_status.py"
+      - "scripts/install_xt_till_status_task.ps1"
+      - "config/xt_till_status.example.json"
+      - "config/xt_till_status.live.example.json"
+      - "docs/xt_till_status.md"
+      - "n8n-workflows/xt_till_status_alert.workflow.json"
+      - "tests/test_xt_till_status.py"
+      - "tests/test_xt_till_status_ps.py"
+      - "tests/test_xt_till_status_alert_workflow.py"
       # Sales margin builder (#246 S1). The Windows job's full-repository suite (`rest` shard)
       # exercises tests/test_sales_margin_build.py (offline, fake fixture, temp folders only), so a
       # pull request confined to the builder, its modules, example settings, fixture, runbook or

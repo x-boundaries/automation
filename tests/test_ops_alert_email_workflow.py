@@ -58,8 +58,8 @@ EXPECTED_EDGES = {
     ("Classify Send Error", 0, "Log Send Failed"),
     ("Log Send Failed", 0, "Return Send Failed"),
 }
-SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES")
-SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
+SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "XT-TILL")
+SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|XT-TILL) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 CANARY = "CANARY-NOTE-0001-XYZ"
 # 6 Nov 2026 14:30:00 SGT, a fixed clock for every Decide run.
@@ -305,9 +305,11 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertIn("`MEMBER-POS`", readme)
         self.assertIn("XT-CODES", notes)
         self.assertIn("`XT-CODES`", readme)
+        self.assertIn("XT-TILL", notes)
+        self.assertIn("`XT-TILL`", readme)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for column in LOG_COLUMNS + ["xb_alert_email_log", "folded_flood", "send_failed", "daily_health", "HEALTH",
-                                     "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES"]:
+                                     "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "XT-TILL"]:
             self.assertIn(column, doc)
 
 
@@ -739,10 +741,10 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR " + same_key)
 
     # ---- KIT-RETAG (#269): the kit re-tagger, an ordinary system ---- #
-    def test_validator_allows_exactly_the_eight_systems(self):
+    def test_validator_allows_exactly_the_nine_systems(self):
         code = self.nodes_code()
         self.assertIn("const SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', "
-                      "'MEMBER-POS', 'XT-CODES'];", code)
+                      "'MEMBER-POS', 'XT-CODES', 'XT-TILL'];", code)
         for system in ("KIT-RETAG ", "kit-retag", "KIT_RETAG", "KIT-RETAGGER", "SHOPIFY"):
             (out,) = self.validate(request(system=system))
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
@@ -805,6 +807,24 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="XT-CODES", key="x", short="x", lines=["see KIT-RETAG"]),
                   request(system="KIT-RETAG", key="x", short="x", lines=["see XT-CODES"])]
+        for body, out in zip(bodies, self.validate(*bodies)):
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
+
+    # ---- XT-TILL (#355): the hourly XT till status tool, an ordinary system ---- #
+    def test_xt_till_alerts_pass_and_stay_separate(self):
+        for system in ("XT-TILL ", "xt-till", "XT_TILL", "XT-TILL-X", "XT-TIL"):
+            (out,) = self.validate(request(system=system))
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
+        alert = request(system="XT-TILL", severity="WARN", key="alerts:pos_sync_stale", short="alerts:pos_sync_stale",
+                        lines=["XT till status: the hourly run found 1 problem(s).",
+                               "pos_sync_stale: a shop till has not synced for over 2 hours.", "Ask Claude to check."])
+        (out,) = self.validate(alert)
+        self.assertEqual(out, {"valid": True, **alert})
+        plan = self.decide([], {"valid": True, **alert})
+        self.assertEqual(plan["mail"]["subject"], "[XB alert] XT-TILL WARN alerts:pos_sync_stale")
+        self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
+        bodies = [request(system="XT-TILL", key="x", short="x", lines=["see XT-CODES"]),
+                  request(system="XT-CODES", key="x", short="x", lines=["see XT-TILL"])]
         for body, out in zip(bodies, self.validate(*bodies)):
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
 
