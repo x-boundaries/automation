@@ -1178,6 +1178,16 @@ class XtLayoutTests(XtBase):
                                 row(invoice="INV-000323", email="mate@example.com", pax=2, status="DONE",
                                     code="XT-INV000323-02"), header=PAX_HEADERS), run)
         self.assertEqual((made["lookups"], made["decided"]), ([], []))
+        # Review M1: participants 1 and 2 were both made (-01 and -02), then participant 2's row was deleted. The
+        # lone participant 1 is now named plain, but its -01 is still its own code: nothing changed, so no note.
+        for status in ("DONE", "ADOPTED"):
+            lone = self.check(sheet(row(invoice="INV-000500", email="lead@example.com", pax=1, status=status,
+                                        code="XT-INV000500-01"), header=PAX_HEADERS), run)
+            self.assertEqual((lone["lookups"], lone["decided"]), ([], []), status)
+        # A lone participant 2 with a -01 in its code cell is still a mismatch: the note stays.
+        (note,) = self.check(sheet(row(invoice="INV-000500", email="mate@example.com", pax=2, status="DONE",
+                                       code="XT-INV000500-01"), header=PAX_HEADERS), run)["decided"]
+        self.assertEqual((note["row"], note["note_only"]), (2, True))
 
     def test_a_lone_participant_2_makes_its_own_code_beside_a_deleted_participant_1_code(self):
         # The deleted participant 1 holds the plain code XT-INV000910 for another customer. The lone participant 2
