@@ -52,7 +52,7 @@ class MemberGatewayCiTests(unittest.TestCase):
     TZDATA_COMMAND = "python -m pip install --quiet tzdata"
     # The only other permitted install: the exact-pinned PyCA AEAD used by the
     # Shopify M1 protected payload, in the gateway-tests job only.
-    CRYPTO_COMMAND = 'python -m pip install --quiet "cryptography==50.0.2"'
+    CRYPTO_COMMAND = 'python -m pip install --quiet "cryptography==46.0.7"'
 
     def _assert_exact_crypto_allowance(self, text):
         job = text.split("  gateway-tests:", 1)[1].split("\n  powershell-static:", 1)[0]
@@ -312,8 +312,8 @@ class MemberGatewayCiTests(unittest.TestCase):
     def test_crypto_allowance_is_exact_pinned_and_gateway_job_only(self):
         self._assert_exact_crypto_allowance(self.text)
         for mutated in (
-            self.text.replace("cryptography==50.0.2", "cryptography", 1),
-            self.text.replace("cryptography==50.0.2", "cryptography==50.0.2 requests", 1),
+            self.text.replace("cryptography==46.0.7", "cryptography", 1),
+            self.text.replace("cryptography==46.0.7", "cryptography==46.0.7 requests", 1),
             self.text.replace("  full-offline-regression:\n", "  another-job:\n    steps:\n      - run: " + self.CRYPTO_COMMAND + "\n\n  full-offline-regression:\n", 1),
         ):
             with self.assertRaises(AssertionError):

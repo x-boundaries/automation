@@ -47,7 +47,7 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
 
 - Shopify M1 (#155 G3) adds the four Shopify schemas, the Shopify example
   config, migration 0006 and `tests/test_member_gateway_shopify_ps.py` to the
-  path filters. `gateway-tests` installs exactly `cryptography==50.0.2` (the
+  path filters. `gateway-tests` installs exactly `cryptography==46.0.7` (the
   protected-payload AEAD); it is the only permitted install besides tzdata.
   The real-PostgreSQL migration tests remain local-only and skip in hosted CI.
 
