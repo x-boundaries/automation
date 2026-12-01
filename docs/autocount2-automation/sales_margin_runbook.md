@@ -1,0 +1,183 @@
+# Sales margin builder runbook
+
+**Status:** built and tested offline (slice S1). **Not live:** nothing runs on a schedule and nothing reaches Drive yet. The read-only AutoCount extract that feeds it, the daily task and the Drive delivery are slice S2 (needs the owner's OK for each live step). The dashboard that reads the feed is slice S3.
+
+Every example value in this file is fake. This repository is public: never add real figures, codes, order numbers or folder IDs to it.
+
+## What it is for
+
+The finance team exports AutoCount's "Advanced Multi Dimensional" (AMD) report every month, twice (a "Mkp Margin" and a "Mkp Expenses" view), and works out the marketplace margin before and after platform fees by hand. AutoCount's own per-line margin is misleading for marketplace orders: vouchers and fees sit on separate zero-cost lines that show "100% margin", while the products show their price before any deduction.
+
+The builder replaces that monthly work:
+
+1. It rebuilds **both monthly workbooks** in the finance team's own layout and formula version, from one line dataset.
+2. It shares each order's **vouchers and fees across its products pro rata** (equal percentage of price), so item, brand and platform margins are fair. Cost never moves.
+3. It decides whether each platform's month is **Final or Provisional**, with the reason in plain words.
+4. It writes a **dashboard feed**, a **weekly store sales workbook** and **sales and deductions files without cost** for the sales team.
+
+## How it runs
+
+```
+python scripts/sales_margin_build.py --settings <settings.json> --lines <lines file> [--lines <newer file> ...] \
+    --out-dir <folder> [--as-of 2026-12-01T09:00:00] [--pending-orders <Unicart+ status file>] \
+    [--previous-feed <last published sales_margin_feed.json>]
+```
+
+- Standard library only (the AutoCount VM runs its jobs without extra packages). It reads the given files and writes under `--out-dir`. It never contacts AutoCount, Drive, n8n or the network.
+- `--lines` can be given several times, **oldest first**. Each run of the extract re-reads a window of months, so files overlap: **each month is taken whole from the newest file that holds it**, so a document cancelled or deleted after an earlier read drops out. Every file must therefore hold whole months (one file per month is simplest).
+- `--as-of` is the local time (SGT) the data was read. It is "today" for every age and date rule. Default: now.
+- `--previous-feed` keeps Final months Final (see [Final or Provisional](#final-or-provisional)). On the first run the file does not exist yet; the summary says `previous_feed: "missing (first run)"`.
+- Exit 0 prints a JSON summary (`status: success`, months, files, each month's status). Exit 2 prints `status: failed` with a `failure_class` (see [Hard errors](#hard-errors)); its outputs must not be published.
+
+## Input: the line dataset
+
+One CSV row per AutoCount document and item code (the AMD report's own row shape, proven against the October 2026 export on 1 Dec 2026). UTF-8, header row, `.csv` or `.csv.gz`.
+
+| Column | Meaning |
+| --- | --- |
+| `doc_type` | `IV`, `CN`, `POS`, `CS` or `DN` |
+| `doc_no`, `doc_date` | Document number and date (`YYYY-MM-DD`); the date decides the accounting month |
+| `order_id`, `mp_order_id` | The AMD "Order ID" and the marketplace order number (required for marketplace documents) |
+| `debtor_code`, `company_name` | The customer account and its name |
+| `item_code`, `item_description`, `item_group` | The item, its master description (not the line text) and its item group |
+| `qty`, `subtotal`, `cost` | Signed: credit notes and returns are negative. `subtotal` is the ex-GST local SubTotal, `cost` the stock cost |
+| `location`, `outlet` | Stock location and till outlet (blank when not used) |
+| `last_modified` | The document header's last save time (local, ISO) |
+| `source_ref` | Optional: the till receipt a cash sale or invoice was made from (double-count guard) |
+
+Fixture: `tests/fixtures/sales_margin_lines.fake.fixture`.
+
+## Settings
+
+Example: `config/sales_margin.example.json` (fake codes). The real file lives with the job on the VM. Unknown keys stop the run (they are usually typos).
+
+| Key | Meaning |
+| --- | --- |
+| `platforms` | Marketplace customer account -> platform name (`Shopee`, `Lazada`), in display order |
+| `fee_item_codes` | The marketplace fee item codes (17 in October 2026). Fee lines are left out of the margin view |
+| `fee_item_group` | Any item in this group that is **not** in `fee_item_codes` stops the run (`unknown_fee_item`): a new charge must be classified, never counted as a product |
+| `discount_item_groups` | Voucher and discount items (bundle, seller voucher, coin discount ...): kept in the margin view, shared over the products |
+| `views` | Channel views, tried in order, first match wins: every line lands in exactly one. One view has `allocate: true` (the marketplace, IV and CN only). `match: "rest"` takes what is left; `match: "none"` takes nothing (a store whose source is not known yet). `group: "overlay"` views are an extra cut of the same lines (for example one stock location) |
+| `double_count_guard` | Stops the run when a cash sale or invoice repeats a till receipt of the guarded views (`source_ref`) |
+| `final_rules` | Per platform: `date` (Shopee) or `settlement` (Lazada); see below |
+| `pending_orders` | How to read the Unicart+ order status export (column names, the "waiting for reconciliation" error text, the "posted" status, the amount's tax basis) |
+| `weekly_report_views`, `sales_feed.priority_locations`, `top_n` | The stores in the weekly file, the location listed first in the sales files, the length of top-item lists |
+
+### Store views and the Unicart+ status (read-only VM proof, 1 Dec 2026)
+
+| Setting | What the proof found | Setting now |
+| --- | --- | --- |
+| `views[mg_pos]` | MG sales are the till (POS) receipts of the MG till outlet, proven against the stock ledger every month from August to November 2026. Outlet and stock location come from the till terminal record; the receipt's ex-GST total is the sales figure (its inc-GST total is not used) | `doc_types: ["POS"]`, `outlets: [<MG outlet>]` |
+| `views[shopify]` | Shopify orders are invoices to the online-shop customer account | `debtor_codes: [<Shopify account>]` |
+| `views[jbm_pos]` | **Not found.** The JBM till syncs a handful of receipts a month, far below a retail till; where JBM sales are recorded is with the owner | `match: "none"`: the view takes no lines and is left out of `weekly_report_views`. When the source is known, give it a filter and add it back (settings change plus a test) |
+| `double_count_guard` | No cash sale documents exist; no invoice points back to a till receipt | Kept as a guard. The extract leaves `source_ref` blank until a link field is proven |
+| `pending_orders` | Unicart+ keeps only run-level error text, not a per-order status | Not used: the job passes no `--pending-orders`, so each Lazada month turns Final by the re-save window (day 5 of the month after next) with the no-fee and stability checks. The option stays for a later per-order source |
+
+Till receipts that match no store view (for example the JBM till) land in the rest view (`other`).
+
+**Channels.** Every line carries its channel (the view name: `marketplace`, `shopify`, `mg_pos`, `jbm_pos`, `other`) in the sales files, and every item, brand and order row of the feed carries `channel`, so a dashboard page for one channel or a mix of channels is a filter on that field. Today only the marketplace channel has vouchers and fees shared over its items (`allocate: true`, exactly one view); sharing fees on another channel (for example Shopify) is a later change to the settings rules. The owner reports JBM sales are till receipts at HQ; once that is proven, `jbm_pos` becomes `doc_types: ["POS"]` with that outlet or location.
+
+## Allocation
+
+Per document (one invoice or one credit note) of the marketplace view:
+
+1. **Product lines** are everything that is not a fee or a voucher/discount item.
+2. Each product's weight is its SubTotal over the document's product SubTotal.
+3. **Discount share** = the document's voucher and discount total x weight. **Net sale** = SubTotal + discount share.
+4. **Fee share** = the document's fee total x weight. **Profit after fees** = net sale - cost + fee share.
+5. Shares are whole cents; leftover cents go to the largest remainders (ties: the earlier line), so every document still adds up exactly.
+6. **Cost never changes.**
+
+Margins use the finance team's denominators: net margin = (net sale - cost) / net sale; margin after fees = profit after fees / net sale.
+
+| Case | Handling |
+| --- | --- |
+| Credit note | Allocated inside itself: a return gives back its share of the voucher and fees |
+| Document with vouchers or fees but no products | Shared over the same marketplace order's earlier invoices (`late_deductions`); with no earlier invoice in the data, the amount is **unallocated** for the platform (counted in platform totals, in no item) |
+| Zero-SubTotal product (free gift) | Weight 0, keeps its cost, flagged `giveaway`. A document whose products are all zero: deductions unallocated |
+| Products with mixed signs | Weights by absolute SubTotal, document flagged `mixed_sign` |
+
+The run checks that every cent of every voucher and fee landed on a product or in "unallocated" (`allocation_mismatch` otherwise).
+
+## Final or Provisional
+
+Each platform's month is **Provisional** until its rule passes; the first reason is the badge text. No email for a provisional month: it is a normal state.
+
+**Shopee (`date`):** Final from day `final_on_day_of_next_month` (10) of the next month, once no Shopee document of the month changed in the last `stable_days` (3). Shopee invoices with no fee lines are listed for information only.
+
+**Lazada (`settlement`):** Final when all of these hold:
+
+1. **Unicart+ status, when stored** (`--pending-orders`): no Lazada order dated in the month is still waiting for "payment reconciliation data". When it is not stored, the month waits for day `final_on_day_of_month_after_next` (5) of the month after next.
+2. **Re-save guard:** Lazada re-saves invoices about 30 days after their date, adding late fees and re-costing products. No invoice of the month may be younger than `resave_days` (35), unless Unicart+ shows it Posted and AutoCount saved it after that.
+3. **No-fee invoices:** none waiting. An invoice with products but no fees at least `accepted_exception_days` (45) old, and not pending in Unicart+, is an accepted exception ("no fees after 45 days: check with Lazada"); it does not hold the month.
+4. **Stable:** no Lazada document of the month changed in the last `stable_days`.
+
+**Held orders tile:** with the Unicart+ status, "N Lazada orders awaiting reconciliation (S$X ex-GST)", or "(value not available)" when the tax basis is unknown. These orders are not in AutoCount yet, so they are not in sales, margin or items: the tile only says the month is understated. Without the status: "Lazada reconciliation status not available; month final by re-save window (5 Jan)".
+
+**Once Final, always Final:** with `--previous-feed`, a month that was Final stays Final. If its documents change later (a fingerprint of every line's SubTotal and cost), the change is added to `restated` with the time it was seen.
+
+## Outputs
+
+Under `--out-dir`:
+
+| File | Folder (S2) | Content |
+| --- | --- | --- |
+| `finance/sales_margin_feed.json` | finance only | The dashboard feed (below). Holds cost and margin |
+| `finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | finance only | Summary tab + the margin view (no fee lines) |
+| `finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | finance only | Expense Summary tab + every line with Platform and Expense Type |
+| `sales/sales_lines_<YYYY-MM>.csv` | sales | Every line of every view: date, document, order, channel, platform, location, outlet, item, kind, qty, SubTotal. **No cost** |
+| `sales/marketplace_deductions_<YYYY-MM>.csv` | sales | Marketplace vouchers (`discount`) and fees (`fee`) per document and item, with `channel`. **No cost** |
+| `sales/marketplace_held_orders.csv` | sales | Orders Unicart+ has not posted (only with `--pending-orders`) |
+| `sales/store_sales_week_ending_<YYYY-MM-DD>.xlsx` | sales | The last complete Monday-Sunday week per store: sales ex-GST (marketplace fees are deductions, not sales, so the marketplace row matches the finance workbooks), documents, returns, units, average basket, against the previous week and the same week last year ("n/a" without data), top items and brands. **No cost** |
+
+**The two workbooks** follow the AMD report layout: rows grouped by Order ID (text order), item description (case-insensitive), date, document; repeated values blank; a `d/m/yyyy Total` row in column C when one date of an item has two or more rows; a `<description> Total` row in column B when an item has rows on two or more dates; an `<Order ID> Total` row after every order (AutoCount sometimes leaves these out; here they are always written) and `Grand Total` last. The summary tabs are the finance team's version: month label `Oct 2026`, SUMIFS formulas over the data sheet (with their values stored, so they read correctly before Excel recalculates), profit after fees as an independent sum of the order Total rows, and a check row that must be 0. The same lines always give byte-identical files.
+
+### Feed schema `xb.ac2.sales_margin_feed` v1
+
+- Header: `schema`, `version`, `built_at`, `as_of_local`, `data_from`, `settings_digest` (sha256 of the settings, never the values), `inputs` (file names, sha256, row counts), `platforms`, `notes`.
+- `months[]`, one per accounting month in the data:
+  - `status.<platform>`: `state` (`final`/`provisional`), `reason`, `reasons[]`, `checks`, `fingerprint`, `final_since`, `restated[]`;
+  - `platforms.<platform>` and `whole`: `orders`, `documents`, `sales`, `discounts`, `cost`, `profit_before_fees`, `margin_before_fees`, `fees`, `fees_pct_of_sales`, `profit_after_fees`, `margin_after_fees`, `no_fee_orders {count, value, pct_of_sales}`;
+  - `fee_items[]`, `discount_items[]`: `name`, `by_platform`, `total`;
+  - `held_orders.<platform>` (settlement platforms): `stored`, `count`, `value`, `value_basis`, `orders[]`, `text`;
+  - `unallocated.<platform>`: `discounts`, `fees`, `documents`;
+  - `items[]` and `brands[]` (the month the product was sold, after allocation): `channel` (the view name), `platform`, `item_code`/`brand`, `units`, `orders`, `gross`, `discount`, `net_sale`, `cost`, `net_profit`, `net_margin`, `fees`, `late_fees`, `profit_after_fees`, `margin_after_fees`, `giveaway_lines`;
+  - `orders[]`: `channel`, `order_id`, `mp_order_id`, `platform`, `documents[]` with `products` as `[item_code, description, qty, gross, cost, discount_share, fee_share, late_fee_share]`, `discounts`, `fees` (`[name, amount]`) and `note`;
+  - `issues`: `no_fee_orders`, `unallocated`, `giveaways`, `mixed_sign`, `late_deductions`;
+  - `workbooks`: the two file names in `finance/<YYYY-MM>/`.
+- `stores`: `views`, `weeks[]` (up to 8 complete weeks, newest first) and `months[]`, each with per-view `sales`, `documents`, `returns_documents`, `units`, `average_basket`, `top_items`, `top_brands`; `weekly_file`.
+- `location_views[]`: per overlay view and month, `by_channel` sales, discounts, fees, units and documents.
+
+Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoCount.
+
+## Hard errors
+
+The run stops (exit 2) and publishes nothing. S2 sends these through the existing alert email.
+
+| `failure_class` | Meaning | What to do |
+| --- | --- | --- |
+| `settings` | Settings file unreadable, unknown key or invalid value | Fix the settings file |
+| `arguments` | `--as-of` / `--data-from` not an ISO date (or `--as-of` has a time zone) | Fix the command line |
+| `line_columns` | A line file is missing a column or has an unexpected one (the extract changed) | Compare the extract with this runbook |
+| `line_value` | A cell is not a number or date, a SubTotal not in whole cents, a time with a time zone (times are local), an unknown document type, a blank document number or item code | Read the named row |
+| `credit_note_sign` | A credit note's products add up above zero: the extract did not store it negative | Fix the extract's credit-note sign |
+| `no_lines` | The line files are empty | Check the extract ran |
+| `unknown_fee_item` | An item in the fee group is not a listed fee | Ask the finance team whether it is a fee; add it to `fee_item_codes` |
+| `fee_with_cost` | A fee line carries a cost | Check the item in AutoCount |
+| `document_header_mismatch` | Lines of one document disagree on date, order or customer | Check the extract |
+| `missing_order_id` | A marketplace document has no Order ID | Check the document in AutoCount |
+| `view_unmatched` | A line fits no channel view and there is no rest view | Fix `views` |
+| `double_count` | A cash sale or invoice repeats a guarded till receipt | Check the documents; the store view must use one source |
+| `allocation_mismatch`, `workbook_mismatch` | An internal total check failed | A bug: keep the inputs and report it |
+| `pending_columns` | The Unicart+ status file is missing a named column | Fix `pending_orders.columns` |
+| `previous_feed` | The previous feed is unreadable, not a feed object or another schema | Check the file; drop `--previous-feed` once to start over (Final months will be decided again) |
+
+## Privacy
+
+- The feed and the two workbooks hold cost and margin: finance folder only (the finance lead and the owner).
+- The sales folder files hold no cost or margin.
+- The summary printed by the builder holds counts, file names and status text only. Error messages name a document number at most.
+
+## Tests
+
+`tests/test_sales_margin_build.py` (fake fixture, offline; runs in the Windows full-suite `rest` shard). It covers the three-item order, a credit note, a fee-only document with and without an earlier invoice, a free gift, mixed signs, the workbook layout and formulas, every Final/Provisional path, the re-read window, the store and sales files and the hard errors.

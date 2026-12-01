@@ -1,0 +1,683 @@
+"""Offline tests for the sales margin builder (#246 S1).
+
+Fake data only: tests/fixtures/sales_margin_lines.fake.fixture and config/sales_margin.example.json.
+Every expected figure below was worked out by hand from the fixture, not copied from a run.
+"""
+
+import csv
+import io
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from xml.etree import ElementTree
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import sales_margin_model as model  # noqa: E402
+import sales_margin_xlsx as xlsx  # noqa: E402
+
+SCRIPT = ROOT / "scripts" / "sales_margin_build.py"
+SETTINGS = ROOT / "config" / "sales_margin.example.json"
+LINES = ROOT / "tests" / "fixtures" / "sales_margin_lines.fake.fixture"
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+AS_OF = "2026-12-01T09:00:00"
+
+
+def read_xlsx(path):
+    """Tiny reader for the tests: {sheet: {"A1": value or ("=formula", cached)}}."""
+    out = {}
+    with zipfile.ZipFile(path) as zf:
+        wb = ElementTree.fromstring(zf.read("xl/workbook.xml"))
+        names = [s.get("name") for s in wb.find("m:sheets", NS)]
+        for i, name in enumerate(names, 1):
+            root = ElementTree.fromstring(zf.read(f"xl/worksheets/sheet{i}.xml"))
+            cells = {}
+            for c in root.iter(f"{{{NS['m']}}}c"):
+                f = c.find("m:f", NS)
+                v = c.find("m:v", NS)
+                t = c.get("t")
+                if t == "inlineStr":
+                    value = c.find("m:is/m:t", NS).text or ""
+                elif v is None:
+                    value = None
+                elif t == "str":
+                    value = v.text
+                else:
+                    value = float(v.text)
+                cells[c.get("r")] = ("=" + f.text, value) if f is not None else value
+            out[name] = cells
+    return out
+
+
+def sheet_rows(cells, width=12):
+    rows = {}
+    for ref, value in cells.items():
+        col = "".join(ch for ch in ref if ch.isalpha())
+        row = int("".join(ch for ch in ref if ch.isdigit()))
+        rows.setdefault(row, [None] * width)
+        rows[row][ord(col) - 65] = value
+    return [rows[r] for r in sorted(rows)]
+
+
+class BuildRun:
+    def __init__(self, tmp, *extra, lines=(LINES,), settings=SETTINGS, as_of=AS_OF):
+        self.out = Path(tmp) / "out"
+        cmd = [sys.executable, "-I", str(SCRIPT), "--settings", str(settings), "--out-dir", str(self.out)]
+        for path in lines:
+            cmd += ["--lines", str(path)]
+        if as_of:
+            cmd += ["--as-of", as_of]
+        cmd += [str(e) for e in extra]
+        self.proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.result = json.loads(self.proc.stdout) if self.proc.stdout.strip() else None
+
+    @property
+    def feed(self):
+        return json.loads((self.out / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8"))
+
+    def month(self, month):
+        return next(m for m in self.feed["months"] if m["month"] == month)
+
+
+class TempDirCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="sales_margin_test_")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def build(self, *extra, **kw):
+        run = BuildRun(self.tmp, *extra, **kw)
+        return run
+
+    def ok(self, *extra, **kw):
+        run = self.build(*extra, **kw)
+        self.assertEqual(run.proc.returncode, 0, run.proc.stdout + run.proc.stderr)
+        return run
+
+    def write(self, name, text):
+        path = Path(self.tmp) / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def fixture_rows(self):
+        with open(LINES, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            return reader.fieldnames, list(reader)
+
+    def write_lines(self, name, header, rows):
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=header)
+        w.writeheader()
+        w.writerows(rows)
+        return self.write(name, buf.getvalue())
+
+    def settings_with(self, change):
+        raw = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        change(raw)
+        return self.write("settings.json", json.dumps(raw))
+
+
+class SplitCentsTest(unittest.TestCase):
+    def test_largest_remainder_keeps_the_total_exact(self):
+        # -20.01 over 100/20/80: exact 10.005, 2.001, 8.004 -> the spare cent goes to the largest remainder.
+        self.assertEqual(model.split_cents(Decimal("-20.01"), [100, 20, 80]),
+                         [Decimal("-10.01"), Decimal("-2.00"), Decimal("-8.00")])
+        self.assertEqual(model.split_cents(Decimal("0.03"), [1, 1, 1]), [Decimal("0.01")] * 3)
+        # Ties go to the earlier line, so the result never depends on dict order.
+        self.assertEqual(model.split_cents(Decimal("0.02"), [1, 1, 1]),
+                         [Decimal("0.01"), Decimal("0.01"), Decimal("0.00")])
+        shares = model.split_cents(Decimal("67.23"), [Decimal("81.07"), Decimal("39.20"), Decimal("139.15")])
+        self.assertEqual(sum(shares), Decimal("67.23"))
+
+    def test_zero_weights_and_part_cents_are_refused(self):
+        with self.assertRaises(ValueError):
+            model.split_cents(Decimal("1.00"), [0, 0])
+        with self.assertRaises(ValueError):
+            model.split_cents(Decimal("1.005"), [1])
+
+
+class AllocationTest(TempDirCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.mkdtemp(prefix="sales_margin_alloc_")
+        cls.run_ = BuildRun(cls._tmp)
+        cls.oct = cls.run_.month("2026-10")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def doc(self, doc_no):
+        for order in self.oct["orders"]:
+            for d in order["documents"]:
+                if d["doc_no"] == doc_no:
+                    return d
+        raise AssertionError(doc_no)
+
+    def products(self, doc_no):
+        return {p[0]: p for p in self.doc(doc_no)["products"]}
+
+    def test_build_succeeds(self):
+        self.assertEqual(self.run_.proc.returncode, 0, self.run_.proc.stdout + self.run_.proc.stderr)
+
+    def test_three_item_order_shares_deductions_in_equal_percentage(self):
+        p = self.products("IV-2610-0001")
+        # [code, description, qty, gross, cost, discount share, fee share, late fee share]
+        self.assertEqual(p["ZP001"][3:7], [100.0, 40.0, -25.0, -10.01])
+        self.assertEqual(p["ZP002"][3:7], [20.0, 5.0, -5.0, -2.0])
+        self.assertEqual(p["ZP003"][3:7], [80.0, 30.5, -20.0, -8.0])
+        # Every item gives up the same 25% of its price; only its cost differs.
+        for code in p:
+            self.assertAlmostEqual(-p[code][5] / p[code][3], 0.25)
+
+    def test_item_margins_use_net_sale_as_denominator(self):
+        item = next(i for i in self.oct["items"] if i["platform"] == "Shopee" and i["item_code"] == "ZP003")
+        # gross 80, discount -20 -> net 60; cost 30.5 -> net profit 29.5; fee -8 -> 21.5
+        self.assertEqual((item["net_sale"], item["net_profit"], item["profit_after_fees"]), (60.0, 29.5, 21.5))
+        self.assertEqual(item["net_margin"], round(29.5 / 60, 6))
+        self.assertEqual(item["margin_after_fees"], round(21.5 / 60, 6))
+
+    def test_credit_note_allocates_inside_itself(self):
+        p = self.products("CN-2610-0101")
+        # Return of 120.00: the reversed voucher (+12) and fees (+12) go back to the returned item.
+        self.assertEqual(p["ZP001"][3:7], [-120.0, -48.0, 12.0, 12.0])
+
+    def test_giveaway_keeps_its_cost_and_takes_no_share(self):
+        p = self.products("IV-2610-0101")
+        self.assertEqual(p["ZP004"][3:7], [0.0, 3.0, 0.0, 0.0])
+        self.assertEqual(p["ZP001"][3:7], [120.0, 48.0, -12.0, -12.0])
+        self.assertEqual([g["item_code"] for g in self.oct["issues"]["giveaways"]], ["ZP004"])
+
+    def test_fee_only_document_goes_to_the_earlier_invoice(self):
+        p = self.products("IV-2610-0104")
+        self.assertEqual(p["ZP001"][5:8], [0.0, -11.0, -3.0])
+        self.assertEqual(self.doc("IV-2610-0105")["note"], "deductions shared over IV-2610-0104")
+        self.assertEqual(self.oct["issues"]["late_deductions"][0]["doc_no"], "IV-2610-0105")
+
+    def test_fee_only_document_without_invoice_is_unallocated(self):
+        self.assertEqual(self.oct["unallocated"], {"Lazada": {"discounts": 0.0, "fees": -1.5, "documents": 1}})
+        self.assertEqual(self.oct["issues"]["unallocated"][0]["doc_no"], "IV-2610-0106")
+
+    def test_mixed_sign_document_uses_absolute_weights(self):
+        p = self.products("IV-2610-0107")
+        self.assertEqual(p["ZP001"][5:7], [-4.0, -2.4])
+        self.assertEqual(p["ZP002"][5:7], [-1.0, -0.6])
+        self.assertEqual([m["doc_no"] for m in self.oct["issues"]["mixed_sign"]], ["IV-2610-0107"])
+
+    def test_items_plus_unallocated_add_up_to_the_platform(self):
+        for platform in ("Shopee", "Lazada"):
+            items = [i for i in self.oct["items"] if i["platform"] == platform]
+            fig = self.oct["platforms"][platform]
+            un = self.oct["unallocated"].get(platform, {"discounts": 0, "fees": 0})
+            self.assertAlmostEqual(sum(i["net_sale"] for i in items) + un["discounts"], fig["sales"], places=2)
+            self.assertAlmostEqual(sum(i["cost"] for i in items), fig["cost"], places=2)
+            self.assertAlmostEqual(sum(i["fees"] for i in items) + un["fees"], fig["fees"], places=2)
+
+    def test_every_margin_row_carries_its_channel(self):
+        # Later views (Shopify, MG, JBM, mixes) are filters on this field, not rebuilds.
+        for rows in (self.oct["items"], self.oct["brands"], self.oct["orders"]):
+            self.assertEqual({r["channel"] for r in rows}, {"marketplace"})
+
+    def test_brands_come_from_the_description_prefix(self):
+        brands = {(b["platform"], b["brand"]) for b in self.oct["brands"]}
+        self.assertIn(("Shopee", "ZZ"), brands)
+        self.assertIn(("Shopee", "YY"), brands)
+
+
+class PlatformFiguresTest(TempDirCase):
+    def test_october_platform_figures(self):
+        run = self.ok()
+        oct_ = run.month("2026-10")
+        shopee, lazada = oct_["platforms"]["Shopee"], oct_["platforms"]["Lazada"]
+        self.assertEqual((shopee["orders"], shopee["sales"], shopee["cost"], shopee["fees"],
+                          shopee["profit_after_fees"]), (3, 150.0, 75.5, -20.01, 54.49))
+        self.assertEqual((lazada["orders"], lazada["sales"], lazada["cost"], lazada["fees"],
+                          lazada["profit_after_fees"]), (5, 215.0, 89.5, -20.3, 105.2))
+        self.assertEqual(shopee["no_fee_orders"], {"count": 1, "value": 50.0, "pct_of_sales": 0.333333})
+        self.assertEqual(oct_["whole"]["sales"], 365.0)
+        self.assertEqual(oct_["whole"]["margin_after_fees"], round(159.69 / 365, 6))
+        fees = {f["name"]: f for f in oct_["fee_items"]}
+        self.assertEqual(fees["Commission Fee"]["by_platform"], {"Shopee": -12.34, "Lazada": -17.3})
+        self.assertEqual(fees["Payment Fee"]["total"], -3.02)
+
+    def test_month_comes_from_the_data(self):
+        run = self.ok()
+        self.assertEqual(run.result["months"], ["2026-10", "2026-11"])
+        self.assertEqual([m["label"] for m in run.feed["months"]], ["Oct 2026", "Nov 2026"])
+
+
+class WorkbookTest(TempDirCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.mkdtemp(prefix="sales_margin_wb_")
+        cls.run_ = BuildRun(cls._tmp)
+        base = cls.run_.out / "finance" / "2026-10"
+        cls.expenses = read_xlsx(base / "Mkp Expenses Oct 26 - with platform.xlsx")
+        cls.margin = read_xlsx(base / "Mkp Margin Oct 26 - with totals.xlsx")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def test_tabs_and_headers(self):
+        self.assertEqual(list(self.expenses), ["Expense Summary", "Sheet"])
+        self.assertEqual(list(self.margin), ["Summary", "Sheet"])
+        header = sheet_rows(self.expenses["Sheet"])[0]
+        self.assertEqual(header, ["Order ID", "Item Description", "Date", "Doc. No.", "UDF_Master_Mp Order Id",
+                                  "Company Name", "Local SubTotal", "Local Profit", "Profit Margin (%)",
+                                  "Local Total Cost", "Platform", "Expense Type"])
+
+    def test_report_layout_rebuilds_group_blanks_and_sub_totals(self):
+        rows = sheet_rows(self.expenses["Sheet"])
+        labels = [(r[0], r[1], r[2]) for r in rows]
+        # Same item on two documents of one date: a date total in column C, no item total.
+        self.assertIn((None, None, "2/10/2026 Total"), labels)
+        self.assertNotIn((None, "ZZ_000001_Test Jacket Total", None), labels[:20])
+        # Same item on two dates: an item total in column B.
+        self.assertIn((None, "ZZ_000002_Test Socks Total", None), labels)
+        self.assertIn((None, "Commission Fee Total", None), labels)
+        # Every order closes with "<id> Total" in A and B, Grand Total last.
+        for oid in ("5001", "5002", "5003", "6001", "6002", "6003", "6004", "6005", "6006"):
+            self.assertIn((f"{oid} Total", f"{oid} Total", None), labels)
+        self.assertEqual(rows[-1][0], "Grand Total")
+        self.assertEqual(rows[-1][10], "Shopee & Lazada")
+        # Order ID only on the order's first row; items in case-insensitive order.
+        first = [r for r in rows if r[3] == "IV-2610-0001"]
+        self.assertEqual(first[0][0], "5001")
+        self.assertTrue(all(r[0] is None for r in first[1:]))
+        self.assertEqual([r[1] for r in first][:2], ["Bundle", "Commission Fee"])
+
+    def test_grand_total_ties_and_fee_lines_marked(self):
+        rows = sheet_rows(self.expenses["Sheet"])
+        detail = [r for r in rows[1:] if r[11] not in ("Total row",)]
+        self.assertAlmostEqual(sum(r[6] for r in detail), rows[-1][6], places=6)
+        self.assertAlmostEqual(rows[-1][6], 365.0 - 40.31, places=6)
+        fee_types = {r[11] for r in detail} - {"Sales (in margin file)"}
+        self.assertEqual(fee_types, {"Commission Fee", "Service Fee", "Transaction Fee", "Shipping Fee Rebate",
+                                     "Payment Fee"})
+        margin_rows = sheet_rows(self.margin["Sheet"])
+        self.assertFalse({r[1] for r in margin_rows} & fee_types, "the margin view has no fee lines")
+
+    def test_expense_summary_is_the_finance_formula_version(self):
+        s = self.expenses["Expense Summary"]
+        self.assertEqual(s["A1"], "Marketplace expenses summary - Oct 2026")
+        names = [s[f"A{r}"] for r in range(5, 10)]
+        self.assertEqual(names, ["Commission Fee", "Service Fee", "Transaction Fee", "Payment Fee",
+                                 "Shipping Fee Rebate"], "sorted by total, most negative first")
+        last = len(sheet_rows(self.expenses["Sheet"]))
+        self.assertEqual(s["B5"], (f'=SUMIFS(Sheet!$G$2:$G${last},Sheet!$L$2:$L${last},$A5,'
+                                   f'Sheet!$K$2:$K${last},"Shopee")', -12.34))
+        self.assertEqual(s["A10"], "Total expenses (net)")
+        self.assertEqual(s["B10"][1], -20.01)
+        self.assertEqual(s["A14"], "Sales - Local SubTotal (from Mkp Margin Oct 26)")
+        self.assertEqual((s["B14"], s["C14"]), (150.0, 215.0))
+        self.assertEqual((s["B15"], s["C15"]), (74.5, 125.5))
+        # Profit after fees is an independent sum of the order Total rows (cross-check).
+        self.assertEqual(s["B19"][0], f'=SUMIFS(Sheet!$H$2:$H${last},Sheet!$A$2:$A${last},"* Total",'
+                                      f'Sheet!$K$2:$K${last},"Shopee")')
+        self.assertEqual((s["B19"][1], s["C19"][1]), (54.49, 105.2))
+        self.assertEqual(s["A21"], "Check: profit before fees + expenses - profit after fees (should be 0)")
+        self.assertEqual((s["B21"][1], s["C21"][1], s["D21"][1]), (0.0, 0.0, 0.0))
+        self.assertAlmostEqual(s["D20"][1], 159.69 / 365)
+
+    def test_margin_summary_counts_orders_and_checks_grand_total(self):
+        s = self.margin["Summary"]
+        self.assertEqual(s["A1"], "Marketplace margin summary - Oct 2026")
+        self.assertEqual((s["B4"][1], s["B5"][1], s["B6"][1]), (3, 5, 8))
+        self.assertEqual((s["C4"][1], s["C5"][1], s["E6"][1]), (150.0, 215.0, 200.0))
+        self.assertEqual([s["C7"][1], s["D7"][1], s["E7"][1]], [0, 0, 0])
+
+    def test_workbooks_are_byte_stable(self):
+        other = BuildRun(Path(self._tmp) / "again")
+        a = (self.run_.out / "finance" / "2026-10" / "Mkp Expenses Oct 26 - with platform.xlsx").read_bytes()
+        b = (other.out / "finance" / "2026-10" / "Mkp Expenses Oct 26 - with platform.xlsx").read_bytes()
+        self.assertEqual(a, b)
+
+
+class HardErrorTest(TempDirCase):
+    def assert_fails(self, run, failure_class):
+        self.assertEqual(run.proc.returncode, 2, run.proc.stdout + run.proc.stderr)
+        self.assertEqual(run.result["status"], "failed")
+        self.assertEqual(run.result["failure_class"], failure_class, run.result)
+
+    def test_renamed_column_stops(self):
+        header, rows = self.fixture_rows()
+        header = ["SubTotal" if h == "subtotal" else h for h in header]
+        rows = [{("SubTotal" if k == "subtotal" else k): v for k, v in r.items()} for r in rows]
+        self.assert_fails(self.build(lines=[self.write_lines("renamed.csv", header, rows)]), "line_columns")
+
+    def test_unknown_fee_item_stops(self):
+        # A new marketplace charge in the fee item group must not pass as a product.
+        header, rows = self.fixture_rows()
+        rows.append(dict(rows[0], item_code="ZF099", item_description="New Platform Levy",
+                         item_group="FAKE-FEE-GROUP", subtotal="-1.00", cost="0"))
+        self.assert_fails(self.build(lines=[self.write_lines("newfee.csv", header, rows)]), "unknown_fee_item")
+
+    def test_fee_with_cost_stops(self):
+        header, rows = self.fixture_rows()
+        rows = [dict(r, cost="1.00") if r["item_code"] == "ZF002" else r for r in rows]
+        self.assert_fails(self.build(lines=[self.write_lines("feecost.csv", header, rows)]), "fee_with_cost")
+
+    def test_document_header_mismatch_stops(self):
+        header, rows = self.fixture_rows()
+        rows[1] = dict(rows[1], order_id="9999")
+        self.assert_fails(self.build(lines=[self.write_lines("mismatch.csv", header, rows)]),
+                          "document_header_mismatch")
+
+    def test_bad_number_stops(self):
+        header, rows = self.fixture_rows()
+        rows[0] = dict(rows[0], subtotal="12,00")
+        self.assert_fails(self.build(lines=[self.write_lines("bad.csv", header, rows)]), "line_value")
+
+    def test_double_counted_store_receipt_stops(self):
+        header, rows = self.fixture_rows()
+        header = header + ["source_ref"]
+        rows = [dict(r, source_ref="") for r in rows]
+        rows.append(dict(rows[-1], doc_type="CS", doc_no="CS-0001", source_ref="POS-0001", location="FAKE-LOC-MG"))
+        self.assert_fails(self.build(lines=[self.write_lines("dup.csv", header, rows)]), "double_count")
+
+    def test_line_without_a_channel_stops_when_there_is_no_rest_view(self):
+        path = self.settings_with(lambda raw: raw.update(views=[v for v in raw["views"] if v.get("match") != "rest"]))
+        self.assert_fails(self.build(settings=path), "view_unmatched")
+
+    def test_view_with_no_source_cannot_carry_a_filter(self):
+        def bad(raw):
+            next(v for v in raw["views"] if v["name"] == "jbm_pos")["locations"] = ["FAKE-LOC-JBM"]
+        self.assert_fails(self.build(settings=self.settings_with(bad)), "settings")
+
+    def test_part_cent_subtotal_stops(self):
+        header, rows = self.fixture_rows()
+        rows[0] = dict(rows[0], subtotal="100.005")
+        self.assert_fails(self.build(lines=[self.write_lines("cents.csv", header, rows)]), "line_value")
+
+    def test_last_modified_with_a_time_zone_stops(self):
+        header, rows = self.fixture_rows()
+        rows[0] = dict(rows[0], last_modified="2026-10-05T10:00:00+08:00")
+        self.assert_fails(self.build(lines=[self.write_lines("tz.csv", header, rows)]), "line_value")
+
+    def test_previous_feed_that_is_not_an_object_stops(self):
+        self.assert_fails(self.build("--previous-feed", self.write("prev.json", "[]")), "previous_feed")
+
+    def test_credit_note_with_positive_products_stops(self):
+        # The extract must store credit notes negative; a positive one means the sign was missed.
+        header, rows = self.fixture_rows()
+        rows = [dict(r, subtotal=r["subtotal"].lstrip("-"), cost=r["cost"].lstrip("-"))
+                if r["doc_no"] == "CN-2610-0101" and r["item_code"] == "ZP001" else r for r in rows]
+        self.assert_fails(self.build(lines=[self.write_lines("cn.csv", header, rows)]), "credit_note_sign")
+
+    def test_unknown_settings_key_stops(self):
+        path = self.settings_with(lambda raw: raw.update(fee_codes=["typo"]))
+        self.assert_fails(self.build(settings=path), "settings")
+
+    def test_marketplace_document_without_order_id_stops(self):
+        header, rows = self.fixture_rows()
+        rows = [dict(r, order_id="") if r["doc_no"] == "IV-2610-0102" else r for r in rows]
+        self.assert_fails(self.build(lines=[self.write_lines("noorder.csv", header, rows)]), "missing_order_id")
+
+
+class FinalRuleTest(TempDirCase):
+    PENDING_HEADER = "OrderNo,OrderDate,Status,PostedAt,Remark,Amount\n"
+
+    def status(self, run, month, platform):
+        return run.month(month)["status"][platform]
+
+    def test_without_unicart_status_lazada_waits_for_the_resave_window(self):
+        run = self.ok()
+        st = self.status(run, "2026-10", "Lazada")
+        self.assertEqual((st["state"], st["reason"]), ("provisional", "Provisional: Lazada re-save window until 5 Dec"))
+        held = run.month("2026-10")["held_orders"]["Lazada"]
+        self.assertFalse(held["stored"])
+        self.assertEqual(held["text"], "Lazada reconciliation status not available; month final by re-save "
+                                       "window (5 Dec)")
+        # The old invoice with no fees (47 days) is an accepted exception, not a blocker.
+        self.assertEqual(st["checks"]["accepted_exceptions"], 1)
+        self.assertEqual(st["checks"]["no_fee_orders_waiting"], 0)
+
+    def test_lazada_turns_final_after_the_window(self):
+        run = self.ok(as_of="2026-12-06T09:00:00")
+        st = self.status(run, "2026-10", "Lazada")
+        self.assertEqual(st["state"], "final", st)
+        self.assertEqual(st["final_since"], "2026-12-06")
+
+    def test_unicart_pending_order_holds_the_month(self):
+        pending = self.write("p.csv", self.PENDING_HEADER
+                             + "17ZZTEST6999,2026-10-30,,,Lazada payment reconciliation data (fees and charg,25.00\n"
+                             + "17ZZTEST6003,2026-10-28,Posted,2026-11-27T10:00:00,,60.00\n")
+        run = self.ok("--pending-orders", pending)
+        st = self.status(run, "2026-10", "Lazada")
+        self.assertEqual(st["reasons"], ["Provisional: 1 Lazada orders awaiting reconciliation"])
+        held = run.month("2026-10")["held_orders"]["Lazada"]
+        self.assertEqual((held["stored"], held["count"], held["value"]), (True, 1, None))
+        self.assertEqual(held["text"], "1 Lazada orders awaiting reconciliation (value not available)")
+        self.assertEqual(held["orders"][0]["days_pending"], 32)
+        held_csv = (run.out / "sales" / "marketplace_held_orders.csv").read_text(encoding="utf-8")
+        self.assertIn("17ZZTEST6999,2026-10-30,32,", held_csv)
+
+    def test_unicart_all_posted_makes_the_month_final_early(self):
+        # Stored status and nothing pending: Final on 1 Dec, before the 5 Dec fallback window.
+        # IV-2610-0103 is young (re-save due 2 Dec) but Unicart+ posted it before AutoCount's last save.
+        pending = self.write("p.csv", self.PENDING_HEADER + "17ZZTEST6003,2026-10-28,Posted,2026-11-27T10:00:00,,\n")
+        run = self.ok("--pending-orders", pending)
+        self.assertEqual(self.status(run, "2026-10", "Lazada")["state"], "final")
+
+    def test_young_invoice_not_yet_posted_holds_the_month(self):
+        pending = self.write("p.csv", self.PENDING_HEADER + "17ZZTEST6003,2026-10-28,Posted,2026-11-28T10:00:00,,\n")
+        run = self.ok("--pending-orders", pending)
+        self.assertEqual(self.status(run, "2026-10", "Lazada")["reasons"],
+                         ["Provisional: Lazada re-save window until 2 Dec"])
+
+    def test_pending_order_is_never_an_accepted_exception(self):
+        pending = self.write("p.csv", self.PENDING_HEADER
+                             + "17ZZTEST6002,2026-10-15,,,Lazada payment reconciliation data (fees,30.00\n")
+        run = self.ok("--pending-orders", pending, as_of="2026-12-06T09:00:00")
+        st = self.status(run, "2026-10", "Lazada")
+        self.assertIn("Provisional: 1 Lazada orders (S$30.00) have no fees yet", st["reasons"])
+
+    def test_held_order_value_needs_a_known_tax_basis(self):
+        path = self.settings_with(lambda raw: raw["pending_orders"].update(amount_basis="ex-GST"))
+        pending = self.write("p.csv", self.PENDING_HEADER
+                             + "17ZZTEST6999,2026-10-30,,,Lazada payment reconciliation data,25.00\n")
+        run = self.ok("--pending-orders", pending, settings=path)
+        held = run.month("2026-10")["held_orders"]["Lazada"]
+        self.assertEqual(held["text"], "1 Lazada orders awaiting reconciliation (S$25.00 ex-GST)")
+
+    def test_shopee_waits_for_the_tenth_and_for_stable_documents(self):
+        run = self.ok()
+        self.assertEqual(self.status(run, "2026-10", "Shopee")["state"], "final")
+        st = self.status(run, "2026-11", "Shopee")
+        self.assertEqual(st["reasons"], ["Provisional: Shopee final from 10 Dec",
+                                         "Provisional: 1 Shopee documents changed in the last 3 days"])
+
+    def test_final_month_stays_final_and_a_change_shows_as_restated(self):
+        first = self.ok(as_of="2026-12-06T09:00:00")
+        feed_copy = self.write("prev.json", (first.out / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        header, rows = self.fixture_rows()
+        # AutoCount re-costs an October invoice on 6 Dec: on its own data the month would now be
+        # Provisional (a document changed in the last 3 days), so only the previous feed keeps it Final.
+        rows = [dict(r, cost="41.00", last_modified="2026-12-06T12:00:00")
+                if r["doc_no"] == "IV-2610-0104" and r["item_code"] == "ZP001"
+                else dict(r, last_modified="2026-12-06T12:00:00") if r["doc_no"] == "IV-2610-0104" else r
+                for r in rows]
+        changed = self.write_lines("restated.csv", header, rows)
+        shutil.rmtree(first.out)
+        alone = self.ok(lines=[changed], as_of="2026-12-07T09:00:00")
+        self.assertEqual(alone.month("2026-10")["status"]["Lazada"]["state"], "provisional",
+                         "without the previous feed the changed month is provisional")
+        shutil.rmtree(alone.out)
+        second = self.ok("--previous-feed", feed_copy, lines=[changed], as_of="2026-12-07T09:00:00")
+        st = second.month("2026-10")["status"]["Lazada"]
+        self.assertEqual((st["state"], st["final_since"]), ("final", "2026-12-06"))
+        self.assertEqual((st["reason"], st["reasons"]), ("Final", []), "no provisional text under Final")
+        self.assertEqual(len(st["restated"]), 1)
+        self.assertEqual(st["restated"][0]["detected_at"], "2026-12-07T09:00:00")
+        feed_copy2 = self.write("prev2.json", (second.out / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        third = self.ok("--previous-feed", feed_copy2, lines=[changed], as_of="2026-12-08T09:00:00")
+        self.assertEqual(len(third.month("2026-10")["status"]["Lazada"]["restated"]), 1, "no new change, no new entry")
+
+
+class ReReadWindowTest(TempDirCase):
+    def october(self, change):
+        header, rows = self.fixture_rows()
+        return self.write_lines("reread.csv", header, change([r for r in rows if r["doc_date"].startswith("2026-10")]))
+
+    def test_newest_file_holds_the_whole_month(self):
+        def add_fee(rows):
+            first = next(r for r in rows if r["doc_no"] == "IV-2610-0102")
+            return rows + [dict(first, item_code="ZF001", item_description="Commission Fee",
+                                item_group="FAKE-FEE-GROUP", qty="1", subtotal="-2.40", cost="0")]
+        run = self.ok(lines=[LINES, self.october(add_fee)])
+        lazada = run.month("2026-10")["platforms"]["Lazada"]
+        self.assertEqual((lazada["fees"], lazada["no_fee_orders"]["count"], lazada["sales"]), (-22.7, 0, 215.0))
+        self.assertEqual(run.month("2026-11")["platforms"]["Lazada"]["sales"], 20.0, "November from the older file")
+
+    def test_document_cancelled_after_an_earlier_read_drops_out(self):
+        # The extract reads Cancelled = 'F' only: a cancelled invoice is simply absent from the re-read.
+        run = self.ok(lines=[LINES, self.october(lambda rows: [r for r in rows if r["doc_no"] != "IV-2610-0102"])])
+        lazada = run.month("2026-10")["platforms"]["Lazada"]
+        self.assertEqual((lazada["sales"], lazada["documents"]), (185.0, 7))
+
+
+class SalesFilesTest(TempDirCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.mkdtemp(prefix="sales_margin_sales_")
+        cls.run_ = BuildRun(cls._tmp)
+        cls.sales = cls.run_.out / "sales"
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def test_weekly_store_figures(self):
+        week = self.run_.feed["stores"]["weeks"][0]
+        self.assertEqual((week["week_start"], week["week_end"]), ("2026-11-23", "2026-11-29"))
+        mg = week["views"]["mg_pos"]
+        # 90 + 18 + 70 - 9 (return); two sale receipts (108 and 70), one return receipt.
+        self.assertEqual((mg["sales"], mg["documents"], mg["returns_documents"], mg["units"], mg["average_basket"]),
+                         (169.0, 2, 1, 3.0, 89.0))
+        self.assertNotIn("jbm_pos", week["views"], "a store with no known source is left out")
+        self.assertEqual(week["views"]["shopify"]["sales"], 95.0)
+        self.assertEqual(self.run_.feed["stores"]["weeks"][1]["views"]["mg_pos"]["sales"], 90.0)
+
+    def test_marketplace_store_sales_match_the_finance_sales(self):
+        # Fees are deductions, not sales: the Stores figures equal the workbook sales (net of vouchers).
+        months = {m["month"]: m["views"]["marketplace"] for m in self.run_.feed["stores"]["months"]}
+        self.assertEqual(months["2026-10"]["sales"], self.run_.month("2026-10")["whole"]["sales"])
+        self.assertEqual(months["2026-10"]["sales"], 365.0)
+        self.assertEqual(months["2026-11"]["sales"], 120.0)
+
+    def test_weekly_workbook_has_no_cost(self):
+        name = self.run_.feed["stores"]["weekly_file"]
+        self.assertEqual(name, "store_sales_week_ending_2026-11-29.xlsx")
+        cells = read_xlsx(self.sales / name)["Summary"]
+        texts = " ".join(str(v) for v in cells.values()).lower()
+        self.assertNotIn("cost", texts.replace("no cost", ""))
+        rows = sheet_rows(cells, width=10)
+        mg = next(r for r in rows if r[0] == "MG store (till)")
+        self.assertEqual(mg[1:8], [169.0, 2.0, 1.0, 3.0, 89.0, 90.0, ((169 - 90) / 90)])
+        self.assertEqual(mg[8:], ["n/a", "n/a"], "no data a year back")
+
+    def test_sales_csvs_carry_no_cost_and_list_the_priority_location_first(self):
+        files = sorted(p.name for p in self.sales.iterdir())
+        self.assertIn("sales_lines_2026-11.csv", files)
+        for name in files:
+            if name.endswith(".csv"):
+                header = (self.sales / name).read_text(encoding="utf-8").splitlines()[0]
+                self.assertNotIn("cost", header)
+        with open(self.sales / "sales_lines_2026-11.csv", newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(rows[0]["location"], "FAKE-LOC-MKT")
+        views = {r["doc_no"]: r["channel"] for r in rows}
+        self.assertEqual((views["POS-0001"], views["IV-2611-0201"], views["IV-2611-0301"], views["IV-2611-0401"]),
+                         ("mg_pos", "other", "shopify", "other"))
+        with open(self.sales / "marketplace_deductions_2026-10.csv", newline="", encoding="utf-8") as fh:
+            ded = list(csv.DictReader(fh))
+        self.assertEqual({r["kind"] for r in ded}, {"discount", "fee"})
+        self.assertEqual({r["channel"] for r in ded}, {"marketplace"})
+        self.assertAlmostEqual(sum(float(r["amount"]) for r in ded if r["kind"] == "fee"), -40.31)
+
+    def test_store_view_by_location_once_its_source_is_known(self):
+        def set_jbm(raw):
+            jbm = next(v for v in raw["views"] if v["name"] == "jbm_pos")
+            jbm.pop("match")
+            jbm.update(doc_types=["IV", "CN"], locations=["FAKE-LOC-JBM"])
+            raw["weekly_report_views"].insert(1, "jbm_pos")
+        tmp = tempfile.mkdtemp(prefix="sales_margin_jbm_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        raw = json.loads(SETTINGS.read_text(encoding="utf-8"))
+        set_jbm(raw)
+        path = Path(tmp) / "settings.json"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        run = BuildRun(tmp, settings=path)
+        self.assertEqual(run.proc.returncode, 0, run.proc.stdout)
+        self.assertEqual(run.feed["stores"]["weeks"][0]["views"]["jbm_pos"]["sales"], 70.0)
+        cells = read_xlsx(run.out / "sales" / run.feed["stores"]["weekly_file"])["Summary"]
+        self.assertIn("JBM store (till)", cells.values())
+
+    def test_location_overlay_view(self):
+        view = self.run_.feed["location_views"][0]
+        self.assertEqual(view["name"], "marketplace_location")
+        oct_ = next(m for m in view["months"] if m["month"] == "2026-10")
+        self.assertEqual(oct_["by_channel"]["marketplace"]["sales"], 365.0)
+        self.assertEqual(oct_["by_channel"]["marketplace"]["fees"], -40.31)
+
+
+class MoneyRoundingTest(unittest.TestCase):
+    def test_half_cents_round_up(self):
+        import sales_margin_build as build
+        self.assertEqual((build.money(Decimal("0.125")), build.money(Decimal("-0.125")), build.money(Decimal("2.675"))),
+                         (0.13, -0.13, 2.68))
+
+
+class XlsxWriterTest(TempDirCase):
+    def test_round_trip_of_values_formulas_and_dates(self):
+        wb = xlsx.Workbook()
+        ws = wb.add_sheet("Data")
+        ws.set(1, 1, "=not a formula")
+        ws.set(1, 2, Decimal("1.50"))
+        ws.set(1, 3, date(2026, 10, 1))
+        ws.set(1, 4, xlsx.Formula("B1*2", 3.0), xlsx.Style(bold=True, number_format="0.00%"))
+        ws.set(1, 5, "<&>")
+        path = Path(self.tmp) / "t.xlsx"
+        wb.save(path)
+        cells = read_xlsx(path)["Data"]
+        self.assertEqual(cells["A1"], "=not a formula", "text stays text")
+        self.assertEqual(cells["B1"], 1.5)
+        self.assertEqual(cells["C1"], 46296.0)
+        self.assertEqual(cells["D1"], ("=B1*2", 3.0))
+        self.assertEqual(cells["E1"], "<&>")
+
+    def test_bad_values_are_refused(self):
+        ws = xlsx.Workbook().add_sheet("S")
+        with self.assertRaises(ValueError):
+            xlsx.Sheet("bad/name")
+        ws.set(1, 1, float("nan"))
+        with self.assertRaises(ValueError):
+            ws._xml(lambda style: 0)
+
+
+class FeedShapeTest(TempDirCase):
+    def test_feed_header_and_inputs(self):
+        run = self.ok()
+        feed = run.feed
+        self.assertEqual((feed["schema"], feed["version"]), ("xb.ac2.sales_margin_feed", 1))
+        self.assertEqual(feed["platforms"], ["Shopee", "Lazada"])
+        self.assertEqual(feed["inputs"]["lines"][0]["name"], "sales_margin_lines.fake.fixture")
+        self.assertEqual(feed["inputs"]["lines"][0]["rows"], 47)
+        self.assertIsNone(feed["inputs"]["pending_orders"])
+        self.assertEqual(feed["data_from"], "2026-10-01")
+        text = (run.out / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8")
+        self.assertNotIn("NaN", text)
+        self.assertEqual(run.result["previous_feed"], "not given")
+
+
+if __name__ == "__main__":
+    unittest.main()

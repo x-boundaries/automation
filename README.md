@@ -153,7 +153,8 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 - [#269](https://github.com/x-boundaries/automation/issues/269) gear kits Part B: the trip discount code (waiting on partner input).
 - [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
 - [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
-- Paused or scoping only: [#246](https://github.com/x-boundaries/automation/issues/246) buying-intelligence money data, #195-#198.
+- Sales margin for the finance team: the builder (both monthly margin workbooks, voucher and fee sharing per item, Final/Provisional months, store sales files) is built and tested offline; the read-only AutoCount extract, daily task and Drive delivery come next ([runbook](docs/autocount2-automation/sales_margin_runbook.md)).
+- Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
 
 ## Retired
 
@@ -312,6 +313,7 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [AC2 hourly stock balance export runbook](docs/autocount2-automation/stock_balance_hourly_runbook.md) (#245)
 - [AC1 sales history build runbook](docs/autocount2-automation/ac1_sales_history_runbook.md) (#292)
 - [AC2 AR/AP aging runbook](docs/autocount2-automation/arap_aging_runbook.md) (#321)
+- [Sales margin builder runbook](docs/autocount2-automation/sales_margin_runbook.md) (not live yet)
 - [Member sync phase 1](docs/autocount2-automation/member_sync_phase1.md) (#155)
 - [Member core runbook](docs/autocount2-automation/member_benefits_runbook.md) (#268)
 - [Member tags runbook](docs/autocount2-automation/member_tags_runbook.md) (#268)
