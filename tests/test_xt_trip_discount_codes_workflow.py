@@ -1128,10 +1128,53 @@ class XtLayoutTests(XtBase):
             cells[ord(col) - 65] = d["values"][0][0]
         again = self.check(after, run)
         self.assertEqual((again["lookups"], [(d["row"], d["status"]) for d in again["decided"]]),
-                         ([], [(3, "CHECK_ROW"), (2, "DONE")]))
+                         ([], [(3, "CHECK_ROW")]), "the note is already in Message: not written again")
         # Without a participant column (ruling F1), a code adopted under another name of the same invoice is fine.
         f1 = self.check(sheet(row(status="ADOPTED", code="XT-INV000123-02")))
         self.assertEqual(f1["decided"], [])
+
+    def test_v3_a_failed_write_back_then_a_deleted_row_makes_no_second_code(self):
+        # G2 review of a2204db (Medium): codes -01 (lead) and -02 (mate) were made, the sheet write-back failed, then
+        # the lead's row was deleted. The mate's row now computes the plain name; the lookup must still find the
+        # -02 code it already holds (by the invoice's other names, and by the code cell when it holds one) and
+        # adopt it, never make a second code.
+        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        codes = {"XT-INV000700-01": code_node(1, owners=(7201,), limit=3, ends="2027-11-03T15:59:59Z"),
+                 "XT-INV000700-02": code_node(2, owners=(7202,), limit=3, ends="2027-11-03T15:59:59Z")}
+
+        def shopify(l):
+            data = answer(customer(7202, "mate@example.com"), codes.get(l["code"]), codes.get(l["legacy"]),
+                          with_legacy=l["variables"]["withLegacy"])
+            for k, name in enumerate(l["siblings"]):
+                data["data"]["s%d" % (k + 1)] = codes.get(name)
+            return data
+        for hint in ("", "XT-INV000700-02"):
+            value = sheet(row(invoice="INV-000700", email="mate@example.com", pax=1, code=hint, status="Active"),
+                          header=PAX_HEADERS)
+            trail = self.full_run(value, shopify, run=run)
+            (l,) = trail["check"]["lookups"]
+            self.assertEqual(l["code"], "XT-INV000700")
+            self.assertIn("XT-INV000700-02", l["siblings"], hint)
+            self.assertEqual(trail["decide"]["writes"], [], hint)
+            (u,) = trail["decide"]["updates"]
+            self.assertEqual((u["status"], u["code"], u["customer"]), ("ADOPTED", "XT-INV000700-02", "7202"), hint)
+        # The code cell is asked too when it names a later number of the same invoice (two rows deleted).
+        value = sheet(row(invoice="INV-000700", email="mate@example.com", pax=1, code="XT-INV000700-07"),
+                      header=PAX_HEADERS)
+        (l,) = self.check(value, run)["lookups"]
+        self.assertEqual(l["siblings"], ["XT-INV000700-01", "XT-INV000700-02", "XT-INV000700-07"])
+        # A code cell of another invoice, or one equal to the row's own name, is not asked.
+        for cell in ("XT-INV000123-02", "XT-INV000700", "notes"):
+            (l,) = self.check(sheet(row(invoice="INV-000700", email="mate@example.com", pax=1, code=cell),
+                                    header=PAX_HEADERS), run)["lookups"]
+            self.assertEqual(l["siblings"], ["XT-INV000700-01", "XT-INV000700-02"], cell)
+        # A two-row invoice asks for the other row's name, the plain name and the numbers up to one past the
+        # largest (participant 1 already asks for the plain name as its old name, so it is not repeated).
+        pair = self.check(sheet(row(invoice="INV-000800", email="a@example.com", pax=1),
+                                row(invoice="INV-000800", email="b@example.com", pax=2), header=PAX_HEADERS), run)
+        self.assertEqual([(l["code"], l["legacy"], l["siblings"]) for l in pair["lookups"]],
+                         [("XT-INV000800-01", "XT-INV000800", ["XT-INV000800-02", "XT-INV000800-03"]),
+                          ("XT-INV000800-02", "", ["XT-INV000800-01", "XT-INV000800", "XT-INV000800-03"])])
 
     def test_a_written_column_left_of_a_column_the_consultant_fills_stops_the_run(self):
         # Layout v3: the automation's columns are the protected block on the right. A sheet where a column the
