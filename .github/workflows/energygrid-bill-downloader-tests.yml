@@ -51,7 +51,7 @@ jobs:
           - bridge-state-orchestration
           - rest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -95,7 +95,7 @@ jobs:
           Write-Host ("candidate head=" + (git rev-parse HEAD).Trim())
           Write-Host ("windows_version=" + [Environment]::OSVersion.Version)
           Write-Host ("powershell_version=" + $PSVersionTable.PSVersion)
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Install pinned test dependency
@@ -304,7 +304,7 @@ jobs:
           }
       - name: Upload supervisor synthetic summary
         if: always() && matrix.shard == 'rest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: energygrid-supervisor-synthetic-summary
           path: ${{ runner.temp }}/energygrid-supervisor-summary.txt

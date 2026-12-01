@@ -913,10 +913,10 @@ class CliTests(unittest.TestCase):
 
     # Steps every leg must run: no `if:` anywhere in their block.
     _CI_UNCONDITIONAL_STEPS = (
-        "- uses: actions/checkout@v4",
+        "- uses: actions/checkout@v7",
         "- name: Assert literal exact-head checkout",
         "- name: Assert native Windows PowerShell 5.1 supervisor boundary",
-        "- uses: actions/setup-python@v5",
+        "- uses: actions/setup-python@v7",
         "- name: Install pinned test dependency",
         "- name: Provision Chromium with official Playwright mechanism",
         "- name: Decide supervisor custody applicability",
