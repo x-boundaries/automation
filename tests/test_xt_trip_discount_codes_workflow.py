@@ -60,9 +60,11 @@ HEADERS = ["Ready", "Row no.", "Guest name", "Email", "Trip", "Trip code", "Invo
            "Deposit paid by", "Departure date", "Email sent", "Data check / notes", "Code valid until",
            "Discount code", "Code status", "Code created in Shopify (SGT)", "Shopify end date (SGT)",
            "Shopify end date check", "Message", "Shopify customer ID"]
-# A traveller-number column, when a layout has one, sits at the end of the consultant's block (before M).
+# The consultant's participant no. (the export's traveller role, layout v3) sits at the end of his block (before
+# the automation's columns). Most fake sheets below leave it out and run in the no-traveller mode (ruling F1).
+PAX = "Participant no. on booking"
 PAX_AT = 12
-PAX_HEADERS = HEADERS[:PAX_AT] + ["Pax no."] + HEADERS[PAX_AT:]
+PAX_HEADERS = HEADERS[:PAX_AT] + [PAX] + HEADERS[PAX_AT:]
 STATUSES = ["CHECK_ROW", "NEEDS_EMAIL", "NEEDS_SHOPIFY_ACCOUNT", "CHECK_EMAIL", "CONFLICT", "HELD", "ERROR", "DONE",
             "ADOPTED", "EXPIRED_NO_ACCOUNT"]
 NODE_TYPES = {
@@ -137,7 +139,8 @@ def serial(y, m, d):
     return (date(y, m, d) - date(1899, 12, 30)).days
 
 
-LAYOUT = None  # the export's own SHEET_LAYOUT, evaluated by Node in XtBase.setUpClass
+EXPORT_LAYOUT = None  # the export's own SHEET_LAYOUT, evaluated by Node in XtBase.setUpClass
+LAYOUT = None  # the export layout without the traveller role (no-traveller mode, ruling F1): the fake sheets' default
 
 
 def settings(**overrides):
@@ -218,12 +221,14 @@ def reread_of(sheet_value):
 class XtBase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        global LAYOUT
+        global LAYOUT, EXPORT_LAYOUT
         cls.workflow = load(WORKFLOW)
         cls.nodes = {node["name"]: node for node in cls.workflow["nodes"]}
         value = next(a["value"] for a in cls.nodes[SETTINGS]["parameters"]["assignments"]["assignments"]
                      if a["name"] == "SHEET_LAYOUT")
-        LAYOUT = cls.expr_raw(value, {})
+        EXPORT_LAYOUT = cls.expr_raw(value, {})
+        LAYOUT = copy.deepcopy(EXPORT_LAYOUT)
+        LAYOUT["columns"]["traveller"] = ""
 
     @staticmethod
     def expr_raw(expr, json_value):
@@ -352,8 +357,8 @@ class XtShapeTests(XtBase):
                                   "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
                                   "SHEET_ID": "REPLACE_WITH_XT_INTAKE_SHEET_ID"})
         self.assertTrue(layout_expr.startswith("={{ ({") and layout_expr.endswith("}) }}"))
-        self.assertEqual(sorted(LAYOUT), ["columns", "invoice_pattern", "last_row", "tab", "version"])
-        self.assertEqual(sorted(LAYOUT["columns"]), sorted(["ready", "invoice", "traveller", "email", "trip", "deposit",
+        self.assertEqual(sorted(EXPORT_LAYOUT), ["columns", "invoice_pattern", "last_row", "tab", "version"])
+        self.assertEqual(sorted(EXPORT_LAYOUT["columns"]), sorted(["ready", "invoice", "traveller", "email", "trip", "deposit",
                                                             "departure", "code", "ends", "valid_until", "status",
                                                             "message", "customer", "checked", "made"]))
         rule = self.nodes["Daily 10:00 SGT"]["parameters"]["rule"]["interval"]
@@ -454,7 +459,7 @@ class XtShapeTests(XtBase):
         self.assertNotIn("write_customers` only", runbook)
         # G2 M1: the runbook names the written columns of the agreed layout, and the X6 rollback never touches the
         # consultant's own columns; G2 L3: X6 stops when any other row is ticked Ready.
-        self.assertNotRegex(runbook, r"L:R|L<row>|R<row>")
+        self.assertNotRegex(runbook, r"\bL:R\b|L<row>|R<row>")
         x6 = next(line for line in runbook.splitlines() if line.startswith("| X6 |"))
         written = ("`Code valid until`, `Discount code`, `Code status`, `Code created in Shopify (SGT)`, "
                    "`Shopify end date (SGT)`, `Message`, `Shopify customer ID`")
@@ -464,8 +469,9 @@ class XtShapeTests(XtBase):
             self.assertIn(text, x6)
         # Layout v3 is two blocks named by header: no fixed column letters in the runbook's layout text.
         self.assertIn("the last eight columns, in this order", runbook)
-        self.assertNotRegex(x6, r"[A-T], [A-T]")
-        self.assertIn("| `traveller` (`''` today: the number comes from row order within the invoice, ruling F1) | read | no |",
+        self.assertNotRegex(x6, r"\b[A-T], [A-T]\b")
+        self.assertIn("| `traveller` (`Participant no. on booking` in layout v3; `''` = no such column, numbers from row order, "
+                      "ruling F1) | read | no |",
                       runbook)
         self.assertIn("`valid_until` (ruling F2: the same end date)", runbook)
         self.assertIn("Google Sheets API", runbook)
@@ -518,8 +524,11 @@ class XtCheckRowsTests(XtBase):
         for bad in bad_layouts:
             out = self.check(sheet(row()), settings(SHEET_LAYOUT=bad))
             self.assertEqual(out["problems"], [{"code": "settings_invalid", "count": 1}], bad)
-        out = self.check(sheet(row()), settings(SHEET_LAYOUT=layout(traveller="Pax no.")))
+        out = self.check(sheet(row()), settings(SHEET_LAYOUT=layout(traveller=PAX)))
         self.assertEqual(out["problems"], [{"code": "sheet_layout_changed", "count": 1}], "a named header must exist")
+        out = self.check(sheet(row()), settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT)))
+        self.assertEqual(out["problems"], [{"code": "sheet_layout_changed", "count": 1}],
+                         "the export needs the participant column in the sheet")
 
     def test_skips_rows_not_ready_and_final_rows(self):
         out = self.check(sheet(row(ready=False), row(invoice="INV-000002", status="DONE"),
@@ -596,7 +605,7 @@ class XtCheckRowsTests(XtBase):
         self.assertNotIn("$s1", first["query"])
 
     def test_a_traveller_column_gives_numbered_codes(self):
-        run = settings(SHEET_LAYOUT=layout(traveller="Pax no."))
+        run = settings(SHEET_LAYOUT=layout(traveller=PAX))
         out = self.check(sheet(row(pax=1), row(pax=12, email="t12@example.com"), row(pax="x", email="tx@example.com"),
                                header=PAX_HEADERS), run)
         first, other = out["lookups"]
@@ -604,11 +613,20 @@ class XtCheckRowsTests(XtBase):
                          ("XT-INV000123-01", "XT-INV000123", True))
         self.assertEqual((other["code"], other["legacy"], other["variables"]["withLegacy"]), ("XT-INV000123-12", "", False))
         (bad,) = out["decided"]
-        self.assertEqual((bad["status"], bad["message"]), ("CHECK_ROW", "Check: Pax no.."))
-        self.assertEqual(self.check(sheet(row(pax="7"), header=PAX_HEADERS), run)["lookups"][0]["code"],
-                         "XT-INV000123-07")
+        self.assertEqual((bad["status"], bad["message"]), ("CHECK_ROW", "Check: Participant no. on booking."))
+        # The consultant's own formula: no suffix when the invoice is on one row only.
+        (single,) = self.check(sheet(row(pax="7"), header=PAX_HEADERS), run)["lookups"]
+        self.assertEqual((single["code"], single["legacy"], single["variables"]["withLegacy"]), ("XT-INV000123", "", False))
+        pair = self.check(sheet(row(pax=7), row(pax=1, email="b@example.com", ready=False), header=PAX_HEADERS), run)
+        self.assertEqual([l["code"] for l in pair["lookups"]], ["XT-INV000123-07"])
         twins = self.check(sheet(row(pax=2), row(pax=2, email="b@example.com"), header=PAX_HEADERS), run)
-        self.assertEqual(twins["updates"][0]["message"], "Check: Invoice no. (deposit) and Pax no. (same as row 3).")
+        self.assertEqual(twins["updates"][0]["message"],
+                         "Check: Invoice no. (deposit) and Participant no. on booking (same as row 3).")
+        for blank in ("", 1.5, 0, "1a"):
+            (u,) = self.check(sheet(row(pax=blank), row(pax=2, email="b@example.com", ready=False), header=PAX_HEADERS),
+                              run)["updates"]
+            self.assertEqual((u["row"], u["status"], u["message"]),
+                             (2, "CHECK_ROW", "Check: Participant no. on booking."), blank)
 
     def test_end_date_rule(self):
         def end(deposit, departure, rule="later"):
@@ -656,7 +674,7 @@ class XtDecideTests(XtBase):
         return self.check(sheet(*(rows or (row(),))), settings(**run))
 
     def numbered(self, *rows):
-        return self.check(sheet(*rows, header=PAX_HEADERS), settings(SHEET_LAYOUT=layout(traveller="Pax no.")))
+        return self.check(sheet(*rows, header=PAX_HEADERS), settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT)))
 
     def test_no_account_yet(self):
         out = self.decide(self.base(), [answer()])
@@ -698,14 +716,15 @@ class XtDecideTests(XtBase):
 
     def test_with_a_traveller_column_the_old_name_is_adopted_for_traveller_one_only(self):
         old = code_node(owners=(7001,))
-        out = self.decide(self.numbered(row(pax=1)), [answer(customer(7001, "traveller1@example.com"), None, old,
-                                                             with_legacy=True)])
+        partner = row(pax=2, email="t2@example.com", ready=False)  # a second row: the invoice's codes get -NN
+        out = self.decide(self.numbered(row(pax=1), partner), [answer(customer(7001, "traveller1@example.com"), None, old,
+                                                                      with_legacy=True)])
         self.assertEqual((out["writes"][0]["kind"], out["writes"][0]["code"]), ("adopt", "XT-INV000123"))
-        out = self.decide(self.numbered(row(pax=2, email="t2@example.com")),
+        out = self.decide(self.numbered(row(pax=1, ready=False), row(pax=2, email="t2@example.com")),
                           [answer(customer(7002, "t2@example.com"), None, code_node(owners=(7002,)))])
         self.assertEqual(out["writes"][0]["kind"], "create")
-        out = self.decide(self.numbered(row(pax=1)), [answer(customer(7001, "traveller1@example.com"), code_node(),
-                                                             code_node(2), with_legacy=True)])
+        out = self.decide(self.numbered(row(pax=1), partner), [answer(customer(7001, "traveller1@example.com"), code_node(),
+                                                                      code_node(2), with_legacy=True)])
         self.assertEqual(out["updates"][0]["message"], "Both XT-INV000123 and XT-INV000123-01 exist. Tell XB.")
 
     def test_a_code_already_at_the_defaults_needs_no_write(self):
@@ -1033,18 +1052,43 @@ class XtLayoutTests(XtBase):
         self.assertIn("const locate", block(both[0]))
 
     def test_the_export_layout_is_contract_v3(self):
-        self.assertEqual((LAYOUT["version"], LAYOUT["tab"], LAYOUT["invoice_pattern"]),
+        self.assertEqual((EXPORT_LAYOUT["version"], EXPORT_LAYOUT["tab"], EXPORT_LAYOUT["invoice_pattern"]),
                          (3, "Travellers", "^INV-([0-9]{1,12})$"))
-        self.assertEqual(LAYOUT["columns"], {
-            "ready": "Ready", "invoice": "Invoice no. (deposit)", "traveller": "", "email": "Email", "trip": "Trip",
+        self.assertEqual(EXPORT_LAYOUT["columns"], {
+            "ready": "Ready", "invoice": "Invoice no. (deposit)", "traveller": PAX, "email": "Email", "trip": "Trip",
             "deposit": "Deposit date", "departure": "Departure date", "code": "Discount code", "status": "Code status",
             "made": "Code created in Shopify (SGT)", "ends": "Shopify end date (SGT)", "valid_until": "Code valid until",
             "message": "Message", "customer": "Shopify customer ID", "checked": ""})
-        written = {v for k, v in LAYOUT["columns"].items()
+        written = {v for k, v in EXPORT_LAYOUT["columns"].items()
                    if k in ("code", "status", "made", "ends", "valid_until", "message", "customer")}
-        self.assertEqual(sorted("ABCDEFGHIJKLMNOPQRST"[HEADERS.index(h)] for h in written), list("MNOPQST"))
-        read_only = {v for v in LAYOUT["columns"].values() if v and v not in written}
-        self.assertEqual(sorted("ABCDEFGHIJKLMNOPQRST"[HEADERS.index(h)] for h in read_only), list("ADEGHJ"))
+        letters = "ABCDEFGHIJKLMNOPQRSTU"
+        self.assertEqual(sorted(letters[PAX_HEADERS.index(h)] for h in written), list("NOPQRTU"))
+        read_only = {v for v in EXPORT_LAYOUT["columns"].values() if v and v not in written}
+        self.assertEqual(sorted(letters[PAX_HEADERS.index(h)] for h in read_only), list("ADEGHJM"))
+
+    def test_the_export_layout_on_a_participant_sheet_end_to_end(self):
+        # Layout v3 as exported: one-row invoices keep the plain name; a two-row invoice gets -01 and -02 by the
+        # consultant's participant no., and participant 1 also adopts an old plain-name code.
+        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        value = sheet(row(invoice="INV-000300", email="solo@example.com", pax=1),
+                      row(invoice="INV-000400", email="lead@example.com", pax=1),
+                      row(invoice="INV-000400", email="mate@example.com", pax=2), header=PAX_HEADERS)
+        accounts = {"solo@example.com": 7101, "lead@example.com": 7102, "mate@example.com": 7103}
+        old = code_node(9, owners=(7102,))
+
+        def shopify(l):
+            legacy = old if l["legacy"] == "XT-INV000400" else None
+            return answer(customer(accounts[l["email"]], l["email"]), None, legacy, with_legacy=l["variables"]["withLegacy"])
+        trail = self.full_run(value, shopify, run=run)
+        self.assertEqual([(l["row"], l["code"], l["legacy"]) for l in trail["check"]["lookups"]],
+                         [(2, "XT-INV000300", ""), (3, "XT-INV000400-01", "XT-INV000400"), (4, "XT-INV000400-02", "")])
+        self.assertEqual([(w["kind"], w["code"]) for w in trail["decide"]["writes"]],
+                         [("create", "XT-INV000300"), ("adopt", "XT-INV000400"), ("create", "XT-INV000400-02")])
+        cells = {d["range"]: d["values"][0][0] for d in trail["built"]["body"]["data"]}
+        self.assertEqual((cells["'Travellers'!O2"], cells["'Travellers'!O3"], cells["'Travellers'!O4"]),
+                         ("XT-INV000300", "XT-INV000400", "XT-INV000400-02"))
+        self.assertFalse(any(r.startswith("'Travellers'!M") for r in cells), "the participant no. is never written")
+        self.assertEqual(trail["final"]["problems"], [])
 
     def test_a_written_column_left_of_a_column_the_consultant_fills_stops_the_run(self):
         # Layout v3: the automation's columns are the protected block on the right. A sheet where a column the

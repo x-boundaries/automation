@@ -18,7 +18,7 @@ Owner rules (24 Nov 2026): the workflow never creates, edits or tags a Shopify c
 
 | Setting | Value |
 | --- | --- |
-| Name | `XT-INV<invoice digits>`, for example `XT-INV000123`, for the first row of an invoice; the 2nd, 3rd ... rows with the same invoice, in row order, get `XT-INV000123-02`, `-03` ... (Controller ruling F1, 24 Nov 2026; the sheet has no traveller column). Re-sorting or inserting rows can change a later row's number before its code is made. The lookup also asks for the invoice's other code names (one per sheet row with that invoice, at most 20), so a code this customer already holds under another of those names is adopted, never made twice (G2 L1); a name already held by someone else shows as `CONFLICT`, never a code for the wrong person. If a traveller column is ever added to `SHEET_LAYOUT`, codes become `XT-INV<digits>-<NN>` and traveller 1 also matches the old name |
+| Name | The consultant's own rule (layout v3, Controller ruling 1 Dec 2026: one code per participant): `XT-INV<invoice digits>`, for example `XT-INV000123`, when the invoice is on one row only; `XT-INV000123-01`, `-02` ... by his `Participant no. on booking` when the invoice is on more than one row. Participant 1 also matches the old plain name, so a code made before the booking had a second row is adopted, never made twice. A blank, zero or non-whole participant no., or the same invoice and participant no. on two rows, is `CHECK_ROW`; the number is never guessed. His participant no. is a running count down the sheet, so re-sorting rows can change a number before its code is made; a code already made is final and a clash shows as `CHECK_ROW` or `CONFLICT`, never a code for the wrong person. Without a traveller column (`traveller` `''`, ruling F1, 24 Nov 2026) the first row of an invoice gets `XT-INV<digits>` and later rows `-02`, `-03` ... in row order; the lookup then also asks for the invoice's other code names (one per sheet row with that invoice, at most 20), so a code this customer already holds under another of those names is adopted (G2 L1) |
 | Discount | 15% off all items (order discount) |
 | Who | only that one customer account (`context.customers`) |
 | Uses | 3 in total (`usageLimit` 3, `appliesOncePerCustomer` false) |
@@ -69,7 +69,7 @@ The brakes (300 lookups, 30 code writes) are fixed in the Code nodes on purpose:
 | Role | Read or written | Required |
 | --- | --- | --- |
 | `ready` (tick box), `invoice`, `email`, `deposit`, `departure` | read | yes |
-| `traveller` (`''` today: the number comes from row order within the invoice, ruling F1) | read | no |
+| `traveller` (`Participant no. on booking` in layout v3; `''` = no such column, numbers from row order, ruling F1) | read | no |
 | `trip` (rows on one trip share it; else the invoice is used) | read | no |
 | `status` | read and written | yes |
 | `code`, `message` | written | yes |
@@ -83,7 +83,8 @@ The brakes (300 lookups, 30 code writes) are fixed in the Code nodes on purpose:
   - Left, the consultant fills: `Ready` first, then his own columns in his order (on 1 Dec: `Row no.`, `Guest name`, `Email`, `Trip`, `Trip code`, `Invoice no. (deposit)`, `Deposit date`, `Deposit paid by`, `Departure date`, `Email sent`, `Data check / notes`; columns he adds go here too). The workflow reads `Ready`, `Email`, `Trip`, `Invoice no. (deposit)`, `Deposit date` and `Departure date`.
   - Right, the automation fills: the last eight columns, in this order, with grey headers and "warning only" protection: `Code valid until` (ruling F2), `Discount code`, `Code status` (also read), `Code created in Shopify (SGT)`, `Shopify end date (SGT)`, `Shopify end date check` (the consultant's formula, never written), `Message`, `Shopify customer ID`. The workflow writes seven of them (not the check).
   - Column letters are not part of the contract: the workflow finds every column by header, and only the order rule above is checked.
-  - No traveller and no last-checked column. The workflow never writes the consultant's other columns.
+  - The traveller role is the consultant's `Participant no. on booking` (read, in his block). No last-checked column. The workflow never writes the consultant's columns.
+  - The consultant's own Shopify columns from his file (`Code in Shopify`, `Shopify end date`, `Shopify max uses`, `Shopify check`) are not in the sheet: the automation's `Code created in Shopify (SGT)`, `Shopify end date (SGT)` and `Shopify end date check` replace the first, second and fourth, and `DONE` or `ADOPTED` means the code was confirmed with 3 uses (the third).
 - **Write rules:** `DONE` and `ADOPTED` write the code, status, created time (`d mmm yyyy hh:mm` SGT, written as text: a Sheets date-time number would show as a bare number unless the column's format is changed in the sheet, a live sheet edit; the column's warn-only `ISDATE` check therefore marks these cells, G2 L5), the end date into both `Shopify end date (SGT)` and `Code valid until` (real Sheets dates, plain values, so the consultant's `Shopify end date check` shows OK) and the customer ID, and clear the message. Every other status writes only the status and message (and the customer ID when one customer matched), so the consultant's own code, created and end-date values stay until a code is made.
 - **End-date rule (ruling F2):** codes end by the owner's later rule. Old rows keep the consultant's own `Code valid until` (his earlier rule) until the row is processed or adopted; the how-it-works note tells him the rule.
 
