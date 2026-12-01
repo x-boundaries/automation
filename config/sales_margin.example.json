@@ -1,7 +1,7 @@
 {
   "notes": [
     "Example settings for scripts/sales_margin_build.py. Every code here is fake; the real settings file lives on the AutoCount VM only.",
-    "Store views follow the read-only VM proof of 1 Dec 2026: the MG store is till (POS) receipts by till outlet; JBM sales were not found in AutoCount, so jbm_store takes no lines until its source is known. See docs/autocount2-automation/sales_margin_runbook.md.",
+    "Store views follow the read-only VM proof of 1 Dec 2026: the MG store is till (POS) receipts by till outlet; JBM sales were not found in AutoCount, so jbm_pos takes no lines until its source is known. See docs/autocount2-automation/sales_margin_runbook.md.",
     "The Unicart+ order status is not stored per order, so the job passes no --pending-orders and Lazada months turn final by the re-save window. pending_orders stays as an option."
   ],
   "platforms": {
@@ -26,14 +26,14 @@
       "debtor_codes": ["FAKE-DEBTOR-SHOPIFY"]
     },
     {
-      "name": "mg_store",
-      "label": "MG store",
+      "name": "mg_pos",
+      "label": "MG store (till)",
       "doc_types": ["POS"],
       "outlets": ["FAKE-OUTLET-MG"]
     },
     {
-      "name": "jbm_store",
-      "label": "JBM store",
+      "name": "jbm_pos",
+      "label": "JBM store (till)",
       "match": "none"
     },
     {
@@ -49,7 +49,7 @@
     }
   ],
   "double_count_guard": {
-    "views": ["mg_store"],
+    "views": ["mg_pos"],
     "primary_doc_type": "POS",
     "secondary_doc_types": ["CS", "IV"]
   },
@@ -77,7 +77,7 @@
     "posted_status_values": ["Posted"],
     "amount_basis": null
   },
-  "weekly_report_views": ["mg_store", "shopify", "marketplace"],
+  "weekly_report_views": ["mg_pos", "shopify", "marketplace"],
   "sales_feed": {"priority_locations": ["FAKE-LOC-MKT"]},
   "top_n": 10
 }

@@ -221,6 +221,11 @@ class AllocationTest(TempDirCase):
             self.assertAlmostEqual(sum(i["cost"] for i in items), fig["cost"], places=2)
             self.assertAlmostEqual(sum(i["fees"] for i in items) + un["fees"], fig["fees"], places=2)
 
+    def test_every_margin_row_carries_its_channel(self):
+        # Later views (Shopify, MG, JBM, mixes) are filters on this field, not rebuilds.
+        for rows in (self.oct["items"], self.oct["brands"], self.oct["orders"]):
+            self.assertEqual({r["channel"] for r in rows}, {"marketplace"})
+
     def test_brands_come_from_the_description_prefix(self):
         brands = {(b["platform"], b["brand"]) for b in self.oct["brands"]}
         self.assertIn(("Shopee", "ZZ"), brands)
@@ -385,7 +390,7 @@ class HardErrorTest(TempDirCase):
 
     def test_view_with_no_source_cannot_carry_a_filter(self):
         def bad(raw):
-            next(v for v in raw["views"] if v["name"] == "jbm_store")["locations"] = ["FAKE-LOC-JBM"]
+            next(v for v in raw["views"] if v["name"] == "jbm_pos")["locations"] = ["FAKE-LOC-JBM"]
         self.assert_fails(self.build(settings=self.settings_with(bad)), "settings")
 
     def test_unknown_settings_key_stops(self):
@@ -517,13 +522,13 @@ class SalesFilesTest(TempDirCase):
     def test_weekly_store_figures(self):
         week = self.run_.feed["stores"]["weeks"][0]
         self.assertEqual((week["week_start"], week["week_end"]), ("2026-11-23", "2026-11-29"))
-        mg = week["views"]["mg_store"]
+        mg = week["views"]["mg_pos"]
         # 90 + 18 + 70 - 9 (return); two sale receipts (108 and 70), one return receipt.
         self.assertEqual((mg["sales"], mg["documents"], mg["returns_documents"], mg["units"], mg["average_basket"]),
                          (169.0, 2, 1, 3.0, 89.0))
-        self.assertNotIn("jbm_store", week["views"], "a store with no known source is left out")
+        self.assertNotIn("jbm_pos", week["views"], "a store with no known source is left out")
         self.assertEqual(week["views"]["shopify"]["sales"], 95.0)
-        self.assertEqual(self.run_.feed["stores"]["weeks"][1]["views"]["mg_store"]["sales"], 90.0)
+        self.assertEqual(self.run_.feed["stores"]["weeks"][1]["views"]["mg_pos"]["sales"], 90.0)
 
     def test_weekly_workbook_has_no_cost(self):
         name = self.run_.feed["stores"]["weekly_file"]
@@ -532,7 +537,7 @@ class SalesFilesTest(TempDirCase):
         texts = " ".join(str(v) for v in cells.values()).lower()
         self.assertNotIn("cost", texts.replace("no cost", ""))
         rows = sheet_rows(cells, width=10)
-        mg = next(r for r in rows if r[0] == "MG store")
+        mg = next(r for r in rows if r[0] == "MG store (till)")
         self.assertEqual(mg[1:8], [169.0, 2.0, 1.0, 3.0, 89.0, 90.0, ((169 - 90) / 90)])
         self.assertEqual(mg[8:], ["n/a", "n/a"], "no data a year back")
 
@@ -548,7 +553,7 @@ class SalesFilesTest(TempDirCase):
         self.assertEqual(rows[0]["location"], "FAKE-LOC-MKT")
         views = {r["doc_no"]: r["view"] for r in rows}
         self.assertEqual((views["POS-0001"], views["IV-2611-0201"], views["IV-2611-0301"], views["IV-2611-0401"]),
-                         ("mg_store", "other", "shopify", "other"))
+                         ("mg_pos", "other", "shopify", "other"))
         with open(self.sales / "marketplace_deductions_2026-10.csv", newline="", encoding="utf-8") as fh:
             ded = list(csv.DictReader(fh))
         self.assertEqual({r["kind"] for r in ded}, {"discount", "fee"})
@@ -556,10 +561,10 @@ class SalesFilesTest(TempDirCase):
 
     def test_store_view_by_location_once_its_source_is_known(self):
         def set_jbm(raw):
-            jbm = next(v for v in raw["views"] if v["name"] == "jbm_store")
+            jbm = next(v for v in raw["views"] if v["name"] == "jbm_pos")
             jbm.pop("match")
             jbm.update(doc_types=["IV", "CN"], locations=["FAKE-LOC-JBM"])
-            raw["weekly_report_views"].insert(1, "jbm_store")
+            raw["weekly_report_views"].insert(1, "jbm_pos")
         tmp = tempfile.mkdtemp(prefix="sales_margin_jbm_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         raw = json.loads(SETTINGS.read_text(encoding="utf-8"))
@@ -568,9 +573,9 @@ class SalesFilesTest(TempDirCase):
         path.write_text(json.dumps(raw), encoding="utf-8")
         run = BuildRun(tmp, settings=path)
         self.assertEqual(run.proc.returncode, 0, run.proc.stdout)
-        self.assertEqual(run.feed["stores"]["weeks"][0]["views"]["jbm_store"]["sales"], 70.0)
+        self.assertEqual(run.feed["stores"]["weeks"][0]["views"]["jbm_pos"]["sales"], 70.0)
         cells = read_xlsx(run.out / "sales" / run.feed["stores"]["weekly_file"])["Summary"]
-        self.assertIn("JBM store", cells.values())
+        self.assertIn("JBM store (till)", cells.values())
 
     def test_location_overlay_view(self):
         view = self.run_.feed["location_views"][0]

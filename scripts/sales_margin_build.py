@@ -113,6 +113,7 @@ class SalesMarginBuild:
         self.channel, self.members = model.assign_views(self.lines, s)
         self.kinds = {l.seq: model.classify(l, s) for l in self.lines}
         market_view = next(v for v in s.views if v.allocate)
+        self.market_channel = market_view.name
         market_lines = self.members.get(market_view.name, [])
         self.docs = model.build_documents(market_lines, s)
         for doc in self.docs.values():
@@ -325,7 +326,8 @@ class SalesMarginBuild:
                 (brands, (r.doc.platform, brand), {"brand": brand}),
             ):
                 agg = bucket.setdefault(key, {
-                    "platform": r.doc.platform, **extra, "units": model.ZERO, "orders": set(),
+                    "channel": self.market_channel, "platform": r.doc.platform, **extra,
+                    "units": model.ZERO, "orders": set(),
                     "gross": model.ZERO, "discount": model.ZERO, "cost": model.ZERO, "fees": model.ZERO,
                     "late_fees": model.ZERO, "giveaway_lines": 0,
                 })
@@ -367,7 +369,8 @@ class SalesMarginBuild:
             if d.month != month:
                 continue
             o = orders.setdefault(d.order_id, {
-                "order_id": d.order_id, "mp_order_id": d.mp_order_id, "platform": d.platform, "documents": []})
+                "channel": self.market_channel, "order_id": d.order_id, "mp_order_id": d.mp_order_id,
+                "platform": d.platform, "documents": []})
             note = None
             if d.doc_no in targets:
                 note = "deductions shared over " + ", ".join(targets[d.doc_no])

@@ -67,13 +67,15 @@ Example: `config/sales_margin.example.json` (fake codes). The real file lives wi
 
 | Setting | What the proof found | Setting now |
 | --- | --- | --- |
-| `views[mg_store]` | MG sales are the till (POS) receipts of the MG till outlet, proven against the stock ledger every month from August to November 2026. Outlet and stock location come from the till terminal record; the receipt's ex-GST total is the sales figure (its inc-GST total is not used) | `doc_types: ["POS"]`, `outlets: [<MG outlet>]` |
+| `views[mg_pos]` | MG sales are the till (POS) receipts of the MG till outlet, proven against the stock ledger every month from August to November 2026. Outlet and stock location come from the till terminal record; the receipt's ex-GST total is the sales figure (its inc-GST total is not used) | `doc_types: ["POS"]`, `outlets: [<MG outlet>]` |
 | `views[shopify]` | Shopify orders are invoices to the online-shop customer account | `debtor_codes: [<Shopify account>]` |
-| `views[jbm_store]` | **Not found.** The JBM till syncs a handful of receipts a month, far below a retail till; where JBM sales are recorded is with the owner | `match: "none"`: the view takes no lines and is left out of `weekly_report_views`. When the source is known, give it a filter and add it back (settings change plus a test) |
+| `views[jbm_pos]` | **Not found.** The JBM till syncs a handful of receipts a month, far below a retail till; where JBM sales are recorded is with the owner | `match: "none"`: the view takes no lines and is left out of `weekly_report_views`. When the source is known, give it a filter and add it back (settings change plus a test) |
 | `double_count_guard` | No cash sale documents exist; no invoice points back to a till receipt | Kept as a guard. The extract leaves `source_ref` blank until a link field is proven |
 | `pending_orders` | Unicart+ keeps only run-level error text, not a per-order status | Not used: the job passes no `--pending-orders`, so each Lazada month turns Final by the re-save window (day 5 of the month after next) with the no-fee and stability checks. The option stays for a later per-order source |
 
 Till receipts that match no store view (for example the JBM till) land in the rest view (`other`).
+
+**Channels.** Every line carries its channel (the view name: `marketplace`, `shopify`, `mg_pos`, `jbm_pos`, `other`) in the sales files, and every item, brand and order row of the feed carries `channel`, so a dashboard page for one channel or a mix of channels is a filter on that field. Today only the marketplace channel has vouchers and fees shared over its items (`allocate: true`, exactly one view); sharing fees on another channel (for example Shopify) is a later change to the settings rules. The owner reports JBM sales are till receipts at HQ; once that is proven, `jbm_pos` becomes `doc_types: ["POS"]` with that outlet or location.
 
 ## Allocation
 
@@ -139,8 +141,8 @@ Under `--out-dir`:
   - `fee_items[]`, `discount_items[]`: `name`, `by_platform`, `total`;
   - `held_orders.<platform>` (settlement platforms): `stored`, `count`, `value`, `value_basis`, `orders[]`, `text`;
   - `unallocated.<platform>`: `discounts`, `fees`, `documents`;
-  - `items[]` and `brands[]` (the month the product was sold, after allocation): `platform`, `item_code`/`brand`, `units`, `orders`, `gross`, `discount`, `net_sale`, `cost`, `net_profit`, `net_margin`, `fees`, `late_fees`, `profit_after_fees`, `margin_after_fees`, `giveaway_lines`;
-  - `orders[]`: `order_id`, `mp_order_id`, `platform`, `documents[]` with `products` as `[item_code, description, qty, gross, cost, discount_share, fee_share, late_fee_share]`, `discounts`, `fees` (`[name, amount]`) and `note`;
+  - `items[]` and `brands[]` (the month the product was sold, after allocation): `channel` (the view name), `platform`, `item_code`/`brand`, `units`, `orders`, `gross`, `discount`, `net_sale`, `cost`, `net_profit`, `net_margin`, `fees`, `late_fees`, `profit_after_fees`, `margin_after_fees`, `giveaway_lines`;
+  - `orders[]`: `channel`, `order_id`, `mp_order_id`, `platform`, `documents[]` with `products` as `[item_code, description, qty, gross, cost, discount_share, fee_share, late_fee_share]`, `discounts`, `fees` (`[name, amount]`) and `note`;
   - `issues`: `no_fee_orders`, `unallocated`, `giveaways`, `mixed_sign`, `late_deductions`;
   - `workbooks`: the two file names in `finance/<YYYY-MM>/`.
 - `stores`: `views`, `weeks[]` (up to 8 complete weeks, newest first) and `months[]`, each with per-view `sales`, `documents`, `returns_documents`, `units`, `average_basket`, `top_items`, `top_brands`; `weekly_file`.
