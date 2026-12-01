@@ -165,11 +165,14 @@ def _watermark(conn: sqlite3.Connection, name: str) -> str | None:
     return row[0] if row else None
 
 
-def ledger_facts(conn: sqlite3.Connection, config: sync.SyncConfig, gids: list[str], now: datetime) -> LedgerFacts:
+def ledger_facts(conn: sqlite3.Connection, config: sync.SyncConfig, gids: list[str], now: datetime, *, root: Path) -> LedgerFacts:
     since = _watermark(conn, "shopify_updated_at") or dl.ts(config.shopify_cutover_utc)
     known = set()
+    # #268 PR-B: a relinked customer is known, a voided one is not (the sync's
+    # own reader; with no void sidecar it is the links table as it is).
+    linked = {row[0] for row in sync.read_effective_links(conn, root)}
     for gid in gids:
-        if conn.execute("SELECT 1 FROM links WHERE customer_gid = ? UNION ALL SELECT 1 FROM shopify_pending WHERE customer_gid = ?", (gid, gid)).fetchone():
+        if gid in linked or conn.execute("SELECT 1 FROM shopify_pending WHERE customer_gid = ?", (gid,)).fetchone():
             known.add(gid)
     last = conn.execute("SELECT started_at, finished_at FROM runs ORDER BY started_at DESC LIMIT 1").fetchone()
 
@@ -362,7 +365,7 @@ def run_probe(config: sync.SyncConfig, root: Path, *, environ: Mapping[str, str]
             )
             client.verify_session(store_gid=config.shopify.store_gid)
             sign_ups, complete = client.sign_ups(search_text(since), PROBE_MAX_PAGES)
-            facts = ledger_facts(conn, config, [s.gid for s in sign_ups], now)
+            facts = ledger_facts(conn, config, [s.gid for s in sign_ups], now, root=Path(root))
         finally:
             conn.close()
         counts = {"sign_ups_seen": len(sign_ups), "new_sign_ups": sum(1 for s in sign_ups if sync.REGISTRATION_TAG in s.tags and s.gid not in facts.known),
