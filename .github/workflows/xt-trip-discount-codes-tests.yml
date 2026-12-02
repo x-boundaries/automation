@@ -9,6 +9,10 @@ on:
       - "n8n-workflows/xt_trip_discount_codes.workflow.json"
       - "tests/test_xt_trip_discount_codes_workflow.py"
       - "docs/xt_trip_discount_codes.md"
+      # XT Till Status - Error Email (#355 S1): its export and test, and the VM tool whose event it checks.
+      - "n8n-workflows/xt_till_status_alert.workflow.json"
+      - "tests/test_xt_till_status_alert_workflow.py"
+      - "directlocal/xb_xt_till_status.py"
       - "n8n-workflows/ops_alert_email.workflow.json"
       - "n8n-workflows/xb_daily_health.workflow.json"
       - "n8n-workflows/README.md"
@@ -50,6 +54,9 @@ jobs:
       - name: Run XT trip discount codes offline contracts (Node executes the committed Code nodes)
         shell: bash
         run: python -m unittest tests.test_xt_trip_discount_codes_workflow -v
+      - name: Run XT till status error email offline contracts (#355 S1)
+        shell: bash
+        run: python -m unittest tests.test_xt_till_status_alert_workflow -v
       - name: Run the intake sheet script tests (fake sheet, overlapping onEdit runs)
         shell: bash
         run: node --test apps-script/xt_intake_sheet/tests/

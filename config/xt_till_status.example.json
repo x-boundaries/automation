@@ -1,0 +1,64 @@
+{
+  "schema": "xb.directlocal.xt_till_status.config.v1",
+  "state_root": "C:\\XB\\xb355-xt-till-status-test",
+  "autocount_book": "AED_TESTINGAPI",
+  "member_sync_state_root": "C:\\XB\\xb155-member-sync-test",
+  "member_core_state_root": "C:\\XB\\xb268-member-benefits-test",
+  "shopify": {
+    "store_gid": "gid://shopify/Shop/1",
+    "shop_domain": "fake-store.synthetic.invalid",
+    "api_version": "2026-10",
+    "auth": {
+      "method": "client_credentials",
+      "client_id_env": "XB_SHOPIFY_XT_TILL_CLIENT_ID",
+      "client_secret_env": "XB_SHOPIFY_XT_TILL_CLIENT_SECRET"
+    }
+  },
+  "sql": {
+    "server": "EXAMPLE-SQL-HOST\\EXAMPLE",
+    "odbc_driver": "ODBC Driver 17 for SQL Server",
+    "expected_database": "AED_EXAMPLE_BOOK",
+    "allowed_databases": [
+      "AED_EXAMPLE_BOOK"
+    ],
+    "encrypt": false,
+    "trust_server_certificate": false,
+    "auth_mode": "sql_login",
+    "sql_login": "example_readonly_login",
+    "credential_target": "XB-EXAMPLE-SQL-READONLY",
+    "allow_privileged_identity": false,
+    "lock_timeout_ms": 5000,
+    "query_timeout_seconds": 60,
+    "max_attempts": 3,
+    "retry_backoff_seconds": 2,
+    "remark_column": null
+  },
+  "outlets": [
+    "OUT01",
+    "OUT02"
+  ],
+  "xt_member_type": "TREKKERS",
+  "xt_member_type_max_length": 10,
+  "shopify_customer_tag": "trekkers-trip",
+  "shopify_write_enabled": false,
+  "ac2_write_enabled": false,
+  "create_enabled": false,
+  "tag_write_enabled": false,
+  "member_rates": [
+    15
+  ],
+  "max_code_writes_per_run": 20,
+  "code_lookback_days": 460,
+  "sync_stale_minutes": 240,
+  "shopify_max_code_pages": 20,
+  "http_timeout_seconds": 30,
+  "alert": {
+    "webhook_enabled": false,
+    "webhook_url": null,
+    "auth_header_name": "X-XB-Alert-Token",
+    "secret_env_var": null,
+    "secret_credential_target": null,
+    "timeout_seconds": 10,
+    "repeat_hours": 24
+  }
+}

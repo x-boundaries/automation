@@ -38,6 +38,7 @@ VM_INSTALLERS = (
     "install_member_benefits_task.ps1",
     "install_member_tags_task.ps1",
     "install_member_removals_task.ps1",
+    "install_xt_till_status_task.ps1",
 )
 
 POWERSHELL = shutil.which("powershell")
