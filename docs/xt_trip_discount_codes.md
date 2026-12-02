@@ -14,6 +14,8 @@ Owner rules (24 Nov 2026; account rule 1 Dec 2026): a code is locked only to the
 - A traveller without an x-boundaries.com account gets one, made from the sheet's email and guest name (no phone, no address, not subscribed to marketing emails, no invite email), tagged `xt-traveller`, and the code is locked to it the same morning. The row's Message says "Account created ...": the traveller signs in on x-boundaries.com with that email and a one-time code, no password. At most 30 accounts a morning.
 - To stop it, ask Claude to switch it off. Codes already made stay valid; nothing else depends on it.
 
+**In-store uses:** Shopify counts only online orders. The separate VM tool [XT till status](xt_till_status.md) (slice S1, built, off) counts the uses at the shop tills from AutoCount receipts and lowers the code's `usageLimit` to 3 minus the in-store uses, closing the code at 3 uses in total. This workflow does not depend on it.
+
 ## What a code is
 
 | Setting | Value |
