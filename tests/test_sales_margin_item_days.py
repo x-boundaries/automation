@@ -1,0 +1,295 @@
+"""Offline tests for the per-item, per-day finance file `finance/sales_item_days.json.gz` (#246 S3b-1).
+
+Fake data only: tests/fixtures/sales_margin_lines.fake.fixture and config/sales_margin.example.json.
+Expected figures were worked out by hand from the fixture (money in integer cents). The tie-out
+tests compare the file with the feed the same run wrote, which is built by separate code.
+"""
+
+import csv
+import gzip
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from collections import defaultdict
+from datetime import date, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tests"))
+
+from test_sales_margin_build import LINES, BuildRun, TempDirCase  # noqa: E402
+
+NAME = "sales_item_days.json.gz"
+CHANNELS = ["marketplace", "shopify", "mg_pos", "jbm_pos", "other"]
+
+
+def load(run):
+    raw = (run.out / "finance" / NAME).read_bytes()
+    return raw, json.loads(gzip.decompress(raw).decode("utf-8"))
+
+
+def rows_as_dicts(data):
+    fields = data["row_fields"]
+    items = [dict(zip(data["item_fields"], i)) for i in data["items"]]
+    start = date.fromisoformat(data["data_from"])
+    out = []
+    for raw in data["rows"]:
+        r = dict(zip(fields, raw))
+        r["date"] = (start + timedelta(days=r["day"])).isoformat()
+        r["channel_name"] = data["channels"][r["channel"]]["name"]
+        r["code"] = items[r["item"]]["code"]
+        out.append(r)
+    return out
+
+
+def find(rows, day, channel, code):
+    hits = [r for r in rows if (r["date"], r["channel_name"], r["code"]) == (day, channel, code)]
+    if len(hits) != 1:
+        raise AssertionError(f"{len(hits)} rows for {day} {channel} {code}")
+    return hits[0]
+
+
+def pick(r, *keys):
+    return tuple(r[k] for k in keys)
+
+
+def cents(value):
+    return round(value * 100)
+
+
+class ItemDaysFixtureTest(TempDirCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.mkdtemp(prefix="sales_item_days_")
+        cls.run_ = BuildRun(cls._tmp)
+        cls.raw, cls.data = load(cls.run_)
+        cls.rows = rows_as_dicts(cls.data)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def test_t1_file_is_written_to_finance_only(self):
+        self.assertEqual(self.run_.proc.returncode, 0, self.run_.proc.stdout + self.run_.proc.stderr)
+        self.assertTrue((self.run_.out / "finance" / NAME).is_file())
+        self.assertFalse(any(p.name == NAME for p in (self.run_.out / "sales").rglob("*")))
+        for path in (self.run_.out / "sales").glob("*.csv"):
+            self.assertNotIn("cost", path.read_text(encoding="utf-8").splitlines()[0], path.name)
+
+    def test_header_channels_items_and_month_status(self):
+        d = self.data
+        self.assertEqual((d["schema"], d["version"]), ("xb.ac2.sales_item_days", 1))
+        self.assertEqual((d["data_from"], d["data_to"], d["as_of_local"]), ("2026-10-01", "2026-12-01", "2026-12-01T09:00:00"))
+        self.assertEqual(d["built_at"], d["as_of_local"], "no wall-clock time: same input, same bytes")
+        self.assertIn("Ex-GST", d["basis"])
+        self.assertEqual([c["name"] for c in d["channels"]], CHANNELS)
+        self.assertEqual(d["channels"][2]["label"], "MG store (till)")
+        self.assertEqual(d["item_fields"], ["code", "description", "category", "brand", "group"])
+        self.assertEqual(d["row_fields"], ["day", "channel", "item", "units", "gross", "discount", "net_sale", "cost",
+                                           "fees", "giveaway_units", "returned_units", "returned_sales"])
+        self.assertEqual(d["unallocated_fields"], ["month", "channel", "discounts", "fees"])
+        self.assertEqual(d["items"], [
+            ["ZP001", "ZZ_000001_Test Jacket", "JACKETS", "ZZ", "FAKE-STOCK"],
+            ["ZP002", "ZZ_000002_Test Socks", "SOCKS", "ZZ", "FAKE-STOCK"],
+            ["ZP003", "YY_000003_Test Shorts", "SHORTS", "YY", "FAKE-STOCK"],
+            ["ZP004", "ZZ_000004_Test Cap", "HEADWEAR", "ZZ", "FAKE-STOCK"],
+        ])
+        feed_status = {m["month"]: {p: (s["state"], s["reason"]) for p, s in m["status"].items()}
+                       for m in self.run_.feed["months"]}
+        got = {m["month"]: {p: (s["state"], s["reason"]) for p, s in m["status"].items()} for m in d["months"]}
+        self.assertEqual(got, feed_status)
+        self.assertEqual([m["month"] for m in d["months"]], ["2026-10", "2026-11"])
+
+    def test_three_item_order_row_values_in_cents(self):
+        keys = ("day", "units", "gross", "discount", "net_sale", "cost", "fees", "returned_units", "returned_sales")
+        # IV-2610-0001: -50.00 vouchers and -20.01 fees shared 100/20/80 (see the allocation tests).
+        self.assertEqual(pick(find(self.rows, "2026-10-01", "marketplace", "ZP001"), *keys),
+                         (0, 1, 10000, -2500, 7500, 4000, -1001, 0, 0))
+        self.assertEqual(pick(find(self.rows, "2026-10-01", "marketplace", "ZP002"), *keys),
+                         (0, 2, 2000, -500, 1500, 500, -200, 0, 0))
+        self.assertEqual(pick(find(self.rows, "2026-10-01", "marketplace", "ZP003"), *keys),
+                         (0, 1, 8000, -2000, 6000, 3050, -800, 0, 0))
+
+    def test_t2_marketplace_months_tie_to_the_feed_to_the_cent(self):
+        # Every month x marketplace platform of the feed, summed over the platforms (the file has one
+        # marketplace channel): rows + unallocated = sales, discounts, cost and fees.
+        got = defaultdict(lambda: defaultdict(int))
+        for r in self.rows:
+            if r["channel_name"] == "marketplace":
+                g = got[r["date"][:7]]
+                for k in ("net_sale", "discount", "cost", "fees"):
+                    g[k] += r[k]
+        for month, channel, discounts, fees in self.data["unallocated"]:
+            if self.data["channels"][channel]["name"] == "marketplace":
+                got[month]["net_sale"] += discounts
+                got[month]["discount"] += discounts
+                got[month]["fees"] += fees
+        for m in self.run_.feed["months"]:
+            want = {k: sum(cents(p[f]) for p in m["platforms"].values())
+                    for k, f in (("net_sale", "sales"), ("discount", "discounts"), ("cost", "cost"), ("fees", "fees"))}
+            self.assertEqual(dict(got[m["month"]]), want, m["month"])
+        self.assertIn(["2026-10", 0, 0, -150], self.data["unallocated"], "IV-2610-0106 fee on no invoice")
+
+    def test_t2_store_views_tie_to_the_feed_store_months(self):
+        for m in self.run_.feed["stores"]["months"]:
+            for view, figures in m["views"].items():
+                index = CHANNELS.index(view)
+                total = sum(r["net_sale"] for r in self.rows if r["channel"] == index and r["date"][:7] == m["month"])
+                total += sum(u[2] for u in self.data["unallocated"] if u[0] == m["month"] and u[1] == index)
+                self.assertEqual(total, cents(figures["sales"]), (m["month"], view))
+
+    def test_late_fee_only_document_lands_on_its_own_day(self):
+        # IV-2610-0105 (25 Oct, fee only) is shared over IV-2610-0104 (5 Oct): the fee sits on the
+        # day it was charged, so every month ties to the feed even when the late fee is next month.
+        late = find(self.rows, "2026-10-25", "marketplace", "ZP001")
+        self.assertEqual(pick(late, "units", "gross", "net_sale", "cost", "fees"), (0, 0, 0, 0, -300))
+        sale = find(self.rows, "2026-10-05", "marketplace", "ZP001")
+        self.assertEqual(pick(sale, "units", "gross", "cost", "fees"), (1, 10000, 4000, -800))
+
+    def test_t3_fee_and_discount_lines_are_never_rows(self):
+        codes = {i[0] for i in self.data["items"]}
+        self.assertFalse(codes & {"ZF001", "ZF002", "ZF003", "ZF004", "ZF005", "ZV001", "ZV002"})
+        # The fees sit inside the product rows instead: all marketplace fees of the fixture
+        # (October -40.31, November -10.00).
+        self.assertEqual(sum(r["fees"] for r in self.rows) + sum(u[3] for u in self.data["unallocated"]), -5031)
+
+    def test_t4_t9_credit_note_and_till_return(self):
+        keys = ("units", "gross", "discount", "net_sale", "cost", "fees", "returned_units", "returned_sales")
+        # CN-2610-0101 (20 Oct): the 120.00 jacket back, with its voucher and fees reversed.
+        self.assertEqual(pick(find(self.rows, "2026-10-20", "marketplace", "ZP001"), *keys),
+                         (-1, -12000, 1200, -10800, -4800, 1200, 1, 10800))
+        # POS-0003 (25 Nov): a till return of socks.
+        self.assertEqual(pick(find(self.rows, "2026-11-25", "mg_pos", "ZP002"), *keys),
+                         (-1, -900, 0, -900, -250, 0, 1, 900))
+        # IV-2610-0002 and CN-2610-0001 on 2 Oct: sold and returned the same day -> net 0, one return.
+        self.assertEqual(pick(find(self.rows, "2026-10-02", "marketplace", "ZP001"), *keys),
+                         (0, 0, 0, 0, 0, 0, 1, 5000))
+
+    def test_giveaway_units_and_other_channels(self):
+        cap = find(self.rows, "2026-10-10", "marketplace", "ZP004")
+        self.assertEqual(pick(cap, "units", "gross", "cost", "giveaway_units"), (1, 0, 300, 1))
+        self.assertEqual(pick(find(self.rows, "2026-11-26", "shopify", "ZP001"), "units", "net_sale", "cost", "fees"),
+                         (1, 9500, 4000, 0))
+        self.assertEqual(pick(find(self.rows, "2026-11-24", "other", "ZP003"), "units", "net_sale"), (1, 7000))
+        self.assertEqual(pick(find(self.rows, "2026-11-10", "other", "ZP001"), "units", "net_sale"), (1, 6000))
+
+    def test_t5_one_row_per_day_channel_item(self):
+        keys = [(r["day"], r["channel"], r["item"]) for r in self.rows]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertEqual(keys, sorted(keys))
+        # The MG till sold jackets on two days: two rows.
+        self.assertEqual(sorted(r["date"] for r in self.rows if (r["channel_name"], r["code"]) == ("mg_pos", "ZP001")),
+                         ["2026-11-18", "2026-11-23"])
+
+    def test_t7_no_document_order_or_customer_field(self):
+        text = gzip.decompress(self.raw).decode("utf-8")
+        keys = set()
+
+        def walk(node):
+            if isinstance(node, dict):
+                keys.update(node)
+                for v in node.values():
+                    walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+        walk(self.data)
+        names = keys | set(self.data["row_fields"]) | set(self.data["item_fields"]) | set(self.data["unallocated_fields"])
+        for banned in ("doc_no", "doc_type", "order_id", "mp_order_id", "debtor_code", "company_name", "customer",
+                       "location", "outlet"):
+            self.assertNotIn(banned, names)
+        with open(LINES, newline="", encoding="utf-8") as fh:
+            for row in csv.DictReader(fh):
+                for col in ("doc_no", "mp_order_id", "debtor_code", "company_name"):
+                    # A platform name (Shopee, Lazada) is not customer data: the month status names it.
+                    if row[col] and row[col] not in ("Shopee", "Lazada"):
+                        self.assertNotIn(row[col], text, col)
+                if row["order_id"]:
+                    self.assertNotIn(f'"{row["order_id"]}"', text)
+
+    def test_t8_same_input_gives_the_same_bytes(self):
+        other = BuildRun(Path(self.tmp) / "again")
+        self.assertEqual(other.proc.returncode, 0, other.proc.stdout)
+        self.assertEqual((other.out / "finance" / NAME).read_bytes(), self.raw)
+        self.assertEqual(self.raw[4:8], b"\x00\x00\x00\x00", "gzip header time is fixed")
+
+
+class ItemDaysVariantTest(TempDirCase):
+    def built(self, rows, header=None):
+        fields, base = self.fixture_rows()
+        run = self.ok(lines=[self.write_lines("lines.csv", header or fields, rows)])
+        return run, rows_as_dicts(load(run)[1]), load(run)[1]
+
+    def test_t5_same_item_twice_on_one_day_is_one_row(self):
+        header, rows = self.fixture_rows()
+        till = next(r for r in rows if r["doc_no"] == "POS-0001" and r["item_code"] == "ZP001")
+        rows.append(dict(till, doc_no="POS-0005", subtotal="85.00"))
+        _, item_rows, _ = self.built(rows)
+        self.assertEqual(pick(find(item_rows, "2026-11-23", "mg_pos", "ZP001"), "units", "gross", "cost"),
+                         (2, 17500, 8000))
+
+    def test_t3_adjustment_lines_are_shared_not_rows(self):
+        header, rows = self.fixture_rows()
+        shopify = next(r for r in rows if r["doc_no"] == "IV-2611-0301")
+        wholesale = next(r for r in rows if r["doc_no"] == "IV-2611-0401")
+        rows += [
+            dict(shopify, item_code="ZA003", item_description="Adjustment", item_group="FAKE-FEE-GROUP", qty="1",
+                 subtotal="-12.00", cost="0", item_category="", item_brand=""),
+            dict(wholesale, item_code="NO-ITEM-CODE", item_description="Line without an item code", item_group="",
+                 qty="0", subtotal="-24.00", cost="0", item_category="", item_brand=""),
+            # A wholesale credit with discounts only: nothing to share over -> unallocated.
+            dict(wholesale, doc_no="IV-2611-0402", item_code="NO-ITEM-CODE", item_description="Credit", item_group="",
+                 qty="0", subtotal="-5.00", cost="0", item_category="", item_brand=""),
+        ]
+        run, item_rows, data = self.built(rows)
+        self.assertFalse({"ZA003", "NO-ITEM-CODE"} & {i[0] for i in data["items"]})
+        self.assertEqual(pick(find(item_rows, "2026-11-26", "shopify", "ZP001"), "gross", "discount", "net_sale"),
+                         (9500, -1200, 8300))
+        self.assertEqual(pick(find(item_rows, "2026-11-10", "other", "ZP001"), "gross", "discount", "net_sale"),
+                         (6000, -2400, 3600))
+        self.assertIn(["2026-11", CHANNELS.index("other"), -500, 0], data["unallocated"])
+
+    def test_late_fee_in_the_next_month_ties_both_months(self):
+        header, rows = self.fixture_rows()
+        fee = next(r for r in rows if r["doc_no"] == "IV-2610-0103" and r["item_code"] == "ZF001")
+        rows.append(dict(fee, doc_no="IV-2611-0102", doc_date="2026-11-05", subtotal="-2.00",
+                         last_modified="2026-11-05T10:00:00"))
+        run, item_rows, data = self.built(rows)
+        self.assertEqual(pick(find(item_rows, "2026-11-05", "marketplace", "ZP003"), "units", "fees"), (0, -200))
+        for m in run.feed["months"]:
+            fees = sum(r["fees"] for r in item_rows if r["channel_name"] == "marketplace" and r["date"][:7] == m["month"])
+            fees += sum(u[3] for u in data["unallocated"] if u[0] == m["month"] and u[1] == 0)
+            self.assertEqual(fees, sum(cents(p["fees"]) for p in m["platforms"].values()), m["month"])
+
+    def test_part_cent_costs_round_so_the_month_still_ties(self):
+        header, rows = self.fixture_rows()
+        for r in rows:
+            if r["doc_no"] == "IV-2610-0001" and r["item_code"] in ("ZP001", "ZP002", "ZP003"):
+                r["cost"] = {"ZP001": "40.0049", "ZP002": "5.0049", "ZP003": "30.5049"}[r["item_code"]]
+        run, item_rows, _ = self.built(rows)
+        oct_cost = sum(r["cost"] for r in item_rows if r["channel_name"] == "marketplace" and r["date"][:7] == "2026-10")
+        want = sum(cents(p["cost"]) for p in run.month("2026-10")["platforms"].values())
+        self.assertEqual(oct_cost, want)
+
+    def test_t6_older_line_files_without_category_and_brand(self):
+        header, rows = self.fixture_rows()
+        header = [h for h in header if h not in ("item_category", "item_brand")]
+        for r in rows:
+            r.pop("item_category")
+            r.pop("item_brand")
+        _, _, data = self.built(rows, header)
+        self.assertEqual({(i[2], i[3]) for i in data["items"]}, {("", "")})
+
+    def test_newest_category_wins_and_blank_does_not_hide_it(self):
+        header, rows = self.fixture_rows()
+        for r in rows:
+            if r["item_code"] == "ZP002" and r["doc_date"] >= "2026-11-01":
+                r["item_category"] = "" if r["doc_no"] == "POS-0003" else "SOCKS-NEW"
+        _, _, data = self.built(rows)
+        self.assertEqual(next(i for i in data["items"] if i[0] == "ZP002")[2], "SOCKS-NEW")
+
+
+if __name__ == "__main__":
+    unittest.main()

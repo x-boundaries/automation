@@ -28,8 +28,7 @@ LINE_COLUMNS = (
     "last_modified",
 )
 # Optional: the till receipt a cash sale or invoice came from (double-count guard), and the item
-# master's category and brand (written by the S2 extract for the top-sellers view; carried, not
-# used by the outputs yet).
+# master's category and brand (written by the S2 extract; read by the per-item, per-day file).
 OPTIONAL_LINE_COLUMNS = ("source_ref", "item_category", "item_brand")
 DOC_TYPES = ("IV", "CN", "POS", "CS", "DN")
 KINDS = ("product", "discount", "fee")
@@ -621,6 +620,9 @@ class ProductResult:
     fee_share: Decimal = ZERO
     late_fee_share: Decimal = ZERO  # part of fee_share that came from a later fee-only document
     flags: list = field(default_factory=list)
+    # (later document, discount share, fee share): the parts of discount_share / fee_share that
+    # came from a later document with no products, so a per-day view can date them on that document.
+    late_parts: list = field(default_factory=list)
 
     @property
     def gross(self):
@@ -697,14 +699,15 @@ def allocate(docs):
         if len(signs) > 1:
             issues.append({"kind": "mixed_sign", "doc": doc, "detail": "weights use absolute SubTotal"})
         weights = [abs(l.subtotal) for l in targets]
-        if discounts:
-            for line, share in zip(targets, split_cents(discounts, weights)):
-                results[line.seq].discount_share += share
-        if fees:
-            for line, share in zip(targets, split_cents(fees, weights)):
-                results[line.seq].fee_share += share
-                if late:
-                    results[line.seq].late_fee_share += share
+        d_shares = split_cents(discounts, weights) if discounts else [ZERO] * len(targets)
+        f_shares = split_cents(fees, weights) if fees else [ZERO] * len(targets)
+        for line, d_share, f_share in zip(targets, d_shares, f_shares):
+            result = results[line.seq]
+            result.discount_share += d_share
+            result.fee_share += f_share
+            if late:
+                result.late_fee_share += f_share
+                result.late_parts.append((doc, d_share, f_share))
     products = sorted(results.values(), key=lambda r: r.line.seq)
     return Allocation(products=products, unallocated=unallocated, issues=issues)
 
