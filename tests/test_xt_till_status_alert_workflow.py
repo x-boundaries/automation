@@ -30,7 +30,7 @@ CALL_NODE = "Send Alert Email"
 SYSTEM = "XT-TILL"
 RUN_ID = "0123456789abcdef0123456789abcdef"
 LINE_RE = re.compile(r"^[ -~]{0,300}$")
-OTHER_SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS", "XT-CODES")
+OTHER_SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES")
 
 # The event contract, written out literally (the order of the keys is part of it).
 SCHEMA = "xb.xt.till_status_alert.v1"

@@ -194,6 +194,19 @@ on:
       - "tests/fixtures/sales_margin_lines.fake.fixture"
       - "tests/test_sales_margin_build.py"
       - "docs/autocount2-automation/sales_margin_runbook.md"
+      # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite (`rest` shard)
+      # exercises tests/test_autocount_sales_extract.py (fake SQL source, the real builder, temp
+      # folders only; the installer's Windows PowerShell 5.1 -DryRun) and
+      # tests/test_ac2_sales_alert_workflow.py (the n8n export through the shared sender), so a pull
+      # request confined to the extract, its installer, example settings, runbook, workflow export or
+      # tests must still trigger this workflow. Exact entries, not globs.
+      - "scripts/autocount_sales_extract.py"
+      - "scripts/install_autocount_sales_extract_task.ps1"
+      - "config/autocount_sales_extract.example.json"
+      - "docs/autocount2-automation/sales_extract_runbook.md"
+      - "n8n-workflows/ac2_sales_alert.workflow.json"
+      - "tests/test_autocount_sales_extract.py"
+      - "tests/test_ac2_sales_alert_workflow.py"
   workflow_dispatch: {}
 
 jobs:

@@ -58,8 +58,8 @@ EXPECTED_EDGES = {
     ("Classify Send Error", 0, "Log Send Failed"),
     ("Log Send Failed", 0, "Return Send Failed"),
 }
-SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "XT-TILL")
-SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|XT-TILL) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
+SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL")
+SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 CANARY = "CANARY-NOTE-0001-XYZ"
 # 6 Nov 2026 14:30:00 SGT, a fixed clock for every Decide run.
@@ -305,11 +305,13 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertIn("`MEMBER-POS`", readme)
         self.assertIn("XT-CODES", notes)
         self.assertIn("`XT-CODES`", readme)
+        self.assertIn("AC2-SALES", notes)
+        self.assertIn("`AC2-SALES`", readme)
         self.assertIn("XT-TILL", notes)
         self.assertIn("`XT-TILL`", readme)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for column in LOG_COLUMNS + ["xb_alert_email_log", "folded_flood", "send_failed", "daily_health", "HEALTH",
-                                     "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "XT-TILL"]:
+                                     "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL"]:
             self.assertIn(column, doc)
 
 
@@ -741,10 +743,10 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR " + same_key)
 
     # ---- KIT-RETAG (#269): the kit re-tagger, an ordinary system ---- #
-    def test_validator_allows_exactly_the_nine_systems(self):
+    def test_validator_allows_exactly_the_ten_systems(self):
         code = self.nodes_code()
         self.assertIn("const SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', "
-                      "'MEMBER-POS', 'XT-CODES', 'XT-TILL'];", code)
+                      "'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL'];", code)
         for system in ("KIT-RETAG ", "kit-retag", "KIT_RETAG", "KIT-RETAGGER", "SHOPIFY"):
             (out,) = self.validate(request(system=system))
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
@@ -825,6 +827,28 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="XT-TILL", key="x", short="x", lines=["see XT-CODES"]),
                   request(system="XT-CODES", key="x", short="x", lines=["see XT-TILL"])]
+        for body, out in zip(bodies, self.validate(*bodies)):
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
+
+    def nodes_code(self):
+        workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+        return next(n for n in workflow["nodes"] if n["name"] == VALIDATE)["parameters"]["jsCode"]
+
+
+    # ---- AC2-SALES (#246 S2): the nightly AC2 sales extract, an ordinary system ---- #
+    def test_ac2_sales_error_alerts_pass_and_stay_separate(self):
+        for system in ("AC2-SALES ", "ac2-sales", "AC2_SALES", "AC2-SALE", "SALES"):
+            (out,) = self.validate(request(system=system))
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
+        alert = request(system="AC2-SALES", severity="ERROR", key="run_failed:source_error",
+                        short="run_failed:source_error", lines=["AC2 sales extract: ERROR"])
+        (out,) = self.validate(alert)
+        self.assertEqual(out, {"valid": True, **alert})
+        plan = self.decide([], {"valid": True, **alert})
+        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-SALES ERROR run_failed:source_error")
+        self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
+        bodies = [request(system="AC2-SALES", key="x", short="x", lines=["see AC2-ARAP"]),
+                  request(system="AC2-ARAP", key="x", short="x", lines=["see AC2-SALES"])]
         for body, out in zip(bodies, self.validate(*bodies)):
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
 
