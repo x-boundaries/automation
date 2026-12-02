@@ -1830,6 +1830,48 @@ class ConfigTests(Base):
         self.assertEqual(self.code(lambda: bm.BenefitsLedger(other)), "benefits_ledger_not_recognised")
 
 
+def make_voided_sync_ledger(root: Path, store: str, shop: str) -> Path:
+    """#268 PR-B: a sync ledger (made by the sync's own code) where customer 1
+    was an import create for sg(1), deleted and voided, and the member then
+    linked again to customer 3; customer 2 is an ordinary link."""
+
+    ledger = sync.SyncLedger(root, check_custody=False)
+    try:
+        ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=store, shop_domain=shop)
+        with ledger.tx() as conn:
+            ledger.add_link(conn, customer_gid(1), sg(1), "created_in_shopify", "bf2_created")
+            ledger.add_link(conn, customer_gid(2), sg(2), "matched", "test")
+        ledger.mark_readers_ready()
+        ledger.record_void(ledger.ref("c", customer_gid(1)), customer_gid(1))
+        with ledger.tx() as conn:
+            ledger.add_link(conn, customer_gid(3), sg(1), "matched", "phone_and_name_match")
+    finally:
+        ledger.close()
+    return root / sync.LINK_VOIDS_FILE
+
+
+class SyncLinkVoidTests(Base):
+    """#268 PR-B (design 5): the member core reads the sync's links through the sync's own reader:
+    a voided import link is out, the member's new link is in; one read-only connection; the
+    sidecar's bytes never change."""
+
+    def test_voided_out_relink_in(self):
+        sidecar = make_voided_sync_ledger(self.sync_root, STORE_GID, SHOP)
+        before = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        uris = []
+        real = sqlite3.connect
+
+        def spy(target, *args, **kwargs):
+            uris.append(str(target))
+            return real(target, *args, **kwargs)
+        with mock.patch.object(bm.sqlite3, "connect", spy):
+            links = bm.SyncLinks.load(self.sync_root, self.cfg())
+        self.assertEqual(links.by_gid, {customer_gid(2): sg(2), customer_gid(3): sg(1)})
+        self.assertEqual(links.by_key[sync.member_no_key(sg(1))], customer_gid(3))
+        self.assertEqual(len(uris), 1)
+        self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
+
+
 class SyncLedgerReadOnlyTests(Base):
     def make_sync_ledger(self, *, book="AED_TESTINGAPI", store=STORE_GID, shop=SHOP) -> Path:
         ledger = sync.SyncLedger(self.sync_root, check_custody=False)

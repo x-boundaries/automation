@@ -170,6 +170,13 @@ Agent UAT after X6 (Controller decides who): checkout tests on an existing staff
 - Its `WATCH.n8n_workflows` entry `{ id: 'REPLACE_WITH_XT_CODES_WORKFLOW_ID', label: 'XT trip codes', errors: false, bind_later: true }` is skipped until X7 binds it; from then on an inactive or missing workflow is a FAIL.
 - Details: `docs/daily_health_check.md`, "XT trip discount codes".
 
+## Intake sheet script
+
+The intake sheet has its own bound Apps Script (one simple `onEdit` trigger, no authorisation, no outside calls). It fills `Row no.` once when a guest name is entered and stamps `Participant no. on booking` once when the invoice is entered: the next number for that invoice, never reused. The workflow does not run it. Its source, apply and rollback steps are in [apps-script/xt_intake_sheet](../apps-script/xt_intake_sheet/README.md); a change to it is a live sheet change with its own owner OK.
+
+- **One run at a time (fix found 1 Dec 2026):** typing several cells of a new row within about a second starts overlapping runs, and the script live on 1 Dec could then stamp participant no. 2 on a brand-new invoice ("Added 1", then "Replaced 1 with 2"). The fixed script takes the sheet's document lock (up to 15 seconds) around every run, reads the row and the stored numbers inside it, and flushes before it lets the next run in. It never stamps a row that already has a number, except the one kept from before: a row without a `Discount code` whose invoice is changed gets a new number for its new invoice.
+- **Busy sheet:** a run that cannot get the lock writes no number. It leaves the note "Not filled yet: the sheet was busy ..." on a blank `Row no.` or participant no. cell it would have filled, or "Not updated yet: the invoice changed while the sheet was busy ..." on the participant no. of a codeless row whose invoice it changed. The next edit of any cell in that row fills or re-stamps it and removes the note. Meanwhile a `Ready` row with a blank participant no. is `CHECK_ROW` (never guessed); a row still holding an old invoice's number is `CHECK_ROW` only when that number duplicates one on the new invoice, so a noted row is edited again before `Ready` is ticked.
+
 ## Troubleshooting (Claude)
 
 - First look for any email or health WARN: run it by hand with `DRY_RUN` on (above) and read the plan and `problems`.
@@ -188,3 +195,5 @@ Agent UAT after X6 (Controller decides who): checkout tests on an existing staff
 ## Tests
 
 `tests/test_xt_trip_discount_codes_workflow.py` (run by `.github/workflows/xt-trip-discount-codes-tests.yml`) executes the committed Code nodes, IF expressions and the shared sender's own `Validate Alert Request` with Node against fake sheets and fake Shopify answers (`example.com` emails, fake invoice numbers). Nothing live is contacted.
+
+`apps-script/xt_intake_sheet/tests/` (run by the same CI job) runs the intake sheet script on a fake sheet with overlapping `onEdit` runs; see its README.
