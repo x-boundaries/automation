@@ -7,7 +7,7 @@ Line dataset (one CSV row per AutoCount document and item code, written by the V
 
     doc_type, doc_no, doc_date, order_id, mp_order_id, debtor_code, company_name,
     item_code, item_description, item_group, qty, subtotal, cost, location, outlet,
-    last_modified[, source_ref]
+    last_modified[, source_ref, item_category, item_brand]
 
 `subtotal` is the ex-GST local SubTotal and `cost` the stock cost, both already signed
 (credit notes and returns negative). See docs/autocount2-automation/sales_margin_runbook.md.
@@ -27,14 +27,17 @@ LINE_COLUMNS = (
     "item_code", "item_description", "item_group", "qty", "subtotal", "cost", "location", "outlet",
     "last_modified",
 )
-OPTIONAL_LINE_COLUMNS = ("source_ref",)
+# Optional: the till receipt a cash sale or invoice came from (double-count guard), and the item
+# master's category and brand (written by the S2 extract for the top-sellers view; carried, not
+# used by the outputs yet).
+OPTIONAL_LINE_COLUMNS = ("source_ref", "item_category", "item_brand")
 DOC_TYPES = ("IV", "CN", "POS", "CS", "DN")
 KINDS = ("product", "discount", "fee")
 CENT = Decimal("0.01")
 ZERO = Decimal("0")
 
 SETTINGS_KEYS = {
-    "notes", "platforms", "fee_item_codes", "fee_item_group", "discount_item_groups", "views",
+    "notes", "platforms", "fee_item_codes", "fee_item_group", "discount_item_groups", "discount_item_codes", "views",
     "double_count_guard", "final_rules", "pending_orders", "weekly_report_views", "sales_feed", "top_n",
 }
 VIEW_KEYS = {"name", "label", "group", "match", "doc_types", "debtor_codes", "locations", "outlets", "allocate"}
@@ -92,6 +95,7 @@ class Settings:
     fee_item_codes: frozenset
     fee_item_group: str
     discount_item_groups: frozenset
+    discount_item_codes: frozenset
     views: tuple
     double_count_guard: dict
     final_rules: dict  # platform name -> rule dict
@@ -142,6 +146,12 @@ def load_settings(raw):
     if not isinstance(fee_group, str):
         raise BuildError("settings", "fee_item_group must be a string")
     discount_groups = frozenset(_str_list(raw.get("discount_item_groups", []), "discount_item_groups"))
+    # Discount and adjustment item codes (for example a manual adjustment or a customer discount
+    # in the fee group, or the extract's NO-ITEM-CODE placeholder): shared over their document's
+    # products on every channel, never an item sale.
+    discount_codes = frozenset(_str_list(raw.get("discount_item_codes", []), "discount_item_codes"))
+    if discount_codes & fee_codes:
+        raise BuildError("settings", "discount_item_codes and fee_item_codes overlap")
 
     views = []
     for item in raw.get("views") or []:
@@ -248,6 +258,7 @@ def load_settings(raw):
         fee_item_codes=fee_codes,
         fee_item_group=fee_group,
         discount_item_groups=discount_groups,
+        discount_item_codes=discount_codes,
         views=tuple(views),
         double_count_guard=dict(guard),
         final_rules=final_rules,
@@ -283,6 +294,8 @@ class Line:
     outlet: str
     last_modified: object  # datetime or None
     source_ref: str = ""
+    item_category: str = ""
+    item_brand: str = ""
 
     @property
     def month(self):
@@ -370,6 +383,8 @@ def parse_lines(rows, header, source, start_seq=0):
             outlet=get("outlet"),
             last_modified=_datetime(get("last_modified"), "last_modified", where),
             source_ref=get("source_ref"),
+            item_category=get("item_category"),
+            item_brand=get("item_brand"),
         ))
     return lines
 
@@ -392,19 +407,46 @@ def merge_files(files):
 # Classification and views
 
 
-def classify(line, settings):
-    if line.item_code in settings.fee_item_codes:
-        if line.cost != 0:
-            raise BuildError("fee_with_cost", f"{line.doc_no}: fee item {line.item_code} carries a cost")
-        return "fee"
-    if settings.fee_item_group and line.item_group == settings.fee_item_group:
-        raise BuildError(
-            "unknown_fee_item",
-            f"{line.doc_no}: item {line.item_code} is in the fee item group but not in fee_item_codes",
-        )
-    if line.item_group in settings.discount_item_groups:
-        return "discount"
-    return "product"
+def classify_lines(lines, settings):
+    """Return ({seq: kind}, warnings). Kinds: fee, discount, product.
+
+    Listed fee codes are fees (they carry no cost). Listed discount codes and the discount item
+    groups are discounts on every channel. A fee-group item that is in neither list is a discount
+    or adjustment of its own document when that document has product lines to share it over, and
+    each such code is named in the warnings; with no product line on its document it stops the
+    run (`unknown_fee_item`): a new charge must be classified, never guessed.
+    """
+    kinds, unlisted = {}, defaultdict(set)
+    for line in lines:
+        if line.item_code in settings.fee_item_codes:
+            if line.cost != 0:
+                raise BuildError("fee_with_cost", f"{line.doc_no}: fee item {line.item_code} carries a cost")
+            kinds[line.seq] = "fee"
+        elif line.item_code in settings.discount_item_codes:
+            kinds[line.seq] = "discount"
+        elif settings.fee_item_group and line.item_group == settings.fee_item_group:
+            kinds[line.seq] = None
+            unlisted[line.item_code].add(line.doc_key)
+        elif line.item_group in settings.discount_item_groups:
+            kinds[line.seq] = "discount"
+        else:
+            kinds[line.seq] = "product"
+    with_products = {line.doc_key for line in lines if kinds[line.seq] == "product"}
+    for line in lines:
+        if kinds[line.seq] is None:
+            if line.doc_key not in with_products:
+                raise BuildError(
+                    "unknown_fee_item",
+                    f"{line.doc_no}: item {line.item_code} is in the fee item group, not in fee_item_codes or "
+                    "discount_item_codes, and its document has no product line",
+                )
+            kinds[line.seq] = "discount"
+    warnings = [
+        f"item {code} is in the fee item group but not listed: shared as a discount or adjustment on "
+        f"{len(docs)} document(s); list it in fee_item_codes or discount_item_codes"
+        for code, docs in sorted(unlisted.items())
+    ]
+    return kinds, warnings
 
 
 def assign_views(lines, settings):
@@ -477,7 +519,7 @@ class Document:
         return [l for l in self.lines if self.kinds[l.seq] == kind]
 
 
-def build_documents(lines, settings):
+def build_documents(lines, settings, kinds):
     docs = {}
     for line in lines:
         doc = docs.get(line.doc_key)
@@ -494,7 +536,7 @@ def build_documents(lines, settings):
         if line.last_modified and (doc.last_modified is None or line.last_modified > doc.last_modified):
             doc.last_modified = line.last_modified
         doc.lines.append(line)
-        doc.kinds[line.seq] = classify(line, settings)
+        doc.kinds[line.seq] = kinds[line.seq]
     return docs
 
 
@@ -538,6 +580,37 @@ def split_cents(total, weights):
         base[i] += 1
     sign = -1 if total < 0 else 1
     return [Decimal(sign * b) / 100 for b in base]
+
+
+def share_discounts(lines, kinds):
+    """Per document, on every channel: its discount lines shared over its product lines.
+
+    Returns {seq: allocated} for every non-fee line. A product line gets its share of the
+    document's discount total, pro rata to its SubTotal (absolute values, whole cents, the
+    marketplace rule); each discount line gives its own amount away (allocated = -SubTotal), so a
+    document's allocated amounts add up to 0 and SubTotal + allocated is its net sale. A document
+    with discounts but no product line (or only zero-SubTotal products) keeps its discounts where
+    they are (allocated 0): counted in channel totals, never an item.
+    """
+    by_doc = defaultdict(list)
+    for line in lines:
+        if kinds[line.seq] != "fee":
+            by_doc[line.doc_key].append(line)
+    out = {}
+    for doc_lines in by_doc.values():
+        products = [l for l in doc_lines if kinds[l.seq] == "product"]
+        discounts = [l for l in doc_lines if kinds[l.seq] == "discount"]
+        for line in doc_lines:
+            out[line.seq] = ZERO
+        if not discounts or not any(l.subtotal != 0 for l in products):
+            continue
+        total = sum((l.subtotal for l in discounts), ZERO)
+        if total:
+            for line, share in zip(products, split_cents(total, [abs(l.subtotal) for l in products])):
+                out[line.seq] = share.quantize(CENT)
+        for line in discounts:
+            out[line.seq] = -line.subtotal
+    return out
 
 
 @dataclass

@@ -111,12 +111,13 @@ class SalesMarginBuild:
     def run(self):
         s = self.settings
         self.channel, self.members = model.assign_views(self.lines, s)
-        self.kinds = {l.seq: model.classify(l, s) for l in self.lines}
+        self.kinds, self.warnings = model.classify_lines(self.lines, s)
+        self.shares = model.share_discounts(self.lines, self.kinds)
         model.check_credit_note_signs(self.lines, self.kinds)
         market_view = next(v for v in s.views if v.allocate)
         self.market_channel = market_view.name
         market_lines = self.members.get(market_view.name, [])
-        self.docs = model.build_documents(market_lines, s)
+        self.docs = model.build_documents(market_lines, s, self.kinds)
         for doc in self.docs.values():
             if not doc.order_id:
                 raise model.BuildError("missing_order_id", f"{doc.doc_no}: marketplace document has no Order ID")
@@ -162,6 +163,7 @@ class SalesMarginBuild:
             "workbooks": [e["workbooks"] for e in month_entries],
             "sales_files": written,
             "status_by_month": {e["month"]: {p: e["status"][p]["reason"] for p in e["status"]} for e in month_entries},
+            "warnings": list(self.warnings),
         }
 
     def _check_allocation_totals(self):
@@ -456,26 +458,26 @@ class SalesMarginBuild:
             week_rows.append({
                 "week_start": start.isoformat(), "week_end": end.isoformat(),
                 "views": {v.name: self._store_json(outputs.store_week_figures(
-                    self._store_lines(v.name), self.kinds, start, end, s.top_n)) for v in views},
+                    self._store_lines(v.name), self.kinds, self.shares, start, end, s.top_n)) for v in views},
             })
         months = sorted({l.month for v in views for l in self._store_lines(v.name)})
         month_rows = []
         for m in months:
             first, last = model.month_bounds(m)
             month_rows.append({"month": m, "views": {v.name: self._store_json(outputs.store_week_figures(
-                self._store_lines(v.name), self.kinds, first, last, s.top_n)) for v in views}})
+                self._store_lines(v.name), self.kinds, self.shares, first, last, s.top_n)) for v in views}})
         weekly_file = None
         if weeks and views:
             start, end = weeks[0]
             rows = []
             for v in views:
                 lines = self._store_lines(v.name)
-                this = outputs.store_week_figures(lines, self.kinds, start, end, s.top_n)
+                this = outputs.store_week_figures(lines, self.kinds, self.shares, start, end, s.top_n)
                 prev_start, prev_end = start - timedelta(days=7), end - timedelta(days=7)
-                prev = (outputs.store_week_figures(lines, self.kinds, prev_start, prev_end, s.top_n)
+                prev = (outputs.store_week_figures(lines, self.kinds, self.shares, prev_start, prev_end, s.top_n)
                         if prev_start >= self.data_from else None)
                 ly_start, ly_end = start - timedelta(days=364), end - timedelta(days=364)
-                last_year = (outputs.store_week_figures(lines, self.kinds, ly_start, ly_end, s.top_n)
+                last_year = (outputs.store_week_figures(lines, self.kinds, self.shares, ly_start, ly_end, s.top_n)
                              if ly_start >= self.data_from else None)
                 rows.append((v.label, this, prev, last_year))
             weekly_file = f"store_sales_week_ending_{end.isoformat()}.xlsx"
@@ -540,6 +542,10 @@ class SalesMarginBuild:
                 "location": l.location, "outlet": l.outlet, "item_code": l.item_code,
                 "item_description": l.item_description, "kind": self.kinds[l.seq], "qty": l.qty,
                 "subtotal": l.subtotal,
+                # Fees are deductions, not sales: no net sale. Other lines: their share of the
+                # document's discounts (a discount line gives its own amount away) and the net sale.
+                "allocated_discount": "" if self.kinds[l.seq] == "fee" else self.shares[l.seq],
+                "net_subtotal": "" if self.kinds[l.seq] == "fee" else l.subtotal + self.shares[l.seq],
             } for l in sel]
             name = f"sales_lines_{m}.csv"
             outputs.write_csv(sales_dir / name, outputs.SALES_LINE_FIELDS, rows, safe_csv_row)
