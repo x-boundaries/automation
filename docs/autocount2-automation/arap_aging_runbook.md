@@ -531,7 +531,10 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
     week and due next week, each band with its total, then supplier code and name, document number,
     amount in SGD (and in the invoice currency when it is not SGD) and due date. With no supplier
     selected (the default) the email says "Supplier payments: none selected yet." and names no
-    supplier.
+    supplier. A selected supplier with no open invoice in the scope gets "no invoice keyed in
+    AutoCount, so the amount due is unknown" (supplier payments are not keyed, so no open invoice
+    means none keyed); when no selected supplier has one, that replaces the three bands, so the email
+    never reads as "nothing due".
   - notes while `ap_payments_recorded` is false (only when suppliers are selected) or
     `reconciled_on` is null.
 - **Privacy:** unlike the error alert, this email carries customer and supplier codes, names and

@@ -434,13 +434,18 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
     ar_change = None
     if then_as_at:
         ar_change = sum((r["overdue_change"] for r in ar_rows if not r["online_shop"]), Decimal("0"))
-    names = {r["party_code"]: r["party_name"] for r in ap_rows}
+    # Every creditor (the tracker rows hold only parties with open items).
+    names = {p["code"]: p["name"] for p in feed["ap"]["parties"]}
     week_day = date.fromisoformat(feed["ap"]["schedule"]["week_starts"])
     as_at = as_at_day(feed)
     # The export's AP schedule bands, per invoice: overdue (due before the run date), due this
     # week, due next week; later invoices are left out.
     bands = {"overdue": [], "this_week": [], "next_week": []}
-    for doc in scoped_ap_docs(feed, scope):
+    scoped = scoped_ap_docs(feed, scope)
+    # Selected suppliers with no open invoice in the scope. Supplier payments are not keyed in
+    # AutoCount, so this means none is keyed: the amount due is unknown, never "nothing due".
+    not_keyed = [c for c in scope["creditors"] if c not in {d["party"] for d in scoped}]
+    for doc in scoped:
         due = doc_due(doc)
         if due is None or due < as_at:
             bands["overdue"].append(doc)
@@ -488,7 +493,7 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
             lines.append("SUPPLIERS (AP), selected suppliers, %sby %sdue date:" % (
                 "invoices dated from %s, " % scope["from_doc_date"] if scope["from_doc_date"] else "",
                 "" if scope["from_doc_date"] else "invoice "))
-            for band, label in (
+            for band, label in () if not scoped else (
                 ("overdue", "Overdue"),
                 ("this_week", "Due this week (%s to %s)" % (week_day, week_day + timedelta(days=6))),
                 ("next_week", "Due next week (%s to %s)" % (week_day + timedelta(days=7),
@@ -502,6 +507,14 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
                           for d in docs[:n]]
                 if len(docs) > n:
                     lines.append("  - +%d more: see %s" % (len(docs) - n, AP_ITEMS_NAME))
+            dated = " dated from %s" % scope["from_doc_date"] if scope["from_doc_date"] else ""
+            for code in not_keyed[:n]:
+                name = plain(names.get(code, ""))
+                lines.append("- %s%s: no invoice%s keyed in AutoCount, so the amount due is unknown." % (
+                    plain(code, 24), " " + name if name else "", dated))
+            if len(not_keyed) > n:
+                lines.append("- +%d more selected suppliers with no invoice%s keyed in AutoCount." % (
+                    len(not_keyed) - n, dated))
         notes = []
         if scope["creditors"] and not feed.get("ap_payments_recorded"):
             notes.append("Note: no supplier payments are keyed in AutoCount yet, so every supplier invoice reads unpaid.")
