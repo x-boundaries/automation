@@ -4,6 +4,7 @@ Reads one or more line files (CSV or CSV.GZ, oldest first) written by the read-o
 and writes, under --out-dir:
 
   finance/sales_margin_feed.json                       the dashboard feed (cost and margin: finance only)
+  finance/sales_item_days.json.gz                      per day x channel x item sales, cost and fees (finance only)
   finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx       Kar Han's margin workbook
   finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx   Kar Han's expenses workbook
   sales/sales_lines_<YYYY-MM>.csv                      all sales lines, no cost
@@ -123,9 +124,12 @@ class SalesMarginBuild:
                 raise model.BuildError("missing_order_id", f"{doc.doc_no}: marketplace document has no Order ID")
         self.allocation = model.allocate(self.docs)
         self._check_allocation_totals()
+        first = min(l.doc_date for l in self.lines)
         if self.data_from is None:
-            first = min(l.doc_date for l in self.lines)
             self.data_from = first.replace(day=1)
+        elif first < self.data_from:
+            # The per-day file counts days from data_from: a line before it has no valid day.
+            raise model.BuildError("arguments", "--data-from is after the first line's date")
 
         finance = self.out_dir / "finance"
         sales = self.out_dir / "sales"
@@ -155,11 +159,13 @@ class SalesMarginBuild:
         }
         feed_path = finance / FEED_NAME
         feed_path.write_text(json.dumps(feed, indent=1, ensure_ascii=False), encoding="utf-8")
+        item_days = self._item_days(finance, month_entries)
         return {
             "status": "success",
             "as_of_local": self.as_of.isoformat(),
             "months": months,
             "feed": str(feed_path),
+            "item_days": item_days,
             "workbooks": [e["workbooks"] for e in month_entries],
             "sales_files": written,
             "status_by_month": {e["month"]: {p: e["status"][p]["reason"] for p in e["status"]} for e in month_entries},
@@ -435,6 +441,67 @@ class SalesMarginBuild:
                 entry.update(shared_over=i["detail"])
                 out["late_deductions"].append(entry)
         return out
+
+    # -- per-item, per-day finance file --------------------------------------------------
+    def _item_days(self, finance, month_entries):
+        """Write finance/sales_item_days.json.gz and check it ties to the lines to the cent."""
+        channels = [v for v in self.settings.views if v.group == "channel"]
+        names = [v.name for v in channels]
+        items, rows, unallocated = outputs.item_day_rows(
+            self.lines, self.kinds, self.channel, self.shares, self.allocation, self.market_channel, names,
+            self.data_from)
+        self._check_item_days(rows, unallocated, names)
+        statuses = {e["month"]: {p: {"state": st["state"], "reason": st["reason"]} for p, st in e["status"].items()}
+                    for e in month_entries}
+        last = max(l.doc_date for l in self.lines)
+        data = {
+            "schema": outputs.ITEM_DAYS_SCHEMA,
+            "version": outputs.ITEM_DAYS_VERSION,
+            # The run's as-of time, not the wall clock: the same input gives the same bytes, so the
+            # extract skips an unchanged file.
+            "built_at": self.as_of.isoformat(),
+            "as_of_local": self.as_of.isoformat(),
+            "data_from": self.data_from.isoformat(),
+            "data_to": max(last, self.as_of.date()).isoformat(),
+            "basis": outputs.ITEM_DAYS_BASIS,
+            "months": [{"month": m, "status": statuses.get(m, {})} for m in sorted({l.month for l in self.lines})],
+            "channels": [{"name": v.name, "label": v.label} for v in channels],
+            "item_fields": list(outputs.ITEM_FIELDS),
+            "items": items,
+            "row_fields": list(outputs.ROW_FIELDS),
+            "rows": rows,
+            "unallocated_fields": list(outputs.UNALLOCATED_FIELDS),
+            "unallocated": unallocated,
+        }
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        (finance / outputs.ITEM_DAYS_NAME).write_bytes(gzip.compress(body, compresslevel=9, mtime=0))
+        return outputs.ITEM_DAYS_NAME
+
+    def _check_item_days(self, rows, unallocated, names):
+        """Rows + unallocated must equal every month and channel's lines: sales, discounts and fees
+        exactly, and cost rounded per platform as the feed rounds it."""
+        want = defaultdict(lambda: {"sales": 0, "discounts": 0, "cost": 0, "fees": 0})
+        exact = defaultdict(lambda: {"sales": model.ZERO, "discounts": model.ZERO, "fees": model.ZERO})
+        cost = defaultdict(lambda: model.ZERO)
+        market_docs = {(d.doc_type, d.doc_no): d.platform for d in self.docs.values()}
+        for l in self.lines:
+            channel, kind = self.channel[l.seq], self.kinds[l.seq]
+            key = (l.month, names.index(channel))
+            if kind == "fee":
+                exact[key]["fees"] += l.subtotal
+                continue
+            exact[key]["sales"] += l.subtotal
+            if kind == "discount":
+                exact[key]["discounts"] += l.subtotal
+            cost[key + (market_docs.get(l.doc_key, ""),)] += l.cost
+        for key, t in exact.items():
+            want[key].update({k: outputs.to_cents(v) for k, v in t.items()})
+        for (month, channel, _), value in cost.items():
+            want[(month, channel)]["cost"] += outputs.to_cents(value)
+        got = outputs.item_days_month_totals(rows, unallocated, self.data_from)
+        for key in set(want) | set(got):
+            if want[key] != got[key]:
+                raise model.BuildError("item_days_mismatch", f"{key[0]} {names[key[1]]}: item days do not add up")
 
     # -- stores and sales files ------------------------------------------------------------
     def _complete_weeks(self):
