@@ -1,0 +1,1193 @@
+{
+  "id": "townCouncilNotice01",
+  "name": "Town Council Notices - Email To Drive",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4117-8000-000000000007",
+      "name": "Watch Mailbox For Town Council Notices",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": true,
+        "filters": {
+          "q": "subject:\"Monthly E Notice from Tanjong Pagar Town Council\" has:attachment"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000002",
+      "name": "Intake Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        400
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8000-000000000003",
+              "name": "tc_sender",
+              "value": "REPLACE_WITH_TC_SENDER",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8000-000000000004",
+              "name": "forwarder_addresses",
+              "value": "REPLACE_WITH_FORWARDER_ADDRESSES",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8000-000000000005",
+              "name": "notice_folder_id",
+              "value": "REPLACE_WITH_TC_FOLDER_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8000-000000000006",
+              "name": "review_folder_id",
+              "value": "REPLACE_WITH_TC_REVIEW_FOLDER_ID",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "notesInFlow": true,
+      "notes": "Sender, forwarder list and folder IDs go here, in your own n8n copy only. Never commit real values."
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000008",
+      "name": "One Email At A Time",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        440,
+        400
+      ],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000009",
+      "name": "All New Emails Handled",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        660,
+        160
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000010",
+      "name": "Fetch Full Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://gmail.googleapis.com/gmail/v1/users/me/messages/' + encodeURIComponent($json.id) }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "gmailOAuth2",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "format",
+              "value": "full"
+            }
+          ]
+        },
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000011",
+      "name": "Read And Classify Notice Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Reads one full Gmail message and decides what happens to it. Pure logic: no network calls.\n// FILE   = a Town Council notice from a proven sender with one PDF attached -> the PDF is fetched and filed.\n// REVIEW = looks like a notice but something is unproven -> a short note in the review folder for a person.\n// IGNORE = not a notice: another subject, or no attached file (for example the separate password email).\n// The PDF is filed exactly as received (still password-protected). The email body is never stored.\nconst SUBJECT_TEXT = 'monthly e notice from tanjong pagar town council';\nconst GMAIL_AUTH_SERVER = 'mx.google.com';\nconst MIN_BYTES = 1024;\nconst MAX_BYTES = 5 * 1024 * 1024;\nconst MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september',\n  'october', 'november', 'december'];\nconst MONTH_LABELS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];\nconst EMAIL_RE = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$/i;\nconst SGT_OFFSET_MS = 8 * 60 * 60 * 1000; // Singapore has no daylight saving time.\n\nconst settings = $('Intake Settings').first().json;\nfunction configured(value) {\n  return typeof value === 'string' && value.trim() !== '' && !value.startsWith('REPLACE_WITH_');\n}\nfunction settingsError(text) {\n  return new Error('TC_SETTINGS: Town Council intake settings: ' + text);\n}\nfor (const key of ['tc_sender', 'notice_folder_id', 'review_folder_id']) {\n  if (!configured(settings[key])) throw settingsError('set ' + key + ' in the Intake Settings node before activating.');\n}\nif (settings.review_folder_id.trim() === settings.notice_folder_id.trim()) {\n  throw settingsError('review_folder_id must be a different folder from notice_folder_id, so review notes never land among filed notices.');\n}\nconst SENDER = settings.tc_sender.trim().toLowerCase();\nif (!EMAIL_RE.test(SENDER)) throw settingsError('tc_sender must be exactly one email address.');\n// forwarder_addresses: internal addresses allowed to forward a notice by hand, separated by new lines, commas\n// or semicolons. Left as the placeholder, no forward is accepted (forwards then go to review).\nconst FORWARDERS = new Set();\nif (configured(settings.forwarder_addresses)) {\n  for (const entry of settings.forwarder_addresses.split(/[\\n,;]+/).map((s) => s.trim()).filter(Boolean)) {\n    if (!EMAIL_RE.test(entry)) throw settingsError('forwarder_addresses entry \"' + entry.slice(0, 80) + '\" is not one email address.');\n    FORWARDERS.add(entry.toLowerCase());\n  }\n}\n\nconst message = $input.first().json;\nif (!message || typeof message.id !== 'string' || !/^[0-9a-f]{6,32}$/i.test(message.id) || !message.payload\n  || !/^\\d{1,15}$/.test(String(message.internalDate || ''))) {\n  throw new Error('TC_GMAIL_READ_FAILED: Gmail did not return a readable message; the Town Council intake stopped so the email is not lost silently.');\n}\nconst gmailId = message.id.toLowerCase();\n\nconst headers = Array.isArray(message.payload.headers) ? message.payload.headers : [];\nfunction valuesOf(list, name) {\n  const lower = name.toLowerCase();\n  return list.filter((h) => h && typeof h.name === 'string' && h.name.toLowerCase() === lower).map((h) => String(h.value || ''));\n}\nconst headerValues = (name) => valuesOf(headers, name);\nfunction addressesIn(text) {\n  return (String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi) || []).map((a) => a.toLowerCase());\n}\nfunction decodeBase64Url(data) {\n  if (typeof data !== 'string' || data === '') return '';\n  return Buffer.from(data.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');\n}\n\n// Collect the plain-text and HTML bodies (only to read the month) and the attached files. An inline image\n// (a signature logo: image/* with a Content-ID or an inline disposition) is not counted as an attachment.\nconst plainParts = [];\nconst htmlParts = [];\nconst attachments = [];\n(function walk(part, depth) {\n  if (!part || depth > 12) return;\n  const type = String(part.mimeType || '').toLowerCase();\n  const filename = typeof part.filename === 'string' ? part.filename : '';\n  const partHeaders = Array.isArray(part.headers) ? part.headers : [];\n  if (filename !== '' || (part.body && part.body.attachmentId)) {\n    const inlineImage = type.startsWith('image/') && (valuesOf(partHeaders, 'Content-ID').length > 0\n      || valuesOf(partHeaders, 'Content-Disposition').some((value) => /^\\s*inline/i.test(value)));\n    if (!inlineImage) {\n      attachments.push({\n        name: filename,\n        type,\n        size: Number(part.body && part.body.size) || 0,\n        id: part.body && typeof part.body.attachmentId === 'string' ? part.body.attachmentId : '',\n      });\n    }\n    return;\n  }\n  if (type === 'text/plain') plainParts.push(decodeBase64Url(part.body && part.body.data));\n  else if (type === 'text/html') htmlParts.push(decodeBase64Url(part.body && part.body.data));\n  if (Array.isArray(part.parts)) part.parts.forEach((child) => walk(child, depth + 1));\n})(message.payload, 0);\n\nconst subject = headerValues('Subject').join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();\nif (!subject.includes(SUBJECT_TEXT) || attachments.length === 0) {\n  return [{ json: { schema: 'tc.notice_intake.decision.v1', route: 'IGNORE', gmail_message_id: gmailId } }];\n}\n\nfunction htmlToText(html) {\n  return html\n    .replace(/<(script|style)[\\s\\S]*?<\\/\\1>/gi, ' ')\n    .replace(/<br\\s*\\/?>|<\\/(p|div|tr|li|h\\d)>/gi, '\\n')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&');\n}\nconst bodyText = [plainParts.join('\\n'), htmlParts.map(htmlToText).join('\\n')].join('\\n')\n  .replace(/[\u00a0\u202f\u2007]/g, ' ');\n\n// Sender trust: only Gmail's own top Authentication-Results header counts; anything lower down could have\n// been written by the sender. Exactly one DMARC result, and it must pass for the sender's own domain.\nfunction parseAuthResults(value) {\n  const cleaned = String(value || '').replace(/\\([^()]*\\)/g, ' ');\n  const parts = cleaned.split(';').map((s) => s.trim()).filter(Boolean);\n  const server = (parts.shift() || '').split(/\\s+/)[0].toLowerCase();\n  const results = [];\n  for (const part of parts) {\n    const head = part.match(/^([a-z0-9_-]+)\\s*=\\s*([a-z]+)/i);\n    if (!head) continue;\n    const props = {};\n    for (const p of part.matchAll(/([a-z]+\\.[a-z0-9_-]+)\\s*=\\s*\"?([^\\s\";]+)\"?/gi)) props[p[1].toLowerCase()] = p[2].toLowerCase();\n    results.push({ method: head[1].toLowerCase(), result: head[2].toLowerCase(), props });\n  }\n  return { server, results };\n}\nconst domainOf = (address) => address.slice(address.lastIndexOf('@') + 1);\nconst topAuth = parseAuthResults(headerValues('Authentication-Results')[0]);\nconst dmarcResults = topAuth.results.filter((r) => r.method === 'dmarc');\nconst dmarcPassFor = (domain) => topAuth.server === GMAIL_AUTH_SERVER && dmarcResults.length === 1\n  && dmarcResults[0].result === 'pass' && dmarcResults[0].props['header.from'] === domain;\n\nconst fromHeaders = headerValues('From');\nconst fromAddresses = fromHeaders.length === 1 ? addressesIn(fromHeaders[0]) : [];\nconst fromAddress = fromAddresses.length === 1 ? fromAddresses[0] : null;\nconst claimsTownCouncil = fromHeaders.some((value) => addressesIn(value).includes(SENDER));\n\nlet kind = 'UNVERIFIED';\nconst reasons = [];\nif (fromAddress === SENDER && dmarcPassFor(domainOf(SENDER))) {\n  kind = 'DIRECT_VERIFIED';\n} else if (fromAddress !== null && fromAddress !== SENDER && FORWARDERS.has(fromAddress)) {\n  // A listed internal forwarder. Its forward cannot prove the Town Council sent the PDF; that is accepted\n  // because nothing is paid or keyed from it, and it lands in one fixed folder under a fixed name.\n  if (dmarcPassFor(domainOf(fromAddress))) kind = 'FORWARD_VERIFIED';\n  else reasons.push('FORWARDER_NOT_VERIFIED');\n} else if (claimsTownCouncil) {\n  reasons.push('SENDER_NOT_VERIFIED');\n} else {\n  reasons.push('FORWARDER_NOT_LISTED');\n}\n\nlet attachment = null;\nif (attachments.length > 1) {\n  reasons.push('SEVERAL_ATTACHMENTS');\n} else {\n  attachment = attachments[0];\n  if (!/\\.pdf$/i.test(attachment.name) || attachment.type !== 'application/pdf') reasons.push('NOT_A_PDF_ATTACHMENT');\n  else if (attachment.size < MIN_BYTES || attachment.size > MAX_BYTES) reasons.push('PDF_SIZE_OUT_OF_RANGE');\n  else if (!attachment.id) reasons.push('ATTACHMENT_NOT_READABLE');\n}\n\n// Month: \"Tax Invoice for the month of Nov 2026\" in the email (quoted text of a forward included). If it is\n// missing or appears with different months, the month of the email date (SGT) is used and the name says so.\nconst months = new Set();\nfor (const m of bodyText.matchAll(/Tax\\s+Invoice\\s+for\\s+the\\s+month\\s+of\\s+([A-Za-z]{3,9})\\.?\\s+(\\d{4})/gi)) {\n  const word = m[1].toLowerCase();\n  const index = MONTH_NAMES.findIndex((name) => word === name || word === name.slice(0, 3) || (name === 'september' && word === 'sept'));\n  const year = Number(m[2]);\n  if (index >= 0 && year >= 2020 && year <= 2100) months.add(String(year) + '-' + String(index + 1).padStart(2, '0'));\n}\nconst receivedMs = Number(message.internalDate);\nconst receivedSgt = new Date(receivedMs + SGT_OFFSET_MS).toISOString();\nconst monthFromEmailDate = months.size !== 1;\nconst month = monthFromEmailDate ? receivedSgt.slice(0, 7) : [...months][0];\nconst monthLabel = MONTH_LABELS[Number(month.slice(5, 7)) - 1] + ' ' + month.slice(0, 4);\n\n// The original file name becomes part of the Drive name: safe characters only, no folders, no extension.\nlet attachmentName = '';\nif (attachment) {\n  attachmentName = attachment.name.replace(/\\.pdf$/i, '').replace(/[^A-Za-z0-9 ._()-]+/g, '-')\n    .replace(/\\s+/g, ' ').replace(/^[ .-]+|[ .-]+$/g, '').slice(0, 80).replace(/[ .-]+$/g, '');\n  if (attachmentName === '') attachmentName = 'notice';\n}\n\nconst route = reasons.length === 0 ? 'FILE' : 'REVIEW';\nreturn [{\n  json: {\n    schema: 'tc.notice_intake.decision.v1',\n    route,\n    kind,\n    review_reasons: reasons,\n    gmail_message_id: gmailId,\n    internet_message_id: (headerValues('Message-ID')[0] || '').trim().slice(0, 300),\n    received_at: new Date(receivedMs).toISOString(),\n    received_date: receivedSgt.slice(0, 10),\n    month,\n    month_label: monthLabel,\n    month_from_email_date: monthFromEmailDate,\n    attachment_name: attachmentName,\n    attachment_id: route === 'FILE' ? attachment.id : '',\n    notice_key: route === 'REVIEW' ? 'review-' + gmailId : '',\n  },\n}];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000012",
+      "name": "Is Town Council Notice",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8000-000000000013",
+              "leftValue": "={{ $json.route !== 'IGNORE' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000014",
+      "name": "Needs PDF Download",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8000-000000000015",
+              "leftValue": "={{ $json.route === 'FILE' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000016",
+      "name": "Fetch Notice Attachment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        240
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://gmail.googleapis.com/gmail/v1/users/me/messages/' + [encodeURIComponent($json.gmail_message_id), 'attachments', encodeURIComponent($json.attachment_id)].join('/') }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "gmailOAuth2",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000017",
+      "name": "Turn Attachment Into File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Gmail returned the attached PDF as base64url text. Turn it into the file the next nodes hash and store.\n// The bytes are kept exactly as received: the PDF stays password-protected.\nconst decision = $('Read And Classify Notice Email').first().json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || typeof answer.body.data !== 'string' || answer.body.data === '') {\n  throw new Error('TC_ATTACHMENT_READ_FAILED: Gmail did not return the notice PDF (HTTP ' + (answer && answer.statusCode)\n    + '). Nothing was filed; check the Gmail credential and the n8n execution.');\n}\nconst bytes = Buffer.from(answer.body.data.replace(/-/g, '+').replace(/_/g, '/'), 'base64');\nreturn [{\n  json: { pdf_bytes: bytes.length },\n  binary: { data: { data: bytes.toString('base64'), mimeType: 'application/pdf', fileName: decision.attachment_name + '.pdf', fileExtension: 'pdf' } },\n}];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000018",
+      "name": "Fingerprint PDF",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        1980,
+        240
+      ],
+      "parameters": {
+        "action": "hash",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "type": "SHA256",
+        "dataPropertyName": "pdf_sha256",
+        "encoding": "hex"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000019",
+      "name": "Check Notice PDF",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        240
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// The file must really be a PDF of a sensible size: it starts with %PDF- (an encrypted PDF does too) and is\n// 1 KB to 5 MB. Otherwise it is not filed; a review note is written instead. A good PDF gets its duplicate\n// key: the notice month plus the first 16 characters of its SHA-256.\nconst MIN_BYTES = 1024;\nconst MAX_BYTES = 5 * 1024 * 1024;\nconst decision = $('Read And Classify Notice Email').first().json;\nconst item = $input.first();\nconst file = item.binary && item.binary.data;\nconst sha256 = String(item.json.pdf_sha256 || '').toLowerCase();\nif (!file || !/^[0-9a-f]{64}$/.test(sha256)) {\n  throw new Error('TC_INTERNAL: the notice PDF or its checksum is missing after hashing; check the n8n execution.');\n}\nconst bytes = await this.helpers.getBinaryDataBuffer(0, 'data');\nlet problem = null;\nif (bytes.length < MIN_BYTES || bytes.length > MAX_BYTES) problem = 'PDF_SIZE_OUT_OF_RANGE';\nelse if (bytes.subarray(0, 5).toString('latin1') !== '%PDF-') problem = 'PDF_CONTENT_NOT_VALID';\nif (problem) {\n  return [{ json: Object.assign({}, decision, {\n    route: 'REVIEW',\n    review_reasons: decision.review_reasons.concat([problem]),\n    attachment_id: '',\n    notice_key: 'review-' + decision.gmail_message_id,\n  }) }];\n}\nreturn [{\n  json: Object.assign({}, decision, { notice_key: decision.month + '-' + sha256.slice(0, 16), pdf_sha256: sha256, pdf_size: bytes.length }),\n  binary: { data: file },\n}];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000020",
+      "name": "Ready For Duplicate Check",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        2420,
+        400
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000021",
+      "name": "Look For Existing Copy In Drive",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ \"(properties has { key='tcNoticeKey' and value='\" + $json.notice_key + \"' }\" + ($json.route === 'FILE' ? \" or properties has { key='tcMonth' and value='\" + $json.month + \"' }\" : \"\") + \") and trashed = false\" }}"
+            },
+            {
+              "name": "corpora",
+              "value": "user"
+            },
+            {
+              "name": "spaces",
+              "value": "drive"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "false"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "false"
+            },
+            {
+              "name": "pageSize",
+              "value": "100"
+            },
+            {
+              "name": "fields",
+              "value": "nextPageToken,incompleteSearch,files(id,name,parents,properties,trashed)"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000022",
+      "name": "Decide Whether To Store",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Drive is the duplicate ledger: every stored file carries its key in its Drive properties.\n// - The same PDF (same month and SHA-256) is never filed twice, however many times it is forwarded.\n// - A different PDF for a month that already has a filed notice (a corrected notice) is filed as copy (2), (3)...\n// - A review note is written once per email.\nconst decision = $('Ready For Duplicate Check').first().json;\nconst search = $input.first().json;\nif (!search || search.statusCode !== 200 || !search.body || !Array.isArray(search.body.files)) {\n  throw new Error('TC_DRIVE_SEARCH_FAILED: Google Drive duplicate check failed (HTTP ' + (search && search.statusCode)\n    + '). Nothing was filed; check the Google Drive credential and the n8n execution.');\n}\nif (search.body.incompleteSearch === true || search.body.nextPageToken) {\n  throw new Error('TC_DRIVE_SEARCH_FAILED: Google Drive duplicate check was incomplete. Nothing was filed, to avoid a duplicate; check the n8n execution.');\n}\nconst files = search.body.files.filter((file) => file && file.trashed !== true && file.properties);\nconst sameKey = files.filter((file) => file.properties.tcNoticeKey === decision.notice_key);\nlet store = true;\nlet skipReason = null;\nlet copyNumber = 1;\nif (sameKey.length > 0) {\n  store = false;\n  skipReason = decision.route === 'FILE' ? 'ALREADY_FILED' : 'ALREADY_IN_DRIVE';\n} else if (decision.route === 'FILE') {\n  copyNumber = files.filter((file) => file.properties.tcStatus === 'FILED' && file.properties.tcMonth === decision.month).length + 1;\n}\nreturn [{ json: Object.assign({}, decision, { store, skip_reason: skipReason, copy_number: copyNumber }) }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000023",
+      "name": "Needs Storing",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3080,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8000-000000000024",
+              "leftValue": "={{ $json.store }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000025",
+      "name": "Prepare Drive File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3300,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Builds the one file to store. A filed notice keeps its PDF bytes exactly as received. Anything needing\n// review gets a short text note in the review folder saying what to check; the note never copies the\n// email body, the attachment or its name.\nconst FILED_DESCRIPTION = \"Password-protected by the Town Council. Password rule: see the Town Council's second email of the same day.\";\nconst REVIEW_DESCRIPTION = 'A Town Council notice email that needs a person to check it. Delete this note once handled.';\nconst REASON_TEXT = {\n  SENDER_NOT_VERIFIED: 'The email says it is from the Town Council, but Gmail could not confirm it really came from the Town Council. It may be fake.',\n  FORWARDER_NOT_LISTED: 'The email was sent or forwarded by an address that is not the Town Council address and not on the forwarder list in Intake Settings.',\n  FORWARDER_NOT_VERIFIED: 'The email was forwarded by a listed address, but Gmail could not confirm it really came from that address.',\n  SEVERAL_ATTACHMENTS: 'The email has more than one attached file, so which one is the notice is unclear.',\n  NOT_A_PDF_ATTACHMENT: 'The attached file is not a PDF (its name or type says otherwise).',\n  PDF_SIZE_OUT_OF_RANGE: 'The attached PDF is smaller than 1 KB or larger than 5 MB.',\n  PDF_CONTENT_NOT_VALID: 'The attached file does not start like a PDF, so it may be damaged or not a notice.',\n  ATTACHMENT_NOT_READABLE: 'Gmail did not give a way to download the attached file.',\n};\nconst settings = $('Intake Settings').first().json;\nconst decision = $('Decide Whether To Store').first().json;\nconst ready = $('Ready For Duplicate Check').first();\n\nif (decision.route === 'FILE') {\n  const pdf = ready.binary && ready.binary.data;\n  if (!pdf) throw new Error('TC_INTERNAL: the notice PDF is missing before upload; check the n8n execution.');\n  const marker = decision.month_from_email_date ? ' (month from email date)' : '';\n  const copy = decision.copy_number > 1 ? ' (' + decision.copy_number + ')' : '';\n  const name = decision.month_label + ' - Town Council - S&CC Tax Invoice - ' + decision.attachment_name + marker + copy + '.pdf';\n  const properties = {\n    tcNoticeKey: decision.notice_key,\n    tcStatus: 'FILED',\n    tcGmailId: decision.gmail_message_id,\n    tcSha256: decision.pdf_sha256,\n    tcMonth: decision.month,\n  };\n  return [{\n    json: { store: true, route: 'FILE', upload: { name, folder_id: settings.notice_folder_id, mime_type: 'application/pdf', size: decision.pdf_size, sha256: decision.pdf_sha256, description: FILED_DESCRIPTION, properties } },\n    binary: { file: pdf },\n  }];\n}\n\nconst name = 'Needs review - ' + decision.received_date + ' - Town Council notice.txt';\nconst lines = [\n  'A Town Council notice email needs a person to check it.',\n  '',\n  'Why it was not filed automatically:',\n  ...[...new Set(decision.review_reasons)].map((code) => '- ' + (REASON_TEXT[code] || code)),\n  '',\n  'What was found:',\n  '- Email received: ' + decision.received_at,\n  '- Month: ' + decision.month_label + (decision.month_from_email_date ? ' (from the email date)' : ''),\n  '- Gmail message id: ' + decision.gmail_message_id,\n  '- To find it in Gmail, search for: rfc822msgid:' + (decision.internet_message_id || 'unknown').replace(/^<|>$/g, ''),\n  '',\n  'What to do: open the email and check it is a genuine Town Council notice. If it is, save its PDF in the',\n  'Town Council folder as \"<MON YYYY> - Town Council - S&CC Tax Invoice - <file name>.pdf\", then delete this note.',\n  '',\n];\nconst text = lines.join('\\n');\nconst properties = { tcNoticeKey: decision.notice_key, tcStatus: 'REVIEW', tcGmailId: decision.gmail_message_id };\nreturn [{\n  json: { store: true, route: 'REVIEW', upload: { name, folder_id: settings.review_folder_id, mime_type: 'text/plain', size: Buffer.byteLength(text, 'utf8'), sha256: null, description: REVIEW_DESCRIPTION, properties } },\n  binary: { file: { data: Buffer.from(text, 'utf8').toString('base64'), mimeType: 'text/plain', fileName: name, fileExtension: 'txt' } },\n}];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000026",
+      "name": "Start Drive Upload",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3520,
+        400
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/upload/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "uploadType",
+              "value": "resumable"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "false"
+            },
+            {
+              "name": "fields",
+              "value": "id"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Upload-Content-Type",
+              "value": "={{ $json.upload.mime_type }}"
+            },
+            {
+              "name": "X-Upload-Content-Length",
+              "value": "={{ String($json.upload.size) }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: $json.upload.name, parents: [$json.upload.folder_id], mimeType: $json.upload.mime_type, description: $json.upload.description, properties: $json.upload.properties }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000027",
+      "name": "Attach File For Upload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3740,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Google Drive answered the upload request with a one-time upload address. Pair it with the file.\nconst prepared = $('Prepare Drive File').first();\nconst start = $input.first().json;\nconst headers = (start && start.headers) || {};\nconst location = headers.location || headers.Location;\nif (!start || start.statusCode !== 200 || typeof location !== 'string' || !location.startsWith('https://www.googleapis.com/upload/drive/v3/files?')) {\n  throw new Error('TC_DRIVE_UPLOAD_FAILED: Google Drive did not open an upload (HTTP ' + (start && start.statusCode)\n    + '). Nothing was filed; check the Google Drive credential and the folder settings.');\n}\nreturn [{ json: { upload_url: location, mime_type: prepared.json.upload.mime_type }, binary: { file: prepared.binary.file } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000028",
+      "name": "Upload File Bytes",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3960,
+        400
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $json.upload_url }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "={{ $json.mime_type }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "binaryData",
+        "inputDataFieldName": "file",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 150000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000029",
+      "name": "Read Back Stored File",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4180,
+        400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://www.googleapis.com/drive/v3/files/' + encodeURIComponent($json.body && $json.body.id ? $json.body.id : 'missing') }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,name,parents,size,sha256Checksum,description,properties,trashed"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "false"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000030",
+      "name": "Verify Stored File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4400,
+        400
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Reads the stored file back from Drive and checks it is exactly what was meant to be stored.\n// Any difference stops the run (an alert email, then a failed execution) instead of passing silently.\nconst prepared = $('Prepare Drive File').first().json;\nconst upload = prepared.upload;\nconst stored = $input.first().json;\nconst uploadFailed = (text) => new Error('TC_DRIVE_UPLOAD_FAILED: ' + text + ' Check the Town Council folders in Drive before filing by hand.');\n// A transport failure of the upload or of the read-back arrives here as an item carrying `error`.\nif (!stored || stored.error !== undefined) throw uploadFailed('Google Drive did not finish the upload or the read-back.');\nlet put = null;\ntry {\n  put = $('Upload File Bytes').first().json;\n} catch (error) {\n  put = null;\n}\nif (!put || (put.statusCode !== 200 && put.statusCode !== 201) || !put.body || typeof put.body.id !== 'string') {\n  throw uploadFailed('Google Drive did not confirm the upload (HTTP ' + (put && put.statusCode) + ').');\n}\nif (stored.statusCode !== 200 || !stored.body) {\n  throw uploadFailed('Google Drive could not read the stored file back (HTTP ' + stored.statusCode + ').');\n}\nconst file = stored.body;\nconst problems = [];\nif (file.id !== put.body.id) problems.push('different file id');\nif (file.name !== upload.name) problems.push('name');\nif (!Array.isArray(file.parents) || !file.parents.includes(upload.folder_id)) problems.push('folder');\nif (String(file.size) !== String(upload.size)) problems.push('size');\nif (file.trashed === true) problems.push('trashed');\nif (upload.sha256 && String(file.sha256Checksum || '').toLowerCase() !== upload.sha256) problems.push('checksum');\nif (file.description !== upload.description) problems.push('description');\nconst props = file.properties || {};\nfor (const [key, value] of Object.entries(upload.properties)) {\n  if (props[key] !== value) problems.push('property ' + key);\n}\nif (problems.length > 0) {\n  throw new Error('TC_DRIVE_READBACK_MISMATCH: the file stored in Google Drive does not match (' + problems.join(', ') + '). Check the Town Council folders in Drive.');\n}\nreturn [{ json: { stored: true, route: prepared.route, drive_file_id: file.id, name: file.name } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000031",
+      "name": "Build Failure Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        800
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Turns the failure of any step into one fixed TC-NOTICE alert for the shared XB Ops Alert Email.\n// Only a known code at the start of the error (TC_...:) is read. The error text itself, which can hold\n// email or Drive details, never reaches the email. Anything without a known code is \"step_failed\".\nconst CODES = {\n  TC_SETTINGS: ['settings', 'the Intake Settings node is not filled in correctly (a REPLACE_WITH_ value is left, or a value is not valid).'],\n  TC_GMAIL_READ_FAILED: ['gmail_read_failed', 'Gmail did not return the email.'],\n  TC_ATTACHMENT_READ_FAILED: ['attachment_read_failed', 'Gmail did not return the notice PDF attachment.'],\n  TC_DRIVE_SEARCH_FAILED: ['drive_search_failed', 'the Google Drive duplicate check failed or was incomplete.'],\n  TC_DRIVE_UPLOAD_FAILED: ['drive_upload_failed', 'Google Drive did not accept the upload, or the stored file could not be read back.'],\n  TC_DRIVE_READBACK_MISMATCH: ['drive_readback_mismatch', 'the file stored in Google Drive does not match what was sent (name, folder, size, checksum, description or properties).'],\n};\nconst STEP_FAILED = ['step_failed', 'a step stopped on an unexpected error.'];\nfunction errorText(error) {\n  if (typeof error === 'string') return error;\n  if (error && typeof error === 'object' && typeof error.message === 'string') return error.message;\n  return '';\n}\nlet found = null;\nfor (const item of $input.all()) {\n  const match = errorText(item.json && item.json.error).match(/\\b(TC_[A-Z_]+):/);\n  if (match && Object.prototype.hasOwnProperty.call(CODES, match[1])) {\n    found = CODES[match[1]];\n    break;\n  }\n}\nconst [code, what] = found || STEP_FAILED;\nconst key = 'run_failed:' + code;\nreturn [{\n  json: {\n    alert: {\n      severity: 'ERROR',\n      key,\n      short: key,\n      lines: [\n        'Town Council notice intake stopped: ' + what,\n        'Nothing more was filed in this run; any other Town Council email in the same check was not processed either.',\n        'What to do: open the failed execution in n8n (failed runs are kept), fix the cause, then file that',\n        \"month's notice by hand as described in docs/town_council_notice_intake.md (Recovery).\",\n      ],\n    },\n  },\n}];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000032",
+      "name": "Send Failure Alert",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2860,
+        800
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "TC-NOTICE",
+            "severity": "={{ $json.alert.severity }}",
+            "key": "={{ $json.alert.key }}",
+            "short": "={{ $json.alert.short }}",
+            "lines": "={{ $json.alert.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000033",
+      "name": "End Run As Failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        3080,
+        800
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "Town Council notice intake stopped after an error email (system TC-NOTICE). Any other email in this check was not processed."
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000034",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -420
+      ],
+      "parameters": {
+        "content": "# Town Council notices: email to Google Drive\n\n- Checks the intake mailbox every minute for the Town Council's monthly S&CC e-notice (subject \"Monthly E Notice from Tanjong Pagar Town Council\" with an attached file), one email at a time.\n- Files the attached PDF exactly as received: it stays password-protected; no password is stored or used.\n- Files only from a proven sender: the Town Council address below with a Gmail DMARC pass, or a listed internal forwarder with a DMARC pass for its own domain.\n- The month comes from \"Tax Invoice for the month of <Mon YYYY>\" in the email; if missing, from the email date, and the file name says so.\n- Name: `NOV 2026 - Town Council - S&CC Tax Invoice - <file name>.pdf`. A different PDF for a month already filed is filed again with ` (2)`.\n- Anything unproven (unknown or unproven sender, several attachments, not a PDF, under 1 KB or over 5 MB) gets a short \"Needs review\" note in the review folder instead. Mail without an attached file (the separate password email) is ignored.\n- Drive file properties are the duplicate record: the same PDF is never filed twice. Emails are never labelled, moved or deleted; Drive files are never changed or deleted.\n\n## Required manual configuration:\n\n- **Intake Settings**\n  - `tc_sender`: the Town Council's sending address, one address (`REPLACE_WITH_TC_SENDER`).\n  - `forwarder_addresses`: internal addresses allowed to forward a notice, separated by `;` (`REPLACE_WITH_FORWARDER_ADDRESSES`; left as is, forwards go to review).\n  - `notice_folder_id`: Drive folder for filed notices (`REPLACE_WITH_TC_FOLDER_ID`).\n  - `review_folder_id`: a different Drive folder for review notes (`REPLACE_WITH_TC_REVIEW_FOLDER_ID`).\n- **Send Failure Alert**\n  - `Workflow`: the id of XB Ops Alert Email (`REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`).\n",
+        "height": 620,
+        "width": 980
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000035",
+      "name": "Storing",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1500,
+        -60
+      ],
+      "parameters": {
+        "content": "# Fetch, check, store one file\n\n- Fetches the one attached PDF from Gmail and checks it really is a PDF of 1 KB to 5 MB; otherwise a review note is written.\n- Uploads one file, then reads it back and checks name, folder, size, checksum, description and properties.\n",
+        "height": 260,
+        "width": 880
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000036",
+      "name": "Failures",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        2600,
+        980
+      ],
+      "parameters": {
+        "content": "# Failures stop the run\n\n- A Gmail or Drive step that fails after its retries, a wrong setting, or a read-back mismatch stops the run.\n- One alert goes to the operations inbox through XB Ops Alert Email (system TC-NOTICE, severity ERROR, fixed lines only); the run then ends as failed and is kept for repair.\n- Recovery: fix the cause, then file that month's notice by hand (runbook docs/town_council_notice_intake.md).\n",
+        "height": 260,
+        "width": 720
+      }
+    }
+  ],
+  "connections": {
+    "Watch Mailbox For Town Council Notices": {
+      "main": [
+        [
+          {
+            "node": "Intake Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Intake Settings": {
+      "main": [
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One Email At A Time": {
+      "main": [
+        [
+          {
+            "node": "All New Emails Handled",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch Full Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Full Email": {
+      "main": [
+        [
+          {
+            "node": "Read And Classify Notice Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Read And Classify Notice Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read And Classify Notice Email": {
+      "main": [
+        [
+          {
+            "node": "Is Town Council Notice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Town Council Notice": {
+      "main": [
+        [
+          {
+            "node": "Needs PDF Download",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs PDF Download": {
+      "main": [
+        [
+          {
+            "node": "Fetch Notice Attachment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Ready For Duplicate Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Notice Attachment": {
+      "main": [
+        [
+          {
+            "node": "Turn Attachment Into File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Turn Attachment Into File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Turn Attachment Into File": {
+      "main": [
+        [
+          {
+            "node": "Fingerprint PDF",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fingerprint PDF": {
+      "main": [
+        [
+          {
+            "node": "Check Notice PDF",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Notice PDF": {
+      "main": [
+        [
+          {
+            "node": "Ready For Duplicate Check",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ready For Duplicate Check": {
+      "main": [
+        [
+          {
+            "node": "Look For Existing Copy In Drive",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Look For Existing Copy In Drive": {
+      "main": [
+        [
+          {
+            "node": "Decide Whether To Store",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Decide Whether To Store",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide Whether To Store": {
+      "main": [
+        [
+          {
+            "node": "Needs Storing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Storing": {
+      "main": [
+        [
+          {
+            "node": "Prepare Drive File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Drive File": {
+      "main": [
+        [
+          {
+            "node": "Start Drive Upload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start Drive Upload": {
+      "main": [
+        [
+          {
+            "node": "Attach File For Upload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Attach File For Upload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attach File For Upload": {
+      "main": [
+        [
+          {
+            "node": "Upload File Bytes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload File Bytes": {
+      "main": [
+        [
+          {
+            "node": "Read Back Stored File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Verify Stored File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Back Stored File": {
+      "main": [
+        [
+          {
+            "node": "Verify Stored File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Verify Stored File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Stored File": {
+      "main": [
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Failure Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Failure Alert": {
+      "main": [
+        [
+          {
+            "node": "End Run As Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Singapore",
+    "availableInMCP": false,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "pinData": {},
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4117-8000-000000000000",
+  "sourceWorkflowId": null
+}

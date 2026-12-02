@@ -140,6 +140,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 | Monthly in-store member discount check (member rate keyed at the till for a member record that does not qualify) | [#268](https://github.com/x-boundaries/automation/issues/268) | Built, switched off. Install on the AC2 server, import its email workflow and switch the email on, each with its own owner OK ([runbook](docs/autocount2-automation/member_pos_exceptions_runbook.md)). Read-only; emails (system `MEMBER-POS`) only when there is something to act on. |
 | XT trip discount codes (15% Shopify code per X-Trekkers traveller, from the intake sheet) | [#355](https://github.com/x-boundaries/automation/issues/355) | Built, off: imported inactive with dry run on; the dry run and a one-row capped run passed on 1 Dec 2026. The sheet uses layout v3 (the consultant's columns on the left, the automation's on the right with warning-only protection). Activation needs its own owner OK ([runbook](docs/xt_trip_discount_codes.md)). Never creates Shopify customers; errors (system `XT-CODES`) go to the daily health check. |
 | AutoCount member import into Shopify, clean matches only (existing members linked or created; doubtful ones held for staff; phone-only members never created; every imported customer "not subscribed") | Member journey | Built, switched off: clean-only rules, consent read-back, undo and hold report, and the link void (an undone create can be linked or created again later). Next, each with its own owner OK: the owner's own import app, a dry run, a probe and a batch of 5; the large batches wait for the readers' move and the readers-ready mark ([runbook section](docs/autocount2-automation/member_sync_phase1.md#autocount-member-import-clean-matches-only)). |
+| Town Council S&CC e-notice filing (email to Drive, PDF filed as received) | Town Council notices | Built, off: inactive n8n export, not imported. Needs the info@ automatic forward (a person), then import, binding, the alert sub-workflow re-import (system `TC-NOTICE`) and activation, each with its own owner OK ([runbook](docs/town_council_notice_intake.md)). |
 | SIMBA invoice intake (email to Drive) | [#244](https://github.com/x-boundaries/automation/issues/244) | On hold until the intake mailbox is set up; redesign in [PR #265](https://github.com/x-boundaries/automation/pull/265). Runbook: [SIMBA intake](docs/simba_invoice_intake.md). |
 
 ## Cancelled
@@ -329,6 +330,7 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [Ops alert email log table](docs/ops_alert_email_log.md) (#288)
 - [n8n workflow exports](n8n-workflows/README.md)
 - [SIMBA invoice intake](docs/simba_invoice_intake.md) (#244, on hold)
+- [Town Council notice intake](docs/town_council_notice_intake.md) (built, off)
 - [Drive mirror of main runbook](docs/drive_mirror_runbook.md)
 - [AutoCount 2 automation architecture](docs/autocount2-automation/architecture.md)
 - [AutoCount 2 API research](docs/autocount2-automation/api_research.md)
