@@ -277,6 +277,8 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. Counts and sums only: no customer or document numbers |
 | `last_run_status.json` | The latest **attempt**, not the published data (see Freshness) |
 
+A per-item, per-day file with cost (`sales_item_days.json.gz`, for the finance dashboard's top-sellers view) is built in the code but **not delivered yet**: the live job runs an earlier version. If the file is not in folder F, it is not available; do not look for it elsewhere. Its layout is in the [builder runbook](sales_margin_runbook.md#per-item-per-day-file-xbac2sales_item_days-v1).
+
 **Folder C (no cost):**
 
 | File | What it is |

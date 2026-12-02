@@ -1,6 +1,6 @@
 # Sales margin builder runbook
 
-**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
+**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The live pinned clone (`automation-sales-9552d2f`) predates the per-item, per-day file (`sales_item_days.json.gz`), so the live job does not deliver that file until the clone is re-pointed (its own owner OK). The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
 
 Every example value in this file is fake. This repository is public: never add real figures, codes, order numbers or folder IDs to it.
 
@@ -14,6 +14,7 @@ The builder replaces that monthly work:
 2. It shares each order's **vouchers and fees across its products pro rata** (equal percentage of price), so item, brand and platform margins are fair. Cost never moves.
 3. It decides whether each platform's month is **Final or Provisional**, with the reason in plain words.
 4. It writes a **dashboard feed**, a **weekly store sales workbook** and **sales and deductions files without cost** for the sales team.
+5. It writes a **per-item, per-day file** (`sales_item_days.json.gz`) for the finance dashboard's top-sellers view: units, sales, cost and fees per day, channel and item.
 
 ## How it runs
 
@@ -44,6 +45,7 @@ One CSV row per AutoCount document and item code (the AMD report's own row shape
 | `location`, `outlet` | Stock location and till outlet (blank when not used) |
 | `last_modified` | The document header's last save time (local, ISO) |
 | `source_ref` | Optional: the till receipt a cash sale or invoice was made from (double-count guard) |
+| `item_category`, `item_brand` | Optional: the item master's category and brand (the S2 extract writes them). Older archived files without them still build; the per-day file then leaves them blank |
 
 Fixture: `tests/fixtures/sales_margin_lines.fake.fixture`.
 
@@ -130,6 +132,7 @@ Under `--out-dir`:
 | `finance/sales_margin_feed.json` | finance only | The dashboard feed (below). Holds cost and margin |
 | `finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | finance only | Summary tab + the margin view (no fee lines) |
 | `finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | finance only | Expense Summary tab + every line with Platform and Expense Type |
+| `finance/sales_item_days.json.gz` | finance only | Units, sales, cost and fees per day, channel and item, for the finance dashboard's top-sellers view (schema below). Holds cost |
 | `sales/sales_lines_<YYYY-MM>.csv` | sales | Every line of every view: date, document, order, channel, platform, location, outlet, item, kind, qty, SubTotal, `allocated_discount` (a product's share of its document's discounts; a discount line gives its own amount away) and `net_subtotal` (SubTotal + allocated). Fee lines leave both blank. **No cost** |
 | `sales/marketplace_deductions_<YYYY-MM>.csv` | sales | Marketplace vouchers (`discount`) and fees (`fee`) per document and item, with `channel`. **No cost** |
 | `sales/marketplace_held_orders.csv` | sales | Orders Unicart+ has not posted (only with `--pending-orders`) |
@@ -155,6 +158,29 @@ Under `--out-dir`:
 
 Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoCount.
 
+### Per-item, per-day file `xb.ac2.sales_item_days` v1
+
+`finance/sales_item_days.json.gz`: gzip JSON with a fixed gzip header time, so the same lines and the same `--as-of` time give the same bytes (a rerun reproduces the file). The nightly run reads at a new time, so it writes a new copy each night. The finance dashboard joins it to the hourly stock export's item index (`stock_item_index.json.gz`) by item code for style, colour, size and stock now. It is never written to `sales/`.
+
+- Header: `schema`, `version`, `built_at` (the run's `--as-of` time, not the wall clock, to keep the bytes stable), `as_of_local`, `data_from` (first day held, day 0), `data_to` (the later of the last line's date and the as-of date; that day may be partial), `basis` (plain-words definition of the figures).
+- `months[]`: every month in the lines, with `status.<platform>` = `state` and `reason` copied from the feed of the same run (empty when the month has no marketplace document).
+- `channels[]`: `name` and `label` of every channel view (not the overlays), in settings order. Rows and `unallocated` refer to a channel by its index here.
+- `item_fields` = `code, description, category, brand, group`, and `items[]` in that order, sorted by code: the item attributes from the line files, as fallbacks for items missing from the stock item index. Description and group come from the newest line; category and brand from the newest line that has them (blank in older files). `group` marks consignment items.
+- `row_fields` = `day, channel, item, units, gross, discount, net_sale, cost, fees, giveaway_units, returned_units, returned_sales`, and `rows[]` in that order, sorted by day, channel and item:
+  - one row per day x channel x item with any non-zero value, **product lines only**: fee and discount lines are never rows, their amounts sit inside `discount` and `fees`;
+  - `day` is the offset from `data_from`; `channel` and `item` are indexes into `channels` and `items`;
+  - money (`gross`, `discount`, `net_sale`, `cost`, `fees`, `returned_sales`) is in **integer cents**; `net_sale` = `gross` + `discount`;
+  - marketplace rows take their allocated voucher and fee shares (see [Allocation](#allocation)); a share that came from a later document with no products (a fee-only document) is dated on **that document's day**, so every month ties to the feed. Other channels take their document's discount share and no fees;
+  - `cost` is rounded to cents with a running total per month, channel and platform, so the rows add up to the feed's rounded month cost;
+  - `giveaway_units`: units on lines with a zero SubTotal;
+  - `returned_units` and `returned_sales` (positive): units back and their net sale, from lines with a negative quantity (credit notes, till returns). `units` and `net_sale` stay net.
+- `unallocated_fields` = `month, channel, discounts, fees`, and `unallocated[]`: deductions on no item per month and channel (marketplace vouchers and fees the allocation could not place, other channels' discounts on a document with no product, and any fee line off the marketplace), so the totals tie.
+- No document, order, customer, location or outlet field.
+
+**Tie-out (checked on every run, `item_days_mismatch` if not):** per month and channel, rows + `unallocated` equal the lines' sales, discounts and fees to the cent, and the cost rounded per platform as the feed rounds it. So, per month, the marketplace channel equals the sum of the feed's platforms, and each store view's `net_sale` + `unallocated` equals `stores.months[].sales`.
+
+**Size (measured on fake data, 2 Dec 2026):** 12 months of about 11,000 lines each (132,000 lines, 6,000 items, random items and days) gave about 95,000 rows: 4.4 MB of JSON, **0.9 MB gzip**, under the 2 MB budget, and the step took about 2 seconds of a 32-second build. Real sales repeat best sellers more, so they should compress better. Past the budget the file would be split per year.
+
 ## Hard errors
 
 The run stops (exit 2) and publishes nothing. S2 sends these through the existing alert email.
@@ -162,7 +188,7 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 | `failure_class` | Meaning | What to do |
 | --- | --- | --- |
 | `settings` | Settings file unreadable, unknown key or invalid value | Fix the settings file |
-| `arguments` | `--as-of` / `--data-from` not an ISO date (or `--as-of` has a time zone) | Fix the command line |
+| `arguments` | `--as-of` / `--data-from` not an ISO date (or `--as-of` has a time zone), or `--data-from` is after the first line's date | Fix the command line |
 | `line_columns` | A line file is missing a column or has an unexpected one (the extract changed) | Compare the extract with this runbook |
 | `line_value` | A cell is not a number or date, a SubTotal not in whole cents, a time with a time zone (times are local), an unknown document type, a blank document number or item code | Read the named row |
 | `credit_note_sign` | A credit note's products add up above zero: the extract did not store it negative | Fix the extract's credit-note sign |
@@ -173,16 +199,18 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 | `missing_order_id` | A marketplace document has no Order ID | Check the document in AutoCount |
 | `view_unmatched` | A line fits no channel view and there is no rest view | Fix `views` |
 | `double_count` | A cash sale or invoice repeats a guarded till receipt | Check the documents; the store view must use one source |
-| `allocation_mismatch`, `workbook_mismatch` | An internal total check failed | A bug: keep the inputs and report it |
+| `allocation_mismatch`, `workbook_mismatch`, `item_days_mismatch` | An internal total check failed. `item_days_mismatch` also stops a discount line that carries a cost (cost must sit on a product) | Keep the inputs and report it; for a discount line with cost, check the item in AutoCount |
 | `pending_columns` | The Unicart+ status file is missing a named column | Fix `pending_orders.columns` |
 | `previous_feed` | The previous feed is unreadable, not a feed object or another schema | Check the file; drop `--previous-feed` once to start over (Final months will be decided again) |
 
 ## Privacy
 
-- The feed and the two workbooks hold cost and margin: finance folder only, shared only with the people the owner names.
+- The feed, the two workbooks and `sales_item_days.json.gz` hold cost and margin: finance folder only, shared only with the people the owner names.
 - The sales folder files hold no cost or margin.
 - The summary printed by the builder holds counts, file names and status text only. Error messages name a document number at most.
 
 ## Tests
 
 `tests/test_sales_margin_build.py` (fake fixture, offline; runs in the Windows full-suite `rest` shard). It covers the three-item order, a credit note, a fee-only document with and without an earlier invoice, a free gift, mixed signs, the workbook layout and formulas, every Final/Provisional path, the re-read window, the store and sales files and the hard errors.
+
+`tests/test_sales_margin_item_days.py` covers the per-item, per-day file: finance only, row values in cents, the tie-out to the feed per month (marketplace) and per store view, a late fee in the same and the next month, part-cent costs, fee and discount lines never rows, credit notes and till returns, one row per day x channel x item, older files without category and brand, no document or customer field, and byte-identical output.

@@ -167,7 +167,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 - [#269](https://github.com/x-boundaries/automation/issues/269) gear kits Part B: the trip discount code (waiting on partner input).
 - [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
 - [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
-- Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); next are the dashboard that reads the margin feed and switching on the error email (`AC2-SALES`).
+- Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); next are the dashboard that reads the margin feed (its per-item, per-day file with cost for the top-sellers view is built on `main` but not yet on the AC2 server's pinned clone, so the live job does not deliver it yet) and switching on the error email (`AC2-SALES`).
 - Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
 
 ## Retired

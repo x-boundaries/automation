@@ -63,7 +63,7 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 | `schedule.run_time`, `schedule.logon_type` | Daily start `HH:MM`; `S4U` with Windows sign-in (or `Password` with a SQL login) |
 | `source.*`, `identity.*`, `read.*` | As the stock and AR/AP exports. `identity.allow_privileged_identity` must be `true` while the task account is a sysadmin |
 | `output.archive_root` | Local VM folder: `lines\`, `sales_margin_feed.json`, `latest_manifest.json`, `last_run_status.json`, `alert_state.json`, `staging\`, the lock |
-| `output.finance_delivery_root` | The finance Drive for desktop folder (feed, workbooks, manifest, status). `null` = not delivered |
+| `output.finance_delivery_root` | The finance Drive for desktop folder (feed, workbooks, per-item per-day file, manifest, status). `null` = not delivered |
 | `output.sales_delivery_root` | The sales Drive for desktop folder (sales lines, deductions, weekly store file: no cost). `null` = not delivered |
 | `extract.first_month` | The first month ever read (`YYYY-MM`) |
 | `extract.include_pos` | Read till receipts too. `true` for install (the dry run proved the till line amount); `false` leaves the store views without till sales |
