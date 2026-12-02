@@ -1127,9 +1127,11 @@ class SyncLinks:
                 raise dl.DirectLocalError("sync_ledger_binding_mismatch")
             by_gid: dict[str, str] = {}
             by_key: dict[str, str] = {}
-            for row in conn.execute("SELECT customer_gid, member_no, member_no_key FROM links"):
-                by_gid[row["customer_gid"]] = row["member_no"]
-                by_key[row["member_no_key"]] = row["customer_gid"]
+            # #268 PR-B: the sync's own reader (a voided import link is out, a
+            # relink is in; no void sidecar = the links table as it is).
+            for gid, member_no, key, *_rest in sync.read_effective_links(conn, root):
+                by_gid[gid] = member_no
+                by_key[key] = gid
             return cls(by_gid, by_key)
         except sqlite3.Error:
             raise dl.DirectLocalError("sync_ledger_unreadable") from None

@@ -812,6 +812,52 @@ def set_user_version(path: Path, version: int) -> None:
     conn.close()
 
 
+def make_voided_sync_ledger(root: Path, store: str, shop: str) -> Path:
+    """#268 PR-B: a sync ledger (made by the sync's own code) where customer 1
+    was an import create for sg(1), deleted and voided, and the member then
+    linked again to customer 3; customer 2 is an ordinary link."""
+
+    ledger = sync.SyncLedger(root, check_custody=False)
+    try:
+        ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=store, shop_domain=shop)
+        with ledger.tx() as conn:
+            ledger.add_link(conn, customer_gid(1), sg(1), "created_in_shopify", "bf2_created")
+            ledger.add_link(conn, customer_gid(2), sg(2), "matched", "test")
+        ledger.mark_readers_ready()
+        ledger.record_void(ledger.ref("c", customer_gid(1)), customer_gid(1))
+        with ledger.tx() as conn:
+            ledger.add_link(conn, customer_gid(3), sg(1), "matched", "phone_and_name_match")
+    finally:
+        ledger.close()
+    return root / sync.LINK_VOIDS_FILE
+
+
+class LinkVoidInputTests(Base):
+    """#268 PR-B (design 5): a voided import link is no basis (its customer was deleted), the member's
+    new link is; the void sidecar is read mode=ro; with no sidecar the read is the links table."""
+
+    def test_a_voided_link_is_no_basis_and_a_relink_is(self):
+        sidecar = make_voided_sync_ledger(self.sync_root, STORE_GID, SHOP)
+        self.private |= {customer_gid(1), customer_gid(2), customer_gid(3), sg(1), sg(2)}
+        self.make_core()
+        before = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(2), sg(2)), (customer_gid(3), sg(1))])
+        links = self.links()
+        self.assertEqual(sorted(links.basis), [customer_gid(2), customer_gid(3)])
+        self.assertEqual(links.conflicts, {})
+        self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
+
+    def test_no_sidecar_reads_the_links_table_as_before(self):
+        self.make_sync([(1, sg(1)), (2, sg(2))])
+        self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(1), sg(1)), (customer_gid(2), sg(2))])
+        self.assertFalse((self.sync_root / sync.LINK_VOIDS_FILE).exists())
+
+    def test_a_broken_sidecar_is_a_refusal(self):
+        sidecar = make_voided_sync_ledger(self.sync_root, STORE_GID, SHOP)
+        sidecar.write_bytes(b"not a database" * 50)
+        self.assertEqual(self.code(lambda: mt.read_sync_links(self.cfg())), "link_voids_unreadable")
+
+
 class InputLedgerTests(Base):
     def test_the_eight_refusals(self):
         readers = {"sync_ledger": (lambda: mt.read_sync_links(self.cfg()), self.make_sync, self.sync_root / sync.LEDGER_FILE),

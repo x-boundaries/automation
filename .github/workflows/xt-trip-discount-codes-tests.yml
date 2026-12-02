@@ -15,6 +15,8 @@ on:
       - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
       - "n8n-workflow-policy.json"
       - ".github/workflows/xt-trip-discount-codes-tests.yml"
+      # The intake sheet's own bound script and its fake-sheet race tests.
+      - "apps-script/xt_intake_sheet/**"
   workflow_dispatch: {}
 
 permissions:
@@ -48,6 +50,9 @@ jobs:
       - name: Run XT trip discount codes offline contracts (Node executes the committed Code nodes)
         shell: bash
         run: python -m unittest tests.test_xt_trip_discount_codes_workflow -v
+      - name: Run the intake sheet script tests (fake sheet, overlapping onEdit runs)
+        shell: bash
+        run: node --test apps-script/xt_intake_sheet/tests/
       - name: Whitespace check
         shell: bash
         run: git diff --check "$(git merge-base HEAD origin/main)" HEAD
