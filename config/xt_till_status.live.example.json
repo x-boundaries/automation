@@ -1,9 +1,9 @@
 {
   "schema": "xb.directlocal.xt_till_status.config.v1",
-  "state_root": "C:\\XB\u00b355-xt-till-status-live",
+  "state_root": "C:\\XB\\xb355-xt-till-status-live",
   "autocount_book": "AED_XBOUNDARIES",
-  "member_sync_state_root": "C:\\XB\u00b155-member-sync-live",
-  "member_core_state_root": "C:\\XB\u00b268-member-benefits-live",
+  "member_sync_state_root": "C:\\XB\\xb155-member-sync-live",
+  "member_core_state_root": "C:\\XB\\xb268-member-benefits-live",
   "shopify": {
     "store_gid": "gid://shopify/Shop/1",
     "shop_domain": "fake-store.synthetic.invalid",

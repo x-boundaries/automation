@@ -70,12 +70,12 @@ One completed till receipt (not cancelled, total above zero) dated from the day 
 | --- | --- | --- |
 | `shopify_write_enabled` | `false` | The only S1 write switch. |
 | `ac2_write_enabled`, `create_enabled`, `tag_write_enabled` | `false` | Slice S2 switches; S1 refuses them on. |
-| `xt_member_type` | `TREKKERS` | The AutoCount member type for travellers (chosen by Chris, owner 1 Dec 2026). Used from S2. It lives only in the config (a test checks no code text holds it). Never `MEMBER`, `GUEST` or `Default`. |
+| `xt_member_type` | `TREKKERS` | The AutoCount member type for travellers (owner input, 1 Dec 2026). Used from S2. It lives only in the config (a test checks no code text holds it). Never `MEMBER`, `GUEST` or `Default`. |
 | `xt_member_type_max_length` | `10` | The length of the AutoCount `MemberType` code column: a longer type name is refused. V-XT0 did not report it: the owner confirms it in the AutoCount screen when creating the type (input I2), then this is set. |
 | `shopify_customer_tag` | `trekkers-trip` | Proposed, waiting for the owner's OK: the Shopify customer tag of S2. Lower case and hyphenated like the member tags (`member-qualified`, `member-bday-month`), read as "has a live Trekkers trip code"; not starting with `member-`, so no member segment or tool reads it; not `X-Trekkers`, the discount tag on the codes. Never a member tag or a case or spacing variant of one. |
 | `outlets` | `OUT01`, `OUT02` | The till `Location` codes whose sync time must be fresh (V-XT0 item 5). |
 | `member_rates` | `[15]` | The rate texts that count (`15%`, `15.00%`). |
-| `sync_stale_minutes` | `240` | Older till sync: no Shopify write that run. V-XT0 saw one outlet 138 minutes behind at 19:30 on a shop day, so 120 would stop most runs; 240 still stops a till that has not synced for half a shop day. Check the `stale_outlets` count in the first observe runs. |
+| `sync_stale_minutes` | `240` | Older till sync: no Shopify write that run. V-XT0 saw one outlet about two hours behind on a shop day, so 120 would stop many runs; 240 still stops a till that has not synced for half a shop day. Check the `stale_outlets` count in the first observe runs. |
 | `code_lookback_days` | `460` | Codes made earlier are not read (15 months). |
 | `sql` | read-only login | Server, database, login and Credential Manager target; `remark_column` `null` (a backup; `Remarks` is the till's column). |
 | `alert` | off | The stock exporter's alert block: https webhook, header name, one secret source. |
@@ -114,9 +114,9 @@ Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UA
 | V1 | `dbo.Pos` columns | `DocDate`, `Cancelled`, `MemberNo`, `Total`, `Remarks` found; the receipts were counted with `Total`, and `FinalTotal` was not reported | The receipt reads use `Pos.Total` for the sign of the total (corrected from `FinalTotal`). `DocKey` (receipt to lines) was not listed by name but the check joined lines to receipts; a wrong column fails the first observe run loudly (`sql_read_failed`), never silently |
 | V1 | `dbo.PosDtl` columns | `Discount` (nvarchar 20); the 15% lines are stored as `15.00%` (no `15%` form seen) | Both forms count |
 | V2, V3 | The remark | `Pos.Remarks` (nvarchar 100); no `XT-INV` (or `XT`) text in any remark-like column in 120 days | Remark counting stays off; `Remarks` is allowed for `sql.remark_column` if it is ever wanted |
-| V4 | Member types | `Default`, `GUEST`, `MEMBER` only (GUEST 23, MEMBER 2,908); `MemberNo` unique. The `MemberType` code length was not reported | `xt_member_type_max_length` stays; the owner confirms the length in the AutoCount screen when creating `TREKKERS` |
-| V5 | Till sync | Two outlets in `SyncRegistration`; at 19:30 one was 12 and one 138 minutes behind | `outlets` lists both; `sync_stale_minutes` 240 |
-| V6 | 15% receipts in 120 days | `MEMBER` 449, `GUEST` 6, no MemberNo 99 | Few non-member 15% sales today: the count starts small |
+| V4 | Member types | `Default`, `GUEST`, `MEMBER` only (few `GUEST` records; almost all are `MEMBER`); `MemberNo` unique. The `MemberType` code length was not reported | `xt_member_type_max_length` stays; the owner confirms the length in the AutoCount screen when creating `TREKKERS` |
+| V5 | Till sync | Two outlets in `SyncRegistration`; one was a few minutes behind, the other about two hours | `outlets` lists both; `sync_stale_minutes` 240 |
+| V6 | 15% receipts in 120 days | Almost all are `MEMBER` sales; very few `GUEST` ones; some with no member number (figures in the private report) | Few non-member 15% sales today: the count starts small |
 | V7 | The login | The check ran as a Windows login that is sysadmin (allowed for read-only VM checks); no non-privileged read-only login was shown | The scheduled task needs either a dedicated read-only SQL login (owner step) or `allow_privileged_identity` true with the owner's OK |
 | | Promotions | `Promotion` 2 rows, `PromotionMemberType` 0, `PosTerminalMemberType` 0 | Matches the till look T1: no discount by member type |
 
@@ -137,7 +137,7 @@ Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UA
 | Problem | What to do |
 | --- | --- |
 | `write_uncertain` | Nothing: the next run reads the code and settles it. If the code is gone, `write_unresolved` stays; check it in Shopify. |
-| A limit set wrongly | `undo-shopify --max N` (switch on), then fix the cause. |
+| A limit set wrongly | First disable the task `\XB\XB-XtTillStatus` (or the next hourly `apply` lowers the limits again; `undo-shopify` itself does not read the `STOP` file). Then `undo-shopify --max N` (switch on), fix the cause, and only then enable the task again. |
 | A code closed wrongly | Reopen by hand in Shopify admin (the tool never reopens); then the tool alerts `limit_changed_outside` if its limit is not what it set, and leaves it. |
 | Stop everything | `STOP` file in the state root, or disable the task `\XB\XB-XtTillStatus`. |
 

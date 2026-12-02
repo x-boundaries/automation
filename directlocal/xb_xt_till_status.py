@@ -144,7 +144,7 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "member_rates": [15],
     "max_code_writes_per_run": 20,
     "code_lookback_days": 460,
-    # V-XT0: one outlet was 138 minutes behind at 19:30 on a shop day.
+    # V-XT0: one outlet was about two hours behind on a shop day.
     "sync_stale_minutes": 240,
     "shopify_max_code_pages": 20,
     "http_timeout_seconds": 30,
@@ -1393,7 +1393,7 @@ class XtEngine:
                 raise ReadFailure("shopify_read_failed") from None
             if not complete:
                 raise ReadFailure("shopify_read_failed")  # a missing page could hide a code: read again next run
-            unresolved = self._settle(codes, summary)
+            self._settle(codes, summary)
             horizon = today - timedelta(days=self.config.code_lookback_days)
             usable = []
             for code in sorted(codes.values(), key=lambda c: c.name):
@@ -1416,7 +1416,7 @@ class XtEngine:
             receipts = group_receipts(snapshot["receipts"], snapshot["remarks"])
             uses = count_uses(usable, people, receipts, self.config.member_rates)
             writes_ok = self._guards(snapshot, now, summary)
-            plans = self._plans(usable, uses, unresolved, summary)
+            plans = self._plans(usable, uses, summary)
             self._write(plans, summary, run_id=run_id, apply=apply and writes_ok)
         except ReadFailure as exc:
             failure = exc.code
@@ -1427,21 +1427,19 @@ class XtEngine:
         self.ledger.finish_run(run_id, result)
         return result
 
-    def _settle(self, codes: Mapping[str, XtCode], summary: RunSummary) -> set[str]:
+    def _settle(self, codes: Mapping[str, XtCode], summary: RunSummary) -> None:
         """Every INTENT or UNCERTAIN write is settled by this run's read,
-        before planning. Returns the codes left unresolved (left alone)."""
+        before planning. A write whose code was not listed stays open and is
+        alerted; its code is not planned (it was not read this run)."""
 
-        unresolved = set()
         for row in self.ledger.open_writes():
             code = codes.get(row["code_gid"])
             if code is None:
-                unresolved.add(row["code_gid"])
                 self._alert_once(summary, "write_unresolved", row["write_id"], row["code_name"])
                 continue
             landed = code.status == "EXPIRED" if row["op"] == "close" else code.usage_limit == row["value_after"]
             self.ledger.set_outcome(row["write_id"], DONE if landed else NOT_WRITTEN, "resolved_by_read")
             summary.count("write_settled_done" if landed else "write_settled_not_written")
-        return unresolved
 
     def _match(self, codes: list[XtCode], links: tags.LinkSet, summary: RunSummary) -> tuple[dict[str, tuple[str, Any]], list[str]]:
         """Each code's customer -> how to find the AutoCount record: a clean
@@ -1534,7 +1532,7 @@ class XtEngine:
             ok = False
         return ok
 
-    def _plans(self, codes: list[XtCode], uses: Mapping[str, int], unresolved: set[str], summary: RunSummary) -> list[Plan]:
+    def _plans(self, codes: list[XtCode], uses: Mapping[str, int], summary: RunSummary) -> list[Plan]:
         plans = []
         for code in codes:
             in_store = uses.get(code.gid, 0)
@@ -1546,8 +1544,6 @@ class XtEngine:
                     self._alert_once(summary, "closed_then_voided", code.gid, code.name)
                 continue
             summary.count("codes_open")
-            if code.gid in unresolved:
-                continue
             plan, problem = decide(code, in_store, history)
             if problem is not None:
                 self._alert_once(summary, problem, code.gid, code.name)

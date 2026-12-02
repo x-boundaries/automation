@@ -247,6 +247,19 @@ class ConfigTests(Base):
         live = json.loads(LIVE_EXAMPLE_CONFIG.read_text(encoding="utf-8"))
         self.assertEqual(live["autocount_book"], "AED_XBOUNDARIES")
 
+    def test_g2_m3_live_example_state_roots_are_plain_ascii_paths(self):
+        """G2 round 1 M3: the three roots once held a superscript where a
+        backslash-x belonged, so a copied config failed every run."""
+        live = json.loads(LIVE_EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+        expected = {"state_root": r"C:\XB\xb355-xt-till-status-live", "member_sync_state_root": r"C:\XB\xb155-member-sync-live",
+                    "member_core_state_root": r"C:\XB\xb268-member-benefits-live"}
+        self.assertEqual({key: live[key] for key in expected}, expected)
+        for path in (EXAMPLE_CONFIG, LIVE_EXAMPLE_CONFIG):
+            self.assertTrue(path.read_bytes().isascii(), path.name)
+            for key in expected:
+                value = json.loads(path.read_text(encoding="utf-8"))[key]
+                self.assertRegex(value, r"\AC:\\XB\\xb[0-9]{3}-[a-z-]+\Z", (path.name, key))
+
     def test_s2_switches_are_refused_on(self):
         for key in xt.S2_SWITCHES:
             self.assertEqual(self.code(lambda: self.cfg(**{key: True})), f"xt_config_{key}_not_in_this_slice")
@@ -707,6 +720,19 @@ class EngineTests(Base):
         self.run_engine(apply=True)
         self.assertEqual(len(self.shopify.writes), 1)
 
+    def test_g2_m1_uncertain_close_still_active_settles_not_written_and_is_planned_again(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.shopify.raise_on_write = OSError("reset")
+        self.run_engine(apply=True)
+        self.assertEqual(self.shopify.store[code.gid].status, "ACTIVE")  # it had not landed
+        self.shopify.raise_on_write = None
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["write_settled_not_written"], 1)
+        self.assertEqual(result["counts"]["closed"], 1)
+        rows = self.ledgers[0].conn.execute("SELECT op, state, code FROM code_writes ORDER BY rowid").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("close", "NOT_WRITTEN", "resolved_by_read"), ("close", "DONE", None)])
+
     def test_unresolved_open_write_leaves_the_code_alone(self):
         code, member_no = self.guest_code(1, online=1)
         self.book.receipt(member_no, date(2026, 11, 20))
@@ -755,6 +781,25 @@ class EngineTests(Base):
     def test_old_codes_are_out_of_scope(self):
         self.guest_code(1, created=TODAY - timedelta(days=500), online=2)
         self.assertEqual(self.run_engine()["counts"]["codes_read"], 0)
+
+    def test_undo_skips_a_limit_changed_by_hand_and_needs_settled_writes(self):
+        code, member_no = self.guest_code(1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.run_engine(apply=True)
+        old = self.shopify.store[code.gid]
+        self.shopify.store[code.gid] = xt.XtCode(old.gid, old.name, old.status, old.created_day, old.ends_day, 1, old.online,
+                                                 old.customer_gid, old.phone)  # changed by hand after the tool set 2
+        writes = len(self.shopify.writes)
+        result = self.engine(self.cfg(shopify_write_enabled=True)).undo(limit=5)
+        self.assertEqual(result["counts"], {"undo_skipped_changed": 1})
+        self.assertEqual(len(self.shopify.writes), writes)
+        self.shopify.store[code.gid] = old
+        self.book.receipt(member_no, date(2026, 11, 21))
+        self.shopify.raise_on_write = OSError("reset")
+        self.run_engine(apply=True)  # leaves an UNCERTAIN write
+        self.shopify.raise_on_write = None
+        engine = self.engine(self.cfg(shopify_write_enabled=True))
+        self.assertEqual(self.code(lambda: engine.undo(limit=5)), "xt_open_writes_settle_first")
 
     def test_undo_puts_back_limits_and_never_reopens(self):
         lowered, a = self.guest_code(1)
@@ -818,7 +863,21 @@ class FakeTransport:
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, int):  # a bare HTTP status, no body
+            return direct.HttpResponse(answer, {}, b"")
+        if isinstance(answer, tuple) and answer[0] == "raw":  # a whole GraphQL answer (errors)
+            return direct.HttpResponse(200, {}, json.dumps(answer[1]).encode("utf-8"))
         return direct.HttpResponse(200, {}, json.dumps({"data": answer}).encode("utf-8"))
+
+
+class FailingTokens:
+    """A token provider whose sign-in fails before any GraphQL request."""
+
+    def token(self):
+        raise direct.ShopifyDirectError("shopify_token_request_failed")
+
+    def invalidate(self):
+        return False
 
 
 def node(n=1, *, title=None, percentage=0.15, customers=1, combines=False, phone=None, typename="DiscountCodeBasic"):
@@ -845,6 +904,9 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(xt.parse_code(node(percentage=0.2)).problem, "not_15_percent")
         self.assertEqual(xt.parse_code(node(customers=2)).problem, "not_one_customer")
         self.assertEqual(xt.parse_code(node(combines=True)).problem, "combines")
+        once = node()
+        once["codeDiscount"]["appliesOncePerCustomer"] = True
+        self.assertEqual(xt.parse_code(once).problem, "once_per_customer")
         self.assertIsNone(xt.parse_code(node(title="SUMMER10")))
         self.assertIsNone(xt.parse_code(node(typename="DiscountCodeBxgy")))
         with self.assertRaises(direct.ShopifyDirectError):
@@ -881,6 +943,32 @@ class ClientTests(unittest.TestCase):
         client, _ = self.client([OSError("reset")])
         with self.assertRaises(OSError):  # the engine records it as UNCERTAIN (test_t34)
             client.write("close", code_gid(1))
+
+    def test_g2_m1_a_failure_after_the_send_is_uncertain_never_not_written(self):
+        """G2 round 1 M1: once the request was sent, any failure is UNCERTAIN
+        (the next run settles it by reading); only a failure before any send
+        is NOT_WRITTEN."""
+        for answer in (direct.ShopifyDirectError("shopify_transport_failed", retryable=True), 500, 502):
+            client, transport = self.client([answer])
+            self.assertEqual(client.write("limit", code_gid(1), 2)[0], xt.UNCERTAIN, answer)
+            self.assertEqual(len(transport.bodies), 1)  # a mutation is never sent twice
+        client, transport = self.client([])
+        client._tokens = FailingTokens()
+        self.assertEqual(client.write("close", code_gid(1)), (xt.NOT_WRITTEN, "shopify_token_request_failed"))
+        self.assertEqual(transport.bodies, [])
+
+    def test_g2_m1_always_throttled_is_not_written_after_four_sends(self):
+        throttled = ("raw", {"errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}]})
+        client, transport = self.client([throttled] * 4)
+        self.assertEqual(client.write("close", code_gid(1)), (xt.NOT_WRITTEN, "shopify_retry_budget_exhausted"))
+        self.assertEqual(len(transport.bodies), 4)
+
+    def test_g2_m1_close_read_back_must_say_expired(self):
+        """Plan T34, the failing side: a close answered ACTIVE is unproven."""
+        still_active = {"discountCodeDeactivate": {"codeDiscountNode": {"id": code_gid(1), "codeDiscount": {"status": "ACTIVE"}},
+                                                   "userErrors": []}}
+        client, _ = self.client([still_active])
+        self.assertEqual(client.write("close", code_gid(1)), (xt.UNCERTAIN, "code_response_unproven"))
 
     def test_mutations_off_never_sends(self):
         client, transport = self.client([], mutations=False)
