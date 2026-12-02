@@ -285,6 +285,75 @@ class RuleTests(unittest.TestCase):
         e = entry(health.judge(settings(expected=expected), obs, {}, NOW), "arap_alert_route")
         self.assertEqual((e["state"], e["verdict"], e["reasons"]), ("off", "NA", []))
 
+    def test_arap_tracker_weekly_and_reminder_failures_warn_under_the_export(self):
+        # #321 accounts notices H: each failure code of the export's own steps is a WARN on the AR/AP
+        # export line, naming the step; it never changes the run's own verdict to FAIL.
+        cases = (
+            ("tracker_status", "failed", "tracker_failed"),
+            ("tracker_status", "error", "tracker_failed"),
+            ("tracker_status", "delivery_failed", "tracker_delivery_failed"),
+            ("summary_status", "send_failed", "weekly_send_failed"),
+            ("summary_status", "secret_unavailable", "weekly_secret_unavailable"),
+            ("summary_status", "error", "weekly_error"),
+            ("reminder_status", "secret_unavailable", "ap_reminder_secret_unavailable"),
+            ("reminder_status", "state_unreadable", "ap_reminder_state_unreadable"),
+        )
+        for key, value, reason in cases:
+            obs = healthy_obs()
+            obs["arap_status"][key] = value
+            e = entry(judge(obs), "arap_export")
+            self.assertEqual((e["verdict"], e["reasons"], e["since"]), ("WARN", [reason], "2026-11-19"), value)
+            self.assertEqual(entry(judge(obs), "arap_alert_route")["verdict"], "OK")
+        # A send that failed or broke also leaves yesterday without a reminder: both are named.
+        for value, reason in (("send_failed", "ap_reminder_send_failed"), ("error", "ap_reminder_error")):
+            obs = healthy_obs()
+            obs["arap_status"].update(reminder_status=value, reminder_last_sent_day="2026-11-17")
+            e = entry(judge(obs), "arap_export")
+            self.assertEqual((e["verdict"], e["reasons"]), ("WARN", [reason, "ap_reminder_missed"]))
+        # Several at once, in a fixed order, at most six.
+        obs = healthy_obs()
+        obs["arap_status"].update(status="failed", tracker_status="error", summary_status="secret_unavailable",
+                                  reminder_status="state_unreadable")
+        e = entry(judge(obs), "arap_export")
+        self.assertEqual(e["reasons"], ["run_failed", "tracker_failed", "weekly_secret_unavailable",
+                                        "ap_reminder_state_unreadable"])
+
+    def test_arap_business_outcomes_and_an_older_exporter_are_ok(self):
+        fine = {
+            "tracker_status": ("disabled", "updated", "skipped_failed_run", "skipped_config_invalid", None),
+            "summary_status": ("disabled", "not_due", "sent", "skipped_tracker_failed", "skipped_failed_run",
+                               "skipped_config_invalid", None),
+            "reminder_status": ("disabled", "skipped_failed_run", "skipped_config_invalid", None),
+        }
+        for key, values in fine.items():
+            for value in values:
+                obs = healthy_obs()
+                obs["arap_status"][key] = value
+                self.assertEqual(entry(judge(obs), "arap_export")["verdict"], "OK", (key, value))
+        # A reminder that is on: fine while the last one went out yesterday or today (the 06:30 run
+        # before the 07:30 check is always not_due).
+        for status, day in (("not_due", "2026-11-18"), ("not_due", "2026-11-19"), ("sent", "2026-11-19")):
+            obs = healthy_obs()
+            obs["arap_status"].update(reminder_status=status, reminder_last_sent_day=day)
+            self.assertEqual(entry(judge(obs), "arap_export")["verdict"], "OK", (status, day))
+
+    def test_a_day_without_an_ap_reminder_warns_the_next_morning(self):
+        for day in ("2026-11-17", None, "", "not a date", 20261118):
+            obs = healthy_obs()
+            obs["arap_status"].update(reminder_status="not_due", reminder_last_sent_day=day)
+            e = entry(judge(obs), "arap_export")
+            self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["ap_reminder_missed"]), day)
+        # Judged by the check's own SGT day: at 00:10 on the 20th, the 19th's reminder counts as yesterday.
+        obs = healthy_obs()
+        obs["arap_status"].update(reminder_status="not_due", reminder_last_sent_day="2026-11-19",
+                                  finished_at="2026-11-20T00:05:00+08:00", started_at="2026-11-20T00:04:00+08:00")
+        late = datetime(2026, 11, 20, 0, 10, tzinfo=SGT)
+        self.assertEqual(entry(judge(obs, now=late), "arap_export")["reasons"], [])
+        # Off in the export's settings: never judged, whatever the state says.
+        obs = healthy_obs()
+        obs["arap_status"].update(reminder_status="disabled", reminder_last_sent_day="2026-01-01")
+        self.assertEqual(entry(judge(obs), "arap_export")["verdict"], "OK")
+
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
         self.assertEqual(len(jobs), 14)
