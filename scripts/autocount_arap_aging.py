@@ -1811,6 +1811,7 @@ def config_failure_status(raw, message, failure_class, clock=None):
         "tracker_status": tracking.SKIPPED_CONFIG, "summary_status": tracking.SKIPPED_CONFIG,
         "summary_http_status": None,
         "reminder_status": tracking.SKIPPED_CONFIG, "reminder_http_status": None,
+        "reminder_last_sent_day": None,
     }
     roots = [root]
     delivery = output.get("delivery_root")

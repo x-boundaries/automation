@@ -302,7 +302,8 @@ class OffPathTests(TrackingTestCase):
         written = json.loads((self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"))
         self.assertEqual((written["tracker_status"], written["summary_status"], written["summary_http_status"]),
                          ("disabled", "disabled", None))
-        self.assertEqual((written["reminder_status"], written["reminder_http_status"]), ("disabled", None))
+        self.assertEqual((written["reminder_status"], written["reminder_http_status"], written["reminder_last_sent_day"]),
+                         ("disabled", None, None))
         self.assertFalse((self.archive / tracking.REMINDER_STATE_NAME).exists())
 
     def test_invalid_settings_status_names_both_parts_skipped(self):
@@ -314,6 +315,7 @@ class OffPathTests(TrackingTestCase):
         written = json.loads((self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"))
         self.assertEqual((written["tracker_status"], written["summary_status"], written["reminder_status"]),
                          ("skipped_config_invalid", "skipped_config_invalid", "skipped_config_invalid"))
+        self.assertIsNone(written["reminder_last_sent_day"])
 
 
 class TrackerTests(TrackingTestCase):
@@ -748,6 +750,22 @@ class ReminderTests(TrackingTestCase):
         state = json.loads((self.archive / tracking.REMINDER_STATE_NAME).read_text(encoding="utf-8"))
         self.assertEqual(state["reminded"], {"CRED-B03|PI-0503": "2026-11-17", "CRED-B03|PI-0504": "2026-11-19"})
         self.assertEqual(state["last_sent_day"], "2026-11-19")
+
+    def test_status_carries_the_last_sent_day_for_the_daily_health_check(self):
+        # The 07:30 health check reads the 06:30 run, which is always not_due: only the last sent day
+        # can show that yesterday's reminder never went out.
+        transport = Transport([200, 502])
+        self.assertEqual(self.run_reminder(at(16), transport)["reminder_last_sent_day"], "2026-11-16")
+        early = self.run_reminder(at(17, 6), transport)
+        self.assertEqual((early["reminder_status"], early["reminder_last_sent_day"]), ("not_due", "2026-11-16"))
+        failed = self.run_reminder(at(17), transport)
+        self.assertEqual((failed["reminder_status"], failed["reminder_last_sent_day"]), ("send_failed", "2026-11-16"))
+        written = json.loads((self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(written["reminder_last_sent_day"], "2026-11-16")
+        (self.archive / tracking.REMINDER_STATE_NAME).write_text("{not json", encoding="utf-8")
+        broken = self.run_reminder(at(18), transport)
+        self.assertEqual((broken["reminder_status"], broken["reminder_last_sent_day"]), ("state_unreadable", None))
+        self.assertEqual(len(transport.calls), 2)
 
     def test_a_public_holiday_is_not_a_working_day(self):
         transport = Transport()

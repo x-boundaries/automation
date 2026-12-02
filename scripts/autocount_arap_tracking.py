@@ -768,13 +768,21 @@ class ApDueReminder:
         self.credential_reader = credential_reader
 
     def run(self, feed, started, run_id, refs=None):
-        """Returns {reminder_status, reminder_http_status}."""
+        """Returns {reminder_status, reminder_http_status, reminder_last_sent_day}.
+
+        ``reminder_last_sent_day`` is the day of the last reminder that went out (from the state, or
+        null when there is none or it cannot be read): the daily health check runs before the send
+        hour, so only this shows that yesterday's reminder never went out.
+        """
+        self.last_sent_day = None
         if not self.reminder["enabled"]:
-            return {"reminder_status": REMINDER_DISABLED, "reminder_http_status": None}
-        if feed is None:
-            return {"reminder_status": SKIPPED_FAILED_RUN, "reminder_http_status": None}
-        status, http_status = self._send(feed, started, run_id, refs or {})
-        return {"reminder_status": status, "reminder_http_status": http_status}
+            status, http_status = REMINDER_DISABLED, None
+        elif feed is None:
+            status, http_status = SKIPPED_FAILED_RUN, None
+        else:
+            status, http_status = self._send(feed, started, run_id, refs or {})
+        return {"reminder_status": status, "reminder_http_status": http_status,
+                "reminder_last_sent_day": self.last_sent_day}
 
     def _send(self, feed, started, run_id, refs):
         http_status = None
@@ -785,6 +793,7 @@ class ApDueReminder:
             state = self._load_state()
             if state is None:
                 return REMINDER_STATE_UNREADABLE, None
+            self.last_sent_day = state["last_sent_day"]
             day = as_at_day(feed)
             if state["last_sent_day"] == day.isoformat() or started.hour < self.reminder["send_hour"]:
                 return REMINDER_NOT_DUE, None
@@ -810,7 +819,7 @@ class ApDueReminder:
                 state["reminded"][doc_key(doc)] = day.isoformat()
             oldest = (day - timedelta(days=REMINDED_KEPT_DAYS)).isoformat()
             state["reminded"] = {k: v for k, v in state["reminded"].items() if v >= oldest}
-            state["last_sent_day"] = day.isoformat()
+            state["last_sent_day"] = self.last_sent_day = day.isoformat()
             state["last_sent_at"] = started.isoformat()
             try:
                 self._save_state(state, run_id[:8])

@@ -644,8 +644,10 @@ default** (`reminder.enabled: false`).
   selected invoice once more).
 - **`reminder_status`** in `last_run_status.json`: `disabled`, `not_due`, `sent`, `send_failed`,
   `secret_unavailable`, `state_unreadable`, `skipped_failed_run`, `skipped_config_invalid`, `error`;
-  `reminder_http_status` is the answer's status or `null`. It never changes the run's status, exit
-  code or the latest set.
+  `reminder_http_status` is the answer's status or `null`; `reminder_last_sent_day` is the day of the
+  last reminder that went out (`null` when there is none or the state cannot be read), which the daily
+  health check reads (the 07:30 check runs before the send hour). None of them changes the run's
+  status, exit code or the latest set.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -689,12 +691,11 @@ Notice Email`. The step prompts with their exact OK words are private (mailbox).
   change merged, then a new pinned clone and a re-point ("Step T1"); W1-W4 wait for the AR clean-up.
 - **Accounts notices:** the supplier scope and the AP due reminder, built offline, both off
   (above); live steps L1-L3.
-- **Open item before W4:** the daily health check and the error alert read only `status`,
-  `delivery_status` and `alert_status`, so a tracker, summary or reminder failure code (`failed`,
-  `error`, `delivery_failed`, `send_failed`, `secret_unavailable`, `state_unreadable`) reaches no one
-  yet. Until the health check
-  counts them as a WARN, check `last_run_status.json` after each T1 or W step and each Monday after
-  10:00.
+- **Daily health (accounts notices H):** the daily health check WARNs on a tracker, summary or
+  reminder failure code (`failed`, `error`, `delivery_failed`, `send_failed`, `secret_unavailable`,
+  `state_unreadable`) and on a day without a reminder (`ap_reminder_missed`), once its live step HA1
+  is done ([daily health check](../daily_health_check.md)). Until then, check `last_run_status.json`
+  after each T1, W or L step and each Monday after 10:00.
 
 ## Not in this slice
 
