@@ -156,16 +156,18 @@ class ItemDaysFixtureTest(TempDirCase):
         self.assertEqual(sum(r["fees"] for r in self.rows) + sum(u[3] for u in self.data["unallocated"]), -5031)
 
     def test_t4_t9_credit_note_and_till_return(self):
-        keys = ("units", "gross", "discount", "net_sale", "cost", "fees", "returned_units", "returned_sales")
+        keys = ("units", "gross", "discount", "net_sale", "cost", "fees", "returned_units", "returned_sales",
+                "giveaway_units")
+        # A return is never a giveaway: giveaway_units counts zero-SubTotal lines only.
         # CN-2610-0101 (20 Oct): the 120.00 jacket back, with its voucher and fees reversed.
         self.assertEqual(pick(find(self.rows, "2026-10-20", "marketplace", "ZP001"), *keys),
-                         (-1, -12000, 1200, -10800, -4800, 1200, 1, 10800))
+                         (-1, -12000, 1200, -10800, -4800, 1200, 1, 10800, 0))
         # POS-0003 (25 Nov): a till return of socks.
         self.assertEqual(pick(find(self.rows, "2026-11-25", "mg_pos", "ZP002"), *keys),
-                         (-1, -900, 0, -900, -250, 0, 1, 900))
+                         (-1, -900, 0, -900, -250, 0, 1, 900, 0))
         # IV-2610-0002 and CN-2610-0001 on 2 Oct: sold and returned the same day -> net 0, one return.
         self.assertEqual(pick(find(self.rows, "2026-10-02", "marketplace", "ZP001"), *keys),
-                         (0, 0, 0, 0, 0, 0, 1, 5000))
+                         (0, 0, 0, 0, 0, 0, 1, 5000, 0))
 
     def test_giveaway_units_and_other_channels(self):
         cap = find(self.rows, "2026-10-10", "marketplace", "ZP004")
@@ -264,14 +266,32 @@ class ItemDaysVariantTest(TempDirCase):
             self.assertEqual(fees, sum(cents(p["fees"]) for p in m["platforms"].values()), m["month"])
 
     def test_part_cent_costs_round_so_the_month_still_ties(self):
+        # Shopee October: 40.0025 + 5.0025 + 30.50 + ... = 75.505 -> 75.51 (rounding each row would give
+        # 75.50). Lazada October: 8.0051 + ... = 89.5051 -> 89.51. Rounded per platform, as the feed
+        # does: 165.02; rounding the marketplace as one total would give 165.01.
         header, rows = self.fixture_rows()
+        part = {("IV-2610-0001", "ZP001"): "40.0025", ("IV-2610-0001", "ZP002"): "5.0025",
+                ("IV-2610-0102", "ZP002"): "8.0051"}
         for r in rows:
-            if r["doc_no"] == "IV-2610-0001" and r["item_code"] in ("ZP001", "ZP002", "ZP003"):
-                r["cost"] = {"ZP001": "40.0049", "ZP002": "5.0049", "ZP003": "30.5049"}[r["item_code"]]
+            r["cost"] = part.get((r["doc_no"], r["item_code"]), r["cost"])
         run, item_rows, _ = self.built(rows)
         oct_cost = sum(r["cost"] for r in item_rows if r["channel_name"] == "marketplace" and r["date"][:7] == "2026-10")
-        want = sum(cents(p["cost"]) for p in run.month("2026-10")["platforms"].values())
-        self.assertEqual(oct_cost, want)
+        platforms = run.month("2026-10")["platforms"]
+        self.assertEqual((cents(platforms["Shopee"]["cost"]), cents(platforms["Lazada"]["cost"])), (7551, 8951))
+        self.assertEqual(oct_cost, 16502)
+
+    def test_description_and_group_come_from_the_newest_line(self):
+        header, rows = self.fixture_rows()
+        newest = next(r for r in rows if r["doc_no"] == "POS-0002" and r["item_code"] == "ZP003")  # 29 Nov
+        newest.update(item_description="YY_000003_Test Shorts Renamed", item_group="FAKE-STOCK-CSGN")
+        _, _, data = self.built(rows)
+        self.assertEqual(next(i for i in data["items"] if i[0] == "ZP003"),
+                         ["ZP003", "YY_000003_Test Shorts Renamed", "SHORTS", "YY", "FAKE-STOCK-CSGN"])
+
+    def test_data_from_after_the_first_line_stops(self):
+        run = self.build("--data-from", "2026-10-02")
+        self.assertEqual((run.proc.returncode, run.result["failure_class"]), (2, "arguments"), run.proc.stdout)
+        self.assertFalse((run.out / "finance" / NAME).exists())
 
     def test_t6_older_line_files_without_category_and_brand(self):
         header, rows = self.fixture_rows()

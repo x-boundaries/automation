@@ -160,7 +160,7 @@ Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoC
 
 ### Per-item, per-day file `xb.ac2.sales_item_days` v1
 
-`finance/sales_item_days.json.gz`: gzip JSON with a fixed gzip header time, so the same lines give the same bytes and the extract skips an unchanged file. The finance dashboard joins it to the hourly stock export's item index (`stock_item_index.json.gz`) by item code for style, colour, size and stock now. It is never written to `sales/`.
+`finance/sales_item_days.json.gz`: gzip JSON with a fixed gzip header time, so the same lines and the same `--as-of` time give the same bytes (a rerun reproduces the file). The nightly run reads at a new time, so it writes a new copy each night. The finance dashboard joins it to the hourly stock export's item index (`stock_item_index.json.gz`) by item code for style, colour, size and stock now. It is never written to `sales/`.
 
 - Header: `schema`, `version`, `built_at` (the run's `--as-of` time, not the wall clock, to keep the bytes stable), `as_of_local`, `data_from` (first day held, day 0), `data_to` (the later of the last line's date and the as-of date; that day may be partial), `basis` (plain-words definition of the figures).
 - `months[]`: every month in the lines, with `status.<platform>` = `state` and `reason` copied from the feed of the same run (empty when the month has no marketplace document).
