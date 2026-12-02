@@ -3,9 +3,10 @@
 No n8n instance, Gmail account or VM is contacted. The committed Code node is executed with the
 local Node runtime against events built by the real exporter (a full run with fake data and a
 recording transport), and its output is checked against the committed Code node of the shared XB
-Ops Alert Email sub-workflow. The workflow is a copy of the AR/AP error alert's shape
+Accounts Notice Email sub-workflow. The workflow keeps the AR/AP error alert's shape
 (ac2_arap_alert.workflow.json); the tests pin that the graph, settings and responses stay the
-same. Every value here is synthetic.
+same, and that each accounts notice answer maps to the right HTTP answer. Every value here is
+synthetic.
 """
 
 import contextlib
@@ -30,7 +31,7 @@ import test_autocount_arap_aging as base  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "ac2_arap_weekly_summary.workflow.json"
 ALERT_WORKFLOW = ROOT / "n8n-workflows" / "ac2_arap_alert.workflow.json"
-SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
+SUB_WORKFLOW = ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json"
 README = ROOT / "n8n-workflows" / "README.md"
 RUNBOOK = ROOT / "docs" / "autocount2-automation" / "arap_aging_runbook.md"
 WEBHOOK_NODE = "AC2 ARAP Summary Webhook"
@@ -50,34 +51,101 @@ RESPONSE_CODES = {
 }
 MONDAY = datetime(2026, 11, 23, 9, 30, 5, tzinfo=base.SGT)
 SUMMARY_ENV_VAR = "XB_FAKE_ARAP_SUMMARY_SECRET"
+# XB Accounts Notice Email's settings as the import step fills them (test mode, fake address).
+NOTICE_SETTINGS = {
+    "test_mode": True, "test_recipient": "ops@example.com", "director": "REPLACE_WITH_DIRECTOR_EMAIL",
+    "accounts_lead": "REPLACE_WITH_ACCOUNTS_LEAD_EMAIL", "accounts_inbox": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
+}
+# The accounts notice answers and the HTTP answer each must give the VM.
+OUTCOME_ROUTES = [
+    ({"outcome": "sent", "reason": ""}, 200),
+    ({"outcome": "held", "reason": "NOTICE_DUPLICATE"}, 200),
+    ({"outcome": "send_failed", "reason": "gmail_error"}, 502),
+    ({"outcome": "send_failed", "reason": "NOTICE_LOG_READ_FAILED"}, 502),
+    ({"outcome": "held", "reason": "NOTICE_FLOOD"}, 502),
+    ({"outcome": "rejected", "reason": "NOTICE_LINES"}, 500),
+    ({"outcome": "something_new", "reason": ""}, 500),
+]
 
 HARNESS = r"""
 const fs = require('fs');
-const [workflowPath, subPath, casesPath] = process.argv.slice(2);
+const [workflowPath, casesPath, subPath, codeNode, callNode, settingsJson] = process.argv.slice(2);
 const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
 const node = (wf, name) => wf.nodes.find((n) => n.name === name);
-const code = node(workflow, 'Validate Summary Event').parameters.jsCode;
-const pinned = node(workflow, 'Send Summary Email').parameters.workflowInputs.value;
-const subCode = node(JSON.parse(fs.readFileSync(subPath, 'utf8')), 'Validate Alert Request').parameters.jsCode;
+const code = node(workflow, codeNode).parameters.jsCode;
+const pinned = node(workflow, callNode).parameters.workflowInputs.value;
+const subCode = node(JSON.parse(fs.readFileSync(subPath, 'utf8')), 'Validate Notice Request').parameters.jsCode;
+const settings = JSON.parse(settingsJson);
 const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
+// The call node's mapping: each "={{ ... }}" value evaluated with $(codeNode) = the Code output.
+const evaluate = (value, out) => {
+  if (typeof value !== 'string' || !value.startsWith('={{')) return value;
+  const $ = (name) => {
+    if (name !== codeNode) throw new Error('unexpected node reference: ' + name);
+    return { first: () => out };
+  };
+  return new Function('$', 'return (' + value.slice(3, -2) + ');')($);
+};
 const results = cases.map((body) => {
   const $input = { all: () => [{ json: { body, headers: { 'x-xb-alert-token': 'FAKE-SECRET-NOT-READ' } } }] };
   try {
     const out = new Function('$input', code)($input);
+    let call = null;
     let sub = null;
-    if (out.length === 1 && out[0].json.valid === true) {
-      const j = out[0].json;
-      // The call node's mapping: fixed values as pinned, expressions read from the Code output.
-      const call = { system: pinned.system, severity: pinned.severity, key: pinned.key, short: j.short, lines: j.lines };
-      sub = new Function('$input', subCode)({ all: () => [{ json: call }] });
+    // A workflow with an "Anything To Send" If node (the AP due reminder) calls only when it is true.
+    const gate = node(workflow, 'Anything To Send');
+    const go = out.length === 1 && out[0].json.valid === true
+      && (!gate || evaluate(gate.parameters.conditions.conditions[0].leftValue, out[0]) === true);
+    if (go) {
+      call = Object.fromEntries(Object.entries(pinned).map(([k, v]) => [k, evaluate(v, out[0])]));
+      const $ = (name) => {
+        const list = { 'When Called By Another Workflow': [call], 'Notice Settings': [settings] }[name];
+        if (!list) throw new Error('unexpected node reference: ' + name);
+        return { first: () => ({ json: list[0] }), all: () => list.map((json) => ({ json })) };
+      };
+      sub = new Function('$input', '$', subCode)({ all: () => [{ json: call }] }, $);
     }
-    return { ok: true, out, sub };
+    return { ok: true, out, call, sub };
   } catch (error) {
     return { ok: false, error: String(error.message) };
   }
 });
 process.stdout.write(JSON.stringify(results));
 """
+
+ROUTE_HARNESS = r"""
+const fs = require('fs');
+const [workflowPath, casesPath] = process.argv.slice(2);
+const workflow = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
+const cond = (name) => workflow.nodes.find((n) => n.name === name).parameters.conditions.conditions[0].leftValue;
+const test = (expr, json) => new Function('$json', 'return (' + expr.slice(3, -2) + ');')(json);
+const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
+process.stdout.write(JSON.stringify(cases.map((json) => {
+  if (test(cond('Email Was Handled'), json) === true) return 'handled';
+  if (test(cond('Email Send Failed'), json) === true) return 'failed';
+  return 'internal';
+})));
+"""
+
+
+def run_node(script, workflow_path, cases, *extra):
+    """Runs a Node harness: argv = workflow, cases file, extra arguments. Returns its parsed output."""
+    with tempfile.TemporaryDirectory() as tmp:
+        harness = Path(tmp) / "harness.js"
+        harness.write_text(script, encoding="utf-8")
+        cases_path = Path(tmp) / "cases.json"
+        cases_path.write_text(json.dumps(cases), encoding="utf-8")
+        args = [shutil.which("node"), str(harness), str(workflow_path), str(cases_path)] + [str(a) for a in extra]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
+
+
+def route_outcomes(workflow_path):
+    """The HTTP answer each accounts notice outcome gets, read from the committed If nodes."""
+    names = run_node(ROUTE_HARNESS, workflow_path, [answer for answer, _ in OUTCOME_ROUTES])
+    return [{"handled": 200, "failed": 502, "internal": 500}[name] for name in names]
 
 
 def nodes_of(workflow):
@@ -165,7 +233,7 @@ class WorkflowShapeTests(unittest.TestCase):
             other = theirs[name]
             self.assertEqual((node["type"], node["typeVersion"], node.get("onError")),
                              (other["type"], other["typeVersion"], other.get("onError")), name)
-            if node["type"] == "n8n-nodes-base.if":
+            if node["type"] == "n8n-nodes-base.if" and name not in ("Email Was Handled", "Email Send Failed"):
                 mine = dict(node["parameters"]["conditions"], conditions=[
                     {k: v for k, v in c.items() if k != "id"} for c in node["parameters"]["conditions"]["conditions"]])
                 ref = dict(other["parameters"]["conditions"], conditions=[
@@ -181,14 +249,18 @@ class WorkflowShapeTests(unittest.TestCase):
         for name in (CODE_NODE, CALL_NODE):
             self.assertEqual(self.nodes[name].get("onError"), "continueErrorOutput", name)
 
-    def test_call_pins_system_key_and_severity(self):
+    def test_call_pins_the_kind_and_the_week_ref(self):
         params = self.nodes[CALL_NODE]["parameters"]
         self.assertEqual(params["workflowId"],
-                         {"__rl": True, "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "mode": "id"})
+                         {"__rl": True, "value": "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID", "mode": "id"})
         self.assertEqual(params["workflowInputs"]["value"], {
-            "system": "AC2-ARAP", "severity": "INFO", "key": "daily_summary",
-            "short": "={{ $json.short }}", "lines": "={{ $json.lines }}",
+            "kind": "AR_OVERDUE_WEEKLY",
+            "ref": "={{ 'week:' + $('Validate Summary Event').first().json.week }}",
+            "short": "={{ $('Validate Summary Event').first().json.week }}",
+            "lines": "={{ $('Validate Summary Event').first().json.lines }}",
         })
+        self.assertEqual([(f["id"], f["type"]) for f in params["workflowInputs"]["schema"]],
+                         [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array")])
         self.assertIs(params["workflowInputs"]["convertFieldsToString"], False, "lines must stay an array")
         self.assertIs(params["options"]["waitForSubWorkflow"], True)
         for key in ("retryOnFail", "maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
@@ -211,7 +283,7 @@ class WorkflowShapeTests(unittest.TestCase):
         notes = "\n".join(n["parameters"]["content"] for n in self.workflow["nodes"]
                           if n["type"] == "n8n-nodes-base.stickyNote")
         for text in ("Required manual configuration", "REPLACE_WITH_ARAP_SUMMARY_WEBHOOK_PATH",
-                     "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "XB Ops Alert Email", "Off by default"):
+                     "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID", "XB Accounts Notice Email", "Off by default"):
             self.assertIn(text, notes)
         readme = README.read_text(encoding="utf-8")
         self.assertIn("### ac2_arap_weekly_summary.workflow.json", readme)
@@ -224,26 +296,26 @@ class WorkflowShapeTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code node")
 class WorkflowCodeExecutionTests(unittest.TestCase):
     def run_cases(self, cases):
-        with tempfile.TemporaryDirectory() as tmp:
-            harness = Path(tmp) / "harness.js"
-            harness.write_text(HARNESS, encoding="utf-8")
-            cases_path = Path(tmp) / "cases.json"
-            cases_path.write_text(json.dumps(cases), encoding="utf-8")
-            args = [shutil.which("node"), str(harness), str(WORKFLOW), str(SUB_WORKFLOW), str(cases_path)]
-            done = subprocess.run(args, capture_output=True, text=True, timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        return json.loads(done.stdout)
+        return run_node(HARNESS, WORKFLOW, cases, SUB_WORKFLOW, CODE_NODE, CALL_NODE, json.dumps(NOTICE_SETTINGS))
 
-    def test_the_real_exporter_event_becomes_one_weekly_email_request(self):
+    def test_the_real_exporter_event_becomes_one_accounts_notice(self):
         body = exporter_event()
         (result,) = self.run_cases([body])
         self.assertTrue(result["ok"], result)
         (item,) = result["out"]
-        self.assertEqual(item["json"], {"valid": True, "short": "WEEKLY 2026-11-23", "lines": body["lines"]})
+        self.assertEqual(item["json"], {"valid": True, "week": "2026-11-23", "lines": body["lines"]})
+        self.assertEqual(result["call"], {"kind": "AR_OVERDUE_WEEKLY", "ref": "week:2026-11-23",
+                                          "short": "2026-11-23", "lines": body["lines"]})
         (sub,) = result["sub"]
-        self.assertEqual(sub["json"], {"valid": True, "system": "AC2-ARAP", "severity": "INFO",
-                                       "key": "daily_summary", "short": "WEEKLY 2026-11-23", "lines": body["lines"]})
+        notice = sub["json"]
+        self.assertIs(notice["valid"], True, notice)
+        self.assertEqual((notice["system"], notice["key"], notice["to"], notice["cc"]),
+                         ("ACCOUNTS-TEST", "AR_OVERDUE_WEEKLY:week:2026-11-23", "ops@example.com", ""))
+        self.assertEqual(notice["mail"]["subject"], "[XB accounts TEST] Overdue customers 2026-11-23")
         self.assertNotIn("FAKE-SECRET", json.dumps(result))
+
+    def test_each_accounts_notice_answer_gets_its_http_answer(self):
+        self.assertEqual(route_outcomes(WORKFLOW), [code for _, code in OUTCOME_ROUTES])
 
     def test_a_long_real_event_still_passes_the_sender(self):
         data = base.fixture_data()
@@ -254,6 +326,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         (result,) = self.run_cases([exporter_event(data)])
         self.assertIs(result["out"][0]["json"]["valid"], True, result)
         self.assertIs(result["sub"][0]["json"]["valid"], True, result)
+        self.assertLessEqual(len(result["call"]["lines"]), tracking.MAX_LINES)
 
     def test_every_departure_from_the_contract_is_rejected(self):
         good = exporter_event()
@@ -272,7 +345,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             ({**good, "lines": good["lines"][:1] + ["x" * 301]}, "ARAP_SUMMARY_LINES"),
             ({**good, "lines": good["lines"][:1] + ["Café"]}, "ARAP_SUMMARY_LINES"),
             ({**good, "lines": good["lines"][:1] + ["tab\there"]}, "ARAP_SUMMARY_LINES"),
-            ({**good, "lines": good["lines"][:1] + ["y" * 299] * 14}, "ARAP_SUMMARY_LINES"),
+            ({**good, "lines": good["lines"][:1] + ["y" * 299] * 21}, "ARAP_SUMMARY_LINES"),  # over 6000
             ({**good, "lines": ["Weekly AR/AP summary, week of 2026-11-16 (x)"]}, "ARAP_SUMMARY_LINES"),
             ({**good, "lines": good["lines"] + ["- DEBT-X Example HEALTH Club"]}, "ARAP_SUMMARY_OTHER_SYSTEM"),
             ([], "ARAP_SUMMARY_BODY"),
@@ -283,7 +356,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
                 self.assertTrue(result["ok"], result)
                 (item,) = result["out"]
                 self.assertEqual(item["json"], {"valid": False, "reason": reason})
-                self.assertIsNone(result["sub"], "a rejected event never reaches the email sub-workflow")
+                self.assertIsNone(result["sub"], "a rejected event never reaches the accounts notice")
 
 
 if __name__ == "__main__":
