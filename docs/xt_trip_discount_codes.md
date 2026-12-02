@@ -146,17 +146,17 @@ A dry run sends an email only for the first five (the run could not start).
 
 ### Customer write access (owner step O2b, before X8)
 
-Making accounts needs the app to have `write_customers` and the protected customer data field Name. The owner does this in the Shopify Dev Dashboard; no secret changes and the n8n credential stays as it is.
+Making accounts needs the app's `write_customers` scope and the protected customer field Name. The owner does this; no secret changes, the access token stays the same and the n8n credential is not touched. Steps follow Shopify's "Change access scopes" and "Work with protected customer data" pages (shopify.dev, checked 2 Dec 2026):
 
-1. Open the Shopify Dev Dashboard (dev.shopify.com) and sign in as the owner. Open **Apps** and choose **XB XT Trip Codes**.
-2. Open **Versions** and click **Create a version** (it starts from the current one).
-3. Under **Access**, **Scopes**: keep `read_customers`, `read_discounts` and `write_discounts`, and add `write_customers`.
-4. Under **Protected customer data**, select the level that gives access to customer data, give the reason ("Make a customer account for a travel booking so its discount code can be locked to it") and tick the field **Name** (and **Email** if the form lists it). Nothing else.
-5. Click **Release** and confirm.
-6. Open the app on the store (Shopify admin, **Settings**, **Apps and sales channels**, **XB XT Trip Codes**). When it asks to approve the new access ("Update" or "Review"), approve it. Until this is approved the workflow keeps its old access and every account create fails as `account_failed` (rows `ERROR`, no code, no harm).
-7. Tell the Controller "O2b done". The client ID and secret do not change; never paste them in chat.
+1. **Protected customer data.** In the Dev Dashboard (dev.shopify.com), open **Apps**, then **XB XT Trip Codes**, then **Settings**, then **Access requests**. At **Protected customer data** click **Manage**.
+   - Keep **Customer data** selected (it already is if the app reads emails today), with the reason "Look up and make a customer account for a travel booking so its discount code can be locked to it".
+   - Under the protected customer fields, select **Name** (keep **Email** if it is already selected), give the same reason and click **Apply reasons**. Select no other field.
+   - Complete **Data protection details** if asked, then click **Save**. A custom app in the store's own organisation needs no Shopify review.
+2. **Scope.** In the Shopify admin, open the app's page (**Settings**, **Apps**, **XB XT Trip Codes**) and click **Manage scopes** on the **Manage in Dev Dashboard** card. In the Dev Dashboard click **Create version**; keep `read_customers`, `read_discounts` and `write_discounts`, add `write_customers`, and click **Release**.
+3. **Approve on the store.** Back on the app's page in the Shopify admin, on the **New access requested** banner click **Review access**, then **Update**.
+4. Tell the Controller "O2b done". Never paste the client ID or secret in chat.
 
-The screens' wording can differ slightly; the fields to look for are the scopes list, the protected customer data section, **Release**, and the store-side approval.
+Until step 3 is done the workflow keeps its old access: every account create fails as `account_failed` (rows `ERROR`, no account, no code, one email), which does no harm. So X8 waits for "O2b done".
 
 ## Google Sheets credential (owner step O4)
 
@@ -191,7 +191,7 @@ A dry run sends no email and saves no execution. Its plan is the output item of 
 | X6 | Work Claude | Capped first real run on one row (preferably an adopt of a hand-made code, addendum section 3). Before it: note row `<n>`'s values in the written columns (`Code valid until`, `Discount code`, `Code status`, `Code created in Shopify (SGT)`, `Shopify end date (SGT)`, `Message`, `Shopify customer ID`) for the rollback; tick Ready on row `<n>` only if the owner's OK names it. Stop (and untick row `<n>`) if any other row is ticked Ready, or if a dry run just before does not plan exactly one write, for row `<n>` only (G2 L3). Then `DRY_RUN` `false` in the live copy, one manual run, `DRY_RUN` back to `true`. Check the real run decided row `<n>` only; read back in Shopify admin (the code's uses, end date, combinations and customer) and row `<n>`'s written columns. | "OK XT CODES CAPPED RUN ROW <n>" | In Shopify admin, put an adopted code back to its noted settings or delete a new code. In row `<n>`, put every written column back to the value noted before the run (an empty one stays empty). Never touch the consultant's columns or his `Shopify end date check`. |
 | X7 | Work Claude | Activate: `DRY_RUN` `false` in the live copy, activate, read back that the schedule is registered. Then bind the live `XB Daily Health` `WATCH` entry `REPLACE_WITH_XT_CODES_WORKFLOW_ID` to this workflow's id by the health workflow's own update procedure. Then hand the "how it works" note for the consultant to the Controller (the owner sends it). | "OK XT CODES ACTIVATE" | Deactivate; re-apply the health workflow backup; read back. |
 
-| O2b | Owner (hand step) | Add `write_customers` and protected customer data Name to the app and approve it on the store ("Customer write access" above). | (owner action) | Release a version without them and approve it. |
+| O2b | Owner (hand step) | Add the protected customer field Name and the `write_customers` scope to the app, and approve the new access on the store ("Customer write access" above). | (owner action) | Release a version without `write_customers`; on a scope removal Shopify keeps the old access until the app is reinstalled (a new token), so setting `ACCOUNT_CREATE_CAP` 0 is the quick stop. |
 | X8 | Work Claude | After the account PR is merged and O2b is done: update the ACTIVE live workflow from the merged export by the live-update prompt (`mailbox/355`, private): never between 09:45 and 10:30 SGT; back up; change only the nodes this PR changes or adds, the connections and the three `Run Settings` items, keeping the live private values, credentials, `active` true and `DRY_RUN` false; read back by sha256; one manual dry run (`DRY_RUN` true, run, `false` again) whose plan shows `would CREATE customer and code`. | "OK XT CODES ACCOUNTS UPDATE" | PUT the backup back; read back; accounts already made stay (they are ordinary customers tagged `xt-traveller`). |
 
 Agent UAT after X6 (Controller decides who): checkout tests on an existing staff test customer account (not logged in with the matching email, logged in, a different email must fail, a 4th use must fail, with the member code must not combine). Owner UAT after X7: the consultant adds a real row, and the next morning its code is in the sheet.
