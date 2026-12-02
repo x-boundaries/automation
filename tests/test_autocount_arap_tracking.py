@@ -617,6 +617,61 @@ class SummaryTests(TrackingTestCase):
         self.assertNotIn("PI-0503", text)  # dated 14 Nov
         self.assertIn("  - CRED-B03 Example Supplier Local, PI-0504: SGD 210.00, due 2026-11-24", lines)
 
+    def test_a_supplier_with_no_invoice_keyed_is_named_never_shown_as_nothing_due(self):
+        # Brimag B0 (2 Dec): its invoices are not keyed in AutoCount at all. Zero bands would read as
+        # "nothing owed"; the weekly names the gap instead.
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, data=paid_book(), scope={"creditors": ["CRED-B04"]})
+        lines = json.loads(transport.calls[-1]["body"])["lines"]
+        start = lines.index("SUPPLIERS (AP), selected suppliers, by invoice due date:")
+        self.assertEqual(lines[start:start + 3], [
+            "SUPPLIERS (AP), selected suppliers, by invoice due date:",
+            "- CRED-B04 Example Freight E: no invoice keyed in AutoCount, so the amount due is unknown.",
+            "",
+        ])
+        text = "\n".join(lines)
+        for zero in ("Overdue: SGD 0.00", "Due this week", "Due next week"):
+            self.assertNotIn(zero, text)
+
+    def test_a_supplier_with_no_invoice_keyed_is_listed_after_the_others(self):
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, data=paid_book(), scope={"creditors": ["CRED-B04", "CRED-B03"]})
+        lines = json.loads(transport.calls[-1]["body"])["lines"]
+        start = lines.index("SUPPLIERS (AP), selected suppliers, by invoice due date:")
+        self.assertEqual(lines[start:start + 8], [
+            "SUPPLIERS (AP), selected suppliers, by invoice due date:",
+            "Overdue: SGD 560.00, 1 invoice",
+            "  - CRED-B03 Example Supplier Local, PI-0503: SGD 560.00, due 2026-11-20",
+            "Due this week (2026-11-23 to 2026-11-29): SGD 210.00, 1 invoice",
+            "  - CRED-B03 Example Supplier Local, PI-0504: SGD 210.00, due 2026-11-24",
+            "Due next week (2026-11-30 to 2026-12-06): SGD 0.00, 0 invoices",
+            "- CRED-B04 Example Freight E: no invoice keyed in AutoCount, so the amount due is unknown.",
+            "",
+        ])
+
+    def test_many_suppliers_with_no_invoice_keyed_still_fit_the_email(self):
+        transport = Transport()
+        codes = ["CRED-X%02d" % i for i in range(50)]  # not in AutoCount at all: no name
+        self.run_summary(self.MON_0930, transport, data=paid_book(), scope={"creditors": codes})
+        lines = json.loads(transport.calls[-1]["body"])["lines"]
+        self.assertTrue(tracking.fits(lines))
+        named = [line for line in lines if line.endswith(": no invoice keyed in AutoCount, so the amount due is unknown.")]
+        self.assertEqual(named[0], "- CRED-X00: no invoice keyed in AutoCount, so the amount due is unknown.")
+        self.assertIn("- +%d more selected suppliers with no invoice keyed in AutoCount." % (50 - len(named)), lines)
+
+    def test_no_invoice_dated_from_the_scope_start_names_that_date(self):
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, data=paid_book(),
+                         scope={"creditors": ["CRED-B03"], "from_doc_date": "2026-12-01"})
+        lines = json.loads(transport.calls[-1]["body"])["lines"]
+        start = lines.index("SUPPLIERS (AP), selected suppliers, invoices dated from 2026-12-01, by due date:")
+        self.assertEqual(lines[start + 1:start + 3], [
+            "- CRED-B03 Example Supplier Local: no invoice dated from 2026-12-01 keyed in AutoCount, "
+            "so the amount due is unknown.",
+            "",
+        ])
+        self.assertNotIn("Overdue: SGD 0.00", "\n".join(lines))
+
     def test_a_later_invoice_is_not_in_the_weekly(self):
         transport = Transport()
         self.run_summary(TUE, transport, scope={"creditors": ["CRED-B02"]})
