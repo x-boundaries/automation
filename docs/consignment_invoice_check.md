@@ -73,32 +73,31 @@ Settings that are still placeholders or not valid stop the run with an error ale
 
 ## Accounts notice (the XB Accounts Notice Email sub-workflow)
 
-The check calls `XB Accounts Notice Email` once per filed result with:
+The check calls `XB Accounts Notice Email` once per filed result with exactly four fields:
 
 ```json
 {
-  "kind": "CONSIGN_RESULT",
-  "key": "Example Consignor-INV-0042",
-  "data": {
-    "supplier": "Example Consignor",
-    "month": "2026-10",
-    "invoice_ref": "...042",
-    "result": "MATCH",
-    "total_only": false,
-    "reasons": [],
-    "from_forward": false,
-    "sender_proven": true,
-    "consign_key": "Example Consignor-INV-0042",
-    "check_file_id": "DRIVE_FILE_ID",
-    "invoice_file_id": "DRIVE_FILE_ID"
-  }
+  "kind": "CONSIGN_MATCH",
+  "ref": "consign:Example_Consignor-INV-0042",
+  "short": "Example Consignor OCT 2026 invoice ...042: MATCH",
+  "lines": [
+    "Consignment invoice check: MATCH",
+    "Supplier: Example Consignor. Sales month: OCT 2026.",
+    "Invoice number: INV-0042. Invoice date: 2026-11-05. Due date: 2026-11-12.",
+    "Next step: Ready to key into AutoCount: ...",
+    "Amounts and the item-by-item comparison are in the check note in Drive.",
+    "Check note: https://drive.google.com/file/d/<file id>/view",
+    "Invoice PDF: https://drive.google.com/file/d/<file id>/view"
+  ]
 }
 ```
 
-- `reasons` holds only the closed codes listed in `Decide What To File` (for example `QTY_DIFFERS`, `GST_NOT_EXPECTED`, `NO_REPORT_IN_THREAD`). No amounts are sent; they stay in the Drive note.
-- `invoice_file_id` is empty when only a note was stored.
-- The sub-workflow must answer `{ "ok": true, ... }`. Anything else stops the run with the error alert `consign_notice_failed`: the files are in Drive, but accounts were not told.
-- The sub-workflow owns the recipients and the wording (the result, the Drive link built from the file id, and a copy to the boss when the result is not `MATCH`).
+- `kind`: `CONSIGN_MATCH` for `MATCH`; `CONSIGN_REVIEW` for `MISMATCH` and `CANNOT_CHECK` (the notice service copies the boss on these).
+- `ref`: the notice service's duplicate key, `consign:<supplier>-<invoice number>` with any character outside `A-Z a-z 0-9 _ . + -` turned into `_` (so `Example Consignor` becomes `Example_Consignor`). A note-only email uses `consign:<supplier>-gmail-<Gmail message id>`. Two cases add a suffix so the notice is not held as a duplicate: a later PDF with an invoice number already filed (`-c2`, `-c3`...) and a new check after an earlier `CANNOT_CHECK` (`-r1`).
+- `short`: the subject tail: supplier, sales month, the invoice number's last 3 characters and the result.
+- `lines`: fixed wording made by this workflow: the result, supplier and month, invoice number and dates, the next step, what differs or why it could not be checked (plain sentences), notes such as "from a forward", and the links to the two Drive files. No amounts and no item lines: those stay in the Drive check note.
+- Answer: `{ "outcome": "sent" | "held" | "rejected" | "send_failed", "reason": ... }`. `sent`, or `held` with reason `NOTICE_DUPLICATE` (this notice was already sent), counts as done. Anything else (`held` `NOTICE_FLOOD`, `rejected`, `send_failed`, no answer) stops the run with the error alert `consign_notice_failed`: the files are in Drive, but accounts were not told.
+- The notice service owns the recipients, the subject label and test mode.
 
 ## Live steps
 
@@ -127,12 +126,12 @@ The run stops, with one email to the operations inbox through `XB Ops Alert Emai
 | `consign_drive_upload_failed` | A file could not be uploaded. | Check the folder access; retry. A file may be half-stored: look in the folder first. |
 | `consign_drive_verify_failed` | A stored file did not match what was sent. | Look at the folder; remove a damaged copy by hand, then retry. |
 | `consign_too_many_copies` | More than 9 PDFs for one invoice number. | Clean up the folder by hand. |
-| `consign_notice_failed` | Files are in Drive, but the accounts email was not sent. | Fix `XB Accounts Notice Email`, then tell accounts by hand or retry. A retry files nothing twice. |
+| `consign_notice_failed` | Files are in Drive, but the accounts email was not sent (or was held by the flood cap, or refused). | Fix `XB Accounts Notice Email`, then retry the failed execution: n8n restarts it at the failed step, so the notice is sent and nothing is filed twice. |
 | `unexpected_error` | Anything else. | Open the failed execution. |
 
 The alert carries only the key, the last 3 characters of the Gmail message id and the n8n execution id; never an amount, a supplier or an invoice number. Failed executions are kept; successful ones are not.
 
-Because the Gmail trigger has already moved past the email, a stopped email is not picked up again by itself: after the fix, retry the failed execution in n8n. A retry is safe: the Drive records stop a second copy and a second accounts email.
+Because the Gmail trigger has already moved past the email, a stopped email is not picked up again by itself: after the fix, retry the failed execution in n8n (it restarts at the failed step). A retry is safe: the Drive records stop a second copy, and the notice service holds a second identical notice as a duplicate.
 
 ## Tests
 

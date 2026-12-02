@@ -360,7 +360,9 @@ class ExportContractTests(unittest.TestCase):
     def test_accounts_notice_request_is_closed(self) -> None:
         params = self.nodes["Send Result To Accounts"]["parameters"]
         self.assertEqual(params["workflowInputs"]["value"],
-                         {"kind": "={{ $json.kind }}", "key": "={{ $json.key }}", "data": "={{ $json.data }}"})
+                         {"kind": "={{ $json.kind }}", "ref": "={{ $json.ref }}", "short": "={{ $json.short }}",
+                          "lines": "={{ $json.lines }}"})
+        self.assertEqual([s["id"] for s in params["workflowInputs"]["schema"]], ["kind", "ref", "short", "lines"])
         self.assertIs(params["options"]["waitForSubWorkflow"], True)
 
     def test_canvas_documents_purpose_and_required_settings(self) -> None:
@@ -375,7 +377,7 @@ class ExportContractTests(unittest.TestCase):
         self.assertIn("### consignment_invoice_check.workflow.json", readme)
         self.assertIn("consignment_invoice_check", ROOT_README.read_text(encoding="utf-8"))
         runbook = RUNBOOK.read_text(encoding="utf-8")
-        for word in ("When it stops", "B-H0", "B-H1", "B-L1", "B-L5", "CONSIGN_RESULT", "CONSIGN-INV"):
+        for word in ("When it stops", "B-H0", "B-H1", "B-L1", "B-L5", "CONSIGN_MATCH", "CONSIGN_REVIEW", "NOTICE_DUPLICATE", "CONSIGN-INV"):
             self.assertIn(word, runbook)
         ci = CI.read_text(encoding="utf-8")
         for path in ("n8n-workflows/consignment_invoice_check.workflow.json",
@@ -645,9 +647,13 @@ class FilingTests(unittest.TestCase):
         self.assertIn("Consignment invoice check: MATCH", text)
         self.assertIn("Invoice subtotal: 318.50", text)
         self.assertIn("rfc822msgid:" + INVOICE_ID + ".synthetic@mail.example.com", text)
-        self.assertEqual(pdf["json"]["summary"], {
-            "supplier": SUPPLIER, "month": "2026-10", "invoice_ref": "...042", "result": "MATCH", "total_only": False,
-            "reasons": [], "from_forward": False, "sender_proven": True, "consign_key": self.key})
+        notice = pdf["json"]["summary"]["notice"]
+        self.assertEqual(notice["kind"], "CONSIGN_MATCH")
+        self.assertEqual(notice["ref"], "consign:Example_Consignor-INV-0042")
+        self.assertEqual(notice["short"], f"{SUPPLIER} OCT 2026 invoice ...042: MATCH")
+        self.assertEqual(notice["lines"][:3], [
+            "Consignment invoice check: MATCH", f"Supplier: {SUPPLIER}. Sales month: OCT 2026.",
+            "Invoice number: INV-0042. Invoice date: 2026-11-05. Due date: 2026-11-12."])
 
     def test_note_checksum_matches_sha256(self) -> None:
         note = ok(decide(self.match))[1]
@@ -664,14 +670,18 @@ class FilingTests(unittest.TestCase):
         items = ok(decide(self.match, answer))
         self.assertEqual([i["json"]["kind"] for i in items], ["CHECK"])
         self.assertIn("filed before but could not be checked then", note_text(items[0]))
+        # A new ref, so the notice service does not hold it as a duplicate of the earlier CANNOT_CHECK notice.
+        self.assertEqual(items[0]["json"]["summary"]["notice"]["ref"], "consign:Example_Consignor-INV-0042-r1")
 
     def test_invoice_number_seen_before_is_a_flagged_copy(self) -> None:
         answer = drive(stored("INVOICE", self.key, "b" * 64, month="2026-09"), stored("CHECK", self.key, "b" * 64))
         items = ok(decide(self.match, answer))
         self.assertEqual([i["json"]["kind"] for i in items], ["INVOICE", "CHECK"])
         self.assertEqual(items[0]["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042 (2).pdf")
+        notice = items[0]["json"]["summary"]["notice"]
         self.assertEqual(items[0]["json"]["summary"]["result"], "MISMATCH")
-        self.assertEqual(items[0]["json"]["summary"]["reasons"], ["DUPLICATE_INVOICE_NUMBER"])
+        self.assertEqual((notice["kind"], notice["ref"]), ("CONSIGN_REVIEW", "consign:Example_Consignor-INV-0042-c2"))
+        self.assertIn(" - This invoice number was already filed for this supplier with a different PDF.", notice["lines"])
         self.assertTrue(items[1]["json"]["upload"]["name"].endswith("(2) - MISMATCH.txt"))
         many = drive(*[stored("INVOICE", self.key, str(i) * 64, copy=str(i)) for i in range(1, 10)])
         self.assertTrue(decide(self.match, many)["error"].startswith("CONSIGN_TOO_MANY_COPIES"))
@@ -681,6 +691,9 @@ class FilingTests(unittest.TestCase):
         items = ok(decide(note_only))
         self.assertEqual([i["json"]["kind"] for i in items], ["CHECK"])
         self.assertIn("not listed for this supplier", note_text(items[0]))
+        notice = items[0]["json"]["summary"]["notice"]
+        self.assertEqual((notice["kind"], notice["ref"]), ("CONSIGN_REVIEW", "consign:Example_Consignor-gmail-" + INVOICE_ID))
+        self.assertIn("invoice with no readable number: CANNOT_CHECK", notice["short"])
         key = note_only["json"]["consign_key"]
         again = ok(decide(note_only, drive(stored("CHECK", key, "none", "CANNOT_CHECK"))))
         self.assertEqual(again, [{"json": {"store": False, "skip_reason": "ALREADY_NOTED"}}])
@@ -713,12 +726,12 @@ class FilingTests(unittest.TestCase):
         attached = ok(run("Attach File For Upload", starts, {"Decide What To File": prepared}))
         self.assertEqual([a["json"]["mime_type"] for a in attached], ["application/pdf", "text/plain"])
         (notice,) = ok(self.upload_round(prepared))
-        self.assertEqual(notice["json"]["kind"], "CONSIGN_RESULT")
-        self.assertEqual(notice["json"]["key"], self.key)
-        self.assertEqual(set(notice["json"]["data"]), {
-            "supplier", "month", "invoice_ref", "result", "total_only", "reasons", "from_forward", "sender_proven",
-            "consign_key", "check_file_id", "invoice_file_id"})
-        self.assertEqual((notice["json"]["data"]["invoice_file_id"], notice["json"]["data"]["check_file_id"]), ("FILE0", "FILE1"))
+        request = notice["json"]
+        self.assertEqual(set(request), {"kind", "ref", "short", "lines"})
+        self.assertEqual(request["kind"], "CONSIGN_MATCH")
+        self.assertEqual(request["lines"][-2:], ["Check note: https://drive.google.com/file/d/FILE1/view",
+                                                 "Invoice PDF: https://drive.google.com/file/d/FILE0/view"])
+        self.assert_notice_limits(request)
         bad_start = [j({"statusCode": 200, "headers": {"location": "https://evil.example.com/upload"}})] * 2
         result = run("Attach File For Upload", bad_start, {"Decide What To File": prepared})
         self.assertTrue(result["error"].startswith("CONSIGN_DRIVE_UPLOAD_FAILED"), result)
@@ -738,10 +751,36 @@ class FilingTests(unittest.TestCase):
         result = self.upload_round(prepared, puts=[j({"statusCode": 500})] * 2)
         self.assertTrue(result["error"].startswith("CONSIGN_DRIVE_UPLOAD_FAILED"), result)
 
-    def test_notice_must_answer_ok(self) -> None:
-        self.assertEqual(ok(run("Check Notice Sent", [j({"ok": True, "outcome": "sent"})])),
-                         [{"json": {"notified": True, "outcome": "sent"}}])
-        for answer in ({"ok": False, "code": "ACCOUNTS_NOTICE_KIND"}, {"ok": False, "code": "bad code with spaces"}, {}):
+    def assert_notice_limits(self, request: dict) -> None:
+        # The input rules of XB Accounts Notice Email (Overdue-AR plan, section 3).
+        self.assertRegex(request["ref"], r"^[A-Za-z0-9_:.+-]{1,80}$")
+        self.assertRegex(request["short"], r"^[\x20-\x7E]{1,100}$")
+        self.assertTrue(1 <= len(request["lines"]) <= 40)
+        for line in request["lines"]:
+            self.assertRegex(line, r"^[\x20-\x7E]{0,300}$")
+        self.assertLessEqual(len("\n".join(request["lines"])), 6000)
+
+    def test_notice_carries_no_amounts_for_every_result(self) -> None:
+        changed = [LINES[0], (LINES[1][0], LINES[1][1], 4, LINES[1][3]), LINES[2]]
+        cases = {"CONSIGN_MATCH": self.match, "CONSIGN_REVIEW": checked(rows=report_rows(changed))}
+        cases["CANNOT_CHECK"] = checked(text="   ")
+        for name, check in cases.items():
+            prepared = ok(decide(check))
+            (notice,) = ok(self.upload_round(prepared))
+            request = notice["json"]
+            self.assert_notice_limits(request)
+            text = "\n".join(request["lines"]) + request["short"]
+            for amount in ("318.50", "200.00", "76.50", "42.00", "25.50", "100.00", "4.20"):
+                self.assertNotIn(amount, text, name)
+            self.assertEqual(request["kind"], "CONSIGN_MATCH" if name == "CONSIGN_MATCH" else "CONSIGN_REVIEW", name)
+        self.assertIn(" - Some quantities differ.", ok(decide(cases["CONSIGN_REVIEW"]))[0]["json"]["summary"]["notice"]["lines"])
+
+    def test_notice_answer_sent_or_duplicate_is_done(self) -> None:
+        for answer in ({"outcome": "sent", "reason": ""}, {"outcome": "held", "reason": "NOTICE_DUPLICATE"}):
+            self.assertEqual(ok(run("Check Notice Sent", [j(answer)])),
+                             [{"json": {"notified": True, "outcome": answer["outcome"], "reason": answer["reason"]}}])
+        for answer in ({"outcome": "held", "reason": "NOTICE_FLOOD"}, {"outcome": "rejected", "reason": "NOTICE_KIND"},
+                       {"outcome": "send_failed", "reason": "gmail error with spaces"}, {"ok": True}, {}):
             result = run("Check Notice Sent", [j(answer)])
             self.assertTrue(result["error"].startswith("CONSIGN_NOTICE_FAILED"), result)
             self.assertNotIn("spaces", result["error"])
