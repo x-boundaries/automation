@@ -208,6 +208,14 @@ def forward(sender: str = f"Front Desk <{FORWARDER}>", auth: str = FWD_AUTH, pre
                    plain=plain, attachments=(attachment_part(), inline_logo()) if attachments is None else attachments)
 
 
+def with_message_id(msg: dict, value: str) -> dict:
+    headers = msg["payload"]["headers"]
+    for header in headers:
+        if header["name"] == "Message-ID":
+            header["value"] = value
+    return msg
+
+
 def classify(msg: dict, settings: dict | None = None) -> dict:
     return run_one(CLASSIFY, [{"json": msg}], {"Intake Settings": {"json": settings or SETTINGS}})
 
@@ -362,6 +370,12 @@ class StaticContractTests(unittest.TestCase):
             self.assertEqual("googleDriveOAuth2Api", http[name]["parameters"]["nodeCredentialType"], name)
         for name in ("Start Drive Upload", "Upload File Bytes"):
             self.assertIs(False, http[name]["retryOnFail"], name)
+
+    def test_read_back_asks_for_every_checked_field(self) -> None:
+        fields = next(item["value"] for item in
+                      self.nodes["Read Back Stored File"]["parameters"]["queryParameters"]["parameters"]
+                      if item["name"] == "fields")
+        self.assertEqual("id,name,parents,size,sha256Checksum,description,properties,trashed", fields)
 
     def test_built_urls_and_drive_query(self) -> None:
         url = expression("Fetch Notice Attachment", "url", {"gmail_message_id": GMAIL_ID, "attachment_id": "A/B+C"})
@@ -519,6 +533,9 @@ class ClassifyTests(unittest.TestCase):
             "dmarc fail outvoted by an extra pass": direct(auth=TC_AUTH.replace(
                 "dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=towncouncil.example.com",
                 "dmarc=fail header.from=towncouncil.example.com; dmarc=pass header.from=towncouncil.example.com")),
+            "dmarc pass followed by a fail": direct(auth=TC_AUTH.replace(
+                "dmarc=pass (p=NONE sp=NONE dis=NONE) header.from=towncouncil.example.com",
+                "dmarc=pass header.from=towncouncil.example.com; dmarc=fail header.from=towncouncil.example.com")),
             "dmarc for a look-alike domain": direct(auth=TC_AUTH.replace("header.from=towncouncil.example.com",
                                                                          "header.from=towncouncil.example.com.evil.test")),
             "two From headers": direct(extra=[("From", TC_SENDER)]),
@@ -539,6 +556,18 @@ class ClassifyTests(unittest.TestCase):
         full_name = decision_for(direct(month="December 2026"))
         self.assertEqual(("2026-12", "DEC 2026", False),
                          (full_name["month"], full_name["month_label"], full_name["month_from_email_date"]))
+
+    def test_two_different_months_use_the_email_date_and_say_so(self) -> None:
+        msg = direct(month="Oct 2026")
+        msg["payload"]["parts"][0]["body"]["data"] = b64url(notice_text("Oct 2026") + notice_text("Sep 2026"))
+        decision = decision_for(msg)
+        self.assertEqual(("FILE", "2026-11", "NOV 2026", True),
+                         (decision["route"], decision["month"], decision["month_label"],
+                          decision["month_from_email_date"]))
+        same = direct(month="Oct 2026")
+        same["payload"]["parts"][0]["body"]["data"] = b64url(notice_text("Oct 2026") + notice_text("Oct 2026"))
+        decision = decision_for(same)
+        self.assertEqual(("2026-10", False), (decision["month"], decision["month_from_email_date"]))
 
     def test_unsafe_attachment_name_is_cleaned(self) -> None:
         decision = decision_for(direct(attachments=(attachment_part(name="../TPTS 01 /x.pdf"),)))
@@ -697,6 +726,41 @@ class StoreTests(unittest.TestCase):
         for leaked in (CANARY, "Service & Conservancy", "password to open", PDF_NAME):
             self.assertNotIn(leaked, note)
 
+    def test_review_note_keeps_only_a_strict_message_id(self) -> None:
+        several = (attachment_part(), attachment_part(name="TPTS0000000000Y.pdf"))
+        hostile = {
+            "spaces and a link": "<see https://evil.example.com/pay now@example.com>",
+            "too long": "<" + "a" * 260 + "@example.com>",
+            "no brackets": "synthetic-0001@towncouncil.example.com",
+            "no at sign": "<visit-evil.example.com>",
+            "control character": "<a\u0007b@example.com>",
+            "two ids": "<a@example.com> <b@example.com>",
+        }
+        for label, value in hostile.items():
+            with self.subTest(label):
+                out = pipeline(with_message_id(direct(attachments=several), value))
+                note = base64.b64decode(out["binary"]["file"]["data"]).decode("utf-8")
+                self.assertIn("rfc822msgid:unknown", note)
+                self.assertNotIn("evil.example.com", note)
+                self.assertNotIn("aaaa", note)
+        out = pipeline(with_message_id(direct(attachments=several), "<" + "b" * 230 + "@example.com>"))
+        note = base64.b64decode(out["binary"]["file"]["data"]).decode("utf-8")
+        self.assertIn("rfc822msgid:" + "b" * 230 + "@example.com", note)
+
+    def test_review_note_never_names_the_attachment(self) -> None:
+        cases = {
+            "unlisted sender": (forward(sender="someone@example.com"), PDF_BYTES),
+            "bytes are not a PDF": (direct(), b"NOTAPDF" * 300),
+        }
+        for label, (msg, data) in cases.items():
+            with self.subTest(label):
+                self.assertEqual("TPTS0000000000X", decision_for(msg)["attachment_name"])
+                out = pipeline(msg, data=data)
+                self.assertEqual("REVIEW", out["json"]["route"])
+                note = base64.b64decode(out["binary"]["file"]["data"]).decode("utf-8")
+                self.assertNotIn("TPTS", note)
+                self.assertNotIn("TPTS", out["json"]["upload"]["name"])
+
     def test_every_review_reason_has_plain_text(self) -> None:
         code = next(n for n in json.loads(WORKFLOW.read_text(encoding="utf-8"))["nodes"] if n["name"] == PREPARE)
         reasons = ("SEVERAL_ATTACHMENTS", "NOT_A_PDF_ATTACHMENT", "PDF_SIZE_OUT_OF_RANGE", "PDF_CONTENT_NOT_VALID",
@@ -812,6 +876,21 @@ class DocsAndCiTests(unittest.TestCase):
         n8n_readme = (REPO_ROOT / "n8n-workflows" / "README.md").read_text(encoding="utf-8")
         self.assertIn("### town_council_notice_intake.workflow.json", n8n_readme)
         self.assertIn("docs/town_council_notice_intake.md", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertIn('"OK bind Town Council intake in daily health"', runbook)
+        self.assertIn("REPLACE_WITH_TC_NOTICE_WORKFLOW_ID", runbook)
+        health_doc = (REPO_ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
+        self.assertIn("REPLACE_WITH_TC_NOTICE_WORKFLOW_ID", health_doc)
+
+    def test_daily_health_counts_this_workflows_failed_runs_once_bound(self) -> None:
+        # Trigger-side failures (the Gmail credential stops refreshing) and a failed alert send never reach
+        # TC-NOTICE; this workflow keeps failed executions, so the daily health check counts them.
+        self.assertEqual("all", json.loads(WORKFLOW.read_text(encoding="utf-8"))["settings"]["saveDataErrorExecution"])
+        health = json.loads((REPO_ROOT / "n8n-workflows" / "xb_daily_health.workflow.json").read_text(encoding="utf-8"))
+        judge = next(n for n in health["nodes"] if n["name"] == "Judge And Build Email")["parameters"]["jsCode"]
+        self.assertEqual(1, judge.count("{ id: 'REPLACE_WITH_TC_NOTICE_WORKFLOW_ID', label: 'Town Council notices', "
+                                        "errors: true, bind_later: true },"))
+        setup = next(n for n in health["nodes"] if n["name"] == "Setup")["parameters"]["content"]
+        self.assertIn("Town Council notices", setup)
 
     def test_ci_job_runs_this_test_and_the_validator_on_owned_paths(self) -> None:
         text = CI_FILE.read_text(encoding="utf-8")
@@ -820,6 +899,7 @@ class DocsAndCiTests(unittest.TestCase):
         for path in ("n8n-workflows/town_council_notice_intake.workflow.json",
                      "n8n-workflows/ops_alert_email.workflow.json",
                      "tests/test_town_council_notice_intake_workflow.py", "docs/town_council_notice_intake.md",
+                     "n8n-workflows/xb_daily_health.workflow.json",
                      "n8n-workflows/scripts/validate-n8n-workflows.cjs", "n8n-workflow-policy.json",
                      ".github/workflows/town-council-notice-intake-tests.yml"):
             self.assertEqual(1, listed.count(path), path)

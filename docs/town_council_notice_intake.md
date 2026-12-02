@@ -30,7 +30,7 @@ An inline signature image (an `image/*` part with a `Content-ID` or an inline di
 
 The month comes from "Tax Invoice for the month of Nov 2026" in the email (the quoted text of a forward counts). If it is missing or appears with two different months, the month of the email date (Singapore time) is used and the name ends `... (month from email date).pdf`.
 
-A review note is named `Needs review - <YYYY-MM-DD> - Town Council notice.txt` (the date the email arrived). It says why the email was not filed, its Gmail message id and how to find it in Gmail (`rfc822msgid:...`). It never copies the email text, the attachment or its name.
+A review note is named `Needs review - <YYYY-MM-DD> - Town Council notice.txt` (the date the email arrived). It says why the email was not filed, its Gmail message id and how to find it in Gmail (`rfc822msgid:...`). It never copies the email text, the attachment or its name. The `Message-ID` header is written by the sender, so it is copied only when it has the strict shape `<left@right>` (printable characters, no spaces, at most 250 long); otherwise the note says `rfc822msgid:unknown`.
 
 Each filed PDF gets the Drive description "Password-protected by the Town Council. Password rule: see the Town Council's second email of the same day."
 
@@ -49,7 +49,7 @@ Every stored file carries Drive properties: `tcNoticeKey`, `tcStatus` (`FILED` o
 - a different PDF for a month that already has a filed notice (a corrected notice) is filed again with ` (2)`, ` (3)` ... in the name, and no email is sent about it;
 - a review note is written once per email.
 
-Emails are handled one at a time, so two copies in the same minute cannot both be filed.
+Emails are handled one at a time, so normally two copies in the same minute are filed once. Drive search is not guaranteed to show a file created seconds earlier, so on a rare occasion a second copy can still be filed (possibly under the same name). It is harmless: delete the extra copy.
 
 ### Checking what was stored
 
@@ -73,6 +73,8 @@ A Gmail or Drive step that fails after its retries, a setting still left as `REP
 | `step_failed` | Any other step stopped on an unexpected error. |
 
 The alert goes to the operations inbox only. Review notes are business outcomes, not errors, so they send no email.
+
+Some failures never start a run, so they cannot send `TC-NOTICE`: the Gmail Trigger cannot poll (for example the Gmail credential stopped refreshing), the alert itself cannot be sent, or the workflow was switched off. The daily health check covers these once live step A-L5 binds it: its `WATCH` entry `REPLACE_WITH_TC_NOTICE_WORKFLOW_ID` (label `Town Council notices`, `errors: true`) counts this workflow's failed executions of the last 24 hours (WARN) and reports it inactive or missing (FAIL) the next morning. See [daily_health_check.md](daily_health_check.md).
 
 ### Recovery
 
@@ -106,6 +108,7 @@ Each step is its own owner OK, in this order. The words in quotes are what the o
 3. **A-L2 "OK bind Town Council intake":** create the `Town Council` and `Needs review` folders if missing, bind the Gmail and Drive credentials, fill Intake Settings and the Send Failure Alert workflow id in the import copy only, and check that the Drive credential can add files to both folders. Still inactive.
 4. **A-L3 "OK re-import XB Ops Alert Email with TC-NOTICE":** back up the live `XB Ops Alert Email`, re-import it from this repository so it accepts `TC-NOTICE`, keep its bindings and published state.
 5. **A-L4 "OK activate Town Council intake":** activate. The first real run is the next notice (around the 10th of the month). Pass: one file with the right name, folder, description and properties, and no alert.
+6. **A-L5 "OK bind Town Council intake in daily health":** after A-L4, back up the live `XB Daily Health`, update it from the merged export (keeping every private value) if it does not yet have the `Town Council notices` entry, and set `REPLACE_WITH_TC_NOTICE_WORKFLOW_ID` to this workflow's id. Publish and read back. From the next morning an inactive or missing intake is a FAIL and its failed runs are a WARN.
 
 ## Acceptance checks still to do with real mail
 

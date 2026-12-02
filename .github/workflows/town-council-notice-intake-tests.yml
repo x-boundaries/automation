@@ -4,11 +4,12 @@ on:
   pull_request:
     paths:
       # Town Council notice intake: the inactive export, the shared alert sub-workflow it calls (its
-      # closed system list must accept TC-NOTICE), its focused offline test, its runbook, the offline
+      # closed system list must accept TC-NOTICE), the daily health check that watches it, its focused offline test, its runbook, the offline
       # validator it is checked with and the repo-root policy file that validator reads. Exact entries
       # keep the trigger surface owned.
       - "n8n-workflows/town_council_notice_intake.workflow.json"
       - "n8n-workflows/ops_alert_email.workflow.json"
+      - "n8n-workflows/xb_daily_health.workflow.json"
       - "tests/test_town_council_notice_intake_workflow.py"
       - "docs/town_council_notice_intake.md"
       - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
