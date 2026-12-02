@@ -983,13 +983,16 @@ class JudgeTests(unittest.TestCase):
                 row("AC2-ARAP", "2026-11-18T00:00:00.000Z"),           # 08:00 SGT yesterday: counted
                 row("ENERGYGRID", "2026-11-17T23:29:00.000Z"),         # 24 h 1 min before: not counted
                 row("HEALTH", "2026-11-18T08:00:00.000Z"),             # yesterday's failed health email: counted
+                # #321 accounts notices H: a failed accounts notice (weekly or AP due) counts the same way.
+                row("ACCOUNTS", "2026-11-18T01:30:00.000Z"),           # 09:30 SGT yesterday: counted
+                row("ACCOUNTS", "2026-11-18T02:30:00.000Z", "held"),   # a held notice is not a failure
                 row("MEMBER-SYNC", "2026-11-18T22:40:00.000Z", "sent"),  # not a failure
                 row("AC2-STOCK", "not a date")]
         plan = judge_plan(checker_event(), judge_reads(failed_alerts=rows))
         self.assertIs(plan["send"], True)
         self.assertEqual((plan["row"]["verdict"], plan["row"]["warn_jobs"]), ("WARN", "n8n_workflows"))
         line = next(l for l in plan["mail"]["lines"] if "n8n workflows:" in l)
-        self.assertTrue(line.startswith("WARN  n8n workflows: 3 alert email(s) could not be sent in the last 24 h (see "
+        self.assertTrue(line.startswith("WARN  n8n workflows: 4 alert email(s) could not be sent in the last 24 h (see "
                                         "xb_alert_email_log), since 19 Nov."), line)
         checked, _ = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
