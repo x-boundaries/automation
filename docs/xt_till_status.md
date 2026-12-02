@@ -11,12 +11,20 @@
 - You get an email only when something needs a look (system `XT-TILL`), at most once a day per problem. It ends "Ask Claude to check."
 - To stop it: ask Claude to switch it off (the task is disabled, or a `STOP` file is put in its folder). Codes keep the limits they have; nothing else depends on it.
 
+## At the till (till look T1, owner, 2 Dec 2026)
+
+- The member screen shows the member type, and staff can search members by mobile number.
+- AutoCount gives no discount or promotion by member type (automatic discounts are turned off); staff key every discount by hand when they see the type.
+- So the tool counts the 15% line staff key on the receipt; nothing in it relies on an automatic discount by type.
+- Staff steps (once slice S2 puts travellers on the `TREKKERS` type): find the customer by mobile number; if the type shows `TREKKERS`, key 15% on the items by hand; if it shows `MEMBER`, give the member rate as usual (one 15% per receipt, never both). Staff never change a member to or from `TREKKERS` by hand.
+- Owner rule: when all 3 uses are used up (or the code ends), the record goes back to `GUEST`, unless it is already `MEMBER`; a `MEMBER` is never changed. That move is slice S2; S1 only closes the code.
+
 ## What counts as one in-store use
 
 One completed till receipt (not cancelled, total above zero) dated from the day the code was made to its end date, that either:
 
-- has the code itself (`XT-INV...`) in the receipt remark (only once the remark column is set, after the VM check V-XT0), or
-- carries the traveller's AutoCount member number and a line with the member rate (15%, a setting), while the traveller was not a `MEMBER`.
+- carries the traveller's AutoCount member number and a line with the member rate (15%, a setting), while the traveller was not a `MEMBER` (the main way), or
+- has the code itself (`XT-INV...`) in the receipt remark: a backup only, off unless V-XT0 finds the remark column and staff use it (the owner asked whether the remark is needed; it is not).
 
 | Receipt | Counts? |
 | --- | --- |
@@ -91,7 +99,7 @@ Exit codes: 0 ok, 3 alerts or a stop, 1 a failed run, 2 refused. `undo-shopify` 
 
 | Step | What | Who |
 | --- | --- | --- |
-| L0 | V-XT0 read-only facts on the VM (below) and the till look T1 | VM Claude, owner pastes |
+| L0 | V-XT0 read-only facts on the VM (below). The till look T1 is done (2 Dec 2026, above). | VM Claude, owner pastes |
 | L1 | Shopify app "XB XT Till Status" with `read_customers`, `write_customers`, `read_discounts`, `write_discounts`, installed on the XB store; client ID and secret into the task account's environment variables (never in chat) | owner |
 | L2 | Pinned clone on the VM, private config (switch off), `init`, one `observe` by hand, then the task with `scripts/install_xt_till_status_task.ps1 -Mode observe` (dry run first: `-DryRun`) | VM Claude |
 | L3 | Import "XT Till Status - Error Email" inactive, re-import `XB Ops Alert Email` with `XT-TILL`, bind credentials, then the alert switch | owner + Controller |
