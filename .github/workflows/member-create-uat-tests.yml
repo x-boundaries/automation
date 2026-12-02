@@ -131,6 +131,11 @@ on:
       # The weekly summary n8n workflow (#321 tracking) and its offline contract test (`rest` shard).
       - "n8n-workflows/ac2_arap_weekly_summary.workflow.json"
       - "tests/test_ac2_arap_weekly_summary_workflow.py"
+      # The shared accounts notice email sub-workflow (#321 B1), its offline contract test (`rest`
+      # shard) and its runbook, which that test reads. Exact entries, not globs.
+      - "n8n-workflows/accounts_notice_email.workflow.json"
+      - "tests/test_accounts_notice_email_workflow.py"
+      - "docs/accounts_notice_email.md"
       # Weekly read-only Drive mirror of main (#273). The Windows job's full-repository suite
       # exercises tests/test_mirror_main_to_drive.py (offline, temp folders and a local
       # throwaway git repo only), so a pull request confined to the mirror script, its
@@ -183,9 +188,10 @@ on:
       - "tests/test_xt_till_status_ps.py"
       - "tests/test_xt_till_status_alert_workflow.py"
       # Sales margin builder (#246 S1). The Windows job's full-repository suite (`rest` shard)
-      # exercises tests/test_sales_margin_build.py (offline, fake fixture, temp folders only), so a
-      # pull request confined to the builder, its modules, example settings, fixture, runbook or
-      # test must still trigger this workflow. Exact entries, not globs.
+      # exercises tests/test_sales_margin_build.py and tests/test_sales_margin_item_days.py (#246
+      # S3b-1; offline, fake fixture, temp folders only), so a pull request confined to the builder,
+      # its modules, example settings, fixture, runbook or tests must still trigger this workflow.
+      # Exact entries, not globs.
       - "scripts/sales_margin_build.py"
       - "scripts/sales_margin_model.py"
       - "scripts/sales_margin_outputs.py"
@@ -193,6 +199,7 @@ on:
       - "config/sales_margin.example.json"
       - "tests/fixtures/sales_margin_lines.fake.fixture"
       - "tests/test_sales_margin_build.py"
+      - "tests/test_sales_margin_item_days.py"
       - "docs/autocount2-automation/sales_margin_runbook.md"
       # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite (`rest` shard)
       # exercises tests/test_autocount_sales_extract.py (fake SQL source, the real builder, temp

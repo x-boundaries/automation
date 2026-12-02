@@ -155,7 +155,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 - [#269](https://github.com/x-boundaries/automation/issues/269) gear kits Part B: the trip discount code (waiting on partner input).
 - [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
 - [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
-- Sales margin for the finance team: the builder (both monthly margin workbooks, voucher and fee sharing per item, Final/Provisional months, store sales files) and the nightly read-only AutoCount extract that feeds it (task created switched off, two Drive folders: finance with cost and margin, sales without cost, error email through `XB Ops Alert Email`) are built and tested offline, and a read-only dry run on the AutoCount server has passed; the install comes after review and the owner's OK ([builder runbook](docs/autocount2-automation/sales_margin_runbook.md), [extract runbook](docs/autocount2-automation/sales_extract_runbook.md)).
+- Sales margin for the finance team: the builder (both monthly margin workbooks, voucher and fee sharing per item, Final/Provisional months, store sales files, and a per-item, per-day file with cost for the finance dashboard's top-sellers view) and the nightly read-only AutoCount extract that feeds it (task created switched off, two Drive folders: finance with cost and margin, sales without cost, error email through `XB Ops Alert Email`) are built and tested offline, and a read-only dry run on the AutoCount server has passed; the install comes after review and the owner's OK ([builder runbook](docs/autocount2-automation/sales_margin_runbook.md), [extract runbook](docs/autocount2-automation/sales_extract_runbook.md)).
 - Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
 
 ## Retired
@@ -259,6 +259,7 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `n8n-workflows/xt_trip_discount_codes.workflow.json`: the daily XT trip discount codes (#355, **built, off**: imported inactive, dry run on). See [XT trip discount codes runbook](docs/xt_trip_discount_codes.md).
 - `apps-script/xt_intake_sheet/Code.js`: the XT intake sheet's own bound script that fills `Row no.` and stamps each traveller's participant no. once (**live** since 1 Dec 2026; the version here adds a lock so two quick edits cannot stamp a row twice, applied by its README steps with an owner OK). See [its README](apps-script/xt_intake_sheet/README.md).
 - `n8n-workflows/ops_alert_email.workflow.json`: the shared alert email sub-workflow `XB Ops Alert Email` (#288, **live**) that every job above sends its errors through. See [n8n-workflows/README.md](n8n-workflows/README.md) and [alert log table](docs/ops_alert_email_log.md).
+- `n8n-workflows/accounts_notice_email.workflow.json`: the shared accounts notice email sub-workflow `XB Accounts Notice Email` (AR/AP accounts notices, **built, off**: not imported; test mode sends only to the operations inbox). The only route that emails staff about accounts (overdue customers, supplier payments due, invoice checks). See [accounts notice email runbook](docs/accounts_notice_email.md).
 - `scripts/mirror_main_to_drive.py`: weekly read-only copy of GitHub `main` into one marked company Drive folder (#273, **live**); no-op when `main` has not moved, never writes outside the marked folder.
 - `scripts/install_mirror_main_to_drive_task.ps1`: registers the Sunday 03:00 mirror task for the signed-in user; registering needs a separate owner OK.
 - `scripts/xb_pinned_clone.ps1` and `scripts/xb_repoint_task_clone.ps1`: the pinned-clone check every AC2 server installer runs before registering, and the tool that re-points an existing task to a new pinned clone (dry run by default; backup, readback and a rollback line). See [pinned clones runbook](docs/autocount2-automation/vm_pinned_clones_runbook.md).
@@ -328,6 +329,7 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [XT trip discount codes runbook](docs/xt_trip_discount_codes.md) (#355)
 - [Daily health check](docs/daily_health_check.md) (#325)
 - [Ops alert email log table](docs/ops_alert_email_log.md) (#288)
+- [Accounts notice email](docs/accounts_notice_email.md) (AR/AP accounts notices)
 - [n8n workflow exports](n8n-workflows/README.md)
 - [SIMBA invoice intake](docs/simba_invoice_intake.md) (#244, on hold)
 - [Drive mirror of main runbook](docs/drive_mirror_runbook.md)
