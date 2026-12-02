@@ -1,0 +1,597 @@
+"""Offline contract of the inactive shared "XB Accounts Notice Email" n8n sub-workflow (#321 B1).
+
+No n8n instance, Gmail account or Data Table is contacted. The committed Code nodes are executed
+with the local Node runtime against synthetic requests, settings and log rows. Every value here is
+fake (example.com addresses, made-up customers and amounts).
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json"
+README = ROOT / "n8n-workflows" / "README.md"
+ROOT_README = ROOT / "README.md"
+RUNBOOK = ROOT / "docs" / "accounts_notice_email.md"
+TABLE_DOC = ROOT / "docs" / "ops_alert_email_log.md"
+TRIGGER = "When Called By Another Workflow"
+SETTINGS = "Notice Settings"
+VALIDATE = "Validate Notice Request"
+READ = "Read Recent Notices"
+DECIDE = "Decide Send Or Hold"
+GMAIL = "Send Notice Email"
+TABLE_PLACEHOLDER = "REPLACE_WITH_ALERT_LOG_TABLE_ID"
+SETTING_PLACEHOLDERS = {
+    "test_recipient": "REPLACE_WITH_OPERATIONS_INBOX_EMAIL",
+    "director": "REPLACE_WITH_DIRECTOR_EMAIL",
+    "accounts_lead": "REPLACE_WITH_ACCOUNTS_LEAD_EMAIL",
+    "accounts_inbox": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
+}
+INPUT_FIELDS = [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array")]
+LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
+LOG_NODES = ("Log Notice Sent", "Log Send Failed", "Log Not Sent")
+RETURN_NODES = ("Return Sent", "Return Send Failed", "Return Not Sent", "Return Rejected", "Return Internal Error")
+ALLOWED_TYPES = {
+    "n8n-nodes-base.executeWorkflowTrigger",
+    "n8n-nodes-base.code",
+    "n8n-nodes-base.if",
+    "n8n-nodes-base.dataTable",
+    "n8n-nodes-base.gmail",
+    "n8n-nodes-base.set",
+    "n8n-nodes-base.stickyNote",
+}
+EXPECTED_EDGES = {
+    (TRIGGER, 0, SETTINGS),
+    (SETTINGS, 0, VALIDATE),
+    (VALIDATE, 0, "Request Is Valid"),
+    (VALIDATE, 1, "Return Internal Error"),
+    ("Request Is Valid", 0, READ),
+    ("Request Is Valid", 1, "Return Rejected"),
+    (READ, 0, DECIDE),
+    (DECIDE, 0, "Send It"),
+    (DECIDE, 1, "Return Internal Error"),
+    ("Send It", 0, GMAIL),
+    ("Send It", 1, "Log Not Sent"),
+    (GMAIL, 0, "Log Notice Sent"),
+    (GMAIL, 1, "Classify Send Error"),
+    ("Log Notice Sent", 0, "Return Sent"),
+    ("Classify Send Error", 0, "Log Send Failed"),
+    ("Log Send Failed", 0, "Return Send Failed"),
+    ("Log Not Sent", 0, "Return Not Sent"),
+}
+# kind -> (subject label, to role, cc role or "")
+KINDS = {
+    "AR_OVERDUE_WEEKLY": ("Overdue customers", "DIRECTOR", "ACCOUNTS_LEAD"),
+    "AP_DUE": ("Supplier payment due", "DIRECTOR", "ACCOUNTS_LEAD"),
+    "AP_NOT_KEYED": ("Not in AutoCount yet", "ACCOUNTS_INBOX", "ACCOUNTS_LEAD"),
+    "CONSIGN_MATCH": ("Invoice check", "ACCOUNTS_INBOX", ""),
+    "CONSIGN_REVIEW": ("Invoice check - please review", "ACCOUNTS_INBOX", "DIRECTOR"),
+    "TC_MISSING": ("Town Council notice missing", "ACCOUNTS_INBOX", ""),
+}
+TEST_INBOX = "ops-inbox@example.com"
+ROLE_ADDRESS = {
+    "DIRECTOR": "director@example.com",
+    "ACCOUNTS_LEAD": "accounts-lead@example.com",
+    "ACCOUNTS_INBOX": "accounts@example.com",
+}
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+AMOUNT = "S$12,345.67"
+CANARY = "CANARY-NOTE-0001-XYZ"
+# 7 Dec 2026 09:30:00 SGT, a fixed clock for every Decide run.
+NOW = datetime(2026, 12, 7, 1, 30, 0, tzinfo=timezone.utc)
+NOW_ISO = "2026-12-07T01:30:00.000Z"
+
+HARNESS = r"""
+const fs = require('fs');
+const [workflowPath, casesPath] = process.argv.slice(2);
+const wf = JSON.parse(fs.readFileSync(workflowPath, 'utf8'));
+const codeOf = (name) => wf.nodes.find((n) => n.name === name).parameters.jsCode;
+const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
+const realNow = Date.now;
+const results = cases.map((c) => {
+  const $input = { all: () => c.raw || c.items.map((json) => ({ json })), first: () => ({ json: c.items[0] }) };
+  const $ = (name) => {
+    if (!(name in (c.nodes || {}))) throw new Error('unexpected node reference: ' + name);
+    const list = c.nodes[name];
+    return { first: () => ({ json: list[0] }), all: () => list.map((json) => ({ json })) };
+  };
+  Date.now = () => (c.now_ms === undefined ? realNow() : c.now_ms);
+  try {
+    return { ok: true, out: new Function('$input', '$', codeOf(c.node))($input, $) };
+  } catch (error) {
+    return { ok: false, error: String(error.message) };
+  } finally {
+    Date.now = realNow;
+  }
+});
+process.stdout.write(JSON.stringify(results));
+"""
+
+
+def request(**overrides):
+    value = {
+        "kind": "AR_OVERDUE_WEEKLY",
+        "ref": "week:2026-12-07",
+        "short": "2026-12-07",
+        "lines": ["Customers overdue: " + AMOUNT + " across 3 customers (+S$100.00 since last week)", "",
+                  "- 300-T001 Example Customer Pte Ltd: " + AMOUNT + " overdue, oldest 45 days"],
+    }
+    value.update(overrides)
+    return value
+
+
+def settings(test_mode=True, **overrides):
+    value = {
+        "test_mode": test_mode,
+        "test_recipient": TEST_INBOX,
+        "director": ROLE_ADDRESS["DIRECTOR"],
+        "accounts_lead": ROLE_ADDRESS["ACCOUNTS_LEAD"],
+        "accounts_inbox": ROLE_ADDRESS["ACCOUNTS_INBOX"],
+    }
+    value.update(overrides)
+    return value
+
+
+def accepted(test_mode=True, **overrides):
+    """A Validate output for Decide: only the fields Decide reads."""
+    req = request(**overrides)
+    return {"valid": True, "system": "ACCOUNTS-TEST" if test_mode else "ACCOUNTS", "kind": req["kind"],
+            "ref": req["ref"], "key": req["kind"] + ":" + req["ref"]}
+
+
+def row(minutes_ago, key="AR_OVERDUE_WEEKLY:week:2026-12-07", outcome="sent", system="ACCOUNTS-TEST", **extra):
+    at = NOW - timedelta(minutes=minutes_ago)
+    value = {"id": int(10_000_000 - minutes_ago), "system": system, "key": key, "severity": "INFO",
+             "outcome": outcome, "code": "", "folded_count": 0,
+             "sent_at": at.isoformat().replace("+00:00", "Z"), "createdAt": at.isoformat(),
+             "updatedAt": at.isoformat()}
+    value.update(extra)
+    return value
+
+
+DAY = 24 * 60
+
+
+def load_workflow():
+    return json.loads(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def walk_keys(value, trail=()):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield trail + (key,), key, child
+            yield from walk_keys(child, trail + (key,))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from walk_keys(child, trail + (index,))
+
+
+def edges_of(workflow):
+    return {
+        (source, index, link["node"])
+        for source, outputs in workflow["connections"].items()
+        for index, branch in enumerate(outputs["main"])
+        for link in branch
+    }
+
+
+def reachable(edges, start):
+    seen, todo = set(), [start]
+    while todo:
+        node = todo.pop()
+        for source, _, target in edges:
+            if source == node and target not in seen:
+                seen.add(target)
+                todo.append(target)
+    return seen
+
+
+def assignments(node):
+    return {a["name"]: a["value"] for a in node["parameters"]["assignments"]["assignments"]}
+
+
+class AccountsNoticeEmailShapeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = load_workflow()
+        cls.nodes = {node["name"]: node for node in cls.workflow["nodes"]}
+
+    def test_inactive_hidden_saves_nothing_and_free_of_live_identity(self):
+        self.assertEqual(self.workflow["name"], "XB Accounts Notice Email")
+        self.assertIs(self.workflow["active"], False)
+        settings_ = self.workflow["settings"]
+        self.assertIs(settings_["availableInMCP"], False)
+        self.assertEqual(settings_["callerPolicy"], "workflowsFromSameOwner")
+        self.assertEqual(settings_["timezone"], "Asia/Singapore")
+        # Lines carry customer and supplier amounts: no execution is kept, success or error.
+        self.assertEqual(settings_["saveDataSuccessExecution"], "none")
+        self.assertEqual(settings_["saveDataErrorExecution"], "none")
+        self.assertIs(settings_["saveManualExecutions"], False)
+        self.assertIs(settings_["saveExecutionProgress"], False)
+        self.assertIsNone(self.workflow["staticData"])
+        self.assertNotIn("pinData", self.workflow)
+        for node in self.workflow["nodes"]:
+            self.assertNotIn("credentials", node, node["name"])
+            self.assertNotIn("webhookId", node, node["name"])
+            self.assertIn(node["type"], ALLOWED_TYPES, node["name"])
+
+    def test_no_credential_id_address_or_staff_name_anywhere(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        for trail, key, _ in walk_keys(json.loads(text)):
+            self.assertNotIn(key.lower(), ("credentials", "credentialid", "credential_id"), trail)
+        self.assertEqual(EMAIL_RE.findall(text), [])
+        for path in (README, RUNBOOK, TABLE_DOC):
+            emails = [e for e in EMAIL_RE.findall(path.read_text(encoding="utf-8")) if not e.endswith("example.com")]
+            self.assertEqual(emails, [], path.name)
+
+    def test_trigger_declares_exactly_the_closed_input(self):
+        trigger = self.nodes[TRIGGER]
+        self.assertEqual(trigger["type"], "n8n-nodes-base.executeWorkflowTrigger")
+        params = trigger["parameters"]
+        self.assertEqual(params["inputSource"], "workflowInputs")
+        self.assertEqual([(v["name"], v["type"]) for v in params["workflowInputs"]["values"]], INPUT_FIELDS)
+        triggers = [n for n in self.workflow["nodes"] if "trigger" in n["type"].lower() or n["type"].endswith("webhook")]
+        self.assertEqual([n["name"] for n in triggers], [TRIGGER])
+
+    def test_edges_are_exactly_the_reviewed_graph(self):
+        edges = edges_of(self.workflow)
+        self.assertEqual(edges, EXPECTED_EDGES)
+        working = {name for name, node in self.nodes.items() if node["type"] != "n8n-nodes-base.stickyNote"}
+        self.assertEqual(working, {e[0] for e in EXPECTED_EDGES} | {e[2] for e in EXPECTED_EDGES})
+        # Every path ends in a Return node; nothing stops the caller with an error.
+        self.assertEqual(working - {e[0] for e in EXPECTED_EDGES}, set(RETURN_NODES))
+        for name in (VALIDATE, DECIDE, GMAIL):
+            self.assertEqual(self.nodes[name].get("onError"), "continueErrorOutput", name)
+        # A rejected request can never reach Gmail or the log.
+        rejected_path = reachable({e for e in edges if e != ("Request Is Valid", 0, READ)}, "Request Is Valid")
+        self.assertEqual(rejected_path, {"Return Rejected"})
+        # Gmail is reached only through the decision's "send" branch.
+        self.assertEqual([(s, i) for s, i, t in edges if t == GMAIL], [("Send It", 0)])
+        send_it = self.nodes["Send It"]["parameters"]["conditions"]["conditions"]
+        self.assertEqual([(c["leftValue"], c["rightValue"]) for c in send_it], [("={{ $json.send === true }}", True)])
+        valid = self.nodes["Request Is Valid"]["parameters"]["conditions"]["conditions"]
+        self.assertEqual([(c["leftValue"], c["rightValue"]) for c in valid], [("={{ $json.valid === true }}", True)])
+
+    def test_a_failed_log_read_reaches_decide_once(self):
+        read = self.nodes[READ]
+        self.assertEqual(read.get("onError"), "continueRegularOutput")
+        self.assertIs(read.get("alwaysOutputData"), True)
+        self.assertEqual(self.workflow["connections"][READ], {"main": [[{"node": DECIDE, "type": "main", "index": 0}]]})
+        params = read["parameters"]
+        self.assertEqual((params["resource"], params["operation"]), ("row", "get"))
+        self.assertEqual(params["dataTableId"], {"__rl": True, "value": TABLE_PLACEHOLDER, "mode": "id"})
+        # Only this request's own system (ACCOUNTS or ACCOUNTS-TEST) is read.
+        self.assertEqual(params["matchType"], "allConditions")
+        self.assertEqual(params["filters"], {"conditions": [
+            {"keyName": "system", "condition": "eq", "keyValue": "={{ $json.system }}"}]})
+        self.assertEqual((params["returnAll"], params["limit"]), (False, 500))
+        self.assertEqual((params["orderBy"], params["orderByColumn"], params["orderByDirection"]), (True, "id", "DESC"))
+
+    def test_settings_node_holds_only_placeholders_and_starts_in_test_mode(self):
+        node = self.nodes[SETTINGS]
+        self.assertEqual(node["type"], "n8n-nodes-base.set")
+        self.assertFalse(node["parameters"].get("includeOtherFields", False))
+        values = assignments(node)
+        self.assertEqual(values, {"test_mode": True, **SETTING_PLACEHOLDERS})
+        types = {a["name"]: a["type"] for a in node["parameters"]["assignments"]["assignments"]}
+        self.assertEqual(types["test_mode"], "boolean")
+
+    def test_gmail_takes_recipients_only_from_the_validated_settings(self):
+        node = self.nodes[GMAIL]
+        params = node["parameters"]
+        self.assertEqual((params["resource"], params["operation"]), ("message", "send"))
+        source = "$('Validate Notice Request').first().json"
+        self.assertEqual(params["sendTo"], "={{ %s.to }}" % source)
+        self.assertEqual(params["subject"], "={{ %s.mail.subject }}" % source)
+        self.assertEqual(params["emailType"], "text")
+        self.assertEqual(params["message"], "={{ %s.mail.text }}" % source)
+        self.assertEqual(params["options"], {"appendAttribution": False, "ccList": "={{ %s.cc }}" % source,
+                                             "replyTo": "={{ %s.reply_to }}" % source})
+        # No automatic retry: a retry after a timeout can double-send (same rule as the ops alert).
+        self.assertIs(node.get("retryOnFail"), False)
+        for key in ("maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
+            self.assertNotIn(key, node)
+        senders = [n["name"] for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.gmail"]
+        self.assertEqual(senders, [GMAIL])
+
+    def test_every_accepted_outcome_is_logged_and_a_log_failure_never_blocks(self):
+        outcomes = {}
+        for name in LOG_NODES:
+            node = self.nodes[name]
+            params = node["parameters"]
+            self.assertEqual((params["resource"], params["operation"]), ("row", "insert"), name)
+            self.assertEqual(params["dataTableId"], {"__rl": True, "value": TABLE_PLACEHOLDER, "mode": "id"}, name)
+            columns = params["columns"]
+            self.assertEqual(columns["mappingMode"], "defineBelow", name)
+            self.assertEqual(set(columns["value"]), set(LOG_COLUMNS), name)
+            self.assertEqual([c["id"] for c in columns["schema"]], LOG_COLUMNS, name)
+            self.assertEqual(node.get("onError"), "continueRegularOutput", name)
+            self.assertIs(node.get("alwaysOutputData"), True, name)
+            # Every logged value comes from the decision's log row (keys and codes) or a fixed word.
+            for column, value in columns["value"].items():
+                self.assertTrue(value.startswith("={{ $('Decide Send Or Hold').first().json.log_row.")
+                                or value in ("sent", "send_failed")
+                                or value == "={{ $('Classify Send Error').first().json.send_code }}",
+                                (name, column, value))
+            outcomes[name] = (columns["value"]["outcome"], columns["value"]["code"])
+        self.assertEqual(outcomes["Log Notice Sent"][0], "sent")
+        self.assertEqual(outcomes["Log Send Failed"],
+                         ("send_failed", "={{ $('Classify Send Error').first().json.send_code }}"))
+        self.assertEqual(outcomes["Log Not Sent"][0], "={{ $('Decide Send Or Hold').first().json.log_row.outcome }}")
+
+    def test_answers_are_closed_and_never_thrown(self):
+        expected = {
+            "Return Sent": {"outcome": "sent", "reason": ""},
+            "Return Send Failed": {"outcome": "send_failed",
+                                   "reason": "={{ $('Classify Send Error').first().json.send_code }}"},
+            "Return Not Sent": {"outcome": "={{ $('Decide Send Or Hold').first().json.log_row.outcome }}",
+                                "reason": "={{ $('Decide Send Or Hold').first().json.log_row.code }}"},
+            "Return Rejected": {"outcome": "rejected", "reason": "={{ $json.reason }}"},
+            "Return Internal Error": {"outcome": "send_failed", "reason": "NOTICE_INTERNAL"},
+        }
+        for name in RETURN_NODES:
+            node = self.nodes[name]
+            self.assertEqual([a["name"] for a in node["parameters"]["assignments"]["assignments"]],
+                             ["outcome", "reason"], name)
+            self.assertFalse(node["parameters"].get("includeOtherFields", False), name)
+            self.assertEqual(assignments(node), expected[name], name)
+        types = {n["type"] for n in self.workflow["nodes"]}
+        self.assertNotIn("n8n-nodes-base.stopAndError", types)
+
+    def test_limits_are_named_settings(self):
+        code = self.nodes[DECIDE]["parameters"]["jsCode"]
+        for line in ("const DEDUPE_DAYS = 30;", "const KIND_CAP = 10;", "const TOTAL_CAP = 25;"):
+            self.assertIn(line, code)
+        validate = self.nodes[VALIDATE]["parameters"]["jsCode"]
+        for line in ("const MAX_LINES = 40;", "const MAX_BODY = 6000;"):
+            self.assertIn(line, validate)
+
+    def test_notes_runbook_and_readmes(self):
+        notes = "\n".join(
+            n["parameters"]["content"] for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.stickyNote")
+        self.assertIn("Required manual configuration", notes)
+        for kind in KINDS:
+            self.assertIn(kind, notes)
+        for text in ("Test mode", "NOTICE_DUPLICATE", "NOTICE_FLOOD", "xb_alert_email_log", "send_failed",
+                     "Reply-To", "docs/accounts_notice_email.md"):
+            self.assertIn(text, notes)
+        self.assertTrue(notes.isascii())
+        readme = README.read_text(encoding="utf-8")
+        self.assertIn("### accounts_notice_email.workflow.json", readme)
+        self.assertIn("XB Accounts Notice Email", readme)
+        self.assertIn("XB Accounts Notice Email", ROOT_README.read_text(encoding="utf-8"))
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        for text in list(KINDS) + list(SETTING_PLACEHOLDERS.values()) + [
+                TABLE_PLACEHOLDER, "NOTICE_DUPLICATE", "NOTICE_FLOOD", "NOTICE_SETTINGS", "NOTICE_LOG_READ_FAILED",
+                "NOTICE_INTERNAL", "Rollback", "test_mode"]:
+            self.assertIn(text, runbook)
+        doc = TABLE_DOC.read_text(encoding="utf-8")
+        for text in ("`ACCOUNTS`", "`ACCOUNTS-TEST`", "`held`", "NOTICE_DUPLICATE"):
+            self.assertIn(text, doc)
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class AccountsNoticeEmailCodeTests(unittest.TestCase):
+    def run_cases(self, cases):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / "harness.js"
+            harness.write_text(HARNESS, encoding="utf-8")
+            cases_path = Path(tmp) / "cases.json"
+            cases_path.write_text(json.dumps(cases), encoding="utf-8")
+            done = subprocess.run([shutil.which("node"), str(harness), str(WORKFLOW), str(cases_path)],
+                                  capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        results = json.loads(done.stdout)
+        for result in results:
+            self.assertTrue(result["ok"], result)
+        return [result["out"] for result in results]
+
+    def validate(self, *bodies, config=None, raw_items=None):
+        config = settings() if config is None else config
+        cases = [{"node": VALIDATE, "items": [config],
+                  "nodes": {TRIGGER: raw_items if raw_items is not None else [b], SETTINGS: [config]}}
+                 for b in bodies]
+        return [out[0]["json"] for out in self.run_cases(cases)]
+
+    def decide(self, rows, req=None, read_error=False, raw=None):
+        items = [{"error": "Data table not found"}] if read_error else (rows or [{}])
+        case = {"node": DECIDE, "items": items, "now_ms": int(NOW.timestamp() * 1000),
+                "nodes": {VALIDATE: [req or accepted()]}}
+        if raw is not None:
+            case["raw"] = raw
+        (out,) = self.run_cases([case])
+        (item,) = out
+        return item["json"]
+
+    # ---- closed input and fixed recipients ---- #
+    def test_test_mode_sends_every_kind_only_to_the_test_recipient(self):
+        bodies = [request(kind=kind) for kind in KINDS]
+        for body, out in zip(bodies, self.validate(*bodies)):
+            label, to_role, cc_role = KINDS[body["kind"]]
+            with self.subTest(kind=body["kind"]):
+                self.assertIs(out["valid"], True)
+                self.assertEqual(out["system"], "ACCOUNTS-TEST")
+                self.assertEqual(out["key"], body["kind"] + ":week:2026-12-07")
+                self.assertEqual((out["to"], out["cc"], out["reply_to"]), (TEST_INBOX, "", TEST_INBOX))
+                self.assertEqual(out["mail"]["subject"], "[XB accounts TEST] %s 2026-12-07" % label)
+                text = out["mail"]["text"]
+                first = text.split("\n")[0]
+                self.assertEqual(first, "TEST: would go to " + to_role + (", cc " + cc_role if cc_role else ""))
+                self.assertEqual(EMAIL_RE.findall(text), [], "roles only, never addresses")
+                self.assertIn("\n".join(body["lines"]), text)
+                self.assertIn("Kind: %s | Ref: week:2026-12-07" % body["kind"], text)
+                self.assertIn("Test mode: sent to the operations inbox only.", text)
+                self.assertNotIn("TEST", out["mail"]["subject"].replace("[XB accounts TEST]", ""))
+
+    def test_real_mode_sends_each_kind_to_its_fixed_roles(self):
+        bodies = [request(kind=kind) for kind in KINDS]
+        for body, out in zip(bodies, self.validate(*bodies, config=settings(test_mode=False))):
+            label, to_role, cc_role = KINDS[body["kind"]]
+            with self.subTest(kind=body["kind"]):
+                self.assertIs(out["valid"], True)
+                self.assertEqual(out["system"], "ACCOUNTS")
+                self.assertEqual(out["to"], ROLE_ADDRESS[to_role])
+                self.assertEqual(out["cc"], ROLE_ADDRESS[cc_role] if cc_role else "")
+                self.assertEqual(out["reply_to"], ROLE_ADDRESS["ACCOUNTS_INBOX"])
+                self.assertEqual(out["mail"]["subject"], "[XB accounts] %s 2026-12-07" % label)
+                text = out["mail"]["text"]
+                self.assertTrue(text.startswith(body["lines"][0]), text)
+                self.assertNotIn("TEST", text)
+                self.assertEqual(EMAIL_RE.findall(text), [])
+                self.assertTrue(text.endswith("Replies go to the accounts inbox."), text)
+
+    def test_bad_input_is_rejected_with_a_fixed_code(self):
+        cases = {
+            "NOTICE_KIND": [request(kind="ALERT"), request(kind="ap_due"), request(kind=None),
+                            request(kind="CONSIGN_RESULT"), request(kind="__proto__"), request(kind="toString")],
+            # Recipients are never taken from the input: a `to` (or any extra) key is refused.
+            "NOTICE_KEYS": [{**request(), "to": "someone@example.com"}, {**request(), "cc": "x@example.com"},
+                            {**request(), "note": CANARY}, {k: v for k, v in request().items() if k != "ref"},
+                            {k: v for k, v in request().items() if k != "lines"}],
+            "NOTICE_REF": [request(ref=""), request(ref="a b"), request(ref="x" * 81), request(ref=7),
+                           request(ref="week/2026"), request(ref=None)],
+            "NOTICE_SHORT": [request(short=""), request(short="   "), request(short="x" * 101),
+                             request(short="line\nbreak"), request(short="café"), request(short=5)],
+            "NOTICE_LINES": [request(lines=[]), request(lines="one line"), request(lines=[1]),
+                             request(lines=["tab\there"]), request(lines=["new\nline"]), request(lines=["x" * 301]),
+                             request(lines=["ok"] * 41), request(lines=["S$1,000 café"]),
+                             request(lines=["x" * 300] * 20 + ["y" * 6]), request(lines=None)],
+            "NOTICE_INPUT": [None, [], "text"],
+        }
+        for reason, bodies in cases.items():
+            for body, out in zip(bodies, self.validate(*bodies)):
+                with self.subTest(reason=reason, body=str(body)[:60]):
+                    self.assertEqual(out, {"valid": False, "reason": reason})
+        # Limits are inclusive: 40 lines, 300 characters a line, 6,000 characters joined.
+        at_limit = ["x" * 300] * 19 + ["y" * 281]
+        self.assertEqual(len("\n".join(at_limit)), 6000)
+        for body in (request(lines=["ok"] * 40), request(lines=["x" * 300]), request(lines=at_limit),
+                     request(ref="x" * 80), request(short="x" * 100), request(lines=[""])):
+            (out,) = self.validate(body)
+            self.assertIs(out["valid"], True, str(body)[:80])
+        (two,) = self.validate(request(), raw_items=[request(), request()])
+        self.assertEqual(two, {"valid": False, "reason": "NOTICE_ITEM_COUNT"})
+
+    def test_settings_problems_are_refused(self):
+        bad = [
+            settings(test_recipient="REPLACE_WITH_OPERATIONS_INBOX_EMAIL"),
+            settings(test_recipient=""),
+            settings(test_recipient="a@example.com,b@example.com"),
+            settings(test_recipient="Ops <ops@example.com>"),
+            settings(test_mode="false"),
+            settings(test_mode=None),
+            {**settings(), "extra": "x@example.com"},
+            {k: v for k, v in settings().items() if k != "director"},
+            # Real mode: every role the kind uses, plus ACCOUNTS_INBOX for Reply-To, must be one real address.
+            settings(test_mode=False, director="REPLACE_WITH_DIRECTOR_EMAIL"),
+            settings(test_mode=False, accounts_lead="REPLACE_WITH_ACCOUNTS_LEAD_EMAIL"),
+            settings(test_mode=False, accounts_inbox="REPLACE_WITH_ACCOUNTS_INBOX_EMAIL"),
+            settings(test_mode=False, director=""),
+        ]
+        for config in bad:
+            (out,) = self.validate(request(), config=config)
+            self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"}, config)
+        # Test mode needs only the test recipient; the role placeholders may stay.
+        (out,) = self.validate(request(), config=settings(**{k: v for k, v in SETTING_PLACEHOLDERS.items()
+                                                              if k != "test_recipient"}))
+        self.assertIs(out["valid"], True)
+        # Real mode checks only the roles the kind uses (and ACCOUNTS_INBOX).
+        config = settings(test_mode=False, director="REPLACE_WITH_DIRECTOR_EMAIL",
+                          accounts_lead="REPLACE_WITH_ACCOUNTS_LEAD_EMAIL",
+                          test_recipient="REPLACE_WITH_OPERATIONS_INBOX_EMAIL")
+        (match,) = self.validate(request(kind="CONSIGN_MATCH"), config=config)
+        self.assertEqual((match["valid"], match["to"], match["cc"]), (True, ROLE_ADDRESS["ACCOUNTS_INBOX"], ""))
+        (weekly,) = self.validate(request(kind="AR_OVERDUE_WEEKLY"), config=config)
+        self.assertEqual(weekly, {"valid": False, "reason": "NOTICE_SETTINGS"})
+        # The committed settings themselves: test mode with the placeholder recipient is refused, not sent.
+        committed = {"test_mode": True, **SETTING_PLACEHOLDERS}
+        (out,) = self.validate(request(), config=committed)
+        self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"})
+
+    # ---- duplicates, flood and log ---- #
+    def test_a_new_notice_is_sent_and_its_log_row_holds_codes_only(self):
+        plan = self.decide([])
+        self.assertEqual(plan, {"send": True, "log_row": {
+            "system": "ACCOUNTS-TEST", "key": "AR_OVERDUE_WEEKLY:week:2026-12-07", "severity": "INFO",
+            "outcome": "sent", "code": "", "folded_count": 0, "sent_at": NOW_ISO}})
+        rendered = json.dumps(plan)
+        for leak in (AMOUNT, "Example Customer", "@", CANARY):
+            self.assertNotIn(leak, rendered)
+
+    def test_the_same_kind_and_ref_within_30_days_is_held(self):
+        held = {"send": False, "log_row": {
+            "system": "ACCOUNTS-TEST", "key": "AR_OVERDUE_WEEKLY:week:2026-12-07", "severity": "INFO",
+            "outcome": "held", "code": "NOTICE_DUPLICATE", "folded_count": 0, "sent_at": NOW_ISO}}
+        self.assertEqual(self.decide([row(29 * DAY)]), held)
+        self.assertEqual(self.decide([row(1)]), held)
+        self.assertTrue(self.decide([row(31 * DAY)])["send"])
+        # Only a `sent` row blocks: a held or failed attempt does not.
+        for outcome in ("held", "send_failed"):
+            self.assertTrue(self.decide([row(5, outcome=outcome)])["send"], outcome)
+        # Another ref or kind does not block.
+        self.assertTrue(self.decide([row(5, key="AR_OVERDUE_WEEKLY:week:2026-11-30")])["send"])
+        self.assertTrue(self.decide([row(5, key="AP_DUE:week:2026-12-07")])["send"])
+
+    def test_test_rows_never_block_real_notices(self):
+        real = accepted(test_mode=False)
+        plan = self.decide([row(5, system="ACCOUNTS-TEST")], real)
+        self.assertEqual((plan["send"], plan["log_row"]["system"]), (True, "ACCOUNTS"))
+        # ...and real rows never block test notices; any other system's rows are ignored too.
+        self.assertTrue(self.decide([row(5, system="ACCOUNTS")])["send"])
+        self.assertTrue(self.decide([row(5, system="AC2-ARAP")])["send"])
+        self.assertFalse(self.decide([row(5, system="ACCOUNTS")], real)["send"])
+
+    def test_flood_caps_per_kind_and_in_all(self):
+        other_refs = [row(m, key="AR_OVERDUE_WEEKLY:week:x%d" % m) for m in range(1, 10)]
+        self.assertTrue(self.decide(other_refs)["send"], "9 of a kind in 24 h: the 10th is sent")
+        plan = self.decide(other_refs + [row(100, key="AR_OVERDUE_WEEKLY:week:x100")])
+        self.assertEqual((plan["send"], plan["log_row"]["outcome"], plan["log_row"]["code"]),
+                         (False, "held", "NOTICE_FLOOD"))
+        # Older than 24 hours does not count.
+        self.assertTrue(self.decide(other_refs + [row(DAY + 1, key="AR_OVERDUE_WEEKLY:week:old")])["send"])
+        other_kinds = [row(m, key="%s:r%d" % (("AP_DUE", "CONSIGN_MATCH", "TC_MISSING")[m % 3], m))
+                       for m in range(1, 25)]
+        self.assertTrue(self.decide(other_kinds)["send"], "24 in all: the 25th is sent")
+        plan = self.decide(other_kinds + [row(200, key="CONSIGN_REVIEW:r200")])
+        self.assertEqual((plan["send"], plan["log_row"]["code"]), (False, "NOTICE_FLOOD"))
+        # A kind that only shares a prefix is not the same kind.
+        prefix = [row(m, key="AP_DUE_X:r%d" % m) for m in range(1, 11)]
+        self.assertTrue(self.decide(prefix, accepted(kind="AP_DUE", ref="apdue:2026-12-09"))["send"])
+
+    def test_an_unreadable_log_sends_nothing(self):
+        failed = {"send": False, "log_row": {
+            "system": "ACCOUNTS-TEST", "key": "AR_OVERDUE_WEEKLY:week:2026-12-07", "severity": "INFO",
+            "outcome": "send_failed", "code": "NOTICE_LOG_READ_FAILED", "folded_count": 0, "sent_at": NOW_ISO}}
+        self.assertEqual(self.decide([], read_error=True), failed)
+        self.assertEqual(self.decide([], raw=[{"json": {}, "error": {"message": "boom"}}]), failed)
+        self.assertEqual(self.decide([], raw=[{"json": accepted()}]), failed)
+
+    def test_future_rows_and_junk_rows_are_ignored(self):
+        self.assertTrue(self.decide([row(-60)])["send"])
+        self.assertTrue(self.decide([row(5, sent_at="not a date"), row(5, key=None), {"id": 1}])["send"])
+
+    def test_gmail_errors_become_a_code_without_message_text(self):
+        expression = assignments(load_workflow()["nodes"][[n["name"] for n in load_workflow()["nodes"]].index(
+            "Classify Send Error")])["send_code"]
+        self.assertTrue(expression.startswith("={{ ") and expression.endswith(" }}"))
+        body = expression[4:-3]
+        script = "const out = [];\n" + "".join(
+            "out.push(((json) => { const $json = json; return %s; })(%s));\n" % (body, json.dumps(case))
+            for case in ({"error": "Quota exceeded 429 for user ops@example.com"},
+                         {"error": {"httpCode": "503", "message": "Backend Error"}},
+                         {"error": {"message": "Invalid To header for director@example.com"}},
+                         {}))
+        script += "process.stdout.write(JSON.stringify(out));"
+        done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), ["http_429", "http_503", "gmail_error", "gmail_error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

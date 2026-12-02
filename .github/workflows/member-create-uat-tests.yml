@@ -131,6 +131,11 @@ on:
       # The weekly summary n8n workflow (#321 tracking) and its offline contract test (`rest` shard).
       - "n8n-workflows/ac2_arap_weekly_summary.workflow.json"
       - "tests/test_ac2_arap_weekly_summary_workflow.py"
+      # The shared accounts notice email sub-workflow (#321 B1), its offline contract test (`rest`
+      # shard) and its runbook, which that test reads. Exact entries, not globs.
+      - "n8n-workflows/accounts_notice_email.workflow.json"
+      - "tests/test_accounts_notice_email_workflow.py"
+      - "docs/accounts_notice_email.md"
       # Weekly read-only Drive mirror of main (#273). The Windows job's full-repository suite
       # exercises tests/test_mirror_main_to_drive.py (offline, temp folders and a local
       # throwaway git repo only), so a pull request confined to the mirror script, its

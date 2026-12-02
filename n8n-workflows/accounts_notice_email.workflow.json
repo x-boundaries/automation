@@ -1,0 +1,970 @@
+{
+  "id": "xbAccountsNotice01",
+  "name": "XB Accounts Notice Email",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "kind",
+              "type": "string"
+            },
+            {
+              "name": "ref",
+              "type": "string"
+            },
+            {
+              "name": "short",
+              "type": "string"
+            },
+            {
+              "name": "lines",
+              "type": "array"
+            }
+          ]
+        }
+      },
+      "id": "00000000-0000-4000-8321-000000000001",
+      "name": "When Called By Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000020",
+              "name": "test_mode",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000021",
+              "name": "test_recipient",
+              "value": "REPLACE_WITH_OPERATIONS_INBOX_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000022",
+              "name": "director",
+              "value": "REPLACE_WITH_DIRECTOR_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000023",
+              "name": "accounts_lead",
+              "value": "REPLACE_WITH_ACCOUNTS_LEAD_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000024",
+              "name": "accounts_inbox",
+              "value": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000002",
+      "name": "Notice Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Closed input of XB Accounts Notice Email (#321 B1). The only route that may email staff about accounts.\n// Input: exactly { kind, ref, short, lines }. Recipients are never taken from the input: each kind has a\n// fixed label and fixed roles (to, cc), and Notice Settings holds the one address of each role.\n// Test mode (test_mode true, the import default) sends every kind to test_recipient only, with a TEST\n// subject and a first line naming the roles it would go to (roles, never addresses).\n// Real mode needs every role the kind uses, plus ACCOUNTS_INBOX (Reply-To), set to one real address.\n// Every check that fails returns { valid: false, reason } with a fixed code and no email.\nconst KINDS = {\n  AR_OVERDUE_WEEKLY: { label: 'Overdue customers', to: 'DIRECTOR', cc: 'ACCOUNTS_LEAD' },\n  AP_DUE: { label: 'Supplier payment due', to: 'DIRECTOR', cc: 'ACCOUNTS_LEAD' },\n  AP_NOT_KEYED: { label: 'Not in AutoCount yet', to: 'ACCOUNTS_INBOX', cc: 'ACCOUNTS_LEAD' },\n  CONSIGN_MATCH: { label: 'Invoice check', to: 'ACCOUNTS_INBOX', cc: '' },\n  CONSIGN_REVIEW: { label: 'Invoice check - please review', to: 'ACCOUNTS_INBOX', cc: 'DIRECTOR' },\n  TC_MISSING: { label: 'Town Council notice missing', to: 'ACCOUNTS_INBOX', cc: '' },\n};\nconst ROLE_FIELD = { DIRECTOR: 'director', ACCOUNTS_LEAD: 'accounts_lead', ACCOUNTS_INBOX: 'accounts_inbox' };\nconst KEYS = ['kind', 'lines', 'ref', 'short'];\nconst SETTING_KEYS = ['accounts_inbox', 'accounts_lead', 'director', 'test_mode', 'test_recipient'];\nconst REF_RE = /^[A-Za-z0-9_:.+-]{1,80}$/;\nconst SHORT_RE = /^[\\x20-\\x7E]{1,100}$/;\nconst LINE_RE = /^[\\x20-\\x7E]{0,300}$/;\nconst ADDRESS_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}$/;\nconst MAX_LINES = 40;\nconst MAX_BODY = 6000;\n\nconst reject = (reason) => [{ json: { valid: false, reason } }];\nconst items = $('When Called By Another Workflow').all();\nif (items.length !== 1) return reject('NOTICE_ITEM_COUNT');\nconst req = items[0].json;\nif (!req || typeof req !== 'object' || Array.isArray(req)) return reject('NOTICE_INPUT');\nif (Object.keys(req).sort().join('|') !== KEYS.join('|')) return reject('NOTICE_KEYS');\nif (typeof req.kind !== 'string' || !Object.prototype.hasOwnProperty.call(KINDS, req.kind)) return reject('NOTICE_KIND');\nif (typeof req.ref !== 'string' || !REF_RE.test(req.ref)) return reject('NOTICE_REF');\nif (typeof req.short !== 'string' || !SHORT_RE.test(req.short) || req.short.trim() === '') return reject('NOTICE_SHORT');\nconst lines = req.lines;\nif (!Array.isArray(lines) || lines.length === 0 || lines.length > MAX_LINES) return reject('NOTICE_LINES');\nif (!lines.every((line) => typeof line === 'string' && LINE_RE.test(line))) return reject('NOTICE_LINES');\nif (lines.join('\\n').length > MAX_BODY) return reject('NOTICE_LINES');\n\nconst settings = $('Notice Settings').first().json;\nif (!settings || typeof settings !== 'object' || Object.keys(settings).sort().join('|') !== SETTING_KEYS.join('|')) {\n  return reject('NOTICE_SETTINGS');\n}\nif (typeof settings.test_mode !== 'boolean') return reject('NOTICE_SETTINGS');\nconst isAddress = (value) => typeof value === 'string' && ADDRESS_RE.test(value);\nconst kind = KINDS[req.kind];\nconst test = settings.test_mode;\nlet to;\nlet cc;\nlet replyTo;\nif (test) {\n  if (!isAddress(settings.test_recipient)) return reject('NOTICE_SETTINGS');\n  to = settings.test_recipient;\n  cc = '';\n  replyTo = settings.test_recipient;\n} else {\n  const roles = [kind.to, kind.cc, 'ACCOUNTS_INBOX'].filter((role) => role !== '');\n  if (!roles.every((role) => isAddress(settings[ROLE_FIELD[role]]))) return reject('NOTICE_SETTINGS');\n  to = settings[ROLE_FIELD[kind.to]];\n  cc = kind.cc === '' ? '' : settings[ROLE_FIELD[kind.cc]];\n  replyTo = settings.accounts_inbox;\n}\n\nconst subject = (test ? '[XB accounts TEST] ' : '[XB accounts] ') + kind.label + ' ' + req.short;\nconst head = test ? ['TEST: would go to ' + kind.to + (kind.cc === '' ? '' : ', cc ' + kind.cc), ''] : [];\nconst foot = ['', '--', 'Automatic notice from XB automation. Kind: ' + req.kind + ' | Ref: ' + req.ref,\n  test ? 'Test mode: sent to the operations inbox only.' : 'Replies go to the accounts inbox.'];\nreturn [{ json: {\n  valid: true,\n  system: test ? 'ACCOUNTS-TEST' : 'ACCOUNTS',\n  kind: req.kind,\n  ref: req.ref,\n  key: req.kind + ':' + req.ref,\n  to,\n  cc,\n  reply_to: replyTo,\n  mail: { subject, text: [...head, ...lines, ...foot].join('\\n') },\n} }];\n"
+      },
+      "id": "00000000-0000-4000-8321-000000000003",
+      "name": "Validate Notice Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8321-000000000040",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000004",
+      "name": "Request Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ALERT_LOG_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "system",
+              "condition": "eq",
+              "keyValue": "={{ $json.system }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 500,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "DESC"
+      },
+      "id": "00000000-0000-4000-8321-000000000005",
+      "name": "Read Recent Notices",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        200
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Duplicate and flood rules over the recent rows of xb_alert_email_log (#321 B1), read for this request's\n// own system only: ACCOUNTS (real mode) or ACCOUNTS-TEST (test mode), so test rows never hold back real ones.\n// - Duplicate: a `sent` row with the same key (<kind>:<ref>) in the last DEDUPE_DAYS days -> held, NOTICE_DUPLICATE.\n// - Flood: KIND_CAP `sent` rows of this kind, or TOTAL_CAP in all, in the last 24 hours -> held, NOTICE_FLOOD.\n// - Log unreadable: nothing is sent (a duplicate to staff is worse than a delay) -> send_failed,\n//   NOTICE_LOG_READ_FAILED; the caller retries later. Read Recent Notices continues on its regular output,\n//   so this node sees log rows, the single empty item `{}` (no rows), an item carrying `error`, or the bare\n//   request echo (`valid === true`, which the Data Table node returns for some failures).\n// Rows dated in the future (a clock that ran ahead) are ignored. Every row this decides is INFO with\n// folded_count 0: the log holds keys and codes only, never line text, amounts or addresses.\nconst DEDUPE_DAYS = 30;\nconst KIND_CAP = 10;\nconst TOTAL_CAP = 25;\nconst DAY_MS = 24 * 60 * 60 * 1000;\n\nconst req = $('Validate Notice Request').first().json;\nconst read = $input.all();\nconst readFailed = read.some((item) => item.error !== undefined\n  || (item.json && (item.json.error !== undefined || item.json.valid === true)));\nconst nowMs = Date.now();\nconst logRow = (outcome, code) => ({ system: req.system, key: req.key, severity: 'INFO', outcome, code,\n  folded_count: 0, sent_at: new Date(nowMs).toISOString() });\nconst decide = (send, outcome, code) => [{ json: { send, log_row: logRow(outcome, code) } }];\n\nif (readFailed) return decide(false, 'send_failed', 'NOTICE_LOG_READ_FAILED');\nconst sent = read\n  .map((item) => item.json)\n  .filter((row) => row && row.system === req.system && row.outcome === 'sent' && typeof row.key === 'string')\n  .map((row) => ({ key: row.key, at: Date.parse(row.sent_at) }))\n  .filter((row) => Number.isFinite(row.at) && row.at <= nowMs);\nconst within = (row, ms) => nowMs - row.at < ms;\n\nif (sent.some((row) => row.key === req.key && within(row, DEDUPE_DAYS * DAY_MS))) {\n  return decide(false, 'held', 'NOTICE_DUPLICATE');\n}\nconst lastDay = sent.filter((row) => within(row, DAY_MS));\nif (lastDay.filter((row) => row.key.startsWith(req.kind + ':')).length >= KIND_CAP || lastDay.length >= TOTAL_CAP) {\n  return decide(false, 'held', 'NOTICE_FLOOD');\n}\nreturn decide(true, 'sent', '');\n"
+      },
+      "id": "00000000-0000-4000-8321-000000000006",
+      "name": "Decide Send Or Hold",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8321-000000000070",
+              "leftValue": "={{ $json.send === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000007",
+      "name": "Send It",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $('Validate Notice Request').first().json.to }}",
+        "subject": "={{ $('Validate Notice Request').first().json.mail.subject }}",
+        "emailType": "text",
+        "message": "={{ $('Validate Notice Request').first().json.mail.text }}",
+        "options": {
+          "appendAttribution": false,
+          "ccList": "={{ $('Validate Notice Request').first().json.cc }}",
+          "replyTo": "={{ $('Validate Notice Request').first().json.reply_to }}"
+        }
+      },
+      "id": "00000000-0000-4000-8321-000000000008",
+      "name": "Send Notice Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1540,
+        100
+      ],
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ALERT_LOG_TABLE_ID",
+          "mode": "id"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "={{ $('Decide Send Or Hold').first().json.log_row.system }}",
+            "key": "={{ $('Decide Send Or Hold').first().json.log_row.key }}",
+            "severity": "={{ $('Decide Send Or Hold').first().json.log_row.severity }}",
+            "outcome": "sent",
+            "code": "={{ $('Decide Send Or Hold').first().json.log_row.code }}",
+            "folded_count": "={{ $('Decide Send Or Hold').first().json.log_row.folded_count }}",
+            "sent_at": "={{ $('Decide Send Or Hold').first().json.log_row.sent_at }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "outcome",
+              "displayName": "outcome",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code",
+              "displayName": "code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "folded_count",
+              "displayName": "folded_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000009",
+      "name": "Log Notice Sent",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000100",
+              "name": "send_code",
+              "value": "={{ (() => { const e = $json.error; const raw = e && typeof e === 'object' ? [e.httpCode, e.status, e.code, e.message].join(' ') : String(e ?? ''); const m = raw.match(/\\b([45][0-9][0-9])\\b/); return m ? 'http_' + m[1] : 'gmail_error'; })() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000010",
+      "name": "Classify Send Error",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1760,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ALERT_LOG_TABLE_ID",
+          "mode": "id"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "={{ $('Decide Send Or Hold').first().json.log_row.system }}",
+            "key": "={{ $('Decide Send Or Hold').first().json.log_row.key }}",
+            "severity": "={{ $('Decide Send Or Hold').first().json.log_row.severity }}",
+            "outcome": "send_failed",
+            "code": "={{ $('Classify Send Error').first().json.send_code }}",
+            "folded_count": "={{ $('Decide Send Or Hold').first().json.log_row.folded_count }}",
+            "sent_at": "={{ $('Decide Send Or Hold').first().json.log_row.sent_at }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "outcome",
+              "displayName": "outcome",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code",
+              "displayName": "code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "folded_count",
+              "displayName": "folded_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000011",
+      "name": "Log Send Failed",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        200
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ALERT_LOG_TABLE_ID",
+          "mode": "id"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "={{ $('Decide Send Or Hold').first().json.log_row.system }}",
+            "key": "={{ $('Decide Send Or Hold').first().json.log_row.key }}",
+            "severity": "={{ $('Decide Send Or Hold').first().json.log_row.severity }}",
+            "outcome": "={{ $('Decide Send Or Hold').first().json.log_row.outcome }}",
+            "code": "={{ $('Decide Send Or Hold').first().json.log_row.code }}",
+            "folded_count": "={{ $('Decide Send Or Hold').first().json.log_row.folded_count }}",
+            "sent_at": "={{ $('Decide Send Or Hold').first().json.log_row.sent_at }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "outcome",
+              "displayName": "outcome",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code",
+              "displayName": "code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "folded_count",
+              "displayName": "folded_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000012",
+      "name": "Log Not Sent",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        400
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000130",
+              "name": "outcome",
+              "value": "sent",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000131",
+              "name": "reason",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000013",
+      "name": "Return Sent",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1980,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000140",
+              "name": "outcome",
+              "value": "send_failed",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000141",
+              "name": "reason",
+              "value": "={{ $('Classify Send Error').first().json.send_code }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000014",
+      "name": "Return Send Failed",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2200,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000150",
+              "name": "outcome",
+              "value": "={{ $('Decide Send Or Hold').first().json.log_row.outcome }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000151",
+              "name": "reason",
+              "value": "={{ $('Decide Send Or Hold').first().json.log_row.code }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000015",
+      "name": "Return Not Sent",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1760,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000160",
+              "name": "outcome",
+              "value": "rejected",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000161",
+              "name": "reason",
+              "value": "={{ $json.reason }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000016",
+      "name": "Return Rejected",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        880,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000170",
+              "name": "outcome",
+              "value": "send_failed",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000171",
+              "name": "reason",
+              "value": "NOTICE_INTERNAL",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000017",
+      "name": "Return Internal Error",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1320,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "content": "# START HERE: XB Accounts Notice Email (shared sub-workflow)\n\n- **What:** the only route that emails staff about accounts: overdue customers, supplier payments due, invoices not in AutoCount yet, consignment invoice checks, a missing Town Council notice. Operations alerts stay in XB Ops Alert Email.\n- **When:** another n8n workflow calls it with Execute Workflow (the weekly AR/AP summary, the AP due reminder, the consignment invoice check). No webhook, no schedule.\n- **Input (closed):** `kind`, `ref` (the caller's idempotency key), `short` (subject tail), `lines[]` (1-40 plain ASCII lines, 300 characters each, 6,000 in all). Anything else -> `rejected` with a fixed reason and no email.\n- **Kinds and roles (fixed, never from the input):** AR_OVERDUE_WEEKLY and AP_DUE to DIRECTOR cc ACCOUNTS_LEAD; AP_NOT_KEYED to ACCOUNTS_INBOX cc ACCOUNTS_LEAD; CONSIGN_MATCH to ACCOUNTS_INBOX; CONSIGN_REVIEW to ACCOUNTS_INBOX cc DIRECTOR; TC_MISSING to ACCOUNTS_INBOX. Reply-To is always ACCOUNTS_INBOX.\n- **Test mode (the import default):** every kind goes only to the operations inbox, subject `[XB accounts TEST] <label> <short>`, first line naming the roles it would go to. Real mode: `[XB accounts] <label> <short>`.\n- **Duplicates:** the same kind + ref sent in the last 30 days -> `held` NOTICE_DUPLICATE. **Flood:** 10 of one kind or 25 in all in 24 hours -> `held` NOTICE_FLOOD. Test rows never hold back real ones.\n- **Log:** one row per accepted request in Data Table `xb_alert_email_log` (system ACCOUNTS or ACCOUNTS-TEST): key, outcome, code only. No line text, amount or address.\n- **Answer (never throws):** `{ outcome: sent | held | rejected | send_failed, reason }`. A Gmail error, an unreadable log or an internal error is `send_failed` (nothing sent; the caller retries later). Gmail has no automatic retry (a retry can double-send).\n- **Privacy:** no executions are saved (lines carry customer and supplier amounts).",
+        "height": 520,
+        "width": 900
+      },
+      "id": "00000000-0000-4000-8321-000000000018",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -600
+      ]
+    },
+    {
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import inactive. Publishing it so callers can run it is a separate owner OK.\n- Keep `test_mode` true until the owner's go-live step; then set it false and fill every role.\n\n## Required manual configuration:\n\n- **Notice Settings**\n  - `test_recipient`: the operations inbox (test mode sends only here).\n  - `director`, `accounts_lead`, `accounts_inbox`: one address each, set at the go-live step.\n- **Read Recent Notices**, **Log Notice Sent**, **Log Send Failed**, **Log Not Sent**\n  - `Data table`: the ID of `xb_alert_email_log`.\n\nThe Gmail credential is bound in n8n only. Limits: `DEDUPE_DAYS`, `KIND_CAP`, `TOTAL_CAP` in **Decide Send Or Hold**. Runbook: docs/accounts_notice_email.md.",
+        "height": 520,
+        "width": 680
+      },
+      "id": "00000000-0000-4000-8321-000000000019",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        940,
+        -600
+      ]
+    }
+  ],
+  "connections": {
+    "When Called By Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Notice Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice Settings": {
+      "main": [
+        [
+          {
+            "node": "Validate Notice Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Notice Request": {
+      "main": [
+        [
+          {
+            "node": "Request Is Valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Is Valid": {
+      "main": [
+        [
+          {
+            "node": "Read Recent Notices",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Recent Notices": {
+      "main": [
+        [
+          {
+            "node": "Decide Send Or Hold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide Send Or Hold": {
+      "main": [
+        [
+          {
+            "node": "Send It",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send It": {
+      "main": [
+        [
+          {
+            "node": "Send Notice Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Not Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Notice Email": {
+      "main": [
+        [
+          {
+            "node": "Log Notice Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Send Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Notice Sent": {
+      "main": [
+        [
+          {
+            "node": "Return Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Send Error": {
+      "main": [
+        [
+          {
+            "node": "Log Send Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Send Failed": {
+      "main": [
+        [
+          {
+            "node": "Return Send Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Not Sent": {
+      "main": [
+        [
+          {
+            "node": "Return Not Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false,
+    "callerPolicy": "workflowsFromSameOwner",
+    "timezone": "Asia/Singapore",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8321-000000001000",
+  "sourceWorkflowId": null
+}
