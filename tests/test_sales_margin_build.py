@@ -354,11 +354,13 @@ class HardErrorTest(TempDirCase):
         rows = [{("SubTotal" if k == "subtotal" else k): v for k, v in r.items()} for r in rows]
         self.assert_fails(self.build(lines=[self.write_lines("renamed.csv", header, rows)]), "line_columns")
 
-    def test_unknown_fee_item_stops(self):
-        # A new marketplace charge in the fee item group must not pass as a product.
+    def test_unknown_fee_item_on_a_document_without_products_stops(self):
+        # A fee-group item that is not a listed fee and has no product line to share over (a new
+        # charge on its own document) must never pass as a product or a deduction: stop.
         header, rows = self.fixture_rows()
-        rows.append(dict(rows[0], item_code="ZF099", item_description="New Platform Levy",
-                         item_group="FAKE-FEE-GROUP", subtotal="-1.00", cost="0"))
+        rows.append(dict(rows[0], doc_no="IV-2610-0999", order_id="5999", mp_order_id="261001ZZTEST99",
+                         item_code="ZF099", item_description="New Platform Levy", item_group="FAKE-FEE-GROUP",
+                         subtotal="-1.00", cost="0"))
         self.assert_fails(self.build(lines=[self.write_lines("newfee.csv", header, rows)]), "unknown_fee_item")
 
     def test_fee_with_cost_stops(self):
@@ -390,7 +392,10 @@ class HardErrorTest(TempDirCase):
 
     def test_view_with_no_source_cannot_carry_a_filter(self):
         def bad(raw):
-            next(v for v in raw["views"] if v["name"] == "jbm_pos")["locations"] = ["FAKE-LOC-JBM"]
+            jbm = next(v for v in raw["views"] if v["name"] == "jbm_pos")
+            jbm.clear()
+            jbm.update(name="jbm_pos", label="JBM store (till)", match="none", locations=["FAKE-LOC-JBM"])
+            raw["weekly_report_views"].remove("jbm_pos")
         self.assert_fails(self.build(settings=self.settings_with(bad)), "settings")
 
     def test_part_cent_subtotal_stops(self):
@@ -563,7 +568,7 @@ class SalesFilesTest(TempDirCase):
         # 90 + 18 + 70 - 9 (return); two sale receipts (108 and 70), one return receipt.
         self.assertEqual((mg["sales"], mg["documents"], mg["returns_documents"], mg["units"], mg["average_basket"]),
                          (169.0, 2, 1, 3.0, 89.0))
-        self.assertNotIn("jbm_pos", week["views"], "a store with no known source is left out")
+        self.assertEqual(week["views"]["jbm_pos"]["sales"], 0.0, "no JBM till receipt in the fixture")
         self.assertEqual(week["views"]["shopify"]["sales"], 95.0)
         self.assertEqual(self.run_.feed["stores"]["weeks"][1]["views"]["mg_pos"]["sales"], 90.0)
 
@@ -604,21 +609,37 @@ class SalesFilesTest(TempDirCase):
         self.assertEqual({r["channel"] for r in ded}, {"marketplace"})
         self.assertAlmostEqual(sum(float(r["amount"]) for r in ded if r["kind"] == "fee"), -40.31)
 
-    def test_store_view_by_location_once_its_source_is_known(self):
-        def set_jbm(raw):
-            jbm = next(v for v in raw["views"] if v["name"] == "jbm_pos")
-            jbm.pop("match")
-            jbm.update(doc_types=["IV", "CN"], locations=["FAKE-LOC-JBM"])
-            raw["weekly_report_views"].insert(1, "jbm_pos")
+    def test_jbm_till_receipts_on_the_marketplace_location(self):
+        # The JBM till posts as its own outlet and sells from the marketplace stock location (owner,
+        # 1 Dec 2026). Its receipt lands in jbm_pos only: not in the marketplace view (invoices and
+        # credit notes only), and the marketplace-location overlay shows it as its own channel.
         tmp = tempfile.mkdtemp(prefix="sales_margin_jbm_")
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        raw = json.loads(SETTINGS.read_text(encoding="utf-8"))
-        set_jbm(raw)
-        path = Path(tmp) / "settings.json"
-        path.write_text(json.dumps(raw), encoding="utf-8")
-        run = BuildRun(tmp, settings=path)
+        with LINES.open(encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            header, rows = reader.fieldnames, list(reader)
+        till = next(r for r in rows if r["doc_type"] == "POS")
+        rows.append(dict(till, doc_no="POS-JBM-0001", doc_date="2026-11-27", location="FAKE-LOC-MKT",
+                         outlet="FAKE-OUTLET-JBM", qty="1", subtotal="55.00", cost="20.00",
+                         last_modified="2026-11-27T15:00:00"))
+        path = Path(tmp) / "lines.csv"
+        with path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=header)
+            writer.writeheader()
+            writer.writerows(rows)
+        run = BuildRun(tmp, lines=(path,))
         self.assertEqual(run.proc.returncode, 0, run.proc.stdout)
-        self.assertEqual(run.feed["stores"]["weeks"][0]["views"]["jbm_pos"]["sales"], 70.0)
+        week = run.feed["stores"]["weeks"][0]["views"]
+        self.assertEqual((week["jbm_pos"]["sales"], week["jbm_pos"]["documents"]), (55.0, 1))
+        self.assertEqual(week["mg_pos"]["sales"], self.run_.feed["stores"]["weeks"][0]["views"]["mg_pos"]["sales"])
+        self.assertEqual(week["marketplace"], self.run_.feed["stores"]["weeks"][0]["views"]["marketplace"])
+        nov = next(m for m in run.feed["months"] if m["month"] == "2026-11")
+        self.assertEqual(nov["whole"], self.run_.month("2026-11")["whole"], "marketplace figures unchanged")
+        with open(run.out / "sales" / "sales_lines_2026-11.csv", newline="", encoding="utf-8") as fh:
+            channels = {r["doc_no"]: r["channel"] for r in csv.DictReader(fh)}
+        self.assertEqual(channels["POS-JBM-0001"], "jbm_pos")
+        overlay = next(m for m in run.feed["location_views"][0]["months"] if m["month"] == "2026-11")
+        self.assertEqual(overlay["by_channel"]["jbm_pos"]["sales"], 55.0)
         cells = read_xlsx(run.out / "sales" / run.feed["stores"]["weekly_file"])["Summary"]
         self.assertIn("JBM store (till)", cells.values())
 
@@ -628,6 +649,100 @@ class SalesFilesTest(TempDirCase):
         oct_ = next(m for m in view["months"] if m["month"] == "2026-10")
         self.assertEqual(oct_["by_channel"]["marketplace"]["sales"], 365.0)
         self.assertEqual(oct_["by_channel"]["marketplace"]["fees"], -40.31)
+
+
+class AdjustmentLinesTest(TempDirCase):
+    """Discount and adjustment lines outside the marketplace (VM dry run, 1 Dec 2026; Controller ruling).
+
+    A discount or adjustment line, on any channel, is a non-product line of its own document: it is
+    shared pro rata over that document's product lines and never counts as an item sale. Named
+    codes come from settings (`discount_item_codes`); a fee-group item that is not listed is
+    treated the same way, with a warning naming it, when its document has product lines.
+    """
+
+    def extended(self):
+        header, rows = self.fixture_rows()
+        shopify = next(r for r in rows if r["doc_no"] == "IV-2611-0301")
+        wholesale = next(r for r in rows if r["doc_no"] == "IV-2611-0401")
+        market = next(r for r in rows if r["doc_no"] == "IV-2610-0001")
+        rows += [
+            # Shopify invoice: a second product and a named adjustment code in the fee group.
+            dict(shopify, item_code="ZP002", item_description="ZZ_000002_Test Socks", qty="1", subtotal="25.00",
+                 cost="5.00"),
+            dict(shopify, item_code="ZA003", item_description="Adjustment", item_group="FAKE-FEE-GROUP", qty="1",
+                 subtotal="-12.00", cost="0"),
+            # Wholesale invoice: a trade discount line with no item code (the extract's placeholder).
+            dict(wholesale, item_code="NO-ITEM-CODE", item_description="Line without an item code", item_group="",
+                 qty="0", subtotal="-24.00", cost="0"),
+            # Marketplace invoice: a fee-group item nobody listed, on a document with products.
+            dict(market, item_code="ZF099", item_description="New Platform Levy", item_group="FAKE-FEE-GROUP",
+                 qty="1", subtotal="-1.00", cost="0"),
+        ]
+        return self.write_lines("adjust.csv", header, rows)
+
+    def sales_rows(self, run, month):
+        with open(run.out / "sales" / f"sales_lines_{month}.csv", newline="", encoding="utf-8") as fh:
+            return list(csv.DictReader(fh))
+
+    def test_adjustments_are_shared_over_their_document_on_any_channel(self):
+        run = self.ok(lines=[self.extended()])
+        rows = {(r["doc_no"], r["item_code"]): r for r in self.sales_rows(run, "2026-11")}
+        # Shopify: -12.00 over 95.00 and 25.00 -> -9.50 and -2.50; the adjustment line itself nets to 0.
+        expect = {("IV-2611-0301", "ZP001"): ("product", "-9.50", "85.50"),
+                  ("IV-2611-0301", "ZP002"): ("product", "-2.50", "22.50"),
+                  ("IV-2611-0301", "ZA003"): ("discount", "12.00", "0.00"),
+                  ("IV-2611-0401", "ZP001"): ("product", "-24.00", "36.00"),
+                  ("IV-2611-0401", "NO-ITEM-CODE"): ("discount", "24.00", "0.00")}
+        for key, (kind, allocated, net) in expect.items():
+            row = rows[key]
+            self.assertEqual((row["kind"], row["allocated_discount"], row["net_subtotal"]), (kind, allocated, net), key)
+        for doc in ("IV-2611-0301", "IV-2611-0401"):
+            doc_rows = [r for r in rows.values() if r["doc_no"] == doc]
+            self.assertEqual(sum(Decimal(r["allocated_discount"]) for r in doc_rows), 0, doc)
+            self.assertEqual(sum(Decimal(r["net_subtotal"]) for r in doc_rows),
+                             sum(Decimal(r["subtotal"]) for r in doc_rows), doc)
+        # Store figures: the channel total keeps the adjustment; items show their net sales and
+        # the adjustment is never an item.
+        week = run.feed["stores"]["weeks"][0]["views"]["shopify"]
+        self.assertEqual(week["sales"], 108.0)
+        self.assertEqual([(i["item_code"], i["sales"]) for i in week["top_items"]], [("ZP001", 85.5), ("ZP002", 22.5)])
+        self.assertEqual(week["units"], 2.0)
+
+    def test_unlisted_fee_group_item_with_products_is_shared_and_named_in_the_warnings(self):
+        run = self.ok(lines=[self.extended()])
+        self.assertTrue(any("ZF099" in w for w in run.result["warnings"]), run.result["warnings"])
+        self.assertFalse(any("ZA003" in w for w in run.result["warnings"]), "a listed code is not a warning")
+        oct_ = run.month("2026-10")
+        base = BuildRun(Path(self.tmp) / "base").month("2026-10")
+        self.assertEqual(oct_["platforms"]["Shopee"]["discounts"], base["platforms"]["Shopee"]["discounts"] - 1.0)
+        self.assertEqual(oct_["platforms"]["Shopee"]["fees"], base["platforms"]["Shopee"]["fees"])
+        rows = {(r["doc_no"], r["item_code"]): r for r in self.sales_rows(run, "2026-10")}
+        self.assertEqual(rows[("IV-2610-0001", "ZF099")]["kind"], "discount")
+
+    def test_fee_lines_carry_no_net_sale(self):
+        run = self.ok(lines=[self.extended()])
+        fees = [r for r in self.sales_rows(run, "2026-10") if r["kind"] == "fee"]
+        self.assertTrue(fees)
+        self.assertTrue(all((r["allocated_discount"], r["net_subtotal"]) == ("", "") for r in fees))
+
+    def test_share_discounts_edge_cases(self):
+        def line(seq, doc, code, subtotal):
+            row = {c: "" for c in model.LINE_COLUMNS}
+            row.update(doc_type="IV", doc_no=doc, doc_date="2026-11-02", item_code=code, subtotal=subtotal)
+            (parsed,) = model.parse_lines([row], list(model.LINE_COLUMNS), "t", start_seq=seq)
+            return parsed
+        lines = [line(0, "D1", "P", "0.00"), line(1, "D1", "V", "-5.00"),            # only a zero product
+                 line(2, "D2", "P1", "30.00"), line(3, "D2", "P2", "-10.00"),        # mixed signs: abs weights
+                 line(4, "D2", "V", "-8.00"), line(5, "D2", "F", "-3.00"),
+                 line(6, "D3", "V", "-2.00")]                                         # no product at all
+        kinds = {0: "product", 1: "discount", 2: "product", 3: "product", 4: "discount", 5: "fee", 6: "discount"}
+        shares = model.share_discounts(lines, kinds)
+        self.assertEqual(shares, {0: 0, 1: 0, 2: Decimal("-6.00"), 3: Decimal("-2.00"), 4: Decimal("8.00"), 6: 0})
+
+    def test_discount_codes_must_not_also_be_fee_codes(self):
+        path = self.settings_with(lambda raw: raw.update(discount_item_codes=["ZF001"]))
+        run = self.build(settings=path)
+        self.assertEqual((run.proc.returncode, run.result["failure_class"]), (2, "settings"), run.proc.stdout)
 
 
 class MoneyRoundingTest(unittest.TestCase):

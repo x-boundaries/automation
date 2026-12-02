@@ -40,6 +40,7 @@ Any of them deletes the settings a live job reads. A normal `git pull` or fast-f
 The installers covered:
 - `install_autocount_stock_balance_hourly_task.ps1`
 - `install_autocount_arap_aging_task.ps1`
+- `install_autocount_sales_extract_task.ps1`
 - `install_autocount_stock_extract_task.ps1`
 - `install_member_sync_task.ps1`
 - `install_member_sync_summary_task.ps1`

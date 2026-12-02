@@ -1,0 +1,849 @@
+"""Offline tests for the nightly AC2 sales extract (#246 slice S2).
+
+No SQL Server, Drive, n8n or VM is contacted. A fake source serves SQL-shaped rows built from the
+fake fixture tests/fixtures/sales_margin_lines.fake.fixture (values exactly as the SQL returns
+them: credit notes already negative), the real builder runs as a child process (the job's own
+path), and every output lands in temporary folders. Every value here is synthetic.
+"""
+
+import copy
+import csv
+import gzip
+import hashlib
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import autocount_sales_extract as ext  # noqa: E402
+import autocount_stock_balance_hourly as stock  # noqa: E402
+
+EXAMPLE = ROOT / "config" / "autocount_sales_extract.example.json"
+BUILDER_SETTINGS = ROOT / "config" / "sales_margin.example.json"
+FIXTURE = ROOT / "tests" / "fixtures" / "sales_margin_lines.fake.fixture"
+INSTALLER = ROOT / "scripts" / "install_autocount_sales_extract_task.ps1"
+RUNBOOK = ROOT / "docs" / "autocount2-automation" / "sales_extract_runbook.md"
+SGT = timezone(timedelta(hours=8))
+ENV = {
+    "AUTOCOUNT_EXPECTED_SQL_LOGIN": "EXAMPLE\\reader",
+    "AUTOCOUNT_EXPECTED_SQL_USER": "dbo",
+    "AUTOCOUNT_EXPECTED_SQL_DATABASE": "AED_EXAMPLE_BOOK",
+}
+IDENTITY = {"login": "EXAMPLE\\reader", "user": "dbo", "database": "AED_EXAMPLE_BOOK", "is_sysadmin": 0, "is_db_owner": 0}
+CANARY_DOC = "IV-2610-0001"
+CANARY_COMPANY = "SHOPEE SG"
+
+
+def fixture_rows():
+    """The fake fixture as the SQL would return it (one dict per document, item and location)."""
+    with FIXTURE.open(encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    out = []
+    for r in rows:
+        last = r["last_modified"].strip()
+        out.append({
+            "DocType": r["doc_type"],
+            "DocKey": int(hashlib.sha256((r["doc_type"] + r["doc_no"]).encode()).hexdigest()[:8], 16),
+            "DocNo": r["doc_no"],
+            "DocDate": datetime.fromisoformat(r["doc_date"]),
+            "LastModified": datetime.fromisoformat(last) if last else None,
+            "OrderId": r["order_id"] or None,
+            "MpOrderId": r["mp_order_id"] or None,
+            "DebtorCode": r["debtor_code"] or None,
+            "CompanyName": r["company_name"] or None,
+            "ItemCode": r["item_code"],
+            "ItemDescription": r["item_description"],
+            "ItemGroup": r["item_group"],
+            "ItemCategory": "FAKE-CATEGORY",
+            "ItemBrand": "FAKE-BRAND",
+            "Location": r["location"] or None,
+            "Outlet": r["outlet"] or None,
+            "Qty": Decimal(r["qty"]),
+            "SubTotal": Decimal(r["subtotal"]),
+            "Cost": Decimal(r["cost"]),
+            "SourceLines": 1,
+        })
+    return out
+
+
+class FakeSession:
+    def __init__(self, source):
+        self.source = source
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read_identity(self):
+        return dict(self.source.identity)
+
+    def read_sql_time(self):
+        return self.source.now
+
+    def read_window(self, key, start, end):
+        self.source.calls.append((key, start, end))
+        if self.source.on_read:
+            self.source.on_read(key, start, end)
+        if key == "other_documents":
+            return [{"DocType": t, "Documents": self.source.other.get(t, 0)} for t in ("CS", "DN")]
+        wanted = ("POS",) if key == "pos_lines" else ("IV", "CN")
+        rows = [dict(r) for r in self.source.rows if r["DocType"] in wanted and start <= r["DocDate"] < end]
+        if key == "pos_lines":
+            for r in rows:
+                for k in ("LastModified", "OrderId", "MpOrderId", "DebtorCode", "CompanyName"):
+                    r.pop(k, None)
+        return rows
+
+
+class FakeSource:
+    def __init__(self, rows=None, now=datetime(2026, 12, 1, 2, 40, tzinfo=SGT), identity=IDENTITY):
+        self.rows = fixture_rows() if rows is None else rows
+        self.now = now
+        self.identity = identity
+        self.other = {}
+        self.calls = []
+        self.on_read = None
+        self.opened = 0
+
+    def open_session(self):
+        self.opened += 1
+        return FakeSession(self)
+
+
+def settings_for(tmp, **output):
+    raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    raw["output"]["archive_root"] = str(Path(tmp) / "archive")
+    raw["output"].update(output)
+    raw["extract"]["first_month"] = "2026-10"
+    raw["build"]["settings_path"] = str(BUILDER_SETTINGS)
+    raw["read"]["retry_backoff_seconds"] = 0
+    return ext.validate_settings(raw)
+
+
+def run(settings, source, clock=None, **kw):
+    clock = clock or (lambda: source.now)
+    return ext.run_once(settings, source=source, environ=ENV, clock=clock, sleep=lambda s: None, **kw)
+
+
+def read_gz_csv(path):
+    text = gzip.decompress(Path(path).read_bytes()).decode("utf-8")
+    return list(csv.DictReader(io.StringIO(text, newline="")))
+
+
+def tree(root):
+    root = Path(root)
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()} if root.exists() else {}
+
+
+class QueryContractTests(unittest.TestCase):
+    def test_every_query_is_one_read_only_select(self):
+        for name, text in ext.all_query_texts().items():
+            ext.assert_read_only(text)
+            self.assertTrue(text.startswith("SELECT"), name)
+
+    def test_forbidden_words_are_refused(self):
+        for bad in ("SELECT 1; DROP TABLE x", "SELECT * INTO t FROM x", "SELECT 1 -- c", "UPDATE x SET a = 1",
+                    "SELECT * FROM x WITH (NOLOCK)", "EXEC sp_x", "SELECT 1 /* c */"):
+            with self.assertRaises(ext.ConfigError, msg=bad):
+                ext.assert_read_only(bad)
+
+    def test_markers_match_the_bound_window_pairs(self):
+        for name, (text, pairs) in ext.WINDOW_QUERIES.items():
+            self.assertEqual(text.count("?"), 2 * pairs, name)
+            # Every marker sits in a [start, end) date pair: ">= ?" then "< ?".
+            self.assertEqual(re.findall(r"(>=|<) \?", text), [">=", "<"] * pairs, name)
+
+    def test_credit_notes_are_signed_negative_and_invoices_positive(self):
+        text = ext.INVOICE_LINES_QUERY
+        self.assertIn("1 AS Sgn FROM dbo.IV AS x WHERE x.Cancelled = N'F'", text)
+        self.assertIn("-1 AS Sgn FROM dbo.CN AS x WHERE x.Cancelled = N'F'", text)
+        for column in ("l.Qty", "l.LocalSubTotalExTax", "l.LineCost"):
+            self.assertIn("SUM(%s * h.Sgn)" % column, text)
+        # D0: credit-note cost is Qty * UnitCost; invoice cost is the line's LocalTotalCost.
+        self.assertIn("CAST(t.Qty * t.UnitCost AS decimal(25, 8)) AS LineCost FROM dbo.CNDTL", text)
+        self.assertIn("t.LocalTotalCost AS LineCost FROM dbo.IVDTL", text)
+        self.assertIn("i.Description AS ItemDescription", text)
+
+    def test_till_receipts_skip_cancelled_and_take_outlet_from_the_terminal(self):
+        text = ext.POS_LINES_QUERY
+        self.assertIn("WHERE p.Cancelled = N'F'", text)
+        self.assertIn("t.Outlet", text)
+        self.assertIn("-SUM(s.Qty * s.Cost) AS Cost", text)
+        self.assertIn("s.DocType = N'OS'", text)
+
+    def test_connection_is_read_only_intent_and_never_sa(self):
+        settings = settings_for(tempfile.mkdtemp())
+        self.assertIn("ApplicationIntent=ReadOnly", ext.build_connection_string(settings))
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        raw["identity"].update(auth_mode="sql_login", sql_login="SA", credential_target="x")
+        raw["schedule"]["logon_type"] = "Password"
+        raw["build"]["settings_path"] = str(BUILDER_SETTINGS)
+        with self.assertRaisesRegex(ext.ConfigError, "sa login"):
+            ext.validate_settings(raw)
+
+
+class SettingsTests(unittest.TestCase):
+    def base(self):
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        raw["build"]["settings_path"] = str(BUILDER_SETTINGS)
+        return raw
+
+    def test_example_is_valid_with_a_real_builder_settings_file(self):
+        settings = ext.validate_settings(self.base())
+        self.assertEqual(settings["schedule"]["run_time"], "02:40")
+        self.assertFalse(settings["alert"]["webhook_enabled"])
+        self.assertFalse(settings["extract"]["include_pos"])
+
+    def test_bad_values_are_refused(self):
+        cases = [
+            (("extract", "first_month"), "2026-13"),
+            (("extract", "first_month"), "2026-8"),
+            (("schedule", "run_time"), "24:00"),
+            (("schedule", "frequency"), "hourly"),
+            (("build", "settings_path"), str(ROOT / "config" / "missing.json")),
+            (("build", "settings_path"), str(EXAMPLE)),  # not builder settings
+            (("output", "finance_delivery_root"), "C:\\EXAMPLE\\xb-sales\\archive\\finance"),
+        ]
+        for (section, key), value in cases:
+            raw = self.base()
+            raw[section][key] = value
+            with self.assertRaises(ext.ConfigError, msg="%s.%s=%r" % (section, key, value)):
+                ext.validate_settings(raw)
+        raw = self.base()
+        raw["extract"]["surprise"] = 1
+        with self.assertRaisesRegex(ext.ConfigError, "extract.surprise"):
+            ext.validate_settings(raw)
+
+    def test_finance_and_sales_folders_must_differ(self):
+        raw = self.base()
+        raw["output"].update(finance_delivery_root="G:\\Example\\One", sales_delivery_root="G:\\Example\\One")
+        with self.assertRaises(ext.ConfigError):
+            ext.validate_settings(raw)
+
+    def test_builder_time_limit_stays_well_under_the_task_limit(self):
+        # G2 round 1, Low 4: the task stops a run after 60 minutes; the builder's own limit is at
+        # most 30, so a slow build is a failed run with a status, not a silent kill.
+        raw = self.base()
+        raw["build"]["timeout_seconds"] = 1800
+        self.assertEqual(ext.validate_settings(raw)["build"]["timeout_seconds"], 1800)
+        for too_long in (1801, 3600):
+            raw["build"]["timeout_seconds"] = too_long
+            with self.assertRaisesRegex(ext.ConfigError, "build.timeout_seconds"):
+                ext.validate_settings(raw)
+        installer = INSTALLER.read_text(encoding="utf-8")
+        self.assertIn("-ExecutionTimeLimit (New-TimeSpan -Minutes 60)", installer)
+        self.assertLessEqual(ext.BUILD_TIMEOUT_MAX_SECONDS * 2, 60 * 60)
+
+    def test_builder_settings_must_list_the_no_item_code_placeholder(self):
+        # G2 round 1, Low 8: without it, lines with no item code would count as item sales.
+        builder = json.loads(BUILDER_SETTINGS.read_text(encoding="utf-8"))
+        builder["discount_item_codes"] = [c for c in builder["discount_item_codes"] if c != ext.NO_ITEM_CODE]
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = tmp / "builder.json"
+        path.write_text(json.dumps(builder), encoding="utf-8")
+        raw = self.base()
+        raw["build"]["settings_path"] = str(path)
+        with self.assertRaisesRegex(ext.ConfigError, "NO-ITEM-CODE"):
+            ext.validate_settings(raw)
+
+
+class MonthWindowTests(unittest.TestCase):
+    def test_window_is_the_whole_month(self):
+        self.assertEqual(ext.month_window("2026-11"), (datetime(2026, 11, 1), datetime(2026, 12, 1)))
+        self.assertEqual(ext.month_window("2026-12"), (datetime(2026, 12, 1), datetime(2027, 1, 1)))
+        self.assertEqual(ext.month_window("2027-02"), (datetime(2027, 2, 1), datetime(2027, 3, 1)))
+        self.assertEqual(ext.previous_month("2027-01"), "2026-12")
+        self.assertEqual(ext.next_month("2026-12"), "2027-01")
+
+    def test_rows_on_the_edges_land_in_their_own_month(self):
+        rows = fixture_rows()[:1]
+        last_moment = dict(rows[0], DocDate=datetime(2026, 10, 31, 23, 59, 59))
+        lines = ext.to_line_rows("2026-10", [last_moment], [])
+        self.assertEqual(lines[0]["doc_date"], "2026-10-31")
+        for outside in (datetime(2026, 11, 1), datetime(2026, 9, 30, 23, 59)):
+            with self.assertRaises(ext.RunFailure):
+                ext.to_line_rows("2026-10", [dict(rows[0], DocDate=outside)], [])
+
+
+def feed_with(states):
+    """A feed with one month per entry: {month: [platform states]}."""
+    return {"schema": "xb.ac2.sales_margin_feed", "months": [
+        {"month": m, "status": {"P%d" % i: {"state": s} for i, s in enumerate(v)}} for m, v in states.items()]}
+
+
+class PlanMonthsTests(unittest.TestCase):
+    """Closure matrix of the open-month rule: every (month position x archived x feed state)."""
+
+    def test_matrix(self):
+        current = "2026-12"
+        feed = feed_with({
+            "2026-08": ["final", "final"],
+            "2026-09": ["final", "provisional"],
+            "2026-10": ["final", "final"],
+            "2026-11": ["final", "final"],
+            "2026-12": ["provisional"],
+        })
+        archived = {"2026-08", "2026-09", "2026-10", "2026-11", "2026-07"}
+        read, kept = ext.plan_months(current, "2026-07", archived, feed)
+        # 07: archived, no feed entry, older than previous -> kept. 08: final -> kept. 09: one
+        # platform provisional -> read. 10: final -> kept. 11: previous month -> read even if final.
+        # 12: current, not archived -> read.
+        self.assertEqual(read, ["2026-09", "2026-11", "2026-12"])
+        self.assertEqual(kept, ["2026-07", "2026-08", "2026-10"])
+
+    def test_first_run_reads_every_month_from_first_month(self):
+        self.assertEqual(ext.plan_months("2026-12", "2026-08", set(), None),
+                         (["2026-08", "2026-09", "2026-10", "2026-11", "2026-12"], []))
+
+    def test_missing_archive_file_is_read_even_when_final(self):
+        feed = feed_with({"2026-08": ["final"]})
+        self.assertEqual(ext.plan_months("2026-12", "2026-08", {"2026-09", "2026-10"}, feed)[0][0], "2026-08")
+
+    def test_nothing_before_first_month_and_nothing_when_first_is_later(self):
+        self.assertEqual(ext.plan_months("2026-12", "2027-01", set(), None), ([], []))
+        read, kept = ext.plan_months("2026-12", "2026-11", {"2026-05"}, None)
+        self.assertEqual((read, kept), (["2026-11", "2026-12"], []))
+
+    def test_year_boundary(self):
+        read, kept = ext.plan_months("2027-01", "2026-11", {"2026-11", "2026-12"}, feed_with({"2026-11": ["final"]}))
+        self.assertEqual((read, kept), (["2026-12", "2027-01"], ["2026-11"]))
+
+    def test_empty_status_is_not_final(self):
+        self.assertEqual(ext.final_months({"months": [{"month": "2026-10", "status": {}}]}), set())
+        self.assertEqual(ext.final_months(None), set())
+
+
+class LineRowTests(unittest.TestCase):
+    def test_two_documents_with_one_number_stop_the_run(self):
+        rows = fixture_rows()[:2]
+        rows[1] = dict(rows[1], DocKey=rows[0]["DocKey"] + 1)
+        with self.assertRaises(ext.RunFailure) as cm:
+            ext.to_line_rows("2026-10", rows, [])
+        self.assertEqual(cm.exception.failure_class, ext.FAILURE_DUPLICATE_DOCUMENT)
+
+    def test_line_without_item_code_keeps_its_amount(self):
+        row = dict(fixture_rows()[0], ItemCode=None, ItemDescription=None)
+        (line,) = ext.to_line_rows("2026-10", [row], [])
+        self.assertEqual((line["item_code"], line["item_description"]), (ext.NO_ITEM_CODE, ext.NO_ITEM_DESCRIPTION))
+        self.assertEqual(line["subtotal"], row["SubTotal"])
+        self.assertEqual(ext.month_summary([line])["no_item_code_rows"], 1)
+
+    def test_values_are_written_as_read(self):
+        row = dict(fixture_rows()[0], SubTotal=Decimal("-12.50"), Cost=Decimal("3.12340000"), Qty=Decimal("-1.00000000"),
+                   ItemDescription="+ Test Leading Plus")
+        body = ext.render_lines(ext.to_line_rows("2026-10", [row], []))
+        (out,) = list(csv.DictReader(io.StringIO(gzip.decompress(body).decode("utf-8"))))
+        self.assertEqual((out["subtotal"], out["cost"], out["qty"]), ("-12.50", "3.1234", "-1.00"))
+        self.assertEqual(out["item_description"], "+ Test Leading Plus")
+        self.assertEqual(tuple(out), ext.EXTRACT_COLUMNS)
+        self.assertEqual(ext.render_lines([]), ext.render_lines([]))  # deterministic bytes
+
+    def test_non_numbers_fail_as_source_errors(self):
+        with self.assertRaises(ext.RunFailure):
+            ext.to_line_rows("2026-10", [dict(fixture_rows()[0], SubTotal="12.5")], [])
+
+
+class EndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "finance").mkdir()
+        (self.tmp / "sales").mkdir()
+        self.settings = settings_for(self.tmp, finance_delivery_root=str(self.tmp / "finance"),
+                                     sales_delivery_root=str(self.tmp / "sales"))
+        self.archive = Path(self.settings["output"]["archive_root"])
+
+    def test_first_run_reads_open_months_builds_and_delivers(self):
+        source = FakeSource()
+        result = run(self.settings, source)
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["months_read"], ["2026-10", "2026-11", "2026-12"])
+        self.assertEqual(result["delivery"], {"finance": ext.DELIVERY_HANDED, "sales": ext.DELIVERY_HANDED})
+        # Each month read twice on the same connection, POS off by default.
+        keys = [c[0] for c in source.calls]
+        self.assertEqual(keys.count("invoice_lines"), 6)
+        self.assertEqual(keys.count("pos_lines"), 0)
+        # Archive: one whole-month file each, values as the fixture holds them.
+        oct_rows = read_gz_csv(self.archive / "lines" / "ac2_sales_lines_2026-10.csv.gz")
+        with FIXTURE.open(encoding="utf-8", newline="") as fh:
+            fixture = [r for r in csv.DictReader(fh) if r["doc_date"].startswith("2026-10") and r["doc_type"] != "POS"]
+        self.assertEqual(len(oct_rows), len(fixture))
+        self.assertEqual(sum(Decimal(r["subtotal"]) for r in oct_rows), sum(Decimal(r["subtotal"]) for r in fixture))
+        manifest = json.loads((self.archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        oct_total = manifest["months"]["2026-10"]["total"]
+        self.assertEqual(Decimal(oct_total["subtotal"]), sum(Decimal(r["subtotal"]) for r in fixture))
+        self.assertEqual(Decimal(oct_total["cost"]), sum(Decimal(r["cost"]) for r in fixture))
+        self.assertEqual(oct_total["rows"], len(fixture))
+        self.assertEqual(oct_total["documents"], len({(r["doc_type"], r["doc_no"]) for r in fixture}))
+        self.assertEqual(manifest["months"]["2026-12"]["total"]["rows"], 0)
+        # Drive folders: finance gets feed, workbooks and the manifest; sales gets no cost.
+        finance, sales = tree(self.tmp / "finance"), tree(self.tmp / "sales")
+        self.assertIn("sales_margin_feed.json", finance)
+        self.assertIn("2026-10/Mkp Margin Oct 26 - with totals.xlsx", finance)
+        self.assertIn("latest_manifest.json", finance)
+        self.assertIn("last_run_status.json", finance)
+        self.assertIn("sales_lines_2026-10.csv", sales)
+        self.assertFalse(any("cost" in name for name in sales))
+        self.assertNotIn(b",cost", sales["sales_lines_2026-10.csv"].split(b"\n")[0])
+        self.assertEqual(finance["sales_margin_feed.json"], (self.archive / "sales_margin_feed.json").read_bytes())
+        self.assertFalse((self.archive / "staging").exists() and any((self.archive / "staging").iterdir()))
+
+    def test_sales_folder_gets_only_the_builders_no_cost_files(self):
+        # G2 round 1, M1: the sales team's folder must hold exactly the builder's sales/ set (built
+        # here independently from the archived month files), no finance-only file, and no cost or
+        # margin in any CSV header or workbook text.
+        settings = copy.deepcopy(self.settings)
+        settings["extract"]["include_pos"] = True
+        result = run(settings, FakeSource())
+        self.assertEqual(result["status"], "success", result)
+        sales = tree(self.tmp / "sales")
+        out = self.tmp / "independent"
+        lines = sorted((self.archive / "lines").glob("ac2_sales_lines_*.csv.gz"))
+        cmd = [sys.executable, "-I", str(ROOT / "scripts" / "sales_margin_build.py"), "--settings", str(BUILDER_SETTINGS),
+               "--out-dir", str(out), "--as-of", result["as_of_local"], "--data-from", "2026-10-01"]
+        for path in lines:
+            cmd += ["--lines", str(path)]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(set(sales), set(tree(out / "sales")))
+        allowed = re.compile(r"\A(sales_lines_\d{4}-\d{2}\.csv|marketplace_deductions_\d{4}-\d{2}\.csv|"
+                             r"marketplace_held_orders\.csv|store_sales_week_ending_\d{4}-\d{2}-\d{2}\.xlsx)\Z")
+        self.assertTrue(sales)
+        for name, data in sales.items():
+            self.assertRegex(name, allowed)
+            self.assertFalse(name.startswith("Mkp") or "/" in name, name)
+            self.assertNotIn(name, ("sales_margin_feed.json", "latest_manifest.json", "last_run_status.json"))
+            if name.endswith(".csv"):
+                header = data.decode("utf-8").splitlines()[0].lower()
+                self.assertNotIn("cost", header, name)
+                self.assertNotIn("margin", header, name)
+                self.assertNotIn("profit", header, name)
+            else:
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    text = " ".join(zf.read(n).decode("utf-8") for n in zf.namelist() if n.endswith(".xml")).lower()
+                text = text.replace("no cost or margin", "")
+                for word in ("cost", "margin", "profit"):
+                    self.assertNotIn(word, text, name)
+
+    def test_second_run_rewrites_only_changed_files(self):
+        source = FakeSource()
+        first = run(self.settings, source)
+        self.assertEqual(first["status"], "success")
+        before, finance_before = tree(self.tmp / "sales"), tree(self.tmp / "finance")
+        second = run(self.settings, FakeSource())
+        self.assertEqual(second["status"], "success")
+        self.assertEqual(second["files_written"]["sales"], 0)
+        self.assertEqual(tree(self.tmp / "sales"), before)
+        # Only the manifest (new run id) and the feed (its build time, when the second changed)
+        # are rewritten; the workbooks are byte-identical and left alone.
+        finance_after = tree(self.tmp / "finance")
+        changed = {k for k in finance_after if finance_after[k] != finance_before.get(k)} - {"last_run_status.json"}
+        self.assertIn("latest_manifest.json", changed)
+        self.assertLessEqual(changed, {"latest_manifest.json", "sales_margin_feed.json"})
+        self.assertEqual(second["files_written"]["finance"], len(changed))
+
+    def test_final_month_is_kept_and_not_read_again(self):
+        run(self.settings, FakeSource(now=datetime(2027, 1, 10, 2, 40, tzinfo=SGT)))
+        feed = json.loads((self.archive / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        final = ext.final_months(feed)
+        self.assertIn("2026-10", final)
+        oct_file = self.archive / "lines" / "ac2_sales_lines_2026-10.csv.gz"
+        oct_bytes = oct_file.read_bytes()
+        changed = FakeSource(now=datetime(2027, 1, 11, 2, 40, tzinfo=SGT))
+        for r in changed.rows:
+            if r["DocDate"].month == 10:
+                r["SubTotal"] += Decimal("1.00")
+        result = run(self.settings, changed)
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["months_kept"], sorted(final))
+        self.assertNotIn("2026-10", result["months_read"])
+        windows = {c[1] for c in changed.calls}
+        self.assertNotIn(datetime(2026, 10, 1), windows)
+        self.assertEqual(oct_file.read_bytes(), oct_bytes)
+
+    def assert_nothing_published(self, result, archive_before, finance_before, sales_before):
+        self.assertEqual(result["status"], "failed")
+        after = tree(self.archive)
+        for name in ("sales_margin_feed.json", "latest_manifest.json"):
+            self.assertEqual(after.get(name), archive_before.get(name), name)
+        self.assertEqual({k: v for k, v in after.items() if k.startswith("lines/")},
+                         {k: v for k, v in archive_before.items() if k.startswith("lines/")})
+        self.assertEqual({k: v for k, v in tree(self.tmp / "finance").items() if k != "last_run_status.json"},
+                         {k: v for k, v in finance_before.items() if k != "last_run_status.json"})
+        self.assertEqual(tree(self.tmp / "sales"), sales_before)
+        self.assertEqual(result["delivery"], {"finance": ext.DELIVERY_SKIPPED, "sales": ext.DELIVERY_SKIPPED})
+
+    def snapshot(self):
+        return tree(self.archive), tree(self.tmp / "finance"), tree(self.tmp / "sales")
+
+    def test_builder_failure_publishes_nothing_and_keeps_the_staging_copy(self):
+        self.assertEqual(run(self.settings, FakeSource())["status"], "success")
+        before = self.snapshot()
+        source = FakeSource()
+        # An item in the fee group that is not listed, alone on its own document (no product to
+        # share it over): the builder stops (exit 2).
+        source.rows.append(dict(source.rows[0], DocNo="IV-2610-0999", DocKey=999999, OrderId="5999",
+                                MpOrderId="261001ZZTEST99", ItemCode="ZF999", ItemDescription="New Fee",
+                                ItemGroup="FAKE-FEE-GROUP", SubTotal=Decimal("-1.00"), Cost=Decimal(0), Qty=Decimal(1)))
+        result = run(self.settings, source)
+        self.assertEqual((result["failure_class"], result["build_failure_class"]), (ext.FAILURE_BUILD, "unknown_fee_item"))
+        self.assert_nothing_published(result, *before)
+        self.assertTrue((self.archive / "staging" / "last_failed_run" / "lines").is_dir())
+        status = json.loads((self.archive / "last_run_status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["failure_class"], ext.FAILURE_BUILD)
+        self.assertEqual(ext.main_exit_code(result), ext.EXIT_FAILED)
+
+    def test_unlisted_fee_group_item_with_products_passes_with_a_named_warning(self):
+        # Controller ruling, 1 Dec 2026: a fee-group item nobody listed, on a document with product
+        # lines, is shared over them as a discount; the run passes and names the code.
+        source = FakeSource()
+        source.rows.append(dict(source.rows[0], ItemCode="ZF999", ItemDescription="New Fee", ItemGroup="FAKE-FEE-GROUP",
+                                SubTotal=Decimal("-1.00"), Cost=Decimal(0), Qty=Decimal(1)))
+        result = run(self.settings, source)
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(len(result["build_warnings"]), 1)
+        self.assertIn("ZF999", result["build_warnings"][0])
+        manifest = json.loads((self.archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(any("ZF999" in w for w in manifest["warnings"]))
+        self.assertEqual(result["warning_count"], len(manifest["warnings"]))
+
+    def test_builder_crash_or_timeout_is_a_failure(self):
+        for code, summary, expected in ((1, None, "crashed"), (None, {"failure_class": "timeout"}, "timeout"),
+                                        (0, {"status": "failed"}, "crashed"), (0, None, "crashed"),
+                                        (2, {"status": "success"}, "crashed"),
+                                        (2, {"status": "failed", "failure_class": "line_value"}, "line_value")):
+            before = self.snapshot()
+            result = run(self.settings, FakeSource(), builder_runner=lambda *a, c=code, s=summary: (c, s))
+            self.assertEqual((result["failure_class"], result["build_failure_class"]), (ext.FAILURE_BUILD, expected))
+            self.assert_nothing_published(result, *before)
+
+    def test_unstable_reads_retry_then_fail(self):
+        before = self.snapshot()
+        source = FakeSource()
+        flip = {"n": 0}
+
+        def wobble(key, start, end):
+            if key == "invoice_lines":
+                flip["n"] += 1
+                source.rows[0]["SubTotal"] += Decimal("0.01")
+        source.on_read = wobble
+        result = run(self.settings, source)
+        self.assertEqual(result["failure_class"], ext.FAILURE_UNSTABLE)
+        self.assertEqual(source.opened, self.settings["read"]["max_attempts"])
+        self.assert_nothing_published(result, *before)
+
+    def test_lock_timeout_retries_then_fails(self):
+        source = FakeSource()
+
+        def stuck(key, start, end):
+            raise ext.SourceLockTimeout("Lock timeout while reading")
+        source.on_read = stuck
+        result = run(self.settings, source)
+        self.assertEqual(result["failure_class"], ext.FAILURE_LOCK_TIMEOUT)
+        self.assertEqual(source.opened, self.settings["read"]["max_attempts"])
+
+    def test_identity_is_checked_before_any_business_read(self):
+        for identity, privileged in ((dict(IDENTITY, login="sa"), False), (dict(IDENTITY, database="OTHER"), False),
+                                     (dict(IDENTITY, is_sysadmin=1), False)):
+            source = FakeSource(identity=identity)
+            before = self.snapshot()
+            result = run(self.settings, source)
+            self.assertEqual(result["failure_class"], ext.FAILURE_IDENTITY, identity)
+            self.assertEqual(source.calls, [])
+            self.assert_nothing_published(result, *before)
+        allowed = copy.deepcopy(self.settings)
+        allowed["identity"]["allow_privileged_identity"] = True
+        result = run(allowed, FakeSource(identity=dict(IDENTITY, is_sysadmin=1)))
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["warning_count"], 1)
+
+    def test_cash_sales_or_debit_notes_stop_the_run(self):
+        for doc_type in ("CS", "DN"):
+            source = FakeSource()
+            source.other = {doc_type: 1}
+            before = self.snapshot()
+            result = run(self.settings, source)
+            self.assertEqual(result["failure_class"], ext.FAILURE_UNSUPPORTED_DOCUMENTS)
+            self.assert_nothing_published(result, *before)
+
+    def test_unreadable_previous_feed_stops_the_run(self):
+        self.archive.mkdir(parents=True)
+        (self.archive / "sales_margin_feed.json").write_text("{not json", encoding="utf-8")
+        result = run(self.settings, FakeSource())
+        self.assertEqual(result["failure_class"], ext.FAILURE_PREVIOUS_FEED)
+
+    def test_missing_drive_folder_is_a_delivery_failure_not_a_new_folder(self):
+        settings = copy.deepcopy(self.settings)
+        settings["output"]["sales_delivery_root"] = str(self.tmp / "not-mounted")
+        result = run(settings, FakeSource())
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["delivery"]["sales"], ext.DELIVERY_FOLDER_MISSING)
+        self.assertEqual(result["delivery_status"], ext.DELIVERY_FOLDER_MISSING)
+        self.assertFalse((self.tmp / "not-mounted").exists())
+        self.assertEqual(ext.main_exit_code(result), ext.EXIT_FAILED)
+
+    def test_failed_archive_write_delivers_nothing(self):
+        before = self.snapshot()
+        original = stock.publish_verified_set
+        calls = []
+
+        def broken(entries, tag):
+            calls.append(entries)
+            raise OSError("disk full")
+        stock.publish_verified_set = broken
+        try:
+            result = run(self.settings, FakeSource())
+        finally:
+            stock.publish_verified_set = original
+        self.assertEqual(result["failure_class"], ext.FAILURE_LATEST)
+        self.assertEqual(len(calls), 1)  # the archive set only; no Drive copy was tried
+        self.assertEqual(tree(self.tmp / "sales"), before[2])
+
+    def test_till_receipts_are_read_when_switched_on(self):
+        settings = copy.deepcopy(self.settings)
+        settings["extract"]["include_pos"] = True
+        source = FakeSource()
+        result = run(settings, source)
+        self.assertEqual(result["status"], "success", result)
+        nov = read_gz_csv(self.archive / "lines" / "ac2_sales_lines_2026-11.csv.gz")
+        pos = [r for r in nov if r["doc_type"] == "POS"]
+        self.assertEqual(len(pos), 5)
+        self.assertTrue(all(r["outlet"] and not r["debtor_code"] for r in pos))
+
+    def test_status_manifest_and_alert_carry_no_document_or_customer(self):
+        settings = copy.deepcopy(self.settings)
+        settings["alert"].update(webhook_enabled=True, webhook_url="https://alerts.example.com/hook",
+                                 secret_env_var="XB_FAKE_ALERT_SECRET")
+        sent = []
+        env = dict(ENV, XB_FAKE_ALERT_SECRET="fake-secret")
+        source = FakeSource()
+        source.other = {"CS": 1}
+        result = ext.run_once(settings, source=source, environ=env, clock=lambda: source.now, sleep=lambda s: None,
+                              alert_transport=lambda url, headers, body, timeout: sent.append(body) or 200)
+        self.assertEqual(result["alert_status"], ext.ALERT_SENT)
+        ok = ext.run_once(settings, source=FakeSource(), environ=env, clock=lambda: source.now, sleep=lambda s: None,
+                          alert_transport=lambda url, headers, body, timeout: sent.append(body) or 200)
+        self.assertEqual(ok["alert_status"], ext.ALERT_NONE)
+        texts = [b.decode() for b in sent]
+        texts.append(json.dumps({k: v for k, v in ok.items() if not k.startswith("_")}, default=str))
+        texts.append((self.archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        for text in texts:
+            for needle in (CANARY_DOC, CANARY_COMPANY, "FAKE-DEBTOR", "ZZ_000001", "fake-secret"):
+                self.assertNotIn(needle, text)
+        payload = json.loads(texts[0])
+        self.assertEqual(tuple(payload), ext.ALERT_PAYLOAD_KEYS)
+        self.assertEqual(payload["failure_class"], ext.FAILURE_UNSUPPORTED_DOCUMENTS)
+
+
+class AlertTests(unittest.TestCase):
+    STARTED = datetime(2026, 12, 2, 2, 40, 5, tzinfo=SGT)
+
+    def status(self, **kw):
+        base = {"run_id": "0123456789abcdef0123456789abcdef", "status": "failed", "failure_class": ext.FAILURE_BUILD,
+                "build_failure_class": "unknown_fee_item", "delivery_status": ext.DELIVERY_SKIPPED}
+        base.update(kw)
+        return base
+
+    def test_build_failure_names_the_builder_class(self):
+        status = self.status()
+        active = ext.alert_conditions(status)
+        self.assertEqual(active, ["run_failed:build_failed:unknown_fee_item"])
+        payload = ext.build_alert_payload(status, active, "new", self.STARTED)
+        self.assertEqual(payload["build_failure_class"], "unknown_fee_item")
+        self.assertEqual(payload["conditions"], ["run_failed"])
+        self.assertEqual(payload["run_day_local"], "2026-12-02")
+
+    def test_unknown_values_are_closed(self):
+        status = self.status(failure_class="weird", build_failure_class="also weird", run_id="x")
+        payload = ext.build_alert_payload(status, ext.alert_conditions(status), "odd", self.STARTED)
+        self.assertEqual((payload["failure_class"], payload["build_failure_class"], payload["run_id"],
+                          payload["alert_kind"]), ("unknown", None, "unknown", "new"))
+        status = self.status(build_failure_class="also weird")
+        self.assertEqual(ext.build_alert_payload(status, [], "new", self.STARTED)["build_failure_class"], "crashed")
+
+    def test_success_raises_only_delivery_failures(self):
+        for delivery, expected in ((ext.DELIVERY_HANDED, []), (ext.DELIVERY_NOT_CONFIGURED, []),
+                                   (ext.DELIVERY_FOLDER_MISSING, ["delivery_failed"]),
+                                   (ext.DELIVERY_COPY_FAILED, ["delivery_failed"])):
+            status = self.status(status="success", failure_class=None, build_failure_class=None, delivery_status=delivery)
+            self.assertEqual(ext.alert_conditions(status), expected)
+
+    def test_next_night_repeats_a_still_open_problem(self):
+        night = self.STARTED.isoformat()
+        kind, _ = stock.plan_alert({"run_failed:source_error": night}, ["run_failed:source_error"],
+                                   self.STARTED + timedelta(hours=23, minutes=59), ext.DEFAULT_SETTINGS["alert"]["repeat_hours"])
+        self.assertEqual(kind, "repeat")
+
+    def test_combined_delivery(self):
+        self.assertEqual(ext.combined_delivery({"finance": ext.DELIVERY_HANDED, "sales": ext.DELIVERY_NOT_CONFIGURED}),
+                         ext.DELIVERY_HANDED)
+        self.assertEqual(ext.combined_delivery({"finance": ext.DELIVERY_NOT_CONFIGURED, "sales": ext.DELIVERY_NOT_CONFIGURED}),
+                         ext.DELIVERY_NOT_CONFIGURED)
+        self.assertEqual(ext.combined_delivery({"finance": ext.DELIVERY_HANDED, "sales": ext.DELIVERY_VERIFY_FAILED}),
+                         ext.DELIVERY_VERIFY_FAILED)
+
+
+class CliTests(unittest.TestCase):
+    def test_dry_run_config_reads_no_data(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        raw["build"]["settings_path"] = str(BUILDER_SETTINGS)
+        raw["output"]["archive_root"] = str(tmp / "archive")
+        cfg = tmp / "settings.json"
+        cfg.write_text(json.dumps(raw), encoding="utf-8")
+        out = io.StringIO()
+        real = sys.stdout
+        sys.stdout = out
+        try:
+            code = ext.main(["--config", str(cfg), "--dry-run-config"], source=object())
+        finally:
+            sys.stdout = real
+        self.assertEqual(code, ext.EXIT_OK)
+        printed = json.loads(out.getvalue())
+        self.assertEqual(printed["status"], "valid")
+        self.assertEqual(set(printed["queries_sha256"]), set(ext.all_query_texts()))
+        self.assertFalse((tmp / "archive").exists())
+
+    def test_invalid_settings_leave_a_failed_status(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        cfg = tmp / "settings.json"
+        cfg.write_text(json.dumps({"output": {"archive_root": str(tmp / "archive")}, "surprise": 1}), encoding="utf-8")
+        real = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            code = ext.main(["--config", str(cfg)])
+        finally:
+            sys.stdout = real
+        self.assertEqual(code, ext.EXIT_FAILED)
+        status = json.loads((tmp / "archive" / "last_run_status.json").read_text(encoding="utf-8"))
+        self.assertEqual((status["failure_class"], status["alert_status"]), (ext.FAILURE_CONFIG, ext.ALERT_SKIPPED_CONFIG))
+
+
+class BuilderAcceptsCategoryTests(unittest.TestCase):
+    def test_builder_reads_the_extract_columns(self):
+        import sales_margin_model as model
+        lines = model.parse_lines([{c: "" for c in ext.EXTRACT_COLUMNS} | {
+            "doc_type": "IV", "doc_no": "IV-1", "doc_date": "2026-10-01", "item_code": "ZP001", "subtotal": "1.00",
+            "item_category": "FAKE-CATEGORY", "item_brand": "FAKE-BRAND"}], list(ext.EXTRACT_COLUMNS), "t")
+        self.assertEqual((lines[0].item_category, lines[0].item_brand), ("FAKE-CATEGORY", "FAKE-BRAND"))
+
+
+def strip_ps_comments(text):
+    code = re.sub(r"<#.*?#>", "", text, flags=re.S)
+    return "\n".join(line for line in code.splitlines() if not line.lstrip().startswith("#"))
+
+
+class InstallerStaticTests(unittest.TestCase):
+    def setUp(self):
+        self.text = INSTALLER.read_text(encoding="utf-8")
+        self.code = strip_ps_comments(self.text)
+
+    def test_ascii_name_and_script(self):
+        INSTALLER.read_bytes().decode("ascii")
+        self.assertRegex(self.text, r'\[string\]\$TaskName = "AC2 Sales Extract"\s*,')
+        self.assertRegex(self.text, r'\[string\]\$TaskPath = "\\XB\\"\s*,')
+        self.assertIn('Join-Path $RepoRoot "scripts\\autocount_sales_extract.py"', self.code)
+        self.assertIn("separate owner OK", self.text)
+
+    def test_created_disabled_daily_from_a_pinned_clone(self):
+        self.assertIn("New-ScheduledTaskTrigger -Daily -At $startAt", self.code)
+        self.assertIn("-Disable", self.code)
+        self.assertIn("Disable-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath", self.code)
+        self.assertNotIn("Enable-ScheduledTask -TaskName", self.code)
+        self.assertNotIn("Start-ScheduledTask -TaskName", self.code)
+        self.assertIn("Assert-XbPinnedClone $pinProblem", self.code)
+        self.assertIn("-MultipleInstances IgnoreNew", self.code)
+        self.assertIn("--dry-run-config", self.code)
+        self.assertNotIn("-Force", self.text)
+        # The dry run exits before anything that registers or prompts.
+        dry = self.code.index("if ($DryRun)")
+        for later in ("Register-ScheduledTask", "Get-Credential", "Assert-XbPinnedClone"):
+            self.assertGreater(self.code.index(later), dry, later)
+
+    def test_powershell_parse_only(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if not shell:
+            self.skipTest("Neither pwsh nor powershell is available for the parse-only check")
+        command = (
+            "$errs = $null; "
+            "[System.Management.Automation.Language.Parser]::ParseFile('%s', [ref]$null, [ref]$errs) | Out-Null; "
+            "if (@($errs).Count -gt 0) { $errs | ForEach-Object { Write-Output $_.Message }; exit 1 } else { exit 0 }"
+        ) % str(INSTALLER).replace("'", "''")
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class InstallerPowerShell51Tests(unittest.TestCase):
+    """The installer under Windows PowerShell 5.1 with -DryRun only (nothing is registered; the
+    task name is a test-only name). A stub pyodbc module stands in for the driver."""
+
+    TASK_NAME = "XB AC2 sales installer test (never registered)"
+
+    def setUp(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows PowerShell 5.1 runs only on Windows")
+        self.shell = shutil.which("powershell")
+        if self.shell is None:
+            self.skipTest("Windows PowerShell is not installed")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        stub = self.tmp / "stub"
+        stub.mkdir()
+        (stub / "pyodbc.py").write_text("# test stub: the installer only imports pyodbc\n", encoding="utf-8")
+        import os
+        self.env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (str(stub), os.environ.get("PYTHONPATH")) if p))
+
+    def write_config(self, **overrides):
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        raw["build"]["settings_path"] = str(BUILDER_SETTINGS)
+        raw["output"]["archive_root"] = str(self.tmp / "archive")
+        for key, value in overrides.items():
+            raw[key].update(value)
+        path = self.tmp / ("settings_%d.local.json" % len(list(self.tmp.glob("*.json"))))
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return path
+
+    def run_installer(self, config, *extra):
+        args = [self.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(INSTALLER),
+                "-UserId", "EXAMPLE-PC\\example-user", "-ConfigPath", str(config), "-PythonExe", sys.executable,
+                "-TaskName", self.TASK_NAME, "-DryRun", *extra]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=180, env=self.env, cwd=str(self.tmp))
+        return done.returncode, done.stdout + done.stderr
+
+    def test_dry_run_default_settings(self):
+        code, out = self.run_installer(self.write_config())
+        self.assertEqual(code, 0, out)
+        self.assertIn("Dry run: would register \\XB\\" + self.TASK_NAME + " (disabled)", out)
+        self.assertIn("Runs daily at 02:40, IgnoreNew, 60 minute limit, RunLevel Limited, LogonType S4U (windows_integrated).", out)
+        self.assertIn("Nothing was registered.", out)
+
+    def test_dry_run_takes_the_time_from_the_settings_and_refuses_bad_ones(self):
+        code, out = self.run_installer(self.write_config(schedule={"run_time": "03:15"}))
+        self.assertEqual(code, 0, out)
+        self.assertIn("Runs daily at 03:15,", out)
+        code, out = self.run_installer(self.write_config(schedule={"run_time": "3:15"}))
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("The settings are not valid for this python.exe", out)
+        self.assertNotIn("Dry run:", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

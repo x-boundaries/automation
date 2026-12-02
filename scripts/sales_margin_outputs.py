@@ -358,11 +358,13 @@ def _div(a, b):
 # Weekly store sales (no cost) and the sales / deductions CSVs (no cost)
 
 
-def store_week_figures(lines, kinds, week_start, week_end, top_n):
+def store_week_figures(lines, kinds, shares, week_start, week_end, top_n):
     """Sales figures for one store view and one Monday-Sunday week. Cost never appears.
 
     Fee lines are left out: they are marketplace deductions, not sales, so the marketplace row
-    shows the same sales as the finance workbooks (net of vouchers, before fees).
+    shows the same sales as the finance workbooks (net of vouchers, before fees). Discount and
+    adjustment lines stay in the total but are never items: each item shows its net sale after
+    its share of its document's discounts (`shares`, from share_discounts).
     """
     sel = [l for l in lines if week_start <= l.doc_date <= week_end and kinds[l.seq] != "fee"]
     sales = sum((l.subtotal for l in sel), ZERO)
@@ -376,7 +378,7 @@ def store_week_figures(lines, kinds, week_start, week_end, top_n):
         if kinds[l.seq] != "product":
             continue
         for bucket, key in ((items, (l.item_code, l.item_description)), (brands, brand_of(l.item_description))):
-            bucket[key][0] += l.subtotal
+            bucket[key][0] += l.subtotal + shares[l.seq]
             bucket[key][1] += l.qty
     top_items = sorted(items.items(), key=lambda kv: (-kv[1][0], kv[0]))[:top_n]
     top_brands = sorted(brands.items(), key=lambda kv: (-kv[1][0], kv[0]))[:top_n]
@@ -456,7 +458,7 @@ def store_week_workbook(path, week_end, stores):
 
 SALES_LINE_FIELDS = (
     "doc_date", "doc_type", "doc_no", "order_id", "mp_order_id", "channel", "platform", "location", "outlet",
-    "item_code", "item_description", "kind", "qty", "subtotal",
+    "item_code", "item_description", "kind", "qty", "subtotal", "allocated_discount", "net_subtotal",
 )
 DEDUCTION_FIELDS = (
     "doc_date", "doc_type", "doc_no", "order_id", "mp_order_id", "channel", "platform", "location", "kind", "item_code",
