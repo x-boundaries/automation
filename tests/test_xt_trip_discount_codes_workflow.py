@@ -49,7 +49,7 @@ UNEXPECTED = "Build Unexpected Alert"
 SEND = "Send XT Alert"
 STOP = "End Run As Failed"
 SYSTEM = "XT-CODES"
-OTHER_SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS")
+OTHER_SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS", "XT-TILL")
 
 # 24 Nov 2026 10:00 SGT, a fixed clock for every Code run.
 NOW_MS = int(datetime(2026, 11, 24, 2, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)

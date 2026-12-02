@@ -54,6 +54,7 @@ MEMBER_GATEWAY_TARGETED_JOBS = {
         "test_member_benefits_ps",
         "test_member_removals_ps",
         "test_member_tags_ps",
+        "test_xt_till_status_ps",
     ),
     "powershell-worker-tooling": ("test_member_gateway_worker_deployment",),
     "bounded-import-security": (

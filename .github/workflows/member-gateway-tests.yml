@@ -72,6 +72,13 @@ on:
       - "config/member_tags.example.json"
       - "config/member_tags.live.example.json"
       - "docs/autocount2-automation/member_tags_runbook.md"
+      # #355 S1 XT till status (the VM tool, its installer and settings; directlocal/** also matches).
+      - "tests/test_xt_till_status.py"
+      - "tests/test_xt_till_status_ps.py"
+      - "scripts/install_xt_till_status_task.ps1"
+      - "config/xt_till_status.example.json"
+      - "config/xt_till_status.live.example.json"
+      - "docs/xt_till_status.md"
       - "config/member_sync.example.json"
       - "config/member_sync.live.example.json"
       - "scripts/install_member_sync_task.ps1"
@@ -199,6 +206,13 @@ on:
       - "config/member_tags.example.json"
       - "config/member_tags.live.example.json"
       - "docs/autocount2-automation/member_tags_runbook.md"
+      # #355 S1 XT till status (the VM tool, its installer and settings; directlocal/** also matches).
+      - "tests/test_xt_till_status.py"
+      - "tests/test_xt_till_status_ps.py"
+      - "scripts/install_xt_till_status_task.ps1"
+      - "config/xt_till_status.example.json"
+      - "config/xt_till_status.live.example.json"
+      - "docs/xt_till_status.md"
       - "config/member_sync.example.json"
       - "config/member_sync.live.example.json"
       - "scripts/install_member_sync_task.ps1"
@@ -296,7 +310,7 @@ jobs:
       - name: Run offline repository/static/privacy checks
         shell: bash
         run: |
-          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_sync_forms_watch tests.test_member_type_move tests.test_member_benefits tests.test_member_removals tests.test_member_tags -v
+          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_sync_forms_watch tests.test_member_type_move tests.test_member_benefits tests.test_member_removals tests.test_member_tags tests.test_xt_till_status -v
       - name: Check whitespace
         shell: bash
         run: git diff --check HEAD^ HEAD
@@ -340,6 +354,7 @@ jobs:
           tests.test_member_benefits_ps
           tests.test_member_removals_ps
           tests.test_member_tags_ps
+          tests.test_xt_till_status_ps
 
   powershell-worker-tooling:
     # The worker tooling module is the largest single module, so it runs in its own
