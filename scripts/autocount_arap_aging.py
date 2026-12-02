@@ -388,10 +388,14 @@ DEFAULT_SETTINGS = {
     # see scripts/autocount_arap_tracking.py and the runbook.
     "tracker": copy.deepcopy(tracking.DEFAULT_TRACKER),
     "summary": copy.deepcopy(tracking.DEFAULT_SUMMARY),
+    # Which suppliers the emails mention, and the daily AP due reminder (#321 accounts notices).
+    # Empty and off by default; see scripts/autocount_arap_tracking.py and the runbook.
+    "ap_scope": copy.deepcopy(tracking.DEFAULT_AP_SCOPE),
+    "reminder": copy.deepcopy(tracking.DEFAULT_REMINDER),
 }
 CLOSED_SECTIONS = (
     "schedule", "source", "identity", "read", "output", "aging", "parties", "knockoff_target_types", "guess_sources",
-    "alert", "tracker", "summary",
+    "alert", "tracker", "summary", "ap_scope", "reminder",
 )
 
 _require_str = stock._require_str
@@ -1456,11 +1460,11 @@ def acquire_lock(archive_root, run_id, now, warnings):
 
 
 def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, alert_transport=None,
-             credential_reader=None, summary_transport=None):
+             credential_reader=None, summary_transport=None, reminder_transport=None):
     """One export. Returns the run status dict (also written as last_run_status.json).
 
     The manifest of a successful run is under the "_manifest" key (not written to the status).
-    alert_transport, summary_transport and credential_reader replace the real POSTs and the
+    alert_transport, summary_transport, reminder_transport and credential_reader replace the real POSTs and the
     Credential Manager read in the offline tests only.
     """
     tz = stock.load_zone(settings["timezone"])
@@ -1489,6 +1493,7 @@ def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, 
     entries = None
     manifest = None
     feed = None
+    ap_refs = {}
     try:
         archive_root.mkdir(parents=True, exist_ok=True)
         lock_path = acquire_lock(archive_root, run_id, started, warnings)
@@ -1508,6 +1513,8 @@ def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, 
             AP_PARTIES_NAME: render_parties(view["ap"]["parties"], "ap", view["labels"], as_at_local),
         }
         feed = build_feed(settings, view, run_id, started, as_at_local)
+        # The supplier's own reference of each open AP invoice (not in the feed), for the reminder.
+        ap_refs = {(i["party_code"], i["doc_no"]): i["ref"] for i in view["ap"]["items"] if not i["unapplied"]}
         self_checks = run_self_checks(view, csv_files, feed)
         files = dict(csv_files)
         files[FEED_NAME] = stock.gzip_json_bytes(feed)
@@ -1574,6 +1581,11 @@ def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, 
     status.update(tracking.ArapTracker(
         settings, archive_root, delivery_root, environ, summary_transport, credential_reader,
     ).run(feed if status["status"] == "success" else None, started, run_id))
+    # The daily AP due reminder (#321 accounts notices), from the same feed. Never changes the
+    # status, the exit code or a file of the set.
+    status.update(tracking.ApDueReminder(
+        settings, archive_root, environ, reminder_transport, credential_reader,
+    ).run(feed if status["status"] == "success" else None, started, run_id, ap_refs))
     status["warning_count"] = len(warnings)
     status["finished_at"] = stock._now(tz, clock).isoformat()
     # Last step before the status file, still under the lock: the alert reads the final status, and
@@ -1798,6 +1810,7 @@ def config_failure_status(raw, message, failure_class, clock=None):
         "alert_status": ALERT_SKIPPED_CONFIG, "alert_http_status": None,
         "tracker_status": tracking.SKIPPED_CONFIG, "summary_status": tracking.SKIPPED_CONFIG,
         "summary_http_status": None,
+        "reminder_status": tracking.SKIPPED_CONFIG, "reminder_http_status": None,
     }
     roots = [root]
     delivery = output.get("delivery_root")
@@ -1813,7 +1826,7 @@ def config_failure_status(raw, message, failure_class, clock=None):
 
 
 def main(argv=None, source=None, environ=None, clock=None, alert_transport=None, credential_reader=None,
-         summary_transport=None):
+         summary_transport=None, reminder_transport=None):
     parser = argparse.ArgumentParser(description="Hourly read-only AC2 AR/AP aging export, latest snapshot only (#321).")
     parser.add_argument("--config", required=True, help="Local settings JSON (config/*.local.json, never committed).")
     mode = parser.add_mutually_exclusive_group()
@@ -1854,6 +1867,8 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
             "queries_sha256": queries_sha256(),
             "tracker_enabled": settings["tracker"]["enabled"],
             "summary_enabled": settings["summary"]["enabled"],
+            "reminder_enabled": settings["reminder"]["enabled"],
+            "ap_scope_creditors": len(settings["ap_scope"]["creditors"]),
         })
         return EXIT_OK
     if args.check_latest:
@@ -1865,7 +1880,8 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
         return code
 
     result = run_once(settings, source=source, environ=environ, clock=clock, alert_transport=alert_transport,
-                      credential_reader=credential_reader, summary_transport=summary_transport)
+                      credential_reader=credential_reader, summary_transport=summary_transport,
+                      reminder_transport=reminder_transport)
     _print({key: value for key, value in result.items() if not key.startswith("_")})
     if result["status"] != "success":
         return EXIT_FAILED

@@ -132,6 +132,8 @@ Unknown keys, bad values, a missing `source.expected_database`, or `schedule.fre
 | `reconciled_on` | `null` | Date the last V3 compare passed; the tracker shows "not yet proven" while null. |
 | `alert.*` | off | Error alerts (A3): same keys, defaults and checks as the stock export's `alert` block. See "A3: error alerts". |
 | `tracker.*`, `summary.*` | off | Per-party tracker files and the weekly summary email. See "Tracker and weekly summary". |
+| `ap_scope.*` | none | Which suppliers the emails name. See "Supplier scope". |
+| `reminder.*` | off | The daily AP due reminder. See "AP due reminder". |
 
 ## Outputs (all replaced together, every successful run)
 
@@ -513,24 +515,29 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
 - **What:** one POST of `xb.ac2.arap_weekly_summary.v1` (`schema`, `event`, `run_id`, `week_start`,
   `lines`) to its own n8n workflow `AC2 ARAP Export - Weekly Summary`
   ([`n8n-workflows/ac2_arap_weekly_summary.workflow.json`](../../n8n-workflows/ac2_arap_weekly_summary.workflow.json)),
-  which checks it and sends one email through `XB Ops Alert Email` (system `AC2-ARAP`, key
-  `daily_summary`): subject `[XB daily] AC2-ARAP WEEKLY <week start>`, to the operations inbox. The
-  sender's footer says "Daily summary" (its wording for every summary key; changing it would mean a
-  re-import of the shared sender, so it is left as it is).
-- **Email body** (fixed English lines, printable ASCII, cut to the sender's 30 lines / 4,000
-  characters with "+K more: see <tracker file>"):
+  which checks it and sends one email through `XB Accounts Notice Email`
+  ([accounts_notice_email.md](../accounts_notice_email.md); kind `AR_OVERDUE_WEEKLY`, ref
+  `week:<week start>`): subject `[XB accounts] Overdue customers <week start>`, to the director cc the
+  accounts lead, Reply-To the accounts inbox. While that sub-workflow is in test mode (until the
+  owner's "ACCOUNTS NOTICES LIVE"), it goes only to the operations inbox as `[XB accounts TEST] ...`.
+- **Email body** (fixed English lines, printable ASCII, cut to the accounts notice's 40 lines /
+  6,000 characters with "+K more: see <file>"):
   - customers: total overdue, number of customers and the change since the compared week; then
     each customer overdue at least `summary.ar_overdue_min_amount` (500 SGD), largest first, with
-    days overdue, last payment and change (at most `summary.max_parties`, 8). Online-shop customers
-    are left out of the list and the totals.
-  - suppliers: overdue, due this week and due next week (from `ap.schedule`), each with its total
-    and suppliers.
-  - notes while `ap_payments_recorded` is false (every supplier invoice reads unpaid) or
+    days overdue, last payment and change (at most `summary.max_parties`, 8). A customer that was
+    not overdue in the compared week is marked `(new)`. Online-shop customers are left out of the
+    list and the totals.
+  - suppliers: only the selected suppliers ("Supplier scope" below), per invoice: overdue, due this
+    week and due next week, each band with its total, then supplier code and name, document number,
+    amount in SGD (and in the invoice currency when it is not SGD) and due date. With no supplier
+    selected (the default) the email says "Supplier payments: none selected yet." and names no
+    supplier.
+  - notes while `ap_payments_recorded` is false (only when suppliers are selected) or
     `reconciled_on` is null.
 - **Privacy:** unlike the error alert, this email carries customer and supplier codes, names and
-  amounts. It goes only to the operations inbox; the n8n workflow saves no executions. Names are
-  folded to plain ASCII and an alert system's name inside a party name is lower-cased (the sender
-  refuses another system's name).
+  amounts. The n8n workflows save no executions and the accounts notice log holds keys and codes
+  only. Names are folded to plain ASCII and an alert system's name inside a party name is
+  lower-cased.
 - **`summary_status`** in `last_run_status.json`: `disabled`, `not_due`, `sent`, `send_failed`,
   `secret_unavailable` (checked every hour, like the alert secret), `skipped_tracker_failed`,
   `skipped_failed_run`, `skipped_config_invalid`, `error`; `summary_http_status` is the answer's
@@ -550,8 +557,8 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
 | T1 | **VM: new pinned clone, re-point, then tracker on (summary stays off).** Four steps in this order; see "Step T1" below. The re-point is part of this one OK. | "ARAP TRACKER ON" | In reverse order: remove the `tracker` and `summary` blocks first, then re-point back (see "Step T1"). |
-| W1 | **n8n: import inactive** `ac2_arap_weekly_summary.workflow.json` (after the AR clean-up). In the local import copy only: a new private path for `REPLACE_WITH_ARAP_SUMMARY_WEBHOOK_PATH`, the sender's ID for `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`; bind the AR/AP alert's Header Auth credential. Read back: inactive, MCP off, no saved executions. | "ARAP SUMMARY IMPORT" | Archive or delete the inactive workflow. |
-| W2 | **n8n: test event** (sends one email). Listen for a test event and POST a fake event (fake codes and names, a Monday `week_start`, first line `Weekly AR/AP summary, week of <that Monday> (test)`) to `http://127.0.0.1:5678/webhook-test/<private path>` with the secret header. Pass: one `[XB daily] AC2-ARAP WEEKLY <date>` email and one `sent` row in `xb_alert_email_log`; an extra key answers 400. | "ARAP SUMMARY TEST" | None needed. |
+| W1 | **n8n: import inactive** `ac2_arap_weekly_summary.workflow.json` (after the AR clean-up). In the local import copy only: a new private path for `REPLACE_WITH_ARAP_SUMMARY_WEBHOOK_PATH`, the `XB Accounts Notice Email` ID for `REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID` (import that first, in test mode); bind the AR/AP alert's Header Auth credential. Read back: inactive, MCP off, no saved executions. | "ARAP SUMMARY IMPORT" | Archive or delete the inactive workflow. |
+| W2 | **n8n: test event** (sends one email). Listen for a test event and POST a fake event (fake codes and names, a Monday `week_start`, first line `Weekly AR/AP summary, week of <that Monday> (test)`) to `http://127.0.0.1:5678/webhook-test/<private path>` with the secret header. Pass: one `[XB accounts TEST] Overdue customers <date>` email to the operations inbox and one `ACCOUNTS-TEST` `sent` row in `xb_alert_email_log`; an extra key answers 400. | "ARAP SUMMARY TEST" | None needed. |
 | W3 | **n8n: activate**; read back `active: true`. | "ARAP SUMMARY ACTIVATE" | Deactivate it (the VM then records `send_failed`). |
 | W4 | **VM: summary on** (the one setting change). Add to `summary`: `"enabled": true`, `"webhook_url": "https://<n8n host>/webhook/<private path>"`, `"secret_env_var": "XB_AC2_ARAP_ALERT_SECRET"`; run `--dry-run-config` (pass: `"summary_enabled": true`); the next hourly run must show `summary_status: not_due` (or `sent` on the send day). Then, on the first send day after 10:00, `last_run_status.json` must show `summary_status: sent`; any other code means the email did not go out (`summary_http_status` gives the answer). | "ARAP SUMMARY ON" | Set `summary.enabled` back to `false` (the URL and secret may stay; nothing is sent). Before any re-point to older code, remove both blocks as in "Step T1". |
 
@@ -596,6 +603,75 @@ into a pinned clone.
    runbook's "Roll back". Never re-point to older code while either block is still in the settings
    file: every run would fail as invalid settings.
 
+### Supplier scope (`ap_scope`)
+
+AutoCount records no supplier payments, so every older supplier invoice reads unpaid; listing them
+to the director would be wrong. The emails therefore name only:
+
+- suppliers whose creditor code is in `ap_scope.creditors` (a list of codes; real codes only in the
+  VM settings file; empty by default, so no supplier is named), and
+- their open invoices dated on or after `ap_scope.from_doc_date` (`YYYY-MM-DD`, or `null` for all).
+
+The export, the feed and the tracker CSVs still carry every supplier and invoice: the scope decides
+only what the emails mention (owner, 17 Nov 2026: start dates are not export filters).
+
+## AP due reminder
+
+Built offline (AR/AP accounts notices, slice B3a). Code: `ApDueReminder` in
+`scripts/autocount_arap_tracking.py`, called by the hourly export after the tracker. **Off by
+default** (`reminder.enabled: false`).
+
+- **When:** every day from `reminder.send_hour` (9), on the first successful hourly run; if the send
+  fails, the next hourly run tries again that day. The POST goes every day, even with nothing to
+  list (the daily heartbeat).
+- **What:** one POST of `xb.ac2.ap_due_reminder.v1` (`schema`, `event`, `run_id`, `day`, `lines`,
+  `keyed`) to its own n8n workflow `AC2 AP Due Reminder`
+  ([`n8n-workflows/accounts_reminder.workflow.json`](../../n8n-workflows/accounts_reminder.workflow.json)),
+  which sends the lines through `XB Accounts Notice Email` (kind `AP_DUE`, ref `apdue:<day>`):
+  subject `[XB accounts] Supplier payment due <day>`, to the director cc the accounts lead. Empty
+  lines: no email.
+- **Which invoices:** each open invoice of the selected suppliers ("Supplier scope") on the day it is
+  `reminder.lead_working_days` (3) working days before its due date. Weekends and the dates in
+  `reminder.public_holidays` are not working days. An invoice keyed later than that (or already
+  overdue) is listed on the next run, as "due" or "was due". Each invoice is listed **once, ever**
+  (AutoCount cannot tell us it was paid). At most 30 per email; the rest follow the next day.
+- **`keyed`:** every selected open invoice as `creditor`, `doc_no` and `ref` (the supplier's own
+  reference, AutoCount `RefNo2`), for the later not-keyed check. Not emailed.
+- **State:** `arap_reminder_state.json` in `archive_root` (local only): each reminded invoice
+  (`creditor|doc_no`) with the day, and the last day sent. Invoices are marked only after a 2xx
+  answer. **An unreadable state sends nothing** (`state_unreadable`), so a lost or damaged file can
+  never list every invoice again; fix or remove the file by hand (removing it lists every open
+  selected invoice once more).
+- **`reminder_status`** in `last_run_status.json`: `disabled`, `not_due`, `sent`, `send_failed`,
+  `secret_unavailable`, `state_unreadable`, `skipped_failed_run`, `skipped_config_invalid`, `error`;
+  `reminder_http_status` is the answer's status or `null`. It never changes the run's status, exit
+  code or the latest set.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ap_scope.creditors` | `[]` | Creditor codes the emails may name (up to 50). |
+| `ap_scope.from_doc_date` | `null` | First invoice date the emails mention. |
+| `reminder.enabled` | `false` | The daily reminder. Needs `ap_scope.creditors`, `reminder.webhook_url` and a secret source. |
+| `reminder.send_hour` | `9` | Local hour from which the day's reminder is due. |
+| `reminder.lead_working_days` | `3` | Working days before the due date (0-20). |
+| `reminder.public_holidays` | `[]` | Singapore public holidays, `YYYY-MM-DD`. Extend it every year. |
+| `reminder.webhook_url`, `auth_header_name`, `secret_env_var`, `secret_credential_target`, `timeout_seconds` | as `alert` | Same checks as the alert block. The URL must differ from the alert's and the summary's. The alert's secret variable and Header Auth credential may be reused. |
+
+**Older code refuses these settings.** Code without this change rejects an `ap_scope` or `reminder`
+block (even `{"enabled": false}`), and every hourly run then fails as invalid settings. Add the blocks
+only after the task runs this code, and remove them before any re-point to older code.
+
+### Accounts notices live steps (each with its own owner OK, through the Controller)
+
+L1 does W1-W3 above together with the reminder: the weekly summary now goes through `XB Accounts
+Notice Email`. The step prompts with their exact OK words are private (mailbox).
+
+| # | Step | OK words | Rollback |
+| --- | --- | --- | --- |
+| L1 | **n8n (server PC):** import `XB Accounts Notice Email` in test mode (its own runbook); back up and re-import the weekly summary workflow; import `AC2 AP Due Reminder` with a new private path and the AR/AP alert's Header Auth credential; activate both; one test POST to each (two `[XB accounts TEST]` emails to the operations inbox). | "ACCOUNTS NOTICES SERVER" | Re-apply the summary backup; deactivate the two new workflows. |
+| L2 | **VM:** new pinned clone at the merge commit and re-point ("Step T1" pattern), one green run, then add `ap_scope` (the selected creditor codes, `from_doc_date`) and `reminder` (enabled, the new path, `XB_AC2_ARAP_ALERT_SECRET`, the public holidays); `--dry-run-config` (`reminder_enabled: true`, `ap_scope_creditors` > 0); next runs show `reminder_status` `sent` or `not_due`. | "ACCOUNTS NOTICES VM" | Remove the `ap_scope` and `reminder` blocks first, then re-point back. |
+| L3 | **n8n:** after the owner has seen at least two TEST weeklies and one TEST reminder: `XB Accounts Notice Email` to real mode with the director, accounts lead and accounts inbox addresses. | "ACCOUNTS NOTICES LIVE" | Set `test_mode` back to `true`. |
+
 ## What happens next
 
 - **Done (18 Nov 2026):** the hourly task `\XB\AC2 ARAP Aging` is registered on the VM, and V3 passed
@@ -611,9 +687,12 @@ into a pinned clone.
 - **A3:** error alerts, built offline (above). Live steps E1-E6 each need the owner's OK.
 - **Tracking:** tracker files and the weekly summary, built offline, both off (above). T1 needs this
   change merged, then a new pinned clone and a re-point ("Step T1"); W1-W4 wait for the AR clean-up.
+- **Accounts notices:** the supplier scope and the AP due reminder, built offline, both off
+  (above); live steps L1-L3.
 - **Open item before W4:** the daily health check and the error alert read only `status`,
-  `delivery_status` and `alert_status`, so a tracker or summary failure code (`failed`, `error`,
-  `delivery_failed`, `send_failed`, `secret_unavailable`) reaches no one yet. Until the health check
+  `delivery_status` and `alert_status`, so a tracker, summary or reminder failure code (`failed`,
+  `error`, `delivery_failed`, `send_failed`, `secret_unavailable`, `state_unreadable`) reaches no one
+  yet. Until the health check
   counts them as a WARN, check `last_run_status.json` after each T1 or W step and each Monday after
   10:00.
 

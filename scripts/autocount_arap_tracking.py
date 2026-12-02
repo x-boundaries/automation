@@ -1,9 +1,10 @@
-"""Per-party AR/AP tracker files and the weekly summary email for the AC2 AR/AP aging export (#321).
+"""Per-party AR/AP tracker files, the weekly summary email and the AP due reminder for the AC2 AR/AP
+aging export (#321).
 
 Runs inside the hourly export (scripts/autocount_arap_aging.py), after the latest set is
 published, and only from the run's own feed: no extra AutoCount read. Both parts are off by
-default (settings ``tracker.enabled`` and ``summary.enabled``), so a clone with this code and the
-old settings behaves exactly as before.
+default (settings ``tracker.enabled``, ``summary.enabled`` and ``reminder.enabled``), so a clone with
+this code and the old settings sends nothing new.
 
 Tracker (``tracker.enabled``):
 - keeps one snapshot per week (the first successful run of each Monday-to-Sunday week) of every
@@ -15,14 +16,29 @@ Tracker (``tracker.enabled``):
 
 Weekly summary (``summary.enabled``, needs the tracker): on ``summary.send_weekday`` from
 ``summary.send_hour`` (and on later days of the same week until it is sent), one POST of an
-``xb.ac2.arap_weekly_summary.v1`` event to its own n8n webhook. The email lists customers overdue
-at least ``summary.ar_overdue_min_amount`` and the supplier invoices due (overdue, this week,
-next week). It carries customer and supplier codes, names and amounts, which is why it stays off
-until the owner switches it on (runbook "Weekly summary email").
+``xb.ac2.arap_weekly_summary.v1`` event to its own n8n webhook, which hands it to the XB Accounts
+Notice Email (kind AR_OVERDUE_WEEKLY). The email lists customers overdue at least
+``summary.ar_overdue_min_amount`` (marked "(new)" when they were not overdue in the compared week)
+and, per invoice, the selected suppliers' invoices due (overdue, this week, next week).
+
+Supplier scope (``ap_scope``): only the suppliers in ``ap_scope.creditors`` and their invoices dated
+on or after ``ap_scope.from_doc_date`` are mentioned in the emails (AutoCount records no supplier
+payments, so every older supplier invoice reads unpaid). The export, the feed and the tracker
+files still carry everything.
+
+AP due reminder (``reminder.enabled``, needs ``ap_scope.creditors``): every day from
+``reminder.send_hour``, one POST of an ``xb.ac2.ap_due_reminder.v1`` event to its own n8n webhook
+(kind AP_DUE). Its lines list each selected invoice that has reached ``lead_working_days`` working
+days before its due date (Singapore public holidays from ``public_holidays`` excluded), or was
+keyed later than that; each invoice once, ever (``arap_reminder_state.json``, archive root only).
+An unreadable reminder state sends nothing. ``keyed`` lists every selected open invoice.
+
+The emails carry customer and supplier codes, names and amounts, which is why each part stays off
+until the owner switches it on (runbook "Weekly summary email" and "AP due reminder").
 
 Nothing here ever changes the export's status, exit code or latest set: every outcome is a
 closed code in last_run_status.json (``tracker_status``, ``summary_status``,
-``summary_http_status``).
+``summary_http_status``, ``reminder_status``, ``reminder_http_status``).
 """
 
 from __future__ import annotations
@@ -57,12 +73,31 @@ SUMMARY_EVENT = "ac2_arap_weekly_summary"
 SUMMARY_USER_AGENT = "xb-ac2-arap-summary/1"
 SUMMARY_PAYLOAD_KEYS = ("schema", "event", "run_id", "week_start", "lines")
 
-# Limits of the shared XB Ops Alert Email sub-workflow (n8n-workflows/README.md): at most 30
-# lines of printable ASCII, 300 characters each, 4000 in all; no line may name another system.
-MAX_LINES = 30
+REMINDER_STATE_NAME = "arap_reminder_state.json"
+REMINDER_STATE_SCHEMA = "xb.ac2.arap_reminder_state.v1"
+REMINDER_SCHEMA = "xb.ac2.ap_due_reminder.v1"
+REMINDER_EVENT = "ac2_ap_due_reminder"
+REMINDER_USER_AGENT = "xb-ac2-ap-reminder/1"
+REMINDER_PAYLOAD_KEYS = ("schema", "event", "run_id", "day", "lines", "keyed")
+# Invoices per reminder email; the rest follow in the next day's email.
+REMINDER_MAX_ITEMS = 30
+# Most selected open invoices carried in "keyed" (the n8n check refuses more).
+KEYED_MAX = 1000
+# Reminded invoices are remembered this long (an invoice is listed once, ever, in practice).
+REMINDED_KEPT_DAYS = 400
+
+# The export's open AP items file (autocount_arap_aging.AP_ITEMS_NAME), named in the emails.
+AP_ITEMS_NAME = "ap_open_items_latest.csv"
+
+# Limits of the XB Accounts Notice Email sub-workflow (docs/accounts_notice_email.md): at most 40
+# lines of printable ASCII, 300 characters each, 6000 in all. Other alert systems' names are still
+# lower-cased in names (a guard kept from the ops alert route).
+MAX_LINES = 40
 MAX_LINE = 300
-MAX_BODY = 4000
-OTHER_SYSTEMS = ("AC2-STOCK", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS", "XT-CODES")
+MAX_BODY = 6000
+OTHER_SYSTEMS = (
+    "AC2-STOCK", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES",
+)
 NAME_MAX = 40
 
 TRACKER_DISABLED = "disabled"
@@ -81,6 +116,14 @@ SUMMARY_SECRET_UNAVAILABLE = "secret_unavailable"
 SUMMARY_NO_TRACKER = "skipped_tracker_failed"
 SUMMARY_ERROR = "error"
 
+REMINDER_DISABLED = "disabled"
+REMINDER_NOT_DUE = "not_due"
+REMINDER_SENT = "sent"
+REMINDER_SEND_FAILED = "send_failed"
+REMINDER_SECRET_UNAVAILABLE = "secret_unavailable"
+REMINDER_STATE_UNREADABLE = "state_unreadable"
+REMINDER_ERROR = "error"
+
 DEFAULT_TRACKER = {"enabled": False}
 DEFAULT_SUMMARY = {
     "enabled": False,
@@ -98,6 +141,27 @@ DEFAULT_SUMMARY = {
     "secret_credential_target": None,
     "timeout_seconds": 10,
 }
+
+# Which suppliers the emails mention: codes (real ones only in the VM settings file) and the first
+# invoice date. Empty: no supplier is named.
+DEFAULT_AP_SCOPE = {"creditors": [], "from_doc_date": None}
+DEFAULT_REMINDER = {
+    "enabled": False,
+    # Local hour from which the day's reminder is due (first successful run, then retried hourly).
+    "send_hour": 9,
+    # An invoice is listed when it is this many working days from its due date.
+    "lead_working_days": 3,
+    # Singapore public holidays (YYYY-MM-DD); weekends are never working days.
+    "public_holidays": [],
+    # Its own n8n webhook (never the error alert's or the summary's), same secret rules.
+    "webhook_url": None,
+    "auth_header_name": "X-XB-Alert-Token",
+    "secret_env_var": None,
+    "secret_credential_target": None,
+    "timeout_seconds": 10,
+}
+CREDITOR_RE = re.compile(r"^[\x21-\x7E](?:[\x20-\x7E]{0,38}[\x21-\x7E])?$")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d\d-\d\d$")
 
 TRACKER_COLUMNS = (
     "as_at_local", "side", "party_code", "party_name", "active", "online_shop", "terms", "currency", "credit_limit",
@@ -129,23 +193,62 @@ def validate(settings):
     stock._require_int(summary["send_hour"], "summary.send_hour", 0, 23)
     stock._require_number(summary["ar_overdue_min_amount"], "summary.ar_overdue_min_amount", 0, 10 ** 9)
     stock._require_int(summary["max_parties"], "summary.max_parties", 1, 20)
-    as_alert = {
-        "webhook_enabled": summary["enabled"], "webhook_url": summary["webhook_url"],
-        "auth_header_name": summary["auth_header_name"], "secret_env_var": summary["secret_env_var"],
-        "secret_credential_target": summary["secret_credential_target"],
-        "timeout_seconds": summary["timeout_seconds"], "repeat_hours": 24,
-    }
-    try:
-        stock._validate_alert_settings(as_alert, settings["schedule"]["logon_type"])
-    except ConfigError as exc:
-        message = str(exc).replace("alert.webhook_enabled", "summary.enabled").replace("alert", "summary")
-        raise ConfigError(message) from exc
+    _validate_webhook(summary, "summary", settings["schedule"]["logon_type"])
     if summary["enabled"] and not settings["tracker"]["enabled"]:
         raise ConfigError("summary.enabled needs tracker.enabled (the summary compares with last week's snapshot)")
     alert_url = settings["alert"]["webhook_url"]
     if summary["webhook_url"] is not None and alert_url is not None and summary["webhook_url"] == alert_url:
         # The error-alert workflow rejects this event (400): the summary would never arrive.
         raise ConfigError("summary.webhook_url must be the weekly summary webhook, not the error alert's")
+
+    scope = settings["ap_scope"]
+    creditors = scope["creditors"]
+    if (not isinstance(creditors, list) or len(creditors) > 50
+            or not all(isinstance(c, str) and CREDITOR_RE.match(c) for c in creditors)
+            or len(set(creditors)) != len(creditors)):
+        raise ConfigError("ap_scope.creditors must be a list of up to 50 different AutoCount creditor codes")
+    if scope["from_doc_date"] is not None and not _iso_date(scope["from_doc_date"]):
+        raise ConfigError("ap_scope.from_doc_date must be null or a date as YYYY-MM-DD")
+
+    reminder = settings["reminder"]
+    stock._require_bool(reminder["enabled"], "reminder.enabled")
+    stock._require_int(reminder["send_hour"], "reminder.send_hour", 0, 23)
+    stock._require_int(reminder["lead_working_days"], "reminder.lead_working_days", 0, 20)
+    holidays = reminder["public_holidays"]
+    if not isinstance(holidays, list) or len(holidays) > 200 or not all(_iso_date(d) for d in holidays):
+        raise ConfigError("reminder.public_holidays must be a list of dates as YYYY-MM-DD")
+    _validate_webhook(reminder, "reminder", settings["schedule"]["logon_type"])
+    if reminder["enabled"] and not creditors:
+        raise ConfigError("reminder.enabled needs ap_scope.creditors (the suppliers to remind about)")
+    if reminder["webhook_url"] is not None and reminder["webhook_url"] in (alert_url, summary["webhook_url"]):
+        # The other workflows reject this event (400): no reminder would ever arrive.
+        raise ConfigError("reminder.webhook_url must be the AP due reminder webhook, not the error alert's or the "
+                          "summary's")
+
+
+def _validate_webhook(block, name, logon_type):
+    """The alert block's webhook, header and secret checks, with messages naming the block."""
+    as_alert = {
+        "webhook_enabled": block["enabled"], "webhook_url": block["webhook_url"],
+        "auth_header_name": block["auth_header_name"], "secret_env_var": block["secret_env_var"],
+        "secret_credential_target": block["secret_credential_target"],
+        "timeout_seconds": block["timeout_seconds"], "repeat_hours": 24,
+    }
+    try:
+        stock._validate_alert_settings(as_alert, logon_type)
+    except ConfigError as exc:
+        message = str(exc).replace("alert.webhook_enabled", name + ".enabled").replace("alert", name)
+        raise ConfigError(message) from exc
+
+
+def _iso_date(value):
+    if not isinstance(value, str) or not ISO_DATE_RE.match(value):
+        return False
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------------------------
@@ -286,14 +389,43 @@ def signed(value):
     return ("+" if value >= 0 else "-") + money(abs(value))
 
 
+def doc_amount(doc):
+    """SGD amount of an open invoice, with the invoice currency amount when it is not SGD."""
+    text = money(doc["outstanding"])
+    if doc.get("currency") and doc["currency"] != "SGD":
+        text += " (%s %s)" % (plain(doc["currency"], 3), "{:,.2f}".format(dec(doc["outstanding_doc"])))
+    return text
+
+
+def doc_due(doc):
+    """The day an invoice is due: its due date, else its document date (as the export's AP schedule)."""
+    value = doc.get("due_date") or doc.get("doc_date")
+    return date.fromisoformat(value) if value else None
+
+
+def scoped_ap_docs(feed, scope):
+    """The open AP invoices (no unapplied payments or credits) of the selected suppliers dated on or
+    after ap_scope.from_doc_date, by due date. Pure."""
+    creditors = set(scope["creditors"])
+    start = scope["from_doc_date"]
+    docs = [
+        d for d in feed["ap"]["docs"]
+        if d["party"] in creditors and not (d.get("flags") or {}).get("unapplied")
+        and (start is None or (d.get("doc_date") is not None and d["doc_date"] >= start))
+    ]
+    return sorted(docs, key=lambda d: (doc_due(d) or date.min, d["party"], d["doc_no"]))
+
+
 def fits(lines):
     return (len(lines) <= MAX_LINES and all(len(line) <= MAX_LINE for line in lines)
             and len("\n".join(lines)) <= MAX_BODY)
 
 
-def summary_lines(feed, ar_rows, ap_rows, summary, week):
-    """The email body: fixed English lines around the listed parties. The lists are shortened
-    together (each ending in "+K more") until the body fits the sender's limits."""
+def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
+    """The email body: fixed English lines around the listed customers and selected suppliers'
+    invoices. The lists are shortened together (each ending in "+K more") until the body fits the
+    sender's limits."""
+    scope = scope or DEFAULT_AP_SCOPE
     then_as_at = next((r["compared_with_as_at"] for r in ar_rows + ap_rows if r["compared_with_as_at"]), None)
     threshold = dec(summary["ar_overdue_min_amount"])
     customers = [r for r in ar_rows if r["overdue"] > 0 and not r["online_shop"]]
@@ -303,12 +435,25 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week):
     if then_as_at:
         ar_change = sum((r["overdue_change"] for r in ar_rows if not r["online_shop"]), Decimal("0"))
     names = {r["party_code"]: r["party_name"] for r in ap_rows}
-    schedule = feed["ap"]["schedule"]
-    week_day = date.fromisoformat(schedule["week_starts"])
+    week_day = date.fromisoformat(feed["ap"]["schedule"]["week_starts"])
+    as_at = as_at_day(feed)
+    # The export's AP schedule bands, per invoice: overdue (due before the run date), due this
+    # week, due next week; later invoices are left out.
+    bands = {"overdue": [], "this_week": [], "next_week": []}
+    for doc in scoped_ap_docs(feed, scope):
+        due = doc_due(doc)
+        if due is None or due < as_at:
+            bands["overdue"].append(doc)
+        elif due < week_day + timedelta(days=7):
+            bands["this_week"].append(doc)
+        elif due < week_day + timedelta(days=14):
+            bands["next_week"].append(doc)
 
     def customer_line(r):
-        text = "- %s %s: %s overdue, oldest %s days" % (
-            plain(r["party_code"], 24), plain(r["party_name"]), money(r["overdue"]), r["oldest_overdue_days"])
+        # "(new)": not overdue in the compared week (no marker without a compared week).
+        new = " (new)" if r["overdue_then"] is not None and r["overdue_then"] == 0 else ""
+        text = "- %s %s%s: %s overdue, oldest %s days" % (
+            plain(r["party_code"], 24), plain(r["party_name"]), new, money(r["overdue"]), r["oldest_overdue_days"])
         text += ", last paid %s %s" % (r["last_payment_date"], money(r["last_payment_amount"])) \
             if r["last_payment_date"] else ", no payment on record"
         if r["overdue_change"] is not None:
@@ -336,21 +481,29 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week):
                 lines.append("- +%d more: see %s" % (len(listed) - n, AR_TRACKER_NAME))
         else:
             lines.append("No customer is overdue %s or more (online-shop customers left out)." % money(threshold))
-        lines += ["", "SUPPLIERS (AP), by invoice due date:"]
-        for band, label in (
-            ("overdue", "Overdue"),
-            ("this_week", "Due this week (%s to %s)" % (week_day, week_day + timedelta(days=6))),
-            ("next_week", "Due next week (%s to %s)" % (week_day + timedelta(days=7), week_day + timedelta(days=13))),
-        ):
-            entries = schedule[band]["parties"]
-            lines.append("%s: %s, %d supplier%s" % (
-                label, money(schedule[band]["total"]), len(entries), "" if len(entries) == 1 else "s"))
-            lines += ["  - %s %s: %s" % (plain(e["code"], 24), plain(names.get(e["code"], "")), money(e["amount"]))
-                      for e in entries[:n]]
-            if len(entries) > n:
-                lines.append("  - +%d more: see %s" % (len(entries) - n, AP_TRACKER_NAME))
+        lines.append("")
+        if not scope["creditors"]:
+            lines.append("Supplier payments: none selected yet.")
+        else:
+            lines.append("SUPPLIERS (AP), selected suppliers, %sby %sdue date:" % (
+                "invoices dated from %s, " % scope["from_doc_date"] if scope["from_doc_date"] else "",
+                "" if scope["from_doc_date"] else "invoice "))
+            for band, label in (
+                ("overdue", "Overdue"),
+                ("this_week", "Due this week (%s to %s)" % (week_day, week_day + timedelta(days=6))),
+                ("next_week", "Due next week (%s to %s)" % (week_day + timedelta(days=7),
+                                                            week_day + timedelta(days=13))),
+            ):
+                docs = bands[band]
+                lines.append("%s: %s, %d invoice%s" % (
+                    label, money(sum((dec(d["outstanding"]) for d in docs), Decimal("0"))), len(docs),
+                    "" if len(docs) == 1 else "s"))
+                lines += ["  - %s: %s, due %s" % (invoice_name(d, names), doc_amount(d), doc_due(d) or "unknown")
+                          for d in docs[:n]]
+                if len(docs) > n:
+                    lines.append("  - +%d more: see %s" % (len(docs) - n, AP_ITEMS_NAME))
         notes = []
-        if not feed.get("ap_payments_recorded"):
+        if scope["creditors"] and not feed.get("ap_payments_recorded"):
             notes.append("Note: no supplier payments are keyed in AutoCount yet, so every supplier invoice reads unpaid.")
         if not feed.get("reconciled_on"):
             notes.append("Note: these figures are not yet checked against the AutoCount aging menus.")
@@ -363,6 +516,10 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week):
         if fits(lines):
             return lines
     raise ValueError("summary does not fit the email limits")
+
+
+def invoice_name(doc, names):
+    return "%s %s, %s" % (plain(doc["party"], 24), plain(names.get(doc["party"], "")), plain(doc["doc_no"], 40))
 
 
 def summary_payload(run_id, week, lines):
@@ -390,6 +547,7 @@ class ArapTracker:
     def __init__(self, settings, archive_root, delivery_root, environ=None, transport=None, credential_reader=None):
         self.tracker = settings["tracker"]
         self.summary = settings["summary"]
+        self.scope = settings["ap_scope"]
         self.archive_root = Path(archive_root)
         self.delivery_root = Path(delivery_root) if delivery_root else None
         self.environ = environ
@@ -447,7 +605,7 @@ class ArapTracker:
                 return SUMMARY_SECRET_UNAVAILABLE, None
             if not summary_due(state.get("summary_sent_week"), started, self.summary):
                 return SUMMARY_NOT_DUE, None
-            lines = summary_lines(feed, rows["ar"], rows["ap"], self.summary, this_week)
+            lines = summary_lines(feed, rows["ar"], rows["ap"], self.summary, this_week, self.scope)
             payload = summary_payload(run_id, this_week, lines)
             body = json.dumps(payload, ensure_ascii=True).encode("ascii")
             headers = {
@@ -495,3 +653,194 @@ class ArapTracker:
 
     def _save_state(self, state, tag):
         stock.replace_atomic(self.archive_root / TRACKER_STATE_NAME, stock.json_bytes(state), tag)
+
+
+# ---------------------------------------------------------------------------------------------
+# AP due reminder: pure helpers
+# ---------------------------------------------------------------------------------------------
+
+
+def is_working_day(day, holidays):
+    return day.isoweekday() <= 5 and day.isoformat() not in holidays
+
+
+def reminder_day(due, lead, holidays):
+    """The working day ``lead`` working days before ``due`` (``due`` itself when lead is 0)."""
+    day, counted = due, 0
+    while counted < lead:
+        day -= timedelta(days=1)
+        if is_working_day(day, holidays):
+            counted += 1
+    return day
+
+
+def doc_key(doc):
+    return "%s|%s" % (doc["party"], doc["doc_no"])
+
+
+def ascii_field(value, limit):
+    """Printable ASCII, cut to limit (codes and references carried for matching, not display)."""
+    folded = unicodedata.normalize("NFKD", str(value or ""))
+    out = "".join(ch if " " <= ch <= "~" else ("" if unicodedata.combining(ch) else "?") for ch in folded)
+    return out.strip()[:limit]
+
+
+def reminder_due_docs(docs, reminded, day, reminder):
+    """Selected open invoices not yet reminded whose reminder day has come, by due date."""
+    holidays = set(reminder["public_holidays"])
+    lead = reminder["lead_working_days"]
+    return [
+        d for d in docs
+        if doc_key(d) not in reminded and (doc_due(d) is None or day >= reminder_day(doc_due(d), lead, holidays))
+    ]
+
+
+def reminder_lines(feed, due_docs, reminder):
+    """The email body for the invoices to list (empty when none: the POST still goes). The first
+    REMINDER_MAX_ITEMS are listed; the rest follow in the next day's email."""
+    if not due_docs:
+        return [], []
+    names = {p["code"]: p["name"] for p in feed["ap"]["parties"]}
+    day = as_at_day(feed)
+    listed = due_docs[:REMINDER_MAX_ITEMS]
+
+    def line(doc):
+        due = doc_due(doc)
+        if due is None:
+            when = "no due date in AutoCount"
+        else:
+            when = "%s %s %s" % ("was due" if due < day else "due", due.strftime("%a"), due.isoformat())
+        return "- %s: %s, %s" % (invoice_name(doc, names), doc_amount(doc), when)
+
+    lines = ["Supplier invoices to pay soon (AutoCount data as at %s SGT):"
+             % datetime.fromisoformat(feed["as_at_local"]).strftime("%Y-%m-%d %H:%M")]
+    lines += [line(d) for d in listed]
+    if len(due_docs) > len(listed):
+        lines.append("- +%d more in the next email." % (len(due_docs) - len(listed)))
+    lines += ["", "Each invoice is listed once, %d working day%s before it falls due (or on the first day it is "
+              "keyed after that). If an invoice is already paid, ignore its line."
+              % (reminder["lead_working_days"], "" if reminder["lead_working_days"] == 1 else "s")]
+    if not fits(lines):
+        raise ValueError("reminder does not fit the email limits")
+    return lines, listed
+
+
+def keyed_entries(docs, refs):
+    """Every selected open invoice as {creditor, doc_no, ref} (ref: the supplier's reference)."""
+    if len(docs) > KEYED_MAX:
+        raise ValueError("too many selected open invoices for one reminder event")
+    return [
+        {"creditor": ascii_field(d["party"], 40), "doc_no": ascii_field(d["doc_no"], 60),
+         "ref": ascii_field(refs.get((d["party"], d["doc_no"])), 100)}
+        for d in sorted(docs, key=lambda d: (d["party"], d["doc_no"]))
+    ]
+
+
+def reminder_payload(run_id, day, lines, keyed):
+    return {
+        "schema": REMINDER_SCHEMA,
+        "event": REMINDER_EVENT,
+        "run_id": run_id if re.fullmatch(r"[0-9a-f]{32}", str(run_id)) else "unknown",
+        "day": day,
+        "lines": list(lines),
+        "keyed": list(keyed),
+    }
+
+
+# ---------------------------------------------------------------------------------------------
+# AP due reminder: the step (state and effects)
+# ---------------------------------------------------------------------------------------------
+
+
+class ApDueReminder:
+    """Owns the reminder state file and the daily AP due reminder POST of one run.
+
+    Fails closed: an unreadable state sends nothing (a lost file must never list every invoice
+    again). Invoices are marked reminded only after a 2xx answer. Never raises.
+    """
+
+    def __init__(self, settings, archive_root, environ=None, transport=None, credential_reader=None):
+        self.reminder = settings["reminder"]
+        self.scope = settings["ap_scope"]
+        self.archive_root = Path(archive_root)
+        self.environ = environ
+        self.transport = transport
+        self.credential_reader = credential_reader
+
+    def run(self, feed, started, run_id, refs=None):
+        """Returns {reminder_status, reminder_http_status}."""
+        if not self.reminder["enabled"]:
+            return {"reminder_status": REMINDER_DISABLED, "reminder_http_status": None}
+        if feed is None:
+            return {"reminder_status": SKIPPED_FAILED_RUN, "reminder_http_status": None}
+        status, http_status = self._send(feed, started, run_id, refs or {})
+        return {"reminder_status": status, "reminder_http_status": http_status}
+
+    def _send(self, feed, started, run_id, refs):
+        http_status = None
+        try:
+            secret = stock.read_alert_secret(self.reminder, self.environ, self.credential_reader)
+            if secret is None:
+                return REMINDER_SECRET_UNAVAILABLE, None
+            state = self._load_state()
+            if state is None:
+                return REMINDER_STATE_UNREADABLE, None
+            day = as_at_day(feed)
+            if state["last_sent_day"] == day.isoformat() or started.hour < self.reminder["send_hour"]:
+                return REMINDER_NOT_DUE, None
+            docs = scoped_ap_docs(feed, self.scope)
+            lines, listed = reminder_lines(feed, reminder_due_docs(docs, state["reminded"], day, self.reminder),
+                                           self.reminder)
+            payload = reminder_payload(run_id, day.isoformat(), lines, keyed_entries(docs, refs))
+            body = json.dumps(payload, ensure_ascii=True).encode("ascii")
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": REMINDER_USER_AGENT,
+                self.reminder["auth_header_name"]: secret,
+            }
+            try:
+                code = (self.transport or stock.post_alert)(
+                    self.reminder["webhook_url"], headers, body, self.reminder["timeout_seconds"])
+            except (OSError, ValueError, http.client.HTTPException):
+                code = None
+            http_status = stock._http_status(code)
+            if http_status is None or not 200 <= http_status < 300:
+                return REMINDER_SEND_FAILED, http_status  # Nothing marked: the next hourly run tries again.
+            for doc in listed:
+                state["reminded"][doc_key(doc)] = day.isoformat()
+            oldest = (day - timedelta(days=REMINDED_KEPT_DAYS)).isoformat()
+            state["reminded"] = {k: v for k, v in state["reminded"].items() if v >= oldest}
+            state["last_sent_day"] = day.isoformat()
+            state["last_sent_at"] = started.isoformat()
+            try:
+                self._save_state(state, run_id[:8])
+            except OSError:
+                pass  # It went out; the accounts notice holds a repeat of the same day's email.
+            return REMINDER_SENT, http_status
+        except Exception:  # noqa: BLE001 - a reminder bug must never change the export's result.
+            return REMINDER_ERROR, http_status
+
+    def _load_state(self):
+        """The state, an empty one when there is none yet, or None when it cannot be trusted."""
+        empty = {"schema": REMINDER_STATE_SCHEMA, "reminded": {}, "last_sent_day": None, "last_sent_at": None}
+        path = self.archive_root / REMINDER_STATE_NAME
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return empty
+        except (OSError, ValueError):
+            return None
+        if (not isinstance(raw, dict) or raw.get("schema") != REMINDER_STATE_SCHEMA
+                or not isinstance(raw.get("reminded"), dict)
+                or not all(isinstance(k, str) and isinstance(v, str) for k, v in raw["reminded"].items())):
+            return None
+        state = copy.deepcopy(empty)
+        state["reminded"] = dict(raw["reminded"])
+        for key in ("last_sent_day", "last_sent_at"):
+            if isinstance(raw.get(key), str):
+                state[key] = raw[key]
+        return state
+
+    def _save_state(self, state, tag):
+        self.archive_root.mkdir(parents=True, exist_ok=True)
+        stock.replace_atomic(self.archive_root / REMINDER_STATE_NAME, stock.json_bytes(state), tag)
