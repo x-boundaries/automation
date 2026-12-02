@@ -24,7 +24,7 @@
 One completed till receipt (not cancelled, total above zero) dated from the day the code was made to its end date, that either:
 
 - carries the traveller's AutoCount member number and a line with the member rate (15%, a setting), while the traveller was not a `MEMBER` (the main way), or
-- has the code itself (`XT-INV...`) in the receipt remark: a backup only, off unless V-XT0 finds the remark column and staff use it (the owner asked whether the remark is needed; it is not).
+- has the code itself (`XT-INV...`) in the receipt remark: a backup only, off (`sql.remark_column` `null`). The till's remark is `Pos.Remarks`, and V-XT0 found no `XT-INV` text in it in 120 days; the owner asked whether the remark is needed, and it is not.
 
 | Receipt | Counts? |
 | --- | --- |
@@ -71,13 +71,13 @@ One completed till receipt (not cancelled, total above zero) dated from the day 
 | `shopify_write_enabled` | `false` | The only S1 write switch. |
 | `ac2_write_enabled`, `create_enabled`, `tag_write_enabled` | `false` | Slice S2 switches; S1 refuses them on. |
 | `xt_member_type` | `TREKKERS` | The AutoCount member type for travellers (chosen by Chris, owner 1 Dec 2026). Used from S2. It lives only in the config (a test checks no code text holds it). Never `MEMBER`, `GUEST` or `Default`. |
-| `xt_member_type_max_length` | `10` | The length of the AutoCount `MemberType` code column: a longer type name is refused. Replace with V-XT0 item 1's maximum length. |
+| `xt_member_type_max_length` | `10` | The length of the AutoCount `MemberType` code column: a longer type name is refused. V-XT0 did not report it: the owner confirms it in the AutoCount screen when creating the type (input I2), then this is set. |
 | `shopify_customer_tag` | `trekkers-trip` | Proposed, waiting for the owner's OK: the Shopify customer tag of S2. Lower case and hyphenated like the member tags (`member-qualified`, `member-bday-month`), read as "has a live Trekkers trip code"; not starting with `member-`, so no member segment or tool reads it; not `X-Trekkers`, the discount tag on the codes. Never a member tag or a case or spacing variant of one. |
 | `outlets` | `OUT01`, `OUT02` | The till `Location` codes whose sync time must be fresh (V-XT0 item 5). |
 | `member_rates` | `[15]` | The rate texts that count (`15%`, `15.00%`). |
-| `sync_stale_minutes` | `120` | Older till sync: no Shopify write that run. |
+| `sync_stale_minutes` | `240` | Older till sync: no Shopify write that run. V-XT0 saw one outlet 138 minutes behind at 19:30 on a shop day, so 120 would stop most runs; 240 still stops a till that has not synced for half a shop day. Check the `stale_outlets` count in the first observe runs. |
 | `code_lookback_days` | `460` | Codes made earlier are not read (15 months). |
-| `sql` | read-only login | Server, database, login and Credential Manager target; `remark_column` `null` until V-XT0. |
+| `sql` | read-only login | Server, database, login and Credential Manager target; `remark_column` `null` (a backup; `Remarks` is the till's column). |
 | `alert` | off | The stock exporter's alert block: https webhook, header name, one secret source. |
 | `shopify` | `XB_SHOPIFY_XT_TILL_*` | The app's client ID and secret from the task account's environment. One fresh access token per run, in memory only (`token_cache` must stay off). |
 
@@ -99,7 +99,7 @@ Exit codes: 0 ok, 3 alerts or a stop, 1 a failed run, 2 refused. `undo-shopify` 
 
 | Step | What | Who |
 | --- | --- | --- |
-| L0 | V-XT0 read-only facts on the VM (below). The till look T1 is done (2 Dec 2026, above). | VM Claude, owner pastes |
+| L0 | Done: V-XT0 read-only facts (1 Dec 2026, below) and the till look T1 (2 Dec 2026, above). Still open: the `MemberType` code length, confirmed by the owner in the AutoCount screen when creating `TREKKERS` (slice S2) | owner |
 | L1 | Shopify app "XB XT Till Status" with `read_customers`, `write_customers`, `read_discounts`, `write_discounts`, installed on the XB store; client ID and secret into the task account's environment variables (never in chat) | owner |
 | L2 | Pinned clone on the VM, private config (switch off), `init`, one `observe` by hand, then the task with `scripts/install_xt_till_status_task.ps1 -Mode observe` (dry run first: `-DryRun`) | VM Claude |
 | L3 | Import "XT Till Status - Error Email" inactive, re-import `XB Ops Alert Email` with `XT-TILL`, bind credentials, then the alert switch | owner + Controller |
@@ -107,17 +107,18 @@ Exit codes: 0 ok, 3 alerts or a stop, 1 a failed run, 2 refused. `undo-shopify` 
 
 Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UAT: none in S1 (nothing changes at the till).
 
-## What V-XT0 must confirm before L2
+## V-XT0 facts (read-only check on the VM, 1 Dec 2026)
 
-| # | Fact the code relies on | If different |
-| --- | --- | --- |
-| V1 | `dbo.Pos` has `DocKey`, `DocDate`, `Cancelled` (`T`/`F`), `FinalTotal`, `MemberNo`; `dbo.PosDtl` has `DocKey`, `Discount` (text such as `15.00%`) | SQL texts change (new pinned hashes) |
-| V2 | Which `dbo.Pos` (or `dbo.PosDtl`) column holds the remark staff type, and that it is on `dbo.Pos`. Set `sql.remark_column` only if it is one of the listed names on `dbo.Pos` | A remark on `PosDtl` or another name needs a code change |
-| V3 | Staff do type `XT-INV...` there (count of receipts with it) | Remark counting stays off |
-| V4 | `dbo.Member.MemberNo`, `MemberType`; types in the book (`MEMBER`, `GUEST`, `Default`) and the code length for the traveller type | |
-| V5 | `dbo.SyncRegistration` has `Location`, `LastFinishSyncTime`, and the outlet codes for `outlets`; how often each outlet syncs in shop hours | `sync_stale_minutes` |
-| V6 | 15% receipts by member type (how many travellers would count today) | |
-| V7 | The read-only login used for R0 can read these tables and is not sysadmin/db_owner | `allow_privileged_identity` |
+| # | Fact | Result | What the tool does |
+| --- | --- | --- | --- |
+| V1 | `dbo.Pos` columns | `DocDate`, `Cancelled`, `MemberNo`, `Total`, `Remarks` found; the receipts were counted with `Total`, and `FinalTotal` was not reported | The receipt reads use `Pos.Total` for the sign of the total (corrected from `FinalTotal`). `DocKey` (receipt to lines) was not listed by name but the check joined lines to receipts; a wrong column fails the first observe run loudly (`sql_read_failed`), never silently |
+| V1 | `dbo.PosDtl` columns | `Discount` (nvarchar 20); the 15% lines are stored as `15.00%` (no `15%` form seen) | Both forms count |
+| V2, V3 | The remark | `Pos.Remarks` (nvarchar 100); no `XT-INV` (or `XT`) text in any remark-like column in 120 days | Remark counting stays off; `Remarks` is allowed for `sql.remark_column` if it is ever wanted |
+| V4 | Member types | `Default`, `GUEST`, `MEMBER` only (GUEST 23, MEMBER 2,908); `MemberNo` unique. The `MemberType` code length was not reported | `xt_member_type_max_length` stays; the owner confirms the length in the AutoCount screen when creating `TREKKERS` |
+| V5 | Till sync | Two outlets in `SyncRegistration`; at 19:30 one was 12 and one 138 minutes behind | `outlets` lists both; `sync_stale_minutes` 240 |
+| V6 | 15% receipts in 120 days | `MEMBER` 449, `GUEST` 6, no MemberNo 99 | Few non-member 15% sales today: the count starts small |
+| V7 | The login | The check ran as a Windows login that is sysadmin (allowed for read-only VM checks); no non-privileged read-only login was shown | The scheduled task needs either a dedicated read-only SQL login (owner step) or `allow_privileged_identity` true with the owner's OK |
+| | Promotions | `Promotion` 2 rows, `PromotionMemberType` 0, `PosTerminalMemberType` 0 | Matches the till look T1: no discount by member type |
 
 ## Shopify facts (S0, checked on shopify.dev, Admin GraphQL 2026-10, 1 Dec 2026)
 

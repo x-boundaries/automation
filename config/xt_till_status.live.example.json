@@ -49,7 +49,7 @@
   ],
   "max_code_writes_per_run": 20,
   "code_lookback_days": 460,
-  "sync_stale_minutes": 120,
+  "sync_stale_minutes": 240,
   "shopify_max_code_pages": 20,
   "http_timeout_seconds": 30,
   "alert": {

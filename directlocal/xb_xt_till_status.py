@@ -119,8 +119,10 @@ RESERVED_TAGS = ("member-qualified", "member-bday-month", "member-mg", "x-trekke
 CLOCK_TOLERANCE = timedelta(minutes=10)
 OUTLET_RE = pos.OUTLET_RE
 # The remark columns V-XT0 may find on dbo.Pos (the only identifier ever
-# inserted into a query text; each gives its own pinned text).
-REMARK_COLUMNS = ("Remark", "Remark1", "Remark2", "Remark3", "Remark4", "Note", "Ref", "Description", "Memo")
+# inserted into a query text; each gives its own pinned text). V-XT0 (1 Dec
+# 2026): the till's remark is dbo.Pos.Remarks (nvarchar 100), with no XT-INV
+# text in 120 days, so remark counting stays off (a backup only).
+REMARK_COLUMNS = ("Remarks", "Remark", "Remark1", "Remark2", "Remark3", "Remark4", "Note", "Ref", "Description", "Memo")
 MEMBER_BATCH = 50
 
 OTHER_TOOL_SCHEMAS = (sync.CONFIG_SCHEMA, tags.CONFIG_SCHEMA, tags.MEMBER_CORE_CONFIG_SCHEMA)
@@ -142,7 +144,8 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "member_rates": [15],
     "max_code_writes_per_run": 20,
     "code_lookback_days": 460,
-    "sync_stale_minutes": 120,
+    # V-XT0: one outlet was 138 minutes behind at 19:30 on a shop day.
+    "sync_stale_minutes": 240,
     "shopify_max_code_pages": 20,
     "http_timeout_seconds": 30,
     "alert": copy.deepcopy(stock.DEFAULT_SETTINGS["alert"]),
@@ -375,10 +378,11 @@ CLOCK_QUERY = "SELECT SYSDATETIME() AS ServerNow"
 _IN_LIST = ", ".join("?" for _ in range(MEMBER_BATCH))
 # MemberNo and MemberType only: no name, phone, email or other column.
 MEMBERS_QUERY = "SELECT m.MemberNo, m.MemberType FROM dbo.Member m WHERE m.MemberNo IN (%s)" % _IN_LIST
-# One row per discounted line (or one row with Discount NULL). FinalTotal is
-# reduced to its sign inside SQL; no amount, item or cashier is read.
+# One row per discounted line (or one row with Discount NULL). Pos.Total (the
+# column V-XT0 counted receipts with) is reduced to its sign inside SQL; no
+# amount, item or cashier is read.
 RECEIPTS_QUERY = (
-    "SELECT p.DocKey, p.DocDate, p.Cancelled, CASE WHEN p.FinalTotal > 0 THEN 1 ELSE 0 END AS IsPositive, p.MemberNo, d.Discount "
+    "SELECT p.DocKey, p.DocDate, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, p.MemberNo, d.Discount "
     "FROM dbo.Pos p "
     "LEFT JOIN dbo.PosDtl d ON d.DocKey = p.DocKey AND d.Discount IS NOT NULL AND LTRIM(RTRIM(d.Discount)) <> N'' "
     "WHERE p.DocDate >= ? AND p.DocDate < ? AND p.MemberNo IN (%s)" % _IN_LIST
@@ -392,7 +396,7 @@ def remark_query(column: str) -> str:
     if column not in REMARK_COLUMNS:
         raise dl.DirectLocalError("xt_config_sql_remark_column_invalid")
     return (
-        "SELECT p.DocKey, p.DocDate, p.Cancelled, CASE WHEN p.FinalTotal > 0 THEN 1 ELSE 0 END AS IsPositive, "
+        "SELECT p.DocKey, p.DocDate, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, "
         "SUBSTRING(p.[%s], PATINDEX(N'%%XT-INV[0-9]%%', p.[%s]), 24) AS RemarkCode "
         "FROM dbo.Pos p WHERE p.DocDate >= ? AND p.DocDate < ? AND PATINDEX(N'%%XT-INV[0-9]%%', p.[%s]) > 0" % (column, column, column)
     )

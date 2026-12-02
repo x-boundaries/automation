@@ -331,13 +331,13 @@ class PinnedTextTests(unittest.TestCase):
         "clock": "a314ef8734a87477c596f0042636e5b70d9eab5562c8baa331eb061280bce6af",
         "sync": "b0b93832f16f5fd1c3bb1e08c3068a628ca37f3170501a2e2d150526951c7440",
         "members": "8e3b67c7c6d02fab6ee43a51c41c95d0521a8754e3a1f2b26386ff6054ec2e6d",
-        "receipts": "bb6123472faa629ec1f4c187a99d0f9fd6d6bf1464525856a184fc1432accdde",
-        "remark": "e87cb33324a049936b677ac4dc4e42dfc6276f793b4c41a5911f0d7ebdcbbe20",
+        "receipts": "d8053ae16990b0fed46039e6a55b3b57450b673899df2706646a038f8fa1c2ed",
+        "remark": "c9528bb19d3ee2fda61d3f346eb18956183c1939df78e0ec674ef39c8387f0a2",
     }
 
     def test_sql_texts_are_pinned_single_read_only_selects(self):
         """T21: every text is one read-only SELECT (the POS check's guard) and hash-pinned."""
-        self.assertEqual(xt.queries_sha256("Remark"), self.PINNED)
+        self.assertEqual(xt.queries_sha256("Remarks"), self.PINNED)
         for column in (None,) + xt.REMARK_COLUMNS:
             for text in xt.all_query_texts(column).values():
                 xt.pos.assert_read_only(text)
@@ -350,8 +350,8 @@ class PinnedTextTests(unittest.TestCase):
                 if column == "FinalTotal >":
                     continue
                 self.assertNotRegex(text, rf"\b{column}\b")
-        self.assertIn("CASE WHEN p.FinalTotal > 0 THEN 1 ELSE 0 END", xt.RECEIPTS_QUERY)
-        self.assertIn("SUBSTRING(p.[Remark], PATINDEX", xt.remark_query("Remark"))
+        self.assertIn("CASE WHEN p.Total > 0 THEN 1 ELSE 0 END", xt.RECEIPTS_QUERY)  # V-XT0: Pos.Total
+        self.assertIn("SUBSTRING(p.[Remarks], PATINDEX", xt.remark_query("Remarks"))  # V-XT0: Pos.Remarks
         self.assertEqual(xt.MEMBERS_QUERY.count("?"), xt.MEMBER_BATCH)
 
     def test_only_two_code_mutations_and_no_customer_or_metafield_write(self):
@@ -608,12 +608,14 @@ class EngineTests(Base):
     def test_t15_stale_till_sync_blocks_every_write_but_counts(self):
         code, member_no = self.guest_code(1, online=2)
         self.book.receipt(member_no, date(2026, 11, 20))
-        self.book.sync = [{"Location": "OUT01", "LastSyncTime": FRESH_SYNC}, {"Location": "OUT02", "LastSyncTime": datetime(2026, 12, 1, 9, 59)}]
+        self.book.sync = [{"Location": "OUT01", "LastSyncTime": FRESH_SYNC}, {"Location": "OUT02", "LastSyncTime": datetime(2026, 12, 1, 7, 59)}]
         result = self.run_engine(apply=True)
         self.assertEqual(result["counts"]["would_close"], 1)
         self.assertIn("pos_sync_stale", result["alerts"])
         self.assertFalse(result["writes_allowed"])
         self.assertEqual(self.shopify.writes, [])
+        self.book.sync[1]["LastSyncTime"] = datetime(2026, 12, 1, 8, 1)  # 239 minutes: V-XT0 saw 138 on a shop day
+        self.assertNotIn("pos_sync_stale", self.run_engine()["alerts"])
         self.book.sync = self.book.sync[:1]  # an outlet with no sync row at all
         self.assertIn("pos_sync_stale", self.run_engine(apply=True)["alerts"])
         self.assertEqual(self.shopify.writes, [])
