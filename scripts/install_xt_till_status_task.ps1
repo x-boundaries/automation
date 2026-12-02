@@ -17,8 +17,8 @@ Behaviour:
 - MultipleInstancesPolicy IgnoreNew (the ledger lock refuses a second runner as well).
   ExecutionTimeLimit PT15M. RunLevel LeastPrivilege.
 - LogonType Password only: the tool reads its SQL password and alert secret from Windows
-  Credential Manager, its Shopify token from a DPAPI cache and its Shopify app values from
-  user-scope environment variables of the task account; an S4U task can read none of them.
+  Credential Manager and its Shopify app values from user-scope environment variables of the
+  task account; an S4U task can read neither.
 - -Disabled registers the task disabled (Enabled false).
 - Task Scheduler folder pinned to \XB\ (ordinal). The task name defaults to XB-XtTillStatus; the
   member tools' task names are refused. Refuses if a task with that name already exists (never
@@ -58,7 +58,7 @@ if ($DryRun -and $Register) {
     throw "Use -DryRun or -Register, not both."
 }
 if (-not [string]::Equals($LogonType, "Password", [StringComparison]::Ordinal)) {
-    throw "LogonType must be Password: an S4U (or any other) logon cannot read the Credential Manager entries or the DPAPI token cache the tool needs."
+    throw "LogonType must be Password: an S4U (or any other) logon cannot read the Credential Manager entries or the environment variables the tool needs."
 }
 if (-not ([string]::Equals($Mode, "observe", [StringComparison]::Ordinal) -or [string]::Equals($Mode, "apply", [StringComparison]::Ordinal))) {
     throw "Mode must be observe or apply."

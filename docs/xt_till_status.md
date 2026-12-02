@@ -62,14 +62,16 @@ One completed till receipt (not cancelled, total above zero) dated from the day 
 | --- | --- | --- |
 | `shopify_write_enabled` | `false` | The only S1 write switch. |
 | `ac2_write_enabled`, `create_enabled`, `tag_write_enabled` | `false` | Slice S2 switches; S1 refuses them on. |
-| `xt_member_type`, `shopify_customer_tag` | placeholders | The traveller type and its Shopify tag (owner input I1, to confirm with Chris). Used from S2; they live only in the config (a test checks no code text holds them). Never `MEMBER`/`GUEST`/`Default` or a member tag. |
+| `xt_member_type` | `TREKKERS` | The AutoCount member type for travellers (chosen by Chris, owner 1 Dec 2026). Used from S2. It lives only in the config (a test checks no code text holds it). Never `MEMBER`, `GUEST` or `Default`. |
+| `xt_member_type_max_length` | `10` | The length of the AutoCount `MemberType` code column: a longer type name is refused. Replace with V-XT0 item 1's maximum length. |
+| `shopify_customer_tag` | `trekkers-trip` | Proposed, waiting for the owner's OK: the Shopify customer tag of S2. Lower case and hyphenated like the member tags (`member-qualified`, `member-bday-month`), read as "has a live Trekkers trip code"; not starting with `member-`, so no member segment or tool reads it; not `X-Trekkers`, the discount tag on the codes. Never a member tag or a case or spacing variant of one. |
 | `outlets` | `OUT01`, `OUT02` | The till `Location` codes whose sync time must be fresh (V-XT0 item 5). |
 | `member_rates` | `[15]` | The rate texts that count (`15%`, `15.00%`). |
 | `sync_stale_minutes` | `120` | Older till sync: no Shopify write that run. |
 | `code_lookback_days` | `460` | Codes made earlier are not read (15 months). |
 | `sql` | read-only login | Server, database, login and Credential Manager target; `remark_column` `null` until V-XT0. |
 | `alert` | off | The stock exporter's alert block: https webhook, header name, one secret source. |
-| `shopify` | `XB_SHOPIFY_XT_TILL_*` | The app's client ID and secret from the task account's environment; token cached with DPAPI. |
+| `shopify` | `XB_SHOPIFY_XT_TILL_*` | The app's client ID and secret from the task account's environment. One fresh access token per run, in memory only (`token_cache` must stay off). |
 
 ## Commands
 

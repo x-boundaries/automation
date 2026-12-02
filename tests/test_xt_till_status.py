@@ -270,13 +270,28 @@ class ConfigTests(Base):
             self.assertEqual(self.code(lambda: xt.parse_config(missing)), "xt_config_keys_invalid")
         example = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
         placeholders = (example["xt_member_type"], example["shopify_customer_tag"])
-        for path in [ROOT / "directlocal" / "xb_xt_till_status.py", ROOT / "scripts" / "install_xt_till_status_task.ps1"]:
-            text = path.read_text(encoding="utf-8")
-            for name in placeholders:
-                self.assertNotIn(name.casefold(), text.casefold(), (path.name, name))
-        for text in xt.all_query_texts("Remark").values():
-            for name in placeholders:
-                self.assertNotIn(name.casefold(), text.casefold())
+        self.assertEqual(placeholders, ("TREKKERS", "trekkers-trip"))  # owner input I1 (1 Dec 2026); the tag is a proposal
+        # A whole-name match: the code's own "X-Trekkers" discount tag is not the type name.
+        patterns = [re.compile(r"(?<![A-Za-z0-9-])%s(?![A-Za-z0-9-])" % re.escape(name), re.IGNORECASE) for name in placeholders]
+        texts = {path.name: path.read_text(encoding="utf-8")
+                 for path in (ROOT / "directlocal" / "xb_xt_till_status.py", ROOT / "scripts" / "install_xt_till_status_task.ps1")}
+        texts.update(xt.all_query_texts("Remark"))
+        for where, text in texts.items():
+            for pattern in patterns:
+                self.assertIsNone(pattern.search(text), (where, pattern.pattern))
+
+    def test_type_name_no_longer_than_the_membertype_column(self):
+        self.assertEqual(self.code(lambda: self.cfg(xt_member_type="TREKKERS", xt_member_type_max_length=7)), "xt_config_xt_member_type_too_long")
+        self.assertEqual(self.cfg(xt_member_type="TREKKERS", xt_member_type_max_length=8).xt_member_type, "TREKKERS")
+        for bad in (0, 21, True, "10", None):
+            self.assertEqual(self.code(lambda: self.cfg(xt_member_type_max_length=bad)), "xt_config_xt_member_type_max_length_invalid", bad)
+
+    def test_no_token_cache_on_disk(self):
+        shopify = dict(raw_config(self.root, self.sync_root, self.core_root)["shopify"], token_cache="dpapi_current_user")
+        self.assertEqual(self.code(lambda: self.cfg(shopify=shopify)), "xt_config_shopify_token_cache_not_used")
+        source = (ROOT / "directlocal" / "xb_xt_till_status.py").read_text(encoding="utf-8")
+        for word in ("TokenCache", "self.cache", "DpapiProtector", "cache_path"):
+            self.assertNotIn(word, source)
 
     def test_sql_block(self):
         base = raw_config(self.root, self.sync_root, self.core_root)["sql"]

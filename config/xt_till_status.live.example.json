@@ -12,8 +12,7 @@
       "method": "client_credentials",
       "client_id_env": "XB_SHOPIFY_XT_TILL_CLIENT_ID",
       "client_secret_env": "XB_SHOPIFY_XT_TILL_CLIENT_SECRET"
-    },
-    "token_cache": "dpapi_current_user"
+    }
   },
   "sql": {
     "server": "EXAMPLE-SQL-HOST\\EXAMPLE",
@@ -38,8 +37,9 @@
     "OUT01",
     "OUT02"
   ],
-  "xt_member_type": "XTREK",
-  "shopify_customer_tag": "xtrek-trip",
+  "xt_member_type": "TREKKERS",
+  "xt_member_type_max_length": 10,
+  "shopify_customer_tag": "trekkers-trip",
   "shopify_write_enabled": false,
   "ac2_write_enabled": false,
   "create_enabled": false,

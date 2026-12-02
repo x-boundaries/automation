@@ -96,7 +96,6 @@ LOCK_FILE = "xt_till_status.lock"
 ALERT_STATE_FILE = "alert_state.json"
 STOP_FILE = "STOP"
 SCHEMA_VERSION = 1
-TOKEN_CACHE_FILE = "xt_token_cache.bin"
 SGT = sync.SGT
 
 USES_PER_CODE = 3
@@ -132,7 +131,7 @@ OTHER_TOOL_SCHEMAS = (sync.CONFIG_SCHEMA, tags.CONFIG_SCHEMA, tags.MEMBER_CORE_C
 # --------------------------------------------------------------------------
 
 _CONFIG_REQUIRED = {"schema", "state_root", "autocount_book", "shopify", "member_sync_state_root", "member_core_state_root", "sql",
-                    "outlets", "xt_member_type", "shopify_customer_tag"}
+                    "outlets", "xt_member_type", "xt_member_type_max_length", "shopify_customer_tag"}
 _CONFIG_DEFAULTS: dict[str, Any] = {
     # Observe is the default: no Shopify mutation is reachable while this is false.
     "shopify_write_enabled": False,
@@ -255,12 +254,17 @@ def _parse_sql(value: Any) -> dict[str, Any]:
     return sql
 
 
-def check_type_name(value: Any) -> str:
+def check_type_name(value: Any, max_length: Any) -> str:
     """The traveller member type (a setting, owner decision D3): a short
-    AutoCount code that is not MEMBER, GUEST or Default in any case."""
+    AutoCount code that is not MEMBER, GUEST or Default in any case, and no
+    longer than the book's MemberType code column (``max_length``, set from
+    the VM read-only check V-XT0)."""
 
+    _require_int(max_length, "xt_config_xt_member_type_max_length_invalid", 1, 20)
     if not isinstance(value, str) or not TYPE_NAME_RE.fullmatch(value) or value.strip().casefold() in RESERVED_TYPES:
         raise dl.DirectLocalError("xt_config_xt_member_type_invalid")
+    if len(value) > max_length:
+        raise dl.DirectLocalError("xt_config_xt_member_type_too_long")
     return value
 
 
@@ -296,6 +300,8 @@ def parse_config(value: Any) -> XtConfig:
         shopify = sync._parse_shopify(merged["shopify"], numbers["http_timeout_seconds"])
     except dl.DirectLocalError as exc:
         raise dl.DirectLocalError(exc.code.replace("sync_config_", "xt_config_", 1)) from None
+    if shopify.token_cache != "none":  # one fresh token per run; nothing is cached on disk
+        raise dl.DirectLocalError("xt_config_shopify_token_cache_not_used")
     if not isinstance(merged["shopify_write_enabled"], bool):
         raise dl.DirectLocalError("xt_config_shopify_write_enabled_invalid")
     for key in S2_SWITCHES:
@@ -321,7 +327,7 @@ def parse_config(value: Any) -> XtConfig:
     return XtConfig(
         state_root=merged["state_root"], autocount_book=book, shopify=shopify, member_sync_state_root=merged["member_sync_state_root"],
         member_core_state_root=merged["member_core_state_root"], sql=_parse_sql(merged["sql"]), outlets=tuple(outlets),
-        xt_member_type=check_type_name(merged["xt_member_type"]), shopify_customer_tag=check_tag_name(merged["shopify_customer_tag"]),
+        xt_member_type=check_type_name(merged["xt_member_type"], merged["xt_member_type_max_length"]), shopify_customer_tag=check_tag_name(merged["shopify_customer_tag"]),
         shopify_write_enabled=merged["shopify_write_enabled"], member_rates=tuple(Decimal(str(r)) for r in rates), alert=alert, **numbers,
     )
 
@@ -812,48 +818,9 @@ class XtShopifyClient(direct.ShopifyDirectClient):
         return DONE, None
 
 
-class XtTokenCache(direct.TokenCache):
-    """The #155 DPAPI token cache, checking this app's scope sets."""
-
-    def load(self, now: datetime) -> tuple[str, datetime] | None:
-        try:
-            if not self.path.exists():
-                return None
-            raw = self.path.read_bytes()
-        except OSError:
-            self.note = "token_cache_unreadable"
-            return None
-        try:
-            if len(raw) > direct.TOKEN_CACHE_MAX_BYTES:
-                raise direct.ShopifyDirectError("token_cache_unreadable")
-            value = json.loads(self.protector.unprotect(raw, self._entropy).decode("utf-8"))
-            if not isinstance(value, dict) or set(value) != {"schema", "shop_domain", "expires_at", "scope", "access_token"}:
-                raise direct.ShopifyDirectError("token_cache_unreadable")
-            if value["schema"] != direct.TOKEN_CACHE_SCHEMA or value["shop_domain"] != self.shop_domain:
-                raise direct.ShopifyDirectError("token_cache_unreadable")
-            expires_at = dl.parse_created_at(value["expires_at"])
-            token = direct._secret(value["access_token"], "token_cache_unreadable")
-            if direct._scopes(value["scope"]) not in SCOPE_SETS or expires_at is None:
-                raise direct.ShopifyDirectError("token_cache_unreadable")
-        except (direct.ShopifyDirectError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-            self.note = "token_cache_unreadable"
-            self.clear()
-            return None
-        if now >= expires_at - timedelta(seconds=direct.TOKEN_REFRESH_MARGIN_SECONDS):
-            self.note = "token_cache_expired"
-            self.clear()
-            return None
-        return token, expires_at
-
-
 class XtTokenProvider(direct.ClientCredentialsTokenProvider):
-    """The #155 client-credentials grant, for this app's scope sets."""
-
-    def __init__(self, shop_domain: str, client_id: Any, client_secret: Any, **kwargs: Any):
-        protector = kwargs.pop("cache_protector", None)
-        path = kwargs.pop("cache_path", None)
-        super().__init__(shop_domain, client_id, client_secret, **kwargs)
-        self.cache = None if protector is None else XtTokenCache(path, protector, shop_domain=shop_domain, client_id=self._client_id)
+    """The #155 client-credentials grant, for this app's scope sets. No
+    token cache: one fresh token per hourly run, kept in memory only."""
 
     def __repr__(self) -> str:
         return "XtTokenProvider()"
@@ -863,11 +830,6 @@ class XtTokenProvider(direct.ClientCredentialsTokenProvider):
         if self._token is not None and self._expires_at is not None and now < self._expires_at - timedelta(seconds=direct.TOKEN_REFRESH_MARGIN_SECONDS):
             return self._token
         self._token = self._expires_at = None
-        cached = self.cache.load(now) if self.cache is not None else None
-        if cached is not None:
-            self._token, self._expires_at = cached
-            self.cache_hits += 1
-            return self._token
         import urllib.parse
 
         body = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": self._client_id, "client_secret": self._client_secret}).encode("ascii")
@@ -892,22 +854,15 @@ class XtTokenProvider(direct.ClientCredentialsTokenProvider):
         if scopes not in SCOPE_SETS:
             raise direct.ShopifyDirectError("shopify_token_scope_not_expected")
         self._token, self._expires_at = token, now + timedelta(seconds=expires_in)
-        if self.cache is not None:
-            self.cache.save(token, self._expires_at, scopes)
         return token
 
 
-def token_provider(connection: sync.ShopifyConnection, environ: Mapping[str, str], transport: Any, clock: Callable[[], datetime], *,
-                   root: Path, protector: Any = None) -> Any:
+def token_provider(connection: sync.ShopifyConnection, environ: Mapping[str, str], transport: Any, clock: Callable[[], datetime]) -> Any:
     if connection.auth_method == "admin_api_access_token":
         return direct.StaticTokenProvider(environ.get(connection.auth_env["token_env"]))
-    cache_protector = None
-    if connection.token_cache == "dpapi_current_user":
-        cache_protector = protector if protector is not None else direct.DpapiProtector()
     return XtTokenProvider(
         connection.shop_domain, environ.get(connection.auth_env["client_id_env"]), environ.get(connection.auth_env["client_secret_env"]),
-        transport=transport, clock=clock, timeout=connection.http_timeout_seconds, cache_protector=cache_protector,
-        cache_path=root / TOKEN_CACHE_FILE,
+        transport=transport, clock=clock, timeout=connection.http_timeout_seconds,
     )
 
 
@@ -1756,7 +1711,7 @@ def build_real_engine(config: XtConfig, ledger: XtLedger, *, environ: Mapping[st
     transport = direct.UrllibTransport()
     shopify = XtShopifyClient(
         mutations_enabled=apply and config.shopify_write_enabled, shop_domain=config.shopify.shop_domain,
-        api_version=config.shopify.api_version, token_provider=token_provider(config.shopify, environ, transport, dl.utc_now, root=ledger.root),
+        api_version=config.shopify.api_version, token_provider=token_provider(config.shopify, environ, transport, dl.utc_now),
         transport=transport, timeout=config.http_timeout_seconds,
     )
     source = SqlSource(config)
