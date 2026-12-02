@@ -642,7 +642,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Turns the failure of any step into one fixed TC-NOTICE alert for the shared XB Ops Alert Email.\n// Only a known code at the start of the error (TC_...:) is read. The error text itself, which can hold\n// email or Drive details, never reaches the email. Anything without a known code is \"step_failed\".\nconst CODES = {\n  TC_SETTINGS: ['settings', 'the Intake Settings node is not filled in correctly (a REPLACE_WITH_ value is left, or a value is not valid).'],\n  TC_GMAIL_READ_FAILED: ['gmail_read_failed', 'Gmail did not return the email.'],\n  TC_ATTACHMENT_READ_FAILED: ['attachment_read_failed', 'Gmail did not return the notice PDF attachment.'],\n  TC_DRIVE_SEARCH_FAILED: ['drive_search_failed', 'the Google Drive duplicate check failed or was incomplete.'],\n  TC_DRIVE_UPLOAD_FAILED: ['drive_upload_failed', 'Google Drive did not accept the upload, or the stored file could not be read back.'],\n  TC_DRIVE_READBACK_MISMATCH: ['drive_readback_mismatch', 'the file stored in Google Drive does not match what was sent (name, folder, size, checksum, description or properties).'],\n};\nconst STEP_FAILED = ['step_failed', 'a step stopped on an unexpected error.'];\nfunction errorText(error) {\n  if (typeof error === 'string') return error;\n  if (error && typeof error === 'object' && typeof error.message === 'string') return error.message;\n  return '';\n}\nlet found = null;\nfor (const item of $input.all()) {\n  const match = errorText(item.json && item.json.error).match(/\\b(TC_[A-Z_]+):/);\n  if (match && Object.prototype.hasOwnProperty.call(CODES, match[1])) {\n    found = CODES[match[1]];\n    break;\n  }\n}\nconst [code, what] = found || STEP_FAILED;\nconst key = 'run_failed:' + code;\nreturn [{\n  json: {\n    alert: {\n      severity: 'ERROR',\n      key,\n      short: key,\n      lines: [\n        'Town Council notice intake stopped: ' + what,\n        'Nothing more was filed in this run; any other Town Council email in the same check was not processed either.',\n        'What to do: open the failed execution in n8n (failed runs are kept), fix the cause, then file that',\n        \"month's notice by hand as described in docs/town_council_notice_intake.md (Recovery).\",\n      ],\n    },\n  },\n}];\n"
+        "jsCode": "\n// Turns the failure of any step into one fixed TC-NOTICE alert for the shared XB Ops Alert Email.\n// Only a known code at the start of the error (TC_...:) is read. The error text itself, which can hold\n// email or Drive details, never reaches the email. Anything without a known code is \"step_failed\".\nconst CODES = {\n  TC_SETTINGS: ['settings', 'the Intake Settings node is not filled in correctly (a REPLACE_WITH_ value is left, or a value is not valid).'],\n  TC_GMAIL_READ_FAILED: ['gmail_read_failed', 'Gmail did not return the email.'],\n  TC_ATTACHMENT_READ_FAILED: ['attachment_read_failed', 'Gmail did not return the notice PDF attachment.'],\n  TC_DRIVE_SEARCH_FAILED: ['drive_search_failed', 'the Google Drive duplicate check failed or was incomplete.'],\n  TC_DRIVE_UPLOAD_FAILED: ['drive_upload_failed', 'Google Drive did not accept the upload, or the stored file could not be read back.'],\n  TC_DRIVE_READBACK_MISMATCH: ['drive_readback_mismatch', 'the file stored in Google Drive does not match what was sent (name, folder, size, checksum, description or properties).'],\n  TC_MONTHLY_CHECK_FAILED: ['monthly_check_failed', 'the monthly check could not search Google Drive for this month\\'s notice.'],\n  TC_NO_NOTICE_THIS_MONTH: ['no_notice_this_month', ''],\n};\n// The monthly check's own lines: it reads no email, so the run-stopped lines below do not fit it.\nconst MONTHLY_LINES = {\n  no_notice_this_month: [\n    'Town Council notice check (18th of the month): no Town Council notice was filed and no review note was written this month.',\n    'Likely causes: the intake mailbox Gmail credential stopped working (a failed Gmail poll is only logged on the n8n server),',\n    'the info@ forward stopped, the Town Council changed its subject or sender, or the notice is simply late this month.',\n    'What to do: follow docs/town_council_notice_intake.md (Missing notice), then file the notice by hand.',\n  ],\n  monthly_check_failed: [\n    'Town Council notice check (18th of the month) stopped: the monthly check could not search Google Drive for this month\\'s notice.',\n    'Nothing was filed or changed by this check.',\n    'What to do: open the failed execution in n8n (failed runs are kept), fix the Drive credential, then check the',\n    \"Town Council folder for this month's notice by hand as described in docs/town_council_notice_intake.md (Missing notice).\",\n  ],\n};\nconst STEP_FAILED = ['step_failed', 'a step stopped on an unexpected error.'];\nfunction errorText(error) {\n  if (typeof error === 'string') return error;\n  if (error && typeof error === 'object' && typeof error.message === 'string') return error.message;\n  return '';\n}\nlet found = null;\nfor (const item of $input.all()) {\n  const match = errorText(item.json && item.json.error).match(/\\b(TC_[A-Z_]+):/);\n  if (match && Object.prototype.hasOwnProperty.call(CODES, match[1])) {\n    found = CODES[match[1]];\n    break;\n  }\n}\nconst [code, what] = found || STEP_FAILED;\nconst key = code === 'no_notice_this_month' ? code : 'run_failed:' + code;\nreturn [{\n  json: {\n    alert: {\n      severity: 'ERROR',\n      key,\n      short: key,\n      lines: MONTHLY_LINES[code] || [\n        'Town Council notice intake stopped: ' + what,\n        'Nothing more was filed in this run; any other Town Council email in the same check was not processed either.',\n        'What to do: open the failed execution in n8n (failed runs are kept), fix the cause, then file that',\n        \"month's notice by hand as described in docs/town_council_notice_intake.md (Recovery).\",\n      ],\n    },\n  },\n}];\n"
       }
     },
     {
@@ -744,7 +744,7 @@
       ],
       "parameters": {
         "errorType": "errorMessage",
-        "errorMessage": "Town Council notice intake stopped after an error email (system TC-NOTICE). Any other email in this check was not processed."
+        "errorMessage": "Town Council notice intake stopped after an error email (system TC-NOTICE). Any other email in the same check was not processed; the red node names the cause."
       }
     },
     {
@@ -757,7 +757,7 @@
         -420
       ],
       "parameters": {
-        "content": "# Town Council notices: email to Google Drive\n\n- Checks the intake mailbox every minute for the Town Council's monthly S&CC e-notice (subject \"Monthly E Notice from Tanjong Pagar Town Council\" with an attached file), one email at a time.\n- Files the attached PDF exactly as received: it stays password-protected; no password is stored or used.\n- Files only from a proven sender: the Town Council address below with a Gmail DMARC pass, or a listed internal forwarder with a DMARC pass for its own domain.\n- The month comes from \"Tax Invoice for the month of <Mon YYYY>\" in the email; if missing, from the email date, and the file name says so.\n- Name: `NOV 2026 - Town Council - S&CC Tax Invoice - <file name>.pdf`. A different PDF for a month already filed is filed again with ` (2)`.\n- Anything unproven (unknown or unproven sender, several attachments, not a PDF, under 1 KB or over 5 MB) gets a short \"Needs review\" note in the review folder instead. Mail without an attached file (the separate password email) is ignored.\n- Drive file properties are the duplicate record: the same PDF is never filed twice. Emails are never labelled, moved or deleted; Drive files are never changed or deleted.\n\n## Required manual configuration:\n\n- **Intake Settings**\n  - `tc_sender`: the Town Council's sending address, one address (`REPLACE_WITH_TC_SENDER`).\n  - `forwarder_addresses`: internal addresses allowed to forward a notice, separated by `;` (`REPLACE_WITH_FORWARDER_ADDRESSES`; left as is, forwards go to review).\n  - `notice_folder_id`: Drive folder for filed notices (`REPLACE_WITH_TC_FOLDER_ID`).\n  - `review_folder_id`: a different Drive folder for review notes (`REPLACE_WITH_TC_REVIEW_FOLDER_ID`).\n- **Send Failure Alert**\n  - `Workflow`: the id of XB Ops Alert Email (`REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`).\n",
+        "content": "# Town Council notices: email to Google Drive\n\n- Checks the intake mailbox every minute for the Town Council's monthly S&CC e-notice (subject \"Monthly E Notice from Tanjong Pagar Town Council\" with an attached file), one email at a time.\n- Files the attached PDF exactly as received: it stays password-protected; no password is stored or used.\n- Files only from a proven sender: the Town Council address below with a Gmail DMARC pass, or a listed internal forwarder with a DMARC pass for its own domain.\n- The month comes from \"Tax Invoice for the month of <Mon YYYY>\" in the email; if missing, from the email date, and the file name says so.\n- Name: `NOV 2026 - Town Council - S&CC Tax Invoice - <file name>.pdf`. A different PDF for a month already filed is filed again with ` (2)`.\n- Anything unproven (unknown or unproven sender, several attachments, not a PDF, under 1 KB or over 5 MB) gets a short \"Needs review\" note in the review folder instead. Mail without an attached file (the separate password email) is ignored.\n- Drive file properties are the duplicate record: the same PDF is never filed twice. Emails are never labelled, moved or deleted; Drive files are never changed or deleted.\n- On the 18th of each month (09:00 SGT) a separate check looks in Drive for this month's notice or review note and sends one TC-NOTICE alert when there is none.\n\n## Required manual configuration:\n\n- **Intake Settings**\n  - `tc_sender`: the Town Council's sending address, one address (`REPLACE_WITH_TC_SENDER`).\n  - `forwarder_addresses`: internal addresses allowed to forward a notice, separated by `;` (`REPLACE_WITH_FORWARDER_ADDRESSES`; left as is, forwards go to review).\n  - `notice_folder_id`: Drive folder for filed notices (`REPLACE_WITH_TC_FOLDER_ID`).\n  - `review_folder_id`: a different Drive folder for review notes (`REPLACE_WITH_TC_REVIEW_FOLDER_ID`).\n- **Send Failure Alert**\n  - `Workflow`: the id of XB Ops Alert Email (`REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`).\n- **Look For This Month's Notice In Drive**\n  - the same Google Drive credential as the other Drive nodes.\n",
         "height": 620,
         "width": 980
       }
@@ -790,6 +790,142 @@
         "content": "# Failures stop the run\n\n- A Gmail or Drive step that fails after its retries, a wrong setting, or a read-back mismatch stops the run.\n- One alert goes to the operations inbox through XB Ops Alert Email (system TC-NOTICE, severity ERROR, fixed lines only); the run then ends as failed and is kept for repair.\n- Recovery: fix the cause, then file that month's notice by hand (runbook docs/town_council_notice_intake.md).\n",
         "height": 260,
         "width": 720
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000037",
+      "name": "Every Month On The 18th",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        1100
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "months",
+              "monthsInterval": 1,
+              "triggerAtDayOfMonth": 18,
+              "triggerAtHour": 9,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000038",
+      "name": "Plan Monthly Notice Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        1100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Monthly notice check, step 1 (runs on the 18th, 09:00 SGT). n8n's Gmail Trigger only logs a failed poll on the\n// server (no failed run, no alert), so a broken Gmail credential, a stopped info@ forward or a changed Town Council\n// subject would otherwise go unnoticed. This plans one Drive search for any notice or review note this intake has\n// stored since the 1st of the current month (Singapore time).\nconst SGT_MS = 8 * 60 * 60 * 1000; // Singapore has no daylight saving time.\nconst sgt = new Date(Date.now() + SGT_MS);\nconst startMs = Date.UTC(sgt.getUTCFullYear(), sgt.getUTCMonth(), 1) - SGT_MS;\nconst since = new Date(startMs).toISOString().slice(0, 19); // UTC, the Drive query's default zone\nconst month = sgt.toISOString().slice(0, 7);\nconst query = \"(properties has { key='tcStatus' and value='FILED' } or properties has { key='tcStatus' and value='REVIEW' })\"\n  + \" and createdTime >= '\" + since + \"' and trashed = false\";\nreturn [{ json: { month, since, query } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000039",
+      "name": "Look For This Month's Notice In Drive",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        1100
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $json.query }}"
+            },
+            {
+              "name": "corpora",
+              "value": "user"
+            },
+            {
+              "name": "spaces",
+              "value": "drive"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "false"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "false"
+            },
+            {
+              "name": "pageSize",
+              "value": "10"
+            },
+            {
+              "name": "fields",
+              "value": "incompleteSearch,files(id,createdTime,properties,trashed)"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000040",
+      "name": "Check Monthly Notice Search",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        1100
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\n// Monthly notice check, step 2: Drive's answer. One stored notice or review note this month is enough; none\n// stops the run with TC_NO_NOTICE_THIS_MONTH, so one TC-NOTICE alert goes out. A failed search stops it too.\nconst plan = $('Plan Monthly Notice Check').first().json;\nconst answer = $input.first().json;\nconst body = answer && answer.body;\nif (!answer || answer.error || answer.statusCode !== 200 || !body || typeof body !== 'object'\n    || !Array.isArray(body.files) || body.incompleteSearch === true) {\n  throw new Error('TC_MONTHLY_CHECK_FAILED: the monthly check could not search Google Drive (status '\n    + String(answer && answer.statusCode) + '). Check the Drive credential on the node that searches this month.');\n}\nconst sinceMs = Date.parse(plan.since + 'Z');\nconst stored = body.files.filter((file) => file && file.trashed !== true\n  && file.properties && ['FILED', 'REVIEW'].includes(file.properties.tcStatus)\n  && Number.isFinite(Date.parse(file.createdTime)) && Date.parse(file.createdTime) >= sinceMs);\nif (stored.length === 0) {\n  throw new Error('TC_NO_NOTICE_THIS_MONTH: no Town Council notice was filed and no review note was written since '\n    + plan.since + ' UTC (month ' + plan.month + '). Check the intake mailbox and the Gmail credential.');\n}\nreturn [{ json: { month: plan.month, found: stored.length } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000041",
+      "name": "Monthly Check",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        1260
+      ],
+      "parameters": {
+        "content": "# Monthly check: did this month's notice arrive?\n\n- Runs on the 18th at 09:00 SGT (the notice normally arrives around the 10th). n8n's Gmail Trigger only logs a failed poll on the server, so a broken Gmail credential would otherwise stay silent.\n- Searches Drive for any notice or review note this intake stored since the 1st (Singapore time). None: TC_NO_NOTICE_THIS_MONTH, one TC-NOTICE alert, run ends as failed. A failed search: TC_MONTHLY_CHECK_FAILED.\n- Reads no email and stores nothing.\n",
+        "height": 240,
+        "width": 900
       }
     }
   ],
@@ -1156,6 +1292,65 @@
         [
           {
             "node": "Send Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every Month On The 18th": {
+      "main": [
+        [
+          {
+            "node": "Plan Monthly Notice Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Monthly Notice Check": {
+      "main": [
+        [
+          {
+            "node": "Look For This Month's Notice In Drive",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Look For This Month's Notice In Drive": {
+      "main": [
+        [
+          {
+            "node": "Check Monthly Notice Search",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check Monthly Notice Search",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Monthly Notice Search": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Build Failure Alert",
             "type": "main",
             "index": 0
           }

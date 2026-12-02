@@ -29,6 +29,7 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.gmailTrigger", "n8n-nodes-base.set", "n8n-nodes-base.splitInBatches", "n8n-nodes-base.noOp",
     "n8n-nodes-base.httpRequest", "n8n-nodes-base.code", "n8n-nodes-base.if", "n8n-nodes-base.crypto",
     "n8n-nodes-base.executeWorkflow", "n8n-nodes-base.stopAndError", "n8n-nodes-base.stickyNote",
+    "n8n-nodes-base.scheduleTrigger",
 }
 LOOP = "One Email At A Time"
 CLASSIFY = "Read And Classify Notice Email"
@@ -43,7 +44,15 @@ VERIFY = "Verify Stored File"
 FAILURE = "Build Failure Alert"
 SEND = "Send Failure Alert"
 STOP = "End Run As Failed"
-CODE_NODES = (CLASSIFY, TURN, CHECK, DECIDE, PREPARE, ATTACH, VERIFY)
+MONTHLY = "Every Month On The 18th"
+PLAN = "Plan Monthly Notice Check"
+MONTH_SEARCH = "Look For This Month's Notice In Drive"
+MONTH_CHECK = "Check Monthly Notice Search"
+CODE_NODES = (CLASSIFY, TURN, CHECK, DECIDE, PREPARE, ATTACH, VERIFY, PLAN, MONTH_CHECK)
+# 18 Dec 2026 09:00 SGT, when the monthly check runs.
+CHECK_DAY_MS = 1797555600000
+MONTH_QUERY = ("(properties has { key='tcStatus' and value='FILED' } or properties has { key='tcStatus' and "
+               "value='REVIEW' }) and createdTime >= '2026-11-30T16:00:00' and trashed = false")
 
 TC_SENDER = "notices@towncouncil.example.com"
 FORWARDER = "frontdesk@example.com"
@@ -91,6 +100,8 @@ const load = (path) => (workflows[path] = workflows[path] || JSON.parse(fs.readF
       return { first: () => refs[name] };
     };
     const input = testCase.input || [];
+    const realNow = Date.now;
+    if (testCase.now_ms) Date.now = () => testCase.now_ms;
     try {
       let output;
       if (testCase.expression) {
@@ -106,6 +117,8 @@ const load = (path) => (workflows[path] = workflows[path] || JSON.parse(fs.readF
       results.push({ ok: true, output });
     } catch (error) {
       results.push({ ok: false, error: String(error && error.message || error) });
+    } finally {
+      Date.now = realNow;
     }
   }
   process.stdout.write(JSON.stringify(results));
@@ -129,8 +142,12 @@ def run_cases(cases: list[dict]) -> list[dict]:
     return json.loads(completed.stdout)
 
 
-def run_one(node: str, input_items: list[dict], refs: dict | None = None, workflow: Path = WORKFLOW) -> dict:
-    return run_cases([{"workflow": str(workflow), "node": node, "input": input_items, "refs": refs or {}}])[0]
+def run_one(node: str, input_items: list[dict], refs: dict | None = None, workflow: Path = WORKFLOW,
+            now_ms: int | None = None) -> dict:
+    case = {"workflow": str(workflow), "node": node, "input": input_items, "refs": refs or {}}
+    if now_ms is not None:
+        case["now_ms"] = now_ms
+    return run_cases([case])[0]
 
 
 def run_ok(node: str, input_items: list[dict], refs: dict | None = None) -> dict:
@@ -350,7 +367,7 @@ class StaticContractTests(unittest.TestCase):
     def test_http_nodes_are_bounded_and_my_drive_only(self) -> None:
         http = {name: node for name, node in self.nodes.items() if node["type"] == "n8n-nodes-base.httpRequest"}
         self.assertEqual({"Fetch Full Email", "Fetch Notice Attachment", SEARCH, "Start Drive Upload",
-                          "Upload File Bytes", "Read Back Stored File"}, set(http))
+                          "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH}, set(http))
         for name, node in http.items():
             params = node["parameters"]
             self.assertIs(False, params["options"]["redirect"]["redirect"]["followRedirects"], name)
@@ -366,7 +383,7 @@ class StaticContractTests(unittest.TestCase):
                           if node["parameters"]["method"] != "GET"})
         for name in ("Fetch Full Email", "Fetch Notice Attachment"):
             self.assertEqual("gmailOAuth2", http[name]["parameters"]["nodeCredentialType"], name)
-        for name in (SEARCH, "Start Drive Upload", "Upload File Bytes", "Read Back Stored File"):
+        for name in (SEARCH, "Start Drive Upload", "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH):
             self.assertEqual("googleDriveOAuth2Api", http[name]["parameters"]["nodeCredentialType"], name)
         for name in ("Start Drive Upload", "Upload File Bytes"):
             self.assertIs(False, http[name]["retryOnFail"], name)
@@ -421,7 +438,8 @@ class StaticContractTests(unittest.TestCase):
     def test_http_failures_reach_a_checker_that_stops_the_run(self) -> None:
         # Both outputs of each HTTP node go to the node that checks its answer; that node throws a coded error.
         checkers = {"Fetch Full Email": CLASSIFY, "Fetch Notice Attachment": TURN, SEARCH: DECIDE,
-                    "Start Drive Upload": ATTACH, "Upload File Bytes": VERIFY, "Read Back Stored File": VERIFY}
+                    "Start Drive Upload": ATTACH, "Upload File Bytes": VERIFY, "Read Back Stored File": VERIFY,
+                    MONTH_SEARCH: MONTH_CHECK}
         for http, checker in checkers.items():
             with self.subTest(http):
                 self.assertEqual([checker], self.target(http, 1))
@@ -429,6 +447,7 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual([TURN], self.target("Fetch Notice Attachment", 0))
         self.assertEqual([DECIDE], self.target(SEARCH, 0))
         self.assertEqual([ATTACH], self.target("Start Drive Upload", 0))
+        self.assertEqual([MONTH_CHECK], self.target(MONTH_SEARCH, 0))
 
     def test_every_failure_ends_in_one_alert_and_a_failed_run(self) -> None:
         for name in CODE_NODES + ("Fingerprint PDF",):
@@ -456,6 +475,28 @@ class StaticContractTests(unittest.TestCase):
             self.assertIn(key, note)
         self.assertIn("password", note.lower())
         self.assertIn("TC-NOTICE", self.nodes["Failures"]["parameters"]["content"])
+        self.assertIn("TC_NO_NOTICE_THIS_MONTH", self.nodes["Monthly Check"]["parameters"]["content"])
+        self.assertIn("18th", note)
+
+    def test_monthly_check_is_scheduled_and_wired_apart_from_the_mail_path(self) -> None:
+        trigger = self.nodes[MONTHLY]
+        self.assertEqual(("n8n-nodes-base.scheduleTrigger", 1.2), (trigger["type"], trigger["typeVersion"]))
+        self.assertEqual([{"field": "months", "monthsInterval": 1, "triggerAtDayOfMonth": 18, "triggerAtHour": 9,
+                           "triggerAtMinute": 0}], trigger["parameters"]["rule"]["interval"])
+        self.assertEqual([PLAN], self.target(MONTHLY))
+        self.assertEqual([MONTH_SEARCH], self.target(PLAN))
+        self.assertEqual([MONTH_CHECK], self.target(MONTH_SEARCH, 1))
+        # A notice found ends the run quietly; nothing on the monthly path files, reads mail or uploads.
+        self.assertEqual(set(), downstream(self.workflow, MONTH_CHECK, 0))
+        self.assertEqual({PLAN, MONTH_SEARCH, MONTH_CHECK, FAILURE, SEND, STOP}, downstream(self.workflow, MONTHLY))
+        search = self.nodes[MONTH_SEARCH]
+        params = {item["name"]: item["value"] for item in search["parameters"]["queryParameters"]["parameters"]}
+        self.assertEqual({"q": "={{ $json.query }}", "corpora": "user", "spaces": "drive", "supportsAllDrives": "false",
+                          "includeItemsFromAllDrives": "false", "pageSize": "10",
+                          "fields": "incompleteSearch,files(id,createdTime,properties,trashed)"}, params)
+        self.assertEqual(("GET", "https://www.googleapis.com/drive/v3/files"),
+                         (search["parameters"]["method"], search["parameters"]["url"]))
+        self.assertEqual((True, 3, 5000), (search["retryOnFail"], search["maxTries"], search["waitBetweenTries"]))
 
 
 class ClassifyTests(unittest.TestCase):
@@ -821,6 +862,57 @@ class StoreTests(unittest.TestCase):
                 self.assertIn("TC_DRIVE_UPLOAD_FAILED:", result["error"])
 
 
+def month_file(status: str = "FILED", created: str = "2026-12-10T04:16:30.000Z", trashed: bool = False) -> dict:
+    properties = {"tcNoticeKey": "k", "tcGmailId": GMAIL_ID}
+    if status:
+        properties["tcStatus"] = status
+    return {"id": "FILE1", "createdTime": created, "trashed": trashed, "properties": properties}
+
+
+class MonthlyCheckTests(unittest.TestCase):
+    def plan(self, now_ms: int = CHECK_DAY_MS) -> dict:
+        result = run_one(PLAN, [{"json": {}}], now_ms=now_ms)
+        assert result["ok"], result
+        return result["output"][0]["json"]
+
+    def check(self, search: dict) -> dict:
+        return run_one(MONTH_CHECK, [search], {PLAN: {"json": self.plan()}})
+
+    def test_plan_searches_since_the_first_of_the_singapore_month(self) -> None:
+        self.assertEqual({"month": "2026-12", "since": "2026-11-30T16:00:00", "query": MONTH_QUERY}, self.plan())
+        # 1 Jan 2027 00:30 SGT is still 31 Dec in UTC: the Singapore month counts.
+        self.assertEqual(("2027-01", "2026-12-31T16:00:00"),
+                         tuple(self.plan(1798734600000)[key] for key in ("month", "since")))
+        self.assertEqual(MONTH_QUERY, expression(MONTH_SEARCH, "queryParameters.parameters.0.value", self.plan()))
+
+    def test_a_filed_notice_or_review_note_this_month_passes_quietly(self) -> None:
+        for status in ("FILED", "REVIEW"):
+            with self.subTest(status):
+                result = self.check(drive_search([month_file(status)]))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual({"month": "2026-12", "found": 1}, result["output"][0]["json"])
+
+    def test_no_notice_this_month_stops_the_run_with_its_own_code(self) -> None:
+        for label, files in {"nothing": [], "no status": [month_file(status="")], "other status": [month_file("OTHER")],
+                             "trashed": [month_file(trashed=True)],
+                             "last month": [month_file(created="2026-11-10T04:16:30.000Z")],
+                             "no date": [month_file(created="")]}.items():
+            with self.subTest(label):
+                result = self.check(drive_search(files))
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["error"].startswith("TC_NO_NOTICE_THIS_MONTH:"), result["error"])
+                self.assertIn("2026-12", result["error"])
+
+    def test_monthly_search_problems_stop_the_run(self) -> None:
+        for search in (drive_search([], status=403), drive_search([month_file()], incomplete=True),
+                       {"json": {"error": {"message": "ECONNRESET"}}}, {"json": {}},
+                       {"json": {"statusCode": 200, "body": {"files": "x"}}}):
+            with self.subTest(search=search):
+                result = self.check(search)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["error"].startswith("TC_MONTHLY_CHECK_FAILED:"), result["error"])
+
+
 class FailureAlertTests(unittest.TestCase):
     CODES = {
         "TC_SETTINGS": "settings",
@@ -829,6 +921,7 @@ class FailureAlertTests(unittest.TestCase):
         "TC_DRIVE_SEARCH_FAILED": "drive_search_failed",
         "TC_DRIVE_UPLOAD_FAILED": "drive_upload_failed",
         "TC_DRIVE_READBACK_MISMATCH": "drive_readback_mismatch",
+        "TC_MONTHLY_CHECK_FAILED": "monthly_check_failed",
         "TC_INTERNAL": "step_failed",
     }
 
@@ -848,6 +941,20 @@ class FailureAlertTests(unittest.TestCase):
                     self.assertNotIn(CANARY, json.dumps(alert))
                     # The shared sender accepts it as a TC-NOTICE alert.
                     self.assertIs(True, self.ops_validate(alert)["valid"], alert)
+
+    def test_missing_notice_alert_names_the_likely_causes(self) -> None:
+        alert = failure_alert("TC_NO_NOTICE_THIS_MONTH: no notice since 2026-11-30T16:00:00 (month 2026-12).")
+        self.assertEqual(("ERROR", "no_notice_this_month", "no_notice_this_month"),
+                         (alert["severity"], alert["key"], alert["short"]))
+        text = "\n".join(alert["lines"])
+        for phrase in ("no Town Council notice", "Gmail", "forward", "docs/town_council_notice_intake.md (Missing notice)"):
+            self.assertIn(phrase, text)
+        self.assertNotIn("2026-11-30", text)
+        self.assertTrue(all(len(line) <= 300 and line.isascii() for line in alert["lines"]))
+        self.assertIs(True, self.ops_validate(alert)["valid"], alert)
+        monthly = "\n".join(failure_alert("TC_MONTHLY_CHECK_FAILED: 403")["lines"])
+        self.assertIn("monthly", monthly)
+        self.assertNotIn("same check was not processed", monthly)
 
     def test_uncoded_error_is_a_generic_step_failure(self) -> None:
         for error in ("Cannot read properties of undefined", {"message": "socket hang up", "name": "NodeApiError"},
@@ -877,9 +984,19 @@ class DocsAndCiTests(unittest.TestCase):
         self.assertIn("### town_council_notice_intake.workflow.json", n8n_readme)
         self.assertIn("docs/town_council_notice_intake.md", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
         self.assertIn('"OK bind Town Council intake in daily health"', runbook)
+        for phrase in ("TC_NO_NOTICE_THIS_MONTH", "no_notice_this_month", "18th", MONTH_SEARCH, "only logged",
+                       "### Missing notice"):
+            self.assertIn(phrase, runbook)
+        n8n_readme_text = (REPO_ROOT / "n8n-workflows" / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("including a Gmail Trigger that cannot poll", n8n_readme_text)
+        self.assertIn("TC_NO_NOTICE_THIS_MONTH", n8n_readme_text)
         self.assertIn("REPLACE_WITH_TC_NOTICE_WORKFLOW_ID", runbook)
         health_doc = (REPO_ROOT / "docs" / "daily_health_check.md").read_text(encoding="utf-8")
         self.assertIn("REPLACE_WITH_TC_NOTICE_WORKFLOW_ID", health_doc)
+        section = health_doc.split("### Town Council notice intake", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("only logged", section)
+        self.assertIn("monthly", section)
+        self.assertNotIn("the Gmail Trigger cannot poll (for example", runbook)
 
     def test_daily_health_counts_this_workflows_failed_runs_once_bound(self) -> None:
         # Trigger-side failures (the Gmail credential stops refreshing) and a failed alert send never reach
