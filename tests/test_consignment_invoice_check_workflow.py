@@ -1,0 +1,787 @@
+"""Offline contracts for the inactive consignment invoice check export (#117 B2).
+
+Node executes the committed Code-node JavaScript, the error alert expression and the shared sender's own
+`Validate Alert Request` node against synthetic Gmail threads, invoice text in the layout of an invoice made
+in Xero, fake sales report rows and mocked Google Drive answers. Every supplier, address (example.com),
+invoice number, item and amount below is invented. Nothing imports, activates or executes an n8n workflow,
+and nothing contacts Gmail, Google Drive or a supplier.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / "n8n-workflows" / "consignment_invoice_check.workflow.json"
+SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
+README = ROOT / "n8n-workflows" / "README.md"
+ROOT_README = ROOT / "README.md"
+RUNBOOK = ROOT / "docs" / "consignment_invoice_check.md"
+CI = ROOT / ".github" / "workflows" / "consignment-invoice-check-tests.yml"
+
+ALLOWED_TYPES = {
+    "n8n-nodes-base.gmailTrigger", "n8n-nodes-base.set", "n8n-nodes-base.splitInBatches", "n8n-nodes-base.noOp",
+    "n8n-nodes-base.httpRequest", "n8n-nodes-base.code", "n8n-nodes-base.if", "n8n-nodes-base.crypto",
+    "n8n-nodes-base.extractFromFile", "n8n-nodes-base.executeWorkflow", "n8n-nodes-base.stopAndError",
+    "n8n-nodes-base.stickyNote",
+}
+LOOP = "One Email At A Time"
+ALERT = "Build Error Alert"
+SYSTEM = "CONSIGN-INV"
+
+SUPPLIER = "Example Consignor"
+SUPPLIER_ADDR = "accounts@consignor.example.com"
+INTERNAL = "shop.example.com"
+REPORTER = "reports@" + INTERNAL
+FORWARDER = "buyer@" + INTERNAL
+FOLDER = "FOLDER_CONSIGNOR_0001"
+COLUMNS = {"code": ["Item Code"], "description": ["Description"], "qty": ["Qty Sold"], "unit_cost": ["Unit Cost"]}
+
+
+def supplier_row(**overrides) -> dict:
+    row = {"name": SUPPLIER, "sender_addresses": [SUPPLIER_ADDR], "gst_registered": False, "invoice_layout": "xero_v1",
+           "drive_folder_id": FOLDER, "report_columns": COLUMNS}
+    row.update(overrides)
+    return row
+
+
+def settings(**overrides) -> dict:
+    value = {"suppliers": json.dumps([supplier_row()]), "internal_domain": INTERNAL,
+             "forwarder_addresses": FORWARDER, "gst_rate": "0.09"}
+    value.update(overrides)
+    return value
+
+
+SUBJECT = f"{SUPPLIER} Sales Report Oct 2026"
+REPORT_ID = "a1b2c3d4e5f60001"
+INVOICE_ID = "a1b2c3d4e5f60002"
+REPORT_MS = 1793671200000   # 2026-11-03 10:00 SGT
+INVOICE_MS = 1793847600000  # 2026-11-05 11:00 SGT
+PDF_BYTES = b"%PDF-1.7\n% synthetic invoice\n" + b"0" * 2000 + b"\n%%EOF\n"
+XLSX_BYTES = b"PK\x03\x04" + b"synthetic workbook" * 20
+
+LINES = [("XB-TENT-2P-001", "Example Tent 2 person", 2, 100.00),
+         ("XB-STOVE-01", "Example Stove", 3, 25.50),
+         ("XB-MUG-300", "Example Mug", 10, 4.20)]
+
+
+def auth(domain: str, verdict: str = "pass") -> str:
+    return (f"mx.google.com;\r\n       dkim=pass header.i=@{domain} header.s=s1 header.b=AbC1;\r\n"
+            f"       spf=pass (google.com: domain of bounce@{domain} designates 192.0.2.1 as permitted sender)"
+            f" smtp.mailfrom=bounce@{domain};\r\n       dmarc={verdict} (p=NONE sp=NONE dis=NONE) header.from={domain}")
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def message(message_id: str, when_ms: int, sender: str, subject: str, attachments=(), auth_header: str | None = None,
+            plain: str | None = None) -> dict:
+    parts = []
+    if plain is not None:
+        parts.append({"partId": "0", "mimeType": "text/plain", "filename": "", "headers": [],
+                      "body": {"size": len(plain), "data": b64url(plain.encode("utf-8"))}})
+    for index, (name, mime, size) in enumerate(attachments):
+        parts.append({"partId": str(1 + index), "mimeType": mime, "filename": name, "headers": [],
+                      "body": {"size": size, "attachmentId": f"ATT{message_id[-2:]}{index}"}})
+    headers = [("Authentication-Results", auth_header or auth(sender.split("@")[1].rstrip(">"))),
+               ("From", sender), ("To", f"intake@{INTERNAL}"), ("Subject", subject),
+               ("Message-ID", f"<{message_id}.synthetic@mail.example.com>")]
+    return {"id": message_id, "threadId": REPORT_ID, "internalDate": str(when_ms), "payload": {
+        "mimeType": "multipart/mixed", "filename": "", "body": {"size": 0}, "parts": parts,
+        "headers": [{"name": name, "value": value} for name, value in headers]}}
+
+
+XLSX = ("Consignor sales Oct 2026.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", 9000)
+PDF = ("INV-0042.pdf", "application/pdf", 2048)
+LOGO = ("logo.png", "image/png", 3000)
+
+
+def report_message(**kw) -> dict:
+    args = dict(message_id=REPORT_ID, when_ms=REPORT_MS, sender=f"Shop Reports <{REPORTER}>", subject=SUBJECT,
+                attachments=(XLSX, LOGO))
+    args.update(kw)
+    return message(**args)
+
+
+def invoice_message(**kw) -> dict:
+    args = dict(message_id=INVOICE_ID, when_ms=INVOICE_MS, sender=f"Consignor Accounts <{SUPPLIER_ADDR}>",
+                subject="RE: " + SUBJECT, attachments=(PDF, LOGO))
+    args.update(kw)
+    return message(**args)
+
+
+def thread(*messages) -> dict:
+    return {"statusCode": 200, "body": {"id": REPORT_ID, "messages": list(messages)}}
+
+
+def invoice_text(lines=LINES, number: str = "INV-0042", date: str = "5 Nov 2026", gst: float | None = None,
+                 amounts: list | None = None, extra_total: float = 0.0) -> str:
+    """Text as Extract From File gives it for an invoice made in Xero (layout seen on a real invoice in B0)."""
+    rows = []
+    subtotal = 0.0
+    for index, (code, desc, qty, unit) in enumerate(lines):
+        amount = amounts[index] if amounts else round(qty * unit, 2)
+        subtotal += amount
+        row = f"{desc} {qty:.2f} {unit:.2f} No Tax {amount:,.2f}"
+        head, sep, tail = code.rpartition("-")
+        if index == 0 and sep:
+            rows += [head + "-", f"{tail} {row}"]  # the item code wraps at a hyphen
+        else:
+            rows.append(f"{code} {row}")
+    subtotal = round(subtotal, 2)
+    total = round(subtotal + (gst or 0) + extra_total, 2)
+    text = ["TAX INVOICE", f"{SUPPLIER} Pte Ltd", "Invoice Date", date, "Invoice Number", number, "Reference",
+            "October Sales", "Item Description Quantity Unit Price Tax Amount SGD", *rows, f"Subtotal {subtotal:,.2f}"]
+    if gst is not None:
+        text.append(f"Total GST 9% {gst:,.2f}")
+    text += [f"TOTAL SGD {total:,.2f}", "Due Date: 12 Nov 2026", "PAYMENT ADVICE", f"Invoice Number {number}",
+             f"Amount Due {total:,.2f}"]
+    return "\n".join(text)
+
+
+def report_rows(lines=LINES) -> list[dict]:
+    rows = [{"Item Code": code, "Description": desc, "Qty Sold": qty, "Unit Cost": unit} for code, desc, qty, unit in lines]
+    rows.append({"Item Code": "", "Description": "Total", "Qty Sold": sum(line[2] for line in lines), "Unit Cost": ""})
+    return rows
+
+
+HARNESS = r"""
+const fs = require('fs');
+const [workflowPath, senderPath, casesPath] = process.argv.slice(2);
+const workflows = { main: JSON.parse(fs.readFileSync(workflowPath, 'utf8')), sender: JSON.parse(fs.readFileSync(senderPath, 'utf8')) };
+const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+(async () => {
+  const results = [];
+  for (const c of cases) {
+    const node = workflows[c.workflow || 'main'].nodes.find((n) => n.name === c.node);
+    const refs = c.refs || {};
+    const $ = (name) => {
+      if (!(name in refs)) throw new Error('node not executed: ' + name);
+      return { first: () => refs[name][0], all: () => refs[name], isExecuted: true };
+    };
+    const input = c.input || [];
+    try {
+      let output;
+      if (c.expression) {
+        const value = node.parameters.assignments.assignments.find((a) => a.name === c.expression).value;
+        if (!value.startsWith('={{') || !value.endsWith('}}')) throw new Error('not an expression');
+        output = new Function('$json', '$', '$execution', 'return (' + value.slice(3, -2) + ');')(input[0].json, $, { id: c.execution_id });
+      } else {
+        output = await new AsyncFunction('$input', '$', node.parameters.jsCode)({ all: () => input, first: () => input[0] }, $);
+      }
+      results.push({ ok: true, output });
+    } catch (error) {
+      results.push({ ok: false, error: String(error && error.message || error) });
+    }
+  }
+  process.stdout.write(JSON.stringify(results));
+})();
+"""
+
+
+def run_cases(cases: list[dict]) -> list[dict]:
+    node = shutil.which("node")
+    if node is None:
+        raise unittest.SkipTest("Node is required to execute the committed Code-node JavaScript")
+    with tempfile.TemporaryDirectory() as temp:
+        script = Path(temp) / "harness.js"
+        script.write_text(HARNESS, encoding="utf-8")
+        cases_path = Path(temp) / "cases.json"
+        cases_path.write_text(json.dumps(cases), encoding="utf-8")
+        done = subprocess.run([node, str(script), str(WORKFLOW), str(SENDER), str(cases_path)], capture_output=True,
+                              text=True, timeout=120, check=False)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr[-2000:])
+    return json.loads(done.stdout)
+
+
+def run(node: str, input_items: list[dict], refs: dict | None = None, **extra) -> dict:
+    return run_cases([{"node": node, "input": input_items, "refs": refs or {}, **extra}])[0]
+
+
+def ok(result: dict):
+    assert result["ok"], result
+    return result["output"]
+
+
+def j(value: dict) -> dict:
+    return {"json": value}
+
+
+def pair(answer: dict, config: dict | None = None, trigger_id: str = INVOICE_ID) -> dict:
+    refs = {"Supplier Settings": [j(config or settings())], LOOP: [j({"id": trigger_id, "threadId": REPORT_ID})]}
+    return run("Read And Pair Thread", [j(answer)], refs)
+
+
+def attachment(data: bytes) -> dict:
+    return j({"statusCode": 200, "body": {"size": len(data), "data": b64url(data)}})
+
+
+def check_through(decision: dict, text: str | None, rows: list[dict] | None, pdf: bytes = PDF_BYTES,
+                  extract_error: bool = False) -> dict:
+    """Runs the read stage nodes in order, as the workflow does, and returns the Check Invoice item."""
+    pairing = [j(decision)]
+    if decision["route"] != "CHECK":
+        return ok(run("Check Invoice", pairing))[0]
+    (to_file,) = ok(run("Invoice To File", [attachment(pdf)], {"Read And Pair Thread": pairing}))
+    to_file["json"]["invoice_sha256"] = hashlib.sha256(pdf).hexdigest()  # the Crypto node's job
+    extracted = [j({"error": "PDF is encrypted"})] if extract_error else [j({"text": text})]
+    (collected,) = ok(run("Collect Invoice Text", extracted, {"Fingerprint Invoice": [to_file]}))
+    if collected["json"]["report"] is None:
+        return ok(run("Check Invoice", [collected]))[0]
+    (report,) = ok(run("Report To File", [attachment(XLSX_BYTES)], {"Collect Invoice Text": [collected]}))
+    (with_rows,) = ok(run("Collect Report Rows", [j(row) for row in rows], {"Report To File": [report]}))
+    return ok(run("Check Invoice", [with_rows]))[0]
+
+
+def checked(text: str | None = None, rows: list[dict] | None = None, answer: dict | None = None, **kw) -> dict:
+    decision = ok(pair(answer or thread(report_message(), invoice_message())))[0]["json"]
+    return check_through(decision, invoice_text() if text is None else text, report_rows() if rows is None else rows, **kw)
+
+
+def drive(*files) -> dict:
+    return j({"statusCode": 200, "body": {"files": list(files)}})
+
+
+def stored(kind: str, key: str, sha: str, result: str = "MATCH", copy: str = "1", month: str = "2026-10") -> dict:
+    return {"id": "FILE_" + kind + copy, "name": "x", "trashed": False, "properties": {
+        "consignKey": key, "consignKind": kind, "consignResult": result, "consignSha256": sha, "consignMonth": month,
+        "consignCopy": copy}}
+
+
+def decide(check: dict, answer: dict | None = None) -> dict:
+    return run("Decide What To File", [answer or drive()], {"Check Invoice": [check]})
+
+
+def note_text(item: dict) -> str:
+    return base64.b64decode(item["binary"]["file"]["data"]).decode("utf-8")
+
+
+class ExportContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+        self.nodes = {node["name"]: node for node in self.workflow["nodes"]}
+        self.text = WORKFLOW.read_text(encoding="utf-8")
+
+    def test_inactive_and_free_of_bindings(self) -> None:
+        wf = self.workflow
+        self.assertIs(wf["active"], False)
+        self.assertEqual(wf["settings"], {"executionOrder": "v1", "timezone": "Asia/Singapore", "availableInMCP": False,
+                                          "saveDataErrorExecution": "all", "saveDataSuccessExecution": "none",
+                                          "saveManualExecutions": False})
+        self.assertIsNone(wf["staticData"])
+        self.assertEqual(wf["pinData"], {})
+        for node in wf["nodes"]:
+            self.assertNotIn("credentials", node, node["name"])
+            self.assertNotIn("webhookId", node, node["name"])
+            self.assertIn(node["type"], ALLOWED_TYPES, node["name"])
+
+    def test_export_carries_no_private_values(self) -> None:
+        self.assertTrue(self.text.isascii())
+        self.assertNotIn("x-boundaries", self.text.lower())
+        self.assertEqual(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", self.text), [])
+        values = {a["name"]: a["value"] for a in self.nodes["Supplier Settings"]["parameters"]["assignments"]["assignments"]}
+        self.assertEqual(values, {"suppliers": "REPLACE_WITH_SUPPLIER_TABLE_PLACEHOLDER",
+                                  "internal_domain": "REPLACE_WITH_INTERNAL_DOMAIN",
+                                  "forwarder_addresses": "REPLACE_WITH_FORWARDER_ADDRESSES_PLACEHOLDER",
+                                  "gst_rate": "0.09"})
+        self.assertEqual(self.nodes["Send Result To Accounts"]["parameters"]["workflowId"]["value"],
+                         "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID")
+        self.assertEqual(self.nodes["Send Ops Alert"]["parameters"]["workflowId"]["value"],
+                         "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID")
+
+    def test_trigger_reads_sales_report_emails_only(self) -> None:
+        trigger = self.nodes["Watch Mailbox For Sales Report Emails"]
+        self.assertEqual(trigger["type"], "n8n-nodes-base.gmailTrigger")
+        self.assertEqual(trigger["parameters"]["filters"], {"q": 'subject:"Sales Report" has:attachment'})
+
+    def test_http_nodes_only_read_gmail_and_write_drive(self) -> None:
+        for node in self.workflow["nodes"]:
+            if node["type"] != "n8n-nodes-base.httpRequest":
+                continue
+            params = node["parameters"]
+            options = params["options"]
+            self.assertIs(options["redirect"]["redirect"]["followRedirects"], False, node["name"])
+            self.assertIs(options["response"]["response"]["neverError"], True, node["name"])
+            self.assertLessEqual(options["timeout"], 150000, node["name"])
+            self.assertEqual(node["onError"], "continueErrorOutput", node["name"])
+            url = params["url"]
+            if params["nodeCredentialType"] == "gmailOAuth2":
+                self.assertEqual(params["method"], "GET", node["name"])
+                self.assertIn("https://gmail.googleapis.com/gmail/v1/users/me/", url)
+            else:
+                self.assertEqual(params["nodeCredentialType"], "googleDriveOAuth2Api", node["name"])
+            for word in ("modify", "send", "trash", "delete", "batchModify", "labels"):
+                self.assertNotIn(word, url, node["name"])
+        self.assertEqual(self.nodes["Start Drive Upload"]["parameters"]["method"], "POST")
+        self.assertEqual(self.nodes["Upload File Bytes"]["parameters"]["method"], "PUT")
+        search = {p["name"]: p["value"] for p in self.nodes["Look For Earlier Copies"]["parameters"]["queryParameters"]["parameters"]}
+        self.assertEqual(search["supportsAllDrives"], "true")
+        self.assertEqual(search["includeItemsFromAllDrives"], "true")
+
+    def connections(self, name: str) -> list[list[str]]:
+        return [[c["node"] for c in out] for out in self.workflow["connections"].get(name, {"main": []})["main"]]
+
+    def test_every_failure_reaches_one_error_alert_and_stops(self) -> None:
+        for node in self.workflow["nodes"]:
+            if node.get("onError") == "continueErrorOutput":
+                outputs = self.connections(node["name"])
+                self.assertEqual(len(outputs), 2, node["name"])
+                self.assertEqual(outputs[1], [ALERT], node["name"])
+                self.assertTrue(outputs[0], node["name"])
+        self.assertEqual(self.connections(ALERT), [["Send Ops Alert"]])
+        self.assertEqual(self.connections("Send Ops Alert"), [["End Run As Failed"]])
+        ops = self.nodes["Send Ops Alert"]["parameters"]
+        self.assertEqual(ops["workflowInputs"]["value"]["system"], SYSTEM)
+        self.assertEqual(self.nodes["End Run As Failed"]["type"], "n8n-nodes-base.stopAndError")
+        for name in ("Read Invoice Text", "Read Report Rows"):
+            self.assertEqual(self.nodes[name]["onError"], "continueRegularOutput", name)
+            self.assertIs(self.nodes[name]["alwaysOutputData"], True, name)
+
+    def test_every_path_returns_to_the_loop(self) -> None:
+        self.assertEqual(self.connections(LOOP), [["All New Emails Handled"], ["Fetch Email Thread"]])
+        self.assertEqual(self.connections("Is Invoice Email"), [["Invoice PDF To Read"], [LOOP]])
+        self.assertEqual(self.connections("Invoice PDF To Read"), [["Download Invoice Attachment"], ["Check Invoice"]])
+        self.assertEqual(self.connections("Report Attached"), [["Download Report Attachment"], ["Check Invoice"]])
+        self.assertEqual(self.connections("Anything To File"), [["Start Drive Upload"], [LOOP]])
+        self.assertEqual(self.connections("Check Notice Sent")[0], [LOOP])
+
+    def test_accounts_notice_request_is_closed(self) -> None:
+        params = self.nodes["Send Result To Accounts"]["parameters"]
+        self.assertEqual(params["workflowInputs"]["value"],
+                         {"kind": "={{ $json.kind }}", "key": "={{ $json.key }}", "data": "={{ $json.data }}"})
+        self.assertIs(params["options"]["waitForSubWorkflow"], True)
+
+    def test_canvas_documents_purpose_and_required_settings(self) -> None:
+        overview = self.nodes["Overview"]["parameters"]["content"]
+        self.assertIn("## Required manual configuration:", overview)
+        for word in ("Supplier Settings", "XB Accounts Notice Email", "XB Ops Alert Email", "CONSIGN-INV",
+                     "MATCH, MISMATCH or CANNOT_CHECK", "Never:"):
+            self.assertIn(word, overview)
+
+    def test_docs_and_ci_cover_the_export(self) -> None:
+        readme = README.read_text(encoding="utf-8")
+        self.assertIn("### consignment_invoice_check.workflow.json", readme)
+        self.assertIn("consignment_invoice_check", ROOT_README.read_text(encoding="utf-8"))
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        for word in ("When it stops", "B-H0", "B-H1", "B-L1", "B-L5", "CONSIGN_RESULT", "CONSIGN-INV"):
+            self.assertIn(word, runbook)
+        ci = CI.read_text(encoding="utf-8")
+        for path in ("n8n-workflows/consignment_invoice_check.workflow.json",
+                     "tests/test_consignment_invoice_check_workflow.py", "docs/consignment_invoice_check.md",
+                     "n8n-workflows/ops_alert_email.workflow.json", "n8n-workflows/README.md",
+                     "n8n-workflows/scripts/validate-n8n-workflows.cjs", "n8n-workflow-policy.json",
+                     ".github/workflows/consignment-invoice-check-tests.yml"):
+            self.assertIn(f'- "{path}"', ci)
+        self.assertIn("python -m unittest tests.test_consignment_invoice_check_workflow", ci)
+
+
+class PairingTests(unittest.TestCase):
+    def test_supplier_reply_with_invoice_is_paired_with_the_report(self) -> None:
+        (item,) = ok(pair(thread(report_message(), invoice_message())))
+        d = item["json"]
+        self.assertEqual(d["route"], "CHECK")
+        self.assertEqual((d["supplier"], d["month"], d["month_label"]), (SUPPLIER, "2026-10", "OCT 2026"))
+        self.assertEqual(d["invoice"]["message_id"], INVOICE_ID)
+        self.assertEqual(d["invoice"]["filename"], "INV-0042.pdf")
+        self.assertEqual(d["report"]["message_id"], REPORT_ID)
+        self.assertEqual(d["report"]["date_sgt"], "2026-11-03")
+        self.assertIs(d["sender_proven"], True)
+        self.assertEqual((d["problems"], d["notes"]), ([], []))
+        self.assertEqual(d["folder_id"], FOLDER)
+        self.assertEqual(d["rfc822_id"], INVOICE_ID + ".synthetic@mail.example.com")
+
+    def test_report_email_itself_and_replies_without_pdf_are_ignored(self) -> None:
+        (item,) = ok(pair(thread(report_message()), trigger_id=REPORT_ID))
+        self.assertEqual(item["json"]["route"], "IGNORE")
+        reply = invoice_message(attachments=(LOGO,))
+        (item,) = ok(pair(thread(report_message(), reply)))
+        self.assertEqual((item["json"]["route"], item["json"]["ignore_reason"]), ("IGNORE", "NO_INVOICE_PDF"))
+        other = invoice_message(subject="RE: Another Supplier Sales Report Oct 2026")
+        (item,) = ok(pair(thread(report_message(), other)))
+        self.assertEqual(item["json"]["ignore_reason"], "SUPPLIER_NOT_LISTED")
+
+    def test_unsafe_invoice_emails_get_a_note_only(self) -> None:
+        cases = {
+            "SENDER_NOT_LISTED": invoice_message(sender="Someone <billing@elsewhere.example.com>"),
+            "SENDER_FAILED_CHECK": invoice_message(auth_header=auth("consignor.example.com", "fail")),
+            "SEVERAL_INVOICE_PDFS": invoice_message(attachments=(PDF, ("INV-0043.pdf", "application/pdf", 2048))),
+            "INVOICE_PDF_SIZE": invoice_message(attachments=(("INV-0042.pdf", "application/pdf", 500),)),
+        }
+        for problem, reply in cases.items():
+            (item,) = ok(pair(thread(report_message(), reply)))
+            self.assertEqual(item["json"]["route"], "NOTE_ONLY", problem)
+            self.assertIn(problem, item["json"]["problems"], problem)
+            self.assertIsNone(item["json"]["invoice"], problem)
+
+    def test_unproven_supplier_domain_is_checked_with_a_note(self) -> None:
+        reply = invoice_message(auth_header="mx.google.com;\r\n       spf=pass smtp.mailfrom=consignor.example.com")
+        (item,) = ok(pair(thread(report_message(), reply)))
+        self.assertEqual(item["json"]["route"], "CHECK")
+        self.assertIs(item["json"]["sender_proven"], False)
+        self.assertEqual(item["json"]["notes"], ["SENDER_NOT_PROVEN"])
+        # A second, lower Authentication-Results header never proves the sender.
+        spoof = invoice_message(auth_header="relay.example.com; dmarc=pass header.from=consignor.example.com")
+        (item,) = ok(pair(thread(report_message(), spoof)))
+        self.assertIs(item["json"]["sender_proven"], False)
+
+    def test_report_must_be_ours_and_xlsx(self) -> None:
+        (item,) = ok(pair(thread(invoice_message())))
+        self.assertEqual(item["json"]["problems"], ["NO_REPORT_IN_THREAD"])
+        self.assertEqual(item["json"]["route"], "CHECK")
+        unproven = report_message(auth_header=auth(INTERNAL, "fail"))
+        (item,) = ok(pair(thread(unproven, invoice_message())))
+        self.assertEqual(item["json"]["problems"], ["NO_REPORT_IN_THREAD"])
+        csv = report_message(attachments=(("sales.csv", "text/csv", 400),))
+        (item,) = ok(pair(thread(csv, invoice_message())))
+        self.assertEqual(item["json"]["problems"], ["REPORT_NOT_XLSX"])
+        two = report_message(attachments=(XLSX, ("other.xlsx", XLSX[1], 900)))
+        (item,) = ok(pair(thread(two, invoice_message())))
+        self.assertEqual(item["json"]["problems"], ["SEVERAL_REPORT_FILES"])
+
+    def test_forward_by_a_listed_colleague_is_accepted_and_marked(self) -> None:
+        body = ("FYI\n\n---------- Forwarded message ---------\n"
+                f"From: Consignor Accounts <{SUPPLIER_ADDR}>\nDate: Thu, 5 Nov 2026 at 11:00\n"
+                f"Subject: RE: {SUBJECT}\nTo: Shop Reports <{REPORTER}>\n")
+        forward = message(INVOICE_ID, INVOICE_MS, f"Buyer <{FORWARDER}>", "Fwd: RE: " + SUBJECT,
+                          attachments=(PDF, XLSX), plain=body)
+        (item,) = ok(pair(thread(forward)))
+        d = item["json"]
+        self.assertEqual(d["route"], "CHECK")
+        self.assertIs(d["from_forward"], True)
+        self.assertEqual(d["notes"], ["FROM_FORWARD", "REPORT_FROM_FORWARD"])
+        self.assertEqual(d["report"]["message_id"], INVOICE_ID)
+        # Not a listed forwarder, or the quoted sender is not the supplier: ignored.
+        stranger = message(INVOICE_ID, INVOICE_MS, f"Clerk <clerk@{INTERNAL}>", "Fwd: RE: " + SUBJECT,
+                           attachments=(PDF,), plain=body)
+        (item,) = ok(pair(thread(stranger)))
+        self.assertEqual(item["json"]["route"], "IGNORE")
+        fake = message(INVOICE_ID, INVOICE_MS, f"Buyer <{FORWARDER}>", "Fwd: RE: " + SUBJECT, attachments=(PDF,),
+                       plain=body.replace(SUPPLIER_ADDR, "someone@elsewhere.example.com"))
+        (item,) = ok(pair(thread(fake)))
+        self.assertEqual(item["json"]["ignore_reason"], "FORWARD_NOT_FROM_SUPPLIER")
+        unproven = message(INVOICE_ID, INVOICE_MS, f"Buyer <{FORWARDER}>", "Fwd: RE: " + SUBJECT,
+                           attachments=(PDF, XLSX), plain=body, auth_header=auth(INTERNAL, "fail"))
+        (item,) = ok(pair(thread(unproven)))
+        self.assertEqual((item["json"]["route"], item["json"]["problems"]), ("NOTE_ONLY", ["FORWARD_NOT_PROVEN"]))
+
+    def test_placeholder_or_bad_settings_stop_the_run(self) -> None:
+        placeholders = {"suppliers": "REPLACE_WITH_SUPPLIER_TABLE_PLACEHOLDER", "internal_domain": "REPLACE_WITH_INTERNAL_DOMAIN",
+                        "forwarder_addresses": "REPLACE_WITH_FORWARDER_ADDRESSES_PLACEHOLDER", "gst_rate": "0.09"}
+        bad = [placeholders, settings(suppliers="REPLACE_WITH_SUPPLIER_TABLE_PLACEHOLDER"),
+               settings(forwarder_addresses="REPLACE_WITH_FORWARDER_ADDRESSES_PLACEHOLDER"),
+               settings(forwarder_addresses="buyer@elsewhere.example.com"),
+               settings(suppliers=json.dumps([supplier_row(drive_folder_id="REPLACE_WITH_FOLDER_ID")])),
+               settings(suppliers=json.dumps([supplier_row(sender_addresses=[REPORTER])])),
+               settings(suppliers=json.dumps([supplier_row(gst_registered="no")])),
+               settings(suppliers=json.dumps([supplier_row(invoice_layout="other")])),
+               settings(suppliers=json.dumps([supplier_row(report_columns={"code": ["Item Code"]})])),
+               settings(suppliers=json.dumps([supplier_row(), supplier_row()])),
+               settings(gst_rate="9")]
+        for config in bad:
+            result = pair(thread(report_message(), invoice_message()), config)
+            self.assertFalse(result["ok"], config)
+            self.assertTrue(result["error"].startswith("CONSIGN_SETTINGS_INVALID"), result)
+        self.assertTrue(pair(thread(report_message(), invoice_message()), settings(forwarder_addresses=""))["ok"])
+
+    def test_unreadable_thread_stops_the_run(self) -> None:
+        for answer in ({"statusCode": 404, "body": {}}, {"statusCode": 200, "body": {"messages": "x"}},
+                       thread(report_message())):
+            result = pair(answer)
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["error"].startswith("CONSIGN_GMAIL_READ_FAILED"), result)
+
+
+class CheckTests(unittest.TestCase):
+    def test_exact_match(self) -> None:
+        c = checked()["json"]
+        self.assertEqual(c["result"], "MATCH", c)
+        self.assertEqual(c["reasons"], [])
+        self.assertIs(c["total_only"], False)
+        self.assertEqual(c["invoice"]["number"], "INV-0042")
+        self.assertEqual((c["invoice"]["date"], c["invoice"]["due"]), ("2026-11-05", "2026-11-12"))
+        self.assertEqual((c["invoice"]["subtotal_cents"], c["report_total_cents"]), (31850, 31850))
+        self.assertEqual(c["invoice"]["line_count"], 3)
+        self.assertEqual(c["consign_key"], SUPPLIER + "-INV-0042")
+        self.assertEqual(c["drive_query"], f"'{FOLDER}' in parents and properties has {{ key='consignKey' and "
+                                           f"value='{SUPPLIER}-INV-0042' }} and trashed = false")
+
+    def test_one_quantity_off_lists_the_line(self) -> None:
+        changed = [LINES[0], (LINES[1][0], LINES[1][1], 4, LINES[1][3]), LINES[2]]
+        c = checked(rows=report_rows(changed))["json"]
+        self.assertEqual(c["result"], "MISMATCH")
+        self.assertEqual(c["reasons"], ["QTY_DIFFERS", "TOTAL_DIFFERS"])
+        self.assertEqual(c["diffs"], [{"item": "XB-STOVE-01", "problem": "QTY_DIFFERS", "report_qty": 4,
+                                       "report_unit_cents": 2550, "invoice_qty": 3, "invoice_unit_cents": 2550}])
+
+    def test_quarter_lower_unit_cost_on_two_lines(self) -> None:
+        lower = [(LINES[0][0], LINES[0][1], 2, 75.00), (LINES[1][0], LINES[1][1], 3, 19.13), LINES[2]]
+        c = checked(text=invoice_text(lower))["json"]
+        self.assertEqual(c["result"], "MISMATCH")
+        self.assertEqual(c["reasons"], ["UNIT_COST_DIFFERS", "TOTAL_DIFFERS"])
+        self.assertEqual([(d["item"], d["problem"]) for d in c["diffs"]],
+                         [("XB-STOVE-01", "UNIT_COST_DIFFERS"), ("XB-TENT-2P-001", "UNIT_COST_DIFFERS")])
+
+    def test_total_tolerance_is_five_cents(self) -> None:
+        # The report's unit cost is 1 cent higher (within the S$0.01 unit tolerance) on 4 or 6 mugs.
+        for qty, expected in ((4, "MATCH"), (6, "MISMATCH")):
+            lines = [LINES[0], LINES[1], ("XB-MUG-300", "Example Mug", qty, 4.20)]
+            report = [LINES[0], LINES[1], ("XB-MUG-300", "Example Mug", qty, 4.21)]
+            c = checked(text=invoice_text(lines), rows=report_rows(report))["json"]
+            self.assertEqual(c["result"], expected, qty)
+            self.assertEqual(c["reasons"], [] if expected == "MATCH" else ["TOTAL_DIFFERS"], qty)
+
+    def test_gst_on_a_non_registered_supplier(self) -> None:
+        c = checked(text=invoice_text(gst=28.67))["json"]
+        self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["GST_NOT_EXPECTED"]))
+
+    def test_registered_supplier_gst_rules(self) -> None:
+        registered = settings(suppliers=json.dumps([supplier_row(gst_registered=True)]))
+        decision = ok(pair(thread(report_message(), invoice_message()), registered))[0]["json"]
+        good = check_through(decision, invoice_text(gst=28.67), report_rows())["json"]
+        self.assertEqual(good["result"], "MATCH", good)
+        missing = check_through(decision, invoice_text(), report_rows())["json"]
+        self.assertEqual(missing["reasons"], ["GST_MISSING"])
+        wrong = check_through(decision, invoice_text(gst=30.00), report_rows())["json"]
+        self.assertEqual(wrong["reasons"], ["GST_WRONG"])
+
+    def test_invoice_dated_before_the_report(self) -> None:
+        c = checked(text=invoice_text(date="1 Nov 2026"))["json"]
+        self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["INVOICE_BEFORE_REPORT"]))
+
+    def test_unreadable_lines_fall_back_to_totals(self) -> None:
+        amounts = [200.00, 80.00, 42.00]  # the stove line's arithmetic does not add up
+        c = checked(text=invoice_text(amounts=amounts))["json"]
+        self.assertIs(c["total_only"], True)
+        self.assertIn("LINES_NOT_READ", c["notes"])
+        self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["TOTAL_DIFFERS"]))
+
+    def test_scanned_or_locked_pdf_cannot_be_checked(self) -> None:
+        self.assertEqual(checked(text="   \n ")["json"]["reasons"], ["INVOICE_NO_TEXT"])
+        locked = checked(extract_error=True)["json"]
+        self.assertEqual((locked["result"], locked["reasons"]), ("CANNOT_CHECK", ["INVOICE_UNREADABLE"]))
+        self.assertIs(locked["invoice_ok"], True)  # the PDF itself is still filed
+
+    def test_other_layouts_and_currencies_cannot_be_checked(self) -> None:
+        self.assertEqual(checked(text="Invoice\nSome other layout\n" * 5)["json"]["reasons"], ["INVOICE_LAYOUT_UNKNOWN"])
+        usd = invoice_text().replace("Amount SGD", "Amount USD").replace("TOTAL SGD", "TOTAL USD")
+        self.assertEqual(checked(text=usd)["json"]["reasons"], ["NOT_SGD"])
+        two_numbers = invoice_text().replace("Invoice Number INV-0042", "Invoice Number INV-0099")
+        self.assertEqual(checked(text=two_numbers)["json"]["reasons"], ["INVOICE_NUMBER_NOT_FOUND"])
+
+    def test_no_report_in_thread_cannot_be_checked(self) -> None:
+        c = checked(answer=thread(invoice_message()))["json"]
+        self.assertEqual((c["result"], c["reasons"]), ("CANNOT_CHECK", ["NO_REPORT_IN_THREAD"]))
+        self.assertIs(c["invoice_ok"], True)
+
+    def test_report_problems_cannot_be_checked(self) -> None:
+        renamed = [{"SKU": r["Item Code"], "Sold": r["Qty Sold"], "Cost": r["Unit Cost"]} for r in report_rows()]
+        c = checked(rows=renamed)["json"]
+        self.assertEqual(c["reasons"], ["REPORT_COLUMNS_NOT_FOUND"])
+        self.assertEqual(c["report_headers"], ["SKU", "Sold", "Cost"])
+        self.assertEqual(checked(rows=[])["json"]["reasons"], ["REPORT_EMPTY"])
+        text_cost = report_rows()
+        text_cost[0]["Unit Cost"] = "see note"
+        self.assertEqual(checked(rows=text_cost)["json"]["reasons"], ["REPORT_UNREADABLE"])
+
+    def test_items_match_by_description_when_codes_differ(self) -> None:
+        rows = [{"Item Code": "R" + str(i) + "00", "Description": d, "Qty Sold": q, "Unit Cost": u}
+                for i, (_, d, q, u) in enumerate(LINES)]
+        c = checked(rows=rows)["json"]
+        self.assertEqual(c["result"], "MATCH", c)
+        self.assertIn("MATCHED_BY_DESCRIPTION", c["notes"])
+
+    def test_not_a_pdf_is_noted(self) -> None:
+        c = checked(pdf=b"<html>" + b"x" * 2000)["json"]
+        self.assertEqual((c["result"], c["reasons"]), ("CANNOT_CHECK", ["INVOICE_NOT_A_PDF"]))
+        self.assertIs(c["invoice_ok"], False)
+        self.assertNotIn("binary", checked(pdf=b"<html>" + b"x" * 2000))
+
+    def test_failed_downloads_stop_the_run(self) -> None:
+        decision = ok(pair(thread(report_message(), invoice_message())))[0]
+        result = run("Invoice To File", [j({"statusCode": 403, "body": {}})], {"Read And Pair Thread": [decision]})
+        self.assertTrue(result["error"].startswith("CONSIGN_GMAIL_ATTACHMENT_FAILED"), result)
+        result = run("Report To File", [j({"statusCode": 500})], {"Collect Invoice Text": [decision]})
+        self.assertTrue(result["error"].startswith("CONSIGN_GMAIL_ATTACHMENT_FAILED"), result)
+
+    def test_note_only_emails_are_checked_as_cannot_check(self) -> None:
+        reply = invoice_message(sender="Someone <billing@elsewhere.example.com>")
+        c = checked(answer=thread(report_message(), reply))
+        self.assertNotIn("binary", c)
+        self.assertEqual((c["json"]["result"], c["json"]["reasons"]), ("CANNOT_CHECK", ["SENDER_NOT_LISTED"]))
+        self.assertEqual(c["json"]["consign_key"], SUPPLIER + "-gmail-" + INVOICE_ID)
+
+
+class FilingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.match = checked()
+        cls.sha = hashlib.sha256(PDF_BYTES).hexdigest()
+        cls.key = SUPPLIER + "-INV-0042"
+
+    def test_new_invoice_files_pdf_and_note(self) -> None:
+        items = ok(decide(self.match))
+        self.assertEqual([i["json"]["kind"] for i in items], ["INVOICE", "CHECK"])
+        pdf, note = items
+        self.assertEqual(pdf["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042.pdf")
+        self.assertEqual(note["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042 - MATCH.txt")
+        self.assertEqual(pdf["json"]["upload"]["sha256"], self.sha)
+        self.assertEqual(pdf["binary"]["file"]["data"], base64.b64encode(PDF_BYTES).decode("ascii"))
+        self.assertEqual(pdf["json"]["upload"]["properties"], {
+            "consignKey": self.key, "consignKind": "INVOICE", "consignResult": "MATCH", "consignSha256": self.sha,
+            "consignGmailId": INVOICE_ID, "consignMonth": "2026-10", "consignCopy": "1"})
+        text = note_text(note)
+        self.assertIn("Consignment invoice check: MATCH", text)
+        self.assertIn("Invoice subtotal: 318.50", text)
+        self.assertIn("rfc822msgid:" + INVOICE_ID + ".synthetic@mail.example.com", text)
+        self.assertEqual(pdf["json"]["summary"], {
+            "supplier": SUPPLIER, "month": "2026-10", "invoice_ref": "...042", "result": "MATCH", "total_only": False,
+            "reasons": [], "from_forward": False, "sender_proven": True, "consign_key": self.key})
+
+    def test_note_checksum_matches_sha256(self) -> None:
+        note = ok(decide(self.match))[1]
+        data = base64.b64decode(note["binary"]["file"]["data"])
+        self.assertEqual(note["json"]["upload"]["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(note["json"]["upload"]["size"], len(data))
+
+    def test_same_invoice_twice_gives_one_file_and_one_email(self) -> None:
+        answer = drive(stored("INVOICE", self.key, self.sha), stored("CHECK", self.key, self.sha))
+        self.assertEqual(ok(decide(self.match, answer)), [{"json": {"store": False, "skip_reason": "ALREADY_FILED"}}])
+
+    def test_recheck_after_cannot_check_adds_a_note_only(self) -> None:
+        answer = drive(stored("INVOICE", self.key, self.sha, "CANNOT_CHECK"), stored("CHECK", self.key, self.sha, "CANNOT_CHECK"))
+        items = ok(decide(self.match, answer))
+        self.assertEqual([i["json"]["kind"] for i in items], ["CHECK"])
+        self.assertIn("filed before but could not be checked then", note_text(items[0]))
+
+    def test_invoice_number_seen_before_is_a_flagged_copy(self) -> None:
+        answer = drive(stored("INVOICE", self.key, "b" * 64, month="2026-09"), stored("CHECK", self.key, "b" * 64))
+        items = ok(decide(self.match, answer))
+        self.assertEqual([i["json"]["kind"] for i in items], ["INVOICE", "CHECK"])
+        self.assertEqual(items[0]["json"]["upload"]["name"], f"OCT 2026 - {SUPPLIER} - Invoice INV-0042 (2).pdf")
+        self.assertEqual(items[0]["json"]["summary"]["result"], "MISMATCH")
+        self.assertEqual(items[0]["json"]["summary"]["reasons"], ["DUPLICATE_INVOICE_NUMBER"])
+        self.assertTrue(items[1]["json"]["upload"]["name"].endswith("(2) - MISMATCH.txt"))
+        many = drive(*[stored("INVOICE", self.key, str(i) * 64, copy=str(i)) for i in range(1, 10)])
+        self.assertTrue(decide(self.match, many)["error"].startswith("CONSIGN_TOO_MANY_COPIES"))
+
+    def test_note_only_is_noted_once(self) -> None:
+        note_only = checked(answer=thread(report_message(), invoice_message(sender="X <x@elsewhere.example.com>")))
+        items = ok(decide(note_only))
+        self.assertEqual([i["json"]["kind"] for i in items], ["CHECK"])
+        self.assertIn("not listed for this supplier", note_text(items[0]))
+        key = note_only["json"]["consign_key"]
+        again = ok(decide(note_only, drive(stored("CHECK", key, "none", "CANNOT_CHECK"))))
+        self.assertEqual(again, [{"json": {"store": False, "skip_reason": "ALREADY_NOTED"}}])
+
+    def test_mismatch_note_lists_the_items(self) -> None:
+        changed = [LINES[0], (LINES[1][0], LINES[1][1], 4, LINES[1][3]), LINES[2]]
+        items = ok(decide(checked(rows=report_rows(changed))))
+        text = note_text(items[1])
+        self.assertIn("XB-STOVE-01 | 4 @ 25.50 | 3 @ 25.50 | quantity differs", text)
+        self.assertIn("Check the differences below with the supplier", text)
+
+    def test_failed_drive_search_stops_the_run(self) -> None:
+        for answer in (j({"statusCode": 403}), j({"statusCode": 200, "body": {"files": [], "incompleteSearch": True}}),
+                       j({"statusCode": 200, "body": {"files": [], "nextPageToken": "t"}})):
+            result = decide(self.match, answer)
+            self.assertTrue(result["error"].startswith("CONSIGN_DRIVE_SEARCH_FAILED"), result)
+
+    def upload_round(self, prepared, readback=None, puts=None):
+        put_items = puts or [j({"statusCode": 200, "body": {"id": "FILE%d" % i}}) for i in range(len(prepared))]
+        reads = readback or [j({"statusCode": 200, "body": {
+            "id": "FILE%d" % i, "name": p["json"]["upload"]["name"], "parents": [FOLDER], "trashed": False,
+            "size": str(p["json"]["upload"]["size"]), "sha256Checksum": p["json"]["upload"]["sha256"].upper(),
+            "properties": p["json"]["upload"]["properties"]}}) for i, p in enumerate(prepared)]
+        return run("Verify Stored Files", reads, {"Decide What To File": prepared, "Upload File Bytes": put_items})
+
+    def test_verified_files_give_one_closed_notice(self) -> None:
+        prepared = ok(decide(self.match))
+        starts = [j({"statusCode": 200, "headers": {"location": "https://www.googleapis.com/upload/drive/v3/files?upload_id=u%d" % i}})
+                  for i in range(2)]
+        attached = ok(run("Attach File For Upload", starts, {"Decide What To File": prepared}))
+        self.assertEqual([a["json"]["mime_type"] for a in attached], ["application/pdf", "text/plain"])
+        (notice,) = ok(self.upload_round(prepared))
+        self.assertEqual(notice["json"]["kind"], "CONSIGN_RESULT")
+        self.assertEqual(notice["json"]["key"], self.key)
+        self.assertEqual(set(notice["json"]["data"]), {
+            "supplier", "month", "invoice_ref", "result", "total_only", "reasons", "from_forward", "sender_proven",
+            "consign_key", "check_file_id", "invoice_file_id"})
+        self.assertEqual((notice["json"]["data"]["invoice_file_id"], notice["json"]["data"]["check_file_id"]), ("FILE0", "FILE1"))
+        bad_start = [j({"statusCode": 200, "headers": {"location": "https://evil.example.com/upload"}})] * 2
+        result = run("Attach File For Upload", bad_start, {"Decide What To File": prepared})
+        self.assertTrue(result["error"].startswith("CONSIGN_DRIVE_UPLOAD_FAILED"), result)
+
+    def test_read_back_mismatch_stops_before_the_email(self) -> None:
+        prepared = ok(decide(self.match))
+        good = [j({"statusCode": 200, "body": {"id": "FILE%d" % i, "name": p["json"]["upload"]["name"], "parents": [FOLDER],
+                                              "size": str(p["json"]["upload"]["size"]), "trashed": False,
+                                              "sha256Checksum": p["json"]["upload"]["sha256"],
+                                              "properties": p["json"]["upload"]["properties"]}}) for i, p in enumerate(prepared)]
+        for field, value in (("sha256Checksum", "0" * 64), ("parents", ["OTHER_FOLDER_01"]), ("size", "1"),
+                             ("trashed", True), ("name", "renamed.pdf"), ("properties", {})):
+            reads = json.loads(json.dumps(good))
+            reads[0]["json"]["body"][field] = value
+            result = self.upload_round(prepared, readback=reads)
+            self.assertTrue(result["error"].startswith("CONSIGN_DRIVE_VERIFY_FAILED"), (field, result))
+        result = self.upload_round(prepared, puts=[j({"statusCode": 500})] * 2)
+        self.assertTrue(result["error"].startswith("CONSIGN_DRIVE_UPLOAD_FAILED"), result)
+
+    def test_notice_must_answer_ok(self) -> None:
+        self.assertEqual(ok(run("Check Notice Sent", [j({"ok": True, "outcome": "sent"})])),
+                         [{"json": {"notified": True, "outcome": "sent"}}])
+        for answer in ({"ok": False, "code": "ACCOUNTS_NOTICE_KIND"}, {"ok": False, "code": "bad code with spaces"}, {}):
+            result = run("Check Notice Sent", [j(answer)])
+            self.assertTrue(result["error"].startswith("CONSIGN_NOTICE_FAILED"), result)
+            self.assertNotIn("spaces", result["error"])
+
+
+class ErrorAlertTests(unittest.TestCase):
+    CODES = ["CONSIGN_SETTINGS_INVALID", "CONSIGN_GMAIL_READ_FAILED", "CONSIGN_GMAIL_ATTACHMENT_FAILED",
+             "CONSIGN_DRIVE_SEARCH_FAILED", "CONSIGN_DRIVE_UPLOAD_FAILED", "CONSIGN_DRIVE_VERIFY_FAILED",
+             "CONSIGN_TOO_MANY_COPIES", "CONSIGN_NOTICE_FAILED"]
+
+    def alert(self, error, execution_id="1234"):
+        refs = {LOOP: [j({"id": "18f0a1b2c3d4e5f6"})]}
+        return ok(run(ALERT, [j({"error": error})], refs, expression="alert", execution_id=execution_id))
+
+    def test_each_stop_has_a_fixed_plain_line_and_no_amounts(self) -> None:
+        leaky = f": {SUPPLIER} INV-0042 318.50 accounts@consignor.example.com"
+        alerts = [self.alert(code + leaky) for code in self.CODES]
+        alerts.append(self.alert({"message": "CONSIGN_DRIVE_SEARCH_FAILED: HTTP 403"}))
+        alerts.append(self.alert("TypeError: cannot read 318.50 of undefined"))
+        for alert in alerts:
+            self.assertEqual(alert["severity"], "ERROR")
+            text = "\n".join(alert["lines"])
+            for secret in (SUPPLIER, "INV-0042", "318.50", "@"):
+                self.assertNotIn(secret, text)
+            self.assertIn("...5f6", text)
+            self.assertNotIn("an unexpected error", text if alert["key"] != "unexpected_error" else "")
+        self.assertEqual([a["key"] for a in alerts[:8]], [c.lower() for c in self.CODES])
+        self.assertEqual(alerts[-1]["key"], "unexpected_error")
+
+    def test_alerts_pass_the_shared_senders_own_check(self) -> None:
+        cases = []
+        for code in self.CODES + ["unexpected"]:
+            alert = self.alert(code + ": detail")
+            cases.append({"workflow": "sender", "node": "Validate Alert Request", "input": [j({
+                "system": SYSTEM, "severity": alert["severity"], "key": alert["key"], "short": alert["short"],
+                "lines": alert["lines"]})]})
+        for result in run_cases(cases):
+            (out,) = ok(result)
+            self.assertIs(out["json"]["valid"], True, out)
+
+
+if __name__ == "__main__":
+    unittest.main()
