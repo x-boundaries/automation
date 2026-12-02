@@ -1,6 +1,6 @@
 # AC2 sales extract runbook (nightly, read-only)
 
-**Status:** built and tested offline (sales margin slice S2). **Not live:** no task is registered, nothing has run on the AutoCount VM and nothing reaches Drive yet. Each live step below needs its own owner OK.
+**Status:** live since 2 Dec 2026 on the AutoCount VM: task `\XB\AC2 Sales Extract`, nightly at 02:40 SGT, from the pinned clone `automation-sales-9552d2f`. The first run by hand passed on 2 Dec 2026; the first nightly run is 3 Dec. [Error alerts](#error-alerts) are still off: their live steps E1-E4 each need their own owner OK. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
 
 Every example value in this file is fake. This repository is public: never add real figures, customer codes, document numbers, folder paths or IDs to it.
 
@@ -120,7 +120,7 @@ Live steps (each its own owner OK, n8n via the local API only):
 
 Only after the PR is merged, the read-only dry run has passed and the owner has said OK for this install. The VM prompt for these steps lives in the private mailbox. Run in Windows PowerShell 5.1 from `C:\XB\vm-work`; never inside `C:\XB\automation` or a pinned clone, never with `sa`.
 
-1. **Folders (owner hand step).** In Google Drive, create the finance folder (share with the finance lead and the owner only) and the sales folder (sales team and owner); confirm both appear under the VM's Drive for desktop drive.
+1. **Folders (owner hand step).** In Google Drive, create the finance folder and the sales folder, each shared only with the people the owner names (the finance folder holds cost and margin); confirm both appear under the VM's Drive for desktop drive.
 2. **Pinned clone** at the approved merge commit: `C:\XB\golive\automation-sales-<sha7>` ([pinned clones runbook](vm_pinned_clones_runbook.md) steps 2 and 3; the check must print nothing).
 3. **Settings** outside the clone: the extract settings (real server, book, archive root, both Drive folders, `first_month`) and the builder settings (real customer codes, fee codes, views; from the dry run). `identity.allow_privileged_identity: true` while the account is a sysadmin.
 4. **Check:** `python.exe <clone>\scripts\autocount_sales_extract.py --config <settings> --dry-run-config` with the task's own `python.exe` (full path).

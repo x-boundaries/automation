@@ -1,6 +1,6 @@
 # Sales margin builder runbook
 
-**Status:** built and tested offline (slice S1). **Not live:** nothing runs on a schedule and nothing reaches Drive yet. The read-only AutoCount extract that feeds it, the daily task and the Drive delivery are slice S2 (needs the owner's OK for each live step). The dashboard that reads the feed is slice S3.
+**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
 
 Every example value in this file is fake. This repository is public: never add real figures, codes, order numbers or folder IDs to it.
 
@@ -179,7 +179,7 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 
 ## Privacy
 
-- The feed and the two workbooks hold cost and margin: finance folder only (the finance lead and the owner).
+- The feed and the two workbooks hold cost and margin: finance folder only, shared only with the people the owner names.
 - The sales folder files hold no cost or margin.
 - The summary printed by the builder holds counts, file names and status text only. Error messages name a document number at most.
 

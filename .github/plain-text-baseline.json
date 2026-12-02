@@ -53,12 +53,6 @@
     {
       "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
       "rule": "number-reference",
-      "fingerprint": "5548646bfebf699d072aca8287162fa4be7aa5544b8d38fe759e86dade875004",
-      "count": 1
-    },
-    {
-      "file": "docs/autocount2-automation/AC2_DATA_GUIDE.md",
-      "rule": "number-reference",
       "fingerprint": "5757a4eda45c23790f5d6f83e466f5f30b10795b7290c08c3c478a4be93cfdb4",
       "count": 6
     },

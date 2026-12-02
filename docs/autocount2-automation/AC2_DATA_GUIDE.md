@@ -1,22 +1,24 @@
 # AC2 data guide: what AutoCount data exists, where, and how to use it
 
-For people, and for their Claude Code or other AI agents. Point your agent at this file (or install it as a skill, see [Use it as a Claude Code skill](#use-it-as-a-claude-code-skill)) before you ask it about stock, sales, buying, purchasing, or what customers owe us and what we owe suppliers.
+For people, and for their Claude Code or other AI agents. Point your agent at this file (or install it as a skill, see [Use it as a Claude Code skill](#use-it-as-a-claude-code-skill)) before you ask it about stock, sales, sales margin, buying, purchasing, or what customers owe us and what we owe suppliers.
 
 A copy of this guide lives at the top of the Drive `Automation/Report` folder as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
 
-**Status (22 Nov 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)).
+**Status (2 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026; the first nightly run is 3 Dec 2026 (see [section 7](#7-sales-and-margin)).
 
 Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Example Vendor`). This repository is public: never add real figures, names, codes or folder IDs to it.
 
 ## Start here
 
 1. **The data is files in Google Drive**, written by scheduled jobs on the AutoCount 2 (AC2) server. Nothing here talks to AutoCount directly, and nothing here may write to AutoCount.
-2. **All of it is under `My Drive/Automation/Report`** in the owner's Drive, in two folders:
+2. **All of it is under `My Drive/Automation/Report`** in the owner's Drive, in four folders:
    - `AC2 Stock Balance (daily)`: stock, sales units, buying analysis, purchasing units, and the one-off AC1 sales history;
-   - `AC2 ARAP Aging (latest)`: what customers owe us (AR) and what we owe suppliers (AP).
+   - `AC2 ARAP Aging (latest)`: what customers owe us (AR) and what we owe suppliers (AP);
+   - `AC2 Sales Margin - finance (cost)`: sales with cost and margin, the finance team's monthly margin workbooks and the margin feed;
+   - `AC2 Sales - stores and channels (no cost)`: sales lines, marketplace deductions and the weekly store sales file, without cost or margin.
 3. **You can only read what has been shared with you.** The owner shares the folders with the staff who need them. If your agent cannot see a folder, ask the owner; do not ask anyone to make it public. See [Access](#access).
-4. **Check freshness first, every time,** from the published data's own as-of time in the folder's `latest_manifest.json`. `last_run_status.json` only explains a failed or undelivered run. See [Rules for reading](#rules-for-reading).
-5. **It is confidential.** Stock, sales, vendor and AR/AP data is company business data. Keep it inside company tools. See [Privacy](#privacy).
+4. **Check freshness first, every time,** from the published data's own as-of time in the folder's `latest_manifest.json` (for the sales files, the one in the finance folder; see [section 7](#7-sales-and-margin)). `last_run_status.json` only explains a failed or undelivered run. See [Rules for reading](#rules-for-reading).
+5. **It is confidential.** Stock, sales, cost, margin, vendor and AR/AP data is company business data. Keep it inside company tools. See [Privacy](#privacy).
 
 ## Index of extracts
 
@@ -28,20 +30,23 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 | [Purchasing file](#4-purchasing-file-292) (#292) | same, top level | Nightly, with the buying files, **only if switched on** | `analysis_purchasing.json.gz` | Open PO units, goods received, vendor lead days |
 | [AC1 sales history](#5-ac1-sales-history-one-off-292) (#292) | same, top level | One-off; republished by hand | `ac1_sales_monthly.json.gz` | Units sold per item per month before AC2 go-live |
 | [AR/AP aging](#6-arap-aging-321) (#321) | `AC2 ARAP Aging (latest)` | Every hour at :30 | `ar_*_latest.csv`, `ap_*_latest.csv`, `arap_dashboard_feed.json.gz` | Who owes what, how overdue, what is due to suppliers |
+| [Sales margin, finance](#7-sales-and-margin) | `AC2 Sales Margin - finance (cost)` | Nightly at 02:40 | `sales_margin_feed.json`, `<YYYY-MM>/Mkp Margin ...xlsx`, `<YYYY-MM>/Mkp Expenses ...xlsx` | Marketplace margin before and after fees by month, platform, item and brand; sales with cost |
+| [Sales, stores and channels](#7-sales-and-margin) | `AC2 Sales - stores and channels (no cost)` | Nightly at 02:40 | `sales_lines_<YYYY-MM>.csv`, `marketplace_deductions_<YYYY-MM>.csv`, `store_sales_week_ending_<YYYY-MM-DD>.xlsx` | Sales value by month, channel, store, item and brand after discounts; marketplace vouchers and fees; last week per store |
 
-**Units only, except AR/AP.** The stock and buying files hold quantities only: no cost, price, sales value, margin or customer data. Money appears only in the AR/AP files.
+**Money is in three places only.** The stock and buying files hold quantities only: no cost, price, sales value, margin or customer data. Money appears in the AR/AP files and the two sales folders; cost and margin only in the finance sales folder.
 
 Full technical detail lives in the runbooks; this guide summarises them:
 
 - [Hourly stock balance runbook](stock_balance_hourly_runbook.md) (stock, daily close, feed, item index, buying analysis, purchasing);
 - [AC1 sales history runbook](ac1_sales_history_runbook.md);
-- [AR/AP aging runbook](arap_aging_runbook.md).
+- [AR/AP aging runbook](arap_aging_runbook.md);
+- [Sales extract runbook](sales_extract_runbook.md) (the nightly read and delivery) and [sales margin builder runbook](sales_margin_runbook.md) (sharing, Final or Provisional months, the feed and file layouts).
 
 ## How an agent should read the files
 
 ### Getting at the files
 
-- **Google Drive connector** (for example Claude's Google Drive connector): search for the folder by its name (`AC2 Stock Balance (daily)` or `AC2 ARAP Aging (latest)`), then for the file by its exact name inside it. Find files by name on every read and never reuse a file ID from an earlier chat: the jobs replace the files every hour. If more than one copy turns up, take the newest by modified time and say so. Claude's connector returns a downloaded file's content as base64: decode it first (then gunzip a `.json.gz`).
+- **Google Drive connector** (for example Claude's Google Drive connector): search for the folder by its name (`AC2 Stock Balance (daily)`, `AC2 ARAP Aging (latest)`, `AC2 Sales Margin - finance (cost)` or `AC2 Sales - stores and channels (no cost)`), then for the file by its exact name inside it. Find files by name on every read and never reuse a file ID from an earlier chat: the jobs replace the files every hour. If more than one copy turns up, take the newest by modified time and say so. Claude's connector returns a downloaded file's content as base64: decode it first (then gunzip a `.json.gz`).
 - **Google Drive for desktop** on your own PC: the same folders appear as local files. The local path depends on how the folder was shared with you (a shortcut in your My Drive, or under "Shared with me"); find it by folder name.
 - **`.json.gz` files are gzip-compressed JSON.** Download them and decompress (for example Python `gzip.open(path, "rt", encoding="utf-8")` then `json.load`). If your tool can only read text and cannot decompress gzip, use the CSV files instead, or the local Drive for desktop copy.
 - **CSV files** are UTF-8 with a header row. The stock CSVs have no byte-order mark; the AR/AP CSVs have one (read them as `utf-8-sig`, or strip the mark from the first header name). Text cells that started with `=`, `+`, `-` or `@` were made safe with a leading quote (`'`). That includes codes: an item code or location that starts with one of those characters appears with a leading `'`, so allow for it in exact-match lookups. Numbers are plain numbers (negative quantities stay negative). The JSON files are not escaped.
@@ -57,6 +62,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
      - **AR/AP paused.** After the first supplier payment is knocked off against an invoice, every hourly AR/AP run fails with `failure_class: unknown_knockoff_target`. The status file then shows a recent time every hour, while the data stays at its last good hour.
      - **Stock copy failed.** A stock run can be `status: success` with `delivery_status: copy_failed`. The server built a new set, but Drive still holds the previous one.
    - A failed stock or AR/AP run also emails the operations inbox (`[XB alert] AC2-STOCK` or `AC2-ARAP`), and the daily health check reports a job that stopped running. You do not need to report a stale file you notice; say it is stale in your answer.
+   - **The sales files are nightly, not hourly,** and have their own staleness rule ([section 7](#7-sales-and-margin)). A failed sales night is **not emailed yet** and the daily health check does not watch it yet: if you find the sales data stale, say so in your answer and tell the person asking to let the owner know.
 2. **Quote the data's as-of time** (rule 1) with every answer, and say which folder it came from.
 3. **Read fields by name, never by position.** The item index, the analysis files and the purchasing file are compact: rows are arrays, and each file carries its own field list (`fields`, `item_fields`, `stock_fields`, `po_fields` and so on). Look the position up from that list every time; new fields are appended in later versions. The other JSON is ordinary named keys: the manifests and status files are plain objects, and the rows of the stock feed (`negatives`, `low_stock`, `movers`) and of the AR/AP feed (`parties`, `docs`) are named-key objects.
 4. **Decode indexes.** Many values are indexes into a dictionary in the same file (`items`, `locations`, `groups`, `channels`, `vendors`, `brands`). Days are often offsets from `day0` or `history_from`.
@@ -243,9 +249,67 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **Debit notes and deposits** are not exported until proven against AutoCount (they are switched off as "guess sources"). If any open ones exist, the manifest counts them under `guess_rows_skipped` and warns. None existed at the 18 Nov 2026 check.
 - `days_past_due` counts from the due date, or the document date when there is no due date.
 
+## 7. Sales and margin
+
+**Answers:** sales value by month, channel, store, platform, item and brand, after discounts; marketplace vouchers and fees per order; marketplace margin before and after platform fees (finance folder only); last week's sales per store against the week before and the same week last year.
+
+**Where:** two folders in `My Drive/Automation/Report`, written by the same nightly run:
+
+- `AC2 Sales Margin - finance (cost)` (folder **F**): cost and margin. Owner-restricted: shared only with the people the owner names.
+- `AC2 Sales - stores and channels (no cost)` (folder **C**): the same sales without cost or margin.
+
+**Updates:** nightly at 02:40 SGT. Each night re-reads the current month, the previous month and every month that is not yet Final for a marketplace platform, and rebuilds those months' files; Final months are kept as they are. Data starts in **Aug 2026**. A night publishes only when every step passed, so a failed night leaves the previous files. A file whose content did not change is not rewritten, so a file's Drive modified time is **not** its data time.
+
+**Freshness:**
+
+- The data time is `as_of_local` in folder F's `latest_manifest.json` (the AutoCount clock when the night's read started, about 02:40; the feed carries the same `as_of_local`).
+- It is normally from last night. When it is **more than 27 hours old**, the last night did not publish: say the data is stale and give its time. Then read `last_run_status.json` in folder F to explain why (`status`, `failure_class`, `build_failure_class`, `delivery`); its own `as_of_local` is that attempt's read time, not the data's.
+- Folder C has no manifest or status file. If you can read only folder C, the newest `doc_date` in the current month's `sales_lines_<YYYY-MM>.csv` is the last sales day included (normally yesterday), but folder C cannot tell you whether a later night failed: say so.
+- The current month is **month to date**.
+
+**Folder F (cost and margin):**
+
+| File | What it is |
+| --- | --- |
+| `sales_margin_feed.json` | The margin dashboard's feed (plain JSON, not gzipped). `months[]`, one per month (`month` = `YYYY-MM`): `status.<platform>` (`state` `final` or `provisional`, `reason`); `platforms.<platform>` and `whole` (orders, documents, sales, discounts, cost, profit and margin before fees, fees, profit and margin after fees); `fee_items`, `discount_items`; `items[]`, `brands[]` and `orders[]` after sharing, each with `channel`; `unallocated`; `issues`. Also `stores` (per store view: up to 8 complete weeks and each month) and `location_views` (sales by channel for one stock location). Field list: [builder runbook, feed schema](sales_margin_runbook.md#feed-schema-xbac2sales_margin_feed-v1) |
+| `<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | The finance team's margin workbook for the month: summary tab and the margin view (fee lines left out), in their own layout |
+| `<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | The finance team's expense workbook: expense summary and every marketplace line with its platform and expense type |
+| `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. Counts and sums only: no customer or document numbers |
+| `last_run_status.json` | The latest **attempt**, not the published data (see Freshness) |
+
+**Folder C (no cost):**
+
+| File | What it is |
+| --- | --- |
+| `sales_lines_<YYYY-MM>.csv` | Every sales line of the month, every channel, one row per document, item code and location: `doc_date, doc_type, doc_no, order_id, mp_order_id, channel, platform, location, outlet, item_code, item_description, kind, qty, subtotal, allocated_discount, net_subtotal` |
+| `marketplace_deductions_<YYYY-MM>.csv` | Marketplace vouchers and fees per document and item: `doc_date, doc_type, doc_no, order_id, mp_order_id, channel, platform, location, kind, item_code, name, amount`; `kind` is `discount` (a voucher or discount) or `fee` |
+| `store_sales_week_ending_<YYYY-MM-DD>.xlsx` | The last complete Monday-Sunday week per store and channel (the marketplace row counts fees as deductions, not sales, so it matches the finance workbooks): sales ex-GST, documents, returns, units and average basket, against the week before and the same week last year (`n/a` without data), with top items and brands. A new file each week; earlier weeks stay. Take the newest date |
+
+The CSVs are UTF-8 with a header row and no byte-order mark; text cells are made safe the same way as the stock CSVs (a leading `'` before `=`, `+`, `-` or `@`), numbers are plain numbers.
+
+**Fields in the sales lines:**
+
+- `doc_type`: `IV` invoice, `CN` credit note, `POS` till receipt. The month comes from `doc_date`.
+- `channel`: `marketplace` (Shopee and Lazada invoices and credit notes; `platform` says which), `shopify` (online-shop invoices), `mg_pos` and `jbm_pos` (the receipts of those two tills), `other` (everything else, for example wholesale invoices). Every line has exactly one channel.
+- `kind`: `product`, `discount` (a voucher, a discount or adjustment code, or a line with no item code) or `fee` (a marketplace fee).
+- `subtotal`: the line's SubTotal **ex-GST**, in SGD, signed (credit notes and returns are negative). `allocated_discount`: a product's share of its own document's discounts, pro rata to SubTotal; a discount line shows its own amount given away. `net_subtotal` = `subtotal` + `allocated_discount`. Both are blank on fee lines.
+
+**Traps:**
+
+- **Fee lines are not sales.** Leave `kind` = `fee` out of every sales total. Channel sales = the sum of `subtotal` over the rows that are not fees (the sum of `net_subtotal` over the same rows gives the same total). Item, brand and top-seller figures = `net_subtotal` of `product` rows (after the document's discounts); `subtotal` is the price before them.
+- **Provisional months still change.** Each marketplace platform's month is `provisional` until its rule passes: Shopee from the 10th of the next month, once nothing changed for 3 days; Lazada about the 5th of the month after next, once no invoice is younger than 35 days, none waits for fees and nothing changed for 3 days. Lazada re-saves invoices about 30 days after their date, adding late fees and changing cost, so a provisional Lazada month's fees and margin move. Quote a provisional month as provisional, with its `reason` (feed `months[].status.<platform>`, or `month_status` in the manifest).
+- **Final months are not read again.** Once a month is Final, a later change to it in AutoCount does not reach these files.
+- **Lazada orders not yet in AutoCount are missing.** They reach AutoCount only after Lazada's payment reconciliation, so a recent Lazada month is understated until they arrive. There is no file of these held orders today.
+- **Margins: use the feed, do not recompute.** Margin before fees = (net sale - cost) / net sale; margin after fees = profit after fees / net sale, with vouchers and fees shared over each order's products. Cost is AutoCount's stock cost for the line and never moves in the sharing.
+- **Item rows do not add up to platform totals exactly.** A voucher or fee on a document with no product, and no earlier invoice of the same order, counts in the platform totals but in no item (feed `unallocated`). Free gifts (zero SubTotal) keep their cost and are flagged.
+- **`NO-ITEM-CODE`** is an invoice line with no item (for example a trade discount): `kind` `discount`, shared over its document's products, never an item sale. The manifest counts these per month.
+- **Not the buying analysis.** These figures come from the sales documents; the buying analysis (section 3) counts units from the stock ledger with its own channel rules. Do not mix the two in one total.
+- **No cost in folder C, and never move cost there.** Do not copy folder F files, or figures from them, into folder C or anywhere shared more widely.
+- **History:** from Aug 2026 only. Earlier sales are not in these files (units only: [AC1 sales history](#5-ac1-sales-history-one-off-292) and the buying analysis).
+
 ## Example questions
 
-Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's as-of time. Folder **S** = `AC2 Stock Balance (daily)`; folder **A** = `AC2 ARAP Aging (latest)`.
+Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's as-of time. Folder **S** = `AC2 Stock Balance (daily)`; folder **A** = `AC2 ARAP Aging (latest)`; folder **F** = `AC2 Sales Margin - finance (cost)`; folder **C** = `AC2 Sales - stores and channels (no cost)`.
 
 | # | Question | File (folder) | How |
 | --- | --- | --- | --- |
@@ -266,6 +330,12 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 | 15 | Which customer invoices are more than 60 days past due? | `ar_open_items_latest.csv` (A) | `days_past_due` > 60 and `unapplied` false; list `party_name`, `doc_no`, `outstanding_local`. |
 | 16 | What supplier invoices fall due this week? | `arap_dashboard_feed.json.gz` (A) | `ap.schedule.this_week` (`total`, `parties`). State the `ap_payments_recorded` caveat. |
 | 17 | Why does our 31-60 bucket not match AutoCount's Debtor Aging report? | `ar_open_items_latest.csv` (A) | Different bucket rules: recompute by calendar month of `doc_date` with credits netted (see AR/AP traps). |
+| 18 | What were total sales by channel in Nov 2026? | `sales_lines_2026-11.csv` (C) | Sum `subtotal` by `channel` over rows whose `kind` is not `fee`. Ex-GST. Say whether the marketplace month is still provisional (folder F, or say you could not check). |
+| 19 | What did `FAKE-0201` sell in Nov 2026, after discounts? | `sales_lines_2026-11.csv` (C) | Rows with that `item_code` and `kind` = `product`: sum `qty` and `net_subtotal`, by `channel` if asked. |
+| 20 | How much did marketplace fees take from order `MP-0001`? | `marketplace_deductions_<YYYY-MM>.csv` (C) | Rows with that `mp_order_id` and `kind` = `fee`: sum `amount`. Look in the next month's file too (late fees on a later document). |
+| 21 | How did each store do last week? | newest `store_sales_week_ending_<YYYY-MM-DD>.xlsx` (C) | Read each store's row: sales, documents, average basket, against last week and last year. |
+| 22 | What was the Shopee margin after fees in Oct 2026, and is it final? | `sales_margin_feed.json` (F) | `months[]` with `month` = `2026-10`: `platforms.Shopee.margin_after_fees` (and `sales`, `fees`); `status.Shopee.state` and `reason`. |
+| 23 | Which brands made the most margin last month? | `sales_margin_feed.json` (F) | That month's `brands[]`: sort by `net_profit` (or `profit_after_fees` for the marketplace); say if the month is provisional. |
 
 ## Traps at a glance
 
@@ -281,24 +351,25 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 - [ ] AP figures: `ap_payments_recorded` false = every supplier invoice reads unpaid.
 - [ ] AR/AP buckets are 30-day steps, not AutoCount's calendar months; credits kept apart. For AutoCount-style ageing, use the by-month rule (credits netted, per currency) with `as_at_local` as today.
 - [ ] Online-shop customer flag and foreign-currency amounts stated.
-- [ ] No cost, price, margin or sales-value answers from these files (they hold none).
-- [ ] Nothing written, moved or deleted; nothing pasted publicly.
+- [ ] No cost, price, margin or sales-value answers from the stock and buying files (they hold none). Sales value from the sales folders; cost and margin only from folder F.
+- [ ] Sales: freshness from folder F's `latest_manifest.json` (stale after 27 hours); fee lines left out of sales; figures ex-GST; provisional months said to be provisional, with the reason.
+- [ ] Nothing written, moved or deleted; nothing pasted publicly; nothing from folder F copied anywhere wider.
 
 ## Access
 
-- Both folders are in the owner's **My Drive**. The owner shares them with the staff who need them; a staff member's agent can read only what is shared with that staff member's own Google account (the folders appear under "Shared with me", or as a shortcut the staff member adds to their own My Drive).
-- If your agent cannot see a folder, ask the owner. Who gets access, and to which folder, is the **owner's decision**. The AR/AP folder holds customer and supplier names and amounts and is more sensitive than the stock folder. Ask the owner; do not change sharing yourself, and never use "anyone with the link".
+- All four folders are in the owner's **My Drive**. The owner shares them with the staff who need them; a staff member's agent can read only what is shared with that staff member's own Google account (the folders appear under "Shared with me", or as a shortcut the staff member adds to their own My Drive).
+- If your agent cannot see a folder, ask the owner. Who gets access, and to which folder, is the **owner's decision**. The AR/AP folder holds customer and supplier names and amounts, and the finance sales folder holds cost and margin: both are more sensitive than the stock folder. Ask the owner; do not change sharing yourself, and never use "anyone with the link".
 
 ## Privacy
 
-- All of this is confidential company data: stock, sales units, vendor names, and above all AR/AP (customer and supplier names, codes and amounts).
+- All of this is confidential company data: stock, sales units and values, vendor names, and above all AR/AP (customer and supplier names, codes and amounts) and cost and margin (folder F).
 - Keep it inside company tools and accounts. Do not paste it into public chats, public repositories (including this one), social media, or personal AI accounts outside the company.
 - Share answers only with colleagues who need them; prefer totals to row dumps.
 - The jobs' own logs, manifests and status files carry counts only; keep it that way in anything you write.
 
 ## Use it as a Claude Code skill
 
-A small wrapper, [`ac2-data-skill/SKILL.md`](ac2-data-skill/SKILL.md), lets a staff member's Claude Code load this guide when asked about stock, buying, purchasing or AR/AP:
+A small wrapper, [`ac2-data-skill/SKILL.md`](ac2-data-skill/SKILL.md), lets a staff member's Claude Code load this guide when asked about stock, buying, purchasing, sales, sales margin or AR/AP:
 
 1. Create the folder `~/.claude/skills/ac2-data/` on the staff member's PC (on Windows, `%USERPROFILE%\.claude\skills\ac2-data\`).
 2. Copy `ac2-data-skill/SKILL.md` and this file (`AC2_DATA_GUIDE.md`) into it, side by side.
@@ -315,4 +386,5 @@ When this guide changes in the repository, copy the new version over the old one
 - The error alert emails (#288): codes and counts only, no business data.
 - The Shopify kit re-tagger (#269), the read-only Drive mirror of this repository, EnergyGrid bills and SIMBA invoices: not AutoCount data.
 - The older Phase 1 extract and discovery scripts (for example `autocount_stock_extract.py`, `autocount_selected_surface_extract.py`, and the `autocount_inventory_*` and `*_discovery.py` scripts): they write local files on the server only, and nothing from them is in these Drive folders.
-- Money figures for stock and sales (cost, value, margin): not exported yet. The sales margin builder and its nightly read-only extract (#246) are built but not live, and nothing from them is in Drive. When installed, the extract keeps one line file per month (with cost, customer codes and document numbers) on the AC2 server only, and copies the finance files (feed, workbooks: cost and margin) and the sales files (no cost) into two separate Drive folders. Their files are described in the [sales margin runbook](sales_margin_runbook.md) and the [sales extract runbook](sales_extract_runbook.md), and will be added to this guide when they go live.
+- Stock value (stock at cost): not exported.
+- The sales extract's own line files (with cost, customer codes and document numbers) stay on the AC2 server and are never copied to Drive. Of the delivered sales files, only the two finance workbooks show a customer account name (per document, as the finance team's own export did); the feed and the folder C files carry no customer name or code.
