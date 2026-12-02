@@ -10,7 +10,7 @@ Status: built and tested offline only. Not imported, not active. Each live step 
 2. The supplier replies to all in the same thread with its invoice PDF.
 3. Every minute the workflow looks in the intake mailbox for new emails whose subject has `Sales Report` and an attachment. For each one it reads the whole Gmail thread and decides:
    - **Check**: an invoice reply from an address listed for the supplier, with one PDF. The report is our own earlier email in the thread (same subject, no `Re:`/`Fwd:`).
-   - **Note only**: an invoice email that cannot be trusted or read safely (more than one PDF, the sender failed Gmail's check, an address not listed for the supplier, an unproven forward). Only a check note is filed; accounts are still told.
+   - **Note only**: an invoice email that cannot be trusted or read safely (more than one PDF, the sender failed Gmail's check, an address not listed for the supplier, an unproven forward). Only a check note is filed; accounts are still told. An email from an address not listed for the supplier, or one that failed Gmail's sender check, counts only as a reply in a thread that holds our own sales report email; on its own it is ignored, so nobody outside can make a notice by sending a PDF with a `Sales Report` subject.
    - **Ignore**: the report email itself, staff replies, replies with no PDF and suppliers not in the settings. Nothing is filed and nobody is emailed.
 4. It compares the invoice with the report:
    - per item: quantity equal, unit cost before GST within S$0.01 (items match by item code, or by description when the codes do not line up);
@@ -30,10 +30,11 @@ It never writes AutoCount, never changes, labels or sends an email itself, never
 
 The Drive file properties of the stored files are the record (no extra table):
 
-- The same invoice PDF again (same supplier, invoice number and SHA-256): nothing is stored and nobody is emailed.
+- The same invoice PDF again (same supplier, invoice number and SHA-256): nothing is stored. The accounts notice is asked for again with the ref stored on the filed check note; `XB Accounts Notice Email` holds it as `NOTICE_DUPLICATE` when it was sent in the last 30 days, so accounts get one email. If the earlier run stopped before the notice went out, this sends it. If a new check of the same PDF gives another result than the filed note (for example after a settings change), the notice keeps the filed result and asks to read the filed note.
+- The invoice PDF stored but no check note (a run stopped between the two uploads): the check note only, with the same ref.
 - Filed before with `CANNOT_CHECK`, and readable now: a new check note only.
 - A different PDF with an invoice number already filed for the supplier (any month): filed as `(2)`, `(3)`... and the result is `MISMATCH` with "This invoice number was already filed for this supplier with a different PDF".
-- A note-only email is noted once per Gmail message.
+- A note-only email is noted once per Gmail message; running it again asks for its notice again, as above.
 
 ## Settings (in n8n only)
 
@@ -93,7 +94,7 @@ The check calls `XB Accounts Notice Email` once per filed result with exactly fo
 ```
 
 - `kind`: `CONSIGN_MATCH` for `MATCH`; `CONSIGN_REVIEW` for `MISMATCH` and `CANNOT_CHECK` (the notice service copies the boss on these).
-- `ref`: the notice service's duplicate key, `consign:<supplier>-<invoice number>` with any character outside `A-Z a-z 0-9 _ . + -` turned into `_` (so `Example Consignor` becomes `Example_Consignor`). A note-only email uses `consign:<supplier>-gmail-<Gmail message id>`. Two cases add a suffix so the notice is not held as a duplicate: a later PDF with an invoice number already filed (`-c2`, `-c3`...) and a new check after an earlier `CANNOT_CHECK` (`-r1`).
+- `ref`: the notice service's duplicate key, `consign:<supplier>-<invoice number>` with any character outside `A-Z a-z 0-9 _ . + -` turned into `_` (so `Example Consignor` becomes `Example_Consignor`). A note-only email uses `consign:<supplier>-gmail-<Gmail message id>`. Two cases add a suffix so the notice is not held as a duplicate: a later PDF with an invoice number already filed (`-c2`, `-c3`...) and a new check after an earlier `CANNOT_CHECK` (`-r1`). The supplier part is cut at 30 characters. A ref longer than 80 characters (the notice service's limit) keeps the start of the invoice number plus `_` and 12 characters of its SHA-256, so two long numbers never share a ref. Both stored files carry the ref (`consignRef`), and a later run of the same email reuses it.
 - `short`: the subject tail: supplier, sales month, the invoice number's last 3 characters and the result.
 - `lines`: fixed wording made by this workflow: the result, supplier and month, invoice number and dates, the next step, what differs or why it could not be checked (plain sentences), notes such as "from a forward", and the links to the two Drive files. No amounts and no item lines: those stay in the Drive check note.
 - Answer: `{ "outcome": "sent" | "held" | "rejected" | "send_failed", "reason": ... }`. `sent`, or `held` with reason `NOTICE_DUPLICATE` (this notice was already sent), counts as done. Anything else (`held` `NOTICE_FLOOD`, `rejected`, `send_failed`, no answer) stops the run with the error alert `consign_notice_failed`: the files are in Drive, but accounts were not told.
@@ -120,18 +121,27 @@ The run stops, with one email to the operations inbox through `XB Ops Alert Emai
 | Key | Meaning | What to do |
 | --- | --- | --- |
 | `consign_settings_invalid` | The settings are missing, still placeholders, or not valid. | Fix `Supplier Settings` (the n8n execution shows which field). |
-| `consign_gmail_read_failed` | The thread could not be read from Gmail. | Check the Gmail credential; retry the execution. |
+| `consign_gmail_read_failed` | The thread could not be read from Gmail (or the ids in `Email To Run Again` are wrong). | Check the Gmail credential, then run the email again. |
 | `consign_gmail_attachment_failed` | An attachment could not be downloaded. | Same as above. |
-| `consign_drive_search_failed` | Drive could not be searched for earlier copies. | Check the Drive credential and the folder id; retry. |
-| `consign_drive_upload_failed` | A file could not be uploaded. | Check the folder access; retry. A file may be half-stored: look in the folder first. |
-| `consign_drive_verify_failed` | A stored file did not match what was sent. | Look at the folder; remove a damaged copy by hand, then retry. |
+| `consign_drive_search_failed` | Drive could not be searched for earlier copies. | Check the Drive credential and the folder id, then run the email again. |
+| `consign_drive_upload_failed` | A file could not be uploaded. | Check the folder access, then run the email again. A file stored before the stop is reused, not stored twice. |
+| `consign_drive_verify_failed` | A stored file did not match what was sent. | Look at the folder; remove a damaged copy by hand, then run the email again. |
 | `consign_too_many_copies` | More than 9 PDFs for one invoice number. | Clean up the folder by hand. |
-| `consign_notice_failed` | Files are in Drive, but the accounts email was not sent (or was held by the flood cap, or refused). | Fix `XB Accounts Notice Email`, then retry the failed execution: n8n restarts it at the failed step, so the notice is sent and nothing is filed twice. |
+| `consign_notice_failed` | Files are in Drive, but the accounts email was not sent (or was held by the flood cap, or refused). | Fix `XB Accounts Notice Email` (or wait a day after a flood hold), then run the email again: nothing is filed twice and the notice is sent. |
 | `unexpected_error` | Anything else. | Open the failed execution. |
 
 The alert carries only the key, the last 3 characters of the Gmail message id and the n8n execution id; never an amount, a supplier or an invoice number. Failed executions are kept; successful ones are not.
 
-Because the Gmail trigger has already moved past the email, a stopped email is not picked up again by itself: after the fix, retry the failed execution in n8n (it restarts at the failed step). A retry is safe: the Drive records stop a second copy, and the notice service holds a second identical notice as a duplicate.
+### Run one email again
+
+The Gmail trigger has already moved past a stopped email, so it is not picked up again by itself. Do not use n8n's "Retry" on the failed execution: every error goes through the alert, so a retry only repeats `End Run As Failed`. After the fix:
+
+1. Open the failed execution (failed executions are kept) and click its first node, `Watch Mailbox For Sales Report Emails`. Copy the email's `id` and `threadId`.
+2. Open the workflow and put them in `Email To Run Again` (fields `id` and `threadId`).
+3. Click `Execute workflow` on `Run Again For One Email`. It runs the same steps for that one email.
+4. Put the two placeholders back (`REPLACE_WITH_GMAIL_MESSAGE_ID`, `REPLACE_WITH_GMAIL_THREAD_ID`) and save.
+
+Running an email again is safe: the Drive records stop a second copy, and the accounts notice is asked for again with the same ref, so `XB Accounts Notice Email` sends it only if it was not sent in the last 30 days.
 
 ## Tests
 

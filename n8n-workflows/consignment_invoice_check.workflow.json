@@ -72,6 +72,48 @@
     },
     {
       "id": "00000000-0000-4117-8b02-000000000007",
+      "name": "Run Again For One Email",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -220,
+        260
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "00000000-0000-4117-8b02-000000000010",
+      "name": "Email To Run Again",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        0,
+        260
+      ],
+      "notesInFlow": true,
+      "notes": "Only for running one email again after a stop: paste the id and threadId shown by the first node of the failed execution. Runbook: When it stops.",
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8b02-000000000008",
+              "name": "id",
+              "value": "REPLACE_WITH_GMAIL_MESSAGE_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8b02-000000000009",
+              "name": "threadId",
+              "value": "REPLACE_WITH_GMAIL_THREAD_ID",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8b02-000000000011",
       "name": "One Email At A Time",
       "type": "n8n-nodes-base.splitInBatches",
       "typeVersion": 3,
@@ -85,7 +127,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000008",
+      "id": "00000000-0000-4117-8b02-000000000012",
       "name": "All New Emails Handled",
       "type": "n8n-nodes-base.noOp",
       "typeVersion": 1,
@@ -96,7 +138,7 @@
       "parameters": {}
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000009",
+      "id": "00000000-0000-4117-8b02-000000000013",
       "name": "Fetch Email Thread",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
@@ -140,7 +182,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000010",
+      "id": "00000000-0000-4117-8b02-000000000014",
       "name": "Read And Pair Thread",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -151,11 +193,11 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Reads the Gmail thread of one new \"<Supplier> Sales Report <Mon YYYY>\" email and decides what it is:\n// - CHECK: a supplier's invoice reply with exactly one invoice PDF. The sales report is looked up in the\n//   same thread (the earlier email from our own domain with the same subject and no Re:/Fwd:).\n// - NOTE_ONLY: an invoice email that cannot be read safely (several PDFs, sender failed Gmail's check,\n//   unlisted sender). Only a check note is filed and accounts are told.\n// - IGNORE: anything else (the report email itself, internal replies, a reply with no PDF, other\n//   suppliers). Nothing is filed and nobody is emailed.\n// Sender proof is Gmail's own verdict only: the first Authentication-Results header, written by\n// mx.google.com, with exactly one dmarc result for the sender's domain. A forward by a listed internal\n// forwarder is accepted only when the forwarded part names the same subject and a listed supplier address.\n// Settings that are still placeholders or malformed stop the run (CONSIGN_SETTINGS_INVALID).\nconst MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];\nconst LONG_MONTHS = { JANUARY: 'JAN', FEBRUARY: 'FEB', MARCH: 'MAR', APRIL: 'APR', JUNE: 'JUN', JULY: 'JUL',\n  AUGUST: 'AUG', SEPT: 'SEP', SEPTEMBER: 'SEP', OCTOBER: 'OCT', NOVEMBER: 'NOV', DECEMBER: 'DEC' };\nconst PLACEHOLDER_RE = /^REPLACE_WITH_[A-Z_]+$/;\nconst ID_RE = /^[A-Za-z0-9_-]{10,100}$/;\nconst EMAIL_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$/;\nconst DOMAIN_RE = /^[a-z0-9-]+(\\.[a-z0-9-]+)*\\.[a-z]{2,}$/;\nconst NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 &.'-]{0,39}$/;\nconst LAYOUTS = ['xero_v1'];\nconst MIN_PDF_BYTES = 1024;\nconst MAX_FILE_BYTES = 10 * 1024 * 1024;\nconst SGT_MS = 8 * 60 * 60 * 1000;\n\nconst fail = (code, detail) => { throw new Error(code + (detail ? ': ' + detail : '')); };\nconst text = (value) => (typeof value === 'string' ? value.trim() : '');\n\nfunction readSettings(raw) {\n  const bad = (field) => fail('CONSIGN_SETTINGS_INVALID', field);\n  const domain = text(raw.internal_domain).toLowerCase();\n  if (!DOMAIN_RE.test(domain)) bad('internal_domain');\n  const forwarderText = text(raw.forwarder_addresses);\n  if (PLACEHOLDER_RE.test(forwarderText)) bad('forwarder_addresses');\n  const forwarders = forwarderText.split(/[\\s,;]+/).map((a) => a.toLowerCase()).filter(Boolean);\n  if (!forwarders.every((a) => EMAIL_RE.test(a) && a.endsWith('@' + domain))) bad('forwarder_addresses');\n  const rate = Number(raw.gst_rate);\n  if (!Number.isFinite(rate) || rate < 0 || rate >= 0.5) bad('gst_rate');\n  let rows;\n  try { rows = JSON.parse(text(raw.suppliers)); } catch (error) { bad('suppliers'); }\n  if (!Array.isArray(rows) || rows.length === 0 || rows.length > 50) bad('suppliers');\n  const suppliers = rows.map((row, index) => {\n    const where = 'suppliers[' + index + ']';\n    if (!row || typeof row !== 'object' || Array.isArray(row)) bad(where);\n    const name = text(row.name);\n    if (!NAME_RE.test(name)) bad(where + '.name');\n    const senders = Array.isArray(row.sender_addresses) ? row.sender_addresses.map((a) => text(a).toLowerCase()) : [];\n    if (senders.length === 0 || senders.length > 10 || !senders.every((a) => EMAIL_RE.test(a))) bad(where + '.sender_addresses');\n    if (senders.some((a) => a.endsWith('@' + domain))) bad(where + '.sender_addresses');\n    if (typeof row.gst_registered !== 'boolean') bad(where + '.gst_registered');\n    if (!LAYOUTS.includes(row.invoice_layout)) bad(where + '.invoice_layout');\n    if (!ID_RE.test(text(row.drive_folder_id)) || PLACEHOLDER_RE.test(text(row.drive_folder_id))) bad(where + '.drive_folder_id');\n    const cols = row.report_columns;\n    if (!cols || typeof cols !== 'object' || Array.isArray(cols)) bad(where + '.report_columns');\n    const columns = {};\n    for (const role of ['code', 'description', 'qty', 'unit_cost']) {\n      const list = cols[role] === undefined ? [] : cols[role];\n      if (!Array.isArray(list) || list.length > 10 || !list.every((h) => typeof h === 'string' && h.trim() && h.length <= 60)) {\n        bad(where + '.report_columns.' + role);\n      }\n      columns[role] = list.map((h) => h.trim());\n    }\n    if (!columns.qty.length || !columns.unit_cost.length || !(columns.code.length || columns.description.length)) {\n      bad(where + '.report_columns');\n    }\n    return { name, senders, gst_registered: row.gst_registered, invoice_layout: row.invoice_layout,\n      drive_folder_id: text(row.drive_folder_id), report_columns: columns };\n  });\n  const names = suppliers.map((s) => s.name.toLowerCase());\n  if (new Set(names).size !== names.length) bad('suppliers (same name twice)');\n  return { domain, forwarders, rate, suppliers };\n}\n\nconst headersOf = (m) => (m && m.payload && Array.isArray(m.payload.headers) ? m.payload.headers : []);\nconst headerValues = (m, name) => headersOf(m)\n  .filter((h) => h && String(h.name).toLowerCase() === name).map((h) => String(h.value == null ? '' : h.value));\nfunction addressOf(value) {\n  const angle = value.match(/<\\s*([^<>\\s]+@[^<>\\s]+)\\s*>\\s*$/);\n  const bare = value.trim().match(/^([^<>\\s\"]+@[^<>\\s\"]+)$/);\n  const found = angle ? angle[1] : (bare ? bare[1] : '');\n  return EMAIL_RE.test(found.toLowerCase()) ? found.toLowerCase() : '';\n}\nfunction senderOf(m) {\n  const froms = headerValues(m, 'from');\n  return froms.length === 1 ? addressOf(froms[0]) : '';\n}\n// pass | fail | none, from Gmail's own (top) Authentication-Results header only.\nfunction dmarcFor(m, domain) {\n  const auth = headerValues(m, 'authentication-results');\n  if (auth.length === 0 || !/^\\s*mx\\.google\\.com\\s*;/i.test(auth[0])) return 'none';\n  const results = [...auth[0].matchAll(/\\bdmarc=([a-z]+)\\b[^;]*?\\bheader\\.from=([A-Za-z0-9.-]+)/gi)];\n  if (results.length === 0) return 'none';\n  if (results.length > 1) return 'fail';\n  const verdict = results[0][1].toLowerCase();\n  if (results[0][2].toLowerCase() !== domain) return 'fail';\n  if (verdict === 'pass') return 'pass';\n  return verdict === 'fail' ? 'fail' : 'none';\n}\nfunction parseSubject(raw) {\n  let subject = String(raw || '').replace(/\\s+/g, ' ').trim();\n  let prefixed = false;\n  for (let guard = 0; guard < 10; guard += 1) {\n    const m = subject.match(/^(re|fw|fwd)\\s*:\\s*/i);\n    if (!m) break;\n    prefixed = true;\n    subject = subject.slice(m[0].length);\n  }\n  const m = subject.match(/^(.+?) Sales Report ([A-Za-z]{3,9})\\.? (\\d{4})$/i);\n  if (!m) return null;\n  const word = m[2].toUpperCase();\n  const mon = word.length === 3 ? (MONTHS.includes(word) ? word : null) : (LONG_MONTHS[word] || null);\n  const year = Number(m[3]);\n  if (!mon || year < 2020 || year > 2099) return null;\n  return { supplier: m[1].trim().toLowerCase(), mon, year, prefixed };\n}\nconst sameSubject = (a, b) => a && b && a.supplier === b.supplier && a.mon === b.mon && a.year === b.year;\nfunction attachmentsOf(m) {\n  const found = [];\n  const walk = (part, depth) => {\n    if (!part || typeof part !== 'object' || depth > 20) return;\n    const name = typeof part.filename === 'string' ? part.filename : '';\n    const id = part.body && part.body.attachmentId;\n    if (name && id) {\n      found.push({ message_id: String(m.id), attachment_id: String(id), filename: name.slice(0, 120),\n        mime_type: String(part.mimeType || '').toLowerCase(), size: Number(part.body.size) || 0 });\n    }\n    (Array.isArray(part.parts) ? part.parts : []).forEach((child) => walk(child, depth + 1));\n  };\n  walk(m.payload, 0);\n  return found;\n}\nfunction plainTextOf(m) {\n  const chunks = [];\n  const walk = (part, depth) => {\n    if (!part || typeof part !== 'object' || depth > 20) return;\n    if (String(part.mimeType || '').toLowerCase() === 'text/plain' && part.body && typeof part.body.data === 'string') {\n      chunks.push(Buffer.from(part.body.data.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));\n    }\n    (Array.isArray(part.parts) ? part.parts : []).forEach((child) => walk(child, depth + 1));\n  };\n  walk(m.payload, 0);\n  return chunks.join('\\n');\n}\nconst isPdf = (a) => /\\.pdf$/i.test(a.filename) || a.mime_type === 'application/pdf';\nconst isImage = (a) => /^image\\//.test(a.mime_type) || /\\.(png|jpe?g|gif|bmp|webp|svg)$/i.test(a.filename);\nconst isXlsx = (a) => /\\.xlsx$/i.test(a.filename);\nconst sgtDate = (ms) => new Date(Number(ms) + SGT_MS).toISOString().slice(0, 10);\n\nconst settings = readSettings($('Supplier Settings').first().json);\nconst trigger = $('One Email At A Time').first().json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.messages)) {\n  fail('CONSIGN_GMAIL_READ_FAILED', 'HTTP ' + (answer && answer.statusCode));\n}\nconst messages = answer.body.messages.filter((m) => m && typeof m.id === 'string')\n  .sort((a, b) => Number(a.internalDate) - Number(b.internalDate));\nconst msg = messages.find((m) => m.id === trigger.id);\nif (!msg || !/^[0-9a-f]{6,32}$/.test(msg.id)) fail('CONSIGN_GMAIL_READ_FAILED', 'message not in its thread');\n\nconst ignore = (reason) => [{ json: { route: 'IGNORE', ignore_reason: reason, gmail_id: msg.id } }];\nconst subjects = headerValues(msg, 'subject');\nconst subject = subjects.length === 1 ? parseSubject(subjects[0]) : null;\nif (!subject) return ignore('NOT_A_SALES_REPORT_SUBJECT');\nconst supplier = settings.suppliers.find((s) => s.name.toLowerCase() === subject.supplier);\nif (!supplier) return ignore('SUPPLIER_NOT_LISTED');\n\nconst sender = senderOf(msg);\nconst attachments = attachmentsOf(msg);\nconst pdfs = attachments.filter(isPdf);\nconst problems = [];\nconst notes = [];\nlet fromForward = false;\nlet senderProven = false;\n\nif (sender.endsWith('@' + settings.domain)) {\n  // Our own staff: the report email, a reply, or a forward of the supplier's invoice.\n  if (!subject.prefixed || !/^\\s*fwd?\\s*:/i.test(subjects[0]) || !settings.forwarders.includes(sender) || pdfs.length === 0) {\n    return ignore('INTERNAL_EMAIL');\n  }\n  const body = plainTextOf(msg);\n  const quotedFrom = body.split(/\\r?\\n/).filter((line) => /^[>\\s]*From:/i.test(line)).join('\\n').toLowerCase();\n  const quotedSubjects = body.split(/\\r?\\n/).filter((line) => /^[>\\s]*Subject:/i.test(line))\n    .map((line) => parseSubject(line.replace(/^[>\\s]*Subject:\\s*/i, '')));\n  const namesSupplier = supplier.senders.some((a) => quotedFrom.includes(a));\n  if (!namesSupplier || !quotedSubjects.some((s) => sameSubject(s, subject))) return ignore('FORWARD_NOT_FROM_SUPPLIER');\n  fromForward = true;\n  notes.push('FROM_FORWARD');\n  if (dmarcFor(msg, settings.domain) !== 'pass') problems.push('FORWARD_NOT_PROVEN');\n} else if (supplier.senders.includes(sender)) {\n  if (pdfs.length === 0) return ignore('NO_INVOICE_PDF');\n  const verdict = dmarcFor(msg, sender.split('@')[1]);\n  if (verdict === 'fail') problems.push('SENDER_FAILED_CHECK');\n  else if (verdict === 'pass') senderProven = true;\n  else notes.push('SENDER_NOT_PROVEN');\n} else {\n  if (pdfs.length === 0) return ignore('NO_INVOICE_PDF');\n  problems.push('SENDER_NOT_LISTED');\n}\n\nif (pdfs.length > 1) problems.push('SEVERAL_INVOICE_PDFS');\nelse if (pdfs[0].size < MIN_PDF_BYTES || pdfs[0].size > MAX_FILE_BYTES) problems.push('INVOICE_PDF_SIZE');\n\n// The sales report: from the forward itself, else the latest earlier report email in this thread.\nconst reportFiles = (m) => attachmentsOf(m).filter((a) => !isImage(a) && !isPdf(a));\nlet report = null;\nconst forwardReports = fromForward ? reportFiles(msg) : [];\nlet reportMessage = null;\nif (forwardReports.length > 0) {\n  reportMessage = msg;\n  notes.push('REPORT_FROM_FORWARD');\n} else {\n  const candidates = messages.filter((m) => m.id !== msg.id && Number(m.internalDate) <= Number(msg.internalDate)\n    && senderOf(m).endsWith('@' + settings.domain) && dmarcFor(m, settings.domain) === 'pass'\n    && headerValues(m, 'subject').length === 1 && (() => {\n      const s = parseSubject(headerValues(m, 'subject')[0]);\n      return sameSubject(s, subject) && !s.prefixed;\n    })());\n  reportMessage = candidates.length ? candidates[candidates.length - 1] : null;\n}\nif (!reportMessage) {\n  problems.push('NO_REPORT_IN_THREAD');\n} else {\n  const files = reportMessage === msg ? forwardReports : reportFiles(reportMessage);\n  if (files.length === 0) problems.push('NO_REPORT_FILE');\n  else if (files.length > 1) problems.push('SEVERAL_REPORT_FILES');\n  else if (!isXlsx(files[0])) problems.push('REPORT_NOT_XLSX');\n  else if (files[0].size > MAX_FILE_BYTES) problems.push('REPORT_UNREADABLE');\n  else report = { ...files[0], date_sgt: sgtDate(reportMessage.internalDate) };\n}\n\nconst blockingEmail = ['SEVERAL_INVOICE_PDFS', 'INVOICE_PDF_SIZE', 'SENDER_FAILED_CHECK', 'SENDER_NOT_LISTED', 'FORWARD_NOT_PROVEN'];\nconst route = problems.some((p) => blockingEmail.includes(p)) ? 'NOTE_ONLY' : 'CHECK';\nconst ids = headerValues(msg, 'message-id');\nconst rfc822 = ids.length === 1 ? ids[0].trim().replace(/^<|>$/g, '') : '';\nreturn [{ json: {\n  route,\n  supplier: supplier.name,\n  month: subject.year + '-' + String(MONTHS.indexOf(subject.mon) + 1).padStart(2, '0'),\n  month_label: subject.mon + ' ' + subject.year,\n  gmail_id: msg.id,\n  rfc822_id: /^[\\x21-\\x7E]{1,200}$/.test(rfc822) ? rfc822 : '',\n  invoice_email_date_sgt: sgtDate(msg.internalDate),\n  from_forward: fromForward,\n  sender_proven: senderProven,\n  problems,\n  notes,\n  invoice: route === 'CHECK' ? pdfs[0] : null,\n  report: route === 'CHECK' ? report : null,\n  folder_id: supplier.drive_folder_id,\n  gst_registered: supplier.gst_registered,\n  gst_rate: settings.rate,\n  invoice_layout: supplier.invoice_layout,\n  report_columns: supplier.report_columns,\n} }];\n"
+        "jsCode": "// Reads the Gmail thread of one new \"<Supplier> Sales Report <Mon YYYY>\" email and decides what it is:\n// - CHECK: a supplier's invoice reply with exactly one invoice PDF. The sales report is looked up in the\n//   same thread (the earlier email from our own domain with the same subject and no Re:/Fwd:).\n// - NOTE_ONLY: an invoice email that cannot be read safely (several PDFs, sender failed Gmail's check,\n//   unlisted sender). Only a check note is filed and accounts are told. An unlisted or failed sender\n//   counts only in a thread that holds our own sales report email; otherwise it is ignored.\n// - IGNORE: anything else (the report email itself, internal replies, a reply with no PDF, other\n//   suppliers). Nothing is filed and nobody is emailed.\n// Sender proof is Gmail's own verdict only: the first Authentication-Results header, written by\n// mx.google.com, with exactly one dmarc result for the sender's domain. A forward by a listed internal\n// forwarder is accepted only when the forwarded part names the same subject and a listed supplier address.\n// Settings that are still placeholders or malformed stop the run (CONSIGN_SETTINGS_INVALID).\nconst MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];\nconst LONG_MONTHS = { JANUARY: 'JAN', FEBRUARY: 'FEB', MARCH: 'MAR', APRIL: 'APR', JUNE: 'JUN', JULY: 'JUL',\n  AUGUST: 'AUG', SEPT: 'SEP', SEPTEMBER: 'SEP', OCTOBER: 'OCT', NOVEMBER: 'NOV', DECEMBER: 'DEC' };\nconst PLACEHOLDER_RE = /^REPLACE_WITH_[A-Z_]+$/;\nconst ID_RE = /^[A-Za-z0-9_-]{10,100}$/;\nconst EMAIL_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}$/;\nconst DOMAIN_RE = /^[a-z0-9-]+(\\.[a-z0-9-]+)*\\.[a-z]{2,}$/;\nconst NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 &.'-]{0,39}$/;\nconst LAYOUTS = ['xero_v1'];\nconst MIN_PDF_BYTES = 1024;\nconst MAX_FILE_BYTES = 10 * 1024 * 1024;\nconst SGT_MS = 8 * 60 * 60 * 1000;\n\nconst fail = (code, detail) => { throw new Error(code + (detail ? ': ' + detail : '')); };\nconst text = (value) => (typeof value === 'string' ? value.trim() : '');\n\nfunction readSettings(raw) {\n  const bad = (field) => fail('CONSIGN_SETTINGS_INVALID', field);\n  const domain = text(raw.internal_domain).toLowerCase();\n  if (!DOMAIN_RE.test(domain)) bad('internal_domain');\n  const forwarderText = text(raw.forwarder_addresses);\n  if (PLACEHOLDER_RE.test(forwarderText)) bad('forwarder_addresses');\n  const forwarders = forwarderText.split(/[\\s,;]+/).map((a) => a.toLowerCase()).filter(Boolean);\n  if (!forwarders.every((a) => EMAIL_RE.test(a) && a.endsWith('@' + domain))) bad('forwarder_addresses');\n  const rate = Number(raw.gst_rate);\n  if (!Number.isFinite(rate) || rate < 0 || rate >= 0.5) bad('gst_rate');\n  let rows;\n  try { rows = JSON.parse(text(raw.suppliers)); } catch (error) { bad('suppliers'); }\n  if (!Array.isArray(rows) || rows.length === 0 || rows.length > 50) bad('suppliers');\n  const suppliers = rows.map((row, index) => {\n    const where = 'suppliers[' + index + ']';\n    if (!row || typeof row !== 'object' || Array.isArray(row)) bad(where);\n    const name = text(row.name);\n    if (!NAME_RE.test(name)) bad(where + '.name');\n    const senders = Array.isArray(row.sender_addresses) ? row.sender_addresses.map((a) => text(a).toLowerCase()) : [];\n    if (senders.length === 0 || senders.length > 10 || !senders.every((a) => EMAIL_RE.test(a))) bad(where + '.sender_addresses');\n    if (senders.some((a) => a.endsWith('@' + domain))) bad(where + '.sender_addresses');\n    if (typeof row.gst_registered !== 'boolean') bad(where + '.gst_registered');\n    if (!LAYOUTS.includes(row.invoice_layout)) bad(where + '.invoice_layout');\n    if (!ID_RE.test(text(row.drive_folder_id)) || PLACEHOLDER_RE.test(text(row.drive_folder_id))) bad(where + '.drive_folder_id');\n    const cols = row.report_columns;\n    if (!cols || typeof cols !== 'object' || Array.isArray(cols)) bad(where + '.report_columns');\n    const columns = {};\n    for (const role of ['code', 'description', 'qty', 'unit_cost']) {\n      const list = cols[role] === undefined ? [] : cols[role];\n      if (!Array.isArray(list) || list.length > 10 || !list.every((h) => typeof h === 'string' && h.trim() && h.length <= 60)) {\n        bad(where + '.report_columns.' + role);\n      }\n      columns[role] = list.map((h) => h.trim());\n    }\n    if (!columns.qty.length || !columns.unit_cost.length || !(columns.code.length || columns.description.length)) {\n      bad(where + '.report_columns');\n    }\n    return { name, senders, gst_registered: row.gst_registered, invoice_layout: row.invoice_layout,\n      drive_folder_id: text(row.drive_folder_id), report_columns: columns };\n  });\n  const names = suppliers.map((s) => s.name.toLowerCase());\n  if (new Set(names).size !== names.length) bad('suppliers (same name twice)');\n  return { domain, forwarders, rate, suppliers };\n}\n\nconst headersOf = (m) => (m && m.payload && Array.isArray(m.payload.headers) ? m.payload.headers : []);\nconst headerValues = (m, name) => headersOf(m)\n  .filter((h) => h && String(h.name).toLowerCase() === name).map((h) => String(h.value == null ? '' : h.value));\nfunction addressOf(value) {\n  const angle = value.match(/<\\s*([^<>\\s]+@[^<>\\s]+)\\s*>\\s*$/);\n  const bare = value.trim().match(/^([^<>\\s\"]+@[^<>\\s\"]+)$/);\n  const found = angle ? angle[1] : (bare ? bare[1] : '');\n  return EMAIL_RE.test(found.toLowerCase()) ? found.toLowerCase() : '';\n}\nfunction senderOf(m) {\n  const froms = headerValues(m, 'from');\n  return froms.length === 1 ? addressOf(froms[0]) : '';\n}\n// pass | fail | none, from Gmail's own (top) Authentication-Results header only.\nfunction dmarcFor(m, domain) {\n  const auth = headerValues(m, 'authentication-results');\n  if (auth.length === 0 || !/^\\s*mx\\.google\\.com\\s*;/i.test(auth[0])) return 'none';\n  const results = [...auth[0].matchAll(/\\bdmarc=([a-z]+)\\b[^;]*?\\bheader\\.from=([A-Za-z0-9.-]+)/gi)];\n  if (results.length === 0) return 'none';\n  if (results.length > 1) return 'fail';\n  const verdict = results[0][1].toLowerCase();\n  if (results[0][2].toLowerCase() !== domain) return 'fail';\n  if (verdict === 'pass') return 'pass';\n  return verdict === 'fail' ? 'fail' : 'none';\n}\nfunction parseSubject(raw) {\n  let subject = String(raw || '').replace(/\\s+/g, ' ').trim();\n  let prefixed = false;\n  for (let guard = 0; guard < 10; guard += 1) {\n    const m = subject.match(/^(re|fw|fwd)\\s*:\\s*/i);\n    if (!m) break;\n    prefixed = true;\n    subject = subject.slice(m[0].length);\n  }\n  const m = subject.match(/^(.+?) Sales Report ([A-Za-z]{3,9})\\.? (\\d{4})$/i);\n  if (!m) return null;\n  const word = m[2].toUpperCase();\n  const mon = word.length === 3 ? (MONTHS.includes(word) ? word : null) : (LONG_MONTHS[word] || null);\n  const year = Number(m[3]);\n  if (!mon || year < 2020 || year > 2099) return null;\n  return { supplier: m[1].trim().toLowerCase(), mon, year, prefixed };\n}\nconst sameSubject = (a, b) => a && b && a.supplier === b.supplier && a.mon === b.mon && a.year === b.year;\nfunction attachmentsOf(m) {\n  const found = [];\n  const walk = (part, depth) => {\n    if (!part || typeof part !== 'object' || depth > 20) return;\n    const name = typeof part.filename === 'string' ? part.filename : '';\n    const id = part.body && part.body.attachmentId;\n    if (name && id) {\n      found.push({ message_id: String(m.id), attachment_id: String(id), filename: name.slice(0, 120),\n        mime_type: String(part.mimeType || '').toLowerCase(), size: Number(part.body.size) || 0 });\n    }\n    (Array.isArray(part.parts) ? part.parts : []).forEach((child) => walk(child, depth + 1));\n  };\n  walk(m.payload, 0);\n  return found;\n}\nfunction plainTextOf(m) {\n  const chunks = [];\n  const walk = (part, depth) => {\n    if (!part || typeof part !== 'object' || depth > 20) return;\n    if (String(part.mimeType || '').toLowerCase() === 'text/plain' && part.body && typeof part.body.data === 'string') {\n      chunks.push(Buffer.from(part.body.data.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));\n    }\n    (Array.isArray(part.parts) ? part.parts : []).forEach((child) => walk(child, depth + 1));\n  };\n  walk(m.payload, 0);\n  return chunks.join('\\n');\n}\nconst isPdf = (a) => /\\.pdf$/i.test(a.filename) || a.mime_type === 'application/pdf';\nconst isImage = (a) => /^image\\//.test(a.mime_type) || /\\.(png|jpe?g|gif|bmp|webp|svg)$/i.test(a.filename);\nconst isXlsx = (a) => /\\.xlsx$/i.test(a.filename);\nconst sgtDate = (ms) => new Date(Number(ms) + SGT_MS).toISOString().slice(0, 10);\n\nconst settings = readSettings($('Supplier Settings').first().json);\nconst trigger = $('One Email At A Time').first().json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.messages)) {\n  fail('CONSIGN_GMAIL_READ_FAILED', 'HTTP ' + (answer && answer.statusCode));\n}\nconst messages = answer.body.messages.filter((m) => m && typeof m.id === 'string')\n  .sort((a, b) => Number(a.internalDate) - Number(b.internalDate));\nconst msg = messages.find((m) => m.id === trigger.id);\nif (!msg || !/^[0-9a-f]{6,32}$/.test(msg.id)) fail('CONSIGN_GMAIL_READ_FAILED', 'message not in its thread');\n\nconst ignore = (reason) => [{ json: { route: 'IGNORE', ignore_reason: reason, gmail_id: msg.id } }];\nconst subjects = headerValues(msg, 'subject');\nconst subject = subjects.length === 1 ? parseSubject(subjects[0]) : null;\nif (!subject) return ignore('NOT_A_SALES_REPORT_SUBJECT');\nconst supplier = settings.suppliers.find((s) => s.name.toLowerCase() === subject.supplier);\nif (!supplier) return ignore('SUPPLIER_NOT_LISTED');\n\nconst sender = senderOf(msg);\nconst attachments = attachmentsOf(msg);\nconst pdfs = attachments.filter(isPdf);\nconst problems = [];\nconst notes = [];\nlet fromForward = false;\nlet senderProven = false;\n\nif (sender.endsWith('@' + settings.domain)) {\n  // Our own staff: the report email, a reply, or a forward of the supplier's invoice.\n  if (!subject.prefixed || !/^\\s*fwd?\\s*:/i.test(subjects[0]) || !settings.forwarders.includes(sender) || pdfs.length === 0) {\n    return ignore('INTERNAL_EMAIL');\n  }\n  const body = plainTextOf(msg);\n  const quotedFrom = body.split(/\\r?\\n/).filter((line) => /^[>\\s]*From:/i.test(line)).join('\\n').toLowerCase();\n  const quotedSubjects = body.split(/\\r?\\n/).filter((line) => /^[>\\s]*Subject:/i.test(line))\n    .map((line) => parseSubject(line.replace(/^[>\\s]*Subject:\\s*/i, '')));\n  const namesSupplier = supplier.senders.some((a) => quotedFrom.includes(a));\n  if (!namesSupplier || !quotedSubjects.some((s) => sameSubject(s, subject))) return ignore('FORWARD_NOT_FROM_SUPPLIER');\n  fromForward = true;\n  notes.push('FROM_FORWARD');\n  if (dmarcFor(msg, settings.domain) !== 'pass') problems.push('FORWARD_NOT_PROVEN');\n} else if (supplier.senders.includes(sender)) {\n  if (pdfs.length === 0) return ignore('NO_INVOICE_PDF');\n  const verdict = dmarcFor(msg, sender.split('@')[1]);\n  if (verdict === 'fail') problems.push('SENDER_FAILED_CHECK');\n  else if (verdict === 'pass') senderProven = true;\n  else notes.push('SENDER_NOT_PROVEN');\n} else {\n  if (pdfs.length === 0) return ignore('NO_INVOICE_PDF');\n  problems.push('SENDER_NOT_LISTED');\n}\n\nif (pdfs.length > 1) problems.push('SEVERAL_INVOICE_PDFS');\nelse if (pdfs[0].size < MIN_PDF_BYTES || pdfs[0].size > MAX_FILE_BYTES) problems.push('INVOICE_PDF_SIZE');\n\n// The sales report: from the forward itself, else the latest earlier report email in this thread.\nconst reportFiles = (m) => attachmentsOf(m).filter((a) => !isImage(a) && !isPdf(a));\nlet report = null;\nconst forwardReports = fromForward ? reportFiles(msg) : [];\nlet reportMessage = null;\nif (forwardReports.length > 0) {\n  reportMessage = msg;\n  notes.push('REPORT_FROM_FORWARD');\n} else {\n  const candidates = messages.filter((m) => m.id !== msg.id && Number(m.internalDate) <= Number(msg.internalDate)\n    && senderOf(m).endsWith('@' + settings.domain) && dmarcFor(m, settings.domain) === 'pass'\n    && headerValues(m, 'subject').length === 1 && (() => {\n      const s = parseSubject(headerValues(m, 'subject')[0]);\n      return sameSubject(s, subject) && !s.prefixed;\n    })());\n  reportMessage = candidates.length ? candidates[candidates.length - 1] : null;\n}\nif (!reportMessage) {\n  problems.push('NO_REPORT_IN_THREAD');\n} else {\n  const files = reportMessage === msg ? forwardReports : reportFiles(reportMessage);\n  if (files.length === 0) problems.push('NO_REPORT_FILE');\n  else if (files.length > 1) problems.push('SEVERAL_REPORT_FILES');\n  else if (!isXlsx(files[0])) problems.push('REPORT_NOT_XLSX');\n  else if (files[0].size > MAX_FILE_BYTES) problems.push('REPORT_UNREADABLE');\n  else report = { ...files[0], date_sgt: sgtDate(reportMessage.internalDate) };\n}\n\n// An invoice from an address that is not listed for the supplier, or that failed Gmail's sender check,\n// counts only as a reply in a thread that holds our own sales report email (proven by Gmail). Otherwise\n// anyone could make a note and an accounts notice by sending a PDF with a \"Sales Report\" subject.\nconst untrusted = problems.includes('SENDER_NOT_LISTED') || problems.includes('SENDER_FAILED_CHECK');\nif (untrusted && (!reportMessage || reportMessage === msg)) return ignore('UNTRUSTED_SENDER_NO_REPORT');\nconst blockingEmail = ['SEVERAL_INVOICE_PDFS', 'INVOICE_PDF_SIZE', 'SENDER_FAILED_CHECK', 'SENDER_NOT_LISTED', 'FORWARD_NOT_PROVEN'];\nconst route = problems.some((p) => blockingEmail.includes(p)) ? 'NOTE_ONLY' : 'CHECK';\nconst ids = headerValues(msg, 'message-id');\nconst rfc822 = ids.length === 1 ? ids[0].trim().replace(/^<|>$/g, '') : '';\nreturn [{ json: {\n  route,\n  supplier: supplier.name,\n  month: subject.year + '-' + String(MONTHS.indexOf(subject.mon) + 1).padStart(2, '0'),\n  month_label: subject.mon + ' ' + subject.year,\n  gmail_id: msg.id,\n  rfc822_id: /^[\\x21-\\x7E]{1,200}$/.test(rfc822) ? rfc822 : '',\n  invoice_email_date_sgt: sgtDate(msg.internalDate),\n  from_forward: fromForward,\n  sender_proven: senderProven,\n  problems,\n  notes,\n  invoice: route === 'CHECK' ? pdfs[0] : null,\n  report: route === 'CHECK' ? report : null,\n  folder_id: supplier.drive_folder_id,\n  gst_registered: supplier.gst_registered,\n  gst_rate: settings.rate,\n  invoice_layout: supplier.invoice_layout,\n  report_columns: supplier.report_columns,\n} }];\n"
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000012",
+      "id": "00000000-0000-4117-8b02-000000000016",
       "name": "Is Invoice Email",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
@@ -173,7 +215,7 @@
           },
           "conditions": [
             {
-              "id": "00000000-0000-4117-8b02-000000000011",
+              "id": "00000000-0000-4117-8b02-000000000015",
               "leftValue": "={{ $json.route !== 'IGNORE' }}",
               "rightValue": true,
               "operator": {
@@ -188,7 +230,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000014",
+      "id": "00000000-0000-4117-8b02-000000000018",
       "name": "Invoice PDF To Read",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
@@ -206,7 +248,7 @@
           },
           "conditions": [
             {
-              "id": "00000000-0000-4117-8b02-000000000013",
+              "id": "00000000-0000-4117-8b02-000000000017",
               "leftValue": "={{ $json.route === 'CHECK' }}",
               "rightValue": true,
               "operator": {
@@ -221,7 +263,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000015",
+      "id": "00000000-0000-4117-8b02-000000000019",
       "name": "Download Invoice Attachment",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
@@ -257,7 +299,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000016",
+      "id": "00000000-0000-4117-8b02-000000000020",
       "name": "Invoice To File",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -272,7 +314,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000017",
+      "id": "00000000-0000-4117-8b02-000000000021",
       "name": "Fingerprint Invoice",
       "type": "n8n-nodes-base.crypto",
       "typeVersion": 1,
@@ -291,7 +333,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000018",
+      "id": "00000000-0000-4117-8b02-000000000022",
       "name": "Read Invoice Text",
       "type": "n8n-nodes-base.extractFromFile",
       "typeVersion": 1.1,
@@ -310,7 +352,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000019",
+      "id": "00000000-0000-4117-8b02-000000000023",
       "name": "Collect Invoice Text",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -325,7 +367,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000021",
+      "id": "00000000-0000-4117-8b02-000000000025",
       "name": "Report Attached",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
@@ -343,7 +385,7 @@
           },
           "conditions": [
             {
-              "id": "00000000-0000-4117-8b02-000000000020",
+              "id": "00000000-0000-4117-8b02-000000000024",
               "leftValue": "={{ $json.report !== null }}",
               "rightValue": true,
               "operator": {
@@ -358,7 +400,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000022",
+      "id": "00000000-0000-4117-8b02-000000000026",
       "name": "Download Report Attachment",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
@@ -394,7 +436,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000023",
+      "id": "00000000-0000-4117-8b02-000000000027",
       "name": "Report To File",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -409,7 +451,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000024",
+      "id": "00000000-0000-4117-8b02-000000000028",
       "name": "Read Report Rows",
       "type": "n8n-nodes-base.extractFromFile",
       "typeVersion": 1.1,
@@ -428,7 +470,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000025",
+      "id": "00000000-0000-4117-8b02-000000000029",
       "name": "Collect Report Rows",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -443,7 +485,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000026",
+      "id": "00000000-0000-4117-8b02-000000000030",
       "name": "Check Invoice",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -458,7 +500,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000027",
+      "id": "00000000-0000-4117-8b02-000000000031",
       "name": "Look For Earlier Copies",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
@@ -522,7 +564,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000028",
+      "id": "00000000-0000-4117-8b02-000000000032",
       "name": "Decide What To File",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -533,11 +575,11 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Decides what to store in the supplier's Drive folder, using the Drive file properties as the record:\n// - The same invoice PDF (same supplier, invoice number and SHA-256) already filed with a settled check\n//   note: nothing is stored and nobody is emailed (the same invoice twice gives one file, one email).\n// - Filed before but its check was CANNOT_CHECK, and this time it could be checked: a new check note only.\n// - Another PDF with an invoice number already filed for this supplier: filed as copy (2), (3)... and the\n//   result is MISMATCH with DUPLICATE_INVOICE_NUMBER (a person decides).\n// - No usable invoice PDF (note only): one check note keyed by the Gmail message, once.\n// It also writes the check note (plain text, amounts included: it lives only in the private Drive folder).\nconst MAX_COPIES = 9;\nconst check = $('Check Invoice').first();\nconst c = check.json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files)\n  || answer.body.incompleteSearch === true || answer.body.nextPageToken) {\n  throw new Error('CONSIGN_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nconst existing = answer.body.files.filter((f) => f && f.trashed !== true && f.properties\n  && f.properties.consignKey === c.consign_key);\nconst invoices = existing.filter((f) => f.properties.consignKind === 'INVOICE');\nconst checks = existing.filter((f) => f.properties.consignKind === 'CHECK');\nlet result = c.result;\nconst reasons = [...c.reasons];\nconst notes = [...c.notes];\nlet fileInvoice = c.invoice_ok === true;\nlet copy = 1;\nconst settled = (list) => list.some((f) => f.properties.consignResult !== 'CANNOT_CHECK' || result === 'CANNOT_CHECK');\nif (fileInvoice) {\n  const same = invoices.find((f) => f.properties.consignSha256 === c.invoice_sha256);\n  if (same) {\n    fileInvoice = false;\n    if (settled(checks.filter((f) => f.properties.consignSha256 === c.invoice_sha256))) {\n      return [{ json: { store: false, skip_reason: 'ALREADY_FILED' } }];\n    }\n    copy = Number(same.properties.consignCopy) || 1;\n    notes.push('CHECKED_AGAIN');\n  } else if (invoices.length > 0) {\n    copy = invoices.length + 1;\n    if (result === 'CANNOT_CHECK') notes.push('DUPLICATE_INVOICE_NUMBER');\n    else { result = 'MISMATCH'; reasons.push('DUPLICATE_INVOICE_NUMBER'); }\n  }\n} else if (settled(checks)) {\n  return [{ json: { store: false, skip_reason: 'ALREADY_NOTED' } }];\n}\nif (copy > MAX_COPIES) throw new Error('CONSIGN_TOO_MANY_COPIES');\n\nconst money = (value) => (value === null || value === undefined ? 'not found'\n  : (value < 0 ? '-' : '') + (Math.abs(value) / 100).toFixed(2).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ','));\nconst unit = (value) => (value === null ? '-' : money(value));\nconst REASONS = {\n  NO_REPORT_IN_THREAD: 'No sales report email from us was found in this email thread.',\n  NO_REPORT_FILE: 'The sales report email has no report file attached.',\n  SEVERAL_REPORT_FILES: 'The sales report email has more than one file attached.',\n  REPORT_NOT_XLSX: 'The sales report is not an Excel .xlsx file.',\n  REPORT_UNREADABLE: 'The sales report file could not be read.',\n  REPORT_EMPTY: 'The sales report has no sold items in it.',\n  REPORT_TOO_LONG: 'The sales report has more rows than this check reads.',\n  REPORT_COLUMNS_NOT_FOUND: 'The sales report columns are not the ones in the supplier settings.',\n  SEVERAL_INVOICE_PDFS: 'The invoice email has more than one PDF attached.',\n  INVOICE_PDF_SIZE: 'The invoice PDF is empty or larger than 10 MB.',\n  INVOICE_NOT_A_PDF: 'The invoice attachment is not a real PDF.',\n  INVOICE_UNREADABLE: 'The invoice PDF could not be read (it may be password-protected or damaged).',\n  INVOICE_NO_TEXT: 'The invoice PDF has no text (probably a scan), so it cannot be read automatically.',\n  INVOICE_LAYOUT_UNKNOWN: 'The invoice layout is not one this check knows.',\n  INVOICE_NUMBER_NOT_FOUND: 'No single invoice number was found on the invoice.',\n  INVOICE_TOTALS_NOT_FOUND: 'The invoice subtotal or total was not found.',\n  INVOICE_TAX_INCLUSIVE: 'The invoice prices include GST; this check compares prices before GST.',\n  NOT_SGD: 'The invoice is not in SGD.',\n  SENDER_FAILED_CHECK: \"Gmail's sender check failed: this email may not really be from the supplier.\",\n  SENDER_NOT_LISTED: 'The invoice came from an address not listed for this supplier.',\n  FORWARD_NOT_PROVEN: 'The forwarded invoice could not be proven to come from our own mailbox.',\n  LINE_ONLY_ON_INVOICE: 'Some items are on the invoice but not in the sales report.',\n  LINE_ONLY_ON_REPORT: 'Some items are in the sales report but not on the invoice.',\n  QTY_DIFFERS: 'Some quantities differ.',\n  UNIT_COST_DIFFERS: 'Some unit costs differ by more than S$0.01 (for example a discount or a price change).',\n  TOTAL_DIFFERS: 'The invoice subtotal (before GST) differs from the sales report total by more than S$0.05.',\n  GST_NOT_EXPECTED: 'The invoice charges GST, but this supplier is set as not GST-registered.',\n  GST_MISSING: 'The invoice shows no GST, but this supplier is set as GST-registered.',\n  GST_WRONG: 'The invoice GST is not 9% of the subtotal (within S$0.05).',\n  TOTAL_NOT_SUBTOTAL_PLUS_GST: 'The invoice total is not its subtotal plus GST.',\n  INVOICE_DATE_NOT_FOUND: 'No invoice date was found.',\n  INVOICE_BEFORE_REPORT: 'The invoice is dated before our sales report was emailed.',\n  DUPLICATE_INVOICE_NUMBER: 'This invoice number was already filed for this supplier with a different PDF.',\n};\nconst NOTES = {\n  FROM_FORWARD: 'The invoice came in a forward by a colleague, not straight from the supplier.',\n  REPORT_FROM_FORWARD: 'The sales report was taken from the same forward.',\n  SENDER_NOT_PROVEN: \"Gmail could not prove the sender (the supplier's domain has no DMARC); the address is the listed one.\",\n  LINES_NOT_READ: 'The invoice lines could not be read reliably, so only the totals were compared.',\n  MATCHED_BY_DESCRIPTION: 'Item codes did not line up, so items were matched by description.',\n  CHECKED_AGAIN: 'This invoice was filed before but could not be checked then; this is the new check.',\n  DUPLICATE_INVOICE_NUMBER: REASONS.DUPLICATE_INVOICE_NUMBER,\n};\nconst PROBLEMS = { LINE_ONLY_ON_INVOICE: 'only on invoice', LINE_ONLY_ON_REPORT: 'only in report',\n  QTY_DIFFERS: 'quantity differs', UNIT_COST_DIFFERS: 'unit cost differs' };\nconst inv = c.invoice;\nconst number = inv && inv.number ? inv.number : null;\nconst nameNumber = number ? 'Invoice ' + number.replace(/[\\/\\\\]/g, '-') : 'Invoice (number not read)';\nconst copyText = copy > 1 ? ' (' + copy + ')' : '';\nconst base = c.month_label + ' - ' + c.supplier + ' - ' + nameNumber + copyText;\nconst nextStep = {\n  MATCH: 'Ready to key into AutoCount: transfer the sold lines of this supplier\\'s Purchase Consignment to a Purchase Invoice, with the supplier invoice number and terms.',\n  MISMATCH: 'Check the differences below with the supplier before keying the invoice into AutoCount.',\n  CANNOT_CHECK: 'Check this invoice against the sales report by hand.',\n}[result];\nconst lines = [\n  'Consignment invoice check: ' + result + (c.total_only && result !== 'CANNOT_CHECK' ? ' (totals only)' : ''),\n  '',\n  'Supplier: ' + c.supplier,\n  'Sales month: ' + c.month_label,\n  'Invoice number: ' + (number || 'not found') + (copy > 1 ? ' (copy ' + copy + ')' : ''),\n  'Invoice date: ' + ((inv && inv.date) || 'not found') + '   Due date: ' + ((inv && inv.due) || 'not found'),\n  'Sales report: ' + (c.report_file ? 'emailed ' + c.report_file.date_sgt + ', file ' + c.report_file.filename : 'not available'),\n  'Sender: ' + (c.from_forward ? 'forwarded by a colleague' : (c.sender_proven ? 'the supplier, proven by Gmail' : 'the supplier\\'s listed address, not proven by Gmail')),\n  '',\n  'Next step: ' + nextStep,\n];\nif (result === 'CANNOT_CHECK') {\n  lines.push('', 'Why it could not be checked:');\n  for (const r of reasons) lines.push(' - ' + (REASONS[r] || r));\n  if (c.report_headers && c.report_headers.length) lines.push('', 'Report columns seen: ' + c.report_headers.join(' | '));\n} else {\n  lines.push('', 'Totals in SGD, before GST:',\n    '  Invoice subtotal: ' + money(inv.subtotal_cents),\n    '  Sales report total: ' + money(c.report_total_cents),\n    '  Invoice GST: ' + money(inv.gst_cents === null ? 0 : inv.gst_cents) + (c.gst_registered ? ' (GST-registered supplier)' : ' (supplier not GST-registered)'),\n    '  Invoice total: ' + money(inv.total_cents),\n    'Lines: ' + inv.line_count + ' on the invoice, ' + c.report_line_count + ' in the sales report' + (c.total_only ? ' (lines not compared)' : ''));\n  if (reasons.length) {\n    lines.push('', 'What differs:');\n    for (const r of reasons) lines.push(' - ' + (REASONS[r] || r));\n  }\n  if (c.diffs.length) {\n    lines.push('', 'Differing items (' + c.diff_count + (c.diff_count > c.diffs.length ? ', first ' + c.diffs.length + ' shown' : '') + '):',\n      '  item | sales report qty @ unit cost | invoice qty @ unit cost | problem');\n    for (const d of c.diffs) {\n      lines.push('  ' + d.item + ' | ' + d.report_qty + ' @ ' + unit(d.report_unit_cents) + ' | ' + d.invoice_qty + ' @ '\n        + unit(d.invoice_unit_cents) + ' | ' + (PROBLEMS[d.problem] || d.problem));\n    }\n  }\n}\nif (notes.length) {\n  lines.push('', 'Notes:');\n  for (const n of [...new Set(notes)]) lines.push(' - ' + (NOTES[n] || n));\n}\nlines.push('', '--', 'Made by the n8n workflow \"Consignment Invoices - Check Against Sales Report\". It never changes AutoCount.',\n  'Find the email in Gmail: ' + (c.rfc822_id ? 'rfc822msgid:' + c.rfc822_id : 'message ' + c.gmail_id));\nconst note = Buffer.from(lines.join('\\n') + '\\n', 'utf8');\n\n// SHA-256 of the note, so the read-back can compare Drive's checksum (Code nodes have no crypto module).\nfunction sha256Hex(bytes) {\n  const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,\n    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,\n    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb,\n    0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f,\n    0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];\n  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const length = bytes.length;\n  const padded = new Uint8Array(Math.ceil((length + 9) / 64) * 64);\n  padded.set(bytes);\n  padded[length] = 0x80;\n  const view = new DataView(padded.buffer);\n  view.setUint32(padded.length - 8, Math.floor(length / 0x20000000));\n  view.setUint32(padded.length - 4, (length * 8) >>> 0);\n  const w = new Uint32Array(64);\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n  for (let offset = 0; offset < padded.length; offset += 64) {\n    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);\n    for (let i = 16; i < 64; i += 1) {\n      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);\n      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);\n      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;\n    }\n    let [a, b, cc, d, e, f, g, hh] = h;\n    for (let i = 0; i < 64; i += 1) {\n      const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;\n      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & cc) ^ (b & cc))) >>> 0;\n      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = cc; cc = b; b = a; a = (t1 + t2) >>> 0;\n    }\n    [a, b, cc, d, e, f, g, hh].forEach((value, i) => { h[i] = (h[i] + value) >>> 0; });\n  }\n  return h.map((value) => value.toString(16).padStart(8, '0')).join('');\n}\n\nconst properties = (kind) => ({ consignKey: c.consign_key, consignKind: kind, consignResult: result,\n  consignSha256: c.invoice_sha256 || 'none', consignGmailId: c.gmail_id, consignMonth: c.month, consignCopy: String(copy) });\n// The request for XB Accounts Notice Email: { kind, ref, short, lines }. Fixed wording, no amounts\n// (amounts stay in the Drive note). Verify Stored Files adds the two Drive links once the files are checked.\n// ref is the notice's duplicate key: consign:<supplier>-<invoice no>. A later copy with the same number\n// adds -c<copy>, and a new check after CANNOT_CHECK adds -r<copy>, so neither is held as a duplicate.\nconst slug = (value) => String(value).replace(/[^A-Za-z0-9_.+-]+/g, '_');\nconst refBase = 'consign:' + slug(c.supplier).slice(0, 30) + '-' + slug(number && c.invoice_ok === true ? number : 'gmail-' + c.gmail_id);\nconst ref = refBase + (notes.includes('CHECKED_AGAIN') ? '-r' + copy : (copy > 1 ? '-c' + copy : ''));\nconst ascii = (value) => String(value).replace(/[^\\x20-\\x7E]/g, '?').slice(0, 300);\nconst masked = number ? '...' + number.slice(-3) : 'with no readable number';\nconst notice = {\n  kind: result === 'MATCH' ? 'CONSIGN_MATCH' : 'CONSIGN_REVIEW',\n  ref,\n  short: ascii(c.supplier + ' ' + c.month_label + ' invoice ' + masked + ': ' + result + (c.total_only && result !== 'CANNOT_CHECK' ? ' (totals only)' : '')).slice(0, 100),\n  lines: [\n    'Consignment invoice check: ' + result + (c.total_only && result !== 'CANNOT_CHECK' ? ' (totals only; the invoice lines could not be read)' : ''),\n    'Supplier: ' + c.supplier + '. Sales month: ' + c.month_label + '.',\n    'Invoice number: ' + (number || 'not found') + (copy > 1 ? ' (copy ' + copy + ')' : '') + '. Invoice date: ' + ((inv && inv.date) || 'not found') + '. Due date: ' + ((inv && inv.due) || 'not found') + '.',\n    'Next step: ' + nextStep,\n    ...(reasons.length ? [result === 'CANNOT_CHECK' ? 'Why it could not be checked:' : 'What differs:', ...[...new Set(reasons)].map((r) => ' - ' + (REASONS[r] || r))] : []),\n    ...([...new Set(notes)].map((n) => ' - Note: ' + (NOTES[n] || n))),\n    'Amounts and the item-by-item comparison are in the check note in Drive.',\n  ].map(ascii),\n};\nconst summary = {\n  supplier: c.supplier,\n  month: c.month,\n  result,\n  consign_key: c.consign_key,\n  notice,\n};\nconst items = [];\nif (fileInvoice) {\n  items.push({ json: { store: true, kind: 'INVOICE', summary, upload: { name: base + '.pdf', folder_id: c.folder_id,\n    mime_type: 'application/pdf', size: c.invoice_size, sha256: c.invoice_sha256, properties: properties('INVOICE') } },\n  binary: { file: check.binary.invoice } });\n}\nitems.push({ json: { store: true, kind: 'CHECK', summary, upload: { name: base + ' - ' + result + '.txt', folder_id: c.folder_id,\n  mime_type: 'text/plain', size: note.length, sha256: sha256Hex(note), properties: properties('CHECK') } },\nbinary: { file: { data: note.toString('base64'), mimeType: 'text/plain', fileName: 'check.txt', fileExtension: 'txt' } } });\nreturn items;\n"
+        "jsCode": "// Decides what to store in the supplier's Drive folder, using the Drive file properties as the record:\n// - The same invoice PDF (same supplier, invoice number and SHA-256) already filed with a settled check\n//   note: nothing is stored, but the accounts notice is asked for again with the ref stored on that note.\n//   XB Accounts Notice Email holds it as NOTICE_DUPLICATE when it was sent before (the same invoice twice\n//   gives one file, one email), and sends it when an earlier run stopped before the notice went out.\n// - Filed before but its check was CANNOT_CHECK, and this time it could be checked: a new check note only.\n// - The invoice PDF stored but no check note (an earlier run stopped half-way): the check note only.\n// - Another PDF with an invoice number already filed for this supplier: filed as copy (2), (3)... and the\n//   result is MISMATCH with DUPLICATE_INVOICE_NUMBER (a person decides).\n// - No usable invoice PDF (note only): one check note keyed by the Gmail message, once; a later run of the\n//   same message asks for its notice again, as above.\n// It also writes the check note (plain text, amounts included: it lives only in the private Drive folder).\nconst MAX_COPIES = 9;\nconst MAX_REF = 80; // XB Accounts Notice Email refuses a longer ref.\nconst check = $('Check Invoice').first();\nconst c = check.json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files)\n  || answer.body.incompleteSearch === true || answer.body.nextPageToken) {\n  throw new Error('CONSIGN_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nconst existing = answer.body.files.filter((f) => f && f.trashed !== true && f.properties\n  && f.properties.consignKey === c.consign_key);\nconst invoices = existing.filter((f) => f.properties.consignKind === 'INVOICE');\nconst checks = existing.filter((f) => f.properties.consignKind === 'CHECK');\nlet result = c.result;\nconst reasons = [...c.reasons];\nconst notes = [...c.notes];\nlet fileInvoice = c.invoice_ok === true;\nlet copy = 1;\nlet storedInvoiceId = null;\nlet resend = null; // { skip_reason, note }: already filed, so only the notice is asked for again.\nconst settled = (list) => list.some((f) => f.properties.consignResult !== 'CANNOT_CHECK' || result === 'CANNOT_CHECK');\nconst settledNote = (list) => list.find((f) => f.properties.consignResult !== 'CANNOT_CHECK') || list[0];\nif (fileInvoice) {\n  const same = invoices.find((f) => f.properties.consignSha256 === c.invoice_sha256);\n  if (same) {\n    fileInvoice = false;\n    storedInvoiceId = same.id;\n    copy = Number(same.properties.consignCopy) || 1;\n    const sameChecks = checks.filter((f) => f.properties.consignSha256 === c.invoice_sha256);\n    if (settled(sameChecks)) resend = { skip_reason: 'ALREADY_FILED', note: settledNote(sameChecks) };\n    else if (sameChecks.length > 0) notes.push('CHECKED_AGAIN');\n  } else if (invoices.length > 0) {\n    copy = invoices.length + 1;\n    if (result === 'CANNOT_CHECK') notes.push('DUPLICATE_INVOICE_NUMBER');\n    else { result = 'MISMATCH'; reasons.push('DUPLICATE_INVOICE_NUMBER'); }\n  }\n} else if (settled(checks)) {\n  resend = { skip_reason: 'ALREADY_NOTED', note: settledNote(checks) };\n}\nif (copy > MAX_COPIES) throw new Error('CONSIGN_TOO_MANY_COPIES');\n\nconst money = (value) => (value === null || value === undefined ? 'not found'\n  : (value < 0 ? '-' : '') + (Math.abs(value) / 100).toFixed(2).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ','));\nconst unit = (value) => (value === null ? '-' : money(value));\nconst REASONS = {\n  NO_REPORT_IN_THREAD: 'No sales report email from us was found in this email thread.',\n  NO_REPORT_FILE: 'The sales report email has no report file attached.',\n  SEVERAL_REPORT_FILES: 'The sales report email has more than one file attached.',\n  REPORT_NOT_XLSX: 'The sales report is not an Excel .xlsx file.',\n  REPORT_UNREADABLE: 'The sales report file could not be read.',\n  REPORT_EMPTY: 'The sales report has no sold items in it.',\n  REPORT_TOO_LONG: 'The sales report has more rows than this check reads.',\n  REPORT_COLUMNS_NOT_FOUND: 'The sales report columns are not the ones in the supplier settings.',\n  SEVERAL_INVOICE_PDFS: 'The invoice email has more than one PDF attached.',\n  INVOICE_PDF_SIZE: 'The invoice PDF is empty or larger than 10 MB.',\n  INVOICE_NOT_A_PDF: 'The invoice attachment is not a real PDF.',\n  INVOICE_UNREADABLE: 'The invoice PDF could not be read (it may be password-protected or damaged).',\n  INVOICE_NO_TEXT: 'The invoice PDF has no text (probably a scan), so it cannot be read automatically.',\n  INVOICE_LAYOUT_UNKNOWN: 'The invoice layout is not one this check knows.',\n  INVOICE_NUMBER_NOT_FOUND: 'No single invoice number was found on the invoice.',\n  INVOICE_TOTALS_NOT_FOUND: 'The invoice subtotal or total was not found.',\n  INVOICE_TAX_INCLUSIVE: 'The invoice prices include GST; this check compares prices before GST.',\n  NOT_SGD: 'The invoice is not in SGD.',\n  SENDER_FAILED_CHECK: \"Gmail's sender check failed: this email may not really be from the supplier.\",\n  SENDER_NOT_LISTED: 'The invoice came from an address not listed for this supplier.',\n  FORWARD_NOT_PROVEN: 'The forwarded invoice could not be proven to come from our own mailbox.',\n  LINE_ONLY_ON_INVOICE: 'Some items are on the invoice but not in the sales report.',\n  LINE_ONLY_ON_REPORT: 'Some items are in the sales report but not on the invoice.',\n  QTY_DIFFERS: 'Some quantities differ.',\n  UNIT_COST_DIFFERS: 'Some unit costs differ by more than S$0.01 (for example a discount or a price change).',\n  TOTAL_DIFFERS: 'The invoice subtotal (before GST) differs from the sales report total by more than S$0.05.',\n  GST_NOT_EXPECTED: 'The invoice charges GST, but this supplier is set as not GST-registered.',\n  GST_MISSING: 'The invoice shows no GST, but this supplier is set as GST-registered.',\n  GST_WRONG: 'The invoice GST is not 9% of the subtotal (within S$0.05).',\n  TOTAL_NOT_SUBTOTAL_PLUS_GST: 'The invoice total is not its subtotal plus GST.',\n  INVOICE_DATE_NOT_FOUND: 'No invoice date was found.',\n  INVOICE_BEFORE_REPORT: 'The invoice is dated before our sales report was emailed.',\n  DUPLICATE_INVOICE_NUMBER: 'This invoice number was already filed for this supplier with a different PDF.',\n};\nconst NOTES = {\n  FROM_FORWARD: 'The invoice came in a forward by a colleague, not straight from the supplier.',\n  REPORT_FROM_FORWARD: 'The sales report was taken from the same forward.',\n  SENDER_NOT_PROVEN: \"Gmail could not prove the sender (the supplier's domain has no DMARC); the address is the listed one.\",\n  LINES_NOT_READ: 'The invoice lines could not be read reliably, so only the totals were compared.',\n  MATCHED_BY_DESCRIPTION: 'Item codes did not line up, so items were matched by description.',\n  CHECKED_AGAIN: 'This invoice was filed before but could not be checked then; this is the new check.',\n  DUPLICATE_INVOICE_NUMBER: REASONS.DUPLICATE_INVOICE_NUMBER,\n};\nconst PROBLEMS = { LINE_ONLY_ON_INVOICE: 'only on invoice', LINE_ONLY_ON_REPORT: 'only in report',\n  QTY_DIFFERS: 'quantity differs', UNIT_COST_DIFFERS: 'unit cost differs' };\nconst inv = c.invoice;\nconst number = inv && inv.number ? inv.number : null;\nconst nameNumber = number ? 'Invoice ' + number.replace(/[\\/\\\\]/g, '-') : 'Invoice (number not read)';\nconst copyText = copy > 1 ? ' (' + copy + ')' : '';\nconst base = c.month_label + ' - ' + c.supplier + ' - ' + nameNumber + copyText;\nconst nextStep = {\n  MATCH: 'Ready to key into AutoCount: transfer the sold lines of this supplier\\'s Purchase Consignment to a Purchase Invoice, with the supplier invoice number and terms.',\n  MISMATCH: 'Check the differences below with the supplier before keying the invoice into AutoCount.',\n  CANNOT_CHECK: 'Check this invoice against the sales report by hand.',\n}[result];\nconst lines = [\n  'Consignment invoice check: ' + result + (c.total_only && result !== 'CANNOT_CHECK' ? ' (totals only)' : ''),\n  '',\n  'Supplier: ' + c.supplier,\n  'Sales month: ' + c.month_label,\n  'Invoice number: ' + (number || 'not found') + (copy > 1 ? ' (copy ' + copy + ')' : ''),\n  'Invoice date: ' + ((inv && inv.date) || 'not found') + '   Due date: ' + ((inv && inv.due) || 'not found'),\n  'Sales report: ' + (c.report_file ? 'emailed ' + c.report_file.date_sgt + ', file ' + c.report_file.filename : 'not available'),\n  'Sender: ' + (c.from_forward ? 'forwarded by a colleague' : (c.sender_proven ? 'the supplier, proven by Gmail' : 'the supplier\\'s listed address, not proven by Gmail')),\n  '',\n  'Next step: ' + nextStep,\n];\nif (result === 'CANNOT_CHECK') {\n  lines.push('', 'Why it could not be checked:');\n  for (const r of reasons) lines.push(' - ' + (REASONS[r] || r));\n  if (c.report_headers && c.report_headers.length) lines.push('', 'Report columns seen: ' + c.report_headers.join(' | '));\n} else {\n  lines.push('', 'Totals in SGD, before GST:',\n    '  Invoice subtotal: ' + money(inv.subtotal_cents),\n    '  Sales report total: ' + money(c.report_total_cents),\n    '  Invoice GST: ' + money(inv.gst_cents === null ? 0 : inv.gst_cents) + (c.gst_registered ? ' (GST-registered supplier)' : ' (supplier not GST-registered)'),\n    '  Invoice total: ' + money(inv.total_cents),\n    'Lines: ' + inv.line_count + ' on the invoice, ' + c.report_line_count + ' in the sales report' + (c.total_only ? ' (lines not compared)' : ''));\n  if (reasons.length) {\n    lines.push('', 'What differs:');\n    for (const r of reasons) lines.push(' - ' + (REASONS[r] || r));\n  }\n  if (c.diffs.length) {\n    lines.push('', 'Differing items (' + c.diff_count + (c.diff_count > c.diffs.length ? ', first ' + c.diffs.length + ' shown' : '') + '):',\n      '  item | sales report qty @ unit cost | invoice qty @ unit cost | problem');\n    for (const d of c.diffs) {\n      lines.push('  ' + d.item + ' | ' + d.report_qty + ' @ ' + unit(d.report_unit_cents) + ' | ' + d.invoice_qty + ' @ '\n        + unit(d.invoice_unit_cents) + ' | ' + (PROBLEMS[d.problem] || d.problem));\n    }\n  }\n}\nif (notes.length) {\n  lines.push('', 'Notes:');\n  for (const n of [...new Set(notes)]) lines.push(' - ' + (NOTES[n] || n));\n}\nlines.push('', '--', 'Made by the n8n workflow \"Consignment Invoices - Check Against Sales Report\". It never changes AutoCount.',\n  'Find the email in Gmail: ' + (c.rfc822_id ? 'rfc822msgid:' + c.rfc822_id : 'message ' + c.gmail_id));\nconst note = Buffer.from(lines.join('\\n') + '\\n', 'utf8');\n\n// SHA-256 of the note, so the read-back can compare Drive's checksum (Code nodes have no crypto module).\nfunction sha256Hex(bytes) {\n  const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,\n    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,\n    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb,\n    0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f,\n    0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];\n  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const length = bytes.length;\n  const padded = new Uint8Array(Math.ceil((length + 9) / 64) * 64);\n  padded.set(bytes);\n  padded[length] = 0x80;\n  const view = new DataView(padded.buffer);\n  view.setUint32(padded.length - 8, Math.floor(length / 0x20000000));\n  view.setUint32(padded.length - 4, (length * 8) >>> 0);\n  const w = new Uint32Array(64);\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n  for (let offset = 0; offset < padded.length; offset += 64) {\n    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);\n    for (let i = 16; i < 64; i += 1) {\n      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);\n      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);\n      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;\n    }\n    let [a, b, cc, d, e, f, g, hh] = h;\n    for (let i = 0; i < 64; i += 1) {\n      const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;\n      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & cc) ^ (b & cc))) >>> 0;\n      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = cc; cc = b; b = a; a = (t1 + t2) >>> 0;\n    }\n    [a, b, cc, d, e, f, g, hh].forEach((value, i) => { h[i] = (h[i] + value) >>> 0; });\n  }\n  return h.map((value) => value.toString(16).padStart(8, '0')).join('');\n}\n\n// The request for XB Accounts Notice Email: { kind, ref, short, lines }. Fixed wording, no amounts\n// (amounts stay in the Drive note). Verify Stored Files adds the two Drive links once the files are checked.\n// ref is the notice's duplicate key: consign:<supplier>-<invoice no>. A later copy with the same number\n// adds -c<copy>, and a new check after CANNOT_CHECK adds -r<copy>, so neither is held as a duplicate.\n// The ref is stored on both Drive files (consignRef), so a later run asks for the notice with the same ref.\n// A ref longer than 80 characters keeps the start of the invoice number plus 12 characters of its SHA-256,\n// so two long numbers never share a ref.\nconst slug = (value) => String(value).replace(/[^A-Za-z0-9_.+-]+/g, '_');\nconst suffix = notes.includes('CHECKED_AGAIN') ? '-r' + copy : (copy > 1 ? '-c' + copy : '');\nconst head = 'consign:' + slug(c.supplier).slice(0, 30) + '-';\nlet tail = slug(number && c.invoice_ok === true ? number : 'gmail-' + c.gmail_id);\nconst room = MAX_REF - head.length - suffix.length;\nif (tail.length > room) tail = tail.slice(0, room - 13) + '_' + sha256Hex(Buffer.from(tail, 'utf8')).slice(0, 12);\nconst ref = head + tail + suffix;\nconst properties = (kind) => ({ consignKey: c.consign_key, consignKind: kind, consignResult: result,\n  consignSha256: c.invoice_sha256 || 'none', consignGmailId: c.gmail_id, consignMonth: c.month, consignCopy: String(copy),\n  consignRef: ref });\nconst ascii = (value) => String(value).replace(/[^\\x20-\\x7E]/g, '?').slice(0, 300);\nconst masked = number ? '...' + number.slice(-3) : 'with no readable number';\nconst notice = {\n  kind: result === 'MATCH' ? 'CONSIGN_MATCH' : 'CONSIGN_REVIEW',\n  ref,\n  short: ascii(c.supplier + ' ' + c.month_label + ' invoice ' + masked + ': ' + result + (c.total_only && result !== 'CANNOT_CHECK' ? ' (totals only)' : '')).slice(0, 100),\n  lines: [\n    'Consignment invoice check: ' + result + (c.total_only && result !== 'CANNOT_CHECK' ? ' (totals only; the invoice lines could not be read)' : ''),\n    'Supplier: ' + c.supplier + '. Sales month: ' + c.month_label + '.',\n    'Invoice number: ' + (number || 'not found') + (copy > 1 ? ' (copy ' + copy + ')' : '') + '. Invoice date: ' + ((inv && inv.date) || 'not found') + '. Due date: ' + ((inv && inv.due) || 'not found') + '.',\n    'Next step: ' + nextStep,\n    ...(reasons.length ? [result === 'CANNOT_CHECK' ? 'Why it could not be checked:' : 'What differs:', ...[...new Set(reasons)].map((r) => ' - ' + (REASONS[r] || r))] : []),\n    ...([...new Set(notes)].map((n) => ' - Note: ' + (NOTES[n] || n))),\n    'Amounts and the item-by-item comparison are in the check note in Drive.',\n  ].map(ascii),\n};\nconst link = (id) => 'https://drive.google.com/file/d/' + encodeURIComponent(id) + '/view';\nif (resend) {\n  // Already filed: ask for the notice again, with the ref and result stored on the filed check note.\n  const filed = resend.note.properties;\n  const filedResult = ['MATCH', 'MISMATCH', 'CANNOT_CHECK'].includes(filed.consignResult) ? filed.consignResult : 'CANNOT_CHECK';\n  const filedRef = /^[A-Za-z0-9_:.+-]{1,80}$/.test(filed.consignRef || '') ? filed.consignRef : ref;\n  const same = filedResult === result;\n  const lines = same ? notice.lines : [\n    'Consignment invoice check: ' + filedResult,\n    notice.lines[1],\n    notice.lines[2],\n    'This invoice was checked and filed before, with the result ' + filedResult + '. Read the filed check note before keying it.',\n    'Amounts and the item-by-item comparison are in the check note in Drive.',\n  ];\n  const links = ['Check note: ' + link(resend.note.id)];\n  if (storedInvoiceId) links.push('Invoice PDF: ' + link(storedInvoiceId));\n  return [{ json: {\n    store: false,\n    skip_reason: resend.skip_reason,\n    kind: filedResult === 'MATCH' ? 'CONSIGN_MATCH' : 'CONSIGN_REVIEW',\n    ref: filedRef,\n    short: same ? notice.short : ascii(c.supplier + ' ' + c.month_label + ' invoice ' + masked + ': ' + filedResult).slice(0, 100),\n    lines: [...lines, ...links].map(ascii),\n  } }];\n}\nconst summary = {\n  supplier: c.supplier,\n  month: c.month,\n  result,\n  consign_key: c.consign_key,\n  stored_invoice_id: storedInvoiceId,\n  notice,\n};\nconst items = [];\nif (fileInvoice) {\n  items.push({ json: { store: true, kind: 'INVOICE', summary, upload: { name: base + '.pdf', folder_id: c.folder_id,\n    mime_type: 'application/pdf', size: c.invoice_size, sha256: c.invoice_sha256, properties: properties('INVOICE') } },\n  binary: { file: check.binary.invoice } });\n}\nitems.push({ json: { store: true, kind: 'CHECK', summary, upload: { name: base + ' - ' + result + '.txt', folder_id: c.folder_id,\n  mime_type: 'text/plain', size: note.length, sha256: sha256Hex(note), properties: properties('CHECK') } },\nbinary: { file: { data: note.toString('base64'), mimeType: 'text/plain', fileName: 'check.txt', fileExtension: 'txt' } } });\nreturn items;\n"
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000030",
+      "id": "00000000-0000-4117-8b02-000000000034",
       "name": "Anything To File",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
@@ -555,7 +597,7 @@
           },
           "conditions": [
             {
-              "id": "00000000-0000-4117-8b02-000000000029",
+              "id": "00000000-0000-4117-8b02-000000000033",
               "leftValue": "={{ $json.store === true }}",
               "rightValue": true,
               "operator": {
@@ -570,7 +612,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000031",
+      "id": "00000000-0000-4117-8b02-000000000035",
       "name": "Start Drive Upload",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
@@ -638,7 +680,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000032",
+      "id": "00000000-0000-4117-8b02-000000000036",
       "name": "Attach File For Upload",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -653,7 +695,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000033",
+      "id": "00000000-0000-4117-8b02-000000000037",
       "name": "Upload File Bytes",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
@@ -698,7 +740,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000034",
+      "id": "00000000-0000-4117-8b02-000000000038",
       "name": "Read Back Stored Files",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
@@ -746,7 +788,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000035",
+      "id": "00000000-0000-4117-8b02-000000000039",
       "name": "Verify Stored Files",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -757,11 +799,11 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Reads every stored file back from Drive and checks it is exactly what was meant to be stored (name,\n// folder, size, SHA-256 and properties). Any difference stops the run with an error alert, before any\n// email goes to accounts. Then it builds the one request for XB Accounts Notice Email\n// ({ kind, ref, short, lines }), adding the links to the two stored files.\nconst prepared = $('Decide What To File').all();\nconst puts = $('Upload File Bytes').all();\nconst stored = $input.all();\nif (stored.length !== prepared.length || puts.length !== prepared.length) throw new Error('CONSIGN_DRIVE_VERIFY_FAILED: item count');\nconst ids = {};\nstored.forEach((item, index) => {\n  const upload = prepared[index].json.upload;\n  const put = puts[index].json;\n  if (!put || (put.statusCode !== 200 && put.statusCode !== 201) || !put.body || typeof put.body.id !== 'string') {\n    throw new Error('CONSIGN_DRIVE_UPLOAD_FAILED: bytes, HTTP ' + (put && put.statusCode));\n  }\n  const file = item.json && item.json.statusCode === 200 ? item.json.body : null;\n  const problems = [];\n  if (!file) problems.push('read-back');\n  else {\n    if (file.id !== put.body.id) problems.push('id');\n    if (file.name !== upload.name) problems.push('name');\n    if (!Array.isArray(file.parents) || !file.parents.includes(upload.folder_id)) problems.push('folder');\n    if (String(file.size) !== String(upload.size)) problems.push('size');\n    if (file.trashed === true) problems.push('trashed');\n    if (String(file.sha256Checksum || '').toLowerCase() !== upload.sha256) problems.push('checksum');\n    const props = file.properties || {};\n    for (const [key, value] of Object.entries(upload.properties)) if (props[key] !== value) problems.push('property ' + key);\n  }\n  if (problems.length) throw new Error('CONSIGN_DRIVE_VERIFY_FAILED: ' + problems.join(', '));\n  ids[prepared[index].json.kind] = file.id;\n});\nif (!ids.CHECK) throw new Error('CONSIGN_DRIVE_VERIFY_FAILED: no check note stored');\nconst notice = prepared[0].json.summary.notice;\nconst link = (id) => 'https://drive.google.com/file/d/' + encodeURIComponent(id) + '/view';\nconst links = ['Check note: ' + link(ids.CHECK)];\nif (ids.INVOICE) links.push('Invoice PDF: ' + link(ids.INVOICE));\nreturn [{ json: { kind: notice.kind, ref: notice.ref, short: notice.short, lines: [...notice.lines, ...links] } }];\n"
+        "jsCode": "// Reads every stored file back from Drive and checks it is exactly what was meant to be stored (name,\n// folder, size, SHA-256 and properties). Any difference stops the run with an error alert, before any\n// email goes to accounts. Then it builds the one request for XB Accounts Notice Email\n// ({ kind, ref, short, lines }), adding the links to the two stored files.\nconst prepared = $('Decide What To File').all();\nconst puts = $('Upload File Bytes').all();\nconst stored = $input.all();\nif (stored.length !== prepared.length || puts.length !== prepared.length) throw new Error('CONSIGN_DRIVE_VERIFY_FAILED: item count');\nconst ids = {};\nstored.forEach((item, index) => {\n  const upload = prepared[index].json.upload;\n  const put = puts[index].json;\n  if (!put || (put.statusCode !== 200 && put.statusCode !== 201) || !put.body || typeof put.body.id !== 'string') {\n    throw new Error('CONSIGN_DRIVE_UPLOAD_FAILED: bytes, HTTP ' + (put && put.statusCode));\n  }\n  const file = item.json && item.json.statusCode === 200 ? item.json.body : null;\n  const problems = [];\n  if (!file) problems.push('read-back');\n  else {\n    if (file.id !== put.body.id) problems.push('id');\n    if (file.name !== upload.name) problems.push('name');\n    if (!Array.isArray(file.parents) || !file.parents.includes(upload.folder_id)) problems.push('folder');\n    if (String(file.size) !== String(upload.size)) problems.push('size');\n    if (file.trashed === true) problems.push('trashed');\n    if (String(file.sha256Checksum || '').toLowerCase() !== upload.sha256) problems.push('checksum');\n    const props = file.properties || {};\n    for (const [key, value] of Object.entries(upload.properties)) if (props[key] !== value) problems.push('property ' + key);\n  }\n  if (problems.length) throw new Error('CONSIGN_DRIVE_VERIFY_FAILED: ' + problems.join(', '));\n  ids[prepared[index].json.kind] = file.id;\n});\nif (!ids.CHECK) throw new Error('CONSIGN_DRIVE_VERIFY_FAILED: no check note stored');\nconst summary = prepared[0].json.summary;\nconst notice = summary.notice;\nconst link = (id) => 'https://drive.google.com/file/d/' + encodeURIComponent(id) + '/view';\nconst links = ['Check note: ' + link(ids.CHECK)];\n// The invoice PDF was stored now, or by an earlier run (a new check note for a stored PDF).\nconst invoiceId = ids.INVOICE || summary.stored_invoice_id;\nif (invoiceId) links.push('Invoice PDF: ' + link(invoiceId));\nreturn [{ json: { kind: notice.kind, ref: notice.ref, short: notice.short, lines: [...notice.lines, ...links] } }];\n"
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000036",
+      "id": "00000000-0000-4117-8b02-000000000040",
       "name": "Send Result To Accounts",
       "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
@@ -838,7 +880,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000037",
+      "id": "00000000-0000-4117-8b02-000000000041",
       "name": "Check Notice Sent",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -853,7 +895,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000039",
+      "id": "00000000-0000-4117-8b02-000000000043",
       "name": "Build Error Alert",
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
@@ -865,10 +907,10 @@
         "assignments": {
           "assignments": [
             {
-              "id": "00000000-0000-4117-8b02-000000000038",
+              "id": "00000000-0000-4117-8b02-000000000042",
               "name": "alert",
               "type": "object",
-              "value": "={{ (() => {\n  // The failed step's error starts with a fixed code such as CONSIGN_DRIVE_SEARCH_FAILED. Only that code,\n  // the last 3 characters of the Gmail message id and the execution id reach the email: never an amount,\n  // a supplier name, an invoice number or any email text.\n  const err = $json.error;\n  const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || '');\n  const found = raw.match(/^CONSIGN_[A-Z_]{3,40}/);\n  const key = found ? found[0].toLowerCase() : 'unexpected_error';\n  const TEXT = {\n    consign_settings_invalid: 'the settings are missing or not valid (are they still placeholders?).',\n    consign_gmail_read_failed: 'the email thread could not be read from Gmail.',\n    consign_gmail_attachment_failed: 'an attachment could not be downloaded from Gmail.',\n    consign_drive_search_failed: 'Google Drive could not be searched for earlier copies.',\n    consign_drive_upload_failed: 'a file could not be uploaded to Google Drive.',\n    consign_drive_verify_failed: 'a file stored in Google Drive did not match what was sent.',\n    consign_too_many_copies: 'more than 9 PDFs were found for one invoice number.',\n    consign_notice_failed: 'the files are in Drive, but the email to accounts was not sent.',\n  };\n  const id = String($('One Email At A Time').first().json.id || '');\n  return { severity: 'ERROR', key, short: key, lines: [\n    'Consignment invoice check stopped: ' + (TEXT[key] || 'an unexpected error.'),\n    'Gmail message ending ...' + id.replace(/[^A-Za-z0-9]/g, '').slice(-3) + ', n8n execution ' + String($execution.id).replace(/[^0-9A-Za-z]/g, '') + '.',\n    'Accounts were not emailed about this invoice. Runbook: docs/consignment_invoice_check.md, When it stops.',\n  ] };\n})() }}"
+              "value": "={{ (() => {\n  // The failed step's error starts with a fixed code such as CONSIGN_DRIVE_SEARCH_FAILED. Only that code,\n  // the last 3 characters of the Gmail message id and the execution id reach the email: never an amount,\n  // a supplier name, an invoice number or any email text.\n  const err = $json.error;\n  const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || '');\n  const found = raw.match(/^CONSIGN_[A-Z_]{3,40}/);\n  const key = found ? found[0].toLowerCase() : 'unexpected_error';\n  const TEXT = {\n    consign_settings_invalid: 'the settings are missing or not valid (are they still placeholders?).',\n    consign_gmail_read_failed: 'the email thread could not be read from Gmail.',\n    consign_gmail_attachment_failed: 'an attachment could not be downloaded from Gmail.',\n    consign_drive_search_failed: 'Google Drive could not be searched for earlier copies.',\n    consign_drive_upload_failed: 'a file could not be uploaded to Google Drive.',\n    consign_drive_verify_failed: 'a file stored in Google Drive did not match what was sent.',\n    consign_too_many_copies: 'more than 9 PDFs were found for one invoice number.',\n    consign_notice_failed: 'the files are in Drive, but the email to accounts was not sent.',\n  };\n  const id = String($('One Email At A Time').first().json.id || '');\n  return { severity: 'ERROR', key, short: key, lines: [\n    'Consignment invoice check stopped: ' + (TEXT[key] || 'an unexpected error.'),\n    'Gmail message ending ...' + id.replace(/[^A-Za-z0-9]/g, '').slice(-3) + ', n8n execution ' + String($execution.id).replace(/[^0-9A-Za-z]/g, '') + '.',\n    'Accounts were not emailed about this invoice. To run it again: docs/consignment_invoice_check.md, When it stops.',\n  ] };\n})() }}"
             }
           ]
         },
@@ -876,7 +918,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000040",
+      "id": "00000000-0000-4117-8b02-000000000044",
       "name": "Send Ops Alert",
       "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
@@ -964,7 +1006,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000041",
+      "id": "00000000-0000-4117-8b02-000000000045",
       "name": "End Run As Failed",
       "type": "n8n-nodes-base.stopAndError",
       "typeVersion": 1,
@@ -978,7 +1020,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000042",
+      "id": "00000000-0000-4117-8b02-000000000046",
       "name": "Overview",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
@@ -987,13 +1029,13 @@
         -760
       ],
       "parameters": {
-        "content": "# Consignment invoices: check against the sales report\n\n- **Starts:** every minute it looks in the intake mailbox for new emails whose subject has `Sales Report` and an attachment, and handles them one at a time.\n- **Input:** our monthly `<Supplier> Sales Report <Mon YYYY>` email (the .xlsx sell-through report) and the supplier's reply-all with its invoice PDF, in the same Gmail thread. A colleague's forward of the invoice is accepted too and marked as a forward.\n- **Check:** per item, quantity and unit cost before GST; invoice subtotal against the report total; GST only for GST-registered suppliers; invoice date on or after the report email. Result MATCH, MISMATCH or CANNOT_CHECK.\n- **Output:** the invoice PDF and a check note in the supplier's Drive folder, then one email to accounts through XB Accounts Notice Email (kind CONSIGN_MATCH, or CONSIGN_REVIEW for MISMATCH and CANNOT_CHECK). A notice held as a duplicate counts as sent.\n- **Never:** writes AutoCount, changes or labels email, deletes Drive files, or puts amounts in an alert.\n- **Duplicates:** Drive file properties are the record. The same invoice twice gives one file and one email; another PDF with a used invoice number is filed as a copy and flagged.\n- **Errors:** any Gmail or Drive failure stops the run with one XB Ops Alert Email (system CONSIGN-INV). The failed execution is kept for repair.\n\n## Required manual configuration:\n\n- **Supplier Settings**\n  - `suppliers`: the supplier table (JSON), one row per supplier. Format in docs/consignment_invoice_check.md.\n  - `internal_domain`: our own email domain (the sales report sender).\n  - `forwarder_addresses`: colleagues whose forwards of an invoice are accepted (may be empty).\n- **Send Result To Accounts**\n  - `Workflow`: the id of XB Accounts Notice Email.\n- **Send Ops Alert**\n  - `Workflow`: the id of XB Ops Alert Email.",
+        "content": "# Consignment invoices: check against the sales report\n\n- **Starts:** every minute it looks in the intake mailbox for new emails whose subject has `Sales Report` and an attachment, and handles them one at a time.\n- **Input:** our monthly `<Supplier> Sales Report <Mon YYYY>` email (the .xlsx sell-through report) and the supplier's reply-all with its invoice PDF, in the same Gmail thread. A colleague's forward of the invoice is accepted too and marked as a forward.\n- **Check:** per item, quantity and unit cost before GST; invoice subtotal against the report total; GST only for GST-registered suppliers; invoice date on or after the report email. Result MATCH, MISMATCH or CANNOT_CHECK.\n- **Output:** the invoice PDF and a check note in the supplier's Drive folder, then one email to accounts through XB Accounts Notice Email (kind CONSIGN_MATCH, or CONSIGN_REVIEW for MISMATCH and CANNOT_CHECK). A notice held as a duplicate counts as sent.\n- **Run again:** after a stop, put the failed email's id and threadId in Email To Run Again and run the workflow by hand from Run Again For One Email. Files already in Drive are not stored twice; the accounts notice is asked for again with the same ref, so it is sent only if it was not sent before.\n- **Never:** writes AutoCount, changes or labels email, deletes Drive files, or puts amounts in an alert.\n- **Duplicates:** Drive file properties are the record. The same invoice twice gives one file and one email (the second notice request is held as a duplicate); another PDF with a used invoice number is filed as a copy and flagged. An invoice from an unlisted address counts only in a thread with our own report email.\n- **Errors:** any Gmail or Drive failure stops the run with one XB Ops Alert Email (system CONSIGN-INV). The failed execution is kept: it shows the email's id and threadId for a run again.\n\n## Required manual configuration:\n\n- **Supplier Settings**\n  - `suppliers`: the supplier table (JSON), one row per supplier. Format in docs/consignment_invoice_check.md.\n  - `internal_domain`: our own email domain (the sales report sender).\n  - `forwarder_addresses`: colleagues whose forwards of an invoice are accepted (may be empty).\n- **Send Result To Accounts**\n  - `Workflow`: the id of XB Accounts Notice Email.\n- **Send Ops Alert**\n  - `Workflow`: the id of XB Ops Alert Email.",
         "height": 640,
         "width": 1060
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000043",
+      "id": "00000000-0000-4117-8b02-000000000047",
       "name": "Read Stage",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
@@ -1008,7 +1050,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000044",
+      "id": "00000000-0000-4117-8b02-000000000048",
       "name": "File Stage",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
@@ -1023,7 +1065,7 @@
       }
     },
     {
-      "id": "00000000-0000-4117-8b02-000000000045",
+      "id": "00000000-0000-4117-8b02-000000000049",
       "name": "Stop Stage",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
@@ -1508,7 +1550,29 @@
         ],
         [
           {
-            "node": "One Email At A Time",
+            "node": "Send Result To Accounts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Again For One Email": {
+      "main": [
+        [
+          {
+            "node": "Email To Run Again",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email To Run Again": {
+      "main": [
+        [
+          {
+            "node": "Supplier Settings",
             "type": "main",
             "index": 0
           }

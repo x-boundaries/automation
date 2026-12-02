@@ -32,7 +32,7 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.gmailTrigger", "n8n-nodes-base.set", "n8n-nodes-base.splitInBatches", "n8n-nodes-base.noOp",
     "n8n-nodes-base.httpRequest", "n8n-nodes-base.code", "n8n-nodes-base.if", "n8n-nodes-base.crypto",
     "n8n-nodes-base.extractFromFile", "n8n-nodes-base.executeWorkflow", "n8n-nodes-base.stopAndError",
-    "n8n-nodes-base.stickyNote",
+    "n8n-nodes-base.stickyNote", "n8n-nodes-base.manualTrigger",
 }
 LOOP = "One Email At A Time"
 ALERT = "Build Error Alert"
@@ -254,10 +254,25 @@ def drive(*files) -> dict:
     return j({"statusCode": 200, "body": {"files": list(files)}})
 
 
-def stored(kind: str, key: str, sha: str, result: str = "MATCH", copy: str = "1", month: str = "2026-10") -> dict:
-    return {"id": "FILE_" + kind + copy, "name": "x", "trashed": False, "properties": {
-        "consignKey": key, "consignKind": kind, "consignResult": result, "consignSha256": sha, "consignMonth": month,
-        "consignCopy": copy}}
+def stored(kind: str, key: str, sha: str, result: str = "MATCH", copy: str = "1", month: str = "2026-10",
+           ref: str | None = None) -> dict:
+    properties = {"consignKey": key, "consignKind": kind, "consignResult": result, "consignSha256": sha,
+                  "consignMonth": month, "consignCopy": copy}
+    if ref is not None:
+        properties["consignRef"] = ref
+    return {"id": "FILE_" + kind + copy, "name": "x", "trashed": False, "properties": properties}
+
+
+def as_filed(prepared: list[dict], prefix: str = "FILE") -> dict:
+    """The Drive search answer after an earlier run stored these files (ids FILE0, FILE1... as in upload_round)."""
+    return drive(*[{"id": prefix + str(i), "name": p["json"]["upload"]["name"], "trashed": False,
+                    "properties": p["json"]["upload"]["properties"]} for i, p in enumerate(prepared)])
+
+
+def with_invoice(check: dict, **invoice) -> dict:
+    changed = json.loads(json.dumps(check))
+    changed["json"]["invoice"].update(invoice)
+    return changed
 
 
 def decide(check: dict, answer: dict | None = None) -> dict:
@@ -354,8 +369,17 @@ class ExportContractTests(unittest.TestCase):
         self.assertEqual(self.connections("Is Invoice Email"), [["Invoice PDF To Read"], [LOOP]])
         self.assertEqual(self.connections("Invoice PDF To Read"), [["Download Invoice Attachment"], ["Check Invoice"]])
         self.assertEqual(self.connections("Report Attached"), [["Download Report Attachment"], ["Check Invoice"]])
-        self.assertEqual(self.connections("Anything To File"), [["Start Drive Upload"], [LOOP]])
+        # Nothing new to file still asks for the notice (held as NOTICE_DUPLICATE when it was sent before).
+        self.assertEqual(self.connections("Anything To File"), [["Start Drive Upload"], ["Send Result To Accounts"]])
         self.assertEqual(self.connections("Check Notice Sent")[0], [LOOP])
+
+    def test_one_email_can_be_run_again_by_hand(self) -> None:
+        self.assertEqual(self.nodes["Run Again For One Email"]["type"], "n8n-nodes-base.manualTrigger")
+        self.assertEqual(self.connections("Run Again For One Email"), [["Email To Run Again"]])
+        self.assertEqual(self.connections("Email To Run Again"), [["Supplier Settings"]])
+        values = {a["name"]: a["value"] for a in self.nodes["Email To Run Again"]["parameters"]["assignments"]["assignments"]}
+        self.assertEqual(values, {"id": "REPLACE_WITH_GMAIL_MESSAGE_ID", "threadId": "REPLACE_WITH_GMAIL_THREAD_ID"})
+        self.assertIs(self.nodes["Supplier Settings"]["parameters"]["includeOtherFields"], True)
 
     def test_accounts_notice_request_is_closed(self) -> None:
         params = self.nodes["Send Result To Accounts"]["parameters"]
@@ -377,7 +401,8 @@ class ExportContractTests(unittest.TestCase):
         self.assertIn("### consignment_invoice_check.workflow.json", readme)
         self.assertIn("consignment_invoice_check", ROOT_README.read_text(encoding="utf-8"))
         runbook = RUNBOOK.read_text(encoding="utf-8")
-        for word in ("When it stops", "B-H0", "B-H1", "B-L1", "B-L5", "CONSIGN_MATCH", "CONSIGN_REVIEW", "NOTICE_DUPLICATE", "CONSIGN-INV"):
+        for word in ("When it stops", "B-H0", "B-H1", "B-L1", "B-L5", "CONSIGN_MATCH", "CONSIGN_REVIEW", "NOTICE_DUPLICATE", "CONSIGN-INV",
+                     "Run Again For One Email", "Email To Run Again"):
             self.assertIn(word, runbook)
         ci = CI.read_text(encoding="utf-8")
         for path in ("n8n-workflows/consignment_invoice_check.workflow.json",
@@ -426,6 +451,18 @@ class PairingTests(unittest.TestCase):
             self.assertEqual(item["json"]["route"], "NOTE_ONLY", problem)
             self.assertIn(problem, item["json"]["problems"], problem)
             self.assertIsNone(item["json"]["invoice"], problem)
+
+    def test_untrusted_sender_counts_only_in_a_thread_with_our_report(self) -> None:
+        for problem, reply in (("SENDER_NOT_LISTED", invoice_message(sender="Someone <billing@elsewhere.example.com>")),
+                               ("SENDER_FAILED_CHECK", invoice_message(auth_header=auth("consignor.example.com", "fail")))):
+            (item,) = ok(pair(thread(reply)))
+            self.assertEqual((item["json"]["route"], item["json"]["ignore_reason"]), ("IGNORE", "UNTRUSTED_SENDER_NO_REPORT"), problem)
+            forged = report_message(auth_header=auth("example.com", "fail"))
+            (item,) = ok(pair(thread(forged, reply)))
+            self.assertEqual(item["json"]["route"], "IGNORE", problem)
+        (item,) = ok(pair(thread(invoice_message())))
+        self.assertEqual(item["json"]["route"], "CHECK")
+        self.assertIn("NO_REPORT_IN_THREAD", item["json"]["problems"])
 
     def test_unproven_supplier_domain_is_checked_with_a_note(self) -> None:
         reply = invoice_message(auth_header="mx.google.com;\r\n       spf=pass smtp.mailfrom=consignor.example.com")
@@ -642,7 +679,8 @@ class FilingTests(unittest.TestCase):
         self.assertEqual(pdf["binary"]["file"]["data"], base64.b64encode(PDF_BYTES).decode("ascii"))
         self.assertEqual(pdf["json"]["upload"]["properties"], {
             "consignKey": self.key, "consignKind": "INVOICE", "consignResult": "MATCH", "consignSha256": self.sha,
-            "consignGmailId": INVOICE_ID, "consignMonth": "2026-10", "consignCopy": "1"})
+            "consignGmailId": INVOICE_ID, "consignMonth": "2026-10", "consignCopy": "1",
+            "consignRef": "consign:Example_Consignor-INV-0042"})
         text = note_text(note)
         self.assertIn("Consignment invoice check: MATCH", text)
         self.assertIn("Invoice subtotal: 318.50", text)
@@ -662,8 +700,62 @@ class FilingTests(unittest.TestCase):
         self.assertEqual(note["json"]["upload"]["size"], len(data))
 
     def test_same_invoice_twice_gives_one_file_and_one_email(self) -> None:
-        answer = drive(stored("INVOICE", self.key, self.sha), stored("CHECK", self.key, self.sha))
-        self.assertEqual(ok(decide(self.match, answer)), [{"json": {"store": False, "skip_reason": "ALREADY_FILED"}}])
+        ref = "consign:Example_Consignor-INV-0042"
+        answer = drive(stored("INVOICE", self.key, self.sha, ref=ref), stored("CHECK", self.key, self.sha, ref=ref))
+        (again,) = ok(decide(self.match, answer))
+        # Nothing is stored; the notice is asked for again with the stored ref, and the notice service holds it.
+        self.assertEqual((again["json"]["store"], again["json"]["skip_reason"]), (False, "ALREADY_FILED"))
+        self.assertNotIn("binary", again)
+        self.assertEqual((again["json"]["kind"], again["json"]["ref"]), ("CONSIGN_MATCH", ref))
+        self.assertEqual(again["json"]["lines"][-2:], ["Check note: https://drive.google.com/file/d/FILE_CHECK1/view",
+                                                       "Invoice PDF: https://drive.google.com/file/d/FILE_INVOICE1/view"])
+        self.assert_notice_limits(again["json"])
+        self.assertEqual(ok(run("Check Notice Sent", [j({"outcome": "held", "reason": "NOTICE_DUPLICATE"})]))[0]["json"]["notified"], True)
+
+    def test_stopped_notice_is_sent_when_the_email_is_run_again(self) -> None:
+        # Run 1: both files stored and verified, then the notice route fails, so the run stops.
+        prepared = ok(decide(self.match))
+        (first,) = ok(self.upload_round(prepared))
+        failed = run("Check Notice Sent", [j({"outcome": "send_failed", "reason": "gmail_error"})])
+        self.assertTrue(failed["error"].startswith("CONSIGN_NOTICE_FAILED"), failed)
+        # Run again (same Gmail message): nothing is stored twice, and the very same notice is asked for.
+        (again,) = ok(decide(self.match, as_filed(prepared)))
+        self.assertIs(again["json"]["store"], False)
+        self.assertEqual({k: again["json"][k] for k in ("kind", "ref", "short", "lines")}, first["json"])
+        self.assertEqual(ok(run("Check Notice Sent", [j({"outcome": "sent", "reason": ""})]))[0]["json"]["notified"], True)
+
+    def test_a_stop_between_the_two_uploads_stores_the_note_only(self) -> None:
+        prepared = ok(decide(self.match))
+        items = ok(decide(self.match, as_filed(prepared[:1], "STORED")))
+        self.assertEqual([i["json"]["kind"] for i in items], ["CHECK"])
+        self.assertNotIn("could not be checked then", note_text(items[0]))
+        self.assertEqual(items[0]["json"]["upload"]["properties"], prepared[1]["json"]["upload"]["properties"])
+        (notice,) = ok(self.upload_round(items))
+        self.assertEqual(notice["json"]["ref"], "consign:Example_Consignor-INV-0042")
+        self.assertEqual(notice["json"]["lines"][-2:], ["Check note: https://drive.google.com/file/d/FILE0/view",
+                                                        "Invoice PDF: https://drive.google.com/file/d/STORED0/view"])
+
+    def test_filed_result_wins_when_a_new_check_differs(self) -> None:
+        ref = "consign:Example_Consignor-INV-0042"
+        answer = drive(stored("INVOICE", self.key, self.sha, "MISMATCH", ref=ref), stored("CHECK", self.key, self.sha, "MISMATCH", ref=ref))
+        (again,) = ok(decide(self.match, answer))
+        self.assertEqual((again["json"]["kind"], again["json"]["ref"]), ("CONSIGN_REVIEW", ref))
+        self.assertTrue(again["json"]["short"].endswith(": MISMATCH"), again["json"]["short"])
+        self.assertIn("This invoice was checked and filed before, with the result MISMATCH. Read the filed check note before keying it.",
+                      again["json"]["lines"])
+        self.assert_notice_limits(again["json"])
+
+    def test_ref_stays_within_80_characters(self) -> None:
+        refs = set()
+        for number in ("INV-" + "7" * 40, "INV-" + "7" * 39 + "8", "INV-0042"):
+            check = with_invoice(self.match, number=number)
+            check["json"]["supplier"] = "Example Consignor With A Long Trading N"
+            for answer in (drive(), drive(*[stored("INVOICE", check["json"]["consign_key"], str(i) * 64, copy=str(i)) for i in range(1, 9)])):
+                notice = ok(decide(check, answer))[0]["json"]["summary"]["notice"]
+                self.assert_notice_limits(notice)
+                self.assertTrue(notice["ref"].startswith("consign:Example_Consignor_With_A_Long_-"), notice["ref"])
+                refs.add(notice["ref"])
+        self.assertEqual(len(refs), 6)
 
     def test_recheck_after_cannot_check_adds_a_note_only(self) -> None:
         answer = drive(stored("INVOICE", self.key, self.sha, "CANNOT_CHECK"), stored("CHECK", self.key, self.sha, "CANNOT_CHECK"))
@@ -695,8 +787,11 @@ class FilingTests(unittest.TestCase):
         self.assertEqual((notice["kind"], notice["ref"]), ("CONSIGN_REVIEW", "consign:Example_Consignor-gmail-" + INVOICE_ID))
         self.assertIn("invoice with no readable number: CANNOT_CHECK", notice["short"])
         key = note_only["json"]["consign_key"]
-        again = ok(decide(note_only, drive(stored("CHECK", key, "none", "CANNOT_CHECK"))))
-        self.assertEqual(again, [{"json": {"store": False, "skip_reason": "ALREADY_NOTED"}}])
+        (again,) = ok(decide(note_only, as_filed(items)))
+        self.assertEqual((again["json"]["store"], again["json"]["skip_reason"]), (False, "ALREADY_NOTED"))
+        self.assertEqual({k: again["json"][k] for k in ("kind", "ref", "short")},
+                         {k: notice[k] for k in ("kind", "ref", "short")})
+        self.assertEqual(again["json"]["lines"][-1], "Check note: https://drive.google.com/file/d/FILE0/view")
 
     def test_mismatch_note_lists_the_items(self) -> None:
         changed = [LINES[0], (LINES[1][0], LINES[1][1], 4, LINES[1][3]), LINES[2]]
