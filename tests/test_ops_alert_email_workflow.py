@@ -897,6 +897,29 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertIsNone(plan["held_outcome"])
         self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
 
+    def test_accounts_notice_rows_never_change_a_fold_or_flood_decision(self):
+        # XB Accounts Notice Email (#321 B1) writes ACCOUNTS / ACCOUNTS-TEST rows into the same table, with
+        # outcomes sent, held and send_failed, even under this request's own key. They must not count.
+        accounts = [row(m, system=system, outcome=outcome, key=key)
+                    for m in range(1, 40)
+                    for system, outcome, key in (("ACCOUNTS", "sent", "run_failed:ledger_mismatch"),
+                                                 ("ACCOUNTS-TEST", "sent", "AR_OVERDUE_WEEKLY:week:2026-11-30"),
+                                                 ("ACCOUNTS", "held", "alert_flood"))]
+        scenarios = {
+            "fresh": [],
+            "folded": [row(30)],
+            "flood": [row(m, key="k%d" % m) for m in range(1, 11)],
+            "flood_notice_sent": [row(m, key="k%d" % m) for m in range(1, 11)] + [row(2, key="alert_flood")],
+            "fold_note": [row(90), row(50, outcome="folded"), row(20, outcome="folded_flood")],
+        }
+        for name, rows in scenarios.items():
+            with self.subTest(scenario=name):
+                self.assertEqual(self.decide(rows + accounts), self.decide(rows))
+        # ...and a request of another system is never held back by ACCOUNTS volume.
+        plan = self.decide(accounts)
+        self.assertIsNone(plan["held_outcome"])
+        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()
