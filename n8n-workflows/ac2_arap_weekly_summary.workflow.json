@@ -31,7 +31,7 @@
       ],
       "onError": "continueErrorOutput",
       "parameters": {
-        "jsCode": "// Strict allowlist for the xb.ac2.arap_weekly_summary.v1 event from the AC2 AR/AP aging export (#321\n// tracking). Anything outside the closed contract is rejected with a fixed reason code (HTTP 400 to the\n// VM); request headers are never read or passed on. The VM renders the email lines from fixed English\n// templates; they carry customer and supplier codes, names and amounts (the summary is switched on only\n// with the owner's OK), so this node checks their shape and passes them through unchanged. The output\n// feeds the shared XB Ops Alert Email sub-workflow as a once-a-week summary (key daily_summary, system\n// AC2-ARAP pinned in the call node): subject [XB daily] AC2-ARAP WEEKLY <week start>, never folded.\nconst items = $input.all();\nconst reject = (reason) => [{ json: { valid: false, reason } }];\nif (items.length !== 1) return reject('ARAP_SUMMARY_ITEM_COUNT');\nconst body = items[0].json && items[0].json.body;\nif (!body || typeof body !== 'object' || Array.isArray(body)) return reject('ARAP_SUMMARY_BODY');\n\nconst KEYS = ['schema', 'event', 'run_id', 'week_start', 'lines'];\nconst OTHER_SYSTEMS = ['AC2-STOCK', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', 'MEMBER-POS', 'XT-CODES'];\nconst LINE_RE = /^[\\x20-\\x7E]{0,300}$/;\nconst MAX_LINES = 30;\nconst MAX_BODY = 4000;\n\nconst keys = Object.keys(body);\nif (keys.length !== KEYS.length || !KEYS.every((key) => keys.includes(key))) return reject('ARAP_SUMMARY_KEYS');\nif (body.schema !== 'xb.ac2.arap_weekly_summary.v1') return reject('ARAP_SUMMARY_SCHEMA');\nif (body.event !== 'ac2_arap_weekly_summary') return reject('ARAP_SUMMARY_EVENT');\nif (typeof body.run_id !== 'string' || !/^([0-9a-f]{32}|unknown)$/.test(body.run_id)) return reject('ARAP_SUMMARY_RUN_ID');\nconst week = body.week_start;\nif (typeof week !== 'string' || !/^\\d{4}-\\d\\d-\\d\\d$/.test(week)) return reject('ARAP_SUMMARY_WEEK');\nconst weekDay = new Date(week + 'T00:00:00Z');\n// A real calendar date that is a Monday (weeks run Monday to Sunday).\nif (Number.isNaN(weekDay.getTime()) || weekDay.toISOString().slice(0, 10) !== week || weekDay.getUTCDay() !== 1) return reject('ARAP_SUMMARY_WEEK');\nconst lines = body.lines;\nif (!Array.isArray(lines) || lines.length === 0 || lines.length > MAX_LINES) return reject('ARAP_SUMMARY_LINES');\nif (!lines.every((line) => typeof line === 'string' && LINE_RE.test(line))) return reject('ARAP_SUMMARY_LINES');\nif (lines.join('\\n').length > MAX_BODY) return reject('ARAP_SUMMARY_LINES');\nif (!lines[0].startsWith('Weekly AR/AP summary, week of ' + week + ' ')) return reject('ARAP_SUMMARY_LINES');\nif (OTHER_SYSTEMS.some((system) => lines.join('\\n').includes(system))) return reject('ARAP_SUMMARY_OTHER_SYSTEM');\n\nreturn [{ json: { valid: true, short: 'WEEKLY ' + week, lines: [...lines] } }];\n"
+        "jsCode": "// Strict allowlist for the xb.ac2.arap_weekly_summary.v1 event from the AC2 AR/AP aging export (#321\n// tracking). Anything outside the closed contract is rejected with a fixed reason code (HTTP 400 to the\n// VM); request headers are never read or passed on. The VM renders the email lines from fixed English\n// templates; they carry customer and supplier codes, names and amounts (the summary is switched on only\n// with the owner's OK), so this node checks their shape and passes them through unchanged. The output\n// feeds the shared XB Accounts Notice Email sub-workflow (kind AR_OVERDUE_WEEKLY, ref week:<week start>):\n// subject [XB accounts] Overdue customers <week start> ([XB accounts TEST] while it is in test mode).\nconst items = $input.all();\nconst reject = (reason) => [{ json: { valid: false, reason } }];\nif (items.length !== 1) return reject('ARAP_SUMMARY_ITEM_COUNT');\nconst body = items[0].json && items[0].json.body;\nif (!body || typeof body !== 'object' || Array.isArray(body)) return reject('ARAP_SUMMARY_BODY');\n\nconst KEYS = ['schema', 'event', 'run_id', 'week_start', 'lines'];\nconst OTHER_SYSTEMS = ['AC2-STOCK', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', 'MEMBER-POS', 'XT-CODES', 'AC2-SALES'];\nconst LINE_RE = /^[\\x20-\\x7E]{0,300}$/;\nconst MAX_LINES = 40;\nconst MAX_BODY = 6000;\n\nconst keys = Object.keys(body);\nif (keys.length !== KEYS.length || !KEYS.every((key) => keys.includes(key))) return reject('ARAP_SUMMARY_KEYS');\nif (body.schema !== 'xb.ac2.arap_weekly_summary.v1') return reject('ARAP_SUMMARY_SCHEMA');\nif (body.event !== 'ac2_arap_weekly_summary') return reject('ARAP_SUMMARY_EVENT');\nif (typeof body.run_id !== 'string' || !/^([0-9a-f]{32}|unknown)$/.test(body.run_id)) return reject('ARAP_SUMMARY_RUN_ID');\nconst week = body.week_start;\nif (typeof week !== 'string' || !/^\\d{4}-\\d\\d-\\d\\d$/.test(week)) return reject('ARAP_SUMMARY_WEEK');\nconst weekDay = new Date(week + 'T00:00:00Z');\n// A real calendar date that is a Monday (weeks run Monday to Sunday).\nif (Number.isNaN(weekDay.getTime()) || weekDay.toISOString().slice(0, 10) !== week || weekDay.getUTCDay() !== 1) return reject('ARAP_SUMMARY_WEEK');\nconst lines = body.lines;\nif (!Array.isArray(lines) || lines.length === 0 || lines.length > MAX_LINES) return reject('ARAP_SUMMARY_LINES');\nif (!lines.every((line) => typeof line === 'string' && LINE_RE.test(line))) return reject('ARAP_SUMMARY_LINES');\nif (lines.join('\\n').length > MAX_BODY) return reject('ARAP_SUMMARY_LINES');\nif (!lines[0].startsWith('Weekly AR/AP summary, week of ' + week + ' ')) return reject('ARAP_SUMMARY_LINES');\nif (OTHER_SYSTEMS.some((system) => lines.join('\\n').includes(system))) return reject('ARAP_SUMMARY_OTHER_SYSTEM');\n\nreturn [{ json: { valid: true, week, lines: [...lines] } }];\n"
       }
     },
     {
@@ -81,23 +81,22 @@
         "source": "database",
         "workflowId": {
           "__rl": true,
-          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "value": "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID",
           "mode": "id"
         },
         "workflowInputs": {
           "mappingMode": "defineBelow",
           "value": {
-            "system": "AC2-ARAP",
-            "severity": "INFO",
-            "key": "daily_summary",
-            "short": "={{ $json.short }}",
-            "lines": "={{ $json.lines }}"
+            "kind": "AR_OVERDUE_WEEKLY",
+            "ref": "={{ 'week:' + $('Validate Summary Event').first().json.week }}",
+            "short": "={{ $('Validate Summary Event').first().json.week }}",
+            "lines": "={{ $('Validate Summary Event').first().json.lines }}"
           },
           "matchingColumns": [],
           "schema": [
             {
-              "id": "system",
-              "displayName": "system",
+              "id": "kind",
+              "displayName": "kind",
               "required": false,
               "defaultMatch": false,
               "display": true,
@@ -106,18 +105,8 @@
               "removed": false
             },
             {
-              "id": "severity",
-              "displayName": "severity",
-              "required": false,
-              "defaultMatch": false,
-              "display": true,
-              "canBeUsedToMatch": true,
-              "type": "string",
-              "removed": false
-            },
-            {
-              "id": "key",
-              "displayName": "key",
+              "id": "ref",
+              "displayName": "ref",
               "required": false,
               "defaultMatch": false,
               "display": true,
@@ -175,7 +164,7 @@
           "conditions": [
             {
               "id": "00000000-0000-4000-8321-000000000207",
-              "leftValue": "={{ ['sent', 'folded', 'folded_flood'].includes($json.outcome) }}",
+              "leftValue": "={{ $json.outcome === 'sent' || ($json.outcome === 'held' && $json.reason === 'NOTICE_DUPLICATE') }}",
               "rightValue": true,
               "operator": {
                 "type": "boolean",
@@ -208,7 +197,7 @@
           "conditions": [
             {
               "id": "00000000-0000-4000-8321-000000000209",
-              "leftValue": "={{ $json.outcome === 'send_failed' }}",
+              "leftValue": "={{ $json.outcome === 'send_failed' || ($json.outcome === 'held' && $json.reason === 'NOTICE_FLOOD') }}",
               "rightValue": true,
               "operator": {
                 "type": "boolean",
@@ -299,7 +288,7 @@
         -260
       ],
       "parameters": {
-        "content": "# START HERE: AC2 ARAP Export - Weekly Summary\n\n- **When:** the AC2 AR/AP aging export on the VM POSTs one event a week (Monday from 09:00 by default, retried hourly until sent that week), only while its `summary.enabled` setting is on. **Off by default** until the AR records are cleaned up.\n- **Input:** `xb.ac2.arap_weekly_summary.v1`: `schema`, `event`, `run_id`, `week_start` (a Monday) and `lines` (the email body, rendered on the VM from fixed templates). The lines carry customer and supplier codes, names and amounts.\n- **Flow:** Header Auth on the webhook -> strict shape check (any extra field, bad week, non-ASCII or over-long lines: 400) -> one call to the shared **XB Ops Alert Email** sub-workflow (system `AC2-ARAP`, key `daily_summary`, severity `INFO`): subject `[XB daily] AC2-ARAP WEEKLY <week start>`, never folded -> 200. A failed email answers 502, an unexpected error 500; the VM records it as `summary_status` and tries again next hour.\n- **Saved data:** no executions are saved (the request headers carry the shared secret and the body carries customer data).\n- Do not add HTTP Request, Execute Command, file, database or AI nodes. Keep it inactive until the owner approves activation.",
+        "content": "# START HERE: AC2 ARAP Export - Weekly Summary\n\n- **When:** the AC2 AR/AP aging export on the VM POSTs one event a week (Monday from 09:00 by default, retried hourly until sent that week), only while its `summary.enabled` setting is on. **Off by default** until the owner switches it on.\n- **Input:** `xb.ac2.arap_weekly_summary.v1`: `schema`, `event`, `run_id`, `week_start` (a Monday) and `lines` (the email body, rendered on the VM from fixed templates). The lines carry customer and supplier codes, names and amounts.\n- **Flow:** Header Auth on the webhook -> strict shape check (any extra field, bad week, non-ASCII or over-long lines: 400) -> one call to the shared **XB Accounts Notice Email** sub-workflow (kind `AR_OVERDUE_WEEKLY`, ref `week:<week start>`): subject `[XB accounts] Overdue customers <week start>`, to the director, cc the accounts lead (everything to the operations inbox while that sub-workflow is in test mode).\n- **Answers:** `sent`, or `held` as a duplicate of an email already sent: 200. `send_failed` or `held` by the flood cap: 502 (the VM records `summary_status` `send_failed` and tries again next hour). Anything else: 500.\n- **Saved data:** no executions are saved (the request headers carry the shared secret and the body carries customer data).\n- Do not add HTTP Request, Execute Command, file, database or AI nodes. Keep it inactive until the owner approves activation.",
         "height": 360,
         "width": 760
       }
@@ -314,7 +303,7 @@
         -260
       ],
       "parameters": {
-        "content": "# Setup (local import copy only)\n\n- Import inactive; activation is a separate owner OK. **XB Ops Alert Email** must already be published (it already accepts `AC2-ARAP` with key `daily_summary`; no change to it).\n\n## Required manual configuration:\n\n- **AC2 ARAP Summary Webhook**\n  - `Path`: replace `REPLACE_WITH_ARAP_SUMMARY_WEBHOOK_PATH` with a new private, unguessable path under `/webhook/` (never the error alert's path).\n- **Send Summary Email**\n  - `Workflow`: replace `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID` with the imported XB Ops Alert Email workflow.\n\nThe Header Auth credential is bound on the webhook in n8n only: the AR/AP error alert's credential may be reused (same VM job, same header name as the VM's `summary.auth_header_name`). The email recipient and the Gmail credential live only in XB Ops Alert Email.",
+        "content": "# Setup (local import copy only)\n\n- Import inactive; activation is a separate owner OK. **XB Accounts Notice Email** must already be imported and published.\n\n## Required manual configuration:\n\n- **AC2 ARAP Summary Webhook**\n  - `Path`: replace `REPLACE_WITH_ARAP_SUMMARY_WEBHOOK_PATH` with a new private, unguessable path under `/webhook/` (never the error alert's path).\n- **Send Summary Email**\n  - `Workflow`: replace `REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID` with the imported XB Accounts Notice Email workflow.\n\nThe Header Auth credential is bound on the webhook in n8n only: the AR/AP error alert's credential may be reused (same VM job, same header name as the VM's `summary.auth_header_name`). Recipients and the Gmail credential live only in XB Accounts Notice Email.",
         "height": 360,
         "width": 520
       }

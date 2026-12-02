@@ -72,5 +72,20 @@
     "secret_env_var": null,
     "secret_credential_target": null,
     "timeout_seconds": 10
+  },
+  "ap_scope": {
+    "creditors": [],
+    "from_doc_date": null
+  },
+  "reminder": {
+    "enabled": false,
+    "send_hour": 9,
+    "lead_working_days": 3,
+    "public_holidays": [],
+    "webhook_url": null,
+    "auth_header_name": "X-XB-Alert-Token",
+    "secret_env_var": null,
+    "secret_credential_target": null,
+    "timeout_seconds": 10
   }
 }

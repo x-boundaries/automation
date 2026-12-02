@@ -92,6 +92,11 @@ REASONS: dict[str, dict[str, str]] = {
     "arap_export": {
         "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "manifest_missing": FAIL,
         "manifest_too_old": FAIL, "last_run_old": WARN, "run_failed": WARN, "delivery_failed": WARN,
+        # #321 accounts notices H: the export's own tracker, weekly summary and AP due reminder steps.
+        "tracker_failed": WARN, "tracker_delivery_failed": WARN, "weekly_send_failed": WARN,
+        "weekly_secret_unavailable": WARN, "weekly_error": WARN, "ap_reminder_send_failed": WARN,
+        "ap_reminder_secret_unavailable": WARN, "ap_reminder_state_unreadable": WARN, "ap_reminder_error": WARN,
+        "ap_reminder_missed": WARN,
     },
     # #321 L3: the AR/AP alert route, judged exactly like the stock alert route.
     "arap_alert_route": {
@@ -157,6 +162,22 @@ MIRROR_FAIL_EXITS = (1, 2, 3, 5, 6)
 ALERT_REASONS = {"send_failed": "alert_send_failed", "secret_unavailable": "alert_secret_unavailable",
                  "error": "alert_error"}
 DELIVERY_FAILURES = ("verify_failed", "copy_failed")
+# The AR/AP export's own steps (#321 accounts notices H): a failure code in last_run_status.json -> the
+# arap_export reason. Every other value (disabled, updated, not_due, sent, skipped_*) or a missing key
+# (older exporter) is fine: a skipped step follows a failure that has its own reason.
+ARAP_STEP_REASONS = (
+    ("tracker_status", {"failed": "tracker_failed", "error": "tracker_failed",
+                        "delivery_failed": "tracker_delivery_failed"}),
+    ("summary_status", {"send_failed": "weekly_send_failed", "secret_unavailable": "weekly_secret_unavailable",
+                        "error": "weekly_error"}),
+    ("reminder_status", {"send_failed": "ap_reminder_send_failed",
+                         "secret_unavailable": "ap_reminder_secret_unavailable",
+                         "state_unreadable": "ap_reminder_state_unreadable", "error": "ap_reminder_error"}),
+)
+# reminder_status values of a reminder that is on and read its state: then the last reminder must have
+# gone out yesterday or today. The 07:30 check reads a run before the send hour (always not_due), so a
+# failed day shows only here.
+REMINDER_RAN = ("not_due", "sent", "send_failed", "error")
 STATUS_FILE = "last_run_status.json"
 MANIFEST_FILE = "latest_manifest.json"
 MAX_JSON_BYTES = 1024 * 1024
@@ -458,6 +479,8 @@ def judge_export(job: str, status: Mapping[str, Any] | None, manifest: Mapping[s
             reasons.append("run_failed")
     if status.get("delivery_status") in DELIVERY_FAILURES:
         reasons.append("delivery_failed")
+    if prefix == "arap":
+        reasons += arap_step_reasons(status, now)
     if prefix == "stock":
         if status.get("daily_close_status") == "failed":
             reasons.append("daily_close_failed")
@@ -473,6 +496,19 @@ def judge_export(job: str, status: Mapping[str, Any] | None, manifest: Mapping[s
             elif seconds > limits["stock_warn_run_seconds"]:
                 reasons.append("run_slow")
     return _judged(job, reasons, age=age)
+
+
+def arap_step_reasons(status: Mapping[str, Any], now: datetime) -> list[str]:
+    """The AR/AP export's tracker, weekly summary and AP due reminder failures (#321 accounts notices H)."""
+
+    reasons = [codes[status[key]] for key, codes in ARAP_STEP_REASONS
+               if isinstance(status.get(key), str) and status[key] in codes]
+    if status.get("reminder_status") in REMINDER_RAN:
+        yesterday = (now.astimezone(SGT).date() - timedelta(days=1)).isoformat()
+        last = status.get("reminder_last_sent_day")
+        if not (isinstance(last, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", last) and last >= yesterday):
+            reasons.append("ap_reminder_missed")
+    return reasons
 
 
 def judge_alert_route(job: str, status: Mapping[str, Any] | None) -> dict[str, Any]:

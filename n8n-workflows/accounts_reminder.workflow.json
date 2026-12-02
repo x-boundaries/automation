@@ -1,0 +1,481 @@
+{
+  "id": "ac2ApReminder01",
+  "name": "AC2 AP Due Reminder",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4000-8321-000000000301",
+      "name": "AC2 AP Reminder Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -440,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "REPLACE_WITH_AP_REMINDER_WEBHOOK_PATH",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000302",
+      "name": "Validate Reminder Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -220,
+        300
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// Strict allowlist for the xb.ac2.ap_due_reminder.v1 event from the AC2 AR/AP aging export (AR/AP\n// accounts notices). Anything outside the closed contract is rejected with a fixed reason code (HTTP 400\n// to the VM); request headers are never read or passed on. The VM posts once a day (the daily heartbeat):\n// `lines` is the email body (empty when no invoice is newly due; then nothing is emailed) rendered from\n// fixed English templates with supplier codes, names, invoice numbers and amounts; `keyed` lists every\n// selected open supplier invoice (creditor, document number, supplier reference) for the later\n// not-keyed check and is not emailed. The output feeds the shared XB Accounts Notice Email sub-workflow\n// (kind AP_DUE, ref apdue:<day>).\nconst items = $input.all();\nconst reject = (reason) => [{ json: { valid: false, reason } }];\nif (items.length !== 1) return reject('AP_REMINDER_ITEM_COUNT');\nconst body = items[0].json && items[0].json.body;\nif (!body || typeof body !== 'object' || Array.isArray(body)) return reject('AP_REMINDER_BODY');\n\nconst KEYS = ['schema', 'event', 'run_id', 'day', 'lines', 'keyed'];\nconst KEYED_KEYS = ['creditor', 'doc_no', 'ref'];\nconst LINE_RE = /^[\\x20-\\x7E]{0,300}$/;\nconst CREDITOR_RE = /^[\\x21-\\x7E][\\x20-\\x7E]{0,39}$/;\nconst DOC_NO_RE = /^[\\x21-\\x7E][\\x20-\\x7E]{0,59}$/;\nconst REF_RE = /^[\\x20-\\x7E]{0,100}$/;\nconst MAX_LINES = 40;\nconst MAX_BODY = 6000;\nconst KEYED_MAX = 1000;\nconst FIRST_LINE = 'Supplier invoices to pay soon (';\n\nconst sameKeys = (object, wanted) => {\n  const keys = Object.keys(object);\n  return keys.length === wanted.length && wanted.every((key) => keys.includes(key));\n};\nif (!sameKeys(body, KEYS)) return reject('AP_REMINDER_KEYS');\nif (body.schema !== 'xb.ac2.ap_due_reminder.v1') return reject('AP_REMINDER_SCHEMA');\nif (body.event !== 'ac2_ap_due_reminder') return reject('AP_REMINDER_EVENT');\nif (typeof body.run_id !== 'string' || !/^([0-9a-f]{32}|unknown)$/.test(body.run_id)) return reject('AP_REMINDER_RUN_ID');\nconst day = body.day;\nif (typeof day !== 'string' || !/^\\d{4}-\\d\\d-\\d\\d$/.test(day)) return reject('AP_REMINDER_DAY');\nconst parsed = new Date(day + 'T00:00:00Z');\n// A real calendar date (any day of the week: the reminder runs every day).\nif (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) return reject('AP_REMINDER_DAY');\nconst lines = body.lines;\nif (!Array.isArray(lines) || lines.length > MAX_LINES) return reject('AP_REMINDER_LINES');\nif (!lines.every((line) => typeof line === 'string' && LINE_RE.test(line))) return reject('AP_REMINDER_LINES');\nif (lines.join('\\n').length > MAX_BODY) return reject('AP_REMINDER_LINES');\nif (lines.length > 0 && !lines[0].startsWith(FIRST_LINE)) return reject('AP_REMINDER_LINES');\nconst keyed = body.keyed;\nif (!Array.isArray(keyed) || keyed.length > KEYED_MAX) return reject('AP_REMINDER_KEYED');\nconst keyedOk = keyed.every((entry) => entry && typeof entry === 'object' && !Array.isArray(entry)\n  && sameKeys(entry, KEYED_KEYS)\n  && typeof entry.creditor === 'string' && CREDITOR_RE.test(entry.creditor)\n  && typeof entry.doc_no === 'string' && DOC_NO_RE.test(entry.doc_no)\n  && typeof entry.ref === 'string' && REF_RE.test(entry.ref));\nif (!keyedOk) return reject('AP_REMINDER_KEYED');\n\nreturn [{ json: { valid: true, day, lines: [...lines], keyed_count: keyed.length } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000303",
+      "name": "Event Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8321-000000000304",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000305",
+      "name": "Anything To Send",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8321-000000000315",
+              "leftValue": "={{ $('Validate Reminder Event').first().json.lines.length > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000306",
+      "name": "Send Reminder Email",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        440,
+        200
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "kind": "AP_DUE",
+            "ref": "={{ 'apdue:' + $('Validate Reminder Event').first().json.day }}",
+            "short": "={{ $('Validate Reminder Event').first().json.day }}",
+            "lines": "={{ $('Validate Reminder Event').first().json.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "ref",
+              "displayName": "ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000307",
+      "name": "Email Was Handled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8321-000000000308",
+              "leftValue": "={{ $json.outcome === 'sent' || ($json.outcome === 'held' && $json.reason === 'NOTICE_DUPLICATE') }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000309",
+      "name": "Email Send Failed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8321-000000000310",
+              "leftValue": "={{ $json.outcome === 'send_failed' || ($json.outcome === 'held' && $json.reason === 'NOTICE_FLOOD') }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000311",
+      "name": "Respond Reminder Handled",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true } }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000312",
+      "name": "Respond Email Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'upstream_error', message: 'email send failed' } }}",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000313",
+      "name": "Respond Event Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        220,
+        460
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'validation_error', message: $json.reason } }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000314",
+      "name": "Respond Internal Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1100,
+        500
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'internal_error', message: 'Reminder event could not be checked' } }}",
+        "options": {
+          "responseCode": 500
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000316",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -480,
+        -260
+      ],
+      "parameters": {
+        "content": "# START HERE: AC2 AP Due Reminder\n\n- **When:** the AC2 AR/AP aging export on the VM POSTs one event a day (from 09:00 by default, retried hourly until sent that day), only while its `reminder.enabled` setting is on. **Off by default.**\n- **Input:** `xb.ac2.ap_due_reminder.v1`: `schema`, `event`, `run_id`, `day`, `lines` (the email body, rendered on the VM from fixed templates; empty when no invoice is newly due) and `keyed` (every selected open supplier invoice: creditor, document number, supplier reference; kept for the later not-keyed check, never emailed).\n- **What the email lists:** each invoice of the selected suppliers (`ap_scope` on the VM) when it is 3 working days from its due date, or on the first day it is keyed after that; each invoice once, ever.\n- **Flow:** Header Auth on the webhook -> strict shape check (400 `AP_REMINDER_*`) -> no lines: 200, no email -> one call to the shared **XB Accounts Notice Email** sub-workflow (kind `AP_DUE`, ref `apdue:<day>`): subject `[XB accounts] Supplier payment due <day>`, to the director, cc the accounts lead (everything to the operations inbox while that sub-workflow is in test mode).\n- **Answers:** `sent`, or `held` as a duplicate: 200. `send_failed` or `held` by the flood cap: 502 (the VM marks nothing and tries again next hour). Anything else: 500.\n- **Saved data:** no executions are saved (the headers carry the shared secret and the body carries supplier data).\n- Do not add HTTP Request, Execute Command, file, database or AI nodes. Keep it inactive until the owner approves activation.",
+        "height": 360,
+        "width": 760
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8321-000000000317",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        480,
+        -260
+      ],
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import inactive; activation is a separate owner OK. **XB Accounts Notice Email** must already be imported and published.\n\n## Required manual configuration:\n\n- **AC2 AP Reminder Webhook**\n  - `Path`: replace `REPLACE_WITH_AP_REMINDER_WEBHOOK_PATH` with a new private, unguessable path under `/webhook/` (never the error alert's or the weekly summary's path).\n- **Send Reminder Email**\n  - `Workflow`: replace `REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID` with the imported XB Accounts Notice Email workflow.\n\nThe Header Auth credential is bound on the webhook in n8n only: the AR/AP error alert's credential may be reused (same VM job, same header name as the VM's `reminder.auth_header_name`). Recipients and the Gmail credential live only in XB Accounts Notice Email.",
+        "height": 360,
+        "width": 520
+      }
+    }
+  ],
+  "connections": {
+    "AC2 AP Reminder Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Reminder Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Reminder Event": {
+      "main": [
+        [
+          {
+            "node": "Event Is Valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Event Is Valid": {
+      "main": [
+        [
+          {
+            "node": "Anything To Send",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Event Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anything To Send": {
+      "main": [
+        [
+          {
+            "node": "Send Reminder Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Reminder Handled",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Reminder Email": {
+      "main": [
+        [
+          {
+            "node": "Email Was Handled",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Was Handled": {
+      "main": [
+        [
+          {
+            "node": "Respond Reminder Handled",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email Send Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Send Failed": {
+      "main": [
+        [
+          {
+            "node": "Respond Email Failed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false,
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8321-000000000300",
+  "sourceWorkflowId": null
+}
