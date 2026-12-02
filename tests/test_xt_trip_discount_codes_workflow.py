@@ -929,6 +929,8 @@ class XtSecondCodeTests(XtBase):
 
 ACCOUNT_NOTE = ("Account created for this email. Send the code; the traveller signs in at x-boundaries.com with this "
                 "email (a one-time code, no password).")
+DUPLICATE_EMAIL_NOTE = ("Row %d has the same email and gets the Shopify account first; this code follows the "
+                        "morning after that account is made.")
 
 
 class XtAccountTests(XtBase):
@@ -1022,7 +1024,19 @@ class XtAccountTests(XtBase):
         self.assertEqual([a["row"] for a in out["accounts"]], [2])
         (u,) = out["updates"]
         self.assertEqual((u["row"], u["status"]), (3, "NEEDS_SHOPIFY_ACCOUNT"))
-        self.assertIn("row 2", u["message"])
+        # G2 L3: the words stay true when a brake holds row 2's account (no "being made today").
+        self.assertEqual(u["message"], DUPLICATE_EMAIL_NOTE % 2)
+        out = self.decide(self.base(*rows, ACCOUNT_CREATE_CAP=0), [answer(), answer()])
+        self.assertEqual([(u["row"], u["status"]) for u in out["updates"]],
+                         [(2, "NEEDS_SHOPIFY_ACCOUNT"), (3, "NEEDS_SHOPIFY_ACCOUNT")])
+        held = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(2)] + [
+            row(invoice="INV-000900", email="t0@example.com", trip="Other Trip")]
+        out = self.decide(self.base(*held, ACCOUNT_CREATE_CAP=1), [answer(), answer(), answer()])
+        self.assertEqual(out["accounts"], [])
+        self.assertEqual([(u["row"], u["status"], u["message"]) for u in sorted(out["updates"], key=lambda u: u["row"])],
+                         [(2, "HELD", "Too many new accounts at once; tried again next morning."),
+                          (3, "HELD", "Too many new accounts at once; tried again next morning."),
+                          (4, "NEEDS_SHOPIFY_ACCOUNT", DUPLICATE_EMAIL_NOTE % 2)])
 
     def test_account_settings_and_brake(self):
         def run(n, **settings_):
@@ -1110,6 +1124,9 @@ class XtAccountTests(XtBase):
             read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"},
                          tags=[TAG, "vip"]),
             read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"}, tags=[]),
+            # One tag, but not ACCOUNT_TAG (G2 L4: the tag value is checked, not only the count).
+            read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"},
+                         tags=["vip"]),
             read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"},
                          firstName="Other"),
         ]
