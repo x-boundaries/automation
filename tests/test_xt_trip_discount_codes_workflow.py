@@ -33,6 +33,13 @@ TO_LOOK = "Rows To Look Up"
 LIST_LOOKUPS = "List Lookups"
 LOOKUP = "Look Up Shopify"
 DECIDE = "Decide Code Writes"
+ACCOUNTS_TO = "Accounts To Create"
+LIST_ACCOUNTS = "List Account Creates"
+CREATE_ACCOUNTS = "Create Accounts"
+PLAN_READ_BACK = "Plan Account Read Back"
+READ_BACK = "Read Back Accounts"
+CHECK_ACCOUNTS = "Check New Accounts"
+TAG = "xt-traveller"
 TO_WRITE = "Codes To Write"
 LIST_WRITES = "List Code Writes"
 WRITE = "Write Codes"
@@ -71,18 +78,24 @@ NODE_TYPES = {
     "Daily 10:00 SGT": "n8n-nodes-base.scheduleTrigger", "Manual Run": "n8n-nodes-base.manualTrigger",
     SETTINGS: "n8n-nodes-base.set", READ: "n8n-nodes-base.httpRequest", TOKEN: "n8n-nodes-base.httpRequest",
     CHECK: "n8n-nodes-base.code", TO_LOOK: "n8n-nodes-base.if", LIST_LOOKUPS: "n8n-nodes-base.splitOut",
-    LOOKUP: "n8n-nodes-base.httpRequest", DECIDE: "n8n-nodes-base.code", TO_WRITE: "n8n-nodes-base.if",
+    LOOKUP: "n8n-nodes-base.httpRequest", DECIDE: "n8n-nodes-base.code", ACCOUNTS_TO: "n8n-nodes-base.if",
+    LIST_ACCOUNTS: "n8n-nodes-base.splitOut", CREATE_ACCOUNTS: "n8n-nodes-base.httpRequest",
+    PLAN_READ_BACK: "n8n-nodes-base.code", READ_BACK: "n8n-nodes-base.httpRequest", CHECK_ACCOUNTS: "n8n-nodes-base.code",
+    TO_WRITE: "n8n-nodes-base.if",
     LIST_WRITES: "n8n-nodes-base.splitOut", WRITE: "n8n-nodes-base.httpRequest", CHECK_WRITES: "n8n-nodes-base.code",
     TO_UPDATE: "n8n-nodes-base.if", REREAD: "n8n-nodes-base.httpRequest", BUILD_SHEET: "n8n-nodes-base.code",
     SHEET_NEEDED: "n8n-nodes-base.if", WRITE_SHEET: "n8n-nodes-base.httpRequest", CHECK_SHEET: "n8n-nodes-base.code",
     TO_EMAIL: "n8n-nodes-base.if", BUILD_ALERT: "n8n-nodes-base.code", UNEXPECTED: "n8n-nodes-base.set",
     SEND: "n8n-nodes-base.executeWorkflow", STOP: "n8n-nodes-base.stopAndError",
 }
-STICKIES = {"Start Here", "Setup", "Read Stage", "Look Up Stage", "Write Stage"}
+STICKIES = {"Start Here", "Setup", "Read Stage", "Look Up Stage", "Account Stage", "Write Stage"}
 EXPECTED_EDGES = {
     ("Daily 10:00 SGT", 0, SETTINGS), ("Manual Run", 0, SETTINGS), (SETTINGS, 0, READ), (READ, 0, TOKEN),
     (TOKEN, 0, CHECK), (CHECK, 0, TO_LOOK), (CHECK, 1, UNEXPECTED), (TO_LOOK, 0, LIST_LOOKUPS), (TO_LOOK, 1, TO_UPDATE),
-    (LIST_LOOKUPS, 0, LOOKUP), (LOOKUP, 0, DECIDE), (DECIDE, 0, TO_WRITE), (DECIDE, 1, UNEXPECTED),
+    (LIST_LOOKUPS, 0, LOOKUP), (LOOKUP, 0, DECIDE), (DECIDE, 0, ACCOUNTS_TO), (DECIDE, 1, UNEXPECTED),
+    (ACCOUNTS_TO, 0, LIST_ACCOUNTS), (ACCOUNTS_TO, 1, TO_WRITE), (LIST_ACCOUNTS, 0, CREATE_ACCOUNTS),
+    (CREATE_ACCOUNTS, 0, PLAN_READ_BACK), (PLAN_READ_BACK, 0, READ_BACK), (PLAN_READ_BACK, 1, UNEXPECTED),
+    (READ_BACK, 0, CHECK_ACCOUNTS), (CHECK_ACCOUNTS, 0, TO_WRITE), (CHECK_ACCOUNTS, 1, UNEXPECTED),
     (TO_WRITE, 0, LIST_WRITES), (TO_WRITE, 1, TO_UPDATE), (LIST_WRITES, 0, WRITE), (WRITE, 0, CHECK_WRITES),
     (CHECK_WRITES, 0, TO_UPDATE), (CHECK_WRITES, 1, UNEXPECTED), (TO_UPDATE, 0, REREAD), (TO_UPDATE, 1, TO_EMAIL),
     (REREAD, 0, BUILD_SHEET), (BUILD_SHEET, 0, SHEET_NEEDED), (BUILD_SHEET, 1, UNEXPECTED),
@@ -90,7 +103,7 @@ EXPECTED_EDGES = {
     (CHECK_SHEET, 0, TO_EMAIL), (CHECK_SHEET, 1, UNEXPECTED), (TO_EMAIL, 0, BUILD_ALERT),
     (BUILD_ALERT, 0, SEND), (BUILD_ALERT, 1, UNEXPECTED), (UNEXPECTED, 0, SEND), (SEND, 0, STOP),
 }
-CODE_NODES = (CHECK, DECIDE, CHECK_WRITES, BUILD_SHEET, CHECK_SHEET, BUILD_ALERT)
+CODE_NODES = (CHECK, DECIDE, PLAN_READ_BACK, CHECK_ACCOUNTS, CHECK_WRITES, BUILD_SHEET, CHECK_SHEET, BUILD_ALERT)
 
 HARNESS = r"""
 const fs = require('fs');
@@ -146,7 +159,7 @@ LAYOUT = None  # the export layout without the traveller role (no-traveller mode
 def settings(**overrides):
     value = {"DRY_RUN": False, "VALIDITY_RULE": "later", "API_VERSION": "2026-10",
              "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN", "SHEET_ID": "REPLACE_WITH_XT_INTAKE_SHEET_ID",
-             "SHEET_LAYOUT": copy.deepcopy(LAYOUT)}
+             "ACCOUNT_CREATE_CAP": 30, "ACCOUNT_TAG": TAG, "SHEET_LAYOUT": copy.deepcopy(LAYOUT)}
     value.update(overrides)
     return value
 
@@ -189,8 +202,9 @@ def code_node(num=1, owners=(7001,), uses=0, limit=None, ends="2027-05-01T14:30:
         "context": {"__typename": context, "customers": [{"id": "gid://shopify/Customer/%d" % o} for o in owners]}}}
 
 
-def answer(cust=None, code=None, legacy=None, with_legacy=False):
-    data = {"customer": cust, "code": code}
+def answer(cust=None, code=None, legacy=None, with_legacy=False, similar=None):
+    """One lookup answer; `similar` is the phrase search on the email (by default the exact customer, if any)."""
+    data = {"customer": cust, "code": code, "similar": {"nodes": similar if similar is not None else ([cust] if cust else [])}}
     if with_legacy:
         data["legacy"] = legacy
     return {"data": data, "extensions": {"cost": {"requestedQueryCost": 4}}}
@@ -210,6 +224,19 @@ def create_ok(write, node_num=9001):
 def adopt_ok(write):
     return {"data": {"discountCodeBasicUpdate": {"codeDiscountNode": {"id": write["node_id"], "codeDiscount": {
         "__typename": "DiscountCodeBasic", "usageLimit": 3, "endsAt": iso(write["end_iso"])}}, "userErrors": []}}}
+
+
+def account_ok(account, num=7700):
+    return {"data": {"customerCreate": {"customer": {"id": "gid://shopify/Customer/%d" % num}, "userErrors": []}}}
+
+
+def read_back_ok(account, num=7700, **changes):
+    """What Read Back Accounts returns for a customer made exactly as planned (`changes` overrides fields)."""
+    found = {"id": "gid://shopify/Customer/%d" % num, "firstName": account["first_name"] or None,
+             "lastName": account["last_name"] or None, "tags": [TAG],
+             "defaultEmailAddress": {"emailAddress": account["email"], "marketingState": "NOT_SUBSCRIBED"}}
+    found.update(changes)
+    return {"data": {"customer": found}}
 
 
 def reread_of(sheet_value):
@@ -277,8 +304,17 @@ class XtBase(unittest.TestCase):
         (out,) = self.run_node(DECIDE, answers, {CHECK: base, LIST_LOOKUPS: base["lookups"]})
         return out["json"]
 
-    def check_writes(self, decided, results):
-        (out,) = self.run_node(CHECK_WRITES, results, {LIST_WRITES: decided["writes"], DECIDE: decided})
+    def check_writes(self, upstream, results):
+        """`upstream` is what reached Codes To Write: Decide Code Writes' or Check New Accounts' output."""
+        (out,) = self.run_node(CHECK_WRITES, results, {LIST_WRITES: upstream["writes"], TO_WRITE: upstream})
+        return out["json"]
+
+    def plan_read_back(self, decided, created):
+        return [o["json"] for o in self.run_node(PLAN_READ_BACK, created, {LIST_ACCOUNTS: decided["accounts"]})]
+
+    def check_accounts(self, decided, created, read_backs):
+        (out,) = self.run_node(CHECK_ACCOUNTS, read_backs, {ACCOUNTS_TO: decided, LIST_ACCOUNTS: decided["accounts"],
+                                                            CREATE_ACCOUNTS: created})
         return out["json"]
 
     def build_sheet(self, upstream, reread, run=None):
@@ -302,18 +338,31 @@ class XtBase(unittest.TestCase):
     def status_of(self, rows, number):
         return next(r for r in rows if r["row"] == number)
 
-    def full_run(self, sheet_value, shopify, run=None, write_results=None, reread=None, sheet_response=None):
-        """Walks the real path: check -> lookups -> decide -> writes -> sheet. `shopify(lookup)` answers a lookup."""
+    def full_run(self, sheet_value, shopify, run=None, write_results=None, reread=None, sheet_response=None,
+                 account_results=None, read_backs=None):
+        """Walks the real path: check -> lookups -> decide -> new accounts -> code writes -> sheet.
+        `shopify(lookup)` answers a lookup; account k is made as Customer 7700 + k unless the callers say otherwise."""
         trail = {}
         base = trail["check"] = self.check(sheet_value, run)
         upstream = base
         if base["lookups"]:
             decided = trail["decide"] = self.decide(base, [shopify(l) for l in base["lookups"]])
             upstream = decided
-            if decided["writes"]:
+            to_accounts = self.expr(self.nodes[ACCOUNTS_TO]["parameters"]["conditions"]["conditions"][0]["leftValue"],
+                                    decided)
+            self.assertEqual(to_accounts, bool(decided.get("accounts")))
+            if to_accounts:
+                accounts = decided["accounts"]
+                created = trail["created"] = [account_results(a, k) if account_results else account_ok(a, 7700 + k)
+                                              for k, a in enumerate(accounts)]
+                trail["read_back_requests"] = self.plan_read_back(decided, created)
+                backs = [read_backs(a, k) if read_backs else read_back_ok(a, 7700 + k) for k, a in enumerate(accounts)]
+                upstream = trail["accounts"] = self.check_accounts(decided, created, backs)
+            to_write = self.expr(self.nodes[TO_WRITE]["parameters"]["conditions"]["conditions"][0]["leftValue"], upstream)
+            if to_write:
                 results = [write_results(w) if write_results else (create_ok(w) if w["kind"] == "create" else adopt_ok(w))
-                           for w in decided["writes"]]
-                upstream = trail["written"] = self.check_writes(decided, results)
+                           for w in upstream["writes"]]
+                upstream = trail["written"] = self.check_writes(upstream, results)
         trail["to_update"] = self.expr(self.nodes[TO_UPDATE]["parameters"]["conditions"]["conditions"][0]["leftValue"],
                                        upstream)
         if trail["to_update"]:
@@ -355,10 +404,12 @@ class XtShapeTests(XtBase):
         layout_expr = values.pop("SHEET_LAYOUT")
         self.assertEqual(values, {"DRY_RUN": True, "VALIDITY_RULE": "later", "API_VERSION": "2026-10",
                                   "SHOP_DOMAIN": "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
-                                  "SHEET_ID": "REPLACE_WITH_XT_INTAKE_SHEET_ID"})
+                                  "SHEET_ID": "REPLACE_WITH_XT_INTAKE_SHEET_ID", "ACCOUNT_CREATE_CAP": 30,
+                                  "ACCOUNT_TAG": TAG})
         self.assertTrue(layout_expr.startswith("={{ ({") and layout_expr.endswith("}) }}"))
         self.assertEqual(sorted(EXPORT_LAYOUT), ["columns", "invoice_pattern", "last_row", "tab", "version"])
-        self.assertEqual(sorted(EXPORT_LAYOUT["columns"]), sorted(["ready", "invoice", "traveller", "email", "trip", "deposit",
+        self.assertEqual(sorted(EXPORT_LAYOUT["columns"]), sorted(["ready", "invoice", "traveller", "name", "email", "trip",
+                                                                   "deposit",
                                                             "departure", "code", "ends", "valid_until", "status",
                                                             "message", "customer", "checked", "made"]))
         rule = self.nodes["Daily 10:00 SGT"]["parameters"]["rule"]["interval"]
@@ -371,10 +422,10 @@ class XtShapeTests(XtBase):
         self.assertEqual(auth, {
             READ: ("predefinedCredentialType", "googleSheetsOAuth2Api"),
             TOKEN: ("genericCredentialType", "httpCustomAuth"),
-            LOOKUP: ("none", None), WRITE: ("none", None),
+            LOOKUP: ("none", None), WRITE: ("none", None), CREATE_ACCOUNTS: ("none", None), READ_BACK: ("none", None),
             REREAD: ("predefinedCredentialType", "googleSheetsOAuth2Api"),
             WRITE_SHEET: ("predefinedCredentialType", "googleSheetsOAuth2Api")})
-        for name in (LOOKUP, WRITE):
+        for name in (LOOKUP, WRITE, CREATE_ACCOUNTS, READ_BACK):
             headers = self.nodes[name]["parameters"]["headerParameters"]["parameters"]
             self.assertEqual(headers, [{"name": "X-Shopify-Access-Token",
                                         "value": "={{ $('Get Shopify Access Token').first().json.access_token }}"}])
@@ -401,12 +452,14 @@ class XtShapeTests(XtBase):
             self.assertEqual(self.nodes[name]["parameters"]["method"], "GET")
 
     def test_reads_retry_and_code_writes_never_retry(self):
-        for name in (READ, TOKEN, LOOKUP, REREAD, WRITE_SHEET):
+        for name in (READ, TOKEN, LOOKUP, READ_BACK, REREAD, WRITE_SHEET):
             self.assertIs(self.nodes[name].get("retryOnFail"), True, name)
+        for name in (READ, TOKEN, LOOKUP, CREATE_ACCOUNTS, READ_BACK, WRITE, REREAD, WRITE_SHEET):
             self.assertEqual(self.nodes[name]["onError"], "continueRegularOutput", name)
             self.assertIs(self.nodes[name]["alwaysOutputData"], True, name)
         self.assertIs(self.nodes[WRITE]["retryOnFail"], False, "a repeated create would fail as taken")
-        for name in (LOOKUP, WRITE):
+        self.assertIs(self.nodes[CREATE_ACCOUNTS]["retryOnFail"], False, "an account is made at most once per run")
+        for name in (LOOKUP, CREATE_ACCOUNTS, READ_BACK, WRITE):
             self.assertEqual(self.nodes[name]["parameters"]["options"]["batching"],
                              {"batch": {"batchSize": 1, "batchInterval": 500}}, name)
             self.assertEqual(self.nodes[name]["parameters"]["jsonBody"],
@@ -414,14 +467,19 @@ class XtShapeTests(XtBase):
         for name in (READ, TOKEN, REREAD, WRITE_SHEET):
             self.assertIs(self.nodes[name].get("executeOnce"), True, name)
 
-    def test_only_discount_code_mutations_and_no_customer_writes(self):
+    def test_only_code_mutations_and_one_customer_create(self):
+        # Owner, 1 Dec 2026 (#355): the workflow may make a customer when none has the email; it never edits, tags,
+        # invites, subscribes, merges or deletes one.
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(sorted(set(re.findall(r"\b(discount\w+(?:Create|Update|Delete|Activate|Deactivate))\b", text))),
                          ["discountCodeBasicCreate", "discountCodeBasicUpdate"])
-        for forbidden in ("customerCreate", "customerUpdate", "customerDelete", "tagsAdd", "tagsRemove", "customerSet",
-                          "customerMerge", "discountCodeDelete", "discountCodeBulk", "write_customers"):
+        self.assertEqual(sorted(set(re.findall(r"\b(customer[A-Z]\w*)\(", text))), ["customerByIdentifier", "customerCreate"])
+        for forbidden in ("customerUpdate", "customerDelete", "tagsAdd", "tagsRemove", "customerSet", "customerMerge",
+                          "customerSendAccountInviteEmail", "customerEmailMarketingConsentUpdate",
+                          "customerGenerateAccountActivationUrl", "emailMarketingConsent", "phone:", "addresses:",
+                          "discountCodeDelete", "discountCodeBulk", "write_customers"):
             self.assertNotIn(forbidden, text, forbidden)
-        self.assertEqual(len(re.findall(r"\bmutation\b", text)), 2)
+        self.assertEqual(len(re.findall(r"\bmutation\b", text)), 3)
 
     def test_alert_call_pins_the_system_and_every_email_ends_the_run_as_failed(self):
         params = self.nodes[SEND]["parameters"]
@@ -443,20 +501,22 @@ class XtShapeTests(XtBase):
 
     def test_notes_readme_runbook_and_ci(self):
         stickies = "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES)
-        for text in ("Never creates, edits or tags a Shopify customer", "DRY_RUN", "XT-CODES", "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
+        for text in ("Makes a Shopify customer only when no customer has this email", "never edits, tags or invites",
+                     "ACCOUNT_CREATE_CAP", "ACCOUNT_TAG", "DRY_RUN", "XT-CODES", "REPLACE_WITH_SHOPIFY_SHOP_DOMAIN",
                      "REPLACE_WITH_XT_INTAKE_SHEET_ID", "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "300", "30",
                      "docs/xt_trip_discount_codes.md"):
             self.assertIn(text, stickies)
         readme = README.read_text(encoding="utf-8")
         self.assertIn("### xt_trip_discount_codes.workflow.json", readme)
-        self.assertIn("Built, off", readme)
+        self.assertIn("Live since 1 Dec 2026", readme)
         self.assertIn("`XT-CODES`", readme)
         self.assertIn("XT trip discount codes", ROOT_README.read_text(encoding="utf-8"))
         runbook = RUNBOOK.read_text(encoding="utf-8")
-        for text in ("**Status:** built, off.", "read_customers", "read_discounts", "write_discounts", "httpCustomAuth",
+        for text in ("read_customers", "read_discounts", "write_discounts", "write_customers", "httpCustomAuth",
+                     "`ACCOUNT_CREATE_CAP`", "`ACCOUNT_TAG`", "`too_many_accounts`", "`account_failed`", "Account created",
                      "googleSheetsOAuth2Api", "| O2 |", "| O4 |", "| X6 |", "| X7 |", "OK XT CODES ACTIVATE"):
             self.assertIn(text, runbook)
-        self.assertNotIn("write_customers` only", runbook)
+        self.assertNotIn("never creates, edits or tags a shopify customer", runbook.lower())
         # G2 M1: the runbook names the written columns of the agreed layout, and the X6 rollback never touches the
         # consultant's own columns; G2 L3: X6 stops when any other row is ticked Ready.
         self.assertNotRegex(runbook, r"\bL:R\b|L<row>|R<row>")
@@ -598,10 +658,14 @@ class XtCheckRowsTests(XtBase):
         # No traveller column, so the code is XT-INV<digits> and there is no old name.
         (first,) = self.check(sheet(row()))["lookups"]
         self.assertEqual((first["code"], first["legacy"]), ("XT-INV000123", ""))
-        self.assertEqual(first["variables"], {"email": "traveller1@example.com", "code": "XT-INV000123",
+        self.assertEqual(first["variables"], {"email": "traveller1@example.com",
+                                              "emailQuery": 'email:"traveller1@example.com"', "code": "XT-INV000123",
                                               "legacy": "XT-INV000123", "withLegacy": False, "withCustomer": True})
         self.assertIn("customerByIdentifier(identifier: {emailAddress: $email})", first["query"])
-        self.assertNotIn("customers(", first["query"])
+        # The customer search (a phrase query on the quoted email) only ever blocks a new account; the code goes to
+        # the exact match above.
+        self.assertEqual(first["query"].count("customers("), 1)
+        self.assertIn("customers(first: 5, query: $emailQuery)", first["query"])
         self.assertEqual(first["siblings"], [])
         self.assertNotIn("$s1", first["query"])
 
@@ -681,8 +745,8 @@ class XtDecideTests(XtBase):
     def numbered(self, *rows):
         return self.check(sheet(*rows, header=PAX_HEADERS), settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT)))
 
-    def test_no_account_yet(self):
-        out = self.decide(self.base(), [answer()])
+    def test_with_account_creation_off_a_row_without_an_account_waits(self):
+        out = self.decide(self.base(ACCOUNT_CREATE_CAP=0), [answer()])
         (u,) = out["updates"]
         self.assertEqual((u["status"], out["writes"], out["problems"]), ("NEEDS_SHOPIFY_ACCOUNT", [], []))
         self.assertIn("sign up online with this email", u["message"])
@@ -770,7 +834,7 @@ class XtDecideTests(XtBase):
         failures = [{"error": "500 server error"}, {"errors": [{"message": "x", "extensions": {"code": "THROTTLED"}}]},
                     {"errors": [{"message": "Field 'x' doesn't exist"}]}, {"data": None}, None, "text"]
         rows = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % (i + 1)) for i in range(len(failures) + 1)]
-        out = self.decide(self.base(*rows), failures + [answer(None)])
+        out = self.decide(self.base(*rows, ACCOUNT_CREATE_CAP=0), failures + [answer(None)])
         self.assertEqual([u["status"] for u in sorted(out["updates"], key=lambda u: u["row"])],
                          ["ERROR"] * len(failures) + ["NEEDS_SHOPIFY_ACCOUNT"])
         self.assertEqual(out["problems"], [{"code": "lookup_failed", "count": len(failures)}])
@@ -847,25 +911,252 @@ class XtSecondCodeTests(XtBase):
         self.assertEqual((lookup["code"], lookup["siblings"]), ("XT-INV000123-02", ["XT-INV000123"]))
         mine = code_node(1, owners=(7002,))
         out = self.decide(base, [answer(customer(7001, "a@example.com")),
-                                 answer(me, None) | {"data": {"customer": me, "code": None, "s1": mine}}])
+                                 answer(me, None) | {"data": {"customer": me, "code": None, "s1": mine,
+                                                              "similar": {"nodes": [me]}}}])
         adopt = [w for w in out["writes"] if w["row"] == 3]
         self.assertEqual([(w["kind"], w["code"], w["node_id"]) for w in adopt], [("adopt", "XT-INV000123", mine["id"])])
         three = self.check(sheet(row(email="a@example.com"), row(email="b@example.com"), row(email="c@example.com")))
-        data = {"customer": customer(7003, "c@example.com"), "code": None,
+        data = {"customer": customer(7003, "c@example.com"), "code": None, "similar": {"nodes": [customer(7003, "c@example.com")]},
                 "s1": code_node(1, owners=(7003,)), "s2": code_node(2, owners=(7003,))}
         out = self.decide(three, [answer(), answer(), {"data": data}])
         self.assertEqual(self.status_of(out["updates"], 4)["message"],
                          "Codes XT-INV000123 and XT-INV000123-02 already belong to this customer. Nothing was changed. Tell XB.")
-        theirs = {"customer": customer(7003, "c@example.com"), "code": None, "s1": code_node(1, owners=(7001,)),
+        theirs = {"customer": customer(7003, "c@example.com"), "code": None, "similar": {"nodes": [customer(7003, "c@example.com")]},
+                  "s1": code_node(1, owners=(7001,)),
                   "s2": code_node(2, owners=(7001, 7003))}
         out = self.decide(three, [answer(), answer(), {"data": theirs}])
         self.assertEqual([w["kind"] for w in out["writes"]], ["create"], "other customers' codes are not adopted")
+
+ACCOUNT_NOTE = ("Account created for this email. Send the code; the traveller signs in at x-boundaries.com with this "
+                "email (a one-time code, no password).")
+
+
+class XtAccountTests(XtBase):
+    """Owner, 1 Dec 2026 (#355): a traveller without an x-boundaries.com account gets one (email, names, one tag, not
+    subscribed, no invite) and the code locked to it in the same run; never two accounts, never on an unclear lookup."""
+
+    def base(self, *rows, **run):
+        return self.check(sheet(*(rows or (row(),))), settings(**run))
+
+    def test_the_lookup_also_searches_the_email(self):
+        (l,) = self.base()["lookups"]
+        self.assertIn("similar: customers(first: 5, query: $emailQuery) @include(if: $withCustomer) "
+                      "{ nodes { id defaultEmailAddress { emailAddress } } }", l["query"])
+        self.assertEqual(l["variables"]["emailQuery"], 'email:"traveller1@example.com"')
+        self.assertEqual((l["first_name"], l["last_name"]), ("Fake", "Traveller"))
+
+    def test_no_account_plans_exactly_one_customer_create_with_only_the_owner_fields(self):
+        out = self.decide(self.base(), [answer()])
+        (a,) = out["accounts"]
+        self.assertEqual((out["mode"], out["writes"], out["updates"], out["problems"]), ("write", [], [], []))
+        self.assertEqual((a["row"], a["kind"], a["code"], a["email"]), (2, "account", "XT-INV000123", "traveller1@example.com"))
+        self.assertEqual(a["variables"], {"input": {"email": "traveller1@example.com", "firstName": "Fake",
+                                                    "lastName": "Traveller", "tags": [TAG]}})
+        self.assertEqual(a["query"], "mutation XtAccountCreate($input: CustomerInput!) { customerCreate(input: $input) "
+                                     "{ customer { id } userErrors { field message } } }")
+        # The code waits for the confirmed account: the same create as for an existing customer, minus the customer.
+        code = a["code_write"]
+        self.assertEqual((code["kind"], code["code"], code["customer"]), ("create", "XT-INV000123", ""))
+        self.assertEqual(code["variables"]["basicCodeDiscount"]["context"], {"customers": {"add": []}})
+        self.assertEqual(code["variables"]["basicCodeDiscount"]["tags"], ["X-Trekkers"])
+
+    def test_guest_name_split_rule(self):
+        cases = {
+            "Fake Traveller": ("Fake", "Traveller"),
+            "  Mary   Jane  Example ": ("Mary Jane", "Example"),
+            "Cher": ("Cher", ""),
+            "": ("", ""),
+            "a.person@example.com": ("", ""),
+            "Fake Traveller 2": ("", ""),
+            "X" * 101: ("", ""),
+        }
+        for name, (first, last) in cases.items():
+            out = self.decide(self.base(row(name=name)), [answer()])
+            (a,) = out["accounts"]
+            expected = {"email": "traveller1@example.com", "tags": [TAG]}
+            if first:
+                expected["firstName"] = first
+            if last:
+                expected["lastName"] = last
+            self.assertEqual(a["variables"]["input"], expected, name)
+        no_column = settings(SHEET_LAYOUT=layout(name=""))
+        (a,) = self.decide(self.check(sheet(row()), no_column), [answer()])["accounts"]
+        self.assertEqual(a["variables"]["input"], {"email": "traveller1@example.com", "tags": [TAG]})
+
+    def test_an_unclear_lookup_is_check_email_never_a_create(self):
+        exact = customer(7001, "traveller1@example.com")
+        unclear = {
+            "a case-only match": [customer(7001, "Traveller1@Example.com")],
+            "a declined or disabled account": [dict(customer(7009, "traveller1@example.com"), state="DECLINED")],
+            "two accounts": [customer(7001, "traveller1@example.com"), customer(7002, "TRAVELLER1@example.com")],
+            "too many hits to see them all": [customer(7100 + k, "t%d@example.com.test" % k) for k in range(5)],
+        }
+        for why, similar in unclear.items():
+            out = self.decide(self.base(), [answer(None, similar=similar)])
+            (u,) = out["updates"]
+            self.assertEqual((u["status"], out["accounts"], out["writes"]), ("CHECK_EMAIL", [], []), why)
+            self.assertIn("No account was made", u["message"], why)
+        out = self.decide(self.base(), [answer(exact, similar=[exact, customer(7002, "Traveller1@example.com")])])
+        (u,) = out["updates"]
+        self.assertEqual((u["status"], out["writes"], out["accounts"]), ("CHECK_EMAIL", [], []))
+        self.assertIn("more than one account", u["message"])
+        # A search hit on another email (the search is by words) is not this traveller.
+        out = self.decide(self.base(), [answer(None, similar=[customer(7003, "traveller1@example.com.test")])])
+        self.assertEqual(len(out["accounts"]), 1)
+        # No usable search answer: the row is not decided today.
+        broken = answer(None)
+        del broken["data"]["similar"]
+        out = self.decide(self.base(), [broken])
+        self.assertEqual((out["updates"][0]["status"], out["accounts"], out["problems"]),
+                         ("ERROR", [], [{"code": "lookup_failed", "count": 1}]))
+
+    def test_expired_rows_never_get_an_account(self):
+        base = self.base(row(deposit=serial(2025, 1, 2), departure=serial(2025, 3, 1)))
+        self.assertIs(base["lookups"][0]["variables"]["withCustomer"], False)
+        out = self.decide(base, [{"data": {"code": None}}])
+        self.assertEqual((out["updates"][0]["status"], out["accounts"]), ("EXPIRED_NO_ACCOUNT", []))
+
+    def test_one_account_per_email_per_run(self):
+        rows = [row(), row(invoice="INV-000124", trip="Other Trip")]
+        out = self.decide(self.base(*rows), [answer(), answer()])
+        self.assertEqual([a["row"] for a in out["accounts"]], [2])
+        (u,) = out["updates"]
+        self.assertEqual((u["row"], u["status"]), (3, "NEEDS_SHOPIFY_ACCOUNT"))
+        self.assertIn("row 2", u["message"])
+
+    def test_account_settings_and_brake(self):
+        def run(n, **settings_):
+            rows = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(n)]
+            return self.decide(self.base(*rows, **settings_), [answer() for _ in range(n)])
+        out = run(3, ACCOUNT_CREATE_CAP=3)
+        self.assertEqual((len(out["accounts"]), out["problems"]), (3, []))
+        out = run(3, ACCOUNT_CREATE_CAP=2)
+        self.assertEqual((out["mode"], out["accounts"], out["writes"]), ("sheet_only", [], []))
+        self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 3}])
+        self.assertEqual({(u["status"], u["message"]) for u in out["updates"]},
+                         {("HELD", "Too many new accounts at once; tried again next morning.")})
+        out = run(3, ACCOUNT_CREATE_CAP=0)
+        self.assertEqual(({u["status"] for u in out["updates"]}, out["accounts"], out["problems"]),
+                         ({"NEEDS_SHOPIFY_ACCOUNT"}, [], []))
+        for bad in ({"ACCOUNT_CREATE_CAP": 31}, {"ACCOUNT_CREATE_CAP": -1}, {"ACCOUNT_CREATE_CAP": 1.5},
+                    {"ACCOUNT_CREATE_CAP": "30"}, {"ACCOUNT_CREATE_CAP": None}, {"ACCOUNT_TAG": ""},
+                    {"ACCOUNT_TAG": "XT Traveller"}, {"ACCOUNT_TAG": "a,b"}, {"ACCOUNT_TAG": None}):
+            out = self.check(sheet(row()), settings(**bad))
+            self.assertEqual(out["problems"], [{"code": "settings_invalid", "count": 1}], bad)
+        missing = settings()
+        del missing["ACCOUNT_CREATE_CAP"]
+        self.assertEqual(self.check(sheet(row()), missing)["problems"], [{"code": "settings_invalid", "count": 1}])
+
+    def test_the_code_brake_counts_the_codes_of_new_accounts(self):
+        rows = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(31)]
+        answers = [answer(customer(8000 + i, "t%d@example.com" % i)) if i < 20 else answer() for i in range(31)]
+        out = self.decide(self.base(*rows), answers)
+        self.assertEqual((out["mode"], out["writes"], out["accounts"]), ("braked", [], []))
+        self.assertEqual(out["problems"], [{"code": "too_many_codes", "count": 31}])
+        self.assertEqual({u["status"] for u in out["updates"]}, {"HELD"})
+
+    def test_dry_run_plans_would_create_customer_and_makes_nothing(self):
+        base = self.base(row(), row(invoice="INV-000124", email="t2@example.com"), DRY_RUN=True)
+        out = self.decide(base, [answer(), answer(customer(7002, "t2@example.com"))])
+        self.assertEqual((out["mode"], out["writes"], out["accounts"], out["updates"]), ("dry_run", [], [], []))
+        self.assertEqual(out["plan"], [
+            {"row": 2, "status": "would CREATE customer and code", "code": "XT-INV000123", "ends": "3 Nov 2027 23:59"},
+            {"row": 3, "status": "would CREATE", "code": "XT-INV000124", "ends": "3 Nov 2027 23:59"}])
+        self.assertEqual((out["summary"]["accounts"], out["summary"]["creates"]), (1, 1))
+        self.assertNotIn("example.com", json.dumps(out["plan"]))
+        self.assertNotIn("Fake", json.dumps(out["plan"]))
+        self.assertIs(self.expr(self.nodes[ACCOUNTS_TO]["parameters"]["conditions"]["conditions"][0]["leftValue"], out),
+                      False)
+
+    def test_the_read_back_asks_by_exact_email_for_every_account(self):
+        rows = [row(), row(invoice="INV-000124", email="t2@example.com")]
+        decided = self.decide(self.base(*rows), [answer(), answer()])
+        requests = self.plan_read_back(decided, [account_ok(a) for a in decided["accounts"]])
+        self.assertEqual([r["variables"] for r in requests], [{"email": "traveller1@example.com"}, {"email": "t2@example.com"}])
+        self.assertEqual(requests[0]["query"], "query XtAccountReadBack($email: String!) { customer: customerByIdentifier("
+                                               "identifier: {emailAddress: $email}) { id firstName lastName tags "
+                                               "defaultEmailAddress { emailAddress marketingState } } }")
+        for name in (CREATE_ACCOUNTS, READ_BACK):
+            self.assertEqual(self.nodes[name]["parameters"]["jsonBody"],
+                             "={{ JSON.stringify({ query: $json.query, variables: $json.variables }) }}")
+
+    def test_a_confirmed_account_gets_its_code_in_the_same_run(self):
+        trail = self.full_run(sheet(row()), lambda l: answer())
+        (w,) = trail["accounts"]["writes"]
+        self.assertEqual((w["kind"], w["code"], w["customer"], w["account"]), ("create", "XT-INV000123", "7700", True))
+        self.assertEqual(w["variables"]["basicCodeDiscount"]["context"], {"customers": {"add": ["gid://shopify/Customer/7700"]}})
+        (u,) = trail["written"]["updates"]
+        self.assertEqual((u["status"], u["code"], u["customer"], u["message"]), ("DONE", "XT-INV000123", "7700", ACCOUNT_NOTE))
+        cells = dict((d["range"], d["values"][0][0]) for d in trail["built"]["body"]["data"])
+        self.assertEqual((cells["'Travellers'!O2"], cells["'Travellers'!S2"], cells["'Travellers'!T2"]),
+                         ("DONE", ACCOUNT_NOTE, "7700"))
+        self.assertEqual(trail["final"]["problems"], [])
+
+    def test_an_unconfirmed_account_is_an_error_and_never_gets_a_code(self):
+        rows = [row(), row(invoice="INV-000124", email="t2@example.com", name="Other Fake")]
+        bad_creates = [
+            {"error": "500"}, {"errors": [{"message": "x"}]}, {"data": None},
+            {"data": {"customerCreate": {"customer": None, "userErrors": [{"field": ["email"], "message": "taken"}]}}},
+            {"data": {"customerCreate": {"customer": {"id": "gid://shopify/Customer/7700"},
+                                         "userErrors": [{"field": ["email"], "message": "x"}]}}},
+            {"data": {"customerCreate": {"customer": {"id": "gid://shopify/Order/7700"}, "userErrors": []}}},
+        ]
+        bad_backs = [
+            {"error": "500"}, {"errors": [{"message": "x"}]}, {"data": {"customer": None}},
+            read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"}, 7999),
+            read_back_ok({"email": "Traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"}),
+            read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"},
+                         defaultEmailAddress={"emailAddress": "traveller1@example.com", "marketingState": "SUBSCRIBED"}),
+            read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"},
+                         tags=[TAG, "vip"]),
+            read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"}, tags=[]),
+            read_back_ok({"email": "traveller1@example.com", "first_name": "Fake", "last_name": "Traveller"},
+                         firstName="Other"),
+        ]
+        cases = [(c, None) for c in bad_creates] + [(None, b) for b in bad_backs]
+        for create, back in cases:
+            trail = self.full_run(sheet(*rows), lambda l: answer(),
+                                  account_results=lambda a, k: (create if (k == 0 and create is not None)
+                                                                else account_ok(a, 7700 + k)),
+                                  read_backs=lambda a, k: (back if (k == 0 and back is not None)
+                                                           else read_back_ok(a, 7700 + k)))
+            accounts = trail["accounts"]
+            self.assertEqual([w["row"] for w in accounts["writes"]], [3], (create, back))
+            first = self.status_of(accounts["updates"], 2)
+            self.assertEqual((first["status"], first["code"]), ("ERROR", ""), (create, back))
+            self.assertEqual(first["customer"], "" if back is None else "7700", (create, back))
+            self.assertIn("tried again next morning", first["message"])
+            self.assertEqual(accounts["problems"], [{"code": "account_failed", "count": 1}])
+            self.assertEqual(trail["final"]["problems"], [{"code": "account_failed", "count": 1}])
+        decided = self.decide(self.base(*rows), [answer(), answer()])
+        short = self.check_accounts(decided, [account_ok(decided["accounts"][0])], [read_back_ok(decided["accounts"][0])])
+        self.assertEqual((short["writes"], short["problems"]), ([], [{"code": "account_failed", "count": 2}]))
+
+    def test_account_made_but_code_failed_continues_next_run_and_never_makes_a_second_account(self):
+        value = sheet(row())
+        trail = self.full_run(value, lambda l: answer(), write_results=lambda w: {"error": "500"})
+        (u,) = trail["written"]["updates"]
+        self.assertEqual((u["status"], u["customer"]), ("ERROR", "7700"))
+        self.assertIn("Account created", u["message"])
+        self.assertEqual(trail["final"]["problems"], [{"code": "write_failed", "count": 1}])
+        after = copy.deepcopy(value)
+        cells = (after["values"][1] + [""] * 20)[:20]
+        for d in trail["built"]["body"]["data"]:
+            col = re.match(r"'Travellers'!([A-Z]+)2$", d["range"]).group(1)
+            cells[ord(col) - 65] = d["values"][0][0]
+        after["values"][1] = cells
+        made = customer(7700, "traveller1@example.com")
+        trail = self.full_run(after, lambda l: answer(made))
+        self.assertEqual(trail["decide"]["accounts"], [], "the account is found by email: never a second one")
+        (w,) = trail["decide"]["writes"]
+        self.assertEqual((w["kind"], w["customer"]), ("create", "7700"))
+        self.assertEqual(self.status_of(trail["written"]["updates"], 2)["status"], "DONE")
 
 
 class XtWriteTests(XtBase):
     def decided(self):
         rows = [row(), row(invoice="INV-000124", email="t2@example.com"), row(invoice="INV-000125", email="t3@example.com")]
-        base = self.check(sheet(*rows))
+        base = self.check(sheet(*rows), settings(ACCOUNT_CREATE_CAP=0))
         return self.decide(base, [answer(customer(7001, "traveller1@example.com")),
                                   answer(customer(7002, "t2@example.com"), code_node(owners=(7002,))), answer(None)])
 
@@ -934,7 +1225,8 @@ class XtSheetTests(XtBase):
         value = sheet(row(code="XT-INV000123", status="Active", created="Yes", ends=serial(2027, 7, 3)),
                       row(invoice="INV-000300", email="x@example.com", code="XT-INV000300", status="Active"))
         trail = self.full_run(value, lambda l: answer(customer(7001, l["email"]) if l["row"] == 3 else None,
-                                                      code_node(owners=(7999,)) if l["row"] == 3 else None))
+                                                      code_node(owners=(7999,)) if l["row"] == 3 else None),
+                              run=settings(ACCOUNT_CREATE_CAP=0))
         self.assertEqual(self.cells(trail), [
             ("'Travellers'!O2", "NEEDS_SHOPIFY_ACCOUNT"), ("'Travellers'!S2", self.status_of(
                 trail["decide"]["updates"], 2)["message"]),
@@ -1060,7 +1352,8 @@ class XtLayoutTests(XtBase):
         self.assertEqual((EXPORT_LAYOUT["version"], EXPORT_LAYOUT["tab"], EXPORT_LAYOUT["invoice_pattern"]),
                          (3, "Travellers", "^INV-([0-9]{1,12})$"))
         self.assertEqual(EXPORT_LAYOUT["columns"], {
-            "ready": "Ready", "invoice": "Invoice no. (deposit)", "traveller": PAX, "email": "Email", "trip": "Trip",
+            "ready": "Ready", "invoice": "Invoice no. (deposit)", "traveller": PAX, "name": "Guest name", "email": "Email",
+            "trip": "Trip",
             "deposit": "Deposit date", "departure": "Departure date", "code": "Discount code", "status": "Code status",
             "made": "Code created in Shopify (SGT)", "ends": "Shopify end date (SGT)", "valid_until": "Code valid until",
             "message": "Message", "customer": "Shopify customer ID", "checked": ""})
@@ -1069,7 +1362,7 @@ class XtLayoutTests(XtBase):
         letters = "ABCDEFGHIJKLMNOPQRSTU"
         self.assertEqual(sorted(letters[PAX_HEADERS.index(h)] for h in written), list("NOPQRTU"))
         read_only = {v for v in EXPORT_LAYOUT["columns"].values() if v and v not in written}
-        self.assertEqual(sorted(letters[PAX_HEADERS.index(h)] for h in read_only), list("ADEGHJM"))
+        self.assertEqual(sorted(letters[PAX_HEADERS.index(h)] for h in read_only), list("ACDEGHJM"))
 
     def test_the_export_layout_on_a_participant_sheet_end_to_end(self):
         # Layout v3 as exported: one-row invoices keep the plain name; a two-row invoice gets -01 and -02 by the
@@ -1284,7 +1577,8 @@ class XtLayoutTests(XtBase):
 
 class XtAlertTests(XtBase):
     CODES = ("settings_invalid", "sheet_read_failed", "sheet_layout_changed", "sheet_too_long", "token_failed", "too_many_rows",
-             "too_many_codes", "lookup_failed", "write_failed", "rows_moved", "sheet_reread_failed", "sheet_write_failed")
+             "too_many_codes", "too_many_accounts", "lookup_failed", "account_failed", "write_failed", "rows_moved",
+             "sheet_reread_failed", "sheet_write_failed")
 
     def test_every_problem_code_passes_the_sender(self):
         for code in self.CODES:
@@ -1311,7 +1605,8 @@ class XtAlertTests(XtBase):
 
     def test_unexpected_alert_expression_passes(self):
         expr = self.nodes[UNEXPECTED]["parameters"]["assignments"]["assignments"][0]["value"]
-        for executed, word in (((), "before it made or changed any code"), ((WRITE,), "may already have been made")):
+        for executed, word in (((), "before it made any account or code"), ((WRITE,), "may already have been made"),
+                               ((CREATE_ACCOUNTS,), "may already have been made")):
             alert = self.expr(expr, {}, executed)
             self.assertIn(word, alert["lines"][0])
             self.assertIs(self.through_sender(alert)["valid"], True)
@@ -1330,7 +1625,7 @@ class XtEndToEndTests(XtBase):
     def test_a_mixed_morning(self):
         rows = [
             row(code="XT-INV000123", status="Active"),                              # 2: create
-            row(invoice="INV-000124", email="t2@example.com"),                      # 3: no account yet
+            row(invoice="INV-000124", email="t2@example.com"),                      # 3: no account yet: made
             row(invoice="INV-000125", email=""),                                    # 4: needs email
             row(invoice="INV-000200", email="old@example.com", code="XT-INV000200", status="Active", created="Yes",
                 ends=serial(2027, 7, 3)),                                           # 5: adopt the hand-made code
@@ -1351,12 +1646,15 @@ class XtEndToEndTests(XtBase):
             col, num = re.match(r"'Travellers'!([A-Z]+)([0-9]+)$", d["range"]).groups()
             written.setdefault(int(num), {})[col] = d["values"][0][0]
         self.assertEqual({r: v["O"] for r, v in written.items()},
-                         {2: "DONE", 3: "NEEDS_SHOPIFY_ACCOUNT", 4: "NEEDS_EMAIL", 5: "ADOPTED", 6: "CONFLICT"})
+                         {2: "DONE", 3: "DONE", 4: "NEEDS_EMAIL", 5: "ADOPTED", 6: "CONFLICT"})
         self.assertEqual((written[5]["N"], written[5]["Q"], written[5]["M"], written[5]["T"]),
                          ("XT-INV000200", serial(2027, 11, 3), serial(2027, 11, 3), "7005"))
-        self.assertNotIn("M", written[3], "his own valid-until stays until a code is made")
+        self.assertEqual((written[3]["N"], written[3]["T"], written[3]["S"]), ("XT-INV000124", "7700", ACCOUNT_NOTE))
+        self.assertEqual(written[2]["S"], "", "an ordinary DONE row still clears its message")
         self.assertEqual(trail["final"]["problems"], [])
         self.assertEqual([w["kind"] for w in trail["decide"]["writes"]], ["create", "adopt"])
+        self.assertEqual([a["row"] for a in trail["decide"]["accounts"]], [3])
+        self.assertEqual([w["kind"] for w in trail["accounts"]["writes"]], ["create", "adopt", "create"])
         # The next morning: the made and adopted rows are final, nothing is written to Shopify again.
         after = copy.deepcopy(sheet(*rows))
         for r, cols in written.items():
@@ -1364,9 +1662,10 @@ class XtEndToEndTests(XtBase):
             for col, v in cols.items():
                 cells[ord(col) - 65] = v
             after["values"][r - 1] = cells
+        accounts["t2@example.com"] = 7700  # the account made yesterday
         trail = self.full_run(after, shopify)
-        self.assertEqual(trail["decide"]["writes"], [])
-        self.assertEqual(sorted(l["row"] for l in trail["check"]["lookups"]), [3, 6])
+        self.assertEqual((trail["decide"]["writes"], trail["decide"]["accounts"]), ([], []))
+        self.assertEqual(sorted(l["row"] for l in trail["check"]["lookups"]), [6])
 
 
 if __name__ == "__main__":
