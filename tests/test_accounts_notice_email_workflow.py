@@ -227,7 +227,8 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
             self.assertNotIn(key.lower(), ("credentials", "credentialid", "credential_id"), trail)
         self.assertEqual(EMAIL_RE.findall(text), [])
         for path in (README, RUNBOOK, TABLE_DOC):
-            emails = [e for e in EMAIL_RE.findall(path.read_text(encoding="utf-8")) if not e.endswith("example.com")]
+            emails = [e for e in EMAIL_RE.findall(path.read_text(encoding="utf-8"))
+                      if e.rpartition("@")[2].lower() != "example.com"]
             self.assertEqual(emails, [], path.name)
 
     def test_trigger_declares_exactly_the_closed_input(self):
