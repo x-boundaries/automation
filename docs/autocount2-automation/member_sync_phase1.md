@@ -1995,16 +1995,18 @@ answer is the proof that the summary ran:
 | any other CLEAN morning | **no email**; `Log Clean Summary` writes one row | 202 | `logged_clean` | `clean_not_sent` (system `MEMBER-SYNC`, key `daily_summary`, severity `INFO`) |
 | email or row failed | none | 502 / 500 | `send_failed` | `send_failed` or none |
 
-The daily health check (`XB Daily Health`, job `member_sync_summary`) reads
-today's `MEMBER-SYNC` `daily_summary` rows: a `sent` or `clean_not_sent` row
-today is OK, even when today also has a `send_failed` row (a later POST got
-through); only `send_failed` rows is FAIL `summary_send_failed`; no row at
-all is FAIL `summary_missing` ("the summary did not report this morning").
+The daily health check (`XB Daily Health`) no longer watches this summary
+(owner, 6 Dec 2026: taken out after it FAILed `summary_missing` every morning
+from 2 Dec; [daily_health_check.md](../daily_health_check.md), "Member-sync
+summary taken out"). Its `clean_not_sent` rows are still written, but nothing
+reads them. A failed summary email is still seen: `XB Ops Alert Email` logs it
+as a `send_failed` row (system `MEMBER-SYNC`), and the health check's `n8n
+workflows` job reports every `send_failed` row as WARN `alert_email_failed`.
 Every email ends its action with "Next: forward this email to Claude." (owner
 rule, 21 Nov 2026): the STOP line and the FIRST CREATE line carry it, and an
 email with neither has it as its last line.
-So a summary that stopped running, a failed POST and a failed row insert all
-reach the owner the next morning ([daily_health_check.md](../daily_health_check.md)).
+So a summary that stops running, a failed POST or a failed row insert is not
+reported to anyone; only a failed summary email is (above).
 The CLEAN email text itself is unchanged; it is simply not sent.
 Script `directlocal/xb_member_sync_daily_summary.py`, settings
 `config/member_sync_daily_summary.example.json`, installer
@@ -2110,9 +2112,8 @@ sync state root) before the POST (`email_status: pending`) and after it
 (`sent`, `logged_clean` (202: a CLEAN morning logged, no email),
 `send_failed` with `http_status`, `secret_unavailable`, `disabled` or
 `not_sent_check_only`), and exits 0. Since errors only, a missing morning
-email is normal on a CLEAN day; the daily health check's
-`member_sync_summary` job is the signal that the summary or its route is
-down. Exit 2 (no record, no email) only
+email is normal on a CLEAN day, and since 6 Dec 2026 nothing checks that
+the summary ran (the daily health check no longer watches it). Exit 2 (no record, no email) only
 when the summary's own set-up is wrong: its settings file is unreadable or
 refused, its output folder is missing or cannot be written, or its output
 folder sits inside the sync state root (the one in the settings, or the one
