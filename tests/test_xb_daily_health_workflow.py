@@ -806,6 +806,36 @@ class JudgeTests(unittest.TestCase):
                           workflow=path)
         self.assertEqual((plan["row"]["verdict"], plan["send"]), ("OK", False))
 
+    def test_town_council_watch_waits_for_its_id_then_counts_its_failed_runs(self):
+        # #117 A1: the Town Council notice intake keeps its failed executions (a Gmail trigger that cannot poll,
+        # an alert that could not be sent), so its entry has `errors: true`. It ships as a skipped placeholder
+        # until the owner binds it after activation; then failed runs are a WARN and inactive or missing a FAIL.
+        code = next(n for n in load()["nodes"] if n["name"] == JUDGE)["parameters"]["jsCode"]
+        self.assertIn("{ id: 'REPLACE_WITH_TC_NOTICE_WORKFLOW_ID', label: 'Town Council notices', errors: true, "
+                      "bind_later: true },", code)
+        self.assertNotIn("REPLACE_WITH_TC_NOTICE_WORKFLOW_ID", CONFIGURED)
+        event = checker_event()
+        runs = [{"id": "t%d" % n, "workflowId": "wfTcNotice0001", "status": "error",
+                 "startedAt": "2026-11-18T%02d:00:00.000Z" % n} for n in (20, 21)]
+        # Unbound: skipped, so its runs are not counted and no not_configured WARN appears.
+        plan = judge_plan(event, judge_reads(error_runs=runs))
+        self.assertEqual((plan["row"]["verdict"], plan["send"]), ("OK", False))
+        path = configured_workflow(dict(CONFIGURED, REPLACE_WITH_TC_NOTICE_WORKFLOW_ID="wfTcNotice0001"))
+        self.addCleanup(Path(path).unlink, missing_ok=True)
+        line = next(l for l in judge_plan(event, workflow=path)["mail"]["lines"] if "n8n workflows:" in l)
+        self.assertTrue(line.startswith("FAIL  n8n workflows: not found: Town Council notices, since 19 Nov."), line)
+        plan = judge_plan(event, judge_reads(workflows=WORKFLOWS_ALL + [{"id": "wfTcNotice0001", "active": False}]),
+                          workflow=path)
+        line = next(l for l in plan["mail"]["lines"] if "n8n workflows:" in l)
+        self.assertTrue(line.startswith("FAIL  n8n workflows: inactive: Town Council notices, since 19 Nov."), line)
+        active = WORKFLOWS_ALL + [{"id": "wfTcNotice0001", "active": True}]
+        plan = judge_plan(event, judge_reads(workflows=active), workflow=path)
+        self.assertEqual((plan["row"]["verdict"], plan["send"]), ("OK", False))
+        plan = judge_plan(event, judge_reads(workflows=active, error_runs=runs), workflow=path)
+        line = next(l for l in plan["mail"]["lines"] if "n8n workflows:" in l)
+        self.assertTrue(line.startswith("WARN  n8n workflows: 2 failed run(s) in the last 24 h, since 19 Nov."), line)
+        self.assertIs(through_sender(plan)[0]["valid"], True)
+
     def test_xt_code_error_alerts_are_counted_as_a_warn(self):
         # #355: each XT trip discount codes run with a problem sends exactly one XT-CODES ERROR alert; the rows of
         # the 24 h before the check are counted under the n8n workflows job, as a WARN, never named.
