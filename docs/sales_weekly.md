@@ -119,7 +119,7 @@ Preconditions: this slice and SW2 merged; the tier 2 email renderer merged and i
 
 1. **W1 "OK sales weekly W1":** pinned clone `C:\XB\golive\automation-sales-weekly-<sha7>` at the merge commit; settings file outside the clone; create the Header Auth secret in Credential Manager (compared by hash only, never printed); `install_sales_weekly_task.ps1 -DryRun`, then register (created disabled); `sales_weekly.py check` prints `send` with five kinds; add `XB-SalesWeekly` to the daily health `known_tasks`.
 2. **W2 "OK sales weekly W2":** the n8n send workflow and the sender kinds (SW2).
-3. **W3 "OK sales weekly W3":** one `run` by hand: five `[XB sales TEST]` emails to the operations inbox only; the reconciliation for the same week.
+3. **W3 "OK sales weekly W3":** one `run` by hand: five `[XB sales TEST]` emails to the owner's address only (no other recipient until the owner OKs a switch); the reconciliation for the same week.
 4. **W4 "OK sales weekly W4":** enable the task; two Mondays in test mode, reconciliation after each.
 5. **W5 "OK sales weekly live <channel>":** one channel at a time, in the sender's settings.
 
