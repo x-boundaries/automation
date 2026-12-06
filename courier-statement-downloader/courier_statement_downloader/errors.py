@@ -31,6 +31,8 @@ CODES: dict[str, tuple[int, str]] = {
     "LL_DUPLICATE_CONFLICT": (EXIT_FAILED, "This month was already filed with different contents. The new copy is kept for review."),
     "LL_RUN_IN_PROGRESS": (EXIT_BUSY, "Another run is in progress."),
     "LL_STATE_ERROR": (EXIT_FAILED, "The local state or staging folder could not be used."),
+    "LL_RUN_INTERRUPTED": (EXIT_FAILED, "An earlier run today ended without a result after the login was sent. The bot does not log in again today."),
+    "LL_UNEXPECTED_ERROR": (EXIT_FAILED, "The run stopped on an unexpected error. Nothing more is tried today if the login was sent."),
 }
 
 
