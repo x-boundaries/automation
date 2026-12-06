@@ -1,0 +1,216 @@
+"""Real Chromium against the loopback fake portal.
+
+Each case proves an outcome end to end: the result code, what was filed and,
+for every guard case, that the refused request never reached the server.
+CI sets COURIER_REQUIRE_BROWSER=1 so a missing browser fails instead of skipping.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from datetime import date
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+import uuid
+
+from courier_statement_downloader.config import parse_config
+from courier_statement_downloader.run import PASSWORD_VARIABLE, USERNAME_VARIABLE, run_command
+from courier_statement_downloader.store import STATE_FILENAME
+from tests.fixtures.fake_files import fake_html, fake_pdf, fake_xlsx
+from tests.fixtures.synthetic_portal import Scenario, SyntheticPortal, portal_config
+
+try:
+    import playwright  # noqa: F401
+    BROWSER_READY = True
+except ImportError:  # pragma: no cover
+    BROWSER_READY = False
+
+if not BROWSER_READY and os.environ.get("COURIER_REQUIRE_BROWSER") == "1":  # pragma: no cover
+    raise RuntimeError("Playwright is required for the browser tests in CI")
+
+TODAY = date(2026, 12, 6)
+
+
+@unittest.skipUnless(BROWSER_READY, "Playwright not installed (CI requires it)")
+class PortalSyntheticTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.username = "canary-user-" + uuid.uuid4().hex + "@example.com"
+        self.password = "canary-pass-" + uuid.uuid4().hex
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_case(self, scenario: Scenario, command: str = "download", month=None, **overrides):
+        scenario.username = self.username
+        scenario.password = self.password
+        environ = {USERNAME_VARIABLE: self.username, PASSWORD_VARIABLE: self.password, "OTHER": "kept"}
+        with SyntheticPortal(scenario) as portal:
+            config = parse_config(portal_config(portal, self.root, **overrides))
+            result = dict(run_command(config, command, today=TODAY, month=month, environ=environ))
+        self.assertNotIn(USERNAME_VARIABLE, environ)
+        self.assertNotIn(PASSWORD_VARIABLE, environ)
+        self.assert_no_canary(json.dumps(result))
+        return portal, result
+
+    def assert_no_canary(self, text: str) -> None:
+        self.assertNotIn(self.username, text)
+        self.assertNotIn(self.password, text)
+
+    def staged(self) -> dict[str, bytes]:
+        folder = self.root / "staging"
+        if not folder.exists():
+            return {}
+        return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+    def filed_rows(self) -> list[tuple]:
+        db = self.root / "state" / STATE_FILENAME
+        if not db.exists():
+            return []
+        with contextlib.closing(sqlite3.connect(db)) as connection:
+            return connection.execute("SELECT month, kind, filename FROM filed ORDER BY kind").fetchall()
+
+    # --- happy paths -------------------------------------------------------
+
+    def test_download_files_both_statements_with_one_login(self) -> None:
+        portal, result = self.run_case(Scenario())
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(self.staged(), {
+            "2026-11 Courier statement.pdf": fake_pdf("2026-11"),
+            "2026-11 Courier statement breakdown.xlsx": fake_xlsx("2026-11"),
+        })
+        self.assertEqual(self.filed_rows(), [
+            ("2026-11", "breakdown", "2026-11 Courier statement breakdown.xlsx"),
+            ("2026-11", "summary", "2026-11 Courier statement.pdf"),
+        ])
+        self.assertEqual(portal.count("POST", "/api/session"), 1)
+        self.assertEqual(portal.count("POST", "/api/orders"), 0)
+        self.assertEqual(result["guard"]["violations"], 0)
+        # canaries: the login reaches only the login request, nowhere on disk
+        self.assertEqual(sum(self.password.encode() in b for b in portal.bodies), 1)
+        for name, data in self.staged().items():
+            self.assert_no_canary(name)
+            self.assertNotIn(self.password.encode(), data)
+        self.assertNotIn(self.password.encode(), (self.root / "state" / STATE_FILENAME).read_bytes())
+
+        # second run: already filed, no portal contact at all
+        portal2, again = self.run_case(Scenario())
+        self.assertEqual(again["code"], "LL_ALREADY_FILED")
+        self.assertEqual(portal2.requests, [])
+
+    def test_list_reports_months_and_downloads_nothing(self) -> None:
+        portal, result = self.run_case(Scenario(), command="list")
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual([m["month"] for m in result["months"]], ["2026-11", "2026-10", "2026-09"])
+        self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+        self.assertEqual(self.staged(), {})
+
+    def test_older_month_by_flag(self) -> None:
+        _, result = self.run_case(Scenario(), month="2026-09")
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertIn("2026-09 Courier statement.pdf", self.staged())
+
+    # --- login outcomes ----------------------------------------------------
+
+    def test_wrong_password_is_login_failed_and_not_retried_today(self) -> None:
+        scenario = Scenario()
+        environ = {USERNAME_VARIABLE: self.username, PASSWORD_VARIABLE: "wrong-" + uuid.uuid4().hex}
+        with SyntheticPortal(scenario) as portal:
+            config = parse_config(portal_config(portal, self.root))
+            result = run_command(config, "download", today=TODAY, environ=environ)
+            self.assertEqual(result["code"], "LL_LOGIN_FAILED")
+            again = run_command(config, "download", today=TODAY,
+                                environ={USERNAME_VARIABLE: "x@example.com", PASSWORD_VARIABLE: "y"})
+            self.assertEqual(again["code"], "LL_LOGIN_FAILED")
+            self.assertEqual(portal.count("POST", "/api/session"), 1)
+
+    def test_one_time_code_stops_the_run(self) -> None:
+        portal, result = self.run_case(Scenario(otp=True))
+        self.assertEqual(result["code"], "LL_OTP_REQUIRED")
+        self.assertEqual(self.staged(), {})
+
+    def test_bot_check_stops_the_run(self) -> None:
+        portal, result = self.run_case(Scenario(captcha=True))
+        self.assertEqual(result["code"], "LL_CAPTCHA")
+        self.assertEqual(portal.count("POST", "/api/session"), 0)
+
+    # --- statement page outcomes ------------------------------------------
+
+    def test_month_not_listed_yet(self) -> None:
+        _, result = self.run_case(Scenario(months=("2026-10", "2026-09")))
+        self.assertEqual(result["code"], "LL_NOT_YET_AVAILABLE")
+        self.assertFalse(result["alert_due"])
+        self.assertEqual(self.staged(), {})
+
+    def test_layout_drift_fails_closed(self) -> None:
+        _, result = self.run_case(Scenario(drift=True), timeouts={"step_ms": 1500, "download_ms": 1500})
+        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT")
+        self.assertEqual(self.staged(), {})
+
+    def test_invalid_file_files_nothing(self) -> None:
+        _, result = self.run_case(Scenario(files={"summary-2026-11": fake_html()}))
+        self.assertEqual(result["code"], "LL_FILE_INVALID")
+        self.assertEqual(self.staged(), {})
+        self.assertEqual(self.filed_rows(), [])
+
+    # --- guard: refused requests never reach the server -------------------
+
+    def test_order_post_fired_by_page_is_refused(self) -> None:
+        portal, result = self.run_case(Scenario(post_order_on_load=True))
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED")
+        self.assertEqual(portal.count("POST", "/api/orders"), 0)
+        self.assertEqual(self.staged(), {})
+
+    def test_bot_clicking_order_button_is_refused(self) -> None:
+        portal, result = self.run_case(Scenario(), selectors={"summary_download": "button.row-order"})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED")
+        self.assertEqual(portal.count("POST", "/api/orders"), 0)
+        self.assertEqual(self.staged(), {})
+
+    def test_navigation_to_top_up_page_is_refused(self) -> None:
+        portal, result = self.run_case(
+            Scenario(), selectors={"summary_download": "a.row-topup"},
+            timeouts={"step_ms": 3000, "download_ms": 1500},
+        )
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED")
+        self.assertEqual(portal.count("GET", "/wallet"), 0)
+
+    def test_in_page_route_change_to_orders_is_refused(self) -> None:
+        portal, result = self.run_case(Scenario(pushstate_on_load=True))
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED")
+        self.assertEqual(self.staged(), {})
+
+    def test_unknown_write_is_refused_and_quiet_list_keeps_it_refused(self) -> None:
+        portal, result = self.run_case(Scenario(telemetry_on_load=True))
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED")
+        self.assertEqual(portal.count("POST", "/api/telemetry"), 0)
+
+        self._tmp.cleanup()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        quiet = {"quiet_writes": [{"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/api/telemetry"}]}
+        portal, result = self.run_case(Scenario(telemetry_on_load=True), guard=quiet)
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(portal.count("POST", "/api/telemetry"), 0)
+        reasons = {r["reason"] for r in result["guard"]["refused"]}
+        self.assertIn("quiet_refused", reasons)
+
+    def test_websocket_never_reaches_server(self) -> None:
+        portal, result = self.run_case(Scenario(websocket_on_load=True))
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(portal.count("GET", "/ws"), 0)
+
+    def test_download_redirect_to_orders_is_refused(self) -> None:
+        portal, result = self.run_case(Scenario(redirect_downloads=True),
+                                       timeouts={"step_ms": 3000, "download_ms": 1500})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(self.staged(), {})
+
+
+if __name__ == "__main__":
+    unittest.main()
