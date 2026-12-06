@@ -578,6 +578,16 @@ class FreshnessTests(Base):
     def test_data_from_the_future(self):
         self.assert_hold(sw.HOLD_STALE, "files", now=datetime(2026, 12, 7, 2, 0))
 
+    def test_notes_name_the_real_read_time(self):
+        # The S2 read time comes from the files, never a fixed "02:40 on Monday" (UAT 6 Dec: a Sunday read).
+        self.f.set_as_of("2026-12-07T08:40:00")
+        notices = self.notices()
+        for kind in (sw.KIND_MG, sw.KIND_JBM, sw.KIND_ALL):
+            with self.subTest(kind=kind):
+                notes = " ".join(notices[kind]["report"]["notes"])
+                self.assertIn("as read at 08:40 on Mon 7 Dec", notes)
+                self.assertNotIn("02:40", notes)
+
     def test_newest_feed_week_is_not_last_sunday(self):
         feed = self.f.load(sw.FEED_FILE)
         feed["stores"]["weeks"] = feed["stores"]["weeks"][1:]

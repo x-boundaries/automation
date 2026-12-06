@@ -667,6 +667,11 @@ class ReportContext:
         return "Week to %s - SGD ex-GST - AutoCount - compared with the week to %s" % (
             day_label(self.end), short_day(self.prior_end))
 
+    def read_at(self):
+        """When S2 read AutoCount, from the files' as_of_local (never a fixed time)."""
+        a = self.snap.as_of
+        return "as read at %s on %s %d %s" % (a.strftime("%H:%M"), a.strftime("%a"), a.day, a.strftime("%b"))
+
     def short(self, label):
         return "%s: week to %s" % (label, day_label(self.end))
 
@@ -749,7 +754,6 @@ STORE_NOTES = [
     "Net sales are ex-GST, after till discounts and returns. A return counts on the day it is processed; an "
     "exchange shows the returned item under Returns and the new item under Sales.",
     "Average sale = the value of sale receipts / the number of sale receipts (return-only receipts are left out).",
-    "Data: AutoCount till receipts as read at 02:40 on Monday. No cost or margin in this email.",
     "Year-on-year comparisons start in Aug 2027 (AutoCount 2 store data begins Aug 2026).",
 ]
 
@@ -813,7 +817,8 @@ def build_store(ctx, kind, view, name):
             _top_section(ctx, view, "top_brands", "Top brands this week", "brand", "No %s sales this week" % name),
             _bullets("What happened", happened),
         ],
-        "notes": list(STORE_NOTES),
+        "notes": STORE_NOTES[:2] + ["Data: AutoCount till receipts %s. No cost or margin in this email." % ctx.read_at()]
+                 + STORE_NOTES[2:],
     }
     return report, this["net"]
 
@@ -1073,7 +1078,7 @@ def build_all(ctx):
         "Net sales are ex-GST, after discounts, vouchers and returns; fees and shipping are not sales. "
         "Each channel has its own weekly email with the detail.",
         "Stores = MG and JBM tills. Online = Shopify and Shopee + Lazada. All also includes Other / wholesale.",
-        restated or "Data: AutoCount as read at 02:40 on Monday.",
+        restated or "Data: AutoCount %s." % ctx.read_at(),
         "Year-on-year starts Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin in these emails.",
     ]
     report = {
