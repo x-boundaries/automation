@@ -154,6 +154,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 | XT trip discount codes (15% Shopify code per X-Trekkers traveller, from the intake sheet) | [#355](https://github.com/x-boundaries/automation/issues/355) | Live since 1 Dec 2026 (daily 10:00 SGT). The sheet uses layout v3 (the consultant's columns on the left, the automation's on the right with warning-only protection). A traveller without a Shopify account gets one (email and name only, tag `xt-traveller`, not subscribed, no invite, at most 30 a day) and the code locked to it; this reaches the live workflow at runbook step X8 ([runbook](docs/xt_trip_discount_codes.md)). Errors (system `XT-CODES`) go to the daily health check. |
 | XT till status (in-store uses of an XT trip code counted from the till receipts and struck off the Shopify code: its use limit lowered, the code closed at 3 uses) | XT trip codes, in-store part | Built, off (slice S1): every switch is off and nothing is installed. Next, each with its own owner OK: the VM read-only check V-XT0, the tool's own Shopify app, an observe install on the AutoCount server, then the write switch ([runbook](docs/xt_till_status.md)). Writes nothing in AutoCount and never changes a customer; errors (system `XT-TILL`) email once a day per problem. |
 | AutoCount member import into Shopify, clean matches only (existing members linked or created; doubtful ones held for staff; phone-only members never created; every imported customer "not subscribed") | Member journey | Built, switched off: clean-only rules, consent read-back, undo and hold report, and the link void (an undone create can be linked or created again later). Next, each with its own owner OK: the owner's own import app, a dry run, a probe and a batch of 5; the large batches wait for the readers' move and the readers-ready mark ([runbook section](docs/autocount2-automation/member_sync_phase1.md#autocount-member-import-clean-matches-only)). |
+| Town Council S&CC e-notice filing (email to Drive, PDF filed as received) | Town Council notices | Built, off: inactive n8n export, not imported. Needs the info@ automatic forward (a person), then import, binding, the alert sub-workflow re-import (system `TC-NOTICE`) and activation, each with its own owner OK ([runbook](docs/town_council_notice_intake.md)). |
 | SIMBA invoice intake (email to Drive) | [#244](https://github.com/x-boundaries/automation/issues/244) | On hold until the intake mailbox is set up; redesign in [PR #265](https://github.com/x-boundaries/automation/pull/265). Runbook: [SIMBA intake](docs/simba_invoice_intake.md). |
 
 ## Cancelled
@@ -169,6 +170,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 - [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
 - [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
 - Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); next are the dashboard that reads the margin feed (its per-item, per-day file with cost for the top-sellers view is built on `main` but not yet on the AC2 server's pinned clone, so the live job does not deliver it yet) and switching on the error email (`AC2-SALES`).
+- Consignment invoices: when a consignor replies to our monthly sales report email with an invoice PDF, an n8n workflow checks the invoice against the report (quantity and unit cost per item, totals, GST, dates), files the PDF and a check note in the supplier's Drive folder and tells accounts (MATCH, MISMATCH or CANNOT_CHECK). Built and tested offline, not imported; it never changes AutoCount or email ([runbook](docs/consignment_invoice_check.md)).
 - Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
 
 ## Retired
@@ -270,6 +272,7 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `scripts/xb_daily_health.py` (installer `scripts/install_daily_health_task.ps1`, workflow `n8n-workflows/xb_daily_health.workflow.json`): the read-only daily health check (#325, **live**, 07:30 SGT on the server PC). It also WARNs on the AR/AP export's tracker, weekly summary and AP due reminder failures once step HA1 is done (AR/AP accounts notices, slice H). See [daily health check](docs/daily_health_check.md).
 - `n8n-workflows/xb_kit_retagger.workflow.json`: the daily Shopify kit re-tagger (#269 Part A, **live**, 03:00 SGT in n8n on the server PC). See [kit re-tagger runbook](docs/xb_kit_retagger.md).
 - `n8n-workflows/xt_trip_discount_codes.workflow.json`: the daily XT trip discount codes (#355, **live** since 1 Dec 2026, daily 10:00 SGT). See [XT trip discount codes runbook](docs/xt_trip_discount_codes.md).
+- `n8n-workflows/consignment_invoice_check.workflow.json`: the consignment invoice check (**built, off**: not imported). Errors go through `XB Ops Alert Email` (system `CONSIGN-INV`); results go to accounts through `XB Accounts Notice Email`. See [consignment invoice check runbook](docs/consignment_invoice_check.md).
 - `apps-script/xt_intake_sheet/Code.js`: the XT intake sheet's own bound script that fills `Row no.` and stamps each traveller's participant no. once (**live** since 1 Dec 2026; the version here adds a lock so two quick edits cannot stamp a row twice, applied by its README steps with an owner OK). See [its README](apps-script/xt_intake_sheet/README.md).
 - `n8n-workflows/ops_alert_email.workflow.json`: the shared alert email sub-workflow `XB Ops Alert Email` (#288, **live**) that every job above sends its errors through. See [n8n-workflows/README.md](n8n-workflows/README.md) and [alert log table](docs/ops_alert_email_log.md).
 - `n8n-workflows/accounts_notice_email.workflow.json`: the shared accounts notice email sub-workflow `XB Accounts Notice Email` (AR/AP accounts notices, **built, off**: not imported; test mode sends only to the operations inbox). The only route that emails staff about accounts (overdue customers, supplier payments due, invoice checks). See [accounts notice email runbook](docs/accounts_notice_email.md).
@@ -342,10 +345,12 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [Shopify kit re-tagger runbook](docs/xb_kit_retagger.md) (#269)
 - [XT trip discount codes runbook](docs/xt_trip_discount_codes.md) (#355)
 - [Daily health check](docs/daily_health_check.md) (#325)
+- [Consignment invoice check runbook](docs/consignment_invoice_check.md) (not live yet)
 - [Ops alert email log table](docs/ops_alert_email_log.md) (#288)
 - [Accounts notice email](docs/accounts_notice_email.md) (AR/AP accounts notices)
 - [n8n workflow exports](n8n-workflows/README.md)
 - [SIMBA invoice intake](docs/simba_invoice_intake.md) (#244, on hold)
+- [Town Council notice intake](docs/town_council_notice_intake.md) (built, off)
 - [Drive mirror of main runbook](docs/drive_mirror_runbook.md)
 - [AutoCount 2 automation architecture](docs/autocount2-automation/architecture.md)
 - [AutoCount 2 API research](docs/autocount2-automation/api_research.md)
