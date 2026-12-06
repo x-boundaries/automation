@@ -181,7 +181,7 @@ reconciled_on, ap_payments_recorded, ar, ap, health{status, failure_class, self_
 - Each target is written **in place** (opened for update, overwritten, cut to length, fsynced,
   re-read and hashed), never renamed over; a missing file is created. Google Drive for desktop
   keeps a renamed-over file as a stray `name (n)` copy in the My Drive root, which the old
-  `os.replace` method left on every run (#117, Dec 2026). A target that does not re-read to its
+  `os.replace` method left on every run (Dec 2026). A target that does not re-read to its
   hash gives `verify_failed`; there is no fallback to a rename. `last_run_status.json` is written
   the same way. See the stock runbook's
   [Drive delivery](stock_balance_hourly_runbook.md#outputs-and-folder-layout) for what a reader
