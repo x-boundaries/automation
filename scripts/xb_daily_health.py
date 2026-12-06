@@ -54,8 +54,8 @@ EXIT_OK = 0
 EXIT_SETTINGS = 2
 
 # Every job the health check knows, in email order. The n8n workflow holds the same list.
+# The member-sync daily summary is not watched (owner, 6 Dec 2026: taken out of the health check).
 JOBS = (
-    "member_sync_summary",
     "member_tags",
     "ac2_stock_export",
     "stock_alert_route",
@@ -71,7 +71,7 @@ JOBS = (
     "drive_folder",
 )
 # Judged inside n8n (the checker cannot see them): the event marks them "N8N".
-N8N_JOBS = ("member_sync_summary", "member_tags", "n8n_workflows", "simba_intake")
+N8N_JOBS = ("member_tags", "n8n_workflows", "simba_intake")
 EXPECTED_VALUES = ("on", "off", "not_installed")
 PAUSE_REASONS = ("sitting", "maintenance", "vm_work", "owner_request")
 PAUSE_MAX_DAYS = 7

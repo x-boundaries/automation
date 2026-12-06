@@ -15,7 +15,6 @@
   },
   "known_tasks": [],
   "expected": {
-    "member_sync_summary": "not_installed",
     "member_tags": "not_installed",
     "ac2_stock_export": "on",
     "stock_alert_route": "on",
