@@ -1072,11 +1072,54 @@ class PublishTests(TempDirTestCase):
         self.assertEqual({n: (self.tmp / "drive" / n).read_bytes() for n in arap.PUBLISHED_FILES}, before)
         self.assertFalse(any(p.name.endswith(".tmp") for p in (self.tmp / "drive").iterdir()))
 
+    def test_runs_write_drive_files_in_place_never_renamed_over(self):
+        # Drive for desktop keeps a renamed-over file as a stray "name (n)" copy in the My Drive
+        # root (#117, Dec 2026), so each Drive file must stay the same file (same file ID).
+        settings = self.settings(delivery=True)
+        self.run_export(settings=settings)
+        drive = self.tmp / "drive"
+        names = list(arap.PUBLISHED_FILES) + [arap.LAST_RUN_STATUS_NAME]
+        before = {n: ((drive / n).stat().st_ino, (drive / n).read_bytes()) for n in names}
+        data = fixture_data()
+        data["ar_payment"].append(payment(209, "DEBT-A02", "2026-11-17", "10.00"))
+        result = self.run_export(data, settings=settings)
+        self.assertEqual(result["delivery_status"], "handed_to_drive_sync_folder")
+        for name in names:
+            self.assertEqual((drive / name).stat().st_ino, before[name][0], name)
+        self.assertNotEqual((drive / arap.LATEST_MANIFEST_NAME).read_bytes(), before[arap.LATEST_MANIFEST_NAME][1])
+        for name in arap.PUBLISHED_FILES:
+            self.assertEqual((drive / name).read_bytes(), (self.tmp / "archive" / name).read_bytes(), name)
+        self.assertFalse(any(p.name.endswith(".tmp") for p in drive.iterdir()))
+
+    def test_drive_file_that_does_not_reread_is_verify_failed_and_manifest_kept(self):
+        settings = self.settings(delivery=True)
+        first = self.run_export(settings=settings)
+        drive = self.tmp / "drive"
+        real = getattr(arap.stock, "overwrite_in_place", None)
+
+        def corrupt_target(path, data):
+            hit = Path(path).parent == drive and Path(path).name == arap.AR_PARTIES_NAME
+            real(path, data + b"x" if hit else data)
+
+        data = fixture_data()
+        data["ar_payment"].append(payment(209, "DEBT-A02", "2026-11-17", "10.00"))
+        with mock.patch.object(arap.stock, "overwrite_in_place", side_effect=corrupt_target, create=True):
+            result = self.run_export(data, settings=settings)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["delivery_status"], "verify_failed")
+        latest = json.loads((drive / arap.LATEST_MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(latest["run_id"], first["run_id"], "the manifest, written last, still names the old run")
+        self.assertFalse(any(p.name.endswith(".tmp") for p in drive.iterdir()))
+
     def test_archive_publish_failure_fails_the_run_and_skips_delivery(self):
         settings = self.settings(delivery=True)
+        real = arap.stock.copy_bytes_exclusive
 
         def refuse(path, data):
-            raise OSError("disk full")
+            # The latest set cannot be written; the status file (same publish path) still can.
+            if arap.LAST_RUN_STATUS_NAME not in Path(path).name:
+                raise OSError("disk full")
+            real(path, data)
 
         with mock.patch.object(arap.stock, "copy_bytes_exclusive", refuse):
             result = self.run_export(settings=settings)
