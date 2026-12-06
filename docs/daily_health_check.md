@@ -282,6 +282,7 @@ Not covered here: a failed Gmail poll (for example a Gmail credential that stopp
 
 - `WATCH` entry `{ id: 'REPLACE_WITH_TC_NOTICE_WORKFLOW_ID', label: 'Town Council notices', errors: true, bind_later: true }`. While the ID is still its placeholder the entry is skipped, like `''`. The owner binds it after activation ([town_council_notice_intake.md](town_council_notice_intake.md), step A-L5); from then on an inactive or missing intake is a FAIL, and its failed runs of the 24 h before the check are counted in the `n8n workflows: N failed run(s) in the last 24 h` WARN.
 - First look when the owner forwards it: open the intake's failed executions in n8n and read the red node ([town_council_notice_intake.md](town_council_notice_intake.md), "Recovery").
+
 ### Member-sync summary taken out (owner, 6 Dec 2026)
 
 The owner asked for the member-sync daily summary to come out of the health check: it had FAILed `summary_missing` every morning since 2 Dec, after the VM's 06:40 summary post stopped. The job `member_sync_summary` is gone from the checker, the settings, `Validate Health Event`, `Judge And Build Email` (its `WATCH` entry, labels, reason codes and sentences) and `Decide Dead-Man`, and the `Read Alert Log` node (it read only the `MEMBER-SYNC` `daily_summary` rows) is removed. The other 13 jobs are unchanged. The member sync itself, the VM summary task and the `Member Sync - Daily Summary` workflow are not changed by this export; switching those off is a separate owner decision.
