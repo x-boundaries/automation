@@ -136,6 +136,11 @@ on:
       - "n8n-workflows/accounts_notice_email.workflow.json"
       - "tests/test_accounts_notice_email_workflow.py"
       - "docs/accounts_notice_email.md"
+      # The shared email renderer (one source, generated into the senders' Code nodes), its
+      # generator and its offline test (`rest` shard). Exact entries, not globs.
+      - "n8n-workflows/shared/xb_email_render.js"
+      - "n8n-workflows/scripts/generate_email_render.py"
+      - "tests/test_xb_email_render.py"
       # The AP due reminder n8n workflow (AR/AP accounts notices B3a) and its offline contract test
       # (`rest` shard), which also reads the README entry and the ARAP runbook. Exact entries.
       - "n8n-workflows/accounts_reminder.workflow.json"
