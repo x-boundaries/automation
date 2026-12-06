@@ -1,0 +1,53 @@
+name: town-council-notice-intake-tests
+
+on:
+  pull_request:
+    paths:
+      # Town Council notice intake: the inactive export, the shared alert sub-workflow it calls (its
+      # closed system list must accept TC-NOTICE), the daily health check that watches it, its focused offline test, its runbook, the offline
+      # validator it is checked with and the repo-root policy file that validator reads. Exact entries
+      # keep the trigger surface owned.
+      - "n8n-workflows/town_council_notice_intake.workflow.json"
+      - "n8n-workflows/ops_alert_email.workflow.json"
+      - "n8n-workflows/xb_daily_health.workflow.json"
+      - "tests/test_town_council_notice_intake_workflow.py"
+      - "docs/town_council_notice_intake.md"
+      - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
+      - "n8n-workflow-policy.json"
+      - ".github/workflows/town-council-notice-intake-tests.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Validate repository n8n exports offline
+        shell: bash
+        run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
+      - name: Run Town Council intake offline contracts (Node executes the committed Code nodes)
+        shell: bash
+        run: python -m unittest tests.test_town_council_notice_intake_workflow -v
+      - name: Whitespace check
+        shell: bash
+        run: git diff --check "$(git merge-base HEAD origin/main)" HEAD

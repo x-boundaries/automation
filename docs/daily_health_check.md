@@ -277,6 +277,15 @@ The XT trip discount codes workflow saves no executions (its token and traveller
 | --- | --- | --- | --- |
 | H-XT | Back up the live `XB Daily Health` and diff it node by node against the pre-PR export: drift beyond the known private values stops the step. Update it in place from the merged export through the local API, keeping every private value (webhook path, table IDs, sender workflow ID, `WATCH` IDs), and set `Read XT Code Errors` -> the `xb_alert_email_log` table ID (the same as `Read Failed Alert Emails`). Leave `REPLACE_WITH_XT_CODES_WORKFLOW_ID` as it is: it is bound at step X7. Publish and read back. The checker event is unchanged. | "OK XT CODES SENDER AND HEALTH" (part of step X2) | Re-apply the backup; read back. |
 
+### Town Council notice intake
+
+The Town Council notice intake keeps its failed executions (`saveDataErrorExecution: all`), so n8n can count them. Inside a run it sends its own `TC-NOTICE` alert. This check adds two failures that never reach that path: its alert could not be sent (the run fails and is counted), or the workflow was switched off or removed.
+
+Not covered here: a failed Gmail poll (for example a Gmail credential that stopped refreshing). With n8n's Gmail Trigger it is only logged on the n8n server; no execution is saved, so there is nothing to count. The intake's own monthly check on the 18th covers it: no notice this month gives a `TC-NOTICE` alert `no_notice_this_month` ([town_council_notice_intake.md](town_council_notice_intake.md), "Missing notice").
+
+- `WATCH` entry `{ id: 'REPLACE_WITH_TC_NOTICE_WORKFLOW_ID', label: 'Town Council notices', errors: true, bind_later: true }`. While the ID is still its placeholder the entry is skipped, like `''`. The owner binds it after activation ([town_council_notice_intake.md](town_council_notice_intake.md), step A-L5); from then on an inactive or missing intake is a FAIL, and its failed runs of the 24 h before the check are counted in the `n8n workflows: N failed run(s) in the last 24 h` WARN.
+- First look when the owner forwards it: open the intake's failed executions in n8n and read the red node ([town_council_notice_intake.md](town_council_notice_intake.md), "Recovery").
+
 ## Privacy
 
 - Event and records: job ids, closed codes, whole numbers and dates only. No names, phones, emails, member numbers, customer ids, paths, host names, item codes or amounts.
