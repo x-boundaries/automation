@@ -58,8 +58,8 @@ EXPECTED_EDGES = {
     ("Classify Send Error", 0, "Log Send Failed"),
     ("Log Send Failed", 0, "Return Send Failed"),
 }
-SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL")
-SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
+SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL", "CONSIGN-INV")
+SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL|CONSIGN-INV) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 CANARY = "CANARY-NOTE-0001-XYZ"
 # 6 Nov 2026 14:30:00 SGT, a fixed clock for every Decide run.
@@ -311,7 +311,7 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertIn("`XT-TILL`", readme)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for column in LOG_COLUMNS + ["xb_alert_email_log", "folded_flood", "send_failed", "daily_health", "HEALTH",
-                                     "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL"]:
+                                     "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL", "CONSIGN-INV"]:
             self.assertIn(column, doc)
 
 
@@ -746,7 +746,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
     def test_validator_allows_exactly_the_ten_systems(self):
         code = self.nodes_code()
         self.assertIn("const SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', "
-                      "'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL'];", code)
+                      "'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'CONSIGN-INV'];", code)
         for system in ("KIT-RETAG ", "kit-retag", "KIT_RETAG", "KIT-RETAGGER", "SHOPIFY"):
             (out,) = self.validate(request(system=system))
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
@@ -852,8 +852,27 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         for body, out in zip(bodies, self.validate(*bodies)):
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
 
+    # ---- CONSIGN-INV (#117 B2): the consignment invoice check, an ordinary system ---- #
+    def test_consign_inv_error_alerts_pass_and_stay_separate(self):
+        for system in ("CONSIGN-INV ", "consign-inv", "CONSIGN_INV", "CONSIGN", "CONSIGN-INVOICE"):
+            (out,) = self.validate(request(system=system))
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
+        alert = request(system="CONSIGN-INV", severity="ERROR", key="consign_drive_upload_failed",
+                        short="consign_drive_upload_failed",
+                        lines=["Consignment invoice check stopped: a file could not be uploaded to Google Drive.",
+                               "Gmail message ending ...a1b, n8n execution 123."])
+        (out,) = self.validate(alert)
+        self.assertEqual(out, {"valid": True, **alert})
+        plan = self.decide([], {"valid": True, **alert})
+        self.assertEqual(plan["mail"]["subject"], "[XB alert] CONSIGN-INV ERROR consign_drive_upload_failed")
+        self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
+        bodies = [request(system="CONSIGN-INV", key="x", short="x", lines=["see AC2-SALES"]),
+                  request(system="AC2-SALES", key="x", short="x", lines=["see CONSIGN-INV"])]
+        for body, out in zip(bodies, self.validate(*bodies)):
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
+
     def nodes_code(self):
-        workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+        workflow =json.loads(WORKFLOW.read_text(encoding="utf-8"))
         return next(n for n in workflow["nodes"] if n["name"] == VALIDATE)["parameters"]["jsCode"]
 
     # ---- daily health path (#325 H1) ---- #
