@@ -4,7 +4,7 @@
 
 Slice S2 also puts the traveller on the `TREKKERS` member type in AutoCount while the trip code is live (so staff see it at the till), makes an AutoCount record for a traveller who has none, and tags the Shopify customer `trekkers-trip`; at trip end the record goes back to `GUEST`.
 
-**Status:** built, off. Merging changes nothing live. Every switch is off and nothing is installed. The S2 AutoCount switch is refused until #268 slice S3 (member core and tags tool read the traveller type) is merged, and creates also until #155 slice S4 (the sign-up sync links a created record); each of those PRs clears its own flag (`AC2_WRITES_NEED_S3`, `CREATES_NEED_S4`). Each live step below needs the owner's OK at the time.
+**Status:** built, off. Merging changes nothing live. Every switch is off and nothing is installed. The S2 AutoCount switch is refused until the member tools' slice S3 (member core and the tags tool read the traveller type) is merged, and creates also until the member sign-up sync's slice S4 (it links a created record); each of those PRs clears its own flag (`AC2_WRITES_NEED_S3`, `CREATES_NEED_S4`). Each live step below needs the owner's OK at the time.
 
 ## For the owner
 
@@ -61,7 +61,7 @@ One completed till receipt (not cancelled, total above zero) dated from the day 
 
 ## Slice S2: the traveller type and the customer tag
 
-Each hourly run, after the code limits, in this order (all under the shared type-move lock that the #268 member tools use, so only one tool changes member types at a time):
+Each hourly run, after the code limits, in this order (all under the shared type-move lock that the member tools (benefits, removals, type move) use, so only one tool changes member types at a time):
 
 | Situation | AutoCount | Ledger |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ Each hourly run, after the code limits, in this order (all under the shared type
 | A live code, record already `TREKKERS`, member number is the traveller's phone | Nothing (adopted: staff made it) | Period opened, origin `adopted` |
 | A live code, record `TREKKERS` with another member number | Nothing | Alert `xt_type_not_ours` |
 | A record `TREKKERS` with no live code and no period | Nothing | Alert `xtrek_without_code` |
-| A live code, the traveller has no AutoCount record (matched by phone) | A new record by the #155 sync's create rules (name, `MobilePhone` = the phone member number, email, `RegisterDate` today, no expiry, active), type `TREKKERS`, only if neither phone form exists; needs `create_enabled` | Period opened, origin `created` |
+| A live code, the traveller has no AutoCount record (matched by phone) | A new record by the member sign-up sync's create rules (name, `MobilePhone` = the phone member number, email, `RegisterDate` today, no expiry, active), type `TREKKERS`, only if neither phone form exists; needs `create_enabled` | Period opened, origin `created` |
 | After a staff change or an `undo` | Never moved on again for that trip | |
 
 - **Only `MemberType` is assigned** by an on or off move. Every other column must read back unchanged (a salted digest), else the move is `HELD`: AutoCount changes stop until the owner checks the record and `release-held` proves the finding with one read.
@@ -85,7 +85,7 @@ Each hourly run, after the code limits, in this order (all under the shared type
 
 - **Observe is the default.** `observe` reads and records `would_lower`, `would_raise`, `would_close` (and, S2, `would_type_on`, `would_type_off`, `would_adopt`, `would_create`, `would_tag_add`, `would_tag_remove`). `apply` needs a write switch true and is refused before any sign-in otherwise; each switch covers only its own writes.
 - **Pinned texts.** Shopify: two reads (session check, XT codes) and two mutations (`discountCodeBasicUpdate` with only `usageLimit`, `discountCodeDeactivate`); a mutation text is accepted only in `apply` with the switch on. SQL: fixed `SELECT` texts with `?` parameters, checked by the POS check's read-only guard and pinned by SHA-256 in the tests (`check-config` prints the hashes). The remark column is one of a fixed list, never free text.
-- **Read-only SQL login.** The stock exporter's identity check runs on every connection first: the `sa` login is always refused; sysadmin or db_owner only with `allow_privileged_identity`; the expected login, user and database must match. S1 has no AutoCount sign-in; S2's child signs in with the #268 tools' AutoCount login (`ac2_credential_target`, `ac2_login_mode`), never `sa`.
+- **Read-only SQL login.** The stock exporter's identity check runs on every connection first: the `sa` login is always refused; sysadmin or db_owner only with `allow_privileged_identity`; the expected login, user and database must match. S1 has no AutoCount sign-in; S2's child signs in with the member tools' AutoCount login (`ac2_credential_target`, `ac2_login_mode`), never `sa`.
 - **Customer writes.** Only S2's two tag mutations with the one configured tag; no customer create, update or delete; a test pins it.
 - **Ledger.** Private SQLite in its own state root: an `INTENT` row before each mutation; `DONE`, `REJECTED`, `NOT_WRITTEN`, `UNCERTAIN`; an unclear answer stops the run and the next run settles it by reading the code, never by sending again. Database `CHECK`s: only the two code operations, a limit from 1 to 3, a code node ID and an `XT-INV` name.
 - **Caps and brakes:** `max_code_writes_per_run` (20), the `STOP` file in the state root, the run lock (a second run is `busy`, not an error), the task's 15-minute limit.
@@ -95,10 +95,10 @@ Each hourly run, after the code limits, in this order (all under the shared type
 | Setting | Example | Notes |
 | --- | --- | --- |
 | `shopify_write_enabled` | `false` | The only S1 write switch. |
-| `ac2_write_enabled` | `false` | S2: the AutoCount traveller type on and off. Refused until #268 S3 is merged. |
-| `create_enabled` | `false` | S2: new AutoCount records for travellers; needs `ac2_write_enabled`. Refused until #155 S4 is merged. |
+| `ac2_write_enabled` | `false` | S2: the AutoCount traveller type on and off. Refused until the member tools' slice S3 is merged. |
+| `create_enabled` | `false` | S2: new AutoCount records for travellers; needs `ac2_write_enabled`. Refused until the sign-up sync's slice S4 is merged. |
 | `tag_write_enabled` | `false` | S2: the Shopify customer tag. It follows the tool's trip periods, which only AutoCount moves open, so it acts only once `ac2_write_enabled` is on. |
-| `type_move_state_root` | live: `C:\XB\xb268-type-move-live` | The #268 tools' shared lock folder; required on the live book with `ac2_write_enabled`. |
+| `type_move_state_root` | live: `C:\XB\xb268-type-move-live` | The member tools' shared lock folder; required on the live book with `ac2_write_enabled`. |
 | `ac2_credential_target`, `ac2_login_mode`, `ac2_refused_user_ids` | live: `XB-AC2-MemberSync`, `owner_shared`, `[]` | The AutoCount login, as the removals tool. |
 | `write_deadline_seconds` | `120` | Each AutoCount save child is killed at its deadline. |
 | `max_on_per_run`, `max_off_per_run`, `max_creates_per_run`, `max_moves_per_day`, `surge_stop_count`, `max_tag_writes_per_run` | `5`, `5`, `3`, `60`, `30`, `20` | S2 caps; a move starts up to two AutoCount children, so these keep a run inside the task's 15 minutes. |
@@ -142,9 +142,9 @@ Exit codes: 0 ok, 3 alerts or a stop (or a hold), 1 a failed run, 2 refused. `re
 | S2-L1 | Before any S2 code runs on the VM: re-import "XT Till Status - Error Email" with the S2 alert codes (the old one refuses them) | owner + Controller |
 | S2-L2 | Create the member type `TREKKERS` in AutoCount (owner, screen) and confirm the `MemberType` length; set `xt_member_type_max_length` | owner |
 | S2-L3 | S2 observe: update the pinned clone, run `observe`, read the `would_type_*`, `would_create`, `would_tag_*` counts | VM Claude |
-| S2-L4 | After #268 S3 merges: `ac2_write_enabled` true with the live lock root, credential and login mode; one `apply` by hand with caps of 1; read back each record | VM Claude, owner OK |
+| S2-L4 | After the member tools' slice S3 merges: `ac2_write_enabled` true with the live lock root, credential and login mode; one `apply` by hand with caps of 1; read back each record | VM Claude, owner OK |
 | S2-L5 | `tag_write_enabled` true (app has `write_customers`), one `apply` by hand, read back the tags | VM Claude, owner OK |
-| S2-L6 | After #155 S4 merges: `create_enabled` true; one create by hand, read back | VM Claude, owner OK |
+| S2-L6 | After the sign-up sync's slice S4 merges: `create_enabled` true; one create by hand, read back | VM Claude, owner OK |
 
 Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UAT: none in S1 (nothing changes at the till). S2 owner UAT after S2-L4: at the till, a traveller with a live code shows `TREKKERS`; after the trip ends it shows `GUEST`.
 
@@ -189,5 +189,5 @@ Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UA
 
 ## Later slices
 
-- #268 S3: member core and tags tool learn the traveller type (clears `AC2_WRITES_NEED_S3`). #155 S4: the sign-up sync's link for created records and the daily summary line (`digest` is ready for it; clears `CREATES_NEED_S4`). S5: sheet columns.
+- Member tools slice S3: member core and the tags tool learn the traveller type (clears `AC2_WRITES_NEED_S3`). Sign-up sync slice S4: the sign-up sync's link for created records and the daily summary line (`digest` is ready for it; clears `CREATES_NEED_S4`). S5: sheet columns.
 - The daily health check on the server PC cannot see VM tasks; until S4 wires `digest` into the member daily summary, a missed run shows only in `digest` and the task's last result.
