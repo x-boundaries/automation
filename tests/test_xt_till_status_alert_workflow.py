@@ -45,7 +45,7 @@ ALERT_CODES = ["pos_sync_stale", "clock_mismatch", "xt_code_unexpected", "limit_
                "writes_capped", "stop_file_present", "over_three_uses",
                # #355 slice S2: the traveller type and the customer tag
                "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",
-               "xt_type_not_ours", "xtrek_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
+               "xt_type_not_ours", "xt_type_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
                "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable"]
 ERROR_ALERTS = {"write_uncertain", "write_rejected", "write_unresolved", "closed_then_voided", "limit_changed_outside",
                 "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",

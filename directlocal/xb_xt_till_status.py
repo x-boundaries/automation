@@ -1578,7 +1578,7 @@ ALERT_CODES = ("pos_sync_stale", "clock_mismatch", "xt_code_unexpected", "limit_
                "link_conflict", "write_rejected", "write_uncertain", "write_unresolved", "writes_capped", "stop_file_present", "over_three_uses",
                # slice S2: the traveller type and the customer tag
                "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",
-               "xt_type_not_ours", "xtrek_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
+               "xt_type_not_ours", "xt_type_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
                "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable")
 EMAIL_COUNT_KEYS = ("codes_read", "codes_open", "in_store_uses", "would_lower", "would_raise", "would_close", "lowered", "raised", "closed")
 ALERT_KEEP_DAYS = 8
@@ -2158,6 +2158,8 @@ class XtEngine:
     def undo(self, *, limit: int, apply: bool) -> dict[str, Any]:
         """``undo``: moves the latest open periods' records back to the type
         they had (``GUEST`` or ``Default``), latest first, at most ``limit``.
+        Records staff set to the traveller type (adopted) are left as they
+        are: the tool did not change them.
         A record no longer of the traveller type is left (staff win). An
         undone member is never moved on again by a later run. A dry run
         unless ``apply``. Shopify tags follow in the next run."""
@@ -2179,6 +2181,9 @@ class XtEngine:
         try:
             with self.move_lock():
                 for period in periods:
+                    if period["origin"] == "adopted":  # staff made it; the tool never changed this record
+                        summary.count("undo_skipped_adopted")
+                        continue
                     if period["xt_type"] != self.config.xt_member_type:
                         summary.count("undo_type_changed")
                         continue
@@ -2381,7 +2386,7 @@ class XtTripStep:
             live_codes = sorted((c for c in member_codes if live(c)), key=lambda c: (c.ends_day or date.max, c.name))
             if not live_codes:
                 if member_type == xt_type:
-                    self.engine._alert_once(summary, "xtrek_without_code", "m:" + key, member_codes[0].name, member_no)
+                    self.engine._alert_once(summary, "xt_type_without_code", "m:" + key, member_codes[0].name, member_no)
                 continue
             code = live_codes[0]
             if member_type in NON_MEMBER_TYPES:
@@ -2464,12 +2469,11 @@ class XtTripStep:
             listed[code.customer_gid] = code.customer_tags
             if live(code):
                 live_customers.add(code.customer_gid)
-        # Settle earlier unclear tag writes by this run's read, first.
-        open_customers: set[str] = set()
+        # Settle earlier unclear tag writes by this run's read, first. A
+        # customer this run did not list stays open (and is not planned below).
         for row in self.ledger.open_tag_writes():
             present = listed.get(row["customer_gid"])
             if present is None:
-                open_customers.add(row["customer_gid"])
                 self.engine._alert_once(summary, "tag_write_failed", row["write_id"], "")
                 continue
             landed = (tag in present) == (row["op"] == "add")
@@ -2477,8 +2481,6 @@ class XtTripStep:
         want = {p["customer_gid"]: p["period_id"] for p in self.ledger.open_periods() if p["customer_gid"] in live_customers}
         plans: list[tuple[str, str, str]] = []
         for gid, present in sorted(listed.items()):
-            if gid in open_customers:
-                continue
             has = tag in present
             if gid in want and not has:
                 plans.append(("add", gid, want[gid]))

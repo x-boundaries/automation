@@ -67,11 +67,12 @@ Each hourly run, after the code limits, in this order (all under the shared type
 | --- | --- | --- |
 | An open trip period, record now `MEMBER` | Nothing (never stripped) | Period closed `became_member` |
 | An open trip period, record still `TREKKERS`, no live code left | `TREKKERS` -> `GUEST` (owner rule: a trip ends at `GUEST`) | Period closed `moved_off` |
-| An open trip period, record another type or gone | Nothing | Period closed `staff_changed`, alert `xt_changed_at_till` |
+| An open trip period, record another type | Nothing | Period closed `staff_changed`, alert `xt_changed_at_till` |
+| An open trip period, record gone from the till | Nothing | Period stays open, alert `xt_changed_at_till` (check the record in AutoCount) |
 | A live code, record `GUEST` or `Default`, no open period | -> `TREKKERS` if the type and `LastModified` are still what the tool read (else skipped) | Period opened (keeps the type it had, for `undo`) |
 | A live code, record already `TREKKERS`, member number is the traveller's phone | Nothing (adopted: staff made it) | Period opened, origin `adopted` |
 | A live code, record `TREKKERS` with another member number | Nothing | Alert `xt_type_not_ours` |
-| A record `TREKKERS` with no live code and no period | Nothing | Alert `xtrek_without_code` |
+| A record `TREKKERS` with no live code and no period | Nothing | Alert `xt_type_without_code` |
 | A live code, the traveller has no AutoCount record (matched by phone) | A new record by the member sign-up sync's create rules (name, `MobilePhone` = the phone member number, email, `RegisterDate` today, no expiry, active), type `TREKKERS`, only if neither phone form exists; needs `create_enabled` | Period opened, origin `created` |
 | After a staff change or an `undo` | Never moved on again for that trip | |
 
@@ -128,7 +129,7 @@ python directlocal\xb_xt_till_status.py release-held --config <config> --move-re
 python directlocal\xb_xt_till_status.py undo --config <config> --max 5 [--apply]
 ```
 
-Exit codes: 0 ok, 3 alerts or a stop (or a hold), 1 a failed run, 2 refused. `resolve` settles unclear AutoCount writes by reading each record after its deadline. `release-held` (dry run unless `--apply`) clears one `HELD` move after the owner looked at the record: `as_intended` if it shows the target type, `not_as_intended` otherwise; one read must agree. `undo` (dry run unless `--apply`, needs `ac2_write_enabled`) moves the latest open trips' records back to the type they had, latest first; an undone member is never moved on again; created records stay (at `GUEST`). `undo-shopify` puts the limit back to 3 on open codes whose limit is still what the tool set; codes it closed are listed (`closed_by_tool_left_closed`), never reopened.
+Exit codes: 0 ok, 3 alerts or a stop (or a hold), 1 a failed run, 2 refused. `resolve` settles unclear AutoCount writes by reading each record after its deadline. `release-held` (dry run unless `--apply`) clears one `HELD` move after the owner looked at the record: `as_intended` if it shows the target type, `not_as_intended` otherwise; one read must agree. `undo` (dry run unless `--apply`, needs `ac2_write_enabled`) moves the latest open trips' records back to the type they had, latest first; an undone member is never moved on again; created records stay (at `GUEST`), and records staff set to the traveller type themselves (adopted) are left as they are. `undo-shopify` puts the limit back to 3 on open codes whose limit is still what the tool set; codes it closed are listed (`closed_by_tool_left_closed`), never reopened.
 
 ## Live steps (each needs the owner's OK at the time)
 
@@ -141,8 +142,8 @@ Exit codes: 0 ok, 3 alerts or a stop (or a hold), 1 a failed run, 2 refused. `re
 | L4 | `shopify_write_enabled` true, first `apply` by hand with `max_code_writes_per_run` low, read back each code; then the task in `apply` mode | VM Claude, owner OK |
 | S2-L1 | Before any S2 code runs on the VM: re-import "XT Till Status - Error Email" with the S2 alert codes (the old one refuses them) | owner + Controller |
 | S2-L2 | Create the member type `TREKKERS` in AutoCount (owner, screen) and confirm the `MemberType` length; set `xt_member_type_max_length` | owner |
-| S2-L3 | S2 observe: update the pinned clone, run `observe`, read the `would_type_*`, `would_create`, `would_tag_*` counts | VM Claude |
-| S2-L4 | After the member tools' slice S3 merges: `ac2_write_enabled` true with the live lock root, credential and login mode; one `apply` by hand with caps of 1; read back each record | VM Claude, owner OK |
+| S2-L3 | S2 observe (needs L2 done): disable the task, copy the ledger folder and the private config, then the pinned clone at the S2 commit, run `observe`, read the `would_type_*`, `would_create`, `would_tag_*` counts | VM Claude |
+| S2-L4 | After the member tools' slice S3 merges: the pinned clone at a commit where `check-config` accepts the AutoCount switch, a copy of the private config, then `ac2_write_enabled` true with the live lock root, credential and login mode; one `apply` by hand with caps of 1; read back each record | VM Claude, owner OK |
 | S2-L5 | `tag_write_enabled` true (app has `write_customers`), one `apply` by hand, read back the tags | VM Claude, owner OK |
 | S2-L6 | After the sign-up sync's slice S4 merges: `create_enabled` true; one create by hand, read back | VM Claude, owner OK |
 
@@ -182,9 +183,9 @@ Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UA
 | A code closed wrongly | Reopen by hand in Shopify admin (the tool never reopens); then the tool alerts `limit_changed_outside` if its limit is not what it set, and leaves it. |
 | `move_uncertain`, `move_unresolved` | Run `resolve` (or wait for the next run). Nothing is saved twice. |
 | `move_held` | Look at the record in AutoCount (`m-` ref and last 3 characters in `status`), fix it by hand if needed, then `release-held ... --finding <what you saw> --apply`. |
-| Travellers moved wrongly | Disable the task, then `undo --max N` (dry run), then `--apply`. |
+| Travellers moved wrongly | Disable the task, then `undo --max N` (dry run), then `--apply`. `undo` leaves records staff set to `TREKKERS` themselves (adopted): the tool never changed them. |
 | `xt_type_missing` | Create `TREKKERS` in AutoCount, or fix `xt_member_type`. |
-| Roll back to S1 code | Not possible once S2 code opened the ledger (it upgrades the ledger to v2, which S1 code refuses loudly). Disable the task instead. |
+| Roll back to S1 code | S2 code upgrades the ledger to v2 in place, and S1 code refuses a v2 ledger loudly. So copy the ledger folder and the private config just before the first S2 run (step S2-L3). To roll back: disable the task, put the copy back and repoint the task to the S1 clone. Without that copy, disable the task instead. |
 | Stop everything | `STOP` file in the state root, or disable the task `\XB\XB-XtTillStatus`. |
 
 ## Later slices
