@@ -15,6 +15,7 @@ Each task on the AC2 server runs its code from its own **pinned clone** (`C:\XB\
 | [EnergyGrid bills](#energygrid-bills) | Server PC (Task Scheduler + local n8n) | Daily 11:30 SGT; log cleanup 19:30 SGT | #226, #257 |
 | [AC2 stock balance, daily close and buying analysis](#ac2-stock-balance-daily-close-and-buying-analysis) | AutoCount 2 (AC2) server, Task Scheduler `\XB\` | Hourly at :00; close and analysis just after midnight | #245, #292 |
 | [AC2 AR/AP aging](#ac2-arap-aging) | AC2 server, Task Scheduler `\XB\` | Hourly at :30 | #321 |
+| [AC2 sales and margin](#ac2-sales-and-margin) | AC2 server, Task Scheduler `\XB\` | Nightly 02:40 SGT | Sales margin |
 | [AC2 member sync](#ac2-member-sync-and-member-core) | AC2 server, Task Scheduler `\XB\` | Every 15 minutes; summary email 06:40 SGT | #155 |
 | [Member core (S$300 upgrade), observe only](#ac2-member-sync-and-member-core) | AC2 server, Task Scheduler `\XB\` | Every 15 minutes | #268 |
 | [Shopify kit re-tagger](#shopify-kit-re-tagger) | Server PC n8n | Daily 03:00 SGT | #269 |
@@ -104,6 +105,18 @@ What customers owe us and what we owe suppliers, as a latest-only picture in a p
 - **Tracker and weekly summary (built, off):** per-customer and per-supplier tracker files (overdue, oldest overdue days, last payment, change since last week) beside the export, and a Monday summary email of overdue customers and supplier payments due. Both are off by default; the email stays off until the AR records are cleaned up (runbook "Tracker and weekly summary").
 - **Runbook:** [AR/AP aging](docs/autocount2-automation/arap_aging_runbook.md); reading the files: [AC2 data guide](docs/autocount2-automation/AC2_DATA_GUIDE.md).
 
+### AC2 sales and margin
+
+Replaces the finance team's monthly AutoCount margin export by hand. Every night it reads the sales documents from AutoCount 2, works out the marketplace margin before and after platform fees, and delivers the files to two Drive folders. Read-only: nothing writes to AutoCount.
+
+- **Where it runs:** the AC2 server, task `\XB\AC2 Sales Extract`, from its own pinned clone (`automation-sales-9552d2f`). Live since 2 Dec 2026: the first run by hand passed that day, and the first nightly run is 3 Dec.
+- **Nightly (02:40 SGT):** re-reads every month that can still change (the current and previous month, and any month whose marketplace figures are not Final yet), from Aug 2026, and rebuilds their files. It publishes only when the whole run passed, so a failed night leaves the last good files in place.
+- **Two Drive folders** in `Automation/Report`:
+  - `AC2 Sales Margin - finance (cost)`: cost and margin. The margin feed, the finance team's two monthly workbooks (`Mkp Margin` and `Mkp Expenses`, one pair per month), the manifest and the run status. Owner-restricted: shared only with the people the owner names.
+  - `AC2 Sales - stores and channels (no cost)`: sales lines and marketplace deductions per month, and a weekly store sales workbook. No cost or margin.
+- **Errors:** not emailed yet. The alert workflow (system `AC2-SALES`) is built but not switched on (its n8n steps need their own owner OK), and the daily health check does not watch this job yet. Until then, `last_run_status.json` in the finance folder says how the last night went.
+- **Runbooks:** [sales extract](docs/autocount2-automation/sales_extract_runbook.md) (set-up, settings, failure classes) and [sales margin builder](docs/autocount2-automation/sales_margin_runbook.md) (sharing, Final or Provisional months, outputs); reading the files: [AC2 data guide, section 7](docs/autocount2-automation/AC2_DATA_GUIDE.md#7-sales-and-margin).
+
 ### AC2 member sync and member core
 
 Keeps Shopify members and AutoCount members in step. Shopify is the source of truth for sign-ups.
@@ -123,7 +136,7 @@ Keeps the "Pack for this trip" gear-kit tags on the Shopify store in line with t
 
 ### Error alerts and daily health check
 
-- **Error alerts by email (#288):** every job sends its errors through one n8n sub-workflow on the server PC, `XB Ops Alert Email`, which holds the only Gmail node for alerts, folds repeats and logs each alert. Errors only, no "all is well" messages. Callers: `AC2-STOCK`, `AC2-ARAP`, `ENERGYGRID`, `MEMBER-SYNC`, `HEALTH` and `KIT-RETAG`; `MEMBER-POS` and `XT-TILL` are built, not live yet. Telegram is retired. Docs: [workflow exports](n8n-workflows/README.md) and the [alert log table](docs/ops_alert_email_log.md).
+- **Error alerts by email (#288):** every job sends its errors through one n8n sub-workflow on the server PC, `XB Ops Alert Email`, which holds the only Gmail node for alerts, folds repeats and logs each alert. Errors only, no "all is well" messages. Callers: `AC2-STOCK`, `AC2-ARAP`, `ENERGYGRID`, `MEMBER-SYNC`, `HEALTH` and `KIT-RETAG`; `MEMBER-POS`, `XT-TILL` and `AC2-SALES` are built, not live yet. Telegram is retired. Docs: [workflow exports](n8n-workflows/README.md) and the [alert log table](docs/ops_alert_email_log.md).
 - **Daily health check (#325, 07:30 SGT):** a read-only checker on the server PC judges every scheduled job OK, WARN or FAIL and emails the owner only when something needs a look, plus a heartbeat every Monday. **No `[XB health]` email on a Monday by 09:00 means the checker is down.** Runbook: [daily health check](docs/daily_health_check.md).
 
 ### Drive mirror of `main`
@@ -155,7 +168,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 - [#269](https://github.com/x-boundaries/automation/issues/269) gear kits Part B: the trip discount code (waiting on partner input).
 - [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
 - [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
-- Sales margin for the finance team: the builder (both monthly margin workbooks, voucher and fee sharing per item, Final/Provisional months, store sales files, and a per-item, per-day file with cost for the finance dashboard's top-sellers view) and the nightly read-only AutoCount extract that feeds it (task created switched off, two Drive folders: finance with cost and margin, sales without cost, error email through `XB Ops Alert Email`) are built and tested offline, and a read-only dry run on the AutoCount server has passed; the install comes after review and the owner's OK ([builder runbook](docs/autocount2-automation/sales_margin_runbook.md), [extract runbook](docs/autocount2-automation/sales_extract_runbook.md)).
+- Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); next are the dashboard that reads the margin feed (its per-item, per-day file with cost for the top-sellers view is built on `main` but not yet on the AC2 server's pinned clone, so the live job does not deliver it yet) and switching on the error email (`AC2-SALES`).
 - Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
 
 ## Retired
@@ -319,8 +332,8 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [AC2 hourly stock balance export runbook](docs/autocount2-automation/stock_balance_hourly_runbook.md) (#245)
 - [AC1 sales history build runbook](docs/autocount2-automation/ac1_sales_history_runbook.md) (#292)
 - [AC2 AR/AP aging runbook](docs/autocount2-automation/arap_aging_runbook.md) (#321)
-- [Sales margin builder runbook](docs/autocount2-automation/sales_margin_runbook.md) (not live yet)
-- [AC2 sales extract runbook](docs/autocount2-automation/sales_extract_runbook.md) (nightly, read-only; not live yet)
+- [Sales margin builder runbook](docs/autocount2-automation/sales_margin_runbook.md) (runs nightly inside the sales extract)
+- [AC2 sales extract runbook](docs/autocount2-automation/sales_extract_runbook.md) (nightly, read-only; live since 2 Dec 2026)
 - [Member sync phase 1](docs/autocount2-automation/member_sync_phase1.md) (#155)
 - [Member core runbook](docs/autocount2-automation/member_benefits_runbook.md) (#268)
 - [Member tags runbook](docs/autocount2-automation/member_tags_runbook.md) (#268)
