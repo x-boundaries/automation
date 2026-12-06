@@ -304,7 +304,8 @@
 
     var list = Object.keys(groups).map(function (gk) {
       var g = groups[gk];
-      var gStock = stock ? (stock.byGroup[gk] || 0) : null;
+      // A group with no item in the stock index has unknown stock (null), not 0.
+      var gStock = stock && Object.prototype.hasOwnProperty.call(stock.byGroup, gk) ? stock.byGroup[gk] : null;
       var products = Object.keys(g.products).map(function (pk) {
         var p = g.products[pk];
         (catsByProduct[pk] = catsByProduct[pk] || {})[gk] = p.a.styleName;
@@ -324,7 +325,7 @@
         });
       }).sort(function (x, y) { return y.units - x.units || y.sales - x.sales || x.name.localeCompare(y.name); });
       add(total, g.t);
-      if (stock) totalStock += gStock;
+      if (stock) totalStock += gStock || 0;
       var pg = prevGroups && prevGroups[gk] ? prevGroups[gk].t : (prevGroups ? zero() : null);
       return Object.assign(finish(g.t, days, gStock), {
         key: gk, label: gk, products: products, spark: spark.byGroup[gk] || null,

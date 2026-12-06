@@ -329,7 +329,9 @@ class TopSellersFakeDataTest(unittest.TestCase):
         # Category: every index item in it, sold or not: crew 12 + leggings M 3 + unsold hoody 7.
         self.assertEqual(group(v, "BASELAYER")["stockNow"], 22)
         self.assertEqual(group(v, "JACKETS")["stockNow"], 8)  # 30 in the defective bin left out
-        self.assertEqual(v["total"]["stockNow"], sum(g["stockNow"] for g in v["groups"]))
+        self.assertEqual(v["total"]["stockNow"], sum(g["stockNow"] or 0 for g in v["groups"]))
+        # SOCKS holds only an item missing from the index: its stock is unknown, not "0 stock".
+        self.assertEqual((group(v, "SOCKS")["stockNow"], group(v, "SOCKS")["cover"]["state"]), (None, "no_stock_data"))
         self.assertTrue(v["stockAvailable"])
 
     def test_p5_without_location_labels_only_codes_are_checked(self):
