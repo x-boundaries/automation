@@ -95,9 +95,9 @@ Exactly `{ outcome, reason }`. It never throws to the caller.
 | `sent` | empty, or `render_failed` (sent text-only because the HTML could not be built) | done |
 | `held` | `NOTICE_DUPLICATE` | done (already sent) |
 | `held` | `NOTICE_FLOOD` | retry later |
-| `send_failed` | `gmail_error` or `http_<status>` | retry later |
+| `send_failed` | `gmail_error` or `http_<status>`: a Gmail API error, or an error in `Render Email` itself (its error output goes through the same classifier; nothing was sent) | retry later |
 | `send_failed` | `NOTICE_LOG_READ_FAILED` (the log could not be read, so nothing was sent rather than risk a duplicate) | retry later |
-| `send_failed` | `NOTICE_INTERNAL` (an unexpected Code node error; nothing was sent) | retry later |
+| `send_failed` | `NOTICE_INTERNAL` (an unexpected error in another Code node; nothing was sent) | retry later |
 | `rejected` | a `NOTICE_*` code above | a caller bug; retrying does not help |
 
 The send has no automatic retry: a retry after a timeout can send twice.
