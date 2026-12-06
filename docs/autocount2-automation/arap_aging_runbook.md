@@ -175,9 +175,17 @@ reconciled_on, ap_payments_recorded, ar, ap, health{status, failure_class, self_
 
 ### Publish rules
 
-- Every file of the set is written to a temp name, re-read and hash-checked before any is moved
-  (the stock exporter's `publish_verified_set`); the manifest moves last. The archive set is
-  published first; only then the same set goes to `delivery_root`.
+- Every file of the set is written to a temp name, re-read and hash-checked before any target is
+  written (the stock exporter's `publish_verified_set`); the manifest is written last. The archive
+  set is published first; only then the same set goes to `delivery_root`.
+- Each target is written **in place** (opened for update, overwritten, cut to length, fsynced,
+  re-read and hashed), never renamed over; a missing file is created. Google Drive for desktop
+  keeps a renamed-over file as a stray `name (n)` copy in the My Drive root, which the old
+  `os.replace` method left on every run (#117, Dec 2026). A target that does not re-read to its
+  hash gives `verify_failed`; there is no fallback to a rename. `last_run_status.json` is written
+  the same way. See the stock runbook's
+  [Drive delivery](stock_balance_hourly_runbook.md#outputs-and-folder-layout) for what a reader
+  can see during a write.
 - A failed run publishes nothing and leaves the previous set in place (labelled by its own
   `as_at_local`); `last_run_status.json` records the failure in both folders.
 - The job never deletes anything in `delivery_root` (only its own temp files on a failed copy).
