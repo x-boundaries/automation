@@ -1,10 +1,13 @@
-"""Offline contract of the inactive shared "XB Accounts Notice Email" n8n sub-workflow (#321 B1).
+"""Offline contract of the inactive shared "XB Accounts Notice Email" n8n sub-workflow (#321 B1, email format S2).
 
 No n8n instance, Gmail account or Data Table is contacted. The committed Code nodes are executed
 with the local Node runtime against synthetic requests, settings and log rows. Every value here is
 fake (example.com addresses, made-up customers and amounts).
 """
 
+import base64
+import email
+import email.policy
 import json
 import re
 import shutil
@@ -25,7 +28,9 @@ SETTINGS = "Notice Settings"
 VALIDATE = "Validate Notice Request"
 READ = "Read Recent Notices"
 DECIDE = "Decide Send Or Hold"
+RENDER = "Render Email"
 GMAIL = "Send Notice Email"
+GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
 TABLE_PLACEHOLDER = "REPLACE_WITH_ALERT_LOG_TABLE_ID"
 SETTING_PLACEHOLDERS = {
     "test_recipient": "REPLACE_WITH_OPERATIONS_INBOX_EMAIL",
@@ -33,7 +38,7 @@ SETTING_PLACEHOLDERS = {
     "accounts_lead": "REPLACE_WITH_ACCOUNTS_LEAD_EMAIL",
     "accounts_inbox": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
 }
-INPUT_FIELDS = [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array")]
+INPUT_FIELDS = [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"), ("report", "object")]
 LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
 LOG_NODES = ("Log Notice Sent", "Log Send Failed", "Log Not Sent")
 RETURN_NODES = ("Return Sent", "Return Send Failed", "Return Not Sent", "Return Rejected", "Return Internal Error")
@@ -42,7 +47,7 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.code",
     "n8n-nodes-base.if",
     "n8n-nodes-base.dataTable",
-    "n8n-nodes-base.gmail",
+    "n8n-nodes-base.httpRequest",
     "n8n-nodes-base.set",
     "n8n-nodes-base.stickyNote",
 }
@@ -56,7 +61,9 @@ EXPECTED_EDGES = {
     (READ, 0, DECIDE),
     (DECIDE, 0, "Send It"),
     (DECIDE, 1, "Return Internal Error"),
-    ("Send It", 0, GMAIL),
+    ("Send It", 0, RENDER),
+    (RENDER, 0, GMAIL),
+    (RENDER, 1, "Classify Send Error"),
     ("Send It", 1, "Log Not Sent"),
     (GMAIL, 0, "Log Notice Sent"),
     (GMAIL, 1, "Classify Send Error"),
@@ -155,6 +162,29 @@ def row(minutes_ago, key="AR_OVERDUE_WEEKLY:week:2026-12-07", outcome="sent", sy
     return value
 
 
+def small_report(**overrides):
+    """A valid tier 2 report with fake figures."""
+    value = {
+        "title": "Weekly AR/AP summary", "period": "Week of Mon 7 Dec 2026",
+        "headline": "Customers owe " + AMOUNT + " overdue.",
+        "kpis": [{"label": "Customers overdue", "value": AMOUNT, "delta": "+S$100.00 vs last week", "tone": "neg"}],
+        "sections": [{"heading": "Customers overdue", "kind": "table",
+                      "columns": [{"label": "Customer", "align": "left"}, {"label": "Overdue", "align": "right"}],
+                      "rows": [{"cells": ["Example Customer Pte Ltd", AMOUNT], "tag": "300-T001", "bar": 100}]}],
+        "notes": ["Fake data."],
+    }
+    value.update(overrides)
+    return value
+
+
+def decode_raw(raw):
+    return email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
+
+
+def text_of(part):
+    return part.get_content().replace("\r\n", "\n")
+
+
 DAY = 24 * 60
 
 
@@ -247,13 +277,14 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         self.assertEqual(working, {e[0] for e in EXPECTED_EDGES} | {e[2] for e in EXPECTED_EDGES})
         # Every path ends in a Return node; nothing stops the caller with an error.
         self.assertEqual(working - {e[0] for e in EXPECTED_EDGES}, set(RETURN_NODES))
-        for name in (VALIDATE, DECIDE, GMAIL):
+        for name in (VALIDATE, DECIDE, RENDER, GMAIL):
             self.assertEqual(self.nodes[name].get("onError"), "continueErrorOutput", name)
         # A rejected request can never reach Gmail or the log.
         rejected_path = reachable({e for e in edges if e != ("Request Is Valid", 0, READ)}, "Request Is Valid")
         self.assertEqual(rejected_path, {"Return Rejected"})
-        # Gmail is reached only through the decision's "send" branch.
-        self.assertEqual([(s, i) for s, i, t in edges if t == GMAIL], [("Send It", 0)])
+        # Gmail is reached only through the decision's "send" branch, then Render Email.
+        self.assertEqual([(s, i) for s, i, t in edges if t == RENDER], [("Send It", 0)])
+        self.assertEqual([(s, i) for s, i, t in edges if t == GMAIL], [(RENDER, 0)])
         send_it = self.nodes["Send It"]["parameters"]["conditions"]["conditions"]
         self.assertEqual([(c["leftValue"], c["rightValue"]) for c in send_it], [("={{ $json.send === true }}", True)])
         valid = self.nodes["Request Is Valid"]["parameters"]["conditions"]["conditions"]
@@ -283,23 +314,34 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         types = {a["name"]: a["type"] for a in node["parameters"]["assignments"]["assignments"]}
         self.assertEqual(types["test_mode"], "boolean")
 
-    def test_gmail_takes_recipients_only_from_the_validated_settings(self):
+    def test_send_posts_only_the_rendered_message_to_the_gmail_api(self):
+        # The Gmail node cannot send a text part with HTML, so the send is the Gmail API messages.send call
+        # (the same call the Gmail node makes) with the bound Gmail OAuth2 credential.
         node = self.nodes[GMAIL]
-        params = node["parameters"]
-        self.assertEqual((params["resource"], params["operation"]), ("message", "send"))
-        source = "$('Validate Notice Request').first().json"
-        self.assertEqual(params["sendTo"], "={{ %s.to }}" % source)
-        self.assertEqual(params["subject"], "={{ %s.mail.subject }}" % source)
-        self.assertEqual(params["emailType"], "text")
-        self.assertEqual(params["message"], "={{ %s.mail.text }}" % source)
-        self.assertEqual(params["options"], {"appendAttribution": False, "ccList": "={{ %s.cc }}" % source,
-                                             "replyTo": "={{ %s.reply_to }}" % source})
+        self.assertEqual((node["type"], node["typeVersion"]), ("n8n-nodes-base.httpRequest", 4.2))
+        self.assertEqual(node["parameters"], {
+            "method": "POST",
+            "url": GMAIL_SEND_URL,
+            "authentication": "predefinedCredentialType",
+            "nodeCredentialType": "gmailOAuth2",
+            "sendBody": True,
+            "contentType": "json",
+            "specifyBody": "json",
+            "jsonBody": "={{ JSON.stringify({ raw: $('Render Email').first().json.raw }) }}",
+            "options": {"redirect": {"redirect": {"followRedirects": False}}, "timeout": 60000},
+        })
         # No automatic retry: a retry after a timeout can double-send (same rule as the ops alert).
         self.assertIs(node.get("retryOnFail"), False)
         for key in ("maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
             self.assertNotIn(key, node)
-        senders = [n["name"] for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.gmail"]
+        senders = [n["name"] for n in self.workflow["nodes"]
+                   if n["type"] in ("n8n-nodes-base.gmail", "n8n-nodes-base.httpRequest")]
         self.assertEqual(senders, [GMAIL])
+        # Recipients, subject and body reach the message only through Render Email, which reads them from
+        # Validate Notice Request (fixed by kind) and never from the report.
+        render = self.nodes[RENDER]["parameters"]["jsCode"]
+        self.assertIn("xbBuildMime({ to: req.to, cc: req.cc, replyTo: req.reply_to, subject: mail.subject,", render)
+        self.assertNotIn("report.to", render)
 
     def test_every_accepted_outcome_is_logged_and_a_log_failure_never_blocks(self):
         outcomes = {}
@@ -318,17 +360,18 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
             for column, value in columns["value"].items():
                 self.assertTrue(value.startswith("={{ $('Decide Send Or Hold').first().json.log_row.")
                                 or value in ("sent", "send_failed")
-                                or value == "={{ $('Classify Send Error').first().json.send_code }}",
+                                or value == "={{ $('Classify Send Error').first().json.send_code }}"
+                                or value == "={{ $('Render Email').first().json.render_code }}",
                                 (name, column, value))
             outcomes[name] = (columns["value"]["outcome"], columns["value"]["code"])
-        self.assertEqual(outcomes["Log Notice Sent"][0], "sent")
+        self.assertEqual(outcomes["Log Notice Sent"], ("sent", "={{ $('Render Email').first().json.render_code }}"))
         self.assertEqual(outcomes["Log Send Failed"],
                          ("send_failed", "={{ $('Classify Send Error').first().json.send_code }}"))
         self.assertEqual(outcomes["Log Not Sent"][0], "={{ $('Decide Send Or Hold').first().json.log_row.outcome }}")
 
     def test_answers_are_closed_and_never_thrown(self):
         expected = {
-            "Return Sent": {"outcome": "sent", "reason": ""},
+            "Return Sent": {"outcome": "sent", "reason": "={{ $('Render Email').first().json.render_code }}"},
             "Return Send Failed": {"outcome": "send_failed",
                                    "reason": "={{ $('Classify Send Error').first().json.send_code }}"},
             "Return Not Sent": {"outcome": "={{ $('Decide Send Or Hold').first().json.log_row.outcome }}",
@@ -409,6 +452,97 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         (out,) = self.run_cases([case])
         (item,) = out
         return item["json"]
+
+    def render(self, validated):
+        (out,) = self.run_cases([{"node": RENDER, "items": [{}], "now_ms": int(NOW.timestamp() * 1000),
+                                  "nodes": {VALIDATE: [validated]}}])
+        (item,) = out
+        self.assertEqual(set(item["json"]), {"raw", "render_code"})
+        return decode_raw(item["json"]["raw"]), item["json"]["render_code"]
+
+    # ---- the optional closed report ---- #
+    def test_report_is_optional_and_checked_before_anything_is_sent(self):
+        absent, null, given = self.validate(request(), {**request(), "report": None},
+                                            {**request(), "report": small_report()})
+        self.assertEqual((absent["valid"], absent["report"]), (True, None))
+        self.assertEqual((null["valid"], null["report"]), (True, None))
+        self.assertEqual((given["valid"], given["report"]), (True, small_report()))
+        self.assertEqual(given["mail"]["text"], absent["mail"]["text"], "the lines text stays the fallback")
+        bad = {
+            "NOTICE_REPORT_TYPE": [{**request(), "report": []}, {**request(), "report": "html"}],
+            "NOTICE_REPORT_KEYS": [{**request(), "report": small_report(to="spy@example.com")}],
+            "NOTICE_REPORT_TEXT": [{**request(), "report": small_report(headline="<b>\nx</b>")}],
+            "NOTICE_REPORT_LIMIT": [{**request(), "report": small_report(sections=[])}],
+            "NOTICE_REPORT_VALUE": [{**request(), "report": small_report(kpis=[{"label": "a", "value": "b", "tone": "red"}])}],
+            # The lines stay required with a report: they are the text-only fallback.
+            "NOTICE_KEYS": [{"kind": "AR_OVERDUE_WEEKLY", "ref": "week:2026-12-07", "short": "x", "report": small_report()}],
+        }
+        for reason, bodies in bad.items():
+            for body, out in zip(bodies, self.validate(*bodies)):
+                with self.subTest(reason=reason):
+                    self.assertEqual(out, {"valid": False, "reason": reason})
+
+    # ---- Render Email and the message the Gmail API gets ---- #
+    def test_a_lines_notice_keeps_its_exact_text_and_gains_an_html_part(self):
+        lines = request()["lines"] + ["- 300-T002 <script>alert(1)</script> & Co: S$1.00"]
+        (validated,) = self.validate(request(lines=lines))
+        msg, code = self.render(validated)
+        self.assertEqual(code, "")
+        self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]), (TEST_INBOX, None, TEST_INBOX))
+        self.assertEqual(msg["Subject"], "[XB accounts TEST] Overdue customers 2026-12-07")
+        self.assertEqual(msg["Date"].datetime.isoformat(), "2026-12-07T01:30:00+00:00")
+        text, html = list(msg.iter_parts())
+        self.assertEqual((text.get_content_type(), html.get_content_type()), ("text/plain", "text/html"))
+        self.assertEqual(text_of(text), validated["mail"]["text"])
+        page = text_of(html)
+        self.assertIn(">TEST: would go to DIRECTOR, cc ACCOUNTS_LEAD</td>", page)
+        self.assertIn("300-T002 &lt;script&gt;alert(1)&lt;/script&gt; &amp; Co: S$1.00", page)
+        self.assertNotIn("<script>", page)
+        self.assertIn("Kind: AR_OVERDUE_WEEKLY | Ref: week:2026-12-07<br>Test mode: sent to the operations inbox only.", page)
+
+    def test_a_report_notice_in_real_mode_goes_only_to_the_fixed_roles(self):
+        body = {**request(), "report": small_report(notes=["Ask spy@example.com <x@example.com> first."])}
+        (validated,) = self.validate(body, config=settings(test_mode=False))
+        msg, code = self.render(validated)
+        self.assertEqual(code, "")
+        self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]),
+                         (ROLE_ADDRESS["DIRECTOR"], ROLE_ADDRESS["ACCOUNTS_LEAD"], ROLE_ADDRESS["ACCOUNTS_INBOX"]))
+        self.assertIsNone(msg["Bcc"])
+        self.assertEqual(msg["Subject"], "[XB accounts] Overdue customers 2026-12-07")
+        text, html = (text_of(p) for p in msg.iter_parts())
+        self.assertTrue(text.startswith("WEEKLY AR/AP SUMMARY\nWeek of Mon 7 Dec 2026\n\nCustomers owe " + AMOUNT), text)
+        self.assertTrue(text.endswith("--\nAutomatic notice from XB automation. Kind: AR_OVERDUE_WEEKLY | Ref: week:2026-12-07"
+                                      "\nReplies go to the accounts inbox."), text)
+        self.assertNotIn("TEST", text)
+        self.assertIn("X-BOUNDARIES - ACCOUNTS</div>", html)
+        self.assertIn("Ask spy@example.com &lt;x@example.com&gt; first.", html)
+
+    def test_test_mode_report_shows_the_test_banner_in_both_parts(self):
+        (validated,) = self.validate({**request(), "report": small_report()})
+        msg, _ = self.render(validated)
+        text, html = (text_of(p) for p in msg.iter_parts())
+        self.assertTrue(text.startswith("TEST: would go to DIRECTOR, cc ACCOUNTS_LEAD\n\nWEEKLY AR/AP SUMMARY"), text)
+        self.assertIn(">TEST: would go to DIRECTOR, cc ACCOUNTS_LEAD</td>", html)
+        self.assertEqual(msg["To"], TEST_INBOX)
+
+    def test_when_the_html_cannot_be_built_the_lines_text_is_sent_alone(self):
+        # A report the renderer cannot read (only reachable if a check were wrong) and a valid report whose HTML
+        # is over the 80,000-character cap both send the lines text, text-only, with render_failed.
+        big = small_report(kpis=[], notes=[], sections=[
+            {"heading": "Section %d" % s, "kind": "table",
+             "columns": [{"label": "Column", "align": "left"}] * 4,
+             "rows": [{"cells": ["c%02d%02d " % (s, r) + "x" * 50] * 4, "style": "none"} for r in range(25)]}
+            for s in range(6)])
+        (valid_big,) = self.validate({**request(), "report": big})
+        self.assertIs(valid_big["valid"], True, "the big report passes the closed check")
+        (validated,) = self.validate(request())
+        for broken in ({**validated, "report": {"sections": "x"}}, valid_big):
+            msg, code = self.render(broken)
+            with self.subTest(report=str(broken["report"])[:40]):
+                self.assertEqual(code, "render_failed")
+                self.assertEqual(msg.get_content_type(), "text/plain")
+                self.assertEqual(text_of(msg), broken["mail"]["text"])
+                self.assertEqual(msg["To"], TEST_INBOX)
 
     # ---- closed input and fixed recipients ---- #
     def test_test_mode_sends_every_kind_only_to_the_test_recipient(self):
