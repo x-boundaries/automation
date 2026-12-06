@@ -312,12 +312,15 @@ class EmailRenderTests(unittest.TestCase):
     def test_unknown_enum_values_fall_back_to_the_plain_style(self):
         bad = report()
         bad["kpis"][0]["tone"] = "red;font-size:99px"
+        # A tile without a delta colours its value by tone: the fallback must hold there too.
+        bad["kpis"].append({"label": "No delta", "value": "1", "tone": "blue;font-size:98px"})
         bad["sections"][0]["rows"][0]["style"] = "x\" onclick=\"y"
         bad["sections"][0]["rows"][0]["tones"] = ["</td>", "none", "none"]
         bad["sections"][0]["columns"][1]["align"] = "right\" onclick=\"y"
         (out,) = self.call(("xbRenderReport", bad, CTX))
-        for leak in ("font-size:99px", "onclick", "</td>\"", "red;"):
+        for leak in ("font-size:99px", "font-size:98px", "onclick", "</td>\"", "red;", "blue;"):
             self.assertNotIn(leak, out["html"])
+        self.assertIn(">1</div>", out["html"], "the no-delta tile still renders")
 
     # ---- closed report check ---- #
     def test_a_full_report_and_each_inclusive_limit_pass(self):
