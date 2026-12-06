@@ -1,0 +1,453 @@
+"""#155: the member sync run with an errors-only alert (owner, 6 Dec 2026).
+
+The scheduled task ``\\XB\\XB-MemberSync`` runs this file in place of ``xb_member_sync.py``,
+with the same arguments (``run --config <live config> --direction both``). It:
+
+1. runs ``xb_member_sync.py run`` (the sibling file, unchanged) as a child process with the same
+   interpreter, arguments and environment, and passes its output through unchanged;
+2. stops that child after RUN_TIMEOUT_SECONDS, before the task's own 10-minute limit, so a long
+   run ends the same way the task limit ended it before (an open write stays UNCERTAIN and holds
+   its customer; nothing is re-sent), and the run is reported;
+3. after a completed run only, runs ``xb_member_sync.py digest --hours 1`` (read-only: no lock,
+   no login, no write) for runs that did not finish and open uncertain writes;
+4. when something needs fixing, POSTs one closed, codes-only ``xb.member_sync.error_alert.v1``
+   event to the n8n workflow ``Member Sync - Error Alert``, which emails it through the shared
+   ``XB Ops Alert Email`` sub-workflow (system MEMBER-SYNC). Each problem is sent at most once
+   per Singapore day (``member_sync_error_alert_state.json`` in its own output folder);
+5. exits with the sync's own exit code (1 when the run had to be stopped), so the task's last
+   result means what it meant before.
+
+Errors only: a clean run, and a run whose only alerts are staff matters (for example
+``waiting_for_staff`` or ``no_phone_sign_up_needs_staff``), sends nothing. Emailed (closed list,
+in email order): ALERT_CODES below.
+
+The alert can never stop or change the sync: the sync runs first, whatever the alert settings
+say; a missing or refused settings file, a folder that cannot be written, a missing secret or a
+failed POST only change the one status line this file writes to stderr. The settings file is
+``member_sync_error_alert.json`` in the same folder as the sync config (no new key in the sync
+config, which every member tool reads). The event carries closed codes, two counts, the run's
+exit code and the time only: never a name, phone, email, MemberNo, customer reference or path.
+
+Standard library only. The POST and the Credential Manager reader are the daily summary's
+(``xb_member_sync_daily_summary.py``), imported only after the sync has run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+HERE = Path(__file__).resolve().parent
+SYNC_SCRIPT = HERE / "xb_member_sync.py"
+DIRECTIONS = ("both", "shopify_to_ac2", "ac2_to_shopify")
+
+SETTINGS_NAME = "member_sync_error_alert.json"
+SETTINGS_SCHEMA = "xb.member_sync.error_alert.settings.v1"
+STATE_NAME = "member_sync_error_alert_state.json"
+STATE_SCHEMA = "xb.member_sync.error_alert.state.v1"
+EVENT_SCHEMA = "xb.member_sync.error_alert.v1"
+EVENT_NAME = "member_sync_error_alert"
+USER_AGENT = "xb-member-sync-error-alert/1"
+SGT = timezone(timedelta(hours=8))
+
+# The task stops a run at 10 minutes (PT10M). The child is stopped first, and the digest and the
+# POST still fit before the task limit: 520 + 30 + 20 = 570 seconds.
+RUN_TIMEOUT_SECONDS = 520
+DIGEST_TIMEOUT_SECONDS = 30
+SEND_TIMEOUT_MAX = 20
+DIGEST_HOURS = 1
+EXIT_STOPPED = 1  # the run was stopped by RUN_TIMEOUT_SECONDS (the task's own "operator must look")
+
+# Emailed problems, in email order. Owner, 6 Dec 2026: errors to fix only, codes only, at most
+# once per code per Singapore day; staff-level action alerts are not emailed.
+ALERT_CODES = (
+    "sync_refused",               # exit 2: the sync refused (login, credential, config, ledger ...)
+    "sync_timed_out",             # stopped after RUN_TIMEOUT_SECONDS
+    "sync_crashed",               # exit code other than 0, 2 or 3 (an unexpected error)
+    "sync_no_answer",             # exit 0 or 3 without its result line
+    "login_refused",              # a completed run with an autocount_* or bridge_read_failed* alert
+    "runs_unfinished",            # the digest: runs of the last hour that did not finish
+    "uncertain_writes",           # the digest: open UNCERTAIN writes (each holds its customer)
+    "possible_duplicate_member",  # the alert, any count
+    "member_type_unknown",        # the alert: every create is refused until fixed
+    "shopify_write",              # a Shopify create while creates are off, or an uncertain one
+    "digest_failed",              # the digest after a completed run refused or did not answer
+)
+LOGIN_ALERT_PREFIXES = ("autocount_", "bridge_read_failed")
+SHOPIFY_CREATED = "shopify_customer_created"
+SHOPIFY_UNCERTAIN = "shopify_create_uncertain"
+COMPLETED = ("completed", "completed_with_alerts")
+UNREADABLE_REFUSAL = "unreadable_refusal"
+CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/webhook/[A-Za-z0-9_/-]{1,200}$")
+HEADER_RE = re.compile(r"^X-[A-Za-z0-9-]{1,60}$")  # X- only: never a reserved name
+CREDENTIAL_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,127}$")
+EVENT_KEYS = ("schema", "event", "run_day_local", "run_time_local", "codes", "refusal_code", "exit_code",
+              "runs_unfinished", "uncertain_writes")
+COUNT_MAX = 10 ** 6
+EXIT_CODE_MIN, EXIT_CODE_MAX = -(2 ** 31), 2 ** 32 - 1
+
+# The one status line on stderr (closed values).
+ALERT_STATUSES = ("none", "already_sent_today", "sent", "send_failed", "secret_unavailable", "disabled",
+                  "settings_missing", "settings_refused", "output_dir_invalid", "state_write_failed", "internal_error")
+
+
+class AlertError(Exception):
+    """A refusal of the alert settings with a fixed code (never a path, value or secret)."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _require(condition: bool, code: str) -> None:
+    if not condition:
+        raise AlertError(code)
+
+
+# --------------------------------------------------------------------------------------------
+# Settings (the sibling file of the sync config)
+# --------------------------------------------------------------------------------------------
+
+def settings_path(sync_config: str | Path) -> Path:
+    return Path(sync_config).with_name(SETTINGS_NAME)
+
+
+def parse_settings(value: Any) -> dict[str, Any]:
+    """Structural check only: no file, network or process is touched."""
+
+    _require(isinstance(value, dict) and set(value) == {"schema", "output_dir", "send"}, "settings_keys_invalid")
+    _require(value["schema"] == SETTINGS_SCHEMA, "settings_schema_invalid")
+    out = value["output_dir"]
+    _require(isinstance(out, str) and out == out.strip() and out != "" and ".." not in Path(out).parts
+             and Path(out).is_absolute(), "settings_output_dir_invalid")
+    send = value["send"]
+    _require(isinstance(send, dict) and set(send) == {"enabled", "webhook_url", "auth_header_name", "secret_credential_target",
+                                                       "timeout_seconds"}, "settings_send_keys_invalid")
+    _require(isinstance(send["enabled"], bool), "settings_send_enabled_invalid")
+    _require(isinstance(send["webhook_url"], str) and URL_RE.fullmatch(send["webhook_url"]) is not None, "settings_send_url_invalid")
+    _require(not send["enabled"] or "REPLACE_WITH_" not in send["webhook_url"], "settings_send_url_placeholder")
+    _require(isinstance(send["auth_header_name"], str) and HEADER_RE.fullmatch(send["auth_header_name"]) is not None,
+             "settings_send_header_invalid")
+    _require(isinstance(send["secret_credential_target"], str)
+             and CREDENTIAL_TARGET_RE.fullmatch(send["secret_credential_target"]) is not None, "settings_send_target_invalid")
+    timeout = send["timeout_seconds"]
+    _require(isinstance(timeout, int) and not isinstance(timeout, bool) and 5 <= timeout <= SEND_TIMEOUT_MAX,
+             "settings_send_timeout_invalid")
+    return {"output_dir": out, "send": dict(send)}
+
+
+def load_settings(sync_config: str | Path) -> dict[str, Any]:
+    path = settings_path(sync_config)
+    if not path.is_file():
+        raise AlertError("settings_missing")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise AlertError("settings_unreadable") from None
+    return parse_settings(raw)
+
+
+def sync_state_root(sync_config: str | Path) -> Path | None:
+    """The sync config's ``state_root`` (read only), or None when it cannot be read."""
+
+    try:
+        root = json.loads(Path(sync_config).read_bytes().decode("utf-8"))["state_root"]
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None
+    if not isinstance(root, str) or root == "":
+        return None
+    try:
+        return Path(root).resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def check_output_dir(settings: Mapping[str, Any], sync_config: str | Path) -> Path:
+    """The state folder must exist and must not be inside the sync's private state root."""
+
+    out = Path(settings["output_dir"])
+    _require(out.is_dir(), "output_dir_invalid")
+    resolved = out.resolve()
+    root = sync_state_root(sync_config)
+    _require(root is None or not (resolved == root or root in resolved.parents), "output_dir_invalid")
+    return resolved
+
+
+# --------------------------------------------------------------------------------------------
+# The sync child and the judgement
+# --------------------------------------------------------------------------------------------
+
+def run_child(argv: list[str], timeout: int) -> tuple[int | None, str, str]:
+    """One child, no shell. Returns (exit code or None when stopped at the timeout, stdout, stderr).
+    On a timeout the child is stopped (TerminateProcess on Windows, as the task limit did)."""
+
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, shell=False, check=False)
+    except subprocess.TimeoutExpired as exc:
+        return None, _text(exc.stdout), _text(exc.stderr)
+    return done.returncode, done.stdout or "", done.stderr or ""
+
+
+def _text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value or ""
+
+
+def last_json(text: str) -> Any:
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                return None
+    return None
+
+
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= COUNT_MAX else 0
+
+
+def judge_run(exit_code: int | None, answer: Any) -> dict[str, Any]:
+    """The problems a run shows by itself: {code: detail}. Empty for a clean run, and for a run
+    whose only alerts are staff matters."""
+
+    if exit_code is None:
+        return {"sync_timed_out": None}
+    if exit_code == 2:
+        refusal = answer.get("code") if isinstance(answer, dict) and answer.get("status") == "refused" else None
+        return {"sync_refused": refusal if isinstance(refusal, str) and CODE_RE.fullmatch(refusal) else UNREADABLE_REFUSAL}
+    if exit_code not in (0, 3):
+        return {"sync_crashed": exit_code if EXIT_CODE_MIN <= exit_code <= EXIT_CODE_MAX else -1}
+    if not isinstance(answer, dict) or answer.get("status") not in COMPLETED:
+        return {"sync_no_answer": None}
+    found: dict[str, Any] = {}
+    alerts = [a for a in answer.get("alerts", []) if isinstance(a, str)] if isinstance(answer.get("alerts"), list) else []
+    if any(a.startswith(LOGIN_ALERT_PREFIXES) for a in alerts):
+        found["login_refused"] = None
+    for code in ("possible_duplicate_member", "member_type_unknown"):
+        if code in alerts:
+            found[code] = None
+    counts = answer.get("counts") if isinstance(answer.get("counts"), dict) else {}
+    created, uncertain = _count(counts.get(SHOPIFY_CREATED)), _count(counts.get(SHOPIFY_UNCERTAIN))
+    if uncertain > 0 or (created > 0 and answer.get("shopify_create_enabled") is not True):
+        found["shopify_write"] = None
+    return found
+
+
+def judge_digest(digest: Any) -> dict[str, Any]:
+    """The digest of the last hour, read after a completed run: {code: count}."""
+
+    if not isinstance(digest, dict) or digest.get("status") != "ok":
+        return {"digest_failed": None}
+    found: dict[str, Any] = {}
+    runs = digest.get("runs") if isinstance(digest.get("runs"), dict) else {}
+    open_ = digest.get("open") if isinstance(digest.get("open"), dict) else {}
+    if _count(runs.get("unfinished")) > 0:
+        found["runs_unfinished"] = _count(runs.get("unfinished"))
+    if _count(open_.get("uncertain_writes")) > 0:
+        found["uncertain_writes"] = _count(open_.get("uncertain_writes"))
+    return found
+
+
+def dedupe_key(code: str, detail: Any) -> str:
+    """Once per day per key: a refusal counts per refusal code."""
+
+    return "sync_refused:" + detail if code == "sync_refused" else code
+
+
+# --------------------------------------------------------------------------------------------
+# The event
+# --------------------------------------------------------------------------------------------
+
+def build_event(problems: Mapping[str, Any], now: datetime) -> dict[str, Any]:
+    local = now.astimezone(SGT)
+    codes = [code for code in ALERT_CODES if code in problems]
+    event = {
+        "schema": EVENT_SCHEMA, "event": EVENT_NAME,
+        "run_day_local": local.strftime("%Y-%m-%d"), "run_time_local": local.strftime("%H:%M"),
+        "codes": codes,
+        "refusal_code": problems.get("sync_refused"),
+        "exit_code": problems.get("sync_crashed"),
+        "runs_unfinished": problems.get("runs_unfinished"),
+        "uncertain_writes": problems.get("uncertain_writes"),
+    }
+    check_event(event)
+    return event
+
+
+def check_event(event: Mapping[str, Any]) -> None:
+    """The same closed contract the n8n workflow checks, before anything is sent."""
+
+    _require(list(event) == list(EVENT_KEYS), "event_keys_invalid")
+    _require(event["schema"] == EVENT_SCHEMA and event["event"] == EVENT_NAME, "event_schema_invalid")
+    _require(isinstance(event["run_day_local"], str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", event["run_day_local"]) is not None,
+             "event_day_invalid")
+    _require(isinstance(event["run_time_local"], str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", event["run_time_local"]) is not None,
+             "event_time_invalid")
+    codes = event["codes"]
+    _require(isinstance(codes, list) and 1 <= len(codes) and codes == [c for c in ALERT_CODES if c in codes], "event_codes_invalid")
+    refusal = event["refusal_code"]
+    _require((refusal is not None) == ("sync_refused" in codes), "event_refusal_invalid")
+    _require(refusal is None or (isinstance(refusal, str) and CODE_RE.fullmatch(refusal) is not None), "event_refusal_invalid")
+    exit_code = event["exit_code"]
+    _require((exit_code is not None) == ("sync_crashed" in codes), "event_exit_code_invalid")
+    _require(exit_code is None or (isinstance(exit_code, int) and not isinstance(exit_code, bool)
+                                   and EXIT_CODE_MIN <= exit_code <= EXIT_CODE_MAX), "event_exit_code_invalid")
+    for key in ("runs_unfinished", "uncertain_writes"):
+        number = event[key]
+        _require((number is not None) == (key in codes), "event_%s_invalid" % key)
+        _require(number is None or (isinstance(number, int) and not isinstance(number, bool) and 1 <= number <= COUNT_MAX),
+                 "event_%s_invalid" % key)
+
+
+# --------------------------------------------------------------------------------------------
+# Once per day (the state file in the output folder)
+# --------------------------------------------------------------------------------------------
+
+def read_sent(out_dir: Path, day: str) -> list[str]:
+    try:
+        state = json.loads((out_dir / STATE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(state, dict) or state.get("schema") != STATE_SCHEMA or state.get("day") != day:
+        return []
+    sent = state.get("sent")
+    return [key for key in sent if isinstance(key, str)] if isinstance(sent, list) else []
+
+
+def write_state(out_dir: Path, day: str, sent: list[str], last: Mapping[str, Any]) -> None:
+    """Temp file then replace, inside the output folder only (a local VM folder)."""
+
+    target = out_dir / STATE_NAME
+    temp = target.with_name(target.name + ".tmp")
+    state = {"schema": STATE_SCHEMA, "day": day, "sent": sorted(set(sent)), "last": dict(last)}
+    try:
+        temp.unlink(missing_ok=True)
+        with open(temp, "x", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2, sort_keys=True)
+        os.replace(temp, target)
+    except OSError:
+        raise AlertError("state_write_failed") from None
+
+
+# --------------------------------------------------------------------------------------------
+# The run
+# --------------------------------------------------------------------------------------------
+
+def alert_after_run(problems: Mapping[str, Any], sync_config: str, *, now: datetime,
+                    cred_reader: Callable[[str], str] | None = None,
+                    poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None) -> tuple[str, int | None]:
+    """(alert status, HTTP status). Never raises."""
+
+    try:
+        if not problems:
+            return "none", None
+        try:
+            settings = load_settings(sync_config)
+        except AlertError as exc:
+            return ("settings_missing" if exc.code == "settings_missing" else "settings_refused"), None
+        try:
+            out_dir = check_output_dir(settings, sync_config)
+        except AlertError:
+            return "output_dir_invalid", None
+        day = now.astimezone(SGT).strftime("%Y-%m-%d")
+        sent = read_sent(out_dir, day)
+        new = {code: detail for code, detail in problems.items() if dedupe_key(code, detail) not in sent}
+        if not new:
+            return "already_sent_today", None
+        send = settings["send"]
+        if not send["enabled"]:
+            return "disabled", None
+        event = build_event(new, now)
+        if cred_reader is None or poster is None:
+            import xb_member_sync_daily_summary as summary  # the summary's reviewed POST and secret reader
+
+            cred_reader = cred_reader or summary.read_credential_secret
+            poster = poster or summary.post_event
+        try:
+            secret = cred_reader(send["secret_credential_target"])
+        except Exception:  # noqa: BLE001 - any credential failure is the same closed outcome
+            return "secret_unavailable", None
+        body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT, send["auth_header_name"]: secret}
+        try:
+            status = poster(send["webhook_url"], headers, body, send["timeout_seconds"])
+        except Exception:  # noqa: BLE001 - network, TLS or timeout: no answer from n8n
+            status = None
+        finally:
+            secret = ""
+            headers.clear()
+        http_status = status if isinstance(status, int) and not isinstance(status, bool) else None
+        result = "sent" if http_status == 200 else "send_failed"
+        keys = [dedupe_key(code, detail) for code, detail in new.items()]
+        last = {"at": now.astimezone(SGT).strftime("%Y-%m-%dT%H:%M"), "status": result, "http_status": http_status, "codes": event["codes"]}
+        try:
+            write_state(out_dir, day, sent + keys if result == "sent" else sent, last)
+        except AlertError:
+            return "state_write_failed", http_status
+        return result, http_status
+    except Exception:  # noqa: BLE001 - an alert bug must never change the sync's result
+        return "internal_error", None
+
+
+def run(sync_config: str, direction: str, *, now: Callable[[], datetime] | None = None,
+        runner: Callable[[list[str], int], tuple[int | None, str, str]] | None = None,
+        cred_reader: Callable[[str], str] | None = None,
+        poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None,
+        stdout: Any = None, stderr: Any = None) -> int:
+    runner = runner or run_child
+    now = now or (lambda: datetime.now(timezone.utc))
+    stdout = stdout or sys.stdout
+    stderr = stderr or sys.stderr
+    argv = [sys.executable, str(SYNC_SCRIPT), "run", "--config", sync_config, "--direction", direction]
+    try:
+        exit_code, out, err = runner(argv, RUN_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        exit_code, out, err = -1, "", ""  # the child could not start: reported as a crash
+    stdout.write(out)
+    stderr.write(err)
+    problems = dict(judge_run(exit_code, last_json(out)))
+    completed = exit_code in (0, 3) and "sync_no_answer" not in problems
+    if completed:
+        try:
+            digest_code, digest_out, _ = runner([sys.executable, str(SYNC_SCRIPT), "digest", "--config", sync_config,
+                                                 "--hours", str(DIGEST_HOURS)], DIGEST_TIMEOUT_SECONDS)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            digest_code, digest_out = None, ""
+        problems.update(judge_digest(last_json(digest_out) if digest_code == 0 else None))
+    status, http_status = alert_after_run(problems, sync_config, now=now(), cred_reader=cred_reader, poster=poster)
+    line = {"member_sync_error_alert": status, "http_status": http_status, "codes": [c for c in ALERT_CODES if c in problems]}
+    stderr.write(json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n")
+    return EXIT_STOPPED if exit_code is None else exit_code
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="#155 member sync run with an errors-only alert")
+    parser.add_argument("command", choices=("run", "check-settings"))
+    parser.add_argument("--config", required=True, help="the live sync config (the alert settings sit next to it)")
+    parser.add_argument("--direction", default="both", choices=DIRECTIONS)
+    args = parser.parse_args(argv)
+    if args.command == "check-settings":
+        try:
+            settings = load_settings(args.config)
+            check_output_dir(settings, args.config)
+        except AlertError as exc:
+            sys.stdout.write(json.dumps({"status": "refused", "code": exc.code}, sort_keys=True) + "\n")
+            return 2
+        sys.stdout.write(json.dumps({"status": "ok", "send_enabled": settings["send"]["enabled"]}, sort_keys=True) + "\n")
+        return 0
+    return run(args.config, args.direction)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
