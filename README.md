@@ -168,7 +168,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 - [#269](https://github.com/x-boundaries/automation/issues/269) gear kits Part B: the trip discount code (waiting on partner input).
 - [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
 - [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
-- Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); next are the dashboard that reads the margin feed (its per-item, per-day file with cost for the top-sellers view is built on `main` but not yet on the AC2 server's pinned clone, so the live job does not deliver it yet) and switching on the error email (`AC2-SALES`).
+- Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); next are the finance dashboard's Top sellers tab with Ask Claude (built, logic in `dashboards/sales_margin_desk/top_sellers.js`; publishing the page needs the owner's OK, and its per-item, per-day file with cost is built on `main` but not yet on the AC2 server's pinned clone, so the live job does not deliver it yet) and switching on the error email (`AC2-SALES`). See the [sales margin runbook](docs/autocount2-automation/sales_margin_runbook.md#finance-dashboard-top-sellers-tab).
 - Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
 
 ## Retired
