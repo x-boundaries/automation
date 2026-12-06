@@ -379,8 +379,9 @@ function xbRenderLines(opts) {
       parts.push('<div style="padding-top:' + XB_S.block + '">' + xbSmallHeading(s.text) + '</div>');
       if (s.rest) parts.push('<div style="padding-bottom:' + XB_S.block + '">' + xbEsc(s.rest) + '</div>');
     } else {
+      // A paragraph, or a "--" line in the body (only the last "--" starts the footer): shown as written.
       flush();
-      parts.push('<div style="padding-bottom:' + XB_S.block + '">' + xbEsc(s.text) + '</div>');
+      parts.push('<div style="padding-bottom:' + XB_S.block + '">' + xbEsc(s.shape === 'footer' ? line.trim() : s.text) + '</div>');
     }
   }
   section();

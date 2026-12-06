@@ -324,6 +324,24 @@ class EmailRenderTests(unittest.TestCase):
         self.assertIn('">No colon here</div>', bad_split["html"])
         self.assertNotIn("padding-top:2px", bad_split["html"])
 
+    def test_status_rows_head_split_and_body_dashes_stay_text(self):
+        # G2 S1 Lows 2 and 3: the health sub-line and status-row text are escaped like every other line, and a
+        # body line that is exactly "--" (only the last "--" starts the footer) shows as "--", never "undefined".
+        benign = ["Check x: 3 jobs", "", "FAIL x", "WARN: x", "--", "after", "", "--", "Footer"]
+        hostile = ["Check " + HOSTILE[0] + ": 3 jobs", "", "FAIL " + HOSTILE[1], "WARN: " + HOSTILE[6], "--", "after",
+                   "", "--", "Footer"]
+        opts = {"title": "t", "badge": "ERROR", "tone": "error", "meta": "M", "banner": "", "headSplit": True}
+        base, bad = self.call(("xbRenderLines", {**opts, "lines": benign}), ("xbRenderLines", {**opts, "lines": hostile}))
+        self.assertEqual(parse(bad["html"]).tags, parse(base["html"]).tags)
+        seen = "".join(parse(bad["html"]).text)
+        for text in ("Check " + HOSTILE[0], HOSTILE[1], HOSTILE[6]):
+            self.assertIn(text, seen)
+        self.assertNotIn("undefined", base["html"])
+        self.assertIn('">--</div>', base["html"])
+        self.assertLess(base["html"].index('">--</div>'), base["html"].index(">after</div>"))
+        self.assertIn(">Footer</div>", base["html"])
+        self.assertNotIn(">Footer</div>", base["html"].split("border-top")[0])
+
     def test_sgt_stamp(self):
         outs = self.call(("xbSgtStamp", 1796541000000), ("xbSgtStamp", 1798761599000))
         self.assertEqual(outs, ["6 Dec 2026 15:10 SGT", "1 Jan 2027 07:59 SGT"])
@@ -505,6 +523,24 @@ class EmailRenderTests(unittest.TestCase):
         msg = decode_raw(results[4]["out"])
         self.assertEqual(msg["Subject"], "Café report \U0001F600")
         self.assertEqual(decode_raw(results[3]["out"])["Cc"], "a@example.com, b@example.com")
+        # The non-ASCII subject goes out as one RFC 2047 encoded word, never as raw UTF-8 (G2 S1 Low 3).
+        head = base64.urlsafe_b64decode(results[4]["out"] + "=" * (-len(results[4]["out"]) % 4)).split(b"\r\n\r\n")[0]
+        encoded = "=?UTF-8?B?" + base64.b64encode("Café report \U0001F600".encode("utf-8")).decode() + "?="
+        self.assertIn(b"\r\nSubject: " + encoded.encode() + b"\r\n", head)
+        self.assertTrue(head.isascii())
+        # A space inside an address is refused (only ", " between addresses is allowed).
+        (spaced,) = self.call(("xbBuildMime", self.mime(to="a b@example.com")), expect_ok=False)
+        self.assertEqual(spaced, {"ok": False, "error": "bad address To"})
+
+    def test_raw_uses_the_base64url_alphabet_only(self):
+        # The message itself is ASCII (its parts are base64), so "+" and "/" in standard base64 come only from a
+        # ">" or "?" at every third byte: three of each in a row in the subject make sure both appear.
+        (raw,) = self.call(("xbBuildMime", self.mime(subject="Check ???>>> now")))
+        self.assertRegex(raw, r"^[A-Za-z0-9_-]+$")
+        standard = base64.b64encode(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))).decode()
+        self.assertIn("+", standard)
+        self.assertIn("/", standard)
+        self.assertEqual(standard.rstrip("=").replace("+", "-").replace("/", "_"), raw)
 
     def test_utf8_and_base64_match_python(self):
         samples = ["", "a", "ab", "abc", "Café", "€ 12", "\U0001F600 grin", "x" * 1000, "\ud800 lone"]
