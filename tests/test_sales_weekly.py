@@ -1031,6 +1031,17 @@ class ReconTests(unittest.TestCase):
         self.assertTrue(r["unexplained_ok"])  # 10.00 is within max(10, 0.5%)
         self.assertTrue(r["orders"]["ok"])
 
+    def test_paid_then_cancelled_and_refunded_order_still_counts(self):
+        # UAT 6 Dec (real week): a paid order cancelled with a full refund in the same week was dropped as
+        # "cancelled" while its refund was still subtracted, leaving its whole value unexplained.
+        lines = [self.line("2026-11-23", "IV", "IV-1", "#9010", "ZP001", "product", "100.00"),
+                 self.line("2026-11-24", "CN", "CN-1", "#9010", "ZP001", "product", "-100.00", qty=-1)]
+        orders = [self.order("#9010", "2026-11-23", "109.00", refunds=[("2026-11-24", "109.00")], cancelled=True)]
+        r = self.run_recon(lines, orders)
+        self.assertEqual((r["difference"], r["unexplained"]), (Decimal("0"), Decimal("0")))
+        self.assertTrue(r["orders"]["ok"])
+        self.assertEqual(r["verdict"], "PASS")
+
     def test_missing_invoice_flags(self):
         r = self.run_recon([], [self.order("#9008", "2026-11-27", "500.00")])
         self.assertEqual(r["orders"]["missing_in_autocount"], ["#9008"])

@@ -1673,7 +1673,10 @@ def reconcile(lines, orders, week_end, adjustment_codes, script=None):
         else:
             core[l.mp_order_id] += l.subtotal
     ac_invoiced = {o for o in core if o and core[o] > 0}
-    sh_week = {n: o for n, o in orders.items() if not o["cancelled"] and start <= o["created"] <= week_end}
+    # A cancelled order counts only if it was paid (has a refund): the refund then nets it out, as on the
+    # AutoCount side (invoice + credit note). A cancelled order with no refund was never a sale.
+    sh_week = {n: o for n, o in orders.items() if start <= o["created"] <= week_end
+               and (not o["cancelled"] or any(amount != 0 for _, amount in o["refunds"]))}
     sh_order = {n: _ex(o["subtotal"] + o["shipping"], o["tax"]) for n, o in sh_week.items()}
     sh_ref = {}
     for n, o in orders.items():
