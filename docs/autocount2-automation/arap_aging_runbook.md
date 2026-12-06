@@ -545,7 +545,8 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
   selected suppliers with no invoice keyed, and the notes. Both come from one set of figures
   (`summary_facts`), so totals, counts and changes always match. Lists are cut to the sender's report
   limits (25 rows a section) with "+K more" rows. The n8n workflow checks it with the sender's own
-  closed report check and still accepts the older `v1` event (no `report`) until the VM runs this code.
+  closed report check and still accepts the older `v1` event (no `report`). Remove that `v1` path
+  only once the VM has sent a `v2` summary and the rollback window to pre-v2 exporter code is closed (owner: the automation programme Controller; tracked as a follow-up in the automation programme issue).
 - **Privacy:** unlike the error alert, this email carries customer and supplier codes, names and
   amounts. The n8n workflows save no executions and the accounts notice log holds keys and codes
   only. Names are folded to plain ASCII and an alert system's name inside a party name is
@@ -682,7 +683,8 @@ Notice Email`. The step prompts with their exact OK words are private (mailbox).
 
 L1 runs before L2: the updated webhook accepts both the older `v1` event and `v2` (with `report`), and
 the VM sends `v2` only after L2 moves it to code with the report. Re-pointing the VM back to older
-code is safe at any time (it sends `v1`).
+code (it sends `v1`) is safe while the webhook still accepts `v1`, so the `v1` path stays until the
+rollback window is closed.
 
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
