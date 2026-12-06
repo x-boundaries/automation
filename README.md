@@ -170,6 +170,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 - [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
 - [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
 - Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); next are the finance dashboard's Top sellers tab with Ask Claude (built, logic in `dashboards/sales_margin_desk/top_sellers.js`; publishing the page needs the owner's OK, and its per-item, per-day file with cost is built on `main` but not yet on the AC2 server's pinned clone, so the live job does not deliver it yet) and switching on the error email (`AC2-SALES`). See the [sales margin runbook](docs/autocount2-automation/sales_margin_runbook.md#finance-dashboard-top-sellers-tab).
+- Consignment invoices: when a consignor replies to our monthly sales report email with an invoice PDF, an n8n workflow checks the invoice against the report (quantity and unit cost per item, totals, GST, dates), files the PDF and a check note in the supplier's Drive folder and tells accounts (MATCH, MISMATCH or CANNOT_CHECK). Built and tested offline, not imported; it never changes AutoCount or email ([runbook](docs/consignment_invoice_check.md)).
 - Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
 
 ## Retired
@@ -271,6 +272,7 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `scripts/xb_daily_health.py` (installer `scripts/install_daily_health_task.ps1`, workflow `n8n-workflows/xb_daily_health.workflow.json`): the read-only daily health check (#325, **live**, 07:30 SGT on the server PC). It also WARNs on the AR/AP export's tracker, weekly summary and AP due reminder failures once step HA1 is done (AR/AP accounts notices, slice H). See [daily health check](docs/daily_health_check.md).
 - `n8n-workflows/xb_kit_retagger.workflow.json`: the daily Shopify kit re-tagger (#269 Part A, **live**, 03:00 SGT in n8n on the server PC). See [kit re-tagger runbook](docs/xb_kit_retagger.md).
 - `n8n-workflows/xt_trip_discount_codes.workflow.json`: the daily XT trip discount codes (#355, **live** since 1 Dec 2026, daily 10:00 SGT). See [XT trip discount codes runbook](docs/xt_trip_discount_codes.md).
+- `n8n-workflows/consignment_invoice_check.workflow.json`: the consignment invoice check (**built, off**: not imported). Errors go through `XB Ops Alert Email` (system `CONSIGN-INV`); results go to accounts through `XB Accounts Notice Email`. See [consignment invoice check runbook](docs/consignment_invoice_check.md).
 - `apps-script/xt_intake_sheet/Code.js`: the XT intake sheet's own bound script that fills `Row no.` and stamps each traveller's participant no. once (**live** since 1 Dec 2026; the version here adds a lock so two quick edits cannot stamp a row twice, applied by its README steps with an owner OK). See [its README](apps-script/xt_intake_sheet/README.md).
 - `n8n-workflows/ops_alert_email.workflow.json`: the shared alert email sub-workflow `XB Ops Alert Email` (#288, **live**) that every job above sends its errors through. See [n8n-workflows/README.md](n8n-workflows/README.md) and [alert log table](docs/ops_alert_email_log.md).
 - `n8n-workflows/accounts_notice_email.workflow.json`: the shared accounts notice email sub-workflow `XB Accounts Notice Email` (AR/AP accounts notices, **built, off**: not imported; test mode sends only to the operations inbox). The only route that emails staff about accounts (overdue customers, supplier payments due, invoice checks). See [accounts notice email runbook](docs/accounts_notice_email.md).
@@ -343,6 +345,7 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [Shopify kit re-tagger runbook](docs/xb_kit_retagger.md) (#269)
 - [XT trip discount codes runbook](docs/xt_trip_discount_codes.md) (#355)
 - [Daily health check](docs/daily_health_check.md) (#325)
+- [Consignment invoice check runbook](docs/consignment_invoice_check.md) (not live yet)
 - [Ops alert email log table](docs/ops_alert_email_log.md) (#288)
 - [Accounts notice email](docs/accounts_notice_email.md) (AR/AP accounts notices)
 - [n8n workflow exports](n8n-workflows/README.md)
