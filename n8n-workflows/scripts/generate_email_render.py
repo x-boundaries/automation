@@ -25,6 +25,9 @@ TARGETS = {
         "Validate Notice Request": ["report-check"],
         "Render Email": ["render"],
     },
+    "ops_alert_email.workflow.json": {
+        "Render Email": ["render"],
+    },
 }
 BLOCK_RE = re.compile(
     r'^// ==== BEGIN xb_email_render\.js block "(?P<name>[a-z-]+)".*?^// ==== END xb_email_render\.js block "(?P=name)" ====$',
