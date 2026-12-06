@@ -25,7 +25,7 @@ Every check must pass, or no report is built for anyone that week ("held"):
 4. The feed's and every CSV's SHA-256 equal the manifest; each month the nightly job read has the manifest's row count and SubTotal sum, fees included (`tie_out`, channel `files`). This catches a half-synced Drive copy.
 5. Every marketplace line names Shopee or Lazada, so Shopee + Lazada = the feed's marketplace (`tie_out`, `marketplace`).
 6. For each of `mg_pos`, `jbm_pos`, `shopify`, `marketplace`, every week and month in the feed: the CSV's net sales (to the cent), documents and return documents equal the feed (`tie_out`, that channel).
-7. Every built report passes the tier 2 renderer check (`report_invalid`, channel `report`; a bug, so the run also exits 1).
+7. Every built report passes the tier 2 renderer check (`report_invalid`, channel `report`; a bug, so the run also exits 1). The task has no Node, so it runs a Python copy of the shared renderer's `xbReportProblem` (`n8n-workflows/shared/xb_email_render.js`); a test runs the real renderer over the same reports so the two cannot drift.
 
 A held week posts **one** held event, and only from the final attempt (12:00 on the Monday after the week, or any later run), once per hold code per week. Earlier Monday runs just wait for late data. An unreadable state file is held as `unreadable` / `state` and is never overwritten.
 
@@ -87,7 +87,7 @@ python scripts/sales_weekly.py recon --sales-folder <copy of the sales folder> -
 
 - **Orders file** (`xb.shopify_orders_week.v1`): `{"schema", "week_end", "orders": [...]}`; each order exactly `name`, `created_at_sgt`, `subtotal` (after discounts, GST-inclusive), `total_tax`, `shipping`, optional `cancelled`, `edited`, `refunds` (`[{created_at_sgt, amount}]`). Unknown keys are refused at every level, so no customer field can come in. Pull it read-only through the Shopify connector into a private scratch folder.
 - **Apps Script file** (optional, `xb.shopify_apps_script_week.v1`): any of `orders`, `gross_sales`, `discounts`, `refunds`, `net_sales`, `shipping`, `net_receipts`.
-- **Output:** a Markdown report (refused inside the repository clone) with AutoCount net receipts against Shopify's own orders, every difference in one bucket (R1 double count, R2 refund timing, R3 edited order, R5 zero-rated, R8 rounding, U unexplained), the order-set check and, with the Apps Script file, the week-level comparison with the R4 shipping-GST basis and the remainder. Verdict FLAG when an order is missing either way, when the unexplained amount is over max(SGD 10, 0.5%), or when the Apps Script remainder is over max(SGD 25, 1%). The console prints only the verdict flags.
+- **Output:** a Markdown report (refused inside the repository clone) with AutoCount net receipts against Shopify's own orders, every difference in one bucket (R1 double count, R2 refund timing, R3 edited order, R5 zero-rated, R6 cancelled before invoicing (the order and its refund both land there; never listed as missing), R8 rounding, U unexplained), the order-set check and, with the Apps Script file, the week-level comparison with the R4 shipping-GST basis and the remainder. Verdict FLAG when an order is missing either way, when the unexplained amount is over max(SGD 10, 0.5%), or when the Apps Script remainder is over max(SGD 25, 1%). The console prints only the verdict flags.
 - Not covered: the Aug-to-date cumulative check (needs every order since Aug; run week by week instead).
 
 ## Settings
@@ -96,11 +96,11 @@ Copy `config/sales_weekly.example.json` to a file **outside the clone** and fill
 
 | Key | Rule |
 |---|---|
-| `finance_folder`, `sales_folder`, `record_dir` | Full local paths (no network share, no `..`) |
+| `finance_folder`, `sales_folder`, `record_dir` | Full local paths (no network share, no `..`); `record_dir` is refused inside the repository clone (the record holds the full reports) |
 | `max_data_age_hours` | 6-72 (30) |
 | `final_attempt_hour` | 9-23 (12): from this hour on the Monday after the week, a held week is alerted |
 | `shopify_adjustment_item_codes` | 1-10 item codes of the Shopify invoice adjustment line (the real code only in the local file) |
-| `send` | `enabled`; `webhook_url` must be `http://127.0.0.1:<port>/webhook/<path>` (or `localhost`); `auth_header_name`; `secret_credential_target` (a generic Windows credential, read with CredRead, never printed); `timeout_seconds` 5-30 |
+| `send` | `enabled` (false in the example; switched on at step W3); `webhook_url` must be `http://127.0.0.1:<port>/webhook/<path>` (or `localhost`); `auth_header_name`; `secret_credential_target` (a generic Windows credential, read with CredRead, never printed); `timeout_seconds` 5-30 |
 
 ## Commands and exit codes
 

@@ -158,6 +158,8 @@ def parse_settings(raw):
     _require(set(raw) - {"_comment"} == SETTINGS_KEYS, "settings_keys")
     _require(raw["schema"] == SETTINGS_SCHEMA, "settings_schema")
     s = {key: _folder(raw[key], "settings_%s_invalid" % key) for key in ("finance_folder", "sales_folder", "record_dir")}
+    # The record holds the full reports (business figures): never inside the (public) repository clone.
+    _require(not _inside_repo(s["record_dir"]), "settings_record_dir_inside_repo")
     _require(_int_in(raw["max_data_age_hours"], 6, 72), "settings_max_data_age_hours_invalid")
     _require(_int_in(raw["final_attempt_hour"], 9, 23), "settings_final_attempt_hour_invalid")
     s["max_data_age_hours"] = raw["max_data_age_hours"]
@@ -844,6 +846,8 @@ def shopify_refund_rows(ctx):
             cn_any[l.mp_order_id] += l.subtotal
 
     def double(order):
+        if not order:  # lines without an order name never pair up with each other
+            return False
         return (adj_any[order] != 0 and cn_any[order] != 0
                 and abs(abs(adj_any[order]) - abs(cn_any[order])) <= Decimal("0.05"))
 
@@ -1078,7 +1082,7 @@ def build_all(ctx):
         "Net sales are ex-GST, after discounts, vouchers and returns; fees and shipping are not sales. "
         "Each channel has its own weekly email with the detail.",
         "Stores = MG and JBM tills. Online = Shopify and Shopee + Lazada. All also includes Other / wholesale.",
-        restated or "Data: AutoCount %s." % ctx.read_at(),
+        " ".join(x for x in ("Data: AutoCount %s." % ctx.read_at(), restated) if x),
         "Year-on-year starts Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin in these emails.",
     ]
     report = {
@@ -1574,6 +1578,7 @@ BUCKETS = {
     "R2": "Refund or credit-note timing (refund and credit note in different weeks)",
     "R3": "Order edited after creation (invoice holds the edited order)",
     "R5": "Zero-rated order (Shopify tax 0)",
+    "R6": "Cancelled before invoicing (never in AutoCount)",
     "R8": "Rounding (cents)",
     "U": "Unexplained",
 }
@@ -1673,6 +1678,8 @@ def reconcile(lines, orders, week_end, adjustment_codes, script=None):
         else:
             core[l.mp_order_id] += l.subtotal
     ac_invoiced = {o for o in core if o and core[o] > 0}
+    # R6: cancelled in Shopify and never invoiced in any month read. Its sale and its refund both land in R6.
+    r6 = {n for n, o in orders.items() if o["cancelled"] and n not in invoiced_any}
     # A cancelled order counts only if it was paid (has a refund): the refund then nets it out, as on the
     # AutoCount side (invoice + credit note). A cancelled order with no refund was never a sale.
     sh_week = {n: o for n, o in orders.items() if start <= o["created"] <= week_end
@@ -1705,6 +1712,8 @@ def reconcile(lines, orders, week_end, adjustment_codes, script=None):
                 add(order, "invoice", "R3", diff)
             else:
                 add(order, "invoice", "U", diff, "invoice differs from the Shopify order")
+        elif order in sh_week and order in r6:
+            add(order, "invoice", "R6", diff, "cancelled in Shopify before invoicing")
         elif order in sh_week:
             note = "invoiced in another week" if order in invoiced_any else "no AutoCount invoice yet"
             add(order, "invoice", "U", diff, note)
@@ -1722,6 +1731,8 @@ def reconcile(lines, orders, week_end, adjustment_codes, script=None):
         if order in cn_week and order in sh_ref:
             add(order, "refund", "R8" if abs(diff) <= TOL and diff else ("match" if not diff else "U"), diff,
                 "" if abs(diff) <= TOL else "credit note differs from the Shopify refund")
+        elif order in sh_ref and order in r6:
+            add(order, "refund", "R6", diff, "refund of an order cancelled before invoicing")
         elif order in sh_ref:
             later = sorted(d for d in cn_dates[order] if d > week_end)
             add(order, "refund", "R2", diff, "credit note on %s" % later[0].isoformat() if later else "no credit note yet")
@@ -1738,12 +1749,13 @@ def reconcile(lines, orders, week_end, adjustment_codes, script=None):
             buckets[c["bucket"]] += c["amount"]
     unexplained = buckets.get("U", ZERO)
     limit = max(Decimal("10"), cents(abs(sh_total) * Decimal("0.005")))
-    missing = sorted(set(sh_week) - ac_invoiced)
+    missing = sorted(set(sh_week) - ac_invoiced - r6)
     extra = sorted(ac_invoiced - set(sh_week))
     result = {
         "week_end": week_end.isoformat(),
         "autocount_net_receipts": ac_total, "shopify_net_receipts": sh_total, "difference": ac_total - sh_total,
         "orders": {"autocount": len(ac_invoiced), "shopify": len(sh_week), "missing_in_autocount": missing,
+                   "cancelled_before_invoicing": sorted(set(sh_week) & r6),
                    "not_in_shopify_week": extra, "ok": not missing and not extra},
         "buckets": dict(buckets), "components": components, "unexplained": unexplained,
         "unexplained_limit": limit, "unexplained_ok": abs(unexplained) <= limit,
@@ -1778,9 +1790,11 @@ def recon_markdown(r):
            "| Shopify net receipts (orders created in the week + shipping - refunds in the week) | %s |" % money(r["shopify_net_receipts"]),
            "| Difference (AutoCount - Shopify) | %s |" % money(r["difference"]),
            "| Unexplained (limit %s) | %s |" % (money(r["unexplained_limit"]), money(r["unexplained"])), "",
-           "Orders: AutoCount %d, Shopify %d. Missing in AutoCount: %s. Not in the Shopify week: %s." % (
+           "Orders: AutoCount %d, Shopify %d. Missing in AutoCount: %s. Not in the Shopify week: %s. "
+           "Cancelled before invoicing (R6): %s." % (
                r["orders"]["autocount"], r["orders"]["shopify"], ", ".join(r["orders"]["missing_in_autocount"]) or "none",
-               ", ".join(r["orders"]["not_in_shopify_week"]) or "none"), "",
+               ", ".join(r["orders"]["not_in_shopify_week"]) or "none",
+               ", ".join(r["orders"]["cancelled_before_invoicing"]) or "none"), "",
            "## Buckets", "", "| Code | What | SGD |", "|---|---|---|"]
     for code in sorted(r["buckets"]):
         out.append("| %s | %s | %s |" % (code, BUCKETS[code], money(r["buckets"][code])))

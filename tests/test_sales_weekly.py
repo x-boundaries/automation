@@ -189,6 +189,17 @@ class Fake:
         self.shopify(d, name="#9101", lines=[("ZP007", "ZZ_000007_Fake Item 7", 1, Decimal("120.00"))],
                      discount=Decimal("-6.00"), adjustment=Decimal("-20.00"))
         self.shopify_cn(d + timedelta(days=1), "#9101", Decimal("-20.00"))
+        # A credit note carrying a discount line (the D001-on-a-credit-note case): all of it is a refund.
+        self.shopify(d, name="#9102", lines=[("ZP008", "ZZ_000008_Fake Item 8", 1, Decimal("60.00"))], discount=0)
+        cn = self.doc("CN")
+        self.add("CN", cn, d + timedelta(days=2), "FAKE-DEBTOR-SHOPIFY", "ZP008", "ZZ_000008_Fake Item 8", "FAKE-STOCK",
+                 -1, Decimal("-30.00"), cost="-12.00", location="FAKE-LOC-MG", mp_order_id="#9102")
+        self.add("CN", cn, d + timedelta(days=2), "FAKE-DEBTOR-SHOPIFY", "ZV003", "Discount", "FAKE-VOUCHER-GROUP",
+                 1, Decimal("3.00"), location="FAKE-LOC-MG", mp_order_id="#9102")
+        # An invoice adjustment and a credit note of different amounts: not a double count, never flagged.
+        self.shopify(d, name="#9103", lines=[("ZP009", "ZZ_000009_Fake Item 9", 1, Decimal("90.00"))], discount=0,
+                     adjustment=Decimal("-15.00"))
+        self.shopify_cn(d + timedelta(days=3), "#9103", Decimal("-9.00"))
         # 30 small refunds this week on October orders (the refund table caps at 24 rows + "and N more").
         for i in range(30):
             self.shopify_cn(d + timedelta(days=2 + i % 5), "#%d" % (8001 + i), Decimal("-1.00"))
@@ -421,17 +432,55 @@ class FiguresTests(Base):
         self.assertEqual(total, net)
         self.assertEqual(net, self.expected(debtor="FAKE-DEBTOR-SHOPIFY"))
         self.assertEqual(row(table, "Shipping")["cells"][1], m(self.expected(debtor="FAKE-DEBTOR-SHOPIFY", fee=True)))
-        self.assertEqual(row(table, "Adjustments on invoices")["cells"][1], "-20.00")
+        # Each row from the fake rows (addendum 3.3): gross = invoice products qty > 0; discounts = invoice
+        # discount lines other than the adjustment code; adjustments = that code; refunds = ALL credit-note
+        # lines, including the discount line on #9102's credit note.
+        week = [r for r in self.rows if r["debtor_code"] == "FAKE-DEBTOR-SHOPIFY"
+                and WEEK_START.isoformat() <= r["doc_date"] <= WEEK_END.isoformat() and not r["item_code"].startswith("ZF")]
+        iv = [r for r in week if r["doc_type"] == "IV"]
+        cn = [r for r in week if r["doc_type"] == "CN"]
+        self.assertIn(("ZV003", "3.00"), {(r["item_code"], r["subtotal"]) for r in cn})  # the case is in the data
+        self.assertEqual(row(table, "Gross sales")["cells"][1],
+                         m(sum(Decimal(r["subtotal"]) for r in iv if r["item_code"].startswith("ZP") and Decimal(r["qty"]) > 0)))
+        self.assertEqual(row(table, "Discounts")["cells"][1],
+                         m(sum(Decimal(r["subtotal"]) for r in iv if r["item_code"] == "ZV003")))
+        self.assertEqual(row(table, "Adjustments on invoices")["cells"][1],
+                         m(sum(Decimal(r["subtotal"]) for r in iv if r["item_code"] == ADJ)))
+        self.assertEqual(row(table, "Refunds (credit notes)")["cells"][1], m(sum(Decimal(r["subtotal"]) for r in cn)))
         receipts = Decimal(row(table, "Net receipts")["cells"][1].replace(",", ""))
         self.assertEqual(receipts, net + self.expected(debtor="FAKE-DEBTOR-SHOPIFY", fee=True))
+        # Orders = invoices with a non-fee total above 0; average order = net receipts / orders.
+        docs = defaultdict(Decimal)
+        for r in week:
+            docs[(r["doc_type"], r["doc_no"])] += Decimal(r["subtotal"])
+        orders = sum(1 for v in docs.values() if v > 0)
+        self.assertEqual(row(table, "Orders")["cells"][1], str(orders))
+        average = (receipts / orders).quantize(Decimal("0.01"))
+        self.assertEqual(row(table, "Average order")["cells"][1], m(average))
+        kpi = next(k for k in report["kpis"] if k["label"] == "Average order")
+        self.assertEqual(kpi["value"], "SGD %s" % "{:,.0f}".format(average.quantize(Decimal("1"))))
         refunds = section(report, "Refunds and adjustments")
         flagged = [r for r in refunds["rows"] if r.get("style") == "band_amber"]
+        # Same amount (#9101) is flagged; different amounts (#9103: adjustment 15.00, credit note 9.00) are not.
         self.assertEqual({r["cells"][0] for r in flagged}, {"#9101"})
         self.assertIn("Refund (credit note) - also adjusted on invoice", [r["cells"][2] for r in flagged])
+        plain = {(r["cells"][0], r["cells"][2]) for r in refunds["rows"] if r.get("style") != "band_amber"}
+        for expected in (("#9103", "Adjustment on invoice"), ("#9103", "Refund (credit note)"),
+                         ("#9102", "Refund (credit note)")):
+            self.assertIn(expected, plain)
         self.assertEqual(len(refunds["rows"]), 25)
-        self.assertEqual(refunds["rows"][-1]["cells"][0], "and 8 more")  # 32 rows: 30 refunds + #9101 x2
+        self.assertEqual(refunds["rows"][-1]["cells"][0], "and 11 more")  # 35 rows: 30 + #9101 x2 + #9102 + #9103 x2
         bullets = [r["cells"][0] for r in section(report, "What happened")["rows"]]
         self.assertTrue(any("possible double count" in b for b in bullets))
+
+    def test_unnamed_refund_lines_are_never_flagged_as_a_double_count(self):
+        # G2 round 1 L7: an adjustment and a credit note with no order name used to share one key.
+        lines = [sw.Line(WEEK_START, "IV", "IV-1", "", "shopify", "", ADJ, "discount", Decimal(1), Decimal("-10.00")),
+                 sw.Line(WEEK_START, "CN", "CN-1", "", "shopify", "", "ZP001", "product", Decimal(-1), Decimal("-10.00"))]
+        snap = sw.Snapshot(datetime(2026, 12, 7, 2, 40), WEEK_END, DATA_FROM, {"shopify": lines}, [], {})
+        rows, flagged = sw.shopify_refund_rows(sw.ReportContext(snap, (ADJ,), {}))
+        self.assertEqual(flagged, set())
+        self.assertEqual({r["cells"][0] for r in rows}, {"(no order ref)"})
 
     def test_marketplace_platform_split_equals_the_channel(self):
         report = self.notices()[sw.KIND_MARKETPLACE]["report"]
@@ -515,6 +564,27 @@ class TieTests(Base):
             rows[:] = [r for r in rows if r["doc_no"] != doc]
         self._edit("2026-12", drop)
         self.assert_hold(sw.HOLD_TIE_OUT, "shopify")
+
+    def test_document_count_tie_with_net_unchanged(self):
+        # G2 round 1 M2: one line of a two-line receipt moved to a new receipt number. Net sales stay equal;
+        # only the document count differs from the feed, and that alone must hold.
+        def split(rows):
+            per_doc = defaultdict(list)
+            for r in rows:
+                if r["channel"] == "mg_pos" and r["doc_date"] == "2026-12-04" and Decimal(r["subtotal"]) > 0:
+                    per_doc[r["doc_no"]].append(r)
+            moved = next(lines for lines in per_doc.values() if len(lines) >= 2)[-1]
+            moved["doc_no"] = "POS-999999"
+        self._edit("2026-12", split)
+        self.assert_hold(sw.HOLD_TIE_OUT, "mg_pos")
+
+    def test_monthly_tie_outside_the_eight_weeks(self):
+        # G2 round 1 L5 (M5): a 2 Oct line is in no feed week, only in the October month figure.
+        def bump(rows):
+            r = next(r for r in rows if r["channel"] == "mg_pos" and r["doc_date"] == "2026-10-02")
+            r["subtotal"] = str(Decimal(r["subtotal"]) + Decimal("0.01"))
+        self._edit("2026-10", bump)
+        self.assert_hold(sw.HOLD_TIE_OUT, "mg_pos")
 
     def test_platform_missing_on_a_marketplace_line(self):
         def blank(rows):
@@ -905,6 +975,21 @@ class RunTests(Base):
         expected = "Last week's figure was revised from SGD %s to SGD %s" % (m(prior - Decimal("12.50")), m(prior))
         self.assertTrue(any(b.startswith(expected) for b in bullets), bullets)
 
+    def test_all_channels_keeps_the_read_time_when_restated(self):
+        # G2 round 1 L6: the revised-figure note used to replace the read-time note.
+        state = {"schema": sw.STATE_SCHEMA, "weeks": {"2026-11-29": {
+            "sent": {sw.KIND_ALL: {"at": "2026-11-30T09:00:00", "net": "1.00"}}, "held_posted": []}}}
+        self.f.record.mkdir(parents=True, exist_ok=True)
+        (self.f.record / sw.STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+        poster = FakePoster()
+        self.job(poster=poster).run()
+        everything = next(c["event"]["notices"][0] for c in poster.calls
+                          if c["event"]["notices"][0]["kind"] == sw.KIND_ALL)
+        notes = everything["report"]["notes"]
+        data = next(n for n in notes if n.startswith("Data: AutoCount as read at 02:40 on Mon 7 Dec."))
+        self.assertIn("Last week's figure was revised from SGD 1.00", data)
+        self.assertEqual(sw.report_problem(everything["report"]), "")
+
     def test_no_restated_bullet_under_one_dollar(self):
         self._state_with_last_week("0.99")
         poster = FakePoster()
@@ -949,6 +1034,19 @@ class SettingsTests(unittest.TestCase):
     def test_example_file_is_refused_until_filled_in(self):
         raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         self.assertEqual(self.code(raw), "settings_finance_folder_invalid")
+
+    def test_record_dir_inside_the_repository_is_refused(self):
+        # G2 round 1 L4: the record holds the full reports.
+        self.assertEqual(self.code(self.raw(record_dir=str(ROOT / ".tmp" / "sales-record"))),
+                         "settings_record_dir_inside_repo")
+
+    def test_parent_folder_steps_are_refused(self):
+        # G2 round 1 L5 (M15).
+        tmp = tempfile.gettempdir()
+        for key in ("finance_folder", "sales_folder", "record_dir"):
+            with self.subTest(key=key):
+                self.assertEqual(self.code(self.raw(**{key: os.path.join(tmp, "x", "..", "y")})),
+                                 "settings_%s_invalid" % key)
 
     def test_refusals(self):
         cases = [
@@ -1042,11 +1140,69 @@ class ReconTests(unittest.TestCase):
         self.assertTrue(r["orders"]["ok"])
         self.assertEqual(r["verdict"], "PASS")
 
+    def test_paid_order_cancelled_before_invoicing_is_r6_not_missing(self):
+        # G2 round 1 M1: cancelled before AutoCount invoiced it, refunded the same week: net zero, bucket R6
+        # (addendum 4.4), not "missing in AutoCount" or unexplained.
+        lines = [self.line("2026-11-24", "IV", "IV-1", "#9001", "ZP001", "product", "100.00")]
+        orders = [self.order("#9001", "2026-11-24", "109.00"),
+                  self.order("#9020", "2026-11-25", "218.00", tax="18.00", refunds=[("2026-11-25", "218.00")],
+                             cancelled=True)]
+        r = self.run_recon(lines, orders)
+        self.assertEqual((r["difference"], r["unexplained"]), (Decimal("0"), Decimal("0")))
+        self.assertEqual(r["orders"]["missing_in_autocount"], [])
+        self.assertEqual(r["orders"]["cancelled_before_invoicing"], ["#9020"])
+        self.assertEqual({(c["order"], c["part"], c["bucket"]) for c in r["components"] if c["order"] == "#9020"},
+                         {("#9020", "invoice", "R6"), ("#9020", "refund", "R6")})
+        self.assertEqual(r["verdict"], "PASS")
+        text = sw.recon_markdown(r)
+        self.assertIn("| R6 | Cancelled before invoicing", text)
+        self.assertIn("Cancelled before invoicing (R6): #9020.", text)
+
+    def test_cancelled_before_invoicing_with_the_refund_in_a_later_week(self):
+        orders = [self.order("#9021", "2026-11-26", "218.00", tax="18.00", refunds=[("2026-12-02", "218.00")],
+                             cancelled=True)]
+        r = self.run_recon([], orders)  # week of the order: Shopify counts the sale, AutoCount never will
+        self.assertEqual(r["buckets"], {"R6": Decimal("-200.00")})
+        self.assertEqual((r["unexplained"], r["orders"]["missing_in_autocount"], r["verdict"]), (Decimal("0"), [], "PASS"))
+        parsed = sw.parse_shopify_orders({"schema": sw.RECON_ORDERS_SCHEMA, "week_end": "2026-12-06",
+                                          "orders": orders}, date(2026, 12, 6))
+        later = sw.reconcile([], parsed, date(2026, 12, 6), (ADJ,))  # week of the refund
+        self.assertEqual(later["buckets"], {"R6": Decimal("200.00")})
+        self.assertEqual((later["unexplained"], later["verdict"]), (Decimal("0"), "PASS"))
+
     def test_missing_invoice_flags(self):
         r = self.run_recon([], [self.order("#9008", "2026-11-27", "500.00")])
         self.assertEqual(r["orders"]["missing_in_autocount"], ["#9008"])
         self.assertEqual(r["verdict"], "FLAG")
         self.assertFalse(r["unexplained_ok"])
+
+    def test_adjustment_without_a_matching_credit_note_is_r3(self):
+        # G2 round 1 L5 (M13): different amounts are not a double count.
+        lines = [self.line("2026-11-24", "IV", "IV-1", "#9001", "ZP001", "product", "100.00"),
+                 self.line("2026-11-24", "IV", "IV-1", "#9001", ADJ, "discount", "-20.00"),
+                 self.line("2026-11-25", "CN", "CN-1", "#9001", "ZP001", "product", "-5.00", qty=-1)]
+        r = self.run_recon(lines, [self.order("#9001", "2026-11-24", "109.00", refunds=[("2026-11-25", "5.45")])])
+        adjustment = next(c for c in r["components"] if c["part"] == "adjustment")
+        self.assertEqual((adjustment["bucket"], adjustment["amount"]), ("R3", Decimal("-20.00")))
+
+    def test_unexplained_limit_edge(self):
+        # G2 round 1 L5 (M19): max(10, 0.5% of Shopify net receipts); 10.00 passes, 10.01 flags.
+        for invoice, ok in (("60.00", True), ("60.01", False)):
+            with self.subTest(invoice=invoice):
+                r = self.run_recon([self.line("2026-11-27", "IV", "IV-7", "#9007", "ZP001", "product", invoice)],
+                                   [self.order("#9007", "2026-11-27", "54.50")])
+                self.assertEqual((r["unexplained_limit"], r["unexplained_ok"]), (Decimal("10"), ok))
+
+    def test_apps_script_limit_edge(self):
+        # G2 round 1 L5 (M20): max(25, 1% of the script's net receipts); remainder 25.00 passes, 25.01 flags.
+        lines = [self.line("2026-11-24", "IV", "IV-1", "#9001", "ZP001", "product", "100.00"),
+                 self.line("2026-11-24", "IV", "IV-1", "#9001", "ZF005", "fee", "4.59")]
+        for receipts, remainder, ok in (("80.00", "25.00", True), ("79.99", "25.01", False)):
+            with self.subTest(receipts=receipts):
+                script = sw.parse_apps_script({"schema": sw.RECON_SCRIPT_SCHEMA, "week_end": "2026-11-29",
+                                               "shipping": "5.00", "net_receipts": receipts}, self.END)
+                r = self.run_recon(lines, [self.order("#9001", "2026-11-24", "109.00", shipping="5.00")], script)
+                self.assertEqual((r["apps_script"]["remainder"], r["apps_script"]["ok"]), (Decimal(remainder), ok))
 
     def test_apps_script_week_level(self):
         lines = [self.line("2026-11-24", "IV", "IV-1", "#9001", "ZP001", "product", "100.00"),
@@ -1077,6 +1233,139 @@ class ReconTests(unittest.TestCase):
             sw.parse_shopify_orders(bad_money, self.END)
         with self.assertRaises(sw.ReconInputError):
             sw.parse_apps_script({"schema": sw.RECON_SCRIPT_SCHEMA, "week_end": "2026-11-29", "customer": "x"}, self.END)
+
+
+RENDERER = ROOT / "n8n-workflows" / "shared" / "xb_email_render.js"
+PROBLEM_HARNESS = r"""
+const r = require(process.argv[2]);
+const reports = JSON.parse(require('fs').readFileSync(process.argv[3], 'utf8'));
+process.stdout.write(JSON.stringify(reports.map((report) => r.xbReportProblem(report))));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to load the shared renderer")
+class RendererParityTests(Base):
+    """The weekly task checks each report in Python at run time (the server task has no Node). This pins
+    that check to the merged shared renderer: the real xbReportProblem must accept every built report and
+    refuse every broken one the Python copy refuses."""
+
+    def js_problems(self, reports):
+        harness = Path(self.tmp) / "problem.js"
+        harness.write_text(PROBLEM_HARNESS, encoding="utf-8")
+        data = Path(self.tmp) / "reports.json"
+        data.write_text(json.dumps(reports), encoding="utf-8")
+        done = subprocess.run([shutil.which("node"), str(harness), str(RENDERER), str(data)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_every_built_report_passes_the_real_renderer(self):
+        reports = [n["report"] for n in self.notices().values()]
+        self.assertEqual(len(reports), 5)
+        self.assertEqual(self.js_problems(reports), [""] * 5)
+        self.assertEqual([sw.report_problem(r) for r in reports], [""] * 5)
+
+    def test_broken_reports_are_refused_by_both(self):
+        base = self.notices()[sw.KIND_SHOPIFY]["report"]
+        broken = []
+
+        def variant(fn):
+            r = copy.deepcopy(base)
+            fn(r)
+            broken.append(r)
+
+        variant(lambda r: r["kpis"].append(dict(r["kpis"][0])))  # 5 KPIs
+        variant(lambda r: r.update(sections=r["sections"] * 2))  # 12 sections
+        variant(lambda r: r["sections"][0]["rows"][0]["cells"].__setitem__(0, "x" * 121))  # cell over 120
+        variant(lambda r: r["sections"][0]["rows"][0].update(style="band_green"))  # unknown style
+        variant(lambda r: r["kpis"][0].update(delta="13%"))  # delta without a sign
+        variant(lambda r: r.update(extra="x"))  # unknown key
+        variant(lambda r: r["notes"].append("x" * 201))  # note over 200
+        variant(lambda r: r["sections"][0].update(rows=[]))  # a section with no rows
+        js = self.js_problems(broken)
+        py = [sw.report_problem(r) for r in broken]
+        for i, (a, b) in enumerate(zip(js, py)):
+            with self.subTest(case=i):
+                self.assertNotEqual(a, "")
+                self.assertNotEqual(b, "")
+
+
+class GuardTests(Base):
+    """G2 round 1 L5: the guards that had no test."""
+
+    def test_write_event_inside_the_repository_is_refused(self):  # M14
+        config = Path(self.tmp) / "settings.json"
+        config.write_text(json.dumps({
+            "schema": sw.SETTINGS_SCHEMA, "finance_folder": str(self.f.finance), "sales_folder": str(self.f.sales),
+            "record_dir": str(self.f.record), "max_data_age_hours": 30, "final_attempt_hour": 12,
+            "shopify_adjustment_item_codes": [ADJ],
+            "send": {"enabled": False, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
+                     "auth_header_name": "X-Fake-Auth", "secret_credential_target": "xb-fake-target",
+                     "timeout_seconds": 10}}), encoding="utf-8")
+        target = ROOT / ".tmp" / "sales-weekly-event.json"
+        target.unlink(missing_ok=True)  # only this call's effect is checked
+        printed = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(printed):
+            code = sw.main(["check", "--config", str(config), "--write-event", str(target)], now=NOW)
+        self.assertEqual(code, sw.EXIT_SETTINGS)
+        self.assertIn("event_out_inside_repo", printed.getvalue())
+        self.assertFalse(target.exists())
+
+
+class PostEventTests(unittest.TestCase):
+    """G2 round 1 L5 (M16, M17): one POST, never through a proxy, never following a redirect."""
+
+    def setUp(self):
+        import http.server
+        import threading
+        hits = self.hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hits.append(self.path)
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if self.path == "/moved":
+                    self.send_response(307)
+                    self.send_header("Location", "/elsewhere")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def test_a_redirect_is_returned_not_followed(self):
+        self.assertEqual(sw.post_event(self.base + "/moved", {}, b"{}", 5), 307)
+        self.assertEqual(self.hits, ["/moved"])
+
+    def test_proxy_settings_in_the_environment_are_ignored(self):
+        import socket
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()  # nothing listens here: a request sent through this "proxy" would fail
+        saved = {k: os.environ.get(k) for k in ("HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy")}
+        try:
+            for k in ("HTTP_PROXY", "http_proxy"):
+                os.environ[k] = "http://127.0.0.1:%d" % port
+            for k in ("NO_PROXY", "no_proxy"):
+                os.environ.pop(k, None)
+            self.assertEqual(sw.post_event(self.base + "/ok", {}, b"{}", 5), 200)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(self.hits, ["/ok"])
 
 
 class ReconCommandTests(Base):
