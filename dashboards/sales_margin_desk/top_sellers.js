@@ -418,20 +418,43 @@
     /\u5229\u6da6|\u6bdb\u5229|\u6210\u672c|\u8fdb\u4ef7|\u8fdb\u8d27\u4ef7|\u91c7\u8d2d\u4ef7/,
     /\b(kos|untung|keuntungan|margin|harga\s+beli|harga\s+kos)\b/i
   ];
-  // Asking for a message, email, WhatsApp or other draft, or for something to be sent or forwarded.
+  // Asking for a message, email, WhatsApp or other draft, or for something to be sent, told or forwarded to an
+  // outside party, in either word order ("send the margins to the supplier", "email the supplier our costs").
+  var SEND_VERBS = "e-?mail|whats ?app|wa|message|text|sms|wechat|telegram|forward|send|share(?!\\s+of\\b)|pass|tell|inform|paste|write|draft|compose";
+  var PARTIES = "suppliers?|vendors?|brands?|distributors?|customers?|clients?|partners?|landlords?|agents?|principals?|factor(?:y|ies)|retailers?|dealers?|stockists?|buyers?|them|him|her|someone|everyone|outside|public";
+  // Verbs that take the party straight after them ("email the supplier ..."). Not "share", "pass" or "paste":
+  // "share the brands with the best margin" asks to be shown something.
+  var DIRECT_VERBS = "e-?mail|whats ?app|wa|message|text|sms|wechat|telegram|send|forward|tell|inform|write";
+  // A party word used as a modifier ("the brand margins", "the supplier list") or picked by a figure
+  // ("the brands with the best margin") is not a recipient.
+  var NOT_RECIPIENT = "(?!\\s+(margins?|costs?|profits?|prices?|sales|tables?|totals?|figures|breakdown|names?|lists?|rankings?|reports?|codes?)\\b)(?!\\s+with\\s+the\\s+(best|highest|lowest|most|top|biggest|worst|least)\\b)";
   var DRAFT_ASK_RE = [
-    /\b(draft|drafting|compose|write|prepare|type|create|make)\b[^.?!\n]{0,60}\b(messages?|msgs?|e-?mails?|mails?|whats ?apps?|wa|sms|texts?|telegram|wechat|letters?|notes?|memos?|posts?|repl(y|ies)|captions?|announcements?|quotations?|quotes?)\b/i,
-    /\b(e-?mail|whats ?app|message|text|sms|forward|send|share|pass)\b[^.?!\n]{0,40}\b(to|with|for)\b[^.?!\n]{0,40}\b(suppliers?|vendors?|brands?|distributors?|customers?|clients?|partners?|landlords?|agents?|principals?|factor(y|ies)|retailers?|dealers?|stockists?|buyers?|them|him|her|someone|everyone|outside|public)\b/i,
-    /\u5199|\u8d77\u8349|\u8349\u62df|\u62df\u4e00|\u53d1\u7ed9|\u53d1\u9001\u7ed9|\u8f6c\u53d1|\u6d88\u606f|\u90ae\u4ef6|\u77ed\u4fe1|\u5fae\u4fe1/,
-    /\b(tulis|tuliskan|draf|karang|hantar|hantarkan|mesej|emel|e-mel|surat)\b/i
+    // 1. a draft verb and a channel noun: "draft an email ...", "write a WhatsApp ..."
+    /\b(draft|drafting|compose|write|prepare|type|create|make)\b[^.?!\n]{0,60}\b(messages?|msgs?|e-?mails?|mails?|whats ?apps?|wa|sms|texts?|telegram|wechat|letters?|memos?|posts?|repl(y|ies)|captions?|announcements?|quotations?|quotes?)\b/i,
+    // 2. a send verb, then "to" or "with" an outside party: "forward the table to the vendor"
+    new RegExp("\\b(" + SEND_VERBS + ")\\b[^.?!\\n]{0,40}\\b(to|with)\\b[^.?!\\n]{0,40}\\b(" + PARTIES + ")\\b", "i"),
+    // 3. a send verb straight before the party (verb first): "email the supplier our costs", "message the distributor"
+    new RegExp("\\b(" + DIRECT_VERBS + ")\\s+((the|our|my|this|that|a|an|each|every|all|these|those)\\s+)?(" + PARTIES + ")\\b" + NOT_RECIPIENT, "i"),
+    // 4. Chinese: draft or send words, "write" only with a message noun (write a message / letter / email ...) or
+    //    "write to", and tell / notify / send to / to a party (supplier, maker, brand, distributor, customer, agent, factory).
+    /\u8d77\u8349|\u8349\u62df|\u62df\u4e00|\u53d1\u7ed9|\u53d1\u9001\u7ed9|\u8f6c\u53d1|\u6d88\u606f|\u90ae\u4ef6|\u77ed\u4fe1|\u5fae\u4fe1/,
+    /\u5199[^\u3002\uff1f\uff01?!.\n]{0,6}(\u4fe1(?!\u606f|\u7528)|\u56de\u590d|\u901a\u77e5|\u5e16|whats ?app)|\u5199\u7ed9/i,
+    /(\u544a\u8bc9|\u901a\u77e5|\u7ed9)(\u6211\u4eec\u7684)?(\u4f9b\u5e94\u5546|\u5382\u5546|\u5382\u5bb6|\u54c1\u724c|\u7ecf\u9500\u5546|\u5206\u9500\u5546|\u5ba2\u6237|\u4ee3\u7406|\u5de5\u5382)/,
+    // 5. Malay: send, message, email or letter; write or draft only with a message noun; tell or share with a party.
+    /\b(hantar|hantarkan|mesej|emel|e-mel|surat)\b/i,
+    /\b(tulis|tuliskan|draf|karang|sediakan)\b[^.?!\n]{0,40}\b(whats ?app|wa|sms|nota|balasan|pesanan)\b/i,
+    /\b(beritahu|maklumkan|kongsi|kongsikan)\b[^.?!\n]{0,40}\b(pembekal|jenama|pengedar|pelanggan|kilang|ejen|mereka)\b/i
   ];
-  // A drafted message in an answer: a salutation, subject or sign-off line, or the answer calling itself a draft.
+  // A drafted message in an answer: a salutation, subject or sign-off line, a "<channel> to <party>:" heading,
+  // or the answer calling itself a draft or a message ready to send.
   var DRAFT_ANSWER_RE = [
     /(^|\n)\s*[*_>#]*\s*dear\b/i,
     /(^|\n)\s*[*_>#]*\s*(hi|hello|hey|greetings|good (morning|afternoon|evening))\b[^\n]{0,40}(?=\n|$)/i,
+    /(^|\n)\s*[*_>#]*\s*(hi|hello|hey)\s+[a-z][\w .'&-]{0,30},/i,
     /(^|\n)\s*[*_>#]*\s*subject\s*:/i,
     /(^|\n)\s*[*_>#]*\s*(best regards|kind regards|warm regards|regards|best wishes|thanks|thank you|cheers|sincerely|yours (sincerely|faithfully))\s*[,!.]?\s*($|\n)/i,
-    /\b(here('s| is) (a|the|your) (draft|message|e-?mail|whats ?app|letter)|draft (message|e-?mail|whats ?app|letter|reply))\b/i
+    /(^|\n)\s*[*_>#]*\s*(whats ?app|wa|e-?mail|message|sms|text|wechat|telegram|letter|note)\s+(to|for)\s+[^\n:]{1,40}:/i,
+    /\b(here('s| is) (a|the|your) (draft|message|e-?mail|whats ?app|letter)|draft (message|e-?mail|whats ?app|letter|reply)|ready to send|copy and paste|you can (send|forward))\b/i
   ];
   var anyMatch = function (list, s) { return list.some(function (re) { return re.test(s); }); };
   function draftGuard(question) {

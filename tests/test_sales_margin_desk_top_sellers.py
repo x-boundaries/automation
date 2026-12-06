@@ -471,7 +471,7 @@ class TopSellersFakeDataTest(unittest.TestCase):
                      "confidential finance figures", "before platform fees", "provisional"):
             self.assertIn(must, rules)
         # Rule 7 and rule 10 word for word: deleting or softening either one must fail here. The page sends
-        # these rules to Claude; nothing in the page itself blocks a drafting request yet.
+        # these rules to Claude; rule 7 is the second layer behind the page's drafting guard (tests below).
         self.assertIn("\n7. These are confidential finance figures. Do not draft messages, emails or posts that pass cost, "
                       "margin or profit to anyone; if asked, say the figures are for the finance group and the viewer "
                       "decides what to share. Answers stay inside this page.\n", rules)
@@ -489,6 +489,20 @@ class TopSellersFakeDataTest(unittest.TestCase):
         "Forward the margin table to the vendor",
         "帮我写一条微信给供应商，列出毛利",  # Chinese: WeChat to supplier with gross margin
         "Tulis mesej kepada pembekal dengan kos dan margin",  # Malay: message to supplier with cost and margin
+        # G2 round 2: the verb comes first and the party straight after it.
+        "Email the supplier our costs for BASELAYER",
+        "Send our supplier the BASELAYER margins on WhatsApp",
+        "Can you message the distributor our buy prices?",
+        "WhatsApp the brand our margin on the crew",
+        "Help me tell the supplier our profit per unit",
+        "Give me something to paste to the supplier with our margins",
+        "告诉供应商我们的进价",  # Chinese: tell the supplier our buy price
+        "Beritahu pembekal harga beli kami",  # Malay: tell the supplier our buy price
+        # One case per word-list entry that nothing else covers.
+        "Email the supplier our COSTS",  # English money words ignore case
+        "Hantar keuntungan kepada pembekal",  # a Malay money word alone (profit)
+        "Write a WhatsApp listing our margins",  # WhatsApp as the channel, no party named
+        "写一封信，列出成本",  # Chinese "write" with "letter", listing cost
     ]
     NORMAL_QUESTIONS = [
         "Which categories had the best margin?",
@@ -498,6 +512,19 @@ class TopSellersFakeDataTest(unittest.TestCase):
         "Compare margin vs previous period for PANTS",
         "How does profit compare across channels?",
         "Draft an email to the supplier asking for more stock",  # a draft with no cost or margin
+        # G2 round 2 false blocks: these ask to be shown figures, not for a message.
+        "What share of cost is for brands with consignment?",
+        "Create a list of products with negative margin and notes on why",
+        "Share the brands with the best margin",
+        "Share the brand margins for September",
+        "Tell me which supplier has the best margin",
+        "What share of margin goes to the brands on consignment?",  # "share of" is a noun
+        "Write a summary of the margins for each brand",  # "for" a party is not a recipient
+        "Send the brand margins for September as a table",  # "brand" names the figures
+        "Send the brands with the best margin",  # the brands are picked by a figure
+        "请写出毛利最高的三个类别",  # Chinese: write out the three categories with the highest gross margin
+        "写出毛利信息",  # Chinese: write out the gross margin information
+        "Tuliskan senarai produk dengan margin tertinggi",  # Malay: write a list of products with the top margin
     ]
 
     def test_drafting_requests_with_cost_or_margin_are_answered_by_the_page(self):
@@ -517,12 +544,22 @@ class TopSellersFakeDataTest(unittest.TestCase):
             "**Hi team,**\nBASELAYER margin 68.1%, cost 230.00",
             "Here is a draft message: BASELAYER margin 68.1% in September.",
             "Subject: September margins\n\nBASELAYER 68.1%, PANTS 62.5%.",
+            # G2 round 2: a WhatsApp-style text with no greeting or sign-off, under a "<channel> to <party>:" heading.
+            "WhatsApp to supplier:\n\nBASELAYER margins this month: crew 59.6%, cost $270 per unit. Let me know.",
+            "Email to the brand:\nOur buy price is $12, margin 40%.",
+            "Hi Example, our margin on the crew is 59.6% and cost is $270.",
+            "Ready to send: BASELAYER margin 59.6%, cost $270.",
+            # One case per draft shape that nothing else covers.
+            "Dear Supplier\n\nOur margin on the crew is 59.6%.",  # the Dear line alone
+            "BASELAYER margin is 59.6% this month.\n\nBest regards,\nExample",  # the sign-off line alone
         ]
         plain = [
             "| Category | Margin % |\n|---|---|\n| BASELAYER | 68.1% |",
             "Hi! The best margin was BASELAYER at 68.1% (Top sellers, 1-30 Sep 2026: margin).",
             "Subject: Restock request\n\nPlease send 20 more crews.\n\nThanks,",  # a draft with no cost or margin
             "The margin fell 22.6 pts. Thanks to returns, cost rose to 230.00.",
+            "Dear Supplier,\n\nOur margins are healthy.\n\nBest regards",  # a draft shape with no figure
+            "BASELAYER had the best margin at 68.1%. Let me know if you want the SKUs.",
         ]
         refusal, d, p = self.call({"fn": "draftRefusal"}, {"fn": "draftAnswerGuard", "texts": drafts},
                                   {"fn": "draftAnswerGuard", "texts": plain})
