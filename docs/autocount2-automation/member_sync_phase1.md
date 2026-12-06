@@ -1937,7 +1937,8 @@ The dry run prints the task XML that `-Register` registers: folder `\XB\`
 (pinned: `-TaskPath` accepts only exactly `\XB\`, G2 #281 LATER-4),
 name `XB-MemberSync`, one trigger repeating every `-IntervalMinutes` with no
 end, `IgnoreNew`, `PT10M`, `LeastPrivilege`, logon `Password`, action
-`python <repo>\directlocal\xb_member_sync.py run --config <live config> --direction both`.
+`python <repo>\directlocal\xb_member_sync_alert.py run --config <live config> --direction both`
+(the sync through its errors-only alert wrapper: "Error alerts" below).
 It never replaces an existing task.
 
 ### Hypercare alerts that need action
@@ -1973,7 +1974,76 @@ example `ac2_credential_user_refused`; the summary makes the morning STOP,
 alert list was cut to 20 codes (`other_alert_codes`) is emailed too, since a
 cut code may be one of the above. They reach the Owner by email in the daily
 summary at 06:40 (#288 slice 3, below); there is no real-time push for them
-until S6 is reviewed (#288 G0 Q8).
+until S6 is reviewed (#288 G0 Q8). The errors-only alert ("Error alerts",
+next) emails `possible_duplicate_member`, `member_type_unknown`, open uncertain
+writes and refusals within the run that finds them; the other codes above
+are not emailed.
+
+### Error alerts
+
+Owner, 6 Dec 2026: a member-sync failure is emailed as a short errors-only
+alert, silent while all is fine (the daily summary is off). The task
+`\XB\XB-MemberSync` runs `directlocal\xb_member_sync_alert.py` with the same
+arguments as before (`run --config <live config> --direction both`). The
+wrapper:
+
+1. runs `xb_member_sync.py run` (unchanged) as a child with the same
+   interpreter and arguments, and passes its output through;
+2. stops the child after 520 seconds, before the task's own 10-minute limit,
+   the same way the limit stopped it before (an open write stays UNCERTAIN and
+   holds its customer); the task's last result is then 1;
+3. after a completed run only, runs `xb_member_sync.py digest --hours 1`
+   (read-only: no lock, no login, no write);
+4. when something needs fixing, POSTs one codes-only
+   `xb.member_sync.error_alert.v1` event to the n8n workflow
+   `Member Sync - Error Alert` (`n8n-workflows/member_sync_error_alert.workflow.json`),
+   which emails it through `XB Ops Alert Email`: subject
+   `[XB alert] MEMBER-SYNC ERROR <first code>` (`+N` when there are more);
+5. exits with the sync's own exit code, so the task's last result means what
+   it meant before.
+
+| Code | Means | First look |
+| --- | --- | --- |
+| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, login, config, ledger, lock ...) | the refusal code in this runbook |
+| `sync_timed_out` | the run took over 520 seconds and was stopped | the next run's result; open uncertain writes |
+| `sync_crashed` (with the exit code) | an exit code other than 0, 2 or 3 | run `run` by hand on the VM |
+| `sync_no_answer` | exit 0 or 3 without the result line | as `sync_crashed` |
+| `login_refused` | a completed run with an `autocount_*` or `bridge_read_failed*` alert | AutoCount and its bridge |
+| `runs_unfinished` (with a count) | runs of the last hour that did not finish (digest) | the digest |
+| `uncertain_writes` (with a count) | open UNCERTAIN writes; each holds its customer (digest) | `digest --hours 1`; never send the write again by hand |
+| `possible_duplicate_member` | the alert of that name | "Hypercare alerts that need action" |
+| `member_type_unknown` | every create is refused until the type exists in the book | "Hypercare alerts that need action" |
+| `shopify_write` | a Shopify customer create while `shopify_create_enabled` is false, or an uncertain create | stop the sync first (off switch), then look |
+| `digest_failed` | the digest after a completed run refused or did not answer | run `digest --hours 1` by hand |
+
+- Errors only: a clean run sends nothing, and so does a run whose only
+  alerts are staff matters (for example `waiting_for_staff`,
+  `no_phone_sign_up_needs_staff`, `create_rate_capped`). There is no
+  heartbeat and no daily OK mail.
+- Once per problem per Singapore day: the same code (a refusal: the same
+  refusal code) is not sent again that day. A failed POST is not counted as
+  sent, so the next run (15 minutes later) tries again.
+- The event carries closed codes, two counts, the exit code and the time
+  only: never a name, phone, email, MemberNo, customer reference or path.
+- Settings: `member_sync_error_alert.json` in the same folder as the live
+  sync config (no new key in the sync config); example
+  `config/member_sync_error_alert.example.json`. `output_dir` is a local
+  folder outside the sync state root; it holds
+  `member_sync_error_alert_state.json` (today's sent codes and the last
+  POST's result). The webhook secret is a Windows Credential Manager generic
+  credential of the task account (`send.secret_credential_target`), sent in
+  the header `send.auth_header_name`. Check the file with
+  `python <clone>\directlocal\xb_member_sync_alert.py check-settings --config <live config>`.
+- The alert never stops or changes the sync: missing or refused settings, a
+  missing secret or a failed POST only change the wrapper's last stderr line
+  (`{"member_sync_error_alert": <status>, ...}`), which Task Scheduler does
+  not keep. Until the health check reads the alert's state (planned), a
+  broken alert route is seen only by running the wrapper by hand.
+- Off, keeping the sync: set `send.enabled` to `false`. Back to the plain
+  sync: `scripts\xb_repoint_task_clone.ps1 -RestoreFromXml <backup> -Apply`
+  with the backup the re-point wrote (the action goes back to
+  `xb_member_sync.py run`). On: re-point the task to a pinned clone with
+  `-NewScript xb_member_sync_alert.py` (vm_pinned_clones_runbook.md).
 
 ### Daily summary email (#288 slice 3)
 

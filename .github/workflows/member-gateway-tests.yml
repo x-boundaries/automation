@@ -89,6 +89,11 @@ on:
       - "scripts/install_member_sync_summary_task.ps1"
       - "config/member_sync_daily_summary.example.json"
       - "n8n-workflows/member_sync_daily_summary.workflow.json"
+      # #155 member-sync errors-only alert (run wrapper, its settings, n8n export; directlocal/** also matches).
+      - "tests/test_member_sync_alert.py"
+      - "tests/test_member_sync_error_alert_workflow.py"
+      - "config/member_sync_error_alert.example.json"
+      - "n8n-workflows/member_sync_error_alert.workflow.json"
       - "config/directlocal_shopify_poller.example.json"
       - "config/directlocal_shopify_poller.task.template.xml"
       - "docs/autocount2-automation/member_directlocal_shopify_poller.md"
@@ -223,6 +228,11 @@ on:
       - "scripts/install_member_sync_summary_task.ps1"
       - "config/member_sync_daily_summary.example.json"
       - "n8n-workflows/member_sync_daily_summary.workflow.json"
+      # #155 member-sync errors-only alert (run wrapper, its settings, n8n export; directlocal/** also matches).
+      - "tests/test_member_sync_alert.py"
+      - "tests/test_member_sync_error_alert_workflow.py"
+      - "config/member_sync_error_alert.example.json"
+      - "n8n-workflows/member_sync_error_alert.workflow.json"
       - "config/directlocal_shopify_poller.example.json"
       - "config/directlocal_shopify_poller.task.template.xml"
       - "docs/autocount2-automation/member_directlocal_shopify_poller.md"

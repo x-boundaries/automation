@@ -112,7 +112,10 @@ function Get-XbRepointedAction {
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Execute,
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Arguments,
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$WorkingDirectory,
-        [Parameter(Mandatory = $true)][string]$NewRepoRoot
+        [Parameter(Mandatory = $true)][string]$NewRepoRoot,
+        # Optional: another script file name in the same folder of the new clone (for example a
+        # wrapper that runs the old script). Empty keeps the same script.
+        [string]$NewScript = ""
     )
 
     if ([string]::IsNullOrWhiteSpace($Execute) -or -not [System.IO.Path]::IsPathRooted($Execute.Trim('"'))) {
@@ -138,12 +141,24 @@ function Get-XbRepointedAction {
     if ([string]::IsNullOrWhiteSpace($relative) -or $relative.Contains('..')) {
         throw "The task's script path is not a plain file under its working folder."
     }
-    $newScript = Join-Path $newRoot $relative
-    if (-not (Test-Path -LiteralPath $newScript -PathType Leaf)) {
+    $notes = @()
+    if (-not [string]::IsNullOrWhiteSpace($NewScript)) {
+        # Only a file name: the new script sits in the same folder as the old one and keeps its
+        # extension, so -NewScript can switch to a sibling script and nothing else.
+        if ($NewScript.IndexOfAny([char[]]'\/:"') -ge 0 -or $NewScript.Contains('..') -or
+            -not [string]::Equals([System.IO.Path]::GetExtension($NewScript), [System.IO.Path]::GetExtension($relative), [StringComparison]::OrdinalIgnoreCase)) {
+            throw "-NewScript must be a file name with the same extension as the task's script, in the same folder."
+        }
+        $folder = Split-Path -Parent $relative
+        $swapped = if ([string]::IsNullOrEmpty($folder)) { $NewScript } else { Join-Path $folder $NewScript }
+        $notes += "The script changes from $relative to $swapped."
+        $relative = $swapped
+    }
+    $scriptPath = Join-Path $newRoot $relative
+    if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
         throw "The script $relative is not in $newRoot."
     }
     $rest = $Arguments.Substring($close + 1)
-    $notes = @()
     foreach ($token in [regex]::Matches($rest, '"[^"]*"|\S+')) {
         $value = $token.Value.Trim('"')
         if ($value.StartsWith("-") -or $value.Length -eq 0) {
@@ -159,7 +174,7 @@ function Get-XbRepointedAction {
     }
     return [pscustomobject]@{
         Execute          = $Execute
-        Arguments        = '"' + $newScript + '"' + $rest
+        Arguments        = '"' + $scriptPath + '"' + $rest
         WorkingDirectory = $newRoot
         Notes            = $notes
     }

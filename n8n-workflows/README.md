@@ -277,6 +277,17 @@ Committing either file performs no import, activation, execution, Drive read or 
 - Committing this file performs no import, activation, execution or email send. Import (inactive), credential binding, a test event and activation each need a separate owner OK in #288.
 - Focused offline coverage: [tests/test_member_sync_daily_summary_workflow.py](../tests/test_member_sync_daily_summary_workflow.py) (the VM script: [tests/test_member_sync_daily_summary.py](../tests/test_member_sync_daily_summary.py)).
 
+### member_sync_error_alert.workflow.json
+
+- Purpose: errors-only alerts for the member sync (owner, 6 Dec 2026; live name `Member Sync - Error Alert`). The sync task `\XB\XB-MemberSync` on the AC2 VM runs through `directlocal/xb_member_sync_alert.py`, which POSTs one closed `xb.member_sync.error_alert.v1` event when a run shows a problem to fix; the workflow checks it and sends one email to the operations inbox through the shared `XB Ops Alert Email` sub-workflow (system `MEMBER-SYNC`). Errors only: no heartbeat, no success message, no staff-level alerts. The VM sends each problem at most once per Singapore day.
+- Architecture: a copy of `ac2_sales_alert.workflow.json` (same graph, settings and responses; the tests pin it). `Member Sync Alert Webhook` (POST, Header Auth, `responseMode: responseNode`) -> `Validate Alert Event` (Code: exact keys, closed codes in a fixed order, a refusal code, an exit code and two bounded counts only where their code is present; anything else is rejected with a fixed `MEMBER_SYNC_ALERT_*` reason code) -> `Event Is Valid` -> `Send Alert Email` (Execute Workflow: `system` pinned to `MEMBER-SYNC`) -> `Email Was Handled` -> `Respond Alert Sent` (200). A rejected event answers 400, a failed email 502 and an unexpected error 500.
+- Email: `[XB alert] MEMBER-SYNC ERROR <first code>` (a refusal: `sync_refused:<refusal code>`; `+N` when more codes follow), one plain sentence per code, the time, the runbook section and "Next: forward this email to Claude."
+- Privacy: closed codes, two counts, an exit code and the time only: no name, phone, email, MemberNo, customer or path, and the Code node never reads request headers. No executions are saved.
+- Status: source-controlled, inactive, credential-free, MCP exposure disabled, `staticData: null`, no `webhookId`. Placeholders: `REPLACE_WITH_MEMBER_SYNC_ALERT_WEBHOOK_PATH` (a new private path) and `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`. Its own Header Auth credential is bound only in n8n.
+- Runbook: [member sync phase 1](../docs/autocount2-automation/member_sync_phase1.md) (Error alerts).
+- Committing this file performs no import, activation, execution or email send. Each live step needs its own owner OK.
+- Focused offline coverage: [tests/test_member_sync_error_alert_workflow.py](../tests/test_member_sync_error_alert_workflow.py) and, for the VM side, [tests/test_member_sync_alert.py](../tests/test_member_sync_alert.py).
+
 ### xb_kit_retagger.workflow.json
 
 - Purpose: the daily Shopify kit re-tagger (#269 Part A, live name `XB Kit Re-tagger`). It keeps the XT "Pack for this trip" gear-kit tags (`kit-<kit>`, `ks-<slot>`) on every ACTIVE product in step with the XT kit rules v1, so new products join the 8 kit smart collections. Hands-off (owner, 21 Nov 2026): no routine email; the owner hears from it only on errors.

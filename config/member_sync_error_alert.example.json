@@ -1,0 +1,11 @@
+{
+  "schema": "xb.member_sync.error_alert.settings.v1",
+  "output_dir": "C:\\XB\\example\\member_sync_error_alert",
+  "send": {
+    "enabled": false,
+    "webhook_url": "https://n8n.example.com/webhook/REPLACE_WITH_MEMBER_SYNC_ALERT_WEBHOOK_PATH",
+    "auth_header_name": "X-XB-Member-Sync-Alert-Token",
+    "secret_credential_target": "XB-MemberSync-ErrorAlert-Webhook",
+    "timeout_seconds": 10
+  }
+}
