@@ -13,11 +13,13 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import threading
 
 from .fake_files import fake_pdf, fake_xlsx
 
 SESSION_COOKIE = "fake_session=ok-synthetic"
+_FILE_NAME = re.compile(r"(summary|breakdown)-(\d{4}-\d{2})")
 
 
 @dataclass
@@ -94,11 +96,15 @@ class SyntheticPortal:
                         return self._send(403, b"")
                     if portal.scenario.redirect_downloads:
                         return self._send(302, b"", headers={"Location": "/orders/new"})
-                    name = path.rsplit("/", 1)[1]
-                    data = portal.scenario.file_for(name)
-                    ext = "pdf" if name.startswith("summary") else "xlsx"
+                    match = _FILE_NAME.fullmatch(path.rsplit("/", 1)[1])
+                    if not match:
+                        return self._send(404, b"not found")
+                    kind, month = match.group(1), match.group(2)
+                    data = portal.scenario.file_for(f"{kind}-{month}")
+                    ext = "pdf" if kind == "summary" else "xlsx"
+                    # The header is rebuilt from the matched parts only, never the raw request path.
                     return self._send(200, data, "application/octet-stream",
-                                      {"Content-Disposition": f'attachment; filename="{name}.{ext}"'})
+                                      {"Content-Disposition": f'attachment; filename="{kind}-{month}.{ext}"'})
                 return self._send(404, b"not found")
 
             def do_POST(self) -> None:
