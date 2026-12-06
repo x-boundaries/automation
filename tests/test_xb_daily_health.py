@@ -99,7 +99,7 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(value, health.THRESHOLDS[name][0], name)
         # Brief, 18 Nov 2026: the AR/AP hourly task is registered, so V6 starts `on`.
         self.assertEqual(raw["expected"]["arap_export"], "on")
-        for job in ("member_sync_summary", "member_tags", "simba_intake"):
+        for job in ("member_tags", "simba_intake"):
             self.assertEqual(raw["expected"][job], "not_installed", job)
         with self.assertRaises(health.SettingsError) as caught:
             health.parse_settings(raw, NOW)
@@ -151,6 +151,24 @@ class SettingsTests(unittest.TestCase):
         bad("settings_send_target_invalid", lambda r: r["send"].update(secret_credential_target="REPLACE-WITH-X"))
         bad("settings_send_timeout_invalid", lambda r: r["send"].update(timeout_seconds=30))
 
+    def test_member_sync_summary_is_not_a_job_any_more(self):
+        # Owner, 6 Dec 2026: the member-sync daily summary is out of the health check. Settings that still
+        # name it (the live file before its edit) are refused loudly rather than half-read.
+        self.assertNotIn("member_sync_summary", health.JOBS)
+        self.assertNotIn("member_sync_summary", health.N8N_JOBS)
+        self.assertNotIn("member_sync_summary", health.REASONS)
+        self.assertEqual(health.N8N_JOBS, ("member_tags", "n8n_workflows", "simba_intake"))
+        legacy = raw_settings("C:\\fake-root")
+        legacy["expected"]["member_sync_summary"] = "on"
+        with self.assertRaises(health.SettingsError) as caught:
+            health.parse_settings(legacy, NOW)
+        self.assertEqual(caught.exception.code, "settings_expected_keys")
+        paused = raw_settings("C:\\fake-root", pauses=[{"job": "member_sync_summary", "until": "2026-11-20T18:00",
+                                                        "reason_code": "sitting"}])
+        with self.assertRaises(health.SettingsError) as caught:
+            health.parse_settings(paused, NOW)
+        self.assertEqual(caught.exception.code, "settings_pause_job")
+
     def test_a_pause_up_to_seven_days_ahead_is_accepted(self):
         parsed = settings(pauses=[{"job": "checker", "until": "2026-11-26T07:30", "reason_code": "vm_work"}])
         self.assertEqual(parsed["pauses"][0]["until"], datetime(2026, 11, 26, 7, 30, tzinfo=SGT))
@@ -159,13 +177,18 @@ class SettingsTests(unittest.TestCase):
 class RuleTests(unittest.TestCase):
     def test_a_healthy_morning_is_all_ok_and_n8n_jobs_are_left_to_n8n(self):
         event = judge()
+        # 13 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026) is still reported.
+        self.assertEqual([e["job"] for e in event["jobs"]], [
+            "member_tags", "ac2_stock_export", "stock_alert_route", "arap_export", "arap_alert_route",
+            "energygrid_daily_bills", "energygrid_retention", "drive_mirror", "n8n_workflows", "simba_intake",
+            "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
         self.assertEqual([e["job"] for e in event["jobs"]], list(health.JOBS))
         self.assertEqual(event["notes"], [])
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
-                if e["job"] in ("member_sync_summary", "member_tags", "simba_intake"):
+                if e["job"] in ("member_tags", "simba_intake"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -356,7 +379,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 14)
+        self.assertEqual(len(jobs), 13)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -490,9 +513,9 @@ class PauseTests(unittest.TestCase):
         e = entry(judge(self.broken_stock(), pauses=pauses), "ac2_stock_export")
         self.assertEqual((e["until"], e["pause_reason"]), ("2026-11-21T09:00", "vm_work"))
         # n8n-judged jobs can be paused too.
-        expected = dict(raw_settings("C:\\fake-root")["expected"], member_sync_summary="on")
-        e = entry(judge(expected=expected, pauses=[{"job": "member_sync_summary", "until": "2026-11-19T12:00",
-                                                    "reason_code": "maintenance"}]), "member_sync_summary")
+        expected = dict(raw_settings("C:\\fake-root")["expected"], member_tags="on")
+        e = entry(judge(expected=expected, pauses=[{"job": "member_tags", "until": "2026-11-19T12:00",
+                                                    "reason_code": "maintenance"}]), "member_tags")
         self.assertEqual((e["state"], e["verdict"]), ("paused", "NA"))
 
     def test_an_expired_pause_on_a_job_that_is_still_down_is_a_fail(self):
