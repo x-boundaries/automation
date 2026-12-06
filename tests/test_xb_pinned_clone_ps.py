@@ -81,6 +81,7 @@ class StaticInstallerTests(unittest.TestCase):
             "install_daily_health_task.ps1",
             "install_mirror_main_to_drive_task.ps1",
             "install_ac2_member_gateway_worker.ps1",
+            "install_sales_weekly_task.ps1",
         }
         found = {path.name for path in (ROOT / "scripts").glob("install_*.ps1")}
         self.assertEqual(found - server_pc_or_retired, set(VM_INSTALLERS))
