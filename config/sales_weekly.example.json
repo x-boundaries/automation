@@ -1,0 +1,17 @@
+{
+  "_comment": "Example settings for scripts/sales_weekly.py (#246 SW1). Copy to a file OUTSIDE the clone, fill in every REPLACE value, then run: python scripts/sales_weekly.py check-settings --config <file>. The adjustment item code here is fake; the real one goes only in the local file. See docs/sales_weekly.md.",
+  "schema": "xb.sales_weekly.settings.v1",
+  "finance_folder": "REPLACE_WITH_FULL_PATH_TO_THE_AC2_FINANCE_FOLDER",
+  "sales_folder": "REPLACE_WITH_FULL_PATH_TO_THE_AC2_SALES_FOLDER",
+  "record_dir": "REPLACE_WITH_FULL_PATH_TO_A_PRIVATE_RECORD_FOLDER",
+  "max_data_age_hours": 30,
+  "final_attempt_hour": 12,
+  "shopify_adjustment_item_codes": ["FAKE-ADJ"],
+  "send": {
+    "enabled": true,
+    "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE_WITH_WEBHOOK_PATH",
+    "auth_header_name": "X-XB-Sales-Weekly",
+    "secret_credential_target": "REPLACE_WITH_CREDENTIAL_MANAGER_TARGET",
+    "timeout_seconds": 10
+  }
+}

@@ -1,0 +1,1187 @@
+"""Tests for scripts/sales_weekly.py (#246 slice SW1): weekly sales-by-channel reports.
+
+The S2-shaped inputs are made the real way: fake extract line files go through the real S2 builder
+(scripts/sales_margin_build.py with config/sales_margin.example.json), which writes the feed and the
+sales CSVs exactly as the nightly job does; the test then writes the manifest and run status the way
+scripts/autocount_sales_extract.py does (hashes, month totals, as_of_local). Everything is fake:
+fake codes, fake order names (#8xxx, #9xxx), fake amounts, temp folders only. Nothing posts anywhere:
+the poster and the credential reader are fakes. The installer runs only with -DryRun.
+"""
+
+import copy
+import csv
+import hashlib
+import io
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import sales_weekly as sw  # noqa: E402
+
+BUILDER = SCRIPTS / "sales_margin_build.py"
+BUILDER_SETTINGS = ROOT / "config" / "sales_margin.example.json"
+EXAMPLE = ROOT / "config" / "sales_weekly.example.json"
+INSTALLER = SCRIPTS / "install_sales_weekly_task.ps1"
+
+AS_OF = "2026-12-07T02:40:00"
+NOW = datetime(2026, 12, 7, 9, 0)
+WEEK_END = date(2026, 12, 6)
+WEEK_START = date(2026, 11, 30)
+PRIOR_END = date(2026, 11, 29)
+DATA_FROM = date(2026, 10, 1)
+COST_CANARY = "987654.32"
+ADJ = "ZA003"  # fake invoice-adjustment item code (listed as a discount code in the example settings)
+
+HEADER = ("doc_type,doc_no,doc_date,order_id,mp_order_id,debtor_code,company_name,item_code,item_description,"
+          "item_group,qty,subtotal,cost,location,outlet,last_modified,item_category,item_brand").split(",")
+HOSTILE = [
+    "ZZ_<script>alert(1)</script> Trail Jacket",
+    "ZZ_" + "Very long description " * 14,
+    "YY_Café Trail™ Jacket été",
+    "YY_{{ $json.secret }} Pack",
+]
+
+
+class Fake:
+    """Deterministic fake extract lines for 1 Oct - 6 Dec 2026, every channel."""
+
+    def __init__(self):
+        self.rows = []
+        self.rng = random.Random(246)
+        self.seq = defaultdict(int)
+        self.shopify_order = 8000
+        self.mkt_order = 0
+
+    def doc(self, prefix):
+        self.seq[prefix] += 1
+        return "%s-%06d" % (prefix, self.seq[prefix])
+
+    def add(self, doc_type, doc_no, day, debtor, item, desc, group, qty, subtotal, cost="0", location="FAKE-LOC-MG",
+            outlet="", order_id="", mp_order_id=""):
+        self.rows.append({
+            "doc_type": doc_type, "doc_no": doc_no, "doc_date": day.isoformat(), "order_id": order_id,
+            "mp_order_id": mp_order_id, "debtor_code": debtor, "company_name": "FAKE COMPANY", "item_code": item,
+            "item_description": desc, "item_group": group, "qty": str(qty), "subtotal": str(subtotal), "cost": str(cost),
+            "location": location, "outlet": outlet, "last_modified": day.isoformat() + "T20:00:00",
+            "item_category": "FAKECAT", "item_brand": desc.partition("_")[0],
+        })
+
+    def product(self):
+        n = self.rng.randint(1, 12)
+        return "ZP%03d" % n, "ZZ_%06d_Fake Item %d" % (n, n), Decimal(self.rng.choice(["19.90", "35.00", "48.50", "89.00", "129.00"]))
+
+    def pos(self, day, outlet, location, lines):
+        doc = self.doc("POS")
+        for item, desc, qty, subtotal in lines:
+            self.add("POS", doc, day, "FAKE-CASH", item, desc, "FAKE-STOCK", qty, subtotal, cost="10.00",
+                     location=location, outlet=outlet)
+        return doc
+
+    def build(self):
+        day = DATA_FROM
+        jbm_days = {date(2026, 10, 10), date(2026, 10, 24), date(2026, 11, 7), date(2026, 11, 21), date(2026, 11, 25)}
+        mg_closed = {date(2026, 12, 1), date(2026, 12, 2), date(2026, 10, 13), date(2026, 11, 10)}
+        while day <= WEEK_END:
+            if day not in mg_closed:
+                for _ in range(self.rng.randint(3, 6)):
+                    lines = []
+                    for _ in range(self.rng.randint(1, 3)):
+                        item, desc, price = self.product()
+                        qty = self.rng.randint(1, 2)
+                        lines.append((item, desc, qty, price * qty))
+                    self.pos(day, "FAKE-OUTLET-MG", "FAKE-LOC-MG", lines)
+            if day in jbm_days:
+                item, desc, price = self.product()
+                self.pos(day, "FAKE-OUTLET-JBM", "FAKE-LOC-MKT", [(item, desc, 1, price)])
+            for _ in range(self.rng.randint(1, 2)):
+                self.shopify(day)
+            for debtor, count in (("FAKE-DEBTOR-SHOPEE", 2), ("FAKE-DEBTOR-LAZADA", 1)):
+                for _ in range(count):
+                    self.marketplace(day, debtor)
+            if day.toordinal() % 9 == 0 and not (date(2026, 11, 23) <= day <= PRIOR_END) and day < WEEK_START:
+                self.other(day, Decimal("640.00"))
+            day += timedelta(days=1)
+        self.specials()
+        return self.rows
+
+    def shopify(self, day, name=None, lines=None, discount=None, adjustment=None, shipping=True):
+        if name is None:
+            self.shopify_order += 1
+            name = "#%d" % self.shopify_order
+        doc = self.doc("IV")
+        if lines is None:
+            item, desc, price = self.product()
+            lines = [(item, desc, 1, price)]
+        total = Decimal("0")
+        for item, desc, qty, subtotal in lines:
+            self.add("IV", doc, day, "FAKE-DEBTOR-SHOPIFY", item, desc, "FAKE-STOCK", qty, subtotal, cost="12.00",
+                     location="FAKE-LOC-MG", mp_order_id=name)
+            total += subtotal
+        if discount is None and self.rng.random() < 0.3:
+            discount = Decimal("-5.00")
+        if discount:
+            self.add("IV", doc, day, "FAKE-DEBTOR-SHOPIFY", "ZV003", "Discount", "FAKE-VOUCHER-GROUP", 1, discount,
+                     location="FAKE-LOC-MG", mp_order_id=name)
+        if adjustment:
+            self.add("IV", doc, day, "FAKE-DEBTOR-SHOPIFY", ADJ, "Adjustment", "FAKE-OTHER", 1, adjustment,
+                     location="FAKE-LOC-MG", mp_order_id=name)
+        if shipping and total < 100:
+            self.add("IV", doc, day, "FAKE-DEBTOR-SHOPIFY", "ZF005", "Shipping", "FAKE-FEE-GROUP", 1, "4.59",
+                     location="FAKE-LOC-MG", mp_order_id=name)
+        return name
+
+    def shopify_cn(self, day, name, amount):
+        doc = self.doc("CN")
+        self.add("CN", doc, day, "FAKE-DEBTOR-SHOPIFY", "ZP001", "ZZ_000001_Fake Item 1", "FAKE-STOCK", -1, amount,
+                 cost="-12.00", location="FAKE-LOC-MG", mp_order_id=name)
+
+    def marketplace(self, day, debtor, cn=False):
+        self.mkt_order += 1
+        order_id, mp = str(70000 + self.mkt_order), "FAKEMP%06d" % self.mkt_order
+        doc = self.doc("CN" if cn else "IV")
+        item, desc, price = self.product()
+        sign = -1 if cn else 1
+        self.add("CN" if cn else "IV", doc, day, debtor, item, desc, "FAKE-STOCK", sign, sign * price, cost=sign * 11,
+                 location="FAKE-LOC-MKT", order_id=order_id, mp_order_id=mp)
+        if not cn:
+            if self.rng.random() < 0.4:
+                self.add("IV", doc, day, debtor, "ZV001", "Voucher From Seller", "FAKE-VOUCHER-GROUP", 1, "-2.00",
+                         location="FAKE-LOC-MKT", order_id=order_id, mp_order_id=mp)
+            self.add("IV", doc, day, debtor, "ZF001", "Commission Fee", "FAKE-FEE-GROUP", 1,
+                     -(price * Decimal("0.08")).quantize(Decimal("0.01")), location="FAKE-LOC-MKT", order_id=order_id,
+                     mp_order_id=mp)
+            self.add("IV", doc, day, debtor, "ZF002", "Service Fee", "FAKE-FEE-GROUP", 1, "-1.00",
+                     location="FAKE-LOC-MKT", order_id=order_id, mp_order_id=mp)
+
+    def other(self, day, amount):
+        doc = self.doc("IV")
+        self.add("IV", doc, day, "FAKE-DEBTOR-TRADE", "ZP010", "ZZ_000010_Fake Item 10", "FAKE-STOCK", 10, amount,
+                 cost="300.00", location="FAKE-LOC-WH")
+
+    def specials(self):
+        d = WEEK_START
+        # MG: an exchange receipt, a return-only receipt, a qty-0 line, hostile item names, a cost canary.
+        self.pos(d + timedelta(days=3), "FAKE-OUTLET-MG", "FAKE-LOC-MG",
+                 [("ZP002", "ZZ_000002_Fake Item 2", 1, Decimal("80.00")), ("ZP003", "ZZ_000003_Fake Item 3", -1, Decimal("-50.00"))])
+        self.pos(d + timedelta(days=3), "FAKE-OUTLET-MG", "FAKE-LOC-MG", [("ZP004", "ZZ_000004_Fake Item 4", -1, Decimal("-40.00"))])
+        self.pos(d + timedelta(days=3), "FAKE-OUTLET-MG", "FAKE-LOC-MG",
+                 [("ZP005", "ZZ_000005_Fake Item 5", 1, Decimal("35.00")), ("ZP006", "ZZ_000006_Fake Item 6", 0, Decimal("5.00"))])
+        for i, desc in enumerate(HOSTILE):
+            doc = self.doc("POS")
+            self.add("POS", doc, d + timedelta(days=4), "FAKE-CASH", "ZH%03d" % i, desc, "FAKE-STOCK", 3,
+                     Decimal("900.00") + i, cost=COST_CANARY, location="FAKE-LOC-MG", outlet="FAKE-OUTLET-MG")
+        # Shopify: an order with an invoice adjustment and a credit note for the same amount (R1).
+        self.shopify(d, name="#9101", lines=[("ZP007", "ZZ_000007_Fake Item 7", 1, Decimal("120.00"))],
+                     discount=Decimal("-6.00"), adjustment=Decimal("-20.00"))
+        self.shopify_cn(d + timedelta(days=1), "#9101", Decimal("-20.00"))
+        # 30 small refunds this week on October orders (the refund table caps at 24 rows + "and N more").
+        for i in range(30):
+            self.shopify_cn(d + timedelta(days=2 + i % 5), "#%d" % (8001 + i), Decimal("-1.00"))
+        # Marketplace: a credit note this week, and an order whose cost is the canary (the feed's cost and
+        # margin figures cover marketplace orders).
+        self.marketplace(d + timedelta(days=4), "FAKE-DEBTOR-SHOPEE", cn=True)
+        self.add("IV", self.doc("IV"), d + timedelta(days=5), "FAKE-DEBTOR-LAZADA", "ZP011", "ZZ_000011_Fake Item 11",
+                 "FAKE-STOCK", 1, Decimal("150.00"), cost=COST_CANARY, location="FAKE-LOC-MKT", order_id="79999",
+                 mp_order_id="FAKEMP079999")
+        # Other / wholesale: none last week, one this week ("new").
+        self.other(d + timedelta(days=3), Decimal("1250.00"))
+
+
+def write_csv(path, rows):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=HEADER, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+class S2Folders:
+    """A copy of the built S2 delivery folders for one test, with helpers that edit them the way a
+    broken or half-synced delivery would look."""
+
+    def __init__(self, source, tmp):
+        self.root = Path(tmp)
+        shutil.copytree(source, self.root / "s2")
+        self.finance = self.root / "s2" / "finance"
+        self.sales = self.root / "s2" / "sales"
+        self.record = self.root / "record"
+
+    def settings(self, **send):
+        s = {"enabled": True, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
+             "auth_header_name": "X-Fake-Auth", "secret_credential_target": "xb-fake-target", "timeout_seconds": 10}
+        s.update(send)
+        return sw.parse_settings({
+            "schema": sw.SETTINGS_SCHEMA, "finance_folder": str(self.finance), "sales_folder": str(self.sales),
+            "record_dir": str(self.record), "max_data_age_hours": 30, "final_attempt_hour": 12,
+            "shopify_adjustment_item_codes": [ADJ], "send": s,
+        })
+
+    def load(self, name):
+        return json.loads((self.finance / name).read_text(encoding="utf-8"))
+
+    def save(self, name, value):
+        (self.finance / name).write_text(json.dumps(value, indent=1), encoding="utf-8")
+        if name == sw.FEED_FILE:
+            manifest = self.load(sw.MANIFEST_FILE)
+            manifest["outputs"]["finance"][sw.FEED_FILE] = sha(self.finance / name)
+            self.save(sw.MANIFEST_FILE, manifest)
+
+    def set_as_of(self, value):
+        for name in (sw.STATUS_FILE, sw.MANIFEST_FILE, sw.FEED_FILE):
+            data = self.load(name)
+            data["as_of_local"] = value
+            self.save(name, data)
+
+    def csv_rows(self, month):
+        text = (self.sales / ("sales_lines_%s.csv" % month)).read_text(encoding="utf-8")
+        return list(csv.DictReader(io.StringIO(text)))
+
+    def rewrite_csv(self, month, rows, refresh_manifest=True):
+        path = self.sales / ("sales_lines_%s.csv" % month)
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=sw.SALES_LINE_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        if refresh_manifest:
+            manifest = self.load(sw.MANIFEST_FILE)
+            manifest["outputs"]["sales"][path.name] = sha(path)
+            total = manifest["months"][month].get("total")
+            if total is not None:
+                total["rows"] = len(rows)
+                total["subtotal"] = str(sum(Decimal(r["subtotal"]) for r in rows))
+            self.save(sw.MANIFEST_FILE, manifest)
+
+
+class FakePoster:
+    def __init__(self, statuses=None):
+        self.calls = []
+        self.statuses = list(statuses or [])
+
+    def __call__(self, url, headers, body, timeout):
+        self.calls.append({"url": url, "headers": dict(headers), "event": json.loads(body.decode("ascii"))})
+        status = self.statuses.pop(0) if self.statuses else 200
+        if isinstance(status, Exception):
+            raise status
+        return status
+
+
+def fake_cred(target):
+    return "fake-secret-value"
+
+
+class Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.build_dir = Path(tempfile.mkdtemp())
+        cls.rows = Fake().build()
+        by_month = defaultdict(list)
+        for r in cls.rows:
+            by_month[r["doc_date"][:7]].append(r)
+        line_files = []
+        for month in sorted(by_month):
+            path = cls.build_dir / ("lines_%s.csv" % month)
+            write_csv(path, by_month[month])
+            line_files += ["--lines", str(path)]
+        out = cls.build_dir / "out"
+        done = subprocess.run([sys.executable, str(BUILDER), "--settings", str(BUILDER_SETTINGS), *line_files,
+                               "--out-dir", str(out), "--as-of", AS_OF, "--data-from", DATA_FROM.isoformat()],
+                              capture_output=True, text=True, timeout=300)
+        if done.returncode != 0:
+            raise AssertionError("S2 builder failed: " + done.stdout[-2000:] + done.stderr[-2000:])
+        months = {}
+        for month, rows in sorted(by_month.items()):
+            # October as a month the nightly job kept (not re-read); November and December read.
+            months[month] = ({"source": "kept", "sha256": "0" * 64} if month == "2026-10" else
+                             {"source": "read", "total": {"rows": len(rows),
+                                                          "subtotal": str(sum(Decimal(r["subtotal"]) for r in rows))}})
+        finance, sales = out / "finance", out / "sales"
+        manifest = {
+            "job": "ac2_sales_extract", "status": "success", "as_of_local": AS_OF, "months": months,
+            "outputs": {"finance": {p.relative_to(finance).as_posix(): sha(p) for p in finance.rglob("*") if p.is_file()},
+                        "sales": {p.name: sha(p) for p in sales.iterdir()}},
+        }
+        (finance / sw.MANIFEST_FILE).write_text(json.dumps(manifest), encoding="utf-8")
+        (finance / sw.STATUS_FILE).write_text(json.dumps({"status": "success", "as_of_local": AS_OF,
+                                                          "alert_status": "disabled"}), encoding="utf-8")
+        cls.s2 = out
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.build_dir, ignore_errors=True)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.f = S2Folders(self.s2, self.tmp)
+
+    def snapshot(self, now=NOW):
+        return sw.read_snapshot(self.f.settings(), now)
+
+    def assert_hold(self, code, channel, now=NOW):
+        with self.assertRaises(sw.Hold) as ctx:
+            self.snapshot(now)
+        self.assertEqual((ctx.exception.code, ctx.exception.channel), (code, channel))
+
+    def notices(self, shown=None):
+        return {k: n for k, n, _ in sw.build_notices(self.snapshot(), (ADJ,), shown or {})}
+
+    # Independent sums straight from the fake extract rows (not from the code under test).
+    def expected(self, debtor=None, outlet=None, start=WEEK_START, end=WEEK_END, fee=False):
+        total = Decimal("0")
+        for r in self.rows:
+            if not (start.isoformat() <= r["doc_date"] <= end.isoformat()):
+                continue
+            if debtor and r["debtor_code"] != debtor or outlet and r["outlet"] != outlet:
+                continue
+            is_fee = r["item_code"].startswith("ZF")
+            if is_fee == fee:
+                total += Decimal(r["subtotal"])
+        return total
+
+
+def section(report, heading):
+    return next(s for s in report["sections"] if s["heading"].startswith(heading))
+
+
+def row(sec, label):
+    return next(r for r in sec["rows"] if r["cells"][0] == label)
+
+
+def m(value):
+    return "{:,.2f}".format(Decimal(value))
+
+
+class FiguresTests(Base):
+    """T1 / C1: every figure per the plan definitions, from the real S2 files."""
+
+    def test_snapshot_passes_every_check_and_targets_last_sunday(self):
+        snap = self.snapshot()
+        self.assertEqual(snap.week_end, WEEK_END)
+        self.assertEqual(snap.feed_weeks[0]["week_end"], WEEK_END.isoformat())
+
+    def test_mg_store_week(self):
+        report = self.notices()[sw.KIND_MG]["report"]
+        table = section(report, "This week against last week")
+        mg = [r for r in self.rows if r["outlet"] == "FAKE-OUTLET-MG" and WEEK_START.isoformat() <= r["doc_date"] <= WEEK_END.isoformat()]
+        pos = sum(Decimal(r["subtotal"]) for r in mg if Decimal(r["qty"]) > 0)
+        neg = sum(Decimal(r["subtotal"]) for r in mg if Decimal(r["qty"]) < 0)
+        zero = sum(Decimal(r["subtotal"]) for r in mg if Decimal(r["qty"]) == 0)
+        self.assertEqual(row(table, "Sales before returns")["cells"][1], m(pos))
+        self.assertEqual(row(table, "Returns")["cells"][1], m(neg))
+        self.assertEqual(row(table, "Other adjustments")["cells"][1], m(zero))
+        self.assertEqual(row(table, "Net sales")["cells"][1], m(pos + neg + zero))
+        self.assertEqual(row(table, "Net sales")["cells"][1], m(self.expected(outlet="FAKE-OUTLET-MG")))
+        self.assertEqual(row(table, "Net sales")["style"], "total")
+        self.assertEqual(row(table, "Days with no sale")["cells"][1], "2")
+        receipts = defaultdict(Decimal)
+        for r in mg:
+            receipts[r["doc_no"]] += Decimal(r["subtotal"])
+        positive = [v for v in receipts.values() if v > 0]
+        self.assertEqual(row(table, "Receipts")["cells"][1], str(len(positive)))  # return-only receipt left out
+        self.assertEqual(row(table, "Average sale")["cells"][1], m((sum(positive) / len(positive)).quantize(Decimal("0.01"))))
+        # Feed equality: net sales = the S2 feed's mg_pos sales for the week.
+        self.assertEqual(Decimal(repr(self.snapshot().feed_weeks[0]["views"]["mg_pos"]["sales"])), pos + neg + zero)
+
+    def test_jbm_empty_week_against_a_prior_sale(self):
+        report = self.notices()[sw.KIND_JBM]["report"]
+        table = section(report, "This week against last week")
+        self.assertEqual(row(table, "Net sales")["cells"][1], "0.00")
+        self.assertNotEqual(row(table, "Net sales")["cells"][2], "0.00")
+        self.assertEqual(row(table, "Net sales")["cells"][3], "-100.0%")
+        self.assertEqual(section(report, "Top items")["rows"][0]["cells"][0], "No JBM store sales this week")
+        self.assertTrue(report["headline"].startswith("No JBM store sales"))
+        self.assertEqual(report["kpis"][3]["label"], "Days with a sale")
+        trend = section(report, "Last 8 weeks")
+        self.assertIn("-", [r["cells"][3] for r in trend["rows"]])  # a 0 week after a 0 week
+
+    def test_shopify_rows_add_up_and_flag_the_double_count(self):
+        report = self.notices()[sw.KIND_SHOPIFY]["report"]
+        table = section(report, "This week against last week")
+        parts = ["Gross sales", "Discounts", "Adjustments on invoices", "Refunds (credit notes)"]
+        total = sum(Decimal(row(table, p)["cells"][1].replace(",", "")) for p in parts)
+        net = Decimal(row(table, "Net sales")["cells"][1].replace(",", ""))
+        self.assertEqual(total, net)
+        self.assertEqual(net, self.expected(debtor="FAKE-DEBTOR-SHOPIFY"))
+        self.assertEqual(row(table, "Shipping")["cells"][1], m(self.expected(debtor="FAKE-DEBTOR-SHOPIFY", fee=True)))
+        self.assertEqual(row(table, "Adjustments on invoices")["cells"][1], "-20.00")
+        receipts = Decimal(row(table, "Net receipts")["cells"][1].replace(",", ""))
+        self.assertEqual(receipts, net + self.expected(debtor="FAKE-DEBTOR-SHOPIFY", fee=True))
+        refunds = section(report, "Refunds and adjustments")
+        flagged = [r for r in refunds["rows"] if r.get("style") == "band_amber"]
+        self.assertEqual({r["cells"][0] for r in flagged}, {"#9101"})
+        self.assertIn("Refund (credit note) - also adjusted on invoice", [r["cells"][2] for r in flagged])
+        self.assertEqual(len(refunds["rows"]), 25)
+        self.assertEqual(refunds["rows"][-1]["cells"][0], "and 8 more")  # 32 rows: 30 refunds + #9101 x2
+        bullets = [r["cells"][0] for r in section(report, "What happened")["rows"]]
+        self.assertTrue(any("possible double count" in b for b in bullets))
+
+    def test_marketplace_platform_split_equals_the_channel(self):
+        report = self.notices()[sw.KIND_MARKETPLACE]["report"]
+        by = section(report, "By platform")
+        net = row(by, "Net sales")["cells"]
+        shopee, lazada, total = (Decimal(c.replace(",", "")) for c in net[1:])
+        self.assertEqual(shopee + lazada, total)
+        self.assertEqual(shopee, self.expected(debtor="FAKE-DEBTOR-SHOPEE"))
+        self.assertEqual(lazada, self.expected(debtor="FAKE-DEBTOR-LAZADA"))
+        table = section(report, "This week against last week")
+        self.assertEqual(row(table, "Net sales")["cells"][1], m(total))
+        fees = self.expected(debtor="FAKE-DEBTOR-SHOPEE", fee=True) + self.expected(debtor="FAKE-DEBTOR-LAZADA", fee=True)
+        self.assertEqual(row(table, "Platform fees")["cells"][1], m(fees))
+        self.assertNotEqual(row(table, "Returns (credit notes)")["cells"][1], "0.00")
+
+    def test_provisional_month_bullet(self):
+        # C6: as of 7 Dec, December is still provisional for both platforms.
+        report = self.notices()[sw.KIND_MARKETPLACE]["report"]
+        bullets = [r["cells"][0] for r in section(report, "What happened")["rows"]]
+        self.assertTrue(any(b.startswith("Still provisional") and "Dec 2026" in b for b in bullets), bullets)
+
+    def test_all_channels_total_is_the_sum_of_channels(self):
+        report = self.notices()[sw.KIND_ALL]["report"]
+        table = section(report, "By channel")
+        labels = ["MG POS", "JBM POS", "Shopify", "Shopee", "Lazada", "Other / wholesale"]
+        parts = sum(Decimal(row(table, l)["cells"][1].replace(",", "")) for l in labels)
+        self.assertEqual(row(table, "Total")["cells"][1], m(parts))
+        everything = sum(Decimal(r["subtotal"]) for r in self.rows if WEEK_START.isoformat() <= r["doc_date"] <= WEEK_END.isoformat()
+                         and not r["item_code"].startswith("ZF"))
+        self.assertEqual(parts, everything)
+        self.assertEqual(row(table, "Other / wholesale")["cells"][3], "new")
+        self.assertEqual(len(report["sections"]), 4)
+
+    def test_month_table_marks_the_part_month(self):
+        report = self.notices()[sw.KIND_MG]["report"]
+        months = section(report, "Month by month since Oct 2026")
+        self.assertEqual([r["cells"][0] for r in months["rows"]], ["Oct 2026", "Nov 2026", "Dec (to 6th)"])
+        self.assertEqual(months["rows"][-1]["style"], "muted")
+        self.assertEqual(months["rows"][-1]["cells"][3], "part month")
+
+    def test_trend_is_eight_weeks_newest_first(self):
+        trend = section(self.notices()[sw.KIND_MG]["report"], "Last 8 weeks")
+        self.assertEqual(len(trend["rows"]), 8)
+        self.assertEqual(trend["rows"][0]["cells"][0], "6 Dec")
+        self.assertEqual(trend["rows"][0]["style"], "band_navy")
+        self.assertTrue(all(0 <= r["bar"] <= 100 for r in trend["rows"]))
+        self.assertIn(100, [r["bar"] for r in trend["rows"]])
+
+    def test_change_and_delta_texts(self):
+        D = Decimal
+        self.assertEqual(sw.change_cell(D("110"), D("100")), "+10.0%")
+        self.assertEqual(sw.change_cell(D("0"), D("0")), "-")
+        self.assertEqual(sw.change_cell(D("5"), D("0")), "new")
+        self.assertEqual(sw.change_delta(D("5"), D("0")), "+ new")
+        self.assertEqual(sw.change_delta(D("100.5"), D("100")), "= flat")
+        self.assertEqual(sw.change_delta(D("90"), D("100")), "-10.0%")
+        self.assertEqual(sw.change_tone(D("90"), D("100")), "neg")
+        self.assertEqual(sw.change_cell(D("5"), D("-3")), "-")
+        self.assertEqual(sw.change_cell(D("-11"), D("-30")), "-63.3%")  # negatives compare by size
+        self.assertEqual(sw.change_cell(D("-20"), D("0")), "-")
+
+
+class TieTests(Base):
+    """T2 / C2: break each tie in turn: held with the right code and channel, no notice."""
+
+    def _edit(self, month, fn):
+        rows = self.f.csv_rows(month)
+        fn(rows)
+        self.f.rewrite_csv(month, rows)
+
+    def test_one_cent_off_on_a_store_line(self):
+        def bump(rows):
+            r = next(r for r in rows if r["channel"] == "mg_pos" and r["doc_date"] == "2026-12-03")
+            r["subtotal"] = str(Decimal(r["subtotal"]) + Decimal("0.01"))
+        self._edit("2026-12", bump)
+        self.assert_hold(sw.HOLD_TIE_OUT, "mg_pos")
+
+    def test_a_dropped_receipt(self):
+        def drop(rows):
+            doc = next(r["doc_no"] for r in rows if r["channel"] == "shopify" and r["doc_type"] == "IV")
+            rows[:] = [r for r in rows if r["doc_no"] != doc]
+        self._edit("2026-12", drop)
+        self.assert_hold(sw.HOLD_TIE_OUT, "shopify")
+
+    def test_platform_missing_on_a_marketplace_line(self):
+        def blank(rows):
+            next(r for r in rows if r["channel"] == "marketplace")["platform"] = ""
+        self._edit("2026-11", blank)
+        self.assert_hold(sw.HOLD_TIE_OUT, "marketplace")
+
+    def test_manifest_rows_and_subtotal(self):
+        for key, value in (("rows", 1), ("subtotal", "1.00")):
+            with self.subTest(key=key):
+                manifest = self.f.load(sw.MANIFEST_FILE)
+                good = copy.deepcopy(manifest)
+                manifest["months"]["2026-11"]["total"][key] = value
+                self.f.save(sw.MANIFEST_FILE, manifest)
+                self.assert_hold(sw.HOLD_TIE_OUT, "files")
+                self.f.save(sw.MANIFEST_FILE, good)
+
+    def test_half_synced_csv_fails_its_hash(self):
+        rows = self.f.csv_rows("2026-10")
+        self.f.rewrite_csv("2026-10", rows[:-5], refresh_manifest=False)
+        self.assert_hold(sw.HOLD_TIE_OUT, "files")
+
+    def test_feed_hash(self):
+        feed = (self.f.finance / sw.FEED_FILE).read_bytes()
+        (self.f.finance / sw.FEED_FILE).write_bytes(feed + b"\n")
+        self.assert_hold(sw.HOLD_TIE_OUT, "files")
+
+    def test_status_time_differs(self):
+        status = self.f.load(sw.STATUS_FILE)
+        status["as_of_local"] = "2026-12-07T02:41:00"
+        self.f.save(sw.STATUS_FILE, status)
+        self.assert_hold(sw.HOLD_STALE, "files")
+
+    def test_month_listed_in_neither_source_nor_total(self):
+        manifest = self.f.load(sw.MANIFEST_FILE)
+        manifest["months"]["2026-10"] = {"source": "read"}
+        self.f.save(sw.MANIFEST_FILE, manifest)
+        self.assert_hold(sw.HOLD_TIE_OUT, "files")
+
+
+class FreshnessTests(Base):
+    """T3: the freshness matrix; all good gives a send."""
+
+    def test_status_failed(self):
+        for name in (sw.STATUS_FILE, sw.MANIFEST_FILE):
+            with self.subTest(name=name):
+                data = self.f.load(name)
+                data["status"] = "failed"
+                self.f.save(name, data)
+                self.assert_hold(sw.HOLD_RUN_FAILED, "files")
+                data["status"] = "success"
+                self.f.save(name, data)
+
+    def test_read_before_sunday_ended(self):
+        self.f.set_as_of("2026-12-06T23:59:00")
+        self.assert_hold(sw.HOLD_STALE, "files")
+
+    def test_data_too_old(self):
+        self.assert_hold(sw.HOLD_STALE, "files", now=datetime(2026, 12, 8, 9, 0))  # 30h20m after the read
+
+    def test_data_from_the_future(self):
+        self.assert_hold(sw.HOLD_STALE, "files", now=datetime(2026, 12, 7, 2, 0))
+
+    def test_newest_feed_week_is_not_last_sunday(self):
+        feed = self.f.load(sw.FEED_FILE)
+        feed["stores"]["weeks"] = feed["stores"]["weeks"][1:]
+        self.f.save(sw.FEED_FILE, feed)
+        self.assert_hold(sw.HOLD_STALE, "files")
+
+    def test_missing_files(self):
+        for path in ("finance/" + sw.STATUS_FILE, "finance/" + sw.MANIFEST_FILE, "finance/" + sw.FEED_FILE,
+                     "sales/sales_lines_2026-11.csv"):
+            with self.subTest(path=path):
+                target = self.f.root / "s2" / path
+                keep = target.read_bytes()
+                target.unlink()
+                self.assert_hold(sw.HOLD_FILES_MISSING, "files")
+                target.write_bytes(keep)
+
+    def test_a_month_missing_from_the_manifest(self):
+        manifest = self.f.load(sw.MANIFEST_FILE)
+        del manifest["outputs"]["sales"]["sales_lines_2026-11.csv"]
+        self.f.save(sw.MANIFEST_FILE, manifest)
+        self.assert_hold(sw.HOLD_FILES_MISSING, "files")
+
+    def test_unreadable(self):
+        cases = [
+            (sw.STATUS_FILE, b"{not json"),
+            (sw.MANIFEST_FILE, b"[]"),
+        ]
+        for name, data in cases:
+            with self.subTest(name=name):
+                target = self.f.finance / name
+                keep = target.read_bytes()
+                target.write_bytes(data)
+                self.assert_hold(sw.HOLD_UNREADABLE, "files")
+                target.write_bytes(keep)
+        feed = self.f.load(sw.FEED_FILE)
+        feed["stores"]["weeks"][0]["views"]["jbm_pos"]["documents"] = "3"
+        self.f.save(sw.FEED_FILE, feed)
+        self.assert_hold(sw.HOLD_UNREADABLE, "files")
+
+    def test_unknown_channel_or_kind_in_a_csv(self):
+        for field, value in (("channel", "pos_new"), ("kind", "tax"), ("qty", "x")):
+            with self.subTest(field=field):
+                f = S2Folders(self.s2, tempfile.mkdtemp(dir=self.tmp))
+                rows = f.csv_rows("2026-12")
+                rows[0][field] = value
+                f.rewrite_csv("2026-12", rows)
+                with self.assertRaises(sw.Hold) as ctx:
+                    sw.read_snapshot(f.settings(), NOW)
+                self.assertEqual(ctx.exception.code, sw.HOLD_UNREADABLE)
+
+    def test_all_good_sends(self):
+        summary, event = sw.SalesWeeklyRun(self.f.settings(), NOW).check()
+        self.assertEqual(summary["outcome"], "send")
+        self.assertEqual([n["kind"] for n in summary["notices"]], list(sw.KINDS))
+        self.assertEqual(len(event["notices"]), 5)
+
+
+class RendererContractTests(Base):
+    """T4 / C3: every report passes the tier 2 renderer check; hostile names are folded and cut."""
+
+    def test_every_notice_passes(self):
+        for kind, notice in self.notices().items():
+            with self.subTest(kind=kind):
+                self.assertEqual(sw.notice_problem(notice), "")
+                self.assertEqual(notice["ref"], "week:2026-12-06")
+                self.assertLessEqual(len(notice["report"]["sections"]), 6)
+
+    def test_hostile_item_names(self):
+        report = self.notices()[sw.KIND_MG]["report"]
+        names = [r["cells"][0] for r in section(report, "Top items")["rows"]]
+        self.assertIn("ZZ_<script>alert(1)</script> Trail Jacket", names)  # escaped by the renderer, ASCII here
+        self.assertIn("YY_Cafe TrailTM Jacket ete", names)
+        self.assertIn("YY_{{ $json.secret }} Pack", names)
+        long_name = next(n for n in names if n.startswith("ZZ_Very long"))
+        self.assertLessEqual(len(long_name), 60)
+        self.assertTrue(long_name.endswith("..."))
+        for n in names:
+            self.assertRegex(n, r"^[\x20-\x7E]{1,60}$")
+
+    def test_lines_fallback_fits(self):
+        for notice in self.notices().values():
+            self.assertLessEqual(len(notice["lines"]), 40)
+            self.assertLessEqual(len("\n".join(notice["lines"])), 6000)
+
+    def test_python_copy_rejects_what_the_renderer_rejects(self):
+        good = self.notices()[sw.KIND_MG]["report"]
+        cases = [
+            (lambda r: r.update(extra="x"), "NOTICE_REPORT_KEYS"),
+            (lambda r: r.update(title="Café"), "NOTICE_REPORT_TEXT"),
+            (lambda r: r["kpis"].append(dict(r["kpis"][0])), "NOTICE_REPORT_LIMIT"),
+            (lambda r: r["kpis"][0].update(delta="up 3%"), "NOTICE_REPORT_VALUE"),
+            (lambda r: r["sections"][0]["rows"][0].update(bar=101), "NOTICE_REPORT_VALUE"),
+            (lambda r: r["sections"][0]["rows"][0]["cells"].append("x"), "NOTICE_REPORT_VALUE"),
+            (lambda r: r["sections"][0]["rows"][0]["cells"].__setitem__(0, "x" * 121), "NOTICE_REPORT_TEXT"),
+            (lambda r: r["sections"].append(r["sections"][0]), "NOTICE_REPORT_LIMIT"),
+            (lambda r: r["sections"][0].update(rows=r["sections"][0]["rows"] * 4), "NOTICE_REPORT_LIMIT"),
+            (lambda r: r["sections"][5].update(columns=[{"label": "x", "align": "left"}]), "NOTICE_REPORT_VALUE"),
+            (lambda r: r["sections"][0]["rows"][0].update(style="bold"), "NOTICE_REPORT_VALUE"),
+            (lambda r: r["notes"].append("x" * 201), "NOTICE_REPORT_LIMIT"),
+        ]
+        for mutate, code in cases:
+            with self.subTest(code=code):
+                report = copy.deepcopy(good)
+                mutate(report)
+                self.assertEqual(sw.report_problem(report), code)
+
+    def test_a_report_that_fails_the_check_holds_the_week(self):
+        poster = FakePoster()
+        original = sw.report_lines
+        try:
+            sw.report_lines = lambda report: ["x" * 301]
+            code, summary = sw.SalesWeeklyRun(self.f.settings(), datetime(2026, 12, 7, 12, 0), poster=poster,
+                                              cred_reader=fake_cred).run()
+        finally:
+            sw.report_lines = original
+        self.assertEqual(code, sw.EXIT_POST_FAILED)
+        self.assertEqual((summary["outcome"], summary["hold_code"], summary["held_channel"]),
+                         ("held", sw.HOLD_REPORT_INVALID, "report"))
+        self.assertEqual([c["event"]["outcome"] for c in poster.calls], ["held"])
+
+
+class PrivacyTests(Base):
+    """T5: cost and margin canaries never reach any output; no document number, customer, outlet or
+    location code either. Shopify order names only in the Shopify refund table."""
+
+    FORBIDDEN = [COST_CANARY, "987,654", "FAKE-DEBTOR", "FAKE-OUTLET", "FAKE-LOC", "FAKE-CASH", "FAKE COMPANY",
+                 "POS-0", "IV-0", "CN-0", "fake-secret-value"]
+    PRIVATE_KEYS = re.compile(r"cost|margin|profit|debtor|customer|outlet|location|doc_no", re.I)
+
+    def feed_costs(self):
+        """Every canary-sized cost figure in the fake feed (the canary cost makes them unique), as printed."""
+        found = set()
+
+        def walk(x, key=""):
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    walk(v, k)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v, key)
+            elif isinstance(x, (int, float)) and not isinstance(x, bool) and self.PRIVATE_KEYS.search(key) and abs(x) >= 900000:
+                found.add("{:,.2f}".format(Decimal(repr(x))))
+                found.add("{:.2f}".format(Decimal(repr(x))))
+        walk(self.f.load(sw.FEED_FILE))
+        return found
+
+    def private_keys(self, value):
+        bad = []
+        if isinstance(value, dict):
+            bad += [k for k in value if self.PRIVATE_KEYS.search(k)]
+            for v in value.values():
+                bad += self.private_keys(v)
+        elif isinstance(value, list):
+            for v in value:
+                bad += self.private_keys(v)
+        return bad
+
+    def test_outputs_carry_no_private_field(self):
+        poster = FakePoster()
+        job = sw.SalesWeeklyRun(self.f.settings(), NOW, poster=poster, cred_reader=fake_cred)
+        code, summary = job.run()
+        self.assertEqual(code, 0)
+        texts = {"summary": json.dumps(summary), "events": json.dumps([c["event"] for c in poster.calls])}
+        for path in self.f.record.iterdir():
+            texts[path.name] = path.read_text(encoding="utf-8")
+        costs = self.feed_costs()
+        self.assertGreater(len(costs), 4)  # the feed really holds the canary-sized cost figures
+        for name, text in texts.items():
+            self.assertEqual(self.private_keys(json.loads(text)), [], name)
+            for bad in self.FORBIDDEN + sorted(costs):
+                with self.subTest(output=name, forbidden=bad):
+                    self.assertNotIn(bad, text)
+        for call in poster.calls:
+            self.assertEqual(call["headers"]["X-Fake-Auth"], "fake-secret-value")  # header only, never the body
+
+    def test_order_names_only_in_the_shopify_refund_table(self):
+        notices = self.notices()
+        for kind, notice in notices.items():
+            report = copy.deepcopy(notice["report"])
+            if kind == sw.KIND_SHOPIFY:
+                report["sections"] = [s for s in report["sections"] if not s["heading"].startswith("Refunds and")]
+            text = json.dumps(report) + json.dumps(notice["lines"])
+            with self.subTest(kind=kind):
+                self.assertIsNone(re.search(r"#[89]\d{3}", text))
+
+    def test_check_command_prints_no_figures(self):
+        out = io.StringIO()
+        config = Path(self.tmp) / "settings.json"
+        raw = {"schema": sw.SETTINGS_SCHEMA, "finance_folder": str(self.f.finance), "sales_folder": str(self.f.sales),
+               "record_dir": str(self.f.record), "max_data_age_hours": 30, "final_attempt_hour": 12,
+               "shopify_adjustment_item_codes": [ADJ],
+               "send": {"enabled": True, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
+                        "auth_header_name": "X-Fake-Auth", "secret_credential_target": "xb-fake-target",
+                        "timeout_seconds": 10}}
+        config.write_text(json.dumps(raw), encoding="utf-8")
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            code = sw.main(["check", "--config", str(config)], now=NOW)
+        self.assertEqual(code, 0)
+        printed = json.loads(out.getvalue())
+        self.assertEqual(printed["outcome"], "send")
+        self.assertNotRegex(out.getvalue(), r"\d+\.\d\d")
+        self.assertFalse(self.f.record.exists())  # check writes nothing
+
+
+class RunTests(Base):
+    """T6, T7, T8, C5: sending, retries, holds, restated weeks, a run by hand."""
+
+    def job(self, now=NOW, poster=None, **kw):
+        return sw.SalesWeeklyRun(self.f.settings(**kw), now, poster=poster or FakePoster(), cred_reader=fake_cred)
+
+    def test_sends_five_notices_in_order_then_already_sent(self):
+        poster = FakePoster()
+        code, summary = self.job(poster=poster).run()
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["sent"], list(sw.KINDS))
+        kinds = [c["event"]["notices"][0]["kind"] for c in poster.calls]
+        self.assertEqual(kinds, [sw.KIND_SHOPIFY, sw.KIND_MG, sw.KIND_JBM, sw.KIND_MARKETPLACE, sw.KIND_ALL])
+        for c in poster.calls:
+            e = c["event"]
+            self.assertEqual(c["url"], "http://127.0.0.1:5678/webhook/sales-weekly-test-0001")
+            self.assertEqual((e["schema"], e["event"], e["outcome"], e["week_end"], e["hold_code"], e["held_channel"]),
+                             (sw.EVENT_SCHEMA, "sales_weekly", "send", "2026-12-06", None, None))
+            self.assertEqual(len(e["notices"]), 1)
+        poster2 = FakePoster()
+        code, summary = self.job(now=datetime(2026, 12, 7, 10, 0), poster=poster2).run()
+        self.assertEqual((code, summary["outcome"]), (0, "already_sent"))
+        self.assertEqual(poster2.calls, [])
+
+    def test_one_failed_post_is_retried_alone(self):
+        poster = FakePoster([200, 500, 200, OSError("refused"), 200])
+        code, summary = self.job(poster=poster).run()
+        self.assertEqual(code, sw.EXIT_POST_FAILED)
+        self.assertEqual(summary["failed"], [sw.KIND_MG, sw.KIND_MARKETPLACE])
+        poster2 = FakePoster()
+        code, summary = self.job(now=datetime(2026, 12, 7, 10, 0), poster=poster2).run()
+        self.assertEqual(code, 0)
+        self.assertEqual([c["event"]["notices"][0]["kind"] for c in poster2.calls], [sw.KIND_MG, sw.KIND_MARKETPLACE])
+
+    def test_missing_secret_posts_nothing_and_marks_nothing(self):
+        def no_secret(target):
+            raise sw.CredentialUnavailable()
+        poster = FakePoster()
+        job = sw.SalesWeeklyRun(self.f.settings(), NOW, poster=poster, cred_reader=no_secret)
+        code, summary = job.run()
+        self.assertEqual(code, sw.EXIT_POST_FAILED)
+        self.assertEqual(poster.calls, [])
+        self.assertEqual(summary["failed"], list(sw.KINDS))
+
+    def test_send_disabled_records_but_marks_nothing(self):
+        poster = FakePoster()
+        code, summary = self.job(poster=poster, enabled=False).run()
+        self.assertEqual((code, summary["sent"]), (0, []))
+        self.assertEqual(poster.calls, [])
+        record = json.loads((self.f.record / "sales_weekly_2026-12-06.json").read_text(encoding="utf-8"))
+        self.assertEqual({p["result"] for p in record["posts"]}, {"send_disabled"})
+
+    def test_held_is_posted_once_and_only_from_the_final_attempt(self):
+        self.f.set_as_of("2026-12-06T23:00:00")  # stale
+        early = FakePoster()
+        code, summary = self.job(now=datetime(2026, 12, 7, 11, 0), poster=early).run()
+        self.assertEqual((code, summary["outcome"], summary["hold_code"]), (0, "held", sw.HOLD_STALE))
+        self.assertEqual(early.calls, [])
+        final = FakePoster()
+        code, summary = self.job(now=datetime(2026, 12, 7, 12, 0), poster=final).run()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(final.calls), 1)
+        e = final.calls[0]["event"]
+        self.assertEqual((e["outcome"], e["hold_code"], e["held_channel"], e["notices"]), ("held", "stale_data", "files", []))
+        again = FakePoster()
+        self.job(now=datetime(2026, 12, 7, 15, 0), poster=again).run()
+        self.assertEqual(again.calls, [])
+
+    def test_a_failed_held_post_is_tried_again(self):
+        self.f.set_as_of("2026-12-06T23:00:00")
+        code, _ = self.job(now=datetime(2026, 12, 7, 12, 0), poster=FakePoster([503])).run()
+        self.assertEqual(code, sw.EXIT_POST_FAILED)
+        again = FakePoster()
+        self.job(now=datetime(2026, 12, 7, 13, 0), poster=again).run()
+        self.assertEqual(len(again.calls), 1)
+
+    def test_tuesday_run_by_hand_after_a_held_monday(self):
+        self.f.set_as_of("2026-12-06T23:00:00")
+        self.job(now=datetime(2026, 12, 7, 12, 0)).run()
+        self.f.set_as_of("2026-12-08T02:40:00")  # Tuesday's fresh read, same week
+        poster = FakePoster()
+        code, summary = self.job(now=datetime(2026, 12, 8, 10, 0), poster=poster).run()
+        self.assertEqual((code, summary["outcome"], summary["week_end"]), (0, "send", "2026-12-06"))
+        self.assertEqual(len(poster.calls), 5)
+
+    def test_unreadable_state_is_never_overwritten(self):
+        self.f.record.mkdir(parents=True)
+        (self.f.record / sw.STATE_FILE).write_text("{broken", encoding="utf-8")
+        poster = FakePoster()
+        code, summary = self.job(now=datetime(2026, 12, 7, 12, 0), poster=poster).run()
+        self.assertEqual((summary["hold_code"], summary["held_channel"]), (sw.HOLD_UNREADABLE, "state"))
+        self.assertEqual([c["event"]["outcome"] for c in poster.calls], ["held"])
+        self.assertEqual((self.f.record / sw.STATE_FILE).read_text(encoding="utf-8"), "{broken")
+
+    def _state_with_last_week(self, mg_net):
+        prior = sw.figures(self.snapshot().lines["mg_pos"], date(2026, 11, 23), PRIOR_END)["net"]
+        state = {"schema": sw.STATE_SCHEMA, "weeks": {"2026-11-29": {
+            "sent": {sw.KIND_MG: {"at": "2026-11-30T09:00:00", "net": str(prior + Decimal(mg_net))}},
+            "held_posted": []}}}
+        self.f.record.mkdir(parents=True, exist_ok=True)
+        (self.f.record / sw.STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+        return prior
+
+    def test_restated_prior_week(self):
+        prior = self._state_with_last_week("-12.50")
+        poster = FakePoster()
+        self.job(poster=poster).run()
+        mg = next(c["event"]["notices"][0] for c in poster.calls if c["event"]["notices"][0]["kind"] == sw.KIND_MG)
+        bullets = [r["cells"][0] for r in section(mg["report"], "What happened")["rows"]]
+        expected = "Last week's figure was revised from SGD %s to SGD %s" % (m(prior - Decimal("12.50")), m(prior))
+        self.assertTrue(any(b.startswith(expected) for b in bullets), bullets)
+
+    def test_no_restated_bullet_under_one_dollar(self):
+        self._state_with_last_week("0.99")
+        poster = FakePoster()
+        self.job(poster=poster).run()
+        mg = next(c["event"]["notices"][0] for c in poster.calls if c["event"]["notices"][0]["kind"] == sw.KIND_MG)
+        self.assertFalse(any("revised" in r["cells"][0] for r in section(mg["report"], "What happened")["rows"]))
+
+    def test_state_records_the_shown_net(self):
+        self.job().run()
+        state = json.loads((self.f.record / sw.STATE_FILE).read_text(encoding="utf-8"))
+        sent = state["weeks"]["2026-12-06"]["sent"]
+        self.assertEqual(set(sent), set(sw.KINDS))
+        self.assertEqual(Decimal(sent[sw.KIND_MG]["net"]), self.expected(outlet="FAKE-OUTLET-MG"))
+
+
+class SettingsTests(unittest.TestCase):
+    def raw(self, **over):
+        tmp = tempfile.gettempdir()
+        raw = {"schema": sw.SETTINGS_SCHEMA, "finance_folder": os.path.join(tmp, "f"), "sales_folder": os.path.join(tmp, "s"),
+               "record_dir": os.path.join(tmp, "r"), "max_data_age_hours": 30, "final_attempt_hour": 12,
+               "shopify_adjustment_item_codes": [ADJ],
+               "send": {"enabled": True, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
+                        "auth_header_name": "X-Fake-Auth", "secret_credential_target": "xb-fake-target",
+                        "timeout_seconds": 10}}
+        for k, v in over.items():
+            if k.startswith("send_"):
+                raw["send"][k[5:]] = v
+            else:
+                raw[k] = v
+        return raw
+
+    def code(self, raw):
+        try:
+            sw.parse_settings(raw)
+        except sw.SettingsError as exc:
+            return exc.code
+        return "ok"
+
+    def test_good(self):
+        self.assertEqual(self.code(self.raw()), "ok")
+
+    def test_example_file_is_refused_until_filled_in(self):
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        self.assertEqual(self.code(raw), "settings_finance_folder_invalid")
+
+    def test_refusals(self):
+        cases = [
+            ({"extra": 1}, "settings_keys"),
+            ({"schema": "other"}, "settings_schema"),
+            ({"finance_folder": "relative\\path"}, "settings_finance_folder_invalid"),
+            ({"sales_folder": "\\\\server\\share"}, "settings_sales_folder_invalid"),
+            ({"max_data_age_hours": 100}, "settings_max_data_age_hours_invalid"),
+            ({"final_attempt_hour": True}, "settings_final_attempt_hour_invalid"),
+            ({"shopify_adjustment_item_codes": []}, "settings_shopify_adjustment_item_codes_invalid"),
+            ({"send_webhook_url": "https://n8n.example.com/webhook/sales-weekly-test-0001"}, "settings_send_url_invalid"),
+            ({"send_webhook_url": "http://192.0.2.10:5678/webhook/sales-weekly-test-0001"}, "settings_send_url_invalid"),
+            ({"send_auth_header_name": "Content-Type"}, "settings_send_header_invalid"),
+            ({"send_timeout_seconds": 1}, "settings_send_timeout_invalid"),
+            ({"send_enabled": "yes"}, "settings_send_enabled"),
+        ]
+        for over, code in cases:
+            with self.subTest(code=code):
+                self.assertEqual(self.code(self.raw(**over)), code)
+
+
+class ReconTests(unittest.TestCase):
+    """C4: the offline Shopify reconciliation, case by case, on small fake line sets."""
+
+    END = date(2026, 11, 29)
+
+    def line(self, day, doc_type, doc_no, order, item, kind, subtotal, qty=1):
+        return sw.Line(date.fromisoformat(day), doc_type, doc_no, order, "shopify", "", item, kind, Decimal(qty),
+                       Decimal(subtotal))
+
+    def order(self, name, day, subtotal, tax="9.00", shipping="0", refunds=(), **flags):
+        o = {"name": name, "created_at_sgt": day + "T10:00:00", "subtotal": subtotal, "total_tax": tax,
+             "shipping": shipping, "refunds": [{"created_at_sgt": d + "T12:00:00", "amount": a} for d, a in refunds]}
+        o.update(flags)
+        return o
+
+    def run_recon(self, lines, orders, script=None):
+        parsed = sw.parse_shopify_orders({"schema": sw.RECON_ORDERS_SCHEMA, "week_end": self.END.isoformat(),
+                                          "orders": orders}, self.END)
+        return sw.reconcile(lines, parsed, self.END, (ADJ,), script)
+
+    def test_matching_week_passes(self):
+        lines = [self.line("2026-11-24", "IV", "IV-1", "#9001", "ZP001", "product", "100.00"),
+                 self.line("2026-11-24", "IV", "IV-1", "#9001", "ZF005", "fee", "4.59")]
+        r = self.run_recon(lines, [self.order("#9001", "2026-11-24", "109.00", shipping="5.00")])
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertEqual(r["difference"], Decimal("0"))
+
+    def test_each_bucket(self):
+        lines = [
+            # R1: adjustment on the invoice and a credit note for the same amount, both in the week.
+            self.line("2026-11-24", "IV", "IV-1", "#9001", "ZP001", "product", "100.00"),
+            self.line("2026-11-24", "IV", "IV-1", "#9001", ADJ, "discount", "-20.00"),
+            self.line("2026-11-25", "CN", "CN-1", "#9001", "ZP001", "product", "-20.00", qty=-1),
+            # R2: Shopify refund in the week, credit note the next week.
+            self.line("2026-11-25", "IV", "IV-2", "#9002", "ZP001", "product", "50.00"),
+            self.line("2026-12-01", "CN", "CN-2", "#9002", "ZP001", "product", "-10.00", qty=-1),
+            # R3: order edited in Shopify after creation.
+            self.line("2026-11-26", "IV", "IV-3", "#9003", "ZP001", "product", "80.00"),
+            # R5: zero-rated order (Shopify tax 0, AutoCount still / 1.09).
+            self.line("2026-11-26", "IV", "IV-5", "#9005", "ZP001", "product", "91.74"),
+            # Unexplained: invoice differs from the Shopify order with no reason known.
+            self.line("2026-11-27", "IV", "IV-7", "#9007", "ZP001", "product", "60.00"),
+        ]
+        orders = [
+            self.order("#9001", "2026-11-24", "109.00", refunds=[("2026-11-25", "21.80")]),
+            self.order("#9002", "2026-11-25", "54.50", refunds=[("2026-11-28", "10.90")]),
+            self.order("#9003", "2026-11-26", "98.10", edited=True),
+            self.order("#9005", "2026-11-26", "100.00", tax="0"),
+            self.order("#9006", "2026-11-27", "30.00", cancelled=True),  # R6: never in AutoCount
+            self.order("#9007", "2026-11-27", "54.50"),
+        ]
+        r = self.run_recon(lines, orders)
+        buckets = {(c["order"], c["bucket"]) for c in r["components"]}
+        for expected in (("#9001", "R1"), ("#9002", "R2"), ("#9003", "R3"), ("#9005", "R5"), ("#9007", "U")):
+            self.assertIn(expected, buckets)
+        self.assertNotIn("#9006", {c["order"] for c in r["components"]})
+        self.assertEqual(sum(r["buckets"].values(), Decimal("0")), r["difference"])
+        self.assertEqual(r["unexplained"], Decimal("10.00"))
+        self.assertTrue(r["unexplained_ok"])  # 10.00 is within max(10, 0.5%)
+        self.assertTrue(r["orders"]["ok"])
+
+    def test_missing_invoice_flags(self):
+        r = self.run_recon([], [self.order("#9008", "2026-11-27", "500.00")])
+        self.assertEqual(r["orders"]["missing_in_autocount"], ["#9008"])
+        self.assertEqual(r["verdict"], "FLAG")
+        self.assertFalse(r["unexplained_ok"])
+
+    def test_apps_script_week_level(self):
+        lines = [self.line("2026-11-24", "IV", "IV-1", "#9001", "ZP001", "product", "100.00"),
+                 self.line("2026-11-24", "IV", "IV-1", "#9001", "ZF005", "fee", "4.59")]
+        script = sw.parse_apps_script({"schema": sw.RECON_SCRIPT_SCHEMA, "week_end": "2026-11-29", "orders": 1,
+                                       "net_sales": "100.00", "shipping": "5.00", "net_receipts": "105.00"}, self.END)
+        r = self.run_recon(lines, [self.order("#9001", "2026-11-24", "109.00", shipping="5.00")], script)
+        b = r["apps_script"]
+        self.assertEqual(b["r4_shipping_basis"], Decimal("-0.41"))
+        self.assertEqual(b["remainder"], Decimal("0.00"))
+        self.assertTrue(b["ok"])
+        self.assertIn("Against the Apps Script email", sw.recon_markdown(r))
+
+    def test_unknown_keys_refused_everywhere(self):
+        base = self.order("#9001", "2026-11-24", "109.00")
+        cases = [
+            {"schema": sw.RECON_ORDERS_SCHEMA, "week_end": "2026-11-29", "orders": [], "customers": []},
+            {"schema": sw.RECON_ORDERS_SCHEMA, "week_end": "2026-11-29", "orders": [dict(base, email="a@example.com")]},
+            {"schema": sw.RECON_ORDERS_SCHEMA, "week_end": "2026-11-29",
+             "orders": [dict(base, refunds=[{"created_at_sgt": "2026-11-25T10:00:00", "amount": "1.00", "note": "x"}])]},
+        ]
+        for raw in cases:
+            with self.assertRaises(sw.ReconInputError) as ctx:
+                sw.parse_shopify_orders(raw, self.END)
+            self.assertEqual(ctx.exception.code, "recon_input_keys")
+        bad_money = {"schema": sw.RECON_ORDERS_SCHEMA, "week_end": "2026-11-29", "orders": [dict(base, subtotal="1e5")]}
+        with self.assertRaises(sw.ReconInputError):
+            sw.parse_shopify_orders(bad_money, self.END)
+        with self.assertRaises(sw.ReconInputError):
+            sw.parse_apps_script({"schema": sw.RECON_SCRIPT_SCHEMA, "week_end": "2026-11-29", "customer": "x"}, self.END)
+
+
+class ReconCommandTests(Base):
+    def test_end_to_end_on_the_s2_sales_folder(self):
+        orders = Path(self.tmp) / "orders.json"
+        orders.write_text(json.dumps({"schema": sw.RECON_ORDERS_SCHEMA, "week_end": "2026-12-06", "orders": [
+            {"name": "#9101", "created_at_sgt": "2026-11-30T10:00:00", "subtotal": "124.26", "total_tax": "10.26",
+             "shipping": "0", "refunds": [{"created_at_sgt": "2026-12-01T10:00:00", "amount": "21.80"}]}]}), encoding="utf-8")
+        out = Path(self.tmp) / "private" / "recon.md"
+        printed = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(printed):
+            code = sw.main(["recon", "--sales-folder", str(self.f.sales), "--week-end", "2026-12-06",
+                            "--shopify-orders", str(orders), "--adjustment-code", ADJ, "--out", str(out)])
+        self.assertEqual(code, 0, printed.getvalue())
+        summary = json.loads(printed.getvalue())
+        self.assertEqual(summary["verdict"], "FLAG")  # the fake week has many orders not in the small file
+        text = out.read_text(encoding="utf-8")
+        self.assertIn("| #9101 | adjustment | R1 | -20.00 |", text)
+        self.assertNotIn("FAKE-DEBTOR", text)
+
+    def test_report_never_written_inside_the_repository(self):
+        orders = Path(self.tmp) / "orders.json"
+        orders.write_text(json.dumps({"schema": sw.RECON_ORDERS_SCHEMA, "week_end": "2026-12-06", "orders": []}),
+                          encoding="utf-8")
+        printed = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(printed):
+            code = sw.main(["recon", "--sales-folder", str(self.f.sales), "--week-end", "2026-12-06",
+                            "--shopify-orders", str(orders), "--adjustment-code", ADJ,
+                            "--out", str(ROOT / ".tmp" / "recon.md")])
+        self.assertEqual(code, sw.EXIT_SETTINGS)
+        self.assertIn("recon_out_inside_repo", printed.getvalue())
+        self.assertFalse((ROOT / ".tmp" / "recon.md").exists())
+
+
+def strip_ps_comments(text):
+    text = re.sub(r"<#.*?#>", "", text, flags=re.S)
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+class InstallerStaticTests(unittest.TestCase):
+    def setUp(self):
+        self.text = INSTALLER.read_text(encoding="utf-8")
+        self.code = strip_ps_comments(self.text)
+
+    def test_ascii_names_and_script(self):
+        INSTALLER.read_bytes().decode("ascii")
+        self.assertRegex(self.text, r'\[string\]\$TaskName = "XB-SalesWeekly"')
+        self.assertRegex(self.text, r'\[string\]\$TaskPath = "\\XB\\"')
+        self.assertIn('Join-Path $RepoRoot "scripts\\sales_weekly.py"', self.code)
+        self.assertIn("separate owner OK", self.text)
+
+    def test_monday_hourly_to_noon_disabled_from_a_pinned_clone(self):
+        self.assertIn("New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At $startAt", self.code)
+        self.assertIn("(Get-Date).Date.AddHours(9)", self.code)
+        self.assertIn("-RepetitionInterval (New-TimeSpan -Hours 1)", self.code)
+        self.assertIn("-RepetitionDuration (New-TimeSpan -Hours 3 -Minutes 5)", self.code)
+        self.assertIn("-Disable", self.code)
+        self.assertIn("Disable-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath", self.code)
+        self.assertNotIn("Enable-ScheduledTask -TaskName", self.code)
+        self.assertNotIn("Start-ScheduledTask", self.code)
+        self.assertIn("Assert-XbPinnedClone $pinProblem", self.code)
+        self.assertIn("-MultipleInstances IgnoreNew", self.code)
+        self.assertIn("-LogonType Interactive", self.code)
+        self.assertIn("-RunLevel Limited", self.code)
+        self.assertIn("check-settings", self.code)
+        self.assertNotIn("-Force", self.text)
+        dry = self.code.index("if ($DryRun)")
+        for later in ("Register-ScheduledTask", "Assert-XbPinnedClone"):
+            self.assertGreater(self.code.index(later), dry, later)
+        param_block = self.code[self.code.index("param("):self.code.index("$ErrorActionPreference")]
+        self.assertNotIn("$PSScriptRoot", param_block)
+
+
+class InstallerPowerShell51Tests(unittest.TestCase):
+    """The installer under Windows PowerShell 5.1 with -DryRun only: nothing is registered (the task
+    name is test-only and -DryRun stops before Register-ScheduledTask). Fake user, temp settings."""
+
+    TASK_NAME = "XB sales weekly installer test (never registered)"
+
+    def setUp(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows PowerShell 5.1 runs only on Windows")
+        self.shell = shutil.which("powershell")
+        if self.shell is None:
+            self.skipTest("Windows PowerShell is not installed")
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        raw = SettingsTests.raw(SettingsTests())
+        self.config = self.tmp / "sales_weekly.local.json"
+        self.config.write_text(json.dumps(raw), encoding="utf-8")
+
+    def run_installer(self, *extra, config=None):
+        args = [self.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(INSTALLER),
+                "-PythonExe", sys.executable, "-UserId", "EXAMPLE-PC\\example-user", "-TaskName", self.TASK_NAME,
+                "-ConfigPath", str(config or self.config), "-DryRun", *extra]
+        done = subprocess.run(args, capture_output=True, text=True, timeout=180, cwd=str(self.tmp))
+        return done.returncode, done.stdout + done.stderr
+
+    def test_runs_under_windows_powershell_5_1(self):
+        done = subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.Major"],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.stdout.strip(), "5", done.stdout + done.stderr)
+
+    def test_dry_run(self):
+        code, out = self.run_installer()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Dry run: would register \\XB\\" + self.TASK_NAME + " (disabled)", out)
+        self.assertIn("Mondays at 09:00, again every hour until 12:00", out)
+        self.assertIn('Settings check: {"ok":true}', out)
+        self.assertIn("Pinned clone: NO", out)  # a worktree or CI checkout is not a pinned clone
+        self.assertIn("Nothing was registered.", out)
+
+    def test_example_settings_are_refused_first(self):
+        code, out = self.run_installer(config=EXAMPLE)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("Settings check failed", out)
+        self.assertIn("settings_finance_folder_invalid", out)
+        self.assertNotIn("Dry run:", out)
+
+    def test_bad_task_path(self):
+        code, out = self.run_installer("-TaskPath", "XB")
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("TaskPath must look like", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

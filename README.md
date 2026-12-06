@@ -169,6 +169,7 @@ Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` bra
 - [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
 - [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
 - Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); next are the dashboard that reads the margin feed (its per-item, per-day file with cost for the top-sellers view is built on `main` but not yet on the AC2 server's pinned clone, so the live job does not deliver it yet) and switching on the error email (`AC2-SALES`).
+- Weekly sales emails by channel (the sales reporting work): five Monday reports (All channels, Shopify, MG POS, JBM POS, Shopee and Lazada) built from the nightly AC2 sales files. The report builder and its server-PC task are built (not installed); the n8n send workflow is next. Owner only (digital@) until the owner switches each channel on. Runbook: [weekly sales by channel](docs/sales_weekly.md).
 - Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
 
 ## Retired
@@ -268,6 +269,7 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `directlocal/xb_member_tags.py` (installer `scripts/install_member_tags_task.ps1`): the #268 Shopify tags `member-qualified` and `member-bday-month`; observe by default, both write switches off. See [member tags runbook](docs/autocount2-automation/member_tags_runbook.md).
 - `directlocal/xb_member_type_move.py` (with `scripts/ac2_member_type_move_bridge.ps1` and `scripts/ac2_member_type_move.ps1`): the attended one-off move of existing members from type `Default` to `MEMBER` / `GUEST` (#268); no standing schedule. See [member type move runbook](docs/autocount2-automation/member_type_move_runbook.md).
 - `scripts/xb_daily_health.py` (installer `scripts/install_daily_health_task.ps1`, workflow `n8n-workflows/xb_daily_health.workflow.json`): the read-only daily health check (#325, **live**, 07:30 SGT on the server PC). It also WARNs on the AR/AP export's tracker, weekly summary and AP due reminder failures once step HA1 is done (AR/AP accounts notices, slice H). See [daily health check](docs/daily_health_check.md).
+- `scripts/sales_weekly.py` (installer `scripts/install_sales_weekly_task.ps1`): the weekly sales-by-channel reports (slice SW1). Built, not installed: reads the Drive copies of the nightly AC2 sales files, checks them against the S2 feed and manifest, and posts five tier 2 reports (or one held alert) to n8n on the server PC; also an offline Shopify reconciliation command. See [weekly sales by channel](docs/sales_weekly.md).
 - `n8n-workflows/xb_kit_retagger.workflow.json`: the daily Shopify kit re-tagger (#269 Part A, **live**, 03:00 SGT in n8n on the server PC). See [kit re-tagger runbook](docs/xb_kit_retagger.md).
 - `n8n-workflows/xt_trip_discount_codes.workflow.json`: the daily XT trip discount codes (#355, **live** since 1 Dec 2026, daily 10:00 SGT). See [XT trip discount codes runbook](docs/xt_trip_discount_codes.md).
 - `apps-script/xt_intake_sheet/Code.js`: the XT intake sheet's own bound script that fills `Row no.` and stamps each traveller's participant no. once (**live** since 1 Dec 2026; the version here adds a lock so two quick edits cannot stamp a row twice, applied by its README steps with an owner OK). See [its README](apps-script/xt_intake_sheet/README.md).
@@ -300,6 +302,7 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `config/member_removals.example.json` and `config/member_removals.live.example.json` (#268 slice E member removals)
 - `config/member_type_move.example.json` and `config/member_type_move.live.example.json` (#268 member type move)
 - `config/daily_health.example.json` (#325 daily health check)
+- `config/sales_weekly.example.json` (weekly sales by channel)
 
 Copy example files to local ignored config paths before use. Do not commit credentials, connection strings, production exports, or real operational data.
 
@@ -342,6 +345,7 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [Shopify kit re-tagger runbook](docs/xb_kit_retagger.md) (#269)
 - [XT trip discount codes runbook](docs/xt_trip_discount_codes.md) (#355)
 - [Daily health check](docs/daily_health_check.md) (#325)
+- [Weekly sales by channel](docs/sales_weekly.md) (built, not installed)
 - [Ops alert email log table](docs/ops_alert_email_log.md) (#288)
 - [Accounts notice email](docs/accounts_notice_email.md) (AR/AP accounts notices)
 - [n8n workflow exports](n8n-workflows/README.md)
