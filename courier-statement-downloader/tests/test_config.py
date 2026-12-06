@@ -1,0 +1,157 @@
+"""Strict config reader: refuses anything outside the documented shape."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from courier_statement_downloader.cli import main
+from courier_statement_downloader.config import load_config, parse_config
+from courier_statement_downloader.errors import CourierError
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "config" / "courier.example.json"
+ROOT = "C:\\fake" if Path("C:\\").exists() else "/tmp/fake"
+
+FAKE_VALUES = {
+    "https://REPLACE_WITH_PORTAL_HOST": "https://portal.example.com",
+    "/REPLACE_WITH_LOGIN_PATH": "/login",
+    "REPLACE_WITH_LOGIN_API_HOST": "api.example.com",
+    "/REPLACE_WITH_LOGIN_API_PATH": "/api/login",
+    "/REPLACE_WITH_DOWNLOAD_PATH/{id}": "/statements/files/{id}",
+    "REPLACE_WITH_FILE_LABEL": "Courier",
+    "C:\\REPLACE_WITH_PRIVATE_STATE_FOLDER": ROOT + "-state",
+    "C:\\REPLACE_WITH_STAGING_FOLDER": ROOT + "-staging",
+}
+
+
+def filled_example() -> dict:
+    """The committed example with fake values, so the example stays in step with the reader."""
+
+    data = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+
+    def fill(value):
+        if isinstance(value, dict):
+            return {k: fill(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [fill(v) for v in value]
+        if isinstance(value, str) and "REPLACE_WITH_" in value:
+            return FAKE_VALUES.get(value, "#" + value.replace("REPLACE_WITH_", "").lower())
+        return value
+
+    return fill(data)
+
+
+class ConfigReaderTests(unittest.TestCase):
+    def assert_refused(self, data) -> None:
+        with self.assertRaises(CourierError) as caught:
+            parse_config(data)
+        self.assertEqual(caught.exception.code, "LL_CONFIG_INVALID")
+
+    def test_committed_example_is_refused_until_filled(self) -> None:
+        with self.assertRaises(CourierError):
+            load_config(EXAMPLE)
+        config = parse_config(filled_example())
+        self.assertEqual(config.host, "portal.example.com")
+        self.assertEqual(config.statements_path, "/settings/statements")
+        self.assertEqual(config.label, "Courier")
+
+    def test_refusals(self) -> None:
+        base = filled_example()
+
+        def variant(mutate):
+            data = copy.deepcopy(base)
+            mutate(data)
+            return data
+
+        cases = {
+            "unknown top key": lambda d: d.update(extra=1),
+            "unknown portal key": lambda d: d["portal"].update(cookie="x"),
+            "wrong schema": lambda d: d.update(schema="v0"),
+            "http portal": lambda d: d["portal"].update(base_url="http://portal.example.com"),
+            "portal with path": lambda d: d["portal"].update(base_url="https://portal.example.com/app"),
+            "portal with user": lambda d: d["portal"].update(base_url="https://u:p@portal.example.com"),
+            "page template": lambda d: d["portal"].update(statements_path="/settings/{id}"),
+            "regex page": lambda d: d["portal"].update(landing_paths=["/.*"]),
+            "write purpose": lambda d: d["guard"]["writes"].append(
+                {"purpose": "order", "method": "POST", "host": "api.example.com", "path": "/api/x"}),
+            "write method GET": lambda d: d["guard"]["writes"][0].update(method="GET"),
+            "write method PUT": lambda d: d["guard"]["writes"][0].update(method="PUT"),
+            "write method DELETE": lambda d: d["guard"]["writes"][0].update(method="DELETE"),
+            "write method PATCH": lambda d: d["guard"]["writes"][0].update(method="PATCH"),
+            "landing names orders": lambda d: d["portal"].update(landing_paths=["/orders"]),
+            "login path names wallet": lambda d: d["portal"].update(login_path="/wallet/login"),
+            "missing code marker": lambda d: d["selectors"].pop("otp_marker"),
+            "missing login error": lambda d: d["selectors"].pop("login_error"),
+            "write names order": lambda d: d["guard"]["writes"][0].update(path="/api/orders"),
+            "no login write": lambda d: d["guard"].update(writes=[]),
+            "quiet purpose": lambda d: d["guard"].update(quiet_writes=[
+                {"purpose": "login", "method": "POST", "host": "api.example.com", "path": "/t"}]),
+            "host with path": lambda d: d["guard"].update(read_hosts=["cdn.example.com/x"]),
+            "host wildcard": lambda d: d["guard"].update(read_hosts=["*.example.com"]),
+            "captcha host": lambda d: d["guard"].update(read_hosts=["www.google.com"]),
+            "download template regex": lambda d: d["guard"].update(download_paths=["/files/.*"]),
+            "missing selector": lambda d: d["selectors"].pop("summary_download"),
+            "unknown selector": lambda d: d["selectors"].update(order_button="#x"),
+            "placeholder selector": lambda d: d["selectors"].update(submit="REPLACE_WITH_SUBMIT"),
+            "empty selector": lambda d: d["selectors"].update(submit=" "),
+            "label with slash": lambda d: d["files"].update(label="a/b"),
+            "relative folder": lambda d: d["paths"].update(state_dir="state"),
+            "timeout too long": lambda d: d["timeouts"].update(step_ms=999999),
+            "timeout bool": lambda d: d["timeouts"].update(step_ms=True),
+            "not an object": lambda d: d.update(portal=[]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                self.assert_refused(variant(mutate))
+        self.assert_refused([])
+        self.assert_refused(None)
+
+    def test_loopback_http_allowed_for_tests(self) -> None:
+        data = filled_example()
+        data["portal"]["base_url"] = "http://127.0.0.1:8123"
+        self.assertEqual(parse_config(data).scheme, "http")
+
+    def test_load_refuses_non_json_and_large_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            path.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(CourierError):
+                load_config(path)
+            path.write_text(" " * 70000, encoding="utf-8")
+            with self.assertRaises(CourierError):
+                load_config(path)
+            with self.assertRaises(CourierError):
+                load_config(Path(tmp) / "missing.json")
+
+    def test_check_config_command_is_offline(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            path.write_text(json.dumps(filled_example()), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = main(["--config", str(path), "check-config"])
+            self.assertEqual(status, 0)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["code"], "LL_OK")
+            self.assertEqual(result["writes"][0]["purpose"], "login")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = main(["--config", str(EXAMPLE), "check-config"])
+            self.assertEqual(status, 2)
+            self.assertEqual(json.loads(out.getvalue())["code"], "LL_CONFIG_INVALID")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = main(["--config", str(path), "download", "--month", "2026-13"])
+            self.assertEqual(status, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

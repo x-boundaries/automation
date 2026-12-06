@@ -7,6 +7,7 @@
     "https://gmail.googleapis.com/gmail/v1/users/me/messages/",
     "https://gmail.googleapis.com/gmail/v1/users/me/messages/{{expr}}",
     "https://gmail.googleapis.com/gmail/v1/users/me/messages/{{expr}}/attachments/{{expr}}",
+    "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
     "https://gmail.googleapis.com/gmail/v1/users/me/threads/",
     "https://gmail.googleapis.com/gmail/v1/users/me/threads/{{expr}}"
   ]

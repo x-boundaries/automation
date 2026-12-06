@@ -1,0 +1,135 @@
+# Courier statement downloader
+
+Downloads the courier's monthly statement (a PDF summary and an Excel
+breakdown) from the courier's business portal and files it in a local staging
+folder on the server PC. A later step copies the staged files to the accounts
+Drive folder; a scheduled task runs it each month. Neither is part of this
+package yet, and nothing here runs on its own.
+
+## Why it needs a guard
+
+The courier portal has no read-only role, so the bot logs in with an Admin
+login that could place orders or top up the prepaid wallet. Every request the
+browser starts is decided by a read-only guard before it is sent:
+
+| Request | Rule |
+|---|---|
+| Writes (anything but GET, HEAD, OPTIONS) | Refused unless they match an exact entry in the config **and** that entry's step is open. The login entry is open only from the bot's submit click until the login outcome, for one request whose body carries the bot's own username. The statement export entry, if the portal needs one, is open only inside one file download, for one request. Refused even then if the path or query names an order, wallet, top-up, payment, team, user or similar action. |
+| Page loads (main page and popups) and in-page route changes | Only the login page, the statement page, any listed landing page and the statement download paths. |
+| Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. |
+| Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops with `LL_CAPTCHA`. |
+| Websockets | Taken by the guard and never connected onward. |
+
+Redirects:
+
+- Writes and page loads are sent by the bot itself with redirects turned off.
+  A redirect is handed back to the browser only when the guard allows its
+  target. A write redirected with its method kept (307 or 308) is always
+  refused, so a write is never sent to a second address.
+- Other reads go out through the browser, which follows their redirects on its
+  own. If a response then arrives for a target the guard refuses, the run
+  stops afterwards. That read (a GET) will already have reached its target.
+
+A refused page load or write stops the run with `LL_GUARD_BLOCKED`, so a
+portal change is noticed instead of worked around. Writes the portal fires by
+itself (for example usage tracking) can be listed under `quiet_writes`: they
+stay refused, but no longer stop the run.
+
+## What a run does
+
+1. Takes the single-run lock (a second run exits with `LL_RUN_IN_PROGRESS`).
+2. For `download`: if both files for the month are already filed, stops with `LL_ALREADY_FILED` without opening the portal.
+3. If an earlier run the same day (Singapore time) was refused at login, met a one-time code or a bot check, or ended with any result other than `LL_OK` after the login was submitted, stops with that result without opening the portal. An unclear result may have sent a one-time code, so the bot never retries a submitted login the same day. Just before it clicks the login button, the bot writes a login record to disk; if the run is killed or crashes after that, the record stays as `LL_RUN_INTERRUPTED` and still counts.
+4. Opens a fresh headless browser (no saved session), logs in once with the password option, and reads the statement rows. An error the code does not expect ends the run with `LL_UNEXPECTED_ERROR` and its JSON line, never a bare traceback.
+5. `list` reports the months shown and which are filed. `download` downloads the month's two files, checks they are a real PDF and a real Excel workbook (no macros), checks the guard refused nothing during the run, and only then stages both.
+6. Staged files are never overwritten. A second copy of a month with different contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
+
+Every run prints one JSON line: the result code, a plain message, the files
+(name, size, SHA-256) and a summary of what the guard refused (host and path
+shape, never queries). It never prints the login, portal text or file contents.
+
+## Commands
+
+```powershell
+python -m courier_statement_downloader --config <config.json> check-config
+python -m courier_statement_downloader --config <config.json> list
+python -m courier_statement_downloader --config <config.json> download
+python -m courier_statement_downloader --config <config.json> download --month 2026-11
+```
+
+`check-config` reads the config only (no browser). `--headed` on `list` or
+`download` shows the browser window. `download` without `--month` takes last
+month in Singapore time.
+
+The login comes from two environment variables, `COURIER_PORTAL_USERNAME` and
+`COURIER_PORTAL_PASSWORD`, which the run removes from its own environment as
+soon as it starts, so the browser never inherits them. On the server PC they
+are kept in Windows Credential Manager through the Toolkit's `toolkit env` and
+passed only to this command; they are never typed into a chat, a file or this
+repository.
+
+## Config
+
+Copy `config/courier.example.json` to a private folder outside the repository
+and fill every `REPLACE_WITH_` value. The reader refuses unknown keys, leftover
+placeholders, plain http (except a loopback test portal), path patterns other
+than literal segments with `{id}` or `{month}`, page paths and allowed writes
+that name a money or account action, and write methods other than POST. The
+one-time-code field (`otp_marker`) and the wrong-login message (`login_error`)
+are required.
+
+Known limit: a login or export path that holds the word `user` or `password`
+(for example `/api/user/login`) cannot be allowed, because those words are
+refused in every write path. This fails closed; such a portal needs a code
+change, not a config change.
+
+## Result codes
+
+| Code | Exit | Meaning | Who acts |
+|---|---|---|---|
+| `LL_OK` / `LL_ALREADY_FILED` | 0 | Done, or nothing to do | Nobody |
+| `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody until the 12th, then the owner |
+| `LL_LOGIN_FAILED`, `LL_OTP_REQUIRED`, `LL_CAPTCHA` | 20 | The login needs a person | The owner checks the login in a browser |
+| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new | The owner or a builder looks before the next run |
+| `LL_RUN_INTERRUPTED` | 30 | An earlier run today was killed or crashed after the login was sent | The owner checks the portal; the bot tries again the next day |
+| `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review`; the month's other file may already be filed | The owner or a builder compares the copies |
+| `LL_CONFIG_INVALID`, `LL_CREDENTIALS_MISSING`, `LL_BROWSER_UNAVAILABLE` | 2 | Local set-up problem | The owner fixes the config, login or browser |
+| `LL_RUN_IN_PROGRESS` | 40 | Another run holds the lock | Nobody |
+
+## Tests
+
+```powershell
+cd courier-statement-downloader
+python -m pip install --requirement requirements.txt
+python -m playwright install chromium-headless-shell
+python -m unittest discover -s tests -t . -v
+```
+
+The browser tests run real Chromium against a fake portal on 127.0.0.1 with
+synthetic files only. Each guard case checks the fake server's own request
+count, and shows that none of these reached it:
+
+- an order POST fired by the page;
+- the bot clicking an order button;
+- a top-up link, and a top-up popup;
+- an unknown write;
+- an order body posted to the login path after login;
+- the login answered with a 307 to an order path;
+- a download answered with a 302 to an order page;
+- an export write sent outside a download, or twice in one download;
+- a service worker script.
+
+They also show that one-time-code and bot-check pages stop the run, that a
+submitted login with an unclear result is not retried the same day, that a run
+killed (as a real process kill) between the login and its result still stops
+a second login that day, that a websocket the page opens is taken by the
+guard, and that the login never appears in the output, state or staged files.
+
+Chromium blocks some loopback traffic from a page the bot served itself: a
+cross-host redirect to another loopback address, and a websocket to the fake
+portal. A server count of zero is therefore no proof for those, so these are
+tested by driving the portal's handlers directly with stand-in objects
+(`tests/test_portal_wiring.py`): the follow-on check for redirected reads, the
+exact redirect handling for writes and page loads, that a websocket is never
+connected onward, and that the request, websocket, response and new-page
+handlers are all registered on the browser context.
