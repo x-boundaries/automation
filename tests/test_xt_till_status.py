@@ -91,6 +91,7 @@ class FakeShopify:
         self.answer: tuple[str, str | None] | None = None
         self.raise_on_write: Exception | None = None
         self.complete = True
+        self.scope = "customer_write"
 
     def add(self, code: xt.XtCode) -> xt.XtCode:
         self.store[code.gid] = code
@@ -100,7 +101,7 @@ class FakeShopify:
         assert store_gid == STORE_GID
         if self.fail_read:
             raise direct.ShopifyDirectError(self.fail_read)
-        return "customer_write_unused"
+        return self.scope
 
     def codes(self, max_pages):
         if self.fail_read:
@@ -260,9 +261,45 @@ class ConfigTests(Base):
                 value = json.loads(path.read_text(encoding="utf-8"))[key]
                 self.assertRegex(value, r"\AC:\\XB\\xb[0-9]{3}-[a-z-]+\Z", (path.name, key))
 
-    def test_s2_switches_are_refused_on(self):
+    def test_s2_switches_wait_for_s3_and_s4(self):
+        """r2 5: AutoCount writes need S3 merged, creates also S4; creates
+        need the moves; the tag switch stands alone."""
+        self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True)), "xt_config_ac2_write_needs_s3")
+        self.assertEqual(self.code(lambda: self.cfg(create_enabled=True)), "xt_config_create_needs_ac2_write")
+        self.assertTrue(self.cfg(tag_write_enabled=True).tag_write_enabled)
         for key in xt.S2_SWITCHES:
-            self.assertEqual(self.code(lambda: self.cfg(**{key: True})), f"xt_config_{key}_not_in_this_slice")
+            self.assertEqual(self.code(lambda: self.cfg(**{key: "yes"})), f"xt_config_{key}_invalid")
+        with mock.patch.object(xt, "AC2_WRITES_NEED_S3", False):
+            self.assertTrue(self.cfg(ac2_write_enabled=True).ac2_write_enabled)
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, create_enabled=True)), "xt_config_create_needs_s4")
+            with mock.patch.object(xt, "CREATES_NEED_S4", False):
+                self.assertTrue(self.cfg(ac2_write_enabled=True, create_enabled=True).create_enabled)
+        self.assertEqual((xt.AC2_WRITES_NEED_S3, xt.CREATES_NEED_S4), (True, True))  # each dependency's PR clears its flag
+
+    def test_live_book_ac2_writes_need_lock_credential_and_login_mode(self):
+        """As the removals tool: the shared lock root, the live Credential
+        Manager target and a login mode, before any AutoCount write."""
+        live = {"autocount_book": "AED_XBOUNDARIES"}
+        with mock.patch.object(xt, "AC2_WRITES_NEED_S3", False):
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live)), "xt_config_type_move_state_root_required")
+            move = {"type_move_state_root": str(self.temp / "move")}
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live, **move)), "xt_config_ac2_credential_target_live_required")
+            cred = {"ac2_credential_target": "XB-AC2-MemberSync"}
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live, **move, **cred)), "xt_config_ac2_login_mode_live_required")
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, ac2_login_mode="dedicated", **live, **move, **cred)),
+                             "xt_config_ac2_refused_user_ids_live_required")
+            config = self.cfg(ac2_write_enabled=True, ac2_login_mode="owner_shared", **live, **move, **cred)
+            self.assertEqual(config.summary()["s2_switches"], {"ac2_write_enabled": True, "create_enabled": False, "tag_write_enabled": False})
+        self.assertEqual(self.code(lambda: self.cfg(ac2_credential_target="XB-AC2-MemberSync")), "xt_config_ac2_credential_target_live_only")
+        self.assertEqual(self.code(lambda: self.cfg(ac2_login_mode="shared")), "xt_config_ac2_login_mode_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(ac2_login_mode="owner_shared", ac2_refused_user_ids=["OWNER1"])),
+                         "xt_config_ac2_refused_user_ids_owner_shared_refused")
+        for key, bad in (("write_deadline_seconds", 10), ("max_creates_per_run", 0), ("max_moves_per_day", 500), ("surge_stop_count", True)):
+            self.assertEqual(self.code(lambda: self.cfg(**{key: bad})), f"xt_config_{key}_invalid")
+        # The type-move lock root is never this tool's own root.
+        with mock.patch.object(xt.dl, "verify_private_state", lambda root: None),                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")}):
+            self.assertEqual(xt.state_root(self.cfg(type_move_state_root=str(self.temp / "move"))), self.root.resolve())
+            self.assertEqual(self.code(lambda: xt.state_root(self.cfg(type_move_state_root=str(self.root)))), "xt_state_root_shared")
 
     def test_type_name_rules(self):
         for bad in ("MEMBER", "member", "Guest", "DEFAULT", "", "has space", "x" * 21, "-lead", 7):
@@ -283,11 +320,13 @@ class ConfigTests(Base):
             self.assertEqual(self.code(lambda: xt.parse_config(missing)), "xt_config_keys_invalid")
         example = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
         placeholders = (example["xt_member_type"], example["shopify_customer_tag"])
-        self.assertEqual(placeholders, ("TREKKERS", "trekkers-trip"))  # owner input I1 (1 Dec 2026); the tag is a proposal
+        self.assertEqual(placeholders, ("TREKKERS", "trekkers-trip"))  # owner inputs (1 Dec 2026)
         # A whole-name match: the code's own "X-Trekkers" discount tag is not the type name.
         patterns = [re.compile(r"(?<![A-Za-z0-9-])%s(?![A-Za-z0-9-])" % re.escape(name), re.IGNORECASE) for name in placeholders]
         texts = {path.name: path.read_text(encoding="utf-8")
-                 for path in (ROOT / "directlocal" / "xb_xt_till_status.py", ROOT / "scripts" / "install_xt_till_status_task.ps1")}
+                 for path in (ROOT / "directlocal" / "xb_xt_till_status.py", ROOT / "directlocal" / "xb_xt_till_moves.py",
+                              ROOT / "scripts" / "install_xt_till_status_task.ps1", ROOT / "scripts" / "ac2_xt_till_status.ps1",
+                              ROOT / "scripts" / "ac2_xt_till_status_bridge.ps1")}
         texts.update(xt.all_query_texts("Remark"))
         for where, text in texts.items():
             for pattern in patterns:
@@ -367,18 +406,24 @@ class PinnedTextTests(unittest.TestCase):
         self.assertIn("SUBSTRING(p.[Remarks], PATINDEX", xt.remark_query("Remarks"))  # V-XT0: Pos.Remarks
         self.assertEqual(xt.MEMBERS_QUERY.count("?"), xt.MEMBER_BATCH)
 
-    def test_only_two_code_mutations_and_no_customer_or_metafield_write(self):
-        """r2 5: S1 calls no customer mutation and no metafield (not proven)."""
+    def test_only_two_code_and_two_tag_mutations_and_no_other_customer_write(self):
+        """r2 4 and 5: the code mutations, and (S2) tagsAdd / tagsRemove with
+        one tag; no customer create, update or delete, no metafield."""
+        import xb_xt_till_moves as mv
         self.assertEqual(set(xt.MUTATIONS), {"limit", "close"})
         texts = " ".join(xt.MUTATION_TEXTS)
         for word in ("customer", "tagsAdd", "tagsRemove", "metafieldsSet", "Delete", "Create", "discountCodeActivate", "endsAt"):
             self.assertNotIn(word.casefold(), texts.casefold(), word)
-        source = (ROOT / "directlocal" / "xb_xt_till_status.py").read_text(encoding="utf-8")
-        names = re.findall(r'"""mutation\s+(\w+)', source)
-        self.assertEqual(names, ["XbXtTillLimit", "XbXtTillClose"])
-        for word in ("tagsAdd", "customerUpdate", "metafieldsSet", "customerCreate", "SaveMember"):
-            self.assertNotIn(word, source)
-        self.assertEqual(xt.READ_QUERIES, frozenset({direct.SESSION_QUERY, xt.CODES_QUERY}))
+        self.assertEqual(set(mv.TAG_MUTATIONS), {"add", "remove"})
+        sources = {name: (ROOT / "directlocal" / name).read_text(encoding="utf-8") for name in ("xb_xt_till_status.py", "xb_xt_till_moves.py")}
+        self.assertEqual(re.findall(r'"""mutation\s+(\w+)', sources["xb_xt_till_status.py"]), ["XbXtTillLimit", "XbXtTillClose"])
+        self.assertEqual(re.findall(r'"""mutation\s+(\w+)', sources["xb_xt_till_moves.py"]), ["XbXtTillTagAdd", "XbXtTillTagRemove"])
+        for text in sources.values():
+            for word in ("customerUpdate", "customerCreate", "customerDelete", "metafieldsSet", "discountCodeActivate"):
+                self.assertNotIn(word, text)
+            self.assertNotRegex(text, r"\.SaveMember\(")  # the AutoCount write is only in the PowerShell child
+        self.assertEqual(xt.READ_QUERIES, frozenset({direct.SESSION_QUERY, xt.CODES_QUERY, mv.CUSTOMER_QUERY}))
+        self.assertIn("customers { id tags defaultPhoneNumber", xt.CODES_QUERY)
 
     def test_write_variables_checked_before_anything(self):
         for op, gid, value in (("limit", code_gid(1), 0), ("limit", code_gid(1), 4), ("limit", code_gid(1), True), ("limit", "gid://shopify/Customer/1", 2),
@@ -562,7 +607,7 @@ class EngineTests(Base):
     def test_apply_needs_the_switch(self):
         self.guest_code(1)
         engine = self.engine(self.cfg())
-        self.assertEqual(self.code(lambda: engine.run(apply=True)), "xt_shopify_write_disabled")
+        self.assertEqual(self.code(lambda: engine.run(apply=True)), "xt_writes_disabled")
 
     def test_phone_match_both_forms_and_conflict(self):
         """T20: both MemberNo forms present is memberno_conflict: no match."""
@@ -790,7 +835,7 @@ class EngineTests(Base):
         self.shopify.store[code.gid] = xt.XtCode(old.gid, old.name, old.status, old.created_day, old.ends_day, 1, old.online,
                                                  old.customer_gid, old.phone)  # changed by hand after the tool set 2
         writes = len(self.shopify.writes)
-        result = self.engine(self.cfg(shopify_write_enabled=True)).undo(limit=5)
+        result = self.engine(self.cfg(shopify_write_enabled=True)).undo_shopify(limit=5)
         self.assertEqual(result["counts"], {"undo_skipped_changed": 1})
         self.assertEqual(len(self.shopify.writes), writes)
         self.shopify.store[code.gid] = old
@@ -799,7 +844,7 @@ class EngineTests(Base):
         self.run_engine(apply=True)  # leaves an UNCERTAIN write
         self.shopify.raise_on_write = None
         engine = self.engine(self.cfg(shopify_write_enabled=True))
-        self.assertEqual(self.code(lambda: engine.undo(limit=5)), "xt_open_writes_settle_first")
+        self.assertEqual(self.code(lambda: engine.undo_shopify(limit=5)), "xt_open_writes_settle_first")
 
     def test_undo_puts_back_limits_and_never_reopens(self):
         lowered, a = self.guest_code(1)
@@ -808,11 +853,11 @@ class EngineTests(Base):
         self.book.receipt(b, date(2026, 11, 20))
         self.run_engine(apply=True)
         engine = self.engine(self.cfg(shopify_write_enabled=True))
-        result = engine.undo(limit=5)
+        result = engine.undo_shopify(limit=5)
         self.assertEqual(result["counts"], {"closed_by_tool_left_closed": 1, "undo:done": 1})
         self.assertEqual(self.shopify.store[lowered.gid].usage_limit, 3)
         self.assertEqual(self.shopify.store[closed.gid].status, "EXPIRED")
-        self.assertEqual(self.engine(self.cfg(shopify_write_enabled=True)).undo(limit=5)["counts"], {"closed_by_tool_left_closed": 1})
+        self.assertEqual(self.engine(self.cfg(shopify_write_enabled=True)).undo_shopify(limit=5)["counts"], {"closed_by_tool_left_closed": 1})
 
 
 # --------------------------------------------------------------------------
@@ -880,14 +925,15 @@ class FailingTokens:
         return False
 
 
-def node(n=1, *, title=None, percentage=0.15, customers=1, combines=False, phone=None, typename="DiscountCodeBasic"):
+def node(n=1, *, title=None, percentage=0.15, customers=1, combines=False, phone=None, typename="DiscountCodeBasic", tags=()):
     title = title or code_name(n)
     return {"id": code_gid(n), "codeDiscount": {
         "__typename": typename, "title": title, "status": "ACTIVE", "createdAt": "2026-11-01T02:00:00Z", "endsAt": "2027-11-01T15:59:59Z",
         "usageLimit": 3, "asyncUsageCount": 1, "appliesOncePerCustomer": False, "codes": {"nodes": [{"code": title}]},
         "combinesWith": {"orderDiscounts": combines, "productDiscounts": False, "shippingDiscounts": False},
         "customerGets": {"value": {"__typename": "DiscountPercentage", "percentage": percentage}},
-        "context": {"__typename": "DiscountCustomers", "customers": [{"id": customer_gid(i), "defaultPhoneNumber": {"phoneNumber": phone or "+" + sg(1)}}
+        "context": {"__typename": "DiscountCustomers", "customers": [{"id": customer_gid(i), "tags": list(tags),
+                                                                      "defaultPhoneNumber": {"phoneNumber": phone or "+" + sg(1)}}
                                                                     for i in range(1, customers + 1)]}}}
 
 
@@ -1069,9 +1115,10 @@ class CliTests(Base):
     def test_apply_and_undo_refused_with_switch_off_before_any_read(self):
         path = str(self.write_config())
         self.main("init", "--config", path)
-        for command in (("apply",), ("undo-shopify", "--max", "1")):
+        for command, refusal in ((("apply",), "xt_writes_disabled"), (("undo-shopify", "--max", "1"), "xt_shopify_write_disabled"),
+                                 (("undo", "--max", "1"), "xt_ac2_write_disabled")):
             code, out = self.main(*command, "--config", path, factory=self.factory)
-            self.assertEqual((code, out["code"]), (2, "xt_shopify_write_disabled"))
+            self.assertEqual((code, out["code"]), (2, refusal))
         self.assertEqual(self.book.calls, [])
 
     def test_uninitialised_ledger_is_refused(self):

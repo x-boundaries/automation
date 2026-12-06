@@ -10,8 +10,10 @@ OK for that runbook step; -DryRun and -Register together are refused.
 Behaviour:
 - -Mode observe (the default) runs "observe": Shopify and AutoCount reads only, the tool's own
   ledger, would_lower / would_raise / would_close counts; no Shopify mutation is reachable.
-  -Mode apply runs "apply" and is refused unless the config's shopify_write_enabled is true
-  (check-config).
+  -Mode apply runs "apply" and is refused unless the config turns on at least one write switch
+  (check-config): shopify_write_enabled (code limits), or slice S2's ac2_write_enabled (the
+  AutoCount traveller type; creates also need create_enabled) or tag_write_enabled (the Shopify
+  customer tag).
 - ONE trigger: daily at 10:20, repeating every 60 minutes for 12 hours 5 minutes, so it runs at
   10:20, 11:20 ... 22:20 (Singapore shop hours; the VM's clock is Singapore time).
 - MultipleInstancesPolicy IgnoreNew (the ledger lock refuses a second runner as well).
@@ -104,8 +106,9 @@ if (-not [string]::Equals([string]$summary.status, "ok", [StringComparison]::Ord
     throw "check-config did not return status ok."
 }
 $book = [string]$summary.autocount_book
-if ($Mode -ceq "apply" -and $summary.shopify_write_enabled -ne $true) {
-    throw "Mode apply needs shopify_write_enabled true in the config (and the owner's OK for the apply step)."
+$switches = @($summary.shopify_write_enabled, $summary.s2_switches.ac2_write_enabled, $summary.s2_switches.tag_write_enabled)
+if ($Mode -ceq "apply" -and @($switches | Where-Object { $_ -eq $true }).Count -eq 0) {
+    throw "Mode apply needs a write switch true in the config: shopify_write_enabled, ac2_write_enabled or tag_write_enabled (and the owner's OK for the apply step)."
 }
 
 $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
@@ -121,7 +124,7 @@ function ConvertTo-XbXmlText {
 $startAt = (Get-Date).Date.AddHours(10).AddMinutes(20).ToString("yyyy-MM-ddTHH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)
 $enabled = $(if ($Disabled) { "false" } else { "true" })
 $arguments = "`"$scriptPath`" $Mode --config `"$ConfigPath`""
-$description = "#355 XT till status ($Mode, book $book), hourly 10:20 to 22:20. Write switch shopify_write_enabled lives in the config; see docs\xt_till_status.md."
+$description = "#355 XT till status ($Mode, book $book), hourly 10:20 to 22:20. Write switches live in the config; see docs\xt_till_status.md."
 $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">

@@ -1,0 +1,706 @@
+"""#355 slice S2: the traveller type and the customer tag (``xb_xt_till_status``
+engine step ``XtTripStep`` and ``xb_xt_till_moves``).
+
+No AutoCount, Shopify, PowerShell or network. The engine runs against the S1
+test fakes plus ``FakeAc2`` (the bridge client's ``member`` and ``save``,
+over the same fake book the SQL reads) and ``TagShopify`` (the customer read
+and the two tag mutations, over the codes' customer tags). The PowerShell
+child is tested under real PowerShell in ``test_xt_till_moves_ps.py``. Fake
+data only: example.com, built-in-code numbers.
+
+The two dependency flags (``AC2_WRITES_NEED_S3``, ``CREATES_NEED_S4``) are
+patched off here, as the S3 and S4 pull requests will set them.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sqlite3
+import sys
+import unittest
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "directlocal"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import xb_directlocal as dl  # noqa: E402
+import xb_shopify_direct as direct  # noqa: E402
+import xb_xt_till_moves as mv  # noqa: E402
+import xb_xt_till_status as xt  # noqa: E402
+from test_xt_till_status import (  # noqa: E402
+    NOW, SHOP, TODAY, Base, FakeTransport, code_gid, customer_gid, make_code, sg,
+)
+
+XT = "TREKKERS"
+TAG = "trekkers-trip"
+LM = "2026-11-01T09:00:00.000"
+DIGEST = "sha256:" + "a" * 64
+
+
+class FakeAc2:
+    """The bridge client surface: ``member`` reads the fake book, ``save``
+    applies a DONE save to it (as the child would) unless ``answer`` says
+    otherwise."""
+
+    def __init__(self, book):
+        self.book = book
+        self.saves: list[dict] = []
+        self.reads: list[str] = []
+        self.answer: mv.SaveOutcome | None = None
+        self.read_error: str | None = None
+        self.server_now = "2026-12-01T12:00:00"
+        self.digest = DIGEST
+        self.last_modified = LM
+
+    def member(self, member_no, salt):
+        assert mv.SALT_RE.fullmatch(salt)
+        self.reads.append(member_no)
+        if self.read_error:
+            raise dl.BridgeError(self.read_error)
+        member_type = self.book.members.get(member_no)
+        if member_type is None:
+            return mv.MemberRead(False, server_now_local=self.server_now)
+        return mv.MemberRead(True, member_type=member_type, last_modified_local=self.last_modified, fields_digest=self.digest,
+                             server_now_local=self.server_now)
+
+    def save(self, payload, *, move_id, xt_type, deadline, on_started):
+        mv.check_move_payload(payload, xt_type)
+        assert mv.MOVE_ID_RE.fullmatch(move_id) and deadline.tzinfo is not None
+        on_started(4242, None)
+        self.saves.append(dict(payload))
+        if self.answer is not None:
+            return self.answer
+        self.book.members[payload["member_no"]] = payload["to_type"]
+        return mv.SaveOutcome("DONE", None, "2026-12-01T12:00:01.007", True)
+
+
+class TagShopify:
+    """Adds the S2 surface to the S1 ``FakeShopify``: the customer read and
+    the tag mutations, which change the customer's tags on every code."""
+
+    def __init__(self, base):
+        self.base = base
+        self.customers: dict[str, mv.Customer] = {}
+        self.tag_writes: list[tuple[str, str, str]] = []
+        self.tag_answer: tuple[str, str | None] | None = None
+
+    def __getattr__(self, name):
+        return getattr(self.base, name)
+
+    def customer(self, gid):
+        return self.customers.get(gid)
+
+    def set_tag(self, op, gid, tag):
+        mv.check_tag_write(op, gid, tag, TAG)
+        self.tag_writes.append((op, gid, tag))
+        state, code = self.tag_answer or (xt.DONE, None)
+        if state == xt.DONE:
+            for key, old in list(self.base.store.items()):
+                if old.customer_gid == gid:
+                    tags = set(old.customer_tags or ())
+                    tags = tags | {tag} if op == "add" else tags - {tag}
+                    self.base.store[key] = dataclasses.replace(old, customer_tags=tuple(sorted(tags)))
+        return state, code
+
+
+class TripBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.ac2 = FakeAc2(self.book)
+        self.tagshop = TagShopify(self.shopify)
+        self.busy = False
+        self.now = NOW
+        patcher = mock.patch.object(xt, "AC2_WRITES_NEED_S3", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(xt, "CREATES_NEED_S4", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @contextmanager
+    def lock(self):
+        if self.busy:
+            raise dl.DirectLocalError("type_move_running")
+        yield
+
+    def trip_engine(self, config) -> xt.XtEngine:
+        ledger = self.ledgers[0] if self.ledgers else self.ledger(config)
+        return xt.XtEngine(config, ledger, shopify=self.tagshop, book=self.book, ac2=self.ac2, move_lock=self.lock,
+                           writer_probe=lambda pid, created: "exited",
+                           inputs=lambda: (list(self.sync_links), list(self.claims), list(self.voided)))
+
+    def run_trip(self, *, apply=True, **overrides) -> dict:
+        switches = {"ac2_write_enabled": True} if apply else {}
+        switches.update(overrides)
+        result = self.trip_engine(self.cfg(**switches)).run(apply=apply)
+        self.assert_private(result)
+        return result
+
+    def traveller(self, n=1, *, member_type="GUEST", phone=True, link=True, tags=(), **kw) -> tuple[xt.XtCode, str]:
+        """A live XT code whose customer's phone is the till MemberNo."""
+        member_no = sg(n)
+        if member_type is not None:
+            self.book.members[member_no] = member_type
+        if link and member_type is not None:
+            self.sync_links.append((customer_gid(n), member_no))
+        code = dataclasses.replace(make_code(n, phone_n=n if phone else None, **kw), customer_tags=tuple(tags))
+        self.shopify.add(code)
+        return code, member_no
+
+    def use_up(self, code: xt.XtCode) -> None:
+        self.shopify.store[code.gid] = dataclasses.replace(self.shopify.store[code.gid], online=3)
+
+    def ledger_rows(self, table: str) -> list[sqlite3.Row]:
+        return self.ledgers[0].conn.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+
+
+# --------------------------------------------------------------------------
+# The payload rules (Python's copy of the child's write boundary)
+# --------------------------------------------------------------------------
+
+def payload(kind="on", **values) -> dict:
+    value = {key: None for key in mv.PAYLOAD_KEYS}
+    value.update(kind=kind, member_no=sg(1), xt_member_type=XT, salt="c3" * 16)
+    if kind == "on":
+        value.update(from_type="GUEST", to_type=XT, expected_last_modified_local=LM)
+    elif kind == "off":
+        value.update(from_type=XT, to_type="GUEST", period_id="xp-" + "1" * 32)
+    else:
+        value.update(to_type=XT, alt_member_no=sg(1)[2:], name="Fake Traveller", register_date="2026-12-01")
+    value.update(values)
+    return value
+
+
+class PayloadTests(unittest.TestCase):
+    def test_each_kind_has_one_shape_and_member_is_never_a_source_or_target(self):
+        """r2 2: the profile xt_status_p1 allows exactly three writes."""
+        for kind in mv.MOVE_KINDS:
+            mv.check_move_payload(payload(kind), XT)
+        mv.check_move_payload(payload("on", from_type="Default"), XT)
+        mv.check_move_payload(payload("off", to_type="Default"), XT)
+        refused = [
+            (payload("on", from_type="MEMBER"), "xt_type_not_allowed"), (payload("on", to_type="MEMBER"), "xt_type_not_allowed"),
+            (payload("off", to_type="MEMBER"), "xt_type_not_allowed"), (payload("off", from_type="member "), "xt_type_not_allowed"),
+            (payload("create", to_type="MEMBER"), "xt_type_not_allowed"), (payload("on", to_type="GUEST"), "xt_type_not_allowed"),
+            (payload("off", to_type=XT), "xt_type_not_allowed"), (payload("on", from_type=XT), "xt_type_not_allowed"),
+            (payload("on", xt_member_type="OTHER"), "xt_type_not_allowed"), (payload("on", expected_last_modified_local=None), "xt_request_invalid"),
+            (payload("on", period_id="xp-" + "1" * 32), "xt_request_invalid"), (payload("off", period_id=None), "xt_request_invalid"),
+            (payload("off", period_id="xp-bad"), "xt_request_invalid"), (payload("create", name=None), "xt_request_invalid"),
+            (payload("create", name="a\x00b"), "xt_request_invalid"), (payload("create", register_date="1/12/2026"), "xt_request_invalid"),
+            (payload("create", alt_member_no=sg(1)), "xt_request_invalid"), (payload("on", salt="xyz"), "xt_request_invalid"),
+            (payload("on", member_no="has space"), "xt_request_invalid"), (payload("delete"), "xt_request_invalid"),
+            ({**payload("on"), "extra": 1}, "xt_request_invalid"),
+        ]
+        for value, code in refused:
+            with self.subTest(value=value):
+                with self.assertRaises(dl.DirectLocalError) as caught:
+                    mv.check_move_payload(value, XT)
+                self.assertEqual(caught.exception.code, code)
+        for bad_type in ("MEMBER", "Guest", "default", "has space"):
+            with self.assertRaises(dl.DirectLocalError):
+                mv.check_move_payload(payload("on", xt_member_type=bad_type, to_type=bad_type), bad_type)
+
+    def test_create_fields_follow_the_sync_rules(self):
+        """r2 3: name = first + last, MobilePhone = the phone MemberNo,
+        RegisterDate = today, the sync's text check; no name: no create."""
+        fields = mv.create_fields(first_name=" Fake ", last_name="Traveller", email="fake1@example.com", digits=sg(1), xt_type=XT,
+                                  today=lambda: "2026-12-01")
+        self.assertEqual(fields, {"name": "Fake Traveller", "mobile_phone": sg(1), "email_address": "fake1@example.com", "register_date": "2026-12-01"})
+        self.assertEqual(mv.create_fields(first_name="Fake", last_name=None, email=None, digits=sg(1), xt_type=XT, today=lambda: "2026-12-01")["email_address"], None)
+        self.assertIsNone(mv.create_fields(first_name=" ", last_name=None, email=None, digits=sg(1), xt_type=XT, today=lambda: "2026-12-01"))
+
+    def test_save_outcomes(self):
+        """The claim file is the only proof SaveMember was never reached."""
+        ok = {"status": "saved", "save_invocation_count": 1, "readback_found": True, "readback_type_match": True, "fields_unchanged": True,
+              "outbound_queue_changed": False, "changed_fields": ["MemberType"], "post_last_modified_local": "2026-12-01T12:00:01.007"}
+
+        def run(**kw):
+            return dl.WriteRun(**{"started": True, "exit_code": 0, "stdout": json.dumps(ok), **kw})
+
+        self.assertEqual(mv.classify_save(run(), claim_exists=True, kind="on").state, "DONE")
+        self.assertEqual(mv.classify_save(run(), claim_exists=False, kind="on"), mv.SaveOutcome("UNCERTAIN", "writer_outcome_invalid"))
+        self.assertEqual(mv.classify_save(dl.WriteRun(started=False), claim_exists=False, kind="on").state, "NOT_WRITTEN")
+        self.assertEqual(mv.classify_save(dl.WriteRun(started=False), claim_exists=True, kind="on").state, "UNCERTAIN")
+        self.assertEqual(mv.classify_save(dl.WriteRun(started=True, timed_out=True, exited=False), claim_exists=False, kind="on").state, "UNCERTAIN")
+        self.assertEqual(mv.classify_save(dl.WriteRun(started=True, timed_out=True, exited=True, exit_code=1), claim_exists=False, kind="on").state,
+                         "NOT_WRITTEN")
+        self.assertEqual(mv.classify_save(run(exit_code=3, stdout=""), claim_exists=True, kind="on").code, "fence_already_claimed")
+        refused = run(exit_code=1, stdout=json.dumps({"error": "member_type_unknown"}))
+        self.assertEqual(mv.classify_save(refused, claim_exists=False, kind="on"), mv.SaveOutcome("NOT_WRITTEN", "member_type_unknown"))
+        self.assertEqual(mv.classify_save(refused, claim_exists=True, kind="on").state, "UNCERTAIN")
+        skipped = run(stdout=json.dumps({"status": "skipped", "code": "member_no_taken"}))
+        self.assertEqual(mv.classify_save(skipped, claim_exists=False, kind="create"), mv.SaveOutcome("SKIPPED", "member_no_taken"))
+        self.assertEqual(mv.classify_save(skipped, claim_exists=True, kind="create").state, "UNCERTAIN")
+        for change, code in ((("readback_type_match", False), "readback_type_mismatch"), (("fields_unchanged", False), "readback_fields_changed"),
+                             (("outbound_queue_changed", True), "outbound_queue_changed"), (("post_last_modified_local", None), "readback_last_modified_missing")):
+            value = dict(ok, **{change[0]: change[1]})
+            outcome = mv.classify_save(run(stdout=json.dumps(value)), claim_exists=True, kind="on")
+            self.assertEqual((outcome.state, outcome.code), ("HELD", code))
+        self.assertEqual(mv.classify_save(run(stdout=json.dumps(dict(ok, save_invocation_count=2))), claim_exists=True, kind="on").state, "UNCERTAIN")
+
+    def test_tag_write_variables(self):
+        mv.check_tag_write("add", customer_gid(1), TAG, TAG)
+        for op, gid, tag, code in (("set", customer_gid(1), TAG, "xt_tag_operation_not_offered"), ("add", code_gid(1), TAG, "xt_tag_customer_invalid"),
+                                   ("add", customer_gid(1), "member-qualified", "xt_tag_not_allowed"), ("remove", customer_gid(1), TAG.upper(), "xt_tag_not_allowed")):
+            with self.assertRaises(dl.DirectLocalError) as caught:
+                mv.check_tag_write(op, gid, tag, TAG)
+            self.assertEqual(caught.exception.code, code)
+
+    def test_no_type_or_tag_name_in_code(self):
+        """r2 2: the names live only in the configs."""
+        for name in ("xb_xt_till_moves.py",):
+            text = (ROOT / "directlocal" / name).read_text(encoding="utf-8")
+            self.assertNotIn(XT, text.upper().replace("X-TREKKERS", ""))
+            self.assertNotIn(TAG, text)
+
+
+# --------------------------------------------------------------------------
+# The tag client over Shopify's documented shapes
+# --------------------------------------------------------------------------
+
+class TagClientTests(unittest.TestCase):
+    def client(self, answers, *, tags=True):
+        transport = FakeTransport(answers)
+        client = xt.XtShopifyClient(mutations_enabled=False, tag_mutations_enabled=tags, customer_tag=TAG, shop_domain=SHOP, api_version="2026-10",
+                                    token_provider=direct.StaticTokenProvider("x" * 32), transport=transport, sleep=lambda s: None)
+        return client, transport
+
+    def test_add_and_remove_answers(self):
+        added = {"tagsAdd": {"node": {"id": customer_gid(1), "tags": ["other", TAG]}, "userErrors": []}}
+        client, transport = self.client([added])
+        self.assertEqual(client.set_tag("add", customer_gid(1), TAG), (xt.DONE, None))
+        self.assertEqual(transport.bodies[0]["variables"], {"id": customer_gid(1), "tags": [TAG]})
+        self.assertIn("XbXtTillTagAdd", transport.bodies[0]["query"])
+        removed = {"tagsRemove": {"node": {"id": customer_gid(1), "tags": ["other"]}, "userErrors": []}}
+        client, _ = self.client([removed])
+        self.assertEqual(client.set_tag("remove", customer_gid(1), TAG), (xt.DONE, None))
+        still = {"tagsRemove": {"node": {"id": customer_gid(1), "tags": [TAG]}, "userErrors": []}}
+        client, _ = self.client([still])
+        self.assertEqual(client.set_tag("remove", customer_gid(1), TAG), (xt.UNCERTAIN, "tag_response_unproven"))
+        rejected = {"tagsAdd": {"node": None, "userErrors": [{"field": ["id"], "message": "x"}]}}
+        client, _ = self.client([rejected])
+        self.assertEqual(client.set_tag("add", customer_gid(1), TAG), (xt.REJECTED, "shopify_user_error"))
+        client, _ = self.client([500])
+        self.assertEqual(client.set_tag("add", customer_gid(1), TAG)[0], xt.UNCERTAIN)
+
+    def test_refused_before_any_request(self):
+        client, transport = self.client([], tags=False)
+        with self.assertRaises(direct.ShopifyDirectError):
+            client.set_tag("add", customer_gid(1), TAG)
+        client, transport = self.client([])
+        with self.assertRaises(dl.DirectLocalError):
+            client.set_tag("add", customer_gid(1), "member-qualified")
+        self.assertEqual(transport.bodies, [])
+
+    def test_customer_read(self):
+        answer = {"customer": {"id": customer_gid(1), "firstName": "Fake", "lastName": "Traveller", "email": "fake1@example.com",
+                               "defaultPhoneNumber": {"phoneNumber": "+" + sg(1)}}}
+        client, transport = self.client([answer, {"customer": None}, {"customer": {"id": customer_gid(2)}}])
+        customer = client.customer(customer_gid(1))
+        self.assertEqual((customer.first_name, customer.phone), ("Fake", "+" + sg(1)))
+        self.assertIsNone(client.customer(customer_gid(1)))
+        with self.assertRaises(direct.ShopifyDirectError):
+            client.customer(customer_gid(1))
+        self.assertEqual(repr(customer), "Customer()")
+
+
+# --------------------------------------------------------------------------
+# The engine step
+# --------------------------------------------------------------------------
+
+class MoveTests(TripBase):
+    def test_observe_counts_and_writes_nothing(self):
+        self.traveller(1)
+        result = self.run_trip(apply=False)
+        self.assertEqual(result["counts"]["would_type_on"], 1)
+        self.assertEqual((self.ac2.reads, self.ac2.saves, self.ledger_rows("type_moves")), ([], [], []))
+
+    def test_guest_moves_on_then_back_to_guest_when_the_code_is_used_up(self):
+        """r2 2-3: GUEST -> type while the code is live; type -> GUEST after."""
+        code, member_no = self.traveller(1)
+        result = self.run_trip()
+        self.assertEqual(result["counts"]["type_on"], 1)
+        self.assertEqual(self.ac2.saves[0]["kind"], "on")
+        self.assertEqual((self.ac2.saves[0]["from_type"], self.ac2.saves[0]["to_type"], self.ac2.saves[0]["expected_last_modified_local"]), ("GUEST", XT, LM))
+        period = self.ledger_rows("periods")[0]
+        self.assertEqual((period["origin"], period["original_type"], period["closed_at"]), ("moved", "GUEST", None))
+        self.assertEqual(self.book.members[member_no], XT)
+        self.assertEqual(self.run_trip()["counts"].get("type_on"), None)  # nothing more while live
+        self.use_up(code)
+        result = self.run_trip()
+        self.assertEqual(result["counts"]["type_off"], 1)
+        self.assertEqual((self.ac2.saves[-1]["kind"], self.ac2.saves[-1]["to_type"]), ("off", "GUEST"))
+        self.assertEqual(self.ledger_rows("periods")[0]["close_reason"], "moved_off")
+        self.assertEqual(self.book.members[member_no], "GUEST")
+        self.assertNotIn("MEMBER", [s["to_type"] for s in self.ac2.saves] + [s["from_type"] for s in self.ac2.saves])
+
+    def test_default_record_ends_at_guest_and_an_ended_code_ends_the_trip(self):
+        """Owner rule: a trip ends at GUEST (unless MEMBER), whatever it was before."""
+        code, member_no = self.traveller(1, member_type="Default")
+        self.run_trip()
+        self.assertEqual(self.ledger_rows("periods")[0]["original_type"], "Default")
+        self.shopify.store[code.gid] = dataclasses.replace(code, ends_day=TODAY - timedelta(days=1))
+        self.run_trip()
+        self.assertEqual(self.book.members[member_no], "GUEST")
+
+    def test_member_is_never_moved_and_a_period_ends_when_the_person_becomes_member(self):
+        self.traveller(1, member_type="MEMBER")
+        self.assertEqual((self.run_trip()["counts"].get("would_type_on"), self.ac2.saves), (None, []))
+        code, member_no = self.traveller(2)
+        self.run_trip()
+        self.book.members[member_no] = "MEMBER"
+        result = self.run_trip()
+        self.assertEqual(result["counts"]["period_became_member"], 1)
+        self.assertEqual(self.ledger_rows("periods")[0]["close_reason"], "became_member")
+        self.assertEqual(len(self.ac2.saves), 1)  # no write to a MEMBER record
+
+    def test_staff_change_wins_and_is_not_undone(self):
+        code, member_no = self.traveller(1)
+        self.run_trip()
+        self.book.members[member_no] = "GUEST"  # staff took it off at the till
+        result = self.run_trip()
+        self.assertIn("xt_changed_at_till", result["alerts"])
+        self.assertEqual(self.ledger_rows("periods")[0]["close_reason"], "staff_changed")
+        result = self.run_trip()
+        self.assertEqual(result["counts"]["not_moved_after_staff_changed"], 1)
+        self.assertEqual(len(self.ac2.saves), 1)
+
+    def test_staff_made_record_is_adopted_only_when_its_number_is_the_phone(self):
+        _, mine = self.traveller(1, member_type=XT)
+        self.book.members["FAKE-002"] = XT
+        self.sync_links.append((customer_gid(2), "FAKE-002"))
+        self.shopify.add(dataclasses.replace(make_code(2, phone_n=2), customer_tags=()))
+        result = self.run_trip()
+        self.assertEqual(result["counts"]["adopted"], 1)
+        self.assertIn("xt_type_not_ours", result["alerts"])
+        periods = self.ledger_rows("periods")
+        self.assertEqual([(p["member_no"], p["origin"], p["opened_move_id"]) for p in periods], [(mine, "adopted", None)])
+        self.assertEqual(self.ac2.saves, [])
+
+    def test_type_with_no_live_code_and_no_period_is_alerted(self):
+        code, _ = self.traveller(1, member_type=XT, online=3)
+        self.assertIn("xtrek_without_code", self.run_trip()["alerts"])
+        self.assertEqual(self.ac2.saves, [])
+
+    def test_xt_type_receipts_count_as_uses(self):
+        """The traveller type is not MEMBER: its member-rate receipts are uses."""
+        code, member_no = self.traveller(1, member_type=XT)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.assertEqual(self.run_trip(apply=False)["counts"]["in_store_uses"], 1)
+
+    def test_one_save_per_member_per_run_and_caps(self):
+        for n in range(1, 5):
+            self.traveller(n)
+        result = self.run_trip(max_on_per_run=2)
+        self.assertEqual((result["counts"]["type_on"], result["counts"]["moves_capped"]), (2, 2))
+        self.assertIn("moves_capped", result["alerts"])
+        self.assertEqual(len({s["member_no"] for s in self.ac2.saves}), len(self.ac2.saves))
+
+    def test_surge_means_observe_only(self):
+        for n in range(1, 5):
+            self.traveller(n)
+        result = self.run_trip(surge_stop_count=3)
+        self.assertIn("xt_move_surge", result["alerts"])
+        self.assertEqual(self.ac2.saves, [])
+
+    def test_day_cap_counts_moves_that_may_have_landed(self):
+        for n in range(1, 4):
+            self.traveller(n)
+        self.run_trip(max_moves_per_day=2)
+        self.assertEqual(len(self.ac2.saves), 2)
+        result = self.run_trip(max_moves_per_day=2)
+        self.assertEqual(len(self.ac2.saves), 2)
+        self.assertIn("moves_capped", result["alerts"])
+
+    def test_stale_till_or_clock_or_stop_file_blocks_moves(self):
+        self.traveller(1)
+        self.book.sync = []
+        self.assertEqual((self.run_trip()["writes_allowed"], self.ac2.saves), (False, []))
+        self.book.sync = [{"Location": o, "LastSyncTime": datetime(2026, 12, 1, 11, 50)} for o in ("OUT01", "OUT02")]
+        self.ac2.server_now = "2026-12-01T13:00:00"
+        result = self.run_trip()
+        self.assertIn("clock_mismatch", result["alerts"])
+        self.assertEqual(self.ac2.saves, [])
+        self.ac2.server_now = "2026-12-01T12:00:00"
+        (self.root / xt.STOP_FILE).write_text("", encoding="utf-8")
+        self.assertIn("stop_file_present", self.run_trip()["alerts"])
+        self.assertEqual((self.ac2.saves, self.ledger_rows("type_moves")), ([], []))
+
+    def test_busy_lock_and_switch_off(self):
+        self.traveller(1)
+        self.busy = True
+        self.assertIn("writer_busy", self.run_trip()["alerts"])
+        self.busy = False
+        self.assertEqual(self.run_trip(apply=True, ac2_write_enabled=False, shopify_write_enabled=True)["counts"]["would_type_on"], 1)
+        self.assertEqual(self.ac2.saves, [])
+
+    def test_type_name_change_with_open_records_refuses_writes(self):
+        code, _ = self.traveller(1)
+        self.run_trip()
+        self.use_up(code)
+        result = self.run_trip(xt_member_type="TRAVEL2")
+        self.assertIn("xt_type_changed_open_records", result["alerts"])
+        self.assertEqual(len(self.ac2.saves), 1)
+
+    def test_unknown_type_in_autocount_stops_moves(self):
+        self.traveller(1)
+        self.traveller(2)
+        self.ac2.answer = mv.SaveOutcome("NOT_WRITTEN", "member_type_unknown")
+        result = self.run_trip()
+        self.assertIn("xt_type_missing", result["alerts"])
+        self.assertEqual(len(self.ac2.saves), 1)
+        self.ac2.answer = None
+        self.ac2.read_error = "bridge_read_failed:pos_sync_state_unreadable"
+        self.assertIn("move_refused", self.run_trip()["alerts"])
+
+    def test_undo_puts_back_the_original_type_and_is_never_redone(self):
+        _, first = self.traveller(1, member_type="Default")
+        _, second = self.traveller(2)
+        self.run_trip()
+        engine = self.trip_engine(self.cfg(ac2_write_enabled=True))
+        dry = engine.undo(limit=5, apply=False)
+        self.assertEqual((dry["counts"]["would_undo"], len(self.ac2.saves)), (2, 2))
+        result = engine.undo(limit=1, apply=True)
+        self.assertEqual(result["counts"]["type_off"], 1)
+        self.assertEqual((self.book.members[second], self.book.members[first]), ("GUEST", XT))  # latest first
+        engine.undo(limit=5, apply=True)
+        self.assertEqual(self.book.members[first], "Default")
+        self.assertEqual([p["close_reason"] for p in self.ledger_rows("periods")], ["undone", "undone"])
+        result = self.run_trip()
+        self.assertEqual(result["counts"]["not_moved_after_undone"], 2)
+        self.assertEqual(self.code(lambda: self.trip_engine(self.cfg()).undo(limit=1, apply=True)), "xt_ac2_write_disabled")
+
+
+class CreateTests(TripBase):
+    def customer(self, n, first="Fake", last="Traveller"):
+        self.tagshop.customers[customer_gid(n)] = mv.Customer(customer_gid(n), first, last, f"fake{n}@example.com", "+" + sg(n))
+
+    def test_create_for_a_traveller_with_a_phone_and_no_record(self):
+        """r2 3: one create with the sync's field rules, both number forms checked by the child."""
+        self.traveller(1, member_type=None)
+        self.customer(1)
+        self.assertEqual(self.run_trip()["counts"]["would_create"], 1)
+        self.assertEqual(self.ac2.saves, [])  # create_enabled off
+        result = self.run_trip(create_enabled=True)
+        self.assertEqual(result["counts"]["created"], 1)
+        save = self.ac2.saves[0]
+        self.assertEqual({k: save[k] for k in ("kind", "member_no", "alt_member_no", "from_type", "to_type", "name", "mobile_phone", "register_date")},
+                         {"kind": "create", "member_no": sg(1), "alt_member_no": sg(1)[2:], "from_type": None, "to_type": XT,
+                          "name": "Fake Traveller", "mobile_phone": sg(1), "register_date": "2026-12-01"})
+        period = self.ledger_rows("periods")[0]
+        self.assertEqual((period["origin"], period["original_type"]), ("created", "GUEST"))
+        row = self.ledger_rows("type_moves")[0]
+        self.assertNotIn("name", row.keys())  # the ledger keeps no name or email
+
+    def test_no_phone_no_name_or_taken_number_means_no_create(self):
+        self.traveller(1, member_type=None, phone=False)
+        self.traveller(2, member_type=None)
+        self.customer(2, first=" ", last=None)
+        result = self.run_trip(create_enabled=True)
+        self.assertIn("create_unstorable", result["alerts"])
+        self.assertEqual(self.ac2.saves, [])
+        self.traveller(3, member_type=None)
+        self.customer(3)
+        self.ac2.answer = mv.SaveOutcome("SKIPPED", "member_no_taken")
+        result = self.run_trip(create_enabled=True)
+        self.assertEqual(result["counts"]["move_skipped:member_no_taken"], 1)
+        self.assertEqual(self.ledger_rows("periods"), [])
+
+    def test_create_cap(self):
+        for n in range(1, 4):
+            self.traveller(n, member_type=None)
+            self.customer(n)
+        result = self.run_trip(create_enabled=True, max_creates_per_run=1)
+        self.assertEqual(result["counts"]["created"], 1)
+
+
+class UnclearWriteTests(TripBase):
+    def test_uncertain_stops_and_blocks_until_resolved_by_read_back(self):
+        self.traveller(1)
+        self.traveller(2)
+        self.ac2.answer = mv.SaveOutcome("UNCERTAIN", "writer_timeout")
+        result = self.run_trip()
+        self.assertIn("move_uncertain", result["alerts"])
+        self.assertEqual(len(self.ac2.saves), 1)
+        move = self.ledger_rows("type_moves")[0]
+        self.assertEqual((move["state"], move["child_pid"]), ("UNCERTAIN", 4242))
+        self.ac2.answer = None
+        result = self.run_trip()
+        self.assertIn("move_unresolved", result["alerts"])
+        self.assertEqual(len(self.ac2.saves), 1)
+        engine = self.trip_engine(self.cfg(ac2_write_enabled=True))
+        with self.assertRaises(dl.DirectLocalHold):
+            engine.resolve()  # before the deadline and grace
+        self.now = NOW + timedelta(minutes=10)
+        claims = self.root / "claims"
+        claims.mkdir()
+        (claims / ("fence-" + move["move_id"][3:] + ".claim")).write_text(json.dumps({"before_digest": DIGEST}), encoding="ascii")
+        self.book.members[move["member_no"]] = XT  # the save had landed
+        self.assertEqual(engine.resolve()["resolved"], {"on:DONE:resolved_saved": 1})
+        self.assertEqual(len(self.ledger_rows("periods")), 1)
+
+    def test_resolve_without_claim_is_not_written(self):
+        self.traveller(1)
+        self.ac2.answer = mv.SaveOutcome("UNCERTAIN", "save_call_failed")
+        self.run_trip()
+        self.now = NOW + timedelta(minutes=10)
+        engine = self.trip_engine(self.cfg(ac2_write_enabled=True))
+        self.assertEqual(engine.resolve()["resolved"], {"on:NOT_WRITTEN:resolved_no_claim": 1})
+        self.assertEqual(self.ledger_rows("periods"), [])
+
+    def test_held_latches_until_the_owner_release_proves_the_finding(self):
+        code, member_no = self.traveller(1)
+        self.traveller(2)
+        self.ac2.answer = mv.SaveOutcome("HELD", "readback_fields_changed", "2026-12-01T12:00:01.007", True, ("Name",))
+        result = self.run_trip()
+        self.assertIn("move_held", result["alerts"])
+        ref = next(r["move_ref"] for r in result["refs"] if r["code"] == "move_held")
+        self.ac2.answer = None
+        self.assertIn("move_held", self.run_trip()["alerts"])
+        self.assertEqual(len(self.ac2.saves), 1)
+        self.book.members[member_no] = XT
+        self.now = NOW + timedelta(minutes=10)
+        engine = self.trip_engine(self.cfg(ac2_write_enabled=True))
+        self.assertEqual(self.code(lambda: engine.release_held(move_ref=ref, member_last3=member_no[-3:], finding="not_as_intended", apply=True)),
+                         "release_finding_not_proven")
+        self.assertEqual(self.code(lambda: engine.release_held(move_ref=ref, member_last3="000", finding="as_intended", apply=True)),
+                         "release_no_held_move")
+        dry = engine.release_held(move_ref=ref, member_last3=member_no[-3:], finding="as_intended", apply=False)
+        self.assertEqual((dry["command"], self.ledger_rows("move_releases")), ("release-held-dry-run", []))
+        engine.release_held(move_ref=ref, member_last3=member_no[-3:], finding="as_intended", apply=True)
+        self.assertEqual(len(self.ledger_rows("periods")), 1)
+        result = self.run_trip()
+        self.assertNotIn("move_held", result["alerts"])
+        self.assertEqual(result["counts"]["type_on"], 1)  # the other traveller
+
+
+class TagTests(TripBase):
+    def test_tag_follows_the_period_and_the_live_code(self):
+        """r2 4: added after the type is on, removed when the trip ends."""
+        code, _ = self.traveller(1)
+        result = self.run_trip(tag_write_enabled=True)
+        self.assertEqual(result["counts"]["tag_added"], 1)
+        self.assertEqual(self.tagshop.tag_writes, [("add", customer_gid(1), TAG)])
+        self.assertEqual(self.run_trip(tag_write_enabled=True)["counts"].get("would_tag_add"), None)
+        self.use_up(code)
+        result = self.run_trip(tag_write_enabled=True)
+        self.assertEqual((result["counts"]["type_off"], result["counts"]["tag_removed"]), (1, 1))
+        self.assertEqual(self.ledger_rows("tag_writes")[-1]["op"], "remove")
+
+    def test_hand_set_tag_is_alerted_and_left(self):
+        self.traveller(1, member_type="MEMBER", tags=(TAG,))
+        result = self.run_trip(tag_write_enabled=True)
+        self.assertIn("tag_not_ours", result["alerts"])
+        self.assertEqual(self.tagshop.tag_writes, [])
+
+    def test_scope_and_switch(self):
+        self.traveller(1)
+        self.shopify.scope = "no_customer_write"
+        self.assertIn("tag_scope_missing", self.run_trip(tag_write_enabled=True)["alerts"])
+        self.assertEqual(self.tagshop.tag_writes, [])
+        self.shopify.scope = "customer_write"
+        self.assertEqual(self.run_trip()["counts"]["would_tag_add"], 1)  # tag switch off
+        self.assertEqual(self.tagshop.tag_writes, [])
+
+    def test_uncertain_tag_write_is_settled_by_the_next_read(self):
+        self.traveller(1)
+        self.tagshop.tag_answer = (xt.UNCERTAIN, "tag_response_unproven")
+        self.assertIn("tag_write_failed", self.run_trip(tag_write_enabled=True)["alerts"])
+        self.tagshop.tag_answer = None
+        self.run_trip(tag_write_enabled=True)
+        states = [row["state"] for row in self.ledger_rows("tag_writes")]
+        self.assertEqual(states, ["NOT_WRITTEN", "DONE"])
+
+
+class LedgerTests(TripBase):
+    def test_v1_ledger_is_upgraded_in_place_and_keeps_its_rows(self):
+        conn = sqlite3.connect(self.root / xt.LEDGER_FILE)
+        for statement in dl._split_sql(xt.LEDGER_SCHEMA):
+            conn.execute(statement)
+        conn.execute("INSERT INTO runs(run_id, command, started_at) VALUES ('r1', 'observe', '2026-11-30T00:00:00.000000Z')")
+        conn.execute("PRAGMA user_version=1")
+        conn.commit()
+        conn.close()
+        ledger = xt.XtLedger(self.root, clock=lambda: self.now)
+        self.ledgers.append(ledger)
+        self.assertEqual(ledger.conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(ledger.conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 1)
+        self.assertEqual(ledger.open_periods(), [])
+
+    def test_ledger_refuses_member_moves_and_two_open_periods(self):
+        ledger = self.ledger(self.cfg())
+        base = dict(run_id="r", reason="trip", customer_gid=customer_gid(1), code_gid=code_gid(1), day_local="2026-12-01",
+                    deadline=NOW + timedelta(minutes=2))
+        for bad in (payload("on", to_type="MEMBER", xt_member_type="MEMBER"), payload("on", from_type="MEMBER"), payload("off")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    ledger.add_move(payload=bad, **base)  # "off" with reason "trip" is the wrong shape
+        ledger.open_period(member_no=sg(1), xt_type=XT, origin="adopted", original_type="GUEST", customer_gid=customer_gid(1), code_gid=code_gid(1), move_id=None)
+        with self.assertRaises(sqlite3.IntegrityError):
+            ledger.open_period(member_no=sg(1), xt_type=XT, origin="adopted", original_type="GUEST", customer_gid=customer_gid(1), code_gid=code_gid(1),
+                               move_id=None)
+        with self.assertRaises(sqlite3.IntegrityError):
+            ledger.open_period(member_no=sg(2), xt_type="MEMBER", origin="adopted", original_type="GUEST", customer_gid=customer_gid(2),
+                               code_gid=code_gid(2), move_id=None)
+        move_id = ledger.add_move(payload=payload("on"), **base)
+        ledger.set_move_outcome(move_id, "DONE", None, LM)
+        with self.assertRaises(sqlite3.IntegrityError):
+            ledger.set_move_outcome(move_id, "UNCERTAIN", None, None)
+        with self.assertRaises(sqlite3.IntegrityError):
+            ledger.conn.execute("DELETE FROM type_moves")
+
+    def test_digest_and_status_read_v2(self):
+        self.traveller(1)
+        self.ac2.answer = mv.SaveOutcome("UNCERTAIN", "writer_timeout")
+        self.run_trip()
+        status = self.ledgers[0].status(self.cfg())
+        self.assertEqual((status["open_moves"], status["type_moves"]), (1, {"on:UNCERTAIN": 1}))
+        digest = xt.ledger_digest(self.root, hours=24, now=self.now, config=self.cfg())
+        self.assertEqual(digest["open_writes"], 1)
+
+
+class CliTests(TripBase):
+    def write_config(self, **overrides) -> Path:
+        path = self.temp / "xt.json"
+        from test_xt_till_status import raw_config
+        path.write_text(json.dumps(raw_config(self.root, self.sync_root, self.core_root, **overrides)), encoding="utf-8")
+        return path
+
+    def main(self, *argv):
+        import os
+        from io import StringIO
+
+        out = StringIO()
+        factory = lambda config, ledger, apply: xt.XtEngine(config, ledger, shopify=self.tagshop, book=self.book, ac2=self.ac2, move_lock=self.lock,  # noqa: E731
+                                                            writer_probe=lambda pid, created: "exited",
+                                                            inputs=lambda: (self.sync_links, self.claims, self.voided))
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(xt.dl, "verify_private_state", lambda root: None), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")}):
+            code = xt.main(list(argv), engine_factory=factory, clock=lambda: self.now, environ={})
+        return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def test_apply_resolve_release_and_undo_commands(self):
+        path = str(self.write_config(ac2_write_enabled=True))
+        self.main("init", "--config", path)
+        self.traveller(1)
+        code, out = self.main("apply", "--config", path)
+        self.assertEqual((code, out["counts"]["type_on"]), (0, 1))
+        self.assertEqual(self.main("resolve", "--config", path)[1]["resolved"], {})
+        code, out = self.main("release-held", "--config", path, "--move-ref", "m-" + "0" * 20, "--member-last3", "001", "--finding", "as_intended")
+        self.assertEqual((code, out["code"]), (2, "release_no_held_move"))
+        code, out = self.main("undo", "--config", path, "--max", "1")
+        self.assertEqual(out["counts"]["would_undo"], 1)
+        code, out = self.main("undo", "--config", path, "--max", "1", "--apply")
+        self.assertEqual(out["counts"]["type_off"], 1)
+        self.assertEqual(self.main("undo", "--config", path, "--max", "0")[1]["code"], "undo_max_invalid")
+        summary = self.main("check-config", "--config", path)[1]
+        self.assertEqual(summary["s2_switches"]["ac2_write_enabled"], True)
+
+
+if __name__ == "__main__":
+    unittest.main()

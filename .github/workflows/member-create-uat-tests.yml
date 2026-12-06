@@ -191,6 +191,12 @@ on:
       - "tests/test_xt_till_status.py"
       - "tests/test_xt_till_status_ps.py"
       - "tests/test_xt_till_status_alert_workflow.py"
+      # #355 S2: the traveller type and tag (module, AutoCount child, tests).
+      - "directlocal/xb_xt_till_moves.py"
+      - "scripts/ac2_xt_till_status.ps1"
+      - "scripts/ac2_xt_till_status_bridge.ps1"
+      - "tests/test_xt_till_moves.py"
+      - "tests/test_xt_till_moves_ps.py"
       # Sales margin builder (#246 S1). The Windows job's full-repository suite (`rest` shard)
       # exercises tests/test_sales_margin_build.py and tests/test_sales_margin_item_days.py (#246
       # S3b-1; offline, fake fixture, temp folders only), so a pull request confined to the builder,
