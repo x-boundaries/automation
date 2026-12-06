@@ -404,6 +404,47 @@
       "Today is " + todayLabel + " (Singapore).";
   }
 
+  // ---- Drafting guard (owner, 6 Dec 2026: "Yes, add guard"). The same pattern as the stock dashboard's money
+  // guard: the page answers a drafting request that involves cost or margin with this fixed line and never sends
+  // it to Claude, and it also checks every answer (while it streams and when it ends) and replaces a drafted message
+  // that carries cost or margin figures with the same line. Rule 7 of chatRules stays as the second layer.
+  // It prevents a ready-to-send WhatsApp, email or letter that passes confidential cost or margin on.
+  var DRAFT_REFUSAL = "This desk never drafts messages, emails or posts that pass on cost or margin figures. They are for the finance group: you decide what to share and write it yourself. I can answer questions about the figures here instead.";
+  var DRAFT_META = "Answered by the page: drafting requests with cost or margin are not sent to Claude.";
+  var DRAFT_ANSWER_META = "Answer replaced by the page: it looked like a drafted message with cost or margin figures.";
+  // Money words of the finance view: cost, margin, buy price, profit (English, Chinese, Malay).
+  var DRAFT_MONEY_RE = [
+    /\b(costs?|costing|cogs|margins?|mark-?ups?|profit\w*|gp|buy(ing)?[- ]prices?|purchase[- ]prices?|landed[- ]costs?|unit[- ]costs?)\b/i,
+    /\u5229\u6da6|\u6bdb\u5229|\u6210\u672c|\u8fdb\u4ef7|\u8fdb\u8d27\u4ef7|\u91c7\u8d2d\u4ef7/,
+    /\b(kos|untung|keuntungan|margin|harga\s+beli|harga\s+kos)\b/i
+  ];
+  // Asking for a message, email, WhatsApp or other draft, or for something to be sent or forwarded.
+  var DRAFT_ASK_RE = [
+    /\b(draft|drafting|compose|write|prepare|type|create|make)\b[^.?!\n]{0,60}\b(messages?|msgs?|e-?mails?|mails?|whats ?apps?|wa|sms|texts?|telegram|wechat|letters?|notes?|memos?|posts?|repl(y|ies)|captions?|announcements?|quotations?|quotes?)\b/i,
+    /\b(e-?mail|whats ?app|message|text|sms|forward|send|share|pass)\b[^.?!\n]{0,40}\b(to|with|for)\b[^.?!\n]{0,40}\b(suppliers?|vendors?|brands?|distributors?|customers?|clients?|partners?|landlords?|agents?|principals?|factor(y|ies)|retailers?|dealers?|stockists?|buyers?|them|him|her|someone|everyone|outside|public)\b/i,
+    /\u5199|\u8d77\u8349|\u8349\u62df|\u62df\u4e00|\u53d1\u7ed9|\u53d1\u9001\u7ed9|\u8f6c\u53d1|\u6d88\u606f|\u90ae\u4ef6|\u77ed\u4fe1|\u5fae\u4fe1/,
+    /\b(tulis|tuliskan|draf|karang|hantar|hantarkan|mesej|emel|e-mel|surat)\b/i
+  ];
+  // A drafted message in an answer: a salutation, subject or sign-off line, or the answer calling itself a draft.
+  var DRAFT_ANSWER_RE = [
+    /(^|\n)\s*[*_>#]*\s*dear\b/i,
+    /(^|\n)\s*[*_>#]*\s*(hi|hello|hey|greetings|good (morning|afternoon|evening))\b[^\n]{0,40}(?=\n|$)/i,
+    /(^|\n)\s*[*_>#]*\s*subject\s*:/i,
+    /(^|\n)\s*[*_>#]*\s*(best regards|kind regards|warm regards|regards|best wishes|thanks|thank you|cheers|sincerely|yours (sincerely|faithfully))\s*[,!.]?\s*($|\n)/i,
+    /\b(here('s| is) (a|the|your) (draft|message|e-?mail|whats ?app|letter)|draft (message|e-?mail|whats ?app|letter|reply))\b/i
+  ];
+  var anyMatch = function (list, s) { return list.some(function (re) { return re.test(s); }); };
+  function draftGuard(question) {
+    var q = str(question);
+    return anyMatch(DRAFT_ASK_RE, q) && anyMatch(DRAFT_MONEY_RE, q)
+      ? { blocked: true, text: DRAFT_REFUSAL, meta: DRAFT_META } : { blocked: false };
+  }
+  function draftAnswerGuard(answer) {
+    var a = str(answer);
+    return anyMatch(DRAFT_ANSWER_RE, a) && anyMatch(DRAFT_MONEY_RE, a) && /\d/.test(a)
+      ? { blocked: true, text: DRAFT_REFUSAL, meta: DRAFT_ANSWER_META } : { blocked: false };
+  }
+
   function cents(v) { return Math.round(v) / 100; }
   function measures(t, withPrev) {
     var o = { qty: t.units, sales_sgd: cents(t.sales), cost_sgd: cents(t.cost), margin_pct: t.marginPct === null ? "n/a" : Math.round(t.marginPct * 1000) / 10 };
@@ -446,6 +487,7 @@
     dayNum: dayNum, dayIso: dayIso, parseItemDays: parseItemDays, parseStockIndex: parseStockIndex,
     presets: presets, previousPeriod: previousPeriod, marginPct: marginPct, marginAfterFeesPct: marginAfterFeesPct,
     weeksOfCover: weeksOfCover, buildView: buildView, monthlyByChannel: monthlyByChannel,
-    chatGate: chatGate, chatRules: chatRules, chatSnapshot: chatSnapshot
+    chatGate: chatGate, chatRules: chatRules, chatSnapshot: chatSnapshot,
+    DRAFT_REFUSAL: DRAFT_REFUSAL, draftGuard: draftGuard, draftAnswerGuard: draftAnswerGuard
   };
 });
