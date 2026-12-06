@@ -18,6 +18,8 @@ import unittest
 import uuid
 
 from courier_statement_downloader.config import parse_config
+from courier_statement_downloader.errors import CourierError
+from courier_statement_downloader.portal import Credentials, PlaywrightPortal
 from courier_statement_downloader.run import PASSWORD_VARIABLE, USERNAME_VARIABLE, run_command
 from courier_statement_downloader.store import STATE_FILENAME
 from tests.fixtures.fake_files import fake_html, fake_pdf, fake_xlsx
@@ -205,11 +207,79 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(result["code"], "LL_OK", result)
         self.assertEqual(portal.count("GET", "/ws"), 0)
 
-    def test_download_redirect_to_orders_is_refused(self) -> None:
+    def test_download_redirect_to_orders_is_refused_before_it_is_sent(self) -> None:
         portal, result = self.run_case(Scenario(redirect_downloads=True),
                                        timeouts={"step_ms": 3000, "download_ms": 1500})
         self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("GET", "/orders"), 0)
         self.assertEqual(self.staged(), {})
+
+    # --- G2 replays: write steps, redirects, popups, workers --------------
+
+    def test_order_body_posted_to_the_login_path_after_login_is_refused(self) -> None:
+        portal, result = self.run_case(Scenario(order_body_to_login_path=True))
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("POST", "/api/session"), 1)  # the bot's own login only
+        self.assertFalse([b for b in portal.bodies if b"placeOrder" in b])
+        self.assertEqual(self.staged(), {})
+
+    def test_login_redirected_to_an_order_path_is_never_resent(self) -> None:
+        portal, result = self.run_case(Scenario(login_redirect_to_orders=True))
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("POST", "/api/orders"), 0)
+        reasons = {r["reason"] for r in result["guard"]["refused"]}
+        self.assertIn("write_redirect_refused", reasons)
+
+    def test_popup_to_top_up_page_is_refused(self) -> None:
+        portal, result = self.run_case(Scenario(popup_on_load=True))
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("GET", "/wallet"), 0)
+
+    def test_service_worker_cannot_register(self) -> None:
+        portal, result = self.run_case(Scenario(service_worker_on_load=True))
+        self.assertEqual(result["code"], "LL_OK", result)
+        # Blocked registration never fetches the worker script.
+        self.assertEqual(portal.count("GET", "/sw.js"), 0)
+
+    def test_code_only_login_page_stops_before_any_login(self) -> None:
+        portal, result = self.run_case(Scenario(otp_only=True))
+        self.assertEqual(result["code"], "LL_OTP_REQUIRED")
+        self.assertEqual(portal.count("POST", "/api/session"), 0)
+
+    def test_unclear_result_after_submit_stops_logins_for_the_day(self) -> None:
+        # A code page the config does not recognise (wrong code marker) ends as
+        # drift; the next run the same day must not send another login.
+        scenario = Scenario(otp=True, username=self.username, password=self.password)
+        with SyntheticPortal(scenario) as portal:
+            config = parse_config(portal_config(portal, self.root, selectors={"otp_marker": "#not-on-page"},
+                                                timeouts={"step_ms": 1500, "download_ms": 1500}))
+            codes = []
+            for _ in range(2):
+                environ = {USERNAME_VARIABLE: self.username, PASSWORD_VARIABLE: self.password}
+                codes.append(run_command(config, "download", today=TODAY, environ=environ)["code"])
+            self.assertEqual(codes, ["LL_LAYOUT_DRIFT", "LL_LAYOUT_DRIFT"])
+            self.assertEqual(portal.count("POST", "/api/session"), 1)
+            next_day = run_command(config, "list", today=date(2026, 12, 7),
+                                   environ={USERNAME_VARIABLE: self.username, PASSWORD_VARIABLE: self.password})
+            self.assertEqual(next_day["code"], "LL_LAYOUT_DRIFT")
+            self.assertEqual(portal.count("POST", "/api/session"), 2)
+
+    def test_refusal_during_a_download_that_completes_is_caught(self) -> None:
+        scenario = Scenario(refused_post_on_download=True, username=self.username, password=self.password)
+        _, result = self.run_case(Scenario(refused_post_on_download=True))
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(self.staged(), {})
+        # The portal step itself must refuse to hand the file back.
+        with SyntheticPortal(scenario) as portal:
+            config = parse_config(portal_config(portal, self.root))
+            guard = config.build_guard()
+            with PlaywrightPortal(config, guard, Credentials(self.username, self.password)) as browser:
+                browser.login()
+                browser.list_statements()
+                with self.assertRaises(CourierError) as caught:
+                    browser.download("2026-11", "summary")
+            self.assertEqual(caught.exception.code, "LL_GUARD_BLOCKED")
+            self.assertEqual(portal.count("POST", "/api/unknown-write"), 0)
 
 
 if __name__ == "__main__":

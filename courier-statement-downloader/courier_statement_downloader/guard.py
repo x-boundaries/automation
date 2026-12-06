@@ -1,14 +1,20 @@
 """ReadOnlyGuard: default-deny request and navigation policy for the portal.
 
-The bot logs in with an Admin login that could spend money, so every request
-the browser makes passes through this guard before it leaves the machine:
+The bot logs in with an Admin login that could spend money. Every request the
+browser starts is decided here before it is sent (the portal module wires it
+in; redirects are covered there, see PlaywrightPortal):
 
 * writes (any method except GET/HEAD/OPTIONS) are refused unless they match an
-  exact allowlist entry (login, statement export), and refused even then if
-  their path or query names an order, wallet, payment, team or similar action;
-* main-frame navigations and in-page route changes must stay on the login,
-  landing, statement or statement-download paths;
-* reads go only to the portal host and the configured read hosts;
+  exact allowlist entry whose step is open: the login entry only from the bot's
+  submit click until the login outcome, once, and only with a body carrying the
+  bot's own username; the statement export entry only inside one download,
+  once. They are refused even then if their path or query names an order,
+  wallet, payment, team or similar action;
+* main-frame navigations (popups included) and in-page route changes must stay
+  on the login, landing, statement or statement-download paths;
+* reads go only to the portal host and the configured read hosts. A read to
+  the portal host is allowed whatever its path: this assumes the portal never
+  changes anything on a GET request;
 * websockets never reach a server.
 
 Path templates are a small default-deny language: literal segments plus
@@ -18,9 +24,10 @@ Path templates are a small default-deny language: literal segments plus
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 from typing import Iterable
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urlsplit
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
@@ -118,6 +125,20 @@ class Decision:
     host: str
     path_shape: str
     captcha: bool = False
+    purpose: str = ""
+
+
+@dataclass
+class _WriteWindow:
+    uses: int
+    markers: tuple[bytes, ...]
+
+
+def body_markers(text: str) -> tuple[bytes, ...]:
+    """The forms a value takes in a request body: raw, form-encoded, JSON-escaped."""
+
+    forms = {text, quote(text, safe=""), quote_plus(text), json.dumps(text)[1:-1]}
+    return tuple(sorted(f.encode("utf-8") for f in forms if f))
 
 
 def path_shape(path: str) -> str:
@@ -192,10 +213,24 @@ class ReadOnlyGuard:
                 raise ValueError("a bot-check host cannot be allowed")
         self.refused: list[Decision] = []
         self.violations: list[Decision] = []
+        self._open: dict[str, _WriteWindow] = {}
+
+    # --- write steps -----------------------------------------------------
+
+    def open_write(self, purpose: str, *, uses: int = 1, markers: tuple[bytes, ...] = ()) -> None:
+        """Open one step's write entry for a number of uses (and, if given, only
+        for bodies carrying one of the markers)."""
+
+        if uses < 1 or (purpose == "login" and not markers):
+            raise ValueError("a write step needs uses, and the login step needs a body marker")
+        self._open[purpose] = _WriteWindow(uses, tuple(markers))
+
+    def close_write(self, purpose: str) -> None:
+        self._open.pop(purpose, None)
 
     # --- decisions -------------------------------------------------------
 
-    def decide(self, method: str, url: str, *, navigation: bool) -> Decision:
+    def decide(self, method: str, url: str, *, navigation: bool, body: bytes | None = None) -> Decision:
         method = (method or "").upper()
         try:
             parts = urlsplit(url)
@@ -215,7 +250,7 @@ class ReadOnlyGuard:
         if scheme != self._scheme or (scheme == "http" and host not in LOOPBACK_HOSTS):
             return Decision(False, category, "scheme_refused", method, host, shape, captcha)
         if is_write:
-            return self._decide_write(method, host, path, query, shape, captcha)
+            return self._decide_write(method, host, path, query, shape, captcha, body or b"")
         if navigation:
             return self._decide_navigation(method, host, path, query, shape, captcha)
         if captcha:
@@ -224,12 +259,18 @@ class ReadOnlyGuard:
             return Decision(True, "read", "read_host", method, host, shape)
         return Decision(False, "read", "host_not_allowed", method, host, shape)
 
-    def _decide_write(self, method, host, path, query, shape, captcha) -> Decision:
+    def _decide_write(self, method, host, path, query, shape, captcha, body: bytes) -> Decision:
         if has_forbidden_token(path, _query_text(query)):
             return Decision(False, "write", "forbidden_action", method, host, shape, captcha)
         for rule in self._writes:
             if rule.method == method and rule.host == host and rule.path.matches(path):
-                return Decision(True, "write", "allowed_" + rule.purpose, method, host, shape)
+                window = self._open.get(rule.purpose)
+                if window is None or window.uses < 1:
+                    return Decision(False, "write", "write_step_closed", method, host, shape)
+                if window.markers and not any(m in body for m in window.markers):
+                    return Decision(False, "write", "write_body_mismatch", method, host, shape)
+                return Decision(True, "write", "allowed_" + rule.purpose, method, host, shape,
+                                purpose=rule.purpose)
         for rule in self._quiet_writes:
             if rule.method == method and rule.host == host and rule.path.matches(path):
                 return Decision(False, "write", "quiet_refused", method, host, shape)
@@ -260,16 +301,21 @@ class ReadOnlyGuard:
         writes the config lists as quiet (still refused, not alarming)."""
 
         if decision.allowed:
+            window = self._open.get(decision.purpose) if decision.purpose else None
+            if window is not None:
+                window.uses -= 1  # an allowed write uses up its step
             return
         self.refused.append(decision)
         if decision.category in ("navigation", "write") and decision.reason != "quiet_refused":
             self.violations.append(decision)
 
     def record_leak(self, method: str, url: str, navigation: bool) -> None:
-        """A response arrived for a request the guard refuses: always a violation."""
+        """A response arrived for a request the guard did not pass (a redirect
+        the browser followed on its own): a violation unless the target is an
+        allowed read or page. Writes are never allowed this way."""
 
         decision = self.decide(method, url, navigation=navigation)
-        if not decision.allowed:
+        if not decision.allowed or decision.category == "write":
             leak = Decision(False, decision.category, "response_after_refusal", decision.method,
                             decision.host, decision.path_shape, decision.captcha)
             self.refused.append(leak)

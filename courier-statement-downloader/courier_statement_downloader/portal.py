@@ -1,10 +1,19 @@
 """PlaywrightPortal: the only code that drives the courier portal.
 
-It opens a fresh browser context (no stored session, service workers off),
-puts every request, websocket and main-frame URL change through the
-ReadOnlyGuard, logs in once, reads the statement rows and clicks only the two
-download buttons of one row. Any guard refusal of a page or write ends the run
-with LL_GUARD_BLOCKED; a bot check ends it with LL_CAPTCHA.
+It opens a fresh browser context (no stored session, service workers off) and
+decides every request the browser starts with the ReadOnlyGuard:
+
+* writes and page loads (main frame and popups) are sent by the bot itself
+  with redirects off; a redirect is passed back to the browser only when its
+  target is allowed, and a write redirected with its method kept (307/308) is
+  always refused, so a redirect target is checked before it is requested;
+* other reads go out through the browser, which follows their redirects on its
+  own; a response for a target the guard refuses stops the run afterwards;
+* websockets are never connected; in-page route changes are checked too.
+
+It logs in once, reads the statement rows and clicks only the two download
+buttons of one row. Any refused page or write ends the run with
+LL_GUARD_BLOCKED; a bot check ends it with LL_CAPTCHA.
 """
 
 from __future__ import annotations
@@ -13,14 +22,16 @@ from dataclasses import dataclass
 import re
 import time
 from typing import Any
+from urllib.parse import urljoin
 
 from .config import Config
 from .errors import CourierError
 from .files import parse_month_text
-from .guard import ReadOnlyGuard
+from .guard import Decision, ReadOnlyGuard, body_markers
 
 POLL_MS = 100
 CAPTCHA_FRAME_HINTS = ("recaptcha", "hcaptcha", "turnstile", "captcha", "arkoselabs")
+METHOD_KEEPING_REDIRECTS = (307, 308)
 
 
 @dataclass(frozen=True)
@@ -46,6 +57,10 @@ class PlaywrightPortal:
         self._page = None
         self._rows: dict[str, Any] = {}
         self._logged_in = False
+        self._passed: set[Any] = set()
+        # True from the moment the bot clicks submit: any result other than a
+        # clean login then stops further logins for the day (see StatementRun).
+        self.credentials_submitted = False
 
     # --- lifecycle -------------------------------------------------------
 
@@ -70,8 +85,8 @@ class PlaywrightPortal:
         self._context.route("**/*", self._on_route)
         self._context.route_web_socket(re.compile(r".*"), self._on_websocket)
         self._context.on("response", self._on_response)
+        self._context.on("page", self._on_page)
         self._page = self._context.new_page()
-        self._page.on("framenavigated", self._on_frame_navigated)
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -91,20 +106,64 @@ class PlaywrightPortal:
 
     # --- guard wiring ----------------------------------------------------
 
-    def _is_main_navigation(self, request: Any) -> bool:
+    @staticmethod
+    def _is_main_navigation(request: Any) -> bool:
+        """A page load of a top-level page. A navigation whose frame cannot be
+        read (a popup's first load) counts as one: fail closed."""
+
         try:
-            return bool(request.is_navigation_request() and request.frame.parent_frame is None)
+            if not request.is_navigation_request():
+                return False
         except Exception:
-            return False
+            return True
+        try:
+            return request.frame.parent_frame is None
+        except Exception:
+            return True
 
     def _on_route(self, route: Any) -> None:
         request = route.request
-        decision = self._guard.decide(request.method, request.url, navigation=self._is_main_navigation(request))
+        navigation = self._is_main_navigation(request)
+        try:
+            body = request.post_data_buffer
+        except Exception:
+            body = None
+        decision = self._guard.decide(request.method, request.url, navigation=navigation, body=body)
         self._guard.record(decision)
-        if decision.allowed:
-            route.continue_()
-        else:
+        if not decision.allowed:
             route.abort("blockedbyclient")
+            return
+        if decision.category not in ("write", "navigation"):
+            self._passed.add(request)
+            route.continue_()
+            return
+        # Writes and page loads: send with redirects off and check any redirect
+        # target before the browser may follow it.
+        try:
+            response = route.fetch(max_redirects=0)
+        except Exception:
+            route.abort("failed")
+            return
+        if 300 <= response.status < 400 and response.headers.get("location"):
+            target = urljoin(request.url, response.headers["location"])
+            keeps_method = response.status in METHOD_KEEPING_REDIRECTS
+            follow = self._guard.decide(request.method if keeps_method else "GET", target,
+                                        navigation=navigation)
+            if decision.category == "write" and keeps_method:
+                # Never re-send a write somewhere else, whatever the target.
+                self._guard.record(Decision(False, "write", "write_redirect_refused", follow.method,
+                                            follow.host, follow.path_shape, follow.captcha))
+                route.abort("blockedbyclient")
+                return
+            if not follow.allowed:
+                category = "navigation" if navigation else (
+                    "write" if decision.category == "write" else follow.category)
+                self._guard.record(Decision(False, category, "redirect_refused", follow.method,
+                                            follow.host, follow.path_shape, follow.captcha))
+                route.abort("blockedbyclient")
+                return
+        self._passed.add(request)
+        route.fulfill(response=response)
 
     def _on_websocket(self, ws: Any) -> None:
         # Not calling connect_to_server() keeps the socket away from any server.
@@ -112,7 +171,12 @@ class PlaywrightPortal:
 
     def _on_response(self, response: Any) -> None:
         request = response.request
+        if request in self._passed:
+            return
         self._guard.record_leak(request.method, request.url, self._is_main_navigation(request))
+
+    def _on_page(self, page: Any) -> None:
+        page.on("framenavigated", self._on_frame_navigated)
 
     def _on_frame_navigated(self, frame: Any) -> None:
         if frame.parent_frame is None:
@@ -180,19 +244,34 @@ class PlaywrightPortal:
             return
         self._goto(self._config.login_path)
         self._check_guard(during_login=True)
+
+        def form_state() -> str | None:
+            if self._visible("password"):
+                return "password"
+            if self._visible("password_mode"):
+                return "password_mode"
+            if self._visible("otp_marker"):
+                return "otp"
+            return None
+
         try:
-            if self._config.selectors.get("password_mode"):
-                if self._wait_for(lambda: True if self._visible("password_mode") or self._visible("password") else None,
-                                  self._config.step_ms) is None:
-                    raise CourierError("LL_LAYOUT_DRIFT", "login form")
-                if not self._visible("password") and self._visible("password_mode"):
-                    self._page.locator(self._config.selectors["password_mode"]).first.click()
+            state = self._wait_for(form_state, self._config.step_ms)
             self._check_guard(during_login=True)
-            if self._visible("otp_marker") and not self._visible("password"):
+            if state == "otp":
                 raise CourierError("LL_OTP_REQUIRED")
+            if state is None:
+                raise CourierError("LL_LAYOUT_DRIFT", "login form")
+            if state == "password_mode":
+                self._page.locator(self._config.selectors["password_mode"]).first.click()
+                if self._wait_for(lambda: True if self._visible("password") else None, self._config.step_ms) is None:
+                    self._check_guard(during_login=True)
+                    if self._visible("otp_marker"):
+                        raise CourierError("LL_OTP_REQUIRED")
+                    raise CourierError("LL_LAYOUT_DRIFT", "login form")
+            self._check_guard(during_login=True)
             self._single(self._page, "username").fill(self._credentials.username)
             self._single(self._page, "password").fill(self._credentials.password)
-            self._single(self._page, "submit").click()
+            submit = self._single(self._page, "submit")
         except CourierError:
             raise
         except Exception as exc:
@@ -212,12 +291,23 @@ class PlaywrightPortal:
                 return "ok"
             return None
 
-        result = self._wait_for(outcome, self._config.step_ms)
+        # The login write is open only from the submit click to the outcome,
+        # once, and only for a body that carries this login's username.
+        self._guard.open_write("login", uses=1, markers=body_markers(self._credentials.username))
+        try:
+            self.credentials_submitted = True
+            try:
+                submit.click()
+            except Exception as exc:
+                self._check_guard(during_login=True)
+                raise CourierError("LL_LAYOUT_DRIFT", "submit") from exc
+            result = self._wait_for(outcome, self._config.step_ms)
+        finally:
+            self._guard.close_write("login")
+        self._check_guard(during_login=True)
         if result == "ok":
-            self._check_guard(during_login=True)
             self._logged_in = True
             return
-        self._check_guard(during_login=True)
         if result == "otp":
             raise CourierError("LL_OTP_REQUIRED")
         if result == "failed":
@@ -266,6 +356,8 @@ class PlaywrightPortal:
             raise CourierError("LL_LAYOUT_DRIFT", "row missing")
         key = {"summary": "summary_download", "breakdown": "breakdown_download"}[kind]
         button = self._single(row, key)
+        # An export write, if the config has one, is open only for this one file.
+        self._guard.open_write("statement_export", uses=1)
         try:
             with self._page.expect_download(timeout=self._config.download_ms) as info:
                 button.click()
@@ -281,5 +373,7 @@ class PlaywrightPortal:
         except Exception as exc:
             self._check_guard()
             raise CourierError("LL_LAYOUT_DRIFT", "download did not start") from exc
+        finally:
+            self._guard.close_write("statement_export")
         self._check_guard()
         return data

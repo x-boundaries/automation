@@ -58,6 +58,24 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((staging / other).read_bytes(), fake_pdf("old"))
         self.assertEqual(self.store.filed("2026-10"), {})
 
+    def test_link_never_replaces_a_file_that_appears_meanwhile(self) -> None:
+        # Another writer creates the final name between the checks and the link.
+        final = self.root / "staging" / NAME
+        final.write_bytes(fake_pdf("first"))
+        with self.assertRaises(CourierError) as caught:
+            self.store._write_no_replace(final, fake_pdf("second"))
+        self.assertEqual(caught.exception.code, "LL_DUPLICATE_CONFLICT")
+        self.assertEqual(final.read_bytes(), fake_pdf("first"))
+
+    def test_login_submitted_makes_any_other_result_a_stop(self) -> None:
+        day = date(2026, 12, 6)
+        self.store.record_attempt(day, "download", "2026-11", "LL_LAYOUT_DRIFT", login_submitted=False)
+        self.store.record_attempt(day, "list", None, "LL_OK", login_submitted=True)
+        self.assertIsNone(self.store.login_stopped_today(day))
+        self.store.record_attempt(day, "download", "2026-11", "LL_LAYOUT_DRIFT", login_submitted=True)
+        self.assertEqual(self.store.login_stopped_today(day), "LL_LAYOUT_DRIFT")
+        self.assertIsNone(self.store.login_stopped_today(date(2026, 12, 7)))
+
     def test_no_temporary_files_left(self) -> None:
         self.store.stage("2026-11", "summary", NAME, fake_pdf())
         self.assertFalse([f for f in self.files() if f.endswith(".part")])

@@ -7,6 +7,7 @@ import unittest
 from courier_statement_downloader.guard import (
     Decision,
     PathTemplate,
+    body_markers,
     ReadOnlyGuard,
     TemplateError,
     WriteRule,
@@ -15,6 +16,8 @@ from courier_statement_downloader.guard import (
 )
 
 P = PathTemplate.parse
+USERNAME = "bot@example.com"
+LOGIN_BODY = b'{"u": "bot@example.com", "p": "x"}'
 
 
 def make_guard(**overrides) -> ReadOnlyGuard:
@@ -94,9 +97,13 @@ DECISIONS = [
 class GuardDecisionTable(unittest.TestCase):
     def test_decision_table(self) -> None:
         guard = make_guard()
+        # The table checks paths and hosts with both write steps open; the step
+        # rules themselves are covered by WriteStepTests below.
+        guard.open_write("login", uses=99, markers=body_markers(USERNAME))
+        guard.open_write("statement_export", uses=99)
         for method, url, navigation, allowed, reason in DECISIONS:
             with self.subTest(method=method, url=url, navigation=navigation):
-                decision = guard.decide(method, url, navigation=navigation)
+                decision = guard.decide(method, url, navigation=navigation, body=LOGIN_BODY)
                 self.assertEqual((decision.allowed, decision.reason), (allowed, reason))
 
     def test_captcha_flag_only_for_bot_check_hosts(self) -> None:
@@ -157,6 +164,69 @@ class GuardDecisionTable(unittest.TestCase):
         guard = make_guard(portal_scheme="http", portal_host="127.0.0.1")
         self.assertTrue(guard.decide("GET", "http://127.0.0.1:5555/login", navigation=True).allowed)
         self.assertFalse(guard.decide("GET", "https://127.0.0.1:5555/login", navigation=True).allowed)
+
+
+class WriteStepTests(unittest.TestCase):
+    LOGIN = "https://api.example.com/api/login"
+    EXPORT = "https://api.example.com/api/statements/export/2026-11"
+
+    def test_login_write_refused_outside_its_step(self) -> None:
+        guard = make_guard()
+        decision = guard.decide("POST", self.LOGIN, navigation=False, body=LOGIN_BODY)
+        self.assertEqual((decision.allowed, decision.reason), (False, "write_step_closed"))
+        guard.record(decision)
+        self.assertEqual(len(guard.violations), 1)
+
+    def test_login_write_needs_the_username_in_its_body(self) -> None:
+        guard = make_guard()
+        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
+        order = b'{"op": "placeOrder", "amount": 999}'
+        self.assertEqual(guard.decide("POST", self.LOGIN, navigation=False, body=order).reason,
+                         "write_body_mismatch")
+        self.assertEqual(guard.decide("POST", self.LOGIN, navigation=False, body=None).reason,
+                         "write_body_mismatch")
+        for body in (LOGIN_BODY, b"u=bot%40example.com&p=x", b"user=bot@example.com"):
+            with self.subTest(body=body):
+                self.assertTrue(guard.decide("POST", self.LOGIN, navigation=False, body=body).allowed)
+
+    def test_each_step_is_used_once(self) -> None:
+        guard = make_guard()
+        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
+        first = guard.decide("POST", self.LOGIN, navigation=False, body=LOGIN_BODY)
+        guard.record(first)
+        second = guard.decide("POST", self.LOGIN, navigation=False, body=LOGIN_BODY)
+        self.assertTrue(first.allowed)
+        self.assertEqual((second.allowed, second.reason), (False, "write_step_closed"))
+
+        guard.open_write("statement_export", uses=1)
+        guard.record(guard.decide("POST", self.EXPORT, navigation=False))
+        self.assertFalse(guard.decide("POST", self.EXPORT, navigation=False).allowed)
+        guard.open_write("statement_export", uses=1)
+        guard.close_write("statement_export")
+        self.assertFalse(guard.decide("POST", self.EXPORT, navigation=False).allowed)
+
+    def test_steps_do_not_open_each_other(self) -> None:
+        guard = make_guard()
+        guard.open_write("statement_export", uses=5)
+        self.assertEqual(guard.decide("POST", self.LOGIN, navigation=False, body=LOGIN_BODY).reason,
+                         "write_step_closed")
+
+    def test_login_step_must_have_a_marker(self) -> None:
+        with self.assertRaises(ValueError):
+            make_guard().open_write("login", uses=1)
+        with self.assertRaises(ValueError):
+            make_guard().open_write("statement_export", uses=0)
+
+    def test_leaked_write_response_is_a_violation_even_in_an_open_step(self) -> None:
+        guard = make_guard()
+        guard.open_write("statement_export", uses=1)
+        guard.record_leak("POST", self.EXPORT, False)
+        self.assertEqual([d.reason for d in guard.violations], ["response_after_refusal"])
+
+    def test_body_markers(self) -> None:
+        self.assertIn(b"bot%40example.com", body_markers(USERNAME))
+        self.assertIn(b"bot@example.com", body_markers(USERNAME))
+        self.assertIn(b'a\\"b', body_markers('a"b'))  # JSON-escaped form
 
 
 class PathTemplateReader(unittest.TestCase):

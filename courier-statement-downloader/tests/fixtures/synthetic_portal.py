@@ -20,6 +20,7 @@ from .fake_files import fake_pdf, fake_xlsx
 
 SESSION_COOKIE = "fake_session=ok-synthetic"
 _FILE_NAME = re.compile(r"(summary|breakdown)-(\d{4}-\d{2})")
+_FILE_KINDS = {"summary": ("summary", "pdf"), "breakdown": ("breakdown", "xlsx")}
 
 
 @dataclass
@@ -35,6 +36,12 @@ class Scenario:
     pushstate_on_load: bool = False
     websocket_on_load: bool = False
     redirect_downloads: bool = False
+    login_redirect_to_orders: bool = False      # login POST answered 307 to an order path
+    order_body_to_login_path: bool = False      # page posts an order body to the login path
+    otp_only: bool = False                      # login page offers only a one-time code
+    popup_on_load: bool = False                 # page opens the top-up page in a popup
+    service_worker_on_load: bool = False        # page registers a service worker
+    refused_post_on_download: bool = False      # download click also fires an unknown write
     files: dict[str, bytes] = field(default_factory=dict)
 
     def file_for(self, name: str) -> bytes:
@@ -99,12 +106,20 @@ class SyntheticPortal:
                     match = _FILE_NAME.fullmatch(path.rsplit("/", 1)[1])
                     if not match:
                         return self._send(404, b"not found")
-                    kind, month = match.group(1), match.group(2)
+                    # The header is built from constants only: the kind from a fixed map and
+                    # the month from the scenario's own list, never from the request.
+                    kind, ext = _FILE_KINDS[match.group(1)]
+                    months = [m for m in portal.scenario.months if m == match.group(2)]
+                    if not months:
+                        return self._send(404, b"not found")
+                    month = months[0]
                     data = portal.scenario.file_for(f"{kind}-{month}")
-                    ext = "pdf" if kind == "summary" else "xlsx"
-                    # The header is rebuilt from the matched parts only, never the raw request path.
                     return self._send(200, data, "application/octet-stream",
                                       {"Content-Disposition": f'attachment; filename="{kind}-{month}.{ext}"'})
+                if path == "/sw.js":
+                    return self._send(200, b"self.addEventListener('fetch', () => {});", "text/javascript")
+                if path == "/sw-ok":
+                    return self._send(200, b"ok", "text/plain")
                 return self._send(404, b"not found")
 
             def do_POST(self) -> None:
@@ -112,10 +127,14 @@ class SyntheticPortal:
                 body = self.rfile.read(length) if length else b""
                 self._record(body)
                 if self.path == "/api/session":
+                    if portal.scenario.login_redirect_to_orders:
+                        return self._send(307, b"", headers={"Location": "/api/orders"})
                     try:
                         sent = json.loads(body or b"{}")
                     except ValueError:
                         sent = {}
+                    if sent.get("op"):
+                        return self._send(200, b'{"result": "order accepted"}', "application/json")
                     if portal.scenario.otp:
                         return self._send(200, b'{"result": "otp"}', "application/json")
                     if sent.get("u") == portal.scenario.username and sent.get("p") == portal.scenario.password:
@@ -148,6 +167,10 @@ class SyntheticPortal:
             '<iframe src="https://www.google.com/recaptcha/api2/anchor?k=fake"></iframe>'
             if self.scenario.captcha else ""
         )
+        if self.scenario.otp_only:
+            return b"""<!doctype html><html><body>
+<p>Enter the code we sent to your phone.</p><input id="otp-input" placeholder="code">
+</body></html>"""
         return f"""<!doctype html><html><body>
 <div id="code-first"><p>We will send a code to your phone.</p>
 <button id="use-password" type="button">Log in with password</button></div>
@@ -189,6 +212,14 @@ document.getElementById('submit').onclick = async () => {{
             extra.append("fetch('/api/telemetry', {method: 'POST', body: '{}'}).catch(() => {});")
         if self.scenario.pushstate_on_load:
             extra.append("setTimeout(() => history.pushState({}, '', '/orders'), 50);")
+        if self.scenario.order_body_to_login_path:
+            extra.append("fetch('/api/session', {method: 'POST', headers: {'Content-Type': 'application/json'},"
+                         " body: JSON.stringify({op: 'placeOrder', amount: 999})}).catch(() => {});")
+        if self.scenario.popup_on_load:
+            extra.append("window.open('/wallet/topup');")
+        if self.scenario.service_worker_on_load:
+            extra.append("if (navigator.serviceWorker) navigator.serviceWorker.register('/sw.js')"
+                         ".then(() => fetch('/sw-ok')).catch(() => {});")
         if self.scenario.websocket_on_load:
             extra.append(f"try {{ new WebSocket('ws://127.0.0.1:{self.port}/ws'); }} catch (e) {{}}")
         return f"""<!doctype html><html><body>
@@ -198,7 +229,8 @@ document.getElementById('submit').onclick = async () => {{
 <a id="wallet-link" href="/wallet/topup">Top up wallet</a>
 <script>
 document.querySelectorAll('button[data-f]').forEach(b => b.onclick = () => {{
-  location.href = '/statements/files/' + b.dataset.f;
+  {"fetch('/api/unknown-write', {method: 'POST', body: '{}'}).catch(() => {});" if self.scenario.refused_post_on_download else ""}
+  setTimeout(() => {{ location.href = '/statements/files/' + b.dataset.f; }}, {"100" if self.scenario.refused_post_on_download else "0"});
 }});
 document.querySelectorAll('#place-order, .row-order').forEach(b => b.onclick = () =>
   fetch('/api/orders', {{method: 'POST', body: '{{}}'}}).catch(() => {{}}));

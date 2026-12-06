@@ -23,7 +23,9 @@ LOCK_FILENAME = "courier.run.lock"
 STATE_FILENAME = "courier_state.sqlite3"
 REVIEW_FOLDER = "_review"
 # Results that mean a person must look before the bot logs in again. After one
-# of these the bot does not try the login again on the same Singapore day.
+# of these the bot does not try the login again on the same Singapore day. The
+# same holds for ANY result other than LL_OK once the login was submitted: an
+# unclear outcome may have sent a one-time code, so it is never retried at once.
 LOGIN_STOP_CODES = ("LL_LOGIN_FAILED", "LL_OTP_REQUIRED", "LL_CAPTCHA")
 
 _SCHEMA = """
@@ -42,6 +44,7 @@ CREATE TABLE IF NOT EXISTS attempts (
     command TEXT NOT NULL,
     month TEXT,
     code TEXT NOT NULL,
+    login_submitted INTEGER NOT NULL DEFAULT 0,
     at TEXT NOT NULL
 );
 """
@@ -161,18 +164,20 @@ class StatementStore:
     def login_stopped_today(self, day: date) -> str | None:
         with self._connect() as db:
             row = db.execute(
-                "SELECT code FROM attempts WHERE day = ? AND code IN (?, ?, ?) ORDER BY id DESC LIMIT 1",
+                "SELECT code FROM attempts WHERE day = ? AND (code IN (?, ?, ?)"
+                " OR (login_submitted = 1 AND code != 'LL_OK')) ORDER BY id DESC LIMIT 1",
                 (day.isoformat(), *LOGIN_STOP_CODES),
             ).fetchone()
         return row[0] if row else None
 
     # --- writes ----------------------------------------------------------
 
-    def record_attempt(self, day: date, command: str, month: str | None, code: str) -> None:
+    def record_attempt(self, day: date, command: str, month: str | None, code: str,
+                       login_submitted: bool = False) -> None:
         with self._connect() as db:
             db.execute(
-                "INSERT INTO attempts (day, command, month, code, at) VALUES (?, ?, ?, ?, ?)",
-                (day.isoformat(), command, month, code, _now()),
+                "INSERT INTO attempts (day, command, month, code, login_submitted, at) VALUES (?, ?, ?, ?, ?, ?)",
+                (day.isoformat(), command, month, code, 1 if login_submitted else 0, _now()),
             )
 
     def stage(self, month: str, kind: str, filename: str, data: bytes) -> str:

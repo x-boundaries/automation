@@ -33,6 +33,8 @@ class Script:
     list_error: str | None = None
     months: tuple[str, ...] = ("2026-11", "2026-10")
     download_error: str | None = None
+    fails_before_submit: bool = False   # the login error comes before the credential is submitted
+    silent_violation: bool = False      # the guard records a refusal during a download that still completes
     files: dict[str, bytes] = field(default_factory=lambda: {"summary": fake_pdf(), "breakdown": fake_xlsx()})
 
 
@@ -46,6 +48,8 @@ class ScriptedPortal:
 
     def factory(self, config, guard, credentials, headed):
         ScriptedPortal.opened += 1
+        self.guard = guard
+        self.credentials_submitted = False
         assert credentials is not None and "hidden" in repr(credentials)
         return self
 
@@ -57,6 +61,8 @@ class ScriptedPortal:
 
     def login(self) -> None:
         ScriptedPortal.logins += 1
+        if not (self.script.login_error and self.script.fails_before_submit):
+            self.credentials_submitted = True
         if self.script.login_error:
             raise CourierError(self.script.login_error)
 
@@ -69,6 +75,8 @@ class ScriptedPortal:
         ScriptedPortal.downloads.append(kind)
         if self.script.download_error:
             raise CourierError(self.script.download_error)
+        if self.script.silent_violation:
+            self.guard.record(self.guard.decide("POST", "https://api.example.com/api/v3/submit", navigation=False))
         return self.script.files[kind]
 
 
@@ -79,8 +87,9 @@ def config_for(root: Path):
                    "statements_path": "/settings/statements"},
         "guard": {"writes": [{"purpose": "login", "method": "POST", "host": "api.example.com", "path": "/api/login"}],
                   "download_paths": ["/files/{id}"]},
-        "selectors": {k: "#" + k for k in ("username", "password", "submit", "logged_in", "statement_row",
-                                            "row_month", "summary_download", "breakdown_download")},
+        "selectors": {k: "#" + k for k in ("username", "password", "submit", "logged_in", "login_error",
+                                            "otp_marker", "statement_row", "row_month",
+                                            "summary_download", "breakdown_download")},
         "files": {"label": "Courier"},
         "paths": {"state_dir": str(root / "state"), "staging_dir": str(root / "staging")},
     })
@@ -98,7 +107,12 @@ ROWS = {
     "download bot check": ("download", (), None, Script(login_error="LL_CAPTCHA"), TODAY, "LL_CAPTCHA", 1, 1, [], set()),
     "download stopped today": ("download", (), "LL_LOGIN_FAILED", Script(), TODAY, "LL_LOGIN_FAILED", 0, 0, [], set()),
     "download stopped yesterday": ("download", (), "LL_LOGIN_FAILED@yesterday", Script(), TODAY, "LL_OK", 1, 1, ["summary", "breakdown"], {"summary", "breakdown"}),
-    "download drift earlier today": ("download", (), "LL_LAYOUT_DRIFT", Script(), TODAY, "LL_OK", 1, 1, ["summary", "breakdown"], {"summary", "breakdown"}),
+    "download drift before submit earlier today": ("download", (), "LL_LAYOUT_DRIFT", Script(), TODAY, "LL_OK", 1, 1, ["summary", "breakdown"], {"summary", "breakdown"}),
+    "download drift after submit earlier today": ("download", (), "LL_LAYOUT_DRIFT+submitted", Script(), TODAY, "LL_LAYOUT_DRIFT", 0, 0, [], set()),
+    "download guard after submit earlier today": ("download", (), "LL_GUARD_BLOCKED+submitted", Script(), TODAY, "LL_GUARD_BLOCKED", 0, 0, [], set()),
+    "download not yet after submit earlier today": ("download", (), "LL_NOT_YET_AVAILABLE+submitted", Script(), TODAY, "LL_NOT_YET_AVAILABLE", 0, 0, [], set()),
+    "download after ok list earlier today": ("download", (), "LL_OK+submitted", Script(), TODAY, "LL_OK", 1, 1, ["summary", "breakdown"], {"summary", "breakdown"}),
+    "download silent guard refusal": ("download", (), None, Script(silent_violation=True), TODAY, "LL_GUARD_BLOCKED", 1, 1, ["summary", "breakdown"], set()),
     "download drift": ("download", (), None, Script(list_error="LL_LAYOUT_DRIFT"), TODAY, "LL_LAYOUT_DRIFT", 1, 1, [], set()),
     "download guard": ("download", (), None, Script(download_error="LL_GUARD_BLOCKED"), TODAY, "LL_GUARD_BLOCKED", 1, 1, ["summary"], set()),
     "download invalid summary": ("download", (), None, Script(files={"summary": fake_html(), "breakdown": fake_xlsx()}), TODAY, "LL_FILE_INVALID", 1, 1, ["summary"], set()),
@@ -114,6 +128,32 @@ ROWS = {
     "list no login set": ("list", (), "no-credentials", Script(), TODAY, "LL_CREDENTIALS_MISSING", 0, 0, [], set()),
     "list lock held": ("list", (), "locked", Script(), TODAY, "LL_RUN_IN_PROGRESS", 0, 0, [], set()),
 }
+
+
+class SameDayTests(unittest.TestCase):
+    """Two runs in a row on one day: the second may log in only if the first never submitted."""
+
+    def two_runs(self, script: Script) -> tuple[str, str, int]:
+        ScriptedPortal.opened = ScriptedPortal.logins = 0
+        ScriptedPortal.downloads = []
+        with tempfile.TemporaryDirectory() as tmp:
+            config = config_for(Path(tmp))
+            codes = []
+            for _ in range(2):
+                environ = {USERNAME_VARIABLE: "bot@example.com", PASSWORD_VARIABLE: "fake-secret-value"}
+                codes.append(run_command(config, "download", today=TODAY, environ=environ,
+                                         portal_factory=ScriptedPortal(script).factory)["code"])
+            return codes[0], codes[1], ScriptedPortal.logins
+
+    def test_unclear_result_after_submit_stops_the_day(self) -> None:
+        self.assertEqual(self.two_runs(Script(login_error="LL_LAYOUT_DRIFT")),
+                         ("LL_LAYOUT_DRIFT", "LL_LAYOUT_DRIFT", 1))
+        self.assertEqual(self.two_runs(Script(list_error="LL_LAYOUT_DRIFT")),
+                         ("LL_LAYOUT_DRIFT", "LL_LAYOUT_DRIFT", 1))
+
+    def test_failure_before_submit_allows_another_try(self) -> None:
+        self.assertEqual(self.two_runs(Script(login_error="LL_LAYOUT_DRIFT", fails_before_submit=True)),
+                         ("LL_LAYOUT_DRIFT", "LL_LAYOUT_DRIFT", 2))
 
 
 class RunMatrixTests(unittest.TestCase):
@@ -134,8 +174,9 @@ class RunMatrixTests(unittest.TestCase):
                 store.stage("2026-11", kind, NAMES[kind], script.files[kind])
             if pre_state and pre_state.startswith("LL_"):
                 code_before, _, when = pre_state.partition("@")
+                code_before, plus, _ = code_before.partition("+")
                 day = date(2026, 12, 5) if when == "yesterday" else today
-                store.record_attempt(day, command, None, code_before)
+                store.record_attempt(day, command, None, code_before, login_submitted=bool(plus))
             if pre_state == "stray-file":
                 (config.staging_dir / NAMES["summary"]).write_bytes(fake_pdf("other"))
             environ = {} if pre_state == "no-credentials" else {

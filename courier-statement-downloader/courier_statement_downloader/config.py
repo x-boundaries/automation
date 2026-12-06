@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from .errors import CourierError
 from .files import validate_label
-from .guard import LOOPBACK_HOSTS, PathTemplate, ReadOnlyGuard, TemplateError, WriteRule
+from .guard import LOOPBACK_HOSTS, PathTemplate, ReadOnlyGuard, TemplateError, WriteRule, has_forbidden_token
 
 SCHEMA = "courier-statement-config/v1"
 WRITE_PURPOSES = frozenset({"login", "statement_export"})
@@ -24,10 +24,10 @@ WRITE_METHODS = frozenset({"POST"})
 # Writes the portal fires on its own that stay refused but need not stop the run.
 QUIET_PURPOSES = frozenset({"ignored"})
 REQUIRED_SELECTORS = (
-    "username", "password", "submit", "logged_in",
+    "username", "password", "submit", "logged_in", "login_error", "otp_marker",
     "statement_row", "row_month", "summary_download", "breakdown_download",
 )
-OPTIONAL_SELECTORS = ("password_mode", "login_error", "otp_marker", "captcha_marker")
+OPTIONAL_SELECTORS = ("password_mode", "captcha_marker")
 PLACEHOLDER = "REPLACE_WITH_"
 MAX_FILE_BYTES = 64 * 1024
 
@@ -183,6 +183,8 @@ def parse_config(data: Any) -> Config:
     for text in (login_path, statements_path, *landing):
         if "{" in text:
             raise r.fail("page paths must be literal")
+        if has_forbidden_token(text):
+            raise r.fail("a page path names an action the guard always refuses")
 
     guard = r.obj(top["guard"], {"read_hosts", "writes", "quiet_writes", "download_hosts", "download_paths"},
                   {"writes", "download_paths"}, "guard")

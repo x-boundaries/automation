@@ -77,7 +77,14 @@ class ConfigReaderTests(unittest.TestCase):
             "regex page": lambda d: d["portal"].update(landing_paths=["/.*"]),
             "write purpose": lambda d: d["guard"]["writes"].append(
                 {"purpose": "order", "method": "POST", "host": "api.example.com", "path": "/api/x"}),
-            "write method": lambda d: d["guard"]["writes"][0].update(method="GET"),
+            "write method GET": lambda d: d["guard"]["writes"][0].update(method="GET"),
+            "write method PUT": lambda d: d["guard"]["writes"][0].update(method="PUT"),
+            "write method DELETE": lambda d: d["guard"]["writes"][0].update(method="DELETE"),
+            "write method PATCH": lambda d: d["guard"]["writes"][0].update(method="PATCH"),
+            "landing names orders": lambda d: d["portal"].update(landing_paths=["/orders"]),
+            "login path names wallet": lambda d: d["portal"].update(login_path="/wallet/login"),
+            "missing code marker": lambda d: d["selectors"].pop("otp_marker"),
+            "missing login error": lambda d: d["selectors"].pop("login_error"),
             "write names order": lambda d: d["guard"]["writes"][0].update(path="/api/orders"),
             "no login write": lambda d: d["guard"].update(writes=[]),
             "quiet purpose": lambda d: d["guard"].update(quiet_writes=[

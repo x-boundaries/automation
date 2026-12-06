@@ -1,9 +1,10 @@
 """StatementRun: one run of the downloader, in a fixed effect order.
 
 lock -> already-filed check -> login-stop check -> credentials -> login ->
-list -> download -> validate (all) -> stage -> record. Each run makes at most
-one login attempt; after a refused login, one-time code or bot check, no
-further login is tried on the same Singapore day.
+list -> download -> validate (all) -> guard check -> stage -> record. Each run
+makes at most one login attempt. After a refused login, one-time code or bot
+check, or any other result than LL_OK once the login was submitted, no further
+login is tried on the same Singapore day.
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ class StatementRun:
         self._headed = headed
         self._guard = config.build_guard()
         self._credentials = take_credentials(self._environ)
+        self._portal = None
 
     def execute(self, command: str, month: str | None = None) -> dict[str, object]:
         result: dict[str, object] = {"command": command}
@@ -67,7 +69,8 @@ class StatementRun:
                     code = error.code
                     if code == "LL_NOT_YET_AVAILABLE":
                         result["alert_due"] = alert_due(self._today)
-                store.record_attempt(self._today, command, result.get("month"), code)
+                submitted = bool(getattr(self._portal, "credentials_submitted", False))
+                store.record_attempt(self._today, command, result.get("month"), code, submitted)
         except CourierError as error:
             # Lock busy or state unusable: nothing else was touched.
             code = error.code
@@ -92,6 +95,7 @@ class StatementRun:
             raise CourierError("LL_CREDENTIALS_MISSING")
 
         with self._portal_factory(self._config, self._guard, self._credentials, self._headed) as portal:
+            self._portal = portal
             portal.login()
             months = portal.list_statements()
             if command == "list":
@@ -112,6 +116,9 @@ class StatementRun:
                     raise CourierError("LL_FILE_INVALID", kind) from exc
                 downloaded[kind] = (statement_filename(month, kind, self._config.label, extension), data)
 
+        # Last check before anything is filed: no refusal may have happened at all.
+        if self._guard.violations:
+            raise CourierError("LL_GUARD_BLOCKED", self._guard.violations[0].reason)
         files = []
         for kind in KINDS:
             if kind in downloaded:
