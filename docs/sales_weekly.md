@@ -71,12 +71,12 @@ Every channel email also has: the last 8 weeks (newest first, bar against the la
 | Prior week | From the same (today's) files, so late documents count in both weeks |
 | Restated | When last week's figure for that email differs by SGD 1.00 or more from what was sent last week (state file), one bullet says so (All channels: in the notes) |
 
-## Owner questions: what the build assumes (defaults)
+## Owner questions: decisions and defaults
 
-1. **Shopify scope:** all Shopify orders (the Shopify customer account at any stock location, including HQ-booked ones).
-2. **Other / wholesale:** a row in the All-channels email only.
-3. **Suspected double-counted refunds:** flagged (refund table rows and a bullet), never corrected; figures stay equal to AutoCount.
-4. **Shopify reconciliation:** an offline command run by hand during the two test weeks and then on request; nothing runs it on a schedule.
+1. **Shopify scope (owner decided, 7 Dec 2026):** all Shopify orders (the Shopify customer account at any stock location, including HQ-booked ones); most orders should be booked at the XB01 Shopify location.
+2. **Other / wholesale (owner decided, 7 Dec 2026):** a summary row in the All-channels email only, no email of its own.
+3. **Suspected double-counted refunds (default):** flagged (refund table rows and a bullet), never corrected; figures stay equal to AutoCount.
+4. **Shopify reconciliation (default):** an offline command run by hand during the two test weeks and then on request; nothing runs it on a schedule.
 
 ## Shopify reconciliation (offline, private)
 
