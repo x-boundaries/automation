@@ -1423,18 +1423,18 @@ class DeliveryTests(TempDirTestCase):
         self.assertEqual(((root / "a").read_bytes(), (root / "b").read_bytes()), (b"new a", b"new b"))
         self.assertEqual(hashes, [hashlib.sha256(b"new a").hexdigest(), hashlib.sha256(b"new b").hexdigest()])
 
-    def test_publish_set_drops_the_rest_when_a_move_fails(self):
+    def test_publish_set_drops_the_rest_when_a_target_write_fails(self):
         # The documented limit: a target a sync client still holds after the retries stops the set.
         root = Path(self.tmp) / "set"
         root.mkdir()
-        real = os.replace
+        real = hourly.overwrite_in_place
 
-        def held_b(src, dst):
-            if Path(dst).name == "b":
+        def held_b(path, data):
+            if Path(path).name == "b":
                 raise PermissionError("held")
-            real(src, dst)
+            real(path, data)
 
-        with mock.patch.object(hourly.os, "replace", side_effect=held_b), \
+        with mock.patch.object(hourly, "overwrite_in_place", side_effect=held_b), \
                 mock.patch.object(hourly.time, "sleep"):
             with self.assertRaises(PermissionError):
                 hourly.publish_verified_set([(root / "a", b"a"), (root / "b", b"b"), (root / "c", b"c")], "t1")
@@ -1471,6 +1471,147 @@ class DeliveryTests(TempDirTestCase):
         self.assertFalse((self.delivery / hourly.FEED_NAME).exists())
         self.assertFalse((self.delivery / hourly.DAILY_DIR).exists())
         self.assertFalse(self.run_dir(manifest, self.delivery).exists())
+
+
+@contextlib.contextmanager
+def renames_into(root):
+    """Record every os.replace / os.rename whose destination is inside root (pathlib's rename and
+    replace go through these too). Google Drive for desktop keeps each file a rename replaces as a
+    stray numbered copy in the My Drive root, so nothing may be renamed into a delivery folder."""
+    root = os.path.normcase(os.path.abspath(root))
+    seen = []
+    real_replace, real_rename = os.replace, os.rename
+
+    def spy(real):
+        def call(src, dst, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(dst)).startswith(root + os.sep):
+                seen.append(os.path.basename(os.fspath(dst)))
+            return real(src, dst, *args, **kwargs)
+        return call
+
+    with mock.patch.object(os, "replace", spy(real_replace)), mock.patch.object(os, "rename", spy(real_rename)):
+        yield seen
+
+
+def file_identities(root):
+    """{relative path: (device, file id)} for every file under root (the NTFS file ID on Windows)."""
+    root = Path(root)
+    out = {}
+    for path in root.rglob("*"):
+        if path.is_file():
+            st = os.stat(path)
+            out[path.relative_to(root).as_posix()] = (st.st_dev, st.st_ino)
+    return out
+
+
+class InPlacePublishTests(TempDirTestCase):
+    """Published files are written into the existing target, never renamed over it (#117, Dec 2026).
+
+    Before the fix, os.replace swapped a new file in on every run and Drive for desktop left the
+    replaced one as "name (n)" in the My Drive root: about 12 stray copies an hour on the VM.
+    """
+
+    settings = DeliveryTests.settings
+    status = DeliveryTests.status
+    changed_source = DeliveryTests.changed_source
+    assert_drive_pair_is = DeliveryTests.assert_drive_pair_is
+
+    def test_set_keeps_each_target_file_and_writes_the_new_bytes(self):
+        root = Path(self.tmp) / "set"
+        root.mkdir()
+        (root / "a.csv").write_bytes(b"old a, longer than the new one")
+        (root / "b.json").write_bytes(b"old b")
+        before = file_identities(root)
+        with renames_into(root) as renamed:
+            hashes = hourly.publish_verified_set([(root / "a.csv", b"new a"), (root / "b.json", b"new b, longer")], "t1")
+        self.assertEqual(renamed, [], "no rename into the folder")
+        self.assertEqual(file_identities(root), before, "same files, not replacements")
+        self.assertEqual(((root / "a.csv").read_bytes(), (root / "b.json").read_bytes()), (b"new a", b"new b, longer"))
+        self.assertEqual(hashes, [hashlib.sha256(b"new a").hexdigest(), hashlib.sha256(b"new b, longer").hexdigest()])
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["a.csv", "b.json"], "no temp file is left")
+
+    def test_first_write_creates_the_file_without_a_rename(self):
+        root = Path(self.tmp) / "empty"
+        with renames_into(self.tmp) as renamed:
+            sha = hourly.publish_verified(root / "new.json", b"{}\n", "t1")
+        self.assertEqual(renamed, [])
+        self.assertEqual((root / "new.json").read_bytes(), b"{}\n")
+        self.assertEqual(sha, hashlib.sha256(b"{}\n").hexdigest())
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["new.json"])
+
+    def test_target_that_does_not_reread_to_its_hash_fails_the_set(self):
+        root = Path(self.tmp) / "set"
+        root.mkdir()
+        for name in ("a", "b", "c"):
+            (root / name).write_bytes(b"old " + name.encode())
+        real = getattr(hourly, "overwrite_in_place", None)
+
+        def bad_b(path, data):
+            real(path, data + b"x" if Path(path).name == "b" else data)
+
+        with mock.patch.object(hourly, "overwrite_in_place", side_effect=bad_b, create=True):
+            with self.assertRaises(hourly.VerifyError):
+                hourly.publish_verified_set([(root / "a", b"new a"), (root / "b", b"new b"), (root / "c", b"new c")], "t1")
+        self.assertEqual((root / "a").read_bytes(), b"new a", "earlier targets stand")
+        self.assertEqual((root / "c").read_bytes(), b"old c", "the rest of the set is not written")
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["a", "b", "c"], "no temp file is left")
+
+    def test_runs_never_rename_into_the_drive_folder_and_keep_each_file(self):
+        with renames_into(self.delivery) as renamed:
+            first = run(self.settings())
+            self.assertEqual(self.status()["delivery_status"], "handed_to_drive_sync_folder")
+            before = file_identities(self.delivery)
+            second = run(self.settings(), self.changed_source())
+        self.assertEqual(self.status()["delivery_status"], "handed_to_drive_sync_folder")
+        self.assertEqual(renamed, [], "every Drive file is written in place, last_run_status.json included")
+        after = file_identities(self.delivery)
+        for name in (hourly.LATEST_CSV_NAME, hourly.LATEST_MANIFEST_NAME, hourly.FEED_NAME,
+                     hourly.ITEM_INDEX_NAME, hourly.LAST_RUN_STATUS_NAME):
+            self.assertEqual(after[name], before[name], name)
+        self.assert_drive_pair_is(second["run_id"])
+        self.assertEqual(self.status()["run_id"], second["run_id"])
+
+    def test_drive_manifest_is_written_after_the_files_it_names(self):
+        writes = []
+        real_overwrite = getattr(hourly, "overwrite_in_place", None)
+        real_replace = os.replace
+
+        def record(path):
+            if Path(path).parent == self.delivery:
+                writes.append(Path(path).name)
+
+        def overwrite(path, data):
+            record(path)
+            real_overwrite(path, data)
+
+        def replace(src, dst):  # the old write method, so this test fails on it for the right reason
+            record(dst)
+            real_replace(src, dst)
+
+        with mock.patch.object(hourly, "overwrite_in_place", side_effect=overwrite, create=True), \
+                mock.patch.object(os, "replace", side_effect=replace):
+            run(self.settings())
+        latest_set = [n for n in writes if n != hourly.LAST_RUN_STATUS_NAME]
+        self.assertEqual(sorted(latest_set), sorted([hourly.LATEST_CSV_NAME, hourly.FEED_NAME,
+                                                     hourly.ITEM_INDEX_NAME, hourly.LATEST_MANIFEST_NAME]))
+        self.assertEqual(latest_set[-1], hourly.LATEST_MANIFEST_NAME)
+
+    def test_drive_target_that_does_not_reread_fails_delivery_and_keeps_the_old_manifest(self):
+        first = run(self.settings())
+        real = getattr(hourly, "overwrite_in_place", None)
+        delivery = self.delivery
+
+        def bad_csv(path, data):
+            hit = Path(path).name == hourly.LATEST_CSV_NAME and Path(path).parent == delivery
+            real(path, data[:-1] if hit else data)
+
+        with mock.patch.object(hourly, "overwrite_in_place", side_effect=bad_csv, create=True):
+            second = run(self.settings(), self.changed_source())
+        self.assertEqual(second["status"], "success", "the hourly archive itself is good")
+        self.assertEqual(self.status()["delivery_status"], "verify_failed")
+        latest = json.loads((self.delivery / hourly.LATEST_MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(latest["run_id"], first["run_id"], "the manifest, written last, still names the old run")
+        self.assertEqual([p.name for p in self.delivery.rglob("*.tmp")], [], "no temp file is left")
 
 
 class StaleCheckTests(TempDirTestCase):

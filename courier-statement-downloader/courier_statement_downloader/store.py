@@ -27,6 +27,10 @@ REVIEW_FOLDER = "_review"
 # same holds for ANY result other than LL_OK once the login was submitted: an
 # unclear outcome may have sent a one-time code, so it is never retried at once.
 LOGIN_STOP_CODES = ("LL_LOGIN_FAILED", "LL_OTP_REQUIRED", "LL_CAPTCHA")
+# Written, and synced to disk, just before the bot clicks submit; replaced by
+# the run's real result when the run ends. A run that is killed or crashes
+# leaves this code behind, so the day's login stays used.
+LOGIN_PENDING_CODE = "LL_RUN_INTERRUPTED"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS filed (
@@ -136,6 +140,9 @@ class StatementStore:
         except sqlite3.Error as exc:
             raise CourierError("LL_STATE_ERROR", "database") from exc
         try:
+            # Every commit is flushed to disk before it returns (the login
+            # record must survive a kill or power cut straight after it).
+            connection.execute("PRAGMA synchronous = FULL")
             connection.executescript(_SCHEMA)
             with connection:
                 yield connection
@@ -172,13 +179,27 @@ class StatementStore:
 
     # --- writes ----------------------------------------------------------
 
-    def record_attempt(self, day: date, command: str, month: str | None, code: str,
-                       login_submitted: bool = False) -> None:
+    def record_attempt(self, day: date, command: str, month: str | None, code: str) -> None:
+        """The result of a run that never submitted the login."""
         with self._connect() as db:
             db.execute(
-                "INSERT INTO attempts (day, command, month, code, login_submitted, at) VALUES (?, ?, ?, ?, ?, ?)",
-                (day.isoformat(), command, month, code, 1 if login_submitted else 0, _now()),
+                "INSERT INTO attempts (day, command, month, code, login_submitted, at) VALUES (?, ?, ?, ?, 0, ?)",
+                (day.isoformat(), command, month, code, _now()),
             )
+
+    def begin_login(self, day: date, command: str, month: str | None) -> int:
+        """Record, on disk, that the login is about to be submitted. Returns the
+        row to finish; until it is finished the day's login counts as used."""
+        with self._connect() as db:
+            cursor = db.execute(
+                "INSERT INTO attempts (day, command, month, code, login_submitted, at) VALUES (?, ?, ?, ?, 1, ?)",
+                (day.isoformat(), command, month, LOGIN_PENDING_CODE, _now()),
+            )
+            return int(cursor.lastrowid)
+
+    def finish_login(self, attempt_id: int, code: str) -> None:
+        with self._connect() as db:
+            db.execute("UPDATE attempts SET code = ?, at = ? WHERE id = ?", (code, _now(), attempt_id))
 
     def stage(self, month: str, kind: str, filename: str, data: bytes) -> str:
         """File one statement. Returns 'filed' or 'already_filed'; never replaces."""

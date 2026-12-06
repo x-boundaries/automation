@@ -31,7 +31,6 @@ Claude's first look per job (these were the email's old `Next:` texts):
 
 | Job id | First look |
 | --- | --- |
-| `member_sync_summary` | Task `XB-MemberSync-DailySummary` on the VM ([member_sync_phase1.md](autocount2-automation/member_sync_phase1.md), "Daily summary email"). |
 | `member_tags` | The member sync daily summary. |
 | `ac2_stock_export` | The AC2 VM is on and signed in, then Task Scheduler "XB AC2 Hourly Stock Balance" ([stock_balance_hourly_runbook.md](autocount2-automation/stock_balance_hourly_runbook.md), "Failure classes"). |
 | `stock_alert_route` | The stock alert workflow in n8n and its webhook secret on the VM ([stock_balance_hourly_runbook.md](autocount2-automation/stock_balance_hourly_runbook.md), "Error alerts"). |
@@ -54,7 +53,7 @@ Claude's first look per job (these were the email's old `Next:` texts):
    - the Drive mirror's `last_run_status.json` in its log folder;
    - its own records of the last 14 days.
 2. It judges each job (section "Rules"), writes `health_<date>.json` (codes, counts and dates only) into `record_dir`, and POSTs one `xb.daily_health.v1` event to `http://127.0.0.1:5678/webhook/<private path>` with the Header Auth secret from Windows Credential Manager. One POST, 10 s timeout, no retry, no proxy, no redirect. It always exits 0; only broken settings exit 2.
-3. **n8n, `XB Daily Health`.** Header Auth on the webhook; a request carrying Cloudflare or proxy headers gets 404; the Code node checks the closed schema (anything else: 400 with a `HEALTH_*` code) and answers 200 `accepted`. Then it reads, with the n8n API credential, the workflow list and the error runs of the last 24 h; reads today's `MEMBER-SYNC` `daily_summary` row and the `send_failed` rows of every system from the last 24 h in `xb_alert_email_log`; reads the run monitor's failure rows in `energygrid_monitor_error_log`; reads the `KIT-RETAG` and `XT-CODES` `ERROR` rows from the last 24 h in `xb_alert_email_log`; reads recent `xb_health_runs` rows; judges the n8n-side jobs; writes every line from fixed English templates; calls `XB Ops Alert Email` when the result is not OK, on a Monday, or when yesterday's health email could not be sent; and writes one `xb_health_runs` row.
+3. **n8n, `XB Daily Health`.** Header Auth on the webhook; a request carrying Cloudflare or proxy headers gets 404; the Code node checks the closed schema (anything else: 400 with a `HEALTH_*` code) and answers 200 `accepted`. Then it reads, with the n8n API credential, the workflow list and the error runs of the last 24 h; reads the `send_failed` rows of every system from the last 24 h in `xb_alert_email_log`; reads the run monitor's failure rows in `energygrid_monitor_error_log`; reads the `KIT-RETAG` and `XT-CODES` `ERROR` rows from the last 24 h in `xb_alert_email_log`; reads recent `xb_health_runs` rows; judges the n8n-side jobs; writes every line from fixed English templates; calls `XB Ops Alert Email` when the result is not OK, on a Monday, or when yesterday's health email could not be sent; and writes one `xb_health_runs` row.
 4. **Email not sent** (`send_failed` when Gmail is down or the credential expired; also `rejected`, `error`, `call_failed` or an unknown answer from the sender): the `xb_health_runs` row records the outcome and the sender's code (for example `gmail_error` or `OPS_ALERT_SHORT`). Nothing else happens at 07:30.
 5. **08:15, n8n dead-man and retry.**
    - No `check` row for today in `xb_health_runs`: n8n mails `[XB health] FAIL 1 jobs <date>`: "the health checker did not report today".
@@ -70,7 +69,6 @@ Python never sends email itself: that would copy a credential out of n8n.
 
 | Job id | Line label | Judged by | Starts as |
 | --- | --- | --- | --- |
-| `member_sync_summary` | Member sync daily summary | n8n: today's `daily_summary` row in `xb_alert_email_log` (`sent`, or `clean_not_sent` for a CLEAN morning that was not emailed, #288 slice 3 errors only) | `not_installed` |
 | `member_tags` | Member tags | the #288 summary (its own email); OK when `on` | `not_installed` |
 | `ac2_stock_export` | AC2 hourly stock export | checker: stock status pair on Drive | `on` |
 | `stock_alert_route` | Stock alert route | checker: `alert_status` in the stock status file | `on` |
@@ -85,7 +83,7 @@ Python never sends email itself: that would copy a credential out of n8n.
 | `checker` | Health checker | checker: yesterday's POST; n8n dead-man | `on` |
 | `drive_folder` | Drive folder | checker: the Drive report folder is reachable | `on` |
 
-The member jobs (sync, member core, tags) stay judged by the #288 member-sync daily summary. The health check only confirms that the summary went out.
+The member jobs (sync, member core, tags) are judged by the #288 member-sync daily summary on the VM, not here. The health check does not watch the summary itself: the owner took it out on 6 Dec 2026 (it had FAILed every morning since the VM's summary post stopped after 1 Dec). See "Member-sync summary taken out" below.
 
 **Go-live line.** Every go-live checklist gets one more line: "set `expected: on` for `<job id>` in the daily health settings". When a new server task is registered in `\XB\`, either give it a job or add its name to `known_tasks`; otherwise it shows as WARN `unknown_task`.
 
@@ -105,7 +103,6 @@ The check runs at 07:30 SGT; ages are measured at check time. Thresholds are in 
 | Server task list | a task in `\XB\` that is neither a job's task nor in `known_tasks` (`unknown_task`, with a count) | none |
 | Health checker | yesterday's own record says its POST failed (`previous_send_failed`) | the 08:15 dead-man found no report today (`checker_missing`) |
 | Drive folder | none | the Drive report folder is not reachable on the server PC (`folder_missing`) |
-| Member sync daily summary | `xb_alert_email_log` could not be read (`log_read_failed`) | no `sent` or `clean_not_sent` `daily_summary` row for today (`summary_missing`: the summary did not report, or its row could not be written); only `send_failed` rows today (`summary_send_failed`; a `sent` or `clean_not_sent` row the same day wins: a later POST got through) |
 | n8n workflows, SIMBA intake | failed runs in the last 24 h (`error_runs`, with a count): saved error runs for workflows that keep them (SIMBA), and for the EnergyGrid run monitor, which keeps none, every row of `energygrid_monitor_error_log` (at most 250 are read, so `250` means 250 or more); that table could not be read (`error_log_read_failed`); the n8n API could not be read (`n8n_api_failed`); a workflow ID still a placeholder (`not_configured`; not for the kit re-tagger or the XT trip codes before their live steps) | an expected workflow inactive (`workflow_inactive`) or not found (`workflow_missing`), including `EnergyGrid - Monitor Error Log` and, once bound, the kit re-tagger and the XT trip codes; the run monitor no longer linked to its error log (`error_log_unlinked`: its `errorWorkflow` is not the error log or `saveDataErrorExecution` is not `none`; checked only once the error log's `WATCH` ID is set) |
 | n8n workflows only | `send_failed` rows of any system in `xb_alert_email_log` in the 24 h before the check (`alert_email_failed`, with a count): a real-time alert (stock, AR/AP, EnergyGrid) or a health email that could not be sent shows the next morning; `KIT-RETAG` `ERROR` rows in the same window (`kit_retag_errors`, with a count; each kit re-tagger error path sends exactly one); `XT-CODES` `ERROR` rows in the same window (`xt_code_errors`, with a count; each XT trip discount codes run with a problem sends exactly one); the log could not be read (`alert_log_read_failed`) | none |
 
@@ -128,7 +125,7 @@ A planned stop that lasts past 07:30 goes into `pauses` in the settings file:
 - `until` is SGT, `YYYY-MM-DDTHH:MM`, at most 7 days after the check (a longer one makes the settings invalid). `reason_code` is one of `sitting`, `maintenance`, `vm_work`, `owner_request`.
 - While a pause runs, the job is listed once as "Paused: <job> until <date> <time> (<reason>)". No WARN or FAIL.
 - When a pause has run out (within the last 7 days) and the job is still not OK: FAIL `pause_expired`, with the job's own reasons after it.
-- An n8n-judged job (member sync summary, n8n workflows, SIMBA intake) can be paused the same way; after the pause it is judged normally (no `pause_expired`).
+- An n8n-judged job (member tags, n8n workflows, SIMBA intake) can be paused the same way; after the pause it is judged normally (no `pause_expired`).
 - **Who adds a pause:** the Controller (Work Claude on the server PC). It adds one whenever it hands the owner a VM or server sitting prompt that disables a task past 07:30, and adds the matching removal to that prompt's rollback.
 - Short pauses need nothing: the check runs once, at 07:30, so an evening sitting that re-enables its task before morning never alarms.
 
@@ -138,13 +135,13 @@ A planned stop that lasts past 07:30 goes into `pauses` in the settings file:
 2. **Dead-man, 08:15.** No `check` row for today in `xb_health_runs`: `[XB health] FAIL 1 jobs <date>`. It covers a dead checker task, a sleeping PC or a broken webhook while n8n is up.
 3. **Gmail or the sender down for a short while:** the 08:15 retry, then the next-morning line ("How it works", items 5 and 6). A failed real-time alert shows the next morning as `alert_email_failed`.
 4. **Blind spot (email only, accepted):** every email leaves through one n8n workflow (`XB Ops Alert Email`), one Gmail credential, n8n and the server PC. If any of these **stays** broken (OAuth consent revoked, token expired, the sender broken, a Google outage longer than a day, n8n down, the PC off), **nothing arrives at all**: no health email, no stock, AR/AP, EnergyGrid or member alert, and no retry. The only signal is the **missing Monday `[XB health]` email**: up to 7 days (about 8 if the failure starts just after a Monday email). The owner kept the Monday-only heartbeat (#288 Q3 = (i), 20 Nov 2026; first set 18 Nov 2026, #325 Q4): the OK email is not sent daily. Before #288, Telegram covered the Gmail-only case; that cover is gone by the owner's choice.
-5. **VM down:** the stock and AR/AP exports go stale and the member-sync summary is missing: FAIL lines plus the "AC2 VM or Google Drive sync looks down" line, all sent from the server.
+5. **VM down:** the stock and AR/AP exports go stale: FAIL lines plus the "AC2 VM or Google Drive sync looks down" line, all sent from the server.
 
 ## Event (checker to n8n)
 
 `xb.daily_health.v1`, closed. Keys exactly `schema`, `date` (SGT), `checked_at` (`YYYY-MM-DDTHH:MM+08:00`, at most 60 min from n8n's clock), `jobs`, `notes`.
 
-- `jobs`: all 14 jobs, in the order of the Jobs table, each with exactly `job`, `state` (`on`, `off`, `not_installed`, `paused`), `verdict` (`OK`, `WARN`, `FAIL`; `N8N` for an n8n-judged job that is `on`; `NA` when not `on`), `reasons` (0-6 closed codes of that job; the verdict must equal their worst level), `since` (a date for WARN and FAIL, else `null`), `until` and `pause_reason` (paused jobs only), `age_min`, `exit`, `count` (whole numbers or `null`).
+- `jobs`: all 13 jobs, in the order of the Jobs table, each with exactly `job`, `state` (`on`, `off`, `not_installed`, `paused`), `verdict` (`OK`, `WARN`, `FAIL`; `N8N` for an n8n-judged job that is `on`; `NA` when not `on`), `reasons` (0-6 closed codes of that job; the verdict must equal their worst level), `since` (a date for WARN and FAIL, else `null`), `until` and `pause_reason` (paused jobs only), `age_min`, `exit`, `count` (whole numbers or `null`).
 - `notes`: `[]` or `["vm_or_drive_down"]`.
 
 No task name, path, host name, message, address or business value is in the event. n8n refuses any other key or value.
@@ -162,7 +159,7 @@ No task name, path, host name, message, address or business value is in the even
 | `task_path` | `\XB\`. |
 | `tasks` | The Task Scheduler names of `energygrid_daily_bills`, `energygrid_retention`, `drive_mirror` and `checker`. |
 | `known_tasks` | Other task names in `\XB\` that are known and not watched (not `unknown_task`). |
-| `expected` | `on`, `off` or `not_installed` for each of the 14 jobs. |
+| `expected` | `on`, `off` or `not_installed` for each of the 13 jobs. A key for any other job (for example the removed `member_sync_summary`) makes the settings invalid (`settings_expected_keys`, exit 2). |
 | `thresholds` | Optional overrides, minutes (see the example for names and defaults). |
 | `pauses` | Planned pauses (above). |
 | `send` | `enabled`; `webhook_url` (`http://127.0.0.1:<port>/webhook/<path>` only: the request carries the secret, so it never leaves the PC); `auth_header_name` (the Header Auth credential's header name); `secret_credential_target` (the Windows Credential Manager generic credential that holds the secret); `timeout_seconds` (5-10). |
@@ -285,6 +282,16 @@ Not covered here: a failed Gmail poll (for example a Gmail credential that stopp
 
 - `WATCH` entry `{ id: 'REPLACE_WITH_TC_NOTICE_WORKFLOW_ID', label: 'Town Council notices', errors: true, bind_later: true }`. While the ID is still its placeholder the entry is skipped, like `''`. The owner binds it after activation ([town_council_notice_intake.md](town_council_notice_intake.md), step A-L5); from then on an inactive or missing intake is a FAIL, and its failed runs of the 24 h before the check are counted in the `n8n workflows: N failed run(s) in the last 24 h` WARN.
 - First look when the owner forwards it: open the intake's failed executions in n8n and read the red node ([town_council_notice_intake.md](town_council_notice_intake.md), "Recovery").
+
+### Member-sync summary taken out (owner, 6 Dec 2026)
+
+The owner asked for the member-sync daily summary to come out of the health check: it had FAILed `summary_missing` every morning since 2 Dec, after the VM's 06:40 summary post stopped. The job `member_sync_summary` is gone from the checker, the settings, `Validate Health Event`, `Judge And Build Email` (its `WATCH` entry, labels, reason codes and sentences) and `Decide Dead-Man`, and the `Read Alert Log` node (it read only the `MEMBER-SYNC` `daily_summary` rows) is removed. The other 13 jobs are unchanged. The member sync itself, the VM summary task and the `Member Sync - Daily Summary` workflow are not changed by this export; switching those off is a separate owner decision.
+
+The event changes again (**13** jobs), so the checker, its settings and the n8n workflow change **in one sitting**, between 08:15 and the next 07:30 (the same reason as H1: `HEALTH_JOBS` 400 or `settings_expected_keys` exit 2 otherwise, and the 08:15 dead-man mails a FAIL). A `xb_health_runs` row written before the change may still name `member_sync_summary`; the 08:15 retry drops that unknown id.
+
+| # | Step | OK words | Rollback |
+| --- | --- | --- | --- |
+| HM1 | Back up the live `XB Daily Health` and diff it node by node against the pre-PR export: drift beyond the known private values stops the step. Update it in place from the merged export through the local API, keeping every private value (webhook path, table IDs, sender workflow ID, the other `WATCH` IDs); the member sync summary `WATCH` entry and `Read Alert Log` go. Publish and read back. In the same sitting: bring the clone the task runs from to the merged main, remove the `member_sync_summary` key from `expected` in `config\daily_health.local.json` (backup first), then `check-settings` and `run --no-send`. | "HEALTH DROP MEMBER SUMMARY" | Re-apply the backup and return the clone and the settings to the previous version, together. |
 
 ## Privacy
 
