@@ -258,9 +258,11 @@ class WorkflowShapeTests(unittest.TestCase):
             "ref": "={{ 'week:' + $('Validate Summary Event').first().json.week }}",
             "short": "={{ $('Validate Summary Event').first().json.week }}",
             "lines": "={{ $('Validate Summary Event').first().json.lines }}",
+            "report": "={{ $('Validate Summary Event').first().json.report }}",
         })
         self.assertEqual([(f["id"], f["type"]) for f in params["workflowInputs"]["schema"]],
-                         [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array")])
+                         [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"),
+                          ("report", "object")])
         self.assertIs(params["workflowInputs"]["convertFieldsToString"], False, "lines must stay an array")
         self.assertIs(params["options"]["waitForSubWorkflow"], True)
         for key in ("retryOnFail", "maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
@@ -303,16 +305,31 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         (result,) = self.run_cases([body])
         self.assertTrue(result["ok"], result)
         (item,) = result["out"]
-        self.assertEqual(item["json"], {"valid": True, "week": "2026-11-23", "lines": body["lines"]})
+        self.assertEqual(body["schema"], "xb.ac2.arap_weekly_summary.v2")
+        self.assertEqual(item["json"], {"valid": True, "week": "2026-11-23", "lines": body["lines"],
+                                        "report": body["report"]})
         self.assertEqual(result["call"], {"kind": "AR_OVERDUE_WEEKLY", "ref": "week:2026-11-23",
-                                          "short": "2026-11-23", "lines": body["lines"]})
+                                          "short": "2026-11-23", "lines": body["lines"], "report": body["report"]})
         (sub,) = result["sub"]
         notice = sub["json"]
         self.assertIs(notice["valid"], True, notice)
+        self.assertEqual(notice["report"], body["report"], "the sender gets the report unchanged")
         self.assertEqual((notice["system"], notice["key"], notice["to"], notice["cc"]),
                          ("ACCOUNTS-TEST", "AR_OVERDUE_WEEKLY:week:2026-11-23", "ops@example.com", ""))
         self.assertEqual(notice["mail"]["subject"], "[XB accounts TEST] Overdue customers 2026-11-23")
         self.assertNotIn("FAKE-SECRET", json.dumps(result))
+
+    def test_a_v1_event_from_the_older_exporter_is_still_one_lines_notice(self):
+        # The VM runs the older exporter until its pinned clone moves on: the webhook is updated first.
+        good = exporter_event()
+        v1 = {**{k: v for k, v in good.items() if k != "report"}, "schema": "xb.ac2.arap_weekly_summary.v1"}
+        (result,) = self.run_cases([v1])
+        self.assertEqual(result["out"][0]["json"], {"valid": True, "week": "2026-11-23", "lines": good["lines"],
+                                                    "report": None})
+        self.assertIsNone(result["call"]["report"])
+        notice = result["sub"][0]["json"]
+        self.assertIs(notice["valid"], True, notice)
+        self.assertIsNone(notice["report"])
 
     def test_each_accounts_notice_answer_gets_its_http_answer(self):
         self.assertEqual(route_outcomes(WORKFLOW), [code for _, code in OUTCOME_ROUTES])
@@ -327,11 +344,20 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assertIs(result["out"][0]["json"]["valid"], True, result)
         self.assertIs(result["sub"][0]["json"]["valid"], True, result)
         self.assertLessEqual(len(result["call"]["lines"]), tracking.MAX_LINES)
+        self.assertEqual(result["sub"][0]["json"]["report"], result["call"]["report"])
 
     def test_every_departure_from_the_contract_is_rejected(self):
         good = exporter_event()
         cases = [
             ({**good, "amount": 1200}, "ARAP_SUMMARY_KEYS"),
+            ({k: v for k, v in good.items() if k != "report"}, "ARAP_SUMMARY_KEYS"),  # v2 needs the report
+            ({**good, "schema": "xb.ac2.arap_weekly_summary.v1"}, "ARAP_SUMMARY_KEYS"),  # v1 has none
+            ({**good, "report": None}, "ARAP_SUMMARY_REPORT"),
+            ({**good, "report": {**good["report"], "to": "spy@example.com"}}, "ARAP_SUMMARY_REPORT"),
+            ({**good, "report": {**good["report"], "headline": "<b>Café</b>"}}, "ARAP_SUMMARY_REPORT"),
+            ({**good, "report": {**good["report"], "kpis": [{"label": "a", "value": "b", "tone": "red"}]}},
+             "ARAP_SUMMARY_REPORT"),
+            ({**good, "report": {**good["report"], "notes": ["Example HEALTH Club"]}}, "ARAP_SUMMARY_OTHER_SYSTEM"),
             ({k: v for k, v in good.items() if k != "run_id"}, "ARAP_SUMMARY_KEYS"),
             ({**good, "schema": "xb.ac2.arap_alert.v1"}, "ARAP_SUMMARY_SCHEMA"),
             ({**good, "event": "ac2_arap_alert"}, "ARAP_SUMMARY_EVENT"),
