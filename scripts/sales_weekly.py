@@ -1713,7 +1713,14 @@ def reconcile(lines, orders, week_end, adjustment_codes, script=None):
             else:
                 add(order, "invoice", "U", diff, "invoice differs from the Shopify order")
         elif order in sh_week and order in r6:
-            add(order, "invoice", "R6", diff, "cancelled in Shopify before invoicing")
+            # Only the part Shopify refunded (in any week) pairs off with its refund as R6. A part Shopify
+            # kept (for example a cancellation fee) never reached AutoCount, so it is unexplained.
+            refunded = sum((_ex(amount, sh_week[order]["tax"]) for _, amount in sh_week[order]["refunds"]), ZERO)
+            if abs(diff + refunded) <= TOL:
+                add(order, "invoice", "R6", diff, "cancelled in Shopify before invoicing")
+            else:
+                add(order, "invoice", "R6", -refunded, "cancelled in Shopify before invoicing (refunded part)")
+                add(order, "invoice", "U", diff + refunded, "kept by Shopify after cancelling, never in AutoCount")
         elif order in sh_week:
             note = "invoiced in another week" if order in invoiced_any else "no AutoCount invoice yet"
             add(order, "invoice", "U", diff, note)
