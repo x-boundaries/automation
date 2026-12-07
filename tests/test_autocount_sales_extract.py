@@ -600,12 +600,31 @@ class EndToEndTests(unittest.TestCase):
         self.assertFalse((self.tmp / "not-mounted").exists())
         self.assertEqual(ext.main_exit_code(result), ext.EXIT_FAILED)
 
+    def test_reruns_write_drive_files_in_place_never_renamed_over(self):
+        # Drive for desktop keeps a renamed-over file as a stray "name (n)" copy in the My Drive
+        # root (#117, Dec 2026), so each Drive file must stay the same file (same file ID).
+        run(self.settings, FakeSource())
+        finance = self.tmp / "finance"
+        names = ["latest_manifest.json", "last_run_status.json"]
+        before = {n: ((finance / n).stat().st_ino, (finance / n).read_bytes()) for n in names}
+        result = run(self.settings, FakeSource())
+        self.assertEqual(result["delivery"], {"finance": ext.DELIVERY_HANDED, "sales": ext.DELIVERY_HANDED})
+        for name in names:
+            self.assertEqual((finance / name).stat().st_ino, before[name][0], name)
+            self.assertNotEqual((finance / name).read_bytes(), before[name][1], name + " was rewritten")
+        self.assertEqual((finance / "latest_manifest.json").read_bytes(),
+                         (self.archive / "latest_manifest.json").read_bytes())
+        for folder in (finance, self.tmp / "sales"):
+            self.assertFalse([p.name for p in folder.rglob("*.tmp")])
+
     def test_failed_archive_write_delivers_nothing(self):
         before = self.snapshot()
         original = stock.publish_verified_set
         calls = []
 
         def broken(entries, tag):
+            if [Path(path).name for path, _ in entries] == [ext.LAST_RUN_STATUS_NAME]:
+                return original(entries, tag)  # the status file goes through the same publish path
             calls.append(entries)
             raise OSError("disk full")
         stock.publish_verified_set = broken
