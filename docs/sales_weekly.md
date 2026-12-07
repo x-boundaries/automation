@@ -2,7 +2,7 @@
 
 Five weekly sales emails, built every Monday from the nightly AC2 sales files: **All channels**, **Shopify**, **MG POS**, **JBM POS** and **Marketplace** (Shopee and Lazada). Each is a tier 2 staff report for the shared accounts notice sender. Until the owner switches a channel on, every email goes to the operations inbox only.
 
-Status: slice SW1 (this page's script, installer and reconciliation) is merged and its task registered (disabled, install step W1). SW2 (the n8n send workflow **Sales Weekly - Send Report** and the five sales kinds in the accounts notice sender) is **built, not imported**. SW3 (the daily health check watching the task) comes next.
+Status: slice SW1 (this page's script, installer and reconciliation) is merged and its task registered (disabled, install step W1). SW2 (the n8n send workflow **Sales Weekly - Send Report** and the five sales kinds in the accounts notice sender) is **live in test mode**: both workflows were imported and published at step W2, and the first send by hand went to the operations inbox at step W3. The task itself is still disabled. SW3 (the daily health check watching the task) comes next.
 
 ## What it does
 
@@ -135,6 +135,8 @@ Copy `config/sales_weekly.example.json` to a file **outside the clone** and fill
 | `recon ...` | The reconciliation above |
 
 Exit 0: sent, already sent, or held. Exit 1: a POST failed or a report failed the renderer check (the next run retries). Exit 2: settings invalid. Exit 3: internal error (one closed code, no detail in the task log).
+
+The state and record files are written to a temporary file, then moved into place. On Windows a sync client, the virus scanner or the search indexer can hold the target file for a moment; the move is then retried, 5 tries in all over about 1.5 seconds. A lock that does not clear in that time still ends the run with exit 3, and the next run carries on from the state file (a report already accepted is not sent again).
 
 ## Install (each step needs its own owner OK)
 

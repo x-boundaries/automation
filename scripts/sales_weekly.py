@@ -50,6 +50,7 @@ from collections import defaultdict, namedtuple
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
+from time import sleep as _sleep
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SGT = timezone(timedelta(hours=8))
@@ -1360,6 +1361,23 @@ def read_credential_secret(target):
     return secret
 
 
+# On Windows another process (a sync client, the virus scanner, the search indexer) can hold a file
+# for a moment, and os.replace onto it then fails with PermissionError. Retry a few times, 1.5 s in all.
+REPLACE_TRIES = 5
+REPLACE_WAIT_SECONDS = (0.1, 0.2, 0.4, 0.8)
+
+
+def _replace_retrying(temp, path):
+    """os.replace, retried only on PermissionError; the last failure (or any other error) raises."""
+    for wait in REPLACE_WAIT_SECONDS[:REPLACE_TRIES - 1]:
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            _sleep(wait)
+    os.replace(temp, path)
+
+
 def _write_json_atomic(path, value):
     folder = path.parent
     folder.mkdir(parents=True, exist_ok=True)
@@ -1368,7 +1386,7 @@ def _write_json_atomic(path, value):
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             json.dump(value, stream, indent=1, sort_keys=True)
             stream.write("\n")
-        os.replace(temp, str(path))
+        _replace_retrying(temp, str(path))
     except BaseException:
         try:
             os.unlink(temp)
