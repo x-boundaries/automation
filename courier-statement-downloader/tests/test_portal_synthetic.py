@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 
 from courier_statement_downloader.config import parse_config
@@ -318,11 +319,55 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(portal.count("POST", "/api/statements/export"), 1)
         self.assertEqual(self.staged(), {})
 
+    def test_export_step_closes_when_its_download_ends(self) -> None:
+        # A download with no export leaves its step unused; an export sent
+        # after that download must still be refused.
+        scenario = Scenario(username=self.username, password=self.password)
+        with SyntheticPortal(scenario) as portal:
+            config = parse_config(portal_config(portal, self.root,
+                                                guard={"writes": [*self.login_write(), EXPORT_WRITE]}))
+            guard = config.build_guard()
+            with PlaywrightPortal(config, guard, Credentials(self.username, self.password)) as browser:
+                browser.login()
+                browser.list_statements()
+                browser.download("2026-11", "summary")
+                browser._page.evaluate("() => fetch('/api/statements/export', {method: 'POST', body: '{}'})"
+                                       ".then(() => 1, () => 0)")
+            self.assertEqual(portal.count("POST", "/api/statements/export"), 0)
+            self.assertEqual([d.reason for d in guard.violations], ["write_step_closed"])
+
     @staticmethod
     def login_write() -> list[dict]:
         return [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session"}]
 
     # --- a run killed between submit and result ------------------------
+
+    def test_login_record_is_written_before_the_submit_click(self) -> None:
+        # The click itself is the moment the login can leave the PC, so the
+        # record must come first. A spy on the real submit button logs the click.
+        order: list[str] = []
+        real_single = PlaywrightPortal._single
+
+        def spying_single(portal_self, root, key):
+            element = real_single(portal_self, root, key)
+            if key != "submit":
+                return element
+
+            class ClickSpy:
+                def click(self, *args, **kwargs):
+                    order.append("click")
+                    return element.click(*args, **kwargs)
+
+            return ClickSpy()
+
+        scenario = Scenario(username=self.username, password=self.password)
+        with SyntheticPortal(scenario) as portal, mock.patch.object(PlaywrightPortal, "_single", spying_single):
+            config = parse_config(portal_config(portal, self.root))
+            with PlaywrightPortal(config, config.build_guard(), Credentials(self.username, self.password)) as browser:
+                browser.before_submit = lambda: order.append("record")
+                browser.login()
+        self.assertEqual(order, ["record", "click"])
+        self.assertEqual(portal.count("POST", "/api/session"), 1)
 
     def test_run_killed_after_submit_still_uses_up_the_days_login(self) -> None:
         scenario = Scenario(hang_login=True, username=self.username, password=self.password)
