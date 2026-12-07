@@ -467,6 +467,13 @@ class SalesWeeklySendCodeTests(tsw.Base):
                 self.assertEqual(r["out"][0]["json"]["valid"], ok, r["out"])
                 if not ok:
                     self.assertEqual(r["out"][0]["json"]["reason"], "SALES_STALE")
+        # The day is Singapore's (G2 round 1 L4): Monday 00:30 SGT is still Sunday 16:30 UTC, and the week to
+        # that Sunday is already 1 day old; Sunday 23:30 SGT is not.
+        for utc, ok in (("2026-12-06T16:30:00Z", True), ("2026-12-06T15:30:00Z", False)):
+            now = int(datetime.fromisoformat(utc.replace("Z", "+00:00")).timestamp() * 1000)
+            (r,) = self.check(good, now_ms=now)
+            with self.subTest(utc=utc):
+                self.assertEqual(r["out"][0]["json"]["valid"], ok, r["out"])
 
     # ---- the answer the task reads ---- #
     def test_each_sender_answer_gets_its_http_answer_and_log_decision(self):

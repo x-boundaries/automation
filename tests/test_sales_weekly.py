@@ -1190,6 +1190,17 @@ class ReconTests(unittest.TestCase):
         self.assertFalse(r["unexplained_ok"])
         self.assertEqual(r["verdict"], "FLAG")
 
+    def test_cancelled_order_refunded_in_full_in_pieces_that_round_differently_stays_r6(self):
+        # G2 round 1 L4: three refunds that add up to the whole order, but whose ex-GST cents round to
+        # 199.99, not 200.00. Within the cent tolerance it is still the whole order: all R6, no U, PASS.
+        orders = [self.order("#9024", "2026-11-25", "218.00", tax="18.00", cancelled=True,
+                             refunds=[("2026-11-25", "0.55"), ("2026-11-26", "0.55"), ("2026-11-27", "216.90")])]
+        r = self.run_recon([], orders)
+        self.assertEqual({(c["part"], c["bucket"], c["amount"]) for c in r["components"]},
+                         {("invoice", "R6", Decimal("-200.00")), ("refund", "R6", Decimal("199.99"))})
+        self.assertEqual(r["unexplained"], Decimal("0"))
+        self.assertEqual(r["verdict"], "PASS")
+
     def test_cancelled_before_invoicing_with_a_partial_refund_in_a_later_week(self):
         # N1 across weeks: the order's week already counts the whole kept part, whatever week the refund lands.
         orders = [self.order("#9023", "2026-11-26", "218.00", tax="18.00", refunds=[("2026-12-02", "163.50")],
