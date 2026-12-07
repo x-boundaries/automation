@@ -44,6 +44,17 @@
   "ac2_write_enabled": false,
   "create_enabled": false,
   "tag_write_enabled": false,
+  "type_move_state_root": null,
+  "ac2_credential_target": null,
+  "ac2_login_mode": null,
+  "ac2_refused_user_ids": [],
+  "write_deadline_seconds": 120,
+  "max_on_per_run": 5,
+  "max_off_per_run": 5,
+  "max_creates_per_run": 3,
+  "max_moves_per_day": 60,
+  "surge_stop_count": 30,
+  "max_tag_writes_per_run": 20,
   "member_rates": [
     15
   ],

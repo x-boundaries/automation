@@ -12,8 +12,10 @@
 #     member core) the benefits tool's three benefit-* operations with
 #     payload profile benefit_p1, and (#268 slice E) the removals tool's
 #     removal-scan, removal-member and removal-save with payload profile
-#     benefit_x1 and its removal-restore with benefit_x1r. Names,
-#     operations and profiles compare ordinally (a lookalike never passes);
+#     benefit_x1 and its removal-restore with benefit_x1r, and (#355 S2)
+#     the XT till status tool's xt-member and xt-save with payload profile
+#     xt_status_p1. Names, operations and profiles compare ordinally (a
+#     lookalike never passes);
 #   - host DESKTOP-4I042L6 and no XB_AC2_SESSION_FACTORY override;
 #   - the live AutoCount assemblies equal the pins the outbound qualification
 #     was made against;
@@ -61,6 +63,13 @@ $script:XbDlRemovalOperations = @("removal-scan", "removal-member", "removal-sav
 $script:XbDlRemovalProfile = "benefit_x1"
 $script:XbDlRestoreOperations = @("removal-restore")
 $script:XbDlRestoreProfile = "benefit_x1r"
+# #355 slice S2: the XT till status tool has its own entry point
+# (ac2_xt_till_status_bridge.ps1). Its operations are admitted on the live
+# book only with xt_status_p1 (traveller type on, off and create, never
+# MEMBER); no other operation takes that profile, and these operations take
+# no other profile.
+$script:XbDlXtOperations = @("xt-member", "xt-save")
+$script:XbDlXtProfile = "xt_status_p1"
 # Must equal QUALIFIED_ASSEMBLIES in ac2_directlocal_e7_isolation_check.py.
 $script:XbDlQualifiedAssemblies = [ordered]@{
     "AutoCount.dll" = "8e86273018c01c715e440c7975f759951f4a0e979fc3edb0c281db6696090f93"
@@ -107,6 +116,11 @@ function Assert-XbDlAuthorisedBook {
     if (Test-XbDlOrdinalIn -Value $Operation -Set $script:XbDlRestoreOperations) {
         # #268 slice E undo: always with benefit_x1r; -ProfileNotYetRead never applies.
         if (-not [string]::Equals($PayloadProfile, $script:XbDlRestoreProfile, [StringComparison]::Ordinal)) { throw "production_book_not_authorised" }
+        return
+    }
+    if (Test-XbDlOrdinalIn -Value $Operation -Set $script:XbDlXtOperations) {
+        # #355 slice S2: always with xt_status_p1; -ProfileNotYetRead never applies.
+        if (-not [string]::Equals($PayloadProfile, $script:XbDlXtProfile, [StringComparison]::Ordinal)) { throw "production_book_not_authorised" }
         return
     }
     if (-not (Test-XbDlOrdinalIn -Value $Operation -Set $script:XbDlLiveBookOperations)) { throw "production_book_not_authorised" }

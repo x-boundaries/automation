@@ -28,9 +28,10 @@ class InstallerTests(unittest.TestCase):
         self.config = self.temp / "xt_till_status.json"
         self.write_config(False)
 
-    def write_config(self, write_enabled: bool) -> None:
+    def write_config(self, write_enabled: bool, **switches) -> None:
         value = json.loads((ROOT / "config" / "xt_till_status.example.json").read_text(encoding="utf-8"))
         value["shopify_write_enabled"] = write_enabled
+        value.update(switches)
         self.config.write_text(json.dumps(value), encoding="utf-8")
 
     def run_installer(self, *extra: str, task_name: str = "XB-XtTillStatus-installer-test-never-registered"):
@@ -72,14 +73,21 @@ class InstallerTests(unittest.TestCase):
         code, out = self.run_installer("-Disabled")
         self.assertEqual(self.task_xml(out).findtext(f"{ns}Settings/{ns}Enabled"), "false")
 
-    def test_apply_needs_the_write_switch(self):
+    def test_apply_needs_a_write_switch(self):
+        """S1 code limits or the S2 tag switch (the AutoCount switch waits for #268 S3: check-config refuses it)."""
         code, out = self.run_installer("-Mode", "apply")
         self.assertNotEqual(code, 0)
-        self.assertIn("shopify_write_enabled true", out)
-        self.write_config(True)
+        self.assertIn("Mode apply needs a write switch true", out)
+        for switches in ({"write_enabled": True}, {"write_enabled": False, "tag_write_enabled": True}):
+            with self.subTest(switches=switches):
+                self.write_config(**switches)
+                code, out = self.run_installer("-Mode", "apply")
+                self.assertEqual(code, 0, out)
+                self.assertRegex(self.task_xml(out).findtext(f"{TASK_NS}Actions/{TASK_NS}Exec/{TASK_NS}Arguments"), r'" apply --config "')
+        self.write_config(False, ac2_write_enabled=True)
         code, out = self.run_installer("-Mode", "apply")
-        self.assertEqual(code, 0, out)
-        self.assertRegex(self.task_xml(out).findtext(f"{TASK_NS}Actions/{TASK_NS}Exec/{TASK_NS}Arguments"), r'" apply --config "')
+        self.assertNotEqual(code, 0)
+        self.assertIn("refused by check-config", out)
 
     def test_refusals(self):
         cases = [
