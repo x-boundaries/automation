@@ -136,6 +136,8 @@ Copy `config/sales_weekly.example.json` to a file **outside the clone** and fill
 
 Exit 0: sent, already sent, or held. Exit 1: a POST failed or a report failed the renderer check (the next run retries). Exit 2: settings invalid. Exit 3: internal error (one closed code, no detail in the task log).
 
+The state and record files are written to a temporary file, then moved into place. On Windows a sync client, the virus scanner or the search indexer can hold the target file for a moment; the move is then tried again, up to 5 times over about 1.5 seconds. A lock that does not clear in that time still ends the run with exit 3, and the next run carries on from the state file (a report already accepted is not sent again).
+
 ## Install (each step needs its own owner OK)
 
 Preconditions: this slice and SW2 merged; the tier 2 email renderer merged; `XB Ops Alert Email` live.

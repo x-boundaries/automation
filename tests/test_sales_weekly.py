@@ -25,6 +25,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -1003,6 +1004,93 @@ class RunTests(Base):
         sent = state["weeks"]["2026-12-06"]["sent"]
         self.assertEqual(set(sent), set(sw.KINDS))
         self.assertEqual(Decimal(sent[sw.KIND_MG]["net"]), self.expected(outlet="FAKE-OUTLET-MG"))
+
+
+class LockedReplace:
+    """os.replace stand-in: the first `locked` calls fail as Windows does when another process (a sync
+    client, a virus scanner, the search indexer) holds the target for a moment; later calls really replace."""
+
+    def __init__(self, locked, error=None):
+        self.locked, self.error, self.calls = locked, error, 0
+        self.real = os.replace
+
+    def __call__(self, src, dst):
+        self.calls += 1
+        if self.calls <= self.locked:
+            raise self.error or PermissionError(13, "Access is denied")
+        return self.real(src, dst)
+
+
+class AtomicWriteTests(Base):
+    """A file held open for a moment by another process must not lose the run (or its state)."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = Path(self.tmp) / "record"
+        self.folder.mkdir()
+        self.sleeps = []
+
+    def write(self, replace, value):
+        # create=True: on code without the retry there is no _sleep, and the test should fail on the lock.
+        with mock.patch.object(sw.os, "replace", replace),                 mock.patch.object(sw, "_sleep", self.sleeps.append, create=True):
+            sw._write_json_atomic(self.folder / "state.json", value)
+
+    def leftovers(self):
+        return sorted(p.name for p in self.folder.iterdir() if p.name != "state.json")
+
+    def test_a_briefly_locked_target_is_retried_then_written(self):
+        replace = LockedReplace(2)
+        self.write(replace, {"week": "2026-12-06", "sent": ["FAKE_KIND"]})
+        self.assertEqual(json.loads((self.folder / "state.json").read_text(encoding="utf-8")),
+                         {"week": "2026-12-06", "sent": ["FAKE_KIND"]})
+        self.assertEqual(replace.calls, 3)
+        self.assertEqual(len(self.sleeps), 2)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_lock_that_never_clears_still_fails_loudly_and_keeps_the_old_file(self):
+        (self.folder / "state.json").write_text('{"old": true}', encoding="utf-8")
+        replace = LockedReplace(10 ** 6)
+        with self.assertRaises(PermissionError):
+            self.write(replace, {"new": True})
+        self.assertGreater(replace.calls, 1, "a locked target must be retried before giving up")
+        self.assertEqual(replace.calls, sw.REPLACE_TRIES)
+        self.assertLess(sum(self.sleeps), 2.0)
+        self.assertEqual((self.folder / "state.json").read_text(encoding="utf-8"), '{"old": true}')
+        self.assertEqual(self.leftovers(), [])
+
+    def test_other_errors_are_not_retried(self):
+        replace = LockedReplace(1, error=OSError(18, "Invalid cross-device link"))
+        with self.assertRaises(OSError):
+            self.write(replace, {"new": True})
+        self.assertEqual((replace.calls, self.sleeps), (1, []))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_sending_run_survives_brief_locks_and_writes_its_record(self):
+        # Replace attempts in a five-send run: 1-5 the state saves after each send, 6 the final state
+        # save, 7 the record. Attempt 1 (first state save) and attempt 8 (the record, after the one
+        # retry) meet a lock once each.
+        locks = {1, 8}
+        real = os.replace
+        calls = []
+
+        def flaky(src, dst):
+            calls.append(dst)
+            if len(calls) in locks:
+                raise PermissionError(13, "Access is denied")
+            return real(src, dst)
+
+        poster = FakePoster()
+        job = sw.SalesWeeklyRun(self.f.settings(), NOW, poster=poster, cred_reader=fake_cred)
+        with mock.patch.object(sw.os, "replace", flaky),                 mock.patch.object(sw, "_sleep", self.sleeps.append, create=True):
+            code, summary = job.run()
+        self.assertEqual((code, summary["sent"]), (0, list(sw.KINDS)))
+        self.assertTrue(calls[0].endswith(sw.STATE_FILE) and calls[7].endswith("sales_weekly_2026-12-06.json"))
+        self.assertEqual(len(poster.calls), 5)
+        self.assertEqual(len(self.sleeps), 2)
+        state = json.loads((self.f.record / sw.STATE_FILE).read_text(encoding="utf-8"))
+        self.assertEqual(set(state["weeks"]["2026-12-06"]["sent"]), set(sw.KINDS))
+        record = json.loads((self.f.record / "sales_weekly_2026-12-06.json").read_text(encoding="utf-8"))
+        self.assertEqual([p["result"] for p in record["posts"]], ["posted"] * 5)
 
 
 class SettingsTests(unittest.TestCase):
