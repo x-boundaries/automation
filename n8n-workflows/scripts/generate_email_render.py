@@ -25,6 +25,9 @@ TARGETS = {
         "Validate Notice Request": ["report-check"],
         "Render Email": ["render"],
     },
+    "ops_alert_email.workflow.json": {
+        "Render Email": ["render"],
+    },
     "ac2_arap_weekly_summary.workflow.json": {
         "Validate Summary Event": ["report-check"],
     },
