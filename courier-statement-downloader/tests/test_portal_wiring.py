@@ -9,6 +9,7 @@ writes and page loads.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -75,6 +76,41 @@ class FakeRoute:
         self.actions.append("fulfill")
 
 
+class FakeWebSocket:
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.connected = False
+
+    def connect_to_server(self):
+        self.connected = True
+
+
+class FakePage:
+    def __init__(self) -> None:
+        self.listeners: dict[str, object] = {}
+
+    def on(self, event: str, handler) -> None:
+        self.listeners[event] = handler
+
+
+class FakeContext:
+    """Records what the portal registers on its browser context."""
+
+    def __init__(self) -> None:
+        self.routes: list[tuple[object, object]] = []
+        self.socket_routes: list[tuple[object, object]] = []
+        self.listeners: dict[str, object] = {}
+
+    def route(self, pattern, handler) -> None:
+        self.routes.append((pattern, handler))
+
+    def route_web_socket(self, pattern, handler) -> None:
+        self.socket_routes.append((pattern, handler))
+
+    def on(self, event: str, handler) -> None:
+        self.listeners[event] = handler
+
+
 class PortalWiringTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -92,6 +128,36 @@ class PortalWiringTests(unittest.TestCase):
 
     def reasons(self) -> list[str]:
         return [d.reason for d in self.guard.violations]
+
+    # --- what the portal registers on its browser context ----------------
+
+    def test_context_wiring_sends_everything_through_the_guard(self) -> None:
+        context = FakeContext()
+        self.portal._wire(context)
+        # every request
+        self.assertEqual([p for p, _ in context.routes], ["**/*"])
+        route = FakeRoute(FakeRequest("POST", API + "/api/orders"))
+        context.routes[0][1](route)
+        self.assertEqual(route.actions, ["abort:blockedbyclient"])
+        # every websocket, to any address
+        [(pattern, on_socket)] = context.socket_routes
+        self.assertTrue(isinstance(pattern, re.Pattern) and pattern.fullmatch("wss://ws.example.net/any"))
+        socket = FakeWebSocket("wss://ws.example.net/any")
+        on_socket(socket)
+        self.assertFalse(socket.connected)
+        # every response
+        context.listeners["response"](FakeResponse(FakeRequest("GET", "https://elsewhere.example.net/x")))
+        self.assertEqual(self.reasons()[-1], "response_after_refusal")
+        # every new page gets the in-page route check
+        page = FakePage()
+        context.listeners["page"](page)
+        self.assertIn("framenavigated", page.listeners)
+
+    def test_websocket_is_recorded_and_never_connected(self) -> None:
+        socket = FakeWebSocket(PORTAL.replace("https", "wss") + "/live")
+        self.portal._on_websocket(socket)
+        self.assertFalse(socket.connected)
+        self.assertEqual([d.reason for d in self.guard.refused], ["websocket_refused"])
 
     # --- responses the guard never passed --------------------------------
 

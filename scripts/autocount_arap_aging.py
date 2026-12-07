@@ -1599,7 +1599,7 @@ def run_once(settings, source=None, environ=None, clock=None, sleep=time.sleep, 
             continue
         try:
             root.mkdir(parents=True, exist_ok=True)
-            stock.replace_atomic(root / LAST_RUN_STATUS_NAME, stock.json_bytes(status), run_id[:8])
+            stock.publish_verified(root / LAST_RUN_STATUS_NAME, stock.json_bytes(status), run_id[:8])
         except OSError:
             pass
     if lock_path is not None:
@@ -1820,7 +1820,7 @@ def config_failure_status(raw, message, failure_class, clock=None):
     for status_root in roots:
         try:
             Path(status_root).mkdir(parents=True, exist_ok=True)
-            stock.replace_atomic(Path(status_root) / LAST_RUN_STATUS_NAME, stock.json_bytes(status), run_id[:8])
+            stock.publish_verified(Path(status_root) / LAST_RUN_STATUS_NAME, stock.json_bytes(status), run_id[:8])
         except (OSError, ValueError):
             pass
     return status

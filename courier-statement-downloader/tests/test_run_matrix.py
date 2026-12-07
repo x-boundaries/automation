@@ -34,6 +34,8 @@ class Script:
     months: tuple[str, ...] = ("2026-11", "2026-10")
     download_error: str | None = None
     fails_before_submit: bool = False   # the login error comes before the credential is submitted
+    crash_after_submit: bool = False    # an unexpected (non-coded) error after the submit
+    crash_in_list: bool = False         # an unexpected (non-coded) error after a clean login
     silent_violation: bool = False      # the guard records a refusal during a download that still completes
     files: dict[str, bytes] = field(default_factory=lambda: {"summary": fake_pdf(), "breakdown": fake_xlsx()})
 
@@ -49,7 +51,7 @@ class ScriptedPortal:
     def factory(self, config, guard, credentials, headed):
         ScriptedPortal.opened += 1
         self.guard = guard
-        self.credentials_submitted = False
+        self.before_submit = None
         assert credentials is not None and "hidden" in repr(credentials)
         return self
 
@@ -61,12 +63,17 @@ class ScriptedPortal:
 
     def login(self) -> None:
         ScriptedPortal.logins += 1
-        if not (self.script.login_error and self.script.fails_before_submit):
-            self.credentials_submitted = True
+        if self.script.login_error and self.script.fails_before_submit:
+            raise CourierError(self.script.login_error)
+        self.before_submit()  # the real portal calls it just before the click
+        if self.script.crash_after_submit:
+            raise RuntimeError("synthetic crash")
         if self.script.login_error:
             raise CourierError(self.script.login_error)
 
     def list_statements(self) -> list[str]:
+        if self.script.crash_in_list:
+            raise KeyError("synthetic")
         if self.script.list_error:
             raise CourierError(self.script.list_error)
         return list(self.script.months)
@@ -111,6 +118,9 @@ ROWS = {
     "download drift after submit earlier today": ("download", (), "LL_LAYOUT_DRIFT+submitted", Script(), TODAY, "LL_LAYOUT_DRIFT", 0, 0, [], set()),
     "download guard after submit earlier today": ("download", (), "LL_GUARD_BLOCKED+submitted", Script(), TODAY, "LL_GUARD_BLOCKED", 0, 0, [], set()),
     "download not yet after submit earlier today": ("download", (), "LL_NOT_YET_AVAILABLE+submitted", Script(), TODAY, "LL_NOT_YET_AVAILABLE", 0, 0, [], set()),
+    "download after interrupted run earlier today": ("download", (), "LL_RUN_INTERRUPTED+submitted", Script(), TODAY, "LL_RUN_INTERRUPTED", 0, 0, [], set()),
+    "download crash after submit": ("download", (), None, Script(crash_after_submit=True), TODAY, "LL_UNEXPECTED_ERROR", 1, 1, [], set()),
+    "download crash after clean login": ("download", (), None, Script(crash_in_list=True), TODAY, "LL_UNEXPECTED_ERROR", 1, 1, [], set()),
     "download after ok list earlier today": ("download", (), "LL_OK+submitted", Script(), TODAY, "LL_OK", 1, 1, ["summary", "breakdown"], {"summary", "breakdown"}),
     "download silent guard refusal": ("download", (), None, Script(silent_violation=True), TODAY, "LL_GUARD_BLOCKED", 1, 1, ["summary", "breakdown"], set()),
     "download drift": ("download", (), None, Script(list_error="LL_LAYOUT_DRIFT"), TODAY, "LL_LAYOUT_DRIFT", 1, 1, [], set()),
@@ -151,6 +161,11 @@ class SameDayTests(unittest.TestCase):
         self.assertEqual(self.two_runs(Script(list_error="LL_LAYOUT_DRIFT")),
                          ("LL_LAYOUT_DRIFT", "LL_LAYOUT_DRIFT", 1))
 
+    def test_unexpected_error_after_submit_stops_the_day(self) -> None:
+        # G2 probe D: a crash after submit used to leave no record.
+        self.assertEqual(self.two_runs(Script(crash_after_submit=True)),
+                         ("LL_UNEXPECTED_ERROR", "LL_UNEXPECTED_ERROR", 1))
+
     def test_failure_before_submit_allows_another_try(self) -> None:
         self.assertEqual(self.two_runs(Script(login_error="LL_LAYOUT_DRIFT", fails_before_submit=True)),
                          ("LL_LAYOUT_DRIFT", "LL_LAYOUT_DRIFT", 2))
@@ -176,7 +191,10 @@ class RunMatrixTests(unittest.TestCase):
                 code_before, _, when = pre_state.partition("@")
                 code_before, plus, _ = code_before.partition("+")
                 day = date(2026, 12, 5) if when == "yesterday" else today
-                store.record_attempt(day, command, None, code_before, login_submitted=bool(plus))
+                if plus:
+                    store.finish_login(store.begin_login(day, command, None), code_before)
+                else:
+                    store.record_attempt(day, command, None, code_before)
             if pre_state == "stray-file":
                 (config.staging_dir / NAMES["summary"]).write_bytes(fake_pdf("other"))
             environ = {} if pre_state == "no-credentials" else {
