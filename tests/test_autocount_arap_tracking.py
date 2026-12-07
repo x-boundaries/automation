@@ -10,7 +10,10 @@ import copy
 import csv
 import io
 import json
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +43,37 @@ TRACKER_FILES = {tracking.AR_TRACKER_NAME, tracking.AP_TRACKER_NAME}
 # Tuesday 17 Nov 2026 is the fake book's date; its week starts Monday 16 Nov.
 TUE = datetime(2026, 11, 17, 14, 30, 5, tzinfo=SGT)
 D = base.D
+
+
+RENDER_SOURCE = ROOT / "n8n-workflows" / "shared" / "xb_email_render.js"
+RENDER_HARNESS = r"""
+const fs = require('fs');
+const [sourcePath, reportPath] = process.argv.slice(2);
+const R = require(sourcePath);
+const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+const problem = R.xbReportProblem(report);
+const out = problem ? {} : R.xbRenderReport(report, { brand: 'X-BOUNDARIES - ACCOUNTS', banner: '', footer: ['Fake footer.'] });
+process.stdout.write(JSON.stringify({ problem, html: out.html || '', text: out.text || '', cap: R.XB_MAX_HTML }));
+"""
+
+
+def shared_renderer(report):
+    """The sender's own closed check and renderer (the shared source), run on a report from the VM."""
+    with tempfile.TemporaryDirectory() as tmp:
+        harness = Path(tmp) / "harness.js"
+        harness.write_text(RENDER_HARNESS, encoding="utf-8")
+        report_path = Path(tmp) / "report.json"
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        done = subprocess.run([shutil.which("node"), str(harness), str(RENDER_SOURCE), str(report_path)],
+                              capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr)
+    return json.loads(done.stdout)
+
+
+def report_cells(report):
+    return [(row.get("tag"), row["cells"], row.get("style", "none")) for section in report["sections"]
+            for row in section["rows"]]
 
 
 class DatedSession(base.FakeSession):
@@ -751,6 +785,120 @@ class SummaryTests(TrackingTestCase):
             self.assertNotIn(other, text)
         self.assertIn("Example Ecole Sport 59 ?? health", text)
         self.assertTrue(all(" " <= ch <= "~" for ch in text.replace("\n", "")))
+
+    # ---- the staff report (payload v2) ---- #
+    def two_weeks(self, data=None, scope=None, **summary):
+        transport = Transport()
+        self.run_summary(TUE, transport, data=data, scope=scope, **summary)
+        self.run_summary(self.MON_0930, transport, data=data, scope=scope, **summary)
+        return [json.loads(call["body"]) for call in transport.calls]
+
+    def test_the_report_shows_the_same_figures_as_the_lines(self):
+        scope = {"creditors": ["CRED-B03", "CRED-B01", "CRED-B09"]}
+        first, second = self.two_weeks(data=new_customer_book(), scope=scope)
+        self.assertEqual(second["schema"], "xb.ac2.arap_weekly_summary.v2")
+        report, text = second["report"], "\n".join(second["lines"])
+        # The AR totals, count and change: the same Decimal figures as the lines' AR line.
+        self.assertIn("CUSTOMERS (AR): SGD 2,450.00 overdue in total, 3 customers; change since 2026-11-17: +SGD 700.00.",
+                      text)
+        self.assertEqual(report["headline"], "Customers owe SGD 2,450.00 overdue, change since 2026-11-17: +SGD 700.00. "
+                                             "Suppliers: SGD 210.00 due this week, SGD 1,895.00 already overdue.")
+        self.assertEqual(report["kpis"], [
+            {"label": "Customers overdue", "value": "SGD 2,450.00", "tone": "neg", "delta": "+SGD 700.00 since 2026-11-17"},
+            {"label": "Customers with overdue", "value": "3", "tone": "none", "note": "2 owe SGD 500.00 or more"},
+            {"label": "Suppliers overdue", "value": "SGD 1,895.00", "tone": "neg", "note": "2 invoices"},
+            {"label": "Due this week", "value": "SGD 210.00", "tone": "none", "note": "1 invoice; next week SGD 0.00"},
+        ])
+        # The AP bands: the same totals and counts as the lines' band lines.
+        for band in ("Overdue: SGD 1,895.00, 2 invoices", "Due this week (2026-11-23 to 2026-11-29): SGD 210.00, 1 invoice",
+                     "Due next week (2026-11-30 to 2026-12-06): SGD 0.00, 0 invoices"):
+            self.assertIn(band, second["lines"])
+        self.assertEqual(report_cells(report), [
+            ("DEBT-A01", ["Example Trading A", "1,450.00", "0.00"], "none"),
+            ("DEBT-N01", ["Example New Customer", "700.00", "+700.00"], "none"),
+            (None, ["1 more customer under SGD 500.00", "300.00", "0.00"], "muted"),
+            (None, ["All customers overdue (3)", "2,450.00", "+700.00"], "total"),
+            (None, ["Overdue, 2 invoices", "", "1,895.00"], "band_red"),
+            ("CRED-B01", ["Example Supplier Japan", "2026-11-04", "1,335.00"], "item"),
+            ("CRED-B03", ["Example Supplier Local", "2026-11-20", "560.00"], "item"),
+            (None, ["Due this week (2026-11-23 to 2026-11-29), 1 invoice", "", "210.00"], "band_amber"),
+            ("CRED-B03", ["Example Supplier Local", "2026-11-24", "210.00"], "item"),
+            (None, ["Due next week (2026-11-30 to 2026-12-06), 0 invoices", "", "0.00"], "band_navy"),
+            (None, ["CRED-B09: amount due unknown"], "none"),
+        ])
+        customers = report["sections"][0]["rows"]
+        self.assertEqual([(r.get("bar"), r["tones"][2]) for r in customers], [(59, "none"), (29, "neg"), (None, "none"),
+                                                                              (None, "neg")])
+        self.assertEqual(customers[1]["sub"], "Oldest 5 days (new), no payment on record")
+        self.assertEqual(report["sections"][1]["rows"][1]["sub"], "Invoice PI-0501, JPY 150,000.00")
+        self.assertEqual(report["notes"][:2], [
+            "No supplier payments are keyed in AutoCount yet, so every supplier invoice reads unpaid.",
+            "These figures are not yet checked against the AutoCount aging menus."])
+        self.assertNotIn("CRED-B02", json.dumps(report))  # not selected
+        # Week one has no earlier week: no change figure anywhere, as in the lines.
+        self.assertEqual(first["report"]["kpis"][0]["note"], "No earlier week to compare yet")
+        self.assertNotIn("delta", first["report"]["kpis"][0])
+        self.assertEqual({r["cells"][2] for r in first["report"]["sections"][0]["rows"]}, {"-"})
+
+    def test_a_falling_overdue_reads_green_and_no_supplier_is_named_by_default(self):
+        transport = Transport()
+        self.run_summary(TUE, transport)
+        self.run_summary(self.MON_0930, transport, data=paid_book())
+        report = json.loads(transport.calls[-1]["body"])["report"]
+        self.assertEqual(report["kpis"][0], {"label": "Customers overdue", "value": "SGD 250.00", "tone": "pos",
+                                             "delta": "-SGD 1,500.00 since 2026-11-17"})
+        self.assertEqual(len(report["kpis"]), 2, "no supplier tiles without selected suppliers")
+        self.assertEqual(report["sections"][1], {"heading": "Supplier payments", "kind": "bullets", "columns": [],
+                                                 "rows": [{"cells": ["None selected yet."], "style": "muted"}]})
+        text = json.dumps(report)
+        for leak in ("CRED-", "Example Supplier", "PI-0", "1,335.00", "DEBT-WEB"):
+            self.assertNotIn(leak, text)
+
+    @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to load the shared renderer")
+    def test_long_lists_fit_the_report_limits_and_pass_the_senders_check(self):
+        data = base.fixture_data()
+        names = ["Example École Spört %02d 户外 HEALTH Supplies Group Holdings" % i for i in range(60)]
+        data["ar_parties"] += [base.party("DEBT-L%02d" % i, names[i]) for i in range(60)]
+        data["ar_invoice"] += [base.debit(900 + i, "DEBT-L%02d" % i, "2026-08-01", "2026-08-31", "%d.00" % (600 + i))
+                               for i in range(60)]
+        data["ap_parties"] += [base.party("CRED-L%02d" % i, names[i]) for i in range(40)]
+        data["ap_invoice"] += [base.debit(950 + i, "CRED-L%02d" % i, "2026-11-01", "2026-11-25", "100.00", prefix="PI")
+                               for i in range(40)]
+        # 25 selected suppliers with invoices and 25 with none (the settings allow 50).
+        creditors = ["CRED-L%02d" % i for i in range(25)] + ["CRED-X%02d" % i for i in range(25)]
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, data=data, max_parties=20, scope={"creditors": creditors})
+        report = json.loads(transport.calls[-1]["body"])["report"]
+        self.assertTrue(tracking.report_fits(report))
+        self.assertTrue(all(1 <= len(s["rows"]) <= 25 for s in report["sections"]))
+        customers, suppliers, not_keyed = report["sections"]
+        # 61 customers at or over SGD 500 (the 60 added and DEBT-A01): 20 listed, the rest counted.
+        self.assertEqual([r["cells"][:2] for r in customers["rows"][-3:]], [
+            ["+41 more: see ar_tracker_latest.csv", "25,420.00"], ["1 more customer under SGD 500.00", "300.00"],
+            ["All customers overdue (62)", "39,520.00"]])
+        self.assertEqual(len(customers["rows"]), 23)
+        self.assertIn(["+5 more: see ap_open_items_latest.csv", "", "500.00"], [r["cells"] for r in suppliers["rows"]])
+        self.assertEqual(not_keyed["rows"][-1], {"cells": ["+5 more selected suppliers"], "style": "muted"})
+        text = json.dumps(report)
+        self.assertTrue(text.isascii())
+        for other in tracking.OTHER_SYSTEMS:
+            self.assertNotIn(other, text)
+        self.assertIn("Example Ecole Sport 59 ?? health", text)
+        sender = shared_renderer(report)
+        self.assertEqual(sender["problem"], "", "the sender's closed check accepts the VM's report")
+        self.assertLess(len(sender["html"]), sender["cap"], "the HTML stays under the sender's cap, so it is not text-only")
+        self.assertIn("ALL CUSTOMERS OVERDUE (62)", sender["text"].upper())
+
+    def test_the_report_never_grows_past_the_limits(self):
+        report = {"title": "t", "period": "p", "headline": "h", "kpis": [], "notes": [],
+                  "sections": [{"heading": "s", "kind": "bullets", "columns": [], "rows": [{"cells": ["x"]}] * 25}]}
+        self.assertTrue(tracking.report_fits(report))
+        for broken in ({**report, "sections": [{**report["sections"][0], "rows": [{"cells": ["x"]}] * 26}]},
+                       {**report, "sections": [{**report["sections"][0], "rows": [{"cells": ["x" * 121]}]}]},
+                       {**report, "sections": [{**report["sections"][0], "rows": [{"cells": ["x"], "sub": "y" * 201}]}]},
+                       {**report, "headline": "h" * 201},
+                       {**report, "notes": ["n" * 199] * 400}):
+            self.assertFalse(tracking.report_fits(broken))
 
     def test_plain_text_rules(self):
         self.assertEqual(tracking.plain("  Café\tNoël  ☃ "), "Cafe Noel ?")

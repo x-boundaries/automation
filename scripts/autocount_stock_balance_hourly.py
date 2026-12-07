@@ -18,8 +18,10 @@ Safety contract (see docs/autocount2-automation/stock_balance_hourly_runbook.md)
   AUTOCOUNT_EXPECTED_SQL_* context and the database pin must match. Messages carry contract
   classes only, never observed or expected values.
 * Nothing is ever overwritten: hourly files use exclusive create, a rerun makes a new folder,
-  and the latest pair is replaced (temp file + os.replace) only after the new hourly CSV
-  re-reads to the hash that was written.
+  and the latest pair is replaced only after the new hourly CSV re-reads to the hash that was
+  written. Published files (latest pairs, feeds, daily files, last_run_status.json) are staged
+  as verified temp files, then written into the existing target in place and re-hashed, never
+  renamed over: Drive for desktop keeps a renamed-over file as a stray copy in the My Drive root.
 * Every outcome writes a manifest. A failed run writes no CSV and never touches the latest pair.
 * Every run checks that the ledger summed over all dates equals the stored balance per key, read
   inside the same ChangeCount window. A mismatch fails the run (ledger_mismatch): no latest pair,
@@ -1659,7 +1661,12 @@ def file_sha256(path):
 
 
 def replace_atomic(path, data, tag):
-    """Write a temp file, then os.replace. A sync client holding the target briefly is retried."""
+    """Write a temp file, then os.replace. A sync client holding the target briefly is retried.
+
+    For local state files only (close state, alert state, history). Never use it for a file in a
+    Drive for desktop sync folder: Drive keeps every file a rename replaces as a parentless
+    numbered copy in the My Drive root. Published files go through publish_verified_set.
+    """
     path = Path(path)
     temp = path.with_name(".%s.%s.tmp" % (path.name, tag))
     write_exclusive(temp, data)
@@ -1687,15 +1694,52 @@ def copy_bytes_exclusive(path, data):
     write_exclusive(path, data)
 
 
+def overwrite_in_place(path, data):
+    """Write data into the file at path, keeping the same file: never a rename or a delete.
+
+    An existing file is opened for update, written from the start, cut to the new length, flushed
+    and fsynced, so it keeps its identity (NTFS file ID, Drive file ID: a new revision of the same
+    Drive file). A missing file is created. Patched in tests to simulate a bad write.
+    """
+    try:
+        handle = open(path, "r+b")
+    except FileNotFoundError:
+        handle = open(path, "xb")
+    with handle:
+        handle.write(data)
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _overwrite_with_retry(path, data):
+    """overwrite_in_place; a sync client holding the target briefly is retried, as for a move."""
+    for attempt in range(3):
+        try:
+            overwrite_in_place(path, data)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(1)
+
+
 def publish_verified_set(entries, tag):
-    """Replace a set of files together: every temp copy is written and verified before any move.
+    """Replace a set of files together: every temp copy is written and verified before any target.
 
     entries is a list of (path, data). Each file is first written to a temp name beside its
-    target and must re-read to its data's hash. Only when every temp has verified are they moved
-    over their targets with os.replace, in the given order. On any write or check failure every
-    temp is removed and no target is replaced, so a reader never sees a new file next to its old
-    partner. Used for both latest pairs (Drive: + feed), each day's CSV + manifest and the feed.
-    Raises VerifyError on a hash mismatch and OSError on a write error. Returns the sha256s.
+    target and must re-read to its data's hash. Only when every temp has verified are the targets
+    written, in the given order (the manifest is passed last, so it is written last). On any temp
+    write or check failure every temp is removed and no target is touched, so a reader never sees
+    a new file next to its old partner. Used for every published file: both latest pairs (Drive:
+    + feed), each day's CSV + manifest, the feeds and last_run_status.json.
+
+    Targets are overwritten in place (overwrite_in_place), never renamed over: Google Drive for
+    desktop keeps a file that a rename replaces as a parentless "name (n)" copy in the My Drive
+    root, so os.replace left one stray copy per file per run (#117, Dec 2026). Each target is
+    re-read after its write and must match the hash, then its temp is removed.
+    Raises VerifyError on a hash mismatch (temp or target) and OSError on a write error.
+    Returns the sha256s.
     """
     staged = []
     try:
@@ -1704,24 +1748,46 @@ def publish_verified_set(entries, tag):
             path.parent.mkdir(parents=True, exist_ok=True)
             temp = path.with_name(".%s.%s.tmp" % (path.name, tag))
             expected = hashlib.sha256(data).hexdigest()
-            staged.append((temp, path, expected))
+            staged.append((temp, path, expected, data))
             copy_bytes_exclusive(temp, data)
             if file_sha256(temp) != expected:
                 raise VerifyError("copy did not re-read to the written hash")
     except OSError:
-        for temp, _, _ in staged:
+        for temp, _, _, _ in staged:
             _remove_quietly(temp)
         raise
-    # Moves only from here. A target still held after the retries (a sync client) stops the set:
-    # the earlier moves stand, the rest are dropped and the caller reports the failure.
-    for index, (temp, path, _) in enumerate(staged):
+    # Target writes only from here. A target still held after the retries (a sync client), a
+    # write error or a target that does not re-read to its hash stops the set: the earlier targets
+    # stand, the rest are dropped and the caller reports the failure. A target left wrong by a
+    # failed write no longer matches the manifest's hash, and the next good run rewrites it.
+    for index, (temp, path, expected, data) in enumerate(staged):
         try:
-            _replace_with_retry(temp, path)
+            _overwrite_with_retry(path, data)
+            if file_sha256(path) != expected:
+                raise VerifyError("target did not re-read to the written hash")
         except OSError:
-            for left, _, _ in staged[index:]:
+            for left, _, _, _ in staged[index:]:
                 _remove_quietly(left)
             raise
-    return [expected for _, _, expected in staged]
+        _remove_temp_with_retry(temp)
+    return [expected for _, _, expected, _ in staged]
+
+
+def _remove_temp_with_retry(temp):
+    """Remove a used temp; a sync client briefly holding the new file is retried. The target is
+    already written and verified, so a temp that still cannot be removed is left, not raised."""
+    for attempt in range(3):
+        try:
+            os.remove(temp)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 2:
+                return
+            time.sleep(1)
+        except OSError:
+            return
 
 
 def publish_verified(path, data, tag):
@@ -3275,7 +3341,7 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
             continue
         try:
             root.mkdir(parents=True, exist_ok=True)
-            replace_atomic(root / LAST_RUN_STATUS_NAME, json_bytes(status), run_id[:8])
+            publish_verified(root / LAST_RUN_STATUS_NAME, json_bytes(status), run_id[:8])
         except OSError:
             pass
     if lock_path is not None:
@@ -3286,9 +3352,11 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
 def deliver_latest(run_dir, delivery_root, manifest, manifest_sha, extras, run_id):
     """Replace the Drive latest pair, the feed and the item index as one set (publish_verified_set).
 
-    extras is a list of (file name, data) published after the pair. No hourly folder goes to
-    Drive. Every temp copy is written and verified before any is moved, so a bad copy of any of
-    them leaves Drive with the previous verified pair, feed and item index.
+    extras is a list of (file name, data) written after the CSV and before the manifest: the
+    manifest names the hashes of all of them, so it is written last and a reader never sees it
+    point at a file still being written. No hourly folder goes to Drive. Every temp copy is
+    written and verified before any target is written, so a bad copy of any of them leaves Drive
+    with the previous verified pair, feed and item index.
     """
     tag = run_id[:8]
     try:
@@ -3298,8 +3366,9 @@ def deliver_latest(run_dir, delivery_root, manifest, manifest_sha, extras, run_i
         if manifest_sha is None or file_sha256(Path(run_dir, MANIFEST_NAME)) != manifest_sha:
             return DELIVERY_VERIFY_FAILED
         latest = {key: value for key, value in manifest.items() if not key.startswith("_")}
-        entries = [(delivery_root / LATEST_CSV_NAME, data), (delivery_root / LATEST_MANIFEST_NAME, json_bytes(latest))]
+        entries = [(delivery_root / LATEST_CSV_NAME, data)]
         entries.extend((delivery_root / name, extra) for name, extra in extras)
+        entries.append((delivery_root / LATEST_MANIFEST_NAME, json_bytes(latest)))
         publish_verified_set(entries, tag)
     except VerifyError:
         return DELIVERY_VERIFY_FAILED
@@ -3699,7 +3768,7 @@ def config_failure_manifest(raw, message, failure_class=FAILURE_CONFIG, clock=No
             if index and _same_path(status_root, root):
                 continue
             Path(status_root).mkdir(parents=True, exist_ok=True)
-            replace_atomic(Path(status_root) / LAST_RUN_STATUS_NAME, json_bytes(status), run_id[:8])
+            publish_verified(Path(status_root) / LAST_RUN_STATUS_NAME, json_bytes(status), run_id[:8])
         except (OSError, ValueError):
             pass
     return manifest

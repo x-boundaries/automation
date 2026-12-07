@@ -175,9 +175,17 @@ reconciled_on, ap_payments_recorded, ar, ap, health{status, failure_class, self_
 
 ### Publish rules
 
-- Every file of the set is written to a temp name, re-read and hash-checked before any is moved
-  (the stock exporter's `publish_verified_set`); the manifest moves last. The archive set is
-  published first; only then the same set goes to `delivery_root`.
+- Every file of the set is written to a temp name, re-read and hash-checked before any target is
+  written (the stock exporter's `publish_verified_set`); the manifest is written last. The archive
+  set is published first; only then the same set goes to `delivery_root`.
+- Each target is written **in place** (opened for update, overwritten, cut to length, fsynced,
+  re-read and hashed), never renamed over; a missing file is created. Google Drive for desktop
+  keeps a renamed-over file as a stray `name (n)` copy in the My Drive root, which the old
+  `os.replace` method left on every run (Dec 2026). A target that does not re-read to its
+  hash gives `verify_failed`; there is no fallback to a rename. `last_run_status.json` is written
+  the same way. See the stock runbook's
+  [Drive delivery](stock_balance_hourly_runbook.md#outputs-and-folder-layout) for what a reader
+  can see during a write.
 - A failed run publishes nothing and leaves the previous set in place (labelled by its own
   `as_at_local`); `last_run_status.json` records the failure in both folders.
 - The job never deletes anything in `delivery_root` (only its own temp files on a failed copy).
@@ -512,8 +520,8 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
 - **When:** from `summary.send_weekday` (1 = Monday) at `summary.send_hour` (9), on the first
   successful hourly run; if that send fails, the next hourly run tries again, through the end of
   that week (at most one POST an hour, at most one email a week).
-- **What:** one POST of `xb.ac2.arap_weekly_summary.v1` (`schema`, `event`, `run_id`, `week_start`,
-  `lines`) to its own n8n workflow `AC2 ARAP Export - Weekly Summary`
+- **What:** one POST of `xb.ac2.arap_weekly_summary.v2` (`schema`, `event`, `run_id`, `week_start`,
+  `lines`, `report`) to its own n8n workflow `AC2 ARAP Export - Weekly Summary`
   ([`n8n-workflows/ac2_arap_weekly_summary.workflow.json`](../../n8n-workflows/ac2_arap_weekly_summary.workflow.json)),
   which checks it and sends one email through `XB Accounts Notice Email`
   ([accounts_notice_email.md](../accounts_notice_email.md); kind `AR_OVERDUE_WEEKLY`, ref
@@ -537,6 +545,16 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
     never reads as "nothing due".
   - notes while `ap_payments_recorded` is false (only when suppliers are selected) or
     `reconciled_on` is null.
+- **Report** (`report`, the same figures in the staff report layout; the email shows it as HTML and
+  keeps the lines as its plain-text part): figure tiles (customers overdue and the change, customers
+  with overdue, and with suppliers selected: suppliers overdue and due this week), the customers table
+  (name, code, overdue, change, a bar for each customer's share of all overdue, then "+K more", the
+  customers under the threshold and the total), the selected suppliers' invoices by due-date band, the
+  selected suppliers with no invoice keyed, and the notes. Both come from one set of figures
+  (`summary_facts`), so totals, counts and changes always match. Lists are cut to the sender's report
+  limits (25 rows a section) with "+K more" rows. The n8n workflow checks it with the sender's own
+  closed report check and still accepts the older `v1` event (no `report`). Remove that `v1` path
+  only once the VM has sent a `v2` summary and the rollback window to pre-v2 exporter code is closed (owner: the automation programme Controller; tracked as a follow-up in the automation programme issue).
 - **Privacy:** unlike the error alert, this email carries customer and supplier codes, names and
   amounts. The n8n workflows save no executions and the accounts notice log holds keys and codes
   only. Names are folded to plain ASCII and an alert system's name inside a party name is
@@ -670,6 +688,11 @@ only after the task runs this code, and remove them before any re-point to older
 
 L1 does W1-W3 above together with the reminder: the weekly summary now goes through `XB Accounts
 Notice Email`. The step prompts with their exact OK words are private (mailbox).
+
+L1 runs before L2: the updated webhook accepts both the older `v1` event and `v2` (with `report`), and
+the VM sends `v2` only after L2 moves it to code with the report. Re-pointing the VM back to older
+code (it sends `v1`) is safe while the webhook still accepts `v1`, so the `v1` path stays until the
+rollback window is closed.
 
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
