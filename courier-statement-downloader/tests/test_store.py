@@ -69,12 +69,20 @@ class StoreTests(unittest.TestCase):
 
     def test_login_submitted_makes_any_other_result_a_stop(self) -> None:
         day = date(2026, 12, 6)
-        self.store.record_attempt(day, "download", "2026-11", "LL_LAYOUT_DRIFT", login_submitted=False)
-        self.store.record_attempt(day, "list", None, "LL_OK", login_submitted=True)
+        self.store.record_attempt(day, "download", "2026-11", "LL_LAYOUT_DRIFT")
+        self.store.finish_login(self.store.begin_login(day, "list", None), "LL_OK")
         self.assertIsNone(self.store.login_stopped_today(day))
-        self.store.record_attempt(day, "download", "2026-11", "LL_LAYOUT_DRIFT", login_submitted=True)
+        self.store.finish_login(self.store.begin_login(day, "download", "2026-11"), "LL_LAYOUT_DRIFT")
         self.assertEqual(self.store.login_stopped_today(day), "LL_LAYOUT_DRIFT")
         self.assertIsNone(self.store.login_stopped_today(date(2026, 12, 7)))
+
+    def test_login_record_on_disk_before_submit_stops_the_day_until_finished(self) -> None:
+        # A run killed after begin_login never finishes its row.
+        day = date(2026, 12, 6)
+        self.store.begin_login(day, "download", "2026-11")
+        fresh = StatementStore(self.root / "state", self.root / "staging")  # a new process
+        self.assertEqual(fresh.login_stopped_today(day), "LL_RUN_INTERRUPTED")
+        self.assertIsNone(fresh.login_stopped_today(date(2026, 12, 7)))
 
     def test_no_temporary_files_left(self) -> None:
         self.store.stage("2026-11", "summary", NAME, fake_pdf())

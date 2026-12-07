@@ -229,6 +229,16 @@ on:
       - "n8n-workflows/ac2_sales_alert.workflow.json"
       - "tests/test_autocount_sales_extract.py"
       - "tests/test_ac2_sales_alert_workflow.py"
+      # Weekly sales by channel (#246 SW1). The Windows job's full-repository suite (`rest` shard)
+      # exercises tests/test_sales_weekly.py (fake extract lines through the real S2 builder, temp
+      # folders only, fake poster; the installer's Windows PowerShell 5.1 -DryRun), so a pull request
+      # confined to the script, its installer, example settings, runbook or tests must still trigger
+      # this workflow. Exact entries, not globs.
+      - "scripts/sales_weekly.py"
+      - "scripts/install_sales_weekly_task.ps1"
+      - "config/sales_weekly.example.json"
+      - "docs/sales_weekly.md"
+      - "tests/test_sales_weekly.py"
   workflow_dispatch: {}
 
 jobs:

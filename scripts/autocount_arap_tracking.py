@@ -68,10 +68,11 @@ TRACKER_FILES = {"ar": AR_TRACKER_NAME, "ap": AP_TRACKER_NAME}
 # One quarter of weekly snapshots: enough for "change since last week" after a missed week or two.
 WEEKS_KEPT = 13
 
-SUMMARY_SCHEMA = "xb.ac2.arap_weekly_summary.v1"
+# v2 adds "report", the staff report layout of the same figures (the n8n webhook accepts v1 and v2).
+SUMMARY_SCHEMA = "xb.ac2.arap_weekly_summary.v2"
 SUMMARY_EVENT = "ac2_arap_weekly_summary"
 SUMMARY_USER_AGENT = "xb-ac2-arap-summary/1"
-SUMMARY_PAYLOAD_KEYS = ("schema", "event", "run_id", "week_start", "lines")
+SUMMARY_PAYLOAD_KEYS = ("schema", "event", "run_id", "week_start", "lines", "report")
 
 REMINDER_STATE_NAME = "arap_reminder_state.json"
 REMINDER_STATE_SCHEMA = "xb.ac2.arap_reminder_state.v1"
@@ -99,6 +100,11 @@ OTHER_SYSTEMS = (
     "AC2-STOCK", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES",
 )
 NAME_MAX = 40
+# Limits of the sender's closed `report` input (n8n-workflows/shared/xb_email_render.js, XB_REPORT).
+REPORT_MAX_ROWS = 25
+REPORT_MAX_TEXT = 200
+REPORT_MAX_CELL = 120
+REPORT_MAX_JSON = 60000
 
 TRACKER_DISABLED = "disabled"
 TRACKER_UPDATED = "updated"
@@ -421,30 +427,22 @@ def fits(lines):
             and len("\n".join(lines)) <= MAX_BODY)
 
 
-def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
-    """The email body: fixed English lines around the listed customers and selected suppliers'
-    invoices. The lists are shortened together (each ending in "+K more") until the body fits the
-    sender's limits."""
+def summary_facts(feed, ar_rows, ap_rows, summary, scope=None):
+    """The figures behind the weekly summary, shared by summary_lines and summary_report so both
+    always show the same totals, counts and changes. Pure."""
     scope = scope or DEFAULT_AP_SCOPE
     then_as_at = next((r["compared_with_as_at"] for r in ar_rows + ap_rows if r["compared_with_as_at"]), None)
     threshold = dec(summary["ar_overdue_min_amount"])
     customers = [r for r in ar_rows if r["overdue"] > 0 and not r["online_shop"]]
-    listed = [r for r in customers if r["overdue"] >= threshold]
-    ar_overdue = sum((r["overdue"] for r in customers), Decimal("0"))
     ar_change = None
     if then_as_at:
         ar_change = sum((r["overdue_change"] for r in ar_rows if not r["online_shop"]), Decimal("0"))
-    # Every creditor (the tracker rows hold only parties with open items).
-    names = {p["code"]: p["name"] for p in feed["ap"]["parties"]}
     week_day = date.fromisoformat(feed["ap"]["schedule"]["week_starts"])
     as_at = as_at_day(feed)
     # The export's AP schedule bands, per invoice: overdue (due before the run date), due this
     # week, due next week; later invoices are left out.
     bands = {"overdue": [], "this_week": [], "next_week": []}
     scoped = scoped_ap_docs(feed, scope)
-    # Selected suppliers with no open invoice in the scope. Supplier payments are not keyed in
-    # AutoCount, so this means none is keyed: the amount due is unknown, never "nothing due".
-    not_keyed = [c for c in scope["creditors"] if c not in {d["party"] for d in scoped}]
     for doc in scoped:
         due = doc_due(doc)
         if due is None or due < as_at:
@@ -453,6 +451,52 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
             bands["this_week"].append(doc)
         elif due < week_day + timedelta(days=14):
             bands["next_week"].append(doc)
+    notes = []
+    if scope["creditors"] and not feed.get("ap_payments_recorded"):
+        notes.append("no supplier payments are keyed in AutoCount yet, so every supplier invoice reads unpaid.")
+    if not feed.get("reconciled_on"):
+        notes.append("these figures are not yet checked against the AutoCount aging menus.")
+    return {
+        "scope": scope,
+        "then_as_at": then_as_at,
+        "threshold": threshold,
+        "customers": customers,
+        "listed": [r for r in customers if r["overdue"] >= threshold],
+        "ar_overdue": sum((r["overdue"] for r in customers), Decimal("0")),
+        "ar_change": ar_change,
+        # Every creditor (the tracker rows hold only parties with open items).
+        "names": {p["code"]: p["name"] for p in feed["ap"]["parties"]},
+        "week_day": week_day,
+        "as_at_local": datetime.fromisoformat(feed["as_at_local"]),
+        "bands": bands,
+        "scoped": scoped,
+        # Selected suppliers with no open invoice in the scope. Supplier payments are not keyed in
+        # AutoCount, so this means none is keyed: the amount due is unknown, never "nothing due".
+        "not_keyed": [c for c in scope["creditors"] if c not in {d["party"] for d in scoped}],
+        "notes": notes,
+    }
+
+
+def band_total(docs):
+    return sum((dec(d["outstanding"]) for d in docs), Decimal("0"))
+
+
+def band_labels(week_day):
+    return (
+        ("overdue", "Overdue"),
+        ("this_week", "Due this week (%s to %s)" % (week_day, week_day + timedelta(days=6))),
+        ("next_week", "Due next week (%s to %s)" % (week_day + timedelta(days=7), week_day + timedelta(days=13))),
+    )
+
+
+def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
+    """The email body: fixed English lines around the listed customers and selected suppliers'
+    invoices. The lists are shortened together (each ending in "+K more") until the body fits the
+    sender's limits."""
+    f = summary_facts(feed, ar_rows, ap_rows, summary, scope)
+    scope, then_as_at, threshold = f["scope"], f["then_as_at"], f["threshold"]
+    customers, listed, ar_overdue, ar_change = f["customers"], f["listed"], f["ar_overdue"], f["ar_change"]
+    names, week_day, bands, scoped, not_keyed = f["names"], f["week_day"], f["bands"], f["scoped"], f["not_keyed"]
 
     def customer_line(r):
         # "(new)": not overdue in the compared week (no marker without a compared week).
@@ -468,7 +512,7 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
         return text
 
     def build(n):
-        as_at = datetime.fromisoformat(feed["as_at_local"])
+        as_at = f["as_at_local"]
         lines = [
             "Weekly AR/AP summary, week of %s (AutoCount data as at %s SGT)."
             % (week, as_at.strftime("%Y-%m-%d %H:%M")),
@@ -493,16 +537,10 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
             lines.append("SUPPLIERS (AP), selected suppliers, %sby %sdue date:" % (
                 "invoices dated from %s, " % scope["from_doc_date"] if scope["from_doc_date"] else "",
                 "" if scope["from_doc_date"] else "invoice "))
-            for band, label in () if not scoped else (
-                ("overdue", "Overdue"),
-                ("this_week", "Due this week (%s to %s)" % (week_day, week_day + timedelta(days=6))),
-                ("next_week", "Due next week (%s to %s)" % (week_day + timedelta(days=7),
-                                                            week_day + timedelta(days=13))),
-            ):
+            for band, label in () if not scoped else band_labels(week_day):
                 docs = bands[band]
                 lines.append("%s: %s, %d invoice%s" % (
-                    label, money(sum((dec(d["outstanding"]) for d in docs), Decimal("0"))), len(docs),
-                    "" if len(docs) == 1 else "s"))
+                    label, money(band_total(docs)), len(docs), "" if len(docs) == 1 else "s"))
                 lines += ["  - %s: %s, due %s" % (invoice_name(d, names), doc_amount(d), doc_due(d) or "unknown")
                           for d in docs[:n]]
                 if len(docs) > n:
@@ -515,11 +553,7 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
             if len(not_keyed) > n:
                 lines.append("- +%d more selected suppliers with no invoice%s keyed in AutoCount." % (
                     len(not_keyed) - n, dated))
-        notes = []
-        if scope["creditors"] and not feed.get("ap_payments_recorded"):
-            notes.append("Note: no supplier payments are keyed in AutoCount yet, so every supplier invoice reads unpaid.")
-        if not feed.get("reconciled_on"):
-            notes.append("Note: these figures are not yet checked against the AutoCount aging menus.")
+        notes = ["Note: " + note for note in f["notes"]]
         return lines + [""] + notes + [
             "Details: %s and %s in the AC2 ARAP Aging Drive folder." % (AR_TRACKER_NAME, AP_TRACKER_NAME),
         ]
@@ -535,13 +569,181 @@ def invoice_name(doc, names):
     return "%s %s, %s" % (plain(doc["party"], 24), plain(names.get(doc["party"], "")), plain(doc["doc_no"], 40))
 
 
-def summary_payload(run_id, week, lines):
+def amount(value):
+    """A table amount without the currency (the column heading says SGD)."""
+    return "{:,.2f}".format(dec(value))
+
+
+def signed_amount(value):
+    value = dec(value)
+    return amount(0) if value == 0 else ("+" if value > 0 else "-") + amount(abs(value))
+
+
+def change_tone(value):
+    """Overdue going up reads red, going down green; no change or no compared week reads plain."""
+    if value is None or value == 0:
+        return "none"
+    return "neg" if value > 0 else "pos"
+
+
+def report_fits(report):
+    """The sender's closed report size limits, checked here so the VM never sends a report the
+    sender would reject (the sender still checks every field)."""
+    if len(json.dumps(report, separators=(",", ":"))) > REPORT_MAX_JSON:
+        return False
+    for section in report["sections"]:
+        if not 1 <= len(section["rows"]) <= REPORT_MAX_ROWS:
+            return False
+        for row in section["rows"]:
+            if any(len(cell) > REPORT_MAX_CELL for cell in row["cells"]) or len(row.get("sub", "")) > REPORT_MAX_TEXT:
+                return False
+    return all(len(report[key]) <= REPORT_MAX_TEXT for key in ("title", "period", "headline"))
+
+
+def summary_report(feed, ar_rows, ap_rows, summary, week, scope=None):
+    """The same weekly summary as a staff report for the sender's `report` input: figure tiles, the
+    customers table with share bars and changes, the suppliers' invoices by due-date band, and notes.
+    Every figure comes from summary_facts, as in summary_lines. Lists end in "+K more" rows and are
+    shortened until the report fits the sender's limits. Pure."""
+    f = summary_facts(feed, ar_rows, ap_rows, summary, scope)
+    scope, then_as_at, threshold = f["scope"], f["then_as_at"], f["threshold"]
+    customers, listed, ar_overdue, ar_change = f["customers"], f["listed"], f["ar_overdue"], f["ar_change"]
+    names, week_day, bands, scoped, not_keyed = f["names"], f["week_day"], f["bands"], f["scoped"], f["not_keyed"]
+    since = then_as_at[:10] if then_as_at else None
+
+    headline = "Customers owe %s overdue%s." % (
+        money(ar_overdue), ", change since %s: %s" % (since, signed(ar_change)) if since else "")
+    if scoped:
+        headline += " Suppliers: %s due this week, %s already overdue." % (
+            money(band_total(bands["this_week"])), money(band_total(bands["overdue"])))
+    first = {"label": "Customers overdue", "value": money(ar_overdue), "tone": "neg" if ar_overdue > 0 else "none"}
+    if since:
+        # The delta pill takes the tile's tone: overdue up red, down green, unchanged plain.
+        first["tone"] = change_tone(ar_change)
+        first["delta"] = ("=" + money(0) if ar_change == 0 else signed(ar_change)) + " since " + since
+    else:
+        first["note"] = "No earlier week to compare yet"
+    kpis = [first, {
+        "label": "Customers with overdue", "value": str(len(customers)), "tone": "none",
+        "note": "%d owe %s or more" % (len(listed), money(threshold)),
+    }]
+    if scoped:
+        for band, label in (("overdue", "Suppliers overdue"), ("this_week", "Due this week")):
+            docs = bands[band]
+            kpi = {"label": label, "value": money(band_total(docs)),
+                   "tone": "neg" if band == "overdue" and docs else "none",
+                   "note": "%d invoice%s" % (len(docs), "" if len(docs) == 1 else "s")}
+            if band == "this_week":
+                kpi["note"] += "; next week " + money(band_total(bands["next_week"]))
+            kpis.append(kpi)
+
+    def change_cell(change):
+        return "-" if change is None else signed_amount(change)
+
+    def customer_row(r):
+        new = " (new)" if r["overdue_then"] is not None and r["overdue_then"] == 0 else ""
+        sub = "Oldest %s days%s, %s" % (r["oldest_overdue_days"], new, (
+            "last paid %s %s" % (r["last_payment_date"], amount(r["last_payment_amount"]))
+            if r["last_payment_date"] else "no payment on record"))
+        if r["unapplied"] != 0:
+            sub += ", unapplied credit %s" % amount(abs(r["unapplied"]))
+        change = r["overdue_change"]
+        return {
+            "cells": [plain(r["party_name"]) or plain(r["party_code"], 24), amount(r["overdue"]), change_cell(change)],
+            "tones": ["none", "none", change_tone(change)],
+            "tag": plain(r["party_code"], 24),
+            "sub": sub,
+            # Share of all overdue, whole per cent (ar_overdue > 0 whenever a customer is listed).
+            "bar": int((r["overdue"] * 100 / ar_overdue).to_integral_value()),
+        }
+
+    def group_row(label, rows):
+        change = None
+        if since:
+            change = sum((r["overdue_change"] for r in rows if r["overdue_change"] is not None), Decimal("0"))
+        return {"cells": [label, amount(sum((r["overdue"] for r in rows), Decimal("0"))), change_cell(change)],
+                "tones": ["none", "none", change_tone(change)], "style": "muted"}
+
+    def build(n):
+        rows = [customer_row(r) for r in listed[:n]]
+        if len(listed) > n:
+            rows.append(group_row("+%d more: see %s" % (len(listed) - n, AR_TRACKER_NAME), listed[n:]))
+        under = [r for r in customers if r["overdue"] < threshold]
+        if under:
+            rows.append(group_row("%d more customer%s under %s" % (
+                len(under), "" if len(under) == 1 else "s", money(threshold)), under))
+        rows.append({"cells": ["All customers overdue (%d)" % len(customers), amount(ar_overdue),
+                               change_cell(ar_change)],
+                     "tones": ["none", "none", change_tone(ar_change)], "style": "total"})
+        sections = [{
+            "heading": "Customers overdue %s or more (%d)" % (money(threshold), len(listed)),
+            "kind": "table",
+            "intro": "Largest first; online-shop customers left out. The bar shows each customer's share of all overdue."
+                     + ("" if since else " No earlier week to compare yet."),
+            "columns": [{"label": "Customer", "align": "left"}, {"label": "Overdue (SGD)", "align": "right"},
+                        {"label": "Change", "align": "right"}],
+            "rows": rows,
+        }]
+        dated = " dated from %s" % scope["from_doc_date"] if scope["from_doc_date"] else ""
+        if not scope["creditors"]:
+            sections.append({"heading": "Supplier payments", "kind": "bullets", "columns": [],
+                             "rows": [{"cells": ["None selected yet."], "style": "muted"}]})
+        if scoped:
+            ap_out = []
+            for (band, label), style in zip(band_labels(week_day), ("band_red", "band_amber", "band_navy")):
+                docs = bands[band]
+                ap_out.append({"cells": ["%s, %d invoice%s" % (label, len(docs), "" if len(docs) == 1 else "s"),
+                                         "", amount(band_total(docs))], "style": style})
+                for d in docs[:n]:
+                    row = {"cells": [plain(names.get(d["party"], "")) or plain(d["party"], 24),
+                                     str(doc_due(d) or "unknown"), amount(d["outstanding"])],
+                           "tag": plain(d["party"], 24), "sub": "Invoice " + plain(d["doc_no"], 40), "style": "item"}
+                    if d.get("currency") and d["currency"] != "SGD":
+                        row["sub"] += ", %s %s" % (plain(d["currency"], 3), amount(d["outstanding_doc"]))
+                    ap_out.append(row)
+                if len(docs) > n:
+                    ap_out.append({"cells": ["+%d more: see %s" % (len(docs) - n, AP_ITEMS_NAME), "",
+                                             amount(band_total(docs[n:]))], "style": "muted"})
+            sections.append({
+                "heading": "Suppliers to pay, by %sdue date" % ("" if scope["from_doc_date"] else "invoice "),
+                "kind": "table",
+                "intro": "Selected suppliers%s." % (", invoices" + dated if dated else ""),
+                "columns": [{"label": "Supplier", "align": "left"}, {"label": "Due", "align": "left"},
+                            {"label": "Amount (SGD)", "align": "right"}],
+                "rows": ap_out,
+            })
+        if not_keyed:
+            nk = [{"cells": ["%s%s: amount due unknown" % (
+                plain(code, 24), " " + plain(names[code]) if names.get(code) else "")]} for code in not_keyed[:n]]
+            if len(not_keyed) > n:
+                nk.append({"cells": ["+%d more selected suppliers" % (len(not_keyed) - n)], "style": "muted"})
+            sections.append({"heading": "Selected suppliers with no invoice%s keyed in AutoCount" % dated,
+                             "kind": "bullets", "columns": [], "rows": nk})
+        return {
+            "title": "Weekly AR/AP summary",
+            "period": "Week of %s (AutoCount data as at %s SGT)" % (week, f["as_at_local"].strftime("%Y-%m-%d %H:%M")),
+            "headline": headline,
+            "kpis": kpis,
+            "sections": sections,
+            "notes": [note[0].upper() + note[1:] for note in f["notes"]] + [
+                "Details: %s and %s in the AC2 ARAP Aging Drive folder." % (AR_TRACKER_NAME, AP_TRACKER_NAME)],
+        }
+
+    for n in range(summary["max_parties"], -1, -1):
+        report = build(n)
+        if report_fits(report):
+            return report
+    raise ValueError("summary report does not fit the sender's limits")
+
+
+def summary_payload(run_id, week, lines, report):
     return {
         "schema": SUMMARY_SCHEMA,
         "event": SUMMARY_EVENT,
         "run_id": run_id if re.fullmatch(r"[0-9a-f]{32}", str(run_id)) else "unknown",
         "week_start": week,
         "lines": list(lines),
+        "report": report,
     }
 
 
@@ -619,7 +821,8 @@ class ArapTracker:
             if not summary_due(state.get("summary_sent_week"), started, self.summary):
                 return SUMMARY_NOT_DUE, None
             lines = summary_lines(feed, rows["ar"], rows["ap"], self.summary, this_week, self.scope)
-            payload = summary_payload(run_id, this_week, lines)
+            report = summary_report(feed, rows["ar"], rows["ap"], self.summary, this_week, self.scope)
+            payload = summary_payload(run_id, this_week, lines, report)
             body = json.dumps(payload, ensure_ascii=True).encode("ascii")
             headers = {
                 "Content-Type": "application/json",
