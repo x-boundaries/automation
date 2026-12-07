@@ -2,7 +2,7 @@
 
 Five weekly sales emails, built every Monday from the nightly AC2 sales files: **All channels**, **Shopify**, **MG POS**, **JBM POS** and **Marketplace** (Shopee and Lazada). Each is a tier 2 staff report for the shared accounts notice sender. Until the owner switches a channel on, every email goes to the operations inbox only.
 
-Status: slice SW1 (this page's script, installer and reconciliation) is **built, not installed**. SW2 (the n8n send workflow and the five sender kinds) and SW3 (the daily health check watching it) come next.
+Status: slice SW1 (this page's script, installer and reconciliation) is merged and its task registered (disabled, install step W1). SW2 (the n8n send workflow **Sales Weekly - Send Report** and the five sales kinds in the accounts notice sender) is **built, not imported**. SW3 (the daily health check watching the task) comes next.
 
 ## What it does
 
@@ -12,7 +12,7 @@ Status: slice SW1 (this page's script, installer and reconciliation) is **built,
 | Script | `scripts/sales_weekly.py run --config <settings file outside the clone>` (standard library only) |
 | Reads | The Drive for desktop copies of the S2 delivery folders. Finance folder: `last_run_status.json`, `latest_manifest.json`, `sales_margin_feed.json` (only `as_of_local`, `data_from`, `stores` and each month's platform `status`). Sales folder: every `sales_lines_<YYYY-MM>.csv` the manifest lists |
 | Writes | Only its own record folder: `sales_weekly_state.json` (what was sent or alerted per week) and `sales_weekly_<week end>.json` (the last run's outcome and the built reports). Nothing in Drive, AutoCount or the repository |
-| Sends | One POST per report to the n8n webhook on `127.0.0.1` (Header Auth, secret from Windows Credential Manager). n8n hands each report to the accounts notice sender. Python never sends email |
+| Sends | One POST per report to the n8n webhook on `127.0.0.1` (Header Auth, secret from Windows Credential Manager). **Sales Weekly - Send Report** hands each report to the accounts notice sender. Python never sends email |
 | Week | The last complete Monday-Sunday week before the run day (a Tuesday run by hand still reports the week to the last Sunday) |
 
 ### Checks (all or nothing)
@@ -41,7 +41,30 @@ A held week posts **one** held event, and only from the final attempt (12:00 on 
 | `held_channel` | `null` on send; else `mg_pos`, `jbm_pos`, `shopify`, `marketplace`, `other`, `files`, `state` or `report` |
 | `notices` | `send`: exactly one `{kind, ref, short, lines, report}`; `held`: empty |
 
-Kinds, in sending order (the summary last, so it sits on top in the inbox): `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`. `ref` is `week:<week end>`, so the sender's `<kind>:<ref>` duplicate rule holds each email once. A kind is marked sent only after a 2xx answer; a failed POST (no answer, non-2xx, no secret) is retried on the next run and the kinds already accepted are not resent. **The SW2 webhook must answer 2xx only when the sender accepted that notice** (sent, or held as a duplicate).
+Kinds, in sending order (the summary last, so it sits on top in the inbox): `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`. `ref` is `week:<week end>`, so the sender's `<kind>:<ref>` duplicate rule holds each email once. A kind is marked sent only after a 2xx answer; a failed POST (no answer, non-2xx, no secret) is retried on the next run and the kinds already accepted are not resent. The SW2 webhook answers 2xx only when the sender accepted that notice (sent, or held as a duplicate); see below.
+
+## The n8n side: Sales Weekly - Send Report
+
+[`n8n-workflows/sales_weekly_send.workflow.json`](../n8n-workflows/sales_weekly_send.workflow.json), inactive until install step W2.
+
+- **What starts it:** the task's POST to `http://127.0.0.1:5678/webhook/<path>` with the Header Auth header. A request that came through the public proxy (any `cf-*` or `x-forwarded-*` header) gets 404: only a caller on this PC is served.
+- **Check:** the event must match the table above exactly (one notice per `send` event, a Sunday `week_end` 1-8 days ago in Singapore time, the notice's `ref` = `week:<week end>`, a report that passes the sender's own report check). Anything else is a 400 with a fixed `SALES_*` reason and nothing is sent. The event has no recipient field, so a caller can never choose who gets an email.
+- **Send:** one call to `XB Accounts Notice Email` with the notice's kind, ref, short, lines and report. That sender holds the recipients by role (DIRECTOR and SALES_LEAD, cc OWNER, Reply-To OWNER), test mode, the `<kind>:<ref>` duplicate rule, the Gmail API send and its own log rows (`ACCOUNTS-TEST` or `ACCOUNTS`).
+- **Test mode:** a sales kind goes for real only when the sender's `test_mode` is false **and** the kind is in its `live_kinds`. Until then each report is a `[XB sales TEST] Weekly sales <short>` email to the operations inbox only (the owner's), whose first line names the roles it would go to. Owner rule (6 Dec 2026): every report goes to the owner only until the owner OKs a switch.
+- **Held:** one call to `XB Ops Alert Email` (system `AC2-SALES`, severity `ERROR`, key `sales_weekly_held:<hold code>`) with fixed lines naming the week, the reason, the part and the run id. No staff email.
+
+| Answer | When | The task |
+| --- | --- | --- |
+| 200 | sent, held as a duplicate of one already sent, or the held alert sent or folded | marks that report sent |
+| 503 | the send failed or was flood-held (the sender logged it) | tries again next hour |
+| 422 | the sender refused the call (a contract bug) | tries again next hour |
+| 502 | the call failed (for example the sender is unpublished) or answered outside its contract | tries again next hour |
+| 400 | the event broke the contract | tries again next hour |
+| 404, 500 | through the proxy; an internal error | tries again next hour |
+
+On 422 and 502, **Log Send Problem** adds one `SALES-WEEKLY` `send_failed` row to `xb_alert_email_log` (code `rejected`, `call_failed`, `error` or `unknown`), so the daily health check counts it; the senders log the 503 cases themselves. No executions are saved: the webhook item holds the Header Auth secret and the report holds sales figures.
+
+Placeholders, set only in the local import copy or the n8n editor: `REPLACE_WITH_SALES_WEEKLY_WEBHOOK_PATH` (a new private path, also the end of the task's `send.webhook_url`), `REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID`, `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`, `REPLACE_WITH_ALERT_LOG_TABLE_ID`. The Header Auth credential is bound on the webhook in n8n only; its value is the Credential Manager secret from W1 (compared by hash, never printed).
 
 ## The reports
 
@@ -115,21 +138,39 @@ Exit 0: sent, already sent, or held. Exit 1: a POST failed or a report failed th
 
 ## Install (each step needs its own owner OK)
 
-Preconditions: this slice and SW2 merged; the tier 2 email renderer merged and imported.
+Preconditions: this slice and SW2 merged; the tier 2 email renderer merged; `XB Ops Alert Email` live.
 
 1. **W1 "OK sales weekly W1":** pinned clone `C:\XB\golive\automation-sales-weekly-<sha7>` at the merge commit; settings file outside the clone; create the Header Auth secret in Credential Manager (compared by hash only, never printed); `install_sales_weekly_task.ps1 -DryRun`, then register (created disabled); `sales_weekly.py check` prints `send` with five kinds; add `XB-SalesWeekly` to the daily health `known_tasks`.
-2. **W2 "OK sales weekly W2":** the n8n send workflow and the sender kinds (SW2).
-3. **W3 "OK sales weekly W3":** one `run` by hand: five `[XB sales TEST]` emails to the owner's address only (no other recipient until the owner OKs a switch); the reconciliation for the same week.
+2. **W2 "OK sales weekly W2":** the n8n side, through the local API `http://127.0.0.1:5678/api/v1` from import copies under `.tmp/`.
+   - `XB Accounts Notice Email` from this version of the file: if it is not live yet, its own live steps 1 and 2 ([accounts_notice_email.md](accounts_notice_email.md)); if it is, back it up and update it, keeping its settings and adding `live_kinds` (empty, or the accounts kinds already in real mode, so they stay real), `sales_lead` and `owner` (placeholders), then publish and read back.
+   - `Sales Weekly - Send Report`: fill the four placeholders, import inactive, bind the Header Auth credential, read back (inactive, MCP off, both save-data settings `none`), publish, and wait until the webhook answers (n8n registers it a moment after publishing).
+   - Set the task's `send.webhook_url` to `http://127.0.0.1:5678/webhook/<path>` in the settings file; `check-settings` passes. `send.enabled` stays false.
+3. **W3 "OK sales weekly W3":** switch `send.enabled` on and do one `run` by hand: five `[XB sales TEST] Weekly sales ...` emails to the operations inbox (the owner's address) only, no Cc, in the staff report layout (Show original: a `text/plain` and a `text/html` part); five `ACCOUNTS-TEST` `sent` rows and no `SALES-WEEKLY` row; the run's summary lists the five kinds as sent, and a second `run` says `already_sent`. Then the reconciliation for the same week.
 4. **W4 "OK sales weekly W4":** enable the task; two Mondays in test mode, reconciliation after each.
-5. **W5 "OK sales weekly live <channel>":** one channel at a time, in the sender's settings.
+5. **W5 "OK sales weekly live <channel>":** one channel at a time: add its kind to the sender's `live_kinds` (with `test_mode` false and `director`, `sales_lead`, `owner` filled). Each real email goes to DIRECTOR and SALES_LEAD, cc OWNER, subject `[XB sales] Weekly sales <short>`.
 
-Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-SalesWeekly'`); nothing else depends on it.
+Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-SalesWeekly'`); nothing else depends on it. A sales kind back to test: take it out of `live_kinds`. Stop the n8n side: unpublish `Sales Weekly - Send Report` (the task's POSTs then fail and retry; nothing reaches anyone).
 
 ## Failure and recovery
 
 | You see | Means | Do |
 |---|---|---|
-| An `[XB alert] AC2-SALES` email naming a held code (once SW2 is live) | No weekly email went out | Fix the cause (usually `stale_data`: the 02:40 S2 run or the Drive sync), then run `sales_weekly.py run` by hand; it sends the week to last Sunday when the data is fresh |
+| An `[XB alert] AC2-SALES` email with key `sales_weekly_held:<code>` | No weekly email went out: see [A held week](#a-held-week) | Fix the cause, then run the task by hand once |
 | Some emails arrived, others not | A POST failed for those kinds | The next hourly run retries them; or run by hand |
 | `held` `unreadable` / `state` | The state file is damaged | Look at `sales_weekly_state.json` in the record folder; fix or move it aside (the sender's duplicate rule still stops a resend) |
 | `tie_out` with a channel | The CSV and the feed disagree for that channel | Usually a Drive sync caught mid-way: wait for the next S2 run; if it repeats, check the S2 run status |
+| The daily health email counts a failed alert email and the log has a `SALES-WEEKLY` row | n8n could not hand a report to a sender (code `call_failed`: a sender unpublished; `rejected`: a contract bug) | Publish the sender again, or report the code to the automation programme; the task retries hourly until 12:00, then run it by hand |
+
+### A held week
+
+The alert's last line reads `Code: <hold code> | Part: <part> | Run: <run id>`. No sales email went to anyone for that week.
+
+| Code | Usual cause | Fix |
+| --- | --- | --- |
+| `stale_data` | The 02:40 S2 sales extract did not run, or Drive for desktop has not synced it yet | Check the S2 run status and the Drive sync |
+| `files_missing`, `unreadable` | A file is missing or damaged in the Drive copy (part `state`: the task's own state file) | Wait for the sync, or see the `unreadable` / `state` row above |
+| `run_failed` | The last S2 run failed | Fix the S2 run (its own alert names why) |
+| `tie_out` | The files disagree (part: the channel, or `files` for a half-synced copy) | Wait for the next S2 run; if it repeats, check the S2 run |
+| `report_invalid` | A built report failed the email check: a bug | Report it to the automation programme with the run id |
+
+Then run `sales_weekly.py run --config <settings file>` by hand once: it sends the week to last Sunday when the data is good. The same code is alerted once per week.

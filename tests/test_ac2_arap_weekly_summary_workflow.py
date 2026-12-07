@@ -55,6 +55,7 @@ SUMMARY_ENV_VAR = "XB_FAKE_ARAP_SUMMARY_SECRET"
 NOTICE_SETTINGS = {
     "test_mode": True, "test_recipient": "ops@example.com", "director": "REPLACE_WITH_DIRECTOR_EMAIL",
     "accounts_lead": "REPLACE_WITH_ACCOUNTS_LEAD_EMAIL", "accounts_inbox": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
+    "live_kinds": "", "sales_lead": "REPLACE_WITH_SALES_LEAD_EMAIL", "owner": "REPLACE_WITH_OWNER_EMAIL",
 }
 # The accounts notice answers and the HTTP answer each must give the VM.
 OUTCOME_ROUTES = [
