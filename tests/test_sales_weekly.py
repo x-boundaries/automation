@@ -1032,7 +1032,9 @@ class AtomicWriteTests(Base):
 
     def write(self, replace, value):
         # create=True: on code without the retry there is no _sleep, and the test should fail on the lock.
-        with mock.patch.object(sw.os, "replace", replace),                 mock.patch.object(sw, "_sleep", self.sleeps.append, create=True):
+        lock = mock.patch.object(sw.os, "replace", replace)
+        nap = mock.patch.object(sw, "_sleep", self.sleeps.append, create=True)
+        with lock, nap:
             sw._write_json_atomic(self.folder / "state.json", value)
 
     def leftovers(self):
@@ -1081,7 +1083,9 @@ class AtomicWriteTests(Base):
 
         poster = FakePoster()
         job = sw.SalesWeeklyRun(self.f.settings(), NOW, poster=poster, cred_reader=fake_cred)
-        with mock.patch.object(sw.os, "replace", flaky),                 mock.patch.object(sw, "_sleep", self.sleeps.append, create=True):
+        lock = mock.patch.object(sw.os, "replace", flaky)
+        nap = mock.patch.object(sw, "_sleep", self.sleeps.append, create=True)
+        with lock, nap:
             code, summary = job.run()
         self.assertEqual((code, summary["sent"]), (0, list(sw.KINDS)))
         self.assertTrue(calls[0].endswith(sw.STATE_FILE) and calls[7].endswith("sales_weekly_2026-12-06.json"))

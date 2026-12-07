@@ -4,7 +4,7 @@
 
 - **What starts it:** another n8n workflow, through Execute Workflow. It has no webhook and no schedule.
 - **Callers:** the weekly AR/AP summary and the AP due reminder (AR/AP accounts notices), the consignment invoice check, **Sales Weekly - Send Report** (the five weekly sales reports, [sales_weekly.md](sales_weekly.md)), and later the Town Council missing-notice check.
-- **Status:** built and off. Committing it imports, publishes, binds and sends nothing. Each live step below needs its own owner OK.
+- **Status:** live in test mode. It was imported and published at weekly sales step W2, with `test_mode` true and no kind in `live_kinds`, so every notice goes as a TEST email to the operations inbox. Each further live step below needs its own owner OK.
 
 ## The contract
 
