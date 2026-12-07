@@ -698,7 +698,7 @@ rollback window is closed.
 | --- | --- | --- | --- |
 | L1 | **n8n (server PC):** import `XB Accounts Notice Email` in test mode (its own runbook); back up and re-import the weekly summary workflow; import `AC2 AP Due Reminder` with a new private path and the AR/AP alert's Header Auth credential; activate both; one test POST to each (two `[XB accounts TEST]` emails to the operations inbox). | "ACCOUNTS NOTICES SERVER" | Re-apply the summary backup; deactivate the two new workflows. |
 | L2 | **VM:** new pinned clone at the merge commit and re-point ("Step T1" pattern), one green run, then add `ap_scope` (the selected creditor codes, `from_doc_date`) and `reminder` (enabled, the new path, `XB_AC2_ARAP_ALERT_SECRET`, the public holidays); `--dry-run-config` (`reminder_enabled: true`, `ap_scope_creditors` > 0); next runs show `reminder_status` `sent` or `not_due`. | "ACCOUNTS NOTICES VM" | Remove the `ap_scope` and `reminder` blocks first, then re-point back. |
-| L3 | **n8n:** after the owner has seen at least two TEST weeklies and one TEST reminder: `XB Accounts Notice Email` to real mode with the director, accounts lead and accounts inbox addresses. | "ACCOUNTS NOTICES LIVE" | Set `test_mode` back to `true`. |
+| L3 | **n8n:** after the owner has seen at least two TEST weeklies and one TEST reminder: `XB Accounts Notice Email` to real mode: `test_mode` false, the director, accounts lead and accounts inbox addresses, and the accounts kinds going live listed in `live_kinds` (for example `AR_OVERDUE_WEEKLY,AP_DUE,AP_NOT_KEYED`; a kind not listed stays a TEST email to the operations inbox). | "ACCOUNTS NOTICES LIVE" | Set `test_mode` back to `true`, or take the kinds out of `live_kinds`. |
 
 ## What happens next
 

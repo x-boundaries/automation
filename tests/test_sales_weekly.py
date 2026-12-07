@@ -1035,6 +1035,11 @@ class SettingsTests(unittest.TestCase):
         raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         self.assertEqual(self.code(raw), "settings_finance_folder_invalid")
 
+    def test_example_file_ships_with_sending_off(self):
+        # G2 recheck N3: a copied example must never post until someone turns sending on.
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        self.assertIs(raw["send"]["enabled"], False)
+
     def test_record_dir_inside_the_repository_is_refused(self):
         # G2 round 1 L4: the record holds the full reports.
         self.assertEqual(self.code(self.raw(record_dir=str(ROOT / ".tmp" / "sales-record"))),
@@ -1169,6 +1174,59 @@ class ReconTests(unittest.TestCase):
         later = sw.reconcile([], parsed, date(2026, 12, 6), (ADJ,))  # week of the refund
         self.assertEqual(later["buckets"], {"R6": Decimal("200.00")})
         self.assertEqual((later["unexplained"], later["verdict"]), (Decimal("0"), "PASS"))
+
+    def test_cancelled_before_invoicing_with_a_partial_refund_flags_the_kept_part(self):
+        # G2 recheck N1: Shopify kept 50.00 of a cancelled order (for example a fee) that AutoCount never
+        # invoiced. Only the refunded part pairs off as R6; the kept part is unexplained, so recon flags it.
+        orders = [self.order("#9020", "2026-11-25", "218.00", tax="18.00", refunds=[("2026-11-25", "163.50")],
+                             cancelled=True)]
+        r = self.run_recon([], orders)
+        self.assertEqual(r["difference"], Decimal("-50.00"))
+        self.assertEqual(r["buckets"], {"R6": Decimal("0.00"), "U": Decimal("-50.00")})  # R6 parts net off
+        self.assertEqual({(c["part"], c["bucket"], c["amount"]) for c in r["components"]},
+                         {("invoice", "R6", Decimal("-150.00")), ("invoice", "U", Decimal("-50.00")),
+                          ("refund", "R6", Decimal("150.00"))})
+        self.assertEqual(r["unexplained"], Decimal("-50.00"))
+        self.assertFalse(r["unexplained_ok"])
+        self.assertEqual(r["verdict"], "FLAG")
+
+    def test_cancelled_order_refunded_in_full_in_pieces_that_round_differently_stays_r6(self):
+        # G2 round 1 L4: three refunds that add up to the whole order, but whose ex-GST cents round to
+        # 199.99, not 200.00. Within the cent tolerance it is still the whole order: all R6, no U, PASS.
+        orders = [self.order("#9024", "2026-11-25", "218.00", tax="18.00", cancelled=True,
+                             refunds=[("2026-11-25", "0.55"), ("2026-11-26", "0.55"), ("2026-11-27", "216.90")])]
+        r = self.run_recon([], orders)
+        self.assertEqual({(c["part"], c["bucket"], c["amount"]) for c in r["components"]},
+                         {("invoice", "R6", Decimal("-200.00")), ("refund", "R6", Decimal("199.99"))})
+        self.assertEqual(r["unexplained"], Decimal("0"))
+        self.assertEqual(r["verdict"], "PASS")
+
+    def test_cancelled_before_invoicing_with_a_partial_refund_in_a_later_week(self):
+        # N1 across weeks: the order's week already counts the whole kept part, whatever week the refund lands.
+        orders = [self.order("#9023", "2026-11-26", "218.00", tax="18.00", refunds=[("2026-12-02", "163.50")],
+                             cancelled=True)]
+        r = self.run_recon([], orders)
+        self.assertEqual(r["buckets"], {"R6": Decimal("-150.00"), "U": Decimal("-50.00")})
+        self.assertEqual(r["verdict"], "FLAG")
+        parsed = sw.parse_shopify_orders({"schema": sw.RECON_ORDERS_SCHEMA, "week_end": "2026-12-06",
+                                          "orders": orders}, date(2026, 12, 6))
+        later = sw.reconcile([], parsed, date(2026, 12, 6), (ADJ,))
+        self.assertEqual(later["buckets"], {"R6": Decimal("150.00")})
+        self.assertEqual(later["verdict"], "PASS")
+
+    def test_a_cancelled_order_autocount_invoiced_in_another_week_is_not_r6(self):
+        # G2 recheck N4: R6 is only for orders never invoiced in any month read. This one was invoiced the
+        # week before (no credit note yet), so it is missing from this week's invoices, not explained.
+        lines = [self.line("2026-11-20", "IV", "IV-9", "#9022", "ZP001", "product", "200.00")]
+        orders = [self.order("#9022", "2026-11-24", "218.00", tax="18.00", refunds=[("2026-11-25", "218.00")],
+                             cancelled=True)]
+        r = self.run_recon(lines, orders)
+        self.assertEqual(r["orders"]["cancelled_before_invoicing"], [])
+        self.assertEqual(r["orders"]["missing_in_autocount"], ["#9022"])
+        self.assertNotIn("R6", r["buckets"])
+        self.assertIn(("#9022", "invoice", "U", "invoiced in another week"),
+                      {(c["order"], c["part"], c["bucket"], c["note"]) for c in r["components"]})
+        self.assertEqual(r["verdict"], "FLAG")
 
     def test_missing_invoice_flags(self):
         r = self.run_recon([], [self.order("#9008", "2026-11-27", "500.00")])
@@ -1326,10 +1384,16 @@ class PostEventTests(unittest.TestCase):
                 hits.append(self.path)
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 if self.path == "/moved":
-                    self.send_response(307)
+                    self.send_response(302)
                     self.send_header("Location", "/elsewhere")
                 else:
                     self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):  # where a followed 302 would land (urllib turns the POST into a GET)
+                hits.append("GET " + self.path)
+                self.send_response(200)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -1343,7 +1407,8 @@ class PostEventTests(unittest.TestCase):
         self.base = "http://127.0.0.1:%d" % self.server.server_address[1]
 
     def test_a_redirect_is_returned_not_followed(self):
-        self.assertEqual(sw.post_event(self.base + "/moved", {}, b"{}", 5), 307)
+        # G2 recheck N2: a 302, which stock urllib would follow as a GET and report 200 (the kind marked sent).
+        self.assertEqual(sw.post_event(self.base + "/moved", {}, b"{}", 5), 302)
         self.assertEqual(self.hits, ["/moved"])
 
     def test_proxy_settings_in_the_environment_are_ignored(self):

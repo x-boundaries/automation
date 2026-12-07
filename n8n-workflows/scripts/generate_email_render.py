@@ -31,6 +31,9 @@ TARGETS = {
     "ac2_arap_weekly_summary.workflow.json": {
         "Validate Summary Event": ["report-check"],
     },
+    "sales_weekly_send.workflow.json": {
+        "Validate Sales Event": ["report-check"],
+    },
 }
 BLOCK_RE = re.compile(
     r'^// ==== BEGIN xb_email_render\.js block "(?P<name>[a-z-]+)".*?^// ==== END xb_email_render\.js block "(?P=name)" ====$',
