@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "directlocal") not in sys.path:
     sys.path.insert(0, str(ROOT / "directlocal"))
 
+import xb_directlocal  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
 SGT = timezone(timedelta(hours=8))
@@ -26,6 +27,17 @@ DAY2 = datetime(2026, 12, 8, 0, 5, tzinfo=SGT)
 CANARY = "M-FAKE-00123"
 SECRET = "FAKE-SECRET-VALUE"
 URL = "https://n8n.example.com/webhook/member-sync-alert-fake"
+# Real refusal codes, made by the sync's own bridge reader (xb_directlocal.bridge_failure_code).
+LOGIN_REJECTED = xb_directlocal.bridge_failure_code(b'{"error":"autocount_login_rejected"}\n', 1)
+SQL_FAILED = xb_directlocal.bridge_failure_code(b'{"error":"autocount_sql_connection_failed"}\n', 1)
+BRIDGE_CRASHED = xb_directlocal.bridge_failure_code(b"", 0xE0434352)
+# The run alerts G2 found silent under the first design (Controller, 7 Dec 2026: default-deny).
+NAMED_UNEXPECTED = ("changelog_id_reset_detected", "changelog_row_unparsed", "member_linked_to_other_customer",
+                    "shopify_customer_linked_to_other_member", "ac2_member_hold_stuck", "created_time_missing")
+
+
+def refused(code):
+    return json.dumps({"code": code, "status": "refused"}) + "\n"
 
 
 def completed(status="completed", alerts=(), counts=None, create_enabled=False):
@@ -106,15 +118,19 @@ class WrapperTestCase(unittest.TestCase):
 class JudgeTests(unittest.TestCase):
     def test_a_clean_run_and_staff_only_alerts_are_not_problems(self):
         self.assertEqual(alert.judge_run(0, completed()), {})
-        staff = completed("completed_with_alerts", ["waiting_for_staff", "no_phone_sign_up_needs_staff", "forms_new_sign_up"])
+        staff = completed("completed_with_alerts", list(alert.STAFF_ALERTS) + ["memberno_conflict", "memberno_exists_outside_window"])
         self.assertEqual(alert.judge_run(3, staff), {})
         self.assertEqual(alert.judge_run(0, completed(counts={"shopify_customer_created": 2}, create_enabled=True)), {})
 
     def test_run_outcomes(self):
         self.assertEqual(alert.judge_run(None, None), {"sync_timed_out": None})
-        self.assertEqual(alert.judge_run(2, {"status": "refused", "code": "autocount_login_failed"}),
-                         {"sync_refused": "autocount_login_failed"})
-        for answer in (None, {"status": "refused"}, {"status": "refused", "code": "Not A Code"}, {"status": "ok", "code": "x"}):
+        self.assertEqual((LOGIN_REJECTED, SQL_FAILED, BRIDGE_CRASHED),
+                         ("bridge_read_failed:autocount_login_rejected", "bridge_read_failed:autocount_sql_connection_failed",
+                          "bridge_read_failed:output_empty:xe0434352:l0"))
+        for code in (LOGIN_REJECTED, SQL_FAILED, BRIDGE_CRASHED, "run_not_sealed:unchained_page_capture", "x" * 80):
+            self.assertEqual(alert.judge_run(2, {"status": "refused", "code": code}), {"sync_refused": code})
+        for answer in (None, {"status": "refused"}, {"status": "refused", "code": "Not A Code"}, {"status": "ok", "code": "x"},
+                       {"status": "refused", "code": "x" * 81}, {"status": "refused", "code": "a/b"}):
             self.assertEqual(alert.judge_run(2, answer), {"sync_refused": alert.UNREADABLE_REFUSAL}, answer)
         self.assertEqual(alert.judge_run(1, None), {"sync_crashed": 1})
         self.assertEqual(alert.judge_run(-1073741510, None), {"sync_crashed": -1073741510})
@@ -125,13 +141,22 @@ class JudgeTests(unittest.TestCase):
 
     def test_alerts_that_need_fixing(self):
         cases = [
-            (["autocount_login_refused"], {"login_refused": None}),
-            (["bridge_read_failed_customers"], {"login_refused": None}),
             (["possible_duplicate_member"], {"possible_duplicate_member": None}),
             (["member_type_unknown", "waiting_for_staff"], {"member_type_unknown": None}),
         ]
         for alerts, expected in cases:
             self.assertEqual(alert.judge_run(3, completed("completed_with_alerts", alerts)), expected, alerts)
+
+    def test_every_other_alert_is_emailed_default_deny(self):
+        for code in NAMED_UNEXPECTED + ("a_code_added_later",):
+            answer = completed("completed_with_alerts", [code, "waiting_for_staff", "memberno_conflict"])
+            self.assertEqual(alert.judge_run(3, answer), {"alert_unexpected": [code]}, code)
+        mixed = completed("completed_with_alerts", ["possible_duplicate_member", "created_time_missing", "changelog_row_unparsed",
+                                                    "created_time_missing", "Bad Code", 7, "create_rate_capped"])
+        self.assertEqual(alert.judge_run(3, mixed), {"possible_duplicate_member": None, "alert_unexpected": [
+            "changelog_row_unparsed", "created_time_missing", alert.UNREADABLE_ALERT]})
+        for code in NAMED_UNEXPECTED:
+            self.assertFalse(alert.is_staff_or_own(code), code)
 
     def test_shopify_writes(self):
         self.assertEqual(alert.judge_run(0, completed(counts={"shopify_customer_created": 1})), {"shopify_write": None})
@@ -189,7 +214,7 @@ class RunTests(WrapperTestCase):
         self.assertEqual(post["body"], {
             "schema": alert.EVENT_SCHEMA, "event": alert.EVENT_NAME, "run_day_local": "2026-12-07", "run_time_local": "09:05",
             "codes": ["sync_refused"], "refusal_code": "autocount_login_failed", "exit_code": None,
-            "runs_unfinished": None, "uncertain_writes": None})
+            "runs_unfinished": None, "uncertain_writes": None, "unexpected_alerts": None})
         self.assertEqual(self.secrets, ["XB member sync alert fake"])
         state = json.loads((self.out_dir / alert.STATE_NAME).read_text(encoding="utf-8"))
         self.assertEqual((state["day"], state["sent"]), ("2026-12-07", ["sync_refused:autocount_login_failed"]))
@@ -205,6 +230,34 @@ class RunTests(WrapperTestCase):
         _code, status, *_rest, poster = self.go(runner, now=DAY2)
         self.assertEqual((status["member_sync_error_alert"], len(poster.posts)), ("sent", 1))
 
+    def test_two_different_autocount_refusals_the_same_day_are_both_sent(self):
+        _code, status, *_rest, poster = self.go(FakeRunner(2, run_text=refused(LOGIN_REJECTED)))
+        self.assertEqual((status["member_sync_error_alert"], poster.posts[0]["body"]["refusal_code"]), ("sent", LOGIN_REJECTED))
+        code, status, *_rest, poster = self.go(FakeRunner(2, run_text=refused(SQL_FAILED)), now=DAY1_LATER)
+        self.assertEqual((code, status["member_sync_error_alert"]), (2, "sent"))
+        self.assertEqual(poster.posts[0]["body"]["refusal_code"], SQL_FAILED)
+        _code, status, *_rest, poster = self.go(FakeRunner(2, run_text=refused(LOGIN_REJECTED)), now=DAY1_LATER)
+        self.assertEqual((status["member_sync_error_alert"], poster.posts), ("already_sent_today", []))
+        state = json.loads((self.out_dir / alert.STATE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(state["sent"], sorted(["sync_refused:" + LOGIN_REJECTED, "sync_refused:" + SQL_FAILED]))
+        self.assertEqual(state["last"], {"at": "2026-12-07T23:50", "status": "already_sent_today", "http_status": None,
+                                         "codes": ["sync_refused"]})
+
+    def test_unexpected_alerts_are_sent_once_per_code_per_day_five_at_a_time(self):
+        many = ["zz_new_%d" % i for i in range(7)]
+        runner = FakeRunner(3, completed("completed_with_alerts", ["created_time_missing"] + many + ["waiting_for_staff"]))
+        _code, status, *_rest, poster = self.go(runner)
+        (post,) = poster.posts
+        self.assertEqual((status["codes"], post["body"]["codes"]), (["alert_unexpected"], ["alert_unexpected"]))
+        self.assertEqual(post["body"]["unexpected_alerts"], ["created_time_missing"] + many[:4])
+        _code, status, *_rest, poster = self.go(runner, now=DAY1_LATER)  # the rest go out at the next run
+        self.assertEqual(poster.posts[0]["body"]["unexpected_alerts"], many[4:])
+        _code, status, *_rest, poster = self.go(runner, now=DAY1_LATER)
+        self.assertEqual((status["member_sync_error_alert"], poster.posts), ("already_sent_today", []))
+        later = FakeRunner(3, completed("completed_with_alerts", ["created_time_missing", "changelog_id_reset_detected"]))
+        _code, status, *_rest, poster = self.go(later, now=DAY1_LATER)
+        self.assertEqual(poster.posts[0]["body"]["unexpected_alerts"], ["changelog_id_reset_detected"])
+
     def test_only_new_problems_are_sent_the_same_day(self):
         self.go(FakeRunner(digest_answer=digest(unfinished=1)))
         runner = FakeRunner(3, completed("completed_with_alerts", ["possible_duplicate_member"]), digest_answer=digest(1, 2))
@@ -218,7 +271,8 @@ class RunTests(WrapperTestCase):
         runner = FakeRunner()
         runner.run_code = None
         code, status, *_rest, poster = self.go(runner)
-        self.assertEqual(code, alert.EXIT_STOPPED)
+        self.assertEqual(alert.EXIT_STOPPED, 1)  # the runbook: the task's last result is then 1
+        self.assertEqual(code, 1)
         self.assertEqual(runner.commands(), ["run"])
         self.assertEqual(poster.posts[0]["body"]["codes"], ["sync_timed_out"])
         self.assertEqual(status["member_sync_error_alert"], "sent")
@@ -261,7 +315,8 @@ class RunTests(WrapperTestCase):
 
     def test_send_failures_never_change_the_exit_and_are_retried_next_run(self):
         runner = FakeRunner(2, run_text=json.dumps({"code": "x", "status": "refused"}) + "\n")
-        for answer, expected in ((502, ("send_failed", 502)), (OSError("no answer"), ("send_failed", None)),
+        for answer, expected in ((400, ("send_failed", 400)), (500, ("send_failed", 500)), (502, ("send_failed", 502)),
+                                 (201, ("send_failed", 201)), (OSError("no answer"), ("send_failed", None)),
                                  (True, ("send_failed", None))):
             code, status, *_rest, poster = self.go(runner, poster=FakePoster(answer))
             self.assertEqual((code, status["member_sync_error_alert"], status["http_status"]), (2,) + expected)
@@ -278,6 +333,8 @@ class RunTests(WrapperTestCase):
         runner = FakeRunner(2, run_text=json.dumps({"code": "x", "status": "refused"}) + "\n")
         code, status, *_rest, poster = self.go(runner, cred_reader=no_secret)
         self.assertEqual((code, status["member_sync_error_alert"], poster.posts), (2, "secret_unavailable", []))
+        state = json.loads((self.out_dir / alert.STATE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((state["sent"], state["last"]["status"], state["last"]["codes"]), ([], "secret_unavailable", ["sync_refused"]))
 
     def test_settings_problems_never_stop_the_sync(self):
         runner = FakeRunner(2, run_text=json.dumps({"code": "x", "status": "refused"}) + "\n")
@@ -292,9 +349,12 @@ class RunTests(WrapperTestCase):
                 settings.write_text(text, encoding="utf-8")
             code, status, *_rest, poster = self.go(runner)
             self.assertEqual((code, status["member_sync_error_alert"], poster.posts), (2, expected, []), expected)
+            self.assertFalse((self.out_dir / alert.STATE_NAME).exists())  # no folder known yet: stderr only
         self.write_settings(enabled=False)
         code, status, *_rest, poster = self.go(runner)
         self.assertEqual((code, status["member_sync_error_alert"], poster.posts, self.secrets), (2, "disabled", [], []))
+        state = json.loads((self.out_dir / alert.STATE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((state["sent"], state["last"]["status"]), ([], "disabled"))
         self.write_settings(enabled=True, webhook_url="https://n8n.example.com/webhook/REPLACE_WITH_PATH")
         self.assertEqual(self.go(runner)[1]["member_sync_error_alert"], "settings_refused")
 
@@ -325,6 +385,8 @@ class RunTests(WrapperTestCase):
         self.addCleanup(setattr, alert, "build_event", original)
         code, status, *_rest, poster = self.go(runner)
         self.assertEqual((code, status["member_sync_error_alert"], poster.posts), (2, "internal_error", []))
+        state = json.loads((self.out_dir / alert.STATE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((state["sent"], state["last"]["status"]), ([], "internal_error"))
 
     def test_the_status_line_uses_closed_values(self):
         self.assertEqual(len(set(alert.ALERT_STATUSES)), len(alert.ALERT_STATUSES))

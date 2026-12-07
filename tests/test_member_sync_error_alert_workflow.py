@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "directlocal") not in sys.path:
     sys.path.insert(0, str(ROOT / "directlocal"))
 
+import xb_directlocal  # noqa: E402
 import xb_member_sync_alert as alert  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "member_sync_error_alert.workflow.json"
@@ -62,7 +63,11 @@ process.stdout.write(JSON.stringify(results));
 """
 
 # One detail per code, as the wrapper's judgement produces it.
-DETAILS = {"sync_refused": "sync_config_unreadable", "sync_crashed": 1, "runs_unfinished": 2, "uncertain_writes": 3}
+DETAILS = {"sync_refused": "sync_config_unreadable", "sync_crashed": 1, "runs_unfinished": 2, "uncertain_writes": 3,
+           "alert_unexpected": ["changelog_id_reset_detected"]}
+# A real AutoCount refusal, made by the sync's own bridge reader.
+LOGIN_REJECTED = xb_directlocal.bridge_failure_code(b'{"error":"autocount_login_rejected"}\n', 1)
+LONGEST = "bridge_read_failed:" + "a" * 61  # 80 characters, the sync's longest code
 
 
 def event(*codes, **details):
@@ -177,8 +182,17 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             (event("sync_crashed", sync_crashed=-1073741510), "sync_crashed", "sync_crashed", ["(exit code -1073741510)"]),
             (event("runs_unfinished", "uncertain_writes"), "runs_unfinished", "runs_unfinished+1",
              ["- 2 sync run(s) in the last hour did not finish.", "- 3 write(s) are uncertain"]),
-            (event("login_refused", "possible_duplicate_member", "shopify_write"), "login_refused", "login_refused+2",
-             ["could not sign in to AutoCount", "possible duplicate member", "Shopify customer create"]),
+            (event("sync_refused", sync_refused=LOGIN_REJECTED), "sync_refused:bridge_read_failed:autocount_login_rejected",
+             "sync_refused:bridge_read_failed:autocount_login_rejected",
+             ["- The sync refused to run: bridge_read_failed:autocount_login_rejected."]),
+            (event("possible_duplicate_member", "shopify_write", "alert_unexpected",
+                   alert_unexpected=["created_time_missing", "member_linked_to_other_customer"]),
+             "possible_duplicate_member", "possible_duplicate_member+2",
+             ["possible duplicate member", "Shopify customer create",
+              "- A sync run raised an alert that is not a staff matter: created_time_missing.\n"
+              "- A sync run raised an alert that is not a staff matter: member_linked_to_other_customer."]),
+            (event("alert_unexpected"), "alert_unexpected:changelog_id_reset_detected",
+             "alert_unexpected:changelog_id_reset_detected", ["not a staff matter: changelog_id_reset_detected."]),
         ]
         results = self.run_cases([body for body, *_ in cases])
         for (body, key, short, expected), result in zip(cases, results):
@@ -198,14 +212,17 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
     def test_every_code_and_the_full_set_are_accepted_by_the_shared_email_sub_workflow(self):
         cases = [event(code) for code in alert.ALERT_CODES]
         cases.append(event(*alert.ALERT_CODES, runs_unfinished=alert.COUNT_MAX, uncertain_writes=alert.COUNT_MAX,
-                           sync_crashed=alert.EXIT_CODE_MAX, sync_refused="x" * 64))
+                           sync_crashed=alert.EXIT_CODE_MAX, sync_refused=LONGEST,
+                           alert_unexpected=[LONGEST[:-1] + c for c in "abcde"]))
         cases.append(event("sync_refused", sync_refused=alert.UNREADABLE_REFUSAL))
+        cases.append(event("alert_unexpected", alert_unexpected=[alert.UNREADABLE_ALERT]))
         for body, result in zip(cases, self.run_cases(cases)):
             with self.subTest(codes=body["codes"]):
                 self.assertTrue(result["ok"], result)
                 (item,) = result["out"]
                 self.assertIs(item["json"]["valid"], True, item)
-                self.assertEqual(len(item["json"]["lines"]), len(body["codes"]) + 6)
+                extra = len(body["unexpected_alerts"]) - 1 if body["unexpected_alerts"] else 0
+                self.assertEqual(len(item["json"]["lines"]), len(body["codes"]) + extra + 6)
                 for line in item["json"]["lines"]:
                     self.assertRegex(line, LINE_RE)
                 self.assertRegex(item["json"]["key"], r"^[A-Za-z0-9_:+.-]{1,120}$")
@@ -217,6 +234,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         base = event("runs_unfinished")
         refused = event("sync_refused")
         crashed = event("sync_crashed")
+        odd = event("alert_unexpected")
         cases = [
             {**base, "member_no": "M-FAKE-001"}, {**base, "phone": "FAKE-PHONE"},
             {k: v for k, v in base.items() if k != "exit_code"},
@@ -228,7 +246,12 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             {**event("sync_refused", "sync_crashed"), "codes": ["sync_crashed", "sync_refused"]},
             {**base, "codes": ["waiting_for_staff"]},
             {**base, "refusal_code": "sync_config_unreadable"}, {**refused, "refusal_code": None},
-            {**refused, "refusal_code": "Not A Code"}, {**refused, "refusal_code": "x" * 65},
+            {**refused, "refusal_code": "Not A Code"}, {**refused, "refusal_code": "x" * 81},
+            {**refused, "refusal_code": "a/b"}, {**refused, "refusal_code": "A:b"},
+            {**base, "unexpected_alerts": ["x"]}, {**odd, "unexpected_alerts": None}, {**odd, "unexpected_alerts": []},
+            {**odd, "unexpected_alerts": "created_time_missing"}, {**odd, "unexpected_alerts": ["b_code", "a_code"]},
+            {**odd, "unexpected_alerts": ["a_code", "a_code"]}, {**odd, "unexpected_alerts": ["Bad Code"]},
+            {**odd, "unexpected_alerts": ["c%d" % i for i in range(6)]}, {**odd, "unexpected_alerts": ["x" * 81]},
             {**base, "exit_code": 1}, {**crashed, "exit_code": None}, {**crashed, "exit_code": "1"},
             {**crashed, "exit_code": 1.5}, {**crashed, "exit_code": 2 ** 32},
             {**base, "runs_unfinished": None}, {**base, "runs_unfinished": 0}, {**base, "runs_unfinished": "2"},

@@ -17,9 +17,11 @@ with the same arguments (``run --config <live config> --direction both``). It:
 5. exits with the sync's own exit code (1 when the run had to be stopped), so the task's last
    result means what it meant before.
 
-Errors only: a clean run, and a run whose only alerts are staff matters (for example
-``waiting_for_staff`` or ``no_phone_sign_up_needs_staff``), sends nothing. Emailed (closed list,
-in email order): ALERT_CODES below.
+Errors only: a clean run, and a run whose only alerts are staff matters (the closed list
+STAFF_ALERTS and STAFF_ALERT_PREFIXES below, for example ``waiting_for_staff`` or
+``no_phone_sign_up_needs_staff``), sends nothing. Default-deny: every other alert code, including
+one added to the sync later, is emailed as ``alert_unexpected`` with its code. Emailed (closed
+list, in email order): ALERT_CODES below.
 
 The alert can never stop or change the sync: the sync runs first, whatever the alert settings
 say; a missing or refused settings file, a folder that cannot be written, a missing secret or a
@@ -66,31 +68,42 @@ DIGEST_HOURS = 1
 EXIT_STOPPED = 1  # the run was stopped by RUN_TIMEOUT_SECONDS (the task's own "operator must look")
 
 # Emailed problems, in email order. Owner, 6 Dec 2026: errors to fix only, codes only, at most
-# once per code per Singapore day; staff-level action alerts are not emailed.
+# once per problem per Singapore day (a refusal per refusal code, an unexpected alert per alert code).
 ALERT_CODES = (
-    "sync_refused",               # exit 2: the sync refused (login, credential, config, ledger ...)
+    "sync_refused",               # exit 2: the sync refused (AutoCount login or read, credential, config, ledger ...)
     "sync_timed_out",             # stopped after RUN_TIMEOUT_SECONDS
     "sync_crashed",               # exit code other than 0, 2 or 3 (an unexpected error)
     "sync_no_answer",             # exit 0 or 3 without its result line
-    "login_refused",              # a completed run with an autocount_* or bridge_read_failed* alert
     "runs_unfinished",            # the digest: runs of the last hour that did not finish
     "uncertain_writes",           # the digest: open UNCERTAIN writes (each holds its customer)
     "possible_duplicate_member",  # the alert, any count
     "member_type_unknown",        # the alert: every create is refused until fixed
     "shopify_write",              # a Shopify create while creates are off, or an uncertain one
+    "alert_unexpected",           # any run alert that is not a staff matter (default-deny), with its code
     "digest_failed",              # the digest after a completed run refused or did not answer
 )
-LOGIN_ALERT_PREFIXES = ("autocount_", "bridge_read_failed")
+# Run alerts emailed under their own code (above).
+OWN_CODE_ALERTS = ("possible_duplicate_member", "member_type_unknown")
+# Staff matters, never emailed (closed list; Controller, 7 Dec 2026: default-deny). The daily summary's
+# EXPECTED_ALERTS plus the staff-level alerts the owner's errors-only rule leaves to staff (G0 F8).
+STAFF_ALERTS = (
+    "waiting_for_staff", "created_after_wait", "no_phone_sign_up_needs_staff", "max_writes_per_run_reached",
+    "shopify_pending_backlog", "ac2_pending_would_create_backlog", "customer_held_by_open_write", "create_rate_capped",
+)
+STAFF_ALERT_PREFIXES = ("memberno_",)
+UNEXPECTED_MAX = 5  # codes per email; the rest go out at the next run (they are not marked sent)
 SHOPIFY_CREATED = "shopify_customer_created"
 SHOPIFY_UNCERTAIN = "shopify_create_uncertain"
 COMPLETED = ("completed", "completed_with_alerts")
 UNREADABLE_REFUSAL = "unreadable_refusal"
-CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+UNREADABLE_ALERT = "unreadable_alert"
+# The sync's own code rule (xb_directlocal.CODE_RE), e.g. bridge_read_failed:autocount_login_rejected.
+CODE_RE = re.compile(r"^[a-z0-9_:.-]{1,80}$")
 URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/webhook/[A-Za-z0-9_/-]{1,200}$")
 HEADER_RE = re.compile(r"^X-[A-Za-z0-9-]{1,60}$")  # X- only: never a reserved name
 CREDENTIAL_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,127}$")
 EVENT_KEYS = ("schema", "event", "run_day_local", "run_time_local", "codes", "refusal_code", "exit_code",
-              "runs_unfinished", "uncertain_writes")
+              "runs_unfinished", "uncertain_writes", "unexpected_alerts")
 COUNT_MAX = 10 ** 6
 EXIT_CODE_MIN, EXIT_CODE_MAX = -(2 ** 31), 2 ** 32 - 1
 
@@ -217,6 +230,17 @@ def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= COUNT_MAX else 0
 
 
+def is_staff_or_own(alert: Any) -> bool:
+    """A staff matter (never emailed) or an alert emailed under its own code."""
+
+    return isinstance(alert, str) and (alert in STAFF_ALERTS or alert in OWN_CODE_ALERTS
+                                       or alert.startswith(STAFF_ALERT_PREFIXES))
+
+
+def unexpected_code(alert: Any) -> str:
+    return alert if isinstance(alert, str) and CODE_RE.fullmatch(alert) else UNREADABLE_ALERT
+
+
 def judge_run(exit_code: int | None, answer: Any) -> dict[str, Any]:
     """The problems a run shows by itself: {code: detail}. Empty for a clean run, and for a run
     whose only alerts are staff matters."""
@@ -231,12 +255,13 @@ def judge_run(exit_code: int | None, answer: Any) -> dict[str, Any]:
     if not isinstance(answer, dict) or answer.get("status") not in COMPLETED:
         return {"sync_no_answer": None}
     found: dict[str, Any] = {}
-    alerts = [a for a in answer.get("alerts", []) if isinstance(a, str)] if isinstance(answer.get("alerts"), list) else []
-    if any(a.startswith(LOGIN_ALERT_PREFIXES) for a in alerts):
-        found["login_refused"] = None
-    for code in ("possible_duplicate_member", "member_type_unknown"):
+    alerts = answer.get("alerts") if isinstance(answer.get("alerts"), list) else []
+    for code in OWN_CODE_ALERTS:
         if code in alerts:
             found[code] = None
+    unexpected = sorted({unexpected_code(a) for a in alerts if not is_staff_or_own(a)})
+    if unexpected:
+        found["alert_unexpected"] = unexpected
     counts = answer.get("counts") if isinstance(answer.get("counts"), dict) else {}
     created, uncertain = _count(counts.get(SHOPIFY_CREATED)), _count(counts.get(SHOPIFY_UNCERTAIN))
     if uncertain > 0 or (created > 0 and answer.get("shopify_create_enabled") is not True):
@@ -259,10 +284,28 @@ def judge_digest(digest: Any) -> dict[str, Any]:
     return found
 
 
-def dedupe_key(code: str, detail: Any) -> str:
-    """Once per day per key: a refusal counts per refusal code."""
+def dedupe_keys(code: str, detail: Any) -> list[str]:
+    """Once per day per key: a refusal counts per refusal code, an unexpected alert per alert code."""
 
-    return "sync_refused:" + detail if code == "sync_refused" else code
+    if code == "sync_refused":
+        return ["sync_refused:" + detail]
+    if code == "alert_unexpected":
+        return ["alert_unexpected:" + alert for alert in detail]
+    return [code]
+
+
+def not_yet_sent(problems: Mapping[str, Any], sent: list[str]) -> dict[str, Any]:
+    """The problems (and unexpected alert codes, at most UNEXPECTED_MAX) not sent yet today."""
+
+    new: dict[str, Any] = {}
+    for code, detail in problems.items():
+        if code == "alert_unexpected":
+            fresh = [alert for alert in detail if "alert_unexpected:" + alert not in sent][:UNEXPECTED_MAX]
+            if fresh:
+                new[code] = fresh
+        elif dedupe_keys(code, detail)[0] not in sent:
+            new[code] = detail
+    return new
 
 
 # --------------------------------------------------------------------------------------------
@@ -280,6 +323,7 @@ def build_event(problems: Mapping[str, Any], now: datetime) -> dict[str, Any]:
         "exit_code": problems.get("sync_crashed"),
         "runs_unfinished": problems.get("runs_unfinished"),
         "uncertain_writes": problems.get("uncertain_writes"),
+        "unexpected_alerts": problems.get("alert_unexpected"),
     }
     check_event(event)
     return event
@@ -308,6 +352,11 @@ def check_event(event: Mapping[str, Any]) -> None:
         _require((number is not None) == (key in codes), "event_%s_invalid" % key)
         _require(number is None or (isinstance(number, int) and not isinstance(number, bool) and 1 <= number <= COUNT_MAX),
                  "event_%s_invalid" % key)
+    unexpected = event["unexpected_alerts"]
+    _require((unexpected is not None) == ("alert_unexpected" in codes), "event_unexpected_alerts_invalid")
+    _require(unexpected is None or (isinstance(unexpected, list) and 1 <= len(unexpected) <= UNEXPECTED_MAX
+                                    and all(isinstance(a, str) and CODE_RE.fullmatch(a) is not None for a in unexpected)
+                                    and unexpected == sorted(set(unexpected))), "event_unexpected_alerts_invalid")
 
 
 # --------------------------------------------------------------------------------------------
@@ -347,7 +396,26 @@ def write_state(out_dir: Path, day: str, sent: list[str], last: Mapping[str, Any
 def alert_after_run(problems: Mapping[str, Any], sync_config: str, *, now: datetime,
                     cred_reader: Callable[[str], str] | None = None,
                     poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None) -> tuple[str, int | None]:
-    """(alert status, HTTP status). Never raises."""
+    """(alert status, HTTP status). Never raises. Once the output folder is known, every outcome is
+    kept as ``last`` in the state file (time, status, HTTP status, codes), so a broken alert route
+    leaves a trace on the VM; before that (settings missing or refused, folder invalid) only the
+    status line on stderr says so."""
+
+    out_dir: Path | None = None
+    day = now.astimezone(SGT).strftime("%Y-%m-%d")
+    sent: list[str] = []
+    codes = [code for code in ALERT_CODES if code in problems]
+
+    def finish(result: str, http_status: int | None = None, keys: list[str] | None = None) -> tuple[str, int | None]:
+        if out_dir is None:
+            return result, http_status
+        last = {"at": now.astimezone(SGT).strftime("%Y-%m-%dT%H:%M"), "status": result, "http_status": http_status,
+                "codes": codes}
+        try:
+            write_state(out_dir, day, sent + (keys or []), last)
+        except AlertError:
+            return "state_write_failed", http_status
+        return result, http_status
 
     try:
         if not problems:
@@ -360,14 +428,13 @@ def alert_after_run(problems: Mapping[str, Any], sync_config: str, *, now: datet
             out_dir = check_output_dir(settings, sync_config)
         except AlertError:
             return "output_dir_invalid", None
-        day = now.astimezone(SGT).strftime("%Y-%m-%d")
         sent = read_sent(out_dir, day)
-        new = {code: detail for code, detail in problems.items() if dedupe_key(code, detail) not in sent}
+        new = not_yet_sent(problems, sent)
         if not new:
-            return "already_sent_today", None
+            return finish("already_sent_today")
         send = settings["send"]
         if not send["enabled"]:
-            return "disabled", None
+            return finish("disabled")
         event = build_event(new, now)
         if cred_reader is None or poster is None:
             import xb_member_sync_daily_summary as summary  # the summary's reviewed POST and secret reader
@@ -377,7 +444,7 @@ def alert_after_run(problems: Mapping[str, Any], sync_config: str, *, now: datet
         try:
             secret = cred_reader(send["secret_credential_target"])
         except Exception:  # noqa: BLE001 - any credential failure is the same closed outcome
-            return "secret_unavailable", None
+            return finish("secret_unavailable")
         body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
         headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT, send["auth_header_name"]: secret}
         try:
@@ -388,16 +455,14 @@ def alert_after_run(problems: Mapping[str, Any], sync_config: str, *, now: datet
             secret = ""
             headers.clear()
         http_status = status if isinstance(status, int) and not isinstance(status, bool) else None
-        result = "sent" if http_status == 200 else "send_failed"
-        keys = [dedupe_key(code, detail) for code, detail in new.items()]
-        last = {"at": now.astimezone(SGT).strftime("%Y-%m-%dT%H:%M"), "status": result, "http_status": http_status, "codes": event["codes"]}
-        try:
-            write_state(out_dir, day, sent + keys if result == "sent" else sent, last)
-        except AlertError:
-            return "state_write_failed", http_status
-        return result, http_status
+        if http_status == 200:  # only n8n's "sent" answer marks the problems sent; 400, 500, 502 or none do not
+            return finish("sent", http_status, [key for code, detail in new.items() for key in dedupe_keys(code, detail)])
+        return finish("send_failed", http_status)
     except Exception:  # noqa: BLE001 - an alert bug must never change the sync's result
-        return "internal_error", None
+        try:
+            return finish("internal_error")
+        except Exception:  # noqa: BLE001
+            return "internal_error", None
 
 
 def run(sync_config: str, direction: str, *, now: Callable[[], datetime] | None = None,
