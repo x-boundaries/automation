@@ -67,7 +67,8 @@ class ScriptedPortal:
             raise CourierError(self.script.login_error)
         self.before_submit()  # the real portal calls it just before the click
         if self.script.crash_after_submit:
-            raise RuntimeError("synthetic crash")
+            # Error text can carry a URL; it must never reach the result.
+            raise RuntimeError("synthetic crash at https://portal.example.com/x?token=fake-123")
         if self.script.login_error:
             raise CourierError(self.script.login_error)
 
@@ -165,6 +166,16 @@ class SameDayTests(unittest.TestCase):
         # G2 probe D: a crash after submit used to leave no record.
         self.assertEqual(self.two_runs(Script(crash_after_submit=True)),
                          ("LL_UNEXPECTED_ERROR", "LL_UNEXPECTED_ERROR", 1))
+
+    def test_unexpected_error_detail_is_the_type_name_only(self) -> None:
+        ScriptedPortal.opened = ScriptedPortal.logins = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_command(config_for(Path(tmp)), "download", today=TODAY,
+                                 environ={USERNAME_VARIABLE: "bot@example.com", PASSWORD_VARIABLE: "fake-secret-value"},
+                                 portal_factory=ScriptedPortal(Script(crash_after_submit=True)).factory)
+        self.assertEqual((result["code"], result["detail"]), ("LL_UNEXPECTED_ERROR", "RuntimeError"))
+        self.assertNotIn("example.com/x", repr(result))
+        self.assertNotIn("fake-123", repr(result))
 
     def test_failure_before_submit_allows_another_try(self) -> None:
         self.assertEqual(self.two_runs(Script(login_error="LL_LAYOUT_DRIFT", fails_before_submit=True)),
