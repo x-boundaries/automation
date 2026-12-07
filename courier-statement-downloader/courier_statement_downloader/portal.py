@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin
 
 from .config import Config
@@ -58,9 +58,9 @@ class PlaywrightPortal:
         self._rows: dict[str, Any] = {}
         self._logged_in = False
         self._passed: set[Any] = set()
-        # True from the moment the bot clicks submit: any result other than a
-        # clean login then stops further logins for the day (see StatementRun).
-        self.credentials_submitted = False
+        # Called just before the submit click; StatementRun uses it to write the
+        # day's login record to disk first. If it raises, nothing is submitted.
+        self.before_submit: Callable[[], None] | None = None
 
     # --- lifecycle -------------------------------------------------------
 
@@ -82,10 +82,7 @@ class PlaywrightPortal:
             self.close()
             raise CourierError("LL_BROWSER_UNAVAILABLE", "launch") from exc
         self._context.set_default_timeout(self._config.step_ms)
-        self._context.route("**/*", self._on_route)
-        self._context.route_web_socket(re.compile(r".*"), self._on_websocket)
-        self._context.on("response", self._on_response)
-        self._context.on("page", self._on_page)
+        self._wire(self._context)
         self._page = self._context.new_page()
         return self
 
@@ -105,6 +102,14 @@ class PlaywrightPortal:
         self._context = self._browser = self._playwright = self._page = None
 
     # --- guard wiring ----------------------------------------------------
+
+    def _wire(self, context: Any) -> None:
+        """Put the guard in front of every request, websocket, response and new page."""
+
+        context.route("**/*", self._on_route)
+        context.route_web_socket(re.compile(r".*"), self._on_websocket)
+        context.on("response", self._on_response)
+        context.on("page", self._on_page)
 
     @staticmethod
     def _is_main_navigation(request: Any) -> bool:
@@ -293,9 +298,10 @@ class PlaywrightPortal:
 
         # The login write is open only from the submit click to the outcome,
         # once, and only for a body that carries this login's username.
+        if self.before_submit is not None:
+            self.before_submit()
         self._guard.open_write("login", uses=1, markers=body_markers(self._credentials.username))
         try:
-            self.credentials_submitted = True
             try:
                 submit.click()
             except Exception as exc:

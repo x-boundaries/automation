@@ -13,7 +13,10 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import uuid
 
@@ -35,6 +38,9 @@ if not BROWSER_READY and os.environ.get("COURIER_REQUIRE_BROWSER") == "1":  # pr
     raise RuntimeError("Playwright is required for the browser tests in CI")
 
 TODAY = date(2026, 12, 6)
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+EXPORT_WRITE = {"purpose": "statement_export", "method": "POST", "host": "127.0.0.1",
+                "path": "/api/statements/export"}
 
 
 @unittest.skipUnless(BROWSER_READY, "Playwright not installed (CI requires it)")
@@ -202,9 +208,14 @@ class PortalSyntheticTests(unittest.TestCase):
         reasons = {r["reason"] for r in result["guard"]["refused"]}
         self.assertIn("quiet_refused", reasons)
 
-    def test_websocket_never_reaches_server(self) -> None:
+    def test_websocket_is_taken_by_the_guard(self) -> None:
+        # Chromium itself also blocks a loopback socket from these pages, so the
+        # server count alone proves nothing: the guard must have taken the socket.
+        # (Not connecting it onward is checked in test_portal_wiring.)
         portal, result = self.run_case(Scenario(websocket_on_load=True))
         self.assertEqual(result["code"], "LL_OK", result)
+        taken = [r for r in result["guard"]["refused"] if r["reason"] == "websocket_refused"]
+        self.assertEqual([(r["host"], r["path"]) for r in taken], [("127.0.0.1", "/ws")])
         self.assertEqual(portal.count("GET", "/ws"), 0)
 
     def test_download_redirect_to_orders_is_refused_before_it_is_sent(self) -> None:
@@ -280,6 +291,71 @@ class PortalSyntheticTests(unittest.TestCase):
                     browser.download("2026-11", "summary")
             self.assertEqual(caught.exception.code, "LL_GUARD_BLOCKED")
             self.assertEqual(portal.count("POST", "/api/unknown-write"), 0)
+
+    # --- export write: open only inside one download -------------------
+
+    def test_export_write_is_allowed_once_inside_each_download(self) -> None:
+        portal, result = self.run_case(Scenario(export_on_download=1),
+                                       guard={"writes": [*self.login_write(), EXPORT_WRITE]})
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(portal.count("POST", "/api/statements/export"), 2)  # summary + breakdown
+        self.assertEqual(result["guard"]["violations"], 0)
+        self.assertEqual(len(self.staged()), 2)
+
+    def test_export_write_outside_a_download_is_refused(self) -> None:
+        portal, result = self.run_case(Scenario(export_on_load=True, export_on_download=1),
+                                       guard={"writes": [*self.login_write(), EXPORT_WRITE]})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("POST", "/api/statements/export"), 0)
+        self.assertIn("write_step_closed", {r["reason"] for r in result["guard"]["refused"]})
+        self.assertEqual(self.staged(), {})
+
+    def test_second_export_write_in_one_download_is_refused(self) -> None:
+        portal, result = self.run_case(Scenario(export_on_download=2),
+                                       guard={"writes": [*self.login_write(), EXPORT_WRITE]},
+                                       timeouts={"step_ms": 3000, "download_ms": 3000})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("POST", "/api/statements/export"), 1)
+        self.assertEqual(self.staged(), {})
+
+    @staticmethod
+    def login_write() -> list[dict]:
+        return [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session"}]
+
+    # --- a run killed between submit and result ------------------------
+
+    def test_run_killed_after_submit_still_uses_up_the_days_login(self) -> None:
+        scenario = Scenario(hang_login=True, username=self.username, password=self.password)
+        with SyntheticPortal(scenario) as portal:
+            raw = portal_config(portal, self.root, timeouts={"step_ms": 60000, "download_ms": 5000})
+            config_file = self.root / "courier.json"
+            config_file.write_text(json.dumps(raw), encoding="utf-8")
+            environ = dict(os.environ, **{USERNAME_VARIABLE: self.username, PASSWORD_VARIABLE: self.password})
+            process = subprocess.Popen(
+                [sys.executable, "-m", "courier_statement_downloader", "--config", str(config_file), "list"],
+                cwd=PACKAGE_ROOT, env=environ, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 90
+                while (portal.count("POST", "/api/session") < 1 and process.poll() is None
+                       and time.monotonic() < deadline):
+                    time.sleep(0.1)
+                self.assertEqual(portal.count("POST", "/api/session"), 1)
+                self.assertIsNone(process.poll())  # submitted, still waiting for the result
+            finally:
+                process.kill()  # TerminateProcess on Windows: no cleanup code runs
+                out, err = process.communicate(timeout=60)
+            self.assertEqual(out.strip(), b"")  # killed before any result line
+            self.assert_no_canary(err.decode("utf-8", "replace"))
+            portal.release.set()
+
+            with contextlib.closing(sqlite3.connect(self.root / "state" / STATE_FILENAME)) as db:
+                rows = db.execute("SELECT day, code, login_submitted FROM attempts").fetchall()
+            self.assertEqual([r[1:] for r in rows], [("LL_RUN_INTERRUPTED", 1)])
+            day = date.fromisoformat(rows[0][0])  # the day the killed run used
+            again = run_command(parse_config(raw), "list", today=day,
+                                environ={USERNAME_VARIABLE: self.username, PASSWORD_VARIABLE: self.password})
+            self.assertEqual(again["code"], "LL_RUN_INTERRUPTED", again)
+            self.assertEqual(portal.count("POST", "/api/session"), 1)
 
 
 if __name__ == "__main__":
