@@ -243,6 +243,10 @@ on:
       - "config/sales_weekly.example.json"
       - "docs/sales_weekly.md"
       - "tests/test_sales_weekly.py"
+      # The weekly sales send workflow (#246 SW2) and its offline contract test (`rest` shard), which
+      # runs the task's real events through it and reads its README entry and runbooks. Exact entries.
+      - "n8n-workflows/sales_weekly_send.workflow.json"
+      - "tests/test_sales_weekly_send_workflow.py"
   workflow_dispatch: {}
 
 jobs:

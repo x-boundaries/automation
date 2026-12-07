@@ -37,6 +37,8 @@ SETTING_PLACEHOLDERS = {
     "director": "REPLACE_WITH_DIRECTOR_EMAIL",
     "accounts_lead": "REPLACE_WITH_ACCOUNTS_LEAD_EMAIL",
     "accounts_inbox": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
+    "sales_lead": "REPLACE_WITH_SALES_LEAD_EMAIL",
+    "owner": "REPLACE_WITH_OWNER_EMAIL",
 }
 INPUT_FIELDS = [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"), ("report", "object")]
 LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
@@ -72,20 +74,32 @@ EXPECTED_EDGES = {
     ("Log Send Failed", 0, "Return Send Failed"),
     ("Log Not Sent", 0, "Return Not Sent"),
 }
-# kind -> (subject label, to role, cc role or "")
+# kind -> (subject label, to roles, cc roles, subject tag, Reply-To role, footer line in real mode)
+ACCOUNTS = ("XB accounts", "ACCOUNTS_INBOX", "Replies go to the accounts inbox.")
+SALES = ("XB sales", "OWNER", "Replies go to the owner.")
 KINDS = {
-    "AR_OVERDUE_WEEKLY": ("Overdue customers", "DIRECTOR", "ACCOUNTS_LEAD"),
-    "AP_DUE": ("Supplier payment due", "DIRECTOR", "ACCOUNTS_LEAD"),
-    "AP_NOT_KEYED": ("Not in AutoCount yet", "ACCOUNTS_INBOX", "ACCOUNTS_LEAD"),
-    "CONSIGN_MATCH": ("Invoice check", "ACCOUNTS_INBOX", ""),
-    "CONSIGN_REVIEW": ("Invoice check - please review", "ACCOUNTS_INBOX", "DIRECTOR"),
-    "TC_MISSING": ("Town Council notice missing", "ACCOUNTS_INBOX", ""),
+    "AR_OVERDUE_WEEKLY": ("Overdue customers", ["DIRECTOR"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
+    "AP_DUE": ("Supplier payment due", ["DIRECTOR"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
+    "AP_NOT_KEYED": ("Not in AutoCount yet", ["ACCOUNTS_INBOX"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
+    "CONSIGN_MATCH": ("Invoice check", ["ACCOUNTS_INBOX"], []) + ACCOUNTS,
+    "CONSIGN_REVIEW": ("Invoice check - please review", ["ACCOUNTS_INBOX"], ["DIRECTOR"]) + ACCOUNTS,
+    "TC_MISSING": ("Town Council notice missing", ["ACCOUNTS_INBOX"], []) + ACCOUNTS,
+    # The weekly sales reports (#246 SW2): to the director and the sales lead, cc and replies to the owner.
+    "SALES_WEEKLY_SHOPIFY": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_MG": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_JBM": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_MARKETPLACE": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    "SALES_WEEKLY_ALL": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
 }
+SALES_KINDS = [k for k in KINDS if k.startswith("SALES_WEEKLY_")]
+ACCOUNT_KINDS = [k for k in KINDS if k not in SALES_KINDS]
 TEST_INBOX = "ops-inbox@example.com"
 ROLE_ADDRESS = {
     "DIRECTOR": "director@example.com",
     "ACCOUNTS_LEAD": "accounts-lead@example.com",
     "ACCOUNTS_INBOX": "accounts@example.com",
+    "SALES_LEAD": "sales-lead@example.com",
+    "OWNER": "owner@example.com",
 }
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 AMOUNT = "S$12,345.67"
@@ -134,12 +148,16 @@ def request(**overrides):
 
 
 def settings(test_mode=True, **overrides):
+    """Every role filled and every kind listed in live_kinds (the committed copy lists none)."""
     value = {
         "test_mode": test_mode,
+        "live_kinds": ",".join(KINDS),
         "test_recipient": TEST_INBOX,
         "director": ROLE_ADDRESS["DIRECTOR"],
         "accounts_lead": ROLE_ADDRESS["ACCOUNTS_LEAD"],
         "accounts_inbox": ROLE_ADDRESS["ACCOUNTS_INBOX"],
+        "sales_lead": ROLE_ADDRESS["SALES_LEAD"],
+        "owner": ROLE_ADDRESS["OWNER"],
     }
     value.update(overrides)
     return value
@@ -310,9 +328,10 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         self.assertEqual(node["type"], "n8n-nodes-base.set")
         self.assertFalse(node["parameters"].get("includeOtherFields", False))
         values = assignments(node)
-        self.assertEqual(values, {"test_mode": True, **SETTING_PLACEHOLDERS})
+        # Test mode, and no kind may reach staff even after test_mode is turned off (live_kinds empty).
+        self.assertEqual(values, {"test_mode": True, "live_kinds": "", **SETTING_PLACEHOLDERS})
         types = {a["name"]: a["type"] for a in node["parameters"]["assignments"]["assignments"]}
-        self.assertEqual(types["test_mode"], "boolean")
+        self.assertEqual((types["test_mode"], types["live_kinds"]), ("boolean", "string"))
 
     def test_send_posts_only_the_rendered_message_to_the_gmail_api(self):
         # The Gmail node cannot send a text part with HTML, so the send is the Gmail API messages.send call
@@ -403,7 +422,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         for kind in KINDS:
             self.assertIn(kind, notes)
         for text in ("Test mode", "NOTICE_DUPLICATE", "NOTICE_FLOOD", "xb_alert_email_log", "send_failed",
-                     "Reply-To", "docs/accounts_notice_email.md"):
+                     "Reply-To", "docs/accounts_notice_email.md", "live_kinds"):
             self.assertIn(text, notes)
         self.assertTrue(notes.isascii())
         readme = README.read_text(encoding="utf-8")
@@ -413,7 +432,8 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for text in list(KINDS) + list(SETTING_PLACEHOLDERS.values()) + [
                 TABLE_PLACEHOLDER, "NOTICE_DUPLICATE", "NOTICE_FLOOD", "NOTICE_SETTINGS", "NOTICE_LOG_READ_FAILED",
-                "NOTICE_INTERNAL", "Rollback", "test_mode"]:
+                "NOTICE_INTERNAL", "Rollback", "test_mode", "live_kinds", "[XB sales TEST]",
+                "Sales Weekly - Send Report"]:
             self.assertIn(text, runbook)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for text in ("`ACCOUNTS`", "`ACCOUNTS-TEST`", "`held`", "NOTICE_DUPLICATE"):
@@ -548,38 +568,93 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
     def test_test_mode_sends_every_kind_only_to_the_test_recipient(self):
         bodies = [request(kind=kind) for kind in KINDS]
         for body, out in zip(bodies, self.validate(*bodies)):
-            label, to_role, cc_role = KINDS[body["kind"]]
+            label, to_roles, cc_roles, tag, _, _ = KINDS[body["kind"]]
             with self.subTest(kind=body["kind"]):
                 self.assertIs(out["valid"], True)
                 self.assertEqual(out["system"], "ACCOUNTS-TEST")
                 self.assertEqual(out["key"], body["kind"] + ":week:2026-12-07")
                 self.assertEqual((out["to"], out["cc"], out["reply_to"]), (TEST_INBOX, "", TEST_INBOX))
-                self.assertEqual(out["mail"]["subject"], "[XB accounts TEST] %s 2026-12-07" % label)
+                self.assertEqual(out["mail"]["subject"], "[%s TEST] %s 2026-12-07" % (tag, label))
                 text = out["mail"]["text"]
                 first = text.split("\n")[0]
-                self.assertEqual(first, "TEST: would go to " + to_role + (", cc " + cc_role if cc_role else ""))
+                self.assertEqual(first, "TEST: would go to " + ", ".join(to_roles)
+                                 + (", cc " + ", ".join(cc_roles) if cc_roles else ""))
                 self.assertEqual(EMAIL_RE.findall(text), [], "roles only, never addresses")
                 self.assertIn("\n".join(body["lines"]), text)
                 self.assertIn("Kind: %s | Ref: week:2026-12-07" % body["kind"], text)
                 self.assertIn("Test mode: sent to the operations inbox only.", text)
-                self.assertNotIn("TEST", out["mail"]["subject"].replace("[XB accounts TEST]", ""))
+                self.assertNotIn("TEST", out["mail"]["subject"].replace("[%s TEST]" % tag, ""))
 
     def test_real_mode_sends_each_kind_to_its_fixed_roles(self):
         bodies = [request(kind=kind) for kind in KINDS]
         for body, out in zip(bodies, self.validate(*bodies, config=settings(test_mode=False))):
-            label, to_role, cc_role = KINDS[body["kind"]]
+            label, to_roles, cc_roles, tag, reply_role, replies = KINDS[body["kind"]]
             with self.subTest(kind=body["kind"]):
                 self.assertIs(out["valid"], True)
                 self.assertEqual(out["system"], "ACCOUNTS")
-                self.assertEqual(out["to"], ROLE_ADDRESS[to_role])
-                self.assertEqual(out["cc"], ROLE_ADDRESS[cc_role] if cc_role else "")
-                self.assertEqual(out["reply_to"], ROLE_ADDRESS["ACCOUNTS_INBOX"])
-                self.assertEqual(out["mail"]["subject"], "[XB accounts] %s 2026-12-07" % label)
+                self.assertEqual(out["to"], ", ".join(ROLE_ADDRESS[r] for r in to_roles))
+                self.assertEqual(out["cc"], ", ".join(ROLE_ADDRESS[r] for r in cc_roles))
+                self.assertEqual(out["reply_to"], ROLE_ADDRESS[reply_role])
+                self.assertEqual(out["mail"]["subject"], "[%s] %s 2026-12-07" % (tag, label))
                 text = out["mail"]["text"]
                 self.assertTrue(text.startswith(body["lines"][0]), text)
                 self.assertNotIn("TEST", text)
                 self.assertEqual(EMAIL_RE.findall(text), [])
-                self.assertTrue(text.endswith("Replies go to the accounts inbox."), text)
+                self.assertTrue(text.endswith(replies), text)
+
+    def test_live_kinds_lets_one_family_go_live_while_the_other_stays_in_test(self):
+        # G0 6.2: with test_mode off, only the kinds listed in live_kinds reach their real roles.
+        sales_live = settings(test_mode=False, live_kinds=",".join(SALES_KINDS))
+        accounts_live = settings(test_mode=False, live_kinds=",".join(ACCOUNT_KINDS))
+        nothing_live = settings(test_mode=False, live_kinds="")
+        for config, live in ((sales_live, SALES_KINDS), (accounts_live, ACCOUNT_KINDS), (nothing_live, [])):
+            bodies = [request(kind=kind) for kind in KINDS]
+            for body, out in zip(bodies, self.validate(*bodies, config=config)):
+                tag = KINDS[body["kind"]][3]
+                with self.subTest(live=config["live_kinds"][:20], kind=body["kind"]):
+                    self.assertIs(out["valid"], True)
+                    if body["kind"] in live:
+                        self.assertEqual(out["system"], "ACCOUNTS")
+                        self.assertNotEqual(out["to"], TEST_INBOX)
+                        self.assertTrue(out["mail"]["subject"].startswith("[%s] " % tag))
+                    else:
+                        self.assertEqual((out["system"], out["to"], out["cc"], out["reply_to"]),
+                                         ("ACCOUNTS-TEST", TEST_INBOX, "", TEST_INBOX))
+                        self.assertTrue(out["mail"]["subject"].startswith("[%s TEST] " % tag))
+                        self.assertTrue(out["mail"]["text"].startswith("TEST: would go to "))
+        # test_mode true still forces every kind to test, listed or not.
+        bodies = [request(kind=kind) for kind in KINDS]
+        for out in self.validate(*bodies, config=settings(test_mode=True)):
+            self.assertEqual((out["system"], out["to"]), ("ACCOUNTS-TEST", TEST_INBOX))
+        # A kind in test mode needs only the test recipient, even while another kind is live.
+        (mg,) = self.validate(request(kind="SALES_WEEKLY_MG"), config=settings(
+            test_mode=False, live_kinds="AP_DUE", sales_lead=SETTING_PLACEHOLDERS["sales_lead"],
+            owner=SETTING_PLACEHOLDERS["owner"]))
+        self.assertEqual((mg["valid"], mg["to"]), (True, TEST_INBOX))
+
+    def test_a_sales_report_goes_to_the_sales_roles_and_replies_to_the_owner(self):
+        body = {**request(kind="SALES_WEEKLY_ALL", ref="week:2026-12-06", short="All channels: week to Sun 6 Dec 2026"),
+                "report": small_report(title="Weekly sales - all channels", period="Mon 30 Nov - Sun 6 Dec 2026")}
+        (real,) = self.validate(body, config=settings(test_mode=False, live_kinds="SALES_WEEKLY_ALL"))
+        msg, code = self.render(real)
+        self.assertEqual(code, "")
+        self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]),
+                         (ROLE_ADDRESS["DIRECTOR"] + ", " + ROLE_ADDRESS["SALES_LEAD"], ROLE_ADDRESS["OWNER"],
+                          ROLE_ADDRESS["OWNER"]))
+        self.assertIsNone(msg["Bcc"])
+        self.assertEqual(msg["Subject"], "[XB sales] Weekly sales All channels: week to Sun 6 Dec 2026")
+        text, html = (text_of(p) for p in msg.iter_parts())
+        self.assertTrue(text.endswith("Kind: SALES_WEEKLY_ALL | Ref: week:2026-12-06\nReplies go to the owner."), text)
+        self.assertIn("X-BOUNDARIES - SALES</div>", html)
+        self.assertNotIn("ACCOUNTS", html)
+        (test,) = self.validate(body, config=settings(test_mode=False, live_kinds="SALES_WEEKLY_MG"))
+        msg, _ = self.render(test)
+        self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]), (TEST_INBOX, None, TEST_INBOX))
+        self.assertEqual(msg["Subject"], "[XB sales TEST] Weekly sales All channels: week to Sun 6 Dec 2026")
+        text, html = (text_of(p) for p in msg.iter_parts())
+        self.assertTrue(text.startswith("TEST: would go to DIRECTOR, SALES_LEAD, cc OWNER\n"), text)
+        self.assertIn(">TEST: would go to DIRECTOR, SALES_LEAD, cc OWNER</td>", html)
+        self.assertEqual(EMAIL_RE.findall(text), [])
 
     def test_bad_input_is_rejected_with_a_fixed_code(self):
         cases = {
@@ -623,6 +698,15 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
             settings(test_mode=None),
             {**settings(), "extra": "x@example.com"},
             {k: v for k, v in settings().items() if k != "director"},
+            {k: v for k, v in settings().items() if k != "live_kinds"},
+            # live_kinds: kind names only, comma-separated, no spaces; a name that is no kind is refused.
+            settings(live_kinds="AP_DUE, AR_OVERDUE_WEEKLY"),
+            settings(live_kinds="AP_DUE,"),
+            settings(live_kinds="SALES_WEEKLY_EVERYTHING"),
+            settings(live_kinds="ap_due"),
+            settings(live_kinds="__proto__"),
+            settings(live_kinds=["AP_DUE"]),
+            settings(live_kinds=None),
             # Real mode: every role the kind uses, plus ACCOUNTS_INBOX for Reply-To, must be one real address.
             settings(test_mode=False, director="REPLACE_WITH_DIRECTOR_EMAIL"),
             settings(test_mode=False, accounts_lead="REPLACE_WITH_ACCOUNTS_LEAD_EMAIL"),
@@ -644,8 +728,17 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertEqual((match["valid"], match["to"], match["cc"]), (True, ROLE_ADDRESS["ACCOUNTS_INBOX"], ""))
         (weekly,) = self.validate(request(kind="AR_OVERDUE_WEEKLY"), config=config)
         self.assertEqual(weekly, {"valid": False, "reason": "NOTICE_SETTINGS"})
+        # A sales kind in real mode needs DIRECTOR, SALES_LEAD and OWNER (cc and Reply-To), not the accounts roles.
+        for role in ("director", "sales_lead", "owner"):
+            (out,) = self.validate(request(kind="SALES_WEEKLY_MG"),
+                                   config=settings(test_mode=False, **{role: SETTING_PLACEHOLDERS[role]}))
+            self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"}, role)
+        (sales,) = self.validate(request(kind="SALES_WEEKLY_MG"), config=settings(
+            test_mode=False, accounts_lead=SETTING_PLACEHOLDERS["accounts_lead"],
+            accounts_inbox=SETTING_PLACEHOLDERS["accounts_inbox"]))
+        self.assertIs(sales["valid"], True)
         # The committed settings themselves: test mode with the placeholder recipient is refused, not sent.
-        committed = {"test_mode": True, **SETTING_PLACEHOLDERS}
+        committed = {"test_mode": True, "live_kinds": "", **SETTING_PLACEHOLDERS}
         (out,) = self.validate(request(), config=committed)
         self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"})
 
