@@ -1977,6 +1977,16 @@ until S6 is reviewed (#288 G0 Q8).
 
 ### Daily summary email (#288 slice 3)
 
+**Off (owner decision).** The VM task `\XB\XB-MemberSync-DailySummary` was disabled on
+6 Dec 2026 and the n8n workflow `Member Sync - Daily Summary` was deactivated on
+7 Dec 2026 (it stays in n8n, not archived). The daily health check no longer
+watches it. Member-sync errors will email through the errors-only member-sync
+error alert (`Member Sync - Error Alert`) once its live steps are done; until
+then no member-sync problem is emailed. Turning the summary back on needs the
+owner's OK: activate the n8n workflow first, then re-enable the VM task, so the
+VM never posts into an inactive workflow. The rest of this section describes
+how it worked.
+
 A separate read-only task, `\XB\XB-MemberSync-DailySummary`, runs once a day
 at 06:40 SGT (after the 06:00 deferred-create run and the 06:15 and 06:30
 runs) as the sync's own task account, and reports one summary that replaces
