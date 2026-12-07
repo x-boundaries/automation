@@ -5,6 +5,10 @@ with the local Node runtime against synthetic requests and synthetic log rows. E
 fake.
 """
 
+import base64
+import email
+import email.policy
+import importlib.util
 import json
 import re
 import shutil
@@ -22,6 +26,9 @@ TABLE_DOC = ROOT / "docs" / "ops_alert_email_log.md"
 VALIDATE = "Validate Alert Request"
 DECIDE = "Decide Fold Or Send"
 GMAIL = "Send Alert Email"
+RENDER = "Render Email"
+GENERATOR = ROOT / "n8n-workflows" / "scripts" / "generate_email_render.py"
+NEXT_BOX = "<strong>Next:</strong> forward this email to Claude.</div>"
 RECIPIENT_PLACEHOLDER = "REPLACE_WITH_OPERATIONS_INBOX"
 TABLE_PLACEHOLDER = "REPLACE_WITH_ALERT_LOG_TABLE_ID"
 INPUT_FIELDS = [("system", "string"), ("severity", "string"), ("key", "string"), ("short", "string"),
@@ -34,7 +41,7 @@ ALLOWED_TYPES = {
     "n8n-nodes-base.code",
     "n8n-nodes-base.if",
     "n8n-nodes-base.dataTable",
-    "n8n-nodes-base.gmail",
+    "n8n-nodes-base.httpRequest",
     "n8n-nodes-base.set",
     "n8n-nodes-base.stickyNote",
 }
@@ -48,9 +55,11 @@ EXPECTED_EDGES = {
     (DECIDE, 0, "Hold Back Alert"),
     (DECIDE, 1, "Return Internal Error"),
     ("Hold Back Alert", 0, "Log Held Back Alert"),
-    ("Hold Back Alert", 1, GMAIL),
+    ("Hold Back Alert", 1, RENDER),
     ("Log Held Back Alert", 0, "Flood Notice Due"),
-    ("Flood Notice Due", 0, GMAIL),
+    ("Flood Notice Due", 0, RENDER),
+    (RENDER, 0, GMAIL),
+    (RENDER, 1, "Classify Send Error"),
     ("Flood Notice Due", 1, "Return Held Back"),
     (GMAIL, 0, "Log Email Sent"),
     (GMAIL, 1, "Classify Send Error"),
@@ -132,6 +141,10 @@ def walk_keys(value, trail=()):
             yield from walk_keys(child, trail + (index,))
 
 
+def decode_raw(raw):
+    return email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
+
+
 def edges_of(workflow):
     return {
         (source, index, link["node"])
@@ -191,7 +204,7 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         # Every path ends in a Return node; nothing stops the caller with an error.
         sinks = working - {e[0] for e in EXPECTED_EDGES}
         self.assertEqual(sinks, set(RETURN_NODES))
-        for name in (VALIDATE, DECIDE, GMAIL):
+        for name in (VALIDATE, DECIDE, RENDER, GMAIL):
             self.assertEqual(self.nodes[name].get("onError"), "continueErrorOutput", name)
 
     def test_a_failed_log_read_reaches_decide_once(self):
@@ -205,25 +218,56 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         feeding_decide = [(source, index) for source, index, target in edges_of(self.workflow) if target == DECIDE]
         self.assertEqual(feeding_decide, [("Read Recent Log", 0)])
 
-    def test_gmail_is_one_plain_text_send_to_the_placeholder_only(self):
+    def test_send_is_one_gmail_api_post_of_the_rendered_message(self):
+        # Email format S1: the Gmail node cannot send a text part with an HTML part, so Render Email builds
+        # one multipart/alternative message and Send Alert Email posts it to the Gmail API.
         node = self.nodes[GMAIL]
-        params = node["parameters"]
-        self.assertEqual((params["resource"], params["operation"]), ("message", "send"))
-        self.assertEqual(params["sendTo"], RECIPIENT_PLACEHOLDER)
-        self.assertEqual(params["emailType"], "text")
-        self.assertEqual(params["subject"], "={{ $('Decide Fold Or Send').first().json.mail.subject }}")
-        self.assertEqual(params["message"], "={{ $('Decide Fold Or Send').first().json.mail.text }}")
-        self.assertIs(params["options"]["appendAttribution"], False)
-        self.assertEqual(set(params["options"]), {"appendAttribution"}, "no cc, bcc, reply-to or sender name")
+        self.assertEqual((node["type"], node["typeVersion"]), ("n8n-nodes-base.httpRequest", 4.2))
+        self.assertEqual(node["parameters"], {
+            "method": "POST",
+            "url": "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            "authentication": "predefinedCredentialType",
+            "nodeCredentialType": "gmailOAuth2",
+            "sendBody": True,
+            "contentType": "json",
+            "specifyBody": "json",
+            "jsonBody": "={{ JSON.stringify({ raw: $('Render Email').first().json.raw }) }}",
+            "options": {"redirect": {"redirect": {"followRedirects": False}}, "timeout": 60000},
+        })
         # No automatic retry: a retry after a timeout can double-send (same rule as Owner Email).
         self.assertIs(node.get("retryOnFail"), False)
         for key in ("maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
             self.assertNotIn(key, node)
-        senders = [n["name"] for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.gmail"]
-        self.assertEqual(senders, [GMAIL])
-        # The placeholder is the only recipient value in the whole export.
-        text = WORKFLOW.read_text(encoding="utf-8")
-        self.assertEqual(text.count('"sendTo"'), 1)
+        types = [n["type"] for n in self.workflow["nodes"]]
+        self.assertEqual([n["name"] for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.httpRequest"], [GMAIL])
+        self.assertNotIn("n8n-nodes-base.gmail", types)
+        render = self.nodes[RENDER]
+        self.assertEqual((render["type"], render.get("onError")), ("n8n-nodes-base.code", "continueErrorOutput"))
+        # The placeholder is the only recipient value in the export (outside the notes), in Render Email only.
+        working = json.dumps([n for n in self.workflow["nodes"] if n["type"] != "n8n-nodes-base.stickyNote"])
+        self.assertEqual(working.count(RECIPIENT_PLACEHOLDER), 1)
+        self.assertIn("const RECIPIENT = '" + RECIPIENT_PLACEHOLDER + "';", render["parameters"]["jsCode"])
+        self.assertNotIn('"sendTo"', WORKFLOW.read_text(encoding="utf-8"))
+        # Its renderer is the generated copy of the shared source (the drift check covers this target).
+        spec = importlib.util.spec_from_file_location("generate_email_render", GENERATOR)
+        generator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(generator)
+        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {RENDER: ["render"]})
+
+    def test_render_failed_reaches_the_log_row_and_never_the_answer(self):
+        code = self.nodes["Log Email Sent"]["parameters"]["columns"]["value"]["code"]
+        self.assertEqual(code, "={{ $('Decide Fold Or Send').first().json.mail_row.code"
+                               " || $('Render Email').first().json.render_code }}")
+        sent = {a["name"]: a["value"] for a in self.nodes["Return Sent"]["parameters"]["assignments"]["assignments"]}
+        self.assertEqual(sent["code"], "={{ $('Decide Fold Or Send').first().json.mail_row.code }}")
+        body = code[4:-3]
+        script = ("const cases = %s; process.stdout.write(JSON.stringify(cases.map(([a, b]) => { const $ = (n) => "
+                  "({ first: () => ({ json: n === 'Render Email' ? { render_code: b } : { mail_row: { code: a } } }) }); "
+                  "return (%s); })));" % (json.dumps([["", ""], ["", "render_failed"], ["log_read_failed", "render_failed"],
+                                                      ["log_read_failed", ""]]), body))
+        done = subprocess.run([shutil.which("node"), "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), ["", "render_failed", "log_read_failed", "log_read_failed"])
 
     def test_every_outcome_is_logged_and_a_log_failure_never_blocks(self):
         outcomes = {}
@@ -321,7 +365,7 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
 class OpsAlertEmailCodeTests(unittest.TestCase):
-    def run_cases(self, cases):
+    def run_cases(self, cases, expect_ok=True):
         with tempfile.TemporaryDirectory() as tmp:
             harness = Path(tmp) / "harness.js"
             harness.write_text(HARNESS, encoding="utf-8")
@@ -331,6 +375,8 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         results = json.loads(done.stdout)
+        if not expect_ok:
+            return results
         for result in results:
             self.assertTrue(result["ok"], result)
         return [result["out"] for result in results]
@@ -896,6 +942,125 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
     def nodes_code(self):
         workflow =json.loads(WORKFLOW.read_text(encoding="utf-8"))
         return next(n for n in workflow["nodes"] if n["name"] == VALIDATE)["parameters"]["jsCode"]
+
+    # ---- Render Email (email format S1, tier 1) ---- #
+    def render(self, plan, expect_ok=True):
+        case = {"node": RENDER, "items": [{}], "now_ms": int(NOW.timestamp() * 1000), "nodes": {DECIDE: plan}}
+        if not expect_ok:
+            (result,) = self.run_cases([case], expect_ok=False)
+            return result
+        (out,) = self.run_cases([case])
+        (item,) = out
+        return item["json"]
+
+    def fixtures(self):
+        """Every kind of email this sender writes: alert, alert with a fold note, flood notice, daily, health."""
+        return {
+            "alert": self.decide([]),
+            "fold": self.decide([row(90), row(50, outcome="folded"), row(20, outcome="folded")]),
+            "flood": self.decide([row(m, key="k%d" % m) for m in range(1, 11)]),
+            "daily": self.decide([], self.daily()),
+            "health": self.decide([], {"valid": True, **self.health()}),
+        }
+
+    def parts(self, out):
+        message = decode_raw(out["raw"])
+        self.assertEqual(message.get_content_type(), "multipart/alternative")
+        text, html = message.iter_parts()
+        self.assertEqual((text.get_content_type(), text.get_content_charset()), ("text/plain", "utf-8"))
+        self.assertEqual((html.get_content_type(), html.get_content_charset()), ("text/html", "utf-8"))
+        return message, text.get_payload(decode=True).decode("utf-8"), html.get_payload(decode=True).decode("utf-8")
+
+    def test_every_email_keeps_its_text_exactly_and_gains_an_html_part(self):
+        fixtures = self.fixtures()
+        self.assertIn("(+2 folded since ", fixtures["fold"]["mail"]["text"])
+        self.assertEqual(fixtures["flood"]["mail"]["subject"], "[XB alert] AC2-STOCK WARN alert_flood")
+        for name, plan in fixtures.items():
+            with self.subTest(email=name):
+                out = self.render(plan)
+                self.assertEqual(out, {"raw": out["raw"], "render_code": ""})
+                message, text, html = self.parts(out)
+                # The text part is the text Decide Fold Or Send built, byte for byte (CRLF line ends on the wire).
+                self.assertNotIn("\n", text.replace("\r\n", ""))
+                self.assertEqual(text.replace("\r\n", "\n"), plan["mail"]["text"])
+                self.assertEqual(message["To"], RECIPIENT_PLACEHOLDER)
+                self.assertEqual(message["Subject"], plan["mail"]["subject"])
+                self.assertEqual(message["Date"], "Fri, 06 Nov 2026 06:30:00 +0000")
+                self.assertIsNone(message["Cc"])
+                self.assertIsNone(message["Reply-To"])
+                self.assertTrue(html.startswith("<!doctype html>"))
+                self.assertIn("<title>" + plan["mail"]["subject"] + "</title>", html)
+                self.assertIn("Log: n8n Data Table xb_alert_email_log.", html)
+
+    def test_html_tone_badge_meta_and_next_box_follow_the_severity(self):
+        expected = {  # email: (badge, bar colour, Next box, system)
+            "alert": ("ERROR", "#b42318", True, "AC2-STOCK"),
+            "fold": ("ERROR", "#b42318", True, "AC2-STOCK"),
+            "flood": ("WARN", "#93370d", True, "AC2-STOCK"),
+            "daily": ("INFO", "#067647", False, "MEMBER-SYNC"),
+            "health": ("ERROR", "#b42318", True, "HEALTH"),
+        }
+        for name, plan in self.fixtures().items():
+            badge, bar, next_box, system = expected[name]
+            with self.subTest(email=name):
+                _, text, html = self.parts(self.render(plan))
+                self.assertIn("<td style=\"background:" + bar + ";height:6px;", html)
+                self.assertIn(">" + badge + "</span>", html)
+                self.assertIn(">" + system + " \u00b7 6 Nov 2026 14:30 SGT</span>", html)
+                self.assertEqual(html.count(NEXT_BOX), 1 if next_box else 0)
+                # The fixed box is HTML only.
+                self.assertNotIn("forward this email to Claude", text)
+                if next_box:
+                    self.assertLess(html.index(NEXT_BOX), html.index("Log: n8n Data Table"))
+        # WARN and INFO alerts of an ordinary system follow the same map.
+        warn = self.decide([], validated(severity="WARN"))
+        info = self.decide([], validated(severity="INFO"))
+        _, _, warn_html = self.parts(self.render(warn))
+        _, _, info_html = self.parts(self.render(info))
+        self.assertIn("background:#93370d;height:6px;", warn_html)
+        self.assertEqual(warn_html.count(NEXT_BOX), 1)
+        self.assertIn("background:#067647;height:6px;", info_html)
+        self.assertEqual(info_html.count(NEXT_BOX), 0)
+
+    def test_health_headline_shows_the_count_with_the_check_line_under_it(self):
+        _, _, html = self.parts(self.render(self.fixtures()["health"]))
+        self.assertIn(";padding-top:10px\">3 of 10 watched jobs need a look.</div>", html)
+        self.assertIn(";padding-top:2px\">XB daily health check, Thu 19 Nov 2026 07:30 SGT</div>", html)
+        _, _, alert = self.parts(self.render(self.decide([], validated(lines=["Export: ERROR", "- a: b"]))))
+        self.assertIn(";padding-top:10px\">Export: ERROR</div>", alert, "only the health email splits its headline")
+
+    def test_alert_text_lands_in_the_html_as_text_only(self):
+        hostile = ["Export <script>alert(1)</script>", '- "><img src=x onerror=alert(1)>', "Hour: <b>14</b> & more",
+                   "<!-- x --><style>*{display:none}</style>"]
+        plan = self.decide([], validated(lines=hostile))
+        _, text, html = self.parts(self.render(plan))
+        self.assertEqual(text.replace("\r\n", "\n"), plan["mail"]["text"])
+        for bad in ("<script", "<img", "<b>", "<!--", "<style"):
+            self.assertNotIn(bad, html)
+        self.assertIn("Export &lt;script&gt;alert(1)&lt;/script&gt;", html)
+        self.assertIn("&quot;&gt;&lt;img src=x onerror=alert(1)&gt;", html)
+
+    def test_a_render_failure_sends_the_text_alone_and_logs_render_failed(self):
+        plan = self.decide([])
+        broken = {**plan, "mail_row": {**plan["mail_row"], "sent_at": "not a time"}}
+        too_big = {**plan, "mail": {**plan["mail"], "text": "\n".join(["<&>" * 90] * 400)}}
+        for name, case in (("render throws", broken), ("html over 80,000 characters", too_big)):
+            with self.subTest(case=name):
+                out = self.render(case)
+                self.assertEqual(out["render_code"], "render_failed")
+                message = decode_raw(out["raw"])
+                self.assertEqual(message.get_content_type(), "text/plain")
+                self.assertFalse(message.is_multipart())
+                self.assertEqual(message.get_payload(decode=True).decode("utf-8").replace("\r\n", "\n"),
+                                 case["mail"]["text"])
+                self.assertEqual(message["Subject"], plan["mail"]["subject"])
+
+    def test_a_message_that_cannot_be_built_fails_to_the_error_output(self):
+        # Render Email continues on its error output to Classify Send Error, so this is send_failed, never lost
+        # silently and never sent with a broken header.
+        plan = self.decide([])
+        result = self.render({**plan, "mail": {**plan["mail"], "subject": "x\r\nBcc: someone"}}, expect_ok=False)
+        self.assertEqual(result, {"ok": False, "error": "bad header Subject"})
 
     # ---- daily health path (#325 H1) ---- #
     def health(self, **overrides):
