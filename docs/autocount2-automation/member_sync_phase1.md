@@ -1818,7 +1818,8 @@ credential migration first, so the probe does not fail
   long one login takes on the VM is not known yet; S4 measures it (`digest`
   prints `runs.duration_seconds_max` and `duration_seconds_median`).
 - Run-time check (S4, then daily in S7): compare the digest's
-  `duration_seconds_max` with the 600 s execution limit. If it passes about
+  `duration_seconds_max` with the 520 s limit (the error-alert wrapper stops
+  a run at 520 s, before the task's own 600 s limit). If it passes about
   300 s, lower `max_pending_rechecks_per_run` (config edit, next run). A
   longer interval does not help: it does not shorten a run, only spaces the
   runs out, and a run that reaches the limit is still stopped part-way.
@@ -1937,7 +1938,8 @@ The dry run prints the task XML that `-Register` registers: folder `\XB\`
 (pinned: `-TaskPath` accepts only exactly `\XB\`, G2 #281 LATER-4),
 name `XB-MemberSync`, one trigger repeating every `-IntervalMinutes` with no
 end, `IgnoreNew`, `PT10M`, `LeastPrivilege`, logon `Password`, action
-`python <repo>\directlocal\xb_member_sync.py run --config <live config> --direction both`.
+`python <repo>\directlocal\xb_member_sync_alert.py run --config <live config> --direction both`
+(the sync through its errors-only alert wrapper: "Error alerts" below).
 It never replaces an existing task.
 
 ### Hypercare alerts that need action
@@ -1971,9 +1973,89 @@ make the morning STOP, `uncertain_writes`) and a refusal (exit 2, for
 example `ac2_credential_user_refused`; the summary makes the morning STOP,
 `task_last_result`, when it is the sync task's last result). A morning whose
 alert list was cut to 20 codes (`other_alert_codes`) is emailed too, since a
-cut code may be one of the above. They reach the Owner by email in the daily
-summary at 06:40 (#288 slice 3, below); there is no real-time push for them
-until S6 is reviewed (#288 G0 Q8).
+cut code may be one of the above. The daily summary that emailed them is off
+(owner, 6 and 7 Dec 2026). The errors-only alert ("Error alerts", next)
+emails `possible_duplicate_member`, `member_type_unknown`, open uncertain
+writes, refusals and every alert that is not a staff matter within the run
+that finds them; the staff matters listed there are not emailed.
+
+### Error alerts
+
+Owner, 6 Dec 2026: a member-sync failure is emailed as a short errors-only
+alert, silent while all is fine (the daily summary is off). The task
+`\XB\XB-MemberSync` runs `directlocal\xb_member_sync_alert.py` with the same
+arguments as before (`run --config <live config> --direction both`). The
+wrapper:
+
+1. runs `xb_member_sync.py run` (unchanged) as a child with the same
+   interpreter and arguments, and passes its output through;
+2. stops the child after 520 seconds, before the task's own 10-minute limit,
+   the same way the limit stopped it before (an open write stays UNCERTAIN and
+   holds its customer); the task's last result is then 1;
+3. after a completed run only, runs `xb_member_sync.py digest --hours 1`
+   (read-only: no lock, no login, no write);
+4. when something needs fixing, POSTs one codes-only
+   `xb.member_sync.error_alert.v1` event to the n8n workflow
+   `Member Sync - Error Alert` (`n8n-workflows/member_sync_error_alert.workflow.json`),
+   which emails it through `XB Ops Alert Email`: subject
+   `[XB alert] MEMBER-SYNC ERROR <first code>` (`+N` when there are more);
+5. exits with the sync's own exit code, so the task's last result means what
+   it meant before.
+
+| Code | Means | First look |
+| --- | --- | --- |
+| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, config, ledger, lock ...). An AutoCount login or read failure is a refusal too, for example `bridge_read_failed:autocount_login_rejected` or `bridge_read_failed:autocount_sql_connection_failed` | the refusal code in this runbook; for `bridge_read_failed:*`, AutoCount and its bridge |
+| `sync_timed_out` | the run took over 520 seconds and was stopped | the next run's result; open uncertain writes |
+| `sync_crashed` (with the exit code) | an exit code other than 0, 2 or 3 | run `run` by hand on the VM |
+| `sync_no_answer` | exit 0 or 3 without the result line | as `sync_crashed` |
+| `runs_unfinished` (with a count) | runs of the last hour that did not finish (digest) | the digest |
+| `uncertain_writes` (with a count) | open UNCERTAIN writes; each holds its customer (digest) | `digest --hours 1`; never send the write again by hand |
+| `possible_duplicate_member` | the alert of that name | "Hypercare alerts that need action" |
+| `member_type_unknown` | every create is refused until the type exists in the book | "Hypercare alerts that need action" |
+| `shopify_write` | a Shopify customer create while `shopify_create_enabled` is false, or an uncertain create | stop the sync first (off switch), then look |
+| `alert_unexpected` (with the alert codes) | a run alert that is not a staff matter (below), for example `changelog_id_reset_detected`, `changelog_row_unparsed`, `member_linked_to_other_customer`, `shopify_customer_linked_to_other_member`, `ac2_member_hold_stuck`, `created_time_missing`, or any code added to the sync later | the alert's row in "Hypercare alerts that need action" or the sync's code; `digest --hours 1` |
+| `digest_failed` | the digest after a completed run refused or did not answer | run `digest --hours 1` by hand |
+
+- Errors only: a clean run sends nothing, and so does a run whose only
+  alerts are staff matters. The staff matters are a closed list:
+  `waiting_for_staff`, `created_after_wait`, `no_phone_sign_up_needs_staff`,
+  `max_writes_per_run_reached`, `shopify_pending_backlog`,
+  `ac2_pending_would_create_backlog`, `customer_held_by_open_write`,
+  `create_rate_capped` and every `memberno_*` code. Every other alert is
+  emailed (`alert_unexpected`), so a new alert never goes silent. There is
+  no heartbeat and no daily OK mail.
+- Once per problem per Singapore day: the same code is not sent again that
+  day; a refusal counts per refusal code and an unexpected alert per alert
+  code, so a different AutoCount refusal later the same day is still sent.
+  One email names at most 5 unexpected alert codes; the rest go at the next
+  run. Only n8n's 200 answer counts as sent: a 400, 500, 502 or no answer
+  is not, so the next run (15 minutes later) tries again.
+- The event carries closed codes, the sync's refusal and alert codes, two
+  counts, the exit code and the time only: never a name, phone, email,
+  MemberNo, customer reference or path.
+- Settings: `member_sync_error_alert.json` in the same folder as the live
+  sync config (no new key in the sync config); example
+  `config/member_sync_error_alert.example.json`. `output_dir` is a local
+  folder outside the sync state root; it holds
+  `member_sync_error_alert_state.json`: today's sent codes and `last`, the
+  latest outcome (`at`, `status`, `http_status`, `codes`) whenever a run
+  found a problem, including `already_sent_today`, `disabled`,
+  `secret_unavailable`, `send_failed` and `internal_error`. The webhook secret is a Windows Credential Manager generic
+  credential of the task account (`send.secret_credential_target`), sent in
+  the header `send.auth_header_name`. Check the file with
+  `python <clone>\directlocal\xb_member_sync_alert.py check-settings --config <live config>`.
+- The alert never stops or changes the sync: missing or refused settings, a
+  missing secret or a failed POST only change the wrapper's last stderr line
+  (`{"member_sync_error_alert": <status>, ...}`), which Task Scheduler does
+  not keep, and `last` in the state file (missing or refused settings and an
+  invalid output folder leave no state file, only the stderr line). Until the
+  health check reads `last` and watches `Member Sync - Error Alert`
+  (planned), a broken alert route is seen only on the VM.
+- Off, keeping the sync: set `send.enabled` to `false`. Back to the plain
+  sync: `scripts\xb_repoint_task_clone.ps1 -RestoreFromXml <backup> -Apply`
+  with the backup the re-point wrote (the action goes back to
+  `xb_member_sync.py run`). On: re-point the task to a pinned clone with
+  `-NewScript xb_member_sync_alert.py` (vm_pinned_clones_runbook.md).
 
 ### Daily summary email (#288 slice 3)
 

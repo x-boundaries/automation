@@ -1,6 +1,9 @@
 <#
 Registers the #155 member sync (directlocal\xb_member_sync.py run --direction both) as a
-Windows Task Scheduler task. Go-live design T1-T3, step S4 (shadow schedule).
+Windows Task Scheduler task. Go-live design T1-T3, step S4 (shadow schedule). The task runs it
+through directlocal\xb_member_sync_alert.py with the same arguments (owner, 6 Dec 2026): the
+wrapper runs xb_member_sync.py unchanged and emails only problems to fix; see
+member_sync_phase1.md, "Error alerts".
 
 NOT RUN BY THE BUILD. Without -Register this script only validates and prints the task XML
 it would register (a dry run; the default). Registering needs -Register and the owner's OK
@@ -107,6 +110,11 @@ $scriptPath = Join-Path $RepoRoot "directlocal\xb_member_sync.py"
 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
     throw "Sync script not found under the repository root."
 }
+# The main task runs the sync through its errors-only alert wrapper (same arguments).
+$alertScriptPath = Join-Path $RepoRoot "directlocal\xb_member_sync_alert.py"
+if (-not (Test-Path -LiteralPath $alertScriptPath -PathType Leaf)) {
+    throw "Sync alert wrapper not found under the repository root."
+}
 if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
     throw "Config file not found."
 }
@@ -148,7 +156,7 @@ else {
     $interval = "PT$($IntervalMinutes)M"
     $timeLimit = "PT10M"
     $startWhenAvailable = "true"
-    $arguments = "`"$scriptPath`" run --config `"$ConfigPath`" --direction both"
+    $arguments = "`"$alertScriptPath`" run --config `"$ConfigPath`" --direction both"
     $description = "#155 member sync, both directions, every $IntervalMinutes minutes (book $book). Create switches live in the config; see member_sync_phase1.md Go-live."
 }
 $taskXml = @"

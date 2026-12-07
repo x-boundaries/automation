@@ -115,6 +115,9 @@ class StaticRepointTests(unittest.TestCase):
         self.assertIn("Get-XbActionFromTaskBackup -Path $RestoreFromXml -TaskUri ($TaskPath + $TaskName) -CurrentExecute", self.code)
         self.assertNotIn("SelectNodes", self.code.split("if (-not $Apply) {")[0])
 
+    def test_new_script_reaches_the_checked_action_helper(self):
+        self.assertIn("-NewRepoRoot $NewRepoRoot -NewScript $NewScript", self.code)
+
     def test_new_clone_must_pass_the_pinned_check(self):
         self.assertIn("Get-XbPinnedCloneProblem -RepoRoot $NewRepoRoot", self.code)
         self.assertIn('throw "Refusing: $pinProblem"', self.code)
@@ -256,12 +259,44 @@ class RepointedActionTests(PowerShellTestCase):
     OLD = "C:\\XB\\automation"
     PY = "C:\\Python311\\python.exe"
 
-    def repoint(self, arguments, new_root, execute=None, working=None):
-        script = ("$r = Get-XbRepointedAction -Execute {e} -Arguments {a} -WorkingDirectory {w} -NewRepoRoot {n}; "
+    def repoint(self, arguments, new_root, execute=None, working=None, new_script=None):
+        script = ("$r = Get-XbRepointedAction -Execute {e} -Arguments {a} -WorkingDirectory {w} -NewRepoRoot {n}{s}; "
                   "Write-Output $r.Arguments; Write-Output $r.WorkingDirectory; $r.Notes | ForEach-Object {{ Write-Output ('NOTE ' + $_) }}").format(
             e=ps_quote(self.PY if execute is None else execute), a=ps_quote(arguments),
-            w=ps_quote(self.OLD if working is None else working), n=ps_quote(new_root))
+            w=ps_quote(self.OLD if working is None else working), n=ps_quote(new_root),
+            s="" if new_script is None else " -NewScript " + ps_quote(new_script))
         return self.ps(script)
+
+    def test_new_script_switches_to_a_sibling_file_and_keeps_every_argument(self):
+        # #155: the member sync task moves to its errors-only alert wrapper with the same arguments.
+        clone = self.make_clone(files={"directlocal/xb_member_sync.py": "x = 1\n", "directlocal/xb_member_sync_alert.py": "x = 1\n"})
+        args = '"C:\\XB\\automation\\directlocal\\xb_member_sync.py" run --config "D:\\p\\member_sync.json" --direction both'
+        code, out, err = self.repoint(args, clone, new_script="xb_member_sync_alert.py")
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], f'"{clone}\\directlocal\\xb_member_sync_alert.py" run --config "D:\\p\\member_sync.json" --direction both')
+        self.assertEqual(lines[1], str(clone))
+        self.assertEqual(lines[2:], ["NOTE The script changes from directlocal\\xb_member_sync.py to directlocal\\xb_member_sync_alert.py."])
+        code, out, err = self.repoint(args, clone, new_script="")
+        self.assertEqual((code, out.splitlines()[0]), (0, f'"{clone}\\directlocal\\xb_member_sync.py" run --config "D:\\p\\member_sync.json" --direction both'), err)
+
+    def test_new_script_is_only_a_sibling_file_name(self):
+        clone = self.make_clone(files={"directlocal/xb_member_sync.py": "x = 1\n", "directlocal/other.ps1": "x\n",
+                                       "scripts/xb_member_sync_alert.py": "x = 1\n"})
+        args = '"C:\\XB\\automation\\directlocal\\xb_member_sync.py" run'
+        cases = {
+            "another folder": ("..\\scripts\\xb_member_sync_alert.py", "-NewScript must be a file name"),
+            "a sub folder": ("sub\\xb_member_sync_alert.py", "-NewScript must be a file name"),
+            "forward slash": ("sub/xb_member_sync_alert.py", "-NewScript must be a file name"),
+            "a full path": ("C:\\x\\xb_member_sync_alert.py", "-NewScript must be a file name"),
+            "another extension": ("other.ps1", "-NewScript must be a file name"),
+            "missing in the new clone": ("xb_member_sync_alert.py", "is not in"),
+        }
+        for label, (new_script, expected) in cases.items():
+            with self.subTest(label):
+                code, out, err = self.repoint(args, clone, new_script=new_script)
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(expected, err)
 
     def test_only_the_script_path_and_the_folder_change(self):
         clone = self.make_clone(files={"scripts/autocount_stock_balance_hourly.py": "x = 1\n"})
@@ -440,6 +475,12 @@ class RepointScriptTests(unittest.TestCase):
                 code, out = self.run_repoint("-TaskName", "XB pinned clone test (never registered)", *args)
                 self.assertNotEqual(code, 0)
                 self.assertIn("Give exactly one of -NewRepoRoot", out)
+
+    def test_new_script_is_refused_with_a_restore(self):
+        code, out = self.run_repoint("-TaskName", "XB pinned clone test (never registered)", "-RestoreFromXml", "C:\\y.xml",
+                                     "-NewScript", "x.py")
+        self.assertNotEqual(code, 0)
+        self.assertIn("-NewScript goes with -NewRepoRoot only", out)
 
     def test_a_missing_task_is_refused(self):
         code, out = self.run_repoint("-TaskName", "XB pinned clone test (never registered)", "-NewRepoRoot", "C:\\x")

@@ -6,7 +6,8 @@ NOT RUN BY THE BUILD. Without -Apply it only prints the change (a dry run; the d
 -Apply changes a live scheduled task: it needs the owner's OK for that exact task.
 
 What -Apply changes: the task's one program action, and in it only the quoted script path at the
-start of the arguments (same file, other clone) and the working folder. The program, every other
+start of the arguments (same file, other clone; or, with -NewScript, another file name in the same
+folder of the new clone) and the working folder. The program, every other
 argument, the triggers, the account and logon type, the settings and the enabled state stay as
 they were; the script reads them back and stops with a rollback line if any of them moved.
 
@@ -26,12 +27,15 @@ Windows PowerShell 5.1 compatible, run as administrator:
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\xb_repoint_task_clone.ps1 `
       -TaskName "Example Task" -NewRepoRoot "C:\XB\golive\automation-example-0123abc" `
       -BackupDir "C:\path\to\task-backups"
+Add -NewScript "example_wrapper.py" to also switch the task to that sibling script (same folder,
+same extension) in the new clone. -RestoreFromXml puts the old script and folder back.
 #>
 param(
     [Parameter(Mandatory = $true)]
     [string]$TaskName,
     [string]$TaskPath = "\XB\",
     [string]$NewRepoRoot = "",
+    [string]$NewScript = "",
     [string]$RestoreFromXml = "",
     [string]$BackupDir = "",
     [switch]$Apply
@@ -43,6 +47,9 @@ $ErrorActionPreference = "Stop"
 $restore = -not [string]::IsNullOrWhiteSpace($RestoreFromXml)
 if ($restore -eq (-not [string]::IsNullOrWhiteSpace($NewRepoRoot))) {
     throw "Give exactly one of -NewRepoRoot (re-point) or -RestoreFromXml (roll back)."
+}
+if ($restore -and -not [string]::IsNullOrWhiteSpace($NewScript)) {
+    throw "-NewScript goes with -NewRepoRoot only; -RestoreFromXml puts back the backup's own script."
 }
 
 $task = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -77,7 +84,7 @@ else {
     $NewRepoRoot = (Resolve-Path -LiteralPath $NewRepoRoot).Path.TrimEnd('\')
     # Keeps the program and every other argument; moves only the script path and the folder.
     $planned = Get-XbRepointedAction -Execute ([string]$current.Execute) -Arguments ([string]$current.Arguments) `
-        -WorkingDirectory ([string]$current.WorkingDirectory) -NewRepoRoot $NewRepoRoot
+        -WorkingDirectory ([string]$current.WorkingDirectory) -NewRepoRoot $NewRepoRoot -NewScript $NewScript
 }
 Write-Host "Task: $TaskPath$TaskName (state $($task.State), logon $($task.Principal.LogonType))"
 Write-Host "Program:        $($current.Execute)"
