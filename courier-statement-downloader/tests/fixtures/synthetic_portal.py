@@ -42,6 +42,9 @@ class Scenario:
     popup_on_load: bool = False                 # page opens the top-up page in a popup
     service_worker_on_load: bool = False        # page registers a service worker
     refused_post_on_download: bool = False      # download click also fires an unknown write
+    hang_login: bool = False                    # the login POST gets no answer until release is set
+    export_on_download: int = 0                 # export POSTs each download click sends first
+    export_on_load: bool = False                # the statement page sends an export POST by itself
     files: dict[str, bytes] = field(default_factory=dict)
 
     def file_for(self, name: str) -> bytes:
@@ -65,6 +68,7 @@ class SyntheticPortal:
         self.requests: list[tuple[str, str]] = []
         self.bodies: list[bytes] = []
         self._lock = threading.Lock()
+        self.release = threading.Event()  # ends a hung login answer
         portal = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -127,6 +131,12 @@ class SyntheticPortal:
                 body = self.rfile.read(length) if length else b""
                 self._record(body)
                 if self.path == "/api/session":
+                    if portal.scenario.hang_login:
+                        portal.release.wait(60)
+                        try:
+                            return self._send(200, b'{"result": "fail"}', "application/json")
+                        except OSError:
+                            return None  # the killed client is gone
                     if portal.scenario.login_redirect_to_orders:
                         return self._send(307, b"", headers={"Location": "/api/orders"})
                     try:
@@ -153,6 +163,7 @@ class SyntheticPortal:
         return self
 
     def __exit__(self, *exc) -> None:
+        self.release.set()
         self._server.shutdown()
         self._server.server_close()
 
@@ -222,14 +233,19 @@ document.getElementById('submit').onclick = async () => {{
                          ".then(() => fetch('/sw-ok')).catch(() => {});")
         if self.scenario.websocket_on_load:
             extra.append(f"try {{ new WebSocket('ws://127.0.0.1:{self.port}/ws'); }} catch (e) {{}}")
+        if self.scenario.export_on_load:
+            extra.append("fetch('/api/statements/export', {method: 'POST', body: '{}'}).catch(() => {});")
         return f"""<!doctype html><html><body>
 <h1 id="statements-title">Statements</h1>
 <table>{rows}</table>
 <button id="place-order" type="button">Place order</button>
 <a id="wallet-link" href="/wallet/topup">Top up wallet</a>
 <script>
-document.querySelectorAll('button[data-f]').forEach(b => b.onclick = () => {{
+document.querySelectorAll('button[data-f]').forEach(b => b.onclick = async () => {{
   {"fetch('/api/unknown-write', {method: 'POST', body: '{}'}).catch(() => {});" if self.scenario.refused_post_on_download else ""}
+  for (let i = 0; i < {self.scenario.export_on_download}; i++) {{
+    await fetch('/api/statements/export', {{method: 'POST', body: JSON.stringify({{f: b.dataset.f}})}}).catch(() => {{}});
+  }}
   setTimeout(() => {{ location.href = '/statements/files/' + b.dataset.f; }}, {"100" if self.scenario.refused_post_on_download else "0"});
 }});
 document.querySelectorAll('#place-order, .row-order').forEach(b => b.onclick = () =>

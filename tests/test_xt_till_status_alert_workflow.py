@@ -42,8 +42,21 @@ FAILURE_CODES = ["shopify_read_failed", "sql_read_failed", "identity_refused", "
                  "sql_lock_timeout", "links_unreadable", "ledger_refused", "internal_error"]
 ALERT_CODES = ["pos_sync_stale", "clock_mismatch", "xt_code_unexpected", "limit_changed_outside", "closed_then_voided",
                "memberno_conflict", "link_conflict", "write_rejected", "write_uncertain", "write_unresolved",
-               "writes_capped", "stop_file_present", "over_three_uses"]
-ERROR_ALERTS = {"write_uncertain", "write_rejected", "write_unresolved", "closed_then_voided", "limit_changed_outside"}
+               "writes_capped", "stop_file_present", "over_three_uses",
+               # #355 slice S2: the traveller type and the customer tag
+               "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",
+               "xt_type_not_ours", "xt_type_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
+               "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable"]
+ERROR_ALERTS = {"write_uncertain", "write_rejected", "write_unresolved", "closed_then_voided", "limit_changed_outside",
+                "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",
+                "xt_move_surge", "tag_write_failed", "tag_scope_missing"}
+
+def xt_module():
+    sys.path.insert(0, str(ROOT / "directlocal"))
+    import xb_xt_till_status as xt
+
+    return xt
+
 
 HARNESS = r"""
 const fs = require('fs');
@@ -172,7 +185,9 @@ class WorkflowShapeTests(unittest.TestCase):
         # The event lists its alerts sorted ascending; the node checks that order against its own sorted list.
         self.assertEqual(js_list(code, "ALERT_CODES"), sorted(ALERT_CODES))
         self.assertEqual(set(js_list(code, "ERROR_ALERTS")), ERROR_ALERTS)
-        self.assertIn("const MAX_ALERTS = 20;", code)
+        self.assertIn("const MAX_ALERTS = 30;", code)
+        self.assertEqual(tuple(ALERT_CODES), xt_module().ALERT_CODES)  # the VM side lists the same codes
+        self.assertGreaterEqual(30, len(ALERT_CODES))
         for reader in (".headers", "['headers']", '["headers"]'):
             self.assertNotIn(reader, code)
 
@@ -200,7 +215,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
-    def test_events_built_by_the_real_tool_are_accepted(self):
+    def test_events_built_by_the_real_tool_are_accepted(self):  # noqa: D401
         """Round trip: xb_xt_till_status.build_alert_payload (the VM side of the contract) for every alert code,
         every failure code and the out-of-range and unknown values it drops or clamps."""
         sys.path.insert(0, str(ROOT / "directlocal"))
@@ -267,12 +282,25 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assert_email(res, "WARN", "alerts:over_three_uses+pos_sync_stale+stop_file_present+writes_capped")
 
     def test_every_alert_at_once_fits_the_sender_with_an_exact_short_key(self):
+        """29 codes do not fit the sender's 30 lines and 4000 characters as plain lines: as many as fit are
+        described in order and the rest are still named, by code, in packed lines of at most 300 characters."""
         everything = sorted(ALERT_CODES)
         almost = everything[:-1]
-        first, second = self.run_cases([event(alerts=everything), event(alerts=almost)])
-        lines = self.assert_email(first, "ERROR", "alerts:many-1fff")
-        self.assertEqual(sum(1 for line in lines if line.split(":")[0] in ALERT_CODES), 13)
-        self.assert_email(second, "ERROR", "alerts:many-0fff")
+        first, second, failed = self.run_cases([event(alerts=everything), event(alerts=almost),
+                                                failed_event("sql_read_failed", alerts=everything)])
+        for res, key in ((first, "alerts:many-1fffffff"), (second, "alerts:many-0fffffff"), (failed, "failed:sql_read_failed")):
+            lines = self.assert_email(res, "ERROR", key)
+            described = [line.split(":")[0] for line in lines if line.split(":")[0] in ALERT_CODES]
+            packed = [code for line in lines if line.startswith("More problems (codes only): ")
+                      for code in line.removeprefix("More problems (codes only): ").split(" ")]
+            listed = everything if res is not second else almost
+            self.assertEqual(described + packed, listed)
+            self.assertGreater(len(described), 3)
+            self.assertTrue(packed)
+            self.assertEqual(lines[-11], "Counts for this run:")
+        # A set whose plain lines fit keeps them all.
+        (few,) = self.run_cases([event(alerts=everything[:5])])
+        self.assertNotIn("More problems", "\n".join(self.assert_email(few, "ERROR", few["out"][0]["json"]["key"])))
         # A different set never shares a key with this one, and a set that fits keeps its own readable key.
         self.assertNotEqual(first["out"][0]["json"]["key"], second["out"][0]["json"]["key"])
 

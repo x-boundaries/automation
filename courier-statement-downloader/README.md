@@ -18,7 +18,7 @@ browser starts is decided by a read-only guard before it is sent:
 | Page loads (main page and popups) and in-page route changes | Only the login page, the statement page, any listed landing page and the statement download paths. |
 | Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. |
 | Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops with `LL_CAPTCHA`. |
-| Websockets | Never connected. |
+| Websockets | Taken by the guard and never connected onward. |
 
 Redirects:
 
@@ -39,8 +39,8 @@ stay refused, but no longer stop the run.
 
 1. Takes the single-run lock (a second run exits with `LL_RUN_IN_PROGRESS`).
 2. For `download`: if both files for the month are already filed, stops with `LL_ALREADY_FILED` without opening the portal.
-3. If an earlier run the same day (Singapore time) was refused at login, met a one-time code or a bot check, or ended with any result other than `LL_OK` after the login was submitted, stops with that result without opening the portal. An unclear result may have sent a one-time code, so the bot never retries a submitted login the same day.
-4. Opens a fresh headless browser (no saved session), logs in once with the password option, and reads the statement rows.
+3. If an earlier run the same day (Singapore time) was refused at login, met a one-time code or a bot check, or ended with any result other than `LL_OK` after the login was submitted, stops with that result without opening the portal. An unclear result may have sent a one-time code, so the bot never retries a submitted login the same day. Just before it clicks the login button, the bot writes a login record to disk; if the run is killed or crashes after that, the record stays as `LL_RUN_INTERRUPTED` and still counts.
+4. Opens a fresh headless browser (no saved session), logs in once with the password option, and reads the statement rows. An error the code does not expect ends the run with `LL_UNEXPECTED_ERROR` and its JSON line (the error's type name only, never its text). A run stopped by hand (Ctrl+C) or killed can still end with a traceback and no JSON line; the day's login stop holds either way, because the login record was written before the click.
 5. `list` reports the months shown and which are filed. `download` downloads the month's two files, checks they are a real PDF and a real Excel workbook (no macros), checks the guard refused nothing during the run, and only then stages both.
 6. Staged files are never overwritten. A second copy of a month with different contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
 
@@ -90,7 +90,8 @@ change, not a config change.
 | `LL_OK` / `LL_ALREADY_FILED` | 0 | Done, or nothing to do | Nobody |
 | `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody until the 12th, then the owner |
 | `LL_LOGIN_FAILED`, `LL_OTP_REQUIRED`, `LL_CAPTCHA` | 20 | The login needs a person | The owner checks the login in a browser |
-| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR` | 30 | Stopped without filing anything new | The owner or a builder looks before the next run |
+| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new | The owner or a builder looks before the next run |
+| `LL_RUN_INTERRUPTED` | 30 | An earlier run today was killed or crashed after the login was sent | The owner checks the portal; the bot tries again the next day |
 | `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review`; the month's other file may already be filed | The owner or a builder compares the copies |
 | `LL_CONFIG_INVALID`, `LL_CREDENTIALS_MISSING`, `LL_BROWSER_UNAVAILABLE` | 2 | Local set-up problem | The owner fixes the config, login or browser |
 | `LL_RUN_IN_PROGRESS` | 40 | Another run holds the lock | Nobody |
@@ -115,14 +116,20 @@ count, and shows that none of these reached it:
 - an order body posted to the login path after login;
 - the login answered with a 307 to an order path;
 - a download answered with a 302 to an order page;
-- a websocket;
+- an export write sent outside a download, or twice in one download;
 - a service worker script.
 
 They also show that one-time-code and bot-check pages stop the run, that a
-submitted login with an unclear result is not retried the same day, and that
-the login never appears in the output, state or staged files.
+submitted login with an unclear result is not retried the same day, that a run
+killed (as a real process kill) between the login and its result still stops
+a second login that day, that a websocket the page opens is taken by the
+guard, and that the login never appears in the output, state or staged files.
 
-Chromium will not follow a cross-host redirect to another loopback address
-from a page the bot served itself, so the follow-on check for redirected reads
-and the exact redirect handling for writes and page loads are tested by
-driving the request and response handlers directly (`tests/test_portal_wiring.py`).
+Chromium blocks some loopback traffic from a page the bot served itself: a
+cross-host redirect to another loopback address, and a websocket to the fake
+portal. A server count of zero is therefore no proof for those, so these are
+tested by driving the portal's handlers directly with stand-in objects
+(`tests/test_portal_wiring.py`): the follow-on check for redirected reads, the
+exact redirect handling for writes and page loads, that a websocket is never
+connected onward, and that the request, websocket, response and new-page
+handlers are all registered on the browser context.

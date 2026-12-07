@@ -1143,7 +1143,7 @@ class SalesExtractRun:
                 continue
             try:
                 root.mkdir(parents=True, exist_ok=True)
-                stock.replace_atomic(root / LAST_RUN_STATUS_NAME, stock.json_bytes(status), self.tag)
+                stock.publish_verified(root / LAST_RUN_STATUS_NAME, stock.json_bytes(status), self.tag)
             except OSError:
                 pass
         self._tidy_staging(staging, status["status"] == "success")
@@ -1344,7 +1344,7 @@ def config_failure_status(raw, message, failure_class, clock=None):
     }
     try:
         Path(root).mkdir(parents=True, exist_ok=True)
-        stock.replace_atomic(Path(root) / LAST_RUN_STATUS_NAME, stock.json_bytes(status), run_id[:8])
+        stock.publish_verified(Path(root) / LAST_RUN_STATUS_NAME, stock.json_bytes(status), run_id[:8])
     except (OSError, ValueError):
         pass
     return status
