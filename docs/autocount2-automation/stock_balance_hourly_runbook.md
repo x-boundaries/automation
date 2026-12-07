@@ -51,7 +51,7 @@ How it reads:
 | `tests/test_autocount_stock_balance_hourly.py` | Offline tests with in-memory fakes and temp folders. |
 | `tests/test_autocount_stock_analysis.py` | Offline tests of the analysis builders on fake rows. |
 | `n8n-workflows/ac2_stock_alert.workflow.json` | The inactive n8n workflow that turns an alert event into one alert email (see [Error alerts](#error-alerts-email-through-n8n)). |
-| `n8n-workflows/ops_alert_email.workflow.json` | The inactive shared `XB Ops Alert Email` sub-workflow that sends it (#288): the only Gmail node, the recipient, the subject format, and the fold and flood rules. |
+| `n8n-workflows/ops_alert_email.workflow.json` | The inactive shared `XB Ops Alert Email` sub-workflow that sends it (#288): the only Gmail send, the recipient, the subject format, and the fold and flood rules. |
 | `tests/test_ac2_stock_alert_workflow.py` | Offline contract of that workflow; runs its Code node with Node against real events and checks the result against the sub-workflow's input check. |
 
 ## VM prerequisites
