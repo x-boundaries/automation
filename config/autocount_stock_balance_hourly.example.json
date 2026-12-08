@@ -113,6 +113,7 @@
     "adjustments": {
       "enabled": false,
       "remove_kinds": ["stock_take", "correction"],
+      "remove_direction": "out_only",
       "stock_take_prefixes": ["POSTED FROM STOCK TAKE"],
       "staff_purchase_markers": ["STAFF PURCHASE"]
     },

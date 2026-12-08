@@ -142,9 +142,13 @@ DEFAULT_ANALYSIS = {
     # stock_take_prefixes), staff_purchase (Description containing one of staff_purchase_markers)
     # or correction (anything else). remove_kinds are taken out of the ex_adjust closes; the
     # other kinds stay, like a sale. Everything up to golive_day (the opening) always stays.
+    # remove_direction "out_only" takes out only their units out (write-offs, corrections out) and
+    # keeps the units in (stock a count found), so the ex_adjust closes are never below the real
+    # ones and the field can only remove zero days; "both" takes out the net units.
     "adjustments": {
         "enabled": False,
         "remove_kinds": ["stock_take", "correction"],
+        "remove_direction": "out_only",
         "stock_take_prefixes": ["POSTED FROM STOCK TAKE"],
         "staff_purchase_markers": ["STAFF PURCHASE"],
     },
@@ -186,6 +190,7 @@ NESTED_CLOSED = ("doc_types", "placement", "highlights", "purchasing", "adjustme
 # 8 Dec 2026: stock takes post as SA through an ADJ document; there is no stock-take DocType).
 ADJUST_DOC_TYPE = "SA"
 ADJUST_KINDS = ("stock_take", "staff_purchase", "correction")
+ADJUST_DIRECTIONS = ("out_only", "both")
 # Movement key "UOM" of the removed adjustment entries added to the ex_adjust ledger copy. The
 # stock-state walk sums every UOM of an item, so this never meets a real key's meaning.
 ADJUST_UOM = None
@@ -416,6 +421,8 @@ def validate_analysis(raw):
     kinds = adjust["remove_kinds"]
     if not isinstance(kinds, list) or not all(k in ADJUST_KINDS for k in kinds) or len(set(kinds)) != len(kinds):
         raise AnalysisSettingsError("analysis.adjustments.remove_kinds must list adjustment kinds once each")
+    if adjust["remove_direction"] not in ADJUST_DIRECTIONS:
+        raise AnalysisSettingsError("analysis.adjustments.remove_direction must be out_only or both")
     for key in ("stock_take_prefixes", "staff_purchase_markers"):
         _codes(adjust[key], "analysis.adjustments.%s" % key, allow_empty=True)
         if len({v.strip().upper() for v in adjust[key]}) != len(adjust[key]):
@@ -601,14 +608,18 @@ def build_adjustments(rows, cfg, is_non_stock, is_excluded_item, last_day):
     """Aggregate the adjustment read. Pure.
 
     Returns (removed, moved, counts):
-      removed  {day: {(item, ADJUST_UOM, location): -qty}} for the remove_kinds rows: added to a
-               copy of the ledger, it takes them out of the ex_adjust closes;
-      moved    {(item, location, day): units} gross units (in + out) of the remove_kinds rows;
+      removed  {day: {(item, ADJUST_UOM, location): qty}} for the remove_kinds rows: added to a
+               copy of the ledger, it takes them out of the ex_adjust closes. remove_direction
+               out_only adds back the units out only (never negative, so the ex_adjust closes are
+               never below the real ones); both takes out the net units (-qty);
+      moved    {(item, location, day): units} the units taken out: units out (out_only) or units
+               in plus units out (both);
       counts   per kind: ledger rows, units in, units out, removed or kept; rows left out.
     A kind outside ADJUST_KINDS is a contract break and fails the build.
     """
     golive = date.fromisoformat(cfg["golive_day"])
     remove = set(cfg["adjustments"]["remove_kinds"])
+    out_only = cfg["adjustments"]["remove_direction"] == "out_only"
     removed, moved = {}, {}
     per_kind = {k: {"ledger_rows": 0, "units_in": Decimal(0), "units_out": Decimal(0)} for k in ADJUST_KINDS}
     counts = {"non_stock_rows_excluded": 0, "excluded_item_rows": 0, "out_of_window_groups": 0}
@@ -635,15 +646,19 @@ def build_adjustments(rows, cfg, is_non_stock, is_excluded_item, last_day):
         k["units_out"] += qty_out
         if kind not in remove:
             continue
+        back, units = (qty_out, qty_out) if out_only else (-qty, qty_in + qty_out)
+        if units == 0:
+            continue
         location = clean(r.get("Location"))
         key = (item, ADJUST_UOM, location)
         day_moves = removed.setdefault(day, {})
-        day_moves[key] = day_moves.get(key, Decimal(0)) - qty
+        day_moves[key] = day_moves.get(key, Decimal(0)) + back
         mkey = (item, location, day)
-        moved[mkey] = moved.get(mkey, Decimal(0)) + qty_in + qty_out
+        moved[mkey] = moved.get(mkey, Decimal(0)) + units
     counts.update({
         "from_day": (golive + timedelta(days=1)).isoformat(),
         "remove_kinds": [k for k in ADJUST_KINDS if k in remove],
+        "remove_direction": cfg["adjustments"]["remove_direction"],
         "kinds": {k: {"ledger_rows": v["ledger_rows"], "units_in": num(v["units_in"]),
                       "units_out": num(v["units_out"]), "removed": k in remove}
                   for k, v in per_kind.items()},
@@ -1123,11 +1138,19 @@ def stock_state_payload(state, received_by_pool, pools, header, day0, last_day, 
         width = len(fields)
         payload["schema_minor"] = 2
         payload["fields"] = fields + ["zero_intervals_ex_adjust", "adjust_days", "adjust_units"]
+        if ex["remove_direction"] == "out_only":
+            what = ("the units out of the stock adjustments of the removed kinds (%s) dated after golive_day "
+                    "added back; their units in (stock a count found) stay, so these closes are never below "
+                    "the real ones" % ", ".join(ex["remove_kinds"]))
+            units = "their units out"
+        else:
+            what = ("the stock adjustments of the removed kinds (%s) dated after golive_day taken out"
+                    % ", ".join(ex["remove_kinds"]))
+            units = "their units in plus units out"
         payload["adjust_rule"] = (
             "zero_intervals_ex_adjust: the same days counted from the same first_stock_day, with the pool "
-            "closes recomputed without the stock adjustments of the removed kinds (%s) dated after golive_day; "
-            "the opening (golive_day and before) always stays. adjust_days: days with such an adjustment in the "
-            "pool; adjust_units: their units in plus units out" % ", ".join(ex["remove_kinds"]))
+            "closes recomputed with %s; the opening (golive_day and before) always stays. adjust_days: days "
+            "with such an adjustment taken out in the pool; adjust_units: %s" % (what, units))
         counts["zero_now_ex_adjust"] = sum(1 for r in rows if r[width] and r[width][-1][1] == (last_day - day0).days)
         counts["rows_with_adjust"] = sum(1 for r in rows if r[width + 1])
     return payload
@@ -1635,7 +1658,8 @@ def build_analysis(cfg, rows, movements, items, is_non_stock, first_ledger_day, 
         removed, moved, adjust_counts = build_adjustments(adjust_rows, cfg, is_non_stock, is_excluded_item, last_day)
         first_days = {key: st["first_stock_day"] for key, st in state.items()}
         ex_state = walk_groups(merged_moves(kept_moves, removed), last_day, pools, first_days=first_days)
-        ex = {"state": ex_state, "adjust": adjust_by_pool(moved, pools), "remove_kinds": adjust_counts["remove_kinds"]}
+        ex = {"state": ex_state, "adjust": adjust_by_pool(moved, pools), "remove_kinds": adjust_counts["remove_kinds"],
+              "remove_direction": adjust_counts["remove_direction"]}
     payloads = {
         SALES_NAME: sales_payload(sales, reconcile, sales_counts, common, day0, group_by_item),
         STATE_NAME: stock_state_payload(state, rec_pool, pools, common, day0, last_day, group_by_item, ex),

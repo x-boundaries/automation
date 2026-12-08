@@ -8,6 +8,7 @@ gating, verified-set publishing, failure isolation) live in test_autocount_stock
 import copy
 import hashlib
 import json
+import random
 import re
 import sys
 import unittest
@@ -1503,6 +1504,7 @@ class AdjustSettingsTests(unittest.TestCase):
     def test_default_off_and_needs_the_analysis_on(self):
         config = cfg()
         self.assertEqual(config["adjustments"], {"enabled": False, "remove_kinds": ["stock_take", "correction"],
+                                                 "remove_direction": "out_only",
                                                  "stock_take_prefixes": ["POSTED FROM STOCK TAKE"],
                                                  "staff_purchase_markers": ["STAFF PURCHASE"]})
         self.assertFalse(an.adjustments_enabled(config))
@@ -1512,7 +1514,8 @@ class AdjustSettingsTests(unittest.TestCase):
     def test_bad_values_name_the_path_only(self):
         for bad in ({"enabled": "yes"}, {"remove_kinds": ["damaged"]}, {"remove_kinds": ["stock_take", "stock_take"]},
                     {"remove_kinds": "stock_take"}, {"stock_take_prefixes": [""]}, {"stock_take_prefixes": "X"},
-                    {"staff_purchase_markers": ["Fake", "FAKE "]}, {"other": 1}):
+                    {"staff_purchase_markers": ["Fake", "FAKE "]}, {"other": 1}, {"remove_direction": "in_only"},
+                    {"remove_direction": None}):
             with self.assertRaises(an.AnalysisSettingsError) as ctx:
                 cfg(adjustments=bad)
             self.assertIn("analysis.adjustments", str(ctx.exception))
@@ -1566,30 +1569,31 @@ class AdjustBuildTests(unittest.TestCase):
         # A stock take that empties the shelf: a zero day before, none without it.
         self.assertEqual((st["zero_intervals"], st["zero_intervals_ex_adjust"]), ([[10, 92]], []))
         self.assertEqual((st["adjust_days"], st["adjust_units"]), (1, 2))
-        # A correction out and back: the gap disappears; both days and all four units count.
+        # A correction out and back: the gap disappears; only the day and units out are taken out
+        # (out_only), the correction back stays.
         self.assertEqual((co["zero_intervals"], co["zero_intervals_ex_adjust"]), ([[12, 19]], []))
-        self.assertEqual((co["adjust_days"], co["adjust_units"]), (2, 4))
+        self.assertEqual((co["adjust_days"], co["adjust_units"]), (1, 2))
         # A staff purchase is goods leaving, like a sale: it stays.
         self.assertEqual((sp["zero_intervals"], sp["zero_intervals_ex_adjust"]), ([[15, 92]], [[15, 92]]))
         self.assertEqual((sp["adjust_days"], sp["adjust_units"]), (0, 0))
-        # Stock found by a stock take is taken out too: counted from the same first stock day, the
-        # pool reads empty from then on (plan risk R1; adjust_units lets the page flag it).
+        # Stock found by a stock take stays (out_only): the real sale still empties the shelf.
         self.assertEqual((found["first_stock_day"], found["zero_intervals"], found["zero_intervals_ex_adjust"]),
-                         (32, [[36, 92]], [[32, 92]]))
-        self.assertEqual((found["adjust_days"], found["adjust_units"]), (1, 2))
+                         (32, [[36, 92]], [[36, 92]]))
+        self.assertEqual((found["adjust_days"], found["adjust_units"]), (0, 0))
         # The opening day is the start of history: it is never taken out.
         self.assertEqual((op["first_stock_day"], op["zero_intervals_ex_adjust"], op["adjust_days"]), (0, [], 0))
         state = payloads[an.STATE_NAME]
         # LOC-A sits in two pools (outlets, retail), so each item counts twice.
         self.assertEqual((state["counts"]["zero_now"], state["counts"]["zero_now_ex_adjust"]), (6, 4),
                          "zero now: ST, SP, FOUND; without adjustments: SP, FOUND")
-        self.assertEqual(state["counts"]["rows_with_adjust"], 6, "ST, CO, FOUND in both pools")
+        self.assertEqual(state["counts"]["rows_with_adjust"], 4, "ST, CO in both pools")
+        self.assertIn("never below the real ones", state["adjust_rule"])
 
     def test_counts_by_kind_in_the_manifest(self):
         _got, _payloads, parts = self.outlet(cfg(adjustments=ADJUST_ON))
         a = parts["adjustments"]
-        self.assertEqual((a["from_day"], a["remove_kinds"], a["out_of_window_groups"]),
-                         ("2026-08-01", ["stock_take", "correction"], 1))
+        self.assertEqual((a["from_day"], a["remove_kinds"], a["remove_direction"], a["out_of_window_groups"]),
+                         ("2026-08-01", ["stock_take", "correction"], "out_only", 1))
         self.assertEqual(a["kinds"], {
             "stock_take": {"ledger_rows": 2, "units_in": 2, "units_out": 2, "removed": True},
             "staff_purchase": {"ledger_rows": 1, "units_in": 0, "units_out": 1, "removed": False},
@@ -1653,6 +1657,94 @@ class AdjustBuildTests(unittest.TestCase):
                  ("FAKE-1", "LOC-W", date(2026, 8, 4)): Decimal(5), ("FAKE-1", "LOC-A", date(2026, 8, 9)): Decimal(0)}
         got = an.adjust_by_pool(moved, {"retail": ["LOC-A", "LOC-E"], "outlets": ["LOC-A"]})
         self.assertEqual(got, {("FAKE-1", "retail"): (1, Decimal(3)), ("FAKE-1", "outlets"): (1, Decimal(2))})
+
+    def test_found_stock_only_item_never_reads_empty(self):
+        self.items["FAKE-FOUNDONLY"] = item("FAKE-FOUNDONLY")
+        self.moves = an.merged_moves(self.moves, mv([("FAKE-FOUNDONLY", "LOC-A", date(2026, 9, 1), 3)]))
+        self.adjust.append(adj("FAKE-FOUNDONLY", "LOC-A", date(2026, 9, 1), "stock_take", 3))
+        got, _p, _parts = self.outlet(cfg(adjustments=ADJUST_ON))
+        row = got["FAKE-FOUNDONLY"]
+        self.assertEqual((row["first_stock_day"], row["zero_intervals"], row["zero_intervals_ex_adjust"]), (32, [], []))
+        self.assertEqual((row["adjust_days"], row["adjust_units"]), (0, 0))
+        # The other rule stays available: with "both" found stock leaves and the row reads empty.
+        got, _p, _parts = self.outlet(cfg(adjustments={"enabled": True, "remove_direction": "both"}))
+        self.assertEqual(got["FAKE-FOUNDONLY"]["zero_intervals_ex_adjust"], [[32, 92]])
+        self.assertEqual(got["FAKE-FOUND"]["zero_intervals_ex_adjust"], [[32, 92]])
+        self.assertEqual((got["FAKE-CO"]["adjust_days"], got["FAKE-CO"]["adjust_units"]), (2, 4))
+
+    def test_a_write_off_no_longer_reads_as_a_sell_out(self):
+        # A count writes off 3 and finds 1 on the same day (net -2): the shelf reads empty until the
+        # receipt on 20 Aug. Without the write-off it never does; the unit found stays.
+        moves = mv([("FAKE-WO", "LOC-A", GOLIVE, 2), ("FAKE-WO", "LOC-A", date(2026, 8, 10), -2),
+                    ("FAKE-WO", "LOC-A", date(2026, 8, 20), 5)])
+        adjust = [{"ItemCode": "FAKE-WO", "Location": "LOC-A", "DocDay": date(2026, 8, 10), "AdjustKind": "stock_take",
+                   "Qty": Decimal(-2), "QtyIn": Decimal(1), "QtyOut": Decimal(3), "LedgerRows": 2}]
+        payloads, _parts = an.build_analysis(cfg(adjustments=ADJUST_ON), [], moves, {"FAKE-WO": item("FAKE-WO")},
+                                             never_non_stock, GOLIVE, LAST_DAY, self.header, adjust_rows=adjust)
+        row = state_rows(payloads[an.STATE_NAME])[("FAKE-WO", "outlets")]
+        self.assertEqual((row["zero_intervals"], row["zero_intervals_ex_adjust"]), ([[10, 19]], []))
+        self.assertEqual((row["adjust_days"], row["adjust_units"]), (1, 3))
+
+
+def daily_closes(movements, pools, days):
+    """{(item, pool): {day: close}}: the running pool close over every UOM, written for this test."""
+    totals, out = {}, {}
+    for day in days:
+        for (code, _uom, loc), qty in movements.get(day, {}).items():
+            for pool, locs in pools.items():
+                if loc in locs:
+                    totals[(code, pool)] = totals.get((code, pool), Decimal(0)) + qty
+        for key, total in totals.items():
+            out.setdefault(key, {})[day] = total
+    return out
+
+
+def interval_days(intervals):
+    return {a + timedelta(days=n) for a, b in intervals for n in range((b - a).days + 1)}
+
+
+class AdjustDirectionPropertyTests(unittest.TestCase):
+    """out_only: on random fake ledgers the closes without adjustments are never below the real
+    closes, so zero_intervals_ex_adjust can only drop zero days, never add one."""
+
+    def test_closes_without_adjustments_are_never_below_the_real_closes(self):
+        rng = random.Random(246)
+        config = cfg(adjustments=ADJUST_ON)
+        pools = config["pools"]
+        days = [GOLIVE + timedelta(days=n) for n in range((LAST_DAY - GOLIVE).days + 1)]
+        locs = ("LOC-A", "LOC-E", "LOC-W")
+        checked_lower = 0
+        for case in range(300):
+            entries, adjust = [], []
+            for n in range(rng.randint(1, 4)):
+                code = "FAKE-%d" % n
+                entries.append((code, rng.choice(locs), GOLIVE, rng.randint(0, 4)))   # the opening
+                for _ in range(rng.randint(0, 12)):
+                    day, loc = rng.choice(days[1:]), rng.choice(locs)
+                    if rng.random() < 0.5:
+                        entries.append((code, loc, day, rng.randint(-4, 4)))           # sale, return, receipt
+                        continue
+                    units_in, units_out = rng.randint(0, 3), rng.randint(0, 3)
+                    entries.append((code, loc, day, units_in - units_out))
+                    adjust.append({"ItemCode": code, "Location": loc, "DocDay": day,
+                                   "AdjustKind": rng.choice(an.ADJUST_KINDS), "Qty": Decimal(units_in - units_out),
+                                   "QtyIn": Decimal(units_in), "QtyOut": Decimal(units_out), "LedgerRows": 1})
+            moves = mv(entries)
+            removed, _moved, _counts = an.build_adjustments(adjust, config, never_non_stock, lambda c: False, LAST_DAY)
+            ex_moves = an.merged_moves(moves, removed)
+            real, ex = daily_closes(moves, pools, days), daily_closes(ex_moves, pools, days)
+            for key in set(real) | set(ex):
+                for day in days:
+                    r, e = real.get(key, {}).get(day, 0), ex.get(key, {}).get(day, 0)
+                    self.assertGreaterEqual(e, r, (case, key, day))
+                    checked_lower += e > r
+            state = an.walk_groups(moves, LAST_DAY, pools)
+            first_days = {k: st["first_stock_day"] for k, st in state.items()}
+            ex_state = an.walk_groups(ex_moves, LAST_DAY, pools, first_days=first_days)
+            for key, st in ex_state.items():
+                real_iv = state[key]["intervals"] if key in state else []
+                self.assertLessEqual(interval_days(st["intervals"]), interval_days(real_iv), (case, key))
+        self.assertGreater(checked_lower, 0, "the fake ledgers must exercise adjustments taken out")
 
 
 if __name__ == "__main__":
