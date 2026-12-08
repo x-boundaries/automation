@@ -247,7 +247,7 @@ on:
       # runs the task's real events through it and reads its README entry and runbooks. Exact entries.
       - "n8n-workflows/sales_weekly_send.workflow.json"
       - "tests/test_sales_weekly_send_workflow.py"
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 jobs:
   # The full repository suite runs as four parallel whole-module shards on the same
