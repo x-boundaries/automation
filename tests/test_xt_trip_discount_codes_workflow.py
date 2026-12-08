@@ -898,7 +898,7 @@ class XtDecideTests(XtBase):
         self.assertEqual([w["row"] for w in out["writes"]], list(range(2, 32)))
         self.assertEqual([(u["row"], u["status"], u["message"]) for u in out["updates"]],
                          [(32, "HELD", "Daily limit of 30 travellers reached; tried again tomorrow from 09:00.")])
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 1))
         # The run ceiling: a record listing 35 code names as counted today (all free retries) still lets 30 go.
         out = run(35, ["XT-INV%06d" % (i + 1) for i in range(35)])
         self.assertEqual([w["row"] for w in out["writes"]], list(range(2, 32)))
@@ -1102,7 +1102,7 @@ class XtAccountTests(XtBase):
         self.assertEqual((len(out["accounts"]), out["problems"]), (3, []))
         out = run(3, ACCOUNT_CREATE_CAP=2)
         self.assertEqual((out["mode"], [a["row"] for a in out["accounts"]], out["writes"]), ("write", [2, 3], []))
-        self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 1}])
+        self.assertEqual((out["problems"], out["summary"]["accounts_held"]), ([], 1))
         self.assertEqual([(u["row"], u["status"], u["message"]) for u in out["updates"]],
                          [(4, "HELD", "Too many new accounts at once; tried again at the next run.")])
         self.assertEqual((out["summary"]["accounts_braked"], out["summary"]["accounts_held"]), (True, 1))
@@ -1126,7 +1126,7 @@ class XtAccountTests(XtBase):
         self.assertEqual(([w["row"] for w in out["writes"]], [a["row"] for a in out["accounts"]]),
                          (list(range(2, 22)), list(range(22, 32))))
         self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(32, "HELD")])
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 1))
 
     def test_dry_run_plans_would_create_customer_and_makes_nothing(self):
         base = self.base(row(), row(invoice="INV-000124", email="t2@example.com"), DRY_RUN=True)
@@ -1348,7 +1348,7 @@ class XtSheetTests(XtBase):
         trail = self.full_run(sheet(*rows), lambda l: answer(customer(8000 + l["row"], l["email"])))
         held = [r for r, v in self.cells(trail) if r.startswith("'Travellers'!O") and v == "HELD"]
         self.assertEqual(held, ["'Travellers'!O32"])
-        self.assertEqual(trail["final"]["problems"], [{"code": "daily_limit", "count": 1}])
+        self.assertEqual(trail["final"]["problems"], [])  # the daily limit is normal operation: no email
 
 
 class XtLayoutTests(XtBase):
@@ -1654,8 +1654,8 @@ class XtLayoutTests(XtBase):
 
 class XtAlertTests(XtBase):
     CODES = ("settings_invalid", "sheet_read_failed", "sheet_layout_changed", "sheet_too_long", "token_failed", "too_many_rows",
-             "too_many_codes", "too_many_accounts", "lookup_failed", "account_failed", "write_failed", "rows_moved",
-             "sheet_reread_failed", "sheet_write_failed", "daily_limit")
+             "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed", "rows_moved",
+             "sheet_reread_failed", "sheet_write_failed", "day_record_unreadable")
 
     def test_every_problem_code_passes_the_sender(self):
         for code in self.CODES:
@@ -1862,7 +1862,7 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual([u["row"] for u in held], [12, 13, 14, 15, 16])
         self.assertEqual({u["message"] for u in held},
                          {"Daily limit of 30 travellers reached; tried again tomorrow from 09:00."})
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 5}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 5))
         self.assertEqual((out["summary"]["day_used"], out["summary"]["day_held"]), (20, 5))
         self.assertEqual(self.day()["used"], 30)
         # Later the same day: a retry of a code counted today (its write failed) is free; a new traveller waits.
@@ -1872,7 +1872,7 @@ class XtFrequentRunTests(XtBase):
         out = self.run_rows(rows + more, answers + more_answers)
         self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV000001", "XT-INV000002"])
         self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(4, "HELD")])
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 1))
         self.assertEqual(self.day()["used"], 30)
         # The next day at 09:00 the day starts afresh: the held rows are written.
         self.now_ms = at_sgt(2026, 11, 25, 9, 0)
@@ -1887,7 +1887,7 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual([a["code"] for a in out["accounts"]], ["XT-INV000100"])
         self.assertEqual(out["writes"], [])
         self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(3, "HELD")])
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 1))
         self.assertEqual(self.day()["used"], 30)
 
     def test_dry_runs_and_held_rows_count_nothing(self):
@@ -1901,7 +1901,7 @@ class XtFrequentRunTests(XtBase):
         # 31 waiting: the first 2 go, the 29 held rows add nothing to the record.
         out = self.run_rows(*self.rows(60, 31))
         self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV000060", "XT-INV000061"])
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 29}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 29))
         self.assertEqual((self.day()["used"], self.day()["codes"][28:]), (30, ["XT-INV000060", "XT-INV000061"]))
 
     # ---- the queue drains in sheet order (owner, 8 Dec 2026: "15mins should be enough time to clear") ---- #
@@ -1911,12 +1911,12 @@ class XtFrequentRunTests(XtBase):
         held = [u for u in out["updates"] if u["status"] == "HELD"]
         self.assertEqual([u["row"] for u in held], list(range(32, 47)))
         self.assertEqual({u["message"] for u in held}, {"Daily limit of 30 travellers reached; tried again tomorrow from 09:00."})
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 15}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 15))
         # Later runs today make nothing more.
         self.now_ms += 15 * 60 * 1000
         rows, answers = self.rows(31, 15)
         out = self.run_rows(self.made_rows(1, 30) + rows, answers)
-        self.assertEqual((out["writes"], out["problems"]), ([], [{"code": "daily_limit", "count": 15}]))
+        self.assertEqual((out["writes"], out["problems"], out["summary"]["day_held"]), ([], [], 15))
         # The next day's first run makes the 15, in sheet order.
         self.now_ms = at_sgt(2026, 11, 25, 9, 0)
         out = self.run_rows(self.made_rows(1, 30) + rows, answers)
@@ -1931,13 +1931,13 @@ class XtFrequentRunTests(XtBase):
         rows, answers = self.rows(11, 40)
         out = self.run_rows(self.made_rows(1, 10) + rows, answers)
         self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV%06d" % i for i in range(11, 31)])
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 20}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 20))
         self.assertEqual(self.day()["used"], 30)
         # The backlog of 20 plus 5 new the same day: nothing more today.
         self.now_ms += 15 * 60 * 1000
         rows, answers = self.rows(31, 25)
         out = self.run_rows(self.made_rows(1, 30) + rows, answers)
-        self.assertEqual((out["writes"], out["problems"]), ([], [{"code": "daily_limit", "count": 25}]))
+        self.assertEqual((out["writes"], out["problems"], out["summary"]["day_held"]), ([], [], 25))
         # The next day: 25 waiting plus 10 new; the first 30 in sheet order go, 5 wait for the day after.
         self.now_ms = at_sgt(2026, 11, 25, 9, 0)
         rows, answers = self.rows(31, 35)
@@ -1953,13 +1953,64 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual(([w["row"] for w in out["writes"]], [a["code"] for a in out["accounts"]]),
                          ([2, 3, 4], ["XT-INV000100", "XT-INV000101"]))
         self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(7, "HELD"), (8, "HELD"), (9, "HELD")])
-        self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 3}])
+        self.assertEqual((out["problems"], out["summary"]["accounts_held"]), ([], 3))
         # The next run makes the next two accounts.
         self.now_ms += 15 * 60 * 1000
         rows, answers = self.rows(102, 3, account=True)
         out = self.run_rows(self.made_rows(1, 3) + self.made_rows(100, 2) + rows, answers, ACCOUNT_CREATE_CAP=2)
         self.assertEqual([a["code"] for a in out["accounts"]], ["XT-INV000102", "XT-INV000103"])
-        self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 1}])
+        self.assertEqual((out["problems"], out["summary"]["accounts_held"]), ([], 1))
+
+    def test_a_row_still_held_after_the_next_day_sends_one_email_a_day(self):
+        # Controller, 8 Dec 2026: rows past the daily limit are normal operation (no email). One `queue_stuck` email
+        # a day only when a row first held on day D is still HELD after day D+1's last run.
+        rows, answers = self.rows(1, 100)
+        made_on = {0: "24 Nov 2026 09:00", 30: "25 Nov 2026 09:00", 60: "26 Nov 2026 09:00"}
+
+        def run(made, y, m, d, hh, mm):
+            self.now_ms = at_sgt(y, m, d, hh, mm)
+            done = [r for first, when in made_on.items() if first < made
+                    for r in self.made_rows(first + 1, 30, when)]
+            return self.run_rows(done + rows[made:], answers[made:])
+
+        # Day D (24 Nov): 100 ticked at once, 30 made, 70 held; no email at any run that day.
+        for hh, mm in ((9, 0), (21, 45)):
+            out = run(0 if hh == 9 else 30, 2026, 11, 24, hh, mm)
+            self.assertEqual(out["problems"], [])
+            self.assertEqual(out["summary"]["stuck"], 0)
+        self.assertEqual(sorted(self.static["xtHeld"]["since"].values()), ["2026-11-24"] * 70)
+        # Day D+1: 30 more made, 40 still held; still no email.
+        for hh, mm, made in ((9, 0, 30), (21, 45, 60)):
+            out = run(made, 2026, 11, 25, hh, mm)
+            self.assertEqual(out["problems"], [])
+        self.assertEqual(len(out["updates"]), 40)
+        # Day D+2, first run: the 40 rows held since D were still HELD after D+1's last run: one email.
+        out = run(60, 2026, 11, 26, 9, 0)
+        self.assertEqual(out["problems"], [{"code": "queue_stuck", "count": 40}])
+        self.assertEqual(len(out["writes"]), 30)
+        (sent,) = self.error_alert(out["problems"])
+        self.assertEqual(sent["json"]["alert"]["key"], "queue_stuck")
+        self.assertIn("still HELD", sent["json"]["alert"]["lines"][1])
+        self.assertIs(self.through_sender(sent["json"]["alert"])["valid"], True)
+        # Later the same day the 10 left are still stuck: no second email that day.
+        out = run(90, 2026, 11, 26, 9, 15)
+        self.assertEqual(out["problems"], [{"code": "queue_stuck", "count": 10}])
+        self.assertEqual(self.error_alert(out["problems"]), [])
+        # D+3: still stuck at its first run, so emailed again (once); they are made, and nothing waits after.
+        out = run(90, 2026, 11, 27, 9, 0)
+        self.assertEqual((len(out["writes"]), out["problems"]), (10, [{"code": "queue_stuck", "count": 10}]))
+        self.assertEqual(len(self.error_alert(out["problems"])), 1)
+        self.assertEqual(self.static["xtHeld"], {"v": 1, "since": {}})
+
+    def test_a_held_record_that_cannot_be_read_starts_afresh(self):
+        self.static = {"xtDay": {"v": 1, "day": "2026-11-24", "used": 30, "codes": [], "alerted": []},
+                       "xtHeld": {"v": 1, "since": {"XT-INV000001": "2026-11-01", "XT-INV000002": 5, "<b>": "2026-11-01"}}}
+        out = self.run_rows(*self.rows(1, 3))
+        self.assertEqual(out["problems"], [{"code": "queue_stuck", "count": 1}])
+        self.assertEqual(self.static["xtHeld"]["since"],
+                         {"XT-INV000001": "2026-11-01", "XT-INV000002": "2026-11-24", "XT-INV000003": "2026-11-24"})
+        self.static["xtHeld"] = {"v": 2, "since": {"XT-INV000001": "2026-11-01"}}
+        self.assertEqual(self.run_rows(*self.rows(1, 3))["problems"], [])
 
     def test_a_record_for_today_that_cannot_be_read_counts_as_full(self):
         for broken in ({"v": 1, "day": "2026-11-24", "used": "5", "codes": [], "alerted": []},
@@ -1967,7 +2018,8 @@ class XtFrequentRunTests(XtBase):
                        {"v": 1, "day": "2026-11-24", "used": 0, "codes": "XT-INV000001", "alerted": []}):
             self.static = {"xtDay": broken}
             out = self.run_rows(*self.rows(1, 2))
-            self.assertEqual((out["writes"], out["problems"]), ([], [{"code": "daily_limit", "count": 2}]))
+            self.assertEqual((out["writes"], out["summary"]["day_held"]), ([], 2))
+            self.assertEqual(out["problems"], [{"code": "day_record_unreadable", "count": 1}])
             self.assertEqual(self.day()["used"], 1000000)
         # A full record from yesterday is not today's.
         self.static = {"xtDay": {"v": 1, "day": "2026-11-23", "used": 30, "codes": [], "alerted": ["daily_limit"]}}
@@ -1996,7 +2048,7 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual(base["made_today"], 12)
         held = [u for u in out["updates"] if u["status"] == "HELD"]
         self.assertEqual([u["row"] for u in held], list(range(34, 41)))
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 7}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 7))
         self.assertEqual((out["summary"]["day_used"], out["summary"]["day_held"]), (12, 7))
         self.assertEqual(self.day()["used"], 30)  # the record heals: 12 from the sheet and 18 written now
 
@@ -2012,7 +2064,7 @@ class XtFrequentRunTests(XtBase):
         out = self.run_rows(self.made_rows(1, 30) + rows, answers)
         self.assertEqual(out["writes"], [])
         self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(r, "HELD") for r in range(32, 37)])
-        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 5}])
+        self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 5))
         self.assertEqual(self.day()["used"], 30)
         # A dry run shows the same: the day is full.
         out = self.run_rows(self.made_rows(1, 30) + rows, answers, DRY_RUN=True)
@@ -2024,19 +2076,17 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual(base["made_today"], 0)
         del base["made_today"]
         out = self.decide(base, answers)
-        self.assertEqual((out["writes"], out["problems"]), ([], [{"code": "daily_limit", "count": 2}]))
+        self.assertEqual((out["writes"], out["summary"]["day_held"]), ([], 2))
+        self.assertEqual(out["problems"], [{"code": "day_record_unreadable", "count": 1}])
 
-    def test_the_daily_limit_rows_reach_the_sheet_and_the_alert(self):
+    def test_the_daily_limit_rows_reach_the_sheet_with_no_email(self):
+        # Controller, 8 Dec 2026: the queue drains by itself, so a row past the daily limit is normal operation.
         self.static = {"xtDay": {"v": 1, "day": "2026-11-24", "used": 30, "codes": [], "alerted": []}}
         rows, answers = self.rows(1, 1)
         trail = self.full_run(sheet(*rows), lambda l: answers[0])
-        self.assertEqual(trail["final"]["problems"], [{"code": "daily_limit", "count": 1}])
+        self.assertEqual(trail["final"]["problems"], [])
         written = {d["range"]: d["values"][0][0] for d in trail["built"]["body"]["data"]}
         self.assertEqual(written["'Travellers'!O2"], "HELD")
-        alert = self.alert(trail["final"]["problems"])
-        self.assertEqual(alert["key"], "daily_limit")
-        self.assertIn("wait for tomorrow", alert["lines"][1])
-        self.assertIs(self.through_sender(alert)["valid"], True)
 
     # ---- alerts once a day ---- #
     def error_alert(self, problems):
