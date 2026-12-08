@@ -545,14 +545,15 @@ class XtShapeTests(XtBase):
             self.assertIn(text, runbook)
         self.assertNotIn("Each morning at 10 am", runbook)
         self.assertNotIn("no static data", runbook)
-        # G2 R1 and R2 (8 Dec 2026): more than 30 waiting are all held until some are unticked; the floor and the
-        # overlap window are named; the no-running-execution check, not a run length, protects the X9 writes.
-        for text in ("none are made and they all show `HELD` until some are unticked",
-                     "Untick Ready on enough rows to get to 30 or fewer", "**Durable floor",
+        # G2 R1 and R2 (8 Dec 2026), and the owner's ruling that the queue drains by itself: the floor and the overlap
+        # window are named; the no-running-execution check, not a run length, protects the X9 writes.
+        for text in ("they are done automatically at later runs, up to 30 a day, in the order they appear in the sheet",
+                     "the queue drains by itself", "**Durable floor",
                      "**What the floor cannot cover:**", "takes more than 15 minutes", "An alert may then be emailed twice",
                      "that check is what protects the X9 writes", "node:Every 15 Min 09:00-21:45 SGT"):
             self.assertIn(text, runbook)
-        for text in ("Ticking many rows at once is fine", "take a few minutes at most", "its count starts again"):
+        for text in ("Ticking many rows at once is fine", "take a few minutes at most", "its count starts again",
+                     "The brake holds all of them", "until some are unticked", "none is made, they show `HELD`"):
             self.assertNotIn(text, runbook)
         self.assertIn("never below the rows the sheet shows made today", stickies)
         for text in ("every 15 minutes", "`xtDay`", "at most once a Singapore day", "Unexpected Alert Once A Day"):
@@ -886,15 +887,25 @@ class XtDecideTests(XtBase):
                          ({"ERROR"}, [{"code": "lookup_failed", "count": 2}]))
 
     def test_write_brake(self):
-        def run(n):
+        # Owner, 8 Dec 2026: more than 30 code writes no longer hold them all; the first in sheet order go.
+        def run(n, counted=()):
+            self.static = {"xtDay": {"v": 1, "day": "2026-11-24", "used": 0, "codes": list(counted), "alerted": []}}
             rows = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(n)]
             return self.decide(self.base(*rows), [answer(customer(8000 + i, "t%d@example.com" % i)) for i in range(n)])
         out = run(30)
         self.assertEqual((len(out["writes"]), out["problems"]), (30, []))
         out = run(31)
-        self.assertEqual((out["mode"], out["writes"]), ("braked", []))
-        self.assertEqual(out["problems"], [{"code": "too_many_codes", "count": 31}])
-        self.assertEqual({u["status"] for u in out["updates"]}, {"HELD"})
+        self.assertEqual([w["row"] for w in out["writes"]], list(range(2, 32)))
+        self.assertEqual([(u["row"], u["status"], u["message"]) for u in out["updates"]],
+                         [(32, "HELD", "Daily limit of 30 travellers reached; tried again tomorrow from 09:00.")])
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
+        # The run ceiling: a record listing 35 code names as counted today (all free retries) still lets 30 go.
+        out = run(35, ["XT-INV%06d" % (i + 1) for i in range(35)])
+        self.assertEqual([w["row"] for w in out["writes"]], list(range(2, 32)))
+        self.assertEqual([(u["row"], u["status"], u["message"]) for u in out["updates"]],
+                         [(r, "HELD", "Too many codes at once; tried again at the next run.") for r in range(32, 37)])
+        self.assertEqual(out["problems"], [{"code": "too_many_codes", "count": 5}])
+        self.assertEqual((out["summary"]["braked"], out["summary"]["run_held"]), (True, 5))
 
     def test_dry_run_plan(self):
         base = self.base(row(), row(invoice="INV-000002", email=""), DRY_RUN=True)
@@ -1072,14 +1083,16 @@ class XtAccountTests(XtBase):
         out = self.decide(self.base(*rows, ACCOUNT_CREATE_CAP=0), [answer(), answer()])
         self.assertEqual([(u["row"], u["status"]) for u in out["updates"]],
                          [(2, "NEEDS_SHOPIFY_ACCOUNT"), (3, "NEEDS_SHOPIFY_ACCOUNT")])
-        held = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(2)] + [
+        # The account brake drains in sheet order (owner, 8 Dec 2026): row 2 gets the one account, rows 3 and 4 wait.
+        held = [row(invoice="INV-000800", email="t8@example.com")] + [
+            row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(2)] + [
             row(invoice="INV-000900", email="t0@example.com", trip="Other Trip")]
-        out = self.decide(self.base(*held, ACCOUNT_CREATE_CAP=1), [answer(), answer(), answer()])
-        self.assertEqual(out["accounts"], [])
+        out = self.decide(self.base(*held, ACCOUNT_CREATE_CAP=1), [answer(), answer(), answer(), answer()])
+        self.assertEqual([a["row"] for a in out["accounts"]], [2])
         self.assertEqual([(u["row"], u["status"], u["message"]) for u in sorted(out["updates"], key=lambda u: u["row"])],
-                         [(2, "HELD", "Too many new accounts at once; tried again at the next run."),
-                          (3, "HELD", "Too many new accounts at once; tried again at the next run."),
-                          (4, "NEEDS_SHOPIFY_ACCOUNT", DUPLICATE_EMAIL_NOTE % 2)])
+                         [(3, "HELD", "Too many new accounts at once; tried again at the next run."),
+                          (4, "HELD", "Too many new accounts at once; tried again at the next run."),
+                          (5, "NEEDS_SHOPIFY_ACCOUNT", DUPLICATE_EMAIL_NOTE % 3)])
 
     def test_account_settings_and_brake(self):
         def run(n, **settings_):
@@ -1088,10 +1101,11 @@ class XtAccountTests(XtBase):
         out = run(3, ACCOUNT_CREATE_CAP=3)
         self.assertEqual((len(out["accounts"]), out["problems"]), (3, []))
         out = run(3, ACCOUNT_CREATE_CAP=2)
-        self.assertEqual((out["mode"], out["accounts"], out["writes"]), ("sheet_only", [], []))
-        self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 3}])
-        self.assertEqual({(u["status"], u["message"]) for u in out["updates"]},
-                         {("HELD", "Too many new accounts at once; tried again at the next run.")})
+        self.assertEqual((out["mode"], [a["row"] for a in out["accounts"]], out["writes"]), ("write", [2, 3], []))
+        self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 1}])
+        self.assertEqual([(u["row"], u["status"], u["message"]) for u in out["updates"]],
+                         [(4, "HELD", "Too many new accounts at once; tried again at the next run.")])
+        self.assertEqual((out["summary"]["accounts_braked"], out["summary"]["accounts_held"]), (True, 1))
         out = run(3, ACCOUNT_CREATE_CAP=0)
         self.assertEqual(({u["status"] for u in out["updates"]}, out["accounts"], out["problems"]),
                          ({"NEEDS_SHOPIFY_ACCOUNT"}, [], []))
@@ -1108,9 +1122,11 @@ class XtAccountTests(XtBase):
         rows = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(31)]
         answers = [answer(customer(8000 + i, "t%d@example.com" % i)) if i < 20 else answer() for i in range(31)]
         out = self.decide(self.base(*rows), answers)
-        self.assertEqual((out["mode"], out["writes"], out["accounts"]), ("braked", [], []))
-        self.assertEqual(out["problems"], [{"code": "too_many_codes", "count": 31}])
-        self.assertEqual({u["status"] for u in out["updates"]}, {"HELD"})
+        # 20 codes and 10 new accounts with their codes go, in sheet order; the 31st traveller waits for tomorrow.
+        self.assertEqual(([w["row"] for w in out["writes"]], [a["row"] for a in out["accounts"]]),
+                         (list(range(2, 22)), list(range(22, 32))))
+        self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(32, "HELD")])
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
 
     def test_dry_run_plans_would_create_customer_and_makes_nothing(self):
         base = self.base(row(), row(invoice="INV-000124", email="t2@example.com"), DRY_RUN=True)
@@ -1330,8 +1346,9 @@ class XtSheetTests(XtBase):
     def test_brakes_still_write_held_and_alert(self):
         rows = [row(invoice="INV-%06d" % (i + 1), email="t%d@example.com" % i) for i in range(31)]
         trail = self.full_run(sheet(*rows), lambda l: answer(customer(8000 + l["row"], l["email"])))
-        self.assertEqual({v for r, v in self.cells(trail) if r.startswith("'Travellers'!O")}, {"HELD"})
-        self.assertEqual(trail["final"]["problems"], [{"code": "too_many_codes", "count": 31}])
+        held = [r for r, v in self.cells(trail) if r.startswith("'Travellers'!O") and v == "HELD"]
+        self.assertEqual(held, ["'Travellers'!O32"])
+        self.assertEqual(trail["final"]["problems"], [{"code": "daily_limit", "count": 1}])
 
 
 class XtLayoutTests(XtBase):
@@ -1873,7 +1890,7 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
         self.assertEqual(self.day()["used"], 30)
 
-    def test_dry_runs_and_run_brakes_count_nothing(self):
+    def test_dry_runs_and_held_rows_count_nothing(self):
         self.run_rows(*self.rows(1, 28))
         before = copy.deepcopy(self.static)
         out = self.run_rows(*self.rows(50, 5), DRY_RUN=True)
@@ -1881,9 +1898,68 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual((out["summary"]["day_used"], out["summary"]["day_cap"], out["summary"]["day_held"]),
                          (28, 30, 3))
         self.assertEqual(self.static, before)
+        # 31 waiting: the first 2 go, the 29 held rows add nothing to the record.
         out = self.run_rows(*self.rows(60, 31))
-        self.assertEqual((out["mode"], out["problems"]), ("braked", [{"code": "too_many_codes", "count": 31}]))
-        self.assertEqual(self.static, before)
+        self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV000060", "XT-INV000061"])
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 29}])
+        self.assertEqual((self.day()["used"], self.day()["codes"][28:]), (30, ["XT-INV000060", "XT-INV000061"]))
+
+    # ---- the queue drains in sheet order (owner, 8 Dec 2026: "15mins should be enough time to clear") ---- #
+    def test_45_ticked_at_once_make_30_today_and_the_other_15_tomorrow_in_sheet_order(self):
+        out = self.run_rows(*self.rows(1, 45))
+        self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV%06d" % i for i in range(1, 31)])
+        held = [u for u in out["updates"] if u["status"] == "HELD"]
+        self.assertEqual([u["row"] for u in held], list(range(32, 47)))
+        self.assertEqual({u["message"] for u in held}, {"Daily limit of 30 travellers reached; tried again tomorrow from 09:00."})
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 15}])
+        # Later runs today make nothing more.
+        self.now_ms += 15 * 60 * 1000
+        rows, answers = self.rows(31, 15)
+        out = self.run_rows(self.made_rows(1, 30) + rows, answers)
+        self.assertEqual((out["writes"], out["problems"]), ([], [{"code": "daily_limit", "count": 15}]))
+        # The next day's first run makes the 15, in sheet order.
+        self.now_ms = at_sgt(2026, 11, 25, 9, 0)
+        out = self.run_rows(self.made_rows(1, 30) + rows, answers)
+        self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV%06d" % i for i in range(31, 46)])
+        self.assertEqual(out["problems"], [])
+        self.assertEqual((self.day()["day"], self.day()["used"]), ("2026-11-25", 15))
+
+    def test_a_backlog_plus_new_rows_never_passes_30_a_run_or_a_day(self):
+        self.run_rows(*self.rows(1, 10))
+        # 40 waiting with 10 made today: 20 go, 20 wait.
+        self.now_ms += 15 * 60 * 1000
+        rows, answers = self.rows(11, 40)
+        out = self.run_rows(self.made_rows(1, 10) + rows, answers)
+        self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV%06d" % i for i in range(11, 31)])
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 20}])
+        self.assertEqual(self.day()["used"], 30)
+        # The backlog of 20 plus 5 new the same day: nothing more today.
+        self.now_ms += 15 * 60 * 1000
+        rows, answers = self.rows(31, 25)
+        out = self.run_rows(self.made_rows(1, 30) + rows, answers)
+        self.assertEqual((out["writes"], out["problems"]), ([], [{"code": "daily_limit", "count": 25}]))
+        # The next day: 25 waiting plus 10 new; the first 30 in sheet order go, 5 wait for the day after.
+        self.now_ms = at_sgt(2026, 11, 25, 9, 0)
+        rows, answers = self.rows(31, 35)
+        out = self.run_rows(self.made_rows(1, 30, "24 Nov 2026 10:15") + rows, answers)
+        self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV%06d" % i for i in range(31, 61)])
+        self.assertEqual([u["row"] for u in out["updates"] if u["status"] == "HELD"], list(range(62, 67)))
+        self.assertEqual(self.day()["used"], 30)
+
+    def test_the_account_brake_drains_in_sheet_order(self):
+        rows, answers = self.rows(1, 3)
+        new_rows, new_answers = self.rows(100, 5, account=True)
+        out = self.run_rows(rows + new_rows, answers + new_answers, ACCOUNT_CREATE_CAP=2)
+        self.assertEqual(([w["row"] for w in out["writes"]], [a["code"] for a in out["accounts"]]),
+                         ([2, 3, 4], ["XT-INV000100", "XT-INV000101"]))
+        self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(7, "HELD"), (8, "HELD"), (9, "HELD")])
+        self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 3}])
+        # The next run makes the next two accounts.
+        self.now_ms += 15 * 60 * 1000
+        rows, answers = self.rows(102, 3, account=True)
+        out = self.run_rows(self.made_rows(1, 3) + self.made_rows(100, 2) + rows, answers, ACCOUNT_CREATE_CAP=2)
+        self.assertEqual([a["code"] for a in out["accounts"]], ["XT-INV000102", "XT-INV000103"])
+        self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 1}])
 
     def test_a_record_for_today_that_cannot_be_read_counts_as_full(self):
         for broken in ({"v": 1, "day": "2026-11-24", "used": "5", "codes": [], "alerted": []},
