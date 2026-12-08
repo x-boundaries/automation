@@ -1161,7 +1161,7 @@ class SalesNightTests(unittest.TestCase):
         self.assertEqual(out, {"valid": False, "reason": "HEALTH_JOBS"})
 
     def test_sales_alert_watch_waits_for_its_id_then_watches_it(self):
-        # Bound at the sales extract runbook's step E2; until then it is skipped (no not_configured WARN).
+        # Bound only at health step HS2, after the sales runbook's step E5; until then it is skipped (no not_configured WARN).
         code = next(n for n in load()["nodes"] if n["name"] == JUDGE)["parameters"]["jsCode"]
         self.assertIn("{ id: 'REPLACE_WITH_SALES_ALERT_WORKFLOW_ID', label: 'AC2 sales alert', errors: false, "
                       "bind_later: true },", code)
