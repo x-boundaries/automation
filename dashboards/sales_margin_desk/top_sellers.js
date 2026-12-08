@@ -372,10 +372,9 @@
   // ---- Finance chat (the page's "Ask Claude" box at the top of the page, on every tab)
   // The chat sends figures to Claude only when the active tab's figures were read from the viewer's own
   // finance folder in Google Drive. Folder access is the finance control (owner, 2 Dec 2026); the
-  // page holds no figures of its own, and the embedded sample is made up. So on sample data, or when
-  // the last read failed, the box stays on screen with sending off, and the page says why.
+  // page holds no figures of its own and no sample data (owner, 8 Dec 2026). So until a tab's figures
+  // have loaded, or when the last read failed, the box stays on screen with sending off, and the page says why.
   var CHAT_OFF = {
-    sample: "Connect your finance folder to ask about real figures.",
     stale: "The last read of the finance folder failed, so the chat is off until Reload reads it again.",
     missing: "Ask Claude opens once the figures on this tab have loaded."
   };

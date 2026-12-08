@@ -548,12 +548,13 @@ class TopSellersFakeDataTest(unittest.TestCase):
 
     # Finance chat
     def test_chat_is_off_unless_figures_came_from_the_finance_folder(self):
-        out = self.call({"fn": "gate", "source": "drive"}, {"fn": "gate", "source": "sample"}, {"fn": "gate", "source": "stale"},
-                        {"fn": "gate", "source": None})
+        out = self.call({"fn": "gate", "source": "drive"}, {"fn": "gate", "source": "stale"},
+                        {"fn": "gate", "source": "missing"}, {"fn": "gate", "source": None})
         self.assertEqual([o["on"] for o in out], [True, False, False, False])
-        # Owner, 8 Dec 2026: on sample data the box stays on screen with sending off and this one line.
-        self.assertEqual(out[1]["why"], "Connect your finance folder to ask about real figures.")
-        self.assertEqual(out[3]["why"], "Ask Claude opens once the figures on this tab have loaded.")
+        self.assertEqual(out[1]["why"], "The last read of the finance folder failed, so the chat is off until Reload reads it again.")
+        # Owner, 8 Dec 2026: the page has no sample data; until a tab's figures load the box shows this line.
+        self.assertEqual(out[2]["why"], "Ask Claude opens once the figures on this tab have loaded.")
+        self.assertEqual(out[3]["why"], out[2]["why"])
 
     def test_chat_snapshot_matches_the_view_and_holds_no_document_or_customer_field(self):
         v, snap = self.call({"fn": "view", "opts": SEP}, {"fn": "snapshot", "opts": SEP, "snap": {"topProducts": 3}})
