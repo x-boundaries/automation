@@ -36,6 +36,8 @@ Claude's first look per job (these were the email's old `Next:` texts):
 | `stock_alert_route` | The stock alert workflow in n8n and its webhook secret on the VM ([stock_balance_hourly_runbook.md](autocount2-automation/stock_balance_hourly_runbook.md), "Error alerts"). |
 | `arap_export` | The AC2 VM is on, then its AR/AP aging task ([arap_aging_runbook.md](autocount2-automation/arap_aging_runbook.md)). |
 | `arap_alert_route` | The AR/AP alert workflow in n8n and its webhook secret on the VM ([arap_aging_runbook.md](autocount2-automation/arap_aging_runbook.md), "A3: error alerts"). |
+| `ac2_sales_export` | The finance folder's `last_run_status.json` (`status`, `failure_class`, `build_failure_class`, `delivery`); if it is also old, the AC2 VM is on and its task "AC2 Sales Extract" ran at 02:40 ([sales_extract_runbook.md](autocount2-automation/sales_extract_runbook.md), "Failure classes"). |
+| `sales_alert_route` | The sales alert workflow `AC2 Sales Extract - Error Alert` in n8n and its webhook secret on the VM ([sales_extract_runbook.md](autocount2-automation/sales_extract_runbook.md), "Error alerts"). |
 | `energygrid_daily_bills` | Its task in Task Scheduler on the server PC (EnergyGrid runbook; its own email monitor still runs). |
 | `energygrid_retention` | Its task and retention report on the server PC (EnergyGrid runbook). |
 | `drive_mirror` | Nothing if the next Sunday run passes; otherwise [drive_mirror_runbook.md](drive_mirror_runbook.md). |
@@ -49,7 +51,7 @@ Claude's first look per job (these were the email's old `Next:` texts):
 
 1. **07:30, server PC.** Task `\XB\XB-DailyHealth` runs `xb_daily_health.py run`. It reads:
    - Task Scheduler folder `\XB\` on the server PC (`Get-ScheduledTask` and `Get-ScheduledTaskInfo` only);
-   - the AC2 VM's `last_run_status.json` and `latest_manifest.json` for the hourly stock export and the AR/AP aging export, which already reach this PC through Google Drive for desktop;
+   - the AC2 VM's `last_run_status.json` and `latest_manifest.json` for the hourly stock export, the AR/AP aging export and the nightly sales extract (its finance folder), which already reach this PC through Google Drive for desktop. From the sales manifest only its data time (`as_of_local`) is used; no figure is copied anywhere;
    - the Drive mirror's `last_run_status.json` in its log folder;
    - its own records of the last 14 days.
 2. It judges each job (section "Rules"), writes `health_<date>.json` (codes, counts and dates only) into `record_dir`, and POSTs one `xb.daily_health.v1` event to `http://127.0.0.1:5678/webhook/<private path>` with the Header Auth secret from Windows Credential Manager. One POST, 10 s timeout, no retry, no proxy, no redirect. It always exits 0; only broken settings exit 2.
@@ -74,6 +76,8 @@ Python never sends email itself: that would copy a credential out of n8n.
 | `stock_alert_route` | Stock alert route | checker: `alert_status` in the stock status file | `on` |
 | `arap_export` | AR/AP export | checker: AR/AP status pair on Drive | `on` |
 | `arap_alert_route` | AR/AP alert route | checker: `alert_status` in the AR/AP status file (#321 L3) | `on` |
+| `ac2_sales_export` | AC2 nightly sales export | checker: the sales status pair in the finance folder | `on` |
+| `sales_alert_route` | Sales alert route | checker: `alert_status` in the sales status file | `not_installed` until the sales alert is live (sales extract runbook step E4) |
 | `energygrid_daily_bills` | EnergyGrid daily bills | checker: its server task (liveness only) | `on` |
 | `energygrid_retention` | EnergyGrid retention | checker: its server task (liveness only) | `on` |
 | `drive_mirror` | Drive mirror | checker: its server task and status file | `on` |
@@ -95,6 +99,8 @@ The check runs at 07:30 SGT; ages are measured at check time. Thresholds are in 
 | --- | --- | --- |
 | AC2 hourly stock export | last run over 70 min ago (`last_run_old`); last run failed but the last good `latest_manifest.json` is under 3 h old (`run_failed`); `delivery_status` `verify_failed` or `copy_failed` (`delivery_failed`); `daily_close_status` `failed` (`daily_close_failed`); `analysis_failure_class` set or `analysis_purchasing_status` `failed` (`analysis_failed`; a purchasing-only failure still publishes the buying files and leaves `analysis_failure_class` empty); run over 7.5 min (`run_slow`) | last run over 3 h ago (`last_run_too_old`); failed and the good manifest over 3 h old or missing (`manifest_too_old`, `manifest_missing`); run over 12 min, 80 % of `PT15M` (`run_too_slow`); status file missing or unreadable (`status_missing`) |
 | Stock alert route | `alert_status` `send_failed`, `secret_unavailable` or `error` | none |
+| AC2 nightly sales export | the sales figures are more than 27 h old: `as_of_local` in the finance folder's `latest_manifest.json`, the same rule as the [AC2 data guide](autocount2-automation/AC2_DATA_GUIDE.md#7-sales-and-margin) (`data_old`: last night did not publish); the last run failed (`run_failed`: `status` is not `success`; nothing was published, the previous figures stay); `delivery_status` `folder_missing`, `verify_failed` or `copy_failed` (`delivery_failed`) | the sales figures are more than 51 h old, two nights (`data_too_old`); the manifest is missing or has no readable `as_of_local` (`data_missing`); status file missing or unreadable (`status_missing`, judged alone) |
+| Sales alert route | `alert_status` `send_failed`, `secret_unavailable` or `error` (the same values; `disabled`, the state until the alert is live, is fine) | none |
 | AR/AP alert route | `alert_status` `send_failed`, `secret_unavailable` or `error` (the same values; `suppressed`, the steady state after the one-time AP notice, is fine) | none |
 | AR/AP export | last run over 90 min ago; failed with a good manifest under 3 h old; delivery `verify_failed` or `copy_failed`; the export's own steps (AR/AP accounts notices, slice H): `tracker_status` `failed` or `error` (`tracker_failed`) or `delivery_failed` (`tracker_delivery_failed`); `summary_status` `send_failed`, `secret_unavailable` or `error` (`weekly_send_failed`, `weekly_secret_unavailable`, `weekly_error`; the weekly retries every hour for the rest of its week, so a failure is still there at 07:30); `reminder_status` `send_failed`, `secret_unavailable`, `state_unreadable` or `error` (`ap_reminder_*`); a reminder that is on (`not_due`, `sent`, `send_failed`, `error`) whose `reminder_last_sent_day` is before yesterday or missing (`ap_reminder_missed`: the 06:30 run is always before the 09:00 send hour, so a failed day shows only this way). `disabled`, `updated`, `not_due`, `sent`, the `skipped_*` codes and a missing key (an older exporter) are fine | last run over 3 h ago; good manifest over 3 h old or missing; status file missing |
 | EnergyGrid daily bills | last result not 0 (`task_result_nonzero`); last run over 26 h ago | task Disabled without a pause (`task_disabled`); last run over 50 h ago; task missing |
@@ -141,7 +147,7 @@ A planned stop that lasts past 07:30 goes into `pauses` in the settings file:
 
 `xb.daily_health.v1`, closed. Keys exactly `schema`, `date` (SGT), `checked_at` (`YYYY-MM-DDTHH:MM+08:00`, at most 60 min from n8n's clock), `jobs`, `notes`.
 
-- `jobs`: all 13 jobs, in the order of the Jobs table, each with exactly `job`, `state` (`on`, `off`, `not_installed`, `paused`), `verdict` (`OK`, `WARN`, `FAIL`; `N8N` for an n8n-judged job that is `on`; `NA` when not `on`), `reasons` (0-6 closed codes of that job; the verdict must equal their worst level), `since` (a date for WARN and FAIL, else `null`), `until` and `pause_reason` (paused jobs only), `age_min`, `exit`, `count` (whole numbers or `null`).
+- `jobs`: all 15 jobs, in the order of the Jobs table, each with exactly `job`, `state` (`on`, `off`, `not_installed`, `paused`), `verdict` (`OK`, `WARN`, `FAIL`; `N8N` for an n8n-judged job that is `on`; `NA` when not `on`), `reasons` (0-6 closed codes of that job; the verdict must equal their worst level), `since` (a date for WARN and FAIL, else `null`), `until` and `pause_reason` (paused jobs only), `age_min`, `exit`, `count` (whole numbers or `null`).
 - `notes`: `[]` or `["vm_or_drive_down"]`.
 
 No task name, path, host name, message, address or business value is in the event. n8n refuses any other key or value.
@@ -154,12 +160,12 @@ No task name, path, host name, message, address or business value is in the even
 | --- | --- |
 | `record_dir` | Private local folder for `health_<date>.json` records. |
 | `drive_root` | The Drive report folder on the server PC (the `drive_folder` job). |
-| `stock_folder`, `arap_folder` | The Drive folders that hold each export's `last_run_status.json` and `latest_manifest.json`. |
+| `stock_folder`, `arap_folder`, `sales_folder` | The Drive folders that hold each export's `last_run_status.json` and `latest_manifest.json`. For the sales extract this is its **finance** folder (`AC2 Sales Margin - finance (cost)`): only there does the job write its manifest and status. The checker reads the data time and status codes only. |
 | `mirror_log_dir` | The Drive mirror's `log_dir` (its `last_run_status.json`). |
 | `task_path` | `\XB\`. |
 | `tasks` | The Task Scheduler names of `energygrid_daily_bills`, `energygrid_retention`, `drive_mirror` and `checker`. |
 | `known_tasks` | Other task names in `\XB\` that are known and not watched (not `unknown_task`). |
-| `expected` | `on`, `off` or `not_installed` for each of the 13 jobs. A key for any other job (for example the removed `member_sync_summary`) makes the settings invalid (`settings_expected_keys`, exit 2). |
+| `expected` | `on`, `off` or `not_installed` for each of the 15 jobs. A key for any other job (for example the removed `member_sync_summary`) makes the settings invalid (`settings_expected_keys`, exit 2). |
 | `thresholds` | Optional overrides, minutes (see the example for names and defaults). |
 | `pauses` | Planned pauses (above). |
 | `send` | `enabled`; `webhook_url` (`http://127.0.0.1:<port>/webhook/<path>` only: the request carries the secret, so it never leaves the PC); `auth_header_name` (the Header Auth credential's header name); `secret_credential_target` (the Windows Credential Manager generic credential that holds the secret); `timeout_seconds` (5-10). |
@@ -292,6 +298,22 @@ The event changes again (**13** jobs), so the checker, its settings and the n8n 
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
 | HM1 | Back up the live `XB Daily Health` and diff it node by node against the pre-PR export: drift beyond the known private values stops the step. Update it in place from the merged export through the local API, keeping every private value (webhook path, table IDs, sender workflow ID, the other `WATCH` IDs); the member sync summary `WATCH` entry and `Read Alert Log` go. Publish and read back. In the same sitting: bring the clone the task runs from to the merged main, remove the `member_sync_summary` key from `expected` in `config\daily_health.local.json` (backup first), then `check-settings` and `run --no-send`. | "HEALTH DROP MEMBER SUMMARY" | Re-apply the backup and return the clone and the settings to the previous version, together. |
+
+### AC2 nightly sales extract
+
+A failed or missed sales night (02:40) used to alert nobody, so the XB Performance Hub and the finance dashboard could show old sales figures without anyone being told. The checker now judges the sales extract like the stock and AR/AP exports (`ac2_sales_export`, rules above), and its own alert route (`sales_alert_route`) once that alert is live. `Judge And Build Email` also gets a `WATCH` entry for `AC2 Sales Extract - Error Alert` (`REPLACE_WITH_SALES_ALERT_WORKFLOW_ID`, `bind_later`: skipped until bound).
+
+The event changes again (**15** jobs) and the settings gain `sales_folder` and two `expected` keys, so the checker, its settings and the n8n workflow change **in one sitting**, between 08:15 and the next 07:30 (the same reason as H1: `HEALTH_JOBS` 400 or `settings_keys` / `settings_expected_keys` exit 2 otherwise, and the 08:15 dead-man mails a FAIL). HS1 does not need the sales alert to be live; HS2 follows the sales extract runbook's alert steps.
+
+Prerequisite for HS1: Google Drive for desktop on the server PC shows the finance folder `AC2 Sales Margin - finance (cost)` with its `latest_manifest.json` (it did on 8 Dec 2026). If it does not, HS1 stops: the check would FAIL `status_missing` every morning.
+
+| # | Step | OK words | Rollback |
+| --- | --- | --- | --- |
+| HS1 | **n8n first.** Back up the live `XB Daily Health` (full GET through the local API into a git-ignored `.n8n-workflow-backups/` copy) and diff it node by node against the pre-PR export: drift beyond the known private values stops the step. Update it in place from the merged export through the local API, keeping every private value (webhook path, table IDs, sender workflow ID, the other `WATCH` IDs); leave `REPLACE_WITH_SALES_ALERT_WORKFLOW_ID` as it is unless the sales alert is already live (step E2). Only `Validate Health Event`, `Judge And Build Email`, `Decide Dead-Man` and the `Setup` note change. Publish, then read back: `activeVersionId` equals `versionId`, and the changed Code nodes equal the merged export's apart from the private values. **Then the server, same sitting:** back up `config\daily_health.local.json`; bring the clone the task runs from to the merged main; add `"sales_folder"` (the finance folder's path on this PC), `"ac2_sales_export": "on"` and `"sales_alert_route": "not_installed"` to the settings; then `check-settings` and `run --no-send`, and read the summary line: `ac2_sales_export` must be `OK` on a normal morning. | "HEALTH SALES WATCH" | Re-apply the n8n backup, return the clone to the previous commit and restore the settings backup, together; then `check-settings`. |
+| HS2 | After the sales extract runbook's step E4 has passed: set `REPLACE_WITH_SALES_ALERT_WORKFLOW_ID` in the live `Judge And Build Email` `WATCH` to the live `AC2 Sales Extract - Error Alert` ID (backup, diff, update in place, publish, read back as in HS1), and `"sales_alert_route": "on"` in `config\daily_health.local.json`; `check-settings` and `run --no-send`. | "HEALTH SALES ALERT ROUTE" | Re-apply the n8n backup; set `sales_alert_route` back to `not_installed`. |
+| HS3 | Observe the next two mornings (records only): `ac2_sales_export` `OK` in `health_<date>.json`, no `HEALTH_*` rejection, no dead-man FAIL. Then, in a LIGHT PR, change the README's "AC2 sales and margin" errors line and the AC2 data guide's rule 3 sales note from "built, not live yet" to live (and update the guide's Drive copy). | none (records) | None. |
+
+What the owner sees afterwards: nothing on a good night. A missed or failed night gives one line in the 07:30 health email, for example `WARN  AC2 nightly sales export: the sales figures are 29 h old (read 18 Nov 02:40), since 19 Nov. Next: forward this email to Claude.` (with `; the last run failed (...)` added when the run failed), repeated each morning until a good night, and FAIL after two nights.
 
 ## Privacy
 
