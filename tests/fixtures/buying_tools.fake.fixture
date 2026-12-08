@@ -1,5 +1,5 @@
 {
- "_note": "Fake data for tests/test_sales_margin_desk_buying_tools.py. Item stories: FKB200-BLK-M sold 5 in 2 days then out (speed 2.5, lost demand); FKC300-GRN-L sold 200 slowly; FKD400-ADJ-S stock with no receipt or opening (manual adjustment or transfer); FKE500-NOS-M sales with no stock history; FKF600-RET-L a return and a giveaway; FKG700-NEG-S negative stock now; FKH800-RTN-XL only a return; FK-NOSTYLE-1 no style code; FK-UNKNOWN-9 not in the item index. Generated once; edit by hand with care.",
+ "_note": "Fake data for tests/test_sales_margin_desk_buying_tools.py. Item stories: FKB200-BLK-M sold 5 in 2 days then out (speed 2.5, lost demand); FKC300-GRN-L sold 200 slowly; FKD400-ADJ-S stock from a manual adjustment only; FKE500-NOS-M sales with no stock history; FKF600-RET-L a return and a giveaway; FKG700-NEG-S negative stock now and one unit sold while out; FKH800-RTN-XL only a return; FK-NOSTYLE-1 no style code; FK-UNKNOWN-9 not in the item index. stock_ledger holds the non-sale stock moves; the test builds the stock state from them and the sales lines with the real writer. Generated once; edit by hand with care.",
  "item_days": {
   "schema": "xb.ac2.sales_item_days",
   "version": 1,
@@ -302,20 +302,6 @@
    ],
    [
     11,
-    0,
-    3,
-    4,
-    4000,
-    0,
-    4000,
-    2000,
-    0,
-    0,
-    0,
-    0
-   ],
-   [
-    11,
     1,
     4,
     3,
@@ -323,6 +309,20 @@
     0,
     3000,
     1500,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    13,
+    0,
+    3,
+    4,
+    4000,
+    0,
+    4000,
+    2000,
     0,
     0,
     0,
@@ -421,6 +421,20 @@
     0,
     6000,
     3000,
+    0,
+    0,
+    0,
+    0
+   ],
+   [
+    31,
+    0,
+    9,
+    1,
+    1000,
+    0,
+    1000,
+    500,
     0,
     0,
     0,
@@ -855,232 +869,146 @@
   ],
   "stock": []
  },
- "state": {
-  "job": "fake",
-  "run_id": "fake",
-  "as_of_local": "2026-12-01T00:00:01+08:00",
-  "timezone": "Asia/Singapore",
-  "built_from_close_day": "2026-11-30",
-  "quantity_rule": "Units only",
-  "schema": "xb.ac2.analysis_stock_state",
-  "schema_version": 1,
+ "stock_ledger": {
   "day0": "2026-07-03",
-  "interval_rule": "fake",
-  "pools": [
-   {
-    "id": "esales",
-    "locations": [
-     "FAKELOC0"
-    ]
-   },
-   {
-    "id": "outlets",
-    "locations": [
-     "FAKELOC1"
-    ]
-   },
-   {
-    "id": "retail_network",
-    "locations": [
-     "FAKELOC2"
-    ]
-   },
-   {
-    "id": "shopify",
-    "locations": [
-     "FAKELOC3"
-    ]
-   },
-   {
-    "id": "wholesale",
-    "locations": [
-     "FAKELOC4"
-    ]
-   }
-  ],
-  "items": [
-   "FK-NOSTYLE-1",
-   "FKA100-BLU-M",
-   "FKA100-RED-M",
-   "FKA100-RED-S",
-   "FKB200-BLK-M",
-   "FKC300-GRN-L",
-   "FKD400-ADJ-S",
-   "FKF600-RET-L",
-   "FKG700-NEG-S",
-   "FKH800-RTN-XL"
-  ],
-  "groups": [
-   ""
-  ],
-  "fields": [
-   "item",
-   "pool",
-   "first_stock_day",
-   "zero_intervals",
-   "qty_now",
-   "opening_at_golive",
-   "received",
-   "group"
-  ],
-  "rows": [
-   [
-    0,
-    0,
-    0,
-    [],
-    3,
-    5,
-    {},
-    0
+  "golive": "2026-07-03",
+  "close": "2026-11-30",
+  "pools": {
+   "esales": [
+    "ES1"
    ],
-   [
-    1,
-    0,
-    38,
-    [
-     [
-      58,
-      150
-     ]
-    ],
-    0,
-    0,
-    {
-     "2026-08": 8
-    },
-    0
+   "outlets": [
+    "OU1"
    ],
-   [
-    2,
-    0,
-    0,
-    [
-     [
-      43,
-      69
-     ]
-    ],
-    7,
-    5,
-    {
-     "2026-09": 20
-    },
-    0
+   "retail_network": [
+    "RN1",
+    "RN2"
    ],
-   [
-    3,
-    0,
-    0,
-    [],
-    15,
-    10,
-    {
-     "2026-08": 20
-    },
-    0
+   "shopify": [
+    "SH1"
    ],
-   [
-    3,
-    3,
-    0,
-    [],
-    1,
-    4,
-    {},
-    0
-   ],
-   [
-    4,
-    0,
-    29,
-    [
-     [
-      31,
-      150
-     ]
-    ],
-    0,
-    0,
-    {},
-    0
-   ],
-   [
-    4,
-    4,
-    17,
-    [
-     [
-      29,
-      150
-     ]
-    ],
-    0,
-    0,
-    {
-     "2026-07": 5
-    },
-    0
-   ],
-   [
-    5,
-    0,
-    0,
-    [],
-    100,
-    250,
-    {
-     "2026-09": 50
-    },
-    0
-   ],
-   [
-    6,
-    0,
-    74,
-    [],
-    4,
-    0,
-    {},
-    0
-   ],
-   [
-    7,
-    0,
-    0,
-    [],
-    2,
-    6,
-    {},
-    0
-   ],
-   [
-    8,
-    0,
-    0,
-    [
-     [
-      90,
-      150
-     ]
-    ],
-    -3,
-    3,
-    {},
-    0
-   ],
-   [
-    9,
-    0,
-    0,
-    [],
-    2,
-    0,
-    {},
-    0
+   "wholesale": [
+    "WH1"
    ]
-  ],
-  "counts": {}
+  },
+  "sale_locations": {
+   "marketplace": "ES1",
+   "shopify": "SH1"
+  },
+  "moves": [
+   [
+    "2026-07-03",
+    "FK-NOSTYLE-1",
+    "ES1",
+    5,
+    "OPEN"
+   ],
+   [
+    "2026-08-10",
+    "FKA100-BLU-M",
+    "ES1",
+    8,
+    "GR"
+   ],
+   [
+    "2026-07-03",
+    "FKA100-RED-M",
+    "ES1",
+    10,
+    "OPEN"
+   ],
+   [
+    "2026-09-11",
+    "FKA100-RED-M",
+    "ES1",
+    20,
+    "GR"
+   ],
+   [
+    "2026-07-03",
+    "FKA100-RED-S",
+    "ES1",
+    10,
+    "OPEN"
+   ],
+   [
+    "2026-08-03",
+    "FKA100-RED-S",
+    "ES1",
+    20,
+    "GR"
+   ],
+   [
+    "2026-07-03",
+    "FKA100-RED-S",
+    "SH1",
+    4,
+    "OPEN"
+   ],
+   [
+    "2026-07-20",
+    "FKB200-BLK-M",
+    "WH1",
+    5,
+    "GR"
+   ],
+   [
+    "2026-08-01",
+    "FKB200-BLK-M",
+    "WH1",
+    -5,
+    "TR"
+   ],
+   [
+    "2026-08-01",
+    "FKB200-BLK-M",
+    "ES1",
+    5,
+    "TR"
+   ],
+   [
+    "2026-07-03",
+    "FKC300-GRN-L",
+    "ES1",
+    250,
+    "OPEN"
+   ],
+   [
+    "2026-09-01",
+    "FKC300-GRN-L",
+    "ES1",
+    50,
+    "GR"
+   ],
+   [
+    "2026-09-15",
+    "FKD400-ADJ-S",
+    "ES1",
+    4,
+    "ADJ"
+   ],
+   [
+    "2026-07-03",
+    "FKF600-RET-L",
+    "ES1",
+    6,
+    "OPEN"
+   ],
+   [
+    "2026-07-03",
+    "FKG700-NEG-S",
+    "ES1",
+    3,
+    "OPEN"
+   ],
+   [
+    "2026-07-03",
+    "FKH800-RTN-XL",
+    "ES1",
+    1,
+    "OPEN"
+   ]
+  ]
  },
  "purchasing": {
   "schema": "xb.ac2.analysis_purchasing",

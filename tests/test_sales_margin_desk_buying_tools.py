@@ -6,6 +6,11 @@ fake item codes, fake brands, fake figures). Expected figures are either hand su
 (the owner's "5 sold in 2 days, then out" example) or summed independently in Python from the same
 fake rows.
 
+The stock state is never hand-written: build_state() runs the real writer
+(scripts/autocount_stock_analysis.py walk_groups and stock_state_payload) over the fixture's fake
+non-sale stock moves plus sale moves taken from the fake sales lines, so the module is always tested on
+what the writer really produces (G2 #434 finding 1: a hand-shaped interval hid a sell-out-day bug).
+
 No Google Drive, Claude, AutoCount or network access. A missing Node runtime fails the tests.
 """
 
@@ -13,11 +18,17 @@ import copy
 import json
 import re
 import subprocess
+import sys
 import unittest
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts import autocount_stock_analysis as writer  # noqa: E402
+
 MODULE = ROOT / "dashboards" / "sales_margin_desk" / "buying_tools.js"
 FIXTURE = ROOT / "tests" / "fixtures" / "buying_tools.fake.fixture"
 
@@ -90,6 +101,53 @@ def demand_rows(raw, channels):
     return out
 
 
+def build_state(item_days, ledger):
+    """The stock state payload the real writer makes from a fake ledger: the ledger's non-sale moves
+    (OPEN, GR, TR, ADJ) plus a sale move per sales row on a channel with a stock location. `units`
+    leaves stock as the sales file counts it (net of returns, giveaways included)."""
+    moves, received = {}, {}
+
+    def add(day, code, loc, qty):
+        key = (code, "PCS", loc)
+        moves.setdefault(day, {})[key] = moves.setdefault(day, {}).get(key, Decimal(0)) + Decimal(qty)
+
+    for iso, code, loc, qty, kind in ledger["moves"]:
+        add(date.fromisoformat(iso), code, loc, qty)
+        if kind == "GR":
+            key = (code, loc, iso[:7])
+            received[key] = received.get(key, Decimal(0)) + Decimal(qty)
+    f = {k: i for i, k in enumerate(item_days["row_fields"])}
+    names = [c["name"] for c in item_days["channels"]]
+    codes = [r[item_days["item_fields"].index("code")] for r in item_days["items"]]
+    for r in item_days["rows"]:
+        loc = ledger["sale_locations"].get(names[r[f["channel"]]])
+        if loc:
+            add(iso_day(item_days["data_from"], r[f["day"]]), codes[r[f["item"]]], loc, -r[f["units"]])
+    day0, close = date.fromisoformat(ledger["day0"]), date.fromisoformat(ledger["close"])
+    pools = ledger["pools"]
+    state = writer.walk_groups(moves, close, pools, snapshot_day=date.fromisoformat(ledger["golive"]))
+    header = {"job": "fake", "run_id": "fake", "as_of_local": ledger["close"] + "T23:59:00+08:00",
+              "timezone": "Asia/Singapore", "built_from_close_day": close.isoformat()}
+    payload = writer.stock_state_payload(state, writer.received_by_pool(received, pools), pools, header, day0, close)
+    return json.loads(json.dumps(payload))
+
+
+def small_raw(base, sales, ledger_moves, close="2026-11-30"):
+    """A copy of the fixture with only the given sales rows [(iso day, item, units)] on the marketplace
+    and a stock state built by the writer from ledger_moves."""
+    raw = copy.deepcopy(base)
+    d = raw["item_days"]
+    d["data_to"] = close
+    codes = sorted({s[1] for s in sales} | {m[1] for m in ledger_moves})
+    d["items"] = [[c, "", "", "", ""] for c in codes]
+    start = date.fromisoformat(d["data_from"])
+    d["rows"] = [[(date.fromisoformat(day) - start).days, 0, codes.index(code), u, 0, 0, 0, 0, 0, 0, 0, 0]
+                 for day, code, u in sales]
+    ledger = dict(raw["stock_ledger"], moves=ledger_moves, close=close)
+    raw["state"] = build_state(d, ledger)
+    return raw
+
+
 def index_attrs(raw):
     ix = raw["index"]
     f = {k: i for i, k in enumerate(ix["item_fields"])}
@@ -127,6 +185,7 @@ class BuyingToolsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.raw = load_fixture()
+        cls.raw["state"] = build_state(cls.raw["item_days"], cls.raw["stock_ledger"])
 
     def call(self, *calls, raw=None):
         out = run_node(raw or self.raw, list(calls))
@@ -149,7 +208,8 @@ class BuyingToolsTests(unittest.TestCase):
         self.assertEqual(r["outDays"], 120)
         self.assertTrue(r["lostDemand"])
         self.assertEqual(r["signal"], "sold 5 in 2 days, out for 120 days")
-        self.assertEqual((r["sellOutDays"], r["soldOutOn"]), (2, "2026-08-03"))
+        # The writer's zero interval starts on 2 Aug, the day the close reached 0: that day sold 2 units.
+        self.assertEqual((r["sellOutDays"], r["soldOutOn"]), (2, "2026-08-02"))
         # An open PO does not cancel the flag; its units are shown beside it.
         self.assertEqual(r["onOrder"], 30)
         self.assertEqual(out["period"], {"from": "2026-08-01", "to": "2026-11-30", "days": 122})
@@ -257,13 +317,46 @@ class BuyingToolsTests(unittest.TestCase):
         self.assertEqual(self.speed({"level": "item"})["counts"]["lostDemand"], 1)
 
     def test_a_stock_out_with_no_sales_in_the_spell_is_not_lost_demand(self):
-        raw = copy.deepcopy(self.raw)
-        f = raw["item_days"]["row_fields"]
-        codes = [r[0] for r in raw["item_days"]["items"]]
-        raw["item_days"]["rows"] = [r for r in raw["item_days"]["rows"]
-                                    if codes[r[f.index("item")]] != "FKB200-BLK-M"]
+        # 5 in on 1 Aug, all moved out by transfer on 2 Aug, nothing sold: a stock-out, but no demand.
+        raw = small_raw(self.raw, [], [["2026-08-01", "FKB200-BLK-M", "ES1", 5, "GR"],
+                                       ["2026-08-02", "FKB200-BLK-M", "ES1", -5, "TR"]])
         r = by_key(self.call({"fn": "speed", "opts": dict(MARKET, level="item")}, raw=raw)[0]["rows"])["FKB200-BLK-M"]
-        self.assertEqual((r["units"], r["speed"], r["lostDemand"], r["signal"]), (0, 0, False, ""))
+        self.assertEqual((r["units"], r["inStockDays"], r["speed"], r["sellOutDays"]), (0, 2, 0, 2))
+        self.assertEqual((r["lostDemand"], r["signal"]), (False, ""))
+
+    def test_sell_outs_built_by_the_real_writer(self):
+        """G2 #434 finding 1: the writer starts a zero interval on the day the close reaches 0. That day
+        opened with stock and holds the last sales, so it counts as a day in stock."""
+        ledger = [["2026-08-01", "FKA-A", "ES1", 5, "GR"], ["2026-08-01", "FKA-B", "ES1", 5, "GR"],
+                  ["2026-08-01", "FKA-C", "ES1", 5, "GR"], ["2026-08-01", "FKA-D", "ES1", 5, "GR"]]
+        sales = [("2026-08-01", "FKA-A", 3), ("2026-08-02", "FKA-A", 2),   # A: 3 then 2, then out
+                 ("2026-08-02", "FKA-B", 5),                               # B: all 5 on day 2, then out
+                 ("2026-08-01", "FKA-C", 5),                               # C: in and out on the same day
+                 ("2026-08-01", "FKA-D", 2), ("2026-11-30", "FKA-D", 3)]   # D: sold out on the close day
+        raw = small_raw(self.raw, sales, ledger)
+        st = raw["state"]
+        day0 = date.fromisoformat(st["day0"])
+        iv = {st["items"][r[0]]: r[3] for r in st["rows"]}
+        first = {st["items"][r[0]]: r[2] for r in st["rows"]}
+        self.assertEqual(iv["FKA-A"], [[(date(2026, 8, 2) - day0).days, (date(2026, 11, 30) - day0).days]])
+        self.assertIsNone(first["FKA-C"])   # the writer only starts stock on a positive close (L8 later)
+        out = self.call({"fn": "speed", "opts": dict(MARKET, level="item")}, raw=raw)[0]
+        rows = by_key(out["rows"])
+        a, b, c, d = rows["FKA-A"], rows["FKA-B"], rows["FKA-C"], rows["FKA-D"]
+        self.assertEqual((a["inStockDays"], a["speed"], a["sellOutDays"], a["soldOutOn"]), (2, 2.5, 2, "2026-08-02"))
+        self.assertEqual((a["lostDemand"], a["signal"], a["outDays"]), (True, "sold 5 in 2 days, out for 120 days", 120))
+        self.assertEqual((b["inStockDays"], b["speed"], b["lostDemand"], b["ranked"]), (2, 2.5, True, True))
+        self.assertEqual(b["signal"], "sold 5 in 2 days, out for 120 days")
+        self.assertNotIn("few_days", b["flags"])
+        self.assertEqual((c["inStockDays"], c["ranked"]), (None, False))
+        self.assertIn("no_stock_history", c["flags"])
+        self.assertEqual((d["inStockDays"], d["outDays"], d["sellOutDays"], d["soldOutOn"]), (122, 0, 122, "2026-11-30"))
+        self.assertFalse(d["lostDemand"])   # 122 days is not a fast sell-out
+        fast = by_key(self.call({"fn": "speed", "opts": dict(MARKET, level="item", lostWithinDays=200)}, raw=raw)[0]["rows"])
+        self.assertEqual(fast["FKA-D"]["signal"], "sold 5 in 122 days, sold out on the close day")
+        # A and B (5 sold in 2 days) rank first, above every slower item.
+        self.assertEqual([r["key"] for r in out["rows"][:2]], ["FKA-A", "FKA-B"])
+        self.assertTrue(any("include the day it sold out" in n for n in out["notes"]))
 
     # ---- Edge cases ---------------------------------------------------------------------------------
 
@@ -302,12 +395,24 @@ class BuyingToolsTests(unittest.TestCase):
         for r in st["rows"]:
             r.append(r[st["fields"].index("zero_intervals")])
             if st["items"][r[0]] == "FKD400-ADJ-S":
-                r[-1] = [[(date(2026, 9, 15) - day0).days, (date(2026, 11, 30) - day0).days]]
+                r[-1] = [[(date(2026, 10, 1) - day0).days, (date(2026, 11, 30) - day0).days]]
         out = self.call({"fn": "speed", "opts": dict(MARKET, level="item")}, raw=raw)[0]
         r = by_key(out["rows"])["FKD400-ADJ-S"]
-        self.assertEqual((r["inStockDays"], r["outDays"]), (0, 77))
+        self.assertEqual((r["inStockDays"], r["outDays"]), (17, 60))   # 15 Sep - 1 Oct in, 2 Oct - 30 Nov out
         self.assertTrue(any("leave out manual adjustments" in n for n in out["notes"]))
+        self.assertFalse(any("had no adjusted intervals" in n for n in out["notes"]))
         self.assertEqual(by_key(out["rows"])["FKB200-BLK-M"]["speed"], 2.5)
+
+    def test_a_row_without_trusted_intervals_falls_back_to_its_raw_intervals(self):
+        raw = copy.deepcopy(self.raw)
+        st = raw["state"]
+        st["fields"] = st["fields"] + ["zero_intervals_ex_adjust"]
+        for r in st["rows"]:
+            r.append(None if st["items"][r[0]] == "FKB200-BLK-M" else r[st["fields"].index("zero_intervals")])
+        out = self.call({"fn": "speed", "opts": dict(MARKET, level="item")}, raw=raw)[0]
+        r = by_key(out["rows"])["FKB200-BLK-M"]
+        self.assertEqual((r["inStockDays"], r["outDays"], r["lostDemand"]), (2, 120, True))   # not "always in stock"
+        self.assertIn("2 stock rows had no adjusted intervals, so their raw intervals were used.", out["notes"])
 
     def test_returns_and_giveaways(self):
         out = self.speed({"level": "item"})
@@ -323,7 +428,17 @@ class BuyingToolsTests(unittest.TestCase):
     def test_negative_stock_now_is_flagged_check_stock(self):
         rows = by_key(self.speed({"level": "item"})["rows"])
         self.assertIn("check_stock", rows["FKG700-NEG-S"]["flags"])
-        self.assertEqual(rows["FKG700-NEG-S"]["qtyNow"], -3)
+        self.assertEqual(rows["FKG700-NEG-S"]["qtyNow"], -4)
+
+    def test_units_sold_on_a_day_out_all_day_are_flagged(self):
+        rows = by_key(self.speed({"level": "item"})["rows"])
+        g = rows["FKG700-NEG-S"]   # sold out on 15 Aug (6 sold that day, in stock); 1 more on 1 Sep while out
+        self.assertEqual((g["units"], g["soldWhileOut"], g["sellOutDays"], g["soldOutOn"]), (7, 1, 44, "2026-08-15"))
+        self.assertIn("sold_while_out", g["flags"])
+        b = rows["FKB200-BLK-M"]   # its last 2 units sold on the sell-out day itself: not "while out"
+        self.assertEqual(b["soldWhileOut"], 0)
+        self.assertNotIn("sold_while_out", b["flags"])
+        self.assertIsNone(rows["FKE500-NOS-M"]["soldWhileOut"])
         self.assertNotIn("check_stock", rows["FKC300-GRN-L"]["flags"])
 
     def test_too_few_days_in_stock_is_shown_but_not_ranked_unless_it_sold_out(self):
@@ -398,6 +513,14 @@ class BuyingToolsTests(unittest.TestCase):
         self.assertEqual(s[("26FW", "AC2")]["total"], sum(r[2] for r in demand_rows(self.raw, ["marketplace"])))
         self.assertEqual(self.call({"fn": "season", "months": ["2026-01", "2026-02", "2026-07", "2026-08", "2027-01"]})[0],
                          ["25FW", "26SS", "26SS", "26FW", "26FW"])
+        self.assertIn("4 AC1 units are on items not in today's item list.", out["notes"])
+
+    def test_season_history_says_what_a_filter_leaves_out(self):
+        notes = [o["notes"] for o in self.call({"fn": "seasons", "opts": dict(MARKET, filter={"brand": "FAKEBRAND"})},
+                                                {"fn": "seasons", "opts": dict(MARKET, filter={"brand": ""})})]
+        self.assertIn("4 AC1 units could not be matched to today's item list, so filtered views leave them out.", notes[0])
+        # An empty filter value is no filter.
+        self.assertIn("4 AC1 units are on items not in today's item list.", notes[1])
 
     def test_ac1_and_ac2_in_the_same_season_are_never_added(self):
         raw = copy.deepcopy(self.raw)
@@ -424,12 +547,15 @@ class BuyingToolsTests(unittest.TestCase):
     def test_size_split_sums_to_100_with_its_method_and_inputs(self):
         out = self.call({"fn": "split", "opts": {}})[0]
         pct = {r["key"]: r["pct"] for r in out["rows"]}
-        # Hand sums: 26SS (x3) S15 M15 L30; 25SS (x2) S10 M20 L10 and 4 units not in the item list.
-        shares = {"S": (3 * 15 / 60 + 2 * 10 / 44) / 5, "M": (3 * 15 / 60 + 2 * 20 / 44) / 5,
-                  "L": (3 * 30 / 60 + 2 * 10 / 44) / 5, "(not in item list)": (2 * 4 / 44) / 5}
-        self.assertEqual(pct, {"S": 24.1, "M": 33.2, "L": 39.1, "(not in item list)": 3.6})
+        # Hand sums: 26SS (x3) S15 M15 L30; 25SS (x2) S10 M20 L10. The 4 units not in today's item list
+        # are not a size: left out of the share and named in a note.
+        shares = {"S": (3 * 15 / 60 + 2 * 10 / 40) / 5, "M": (3 * 15 / 60 + 2 * 20 / 40) / 5,
+                  "L": (3 * 30 / 60 + 2 * 10 / 40) / 5}
+        self.assertEqual(pct, {"S": 25.0, "M": 35.0, "L": 40.0})
         for k, v in shares.items():
             self.assertAlmostEqual(pct[k], v * 100, delta=0.051)
+        self.assertIn("25SS AC1: 4 units not in today's item list left out of the split.", out["notes"])
+        self.assertEqual(out["inputs"][1]["units"]["(not in item list)"], 4)
         self.assertEqual(round(sum(pct.values()) * 10), 1000)
         self.assertEqual(out["label"], "Suggestion")
         self.assertIn("26SS AC1 x3, 25SS AC1 x2", out["method"])
@@ -451,20 +577,13 @@ class BuyingToolsTests(unittest.TestCase):
     def test_size_split_corrects_ac2_seasons_for_stock_outs(self):
         # A complete AC2 season (26FW, 184 days): size S in stock all season sold 184; size M in stock
         # 46 days sold 46. Raw split 80/20; per day in stock both sell 1 a day, so 50/50.
-        raw = copy.deepcopy(self.raw)
+        # The stock state comes from the real writer: M's close reaches 0 on its 46th day (15 Sep), which
+        # still counts as a day in stock.
         start = date(2026, 8, 1)
-        d = raw["item_days"]
-        d["data_from"], d["data_to"] = "2026-08-01", "2027-01-31"
-        d["items"] = [["FKA100-RED-S", "", "", "", ""], ["FKA100-RED-M", "", "", "", ""]]
-        d["rows"] = [[k, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0] for k in range(184)] + \
-                    [[k, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0] for k in range(46)]
-        st = raw["state"]
-        day0 = date.fromisoformat(st["day0"])
-        st["built_from_close_day"] = "2027-01-31"
-        st["items"] = ["FKA100-RED-M", "FKA100-RED-S"]
-        out_from = (start + timedelta(days=46) - day0).days
-        st["rows"] = [[0, 0, (start - day0).days, [[out_from, (date(2027, 1, 31) - day0).days]], 0, 0, {"2026-08": 46}, 0],
-                      [1, 0, (start - day0).days, [], 0, 0, {"2026-08": 184}, 0]]
+        sales = [((start + timedelta(days=k)).isoformat(), "FKA100-RED-S", 1) for k in range(184)] + \
+                [((start + timedelta(days=k)).isoformat(), "FKA100-RED-M", 1) for k in range(46)]
+        raw = small_raw(self.raw, sales, [["2026-08-01", "FKA100-RED-S", "ES1", 184, "GR"],
+                                          ["2026-08-01", "FKA100-RED-M", "ES1", 46, "GR"]], close="2027-01-31")
         raw["ac1"] = None
         out = self.call({"fn": "split", "opts": MARKET}, raw=raw)[0]
         self.assertEqual({r["key"]: r["pct"] for r in out["rows"]}, {"S": 50.0, "M": 50.0})

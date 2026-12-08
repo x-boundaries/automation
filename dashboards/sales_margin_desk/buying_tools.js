@@ -58,7 +58,8 @@
   };
   var NOTE_ADJUST = "Days in stock come from stock balances, which include manual adjustments and stock takes.";
   var NOTE_ADJUST_EX = "Days in stock leave out manual adjustments and stock takes.";
-  var NOTE_DEMAND = "Demand is AC2 sales lines only: units net of returns, giveaways left out.";
+  var NOTE_SELL_OUT_DAY = "Days in stock include the day it sold out: that day opened with stock.";
+  var NOTE_DEMAND ="Demand is AC2 sales lines only: units net of returns, giveaways left out.";
   var NOTE_STORE_POOLS = "Store tills count days in stock across both store pools (retail network and outlets).";
 
   function fail(code, detail) {
@@ -146,7 +147,7 @@
         sizeOrder: IF.size_order !== undefined && typeof r[IF.size_order] === "number" ? r[IF.size_order] : null
       };
     });
-    return { byCode: byCode, hasAttrs: IF.size !== undefined && IF.style_code !== undefined };
+    return { byCode: byCode };
   }
 
   function parseStockState(raw) {
@@ -158,12 +159,15 @@
     if (closeDay < day0) throw fail("shape", "close day before day0");
     var pools = (raw.pools || []).map(function (p) { return str(p.id); });
     var items = (raw.items || []).map(str);
-    var byItem = {};
+    var byItem = {}, fallbackRows = 0;
     (raw.rows || []).forEach(function (r) {
       var code = items[r[F.item]], pool = pools[r[F.pool]];
       if (code === undefined || pool === undefined) throw fail("shape", "stock state row points outside items or pools");
       var first = r[F.first_stock_day];
-      var iv = r[trusted ? F.zero_intervals_ex_adjust : F.zero_intervals] || [];
+      // A row without adjusted intervals falls back to its raw intervals (never to "always in stock").
+      var ex = trusted ? r[F.zero_intervals_ex_adjust] : null;
+      if (trusted && !Array.isArray(ex)) fallbackRows++;
+      var iv = Array.isArray(ex) ? ex : r[F.zero_intervals] || [];
       var rec = r[F.received] || {}, recTotal = 0;
       Object.keys(rec).forEach(function (m) { recTotal += num(rec[m]); });
       (byItem[codeKey(code)] = byItem[codeKey(code)] || []).push({
@@ -173,7 +177,7 @@
         qtyNow: num(r[F.qty_now]), opening: num(r[F.opening_at_golive]), received: recTotal
       });
     });
-    return { day0: day0, closeDay: closeDay, pools: pools, trusted: trusted, byItem: byItem };
+    return { day0: day0, closeDay: closeDay, pools: pools, trusted: trusted, fallbackRows: fallbackRows, byItem: byItem };
   }
 
   function parsePurchasing(raw) {
@@ -211,8 +215,11 @@
   var FILTER_KEYS = { brand: "brand", gender: "gender", category: "category", style: "styleCode", colour: "colour", size: "size" };
   // filter: {brand, gender, category, style, colour, size}; exact match ignoring case. An item missing
   // from the index passes only an empty filter.
+  function activeFilterKeys(filter) {
+    return Object.keys(filter || {}).filter(function (k) { return filter[k] !== undefined && filter[k] !== null && filter[k] !== ""; });
+  }
   function passes(filter, a) {
-    var keys = Object.keys(filter || {}).filter(function (k) { return filter[k] !== undefined && filter[k] !== null && filter[k] !== ""; });
+    var keys = activeFilterKeys(filter);
     if (!keys.length) return true;
     if (!a) return false;
     return keys.every(function (k) {
@@ -272,37 +279,50 @@
     return list;
   }
 
-  // ---- Days in stock. One state per day from day0 to the close day: 0 = not yet stocked, 1 = in
-  // stock, 2 = out (close zero or negative after the first stocked day). Pools are joined: a day is
-  // in stock when any selected pool is.
+  // ---- Days in stock. One state per day from day0 to the close day:
+  //   0 = not yet stocked; 1 = in stock (close above 0);
+  //   3 = sold out that day: the first day of a zero interval. The writer starts an interval on the day
+  //       the close reaches 0, so that day opened with stock and holds the last sales: it is a day in stock;
+  //   2 = out all day (the later days of a zero interval).
+  // Pools and items are joined with the priority 1 > 3 > 2 > 0: a day is in stock when any is.
+  var IN_STOCK = 1, OUT = 2, SOLD_OUT = 3;
+  var RANK = [0, 3, 1, 2];  // RANK[state]
+  function inStock(s) { return s === IN_STOCK || s === SOLD_OUT; }
+  function mergeInto(into, own) {
+    for (var k = 0; k < own.length; k++) if (RANK[own[k]] > RANK[into[k]]) into[k] = own[k];
+    return into;
+  }
   function itemDays(state, code, pools) {
     var rows = (state.byItem[codeKey(code)] || []).filter(function (r) { return pools.indexOf(r.pool) >= 0; });
     var len = state.closeDay - state.day0 + 1, days = null;
     rows.forEach(function (r) {
       if (r.first === null || r.first > state.closeDay) return;
-      if (!days) days = new Int8Array(len);
       var own = new Int8Array(len);
-      for (var d = Math.max(r.first, state.day0); d <= state.closeDay; d++) own[d - state.day0] = 1;
+      for (var d = Math.max(r.first, state.day0); d <= state.closeDay; d++) own[d - state.day0] = IN_STOCK;
       r.intervals.forEach(function (iv) {
-        for (var d2 = Math.max(iv[0], state.day0); d2 <= Math.min(iv[1], state.closeDay); d2++) own[d2 - state.day0] = 2;
+        for (var d2 = Math.max(iv[0], state.day0); d2 <= Math.min(iv[1], state.closeDay); d2++) own[d2 - state.day0] = d2 === iv[0] ? SOLD_OUT : OUT;
       });
-      for (var k = 0; k < len; k++) if (own[k] === 1 || (own[k] === 2 && days[k] === 0)) days[k] = own[k];
+      days = days ? mergeInto(days, own) : own;
     });
     return { rows: rows, days: days };
   }
   function joinDays(into, days) {
     if (!days) return into;
-    if (!into) return Int8Array.from(days);
-    for (var k = 0; k < days.length; k++) if (days[k] === 1 || (days[k] === 2 && into[k] === 0)) into[k] = days[k];
-    return into;
+    return into ? mergeInto(into, days) : Int8Array.from(days);
   }
-  // Stock spells over the whole history: each run of in-stock days, and whether it ended in a stock-out.
+  // Stock spells over the whole history: each run of days in stock, cut after a sold-out day, and
+  // whether it ended in a sell-out (the close of its last day was 0 or below).
   function spells(days, day0) {
     var out = [], start = null;
     for (var k = 0; k <= days.length; k++) {
       var s = k < days.length ? days[k] : -1;
-      if (s === 1 && start === null) start = k;
-      if (s !== 1 && start !== null) { out.push({ from: day0 + start, to: day0 + k - 1, soldOut: s === 2 }); start = null; }
+      if (inStock(s)) {
+        if (start === null) start = k;
+        if (s === SOLD_OUT) { out.push({ from: day0 + start, to: day0 + k, soldOut: true }); start = null; }
+      } else if (start !== null) {
+        out.push({ from: day0 + start, to: day0 + k - 1, soldOut: s === OUT });
+        start = null;
+      }
     }
     return out;
   }
@@ -381,37 +401,41 @@
     var rows = Object.keys(groups).map(function (gk) {
       var G = groups[gk], row = {
         key: G.key, label: G.label, items: G.items, units: G.units, returned: G.returned, giveaway: G.giveaway,
-        inStockDays: null, outDays: null, speed: null, sellOutDays: null, soldOutOn: null, lostDemand: false, signal: "",
+        inStockDays: null, outDays: null, soldWhileOut: null, speed: null, sellOutDays: null, soldOutOn: null, lostDemand: false, signal: "",
         sellThrough: { sold: G.life, base: G.opening + G.received, pct: G.opening + G.received > 0 ? G.life / (G.opening + G.received) : null },
         qtyNow: G.qtyNow, onOrder: G.onOrder, flags: [], ranked: false, rank: null
       };
       if (G.days) {
-        var inD = 0, outD = 0;
+        var inD = 0, outD = 0, whileOut = 0;
         for (var d = from; d <= to; d++) {
           var s = G.days[d - state.day0];
-          if (s === 1) inD++; else if (s === 2) outD++;
+          if (inStock(s)) inD++;
+          else if (s === OUT) { outD++; whileOut += G.byDay[d] || 0; }
         }
-        row.inStockDays = inD; row.outDays = outD;
+        row.inStockDays = inD; row.outDays = outD; row.soldWhileOut = whileOut;
         if (inD > 0) row.speed = Math.max(G.units, 0) / inD;
         var sp = spells(G.days, state.day0), ended = sp.filter(function (x) { return x.soldOut; });
         if (ended.length) {
           var lastOut = ended[ended.length - 1];
           row.sellOutDays = lastOut.to - lastOut.from + 1;
-          row.soldOutOn = dayIso(lastOut.to + 1);
+          row.soldOutOn = dayIso(lastOut.to);
         }
-        // Lost demand: still out on the close day, and the spell before this stock-out sold out within
-        // lostWithin days with real sales in it.
-        var last = sp[sp.length - 1];
-        if (G.days[G.days.length - 1] === 2 && last && last.soldOut) {
+        // Lost demand: the close on the close day is 0 or below, and the spell that ended in this
+        // sell-out lasted at most lostWithin days with real sales in it.
+        var last = sp[sp.length - 1], closing = G.days[G.days.length - 1];
+        if ((closing === OUT || closing === SOLD_OUT) && last && last.soldOut) {
           var sold = 0;
           for (var d3 = last.from; d3 <= last.to; d3++) sold += G.byDay[d3] || 0;
           var len = last.to - last.from + 1, outFor = state.closeDay - last.to;
           if (len <= lostWithin && sold > 0) {
             row.lostDemand = true;
-            row.signal = "sold " + sold + " in " + len + " day" + (len === 1 ? "" : "s") + ", out for " + outFor + " day" + (outFor === 1 ? "" : "s");
+            row.signal = "sold " + sold + " in " + len + " day" + (len === 1 ? "" : "s") + ", " +
+              (outFor > 0 ? "out for " + outFor + " day" + (outFor === 1 ? "" : "s") : "sold out on the close day");
             if (last.from < model.dataFrom) row.flags.push("spell_before_sales_file");
           }
         }
+        // Units sold on a day the pools were out all day: negative stock, or a sale from another pool.
+        if (whileOut > 0) row.flags.push("sold_while_out");
         // A sell-out is a demand signal, not noise: lost demand ranks even under minDays (the owner's
         // "5 sold in 2 days, then out" must rank above a slow seller).
         if (inD >= minDays || (row.lostDemand && inD > 0)) row.ranked = true;
@@ -445,12 +469,13 @@
       tot.sold += r.sellThrough.sold; tot.base += r.sellThrough.base; tot.qtyNow += r.qtyNow;
       if (purchasing) tot.onOrder += r.onOrder;
     });
-    var notes = [NOTE_DEMAND, state.trusted ? NOTE_ADJUST_EX : NOTE_ADJUST,
+    var notes = [NOTE_DEMAND, state.trusted ? NOTE_ADJUST_EX : NOTE_ADJUST, NOTE_SELL_OUT_DAY,
       "Speed = units sold in the period / days in stock in the period. Ranked with at least " + minDays + " days in stock, or with fewer when it sold out and is still out (lost demand); fewer than " + fewSales + " units is marked few sales.",
       "Lost demand = sold out within " + lostWithin + " days of stocking and still out on " + dayIso(state.closeDay) + "; open PO units are shown beside it.",
       "Sell-through = units sold in all channels from " + dayIso(lo) + " to " + dayIso(hi) + " / (stock at go-live + goods received) in all pools; transfers between pools cancel out.",
       "Stock source unclear = stocked, but no go-live stock and no goods receipt in any pool (a manual adjustment, or a transfer from a location outside the pools)."];
-    if (model.dataFrom > state.day0) notes.push("Sales before " + dayIso(model.dataFrom) + " are not in the sales file, so sell-through reads low for stock held before then.");
+    notes.push("Stock at go-live is the close on the go-live day; any sales between go-live and " + dayIso(lo) + " are not counted, so sell-through may read low.");
+    if (state.fallbackRows) notes.push(state.fallbackRows + " stock rows had no adjusted intervals, so their raw intervals were used.");
     if (channels.some(function (c) { return c === "mg_pos" || c === "jbm_pos"; }) && !(opts.pools && opts.pools.length)) notes.push(NOTE_STORE_POOLS);
     if (!purchasing) notes.push("Open PO units not loaded.");
     return {
@@ -555,7 +580,11 @@
     var order = function (s) { return +s.season.slice(0, 2) * 2 + (s.season.slice(2) === "FW" ? 1 : 0); };
     seasons.sort(function (a, b) { return order(a) - order(b) || (a.source < b.source ? -1 : 1); });
     var notes = ["FW = Aug to Jan, SS = Feb to Jul. AC1 and AC2 figures are shown apart and never added together.", "A gap month has no figure, never 0."];
-    if (unmapped && !Object.keys(opts.filter || {}).length) notes.push(unmapped + " AC1 units are on items not in today's item list.");
+    if (unmapped) {
+      notes.push(activeFilterKeys(opts.filter).length
+        ? unmapped + " AC1 units could not be matched to today's item list, so filtered views leave them out."
+        : unmapped + " AC1 units are on items not in today's item list.");
+    }
     return { by: by, seasons: seasons, notes: notes };
   }
 
@@ -616,7 +645,7 @@
           var p = perItem[k], sd = itemDays(state, p.code, pools);
           if (!sd.days || p.units <= 0) return;
           var inD = 0;
-          for (var d = Math.max(from, state.day0); d <= Math.min(to, state.closeDay); d++) if (sd.days[d - state.day0] === 1) inD++;
+          for (var d = Math.max(from, state.day0); d <= Math.min(to, state.closeDay); d++) if (inStock(sd.days[d - state.day0])) inD++;
           var span = to - from + 1;
           if (inD >= minDays && inD < span) {
             var g = attrGroup(by, p.code, p.a);
@@ -625,6 +654,14 @@
           }
         });
       }
+      // Units with no size (or not in today's item list) are not a size: left out of the share, named in a note.
+      var left = [];
+      [BLANK, NOT_IN_INDEX].forEach(function (k) {
+        if (used[k] === undefined) return;
+        if (units[k]) left.push(units[k] + " units " + (k === BLANK ? "with no " + by : "not in today's item list"));
+        delete used[k];
+      });
+      if (left.length) notes.push(s.season + " " + s.source + ": " + left.join(" and ") + " left out of the split.");
       var total = 0;
       Object.keys(used).forEach(function (k) { if (used[k] > 0) total += used[k]; });
       if (total <= 0) return;
