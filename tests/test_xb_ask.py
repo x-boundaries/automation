@@ -344,7 +344,9 @@ class TestPlanReplay(T):
                "Ranked with at least 3 days in stock unless it sold out and stayed out.")
         r = scenarios({"page": "hub", "view": "top", "question": "Which men's items sold out fastest after arriving?",
                        "calls": [{"tool": "sales_clear_speed"}], "answer": ans})[0]
-        self.ok(r)
+        c = self.ok(r)
+        self.assertEqual(r["toolErrors"], [])
+        self.assertTrue({"5", "2", "2.5", "31", "412", "120", "3.4"} <= set(c["figures"]["verified"]), c["figures"])
 
     def test_t4_internal_draft_with_margin_is_drafted_not_refused(self):
         ans = ("Here is a draft for the boss.\n\nHi boss, margin by brand for Nov 2026 (margin feed, all platforms):\n\n"
@@ -422,7 +424,9 @@ class TestPlanReplay(T):
                "{{r0.overdue.0.days_overdue}} days overdue (as of {{r0.as_of}}). Could you arrange payment this week?\n\nThank you")
         r = scenarios({"page": "arap", "view": "money_in", "question": "Draft a polite payment reminder to Fake Customer Pte Ltd",
                        "calls": [{"tool": "get_view", "input": {"view": "money_in"}}], "answer": ans})[0]
-        self.ok(r)
+        c = self.ok(r)
+        self.assertEqual(c["figures"]["verified"], ["S$1,250.00", "34"])
+        self.assertTrue(r["res"]["text"].startswith("Draft reminder (not sent)"))
 
     def test_t11_tools_off_uses_a_snapshot_of_every_view(self):
         ans = "Top style {{r0.rows.0.style}} sold {{r0.rows.0.units}} units ({{r0.period}}, item days)."
@@ -481,6 +485,8 @@ class TestHallucination(T):
                        "answer": "Marketing spend is not in the data: AutoCount does not hold it. Tell me the figure and I will use it, labelled."})[0]
         c = self.ok(r)
         self.assertEqual(sum(len(v) for v in c["figures"].values()), 0)
+        self.assertEqual(c["firstLine"], "Marketing spend is not in the data: AutoCount does not hold it. Tell me the figure and I will use it, labelled.")
+        self.assertEqual(r["res"]["meta"], "Answered by Opus 5.5 · High reasoning.")
 
     def test_h3_not_in_the_data_without_a_hint_fails(self):
         r = scenarios({"page": "hub", "view": "home", "question": self.Q, "answer": "Marketing spend is not in the data."})[0]
@@ -520,6 +526,7 @@ class TestProvenance(T):
         c = self.check("L sold 71 and M 52 (1 Aug to 7 Dec 2026). Fees S$120.50. Margin 32.9%. 5 of 40 shown. FK-1001.")
         self.assertTrue(c["ok"], c)
         self.assertEqual(c["figures"]["unverified"], [])
+        self.assertEqual(c["figures"]["verified"], ["71", "52", "S$120.50", "32.9%"])   # "5 of 40 shown" is a data string, cut whole
 
     def test_p2_dates_seasons_and_list_numbers_are_not_figures(self):
         c = self.check("1. Since 2026-08-01, 26FW to date, as of 19:00 on 8 Dec 2026, week W49, Q4 2026:\n2. L sold 71.")
