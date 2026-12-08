@@ -369,6 +369,8 @@
   // straight from the data. pool: [{ value, pct }].
   function derivedMatch(f, pool) {
     var tol = 0.5 * Math.pow(10, -f.dec) + 1e-9, ax = Math.abs(f.value);
+    // The same figure shown again (a total quoted in the text after its table).
+    if (pool.some(function (P) { return P.pct === f.pct && near(ax, Math.abs(P.value), tol); })) return true;
     for (var i = 0; i < pool.length; i++) {
       for (var j = 0; j < pool.length; j++) {
         if (i === j) continue;
@@ -379,6 +381,8 @@
         } else if (!A.pct && !B.pct) {
           if (near(ax, Math.abs(a + b), tol) || near(ax, Math.abs(a - b), tol)) return true;
           if (f.dec > 0 && b !== 0 && near(ax, Math.abs(a / b), tol)) return true;
+        } else if (A.pct && B.pct && near(ax, Math.abs(a - b), tol)) {
+          return true;                                  // "7.5 percentage points"
         }
       }
     }
@@ -595,7 +599,8 @@
         if (gen !== S.gen) return { text: "", meta: "", stale: true };
         var text = str(res && res.text);
         S.questions.push(q);
-        var check = checkAnswer(text, { ledger: S.ledger, questions: S.questions, allowEstimates: !!cfg.allowEstimates });
+        // Figures the page's own rules state (for example "about 18 months ahead") count as given, like the viewer's.
+        var check = checkAnswer(text, { ledger: S.ledger, questions: S.questions.concat([str(cfg.rules.page)]), allowEstimates: !!cfg.allowEstimates });
         var who = answeredBy(o.pick, res), cm = checkMeta(check);
         S.history.push({ role: "user", content: q }, { role: "assistant", content: text });
         return {

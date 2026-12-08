@@ -467,6 +467,12 @@ class TestHallucination(T):
         self.assertFalse(r["res"]["check"]["ok"])
         self.assertEqual(r["res"]["check"]["missingNoHint"], ["Marketing spend is not in the data."])
 
+    def test_h5_figures_stated_in_the_page_rules_count_as_given(self):
+        r = scenarios({"page": "hub", "view": "buying", "question": "How far ahead do we order?", "answer": "About 18 months ahead, so the base data will be that old."},
+                      {"page": "stock", "view": "buying", "question": "How far ahead do we order?", "answer": "About 18 months ahead."})
+        self.assertEqual(self.ok(r[0])["figures"]["given"], ["18"])
+        self.assertEqual(r[1]["res"]["check"]["figures"]["unverified"], ["18"])   # not in the stock page's rules
+
     def test_h4_estimate_only_when_asked_and_labelled(self):
         # Ruling 4: worked out by analysis, labelled as an estimate (Hub only).
         ans = "**Estimate** (your 9% of sales, Nov 2026 sales {{r0.sales_sgd|sgd}}): about S$4,339 of marketing spend."
@@ -535,6 +541,16 @@ class TestProvenance(T):
         self.assertEqual(c3["figures"]["derived"], ["13.5%"])     # 5 / 37 x 100, inputs shown
         c4 = unit({"fn": "check", "data": data, "text": "That is 13.5% of the total."})[0]
         self.assertEqual(c4["figures"]["unverified"], ["13.5%"])  # inputs not shown
+
+    def test_p9_a_figure_shown_twice_and_percentage_points(self):
+        data = [{"period": "p", "a": 140, "b": 460, "m1": 42.5, "m2": 35.0}]
+        t = "| Size | Units |\n|---|---|\n| S | 140 |\n| M | 460 |\n| Total | 600 |\n\nS is 140/600 = 23.3% of the 600."
+        c = unit({"fn": "check", "data": data, "text": t})[0]
+        self.assertTrue(c["ok"], c)
+        c2 = unit({"fn": "check", "data": data, "text": "42.5% against 35%: ahead by 7.5 percentage points."})[0]
+        self.assertTrue(c2["ok"], c2)
+        c3 = unit({"fn": "check", "data": data, "text": "Ahead by 7.5 percentage points."})[0]
+        self.assertEqual(c3["figures"]["unverified"], ["7.5"])   # the two margins are not shown
 
     def test_p8_codes_not_in_the_data_are_flagged(self):
         c = self.check("FK-1001 is in the data; IV-00123 and MB998877 are not. SGD1200 is money.")
