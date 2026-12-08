@@ -1,9 +1,9 @@
-# AC1 sales history build runbook (#292, #246)
+# AC1 sales history build runbook (#292)
 
 One-off, offline builds of an AutoCount 1 (AC1) sales history from the old monthly profit-margin reports, so the dashboards can reach back before AC2 go-live (31 Jul 2026):
 
-- **Units** (#292, default): units per item per month for the Buying tab (size mix and seasonality), published to the stock folder.
-- **Money** (#246, `--money`): units, Subtotal and Total Cost per item per month, with AC1's own brand (Item Type) and category (Item Group), for the XB Performance Hub's multi-year sales and margin history. **Finance folder only.** See [Money build](#money-build-246).
+- **Units** (default): units per item per month for the Buying tab (size mix and seasonality), published to the stock folder.
+- **Money** (`--money`): units, Subtotal and Total Cost per item per month, with AC1's own brand (Item Type) and category (Item Group), for the XB Performance Hub's multi-year sales and margin history. **Finance folder only.** See [Money build](#money-build).
 
 Script: `scripts/ac1_sales_history_build.py` (stdlib only). Tests: `tests/test_ac1_sales_history_build.py` (synthetic workbooks only).
 
@@ -69,7 +69,7 @@ The script refuses to write into the Drive folder by design, so every publish is
 6. Touch nothing else in the folder: no other file is added, renamed or removed, and no `.ac1_*.tmp` file is left behind. The exporter's files keep their normal hourly or nightly modified times.
 7. Record the time, sha256 and bytes in the private mailbox (never in this repository).
 
-## Money build (#246)
+## Money build
 
 Adds the money columns of the same AC1 reports, so the Hub can show sales, cost and margin by month, item, brand and category from Feb 2023. The units file above is not changed: the units build still reads only columns A and G, and gives byte-identical output.
 

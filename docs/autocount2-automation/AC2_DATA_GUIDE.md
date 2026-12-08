@@ -29,7 +29,7 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 | [Buying analysis](#3-buying-analysis-files-292) (#292) | same, top level | Nightly, just after midnight | `analysis_*.json.gz`, `analysis_manifest.json` | Units sold by item, outlet, day and channel; stock-outs; placement gaps; size mix; slow sellers |
 | [Purchasing file](#4-purchasing-file-292) (#292) | same, top level | Nightly, with the buying files, **only if switched on** | `analysis_purchasing.json.gz` | Open PO units, goods received, vendor lead days |
 | [AC1 sales history](#5-ac1-sales-history-one-off-292) (#292) | same, top level | One-off; republished by hand | `ac1_sales_monthly.json.gz` | Units sold per item per month before AC2 go-live |
-| [AC1 money history](#ac1-money-history-246) (#246) | `AC2 Sales Margin - finance (cost)`, top level | One-off; copied in by hand with the owner's OK (**not copied yet**) | `ac1_sales_monthly_money.json.gz` | Sales, cost and margin per item per month, Feb 2023 to Jul 2026 |
+| [AC1 money history](#ac1-money-history) (Performance Hub) | `AC2 Sales Margin - finance (cost)`, top level | One-off; copied in by hand with the owner's OK (**not copied yet**) | `ac1_sales_monthly_money.json.gz` | Sales, cost and margin per item per month, Feb 2023 to Jul 2026 |
 | [AR/AP aging](#6-arap-aging-321) (#321) | `AC2 ARAP Aging (latest)` | Every hour at :30 | `ar_*_latest.csv`, `ap_*_latest.csv`, `arap_dashboard_feed.json.gz` | Who owes what, how overdue, what is due to suppliers |
 | [Sales margin, finance](#7-sales-and-margin) | `AC2 Sales Margin - finance (cost)` | Nightly at 02:40 | `sales_margin_feed.json`, `<YYYY-MM>/Mkp Margin ...xlsx`, `<YYYY-MM>/Mkp Expenses ...xlsx` | Marketplace margin before and after fees by month, platform, item and brand; sales with cost |
 | [Sales, stores and channels](#7-sales-and-margin) | `AC2 Sales - stores and channels (no cost)` | Nightly at 02:40 | `sales_lines_<YYYY-MM>.csv`, `marketplace_deductions_<YYYY-MM>.csv`, `store_sales_week_ending_<YYYY-MM-DD>.xlsx` | Sales value by month, channel, store, item and brand after discounts; marketplace vouchers and fees; last week per store |
@@ -207,7 +207,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **Use it for size mix and seasonality only.** Stock-based views (stock-outs, sell-through, placement) are AC2-only from 31 Jul 2026.
 - Items with `item_mapped: false` are AC1 codes that AC2 does not know; they have no size, brand or category in the item index.
 
-### AC1 money history (#246)
+### AC1 money history
 
 **Answers:** sales (Subtotal), cost and margin per item, brand and category per month **before** AC2's sales files start: Feb 2023 to Jul 2026.
 
@@ -302,7 +302,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. Counts and sums only: no customer or document numbers |
 | `last_run_status.json` | The latest **attempt**, not the published data (see Freshness) |
 | `sales_item_days.json.gz` | Units, sales, cost and fees per day, channel and item, for the finance dashboard's top-sellers view (holds cost). Rebuilt each night with the other folder F files. Layout: [builder runbook](sales_margin_runbook.md#per-item-per-day-file-xbac2sales_item_days-v1) |
-| `ac1_sales_monthly_money.json.gz` (+ manifest) | One-off AC1 money history, Feb 2023 to Jul 2026, once copied in: see [AC1 money history](#ac1-money-history-246) |
+| `ac1_sales_monthly_money.json.gz` (+ manifest) | One-off AC1 money history, Feb 2023 to Jul 2026, once copied in: see [AC1 money history](#ac1-money-history) |
 
 **Folder C (no cost):**
 
@@ -332,7 +332,7 @@ The CSVs are UTF-8 with a header row and no byte-order mark; text cells are made
 - **`NO-ITEM-CODE`** is an invoice line with no item (for example a trade discount): `kind` `discount`, shared over its document's products, never an item sale. The manifest counts these per month.
 - **Not the buying analysis.** These figures come from the sales documents; the buying analysis (section 3) counts units from the stock ledger with its own channel rules. Do not mix the two in one total.
 - **No cost in folder C, and never move cost there.** Do not copy folder F files, or figures from them, into folder C or anywhere shared more widely.
-- **History:** from Aug 2026 only. For earlier months use the [AC1 money history](#ac1-money-history-246) (Feb 2023 to Jul 2026, its own series, once copied in) or the AC1 units file and the buying analysis.
+- **History:** from Aug 2026 only. For earlier months use the [AC1 money history](#ac1-money-history) (Feb 2023 to Jul 2026, its own series, once copied in) or the AC1 units file and the buying analysis.
 
 ## Example questions
 
