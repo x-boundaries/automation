@@ -41,12 +41,19 @@ def validate_month_key(text: str) -> str:
     return month_key(int(match.group(1)), int(match.group(2)))
 
 
-def parse_month_text(text: str) -> str | None:
-    """Read the month shown on a statement row. Unknown shapes return None."""
+def parse_month_text(text: str, year: int | None = None) -> str | None:
+    """Read the month shown on a statement row. A row showing the month name
+    only ("NOVEMBER") takes its year from the page's year picker. Unknown shapes
+    return None."""
 
     cleaned = " ".join((text or "").replace(" ", " ").split()).strip().lower()
     if not cleaned or len(cleaned) > 40:
         return None
+    if year is not None and cleaned in _MONTH_NAMES:
+        try:
+            return month_key(year, _MONTH_NAMES[cleaned])
+        except ValueError:
+            return None
     patterns = (
         (r"(\d{4})-(\d{1,2})", "ym"),
         (r"(\d{4})/(\d{1,2})", "ym"),
@@ -67,6 +74,27 @@ def parse_month_text(text: str) -> str | None:
         except ValueError:
             return None
     return None
+
+
+_SERVER_NAME_DATES = re.compile(r"_(\d{4})-?(\d{2})-?\d{2}_(\d{4})-?(\d{2})-?\d{2}\.[A-Za-z0-9]{1,5}\Z")
+
+
+def server_name_months(name: str) -> tuple[str | None, str | None] | None:
+    """The months of the from- and to-dates in a server-named statement file
+    such as ``Statement_en_<account>_<from>_<to>.pdf`` (each date YYYYMMDD or
+    YYYY-MM-DD); a date that is not a real month gives None in its place.
+    None when the name has no such dates."""
+
+    match = _SERVER_NAME_DATES.search(name or "")
+    if not match:
+        return None
+    months: list[str | None] = []
+    for year, month in ((match.group(1), match.group(2)), (match.group(3), match.group(4))):
+        try:
+            months.append(month_key(int(year), int(month)))
+        except ValueError:
+            months.append(None)
+    return months[0], months[1]
 
 
 def today_sgt(now: datetime | None = None) -> date:

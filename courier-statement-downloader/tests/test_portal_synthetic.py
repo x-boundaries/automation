@@ -60,7 +60,11 @@ class PortalSyntheticTests(unittest.TestCase):
         scenario.password = self.password
         environ = {USERNAME_VARIABLE: self.username, PASSWORD_VARIABLE: self.password, "OTHER": "kept"}
         with SyntheticPortal(scenario) as portal:
-            config = parse_config(portal_config(portal, self.root, **overrides))
+            section = overrides.pop("portal_section", None)
+            data = portal_config(portal, self.root, **overrides)
+            if section:
+                data["portal"] = dict(section, base_url=portal.base_url)
+            config = parse_config(data)
             result = dict(run_command(config, command, today=TODAY, month=month, environ=environ))
         self.assertNotIn(USERNAME_VARIABLE, environ)
         self.assertNotIn(PASSWORD_VARIABLE, environ)
@@ -89,6 +93,7 @@ class PortalSyntheticTests(unittest.TestCase):
     def test_download_files_both_statements_with_one_login(self) -> None:
         portal, result = self.run_case(Scenario())
         self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual([f["server_month_checked"] for f in result["files"]], [False, False])
         self.assertEqual(self.staged(), {
             "2026-11 Courier statement.pdf": fake_pdf("2026-11"),
             "2026-11 Courier statement breakdown.xlsx": fake_xlsx("2026-11"),
@@ -293,6 +298,193 @@ class PortalSyntheticTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "LL_GUARD_BLOCKED")
             self.assertEqual(portal.count("POST", "/api/unknown-write"), 0)
 
+    # --- L1c: gateway login pinned by its operation key ------------------
+
+    GATEWAY_LOGIN = {"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/index.php/",
+                     "operations": ["_m=login"]}
+
+    def gateway_case(self, scenario: Scenario, command: str = "list", **overrides):
+        overrides.setdefault("guard", {"writes": [self.GATEWAY_LOGIN]})
+        overrides.setdefault("portal_section", self.landing_portal())
+        return self.run_case(scenario, command=command, **overrides)
+
+    def test_pinned_gateway_login_lists_statements(self) -> None:
+        portal, result = self.gateway_case(Scenario(gateway=True))
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(portal.count("POST", "/index.php/?_m=login"), 1)
+
+    def test_other_gateway_operation_in_the_login_step_is_refused(self) -> None:
+        # The decoy carries the username, so a path-only login entry would let it through.
+        portal, result = self.gateway_case(Scenario(gateway=True, gateway_decoy=True))
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("POST", "/index.php/?_m=sync_state"), 0)
+        self.assertEqual(self.staged(), {})
+
+    # --- L1c: shape capture ------------------------------------------------
+
+    def test_shape_capture_logs_in_once_and_stops_on_the_landing_page(self) -> None:
+        portal, result = self.gateway_case(Scenario(gateway=True), command="capture-shapes", guard={"writes": []})
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(portal.count("POST", "/index.php/"), 1)
+        self.assertEqual(portal.count("GET", "/settings/statements"), 0)
+        login = [s for s in result["shapes"] if s["reason"] == "allowed_login_capture"]
+        self.assertEqual([(s["method"], s["host"], s["path"], s["query"]) for s in login],
+                         [("POST", "127.0.0.1", "/index.php/", "_m=login")])
+        self.assertIn(("GET", "/", True), {(s["method"], s["path"], s["allowed"]) for s in result["shapes"]
+                                          if s["category"] == "navigation"})
+        self.assertEqual(self.staged(), {})
+
+    def test_shape_capture_admits_only_one_write(self) -> None:
+        # Capture cannot tell a pre-login call carrying the username from the login:
+        # it lets the first through and refuses the rest, so the run stops.
+        portal, result = self.gateway_case(Scenario(gateway=True, gateway_decoy=True), command="capture-shapes",
+                                           guard={"writes": []})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("POST", "/index.php/"), 1)
+        self.assertIn("write_step_closed", {s["reason"] for s in result["shapes"]})
+
+    def test_landing_page_write_after_the_login_ends_the_capture(self) -> None:
+        portal, result = self.gateway_case(Scenario(gateway=True, landing_post=True), command="capture-shapes",
+                                           guard={"writes": []})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("POST", "/index.php/?_m=login"), 1)
+        self.assertEqual(portal.count("POST", "/index.php/?_m=home_feed"), 0)
+        writes = {(s["reason"], s["query"]) for s in result["shapes"] if s["category"] == "write"}
+        self.assertEqual(writes, {("allowed_login_capture", "_m=login"), ("write_step_closed", "_m=home_feed")})
+        # The day's one login is used: a second capture the same day never opens the portal.
+        again, second = self.gateway_case(Scenario(gateway=True), command="capture-shapes", guard={"writes": []})
+        self.assertEqual(second["code"], "LL_GUARD_BLOCKED", second)
+        self.assertEqual(second["detail"], "login stopped earlier today")
+        self.assertEqual(again.requests, [])
+
+    def test_username_never_shows_in_the_shapes(self) -> None:
+        # A username with no @ and no digits, sent by the page as the bot types it
+        # (before the login step opens), is still masked.
+        self.username = "fakebotname"
+        portal, result = self.gateway_case(Scenario(gateway=True, username_probe=True), command="capture-shapes",
+                                           guard={"writes": []})
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(portal.count("GET", "/api/accounts/fakebotname/status"), 1)
+        self.assertIn("/api/accounts/{x}/status", {s["path"] for s in result["shapes"]})
+        self.assertNotIn("fakebot", json.dumps(result).lower())
+
+    def test_list_refuses_to_start_without_a_login_entry(self) -> None:
+        portal, result = self.gateway_case(Scenario(gateway=True), guard={"writes": []})
+        self.assertEqual(result["code"], "LL_CONFIG_INVALID", result)
+        self.assertEqual(portal.requests, [])
+
+    def landing_portal(self) -> dict:
+        return {"base_url": "", "login_path": "/login", "statements_path": "/settings/statements", "landing_paths": ["/"]}
+
+    # --- L1c: quiet telemetry patterns ---------------------------------------
+
+    QUIET = [{"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/api/v{n}/collect"},
+             {"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/cdn-cgi/rum"},
+             {"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/api/{n}/envelope/"}]
+
+    def test_quiet_telemetry_patterns_are_refused_without_stopping(self) -> None:
+        portal, result = self.run_case(Scenario(telemetry_patterns=True), command="list",
+                                       guard={"quiet_writes": self.QUIET})
+        self.assertEqual(result["code"], "LL_OK", result)
+        for path in ("/api/v2/collect", "/cdn-cgi/rum", "/api/4501/envelope/"):
+            self.assertEqual(portal.count("POST", path), 0)
+        self.assertEqual({r["reason"] for r in result["guard"]["refused"]}, {"quiet_refused"})
+
+    def test_telemetry_without_quiet_entries_stops_the_run(self) -> None:
+        _, result = self.run_case(Scenario(telemetry_patterns=True), command="list")
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+
+    # --- L1c: year picker -------------------------------------------------------
+
+    TWO_YEARS = tuple(f"2026-{m:02d}" for m in range(11, 0, -1)) + tuple(f"2025-{m:02d}" for m in range(12, 0, -1))
+    PICKERS = {"select": {"year_picker": "#year"},
+               "combobox": {"year_picker": "#year-box", "year_option": 'role=option[name="{year}"]'}}
+
+    def test_month_name_rows_take_the_year_from_the_picker(self) -> None:
+        for kind, selectors in self.PICKERS.items():
+            with self.subTest(picker=kind):
+                self.fresh_root()
+                _, result = self.run_case(Scenario(year_picker=kind, months=self.TWO_YEARS), command="list",
+                                          selectors=selectors)
+                self.assertEqual(result["code"], "LL_OK", result)
+                listed = [m["month"] for m in result["months"]]
+                self.assertEqual(listed[:12], list(self.TWO_YEARS[:12]))
+                self.assertEqual(listed, list(self.TWO_YEARS))
+
+    def test_download_switches_to_the_months_year(self) -> None:
+        for kind, selectors in self.PICKERS.items():
+            with self.subTest(picker=kind):
+                self.fresh_root()
+                _, result = self.run_case(Scenario(year_picker=kind, months=self.TWO_YEARS), month="2025-11",
+                                          selectors=selectors)
+                self.assertEqual(result["code"], "LL_OK", result)
+                self.assertEqual(self.staged()["2025-11 Courier statement.pdf"], fake_pdf("2025-11"))
+
+    def test_one_year_only_lists_what_is_there(self) -> None:
+        months = tuple(f"2026-{m:02d}" for m in range(11, 0, -1))
+        _, result = self.run_case(Scenario(year_picker="select", months=months), command="list",
+                                  selectors=self.PICKERS["select"])
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual([m["month"] for m in result["months"]], list(months))
+
+    def test_dated_row_outside_the_pickers_year_is_drift(self) -> None:
+        months = tuple(f"2026-{m:02d}" for m in range(11, 0, -1))
+        _, result = self.run_case(Scenario(year_picker="select", months=months, stray_dated_row="2025-12"),
+                                  command="list", selectors=self.PICKERS["select"])
+        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
+
+    def test_month_name_rows_without_a_picker_are_drift(self) -> None:
+        _, result = self.run_case(Scenario(year_picker="select", months=self.TWO_YEARS), command="list")
+        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
+
+    def fresh_root(self) -> None:
+        self._tmp.cleanup()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    # --- L1c: server-named browser download ----------------------------------
+
+    def test_server_named_download_is_filed_under_our_name(self) -> None:
+        portal, result = self.run_case(Scenario(blob_download=True))
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(sorted(self.staged()), ["2026-11 Courier statement breakdown.xlsx",
+                                                 "2026-11 Courier statement.pdf"])
+        self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+        self.assertEqual([f["server_month_checked"] for f in result["files"]], [True, True])
+        for text in (json.dumps(result), *self.staged()):
+            self.assertNotIn("Statement_en", text)
+            self.assertNotIn("00000999", text)
+
+    def test_server_name_for_another_month_files_nothing(self) -> None:
+        _, result = self.run_case(Scenario(blob_download=True, server_name_month="2026-10"))
+        self.assertEqual(result["code"], "LL_FILE_INVALID", result)
+        self.assertEqual(self.staged(), {})
+
+    def test_server_name_ending_in_another_month_files_nothing(self) -> None:
+        _, result = self.run_case(Scenario(blob_download=True, server_name_to_month="2026-12"))
+        self.assertEqual(result["code"], "LL_FILE_INVALID", result)
+        self.assertEqual(self.staged(), {})
+
+    def test_browser_copy_of_each_download_is_deleted(self) -> None:
+        from playwright.sync_api import Download
+
+        original = Download.delete
+        left_behind: list[bool] = []
+
+        def delete_and_look(download) -> None:
+            path = download.path()
+            original(download)
+            left_behind.append(os.path.exists(path))
+
+        for scenario in (Scenario(), Scenario(blob_download=True)):
+            with self.subTest(blob=scenario.blob_download):
+                self.fresh_root()
+                left_behind.clear()
+                with mock.patch.object(Download, "delete", delete_and_look):
+                    _, result = self.run_case(scenario)
+                self.assertEqual(result["code"], "LL_OK", result)
+                self.assertEqual(left_behind, [False, False])
+
     # --- export write: open only inside one download -------------------
 
     def test_export_write_is_allowed_once_inside_each_download(self) -> None:
@@ -338,7 +530,8 @@ class PortalSyntheticTests(unittest.TestCase):
 
     @staticmethod
     def login_write() -> list[dict]:
-        return [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session"}]
+        return [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session",
+                 "operations": ["_m=login"]}]
 
     # --- a run killed between submit and result ------------------------
 
