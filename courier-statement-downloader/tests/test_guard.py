@@ -542,6 +542,16 @@ class RegionalReadOperations(unittest.TestCase):
             ("GET", "https://b-gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
             ("GET", "https://b2-gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
             ("GET", "https://br.x-gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            # the rest after the first label is exact, not a suffix: another domain ending the same way
+            # or an extra label in between is refused
+            ("GET", "https://br-gw.evilexample.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://br-gw.x.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            # the region is 2-12 letters only, and the rest of the first label is exact
+            ("GET", "https://br2-gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://brxgw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://abcdefghijklm-gw.example.com/index.php/?_m=country_list", False, False,
+             "host_not_allowed"),
+            ("GET", "https://abcdefghijkl-gw.example.com/index.php/?_m=country_list", False, True, "read_operation"),
             ("GET", "http://br-gw.example.com/index.php/?_m=country_list", False, False, "scheme_refused"),
             # writes and page loads to those hosts still follow the existing rules
             ("POST", GW + "?_m=country_list", False, False, "write_not_allowed"),
@@ -557,6 +567,15 @@ class RegionalReadOperations(unittest.TestCase):
         guard = self.guard(capture_login=True)
         guard.open_write("login", uses=1, markers=body_markers(USERNAME))
         guard.record(guard.decide("POST", GW + "?_m=country_list", navigation=False, body=LOGIN_BODY))
+        self.assertEqual([d.reason for d in guard.violations], ["write_not_allowed"])
+
+    def test_a_post_to_an_exact_read_operation_host_during_capture_is_a_violation(self) -> None:
+        # The capture login may go to the portal, read hosts or allowed-write hosts:
+        # never to a read operation's host, even when that host is exact.
+        rule = ReadRule("br-gw.example.com", P("/index.php/"), ("_m=country_list",))
+        guard = make_guard(read_operations=[rule], capture_login=True)
+        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
+        guard.record(guard.decide("POST", GW + "?_m=login", navigation=False, body=LOGIN_BODY))
         self.assertEqual([d.reason for d in guard.violations], ["write_not_allowed"])
 
     def test_without_the_rule_the_regional_read_is_refused(self) -> None:
@@ -576,8 +595,10 @@ class RegionalReadOperations(unittest.TestCase):
             "money operation": ReadRule("{region}-gw.example.com", P("/index.php/"), ("_m=wallet_list",)),
             "order path": ReadRule("{region}-gw.example.com", P("/orders"), ("_m=country_list",)),
             "region mid-label": ReadRule("gw-{region}.example.com", P("/index.php/"), ("_m=country_list",)),
-            "region over a top domain": ReadRule("{region}.com", P("/index.php/"), ("_m=country_list",)),
-            "bot-check host": ReadRule("{region}.google.com", P("/index.php/"), ("_m=country_list",)),
+            "region over a top domain": ReadRule("{region}-gw.org", P("/index.php/"), ("_m=country_list",)),
+            "bare region label": ReadRule("{region}.example.com", P("/index.php/"), ("_m=country_list",)),
+            "bare region over a public suffix": ReadRule("{region}.co.uk", P("/index.php/"), ("_m=country_list",)),
+            "bot-check host": ReadRule("{region}-api.arkoselabs.com", P("/index.php/"), ("_m=country_list",)),
         }
         for name, rule in bad.items():
             with self.subTest(name=name), self.assertRaises(ValueError):

@@ -139,6 +139,7 @@ class PortalSyntheticTests(unittest.TestCase):
             config = parse_config(portal_config(portal, self.root))
             result = run_command(config, "download", today=TODAY, environ=environ)
             self.assertEqual(result["code"], "LL_LOGIN_FAILED")
+            self.assertNotIn("drift", result)  # only a layout drift prints the drift block
             again = run_command(config, "download", today=TODAY,
                                 environ={USERNAME_VARIABLE: "x@example.com", PASSWORD_VARIABLE: "y"})
             self.assertEqual(again["code"], "LL_LOGIN_FAILED")
@@ -153,6 +154,7 @@ class PortalSyntheticTests(unittest.TestCase):
         portal, result = self.run_case(Scenario(captcha=True))
         self.assertEqual(result["code"], "LL_CAPTCHA")
         self.assertEqual(portal.count("POST", "/api/session"), 0)
+        self.assertNotIn("drift", result)
 
     # --- statement page outcomes ------------------------------------------
 
@@ -201,6 +203,18 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(result["drift"]["selectors"]["password"], {"matched": 1, "visible": 1})
         self.assert_counts_only(result)
         self.assertEqual(portal.count("POST", "/api/session"), 0)
+
+    def test_download_button_drift_prints_the_statement_counts(self) -> None:
+        portal, result = self.run_case(Scenario(), selectors={"summary_download": "button.dl-missing"})
+        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
+        self.assertEqual(result["drift"]["key"], "summary_download")
+        selectors = result["drift"]["selectors"]
+        self.assertEqual(selectors["summary_download"], {"matched": 0, "visible": 0})
+        self.assertEqual(selectors["statement_row"], {"matched": 3, "visible": 3})
+        self.assertNotIn("username", selectors)  # statement selectors only
+        self.assert_counts_only(result)
+        self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+        self.assertEqual(self.staged(), {})
 
     def test_login_stopped_earlier_today_prints_no_drift(self) -> None:
         # An unrecognised page after the submit drifts with its key; the next run

@@ -126,13 +126,15 @@ class ConfigReaderTests(unittest.TestCase):
             "read operation unknown key": lambda d: d["guard"]["read_operations"][0].update(method="POST"),
             "region not at the start": lambda d: d["guard"]["read_operations"][0].update(host="gw-{region}.example.com"),
             "region twice": lambda d: d["guard"]["read_operations"][0].update(host="{region}{region}.example.com"),
-            "region over a whole top domain": lambda d: d["guard"]["read_operations"][0].update(host="{region}.com"),
+            "region over a whole top domain": lambda d: d["guard"]["read_operations"][0].update(host="{region}-gw.org"),
+            "bare region label": lambda d: d["guard"]["read_operations"][0].update(host="{region}.example.com"),
+            "bare region over a public suffix": lambda d: d["guard"]["read_operations"][0].update(host="{region}.co.uk"),
             "region star": lambda d: d["guard"]["read_operations"][0].update(host="*-gw.example.com"),
             "region on a read host": lambda d: d["guard"].update(read_hosts=["{region}-gw.example.com"]),
             "region on a quiet write": lambda d: d["guard"].update(quiet_writes=[
                 {"purpose": "ignored", "method": "POST", "host": "{region}.example.net", "path": "/t"}]),
             "region over a bot-check host": lambda d: d["guard"]["read_operations"][0].update(
-                host="{region}.google.com"),
+                host="{region}-api.arkoselabs.com"),
             "read operation placeholder": lambda d: d["guard"]["read_operations"][0].update(
                 operations=["REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY"]),
         }

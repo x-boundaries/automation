@@ -184,6 +184,8 @@ def parse_region_host(text: str) -> str:
 
     if text.count(REGION) > 1 or (REGION in text and not text.startswith(REGION)):
         raise ValueError("host pattern")
+    if text.startswith(REGION + "."):
+        raise ValueError("host pattern")  # a bare {region} label would match any name one level under the rest
     parse_host_pattern(text.replace(REGION, "aa", 1), allow_digits=False)
     if REGION in text and "." not in text[len(REGION):].partition(".")[2]:
         raise ValueError("host pattern")  # the rest must be a whole domain, not one label

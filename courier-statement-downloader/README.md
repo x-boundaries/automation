@@ -133,9 +133,11 @@ exact, or starts with `{region}` (2-12 lower-case letters) followed by the
 exact rest of the host, for example
 `{"host": "{region}-gw.example.com", "path": "/index.php/", "operations": ["_m=country_list"]}`.
 That entry allows `br-gw.example.com` and `sg-gw.example.com`, never
-`evil-gw.example.com.example.net`, `x.br-gw.example.com` or any other
+`evil-gw.example.com.example.net`, `br-gw.evilexample.com`, `br-gw.x.example.com`, `x.br-gw.example.com` or any other
 operation on the same path. The reader refuses a bare-name pin, `{region}`
-anywhere but the start of the host or over a whole top-level domain, an entry
+anywhere but the start of the host, a first label that is only `{region}`
+(such as `{region}.example.com` or `{region}.co.uk`, which would match any name
+one level under the rest), a `{region}` label over a top-level domain alone, an entry
 that could match a bot-check host, and an operation or path naming a money or
 account action. `check-config` prints the entries as `read_operations`.
 
@@ -195,9 +197,10 @@ submitted login with an unclear result is not retried the same day, that a run
 killed (as a real process kill) between the login and its result still stops
 a second login that day, that a websocket the page opens is taken by the
 guard, and that the login never appears in the output, state or staged files.
-They show that a login form that never shows, a doubled username field and a
-statement page with no rows each print the drift key and the selector counts
-(numbers only), that a run stopped by the day's record prints no drift block,
+They show that a login form that never shows, a doubled username field, a
+statement page with no rows and a missing download button each print the drift
+key and the selector counts (numbers only), that a run stopped by the day's
+record, a refused login and a bot check print no drift block,
 and that the browser reports `en-SG` and `Asia/Singapore` and sends `en-SG` as
 its language.
 
