@@ -7,13 +7,14 @@ Every name, email (example.com), invoice number and id here is fake.
 """
 
 import copy
+import hashlib
 import json
 import re
 import shutil
 import subprocess
 import tempfile
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +56,8 @@ BUILD_ALERT = "Build Error Alert"
 UNEXPECTED = "Build Unexpected Alert"
 SEND = "Send XT Alert"
 STOP = "End Run As Failed"
+ONCE = "Unexpected Alert Once A Day"
+TRIGGER = "Every 15 Min 09:00-21:45 SGT"
 SYSTEM = "XT-CODES"
 OTHER_SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS", "XT-TILL")
 
@@ -75,7 +78,7 @@ PAX_HEADERS = HEADERS[:PAX_AT] + [PAX] + HEADERS[PAX_AT:]
 STATUSES = ["CHECK_ROW", "NEEDS_EMAIL", "NEEDS_SHOPIFY_ACCOUNT", "CHECK_EMAIL", "CONFLICT", "HELD", "ERROR", "DONE",
             "ADOPTED", "EXPIRED_NO_ACCOUNT"]
 NODE_TYPES = {
-    "Daily 10:00 SGT": "n8n-nodes-base.scheduleTrigger", "Manual Run": "n8n-nodes-base.manualTrigger",
+    TRIGGER: "n8n-nodes-base.scheduleTrigger", "Manual Run": "n8n-nodes-base.manualTrigger",
     SETTINGS: "n8n-nodes-base.set", READ: "n8n-nodes-base.httpRequest", TOKEN: "n8n-nodes-base.httpRequest",
     CHECK: "n8n-nodes-base.code", TO_LOOK: "n8n-nodes-base.if", LIST_LOOKUPS: "n8n-nodes-base.splitOut",
     LOOKUP: "n8n-nodes-base.httpRequest", DECIDE: "n8n-nodes-base.code", ACCOUNTS_TO: "n8n-nodes-base.if",
@@ -86,11 +89,11 @@ NODE_TYPES = {
     TO_UPDATE: "n8n-nodes-base.if", REREAD: "n8n-nodes-base.httpRequest", BUILD_SHEET: "n8n-nodes-base.code",
     SHEET_NEEDED: "n8n-nodes-base.if", WRITE_SHEET: "n8n-nodes-base.httpRequest", CHECK_SHEET: "n8n-nodes-base.code",
     TO_EMAIL: "n8n-nodes-base.if", BUILD_ALERT: "n8n-nodes-base.code", UNEXPECTED: "n8n-nodes-base.set",
-    SEND: "n8n-nodes-base.executeWorkflow", STOP: "n8n-nodes-base.stopAndError",
+    SEND: "n8n-nodes-base.executeWorkflow", STOP: "n8n-nodes-base.stopAndError", ONCE: "n8n-nodes-base.code",
 }
 STICKIES = {"Start Here", "Setup", "Read Stage", "Look Up Stage", "Account Stage", "Write Stage"}
 EXPECTED_EDGES = {
-    ("Daily 10:00 SGT", 0, SETTINGS), ("Manual Run", 0, SETTINGS), (SETTINGS, 0, READ), (READ, 0, TOKEN),
+    (TRIGGER, 0, SETTINGS), ("Manual Run", 0, SETTINGS), (SETTINGS, 0, READ), (READ, 0, TOKEN),
     (TOKEN, 0, CHECK), (CHECK, 0, TO_LOOK), (CHECK, 1, UNEXPECTED), (TO_LOOK, 0, LIST_LOOKUPS), (TO_LOOK, 1, TO_UPDATE),
     (LIST_LOOKUPS, 0, LOOKUP), (LOOKUP, 0, DECIDE), (DECIDE, 0, ACCOUNTS_TO), (DECIDE, 1, UNEXPECTED),
     (ACCOUNTS_TO, 0, LIST_ACCOUNTS), (ACCOUNTS_TO, 1, TO_WRITE), (LIST_ACCOUNTS, 0, CREATE_ACCOUNTS),
@@ -101,7 +104,7 @@ EXPECTED_EDGES = {
     (REREAD, 0, BUILD_SHEET), (BUILD_SHEET, 0, SHEET_NEEDED), (BUILD_SHEET, 1, UNEXPECTED),
     (SHEET_NEEDED, 0, WRITE_SHEET), (SHEET_NEEDED, 1, TO_EMAIL), (WRITE_SHEET, 0, CHECK_SHEET),
     (CHECK_SHEET, 0, TO_EMAIL), (CHECK_SHEET, 1, UNEXPECTED), (TO_EMAIL, 0, BUILD_ALERT),
-    (BUILD_ALERT, 0, SEND), (BUILD_ALERT, 1, UNEXPECTED), (UNEXPECTED, 0, SEND), (SEND, 0, STOP),
+    (BUILD_ALERT, 0, SEND), (BUILD_ALERT, 1, UNEXPECTED), (UNEXPECTED, 0, ONCE), (ONCE, 0, SEND), (SEND, 0, STOP),
 }
 CODE_NODES = (CHECK, DECIDE, PLAN_READ_BACK, CHECK_ACCOUNTS, CHECK_WRITES, BUILD_SHEET, CHECK_SHEET, BUILD_ALERT)
 
@@ -132,8 +135,15 @@ const results = cases.map((c) => {
       const list = Array.isArray(c.nodes[name]) ? c.nodes[name] : [c.nodes[name]];
       return { first: () => ({ json: list[0] }), all: () => list.map((json) => ({ json })) };
     };
-    const out = new Function('$input', '$', code)($input, $);
-    return { ok: true, out };
+    // n8n's workflow static data: only 'global' is used; the case passes it in and gets it back (as n8n keeps it
+    // after a scheduled run), so a test can carry it from one run to the next.
+    const store = c.static || {};
+    const $getWorkflowStaticData = (type) => {
+      if (type !== 'global') throw new Error('unexpected static data type: ' + type);
+      return store;
+    };
+    const out = new Function('$input', '$', '$getWorkflowStaticData', code)($input, $, $getWorkflowStaticData);
+    return { ok: true, out, static: store };
   } catch (error) {
     return { ok: false, error: String(error.message) };
   } finally {
@@ -281,12 +291,18 @@ class XtBase(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
+    def setUp(self):
+        # The workflow's static data, carried from run to run like n8n does after scheduled runs (#355, 8 Dec 2026).
+        self.static = {}
+        self.now_ms = NOW_MS
+
     def run_node(self, node, items, nodes, workflow=None):
-        case = {"node": node, "items": items, "nodes": nodes, "now_ms": NOW_MS}
+        case = {"node": node, "items": items, "nodes": nodes, "now_ms": self.now_ms, "static": self.static}
         if workflow:
             case["workflow"] = workflow
         (result,) = self.run_raw([case])
         self.assertTrue(result["ok"], result)
+        self.static = result["static"]
         return result["out"]
 
     def expr(self, expr, json_value, executed=()):
@@ -412,8 +428,6 @@ class XtShapeTests(XtBase):
                                                                    "deposit",
                                                             "departure", "code", "ends", "valid_until", "status",
                                                             "message", "customer", "checked", "made"]))
-        rule = self.nodes["Daily 10:00 SGT"]["parameters"]["rule"]["interval"]
-        self.assertEqual(rule, [{"field": "days", "daysInterval": 1, "triggerAtHour": 10, "triggerAtMinute": 0}])
 
     def test_credentials_are_by_type_only_and_on_the_right_nodes(self):
         auth = {n["name"]: (n["parameters"].get("authentication"), n["parameters"].get("genericAuthType")
@@ -496,8 +510,14 @@ class XtShapeTests(XtBase):
             node = self.nodes[name]
             self.assertEqual(node["onError"], "continueErrorOutput", name)
             self.assertEqual(node["parameters"]["mode"], "runOnceForAllItems", name)
-            self.assertNotIn("$getWorkflowStaticData", node["parameters"]["jsCode"], name)
+            uses_store = "$getWorkflowStaticData" in node["parameters"]["jsCode"]
+            self.assertIs(uses_store, name in (DECIDE, BUILD_ALERT), name + ": only the day record's readers use static data")
             self.assertNotIn("$json", node["parameters"]["jsCode"], name + ": $json is not set in run-once-for-all mode")
+        once = self.nodes[ONCE]
+        self.assertNotIn("onError", once, "it never throws: a record it cannot use sends the alert")
+        self.assertEqual(once["parameters"]["mode"], "runOnceForAllItems")
+        self.assertNotIn("$json", once["parameters"]["jsCode"])
+        self.assertIn("$getWorkflowStaticData('global')", once["parameters"]["jsCode"])
 
     def test_notes_readme_runbook_and_ci(self):
         stickies = "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES)
@@ -517,6 +537,18 @@ class XtShapeTests(XtBase):
                      "googleSheetsOAuth2Api", "| O2 |", "| O4 |", "| X6 |", "| X7 |", "OK XT CODES ACTIVATE"):
             self.assertIn(text, runbook)
         self.assertNotIn("never creates, edits or tags a shopify customer", runbook.lower())
+        # Owner, 8 Dec 2026: every 15 minutes, the daily brake, once-a-day emails, and the new live-update gate.
+        for text in ("every 15 minutes from 09:00 to 21:45 SGT", "OK XT CODES EVERY 15 MIN", "| X9 |",
+                     "outside 09:00-21:50 SGT", "`daily_limit`", "`xtDay`", "never send `staticData`",
+                     "Daily limit of 30 travellers reached; tried again tomorrow from 09:00."):
+            self.assertIn(text, runbook)
+        self.assertNotIn("Each morning at 10 am", runbook)
+        self.assertNotIn("no static data", runbook)
+        for text in ("every 15 minutes", "`xtDay`", "at most once a Singapore day", "Unexpected Alert Once A Day"):
+            self.assertIn(text, stickies)
+        self.assertNotIn("daily 10:00", stickies)
+        self.assertIn("`Every 15 Min 09:00-21:45 SGT` (Schedule, cron `*/15 9-21 * * *`", readme)
+        self.assertIn("Every 15 minutes from 09:00 to 21:45 SGT", ROOT_README.read_text(encoding="utf-8"))
         # G2 M1: the runbook names the written columns of the agreed layout, and the X6 rollback never touches the
         # consultant's own columns; G2 L3: X6 stops when any other row is ticked Ready.
         self.assertNotRegex(runbook, r"\bL:R\b|L<row>|R<row>")
@@ -929,8 +961,8 @@ class XtSecondCodeTests(XtBase):
 
 ACCOUNT_NOTE = ("Account created for this email. Send the code; the traveller signs in at x-boundaries.com with this "
                 "email (a one-time code, no password).")
-DUPLICATE_EMAIL_NOTE = ("Row %d has the same email and gets the Shopify account first; this code follows the "
-                        "morning after that account is made.")
+DUPLICATE_EMAIL_NOTE = ("Row %d has the same email and gets the Shopify account first; this code follows at the "
+                        "next run after that account is made.")
 
 
 class XtAccountTests(XtBase):
@@ -1034,8 +1066,8 @@ class XtAccountTests(XtBase):
         out = self.decide(self.base(*held, ACCOUNT_CREATE_CAP=1), [answer(), answer(), answer()])
         self.assertEqual(out["accounts"], [])
         self.assertEqual([(u["row"], u["status"], u["message"]) for u in sorted(out["updates"], key=lambda u: u["row"])],
-                         [(2, "HELD", "Too many new accounts at once; tried again next morning."),
-                          (3, "HELD", "Too many new accounts at once; tried again next morning."),
+                         [(2, "HELD", "Too many new accounts at once; tried again at the next run."),
+                          (3, "HELD", "Too many new accounts at once; tried again at the next run."),
                           (4, "NEEDS_SHOPIFY_ACCOUNT", DUPLICATE_EMAIL_NOTE % 2)])
 
     def test_account_settings_and_brake(self):
@@ -1048,7 +1080,7 @@ class XtAccountTests(XtBase):
         self.assertEqual((out["mode"], out["accounts"], out["writes"]), ("sheet_only", [], []))
         self.assertEqual(out["problems"], [{"code": "too_many_accounts", "count": 3}])
         self.assertEqual({(u["status"], u["message"]) for u in out["updates"]},
-                         {("HELD", "Too many new accounts at once; tried again next morning.")})
+                         {("HELD", "Too many new accounts at once; tried again at the next run.")})
         out = run(3, ACCOUNT_CREATE_CAP=0)
         self.assertEqual(({u["status"] for u in out["updates"]}, out["accounts"], out["problems"]),
                          ({"NEEDS_SHOPIFY_ACCOUNT"}, [], []))
@@ -1142,7 +1174,7 @@ class XtAccountTests(XtBase):
             first = self.status_of(accounts["updates"], 2)
             self.assertEqual((first["status"], first["code"]), ("ERROR", ""), (create, back))
             self.assertEqual(first["customer"], "" if back is None else "7700", (create, back))
-            self.assertIn("tried again next morning", first["message"])
+            self.assertIn("tried again at the next run", first["message"])
             self.assertEqual(accounts["problems"], [{"code": "account_failed", "count": 1}])
             self.assertEqual(trail["final"]["problems"], [{"code": "account_failed", "count": 1}])
         decided = self.decide(self.base(*rows), [answer(), answer()])
@@ -1595,15 +1627,16 @@ class XtLayoutTests(XtBase):
 class XtAlertTests(XtBase):
     CODES = ("settings_invalid", "sheet_read_failed", "sheet_layout_changed", "sheet_too_long", "token_failed", "too_many_rows",
              "too_many_codes", "too_many_accounts", "lookup_failed", "account_failed", "write_failed", "rows_moved",
-             "sheet_reread_failed", "sheet_write_failed")
+             "sheet_reread_failed", "sheet_write_failed", "daily_limit")
 
     def test_every_problem_code_passes_the_sender(self):
         for code in self.CODES:
             alert = self.alert([{"code": code, "count": 3}])
             self.assertEqual((alert["severity"], alert["key"], alert["short"]), ("ERROR", code, code))
-            self.assertEqual(alert["lines"][0], "XT trip discount codes: today's run had a problem. Ask Claude to check.")
+            self.assertEqual(alert["lines"][0], "XT trip discount codes: a run had a problem. Ask Claude to check.")
             checked = self.through_sender(alert)
             self.assertIs(checked["valid"], True, (code, checked))
+        self.static = {}  # a new day: every key may be emailed again
         alert = self.alert([{"code": c, "count": 99999} for c in self.CODES])
         self.assertEqual(alert["key"], "several_problems")
         self.assertIs(self.through_sender(alert)["valid"], True)
@@ -1687,3 +1720,231 @@ class XtEndToEndTests(XtBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# Owner, 8 Dec 2026 (#355): a traveller added during the day gets the code within about 15 minutes, not the next
+# morning. The wording each Code node changed from "next morning" (old) to the next run (new); nothing else in them.
+WORDING = (
+    ("tried again next morning.", "tried again at the next run."),
+    ("Tried again next morning.", "Tried again at the next run."),
+    ("checked again each morning.", "checked again at every run (every 15 minutes, 09:00-21:45)."),
+    ("this code follows the morning after that account is made.",
+     "this code follows at the next run after that account is made."),
+    ("not rewritten every morning", "not rewritten every run"),
+)
+
+
+def worded(code, side):
+    """The code with each changed wording (side 0 = old, 1 = new) replaced by one marker, so old and new compare."""
+    for k, pair in enumerate(WORDING):
+        code = code.replace(pair[side], "<WORDING %d>" % k)
+    return code
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True).encode("utf-8")).hexdigest()[:16]
+
+
+# Fingerprints of the export before 8 Dec 2026 (main 45ef326): every request node and every Code node this change
+# leaves alone, and the account and code logic of the Code nodes whose words changed.
+UNCHANGED_NODES = {
+    "Manual Run": "430526c7147d938d", SETTINGS: "c1e883f0bb43e7b3", READ: "01a86957ec7e441e", TOKEN: "8c16a64dc6eed143",
+    TO_LOOK: "748cad3950b3d70a", LIST_LOOKUPS: "4cecf816c8cf4fb9", LOOKUP: "66954a5cc124e17c",
+    TO_WRITE: "3019b47815d2ca84", LIST_WRITES: "4a7d110050ca6520", WRITE: "05caf662c1d2c2f2",
+    TO_UPDATE: "920e46484da6df95", REREAD: "c1384ca4600d11da", BUILD_SHEET: "a4027b5e746d2e82",
+    SHEET_NEEDED: "4834d171f541d725", WRITE_SHEET: "b8ed8aaecd79ab4d", CHECK_SHEET: "4f410e092f7e6dd5",
+    TO_EMAIL: "be46c3a7ea9a6c20", SEND: "29ed4db749ce6dfe", STOP: "216f4a718dbf409f", ACCOUNTS_TO: "acfb29361ce3cb7f",
+    LIST_ACCOUNTS: "34490165f91bd6aa", CREATE_ACCOUNTS: "ed64a2ff477c69dd", PLAN_READ_BACK: "e669cc705a713bb4",
+    READ_BACK: "3eaca594bd8ce34e",
+}
+SAME_LOGIC = {CHECK: "240679762716f953", CHECK_WRITES: "b7591782c0e31638", CHECK_ACCOUNTS: "2b17159d2c3fd4f9"}
+# Decide Code Writes: the constants and mutations, and every per-row decision (account, create, adopt, conflict).
+DECIDE_PARTS = {("const SHARE = ", "const CUSTOMER_RE"): "3aeb68725840b70b",
+                ("const createWrite = ", "let all = "): "9e225ed5703e8a99"}
+SGT = timezone(timedelta(hours=8))
+
+
+def at_sgt(y, m, d, hh, mm):
+    return int(datetime(y, m, d, hh, mm, tzinfo=SGT).timestamp() * 1000)
+
+
+class XtFrequentRunTests(XtBase):
+    """Owner, 8 Dec 2026 (#355): runs every 15 minutes 09:00-21:45 SGT, a daily brake, and each alert once a day."""
+
+    def rows(self, first, count, account=False):
+        """`count` rows with their own invoice from `first`; each has a Shopify customer unless `account` (then none)."""
+        numbers = range(first, first + count)
+        rows = [row(invoice="INV-%06d" % i, email="t%d@example.com" % i) for i in numbers]
+        answers = [answer() if account else answer(customer(8000 + i, "t%d@example.com" % i)) for i in numbers]
+        return rows, answers
+
+    def run_rows(self, rows, answers, **run):
+        return self.decide(self.check(sheet(*rows), settings(**run)), answers)
+
+    def day(self):
+        return self.static.get("xtDay")
+
+    # ---- the trigger ---- #
+    def test_trigger_runs_every_15_minutes_from_0900_to_2145_sgt(self):
+        node = self.nodes[TRIGGER]
+        self.assertEqual(node["type"], "n8n-nodes-base.scheduleTrigger")
+        self.assertEqual(node["parameters"], {"rule": {"interval": [{"field": "cronExpression",
+                                                                     "expression": "*/15 9-21 * * *"}]}})
+        self.assertEqual(self.workflow["settings"]["timezone"], "Asia/Singapore")
+        minute, hour, dom, month, dow = node["parameters"]["rule"]["interval"][0]["expression"].split()
+        self.assertEqual((dom, month, dow), ("*", "*", "*"))
+        step = int(minute.split("/")[1])
+        low, high = (int(h) for h in hour.split("-"))
+        times = ["%02d:%02d" % (h, m) for h in range(low, high + 1) for m in range(0, 60, step)]
+        self.assertEqual((len(times), times[0], times[-1]), (52, "09:00", "21:45"))
+        # The live-update write gate (runbook) is outside 09:00-21:50 SGT: every run starts inside it.
+        self.assertTrue(all("09:00" <= t <= "21:50" for t in times))
+
+    def test_the_trigger_is_renamed_everywhere(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("Daily 10:00", text)
+        self.assertNotIn("triggerAtHour", text)
+        self.assertEqual(self.workflow["connections"][TRIGGER]["main"],
+                         [[{"node": SETTINGS, "type": "main", "index": 0}]])
+        self.assertEqual(sum(1 for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.scheduleTrigger"), 1)
+        self.assertEqual(self.nodes[ONCE]["id"], "00000000-0000-4000-8355-000000000053")
+        self.assertEqual(len({n["id"] for n in self.workflow["nodes"]}), len(self.workflow["nodes"]))
+
+    # ---- the daily brake ---- #
+    def test_the_daily_brake_counts_travellers_across_runs_and_holds_the_rest_until_tomorrow(self):
+        out = self.run_rows(*self.rows(1, 20))
+        self.assertEqual((out["mode"], len(out["writes"]), out["problems"]), ("write", 20, []))
+        self.assertEqual((self.day()["day"], self.day()["used"], len(self.day()["codes"])), ("2026-11-24", 20, 20))
+        # 15 minutes later: 15 new rows, only 10 fit; the first 10 in sheet order are written, 5 wait.
+        self.now_ms += 15 * 60 * 1000
+        out = self.run_rows(*self.rows(21, 15))
+        self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV%06d" % i for i in range(21, 31)])
+        held = [u for u in out["updates"] if u["status"] == "HELD"]
+        self.assertEqual([u["row"] for u in held], [12, 13, 14, 15, 16])
+        self.assertEqual({u["message"] for u in held},
+                         {"Daily limit of 30 travellers reached; tried again tomorrow from 09:00."})
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 5}])
+        self.assertEqual((out["summary"]["day_used"], out["summary"]["day_held"]), (20, 5))
+        self.assertEqual(self.day()["used"], 30)
+        # Later the same day: a retry of a code counted today (its write failed) is free; a new traveller waits.
+        self.now_ms += 60 * 60 * 1000
+        rows, answers = self.rows(1, 2)
+        more, more_answers = self.rows(36, 1)
+        out = self.run_rows(rows + more, answers + more_answers)
+        self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV000001", "XT-INV000002"])
+        self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(4, "HELD")])
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
+        self.assertEqual(self.day()["used"], 30)
+        # The next day at 09:00 the day starts afresh: the held rows are written.
+        self.now_ms = at_sgt(2026, 11, 25, 9, 0)
+        out = self.run_rows(*self.rows(31, 6))
+        self.assertEqual((len(out["writes"]), out["problems"]), (6, []))
+        self.assertEqual((self.day()["day"], self.day()["used"]), ("2026-11-25", 6))
+
+    def test_a_new_account_and_its_code_count_once_and_wait_like_any_other_row(self):
+        self.run_rows(*self.rows(1, 29))
+        rows, answers = self.rows(100, 2, account=True)
+        out = self.run_rows(rows, answers)
+        self.assertEqual([a["code"] for a in out["accounts"]], ["XT-INV000100"])
+        self.assertEqual(out["writes"], [])
+        self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(3, "HELD")])
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 1}])
+        self.assertEqual(self.day()["used"], 30)
+
+    def test_dry_runs_and_run_brakes_count_nothing(self):
+        self.run_rows(*self.rows(1, 28))
+        before = copy.deepcopy(self.static)
+        out = self.run_rows(*self.rows(50, 5), DRY_RUN=True)
+        self.assertEqual(out["mode"], "dry_run")
+        self.assertEqual((out["summary"]["day_used"], out["summary"]["day_cap"], out["summary"]["day_held"]),
+                         (28, 30, 3))
+        self.assertEqual(self.static, before)
+        out = self.run_rows(*self.rows(60, 31))
+        self.assertEqual((out["mode"], out["problems"]), ("braked", [{"code": "too_many_codes", "count": 31}]))
+        self.assertEqual(self.static, before)
+
+    def test_a_record_for_today_that_cannot_be_read_counts_as_full(self):
+        for broken in ({"v": 1, "day": "2026-11-24", "used": "5", "codes": [], "alerted": []},
+                       {"v": 2, "day": "2026-11-24", "used": 0, "codes": [], "alerted": []},
+                       {"v": 1, "day": "2026-11-24", "used": 0, "codes": "XT-INV000001", "alerted": []}):
+            self.static = {"xtDay": broken}
+            out = self.run_rows(*self.rows(1, 2))
+            self.assertEqual((out["writes"], out["problems"]), ([], [{"code": "daily_limit", "count": 2}]))
+            self.assertEqual(self.day()["used"], 1000000)
+        # A full record from yesterday is not today's.
+        self.static = {"xtDay": {"v": 1, "day": "2026-11-23", "used": 30, "codes": [], "alerted": ["daily_limit"]}}
+        out = self.run_rows(*self.rows(1, 2))
+        self.assertEqual((len(out["writes"]), out["problems"]), (2, []))
+        self.assertEqual(self.day(), {"v": 1, "day": "2026-11-24", "used": 2,
+                                      "codes": ["XT-INV000001", "XT-INV000002"], "alerted": []})
+
+    def test_the_daily_limit_rows_reach_the_sheet_and_the_alert(self):
+        self.static = {"xtDay": {"v": 1, "day": "2026-11-24", "used": 30, "codes": [], "alerted": []}}
+        rows, answers = self.rows(1, 1)
+        trail = self.full_run(sheet(*rows), lambda l: answers[0])
+        self.assertEqual(trail["final"]["problems"], [{"code": "daily_limit", "count": 1}])
+        written = {d["range"]: d["values"][0][0] for d in trail["built"]["body"]["data"]}
+        self.assertEqual(written["'Travellers'!O2"], "HELD")
+        alert = self.alert(trail["final"]["problems"])
+        self.assertEqual(alert["key"], "daily_limit")
+        self.assertIn("wait for tomorrow", alert["lines"][1])
+        self.assertIs(self.through_sender(alert)["valid"], True)
+
+    # ---- alerts once a day ---- #
+    def error_alert(self, problems):
+        return self.run_node(BUILD_ALERT, [{"problems": problems}], {})
+
+    def test_each_problem_key_is_emailed_at_most_once_a_day(self):
+        (first,) = self.error_alert([{"code": "lookup_failed", "count": 2}])
+        self.assertEqual(first["json"]["alert"]["key"], "lookup_failed")
+        self.assertIn("Each problem is emailed at most once a day: later runs today with the same problem send no email.",
+                      first["json"]["alert"]["lines"])
+        # The other 51 runs today with the same problem: no email.
+        for k in range(1, 52):
+            self.now_ms = at_sgt(2026, 11, 24, 9, 0) + k * 15 * 60 * 1000
+            self.assertEqual(self.error_alert([{"code": "lookup_failed", "count": 2}]), [])
+        # A new problem the same day is emailed alone; the old one is not repeated.
+        (second,) = self.error_alert([{"code": "lookup_failed", "count": 1}, {"code": "write_failed", "count": 1}])
+        self.assertEqual(second["json"]["alert"]["key"], "write_failed")
+        self.assertNotIn("checked in Shopify", json.dumps(second["json"]["alert"]))
+        self.assertEqual(self.day()["alerted"], ["lookup_failed", "write_failed"])
+        # The next day it is emailed again.
+        self.now_ms = at_sgt(2026, 11, 25, 9, 0)
+        (third,) = self.error_alert([{"code": "lookup_failed", "count": 1}])
+        self.assertEqual(third["json"]["alert"]["key"], "lookup_failed")
+
+    def test_the_alert_record_keeps_the_brake_count(self):
+        self.run_rows(*self.rows(1, 3))
+        self.error_alert([{"code": "too_many_rows", "count": 301}])
+        self.assertEqual((self.day()["used"], self.day()["alerted"]), (3, ["too_many_rows"]))
+
+    def test_the_unexpected_alert_goes_once_a_day(self):
+        alert = self.expr(self.nodes[UNEXPECTED]["parameters"]["assignments"]["assignments"][0]["value"], {})
+        self.assertIn("Sent at most once a day: later runs today that stop the same way send no email.", alert["lines"])
+        self.assertIs(self.through_sender(alert)["valid"], True)
+        self.assertEqual(self.run_node(ONCE, [{"alert": alert}], {}), [{"json": {"alert": alert}}])
+        self.assertEqual(self.run_node(ONCE, [{"alert": alert}], {}), [])
+        self.assertEqual(self.day()["alerted"], ["unexpected_error"])
+        # Another key the same day still goes out; the next day the unexpected alert goes out again.
+        self.assertEqual(len(self.error_alert([{"code": "write_failed", "count": 1}])), 1)
+        self.now_ms = at_sgt(2026, 11, 25, 21, 45)
+        self.assertEqual(len(self.run_node(ONCE, [{"alert": alert}], {})), 1)
+
+    def test_an_alert_record_that_cannot_be_read_still_sends(self):
+        self.static = {"xtDay": {"v": 1, "day": "2026-11-24", "used": 0, "codes": [], "alerted": "lookup_failed"}}
+        self.assertEqual(len(self.error_alert([{"code": "lookup_failed", "count": 1}])), 1)
+        alert = {"severity": "ERROR", "key": "unexpected_error", "short": "unexpected_error", "lines": ["x"]}
+        self.static = {"xtDay": {"v": 9, "day": "2026-11-24"}}
+        self.assertEqual(len(self.run_node(ONCE, [{"alert": alert}], {})), 1)
+
+    # ---- nothing else changed ---- #
+    def test_the_account_and_code_logic_is_unchanged(self):
+        for name, pinned in UNCHANGED_NODES.items():
+            node = {k: v for k, v in self.nodes[name].items() if k not in ("position", "id")}
+            self.assertEqual(fingerprint(node), pinned, name)
+        for name, pinned in SAME_LOGIC.items():
+            self.assertEqual(fingerprint(worded(self.nodes[name]["parameters"]["jsCode"], 1)), pinned, name)
+        decide = self.nodes[DECIDE]["parameters"]["jsCode"]
+        for (start, end), pinned in DECIDE_PARTS.items():
+            part = decide[decide.index(start):decide.index(end)]
+            self.assertEqual(fingerprint(worded(part, 1)), pinned, start)
