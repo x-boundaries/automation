@@ -136,10 +136,11 @@ const results = cases.map((c) => {
       return { first: () => ({ json: list[0] }), all: () => list.map((json) => ({ json })) };
     };
     // n8n's workflow static data: only 'global' is used; the case passes it in and gets it back (as n8n keeps it
-    // after a scheduled run), so a test can carry it from one run to the next.
-    const store = c.static || {};
+    // after a scheduled run), so a test can carry it from one run to the next. "throw": the call fails.
+    const store = c.static === 'throw' ? null : c.static || {};
     const $getWorkflowStaticData = (type) => {
       if (type !== 'global') throw new Error('unexpected static data type: ' + type);
+      if (store === null) throw new Error('static data could not be loaded');
       return store;
     };
     const out = new Function('$input', '$', '$getWorkflowStaticData', code)($input, $, $getWorkflowStaticData);
@@ -544,6 +545,16 @@ class XtShapeTests(XtBase):
             self.assertIn(text, runbook)
         self.assertNotIn("Each morning at 10 am", runbook)
         self.assertNotIn("no static data", runbook)
+        # G2 R1 and R2 (8 Dec 2026): more than 30 waiting are all held until some are unticked; the floor and the
+        # overlap window are named; the no-running-execution check, not a run length, protects the X9 writes.
+        for text in ("none are made and they all show `HELD` until some are unticked",
+                     "Untick Ready on enough rows to get to 30 or fewer", "**Durable floor",
+                     "**What the floor cannot cover:**", "takes more than 15 minutes", "An alert may then be emailed twice",
+                     "that check is what protects the X9 writes", "node:Every 15 Min 09:00-21:45 SGT"):
+            self.assertIn(text, runbook)
+        for text in ("Ticking many rows at once is fine", "take a few minutes at most", "its count starts again"):
+            self.assertNotIn(text, runbook)
+        self.assertIn("never below the rows the sheet shows made today", stickies)
         for text in ("every 15 minutes", "`xtDay`", "at most once a Singapore day", "Unexpected Alert Once A Day"):
             self.assertIn(text, stickies)
         self.assertNotIn("daily 10:00", stickies)
@@ -1761,6 +1772,17 @@ SAME_LOGIC = {CHECK: "240679762716f953", CHECK_WRITES: "b7591782c0e31638", CHECK
 # Decide Code Writes: the constants and mutations, and every per-row decision (account, create, adopt, conflict).
 DECIDE_PARTS = {("const SHARE = ", "const CUSTOMER_RE"): "3aeb68725840b70b",
                 ("const createWrite = ", "let all = "): "9e225ed5703e8a99"}
+# G2 R1 (8 Dec 2026): Check Intake Rows gains only the daily brake floor block and the `made_today` it returns.
+FLOOR_START, FLOOR_END = "// ---- daily brake floor ---- //\n", "// ---- end of the daily brake floor ---- //\n"
+FLOOR_OUT = " made_today: madeToday,"
+
+
+def without_floor(code):
+    start, end = code.index(FLOOR_START), code.index(FLOOR_END) + len(FLOOR_END)
+    assert code.count(FLOOR_OUT) == 2, "made_today must be returned by both result lines only"
+    return (code[:start] + code[end:]).replace(FLOOR_OUT, "")
+
+
 SGT = timezone(timedelta(hours=8))
 
 
@@ -1878,6 +1900,56 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual(self.day(), {"v": 1, "day": "2026-11-24", "used": 2,
                                       "codes": ["XT-INV000001", "XT-INV000002"], "alerted": []})
 
+    # ---- the durable floor (G2 R1): the sheet's rows made today ---- #
+    def made_rows(self, first, count, made="24 Nov 2026 10:00", status="DONE"):
+        """Rows the workflow already made: DONE (or ADOPTED) with their code and created time in the sheet."""
+        return [row(invoice="INV-%06d" % i, email="t%d@example.com" % i, status=status, code="XT-INV%06d" % i,
+                    created=made) for i in range(first, first + count)]
+
+    def test_a_record_lost_mid_day_allows_only_30_minus_the_rows_made_today(self):
+        made = (self.made_rows(900, 10, "24 Nov 2026 09:15") + self.made_rows(910, 1, "24 Nov 2026 09:30", "ADOPTED")
+                + self.made_rows(911, 1, serial(2026, 11, 24) + 0.4))  # a created time shown as a date-time number
+        not_counted = (self.made_rows(920, 1, "23 Nov 2026 21:45")  # made yesterday
+                       + [row(ready=False, invoice="INV-000921", email="t921@example.com",
+                              created="24 Nov 2026 08:00")])  # the consultant's own created value, no code made
+        rows, answers = self.rows(1, 25)
+        base = self.check(sheet(*(made + not_counted + rows)))
+        self.assertEqual(self.static, {})  # the day record is gone (n8n stopped mid-run, or a save failed)
+        out = self.decide(base, answers)
+        self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV%06d" % i for i in range(1, 19)])
+        self.assertEqual(base["made_today"], 12)
+        held = [u for u in out["updates"] if u["status"] == "HELD"]
+        self.assertEqual([u["row"] for u in held], list(range(34, 41)))
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 7}])
+        self.assertEqual((out["summary"]["day_used"], out["summary"]["day_held"]), (12, 7))
+        self.assertEqual(self.day()["used"], 30)  # the record heals: 12 from the sheet and 18 written now
+
+    def test_a_record_overwritten_by_an_overlapping_run_still_stops_at_30(self):
+        # Run A writes 20 travellers. Run B started before A saved its record, so it began from no record and
+        # wrote 10 more; B ended last, so its record (10) replaced A's (20). The sheet shows all 30 made today.
+        self.run_rows(*self.rows(1, 20))
+        self.static = {}
+        self.run_rows(*self.rows(21, 10))
+        self.assertEqual(self.day()["used"], 10)
+        self.now_ms += 15 * 60 * 1000
+        rows, answers = self.rows(31, 5)
+        out = self.run_rows(self.made_rows(1, 30) + rows, answers)
+        self.assertEqual(out["writes"], [])
+        self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(r, "HELD") for r in range(32, 37)])
+        self.assertEqual(out["problems"], [{"code": "daily_limit", "count": 5}])
+        self.assertEqual(self.day()["used"], 30)
+        # A dry run shows the same: the day is full.
+        out = self.run_rows(self.made_rows(1, 30) + rows, answers, DRY_RUN=True)
+        self.assertEqual((out["summary"]["day_used"], out["summary"]["day_held"]), (30, 5))
+
+    def test_a_missing_made_today_count_is_read_as_a_full_day(self):
+        rows, answers = self.rows(1, 2)
+        base = self.check(sheet(*rows))
+        self.assertEqual(base["made_today"], 0)
+        del base["made_today"]
+        out = self.decide(base, answers)
+        self.assertEqual((out["writes"], out["problems"]), ([], [{"code": "daily_limit", "count": 2}]))
+
     def test_the_daily_limit_rows_reach_the_sheet_and_the_alert(self):
         self.static = {"xtDay": {"v": 1, "day": "2026-11-24", "used": 30, "codes": [], "alerted": []}}
         rows, answers = self.rows(1, 1)
@@ -1936,6 +2008,12 @@ class XtFrequentRunTests(XtBase):
         alert = {"severity": "ERROR", "key": "unexpected_error", "short": "unexpected_error", "lines": ["x"]}
         self.static = {"xtDay": {"v": 9, "day": "2026-11-24"}}
         self.assertEqual(len(self.run_node(ONCE, [{"alert": alert}], {})), 1)
+        # The static-data call itself fails (G2 M9, M12): both still send.
+        self.static = "throw"
+        (sent,) = self.error_alert([{"code": "lookup_failed", "count": 1}])
+        self.assertEqual(sent["json"]["alert"]["key"], "lookup_failed")
+        self.static = "throw"
+        self.assertEqual(self.run_node(ONCE, [{"alert": alert}], {}), [{"json": {"alert": alert}}])
 
     # ---- nothing else changed ---- #
     def test_the_account_and_code_logic_is_unchanged(self):
@@ -1943,7 +2021,8 @@ class XtFrequentRunTests(XtBase):
             node = {k: v for k, v in self.nodes[name].items() if k not in ("position", "id")}
             self.assertEqual(fingerprint(node), pinned, name)
         for name, pinned in SAME_LOGIC.items():
-            self.assertEqual(fingerprint(worded(self.nodes[name]["parameters"]["jsCode"], 1)), pinned, name)
+            code = self.nodes[name]["parameters"]["jsCode"]
+            self.assertEqual(fingerprint(worded(without_floor(code) if name == CHECK else code, 1)), pinned, name)
         decide = self.nodes[DECIDE]["parameters"]["jsCode"]
         for (start, end), pinned in DECIDE_PARTS.items():
             part = decide[decide.index(start):decide.index(end)]
