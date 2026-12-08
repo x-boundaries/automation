@@ -110,7 +110,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^    - cron: (.+)$", on_block), ['"17 14 * * 0"'])
         self.assertEqual(self.text.count("cron:"), 1)
         self.assertIn("\n  schedule:\n    - cron:", on_block)
-        self.assertIn("\n  workflow_dispatch: {}\n", on_block)
+        self.assertIn("\n  workflow_dispatch:\n", on_block)
 
     def test_every_checkout_binds_to_literal_event_head(self):
         head_ref = chr(36) + "{{ github.event.pull_request.head.sha || github.sha }}"

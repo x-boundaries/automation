@@ -21,7 +21,7 @@ on:
       - ".github/workflows/xt-trip-discount-codes-tests.yml"
       # The intake sheet's own bound script and its fake-sheet race tests.
       - "apps-script/xt_intake_sheet/**"
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 permissions:
   contents: read

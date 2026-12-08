@@ -1916,7 +1916,7 @@ class HookTests(unittest.TestCase):
 
 # --------------------------------------------------------------------------- workflow
 
-TRIGGER_TEXT = "\non:\n  pull_request: {}\n\npermissions:\n  contents: read\n\njobs:\n"
+TRIGGER_TEXT = "\non:\n  pull_request:\n\npermissions:\n  contents: read\n\njobs:\n"
 JOB = "scan-pr-commits"
 JOB_HEAD = "  scan-pr-commits:\n    runs-on: ubuntu-latest\n    steps:\n"
 STEPS = [
@@ -2035,9 +2035,9 @@ class WorkflowTests(unittest.TestCase):
             self.text.replace("          ref: ${{ github.event.pull_request.head.sha }}\n", "          ref: ${{ github.sha }}\n", 1),
             self.text.replace("          fetch-depth: 0\n", "", 1),
             self.text.replace("          fetch-depth: 0\n", "          fetch-depth: 1\n", 1),
-            self.text.replace("  pull_request: {}\n", "  pull_request:\n    paths:\n      - scripts/**\n", 1),
-            self.text.replace("  pull_request: {}\n", "  pull_request:\n    branches: [main]\n", 1),
-            self.text.replace("  pull_request: {}\n", "  push: {}\n", 1),
+            self.text.replace("  pull_request:\n", "  pull_request:\n    paths:\n      - scripts/**\n", 1),
+            self.text.replace("  pull_request:\n", "  pull_request:\n    branches: [main]\n", 1),
+            self.text.replace("  pull_request:\n", "  push:\n", 1),
             self.text.replace("  contents: read\n", "  contents: write\n", 1),
             self.text.replace('          test -n "${EXPECTED_SHA}"\n', "", 1),
             self.text.replace(TESTS_RUN, "run: python -m unittest tests.test_pii_guard.ScanLineTests -v", 1),

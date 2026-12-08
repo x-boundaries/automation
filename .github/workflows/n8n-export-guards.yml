@@ -21,7 +21,7 @@ on:
       - "tests/test_n8n3_always_output_data_guard.py"
       - "tests/test_n8n_export_guards_ci.py"
       - ".github/workflows/n8n-export-guards.yml"
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 permissions:
   contents: read
