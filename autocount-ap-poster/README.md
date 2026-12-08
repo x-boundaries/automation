@@ -182,7 +182,7 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 
 1. **Test-book proof passed** on `AED_TESTINGAPI`: PC to PI partial transfer, read-back by SELECT, cancel (and whether the PC quantities come back), AutoCount's duplicate refusal, a dry run that writes nothing.
 2. **AutoCount licence:** whether a separate AutoCount user (or SDK use) needs an extra licence or seat. Question for the AutoCount dealer, not answerable from the server. The poster never reuses an `ADMINS` login.
-3. **Approval workflow** (lane G1-AP1) merged and set up, writing this file contract.
+3. **Invoice approval workflow** (built separately) merged and set up, writing this file contract.
 4. **Accountant confirms** the Brimag PI tax code (`NR`) and the creditor terms.
 5. **Live user:** `AUTOPOST` created in the live book with the same limited rights; credential stored on the server.
 6. **Scheduled task** installed on the server from a pinned clone, and run failures routed to the ops alert email.
