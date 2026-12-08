@@ -836,6 +836,37 @@ class JudgeTests(unittest.TestCase):
         self.assertTrue(line.startswith("WARN  n8n workflows: 2 failed run(s) in the last 24 h, since 19 Nov."), line)
         self.assertIs(through_sender(plan)[0]["valid"], True)
 
+    def test_consignment_check_watch_waits_for_its_id_then_counts_its_failed_runs(self):
+        # #117 G1-T: the consignment invoice check keeps its failed executions (a run fails after a Gmail label
+        # or trial copy problem too), so its entry has `errors: true`. It ships as a skipped placeholder until
+        # the owner binds it after activation; then failed runs are a WARN and inactive or missing a FAIL.
+        code = next(n for n in load()["nodes"] if n["name"] == JUDGE)["parameters"]["jsCode"]
+        self.assertEqual(1, code.count("{ id: 'REPLACE_WITH_CONSIGN_CHECK_WORKFLOW_ID', label: 'consignment invoice "
+                                       "check', errors: true, bind_later: true },"))
+        self.assertNotIn("REPLACE_WITH_CONSIGN_CHECK_WORKFLOW_ID", CONFIGURED)
+        event = checker_event()
+        runs = [{"id": "c%d" % n, "workflowId": "wfConsignChk01", "status": "error",
+                 "startedAt": "2026-11-18T%02d:00:00.000Z" % n} for n in (20, 21, 22)]
+        plan = judge_plan(event, judge_reads(error_runs=runs))
+        self.assertEqual((plan["row"]["verdict"], plan["send"]), ("OK", False))
+        path = configured_workflow(dict(CONFIGURED, REPLACE_WITH_CONSIGN_CHECK_WORKFLOW_ID="wfConsignChk01"))
+        self.addCleanup(Path(path).unlink, missing_ok=True)
+        line = next(l for l in judge_plan(event, workflow=path)["mail"]["lines"] if "n8n workflows:" in l)
+        self.assertTrue(line.startswith("FAIL  n8n workflows: not found: consignment invoice check, since 19 Nov."), line)
+        plan = judge_plan(event, judge_reads(workflows=WORKFLOWS_ALL + [{"id": "wfConsignChk01", "active": False}]),
+                          workflow=path)
+        line = next(l for l in plan["mail"]["lines"] if "n8n workflows:" in l)
+        self.assertTrue(line.startswith("FAIL  n8n workflows: inactive: consignment invoice check, since 19 Nov."), line)
+        active = WORKFLOWS_ALL + [{"id": "wfConsignChk01", "active": True}]
+        self.assertEqual(("OK", False), (lambda p: (p["row"]["verdict"], p["send"]))(
+            judge_plan(event, judge_reads(workflows=active), workflow=path)))
+        plan = judge_plan(event, judge_reads(workflows=active, error_runs=runs), workflow=path)
+        line = next(l for l in plan["mail"]["lines"] if "n8n workflows:" in l)
+        self.assertTrue(line.startswith("WARN  n8n workflows: 3 failed run(s) in the last 24 h, since 19 Nov."), line)
+        self.assertIs(through_sender(plan)[0]["valid"], True)
+        setup = next(n for n in load()["nodes"] if n["name"] == "Setup")["parameters"]["content"]
+        self.assertIn("`consignment invoice check`", setup)
+
     def test_xt_code_error_alerts_are_counted_as_a_warn(self):
         # #355: each XT trip discount codes run with a problem sends exactly one XT-CODES ERROR alert; the rows of
         # the 24 h before the check are counted under the n8n workflows job, as a WARN, never named.

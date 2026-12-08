@@ -14,6 +14,12 @@ on:
       - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
       - "n8n-workflow-policy.json"
       - ".github/workflows/consignment-invoice-check-tests.yml"
+      # The after-filing steps (Gmail labels, archive, trial copy; #117 G1-T) shared with the Town Council
+      # intake: their test, the other intake's export it also checks, and XB Accounts Notice Email, whose
+      # validator checks every INTAKE_TRIAL request.
+      - "tests/test_intake_after_filing_chain.py"
+      - "n8n-workflows/town_council_notice_intake.workflow.json"
+      - "n8n-workflows/accounts_notice_email.workflow.json"
   workflow_dispatch:
 
 permissions:
@@ -46,7 +52,7 @@ jobs:
         run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
       - name: Run consignment invoice check offline contracts (Node executes the committed Code nodes)
         shell: bash
-        run: python -m unittest tests.test_consignment_invoice_check_workflow -v
+        run: python -m unittest tests.test_consignment_invoice_check_workflow tests.test_intake_after_filing_chain -v
       - name: Whitespace check
         shell: bash
         run: git diff --check "$(git merge-base HEAD origin/main)" HEAD
