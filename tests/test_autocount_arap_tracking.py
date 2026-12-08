@@ -242,6 +242,18 @@ class SettingsTests(TrackingTestCase):
             with self.subTest(scope=scope):
                 self.assert_refused(fragment, scope=scope)
 
+    def test_all_suppliers_is_the_one_word_accepted_besides_a_list(self):
+        # "all": every creditor in each export, so a real book with more than 50 creditors (the
+        # list's limit) and suppliers added later are covered.
+        settings = self.settings(scope={"creditors": "all", "from_doc_date": "2026-12-01"}, reminder_on=True)
+        self.assertEqual(settings["ap_scope"]["creditors"], "all")
+        self.assertTrue(tracking.all_suppliers(settings["ap_scope"]))
+        self.assertFalse(tracking.all_suppliers(self.settings(scope={"creditors": ["all"]})["ap_scope"]))
+        for creditors in ("ALL", "All", " all", "all ", "*", "every", "", True, None, {"all": True},
+                          ["CRED-%02d" % i for i in range(51)]):
+            with self.subTest(creditors=creditors):
+                self.assert_refused('ap_scope.creditors must be "all" or a list of up to 50', scope={"creditors": creditors})
+
     def test_reminder_values_are_checked(self):
         scope = {"creditors": ["CRED-B03"]}
         self.settings(scope=scope, reminder_on=True, reminder={"public_holidays": ["2026-12-25"]})
@@ -322,6 +334,12 @@ class SettingsTests(TrackingTestCase):
         self.assertIs(shown["summary_enabled"], False)
         self.assertIs(shown["reminder_enabled"], False)
         self.assertEqual(shown["ap_scope_creditors"], 0)
+        raw["ap_scope"] = {"creditors": "all"}
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(arap.main(["--config", str(path), "--dry-run-config"]), arap.EXIT_OK)
+        self.assertEqual(json.loads(out.getvalue())["ap_scope_creditors"], "all")
 
 
 class OffPathTests(TrackingTestCase):
@@ -695,6 +713,53 @@ class SummaryTests(TrackingTestCase):
         self.assertEqual(named[0], "- CRED-X00: no invoice keyed in AutoCount, so the amount due is unknown.")
         self.assertIn("- +%d more selected suppliers with no invoice keyed in AutoCount." % (50 - len(named)), lines)
 
+    def test_all_suppliers_lists_every_invoice_and_names_no_unkeyed_supplier(self):
+        # With "all", most creditors have no invoice in the scope; naming each one as "amount due
+        # unknown" would bury the invoices, so one plain line says they are left out.
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, data=paid_book(),
+                         scope={"creditors": "all", "from_doc_date": "2026-11-15"})
+        payload = json.loads(transport.calls[-1]["body"])
+        lines = payload["lines"]
+        start = lines.index("SUPPLIERS (AP), all suppliers, invoices dated from 2026-11-15, by due date:")
+        self.assertEqual(lines[start + 1:start + 7], [
+            "Overdue: SGD 0.00, 0 invoices",
+            "Due this week (2026-11-23 to 2026-11-29): SGD 210.00, 1 invoice",
+            "  - CRED-B03 Example Supplier Local, PI-0504: SGD 210.00, due 2026-11-24",
+            "Due next week (2026-11-30 to 2026-12-06): SGD 0.00, 0 invoices",
+            "- All suppliers are included; suppliers with no invoice dated from 2026-11-15 keyed in AutoCount "
+            "are not listed.",
+            "",
+        ])
+        text = json.dumps(payload)
+        for unkeyed in ("CRED-B01", "CRED-B02", "CRED-B04", "so the amount due is unknown", "amount due unknown"):
+            self.assertNotIn(unkeyed, text)
+        report = payload["report"]
+        self.assertEqual([s["heading"] for s in report["sections"]][1:], ["Suppliers to pay, by due date"])
+        self.assertEqual(report["sections"][1]["intro"], "All suppliers, invoices dated from 2026-11-15. "
+                         "Suppliers with no invoice keyed in AutoCount are not listed.")
+        self.assertTrue(tracking.report_fits(report))
+
+    def test_all_suppliers_with_no_invoice_in_the_scope_never_reads_as_nothing_due(self):
+        transport = Transport()
+        self.run_summary(self.MON_0930, transport, data=paid_book(),
+                         scope={"creditors": "all", "from_doc_date": "2026-12-01"})
+        payload = json.loads(transport.calls[-1]["body"])
+        lines = payload["lines"]
+        start = lines.index("SUPPLIERS (AP), all suppliers, invoices dated from 2026-12-01, by due date:")
+        self.assertEqual(lines[start + 1:start + 3], [
+            "- All suppliers are included, but no invoice dated from 2026-12-01 is keyed in AutoCount, "
+            "so no amount due is known.",
+            "",
+        ])
+        text = json.dumps(payload)
+        for wrong in ("Overdue: SGD 0.00", "none selected", "None selected", "CRED-B0"):
+            self.assertNotIn(wrong, text)
+        self.assertEqual(payload["report"]["sections"][1], {
+            "heading": "Supplier payments", "kind": "bullets", "columns": [],
+            "rows": [{"cells": ["All suppliers are included, but no invoice dated from 2026-12-01 is keyed in "
+                                "AutoCount, so no amount due is known."], "style": "muted"}]})
+
     def test_no_invoice_dated_from_the_scope_start_names_that_date(self):
         transport = Transport()
         self.run_summary(self.MON_0930, transport, data=paid_book(),
@@ -988,6 +1053,29 @@ class ReminderTests(TrackingTestCase):
         self.assertEqual(payload["lines"], [HEADER_0930 % 21, PI_0504, "", FOOTER])
         self.assertEqual(payload["keyed"], [{"creditor": "CRED-B03", "doc_no": "PI-0504", "ref": "REF-504"}])
         self.assertNotIn("CRED-B01", json.dumps(payload))  # overdue since 4 Nov, never selected
+
+    def test_all_suppliers_picks_up_a_supplier_first_seen_in_a_later_export(self):
+        # The owner's choice (8 Dec): every supplier, including ones added to AutoCount later. A
+        # list in the settings would miss CRED-B09; "all" reads the creditors of each export.
+        later = base.fixture_data()
+        later["ap_parties"].append(base.party("CRED-B09", "Example New Supplier"))
+        later["ap_invoice"].append(base.debit(509, "CRED-B09", "2026-11-18", "2026-11-23", "300.00", prefix="PI"))
+        scope = {"creditors": "all", "from_doc_date": "2026-11-15"}
+        transport = Transport()
+        self.run_reminder(at(18), transport, scope=scope)
+        self.assertEqual(self.lines(transport), [])  # PI-0504 is not due for a reminder until the 19th
+        self.assertNotIn("CRED-B09", transport.calls[-1]["body"].decode("ascii"))
+        self.run_reminder(at(19), transport, data=later, scope=scope)
+        payload = json.loads(transport.calls[-1]["body"])
+        self.assertEqual(payload["lines"], [
+            HEADER_0930 % 19, "- CRED-B09 Example New Supplier, PI-0509: SGD 300.00, due Mon 2026-11-23", PI_0504,
+            "", FOOTER])
+        self.assertEqual(sorted(k["creditor"] for k in payload["keyed"]), ["CRED-B03", "CRED-B09"])
+        # The same later export with a list: only the listed supplier.
+        listed = Transport()
+        self.archive.joinpath(tracking.REMINDER_STATE_NAME).unlink()
+        self.run_reminder(at(19), listed, data=later, scope={"creditors": ["CRED-B03"], "from_doc_date": "2026-11-15"})
+        self.assertNotIn("CRED-B09", listed.calls[-1]["body"].decode("ascii"))
 
     def test_the_post(self):
         transport = Transport()
