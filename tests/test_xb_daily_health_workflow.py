@@ -539,7 +539,7 @@ class JudgeTests(unittest.TestCase):
     def test_golden_problem_day_email(self):
         plan = judge_plan(golden_inputs())
         self.assertIs(plan["send"], True)
-        self.assertEqual(plan["row"], {"date": "2026-11-19", "kind": "check", "verdict": "FAIL", "watched": 11,
+        self.assertEqual(plan["row"], {"date": "2026-11-19", "kind": "check", "verdict": "FAIL", "watched": 12,
                                        "problems": 2, "fail_jobs": "ac2_stock_export", "warn_jobs": "drive_mirror"})
         checked, decided = through_sender(plan)
         self.assertIs(checked["valid"], True, checked)
@@ -551,14 +551,15 @@ class JudgeTests(unittest.TestCase):
     def test_ok_weekday_sends_nothing_and_monday_sends_the_heartbeat(self):
         plan = judge_plan(checker_event(), judge_reads())
         self.assertIs(plan["send"], False)
-        self.assertEqual(plan["mail"]["short"], "OK 11 jobs 2026-11-19")
+        self.assertEqual(plan["mail"]["short"], "OK 12 jobs 2026-11-19")
         self.assertEqual(plan["row"]["verdict"], "OK")
         monday = datetime(2026, 11, 23, 7, 30, tzinfo=SGT)
         monday_ms = int(monday.timestamp() * 1000)
         obs = healthy_obs()
-        for status in ("stock_status", "arap_status"):
+        for status in ("stock_status", "arap_status", "sales_status"):
             for key in ("started_at", "finished_at"):
                 obs[status][key] = obs[status][key].replace("2026-11-19", "2026-11-23")
+        obs["sales_manifest"]["as_of_local"] = obs["sales_manifest"]["as_of_local"].replace("2026-11-19", "2026-11-23")
         obs["stock_manifest"]["finished_at"] = obs["stock_status"]["finished_at"]
         obs["tasks"] = [dict(t, last_run=t["last_run"].replace("2026-11-18", "2026-11-22").replace("2026-11-19",
                         "2026-11-23").replace("2026-11-15", "2026-11-22")) for t in obs["tasks"]]
@@ -568,14 +569,15 @@ class JudgeTests(unittest.TestCase):
         plan = judge_plan(event, judge_reads(runs=runs), now_ms=monday_ms)
         self.assertIs(plan["send"], True)
         self.assertEqual(plan["mail"]["severity"], "INFO")
-        self.assertEqual(plan["mail"]["short"], "OK 11 jobs 2026-11-23")
-        self.assertEqual(plan["mail"]["lines"][0], "XB weekly health check, Mon 23 Nov 2026 07:30 SGT: all 11 watched "
+        self.assertEqual(plan["mail"]["short"], "OK 12 jobs 2026-11-23")
+        self.assertEqual(plan["mail"]["lines"][0], "XB weekly health check, Mon 23 Nov 2026 07:30 SGT: all 12 watched "
                                                    "jobs OK. 7 of 7 daily checks ran this week; 1 send failures.")
-        self.assertIn("Not watched: Member tags (not live yet), SIMBA intake (not live yet).", plan["mail"]["lines"])
+        self.assertIn("Not watched: Member tags (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).",
+                      plan["mail"]["lines"])
         self.assertEqual(plan["mail"]["lines"][-1],
                          "No [XB health] email on a Monday by 09:00 means the checker is down: tell Claude.")
         checked, decided = through_sender(plan)
-        self.assertEqual(decided["mail"]["subject"], "[XB health] OK 11 jobs 2026-11-23")
+        self.assertEqual(decided["mail"]["subject"], "[XB health] OK 12 jobs 2026-11-23")
         # Two missed days: 5 of 7.
         plan = judge_plan(event, judge_reads(runs=[r for r in runs if r["date"] not in ("2026-11-18", "2026-11-21")]),
                           now_ms=monday_ms)
@@ -868,7 +870,7 @@ class JudgeTests(unittest.TestCase):
         self.assertIn("`consignment invoice check`", setup)
 
     def test_xt_code_error_alerts_are_counted_as_a_warn(self):
-        # #355: each XT trip discount codes run with a problem sends exactly one XT-CODES ERROR alert; the rows of
+        # #355: XT trip discount codes emails each problem key at most once a day (one XT-CODES ERROR alert); the rows of
         # the 24 h before the check are counted under the n8n workflows job, as a WARN, never named.
         def row(at, system="XT-CODES", severity="ERROR", outcome="sent"):
             return {"system": system, "key": "lookup_failed", "severity": severity, "outcome": outcome,
@@ -1085,11 +1087,12 @@ class JudgeTests(unittest.TestCase):
         for day in range(17, 24):
             now = datetime(2026, 11, day, 7, 30, tzinfo=SGT)
             obs = healthy_obs()
-            for status in ("stock_status", "arap_status"):
+            for status in ("stock_status", "arap_status", "sales_status"):
                 for key in ("started_at", "finished_at"):
                     obs[status][key] = obs[status][key].replace("2026-11-19", now.strftime("%Y-%m-%d"))
             obs["stock_manifest"]["finished_at"] = obs["stock_status"]["finished_at"]
             obs["arap_manifest"]["finished_at"] = obs["arap_status"]["finished_at"]
+            obs["sales_manifest"]["as_of_local"] = now.strftime("%Y-%m-%d") + "T02:40:02"
             previous = (now - timedelta(days=1)).strftime("%Y-%m-%d")
             obs["tasks"] = [dict(t, last_run=previous + t["last_run"][10:]) if t["name"] != "XB-DailyHealth"
                             else dict(t, last_run=now.strftime("%Y-%m-%d") + "T07:30") for t in obs["tasks"]]
@@ -1099,6 +1102,121 @@ class JudgeTests(unittest.TestCase):
             sends[now.strftime("%a")] = plan["send"]
         self.assertEqual(sends, {"Tue": False, "Wed": False, "Thu": False, "Fri": False, "Sat": False, "Sun": False,
                                  "Mon": True})
+
+
+def sales_event(status_changes=None, manifest_changes=None, status=True, expected=None):
+    obs = healthy_obs()
+    if status:
+        obs["sales_status"].update(status_changes or {})
+    else:
+        obs["sales_status"] = None
+    obs["sales_manifest"].update(manifest_changes or {})
+    return checker_event(obs, **({"expected": expected} if expected else {}))
+
+
+def problem_lines(plan):
+    return [line for line in plan["mail"]["lines"] if line.startswith(("WARN  ", "FAIL  "))]
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class SalesNightTests(unittest.TestCase):
+    """#246 L8-D: the nightly AC2 sales extract through the real checker, Validate and Judge, and the sender."""
+
+    def test_a_good_night_is_silent(self):
+        plan = judge_plan(sales_event())
+        self.assertEqual((plan["send"], plan["row"]["verdict"], plan["row"]["problems"]), (False, "OK", 0))
+
+    def test_a_stale_manifest_is_exactly_one_line_in_one_email(self):
+        cases = (
+            # Last night's run is missing (VM off or task disabled): the figures are from the night before.
+            ({}, {"as_of_local": "2026-11-18T02:40:00"}, "WARN",
+             "WARN  AC2 nightly sales export: the sales figures are 29 h old (read 18 Nov 02:40), since 19 Nov. "
+             "Next: forward this email to Claude."),
+            # Two nights missing.
+            ({}, {"as_of_local": "2026-11-17T02:40:00"}, "FAIL",
+             "FAIL  AC2 nightly sales export: the sales figures are 2 days old (read 17 Nov 02:40), since 19 Nov. "
+             "Next: forward this email to Claude."),
+            # The run failed: nothing was published, so the figures are a day old and the run is named.
+            ({"status": "failed", "failure_class": "build_failed", "delivery_status": "skipped_failed_run"},
+             {"as_of_local": "2026-11-18T02:40:00"}, "WARN",
+             "WARN  AC2 nightly sales export: the sales figures are 29 h old (read 18 Nov 02:40); the last run failed "
+             "(the previous good export is still in place), since 19 Nov. Next: forward this email to Claude."),
+            # No manifest data time at all.
+            ({}, {"as_of_local": None}, "FAIL",
+             "FAIL  AC2 nightly sales export: its manifest is missing or has no data time, so the sales figures "
+             "cannot be dated, since 19 Nov. Next: forward this email to Claude."),
+        )
+        for status_changes, manifest_changes, verdict, line in cases:
+            plan = judge_plan(sales_event(status_changes, manifest_changes))
+            self.assertIs(plan["send"], True)
+            self.assertEqual((plan["row"]["verdict"], plan["row"]["problems"]), (verdict, 1))
+            self.assertEqual(plan["row"]["fail_jobs" if verdict == "FAIL" else "warn_jobs"], "ac2_sales_export")
+            self.assertEqual(problem_lines(plan), [line])
+            self.assertEqual(plan["mail"]["short"], "%s 1 jobs 2026-11-19" % verdict)
+            checked, decided = through_sender(plan)
+            self.assertIs(checked["valid"], True, checked)
+            self.assertEqual(decided["mail"]["subject"], "[XB health] %s 1 jobs 2026-11-19" % verdict)
+        # A missing status file: the existing sentence, one line.
+        plan = judge_plan(sales_event(status=False))
+        self.assertEqual(problem_lines(plan), ["FAIL  AC2 nightly sales export: its status file is missing or "
+                                               "unreadable, since 19 Nov. Next: forward this email to Claude."])
+
+    def test_sales_alert_route_line_once_switched_on(self):
+        on = dict(json.loads((ROOT / "config" / "daily_health.example.json").read_text(encoding="utf-8"))["expected"],
+                  sales_alert_route="on")
+        plan = judge_plan(sales_event({"alert_status": "secret_unavailable"}, expected=on))
+        self.assertEqual(problem_lines(plan), ["WARN  Sales alert route: the alert secret could not be read on the VM, "
+                                               "since 19 Nov. Next: forward this email to Claude."])
+        plan = judge_plan(sales_event(expected=on))
+        self.assertEqual((plan["send"], plan["row"]["watched"]), (False, 13))
+
+    def test_validate_accepts_every_sales_reason_from_the_checker_and_refuses_others(self):
+        on = dict(json.loads((ROOT / "config" / "daily_health.example.json").read_text(encoding="utf-8"))["expected"],
+                  sales_alert_route="on")
+        event = sales_event(expected=on)
+        for job in ("ac2_sales_export", "sales_alert_route"):
+            e = next(x for x in event["jobs"] if x["job"] == job)
+            for reason, level in health.REASONS[job].items():
+                e.update(reasons=[reason], verdict=level, since="2026-11-19")
+                (out,) = validate(event)
+                self.assertIs(out["valid"], True, (job, reason, out))
+            # A stock-only reason on the sales job is refused.
+            e.update(reasons=["run_too_slow"], verdict="FAIL", since="2026-11-19")
+            (out,) = validate(event)
+            self.assertEqual(out, {"valid": False, "reason": "HEALTH_REASONS"})
+            e.update(reasons=[], verdict="OK", since=None)
+        # An event from a checker before this change (13 jobs) is refused, not half-read.
+        old = sales_event()
+        old["jobs"] = [e for e in old["jobs"] if e["job"] not in ("ac2_sales_export", "sales_alert_route")]
+        (out,) = validate(old)
+        self.assertEqual(out, {"valid": False, "reason": "HEALTH_JOBS"})
+
+    def test_sales_alert_watch_waits_for_its_id_then_watches_it(self):
+        # Bound only at health step HS2, after the sales runbook's step E5; until then it is skipped (no not_configured WARN).
+        code = next(n for n in load()["nodes"] if n["name"] == JUDGE)["parameters"]["jsCode"]
+        self.assertIn("{ id: 'REPLACE_WITH_SALES_ALERT_WORKFLOW_ID', label: 'AC2 sales alert', errors: false, "
+                      "bind_later: true },", code)
+        event = sales_event()
+        self.assertEqual(judge_plan(event)["row"]["verdict"], "OK")
+        path = configured_workflow(dict(CONFIGURED, REPLACE_WITH_SALES_ALERT_WORKFLOW_ID="wfSalesAlert01"))
+        self.addCleanup(Path(path).unlink, missing_ok=True)
+        plan = judge_plan(event, judge_reads(workflows=WORKFLOWS_ALL + [{"id": "wfSalesAlert01", "active": False}]),
+                          workflow=path)
+        self.assertEqual(problem_lines(plan), ["FAIL  n8n workflows: inactive: AC2 sales alert, since 19 Nov. "
+                                               "Next: forward this email to Claude."])
+        plan = judge_plan(event, judge_reads(workflows=WORKFLOWS_ALL + [{"id": "wfSalesAlert01", "active": True}]),
+                          workflow=path)
+        self.assertEqual((plan["row"]["verdict"], plan["send"]), ("OK", False))
+
+    def test_dead_man_retry_names_the_sales_jobs(self):
+        row = {"date": "2026-11-20", "kind": "check", "verdict": "FAIL", "watched": 12, "problems": 2,
+               "fail_jobs": "ac2_sales_export", "warn_jobs": "sales_alert_route", "email": "send_failed", "code": ""}
+        (result,) = run_cases([{"workflow": str(WORKFLOW), "node": DEADMAN, "items": [row],
+                                "now_ms": DeadManTests.AT}])
+        self.assertTrue(result["ok"], result)
+        lines = result["out"][0]["json"]["mail"]["lines"]
+        self.assertIn("FAIL  AC2 nightly sales export. Next: forward this email to Claude.", lines)
+        self.assertIn("WARN  Sales alert route. Next: forward this email to Claude.", lines)
 
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
@@ -1346,17 +1464,17 @@ class OwnerNextTests(unittest.TestCase):
 
 
 GOLDEN_TEXT = "\n".join([
-    "XB daily health check, Thu 19 Nov 2026 07:30 SGT: 2 of 11 watched jobs need a look (1 FAIL, 1 WARN).",
+    "XB daily health check, Thu 19 Nov 2026 07:30 SGT: 2 of 12 watched jobs need a look (1 FAIL, 1 WARN).",
     "",
     "FAIL  AC2 hourly stock export: no new run for 8 h (last 18 Nov 23:30), since 19 Nov. Next: forward this email "
     "to Claude.",
     "WARN  Drive mirror: the last weekly run could not reach GitHub (FETCH_FAILED), since 16 Nov. Next: forward this "
     "email to Claude.",
     "",
-    "OK    9 other jobs: Stock alert route, AR/AP export, AR/AP alert route, EnergyGrid daily bills, EnergyGrid "
-    "retention, n8n workflows, Server task list, Health checker, Drive folder.",
+    "OK    10 other jobs: Stock alert route, AR/AP export, AR/AP alert route, AC2 nightly sales export, EnergyGrid "
+    "daily bills, EnergyGrid retention, n8n workflows, Server task list, Health checker, Drive folder.",
     "Paused: none.",
-    "Not watched: Member tags (not live yet), SIMBA intake (not live yet).",
+    "Not watched: Member tags (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).",
     "",
     "Codes and counts only. Record: health_2026-11-19.json on the server PC.",
     "No [XB health] email on a Monday by 09:00 means the checker is down: tell Claude.",
