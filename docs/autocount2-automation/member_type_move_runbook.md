@@ -96,7 +96,7 @@ Exit 3 means the command finished but an operator must look (`alerts`).
 1. Clone the repository to a new folder at the merged SHA. Do not touch the
    #155 sync clone.
 2. Create a private state root with the existing helper:
-   `python directlocal\xb_directlocal.py prepare-state-root --state-root <root>`.
+   `python directlocal\xb_directlocal.py --state-root <root> prepare-state-root`.
    Use a new root per book (test and live), never the sync's root.
 3. Copy the example config for the book into the state root's parent (not
    the repository), set `state_root`, leave every switch off. The login is the
