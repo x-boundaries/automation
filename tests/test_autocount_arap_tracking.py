@@ -243,8 +243,8 @@ class SettingsTests(TrackingTestCase):
                 self.assert_refused(fragment, scope=scope)
 
     def test_all_suppliers_is_the_one_word_accepted_besides_a_list(self):
-        # "all": every creditor in each export, so the 74 creditors of a real book (more than the
-        # list's 50) and suppliers added later are covered.
+        # "all": every creditor in each export, so a real book with more than 50 creditors (the
+        # list's limit) and suppliers added later are covered.
         settings = self.settings(scope={"creditors": "all", "from_doc_date": "2026-12-01"}, reminder_on=True)
         self.assertEqual(settings["ap_scope"]["creditors"], "all")
         self.assertTrue(tracking.all_suppliers(settings["ap_scope"]))

@@ -642,6 +642,12 @@ keyed in AutoCount are not listed." (or, when no supplier has one, "All supplier
 no invoice ... is keyed in AutoCount, so no amount due is known."). The AP due reminder works the
 same with a list or `"all"`: each invoice in the scope once, at most 30 per email.
 
+Move `ap_scope.from_doc_date` only forward. Moving it back (or to `null`) brings older invoices,
+which all read unpaid, into both emails at once: the reminder lists each of them as "was due" (30 a
+day until done), and its `keyed` list carries every one; above 1000 selected open invoices
+(`KEYED_MAX`) the reminder sends nothing and reports `reminder_status: error` until the scope is
+narrowed.
+
 The export, the feed and the tracker CSVs still carry every supplier and invoice: the scope decides
 only what the emails mention (owner, 17 Nov 2026: start dates are not export filters).
 
