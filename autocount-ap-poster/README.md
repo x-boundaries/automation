@@ -1,0 +1,195 @@
+# AutoCount AP poster (consignment invoices)
+
+Status: **built, off.** Not installed anywhere. Proven offline with fake data; the end-to-end proof on the test book `AED_TESTINGAPI` is the next step. Nothing posts into the live book until the switch-on holds at the end of this page are cleared, each with its own owner OK.
+
+## What it does
+
+When accounts approve a consignment supplier invoice (Brimag first, Hermes later), this poster creates the AutoCount **Purchase Invoice** for it by **transferring the sold lines from the supplier's open Purchase Consignment** (PC to PI). That is how accounts key it by hand today: stock leaves consignment and the amount owed is raised.
+
+```
+consignment check (n8n) -- MATCH --> approval Sheet row (WAITING)
+approver ticks Approve  --> n8n writes approved/<row_id>.json
+this poster (AutoCount server, every 15 min) --> PI in AutoCount --> results/<row_id>.json
+n8n reads results/      --> Sheet status POSTED / HELD / CANCELLED / DRY_RUN
+approver ticks Undo     --> n8n writes undo/<row_id>.json --> poster cancels the PI
+```
+
+- Who starts it: a Windows scheduled task on the AutoCount server (installed later, at switch-on; not part of this build).
+- Inputs: the queue folder (a private Drive folder the server syncs) and read-only SQL reads of the AutoCount book.
+- Main actions: checks every guard, then (only when switched on) creates one PI per approved invoice, reads it back by SQL, and cancels a PI when an undo is ticked.
+- Outputs: one result file per row, and `audit.jsonl` in the private state folder on the server.
+- Who acts on problems: accounts see HELD rows with a reason in the Sheet; errors in the run itself need the automation owner (see Failure and recovery).
+
+Expense bills (utilities, telco, Town Council, courier) are **out of scope**: AutoCount is not used for them today.
+
+## Safety
+
+- **Dry run is the default.** In dry run the poster never opens an AutoCount session: it runs read-only SELECTs only and writes a `DRY_RUN` result saying whether a real run would post or hold, and why.
+- **Kill switch:** a file named `STOP` in the state folder stops every run before anything is read.
+- **Book:** only `AED_TESTINGAPI`, or the live book `AED_XBOUNDARIES` when `live_ok` is true. Any other name is refused, in the settings reader and again in the bridge.
+- **Per-supplier switch** `enabled` (default false) and **`from_date`** (default 2027-01-01): an invoice dated before it is held, enforced only once the supplier is switched on (dry run reports it).
+- **Its own AutoCount user** (`AUTOPOST`, limited rights). The poster refuses `sa` and refuses a user who is in the `ADMINS` group. The password lives in Windows Credential Manager on the server, never in a file.
+- **Writes only on the qualified build:** the sha256 of `AutoCount.dll`, `AutoCount.Invoicing.dll` and `AutoCount.Purchase.dll` must match the pins in the settings, so an AutoCount update stops posting until it is proven again.
+- **Read-back by SQL is the truth.** Every PI carries a marker `AUTO-<12 hex>` in `RefNo2`. After a post, the poster looks for that marker by SELECT: found means posted, not found means not posted, whatever the bridge said.
+- **Nothing is deleted.** Undo cancels the PI (AutoCount keeps it, marked cancelled). The poster never edits or deletes an approved or undo file.
+
+### Guards (all must pass, else the row is HELD with the reason)
+
+| Reason code | Rule |
+| --- | --- |
+| `supplier_not_configured` | the file's `supplier` is a key in the settings |
+| `check_result_not_match` | the consignment check said `MATCH` |
+| `lines_do_not_add_to_subtotal` | qty x unit cost of the lines = subtotal, within S$0.05 |
+| `subtotal_plus_tax_not_total` | subtotal + tax = total, within S$0.01 |
+| `tax_on_non_gst_supplier` | tax is 0 when the supplier's tax code is `NR` |
+| `before_from_date` | invoice date on or after `from_date` (only when switched on) |
+| `invoice_date_in_future` | invoice date not after today |
+| `creditor_not_found`, `creditor_inactive` | the mapped creditor exists and is active |
+| `supplier_invoice_no_used` | no live PI or AP invoice of that creditor has this supplier invoice number (AutoCount also refuses duplicates itself) |
+| `marker_already_used` | no live PI carries this row's marker |
+| `line_item_not_on_pc` | every line's item code is on an open PC of the creditor |
+| `line_unit_cost_not_pc_price` | the PC unit price equals the invoice unit cost, within S$0.01 |
+| `pc_tax_code_mismatch` | the PC line's tax code equals the supplier's `tax_code` (when set) |
+| `pc_qty_not_enough` | enough quantity remains on the PC lines (oldest PC first; remaining = PC qty minus the larger of AutoCount's own counter and the live PI transfers) |
+
+No amount cap: a person approves each invoice, and the PC caps both quantity and price.
+
+## The file contract (what the approval workflow writes and reads)
+
+All files are UTF-8 JSON. `<row_id>` matches `^[a-z0-9][a-z0-9_-]{7,63}$` and equals the file name without `.json`. Amounts and quantities are **strings** (no floats). Example values below are fake.
+
+### `approved/<row_id>.json` (written by n8n when Approve is ticked)
+
+```json
+{
+  "schema": "xb.ap_posting.approved.v1",
+  "row_id": "consign-ex000001",
+  "approved_at": "2027-01-09T09:00:00+08:00",
+  "payload": {
+    "supplier": "brimag",
+    "creditor_name": "Example Supplier Pte Ltd",
+    "invoice_no": "INV-EX-0001",
+    "invoice_date": "2027-01-05",
+    "due_date": "2027-01-12",
+    "currency": "SGD",
+    "check_result": "MATCH",
+    "lines": [
+      {"item_code": "ITEMA01", "description": "Example tent", "qty": "2", "unit_cost": "10.00"}
+    ],
+    "subtotal": "20.00",
+    "tax": "0.00",
+    "total": "20.00",
+    "pdf_sha256": "<64 hex>",
+    "drive_link": "https://example.com/file"
+  },
+  "payload_sha256": "<64 hex>"
+}
+```
+
+- `payload` is the `pending/<row_id>.json` payload, copied unchanged. `item_code` is **our** AutoCount item code (from our sales report), not the supplier's.
+- `payload_sha256` = sha256 of the canonical form of `payload`: keys sorted at every level, no whitespace (`,` and `:` separators), UTF-8, non-ASCII characters written as is (not `\u` escaped). A mismatch holds the row (`approval_payload_sha256_mismatch`).
+- `approved_at` (with a time zone) identifies the approval. Each approval is posted at most once. After an undo, a **new tick** (new `approved_at`) is needed to post the row again. A row the poster held because AutoCount refused it is not retried until a new tick.
+- Keys are closed: an unknown key holds the row (`approval_payload_keys_invalid`). Currency must be `SGD`.
+
+### `undo/<row_id>.json` (written by n8n when Undo is ticked on a POSTED row)
+
+```json
+{"schema": "xb.ap_posting.undo.v1", "row_id": "consign-ex000001", "requested_at": "2027-01-10T09:30:00+08:00"}
+```
+
+Each `requested_at` is acted on once. An undo for a row that is not posted is ignored (audit only). Undo waits while the poster is in dry run.
+
+### `results/<row_id>.json` (written by the poster; n8n copies it into the Sheet)
+
+```json
+{
+  "schema": "xb.ap_posting.result.v1",
+  "row_id": "consign-ex000001",
+  "status": "POSTED",
+  "ac2_doc_no": "PI-EXAMPLE",
+  "reason": null,
+  "book": "AED_TESTINGAPI",
+  "dry_run": false,
+  "payload_sha256": "<64 hex>",
+  "at": "2027-01-10T10:00:05+08:00"
+}
+```
+
+| `status` | Meaning | `reason` |
+| --- | --- | --- |
+| `DRY_RUN` | Nothing written. `would` is `post` or `hold`. | why it would be held, comma-separated |
+| `HELD` | Not posted. Fix the cause, then tick Approve again. | guard codes above, or an AutoCount refusal (`ac2_refused_*`, `ac2_call_failed`, `sdk_surface_*`, `post_unconfirmed`) |
+| `POSTED` | The PI exists; `ac2_doc_no` is its number. | normally null; `readback_mismatch_*` or `posted_after_bridge_error` need a person to check the PI; `undo_*` means an undo was refused and the PI is still live |
+| `CANCELLED` | The PI was cancelled by an undo. | null |
+
+The file is replaced whole (written to a temporary name, then renamed). The poster rewrites it only when something changed, and rewrites a missing one.
+
+## Settings
+
+A private JSON file on the server (template: [settings.example.json](settings.example.json); never committed with real values).
+
+| Key | Meaning |
+| --- | --- |
+| `book` | `AED_TESTINGAPI` or `AED_XBOUNDARIES` |
+| `live_ok` | must be true for the live book, and false for the test book |
+| `dry_run` | default true |
+| `from_date` | default `2027-01-01` |
+| `max_posts_per_run` | default 10 (1-50) |
+| `queue_root` | folder holding `approved/`, `undo/` and `results/` |
+| `state_root` | private local folder: `audit.jsonl`, `poster.lock`, `claims/`, `STOP` |
+| `ac2.assembly_root` | AutoCount 2.2 program folder |
+| `ac2.server` | AutoCount SQL instance as AutoCount names it |
+| `ac2.credential_target` | Windows Credential Manager entry (generic) holding the `AUTOPOST` user and password |
+| `ac2.assembly_pins` | sha256 of the three DLLs; required once any write is possible (from `probe`) |
+| `sql` | read-only connection (Windows login, `ApplicationIntent=ReadOnly`) |
+| `suppliers.<key>` | `enabled`, full `creditor_code`, `tax_code` (Brimag `NR`, to confirm with the accountant), PI `description` |
+
+## Commands
+
+Run with the server's Python from a pinned clone:
+
+```
+python autocount-ap-poster\xb_ap_poster.py <command> --settings <path>
+```
+
+| Command | Does | Writes |
+| --- | --- | --- |
+| `check-config` | validates the settings and prints a masked summary | nothing |
+| `probe` | lists the AutoCount SDK members the bridge needs and the DLL hashes; `supported: true` when every call has a shape the bridge can make | nothing (no login) |
+| `check-schema` | proves every table column the SELECTs use exists in the book | nothing |
+| `counts` | PI and AP invoice row counts (to prove a dry run wrote nothing) | nothing |
+| `run` | one poster run | results, audit; AutoCount only when switched on |
+| `status` | the ledger's view of each row | nothing |
+| `proof-native-duplicate --row-id <id>` | test book only: posts an approval whose only failing guard is the duplicate supplier invoice number, to prove AutoCount refuses it too | test book |
+
+Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attention` in the output and the audit); 3 stopped by `STOP`; 4 another run holds the lock.
+
+## Failure and recovery
+
+- **A run fails** (SQL down, credential missing, AutoCount login refused): exit 2, `run_failed` in the audit, nothing half-done. Fix the cause; the next run carries on.
+- **The server dies mid-post:** the audit holds a `post_intent`. The next run after the intent's deadline (bridge timeout + 60 s) looks for the marker by SQL: found = recorded as posted (and flagged for a check), not found = released and posted again normally.
+- **`audit.jsonl` ends with a partial line** (power cut during a write): the poster stops with `audit_tail_invalid`. Move the file aside, keep it, remove the partial last line in a copy, put the copy back, run again.
+- **An AutoCount update:** the pins no longer match, every write stops with `autocount_build_not_qualified`. Rerun `probe` and the test-book proof, then update the pins.
+- **Stop everything now:** create `STOP` in the state folder. Delete it to resume.
+
+## Bridge
+
+[ac2_ap_poster_bridge.ps1](ac2_ap_poster_bridge.ps1) is the only code that calls the AutoCount SDK, one operation per process (`probe`, `post`, `cancel`). It logs in through the reviewed member-gateway adapter (`scripts/ac2_member_gateway_autocount_adapter.ps1`, unchanged). Calls into the SDK are matched by parameter name (`PartialTransfer` with the PC document key, detail key, quantity and a zero FOC quantity; `CancelDocument` with the document key or number and the user); an overload with any unknown parameter is never called. Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes and the .NET exception type name.
+
+AutoCount's own SDK connects to SQL Server with its built-in admin login whichever AutoCount user logs in (as for the member tools). The poster never uses or changes that login; its own reads use the read-only Windows login.
+
+## Switch-on holds (each needs its own owner step)
+
+1. **Test-book proof passed** on `AED_TESTINGAPI`: PC to PI partial transfer, read-back by SELECT, cancel (and whether the PC quantities come back), AutoCount's duplicate refusal, a dry run that writes nothing.
+2. **AutoCount licence:** whether a separate AutoCount user (or SDK use) needs an extra licence or seat. Question for the AutoCount dealer, not answerable from the server. The poster never reuses an `ADMINS` login.
+3. **Approval workflow** (lane G1-AP1) merged and set up, writing this file contract.
+4. **Accountant confirms** the Brimag PI tax code (`NR`) and the creditor terms.
+5. **Live user:** `AUTOPOST` created in the live book with the same limited rights; credential stored on the server.
+6. **Scheduled task** installed on the server from a pinned clone, and run failures routed to the ops alert email.
+7. Owner phrase **"OK AP posting on Brimag"**: settings `book` live, `live_ok` true, `dry_run` false, Brimag `enabled` true, `from_date` 2027-01-01.
+
+## Tests
+
+- `python -m unittest tests.test_autocount_ap_poster` (any OS): decision matrix, guards, crash recovery, undo, settings, file contract.
+- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes.
+- CI: `.github/workflows/autocount-ap-poster-tests.yml`.
