@@ -860,7 +860,12 @@ def month_read_at(month, previous_manifest, archived_body):
     """(last read time or None, basis) of a kept month. Pure.
 
     The time an earlier run recorded (read_at_local, or that run's as_of_local when it read the
-    month); else the newest change inside the archived file; else unknown (no check).
+    month); else the newest change inside the archived file, rounded up to the next whole second;
+    else unknown (no check).
+
+    The archived file keeps whole seconds but AutoCount's LastModified keeps milliseconds, so the
+    month's own newest document (10:00:00.160) is later than its stored time (10:00:00) and would
+    count as changed every night. Rounding up misses only a change saved in that same second.
     """
     manifest = previous_manifest if isinstance(previous_manifest, dict) else {}
     entry = (manifest.get("months") or {}).get(month) if isinstance(manifest.get("months"), dict) else None
@@ -873,7 +878,7 @@ def month_read_at(month, previous_manifest, archived_body):
                 pass
     latest = latest_change_in_file(archived_body) if archived_body is not None else None
     if latest is not None:
-        return latest, READ_AT_FROM_FILE
+        return latest.replace(microsecond=0) + timedelta(seconds=1), READ_AT_FROM_FILE
     return None, READ_AT_UNKNOWN
 
 

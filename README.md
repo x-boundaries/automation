@@ -110,7 +110,7 @@ What customers owe us and what we owe suppliers, as a latest-only picture in a p
 
 Replaces the finance team's monthly AutoCount margin export by hand. Every night it reads the sales documents from AutoCount 2, works out the marketplace margin before and after platform fees, and delivers the files to two Drive folders. Read-only: nothing writes to AutoCount.
 
-- **Where it runs:** the AC2 server, task `\XB\AC2 Sales Extract`, from its own pinned clone (`automation-sales-9552d2f`). Live since 2 Dec 2026: the first run by hand passed that day, and the first nightly run is 3 Dec.
+- **Where it runs:** the AC2 server, task `\XB\AC2 Sales Extract`, from its own pinned clone (`automation-sales-9f894a9`). Live since 2 Dec 2026: the first run by hand passed that day, and the first nightly run is 3 Dec.
 - **Nightly (02:40 SGT):** re-reads every month that can still change (the current and previous month, and any month whose marketplace figures are not Final yet), from Aug 2026, and rebuilds their files. It publishes only when the whole run passed, so a failed night leaves the last good files in place.
 - **Two Drive folders** in `Automation/Report`:
   - `AC2 Sales Margin - finance (cost)`: cost and margin. The margin feed, the finance team's two monthly workbooks (`Mkp Margin` and `Mkp Expenses`, one pair per month), the manifest and the run status. Owner-restricted: shared only with the people the owner names.

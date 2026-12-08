@@ -1,6 +1,6 @@
 # Sales margin builder runbook
 
-**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The live pinned clone (`automation-sales-9552d2f`) predates the per-item, per-day file (`sales_item_days.json.gz`), so the live job does not deliver that file until the clone is re-pointed (its own owner OK). The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
+**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The live pinned clone (`automation-sales-9f894a9`) also delivers the per-item, per-day file (`sales_item_days.json.gz`). The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
 
 Every example value in this file is fake. This repository is public: never add real figures, codes, order numbers or folder IDs to it.
 
@@ -85,7 +85,7 @@ Till receipts that match no store view land in the rest view (`other`). A till t
 
 ### Brand
 
-One rule (owner, 8 Dec 2026) for every output (feed `brands[]`, store top brands, the per-day file): the item's AutoCount Brand (`item_brand`, the newest non-blank value over all lines) when it is filled; else the item description's prefix before the first underscore, labelled `<PREFIX> (from description)`; else `(no brand)`. The feed's `items[]` (which also carry `brand`) and `brands[]` rows carry `brand_source` (`item_brand`, `description` or `none`) so Data checks can list items whose brand should be filled in AutoCount.
+One rule (owner, 8 Dec 2026) for every output (feed `brands[]`, store top brands, the per-day file): the item's AutoCount Brand (`item_brand`, the newest non-blank value over all lines, upper-cased so `Montbell` and `MONTBELL` stay one brand) when it is filled; else the item description's prefix before the first underscore, labelled `<PREFIX> (from description)`; else `(no brand)`. The feed's `items[]` (which also carry `brand`) and `brands[]` rows carry `brand_source` (`item_brand`, `description` or `none`) so Data checks can list items whose brand should be filled in AutoCount.
 
 ## Allocation
 

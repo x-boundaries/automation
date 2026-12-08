@@ -630,8 +630,9 @@ def brand_label(item_brand, description):
 
     The item's AutoCount Brand (ItemBrand) when it is filled; else the description prefix,
     labelled "(from description)"; else "(no brand)". Source is item_brand, description or none.
+    Upper-cased like the prefix, so Montbell and MONTBELL stay one brand.
     """
-    brand = (item_brand or "").strip()
+    brand = (item_brand or "").strip().upper()
     if brand:
         return brand, "item_brand"
     prefix = brand_of(description)

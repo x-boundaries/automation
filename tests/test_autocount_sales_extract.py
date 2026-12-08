@@ -796,9 +796,35 @@ class ChangedSinceFinalTests(unittest.TestCase):
         self.assertEqual(result["status"], "success", result)
         entry = self.manifest()["months"]["2026-10"]
         self.assertEqual((entry["changed_since_read"]["basis"], entry["changed_since_read"]["since"]),
-                         (ext.READ_AT_FROM_FILE, newest.isoformat()))
+                         (ext.READ_AT_FROM_FILE, (newest + timedelta(seconds=1)).isoformat()))
         self.assertIsNone(entry["read_at_local"], "a fallback time is never recorded as a read time")
         self.assertEqual(result["changed_since_final"], {"2026-10": 68})
+
+    def test_fallback_time_is_rounded_up_so_sub_second_saves_are_not_counted(self):
+        # G2 M1: AutoCount keeps milliseconds (22:43:01.160) but the archived file keeps whole
+        # seconds, so an unchanged month must not be counted against its own truncated time.
+        root = self.tmp / "sub_second"
+        (root / "finance").mkdir(parents=True)
+        settings = settings_for(root, finance_delivery_root=str(root / "finance"))
+        archive = Path(settings["output"]["archive_root"])
+
+        def source(now):
+            fake = FakeSource(now=now)
+            for row in fake.rows:
+                if row["LastModified"] is not None:
+                    row["LastModified"] = row["LastModified"].replace(microsecond=160000)
+            return fake
+
+        self.assertEqual(run(settings, source(self.RUN1))["status"], "success")
+        manifest = json.loads((archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        manifest["months"]["2026-10"] = {"source": "kept", "sha256": manifest["months"]["2026-10"]["sha256"]}
+        (archive / "latest_manifest.json").write_bytes(stock.json_bytes(manifest))
+        for day in (11, 12):
+            result = run(settings, source(datetime(2027, 1, day, 2, 40, tzinfo=SGT)))
+            self.assertEqual((result["status"], result["changed_since_final"]), ("success", {}), (day, result))
+            entry = json.loads((archive / "latest_manifest.json").read_text(encoding="utf-8"))["months"]["2026-10"]
+            self.assertEqual((entry["changed_since_read"]["basis"], entry["changed_since_read"]["documents"]),
+                             (ext.READ_AT_FROM_FILE, 0), day)
 
     def test_month_read_at_rules(self):
         body = ext.render_lines(ext.to_line_rows("2026-10", fixture_rows()[:1], []))
@@ -812,7 +838,8 @@ class ChangedSinceFinalTests(unittest.TestCase):
         newest = fixture_rows()[0]["LastModified"]
         for manifest in (None, {"months": {"2026-10": {"source": "kept"}}}, {"months": {"2026-10": {"read_at_local": "x"}}},
                          {"months": "bad"}):
-            self.assertEqual(ext.month_read_at("2026-10", manifest, body), (newest, ext.READ_AT_FROM_FILE), manifest)
+            self.assertEqual(ext.month_read_at("2026-10", manifest, body),
+                             (newest + timedelta(seconds=1), ext.READ_AT_FROM_FILE), manifest)
         empty = ext.render_lines([])
         self.assertEqual(ext.month_read_at("2026-10", None, empty), (None, ext.READ_AT_UNKNOWN))
         self.assertEqual(ext.changed_summary(None, None, ext.READ_AT_UNKNOWN)["checked"], False)

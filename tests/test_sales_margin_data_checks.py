@@ -103,6 +103,8 @@ class HubDataCompletenessTest(TempDirCase):
 
     def test_one_brand_rule_item_brand_first_then_labelled_description_prefix(self):
         self.assertEqual(model.brand_label("MONTBELL", "MB_123_Tee"), ("MONTBELL", "item_brand"))
+        # G2 L3: one brand whatever case staff keyed it in.
+        self.assertEqual(model.brand_label(" Montbell ", "MB_123_Tee"), ("MONTBELL", "item_brand"))
         self.assertEqual(model.brand_label("  ", "IB_200_Leggings"), ("IB (from description)", "description"))
         self.assertEqual(model.brand_label("", "Commission Fee"), ("(no brand)", "none"))
         header, rows = self.fixture_rows()

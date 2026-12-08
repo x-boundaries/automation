@@ -1,6 +1,6 @@
 # AC2 sales extract runbook (nightly, read-only)
 
-**Status:** live since 2 Dec 2026 on the AutoCount VM: task `\XB\AC2 Sales Extract`, nightly at 02:40 SGT, from the pinned clone `automation-sales-9552d2f`. The first run by hand passed on 2 Dec 2026; the first nightly run is 3 Dec. [Error alerts](#error-alerts) are still off: the shared sender already accepts `AC2-SALES` (7 Dec 2026), and the remaining live steps E2-E6 each need their own owner OK. The daily health check's sales entry (`ac2_sales_export`, 27-hour rule) is built and goes live at its step HS1 ([daily health check](../daily_health_check.md#ac2-nightly-sales-extract)). Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
+**Status:** live since 2 Dec 2026 on the AutoCount VM: task `\XB\AC2 Sales Extract`, nightly at 02:40 SGT, from the pinned clone `automation-sales-9f894a9`. The first run by hand passed on 2 Dec 2026; the first nightly run is 3 Dec. [Error alerts](#error-alerts) are still off: the shared sender already accepts `AC2-SALES` (7 Dec 2026), and the remaining live steps E2-E6 each need their own owner OK. The daily health check's sales entry (`ac2_sales_export`, 27-hour rule) is built and goes live at its step HS1 ([daily health check](../daily_health_check.md#ac2-nightly-sales-extract)). Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
 
 Every example value in this file is fake. This repository is public: never add real figures, customer codes, document numbers, folder paths or IDs to it.
 
@@ -42,7 +42,7 @@ The "last read" time, per kept month (`basis`):
 | `basis` | When | Time used |
 | --- | --- | --- |
 | `recorded` | The month's manifest entry has `read_at_local` (written by every run that reads the month, and carried forward while the month is kept) or the previous manifest read it (`source: "read"`, its `as_of_local`) | That time |
-| `latest_change_in_file` | Older archives with no recorded time | The newest invoice or credit-note `last_modified` in the month's archived file. A document saved later than that is a change; a change that happened before the read but after the newest saved document is missed |
+| `latest_change_in_file` | Older archives with no recorded time | The newest invoice or credit-note `last_modified` in the month's archived file, rounded up to the next whole second (the file keeps whole seconds, AutoCount keeps milliseconds, so without it the newest document would count as changed every night). A document saved later than that is a change. Missed: a change saved in the same second as the newest saved document, and a change that happened before the read but after the newest saved document |
 | `unknown` | Neither | Not checked (`checked: false`) |
 
 Not seen by this check: till receipts (the check reads invoices and credit notes only) and deleted documents (a deleted document leaves no row to count). Both stay in the month as last read.
