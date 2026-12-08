@@ -118,6 +118,15 @@ class Embed(unittest.TestCase):
         self.assertEqual(self.run_script("--check", str(self.page)).returncode, 0)
         self.assertEqual(self.run_script(str(self.page)).stdout.split(":")[0], "unchanged")
 
+    def test_crlf_checkout_of_a_shared_file_embeds_the_git_lf_bytes(self):
+        # A Windows checkout with autocrlf holds CRLF copies; git stores LF. Both record the LF sha.
+        self.write("dashboards/shared/part.js", JS.replace("\n", "\r\n"))
+        r = self.run_script(str(self.page), page_text="<!-- EMBED dashboards/shared/part.js -->\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("// BEGIN dashboards/shared/part.js sha256 " + sha(JS) + "\n" + JS + "// END", self.page_text())
+        self.write("dashboards/shared/part.js", JS)
+        self.assertEqual(self.run_script("--check", str(self.page)).returncode, 0, "same block for the LF checkout")
+
     def test_existing_desk_marker_format_is_understood(self):
         # The Sales Margin Desk page already embeds top_sellers.js with this exact marker style.
         mod = "/* fake top sellers */\n"
@@ -153,7 +162,7 @@ class Embed(unittest.TestCase):
         bad = {
             "dashboards/shared/closer.js": ("var s = '</script>';\n", "closing </script>"),
             "dashboards/shared/closer.css": ("/* </STYLE> */\n", "closing </style>"),
-            "dashboards/shared/crlf.js": ("var a;\r\n", "CR line endings"),
+            "dashboards/shared/stray.js": ("var a;\rvar b;\n", "stray CR"),
             "dashboards/shared/nonl.js": ("var a;", "end with a newline"),
             "dashboards/shared/marker.js": ("// BEGIN x.js sha256 y\n", "embed marker"),
         }
@@ -172,7 +181,7 @@ class Embed(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         out = self.page_text()
         for rel in ("dashboards/shared/xb_dash_top.css", "dashboards/shared/xb_dash_top.js"):
-            text = (ROOT / rel).read_bytes().decode("utf-8")
+            text = (ROOT / rel).read_bytes().decode("utf-8").replace("\r\n", "\n")
             self.assertIn(text, out)
             self.assertIn(rel + " sha256 " + sha(text), out)
         self.assertEqual(self.run_script("--check", str(self.page), root=False).returncode, 0)

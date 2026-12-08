@@ -4,7 +4,8 @@
 The XB dashboards are private claude.ai artifact pages whose source lives in the private mailbox.
 Their shared parts (for example dashboards/shared/xb_dash_top.js and .css, or
 dashboards/sales_margin_desk/top_sellers.js) live here, are tested in CI, and are copied into each
-page byte for byte between BEGIN/END markers that record the file's sha256:
+page between BEGIN/END markers that record the file's sha256 (taken over the file with LF line
+endings, as git stores it, so a CRLF checkout on Windows records the same value):
 
     // BEGIN dashboards/shared/xb_dash_top.js sha256 <64 hex>        (JavaScript)
     ...the file, unchanged...
@@ -99,8 +100,11 @@ def load_part(rel: str, root: Path, cache: dict[str, Part]) -> Part:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise EmbedError(f"{rel}: not UTF-8") from None
+    # A Windows checkout may hold CRLF copies. The file in git is LF, so read it as LF and hash that,
+    # and every computer records the same sha256 for the same commit.
+    text = text.replace("\r\n", "\n")
     if "\r" in text:
-        raise EmbedError(f"{rel}: has CR line endings; the repository copy must use LF")
+        raise EmbedError(f"{rel}: has a stray CR character")
     if not text.endswith("\n"):
         raise EmbedError(f"{rel}: must end with a newline")
     suffix = Path(rel).suffix
@@ -109,7 +113,7 @@ def load_part(rel: str, root: Path, cache: dict[str, Part]) -> Part:
     for style in BLOCK_RES:
         if style.search(text):
             raise EmbedError(f"{rel}: contains an embed marker line")
-    part = Part(rel, text, hashlib.sha256(raw).hexdigest())
+    part = Part(rel, text, hashlib.sha256(text.encode("utf-8")).hexdigest())
     cache[rel] = part
     return part
 
