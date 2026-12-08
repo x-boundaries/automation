@@ -30,7 +30,7 @@ on:
       - "n8n-workflows/README.md"
       - "README.md"
       - ".gitignore"
-  workflow_dispatch:
+  workflow_dispatch: {}
 
 permissions:
   contents: read

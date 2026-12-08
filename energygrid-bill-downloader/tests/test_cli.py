@@ -1293,7 +1293,7 @@ class CliTests(unittest.TestCase):
         export = "n8n-workflows/energygrid_owner_email.workflow.json"
         workflow = self._CI_WORKFLOW.read_text(encoding="utf-8")
         lines = workflow.splitlines()
-        trigger = lines[lines.index("  pull_request:"):lines.index("  workflow_dispatch:")]
+        trigger = lines[lines.index("  pull_request:"):lines.index("  workflow_dispatch: {}")]
         self.assertIn(f'      - "{export}"', trigger)
         step = self._CI_PINNED_STEPS["- name: EnergyGrid n8n exports offline validator"]
         self.assertIn("          $output = @(node n8n-workflows/scripts/validate-n8n-workflows.cjs)", step)
