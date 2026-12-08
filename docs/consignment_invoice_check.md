@@ -149,7 +149,7 @@ When the check moves to the accounts@ mailbox with the other invoice intakes, th
 - **S0:** the accounts@ Gmail credential exists (name and type), and `XB Accounts Notice Email` accepts `INTAKE_TRIAL` (after S0b).
 - **S0b (part of "OK invoice intakes setup"):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode` and its published state. Read back: the only difference is the kind list and its template. Rollback: restore the backup.
 - **S2 / S5:** `Supplier Settings` `trial_copy` = true, `review_label` = `Automation/Needs review`, and each supplier row's `gmail_label` (for example `Automation/Brimag`); the accounts@ Gmail credential on every Gmail node, the label nodes included; `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
-- **S8:** the `XB Daily Health` entry `REPLACE_WITH_CONSIGN_CHECK_WORKFLOW_ID` (label `consignment invoice check`) gets this workflow's id. See [daily_health_check.md](daily_health_check.md).
+- **S8:** the `XB Daily Health` entry `REPLACE_WITH_CONSIGN_CHECK_WORKFLOW_ID` (label `consignment invoice check`) gets this workflow's id. Order: until the daily health step HS1 (from the change that makes the daily health check watch the nightly AC2 sales extract) is done, nothing may update the live `XB Daily Health` from main. So either set this id in place in the live copy's existing `WATCH` list (no re-import), or wait until HS1 is done. See [daily_health_check.md](daily_health_check.md).
 - **Pass:** one `INTAKE_TRIAL` email in the operations inbox per invoice email acted on; the supplier's invoice email is labelled in accounts@, and archived on `MATCH`.
 
 ## When it stops
