@@ -219,7 +219,21 @@ on:
       - "tests/test_sales_margin_item_days.py"
       - "tests/test_sales_margin_desk_top_sellers.py"
       - "dashboards/sales_margin_desk/top_sellers.js"
+      # Hub buying tools (#246 L3): Node runs the module over a fake fixture in the `rest` shard.
+      - "dashboards/sales_margin_desk/buying_tools.js"
+      - "tests/test_sales_margin_desk_buying_tools.py"
+      - "tests/fixtures/buying_tools.fake.fixture"
       - "docs/autocount2-automation/sales_margin_runbook.md"
+      # Shared dashboard top section, Ask Claude panel shell and preload splash (#246 Hub L1), and the
+      # script that inlines shared parts into the private page sources. The `rest` shard runs
+      # tests/test_xb_dash_top.py (Node plus headless Chrome on the runner image, fake data) and
+      # tests/test_dashboard_embed.py (temp folders only). Exact entries, not globs.
+      - "dashboards/shared/xb_dash_top.js"
+      - "dashboards/shared/xb_dash_top.css"
+      - "scripts/dashboard_embed.py"
+      - "tests/fixtures/xb_dash_top_harness.html"
+      - "tests/test_xb_dash_top.py"
+      - "tests/test_dashboard_embed.py"
       # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite (`rest` shard)
       # exercises tests/test_autocount_sales_extract.py (fake SQL source, the real builder, temp
       # folders only; the installer's Windows PowerShell 5.1 -DryRun) and

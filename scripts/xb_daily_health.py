@@ -5,7 +5,9 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 - the server's own Task Scheduler folder ``\\XB\\`` (``Get-ScheduledTask`` / ``Get-ScheduledTaskInfo``
   through Windows PowerShell; nothing is started, stopped or changed);
 - the AC2 VM's status files that already reach this PC through Google Drive for desktop: the hourly
-  stock export and the AR/AP aging export, each a ``last_run_status.json`` + ``latest_manifest.json`` pair;
+  stock export, the AR/AP aging export and the nightly sales extract (its finance folder), each a
+  ``last_run_status.json`` + ``latest_manifest.json`` pair (from the sales manifest only its data time,
+  ``as_of_local``, is read: no figure leaves the file);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
 - its own records of the last 14 days (``health_<date>.json``).
 
@@ -61,6 +63,8 @@ JOBS = (
     "stock_alert_route",
     "arap_export",
     "arap_alert_route",
+    "ac2_sales_export",
+    "sales_alert_route",
     "energygrid_daily_bills",
     "energygrid_retention",
     "drive_mirror",
@@ -102,6 +106,17 @@ REASONS: dict[str, dict[str, str]] = {
     "arap_alert_route": {
         "pause_expired": FAIL, "alert_send_failed": WARN, "alert_secret_unavailable": WARN, "alert_error": WARN,
     },
+    # #246 L8-D: the nightly AC2 sales extract (02:40). Judged on the data time of the sales manifest in the
+    # finance folder (the file the Hub and the finance dashboard read), so a night that never ran, failed or
+    # did not reach Drive shows the next morning. A failed night alerts by itself only once AC2-SALES is on.
+    "ac2_sales_export": {
+        "pause_expired": FAIL, "status_missing": FAIL, "data_missing": FAIL, "data_too_old": FAIL,
+        "data_old": WARN, "run_failed": WARN, "delivery_failed": WARN,
+    },
+    # The sales extract's own alert route (AC2-SALES), judged exactly like the stock alert route.
+    "sales_alert_route": {
+        "pause_expired": FAIL, "alert_send_failed": WARN, "alert_secret_unavailable": WARN, "alert_error": WARN,
+    },
     "energygrid_daily_bills": {
         "pause_expired": FAIL, "task_missing": FAIL, "task_disabled": FAIL, "last_run_too_old": FAIL,
         "task_query_failed": WARN, "task_result_nonzero": WARN, "last_run_old": WARN,
@@ -134,6 +149,10 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     "arap_fail_age": (180, 60, 1440),
     "arap_manifest_fail_age": (180, 60, 1440),
     "vm_down_similar_age": (90, 10, 600),
+    # The sales extract runs once a night: data over 27 h old means last night's run is missing (WARN);
+    # over 51 h, two nights (FAIL).
+    "sales_warn_age": (27 * 60, 60, 7 * 1440),
+    "sales_fail_age": (51 * 60, 60, 7 * 1440),
     "energygrid_bills_warn_age": (26 * 60, 60, 7 * 1440),
     "energygrid_bills_fail_age": (50 * 60, 60, 7 * 1440),
     "energygrid_retention_warn_age": (26 * 60, 60, 7 * 1440),
@@ -143,7 +162,8 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
 }
 WARN_FAIL_PAIRS = (
     ("stock_warn_age", "stock_fail_age"), ("stock_warn_run_seconds", "stock_fail_run_seconds"),
-    ("arap_warn_age", "arap_fail_age"), ("energygrid_bills_warn_age", "energygrid_bills_fail_age"),
+    ("arap_warn_age", "arap_fail_age"), ("sales_warn_age", "sales_fail_age"),
+    ("energygrid_bills_warn_age", "energygrid_bills_fail_age"),
     ("energygrid_retention_warn_age", "energygrid_retention_fail_age"), ("mirror_warn_age", "mirror_fail_age"),
 )
 
@@ -162,6 +182,8 @@ MIRROR_FAIL_EXITS = (1, 2, 3, 5, 6)
 ALERT_REASONS = {"send_failed": "alert_send_failed", "secret_unavailable": "alert_secret_unavailable",
                  "error": "alert_error"}
 DELIVERY_FAILURES = ("verify_failed", "copy_failed")
+# The sales extract also reports a delivery folder that does not exist (Drive for desktop not running).
+SALES_DELIVERY_FAILURES = DELIVERY_FAILURES + ("folder_missing",)
 # The AR/AP export's own steps (#321 accounts notices H): a failure code in last_run_status.json -> the
 # arap_export reason. Every other value (disabled, updated, not_due, sent, skipped_*) or a missing key
 # (older exporter) is fine: a skipped step follows a failure that has its own reason.
@@ -186,8 +208,9 @@ EXIT_MAX = 0xFFFFFFFF
 AGE_MAX = 1000000
 COUNT_MAX = 10000
 
-SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "mirror_log_dir",
-                 "task_path", "tasks", "known_tasks", "expected", "thresholds", "pauses", "send"}
+SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
+                 "mirror_log_dir", "task_path", "tasks", "known_tasks", "expected", "thresholds", "pauses", "send"}
+FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "mirror_log_dir")
 TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker")
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 PAUSE_KEYS = {"job", "until", "reason_code"}
@@ -227,8 +250,7 @@ def parse_settings(raw: Any, now: datetime) -> dict[str, Any]:
     keys = set(raw) - {"_comment"}
     _require(keys == SETTINGS_KEYS, "settings_keys")
     _require(raw["schema"] == SETTINGS_SCHEMA, "settings_schema")
-    settings: dict[str, Any] = {key: _absolute(raw[key], "settings_%s_invalid" % key)
-                                for key in ("record_dir", "drive_root", "stock_folder", "arap_folder", "mirror_log_dir")}
+    settings: dict[str, Any] = {key: _absolute(raw[key], "settings_%s_invalid" % key) for key in FOLDER_KEYS}
 
     task_path = raw["task_path"]
     _require(isinstance(task_path, str) and TASK_PATH_RE.fullmatch(task_path) is not None, "settings_task_path_invalid")
@@ -385,13 +407,15 @@ def read_json_file(path: Path) -> dict[str, Any] | None:
 def observe(settings: Mapping[str, Any], *, task_reader: Callable[[str], list[dict[str, Any]] | None] = read_tasks,
             json_reader: Callable[[Path], dict[str, Any] | None] = read_json_file,
             is_dir: Callable[[str], bool] = os.path.isdir) -> dict[str, Any]:
-    stock, arap = Path(settings["stock_folder"]), Path(settings["arap_folder"])
+    stock, arap, sales = Path(settings["stock_folder"]), Path(settings["arap_folder"]), Path(settings["sales_folder"])
     return {
         "tasks": task_reader(settings["task_path"]),
         "stock_status": json_reader(stock / STATUS_FILE),
         "stock_manifest": json_reader(stock / MANIFEST_FILE),
         "arap_status": json_reader(arap / STATUS_FILE),
         "arap_manifest": json_reader(arap / MANIFEST_FILE),
+        "sales_status": json_reader(sales / STATUS_FILE),
+        "sales_manifest": json_reader(sales / MANIFEST_FILE),
         "mirror_status": json_reader(Path(settings["mirror_log_dir"]) / STATUS_FILE),
         "drive_root_ok": bool(is_dir(settings["drive_root"])),
     }
@@ -511,6 +535,32 @@ def arap_step_reasons(status: Mapping[str, Any], now: datetime) -> list[str]:
     return reasons
 
 
+def judge_sales_export(status: Mapping[str, Any] | None, manifest: Mapping[str, Any] | None, now: datetime,
+                       limits: Mapping[str, int]) -> dict[str, Any]:
+    """The nightly AC2 sales extract (#246 L8-D). The age is the sales manifest's data time
+    (``as_of_local``, the SQL Server clock of the read): the manifest is written only by a good night
+    that reached the finance folder, so its age alone covers a night that never ran (VM off, task
+    disabled), failed or was not delivered. The status file adds why (``run_failed``,
+    ``delivery_failed``)."""
+
+    job = "ac2_sales_export"
+    if status is None:
+        return _judged(job, ["status_missing"])
+    reasons = []
+    age = age_minutes(parse_time((manifest or {}).get("as_of_local")), now)
+    if age is None:
+        reasons.append("data_missing")
+    elif age > limits["sales_fail_age"]:
+        reasons.append("data_too_old")
+    elif age > limits["sales_warn_age"]:
+        reasons.append("data_old")
+    if status.get("status") != "success":
+        reasons.append("run_failed")
+    if status.get("delivery_status") in SALES_DELIVERY_FAILURES:
+        reasons.append("delivery_failed")
+    return _judged(job, reasons, age=age)
+
+
 def judge_alert_route(job: str, status: Mapping[str, Any] | None) -> dict[str, Any]:
     """An export's alert route (``stock_alert_route`` or ``arap_alert_route``), from ``alert_status`` in
     that export's status file. A missing file is the export's FAIL, not this job's."""
@@ -605,6 +655,8 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
         "stock_alert_route": judge_alert_route("stock_alert_route", obs["stock_status"]),
         "arap_export": judge_export("arap_export", obs["arap_status"], obs["arap_manifest"], now, limits, "arap"),
         "arap_alert_route": judge_alert_route("arap_alert_route", obs["arap_status"]),
+        "ac2_sales_export": judge_sales_export(obs["sales_status"], obs["sales_manifest"], now, limits),
+        "sales_alert_route": judge_alert_route("sales_alert_route", obs["sales_status"]),
         "energygrid_daily_bills": judge_task("energygrid_daily_bills", names["energygrid_daily_bills"], tasks, now,
                                              limits["energygrid_bills_warn_age"], limits["energygrid_bills_fail_age"]),
         "energygrid_retention": judge_task("energygrid_retention", names["energygrid_retention"], tasks, now,
