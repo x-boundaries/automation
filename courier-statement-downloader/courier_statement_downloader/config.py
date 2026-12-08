@@ -16,8 +16,8 @@ from urllib.parse import urlsplit
 
 from .errors import CourierError
 from .files import validate_label
-from .guard import (LOOPBACK_HOSTS, OPERATION_KEY, PathTemplate, ReadOnlyGuard, TemplateError, WriteRule,
-                    has_forbidden_token, parse_host_pattern)
+from .guard import (LOOPBACK_HOSTS, OPERATION_KEY, PathTemplate, ReadOnlyGuard, ReadRule, TemplateError,
+                    WriteRule, has_forbidden_token, parse_host_pattern, parse_region_host)
 
 SCHEMA = "courier-statement-config/v1"
 WRITE_PURPOSES = frozenset({"login", "statement_export"})
@@ -49,6 +49,7 @@ class Config:
     quiet_writes: tuple[WriteRule, ...]
     download_hosts: tuple[str, ...]
     download_paths: tuple[PathTemplate, ...]
+    read_operations: tuple[ReadRule, ...]
     selectors: dict[str, str]
     label: str
     state_dir: Path
@@ -79,6 +80,7 @@ class Config:
             download_paths=self.download_paths,
             quiet_writes=self.quiet_writes,
             capture_login=capture_login,
+            read_operations=self.read_operations,
         )
 
 
@@ -157,6 +159,29 @@ class _Reader:
                                    self.template(entry["path"], where, digits=quiet), tuple(operations)))
         return tuple(rules)
 
+    def read_operations(self, value: Any, where: str) -> tuple[ReadRule, ...]:
+        """GETs to a host outside read_hosts, each pinned to name=value operation keys."""
+
+        if not isinstance(value, list) or len(value) > 10:
+            raise self.fail(where + " must be a short list")
+        rules = []
+        for item in value:
+            entry = self.obj(item, {"host", "path", "operations"}, {"host", "path", "operations"}, where)
+            host = self.text(entry["host"], where, 253).lower()
+            try:
+                parse_region_host(host)
+            except ValueError:
+                raise self.fail(where + " host must be a bare host name, or start with {region}") from None
+            operations = entry["operations"]
+            if not isinstance(operations, list) or not 1 <= len(operations) <= 10 or not all(
+                    isinstance(o, str) and OPERATION_KEY.match(o) and "=" in o and PLACEHOLDER not in o
+                    for o in operations):
+                raise self.fail(where + " operations must be 1-10 name=value query keys")
+            if has_forbidden_token(*operations):
+                raise self.fail(where + " names an action the guard always refuses")
+            rules.append(ReadRule(host, self.template(entry["path"], where), tuple(operations)))
+        return tuple(rules)
+
     def number(self, value: Any, where: str, low: int, high: int) -> int:
         if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
             raise self.fail(where + " is out of range")
@@ -210,8 +235,8 @@ def parse_config(data: Any) -> Config:
         if has_forbidden_token(text):
             raise r.fail("a page path names an action the guard always refuses")
 
-    guard = r.obj(top["guard"], {"read_hosts", "writes", "quiet_writes", "download_hosts", "download_paths"},
-                  {"writes", "download_paths"}, "guard")
+    guard = r.obj(top["guard"], {"read_hosts", "read_operations", "writes", "quiet_writes", "download_hosts",
+                                 "download_paths"}, {"writes", "download_paths"}, "guard")
     # The login entry may be missing only for a shape-capture run, which looks for
     # it; list and download refuse to start without it (see StatementRun).
     writes = r.writes(guard["writes"], "guard.writes")
@@ -243,6 +268,7 @@ def parse_config(data: Any) -> Config:
         quiet_writes=r.writes(guard.get("quiet_writes", []), "guard.quiet_writes", QUIET_PURPOSES, quiet=True),
         download_hosts=r.hosts(guard.get("download_hosts", []), "guard.download_hosts"),
         download_paths=r.templates(guard["download_paths"], "guard.download_paths"),
+        read_operations=r.read_operations(guard.get("read_operations", []), "guard.read_operations"),
         selectors=selectors,
         label=label,
         state_dir=r.folder(paths["state_dir"], "paths.state_dir"),
