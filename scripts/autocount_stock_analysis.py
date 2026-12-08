@@ -8,7 +8,9 @@ Files (all units only, latest-only, gzip with a fixed header time, one verified 
 
 * analysis_sales_daily.json.gz   item x location x day x channel: sold (net of returns), returned
 * analysis_stock_state.json.gz   item x pool: first stock day, zero-or-negative intervals, qty now,
-                                 opening at go-live, received per month
+                                 opening at go-live, received per month; with analysis.adjustments
+                                 on (#246 L8-A) also the intervals without manual adjustments and
+                                 the adjustment days and units
 * analysis_placement.json.gz     item x placement pair x zero location: zero days 30/90, open now
 * analysis_highlights.json.gz    rule-based lines, each with its rule id and inputs
 * analysis_purchasing.json.gz    (#292 S4, analysis.purchasing.enabled, default off) PO lines,
@@ -20,7 +22,9 @@ Privacy contract: no cost, price or amount column, no document number, no debtor
 code, no debtor name, no personal data. The purchasing file carries the vendor (creditor) NAME
 only (owner decision Q1, 8 Nov 2026); creditor codes and PO/GR document numbers are only used
 inside SQL Server joins and never come back. The debtor code is only compared inside SQL Server (a CASE over
-parameter markers that returns a channel id), so it never reaches Python, a file or a log.
+parameter markers that returns a channel id), so it never reaches Python, a file or a log. The
+stock adjustment description is likewise only compared inside SQL Server (LIKE ?), and only the
+kind id comes back.
 Channel, pool, placement and size rules all come from settings (analysis.*).
 """
 
@@ -131,6 +135,19 @@ DEFAULT_ANALYSIS = {
     # #292 S4: purchasing and vendors (analysis_purchasing.json.gz). Off by default; it needs
     # analysis.enabled too. A PO line is stale when it still has open units after stale_days.
     "purchasing": {"enabled": False, "stale_days": 60},
+    # #246 L8-A: stock-state closes without manual adjustments (zero_intervals_ex_adjust,
+    # adjust_days, adjust_units). Off by default; it needs analysis.enabled too. Every stock
+    # adjustment row (DocType SA, header ADJ) dated after golive_day is read and given a kind:
+    # stock_take (linked by StockTake.ToAdjDocKey, else a Description starting with one of
+    # stock_take_prefixes), staff_purchase (Description containing one of staff_purchase_markers)
+    # or correction (anything else). remove_kinds are taken out of the ex_adjust closes; the
+    # other kinds stay, like a sale. Everything up to golive_day (the opening) always stays.
+    "adjustments": {
+        "enabled": False,
+        "remove_kinds": ["stock_take", "correction"],
+        "stock_take_prefixes": ["POSTED FROM STOCK TAKE"],
+        "staff_purchase_markers": ["STAFF PURCHASE"],
+    },
     "attributes": {
         # Raw size (upper case, spaces collapsed) -> canonical size. Extend at VM proof.
         "size_map": {
@@ -163,7 +180,16 @@ DEFAULT_ANALYSIS = {
         "size_class_by_category": {},
     },
 }
-NESTED_CLOSED = ("doc_types", "placement", "highlights", "purchasing", "attributes")
+NESTED_CLOSED = ("doc_types", "placement", "highlights", "purchasing", "adjustments", "attributes")
+
+# #246 L8-A. The stock adjustment DocType and its header table are fixed here (VM data check,
+# 8 Dec 2026: stock takes post as SA through an ADJ document; there is no stock-take DocType).
+ADJUST_DOC_TYPE = "SA"
+ADJUST_KINDS = ("stock_take", "staff_purchase", "correction")
+# Movement key "UOM" of the removed adjustment entries added to the ex_adjust ledger copy. The
+# stock-state walk sums every UOM of an item, so this never meets a real key's meaning.
+ADJUST_UOM = None
+LIKE_ESCAPE = "!"
 
 
 class AnalysisSettingsError(ValueError):
@@ -208,15 +234,25 @@ def as_day(value):
     raise ValueError("a row had no usable date")
 
 
+OPTIONAL_BLOCKS = ("purchasing", "adjustments")
+
+
+def inert_blocks_removed(cfg):
+    """cfg without the optional blocks (purchasing, adjustments) that are switched off. Used for the
+    analysis digest and the hourly settings hash, so pulling new code never changes either."""
+    if not isinstance(cfg, dict):
+        return cfg
+    inert = [k for k in OPTIONAL_BLOCKS if isinstance(cfg.get(k), dict) and not cfg[k].get("enabled")]
+    return {k: v for k, v in cfg.items() if k not in inert} if inert else cfg
+
+
 def settings_digest(cfg):
     """sha256 of the analysis settings. The digest is published; the values never are.
 
-    While analysis.purchasing is off its block is left out, so the digest of settings that do not
-    use purchasing is the same as before the block existed (#292 S4: off changes nothing).
+    While analysis.purchasing (or analysis.adjustments) is off its block is left out, so the digest
+    of settings that do not use it is the same as before the block existed (off changes nothing).
     """
-    purchasing = cfg.get("purchasing") if isinstance(cfg, dict) else None
-    if isinstance(purchasing, dict) and not purchasing.get("enabled"):
-        cfg = {k: v for k, v in cfg.items() if k != "purchasing"}
+    cfg = inert_blocks_removed(cfg)
     raw = json.dumps(cfg, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -374,6 +410,17 @@ def validate_analysis(raw):
         raise AnalysisSettingsError("analysis.purchasing.enabled must be true or false")
     _int(purchasing["stale_days"], "analysis.purchasing.stale_days", 1, 365)
 
+    adjust = cfg["adjustments"]
+    if not isinstance(adjust["enabled"], bool):
+        raise AnalysisSettingsError("analysis.adjustments.enabled must be true or false")
+    kinds = adjust["remove_kinds"]
+    if not isinstance(kinds, list) or not all(k in ADJUST_KINDS for k in kinds) or len(set(kinds)) != len(kinds):
+        raise AnalysisSettingsError("analysis.adjustments.remove_kinds must list adjustment kinds once each")
+    for key in ("stock_take_prefixes", "staff_purchase_markers"):
+        _codes(adjust[key], "analysis.adjustments.%s" % key, allow_empty=True)
+        if len({v.strip().upper() for v in adjust[key]}) != len(adjust[key]):
+            raise AnalysisSettingsError("analysis.adjustments.%s has duplicates" % key)
+
     attrs = cfg["attributes"]
     size_map = attrs["size_map"]
     if not isinstance(size_map, dict) or not all(
@@ -490,6 +537,142 @@ def window_from(first_ledger_day, last_day, cfg):
     if first_ledger_day is None:
         return last_day
     return max(first_ledger_day, cap)
+
+
+# ---------------------------------------------------------------------------------------------
+# #246 L8-A: stock adjustments by kind (analysis.adjustments.enabled, default off)
+# ---------------------------------------------------------------------------------------------
+#
+# AutoCount facts this rests on (VM data check, 8 Dec 2026): every stock take posts to the ledger
+# as DocType SA through an ADJ document, linked by StockTake.ToAdjDocKey = ADJ.DocKey; a few
+# stock-take postings have no link but say "POSTED FROM STOCK TAKE ..." in ADJ.Description. The
+# other ADJ documents are staff purchases, corrections, the opening import and a few others. ADJ
+# has no reason-code column. The opening sits on golive_day and is never read here.
+
+
+def adjustments_enabled(cfg):
+    return bool(cfg["enabled"] and cfg["adjustments"]["enabled"])
+
+
+def adjustments_query(cfg):
+    """The adjustment read: SA ledger rows after golive_day, summed per item, location, day and kind.
+
+    The kind is decided inside SQL Server; ADJ.Description is only compared (LIKE ?) and never
+    comes back. The patterns are parameters, never text in the query. No cost column, no DocNo.
+    """
+    a = cfg["adjustments"]
+    whens = ["WHEN EXISTS (SELECT 1 FROM dbo.StockTake AS t WHERE t.ToAdjDocKey = d.DocKey) THEN N'stock_take'"]
+    like = "WHEN UPPER(h.Description) LIKE ? ESCAPE N'%s' THEN N'%%s'" % LIKE_ESCAPE
+    whens += [like % "stock_take" for _ in a["stock_take_prefixes"]]
+    whens += [like % "staff_purchase" for _ in a["staff_purchase_markers"]]
+    return (
+        "SELECT s.ItemCode, s.Location, s.DocDay, s.AdjustKind,\n"
+        "    SUM(s.Qty) AS Qty,\n"
+        "    SUM(CASE WHEN s.Qty > 0 THEN s.Qty ELSE 0 END) AS QtyIn,\n"
+        "    SUM(CASE WHEN s.Qty < 0 THEN 0 - s.Qty ELSE 0 END) AS QtyOut,\n"
+        "    COUNT_BIG(*) AS LedgerRows\n"
+        "FROM (\n"
+        "    SELECT d.ItemCode, d.Location, CAST(d.DocDate AS date) AS DocDay, d.Qty,\n"
+        "        CASE %s ELSE N'correction' END AS AdjustKind\n"
+        "    FROM dbo.StockDTL AS d\n"
+        "    LEFT JOIN dbo.ADJ AS h ON h.DocKey = d.DocKey\n"
+        "    WHERE d.DocType = N'%s' AND d.DocDate >= ? AND d.DocDate < ?\n"
+        ") AS s\n"
+        "GROUP BY s.ItemCode, s.Location, s.DocDay, s.AdjustKind" % (" ".join(whens), ADJUST_DOC_TYPE)
+    )
+
+
+def _like_literal(text):
+    """Upper-case text with the LIKE wildcards escaped (escape character LIKE_ESCAPE)."""
+    return re.sub(r"([%s%%_\[])" % re.escape(LIKE_ESCAPE), LIKE_ESCAPE + r"\1", text.strip().upper())
+
+
+def adjustments_params(cfg, last_day):
+    """Parameters in marker order: stock-take prefixes, staff-purchase markers, the day after
+    golive_day, the next local midnight."""
+    a = cfg["adjustments"]
+    params = [_like_literal(p) + "%" for p in a["stock_take_prefixes"]]
+    params += ["%" + _like_literal(m) + "%" for m in a["staff_purchase_markers"]]
+    params += [date.fromisoformat(cfg["golive_day"]) + timedelta(days=1), last_day + timedelta(days=1)]
+    return params
+
+
+def build_adjustments(rows, cfg, is_non_stock, is_excluded_item, last_day):
+    """Aggregate the adjustment read. Pure.
+
+    Returns (removed, moved, counts):
+      removed  {day: {(item, ADJUST_UOM, location): -qty}} for the remove_kinds rows: added to a
+               copy of the ledger, it takes them out of the ex_adjust closes;
+      moved    {(item, location, day): units} gross units (in + out) of the remove_kinds rows;
+      counts   per kind: ledger rows, units in, units out, removed or kept; rows left out.
+    A kind outside ADJUST_KINDS is a contract break and fails the build.
+    """
+    golive = date.fromisoformat(cfg["golive_day"])
+    remove = set(cfg["adjustments"]["remove_kinds"])
+    removed, moved = {}, {}
+    per_kind = {k: {"ledger_rows": 0, "units_in": Decimal(0), "units_out": Decimal(0)} for k in ADJUST_KINDS}
+    counts = {"non_stock_rows_excluded": 0, "excluded_item_rows": 0, "out_of_window_groups": 0}
+    for r in rows:
+        kind = clean(r.get("AdjustKind"))
+        if kind not in ADJUST_KINDS:
+            raise ValueError("an adjustment row had an unknown kind")
+        n_rows = int(r.get("LedgerRows") or 0)
+        item = clean(r.get("ItemCode"))
+        if is_non_stock(item):
+            counts["non_stock_rows_excluded"] += n_rows
+            continue
+        if is_excluded_item(item):
+            counts["excluded_item_rows"] += n_rows
+            continue
+        day = as_day(r.get("DocDay"))
+        if day <= golive or day > last_day:
+            counts["out_of_window_groups"] += 1
+            continue
+        qty, qty_in, qty_out = to_dec(r.get("Qty")), to_dec(r.get("QtyIn")), to_dec(r.get("QtyOut"))
+        k = per_kind[kind]
+        k["ledger_rows"] += n_rows
+        k["units_in"] += qty_in
+        k["units_out"] += qty_out
+        if kind not in remove:
+            continue
+        location = clean(r.get("Location"))
+        key = (item, ADJUST_UOM, location)
+        day_moves = removed.setdefault(day, {})
+        day_moves[key] = day_moves.get(key, Decimal(0)) - qty
+        mkey = (item, location, day)
+        moved[mkey] = moved.get(mkey, Decimal(0)) + qty_in + qty_out
+    counts.update({
+        "from_day": (golive + timedelta(days=1)).isoformat(),
+        "remove_kinds": [k for k in ADJUST_KINDS if k in remove],
+        "kinds": {k: {"ledger_rows": v["ledger_rows"], "units_in": num(v["units_in"]),
+                      "units_out": num(v["units_out"]), "removed": k in remove}
+                  for k, v in per_kind.items()},
+    })
+    return removed, moved, counts
+
+
+def merged_moves(movements, extra):
+    """A copy of movements with the extra entries added. Pure."""
+    out = {day: dict(moves) for day, moves in movements.items()}
+    for day, moves in extra.items():
+        day_moves = out.setdefault(day, {})
+        for key, qty in moves.items():
+            day_moves[key] = day_moves.get(key, Decimal(0)) + qty
+    return out
+
+
+def adjust_by_pool(moved, pools):
+    """{(item, pool): (days, units)} from {(item, location, day): gross units}."""
+    acc = {}
+    for (item, loc, day), units in moved.items():
+        if units == 0:
+            continue
+        for pool, locs in pools.items():
+            if loc in locs:
+                days, total = acc.setdefault((item, pool), (set(), [Decimal(0)]))
+                days.add(day)
+                total[0] += units
+    return {key: (len(days), total[0]) for key, (days, total) in acc.items()}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -809,7 +992,7 @@ def sales_payload(sales, reconcile, counts, header, day0, group_by_item=None):
 # ---------------------------------------------------------------------------------------------
 
 
-def walk_groups(movements, last_day, groups, snapshot_day=None):
+def walk_groups(movements, last_day, groups, snapshot_day=None, first_days=None):
     """Run the ledger day by day for location groups. Pure.
 
     movements {day: {(item, uom, location): qty}} (the exporter's ledger); groups {gid: [locs]}.
@@ -821,26 +1004,46 @@ def walk_groups(movements, last_day, groups, snapshot_day=None):
       qty_now          close of last_day;
       at_snapshot      close of snapshot_day (or None when no snapshot_day).
     Days after last_day (future-dated rows) are never read.
+
+    first_days {(item, gid): day} (#246 L8-A, the ex_adjust walk) fixes each key's first stock day
+    instead of finding it: intervals count from that day, so a pool that held stock only through a
+    removed adjustment still shows its zero days. Keys without a first day get no intervals.
     """
     of_loc = {}
     for gid, locs in groups.items():
         for loc in locs:
             of_loc.setdefault(loc, []).append(gid)
+    starts = {}
+    for key, first in (first_days or {}).items():
+        if first is not None:
+            starts.setdefault(first, []).append(key)
     totals = {}
     state = {}
     snapshot = None
-    for day in sorted(d for d in movements if d <= last_day):
+    for day in sorted(d for d in set(movements) | set(starts) if d <= last_day):
         if snapshot_day is not None and snapshot is None and day > snapshot_day:
             snapshot = dict(totals)
-        touched = set()
-        for (item, _uom, loc), qty in movements[day].items():
+        touched = set(starts.get(day, ()))
+        for (item, _uom, loc), qty in movements.get(day, {}).items():
             for gid in of_loc.get(loc, ()):
                 key = (item, gid)
                 totals[key] = totals.get(key, Decimal(0)) + qty
                 touched.add(key)
         for key in touched:
-            total = totals[key]
+            total = totals.get(key, Decimal(0))
             st = state.setdefault(key, {"first_stock_day": None, "intervals": [], "zero_since": None})
+            if first_days is not None:
+                first = first_days.get(key)
+                if first is None or day < first:
+                    continue
+                st["first_stock_day"] = first
+                if total > 0:
+                    if st["zero_since"] is not None:
+                        st["intervals"].append([st["zero_since"], day - timedelta(days=1)])
+                        st["zero_since"] = None
+                elif st["zero_since"] is None:
+                    st["zero_since"] = day
+                continue
             if total > 0:
                 if st["first_stock_day"] is None:
                     st["first_stock_day"] = day
@@ -861,9 +1064,13 @@ def walk_groups(movements, last_day, groups, snapshot_day=None):
     return state
 
 
-def stock_state_payload(state, received_by_pool, pools, header, day0, last_day, group_by_item=None):
+def stock_state_payload(state, received_by_pool, pools, header, day0, last_day, group_by_item=None, ex=None):
     """The stock-state file: one row per item and pool that ever held stock or received any. Each
-    row carries its item's group (an index into "groups")."""
+    row carries its item's group (an index into "groups").
+
+    ex (#246 L8-A, analysis.adjustments on) = {"state": the ex_adjust walk, "adjust": adjust_by_pool}
+    appends zero_intervals_ex_adjust, adjust_days and adjust_units to every row (schema_minor 2).
+    Without it the file is exactly what it was before L8-A."""
     group_by_item = group_by_item or {}
     pool_ids = sorted(pools)
     keys = sorted(set(k for k, st in state.items() if st["first_stock_day"] is not None) | set(received_by_pool))
@@ -888,6 +1095,15 @@ def stock_state_payload(state, received_by_pool, pools, header, day0, last_day, 
                 group_pos[group_by_item.get(item, "")],
             ]
         )
+        if ex is not None:
+            ex_st = ex["state"].get((item, pool))
+            ex_iv = ex_st["intervals"] if ex_st else []
+            days, units = ex["adjust"].get((item, pool), (0, Decimal(0)))
+            rows[-1].extend([[[(a - day0).days, (b - day0).days] for a, b in ex_iv], days, num(units)])
+    fields = ["item", "pool", "first_stock_day", "zero_intervals", "qty_now", "opening_at_golive", "received", "group"]
+    # A closed interval ends the day before stock came back, so only an open one ends on last_day.
+    counts = {"rows": len(rows), "items": len(items), "zero_now": sum(
+        1 for k in keys if state.get(k) and state[k]["intervals"] and state[k]["intervals"][-1][1] == last_day)}
     payload = dict(header)
     payload.update(
         {
@@ -898,13 +1114,22 @@ def stock_state_payload(state, received_by_pool, pools, header, day0, last_day, 
             "pools": [{"id": p, "locations": list(pools[p])} for p in pool_ids],
             "items": items,
             "groups": groups,
-            "fields": ["item", "pool", "first_stock_day", "zero_intervals", "qty_now", "opening_at_golive", "received", "group"],
+            "fields": fields,
             "rows": rows,
-            # A closed interval ends the day before stock came back, so only an open one ends on last_day.
-            "counts": {"rows": len(rows), "items": len(items), "zero_now": sum(
-                1 for k in keys if state.get(k) and state[k]["intervals"] and state[k]["intervals"][-1][1] == last_day)},
+            "counts": counts,
         }
     )
+    if ex is not None:
+        width = len(fields)
+        payload["schema_minor"] = 2
+        payload["fields"] = fields + ["zero_intervals_ex_adjust", "adjust_days", "adjust_units"]
+        payload["adjust_rule"] = (
+            "zero_intervals_ex_adjust: the same days counted from the same first_stock_day, with the pool "
+            "closes recomputed without the stock adjustments of the removed kinds (%s) dated after golive_day; "
+            "the opening (golive_day and before) always stays. adjust_days: days with such an adjustment in the "
+            "pool; adjust_units: their units in plus units out" % ", ".join(ex["remove_kinds"]))
+        counts["zero_now_ex_adjust"] = sum(1 for r in rows if r[width] and r[width][-1][1] == (last_day - day0).days)
+        counts["rows_with_adjust"] = sum(1 for r in rows if r[width + 1])
     return payload
 
 
@@ -1374,12 +1599,17 @@ def attribute_counts(attrs_by_item, raw_genders):
     }
 
 
-def build_analysis(cfg, rows, movements, items, is_non_stock, first_ledger_day, last_day, header):
+def build_analysis(cfg, rows, movements, items, is_non_stock, first_ledger_day, last_day, header,
+                   adjust_rows=None):
     """Every analysis payload from the analysis read and the ledger already in memory. Pure.
 
     Returns ({file name: payload}, manifest_parts). header carries job, run_id, as_of_local,
-    timezone and built_from_close_day for every file.
+    timezone and built_from_close_day for every file. adjust_rows (the adjustment read) is
+    required while analysis.adjustments is on and ignored while it is off.
     """
+    adjust_on = adjustments_enabled(cfg)
+    if adjust_on and adjust_rows is None:
+        raise ValueError("analysis.adjustments is on but the adjustment read is missing")
     day0 = window_from(first_ledger_day, last_day, cfg)
     excluded = excluded_codes(cfg)
 
@@ -1400,9 +1630,15 @@ def build_analysis(cfg, rows, movements, items, is_non_stock, first_ledger_day, 
     lines, hl_counts = build_highlights(cfg, attrs_by_item, items, state, rec_pool, sales, placement_rows, last_day)
     group_by_item = {code: group_of(row) for code, row in items.items()}
     common = dict(header, quantity_rule=QUANTITY_RULE)
+    ex = adjust_counts = None
+    if adjust_on:
+        removed, moved, adjust_counts = build_adjustments(adjust_rows, cfg, is_non_stock, is_excluded_item, last_day)
+        first_days = {key: st["first_stock_day"] for key, st in state.items()}
+        ex_state = walk_groups(merged_moves(kept_moves, removed), last_day, pools, first_days=first_days)
+        ex = {"state": ex_state, "adjust": adjust_by_pool(moved, pools), "remove_kinds": adjust_counts["remove_kinds"]}
     payloads = {
         SALES_NAME: sales_payload(sales, reconcile, sales_counts, common, day0, group_by_item),
-        STATE_NAME: stock_state_payload(state, rec_pool, pools, common, day0, last_day, group_by_item),
+        STATE_NAME: stock_state_payload(state, rec_pool, pools, common, day0, last_day, group_by_item, ex),
         PLACEMENT_NAME: placement_payload(placement_rows, cfg, common, placement_from, group_by_item),
         HIGHLIGHTS_NAME: highlights_payload(lines, hl_counts, cfg, common),
     }
@@ -1434,6 +1670,8 @@ def build_analysis(cfg, rows, movements, items, is_non_stock, first_ledger_day, 
         "groups": group_totals(attrs_by_item, items, sales, state, pools, cfg),
         "settings_digest": settings_digest(cfg),
     }
+    if adjust_on:
+        parts["adjustments"] = adjust_counts
     return payloads, parts
 
 

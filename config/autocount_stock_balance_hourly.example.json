@@ -90,7 +90,7 @@
     },
     "channel_by_location": {
       "LOC-A": {"OS": "outlet"},
-      "LOC-E": {"IV": "marketplace", "CN": "marketplace"}
+      "LOC-E": {"IV": "marketplace", "CN": "marketplace", "OS": "outlet"}
     },
     "channel_by_debtor": {
       "FAKE-DEBTOR-ONLINE": "shopify"
@@ -109,6 +109,12 @@
         {"id": "online_out_shop_has", "label": "Online out, shop has it", "zero_locations": ["LOC-E"], "holder_locations": ["LOC-A", "LOC-HQ"]},
         {"id": "transfer_from_hq", "label": "Transfer from HQ", "zero_locations": ["LOC-A"], "holder_locations": ["LOC-HQ"]}
       ]
+    },
+    "adjustments": {
+      "enabled": false,
+      "remove_kinds": ["stock_take", "correction"],
+      "stock_take_prefixes": ["POSTED FROM STOCK TAKE"],
+      "staff_purchase_markers": ["STAFF PURCHASE"]
     },
     "purchasing": {
       "enabled": false,

@@ -1168,7 +1168,8 @@ class PurchasingSettingsTests(unittest.TestCase):
 
     def test_digest_is_unchanged_while_purchasing_is_off(self):
         config = cfg()
-        legacy = {k: v for k, v in config.items() if k != "purchasing"}
+        # The settings as they were before both optional blocks existed (#292 S4, #246 L8-A).
+        legacy = {k: v for k, v in config.items() if k not in ("purchasing", "adjustments")}
         raw = json.dumps(legacy, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
         self.assertEqual(an.settings_digest(config), hashlib.sha256(raw).hexdigest())
         self.assertNotEqual(an.settings_digest(cfg(purchasing={"enabled": True})), an.settings_digest(config))
@@ -1346,6 +1347,312 @@ class PurchasingBuildTests(unittest.TestCase):
         self.assertEqual((payload["po_rows"], payload["gr_rows"], payload["vendors"]), ([], [], []))
         self.assertEqual((cov["gr_link_rate_units_pct"], cov["lead_coverage_pct"]), (None, None))
         self.assertEqual(payload["lead_all"]["lines"], 0)
+
+
+# ---------------------------------------------------------------------------------------------
+# #246 L8-A: stock adjustments by kind; days in stock without manual movements (fake data only)
+# ---------------------------------------------------------------------------------------------
+
+ADJUST_ON = {"enabled": True}
+
+
+def adj(item, loc, day, kind, qty, rows=1):
+    qty = Decimal(str(qty))
+    return {"ItemCode": item, "Location": loc, "DocDay": day, "AdjustKind": kind, "Qty": qty,
+            "QtyIn": max(qty, Decimal(0)), "QtyOut": max(-qty, Decimal(0)), "LedgerRows": rows}
+
+
+def state_rows(payload):
+    """{(item, pool): {field: value}} from the stock-state payload, fields found by name."""
+    pools = [p["id"] for p in payload["pools"]]
+    out = {}
+    for r in payload["rows"]:
+        row = dict(zip(payload["fields"], r))
+        out[(payload["items"][row["item"]], pools[row["pool"]])] = row
+    return out
+
+
+class AdjustQueryContractTests(unittest.TestCase):
+    FORBIDDEN = SalesQueryContractTests.FORBIDDEN
+
+    def variants(self):
+        yield cfg(adjustments=ADJUST_ON)
+        yield cfg(adjustments={"enabled": True, "stock_take_prefixes": [], "staff_purchase_markers": []})
+        yield cfg(adjustments={"enabled": True, "stock_take_prefixes": ["FAKE A", "FAKE B"],
+                               "staff_purchase_markers": ["FAKE C", "FAKE D"]})
+
+    def test_select_only_one_statement_and_no_text_or_money_comes_back(self):
+        for config in self.variants():
+            q = an.adjustments_query(config)
+            self.assertTrue(q.startswith("SELECT"), q)
+            self.assertIsNone(self.FORBIDDEN.search(q), q)
+            self.assertNotIn(";", q)
+            outer = q.split("FROM (", 1)[0].lower()
+            for word in ("description", "docno", "dockey", "cost", "price", "amount"):
+                self.assertNotIn(word, outer, word)
+            self.assertNotIn("?", q.split("GROUP BY", 1)[1])
+            self.assertEqual(sorted(set(re.findall(r"dbo\.(\w+)", q))), ["ADJ", "StockDTL", "StockTake"])
+            self.assertIn("d.DocType = N'SA'", q)
+
+    def test_markers_match_parameters_and_the_window(self):
+        for config in self.variants():
+            q = an.adjustments_query(config)
+            params = an.adjustments_params(config, LAST_DAY)
+            self.assertEqual(q.count("?"), len(params))
+            self.assertEqual(params[-2:], [date(2026, 8, 1), date(2026, 11, 1)],
+                             "the day after golive_day to the next local midnight: the opening is never read")
+
+    def test_patterns_are_parameters_never_query_text(self):
+        evil = "X'; DROP TABLE dbo.Item; --"
+        config = cfg(adjustments={"enabled": True, "stock_take_prefixes": [evil], "staff_purchase_markers": ["fake staff"]})
+        q = an.adjustments_query(config)
+        self.assertNotIn("DROP", q)
+        self.assertNotIn("FAKE STAFF", q.upper())
+        params = an.adjustments_params(config, LAST_DAY)
+        self.assertEqual(params[:2], ["X'; DROP TABLE DBO.ITEM; --%", "%FAKE STAFF%"])
+
+    def test_like_wildcards_in_settings_are_literal(self):
+        self.assertEqual(an._like_literal(" take_100% [x]!"), "TAKE!_100!% ![X]!!")
+
+
+# SQLite stand-ins for the three tables the adjustment read touches. Descriptions hold a fake name
+# and fake sheet numbers: none of them may come back.
+FAKE_ADJ = [
+    (10, "FAKE OPENING IMPORT"),
+    (11, "POSTED FROM STOCK TAKE SK-FAKE01"),
+    (12, "posted from stock take SK-FAKE02"),        # no link: the description fallback, any case
+    (13, "FAKE-SECRET-NAME STAFF PURCHASE"),
+    (14, "SYNC TO CORRECT FAKE"),
+    (15, None),                                       # no description: a correction
+    (16, "STAFF PURCHASE POSTED FROM STOCK TAKE"),   # linked: the link wins over the text
+]
+FAKE_STOCKTAKE = [(1, 11), (2, None), (3, 16)]
+FAKE_STOCKDTL = [  # ItemCode, Location, DocDate, DocType, DocKey, Qty
+    ("FAKE-1", "LOC-A", "2026-07-31 00:00:00", "SA", 10, 5),    # the opening: never read
+    ("FAKE-1", "LOC-A", "2026-08-10 00:00:00", "SA", 11, -2),
+    ("FAKE-1", "LOC-A", "2026-08-10 00:00:00", "SA", 11, 1),    # same group: net -1, in 1, out 2
+    ("FAKE-2", "LOC-A", "2026-08-11 00:00:00", "SA", 12, 3),
+    ("FAKE-3", "LOC-A", "2026-08-12 00:00:00", "SA", 13, -1),
+    ("FAKE-4", "LOC-A", "2026-08-13 00:00:00", "SA", 14, 2),
+    ("FAKE-5", "LOC-A", "2026-08-14 00:00:00", "SA", 15, -1),
+    ("FAKE-7", "LOC-A", "2026-08-16 00:00:00", "SA", 16, -4),
+    ("FAKE-1", "LOC-A", "2026-08-15 00:00:00", "IV", 11, -1),   # another DocType with the same key
+    ("FAKE-6", "LOC-A", "2026-10-31 18:00:00", "SA", 13, -1),   # last day, with a time
+    ("FAKE-1", "LOC-A", "2026-11-01 00:00:00", "SA", 14, -1),   # after the window end
+]
+
+
+def run_adjust_sql(config):
+    import sqlite3
+    con = sqlite3.connect(":memory:")
+    try:
+        con.execute("ATTACH ':memory:' AS dbo")
+        con.execute("CREATE TABLE dbo.StockDTL (ItemCode, Location, DocDate, DocType, DocKey, Qty)")
+        con.execute("CREATE TABLE dbo.ADJ (DocKey, Description)")
+        con.execute("CREATE TABLE dbo.StockTake (DocKey, ToAdjDocKey)")
+        con.executemany("INSERT INTO dbo.StockDTL VALUES (?, ?, ?, ?, ?, ?)", FAKE_STOCKDTL)
+        con.executemany("INSERT INTO dbo.ADJ VALUES (?, ?)", FAKE_ADJ)
+        con.executemany("INSERT INTO dbo.StockTake VALUES (?, ?)", FAKE_STOCKTAKE)
+        params = [p.isoformat() if isinstance(p, date) else p for p in an.adjustments_params(config, LAST_DAY)]
+        cur = con.execute(sqlite_text(an.adjustments_query(config)), params)
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+    finally:
+        con.close()
+
+
+class AdjustSqlExecutionTests(unittest.TestCase):
+    COLS = ("ItemCode", "Location", "DocDay", "AdjustKind", "Qty", "QtyIn", "QtyOut", "LedgerRows")
+
+    def test_kinds_window_and_columns(self):
+        rows = run_adjust_sql(cfg(adjustments=ADJUST_ON))
+        self.assertEqual(tuple(rows[0]), self.COLS)
+        got = sorted(tuple(r[c] for c in self.COLS) for r in rows)
+        self.assertEqual(got, [
+            ("FAKE-1", "LOC-A", "2026-08-10", "stock_take", -1, 1, 2, 2),       # linked by ToAdjDocKey
+            ("FAKE-2", "LOC-A", "2026-08-11", "stock_take", 3, 3, 0, 1),        # description fallback
+            ("FAKE-3", "LOC-A", "2026-08-12", "staff_purchase", -1, 0, 1, 1),
+            ("FAKE-4", "LOC-A", "2026-08-13", "correction", 2, 2, 0, 1),
+            ("FAKE-5", "LOC-A", "2026-08-14", "correction", -1, 0, 1, 1),
+            ("FAKE-6", "LOC-A", "2026-10-31", "staff_purchase", -1, 0, 1, 1),
+            ("FAKE-7", "LOC-A", "2026-08-16", "stock_take", -4, 0, 4, 1),       # the link wins
+        ], "the opening, other DocTypes and rows after the window end are out")
+        text = json.dumps(rows)
+        for secret in ("SECRET", "SK-FAKE", "SYNC", "OPENING"):
+            self.assertNotIn(secret, text, secret)
+
+    def test_no_text_rules_leaves_the_link_only(self):
+        rows = run_adjust_sql(cfg(adjustments={"enabled": True, "stock_take_prefixes": [], "staff_purchase_markers": []}))
+        kinds = {r["ItemCode"]: r["AdjustKind"] for r in rows}
+        self.assertEqual(kinds, {"FAKE-1": "stock_take", "FAKE-7": "stock_take", "FAKE-2": "correction",
+                                 "FAKE-3": "correction", "FAKE-4": "correction", "FAKE-5": "correction",
+                                 "FAKE-6": "correction"})
+
+    def test_executed_rows_feed_the_builder(self):
+        config = cfg(adjustments=ADJUST_ON)
+        rows = [dict(r, DocDay=date.fromisoformat(r["DocDay"]), Qty=Decimal(r["Qty"]), QtyIn=Decimal(r["QtyIn"]),
+                     QtyOut=Decimal(r["QtyOut"])) for r in run_adjust_sql(config)]
+        _removed, moved, counts = an.build_adjustments(rows, config, never_non_stock, lambda c: False, LAST_DAY)
+        self.assertEqual(counts["kinds"]["stock_take"], {"ledger_rows": 4, "units_in": 4, "units_out": 6, "removed": True})
+        self.assertEqual(counts["kinds"]["staff_purchase"], {"ledger_rows": 2, "units_in": 0, "units_out": 2, "removed": False})
+        self.assertEqual(counts["kinds"]["correction"], {"ledger_rows": 2, "units_in": 2, "units_out": 1, "removed": True})
+        self.assertNotIn(("FAKE-3", "LOC-A", date(2026, 8, 12)), moved, "staff purchases are kept, not moved")
+
+
+class AdjustSettingsTests(unittest.TestCase):
+    def test_default_off_and_needs_the_analysis_on(self):
+        config = cfg()
+        self.assertEqual(config["adjustments"], {"enabled": False, "remove_kinds": ["stock_take", "correction"],
+                                                 "stock_take_prefixes": ["POSTED FROM STOCK TAKE"],
+                                                 "staff_purchase_markers": ["STAFF PURCHASE"]})
+        self.assertFalse(an.adjustments_enabled(config))
+        self.assertTrue(an.adjustments_enabled(cfg(adjustments=ADJUST_ON)))
+        self.assertFalse(an.adjustments_enabled(cfg(enabled=False, adjustments=ADJUST_ON)))
+
+    def test_bad_values_name_the_path_only(self):
+        for bad in ({"enabled": "yes"}, {"remove_kinds": ["damaged"]}, {"remove_kinds": ["stock_take", "stock_take"]},
+                    {"remove_kinds": "stock_take"}, {"stock_take_prefixes": [""]}, {"stock_take_prefixes": "X"},
+                    {"staff_purchase_markers": ["Fake", "FAKE "]}, {"other": 1}):
+            with self.assertRaises(an.AnalysisSettingsError) as ctx:
+                cfg(adjustments=bad)
+            self.assertIn("analysis.adjustments", str(ctx.exception))
+            self.assertNotIn("FAKE", str(ctx.exception).upper().replace("ANALYSIS", ""))
+
+    def test_digest_ignores_an_inert_block_and_changes_when_on(self):
+        self.assertEqual(an.settings_digest(cfg()), an.settings_digest(cfg(adjustments={"remove_kinds": []})))
+        self.assertNotEqual(an.settings_digest(cfg(adjustments=ADJUST_ON)), an.settings_digest(cfg()))
+
+
+class AdjustBuildTests(unittest.TestCase):
+    """A stock take versus a correction versus a staff purchase versus the opening, at one outlet."""
+
+    def setUp(self):
+        d = date
+        self.items = {code: item(code) for code in ("FAKE-ST", "FAKE-CO", "FAKE-SP", "FAKE-FOUND", "FAKE-OP")}
+        self.moves = mv([
+            ("FAKE-ST", "LOC-A", GOLIVE, 3), ("FAKE-ST", "LOC-A", d(2026, 8, 5), -1),      # sale
+            ("FAKE-ST", "LOC-A", d(2026, 8, 10), -2),                                       # stock take: shrinkage
+            ("FAKE-CO", "LOC-A", GOLIVE, 2), ("FAKE-CO", "LOC-A", d(2026, 8, 12), -2),     # correction out
+            ("FAKE-CO", "LOC-A", d(2026, 8, 20), 2),                                        # correction back
+            ("FAKE-SP", "LOC-A", GOLIVE, 1), ("FAKE-SP", "LOC-A", d(2026, 8, 15), -1),     # staff purchase
+            ("FAKE-FOUND", "LOC-A", d(2026, 9, 1), 2),                                      # stock take finds 2
+            ("FAKE-FOUND", "LOC-A", d(2026, 9, 5), -2),                                     # sale
+            ("FAKE-OP", "LOC-A", GOLIVE, 4),                                                # the opening only
+        ])
+        self.adjust = [
+            adj("FAKE-ST", "LOC-A", d(2026, 8, 10), "stock_take", -2),
+            adj("FAKE-CO", "LOC-A", d(2026, 8, 12), "correction", -2),
+            adj("FAKE-CO", "LOC-A", d(2026, 8, 20), "correction", 2),
+            adj("FAKE-SP", "LOC-A", d(2026, 8, 15), "staff_purchase", -1),
+            adj("FAKE-FOUND", "LOC-A", d(2026, 9, 1), "stock_take", 2),
+            adj("FAKE-OP", "LOC-A", GOLIVE, "correction", 4),   # the read never returns it; if it did, it stays
+        ]
+        self.rows = [arow("FAKE-ST", "LOC-A", d(2026, 8, 5), "OS", -1), arow("FAKE-FOUND", "LOC-A", d(2026, 9, 5), "OS", -2)]
+        self.header = {"job": "fake_job", "run_id": "0" * 32, "built_from_close_day": LAST_DAY.isoformat()}
+
+    def build(self, config, adjust=None):
+        return an.build_analysis(config, self.rows, self.moves, self.items, never_non_stock, GOLIVE, LAST_DAY,
+                                 self.header, adjust_rows=self.adjust if adjust is None else adjust)
+
+    def outlet(self, config):
+        payloads, parts = self.build(config)
+        rows = state_rows(payloads[an.STATE_NAME])
+        return {code: rows[(code, "outlets")] for code in self.items}, payloads, parts
+
+    def test_stock_take_correction_staff_purchase_and_opening(self):
+        got, payloads, _parts = self.outlet(cfg(adjustments=ADJUST_ON))
+        # Day offsets from day0 = 31 Jul: 5 Aug = 5, 10 Aug = 10, 1 Sep = 32, 31 Oct = 92.
+        st, co, sp, found, op = (got[c] for c in ("FAKE-ST", "FAKE-CO", "FAKE-SP", "FAKE-FOUND", "FAKE-OP"))
+        # A stock take that empties the shelf: a zero day before, none without it.
+        self.assertEqual((st["zero_intervals"], st["zero_intervals_ex_adjust"]), ([[10, 92]], []))
+        self.assertEqual((st["adjust_days"], st["adjust_units"]), (1, 2))
+        # A correction out and back: the gap disappears; both days and all four units count.
+        self.assertEqual((co["zero_intervals"], co["zero_intervals_ex_adjust"]), ([[12, 19]], []))
+        self.assertEqual((co["adjust_days"], co["adjust_units"]), (2, 4))
+        # A staff purchase is goods leaving, like a sale: it stays.
+        self.assertEqual((sp["zero_intervals"], sp["zero_intervals_ex_adjust"]), ([[15, 92]], [[15, 92]]))
+        self.assertEqual((sp["adjust_days"], sp["adjust_units"]), (0, 0))
+        # Stock found by a stock take is taken out too: counted from the same first stock day, the
+        # pool reads empty from then on (plan risk R1; adjust_units lets the page flag it).
+        self.assertEqual((found["first_stock_day"], found["zero_intervals"], found["zero_intervals_ex_adjust"]),
+                         (32, [[36, 92]], [[32, 92]]))
+        self.assertEqual((found["adjust_days"], found["adjust_units"]), (1, 2))
+        # The opening day is the start of history: it is never taken out.
+        self.assertEqual((op["first_stock_day"], op["zero_intervals_ex_adjust"], op["adjust_days"]), (0, [], 0))
+        state = payloads[an.STATE_NAME]
+        # LOC-A sits in two pools (outlets, retail), so each item counts twice.
+        self.assertEqual((state["counts"]["zero_now"], state["counts"]["zero_now_ex_adjust"]), (6, 4),
+                         "zero now: ST, SP, FOUND; without adjustments: SP, FOUND")
+        self.assertEqual(state["counts"]["rows_with_adjust"], 6, "ST, CO, FOUND in both pools")
+
+    def test_counts_by_kind_in_the_manifest(self):
+        _got, _payloads, parts = self.outlet(cfg(adjustments=ADJUST_ON))
+        a = parts["adjustments"]
+        self.assertEqual((a["from_day"], a["remove_kinds"], a["out_of_window_groups"]),
+                         ("2026-08-01", ["stock_take", "correction"], 1))
+        self.assertEqual(a["kinds"], {
+            "stock_take": {"ledger_rows": 2, "units_in": 2, "units_out": 2, "removed": True},
+            "staff_purchase": {"ledger_rows": 1, "units_in": 0, "units_out": 1, "removed": False},
+            "correction": {"ledger_rows": 2, "units_in": 2, "units_out": 2, "removed": True},
+        })
+
+    def test_remove_kinds_decides_what_leaves(self):
+        got, _p, _parts = self.outlet(cfg(adjustments={"enabled": True, "remove_kinds": []}))
+        for code, row in got.items():
+            self.assertEqual(row["zero_intervals_ex_adjust"], row["zero_intervals"], code)
+            self.assertEqual((row["adjust_days"], row["adjust_units"]), (0, 0), code)
+        got, _p, _parts = self.outlet(cfg(adjustments={"enabled": True, "remove_kinds": ["staff_purchase"]}))
+        self.assertEqual(got["FAKE-SP"]["zero_intervals_ex_adjust"], [])
+        self.assertEqual(got["FAKE-ST"]["zero_intervals_ex_adjust"], [[10, 92]], "the stock take stays now")
+
+    def test_existing_fields_are_unchanged_and_only_appended(self):
+        off_payloads, off_parts = self.build(cfg())
+        on_payloads, on_parts = self.build(cfg(adjustments=ADJUST_ON))
+        for name in (an.SALES_NAME, an.PLACEMENT_NAME, an.HIGHLIGHTS_NAME):
+            self.assertEqual(json.dumps(on_payloads[name], sort_keys=True, default=str),
+                             json.dumps(off_payloads[name], sort_keys=True, default=str), name)
+        off, on = off_payloads[an.STATE_NAME], on_payloads[an.STATE_NAME]
+        width = len(off["fields"])
+        self.assertEqual(on["fields"][:width], off["fields"])
+        self.assertEqual([r[:width] for r in on["rows"]], off["rows"])
+        self.assertEqual({k: v for k, v in on["counts"].items() if k in off["counts"]}, off["counts"])
+        extra = {"fields", "rows", "counts", "schema_minor", "adjust_rule"}
+        self.assertEqual({k: v for k, v in on.items() if k not in extra}, {k: v for k, v in off.items() if k not in extra})
+        self.assertNotIn("schema_minor", off)
+        self.assertEqual({k: v for k, v in on_parts.items() if k not in ("adjustments", "settings_digest")},
+                         {k: v for k, v in off_parts.items() if k != "settings_digest"})
+        self.assertNotIn("adjustments", off_parts)
+
+    def test_off_ignores_the_read_and_on_needs_it(self):
+        self.assertEqual(json.dumps(self.build(cfg(), adjust=[]), default=str),
+                         json.dumps(an.build_analysis(cfg(), self.rows, self.moves, self.items, never_non_stock,
+                                                      GOLIVE, LAST_DAY, self.header), default=str))
+        with self.assertRaises(ValueError):
+            an.build_analysis(cfg(adjustments=ADJUST_ON), self.rows, self.moves, self.items, never_non_stock,
+                              GOLIVE, LAST_DAY, self.header)
+
+    def test_unknown_kind_non_stock_and_excluded_items(self):
+        with self.assertRaises(ValueError):
+            self.build(cfg(adjustments=ADJUST_ON), adjust=[adj("FAKE-ST", "LOC-A", date(2026, 8, 10), "damaged", -2)])
+        config = cfg(adjustments=ADJUST_ON)
+        rows = [adj("FAKE-FEE", "LOC-A", date(2026, 8, 10), "correction", -2, rows=3),
+                adj("Default Item", "LOC-A", date(2026, 8, 10), "correction", -1, rows=2)]
+        removed, moved, counts = an.build_adjustments(rows, config, lambda c: c == "FAKE-FEE",
+                                                      lambda c: c.upper() == "DEFAULT ITEM", LAST_DAY)
+        self.assertEqual((removed, moved), ({}, {}))
+        self.assertEqual((counts["non_stock_rows_excluded"], counts["excluded_item_rows"]), (3, 2))
+
+    def test_no_description_or_document_data_in_any_output(self):
+        payloads, parts = self.build(cfg(adjustments=ADJUST_ON))
+        lowered = json.dumps([payloads, parts], default=str).lower()
+        for word in ("description", "docno", "dockey", "cost", "price", "amount", "creditor", "customer", "staff purchase"):
+            self.assertNotIn(word, lowered, word)
+
+    def test_pool_sums_locations_on_the_same_day(self):
+        moved = {("FAKE-1", "LOC-A", date(2026, 8, 3)): Decimal(2), ("FAKE-1", "LOC-E", date(2026, 8, 3)): Decimal(1),
+                 ("FAKE-1", "LOC-W", date(2026, 8, 4)): Decimal(5), ("FAKE-1", "LOC-A", date(2026, 8, 9)): Decimal(0)}
+        got = an.adjust_by_pool(moved, {"retail": ["LOC-A", "LOC-E"], "outlets": ["LOC-A"]})
+        self.assertEqual(got, {("FAKE-1", "retail"): (1, Decimal(3)), ("FAKE-1", "outlets"): (1, Decimal(2))})
 
 
 if __name__ == "__main__":
