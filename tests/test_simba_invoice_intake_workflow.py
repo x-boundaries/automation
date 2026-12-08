@@ -22,12 +22,15 @@ from urllib.parse import quote
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / "n8n-workflows" / "simba_invoice_intake.workflow.json"
 ERROR_WORKFLOW = REPO_ROOT / "n8n-workflows" / "simba_invoice_intake_error_alert.workflow.json"
+OPS_ALERT_WORKFLOW = REPO_ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
+NOTICE_WORKFLOW = REPO_ROOT / "n8n-workflows" / "accounts_notice_email.workflow.json"
+SYSTEM = "SIMBA-INV"
 
 ALLOWED_TYPES = {
     "n8n-nodes-base.gmailTrigger", "n8n-nodes-base.set", "n8n-nodes-base.splitInBatches", "n8n-nodes-base.noOp",
     "n8n-nodes-base.httpRequest", "n8n-nodes-base.code", "n8n-nodes-base.if", "n8n-nodes-base.crypto",
-    "n8n-nodes-base.stickyNote", "n8n-nodes-base.gmail", "n8n-nodes-base.extractFromFile", "n8n-nodes-base.telegram",
-    "n8n-nodes-base.scheduleTrigger",
+    "n8n-nodes-base.stickyNote", "n8n-nodes-base.gmail", "n8n-nodes-base.extractFromFile",
+    "n8n-nodes-base.scheduleTrigger", "n8n-nodes-base.executeWorkflow",
 }
 LOOP = "One Email At A Time"
 
@@ -39,12 +42,15 @@ SETTINGS = {
     "invoice_folder_id": "FOLDER_INVOICES",
     "review_folder_name": "SIMBA Needs Review",
     "intake_recipients": INTAKE_ADDR,
-    "filed_label_id": "Label_FILED",
-    "review_label_id": "Label_REVIEW",
+    "source_label_name": "Automation/SIMBA",
+    "review_label_name": "Automation/Needs review",
     "broadband_account_numbers": BROADBAND_ACCT,
     "mobile_account_numbers": "MB-000-000-0002, MB0000000099",
-    "telegram_chat_id": "-1000000000000",
+    "trial_copy": True,
 }
+# Settings with a shipped, non-private default (everything else ships as a REPLACE_WITH_ placeholder).
+DEFAULTS = {"review_folder_name": "SIMBA Needs Review", "source_label_name": "Automation/SIMBA",
+            "review_label_name": "Automation/Needs review", "trial_copy": True}
 INVOICE = "S0000012345"
 PDF_URL = "https://billing-invoice-pdf.amdocs-dbs.com/v1/invoices/SYNTHETICTOKEN123/pdf"
 TRACKER = ("https://abcd1234.r.ap-southeast-1.awstrack.me/L0/" + quote(PDF_URL, safe="")
@@ -69,7 +75,8 @@ const byName = Object.fromEntries(wf.nodes.map((node) => [node.name, node]));
     const refs = testCase.refs || {};
     const lookup = (name) => {
       if (!(name in refs)) throw new Error('node not executed: ' + name);
-      return { first: () => refs[name] };
+      const list = Array.isArray(refs[name]) ? refs[name] : [refs[name]];
+      return { first: () => list[0], all: () => list };
     };
     const input = testCase.input || [];
     if (testCase.param) {
@@ -237,10 +244,17 @@ class StaticContractTests(unittest.TestCase):
         settings = self.nodes["Intake Settings"]["parameters"]["assignments"]["assignments"]
         self.assertEqual(set(SETTINGS), {item["name"] for item in settings})
         for item in settings:
-            if item["name"] == "review_folder_name":
-                self.assertEqual("SIMBA Needs Review", item["value"])  # a non-private default
+            if item["name"] in DEFAULTS:
+                self.assertEqual(DEFAULTS[item["name"]], item["value"], item["name"])  # non-private defaults
             else:
                 self.assertRegex(item["value"], r"^REPLACE_WITH_[A-Z_]+$")
+        self.assertEqual("boolean", next(item["type"] for item in settings if item["name"] == "trial_copy"))
+        # The two sub-workflow ids are bound at import; nothing else names a workflow id.
+        called = {node["name"]: node["parameters"]["workflowId"]["value"] for node in self.workflow["nodes"]
+                  if node["type"] == "n8n-nodes-base.executeWorkflow"}
+        self.assertEqual({"Send Review Alert": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+                          "Send Trial Copy": "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID"}, called)
+        self.assertNotIn("telegram", lowered)
         self.assertNotIn(BROADBAND_ACCT, self.raw)
         emails = set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", self.raw))
         self.assertEqual({"bills@my.simba.sg"}, {email for email in emails if not email.endswith("@example.com")})
@@ -350,37 +364,90 @@ class StaticContractTests(unittest.TestCase):
         self.assertIn("**Daily mailbox check**", runbook)
         self.assertNotIn("Any Gmail read or Drive failure (credential expired", runbook)
 
-    def test_label_and_alert_come_after_drive_and_never_block_filing(self) -> None:
+    def test_gmail_step_comes_after_drive_and_never_blocks_filing(self) -> None:
         connections = self.workflow["connections"]
-        label = self.nodes["Label SIMBA Email"]
-        # The only Gmail write: add one label to one message. No send, reply, delete, read-mark or label removal.
-        self.assertEqual([label], [n for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.gmail"])
-        self.assertEqual(("message", "addLabels"), (label["parameters"]["resource"], label["parameters"]["operation"]))
-        self.assertEqual({"resource", "operation", "messageId", "labelIds"}, set(label["parameters"]))
-        self.assertEqual("={{ [$('Choose Label').first().json.label_id] }}", label["parameters"]["labelIds"])
-        self.assertEqual((True, 3, 5000), (label["retryOnFail"], label["maxTries"], label["waitBetweenTries"]))
+        gmail = {n["name"]: n for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.gmail"}
+        # The only Gmail writes: create a missing label, add labels, remove INBOX (archive). No send, reply,
+        # delete, trash, read-mark or other label removal.
+        self.assertEqual({"List Gmail Labels": ("label", "getAll"), "Create Gmail Label": ("label", "create"),
+                          "Label SIMBA Email": ("message", "addLabels"), "Archive SIMBA Email": ("message", "removeLabels")},
+                         {name: (n["parameters"]["resource"], n["parameters"]["operation"]) for name, n in gmail.items()})
+        self.assertEqual("={{ ['INBOX'] }}", gmail["Archive SIMBA Email"]["parameters"]["labelIds"])
+        self.assertEqual("={{ $('Collect Label Ids').first().json.label_ids }}", gmail["Label SIMBA Email"]["parameters"]["labelIds"])
+        self.assertEqual({"resource", "operation", "messageId", "labelIds"}, set(gmail["Label SIMBA Email"]["parameters"]))
+        self.assertEqual({"resource", "operation", "messageId", "labelIds"}, set(gmail["Archive SIMBA Email"]["parameters"]))
+        self.assertEqual({"resource": "label", "operation": "getAll", "returnAll": True}, gmail["List Gmail Labels"]["parameters"])
+        self.assertEqual({"resource": "label", "operation": "create", "name": "={{ $json.name }}", "options": {}},
+                         gmail["Create Gmail Label"]["parameters"])
+        for name in ("Label SIMBA Email", "Archive SIMBA Email", "List Gmail Labels"):
+            node = gmail[name]
+            self.assertEqual((True, 3, 5000), (node["retryOnFail"], node["maxTries"], node["waitBetweenTries"]), name)
+        # A create is not retried: a retry after a lost answer would only hit "already exists"; the next run finds it.
+        self.assertIs(False, gmail["Create Gmail Label"]["retryOnFail"])
+        self.assertEqual(("continueRegularOutput", True), (gmail["List Gmail Labels"]["onError"],
+                                                           gmail["List Gmail Labels"]["alwaysOutputData"]))
+        self.assertEqual("continueRegularOutput", gmail["Create Gmail Label"]["onError"])
         # Labelling happens only once Drive holds the file: after the verified upload, or for a copy already stored.
         feeders = sorted((name, index) for name, node in connections.items()
                          for index, links in enumerate(node["main"]) for link in links if link["node"] == "Choose Label")
         self.assertEqual([("Needs Storing", 1), ("Something To Store", 1), ("Verify Stored File", 0)], feeders)
-        self.assertEqual("Label SIMBA Email", connections["Choose Label"]["main"][0][0]["node"])
         self.assertNotIn("Choose Label", downstream(self.workflow, "Is SIMBA Invoice Email", 1))
-        # A failed label is noted and the alert step still runs; the end-of-run report fails the run.
-        self.assertEqual("continueErrorOutput", label["onError"])
-        self.assertEqual(["Alert Needed", "Note Label Failure"],
-                         [links[0]["node"] for links in connections["Label SIMBA Email"]["main"]])
-        self.assertEqual("Alert Needed", connections["Note Label Failure"]["main"][0][0]["node"])
-        self.assertEqual(["Send Review Alert", LOOP], [links[0]["node"] for links in connections["Alert Needed"]["main"]])
-        alert = self.nodes["Send Review Alert"]
-        self.assertEqual(("continueErrorOutput", True, False),
-                         (alert["onError"], alert["retryOnFail"], alert["parameters"]["additionalFields"]["appendAttribution"]))
-        self.assertEqual("={{ $('Intake Settings').first().json.telegram_chat_id }}", alert["parameters"]["chatId"])
-        self.assertEqual("={{ $('Choose Label').first().json.alert_text }}", alert["parameters"]["text"])
-        self.assertEqual(["Alert Sent", "Note Alert Failure"],
-                         [links[0]["node"] for links in connections["Send Review Alert"]["main"]])
-        for name in ("Alert Sent", "Note Alert Failure"):
-            self.assertEqual(LOOP, connections[name]["main"][0][0]["node"], name)
+        wiring = {name: [[link["node"] for link in links] for links in connections[name]["main"]] for name in (
+            "Choose Label", "List Gmail Labels", "Match Label Names", "Label Missing", "Create Gmail Label",
+            "Collect Label Ids", "Labels Found", "Label SIMBA Email", "Note Label Failure", "Archive Needed",
+            "Archive SIMBA Email", "Note Archive Failure", "Mailbox Done", "Alert Needed", "Send Review Alert",
+            "Trial Copy Needed", "Build Trial Copy", "Send Trial Copy", "Email Done")}
+        self.assertEqual({
+            "Choose Label": [["List Gmail Labels"]],
+            "List Gmail Labels": [["Match Label Names"]],
+            "Match Label Names": [["Label Missing"]],
+            "Label Missing": [["Create Gmail Label"], ["Collect Label Ids"]],
+            "Create Gmail Label": [["Collect Label Ids"]],
+            "Collect Label Ids": [["Labels Found"]],
+            "Labels Found": [["Label SIMBA Email"], ["Note Label Failure"]],
+            # Archive only after the labels are on: a label failure skips the archive (the email stays in the inbox).
+            "Label SIMBA Email": [["Archive Needed"], ["Note Label Failure"]],
+            "Note Label Failure": [["Mailbox Done"]],
+            "Archive Needed": [["Archive SIMBA Email"], ["Mailbox Done"]],
+            "Archive SIMBA Email": [["Mailbox Done"], ["Note Archive Failure"]],
+            "Note Archive Failure": [["Mailbox Done"]],
+            "Mailbox Done": [["Alert Needed"]],
+            "Alert Needed": [["Send Review Alert"], ["Trial Copy Needed"]],
+            "Send Review Alert": [["Trial Copy Needed"]],
+            "Trial Copy Needed": [["Build Trial Copy"], ["Email Done"]],
+            "Build Trial Copy": [["Send Trial Copy"]],
+            "Send Trial Copy": [["Email Done"]],
+            "Email Done": [[LOOP]],
+        }, wiring)
+        for name in ("Label SIMBA Email", "Archive SIMBA Email"):
+            self.assertEqual("continueErrorOutput", gmail[name]["onError"], name)
+        self.assertEqual("={{ $('Choose Label').first().json.archive === true }}",
+                         self.nodes["Archive Needed"]["parameters"]["conditions"]["conditions"][0]["leftValue"])
+        self.assertEqual("={{ $('Choose Label').first().json.alert !== null }}",
+                         self.nodes["Alert Needed"]["parameters"]["conditions"]["conditions"][0]["leftValue"])
+        self.assertEqual("={{ $('Intake Settings').first().json.trial_copy === true }}",
+                         self.nodes["Trial Copy Needed"]["parameters"]["conditions"]["conditions"][0]["leftValue"])
         self.assertNotIn("Report Failures", connections)
+
+    def test_alerts_and_trial_copy_call_the_shared_email_workflows(self) -> None:
+        alert = self.nodes["Send Review Alert"]
+        params = alert["parameters"]
+        self.assertEqual(("continueRegularOutput", "database", "once", True),
+                         (alert["onError"], params["source"], params["mode"], params["options"]["waitForSubWorkflow"]))
+        self.assertNotIn("retryOnFail", alert)
+        self.assertEqual({"system": SYSTEM, "severity": "={{ $('Choose Label').first().json.alert.severity }}",
+                          "key": "={{ $('Choose Label').first().json.alert.key }}",
+                          "short": "={{ $('Choose Label').first().json.alert.short }}",
+                          "lines": "={{ $('Choose Label').first().json.alert.lines }}"}, params["workflowInputs"]["value"])
+        trial = self.nodes["Send Trial Copy"]
+        self.assertEqual(("continueRegularOutput", "once", True),
+                         (trial["onError"], trial["parameters"]["mode"], trial["parameters"]["options"]["waitForSubWorkflow"]))
+        self.assertEqual({"kind": "={{ $json.kind }}", "ref": "={{ $json.ref }}", "short": "={{ $json.short }}",
+                          "lines": "={{ $json.lines }}"}, trial["parameters"]["workflowInputs"]["value"])
+        for node in (alert, trial):
+            self.assertEqual({"defineBelow"}, {node["parameters"]["workflowInputs"]["mappingMode"]})
+            self.assertEqual(sorted(node["parameters"]["workflowInputs"]["value"]),
+                             sorted(field["id"] for field in node["parameters"]["workflowInputs"]["schema"]))
 
     def test_canvas_documents_purpose_and_required_settings(self) -> None:
         note = self.nodes["Overview"]["parameters"]["content"]
@@ -389,8 +456,16 @@ class StaticContractTests(unittest.TestCase):
         for key in SETTINGS:
             self.assertIn("`" + key + "`", note)
         self.assertIn("`Error workflow`: SIMBA Invoices - Error Alert", note)
-        # The optional review folder name is described, but not listed as required configuration.
-        self.assertNotIn("review_folder_name", note[note.index("## Required manual configuration:"):])
+        required = note[note.index("## Required manual configuration:"):]
+        # The settings with defaults are described, but not listed as required configuration.
+        for key in DEFAULTS:
+            self.assertNotIn(key, required)
+        for name in ("**Send Review Alert**", "**Send Trial Copy**", "XB Ops Alert Email", "XB Accounts Notice Email"):
+            self.assertIn(name, required)
+        notes = "\n".join(n["parameters"]["content"] for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.stickyNote")
+        self.assertNotIn("Telegram", notes)
+        for word in ("Automation/SIMBA", "Automation/Needs review", "archived", "INTAKE_TRIAL", SYSTEM):
+            self.assertIn(word, notes)
         self.assertTrue(all(ord(ch) < 128 for ch in self.raw))
 
 
@@ -481,9 +556,22 @@ class ClassifyTests(unittest.TestCase):
                 result = classify(direct(), dict(SETTINGS, invoice_folder_id=value))
                 self.assertFalse(result["ok"])
                 self.assertIn("invoice_folder_id", result["error"])
-        labels = classify(direct(), dict(SETTINGS, review_label_id=SETTINGS["filed_label_id"]))
-        self.assertFalse(labels["ok"])
-        self.assertIn("review_label_id", labels["error"])
+        for key in ("source_label_name", "review_label_name"):
+            for value in ("/Automation", "Automation/", "Automation//SIMBA", " padded", "x" * 101, "Caf\u00e9", "tab\there", ""):
+                with self.subTest(key=key, value=value):
+                    result = classify(direct(), dict(SETTINGS, **{key: value}))
+                    self.assertFalse(result["ok"])
+                    self.assertIn(key, result["error"])
+        same = classify(direct(), dict(SETTINGS, review_label_name="automation/simba"))
+        self.assertFalse(same["ok"])
+        self.assertIn("two different Gmail labels", same["error"])
+        self.assertTrue(classify(direct(), dict(SETTINGS, source_label_name="Bills/SIMBA (auto)"))["ok"])
+        for value in ("true", 1, None):
+            with self.subTest(trial_copy=value):
+                result = classify(direct(), dict(SETTINGS, trial_copy=value))
+                self.assertFalse(result["ok"])
+                self.assertIn("trial_copy must be true or false", result["error"])
+        self.assertTrue(classify(direct(), dict(SETTINGS, trial_copy=False))["ok"])
 
     def test_sender_must_be_proven_by_gmails_own_top_header(self) -> None:
         failing = "mx.google.com; dkim=none; spf=softfail smtp.mailfrom=bills@my.simba.sg; dmarc=fail header.from=my.simba.sg"
@@ -989,69 +1077,239 @@ class LabelAndAlertTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         return result["output"][0]["json"]
 
-    def test_label_matches_what_happened(self) -> None:
+    def test_labels_and_archive_match_what_happened(self) -> None:
+        filed, review = ["Automation/SIMBA"], ["Automation/SIMBA", "Automation/Needs review"]
         cases = {
-            "filed and verified": ({"stored": True, "route": "FILE", "review_reasons": []}, "DIRECT_VERIFIED", "Label_FILED"),
-            "review copy stored": ({"stored": True, "route": "REVIEW", "review_reasons": ["PDF_ACCOUNT_NOT_OURS"]},
-                                   "DIRECT_VERIFIED", "Label_REVIEW"),
+            "filed and verified": ({"stored": True, "route": "FILE", "review_reasons": [], "drive_file_id": "DRIVEFILE1"},
+                                   "DIRECT_VERIFIED", filed),
+            "review copy stored": ({"stored": True, "route": "REVIEW", "review_reasons": ["PDF_ACCOUNT_NOT_OURS"],
+                                    "drive_file_id": "DRIVEFILE2"}, "DIRECT_VERIFIED", review),
             "already filed by an earlier run": ({"route": "FILE", "store": False, "already_filed": True, "review_reasons": []},
-                                                "DIRECT_VERIFIED", "Label_FILED"),
+                                                "DIRECT_VERIFIED", filed),
             "forward of an invoice already filed": ({"route": "REVIEW", "store": False, "already_filed": True,
-                                                     "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY", "Label_FILED"),
-            # A spoof quoting a filed invoice number must not get the reassuring label.
+                                                     "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY", filed),
+            # A spoof quoting a filed invoice number must not get the reassuring label or be archived.
             "unverified email quoting a filed invoice": ({"route": "REVIEW", "store": False, "already_filed": True,
-                                                          "review_reasons": ["SENDER_NOT_VERIFIED"]},
-                                                         "DIRECT_UNVERIFIED", "Label_REVIEW"),
+                                                          "review_reasons": ["SENDER_NOT_VERIFIED"]}, "DIRECT_UNVERIFIED", review),
             "review copy already stored": ({"route": "REVIEW", "store": False, "already_filed": False,
-                                            "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY", "Label_REVIEW"),
+                                            "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY", review),
             "filing fell back, review copy exists": ({"store": False, "skip_reason": "REVIEW_COPY_EXISTS", "route": "REVIEW",
-                                                      "review_reasons": ["PDF_NOT_AVAILABLE"]}, "DIRECT_VERIFIED", "Label_REVIEW"),
+                                                      "review_reasons": ["PDF_NOT_AVAILABLE"]}, "DIRECT_VERIFIED", review),
         }
         for label, (item_json, kind, expected) in cases.items():
             with self.subTest(label):
                 chosen = self.choose(item_json, kind)
-                self.assertEqual(expected, chosen["label_id"])
-                self.assertEqual(expected == "Label_REVIEW", chosen["alert_text"] != "")
-        evaluated = run_nodes([{"node": "Label SIMBA Email", "param": param, "input": [{"json": {}}],
-                                "refs": {"Choose Label": {"json": {"label_id": "Label_REVIEW"}},
+                self.assertEqual(expected, chosen["label_names"])
+                is_filed = expected == filed
+                self.assertEqual(("FILED" if is_filed else "REVIEW", is_filed, is_filed),
+                                 (chosen["result"], chosen["archive"], chosen["alert"] is None))
+                self.assertEqual(item_json.get("drive_file_id"), chosen["drive_file_id"])
+        evaluated = run_nodes([{"node": name, "param": param, "input": [{"json": {}}],
+                                "refs": {"Collect Label Ids": {"json": {"label_ids": ["Label_1", "Label_2"]}},
                                          "Read And Classify Invoice Email": {"json": self.DECISION}}}
-                               for param in ("labelIds", "messageId")])
-        self.assertEqual([["Label_REVIEW"], "18f0a1b2c3d4e5f6"], [result["output"] for result in evaluated])
+                               for name, param in (("Label SIMBA Email", "labelIds"), ("Label SIMBA Email", "messageId"),
+                                                   ("Archive SIMBA Email", "labelIds"), ("Archive SIMBA Email", "messageId"))])
+        self.assertEqual([["Label_1", "Label_2"], "18f0a1b2c3d4e5f6", ["INBOX"], "18f0a1b2c3d4e5f6"],
+                         [result["output"] for result in evaluated])
 
-    def test_review_alert_is_bounded(self) -> None:
-        alert = self.choose({"stored": True, "route": "REVIEW", "review_reasons": ["NOT_SENT_TO_INTAKE", "PDF_NOT_AVAILABLE"]})
-        self.assertEqual("SIMBA bill needs review\nReason: NOT_SENT_TO_INTAKE, PDF_NOT_AVAILABLE\n"
-                         "Invoice: " + INVOICE + " (issued 2026-10-15)\nDrive: review copy stored in the review folder\n"
-                         "Find it in Gmail under the SIMBA/Needs review label.", alert["alert_text"])
-        unknown = self.choose({"route": "REVIEW", "store": False, "review_reasons": []}, "DIRECT_UNVERIFIED", None)
-        self.assertIn("Reason: ALREADY_IN_DRIVE\nInvoice: not found", unknown["alert_text"])
-        self.assertNotIn("@", alert["alert_text"] + unknown["alert_text"])
-        workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
-        alert_if = [n for n in workflow["nodes"] if n["name"] == "Alert Needed"][0]
-        self.assertEqual("={{ $('Choose Label').first().json.alert_text !== '' }}",
-                         alert_if["parameters"]["conditions"]["conditions"][0]["leftValue"])
+    def test_review_alert_is_bounded_and_accepted_by_xb_ops_alert_email(self) -> None:
+        chosen = self.choose({"stored": True, "route": "REVIEW", "review_reasons": ["NOT_SENT_TO_INTAKE", "PDF_NOT_AVAILABLE"],
+                              "drive_file_id": "DRIVEFILE2"})
+        self.assertEqual({"severity": "WARN", "key": "needs_review_5f6", "short": "needs_review", "lines": [
+            "A SIMBA bill needs a person to check it.",
+            "Reason: NOT_SENT_TO_INTAKE, PDF_NOT_AVAILABLE",
+            "Invoice: ...345, month 2026-10",
+            "Drive: review copy stored in the review folder",
+            "Gmail: message ...5f6, labelled Automation/SIMBA and Automation/Needs review, left in the inbox.",
+            'What to do: docs/simba_invoice_intake.md, "Needs review".',
+        ]}, chosen["alert"])
+        unknown = self.choose({"route": "REVIEW", "store": False, "review_reasons": ["<b>x</b>"]}, "DIRECT_UNVERIFIED", None)
+        self.assertIn("Reason: ALREADY_IN_DRIVE", unknown["alert"]["lines"])
+        self.assertIn("Invoice: not found, month 2026-10", unknown["alert"]["lines"])
+        self.assertIn("Drive: nothing new stored", unknown["alert"]["lines"])
+        text = json.dumps([chosen["alert"], unknown["alert"]])
+        for leaked in ("@", INVOICE, "18f0a1b2c3d4e5f6", "http", "<"):
+            self.assertNotIn(leaked, text)
+        # The request the workflow sends must pass XB Ops Alert Email's own closed validator unchanged.
+        for alert in (chosen["alert"], unknown["alert"]):
+            request = dict(alert, system=SYSTEM)
+            out = run_one("Validate Alert Request", [{"json": request}], workflow=OPS_ALERT_WORKFLOW)
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(dict(request, valid=True), out["output"][0]["json"])
 
-    def test_label_or_alert_failures_fail_the_run_at_the_end(self) -> None:
-        refs = {"Read And Classify Invoice Email": {"json": self.DECISION}}
-        noted = run_one("Note Label Failure", [{"json": {"error": "Request failed with status code 403"}}], refs)
-        self.assertEqual({"label_failed": True, "gmail_message_id": "18f0a1b2c3d4e5f6",
-                          "label_error": "Request failed with status code 403"}, noted["output"][0]["json"])
-        alert_refs = {"Alert Needed": noted["output"][0], "Choose Label": {"json": {"gmail_message_id": "18f0a1b2c3d4e5f6"}}}
-        sent = run_one("Alert Sent", [{"json": {"ok": True}}], alert_refs)
-        self.assertEqual((True, False), (sent["output"][0]["json"]["label_failed"], sent["output"][0]["json"]["alert_failed"]))
-        alert_failed = run_one("Note Alert Failure", [{"json": {"error": "Bad Request: chat not found"}}],
-                               {"Alert Needed": {"json": {"id": "18f0a1b2c3d4e5f6"}},
-                                "Choose Label": {"json": {"gmail_message_id": "18f0a1b2c3d4e5f6"}}})
-        self.assertEqual((True, "Bad Request: chat not found"), (alert_failed["output"][0]["json"]["alert_failed"],
-                                                                 alert_failed["output"][0]["json"]["alert_error"]))
-        handled = [{"json": {"id": "18f0a1b2c3d4e5f7", "labelIds": ["Label_FILED"]}}, {"json": {"route": "IGNORE"}}]
+    def match(self, labels: list[dict], names: list[str]) -> list[dict]:
+        result = run_one("Match Label Names", [{"json": label} for label in labels],
+                         {"Choose Label": {"json": {"label_names": names}}})
+        self.assertTrue(result["ok"], result)
+        return [item["json"] for item in result["output"]]
+
+    def test_labels_are_found_by_name_or_created(self) -> None:
+        names = ["Automation/SIMBA", "Automation/Needs review"]
+        listed = [{"id": "INBOX", "name": "INBOX", "type": "system"}, {"id": "Label_7", "name": "automation/simba", "type": "user"},
+                  {"id": "Label_8", "name": "Automation/Needs review", "type": "user"}]
+        self.assertEqual([{"create": False, "labels_ok": True, "label_ids": ["Label_7", "Label_8"]}], self.match(listed, names))
+        missing = self.match(listed[:2], names)
+        self.assertEqual([{"create": True, "name": "Automation/Needs review", "found": {"Automation/SIMBA": "Label_7"}}], missing)
+        both = self.match(listed[:1], names)
+        self.assertEqual(["Automation/SIMBA", "Automation/Needs review"], [item["name"] for item in both])
+        for label, labels, code in (
+            ("list failed", [{"error": "Request failed with status code 403"}], "label_list_failed"),
+            ("nothing listed", [], "label_list_failed"),
+            ("two labels match", listed + [{"id": "Label_9", "name": "AUTOMATION/SIMBA", "type": "user"}], "label_name_unclear"),
+            ("a system label", [{"id": "INBOX", "name": "Automation/SIMBA", "type": "system"}], "label_name_is_system"),
+        ):
+            with self.subTest(label):
+                self.assertEqual([{"create": False, "labels_ok": False, "label_error": code}], self.match(labels, names))
+        evaluated = run_nodes([{"node": "Create Gmail Label", "param": "name", "input": [{"json": missing[0]}]}])[0]
+        self.assertEqual("Automation/Needs review", evaluated["output"])
+
+    def collect(self, rows: list[dict], asked: list[dict], names: list[str]) -> dict:
+        result = run_one("Collect Label Ids", [{"json": row} for row in rows],
+                         {"Choose Label": {"json": {"label_names": names}},
+                          "Match Label Names": [{"json": item} for item in asked]})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(1, len(result["output"]))
+        return result["output"][0]["json"]
+
+    def test_collect_label_ids_checks_every_create(self) -> None:
+        names = ["Automation/SIMBA", "Automation/Needs review"]
+        found = {"create": False, "labels_ok": True, "label_ids": ["Label_7", "Label_8"]}
+        self.assertEqual(found, self.collect([found], [found], names))
+        failed_list = {"create": False, "labels_ok": False, "label_error": "label_list_failed"}
+        self.assertEqual(failed_list, self.collect([failed_list], [failed_list], names))
+        asked = [{"create": True, "name": "Automation/Needs review", "found": {"Automation/SIMBA": "Label_7"}}]
+        made = {"id": "Label_10", "name": "Automation/Needs review", "type": "user"}
+        self.assertEqual({"labels_ok": True, "label_ids": ["Label_7", "Label_10"]}, self.collect([made], asked, names))
+        for label, rows in (("create failed", [{"error": "Label name exists or conflicts"}]),
+                            ("another name", [dict(made, name="Automation/Other")]),
+                            ("no id", [dict(made, id="")]),
+                            ("answers missing", [])):
+            with self.subTest(label):
+                self.assertEqual({"labels_ok": False, "label_error": "label_create_failed"},
+                                 self.collect(rows or [{}], asked if rows else asked * 2, names))
+
+    def test_gmail_failures_never_undo_filing_and_are_checked_against_gmails_answer(self) -> None:
+        noted = run_one("Note Label Failure", [{"json": {"error": "Request failed with status code 403"}}])["output"][0]["json"]
+        self.assertEqual({"label_failed": True, "archive_failed": False, "mailbox_code": "label_add_failed"}, noted)
+        listed = run_one("Note Label Failure", [{"json": {"labels_ok": False, "label_error": "label_list_failed"}}])
+        self.assertEqual("label_list_failed", listed["output"][0]["json"]["mailbox_code"])
+        archive = run_one("Note Archive Failure", [{"json": {"error": "x"}}])["output"][0]["json"]
+        self.assertEqual({"label_failed": False, "archive_failed": True, "mailbox_code": "archive_failed"}, archive)
+
+        def done(answer: dict, archive_wanted: bool) -> dict:
+            result = run_one("Mailbox Done", [{"json": answer}],
+                             {"Choose Label": {"json": {"archive": archive_wanted}},
+                              "Collect Label Ids": {"json": {"label_ids": ["Label_7", "Label_8"]}}})
+            self.assertTrue(result["ok"], result)
+            return result["output"][0]["json"]
+
+        ok = {"label_failed": False, "archive_failed": False, "mailbox_code": ""}
+        self.assertEqual(dict(ok, archived=True), done({"id": "m", "labelIds": ["Label_7", "Label_8", "UNREAD"]}, True))
+        self.assertEqual(dict(ok, archived=False), done({"id": "m", "labelIds": ["INBOX", "Label_7", "Label_8"]}, False))
+        self.assertEqual("label_not_confirmed", done({"id": "m", "labelIds": ["Label_7"]}, False)["mailbox_code"])
+        self.assertEqual("label_not_confirmed", done({"id": "m"}, False)["mailbox_code"])
+        self.assertEqual({"label_failed": False, "archive_failed": True, "archived": False, "mailbox_code": "archive_not_confirmed"},
+                         done({"id": "m", "labelIds": ["INBOX", "Label_7", "Label_8"]}, True))
+        self.assertEqual(dict(noted, archived=False), done(noted, True))
+        self.assertEqual(dict(archive, archived=False), done(archive, True))
+
+    def trial(self, choose: dict, mailbox: dict) -> dict:
+        result = run_one("Build Trial Copy", [{"json": mailbox}], {"Choose Label": {"json": choose}, "Mailbox Done": {"json": mailbox}})
+        self.assertTrue(result["ok"], result)
+        return result["output"][0]["json"]
+
+    def test_trial_copy_has_fixed_facts_only(self) -> None:
+        chosen = self.choose({"stored": True, "route": "FILE", "review_reasons": [], "drive_file_id": "DRIVEFILE1"})
+        mailbox = {"label_failed": False, "archive_failed": False, "archived": True, "mailbox_code": ""}
+        request = self.trial(chosen, mailbox)
+        # The shape is the INTAKE_TRIAL contract of XB Accounts Notice Email (lane G1-T, 8 Dec 2026).
+        self.assertEqual({"kind": "INTAKE_TRIAL", "ref": "trial:simba-18f0a1b2c3d4e5f6", "short": "SIMBA FILED OCT 2026",
+                          "lines": ["Source: SIMBA", "Result: FILED", "Month: OCT 2026", "Invoice number: ...345",
+                                    "Drive file: https://drive.google.com/file/d/DRIVEFILE1/view",
+                                    "Gmail message: ...5f6"]}, request)
+        review = self.choose({"route": "REVIEW", "store": False, "review_reasons": ["FORWARDED_COPY"]}, "FORWARDED_COPY")
+        failed = self.trial(review, {"label_failed": True, "archive_failed": False, "archived": False, "mailbox_code": "x"})
+        self.assertEqual("SIMBA REVIEW OCT 2026", failed["short"])
+        self.assertEqual("Drive file: none", failed["lines"][4])
+        unknown = self.trial(dict(chosen, month="unknown", invoice_tail="not found", drive_file_id="short",
+                                  gmail_message_id="18F0A1B2C3D4E5F6"), mailbox)
+        self.assertEqual(("trial:simba-18f0a1b2c3d4e5f6", "SIMBA FILED month unknown"), (unknown["ref"], unknown["short"]))
+        self.assertEqual(["Month: unknown", "Invoice number: none", "Drive file: none", "Gmail message: ...5f6"],
+                         unknown["lines"][2:])
+        for value in (request, failed, unknown):
+            self.assertEqual(6, len(value["lines"]))
+            self.assertNotIn(INVOICE, json.dumps(value))
+            self.assertNotIn("@", json.dumps(value))
+
+    def test_trial_copy_fits_xb_accounts_notice_email(self) -> None:
+        # The INTAKE_TRIAL kind is added to XB Accounts Notice Email by the Town Council lane (G1-T). Until then the
+        # fields are checked by the notice's own closed validator under an existing kind, so ref, short and lines
+        # follow its rules; once the kind exists, the real request must pass unchanged.
+        chosen = self.choose({"stored": True, "route": "FILE", "review_reasons": [], "drive_file_id": "DRIVEFILE1"})
+        request = self.trial(chosen, {"label_failed": False, "archive_failed": False, "archived": True, "mailbox_code": ""})
+        notice_code = next(n for n in json.loads(NOTICE_WORKFLOW.read_text(encoding="utf-8"))["nodes"]
+                           if n["name"] == "Validate Notice Request")["parameters"]["jsCode"]
+        settings = {"accounts_inbox": "accounts@example.com", "accounts_lead": "lead@example.com",
+                    "director": "director@example.com", "live_kinds": "", "owner": "owner@example.com",
+                    "sales_lead": "sales@example.com", "test_mode": True, "test_recipient": "ops@example.com"}
+        kinds = ["TC_MISSING"] + (["INTAKE_TRIAL"] if "INTAKE_TRIAL:" in notice_code else [])
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                out = run_one("Validate Notice Request", [], {"When Called By Another Workflow": {"json": dict(request, kind=kind)},
+                                                             "Notice Settings": {"json": settings}}, workflow=NOTICE_WORKFLOW)
+                self.assertTrue(out["ok"], out)
+                self.assertIs(True, out["output"][0]["json"]["valid"], out["output"][0]["json"])
+                self.assertEqual("ops@example.com", out["output"][0]["json"]["to"])
+
+    def email_done(self, choose: dict, trial_answer: dict, alert_answer: dict | None = None, trial_copy: bool = True,
+                   mailbox: dict | None = None) -> dict:
+        refs = {"Intake Settings": {"json": dict(SETTINGS, trial_copy=trial_copy)}, "Choose Label": {"json": choose},
+                "Mailbox Done": {"json": mailbox or {"label_failed": False, "archive_failed": False, "archived": True,
+                                                     "mailbox_code": ""}}}
+        if alert_answer is not None:
+            refs["Send Review Alert"] = {"json": alert_answer}
+        result = run_one("Email Done", [{"json": trial_answer}], refs)
+        self.assertTrue(result["ok"], result)
+        return result["output"][0]["json"]
+
+    def test_email_done_reads_the_sub_workflow_answers(self) -> None:
+        filed = {"result": "FILED", "alert": None, "gmail_message_id": "18f0a1b2c3d4e5f6"}
+        review = {"result": "REVIEW", "alert": {"key": "needs_review_5f6"}, "gmail_message_id": "18f0a1b2c3d4e5f6"}
+        clean = self.email_done(filed, {"outcome": "sent", "reason": ""})
+        self.assertEqual({"gmail_message_id": "18f0a1b2c3d4e5f6", "result": "FILED", "archived": True, "label_failed": False,
+                          "archive_failed": False, "mailbox_code": "", "alert_failed": False, "alert_code": "",
+                          "trial_failed": False, "trial_code": ""}, clean)
+        self.assertFalse(self.email_done(filed, {"outcome": "held", "reason": "NOTICE_DUPLICATE"})["trial_failed"])
+        for answer in ({"outcome": "rejected", "reason": "NOTICE_KIND"}, {"outcome": "send_failed", "reason": "http_500"},
+                       {"error": "Workflow does not exist"}, {"outcome": "held", "reason": "NOTICE_FLOOD"}):
+            with self.subTest(answer=answer):
+                self.assertTrue(self.email_done(filed, answer)["trial_failed"])
+        self.assertEqual("rejected:NOTICE_KIND", self.email_done(filed, {"outcome": "rejected", "reason": "NOTICE_KIND"})["trial_code"])
+        # trial_copy false: no trial copy was asked for, so its answer is never read.
+        self.assertFalse(self.email_done(filed, {"anything": 1}, trial_copy=False)["trial_failed"])
+        for answer, failed in (({"ok": True, "outcome": "sent", "code": ""}, False), ({"ok": True, "outcome": "folded", "code": ""}, False),
+                               ({"ok": False, "outcome": "rejected", "code": "OPS_ALERT_SYSTEM"}, True),
+                               ({"error": "Workflow does not exist"}, True)):
+            with self.subTest(alert=answer):
+                self.assertEqual(failed, self.email_done(review, {"outcome": "sent"}, answer)["alert_failed"])
+        mailbox = {"label_failed": True, "archive_failed": False, "archived": False, "mailbox_code": "label_list_failed"}
+        self.assertEqual((True, "label_list_failed"),
+                         tuple(self.email_done(filed, {"outcome": "sent"}, mailbox=mailbox)[k] for k in ("label_failed", "mailbox_code")))
+
+    def test_gmail_alert_or_trial_failures_fail_the_run_at_the_end(self) -> None:
+        handled = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f7", "label_failed": False, "archive_failed": False,
+                             "alert_failed": False, "trial_failed": False}}, {"json": {"route": "IGNORE"}}]
         clean = run_one("Report Failures", handled)
-        self.assertEqual({"emails_handled": 2, "label_failures": 0, "alert_failures": 0}, clean["output"][0]["json"])
-        failed = run_one("Report Failures", handled + [sent["output"][0], alert_failed["output"][0]])
+        self.assertEqual({"emails_handled": 2, "label_failures": 0, "archive_failures": 0, "alert_failures": 0,
+                          "trial_failures": 0}, clean["output"][0]["json"])
+        bad = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f6", "label_failed": True}},
+               {"json": {"gmail_message_id": "18f0a1b2c3d4eabc", "archive_failed": True, "trial_failed": True}},
+               {"json": {"gmail_message_id": "18f0a1b2c3d4e999", "alert_failed": True}}]
+        failed = run_one("Report Failures", handled + bad)
         self.assertFalse(failed["ok"])
-        self.assertIn("1 SIMBA email(s) are stored in Google Drive, but the Gmail label could not be added", failed["error"])
-        self.assertIn("1 SIMBA review alert(s) could not be sent on Telegram", failed["error"])
-        self.assertIn("18f0a1b2c3d4e5f6", failed["error"])
+        self.assertTrue(failed["error"].startswith("SIMBA_AFTER_FILING_FAILED: label=1 archive=1 alert=1 trial=1 "
+                                                   "gmail=...5f6,...abc,...999. The invoices are in Google Drive"), failed["error"])
+        self.assertNotIn("18f0a1b2c3d4", failed["error"])
 
 
 class ErrorAlertWorkflowTests(unittest.TestCase):
@@ -1061,26 +1319,42 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         cls.workflow = json.loads(cls.raw)
         cls.nodes = {node["name"]: node for node in cls.workflow["nodes"]}
 
-    def test_error_trigger_to_one_bounded_telegram_alert(self) -> None:
+    def build(self, payload: dict) -> dict:
+        result = run_one("Build Error Alert", [{"json": payload}], workflow=ERROR_WORKFLOW)
+        self.assertTrue(result["ok"], result)
+        return result["output"][0]["json"]
+
+    def assert_accepted(self, alert: dict) -> None:
+        request = dict(alert, system=SYSTEM)
+        out = run_one("Validate Alert Request", [{"json": request}], workflow=OPS_ALERT_WORKFLOW)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(dict(request, valid=True), out["output"][0]["json"])
+
+    def test_error_trigger_to_one_ops_alert_email(self) -> None:
         workflow = self.workflow
         self.assertEqual(("SIMBA Invoices - Error Alert", False, False, None, {}),
                          (workflow["name"], workflow["active"], workflow["settings"]["availableInMCP"],
                           workflow["staticData"], workflow["pinData"]))
         self.assertNotIn("errorWorkflow", workflow["settings"])
-        self.assertEqual({"n8n-nodes-base.errorTrigger", "n8n-nodes-base.code", "n8n-nodes-base.telegram",
+        self.assertEqual({"n8n-nodes-base.errorTrigger", "n8n-nodes-base.code", "n8n-nodes-base.executeWorkflow",
                           "n8n-nodes-base.stickyNote"}, {node["type"] for node in workflow["nodes"]})
         for node in workflow["nodes"]:
             self.assertNotIn("credentials", node, node["name"])
             self.assertNotIn("webhookId", node, node["name"])
-        self.assertEqual({"SIMBA Intake Failed": "Build Error Alert", "Build Error Alert": "Send Error Alert"},
+        self.assertEqual({"SIMBA Intake Failed": "Build Error Alert", "Build Error Alert": "Send Error Alert",
+                          "Send Error Alert": "Check Alert Sent"},
                          {name: links["main"][0][0]["node"] for name, links in workflow["connections"].items()})
         send = self.nodes["Send Error Alert"]
         # A failed alert must fail this workflow visibly, never be swallowed.
         self.assertNotIn("onError", send)
-        self.assertEqual(("REPLACE_WITH_TELEGRAM_CHAT_ID", "={{ $json.alert_text }}", False),
-                         (send["parameters"]["chatId"], send["parameters"]["text"],
-                          send["parameters"]["additionalFields"]["appendAttribution"]))
+        self.assertEqual(("REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "once", True),
+                         (send["parameters"]["workflowId"]["value"], send["parameters"]["mode"],
+                          send["parameters"]["options"]["waitForSubWorkflow"]))
+        self.assertEqual({"system": SYSTEM, "severity": "={{ $json.severity }}", "key": "={{ $json.key }}",
+                          "short": "={{ $json.short }}", "lines": "={{ $json.lines }}"},
+                         send["parameters"]["workflowInputs"]["value"])
         self.assertTrue(all(ord(ch) < 128 for ch in self.raw))
+        self.assertNotIn("telegram", self.raw.lower())
 
     def test_runbook_and_note_require_the_error_workflow_to_be_published(self) -> None:
         # n8n runs only the published version of an error workflow; an unpublished one sends no alert.
@@ -1094,26 +1368,64 @@ class ErrorAlertWorkflowTests(unittest.TestCase):
         self.assertLess(published, selected)
         self.assertLess(selected, setup.index("publish `SIMBA Invoices - Email To Drive`"))
         self.assertEqual(1, setup.count("set **Error workflow** to `SIMBA Invoices - Error Alert`, and publish"))
-        self.assertIn("until one Telegram failure alert arrives", setup)
+        self.assertIn("until one SIMBA-INV failure alert email arrives", setup)
+        self.assertNotIn("Telegram", setup)
         note = self.nodes["Overview"]["parameters"]["content"]
         self.assertIn("Must be published (active)", note)
 
-    def test_alert_text_carries_no_error_message_or_email_content(self) -> None:
+    def test_alert_carries_no_error_message_or_email_content(self) -> None:
         payload = {"execution": {"id": "1234", "url": "https://n8n.example.com/workflow/abc/executions/1234",
                                  "lastNodeExecuted": "Look For Existing Copy In Drive", "mode": "trigger",
                                  "error": {"name": "NodeApiError", "message": "Invoice " + INVOICE + " for someone@example.com"}},
                    "workflow": {"id": "abc", "name": "SIMBA Invoices - Email To Drive <b>"}}
-        result = run_one("Build Error Alert", [{"json": payload}], workflow=ERROR_WORKFLOW)
-        self.assertTrue(result["ok"], result)
-        text = result["output"][0]["json"]["alert_text"]
-        self.assertTrue(text.startswith("SIMBA invoice intake failed\nWorkflow: SIMBA Invoices - Email To Drive b\n"
-                                        "Stopped at: Look For Existing Copy In Drive\nExecution: 1234\n"
-                                        "Open: https://n8n.example.com/workflow/abc/executions/1234\nTime: "), text)
+        alert = self.build(payload)
+        self.assertEqual(("ERROR", "run_stopped_look_for_existing_copy_in_drive", "run_stopped"),
+                         (alert["severity"], alert["key"], alert["short"]))
+        self.assertEqual(["SIMBA invoice intake failed.", "Workflow: SIMBA Invoices - Email To Drive b",
+                          "Stopped at: Look For Existing Copy In Drive", "Execution: 1234",
+                          "Open: https://n8n.example.com/workflow/abc/executions/1234"], alert["lines"][:5])
+        self.assertRegex(alert["lines"][5], r"^Time: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} SGT$")
+        text = json.dumps(alert)
         for leaked in (INVOICE, "someone@example.com", "NodeApiError", "<"):
             self.assertNotIn(leaked, text)
-        bare = run_one("Build Error Alert", [{"json": {}}], workflow=ERROR_WORKFLOW)["output"][0]["json"]["alert_text"]
-        self.assertIn("Workflow: unknown\nStopped at: unknown\nExecution: unknown\nTime: ", bare)
-        self.assertNotIn("Open:", bare)
+        self.assert_accepted(alert)
+        bare = self.build({})
+        self.assertEqual(["SIMBA invoice intake failed.", "Workflow: unknown", "Stopped at: unknown", "Execution: unknown"],
+                         bare["lines"][:4])
+        self.assertFalse(any(line.startswith("Open:") for line in bare["lines"]))
+        self.assertEqual("run_stopped_unknown", bare["key"])
+        self.assert_accepted(bare)
+        daily = self.build({"execution": {"id": "9", "lastNodeExecuted": "Check Mailbox Access"}})
+        self.assertIn("The daily mailbox check could not read the intake mailbox: check its Gmail credential.", daily["lines"])
+        self.assert_accepted(daily)
+
+    def test_a_failure_after_filing_names_counts_and_gmail_endings_only(self) -> None:
+        handled = [{"json": {"gmail_message_id": "18f0a1b2c3d4e5f6", "label_failed": True}},
+                   {"json": {"gmail_message_id": "18f0a1b2c3d4eabc", "trial_failed": True}}]
+        thrown = run_one("Report Failures", handled)["error"]
+        alert = self.build({"execution": {"id": "77", "lastNodeExecuted": "Report Failures", "error": {"message": thrown}},
+                            "workflow": {"name": "SIMBA Invoices - Email To Drive"}})
+        self.assertEqual(("after_filing_failed", "after_filing_failed"), (alert["key"], alert["short"]))
+        self.assertEqual("SIMBA invoice intake: the invoices are in Google Drive, but a step after filing failed.", alert["lines"][0])
+        self.assertIn("Failed after filing: label=1 archive=0 alert=0 trial=1; Gmail messages ...5f6,...abc.", alert["lines"])
+        self.assert_accepted(alert)
+        # Anything that only looks like the code, or carries more than the pattern allows, is not quoted.
+        for message in ("SIMBA_AFTER_FILING_FAILED: label=1 archive=0 alert=0 trial=0 gmail=someone@example.com. x",
+                        "x SIMBA_AFTER_FILING_FAILED: label=1 archive=0 alert=0 trial=0 gmail=...abc. x"):
+            with self.subTest(message=message):
+                other = self.build({"execution": {"lastNodeExecuted": "Report Failures", "error": {"message": message}}})
+                self.assertEqual("run_stopped_report_failures", other["key"])
+                self.assertNotIn("example.com", json.dumps(other))
+
+    def test_a_lost_alert_fails_the_error_workflow(self) -> None:
+        for answer in ({"ok": True, "outcome": "sent", "code": ""}, {"ok": True, "outcome": "folded", "code": ""}):
+            self.assertTrue(run_one("Check Alert Sent", [{"json": answer}], workflow=ERROR_WORKFLOW)["ok"])
+        for answer in ({"ok": False, "outcome": "rejected", "code": "OPS_ALERT_LINES"}, {"ok": False, "outcome": "send_failed",
+                                                                                         "code": "http_500"}, {}):
+            with self.subTest(answer=answer):
+                result = run_one("Check Alert Sent", [{"json": answer}], workflow=ERROR_WORKFLOW)
+                self.assertFalse(result["ok"])
+                self.assertIn("SIMBA-INV alert email was not sent", result["error"])
 
 
 class CiTriggerTests(unittest.TestCase):

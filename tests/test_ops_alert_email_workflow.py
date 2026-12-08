@@ -67,9 +67,10 @@ EXPECTED_EDGES = {
     ("Classify Send Error", 0, "Log Send Failed"),
     ("Log Send Failed", 0, "Return Send Failed"),
 }
+HEALTH_WORKFLOW = Path(__file__).resolve().parents[1] / "n8n-workflows" / "xb_daily_health.workflow.json"
 SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL",
-           "TC-NOTICE", "CONSIGN-INV")
-SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL|TC-NOTICE|CONSIGN-INV) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
+           "TC-NOTICE", "CONSIGN-INV", "SIMBA-INV")
+SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL|TC-NOTICE|CONSIGN-INV|SIMBA-INV) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 CANARY = "CANARY-NOTE-0001-XYZ"
 # 6 Nov 2026 14:30:00 SGT, a fixed clock for every Decide run.
@@ -356,10 +357,12 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertIn("`XT-TILL`", readme)
         self.assertIn("TC-NOTICE", notes)
         self.assertIn("`TC-NOTICE`", readme)
+        self.assertIn("SIMBA-INV", notes)
+        self.assertIn("`SIMBA-INV`", readme)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for column in LOG_COLUMNS + ["xb_alert_email_log", "folded_flood", "send_failed", "daily_health", "HEALTH",
                                      "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL", "TC-NOTICE",
-                                     "CONSIGN-INV"]:
+                                     "CONSIGN-INV", "SIMBA-INV"]:
             self.assertIn(column, doc)
 
 
@@ -797,7 +800,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         code = self.nodes_code()
         self.assertIn("const SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', "
                       "'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'TC-NOTICE', "
-                      "'CONSIGN-INV'];", code)
+                      "'CONSIGN-INV', 'SIMBA-INV'];", code)
         for system in ("KIT-RETAG ", "kit-retag", "KIT_RETAG", "KIT-RETAGGER", "SHOPIFY"):
             (out,) = self.validate(request(system=system))
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
@@ -938,6 +941,38 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                   request(system="AC2-SALES", key="x", short="x", lines=["see CONSIGN-INV"])]
         for body, out in zip(bodies, self.validate(*bodies)):
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
+
+    # ---- SIMBA-INV (#117, #244): the SIMBA invoice intake, an ordinary system ---- #
+    def test_simba_inv_alerts_pass_and_stay_separate(self):
+        for system in ("SIMBA", "SIMBA-INV ", "simba-inv", "SIMBA_INV", "SIMBA-INVOICE"):
+            (out,) = self.validate(request(system=system))
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
+        for alert in (request(system="SIMBA-INV", severity="WARN", key="needs_review_5f6", short="needs_review",
+                              lines=["A SIMBA bill needs a person to check it.", "Reason: FORWARDED_COPY"]),
+                      request(system="SIMBA-INV", severity="ERROR", key="after_filing_failed", short="after_filing_failed",
+                              lines=["Failed after filing: label=1 archive=0 alert=0 trial=0; Gmail messages ...5f6."])):
+            (out,) = self.validate(alert)
+            self.assertEqual(out, {"valid": True, **alert})
+            plan = self.decide([], {"valid": True, **alert})
+            self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
+        bodies = [request(system="SIMBA-INV", key="x", short="x", lines=["see TC-NOTICE"]),
+                  request(system="TC-NOTICE", key="x", short="x", lines=["see SIMBA-INV"])]
+        for body, out in zip(bodies, self.validate(*bodies)):
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
+
+    def test_daily_health_naming_the_simba_jobs_is_still_accepted(self):
+        # The daily health email lists the job as "SIMBA intake" (xb_daily_health). The system is SIMBA-INV, not
+        # SIMBA, so naming the job never makes this node refuse the HEALTH email as naming another system.
+        health = request(system="HEALTH", severity="INFO", key="daily_health", short="OK 12 jobs 2026-12-08",
+                         lines=["SIMBA intake: OK", "SIMBA error alert: OK"])
+        (out,) = self.validate(health)
+        self.assertEqual(out, {"valid": True, **health})
+        labels = re.findall(r"label: '([^']+)'", json.dumps(json.loads(HEALTH_WORKFLOW.read_text(encoding="utf-8"))))
+        names = re.findall(r"simba_intake: '([^']+)'", HEALTH_WORKFLOW.read_text(encoding="utf-8"))
+        shown = [text for text in labels + names if "SIMBA" in text.upper()]
+        self.assertTrue(shown)
+        for text in shown:
+            self.assertFalse([system for system in SYSTEMS if system in text], text)
 
     def nodes_code(self):
         workflow =json.loads(WORKFLOW.read_text(encoding="utf-8"))

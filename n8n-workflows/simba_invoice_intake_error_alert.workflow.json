@@ -25,29 +25,108 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Builds one short Telegram alert from n8n's error data: which workflow failed, the step it stopped\n// at, the execution number and link, and the time. Nothing from the email or PDF is copied, and the\n// error message itself is left out because it can quote data; open the execution in n8n to see it.\nconst data = $input.first().json || {};\nconst execution = data.execution || {};\nconst workflow = data.workflow || {};\nconst clean = (value, max) => String(value === undefined || value === null ? '' : value)\n  .replace(/[\\u0000-\\u001f\\u007f<>&]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, max);\nconst url = clean(execution.url, 300);\nconst lines = [\n  'SIMBA invoice intake failed',\n  'Workflow: ' + (clean(workflow.name, 120) || 'unknown'),\n  'Stopped at: ' + (clean(execution.lastNodeExecuted, 120) || 'unknown'),\n  'Execution: ' + (clean(execution.id, 40) || 'unknown'),\n];\nif (/^https?:\\/\\//i.test(url)) lines.push('Open: ' + url);\nlines.push('Time: ' + new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' SGT');\nlines.push('Emails in that run may need filing by hand; see the SIMBA runbook, \"Failures\".');\nreturn [{ json: { alert_text: lines.join('\\n') } }];\n"
+        "jsCode": "// Builds one SIMBA-INV alert for the shared XB Ops Alert Email from n8n's error data: which workflow failed,\n// the step it stopped at, the execution number and link, and the time. Nothing from the email or PDF is copied.\n// The error message is read only for the fixed code SIMBA_AFTER_FILING_FAILED (a label, archive, review alert\n// or trial copy failed after filing), whose counts and Gmail id tails must match a strict pattern. Any other\n// error text is left out because it can quote data; open the execution in n8n to see it.\nconst data = $input.first().json || {};\nconst execution = data.execution || {};\nconst workflow = data.workflow || {};\nconst clean = (value, max) => String(value === undefined || value === null ? '' : value)\n  .replace(/[^\\x20-\\x7E]|[<>&]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, max);\nconst url = clean(execution.url, 280);\nconst stopped = clean(execution.lastNodeExecuted, 120) || 'unknown';\nconst message = String((execution.error && execution.error.message) || '');\nconst after = message.match(/^SIMBA_AFTER_FILING_FAILED: (label=\\d{1,4} archive=\\d{1,4} alert=\\d{1,4} trial=\\d{1,4}) gmail=((?:\\.\\.\\.[A-Za-z0-9]{1,3})(?:,\\.\\.\\.[A-Za-z0-9]{1,3}){0,9})\\. /);\nconst slug = stopped.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 80) || 'unknown';\nconst lines = [\n  after ? 'SIMBA invoice intake: the invoices are in Google Drive, but a step after filing failed.'\n    : 'SIMBA invoice intake failed.',\n  'Workflow: ' + (clean(workflow.name, 120) || 'unknown'),\n  'Stopped at: ' + stopped,\n  'Execution: ' + (clean(execution.id, 40) || 'unknown'),\n];\nif (/^https?:\\/\\//i.test(url)) lines.push('Open: ' + url);\nlines.push('Time: ' + new Date(Date.now() + 8 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 19) + ' SGT');\nif (after) {\n  lines.push('Failed after filing: ' + after[1] + '; Gmail messages ' + after[2] + '.');\n  lines.push('What to do: docs/simba_invoice_intake.md, \"After filing failed\".');\n} else if (stopped === 'Check Mailbox Access') {\n  lines.push('The daily mailbox check could not read the intake mailbox: check its Gmail credential.');\n  lines.push('What to do: docs/simba_invoice_intake.md, \"Failures\".');\n} else {\n  lines.push('Emails in that run may need filing by hand; see docs/simba_invoice_intake.md, \"Failures\".');\n}\nreturn [{ json: {\n  severity: 'ERROR',\n  key: after ? 'after_filing_failed' : 'run_stopped_' + slug,\n  short: after ? 'after_filing_failed' : 'run_stopped',\n  lines,\n} }];\n"
       }
     },
     {
       "id": "00000000-0000-4244-9000-000000000003",
       "name": "Send Error Alert",
-      "type": "n8n-nodes-base.telegram",
+      "type": "n8n-nodes-base.executeWorkflow",
       "typeVersion": 1.2,
       "position": [
         440,
         300
       ],
       "parameters": {
-        "chatId": "REPLACE_WITH_TELEGRAM_CHAT_ID",
-        "text": "={{ $json.alert_text }}",
-        "additionalFields": {
-          "appendAttribution": false,
-          "disable_web_page_preview": true
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "SIMBA-INV",
+            "severity": "={{ $json.severity }}",
+            "key": "={{ $json.key }}",
+            "short": "={{ $json.short }}",
+            "lines": "={{ $json.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
         }
-      },
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 5000
+      }
+    },
+    {
+      "id": "00000000-0000-4244-9000-000000000005",
+      "name": "Check Alert Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// XB Ops Alert Email answers { ok, outcome, code }. Anything but ok (sent, or folded as a repeat) fails\n// this workflow, so a lost alert stays visible in n8n Executions (failed runs are kept).\nconst answer = $input.first() ? $input.first().json || {} : {};\nconst word = (value) => (typeof value === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(value) ? value : 'none');\nif (answer.ok !== true) {\n  throw new Error('SIMBA-INV alert email was not sent: ' + word(answer.outcome) + ':' + word(answer.code));\n}\nreturn [{ json: { ok: true, outcome: word(answer.outcome) } }];\n"
+      }
     },
     {
       "id": "00000000-0000-4244-9000-000000000004",
@@ -61,7 +140,7 @@
       "parameters": {
         "width": 760,
         "height": 340,
-        "content": "# SIMBA invoices: error alert\n\n- Runs when \"SIMBA Invoices - Email To Drive\" fails on its own (not on manual editor runs).\n- Must be published (active): n8n runs only the published version of an error workflow, so publish it with or before the main workflow.\n- Sends one Telegram message: workflow, the step it stopped at, execution number and link, and time. No email, PDF or error text is copied.\n- A failed Telegram send fails this workflow too, so it stays visible in n8n Executions.\n\n## Required manual configuration:\n\n- **Send Error Alert**\n  - `Chat ID`: the Telegram chat for alerts (the same one EnergyGrid alerts use).\n- **SIMBA Invoices - Email To Drive, Workflow settings**\n  - `Error workflow`: this workflow.\n"
+        "content": "# SIMBA invoices: error alert\n\n- Runs when \"SIMBA Invoices - Email To Drive\" fails on its own (not on manual editor runs).\n- Must be published (active): n8n runs only the published version of an error workflow, so publish it with or before the main workflow.\n- Sends one alert email through XB Ops Alert Email (system SIMBA-INV, severity ERROR): workflow, the step it stopped at, execution number and link, and time. For a failure after filing it adds the counts and Gmail id endings. No email, PDF or other error text is copied.\n- If the alert email is not sent, this workflow fails too, so it stays visible in n8n Executions.\n\n## Required manual configuration:\n\n- **Send Error Alert**\n  - `Workflow`: the id of XB Ops Alert Email.\n- **SIMBA Invoices - Email To Drive, Workflow settings**\n  - `Error workflow`: this workflow.\n"
       }
     }
   ],
@@ -82,6 +161,17 @@
         [
           {
             "node": "Send Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Error Alert": {
+      "main": [
+        [
+          {
+            "node": "Check Alert Sent",
             "type": "main",
             "index": 0
           }
