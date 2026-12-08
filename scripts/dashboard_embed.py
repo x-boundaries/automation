@@ -25,6 +25,9 @@ Usage:
     python scripts/dashboard_embed.py PAGE [--out OUT]   refresh every block and fill every placeholder
     python scripts/dashboard_embed.py --check PAGE       exit 1 if any block is not the current file
 
+Without --out the page is written over in place. Page sources kept as add-only records (for example
+in the private mailbox) must always be built with --out to a new file.
+
 The page is never printed: the output names only the repository paths, their sha256 and what
 happened. Exit codes: 0 done (or up to date), 1 --check found a stale block, 2 a page or path problem
 (nothing is written).

@@ -93,6 +93,25 @@ async function preloadCase(name) {
   } else if (name === 'sync-throw') {
     d[0].res(1); d[1].res(1); await flush(); await run;
     out.ok = result.ok; out.failed = result.failed.key; out.code = result.failed.error.code;
+  } else if (name === 'timeout') {
+    // f0 never answers; the others do. At 2 minutes f0 fails with code "timeout".
+    for (let i = 1; i < 4; i++) d[i].res(1);
+    await flush();
+    advance(119999); await flush();
+    out.beforeLimit = result === null;
+    advance(1); await flush(); await run;
+    out.ok = result.ok; out.failed = result.failed.key; out.code = result.failed.error.code;
+  } else if (name === 'drained') {
+    // f3 fails while f0-f2 still run: the run settles at once, but drained waits for f0-f2.
+    let drained = false;
+    d[3].rej(Object.assign(new Error('nope'), { code: 'x' })); await flush(); await run;
+    result.drained.then(() => { drained = true; });
+    await flush();
+    out.ok = result.ok; out.drainedAtFailure = drained; out.activeAtFailure = active;
+    d[0].res(1); d[1].rej(new Error('late')); await flush();
+    out.drainedAfterTwo = drained;
+    d[2].res(1); await flush(); await flush();
+    out.drainedAfterAll = drained; out.startedTotal = started.length;
   }
   return out;
 }
@@ -112,7 +131,7 @@ function tryCall(fn) { try { return { value: fn() }; } catch (e) { return { erro
     else if (c.fn === 'preloadConfig') out.push(await tryCall(() => T.runPreload(c.files === 'dup'
         ? [{ key: 'a', label: 'A', load: () => 1 }, { key: 'a', label: 'B', load: () => 1 }]
         : c.files === 'empty' ? [] : [{ key: 'a', label: '', load: () => 1 }])));
-    else if (c.fn === 'consts') out.push({ q: T.Q_MAX, starters: T.MAX_STARTERS, slow: T.SLOW_AFTER_MS, conc: T.CONCURRENCY });
+    else if (c.fn === 'consts') out.push({ q: T.Q_MAX, starters: T.MAX_STARTERS, slow: T.SLOW_AFTER_MS, conc: T.CONCURRENCY, timeout: T.FILE_TIMEOUT_MS });
   }
   process.stdout.write(JSON.stringify(out));
 })().catch((e) => { process.stderr.write(String(e.stack || e)); process.exit(1); });
@@ -132,7 +151,7 @@ def run_node(job):
 class PureParts(unittest.TestCase):
     def test_constants_match_the_plan(self):
         (c,) = run_node([{"fn": "consts"}])
-        self.assertEqual(c, {"q": 8000, "starters": 3, "slow": 15000, "conc": 4})
+        self.assertEqual(c, {"q": 8000, "starters": 3, "slow": 15000, "conc": 4, "timeout": 120000})
 
     def test_band_escapes_and_hides_an_empty_meta(self):
         a, b, c = run_node([
@@ -212,7 +231,8 @@ class PureParts(unittest.TestCase):
 class PreloadRunner(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.ok, cls.slow, cls.fail, cls.sync = run_node([{"fn": "preload", "name": n} for n in ("ok", "slow", "fail", "sync-throw")])
+        cls.ok, cls.slow, cls.fail, cls.sync, cls.timeout, cls.drained = run_node(
+            [{"fn": "preload", "name": n} for n in ("ok", "slow", "fail", "sync-throw", "timeout", "drained")])
 
     def test_success_loads_every_file_four_at_a_time(self):
         self.assertEqual(self.ok["startedFirst"], [0, 1, 2, 3])
@@ -246,6 +266,20 @@ class PreloadRunner(unittest.TestCase):
         self.assertFalse(self.sync["ok"])
         self.assertEqual((self.sync["failed"], self.sync["code"]), ("f2", "sync"))
 
+    def test_a_file_that_never_answers_fails_after_two_minutes(self):
+        self.assertTrue(self.timeout["beforeLimit"], "nothing settles before the limit")
+        self.assertFalse(self.timeout["ok"])
+        self.assertEqual((self.timeout["failed"], self.timeout["code"]), ("f0", "timeout"))
+
+    def test_drained_waits_for_loads_still_running_after_a_failure(self):
+        d = self.drained
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["activeAtFailure"], 3)
+        self.assertFalse(d["drainedAtFailure"])
+        self.assertFalse(d["drainedAfterTwo"])
+        self.assertTrue(d["drainedAfterAll"])
+        self.assertEqual(d["startedTotal"], 4, "nothing new starts after the failure")
+
     def test_bad_file_lists_are_refused(self):
         dup, empty, nolabel = run_node([{"fn": "preloadConfig", "files": f} for f in ("dup", "empty", "nolabel")])
         for r in (dup, empty, nolabel):
@@ -257,6 +291,7 @@ class PreloadRunner(unittest.TestCase):
 FRAMES = [
     ("top", 1400), ("top", 375), ("top-dark", 1400), ("ask-states", 1400),
     ("splash-ok", 1400), ("splash-slow", 1400), ("splash-fail", 1400), ("splash-fail", 375), ("splash-reload", 1400),
+    ("top", 680), ("splash-lock", 1400), ("splash-retry-now", 1400),
 ]
 
 RUNNER = """<!doctype html><meta charset="utf-8"><body style="margin:0"><pre id="out">pending</pre><script>
@@ -454,7 +489,11 @@ class BrowserLayout(unittest.TestCase):
         self.assertTrue(r["starter"]["focused"])
         self.assertEqual(s["shift enter"]["input"], "line one", "Shift+Enter does not send")
         self.assertEqual(s["enter sent"]["input"], "")
-        self.assertEqual(r["sent"], ["first question", "please keep this"])
+        self.assertEqual(r["sent"], ["first question", "please keep this", "next question"])
+        self.assertEqual(s["error kept until the next question"]["reason"],
+                         "The question was too long for the model. Reference: XB-ABC12-3D4")
+        self.assertEqual(s["sent after error"]["reason"], "", "a new question clears the old error line")
+        self.assertFalse(s["sent after error"]["reasonError"])
         self.assertEqual(s["send returned false"]["input"], "please keep this", "onSend returning false keeps the text")
         self.assertTrue(s["ready"]["startersShown"])
         self.assertFalse(s["busy"]["startersShown"], "starters only while the chat is empty")
@@ -481,7 +520,12 @@ class BrowserLayout(unittest.TestCase):
     # ---- splash
     def test_splash_success_unlocks_only_after_every_file(self):
         r = self.r[("splash-ok", 1400)]
-        loading, done = r["steps"]
+        mounted, mounted_wait, loading, done = r["steps"]
+        for m in (mounted, mounted_wait):
+            self.assertTrue(m["appHidden"] and m["appInert"], "page hidden and inert from mount, before start()")
+            self.assertTrue(m["splashShown"])
+            self.assertEqual(m["count"], "0 of 8 loaded")
+            self.assertEqual({state for _, state in m["rows"]}, {"Waiting"})
         self.assertTrue(loading["splashShown"])
         self.assertTrue(loading["appHidden"] and loading["appInert"], "page hidden and inert while loading")
         self.assertEqual(loading["figures"], "")
@@ -557,6 +601,53 @@ class BrowserLayout(unittest.TestCase):
         self.assertFalse(s["reload failed"]["reloadBar"])
         self.assertTrue(s["locked"]["appHidden"] and s["locked"]["appInert"])
         self.assertEqual(s["locked"]["heading"], "Could not load Purchase orders")
+        self.assert_card_agrees(s["locked"], "po")
+
+    def assert_card_agrees(self, snap, failed_key):
+        # The failure card's list and count must agree with its heading (G2 round 1, F1).
+        rows = dict(snap["rows"])
+        self.assertEqual(rows[failed_key], "Failed")
+        loaded = sum(1 for v in rows.values() if v == "Loaded")
+        self.assertLess(loaded, 8)
+        self.assertEqual(snap["count"], f"{loaded} of 8 loaded")
+        self.assertEqual(snap["progress"], [loaded, 8])
+
+    def test_lock_after_a_good_load_marks_the_file_failed(self):
+        unlocked, locked = self.r[("splash-lock", 1400)]["steps"]
+        self.assertEqual(unlocked["count"], "8 of 8 loaded")
+        self.assertEqual(locked["heading"], "Could not load Item list")
+        self.assertTrue(locked["appHidden"] and locked["appInert"])
+        self.assert_card_agrees(locked, "items")
+        self.assertEqual(locked["count"], "7 of 8 loaded")
+
+    def test_try_again_waits_for_the_failed_run_and_stays_within_four_calls(self):
+        r = self.r[("splash-retry-now", 1400)]
+        waiting, after = r["steps"]
+        self.assertEqual(r["activeAtFailure"], 3, "three loads of the failed run were still running")
+        self.assertEqual(waiting["heading"], "Loading figures from Google Drive…")
+        self.assertEqual(waiting["count"], "0 of 8 loaded")
+        self.assertTrue(waiting["appHidden"])
+        self.assertLessEqual(r["maxActive"], 4, "never more than 4 Drive calls at once, retries included")
+        self.assertFalse(after["splashShown"] or after["appHidden"])
+        self.assertEqual(len(r["ready"]), 1)
+
+    def test_splash_has_one_live_region_the_count(self):
+        for key in (("splash-ok", 1400), ("splash-fail", 1400)):
+            for snap in self.r[key]["steps"]:
+                if snap["splashShown"]:
+                    self.assertEqual(snap["liveRegions"], ["status//xbt-muted xbt-count"], f"{key} {snap['label']}")
+
+    def test_mid_width_chat_bar_keeps_controls_right(self):
+        # About 680px wide the bar wraps; the controls must still sit at the right, Send last.
+        t = self.r[("top", 680)]["top"]
+        bar = t["bar"]
+        self.assertGreaterEqual(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"] - TOL, "the bar wraps at 680px")
+        self.near(bar["kids"][-1]["rect"]["right"], bar["box"]["right"], "Send ends at the bar's right edge")
+        self.assertGreater(bar["kids"][0]["rect"]["left"], bar["box"]["left"] + 50, "controls are not on the left")
+        self.assertEqual(bar["kids"][-1]["name"], "Send")
+        self.near(t["controls"]["kids"][-1]["rect"]["right"], t["controls"]["box"]["right"], "Reload at the right")
+        self.assertLessEqual(t["viewport"]["scrollWidth"], t["viewport"]["clientWidth"])
+        self.assert_focus_follows_screen(t["tabbables"], "top at 680px")
 
 
 if __name__ == "__main__":

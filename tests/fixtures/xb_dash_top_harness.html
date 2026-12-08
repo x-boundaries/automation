@@ -192,6 +192,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       appHidden: app.hidden, appInert: app.hasAttribute("inert") && app.inert === true,
       figures: document.getElementById("figures").textContent,
       reloadBar: !!q(".xbt-reloading"),
+      liveRegions: Array.prototype.map.call(document.querySelectorAll("#splash [aria-live], #splash [role]"), function (el) {
+        return el.getAttribute("role") + "/" + (el.getAttribute("aria-live") || "") + "/" + el.className;
+      }),
       viewport: { clientWidth: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth },
       focused: document.activeElement ? name(document.activeElement) : ""
     };
@@ -251,6 +254,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       ask.setState({ stale: true });
       out.steps.push(askSnap("stale"));
       ask.setState({ stale: false });
+      out.steps.push(askSnap("error kept until the next question"));
+      input.value = "next question"; q('[data-xbt="send"]').click();
+      out.steps.push(askSnap("sent after error"));
       var model = q('[data-xbt="model"]');
       model.value = "haiku"; model.dispatchEvent(new Event("change", { bubbles: true }));
       var stored = null;
@@ -267,6 +273,10 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     },
     "splash-ok": async function () {
       var log = {}, s = splash(fakeFiles(EIGHT, log));
+      // Mounted but not started yet: the page is already hidden and inert.
+      out.steps.push(splashSnap("mounted"));
+      await sleep(20);
+      out.steps.push(splashSnap("mounted, waiting"));
       var p = s.ctl.start();
       await sleep(5);
       out.steps.push(splashSnap("loading"));
@@ -331,6 +341,31 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.reloadFails = reloadFails; out.ready = s.ready;
       s.ctl.lock({ key: "po", label: "Purchase orders", error: { code: "denied" } });
       out.steps.push(splashSnap("locked"));
+    },
+    // The page locks itself straight after a good load (for example a failed access check of its own).
+    "splash-lock": async function () {
+      var log = {}, s = splash(fakeFiles(EIGHT, log));
+      await s.ctl.start();
+      out.steps.push(splashSnap("unlocked"));
+      s.ctl.lock({ key: "items", label: "Item list", error: { code: "denied" } });
+      out.steps.push(splashSnap("locked"));
+    },
+    // Try again pressed while the failed run's other loads are still running.
+    "splash-retry-now": async function () {
+      var broken = true;
+      var spec = EIGHT.map(function (f) {
+        return Object.assign({}, f, f.key === "days" ? { ms: 15, fail: function () { return broken; } } : { ms: 300 });
+      });
+      var log = {}, s = splash(fakeFiles(spec, log));
+      await s.ctl.start();
+      out.activeAtFailure = log.active;
+      broken = false;
+      q('[data-xbt="retry"]').click();
+      await sleep(5);
+      out.steps.push(splashSnap("retry waiting"));
+      await sleep(1500);
+      out.steps.push(splashSnap("after retry"));
+      out.maxActive = log.maxActive; out.ready = s.ready;
     }
   };
 
@@ -344,6 +379,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       case "splash-slow": return scenarios["splash-slow"];
       case "splash-fail": return scenarios["splash-fail"];
       case "splash-reload": return scenarios["splash-reload"];
+      case "splash-lock": return scenarios["splash-lock"];
+      case "splash-retry-now": return scenarios["splash-retry-now"];
       default: return null;
     }
   }

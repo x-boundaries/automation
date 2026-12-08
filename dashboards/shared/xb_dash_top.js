@@ -44,6 +44,7 @@
   var MAX_STARTERS = 3;
   var SLOW_AFTER_MS = 15000;
   var CONCURRENCY = 4;
+  var FILE_TIMEOUT_MS = 120000;
   var STORAGE_KEY = "xb.dash.ask.pick";
 
   var DEFAULT_MODELS = [
@@ -249,10 +250,12 @@
   // ---------------------------------------------------------------- 4. preload (pure core)
 
   // files: [{key, label, load: () => Promise}]. Never rejects: resolves
-  //   {ok: true, results: {key: value}, timings: {key: ms}} or
-  //   {ok: false, failed: {key, label, error}, timings}.
+  //   {ok: true, results: {key: value}, timings: {key: ms}, drained} or
+  //   {ok: false, failed: {key, label, error}, timings, drained}.
   // Unlock rule: ok only when every file has loaded. After the first failure no new load starts and
-  // later answers are ignored, so a caller can never see a partial set.
+  // later answers are ignored, so a caller can never see a partial set. A file that has not answered
+  // after timeoutMs (default 2 minutes) fails with error code "timeout". `drained` resolves once no
+  // load of this run is still running, so a retry can wait for it and stay within the 4-call limit.
   function runPreload(files, opts) {
     opts = opts || {};
     if (!Array.isArray(files) || !files.length) fail("preload needs at least one file");
@@ -270,10 +273,14 @@
       return typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     };
     var onUpdate = opts.onUpdate || function () {};
+    var timeoutMs = opts.timeoutMs == null ? FILE_TIMEOUT_MS : opts.timeoutMs;
 
     var rows = files.map(function (f) { return { key: f.key, label: f.label, status: "waiting" }; });
     var results = {}, timings = {}, started = {};
     var next = 0, done = 0, active = 0, slow = false, settled = false, failed = null;
+    var drainedResolve;
+    var drained = new Promise(function (r) { drainedResolve = r; });
+    function checkDrained() { if (settled && active === 0) drainedResolve(); }
 
     function snapshot() {
       var loading = rows.filter(function (r) { return r.status === "loading"; });
@@ -297,7 +304,9 @@
         settled = true;
         if (timer != null) clearTimer(timer);
         onUpdate(snapshot());
+        value.drained = drained;
         resolve(value);
+        checkDrained();
       }
 
       function launch() {
@@ -306,14 +315,36 @@
 
       function start(i) {
         var f = files[i], row = rows[i];
+        var finished = false;
         row.status = "loading";
         active++;
         started[f.key] = now();
+        var limitTimer = timeoutMs > 0 ? setTimer(function () {
+          var e = new Error("no answer in time");
+          e.code = "timeout";
+          onError(e);
+        }, timeoutMs) : null;
+        // A load counts as running until it answers or times out, even after the run has settled.
+        function finish() {
+          if (finished) return false;
+          finished = true;
+          if (limitTimer != null) clearTimer(limitTimer);
+          active--;
+          return true;
+        }
+        function onError(err) {
+          if (!finish()) return;
+          if (settled) return checkDrained();
+          row.status = "failed";
+          timings[f.key] = Math.round(now() - started[f.key]);
+          failed = { key: f.key, label: f.label, error: err };
+          settle({ ok: false, failed: failed, timings: timings });
+        }
         var p;
         try { p = Promise.resolve(f.load()); } catch (e) { p = Promise.reject(e); }
         p.then(function (value) {
-          if (settled) return;
-          active--;
+          if (!finish()) return;
+          if (settled) return checkDrained();
           row.status = "done";
           results[f.key] = value;
           timings[f.key] = Math.round(now() - started[f.key]);
@@ -321,14 +352,7 @@
           if (done === files.length) return settle({ ok: true, results: results, timings: timings });
           onUpdate(snapshot());
           launch();
-        }, function (err) {
-          if (settled) return;
-          active--;
-          row.status = "failed";
-          timings[f.key] = Math.round(now() - started[f.key]);
-          failed = { key: f.key, label: f.label, error: err };
-          settle({ ok: false, failed: failed, timings: timings });
-        });
+        }, onError);
       }
 
       launch();
@@ -463,6 +487,8 @@
       var text = el.input.value.trim();
       if (!text) { el.input.focus(); return; }
       el.input.value = "";
+      // A new question clears the last error line, so it never sits under the next good answer.
+      if (state.error) { state.error = null; paint(); }
       var keep = cfg.onSend ? cfg.onSend(text) : true;
       if (keep === false) el.input.value = text;
     }
@@ -568,19 +594,24 @@
     };
   }
 
-  // cfg: {eyebrow, heading, intro, files, app (element kept hidden and inert until every file has
-  //       loaded), concurrency, slowAfterMs, describeError(err, file) -> {text}, makeRef(),
-  //       onReady(results, timings, {reload}), onReloadFail(fail)}
+  // cfg: {eyebrow, heading, intro, files, app (element kept hidden and inert from mount until every
+  //       file has loaded), concurrency, slowAfterMs, timeoutMs, describeError(err, file) -> {text},
+  //       makeRef(), onReady(results, timings, {reload}), onReloadFail(fail)}
   function mountSplash(root, cfg) {
     cfg = cfg || {};
     var refFn = cfg.makeRef || makeRef;
     var inFlight = null;
     var unlocked = false;
-    root.innerHTML = '<section class="xbt-splash" aria-live="polite"><div class="xbt-splash-card" role="status">' +
+    // The loads of the last run that may still be running (after a failure); the next run waits.
+    var drain = Promise.resolve();
+    var lastSnap = null;
+    // One polite live region, the count; the failure heading takes focus, so it is read out too.
+    root.innerHTML = '<section class="xbt-splash"><div class="xbt-splash-card">' +
       '<div class="xbt-eyebrow">' + esc(cfg.eyebrow || TEXT.splashEyebrow) + "</div>" +
       '<h1 class="xbt-splash-head" tabindex="-1"></h1>' +
       '<p class="xbt-splash-intro">' + esc(cfg.intro || TEXT.splashIntro) + "</p>" +
-      '<div class="xbt-progress"><progress max="1" value="0"></progress><span class="xbt-muted xbt-count"></span></div>' +
+      '<div class="xbt-progress"><progress max="1" value="0" aria-hidden="true"></progress>' +
+      '<span class="xbt-muted xbt-count" role="status"></span></div>' +
       '<ul class="xbt-files"></ul>' +
       '<p class="xbt-slow" hidden></p>' +
       '<div class="xbt-fail" hidden><p class="xbt-cause"></p><p class="xbt-ref"></p>' +
@@ -592,8 +623,14 @@
     var failEl = root.querySelector(".xbt-fail"), causeEl = root.querySelector(".xbt-cause"), refEl = root.querySelector(".xbt-ref");
     var heading = cfg.heading || TEXT.splashHeading;
 
+    function waitingSnap() {
+      var rows = (cfg.files || []).map(function (f) { return { key: f.key, label: f.label, status: "waiting" }; });
+      return { total: rows.length, done: 0, rows: rows, slow: null, failed: null };
+    }
+
     function paint(s) {
-      bar.max = s.total;
+      lastSnap = s;
+      bar.max = s.total || 1;
       bar.value = s.done;
       countEl.textContent = s.done + " of " + s.total + " loaded";
       list.innerHTML = s.rows.map(function (r) {
@@ -612,7 +649,7 @@
       card.classList.remove("xbt-failed");
       head.textContent = heading;
       failEl.hidden = true;
-      slowEl.hidden = true;
+      paint(waitingSnap());
     }
 
     function showFailure(f) {
@@ -623,13 +660,20 @@
       if (typeof console !== "undefined") {
         console.warn("xb_dash_top: preload failed", ref, f.key, f.error && (f.error.code || f.error.name) || "error");
       }
+      // The list and count must agree with the heading, also when the failure came from a reload or
+      // from lock(): the named file shows Failed and is not counted as loaded.
+      var s = lastSnap || waitingSnap();
+      var rows = s.rows.map(function (r) {
+        return { key: r.key, label: r.label, status: r.key === f.key ? "failed" : r.status };
+      });
+      paint({ total: s.total, rows: rows, slow: null, failed: { key: f.key, label: f.label },
+              done: rows.filter(function (r) { return r.status === "done"; }).length });
       root.hidden = false;
       card.classList.add("xbt-failed");
       head.textContent = "Could not load " + f.label;
       causeEl.textContent = why.text || TEXT.failCause;
       refEl.textContent = "Reference: " + ref;
       failEl.hidden = false;
-      slowEl.hidden = true;
       head.focus();
       return ref;
     }
@@ -649,11 +693,14 @@
         lockApp();
         showLoading();
       }
-      inFlight = runPreload(cfg.files, {
-        concurrency: cfg.concurrency, slowAfterMs: cfg.slowAfterMs,
-        onUpdate: isReload ? function () {} : paint
+      inFlight = drain.then(function () {
+        // A reload paints the hidden card too, so a later failure card shows the real file states.
+        return runPreload(cfg.files, {
+          concurrency: cfg.concurrency, slowAfterMs: cfg.slowAfterMs, timeoutMs: cfg.timeoutMs, onUpdate: paint
+        });
       }).then(function (res) {
         inFlight = null;
+        drain = res.drained;
         if (barEl && barEl.parentNode) barEl.parentNode.removeChild(barEl);
         if (res.ok) {
           root.hidden = true;
@@ -674,6 +721,10 @@
 
     root.querySelector('[data-xbt="retry"]').addEventListener("click", function () { run(false); });
 
+    // Locked from mount, so the page is never usable before the first full load.
+    lockApp();
+    showLoading();
+
     return {
       start: function () { return run(false); },
       // After unlock: a thin "Reloading…" bar over the current figures; every file is read again and
@@ -686,7 +737,7 @@
   }
 
   return {
-    Q_MAX: Q_MAX, MAX_STARTERS: MAX_STARTERS, SLOW_AFTER_MS: SLOW_AFTER_MS, CONCURRENCY: CONCURRENCY,
+    Q_MAX: Q_MAX, MAX_STARTERS: MAX_STARTERS, SLOW_AFTER_MS: SLOW_AFTER_MS, CONCURRENCY: CONCURRENCY, FILE_TIMEOUT_MS: FILE_TIMEOUT_MS,
     TEXT: TEXT, DEFAULT_MODELS: DEFAULT_MODELS, DEFAULT_EFFORTS: DEFAULT_EFFORTS,
     esc: esc, bandHtml: bandHtml, controlsHtml: controlsHtml, orderedActions: orderedActions,
     askHtml: askHtml, askControlState: askControlState, statusLine: statusLine, limitStarters: limitStarters,
