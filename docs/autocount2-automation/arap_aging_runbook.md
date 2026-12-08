@@ -132,7 +132,7 @@ Unknown keys, bad values, a missing `source.expected_database`, or `schedule.fre
 | `reconciled_on` | `null` | Date the last V3 compare passed; the tracker shows "not yet proven" while null. |
 | `alert.*` | off | Error alerts (A3): same keys, defaults and checks as the stock export's `alert` block. See "A3: error alerts". |
 | `tracker.*`, `summary.*` | off | Per-party tracker files and the weekly summary email. See "Tracker and weekly summary". |
-| `ap_scope.*` | none | Which suppliers the emails name. See "Supplier scope". |
+| `ap_scope.*` | none | Which suppliers the emails name: a list of codes or `"all"`. See "Supplier scope". |
 | `reminder.*` | off | The daily AP due reminder. See "AP due reminder". |
 
 ## Outputs (all replaced together, every successful run)
@@ -542,7 +542,8 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
     supplier. A selected supplier with no open invoice in the scope gets "no invoice keyed in
     AutoCount, so the amount due is unknown" (supplier payments are not keyed, so no open invoice
     means none keyed); when no selected supplier has one, that replaces the three bands, so the email
-    never reads as "nothing due".
+    never reads as "nothing due". With `ap_scope.creditors` `"all"` the heading says "all suppliers"
+    and one line replaces that per-supplier list ("Supplier scope" below).
   - notes while `ap_payments_recorded` is false (only when suppliers are selected) or
     `reconciled_on` is null.
 - **Report** (`report`, the same figures in the staff report layout; the email shows it as HTML and
@@ -629,9 +630,17 @@ into a pinned clone.
 AutoCount records no supplier payments, so every older supplier invoice reads unpaid; listing them
 to the director would be wrong. The emails therefore name only:
 
-- suppliers whose creditor code is in `ap_scope.creditors` (a list of codes; real codes only in the
-  VM settings file; empty by default, so no supplier is named), and
+- suppliers whose creditor code is in `ap_scope.creditors` (a list of up to 50 codes; real codes
+  only in the VM settings file; empty by default, so no supplier is named), or every supplier when
+  `ap_scope.creditors` is the word `"all"` (every creditor in each export, so a supplier added to
+  AutoCount later is included without a settings change), and
 - their open invoices dated on or after `ap_scope.from_doc_date` (`YYYY-MM-DD`, or `null` for all).
+
+With `"all"`, most suppliers have no invoice in the scope, so the weekly does not name each of them
+as "amount due unknown": one line says "All suppliers are included; suppliers with no invoice ...
+keyed in AutoCount are not listed." (or, when no supplier has one, "All suppliers are included, but
+no invoice ... is keyed in AutoCount, so no amount due is known."). The AP due reminder works the
+same with a list or `"all"`: each invoice in the scope once, at most 30 per email.
 
 The export, the feed and the tracker CSVs still carry every supplier and invoice: the scope decides
 only what the emails mention (owner, 17 Nov 2026: start dates are not export filters).
@@ -672,7 +681,7 @@ default** (`reminder.enabled: false`).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `ap_scope.creditors` | `[]` | Creditor codes the emails may name (up to 50). |
+| `ap_scope.creditors` | `[]` | Creditor codes the emails may name (up to 50), or `"all"` for every creditor in each export. `--dry-run-config` shows the count of codes or `"all"` as `ap_scope_creditors`. |
 | `ap_scope.from_doc_date` | `null` | First invoice date the emails mention. |
 | `reminder.enabled` | `false` | The daily reminder. Needs `ap_scope.creditors`, `reminder.webhook_url` and a secret source. |
 | `reminder.send_hour` | `9` | Local hour from which the day's reminder is due. |
@@ -682,7 +691,9 @@ default** (`reminder.enabled: false`).
 
 **Older code refuses these settings.** Code without this change rejects an `ap_scope` or `reminder`
 block (even `{"enabled": false}`), and every hourly run then fails as invalid settings. Add the blocks
-only after the task runs this code, and remove them before any re-point to older code.
+only after the task runs this code, and remove them before any re-point to older code. Code from
+before `"all"` was added also rejects `ap_scope.creditors` `"all"` the same way: replace it with a
+list (or remove both blocks) before re-pointing to such code.
 
 ### Accounts notices live steps (each with its own owner OK, through the Controller)
 
@@ -697,7 +708,7 @@ rollback window is closed.
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
 | L1 | **n8n (server PC):** import `XB Accounts Notice Email` in test mode (its own runbook); back up and re-import the weekly summary workflow; import `AC2 AP Due Reminder` with a new private path and the AR/AP alert's Header Auth credential; activate both; one test POST to each (two `[XB accounts TEST]` emails to the operations inbox). | "ACCOUNTS NOTICES SERVER" | Re-apply the summary backup; deactivate the two new workflows. |
-| L2 | **VM:** new pinned clone at the merge commit and re-point ("Step T1" pattern), one green run, then add `ap_scope` (the selected creditor codes, `from_doc_date`) and `reminder` (enabled, the new path, `XB_AC2_ARAP_ALERT_SECRET`, the public holidays); `--dry-run-config` (`reminder_enabled: true`, `ap_scope_creditors` > 0); next runs show `reminder_status` `sent` or `not_due`. | "ACCOUNTS NOTICES VM" | Remove the `ap_scope` and `reminder` blocks first, then re-point back. |
+| L2 | **VM:** new pinned clone at the merge commit and re-point ("Step T1" pattern), one green run, then add `ap_scope` (the selected creditor codes or `"all"`, `from_doc_date`) and `reminder` (enabled, the new path, `XB_AC2_ARAP_ALERT_SECRET`, the public holidays); `--dry-run-config` (`reminder_enabled: true`, `ap_scope_creditors` > 0 or `"all"`); next runs show `reminder_status` `sent` or `not_due`. | "ACCOUNTS NOTICES VM" | Remove the `ap_scope` and `reminder` blocks first, then re-point back. |
 | L3 | **n8n:** after the owner has seen at least two TEST weeklies and one TEST reminder: `XB Accounts Notice Email` to real mode: `test_mode` false, the director, accounts lead and accounts inbox addresses, and the accounts kinds going live listed in `live_kinds` (for example `AR_OVERDUE_WEEKLY,AP_DUE,AP_NOT_KEYED`; a kind not listed stays a TEST email to the operations inbox). | "ACCOUNTS NOTICES LIVE" | Set `test_mode` back to `true`, or take the kinds out of `live_kinds`. |
 
 ## What happens next

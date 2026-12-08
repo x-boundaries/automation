@@ -1869,7 +1869,9 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
             "tracker_enabled": settings["tracker"]["enabled"],
             "summary_enabled": settings["summary"]["enabled"],
             "reminder_enabled": settings["reminder"]["enabled"],
-            "ap_scope_creditors": len(settings["ap_scope"]["creditors"]),
+            # "all" (every creditor in each export) or the number of codes listed.
+            "ap_scope_creditors": (tracking.AP_SCOPE_ALL if tracking.all_suppliers(settings["ap_scope"])
+                                   else len(settings["ap_scope"]["creditors"])),
         })
         return EXIT_OK
     if args.check_latest:

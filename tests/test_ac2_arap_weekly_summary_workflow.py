@@ -162,7 +162,7 @@ def edges_of(workflow):
     }
 
 
-def exporter_event(data=None):
+def exporter_event(data=None, scope=None):
     """The event the real exporter POSTs on a Monday 09:30 run (fake book, recording transport)."""
     calls = []
 
@@ -178,6 +178,7 @@ def exporter_event(data=None):
             "tracker": {"enabled": True},
             "summary": {"enabled": True, "webhook_url": "https://n8n.example.com/webhook/fake",
                         "secret_env_var": SUMMARY_ENV_VAR, "ar_overdue_min_amount": 200},
+            **({"ap_scope": scope} if scope else {}),
         })
         source = base.FakeSource(sessions=[_dated(data or base.fixture_data())])
         with contextlib.redirect_stdout(io.StringIO()):
@@ -346,6 +347,18 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assertIs(result["sub"][0]["json"]["valid"], True, result)
         self.assertLessEqual(len(result["call"]["lines"]), tracking.MAX_LINES)
         self.assertEqual(result["sub"][0]["json"]["report"], result["call"]["report"])
+
+    def test_an_all_suppliers_event_passes_the_sender(self):
+        # ap_scope "all": the suppliers table names every supplier's invoices and one line stands in
+        # for the unkeyed-supplier list; the n8n check and the sender take it unchanged.
+        for start in ("2026-11-15", "2026-12-01"):
+            with self.subTest(from_doc_date=start):
+                body = exporter_event(scope={"creditors": "all", "from_doc_date": start})
+                self.assertIn("All suppliers are included", "\n".join(body["lines"]))
+                (result,) = self.run_cases([body])
+                self.assertIs(result["out"][0]["json"]["valid"], True, result)
+                self.assertIs(result["sub"][0]["json"]["valid"], True, result)
+                self.assertEqual(result["sub"][0]["json"]["report"], body["report"])
 
     def test_every_departure_from_the_contract_is_rejected(self):
         good = exporter_event()

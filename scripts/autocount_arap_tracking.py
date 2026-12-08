@@ -21,7 +21,8 @@ Notice Email (kind AR_OVERDUE_WEEKLY). The email lists customers overdue at leas
 ``summary.ar_overdue_min_amount`` (marked "(new)" when they were not overdue in the compared week)
 and, per invoice, the selected suppliers' invoices due (overdue, this week, next week).
 
-Supplier scope (``ap_scope``): only the suppliers in ``ap_scope.creditors`` and their invoices dated
+Supplier scope (``ap_scope``): only the suppliers in ``ap_scope.creditors`` (a list of codes, or
+``"all"`` for every creditor in each export, including ones added later) and their invoices dated
 on or after ``ap_scope.from_doc_date`` are mentioned in the emails (AutoCount records no supplier
 payments, so every older supplier invoice reads unpaid). The export, the feed and the tracker
 files still carry everything.
@@ -148,9 +149,11 @@ DEFAULT_SUMMARY = {
     "timeout_seconds": 10,
 }
 
-# Which suppliers the emails mention: codes (real ones only in the VM settings file) and the first
-# invoice date. Empty: no supplier is named.
+# Which suppliers the emails mention: codes (real ones only in the VM settings file), or AP_SCOPE_ALL
+# for every creditor in each export, and the first invoice date. Empty: no supplier is named.
 DEFAULT_AP_SCOPE = {"creditors": [], "from_doc_date": None}
+AP_SCOPE_ALL = "all"
+AP_SCOPE_MAX_CODES = 50
 DEFAULT_REMINDER = {
     "enabled": False,
     # Local hour from which the day's reminder is due (first successful run, then retried hourly).
@@ -209,10 +212,12 @@ def validate(settings):
 
     scope = settings["ap_scope"]
     creditors = scope["creditors"]
-    if (not isinstance(creditors, list) or len(creditors) > 50
+    if creditors != AP_SCOPE_ALL and (
+            not isinstance(creditors, list) or len(creditors) > AP_SCOPE_MAX_CODES
             or not all(isinstance(c, str) and CREDITOR_RE.match(c) for c in creditors)
             or len(set(creditors)) != len(creditors)):
-        raise ConfigError("ap_scope.creditors must be a list of up to 50 different AutoCount creditor codes")
+        raise ConfigError('ap_scope.creditors must be "%s" or a list of up to %d different AutoCount creditor codes'
+                          % (AP_SCOPE_ALL, AP_SCOPE_MAX_CODES))
     if scope["from_doc_date"] is not None and not _iso_date(scope["from_doc_date"]):
         raise ConfigError("ap_scope.from_doc_date must be null or a date as YYYY-MM-DD")
 
@@ -409,14 +414,20 @@ def doc_due(doc):
     return date.fromisoformat(value) if value else None
 
 
+def all_suppliers(scope):
+    """True when ap_scope.creditors is "all": every creditor in the export, whatever its code."""
+    return scope["creditors"] == AP_SCOPE_ALL
+
+
 def scoped_ap_docs(feed, scope):
-    """The open AP invoices (no unapplied payments or credits) of the selected suppliers dated on or
-    after ap_scope.from_doc_date, by due date. Pure."""
-    creditors = set(scope["creditors"])
+    """The open AP invoices (no unapplied payments or credits) of the selected suppliers (or of
+    every supplier with "all") dated on or after ap_scope.from_doc_date, by due date. Pure."""
+    everyone = all_suppliers(scope)
+    creditors = set() if everyone else set(scope["creditors"])
     start = scope["from_doc_date"]
     docs = [
         d for d in feed["ap"]["docs"]
-        if d["party"] in creditors and not (d.get("flags") or {}).get("unapplied")
+        if (everyone or d["party"] in creditors) and not (d.get("flags") or {}).get("unapplied")
         and (start is None or (d.get("doc_date") is not None and d["doc_date"] >= start))
     ]
     return sorted(docs, key=lambda d: (doc_due(d) or date.min, d["party"], d["doc_no"]))
@@ -472,9 +483,20 @@ def summary_facts(feed, ar_rows, ap_rows, summary, scope=None):
         "scoped": scoped,
         # Selected suppliers with no open invoice in the scope. Supplier payments are not keyed in
         # AutoCount, so this means none is keyed: the amount due is unknown, never "nothing due".
-        "not_keyed": [c for c in scope["creditors"] if c not in {d["party"] for d in scoped}],
+        # With "all" nobody is named (most creditors have no invoice): one line says so instead.
+        "not_keyed": [] if all_suppliers(scope) else [
+            c for c in scope["creditors"] if c not in {d["party"] for d in scoped}],
         "notes": notes,
     }
+
+
+def all_suppliers_note(scoped, dated, prefix=""):
+    """The one line that stands in for the unkeyed-supplier list when ap_scope.creditors is "all"."""
+    if scoped:
+        return "%sAll suppliers are included; suppliers with no invoice%s keyed in AutoCount are not listed." % (
+            prefix, dated)
+    return "%sAll suppliers are included, but no invoice%s is keyed in AutoCount, so no amount due is known." % (
+        prefix, dated)
 
 
 def band_total(docs):
@@ -531,10 +553,12 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
         else:
             lines.append("No customer is overdue %s or more (online-shop customers left out)." % money(threshold))
         lines.append("")
+        dated = " dated from %s" % scope["from_doc_date"] if scope["from_doc_date"] else ""
         if not scope["creditors"]:
             lines.append("Supplier payments: none selected yet.")
         else:
-            lines.append("SUPPLIERS (AP), selected suppliers, %sby %sdue date:" % (
+            lines.append("SUPPLIERS (AP), %s, %sby %sdue date:" % (
+                "all suppliers" if all_suppliers(scope) else "selected suppliers",
                 "invoices dated from %s, " % scope["from_doc_date"] if scope["from_doc_date"] else "",
                 "" if scope["from_doc_date"] else "invoice "))
             for band, label in () if not scoped else band_labels(week_day):
@@ -545,7 +569,8 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
                           for d in docs[:n]]
                 if len(docs) > n:
                     lines.append("  - +%d more: see %s" % (len(docs) - n, AP_ITEMS_NAME))
-            dated = " dated from %s" % scope["from_doc_date"] if scope["from_doc_date"] else ""
+            if all_suppliers(scope):
+                lines.append(all_suppliers_note(scoped, dated, "- "))
             for code in not_keyed[:n]:
                 name = plain(names.get(code, ""))
                 lines.append("- %s%s: no invoice%s keyed in AutoCount, so the amount due is unknown." % (
@@ -688,6 +713,9 @@ def summary_report(feed, ar_rows, ap_rows, summary, week, scope=None):
         if not scope["creditors"]:
             sections.append({"heading": "Supplier payments", "kind": "bullets", "columns": [],
                              "rows": [{"cells": ["None selected yet."], "style": "muted"}]})
+        elif all_suppliers(scope) and not scoped:
+            sections.append({"heading": "Supplier payments", "kind": "bullets", "columns": [],
+                             "rows": [{"cells": [all_suppliers_note(scoped, dated)], "style": "muted"}]})
         if scoped:
             ap_out = []
             for (band, label), style in zip(band_labels(week_day), ("band_red", "band_amber", "band_navy")):
@@ -707,7 +735,9 @@ def summary_report(feed, ar_rows, ap_rows, summary, week, scope=None):
             sections.append({
                 "heading": "Suppliers to pay, by %sdue date" % ("" if scope["from_doc_date"] else "invoice "),
                 "kind": "table",
-                "intro": "Selected suppliers%s." % (", invoices" + dated if dated else ""),
+                "intro": ("All suppliers%s. Suppliers with no invoice keyed in AutoCount are not listed."
+                          if all_suppliers(scope) else "Selected suppliers%s.")
+                         % (", invoices" + dated if dated else ""),
                 "columns": [{"label": "Supplier", "align": "left"}, {"label": "Due", "align": "left"},
                             {"label": "Amount (SGD)", "align": "right"}],
                 "rows": ap_out,
