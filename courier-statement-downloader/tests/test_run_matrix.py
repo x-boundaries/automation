@@ -43,6 +43,7 @@ class Script:
 class ScriptedPortal:
     opened = 0
     logins = 0
+    landed = 0
     downloads: list[str] = []
 
     def __init__(self, script: Script) -> None:
@@ -72,6 +73,9 @@ class ScriptedPortal:
         if self.script.login_error:
             raise CourierError(self.script.login_error)
 
+    def wait_for_landing(self) -> None:
+        ScriptedPortal.landed += 1
+
     def list_statements(self) -> list[str]:
         if self.script.crash_in_list:
             raise KeyError("synthetic")
@@ -88,12 +92,13 @@ class ScriptedPortal:
         return self.script.files[kind]
 
 
-def config_for(root: Path):
+def config_for(root: Path, writes=None):
     return parse_config({
         "schema": "courier-statement-config/v1",
         "portal": {"base_url": "https://portal.example.com", "login_path": "/login",
                    "statements_path": "/settings/statements"},
-        "guard": {"writes": [{"purpose": "login", "method": "POST", "host": "api.example.com", "path": "/api/login"}],
+        "guard": {"writes": [{"purpose": "login", "method": "POST", "host": "api.example.com", "path": "/api/login"}]
+                  if writes is None else writes,
                   "download_paths": ["/files/{id}"]},
         "selectors": {k: "#" + k for k in ("username", "password", "submit", "logged_in", "login_error",
                                             "otp_marker", "statement_row", "row_month",
@@ -138,6 +143,10 @@ ROWS = {
     "list drift": ("list", (), None, Script(list_error="LL_LAYOUT_DRIFT"), TODAY, "LL_LAYOUT_DRIFT", 1, 1, [], set()),
     "list no login set": ("list", (), "no-credentials", Script(), TODAY, "LL_CREDENTIALS_MISSING", 0, 0, [], set()),
     "list lock held": ("list", (), "locked", Script(), TODAY, "LL_RUN_IN_PROGRESS", 0, 0, [], set()),
+    "capture fresh": ("capture-shapes", (), None, Script(), TODAY, "LL_OK", 1, 1, [], set()),
+    "capture login failed": ("capture-shapes", (), None, Script(login_error="LL_LOGIN_FAILED"), TODAY, "LL_LOGIN_FAILED", 1, 1, [], set()),
+    "capture stopped today": ("capture-shapes", (), "LL_CAPTCHA", Script(), TODAY, "LL_CAPTCHA", 0, 0, [], set()),
+    "capture after a list login today": ("capture-shapes", (), "LL_OK+submitted", Script(), TODAY, "LL_OK", 1, 1, [], set()),
 }
 
 
@@ -191,6 +200,7 @@ class RunMatrixTests(unittest.TestCase):
     def run_row(self, command, pre_filed, pre_state, script, today, code, opened, logins, downloads, filed_after):
         ScriptedPortal.opened = 0
         ScriptedPortal.logins = 0
+        ScriptedPortal.landed = 0
         ScriptedPortal.downloads = []
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -235,8 +245,24 @@ class RunMatrixTests(unittest.TestCase):
                 self.assertEqual(set(store.filed("2026-11")), set(pre_filed))
             if command == "list" and code == "LL_OK":
                 self.assertEqual([m["month"] for m in result["months"]], list(script.months))
+            if command == "capture-shapes":
+                # Capture stops on the page after the login: no listing, no download.
+                self.assertEqual(ScriptedPortal.landed, 1 if code == "LL_OK" else 0)
+                self.assertNotIn("months", result)
+                self.assertIn("shapes", result)
             if code == "LL_RUN_IN_PROGRESS":
                 self.assertIsNone(store.login_stopped_today(today))
+
+    def test_list_and_download_need_the_login_entry(self) -> None:
+        for command in ("list", "download"):
+            with self.subTest(command=command), tempfile.TemporaryDirectory() as tmp:
+                ScriptedPortal.opened = 0
+                config = config_for(Path(tmp), writes=[])
+                environ = {USERNAME_VARIABLE: "bot@example.com", PASSWORD_VARIABLE: "fake-secret-value"}
+                result = run_command(config, command, today=TODAY, environ=environ,
+                                     portal_factory=ScriptedPortal(Script()).factory)
+                self.assertEqual(result["code"], "LL_CONFIG_INVALID")
+                self.assertEqual(ScriptedPortal.opened, 0)
 
 
 if __name__ == "__main__":

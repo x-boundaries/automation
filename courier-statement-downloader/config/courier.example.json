@@ -9,7 +9,8 @@
   "guard": {
     "read_hosts": [],
     "writes": [
-      {"purpose": "login", "method": "POST", "host": "REPLACE_WITH_LOGIN_API_HOST", "path": "/REPLACE_WITH_LOGIN_API_PATH"}
+      {"purpose": "login", "method": "POST", "host": "REPLACE_WITH_LOGIN_API_HOST", "path": "/REPLACE_WITH_LOGIN_API_PATH",
+       "operations": []}
     ],
     "quiet_writes": [],
     "download_hosts": [],

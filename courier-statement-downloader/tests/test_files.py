@@ -12,6 +12,7 @@ from courier_statement_downloader.files import (
     alert_due,
     parse_month_text,
     previous_month,
+    server_name_month,
     statement_filename,
     today_sgt,
     validate_month_key,
@@ -48,6 +49,22 @@ class MonthTests(unittest.TestCase):
         for bad in ("2026-13", "26-11", "2026-1", "2026-11x", ""):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_month_key(bad)
+
+
+class MonthNameAndServerNameTests(unittest.TestCase):
+    def test_month_name_takes_the_picker_year(self) -> None:
+        self.assertEqual(parse_month_text("NOVEMBER", 2026), "2026-11")
+        self.assertEqual(parse_month_text(" September ", 2025), "2025-09")
+        self.assertIsNone(parse_month_text("NOVEMBER"))
+        self.assertIsNone(parse_month_text("NOVEMBRE", 2026))
+        self.assertEqual(parse_month_text("Nov 2025", 2026), "2025-11")  # an explicit year wins
+
+    def test_server_name_month(self) -> None:
+        self.assertEqual(server_name_month("Statement_en_00000999_20261101_20261130.pdf"), "2026-11")
+        self.assertEqual(server_name_month("Statement_en_999_2026-11-01_2026-11-30.xlsx"), "2026-11")
+        for name in ("statement.pdf", "Statement_en_20261101.pdf", "x_20261301_20261330.pdf", "", None):
+            with self.subTest(name=name):
+                self.assertIsNone(server_name_month(name))
 
 
 class NameTests(unittest.TestCase):

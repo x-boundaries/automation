@@ -26,6 +26,9 @@ USERNAME_VARIABLE = "COURIER_PORTAL_USERNAME"
 PASSWORD_VARIABLE = "COURIER_PORTAL_PASSWORD"
 
 PortalFactory = Callable[[Config, ReadOnlyGuard, Credentials, bool], object]
+# Log in once and stop on the page after the login, recording every request as
+# a shape; used to find the login request of a portal before it is pinned.
+CAPTURE_COMMAND = "capture-shapes"
 
 
 def take_credentials(environ: MutableMapping[str, str]) -> Credentials | None:
@@ -48,8 +51,10 @@ class StatementRun:
         environ: MutableMapping[str, str] | None = None,
         portal_factory: PortalFactory = PlaywrightPortal,
         headed: bool = False,
+        shapes: bool = False,
     ) -> None:
         self._config = config
+        self._shapes = shapes
         self._today = today
         self._environ = os.environ if environ is None else environ
         self._portal_factory = portal_factory
@@ -60,6 +65,8 @@ class StatementRun:
 
     def execute(self, command: str, month: str | None = None) -> dict[str, object]:
         result: dict[str, object] = {"command": command}
+        if command == CAPTURE_COMMAND:
+            self._guard = self._config.build_guard(capture_login=True)
         if command == "download":
             result["month"] = month or previous_month(self._today)
         try:
@@ -86,10 +93,14 @@ class StatementRun:
         result["message"] = CODES[code][1]
         result["exit_status"] = CODES[code][0]
         result["guard"] = self._guard.summary()
+        if self._shapes or command == CAPTURE_COMMAND:
+            result["shapes"] = self._guard.shape_log()
         return result
 
     def _locked(self, store: StatementStore, command: str, result: dict[str, object]) -> str:
         month = result.get("month")
+        if command != CAPTURE_COMMAND and not self._config.has_login_write:
+            raise CourierError("LL_CONFIG_INVALID", "guard.writes needs the login entry")
         if command == "download":
             filed = store.filed(month)
             if all(kind in filed for kind in KINDS):
@@ -108,6 +119,9 @@ class StatementRun:
 
             portal.before_submit = before_submit
             portal.login()
+            if command == CAPTURE_COMMAND:
+                portal.wait_for_landing()
+                return "LL_OK"
             months = portal.list_statements()
             if command == "list":
                 filed_months = store.filed_months()
@@ -152,6 +166,7 @@ def run_command(
     environ: MutableMapping[str, str] | None = None,
     portal_factory: PortalFactory = PlaywrightPortal,
     headed: bool = False,
+    shapes: bool = False,
 ) -> Mapping[str, object]:
     return StatementRun(config, today=today, environ=environ, portal_factory=portal_factory,
-                        headed=headed).execute(command, month)
+                        headed=headed, shapes=shapes).execute(command, month)

@@ -14,7 +14,7 @@ browser starts is decided by a read-only guard before it is sent:
 
 | Request | Rule |
 |---|---|
-| Writes (anything but GET, HEAD, OPTIONS) | Refused unless they match an exact entry in the config **and** that entry's step is open. The login entry is open only from the bot's submit click until the login outcome, for one request whose body carries the bot's own username. The statement export entry, if the portal needs one, is open only inside one file download, for one request. Refused even then if the path or query names an order, wallet, top-up, payment, team, user or similar action. |
+| Writes (anything but GET, HEAD, OPTIONS) | Refused unless they match an exact entry in the config **and** that entry's step is open. An entry may also pin the request's operation query key (for example `_m=login` on a shared API gateway path); the write must then carry exactly that key and value. The login entry is open only from the bot's submit click until the login outcome, for one request whose body carries the bot's own username. The statement export entry, if the portal needs one, is open only inside one file download, for one request. Refused even then if the path or query names an order, wallet, top-up, payment, team, user or similar action. |
 | Page loads (main page and popups) and in-page route changes | Only the login page, the statement page, any listed landing page and the statement download paths. |
 | Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. |
 | Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops with `LL_CAPTCHA`. |
@@ -33,33 +33,56 @@ Redirects:
 A refused page load or write stops the run with `LL_GUARD_BLOCKED`, so a
 portal change is noticed instead of worked around. Writes the portal fires by
 itself (for example usage tracking) can be listed under `quiet_writes`: they
-stay refused, but no longer stop the run.
+stay refused, but no longer stop the run. A quiet entry may use `{n}` for a
+run of digits: in one path segment (`/api/v{n}/collect`, `/api/{n}/envelope/`)
+or once in the first label of its host (`o{n}.ingest.example.net`). Nothing
+broader is accepted, and allowed writes and read hosts take no `{n}`.
 
 ## What a run does
 
 1. Takes the single-run lock (a second run exits with `LL_RUN_IN_PROGRESS`).
 2. For `download`: if both files for the month are already filed, stops with `LL_ALREADY_FILED` without opening the portal.
 3. If an earlier run the same day (Singapore time) was refused at login, met a one-time code or a bot check, or ended with any result other than `LL_OK` after the login was submitted, stops with that result without opening the portal. An unclear result may have sent a one-time code, so the bot never retries a submitted login the same day. Just before it clicks the login button, the bot writes a login record to disk; if the run is killed or crashes after that, the record stays as `LL_RUN_INTERRUPTED` and still counts.
-4. Opens a fresh headless browser (no saved session), logs in once with the password option, and reads the statement rows. An error the code does not expect ends the run with `LL_UNEXPECTED_ERROR` and its JSON line (the error's type name only, never its text). A run stopped by hand (Ctrl+C) or killed can still end with a traceback and no JSON line; the day's login stop holds either way, because the login record was written before the click.
-5. `list` reports the months shown and which are filed. `download` downloads the month's two files, checks they are a real PDF and a real Excel workbook (no macros), checks the guard refused nothing during the run, and only then stages both.
+4. Opens a fresh headless browser (no saved session), logs in once with the password option, and reads the statement rows. Where a row shows the month name only, the year comes from the page's year picker; `list` reads the year picker's year and, while fewer than 12 months are listed, the year before; `download` switches the picker to the month's year first. An error the code does not expect ends the run with `LL_UNEXPECTED_ERROR` and its JSON line (the error's type name only, never its text). A run stopped by hand (Ctrl+C) or killed can still end with a traceback and no JSON line; the day's login stop holds either way, because the login record was written before the click.
+5. `list` reports the months shown and which are filed. `download` takes each file as a browser download (a link, a navigation or a file the page builds itself), files it under its own name, and deletes the browser's copy. If the portal's own file name carries the statement's dates, the from-date must be in the month asked for, or the run ends with `LL_FILE_INVALID` and files nothing; that name is never printed. It then checks they are a real PDF and a real Excel workbook (no macros), checks the guard refused nothing during the run, and only then stages both.
 6. Staged files are never overwritten. A second copy of a month with different contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
 
 Every run prints one JSON line: the result code, a plain message, the files
 (name, size, SHA-256) and a summary of what the guard refused (host and path
 shape, never queries). It never prints the login, portal text or file contents.
+With `--shapes` (and always for `capture-shapes`) it also prints a `shapes`
+list: every request the guard decided, as method, host, path shape and query
+shape. Query names show only when they are plain words; a value shows only when
+it is a plain word with no digits (an operation name), else as `{v}`. No body
+or other value is ever printed.
 
 ## Commands
 
 ```powershell
 python -m courier_statement_downloader --config <config.json> check-config
+python -m courier_statement_downloader --config <config.json> capture-shapes
 python -m courier_statement_downloader --config <config.json> list
 python -m courier_statement_downloader --config <config.json> download
 python -m courier_statement_downloader --config <config.json> download --month 2026-11
 ```
 
-`check-config` reads the config only (no browser). `--headed` on `list` or
-`download` shows the browser window. `download` without `--month` takes last
-month in Singapore time.
+`check-config` reads the config only (no browser). `--headed` on
+`capture-shapes`, `list` or `download` shows the browser window, and `--shapes`
+on `list` or `download` adds the shape list. `download` without `--month` takes
+last month in Singapore time.
+
+`capture-shapes` is for setting up a new portal or a changed login. It follows
+the same one-login-a-day rules, logs in once and stops on the first page after
+the login, without opening the statement page. A write that matches no config
+entry may still go out once, inside the login step, when it is a POST to the
+portal host, a listed read host or an allowed write's host, its body carries
+the bot's username, and its path and query name no money or account action.
+Every other write is refused as usual. The shape list then shows the login's
+host, path and operation key, which a person copies into the login entry.
+`list` and `download` refuse to start (`LL_CONFIG_INVALID`) until the config
+has a login entry. Known limit: if the portal sends another request carrying
+the username before the login itself, capture takes that one as the login and
+the run stops when the real login is refused; the shape list still shows both.
 
 The login comes from two environment variables, `COURIER_PORTAL_USERNAME` and
 `COURIER_PORTAL_PASSWORD`, which the run removes from its own environment as
@@ -76,11 +99,14 @@ placeholders, plain http (except a loopback test portal), path patterns other
 than literal segments with `{id}` or `{month}`, page paths and allowed writes
 that name a money or account action, and write methods other than POST. The
 one-time-code field (`otp_marker`) and the wrong-login message (`login_error`)
-are required.
+are required. `year_picker` (optional) names the statement page's year control;
+for a picker that is not a `<select>`, `year_option` names one year's option and
+holds `{year}` (for example `role=option[name="{year}"]`).
 
 Known limit: a login or export path that holds the word `user` or `password`
 (for example `/api/user/login`) cannot be allowed, because those words are
-refused in every write path. This fails closed; such a portal needs a code
+refused in every write path, and the same holds for an operation key (for
+example `_m=user_login`). This fails closed; such a portal needs a code
 change, not a config change.
 
 ## Result codes
@@ -119,7 +145,12 @@ count, and shows that none of these reached it:
 - an export write sent outside a download, or twice in one download;
 - a service worker script.
 
-They also show that one-time-code and bot-check pages stop the run, that a
+They also show that a pinned gateway login refuses another operation on the
+same path, that shape capture logs in once and stops on the landing page, that
+quiet telemetry patterns do not stop the run, that month-name rows take the
+year from a `<select>` or a list-box picker and switch years, that a
+server-named download is filed under the bot's own name, and that a server name
+for another month files nothing. They also show that one-time-code and bot-check pages stop the run, that a
 submitted login with an unclear result is not retried the same day, that a run
 killed (as a real process kill) between the login and its result still stops
 a second login that day, that a websocket the page opens is taken by the
