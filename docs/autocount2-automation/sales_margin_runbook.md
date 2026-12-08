@@ -21,13 +21,14 @@ The builder replaces that monthly work:
 ```
 python scripts/sales_margin_build.py --settings <settings.json> --lines <lines file> [--lines <newer file> ...] \
     --out-dir <folder> [--as-of 2026-12-01T09:00:00] [--pending-orders <Unicart+ status file>] \
-    [--previous-feed <last published sales_margin_feed.json>]
+    [--previous-feed <last published sales_margin_feed.json>] [--changed-since-final <file>]
 ```
 
 - Standard library only (the AutoCount VM runs its jobs without extra packages). It reads the given files and writes under `--out-dir`. It never contacts AutoCount, Drive, n8n or the network.
 - `--lines` can be given several times, **oldest first**. Each run of the extract re-reads a window of months, so files overlap: **each month is taken whole from the newest file that holds it**, so a document cancelled or deleted after an earlier read drops out. Every file must therefore hold whole months (one file per month is simplest).
 - `--as-of` is the local time (SGT) the data was read. It is "today" for every age and date rule. Default: now.
 - `--previous-feed` keeps Final months Final (see [Final or Provisional](#final-or-provisional)). On the first run the file does not exist yet; the summary says `previous_feed: "missing (first run)"`.
+- `--changed-since-final` is a JSON object `{month: {...}}` the extract writes each night: for each kept month, how many documents changed in AutoCount after it was last read ([extract runbook, Changed since Final](sales_extract_runbook.md#changed-since-final)). The builder copies each month's entry into the feed as `months[].changed_since_final` for Data checks; it changes no figure. A file that is not an object of objects stops the run (`arguments`).
 - Exit 0 prints a JSON summary (`status: success`, months, files, each month's status). Exit 2 prints `status: failed` with a `failure_class` (see [Hard errors](#hard-errors)); its outputs must not be published.
 
 ## Input: the line dataset
@@ -65,6 +66,8 @@ Example: `config/sales_margin.example.json` (fake codes). The real file lives wi
 | `final_rules` | Per platform: `date` (Shopee) or `settlement` (Lazada); see below |
 | `pending_orders` | How to read the Unicart+ order status export (column names, the "waiting for reconciliation" error text, the "posted" status, the amount's tax basis) |
 | `weekly_report_views`, `sales_feed.priority_locations`, `top_n` | The stores in the weekly file, the location listed first in the sales files, the length of top-item lists |
+| `customer_groups` | Optional. Splits channels by customer (owner, 8 Dec 2026): `channels` (channel views to split, for example `["other"]`; never the allocated marketplace view), `groups` (`name`, optional `label`, in display order, for example wholesale, a key account, other customers), `default_group` (one of the groups) and `debtor_codes` (customer account -> group name). **The real customer list is private: it lives only in the VM settings file.** A customer of a split channel that is not in `debtor_codes` takes `default_group` and is counted (warning with counts only, the feed's `customer_groups.months[].unmatched`, the manifest's `data_checks.customer_group_unmatched`), never dropped. Left out: no groups, every file keeps its old content apart from empty group fields |
+| `placeholder_item_codes` | Optional. Item codes the order sync uses for an order line it could not match to a SKU (a "default item"). Their lines stay in sales as they are and are listed in the feed's `placeholder_items` for Data checks until mapped |
 
 ### Store views and the Unicart+ status (read-only VM proof, 1 Dec 2026)
 
@@ -79,6 +82,10 @@ Example: `config/sales_margin.example.json` (fake codes). The real file lives wi
 Till receipts that match no store view land in the rest view (`other`). A till that later registers on the MG outlet is already covered by the MG filter, because the filter is the outlet, not the terminal.
 
 **Channels.** Every line carries its channel (the view name: `marketplace`, `shopify`, `mg_pos`, `jbm_pos`, `other`) in the sales files, and every item, brand and order row of the feed carries `channel`, so a dashboard page for one channel or a mix of channels is a filter on that field. Today only the marketplace channel has vouchers and fees shared over its items (`allocate: true`, exactly one view); sharing fees on another channel (for example Shopify) is a later change to the settings rules.
+
+### Brand
+
+One rule (owner, 8 Dec 2026) for every output (feed `brands[]`, store top brands, the per-day file): the item's AutoCount Brand (`item_brand`, the newest non-blank value over all lines) when it is filled; else the item description's prefix before the first underscore, labelled `<PREFIX> (from description)`; else `(no brand)`. The feed's `items[]` (which also carry `brand`) and `brands[]` rows carry `brand_source` (`item_brand`, `description` or `none`) so Data checks can list items whose brand should be filled in AutoCount.
 
 ## Allocation
 
@@ -130,6 +137,7 @@ Under `--out-dir`:
 | File | Folder (S2) | Content |
 | --- | --- | --- |
 | `finance/sales_margin_feed.json` | finance only | The dashboard feed (below). Holds cost and margin |
+| `finance/sales_margin_feed.json.gz` | finance only | The same feed bytes gzipped (fixed gzip header time). Readers try it first when the manifest lists it, and fall back to the `.json`, which is still written for older readers |
 | `finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | finance only | Summary tab + the margin view (no fee lines) |
 | `finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | finance only | Expense Summary tab + every line with Platform and Expense Type |
 | `finance/sales_item_days.json.gz` | finance only | Units, sales, cost and fees per day, channel and item, for the finance dashboard's top-sellers view (schema below). Holds cost |
@@ -151,10 +159,13 @@ Under `--out-dir`:
   - `unallocated.<platform>`: `discounts`, `fees`, `documents`;
   - `items[]` and `brands[]` (the month the product was sold, after allocation): `channel` (the view name), `platform`, `item_code`/`brand`, `units`, `orders`, `gross`, `discount`, `net_sale`, `cost`, `net_profit`, `net_margin`, `fees`, `late_fees`, `profit_after_fees`, `margin_after_fees`, `giveaway_lines`;
   - `orders[]`: `channel`, `order_id`, `mp_order_id`, `platform`, `documents[]` with `products` as `[item_code, description, qty, gross, cost, discount_share, fee_share, late_fee_share]`, `discounts`, `fees` (`[name, amount]`) and `note`;
-  - `issues`: `no_fee_orders`, `unallocated`, `giveaways`, `mixed_sign`, `late_deductions`;
+  - `issues`: `no_fee_orders` (each with `credit_note`: a credit note on the same marketplace order exists, so a no-fee order may be a cancelled sale), `unallocated`, `giveaways`, `mixed_sign`, `late_deductions`;
+  - `changed_since_final`: the extract's count for a kept month (`checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`), else `null`;
   - `workbooks`: the two file names in `finance/<YYYY-MM>/`.
 - `stores`: `views`, `weeks[]` (up to 8 complete weeks, newest first) and `months[]`, each with per-view `sales`, `documents`, `returns_documents`, `units`, `average_basket`, `top_items`, `top_brands`; `weekly_file`.
 - `location_views[]`: per overlay view and month, `by_channel` sales, discounts, fees, units and documents.
+- `customer_groups`: `groups`, `channels`, `default_group` and `months[]`, each with `by_group.<name>` and `unmatched`: `sales` (SubTotal, discounts included), `discounts`, `cost`, `units`, `documents`, `customers` (counts). Per month the groups add up to the split channels' lines. Empty lists without the setting.
+- `placeholder_items[]`: `month`, `channel`, `doc_type`, `doc_no`, `date`, `item_code`, `qty`, `sales`, `cost` of every line on a placeholder item.
 
 Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoCount.
 
@@ -165,16 +176,17 @@ Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoC
 - Header: `schema`, `version`, `built_at` (the run's `--as-of` time, not the wall clock, to keep the bytes stable), `as_of_local`, `data_from` (first day held, day 0), `data_to` (the later of the last line's date and the as-of date; that day may be partial), `basis` (plain-words definition of the figures).
 - `months[]`: every month in the lines, with `status.<platform>` = `state` and `reason` copied from the feed of the same run (empty when the month has no marketplace document).
 - `channels[]`: `name` and `label` of every channel view (not the overlays), in settings order. Rows and `unallocated` refer to a channel by its index here.
-- `item_fields` = `code, description, category, brand, group`, and `items[]` in that order, sorted by code: the item attributes from the line files, as fallbacks for items missing from the stock item index. Description and group come from the newest line; category and brand from the newest line that has them (blank in older files). `group` marks consignment items.
-- `row_fields` = `day, channel, item, units, gross, discount, net_sale, cost, fees, giveaway_units, returned_units, returned_sales`, and `rows[]` in that order, sorted by day, channel and item:
-  - one row per day x channel x item with any non-zero value, **product lines only**: fee and discount lines are never rows, their amounts sit inside `discount` and `fees`;
+- `item_fields` = `code, description, category, brand, group`, and `items[]` in that order, sorted by code: the item attributes from the line files, as fallbacks for items missing from the stock item index. Description and group come from the newest line; category from the newest line that has it (blank in older files); brand by the [brand rule](#brand). `group` marks consignment items.
+- `row_fields` = `day, channel, item, units, gross, discount, net_sale, cost, fees, giveaway_units, returned_units, returned_sales, customer_group`, and `rows[]` in that order, sorted by day, channel, item and group:
+  - one row per day x channel x item (x customer group on a split channel) with any non-zero value, **product lines only**: fee and discount lines are never rows, their amounts sit inside `discount` and `fees`;
+  - `customer_group` is an index into the top-level `customer_groups` (the settings' groups) on the channels in `customer_group_channels`, else `null`. Readers that ignore it and sum rows get the same totals as before;
   - `day` is the offset from `data_from`; `channel` and `item` are indexes into `channels` and `items`;
   - money (`gross`, `discount`, `net_sale`, `cost`, `fees`, `returned_sales`) is in **integer cents**; `net_sale` = `gross` + `discount`;
   - marketplace rows take their allocated voucher and fee shares (see [Allocation](#allocation)); a share that came from a later document with no products (a fee-only document) is dated on **that document's day**, so every month ties to the feed. Other channels take their document's discount share and no fees;
   - `cost` is rounded to cents with a running total per month, channel and platform, so the rows add up to the feed's rounded month cost;
   - `giveaway_units`: units on lines with a zero SubTotal;
   - `returned_units` and `returned_sales` (positive): units back and their net sale, from lines with a negative quantity (credit notes, till returns). `units` and `net_sale` stay net.
-- `unallocated_fields` = `month, channel, discounts, fees`, and `unallocated[]`: deductions on no item per month and channel (marketplace vouchers and fees the allocation could not place, other channels' discounts on a document with no product, and any fee line off the marketplace), so the totals tie.
+- `unallocated_fields` = `month, channel, discounts, fees, customer_group`, and `unallocated[]`: deductions on no item per month and channel (marketplace vouchers and fees the allocation could not place, other channels' discounts on a document with no product, and any fee line off the marketplace), so the totals tie.
 - No document, order, customer, location or outlet field.
 
 **Tie-out (checked on every run, `item_days_mismatch` if not):** per month and channel, rows + `unallocated` equal the lines' sales, discounts and fees to the cent, and the cost rounded per platform as the feed rounds it. So, per month, the marketplace channel equals the sum of the feed's platforms, and each store view's `net_sale` + `unallocated` equals `stores.months[].sales`.
@@ -231,6 +243,8 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 ## Tests
 
 `tests/test_sales_margin_build.py` (fake fixture, offline; runs in the Windows full-suite `rest` shard). It covers the three-item order, a credit note, a fee-only document with and without an earlier invoice, a free gift, mixed signs, the workbook layout and formulas, every Final/Provisional path, the re-read window, the store and sales files and the hard errors.
+
+`tests/test_sales_margin_data_checks.py` covers the Hub data checks: customer groups adding up to the split channel (an unmatched customer counted, never dropped), files unchanged in shape without the setting, bad group settings refused, the brand rule, the gzipped feed equal to the `.json`, the workbooks unchanged, `changed_since_final` shown without changing a figure, placeholder items and the no-fee credit-note flag.
 
 `tests/test_sales_margin_item_days.py` covers the per-item, per-day file: finance only, row values in cents, the tie-out to the feed per month (marketplace) and per store view, a late fee in the same and the next month, part-cent costs, fee and discount lines never rows, credit notes and till returns, one row per day x channel x item, older files without category and brand, no document or customer field, and byte-identical output.
 

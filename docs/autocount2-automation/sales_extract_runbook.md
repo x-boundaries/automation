@@ -31,7 +31,23 @@ A failed step before 4 publishes nothing: the archive and both Drive folders kee
 | A month the last feed shows **Final** for every platform | No: its archived file is used as it is |
 | An archived month with no marketplace document (no Final rule) older than the previous month | No |
 
-Each file holds a **whole month**: the builder takes each month whole from the newest file that holds it, so a document cancelled since the last read drops out. Final follows the builder's rules ([Final or Provisional](sales_margin_runbook.md#final-or-provisional)): Lazada about the 5th of the month after next, with no missing fee lines and 3 days without changes; Shopee the 10th of the next month. **A change to a month after it turned Final is not read** (its file is kept); re-reading it needs its archived file removed by hand (owner OK), which makes the next night read it again.
+Each file holds a **whole month**: the builder takes each month whole from the newest file that holds it, so a document cancelled since the last read drops out. Final follows the builder's rules ([Final or Provisional](sales_margin_runbook.md#final-or-provisional)): Lazada about the 5th of the month after next, with no missing fee lines and 3 days without changes; Shopee the 10th of the next month. **A change to a month after it turned Final is not read** (its file is kept); re-reading it needs its archived file removed by hand (owner OK), which makes the next night read it again. Each night counts those changes so they are seen: [Changed since Final](#changed-since-final).
+
+### Changed since Final
+
+Every night, for each kept month, the job counts the invoices and credit notes dated in that month whose `LastModified` is **after the month was last read** (query `changed_since_read`). A cancelled document counts too (cancelling a document saves it). The count only marks the month: the job **never re-reads a kept month by itself** and no figure changes. The marked month shows on the dashboard's Data checks (the feed's `months[].changed_since_final`), as a run warning (counts only) and in `last_run_status.json` and the manifest.
+
+The "last read" time, per kept month (`basis`):
+
+| `basis` | When | Time used |
+| --- | --- | --- |
+| `recorded` | The month's manifest entry has `read_at_local` (written by every run that reads the month, and carried forward while the month is kept) or the previous manifest read it (`source: "read"`, its `as_of_local`) | That time |
+| `latest_change_in_file` | Older archives with no recorded time | The newest invoice or credit-note `last_modified` in the month's archived file. A document saved later than that is a change; a change that happened before the read but after the newest saved document is missed |
+| `unknown` | Neither | Not checked (`checked: false`) |
+
+Not seen by this check: till receipts (the check reads invoices and credit notes only) and deleted documents (a deleted document leaves no row to count). Both stay in the month as last read.
+
+**To take a change in (owner OK):** set the month's archived line file `lines\ac2_sales_lines_<YYYY-MM>.csv.gz` aside (move it to a dated folder outside `lines\`; never delete it). The next night reads that month again as a month with no archived file, and the builder marks any change to a Final month under `restated` (the month stays Final).
 
 ## What it reads
 
@@ -42,6 +58,8 @@ Fixed `SELECT` texts with `?` parameter markers for the month window only. Their
 | `invoice_lines` | Invoices (`IV`/`IVDTL`) and credit notes (`CN`/`CNDTL`) of **every customer**, `Cancelled = 'F'`, `DocDate` in the month. One row per document, item code and stock location: SubTotal = `LocalSubTotalExTax` (ex-GST), cost = `IVDTL.LocalTotalCost` or `CNDTL.Qty * UnitCost`, credit notes x -1, description from the item master, Order ID and marketplace order number from the header UDFs, the header's `LastModified`, the item's group, category and brand | Read-only VM check of 1 Dec 2026: reproduces the finance team's October AMD export document for document (every difference was a document re-saved after the export) |
 | `pos_lines` | Till receipts (`Pos`/`PosDtl`), `Cancelled = 'F'`, one row per receipt and item code; outlet and stock location from the till terminal (`PosTerminal`); cost from the till's stock-ledger rows (`StockDTL` DocType `OS`, same DocKey) as `-SUM(Qty * Cost)`. Read when `extract.include_pos` is `true` (the setting for install) | Outlet and `OS` link: read-only VM check of 1 Dec 2026. Line amount: the S2 dry run matched every receipt's ex-GST total to the cent, August to November 2026, on both tills |
 | `other_documents` | Counts of cash sales (`CS`) and debit notes (`DN`) in the month. None exist today; one appearing stops the run (`unsupported_documents`) rather than leaving sales out | Read-only VM check of 1 Dec 2026 |
+| `changed_since_read` (check) | Per kept month: the count and newest `LastModified` of invoices and credit notes (cancelled ones included) dated in the month and saved after the month was last read. See [Changed since Final](#changed-since-final). Read once, after the month reads are stable | Read-only VM check of 8 Dec 2026: invoices of a Final month re-saved weeks after the read |
+| `delivered_not_invoiced` (check) | Delivery orders (`DO`/`DODTL`, not cancelled) with units not yet carried to an invoice (`Qty - TransferedQty`), counted per DO month and stock location: documents, lines, units. A customer that trades on delivery orders only is not in sales until invoiced; this shows how much is waiting | Read-only VM check of 8 Dec 2026 |
 
 Lines with no item code keep their amounts as item `NO-ITEM-CODE` ("Line without an item code"); the manifest counts them per month (`no_item_code_rows`).
 
@@ -78,9 +96,9 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 - `0`: success, and each configured Drive folder got its files.
 - `1`: anything else (failed run, or a Drive copy failed). Task Scheduler shows the code; `last_run_status.json` says why.
 
-`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
+`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `changed_since_final` (kept month -> documents changed since its last read; months with none are left out), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
 
-`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256 (or `"source": "kept"`); the query and settings hashes; every output file's SHA-256.
+`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256, with `read_at_local` (or `"source": "kept"` with the carried `read_at_local` and `changed_since_read`: `checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`); `changed_since_final`; `data_checks` (`delivered_not_invoiced` rows, `customer_group_unmatched`, `placeholder_item_lines`: counts only); the query and settings hashes; every output file's SHA-256.
 
 ### Failure classes
 
@@ -138,5 +156,5 @@ Only after the PR is merged, the read-only dry run has passed and the owner has 
 
 ## Tests
 
-- [`tests/test_autocount_sales_extract.py`](../../tests/test_autocount_sales_extract.py): the read-only query contract, settings, the month windows and the open-month matrix, the line rows, end to end with a fake SQL source and the real builder (first run, unchanged second run, Final month kept, every fail-closed path publishing nothing, Drive folder missing, till receipts, privacy canaries), alerts, the CLI and the installer (static, parse, Windows PowerShell 5.1 `-DryRun`).
+- [`tests/test_autocount_sales_extract.py`](../../tests/test_autocount_sales_extract.py): the read-only query contract, settings, the month windows and the open-month matrix, the line rows, end to end with a fake SQL source and the real builder (first run, unchanged second run, Final month kept, changes after Final counted but never re-read, every fail-closed path publishing nothing, Drive folder missing, till receipts, privacy canaries), alerts, the CLI and the installer (static, parse, Windows PowerShell 5.1 `-DryRun`).
 - [`tests/test_ac2_sales_alert_workflow.py`](../../tests/test_ac2_sales_alert_workflow.py): the n8n alert export, run with Node against real events and the shared sender's own check.

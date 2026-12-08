@@ -19,6 +19,12 @@ Each night, on the AutoCount VM, this job:
 published feed is not Final for every platform, and any month from extract.first_month that has
 no archived file yet. A Final month keeps its archived file and is not read again.
 
+**Checks (#246 L8-B).** Each night the job also counts, read-only, (a) the invoices and credit
+notes of every kept month that AutoCount changed after that month was last read ("changed since
+Final": shown on Data checks and in the warnings, never re-read automatically; a re-read still
+needs the owner's OK and the archived file set aside by hand), and (b) the delivery-order units
+not yet invoiced. Counts only, in the manifest; no figure in the feed or the workbooks changes.
+
 Safety contract (docs/autocount2-automation/sales_extract_runbook.md):
 
 * Read-only. Fixed SELECT texts with parameter markers for the month window only (no comments, no
@@ -94,6 +100,12 @@ LAST_RUN_STATUS_NAME = "last_run_status.json"
 LOCK_NAME = ".ac2_sales.lock"
 STAGING_DIR = "staging"
 LAST_FAILED_DIR = "last_failed_run"
+CHANGED_SINCE_FINAL_NAME = "changed_since_final.json"
+# Where a kept month's "last read" time came from: recorded by an earlier run, or (first run after
+# this change only) the newest document change inside its archived file, which can only be earlier.
+READ_AT_RECORDED = "recorded"
+READ_AT_FROM_FILE = "latest_change_in_file"
+READ_AT_UNKNOWN = "unknown"
 # The line dataset the builder reads, plus the item category and brand for the top-sellers view
 # (the builder accepts both as optional columns).
 EXTRACT_COLUMNS = model.LINE_COLUMNS + ("item_category", "item_brand")
@@ -264,6 +276,31 @@ WINDOW_QUERIES = {
     "pos_lines": (POS_LINES_QUERY, 2),
     "other_documents": (OTHER_DOCUMENTS_QUERY, 2),
 }
+# "Changed since Final": invoices and credit notes of one kept month whose LastModified is after
+# the month was last read. Cancelled documents count too (a cancellation is a change). Markers:
+# the month's [start, end) and the last-read time, twice. Columns proven by the read-only VM check
+# of 8 Dec 2026 (C10: 67 October invoices modified on or after 15 Nov).
+CHANGED_SINCE_READ_QUERY = (
+    "SELECT N'IV' AS DocType, COUNT_BIG(*) AS Documents, MAX(x.LastModified) AS LastChange FROM dbo.IV AS x "
+    "WHERE x.DocDate >= ? AND x.DocDate < ? AND x.LastModified > ? "
+    "UNION ALL SELECT N'CN' AS DocType, COUNT_BIG(*) AS Documents, MAX(x.LastModified) AS LastChange FROM dbo.CN AS x "
+    "WHERE x.DocDate >= ? AND x.DocDate < ? AND x.LastModified > ?"
+)
+# Delivery-order units not yet invoiced (DODTL.TransferedQty counts what was copied to an invoice;
+# VM check C1, 8 Dec 2026), per DO month and stock location. No marker.
+DELIVERED_NOT_INVOICED_QUERY = (
+    "SELECT YEAR(h.DocDate) AS DocYear, MONTH(h.DocDate) AS DocMonth, l.Location, "
+    "COUNT_BIG(DISTINCT h.DocKey) AS Documents, COUNT_BIG(*) AS LineCount, "
+    "SUM(l.Qty - ISNULL(l.TransferedQty, 0)) AS Units "
+    "FROM dbo.DO AS h INNER JOIN dbo.DODTL AS l ON l.DocKey = h.DocKey "
+    "WHERE h.Cancelled = N'F' AND l.Qty - ISNULL(l.TransferedQty, 0) > 0 "
+    "GROUP BY YEAR(h.DocDate), MONTH(h.DocDate), l.Location"
+)
+# Query name -> (text, marker count).
+CHECK_QUERIES = {
+    "changed_since_read": (CHANGED_SINCE_READ_QUERY, 6),
+    "delivered_not_invoiced": (DELIVERED_NOT_INVOICED_QUERY, 0),
+}
 
 # Contract: one SELECT each. No write or DDL keyword, no INTO, EXEC, separator or comment. Same
 # pattern as the AR/AP export; the tests apply it to every query text.
@@ -281,6 +318,7 @@ def all_query_texts():
     """name -> text of every query sent to the server (setup statements excluded)."""
     texts = {"identity": IDENTITY_QUERY, "sql_time": SQL_TIME_QUERY}
     texts.update({name: text for name, (text, _) in WINDOW_QUERIES.items()})
+    texts.update({name: text for name, (text, _) in CHECK_QUERIES.items()})
     return texts
 
 
@@ -642,6 +680,18 @@ class SqlServerSession:
         except self.error_type as exc:
             raise stock._classify_sql_error(exc) from exc
 
+    def read_check(self, key, params):
+        """Rows (dicts) of one check query, with exactly its markers bound."""
+        text, markers = CHECK_QUERIES[key]
+        if len(params) != markers:
+            raise SourceReadError("Check query parameters do not match its markers")
+        cursor = self._run(text, tuple(params))
+        try:
+            columns = [c[0] for c in cursor.description or []]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        except self.error_type as exc:
+            raise stock._classify_sql_error(exc) from exc
+
     def _run(self, sql, params=()):
         try:
             cursor = self.connection.cursor()
@@ -792,6 +842,70 @@ def month_summary(lines):
             "no_item_code_rows": no_code}
 
 
+def latest_change_in_file(body):
+    """The newest invoice or credit-note last_modified in an archived month file (gzipped CSV), as
+    a naive local datetime, or None. Every document in the file was read with a LastModified at or
+    before the read, so this is never later than the read itself."""
+    rows = csv.DictReader(io.StringIO(gzip.decompress(body).decode("utf-8"), newline=""))
+    latest = None
+    for row in rows:
+        text = (row.get("last_modified") or "").strip()
+        if row.get("doc_type") in ("IV", "CN") and text:
+            value = datetime.fromisoformat(text)
+            latest = value if latest is None or value > latest else latest
+    return latest
+
+
+def month_read_at(month, previous_manifest, archived_body):
+    """(last read time or None, basis) of a kept month. Pure.
+
+    The time an earlier run recorded (read_at_local, or that run's as_of_local when it read the
+    month); else the newest change inside the archived file; else unknown (no check).
+    """
+    manifest = previous_manifest if isinstance(previous_manifest, dict) else {}
+    entry = (manifest.get("months") or {}).get(month) if isinstance(manifest.get("months"), dict) else None
+    entry = entry if isinstance(entry, dict) else {}
+    for value in (entry.get("read_at_local"), manifest.get("as_of_local") if entry.get("source") == "read" else None):
+        if isinstance(value, str) and value:
+            try:
+                return datetime.fromisoformat(value).replace(tzinfo=None), READ_AT_RECORDED
+            except ValueError:
+                pass
+    latest = latest_change_in_file(archived_body) if archived_body is not None else None
+    if latest is not None:
+        return latest, READ_AT_FROM_FILE
+    return None, READ_AT_UNKNOWN
+
+
+def changed_summary(rows, since, basis):
+    """The changed-since-read entry of one kept month from its check rows (None = not checked)."""
+    if rows is None:
+        return {"checked": False, "since": None, "basis": basis, "documents": None, "by_doc_type": {},
+                "last_change": None}
+    by_type, last = {}, None
+    for row in rows:
+        count = int(_number(row.get("Documents")))
+        by_type[_text(row.get("DocType"))] = count
+        change = row.get("LastChange")
+        if count and isinstance(change, datetime):
+            change = change.replace(tzinfo=None, microsecond=0)
+            last = change if last is None or change > last else last
+    return {"checked": True, "since": since.replace(microsecond=0).isoformat(), "basis": basis,
+            "documents": sum(by_type.values()), "by_doc_type": dict(sorted(by_type.items())),
+            "last_change": last.isoformat() if last else None}
+
+
+def delivered_summary(rows):
+    """Delivery-order units not yet invoiced, per DO month and location, sorted. Counts only."""
+    out = []
+    for row in rows:
+        month = "%04d-%02d" % (int(_number(row.get("DocYear"))), int(_number(row.get("DocMonth"))))
+        out.append({"month": month, "location": _text(row.get("Location")),
+                    "documents": int(_number(row.get("Documents"))), "lines": int(_number(row.get("LineCount"))),
+                    "units": _plain(_number(row.get("Units")))})
+    return sorted(out, key=lambda r: (r["month"], r["location"]))
+
+
 def control_sums(rows):
     """Row count plus the sum of every numeric column (the double-read stability check)."""
     columns = {}
@@ -862,11 +976,14 @@ def combined_delivery(statuses):
 # ---------------------------------------------------------------------------------------------
 
 
-def run_builder(python, settings_path, line_paths, out_dir, as_of, data_from, previous_feed, timeout):
+def run_builder(python, settings_path, line_paths, out_dir, as_of, data_from, previous_feed, timeout,
+                changed_since_final=None):
     """Run the builder as a child process. Returns (exit code, parsed JSON summary or None).
     -I: isolated mode, so no module is picked up from the working folder or PYTHONPATH."""
     argv = [python, "-I", str(BUILDER_SCRIPT), "--settings", str(settings_path), "--out-dir", str(out_dir),
             "--as-of", as_of, "--data-from", data_from, "--previous-feed", str(previous_feed)]
+    if changed_since_final is not None:
+        argv += ["--changed-since-final", str(changed_since_final)]
     for path in line_paths:
         argv += ["--lines", str(path)]
     try:
@@ -933,10 +1050,20 @@ class SalesExtractRun:
             raise RunFailure(FAILURE_PREVIOUS_FEED, "The archived feed is not a sales margin feed")
         return feed
 
+    def previous_manifest(self):
+        """The last published manifest, or None (first run, or unreadable: then each kept month's
+        last-read time falls back to its archived file, and the manifest says so)."""
+        try:
+            manifest = json.loads((self.archive_root / LATEST_MANIFEST_NAME).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return manifest if isinstance(manifest, dict) else None
+
     # -- read -----------------------------------------------------------------------------
-    def read_months(self, months_for):
+    def read_months(self, months_for, checks_for=None):
         """Open a session per attempt, check the identity, read the SQL time, plan the months
-        (months_for(current month) -> months) and read each month twice. Returns a snapshot."""
+        (months_for(current month) -> months) and read each month twice. Then, on the same
+        connection, the checks: checks_for() -> {kept month: last read time}. Returns a snapshot."""
         read = self.settings["read"]
         include_pos = self.settings["extract"]["include_pos"]
         identity = {"checked": False}
@@ -965,6 +1092,7 @@ class SalesExtractRun:
                             stable = False
                             break
                         data[month] = first
+                    checks = self._read_checks(session, checks_for) if stable else None
             except SourceLockTimeout:
                 last_failure = (FAILURE_LOCK_TIMEOUT, "Lock timeout on every attempt")
                 continue
@@ -972,11 +1100,20 @@ class SalesExtractRun:
                 raise RunFailure(FAILURE_SOURCE, sanitize_error(str(exc))) from exc
             if stable:
                 return {"sql_now": sql_now, "local_now": local_now, "months": months, "data": data,
-                        "attempts": attempt, "identity": identity}
+                        "attempts": attempt, "identity": identity, "checks": checks}
             last_failure = (FAILURE_UNSTABLE, "Sales data kept changing during every attempt")
         failure = RunFailure(last_failure[0], last_failure[1])
         failure.identity = identity
         raise failure
+
+    @staticmethod
+    def _read_checks(session, checks_for):
+        """Counts only, read once: changed documents per kept month and DO units not invoiced."""
+        changed = {}
+        for month, since in sorted((checks_for() if checks_for else {}).items()):
+            start, end = month_window(month)
+            changed[month] = session.read_check("changed_since_read", (start, end, since) * 2)
+        return {"changed": changed, "delivered": session.read_check("delivered_not_invoiced", ())}
 
     @staticmethod
     def _read_month(session, start, end, include_pos):
@@ -1008,6 +1145,8 @@ class SalesExtractRun:
             "delivery_status": None,
             "files_written": {t: 0 for t in DELIVERY_TARGETS},
             "warning_count": 0,
+            # Kept (Final) months that AutoCount changed after their last read: {month: documents}.
+            "changed_since_final": None,
         }
         lock_path = None
         staging = None
@@ -1022,15 +1161,23 @@ class SalesExtractRun:
             feed = self.previous_feed()
             archived = self.archived_months()
             first_month = self.settings["extract"]["first_month"]
-            plan = {}
+            previous_manifest = self.previous_manifest()
+            plan, read_at = {}, {}
 
             def months_for(current):
                 plan["read"], plan["kept"] = plan_months(current, first_month, archived, feed)
                 return plan["read"]
 
+            def checks_for():
+                for month in plan["kept"]:
+                    if month not in read_at:
+                        body = self.line_path(self.archive_root / LINES_DIR, month).read_bytes()
+                        read_at[month] = month_read_at(month, previous_manifest, body)
+                return {m: read_at[m][0] for m in plan["kept"] if read_at[m][0] is not None}
+
             self.source = self.source or SqlServerSource(self.settings, **(
                 {"credential_reader": self.credential_reader} if self.credential_reader else {}))
-            snapshot = self.read_months(months_for)
+            snapshot = self.read_months(months_for, checks_for)
             if snapshot["identity"].get("privileged"):
                 self.warnings.append("Privileged read identity (sysadmin or db_owner) allowed by allow_privileged_identity")
             as_of = snapshot["local_now"].replace(microsecond=0).isoformat()
@@ -1052,19 +1199,33 @@ class SalesExtractRun:
                 path = self.line_path(staging / LINES_DIR, month)
                 path.write_bytes(body)
                 month_files[month] = (path, body)
-                summaries[month] = dict(month_summary(lines), source="read",
+                summaries[month] = dict(month_summary(lines), source="read", read_at_local=as_of,
                                         sha256=hashlib.sha256(body).hexdigest())
+            changed = {}
             for month in plan["kept"]:
                 path = self.line_path(self.archive_root / LINES_DIR, month)
                 body = path.read_bytes()
-                summaries[month] = {"source": "kept", "sha256": hashlib.sha256(body).hexdigest()}
+                since, basis = read_at[month]
+                changed[month] = changed_summary(snapshot["checks"]["changed"].get(month), since, basis)
+                summaries[month] = {"source": "kept", "sha256": hashlib.sha256(body).hexdigest(),
+                                    # Carried forward only when an earlier run recorded it.
+                                    "read_at_local": since.isoformat() if basis == READ_AT_RECORDED else None,
+                                    "changed_since_read": changed[month]}
+                if changed[month]["documents"]:
+                    # Counts only. The month stays as read; the owner decides on a re-read.
+                    self.warnings.append(
+                        "%s: %d document(s) changed in AutoCount after this kept month was last read; "
+                        "it is not read again without an owner OK" % (month, changed[month]["documents"]))
+            status["changed_since_final"] = {m: c["documents"] for m, c in sorted(changed.items()) if c["documents"]}
+            changed_path = staging / CHANGED_SINCE_FINAL_NAME
+            changed_path.write_bytes(stock.json_bytes(changed))
             line_paths = [month_files[m][0] if m in month_files else self.line_path(self.archive_root / LINES_DIR, m)
                           for m in sorted(plan["read"] + plan["kept"])]
 
             out_dir = staging / "out"
             code, summary = self.builder_runner(
                 self.python, builder_settings, line_paths, out_dir, as_of, first_month + "-01",
-                self.archive_root / FEED_NAME, self.settings["build"]["timeout_seconds"],
+                self.archive_root / FEED_NAME, self.settings["build"]["timeout_seconds"], changed_path,
             )
             if code != 0 or not isinstance(summary, dict) or summary.get("status") != "success":
                 cls = summary.get("failure_class") if isinstance(summary, dict) else None
@@ -1102,6 +1263,13 @@ class SalesExtractRun:
                 "attempts": snapshot["attempts"],
                 "months": {m: summaries[m] for m in sorted(summaries)},
                 "month_status": status["month_status"],
+                # Data checks (#246 L8-B): counts only, never a customer, document or amount.
+                "changed_since_final": status["changed_since_final"],
+                "data_checks": {
+                    "delivered_not_invoiced": delivered_summary(snapshot["checks"]["delivered"]),
+                    "customer_group_unmatched": summary.get("customer_group_unmatched"),
+                    "placeholder_item_lines": summary.get("placeholder_item_lines"),
+                },
                 "outputs": {t: {rel: hashlib.sha256(data).hexdigest() for rel, data in outputs[t]} for t in DELIVERY_TARGETS},
                 "warnings": list(self.warnings),
             }

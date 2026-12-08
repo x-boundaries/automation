@@ -38,6 +38,7 @@ ZERO = Decimal("0")
 SETTINGS_KEYS = {
     "notes", "platforms", "fee_item_codes", "fee_item_group", "discount_item_groups", "discount_item_codes", "views",
     "double_count_guard", "final_rules", "pending_orders", "weekly_report_views", "sales_feed", "top_n",
+    "customer_groups", "placeholder_item_codes",
 }
 VIEW_KEYS = {"name", "label", "group", "match", "doc_types", "debtor_codes", "locations", "outlets", "allocate"}
 FINAL_RULE_KEYS = {
@@ -48,6 +49,11 @@ FINAL_RULE_KEYS = {
 }
 PENDING_KEYS = {"platform", "columns", "pending_error_prefix", "posted_status_values", "amount_basis"}
 PENDING_COLUMNS = ("mp_order_id", "order_date", "status", "posted_at", "error", "amount")
+CUSTOMER_GROUP_KEYS = {"channels", "groups", "default_group", "debtor_codes"}
+# A brand taken from the description prefix (ItemBrand blank) says so in its own text, so every
+# view (feed, workbooks, store files) shows it is a fallback (owner rule Q1 A, 8 Dec 2026).
+DESCRIPTION_BRAND_SUFFIX = " (from description)"
+NO_BRAND = "(no brand)"
 
 
 class BuildError(Exception):
@@ -103,6 +109,12 @@ class Settings:
     priority_locations: tuple
     top_n: int
     digest: str
+    # Customer groups (wholesale, key accounts ...) of the channels they split, from the private debtor
+    # list in the VM settings: {"channels", "groups": [{name, label}], "default_group",
+    # "debtor_codes": {code: group}}. Empty when not set.
+    customer_groups: dict = field(default_factory=dict)
+    # Item codes the order sync uses when it cannot match a SKU (for example "Default Item").
+    placeholder_item_codes: frozenset = frozenset()
 
     @property
     def platform_names(self):
@@ -251,6 +263,8 @@ def load_settings(raw):
     top_n = raw.get("top_n", 10)
     if not isinstance(top_n, int) or isinstance(top_n, bool) or top_n < 1:
         raise BuildError("settings", "top_n must be a positive whole number")
+    customer_groups = _customer_groups(raw.get("customer_groups"), views)
+    placeholders = frozenset(_str_list(raw.get("placeholder_item_codes", []), "placeholder_item_codes"))
     digest = hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest()
     return Settings(
         platforms=dict(platforms),
@@ -266,7 +280,60 @@ def load_settings(raw):
         priority_locations=_str_list(sales_feed.get("priority_locations", []), "sales_feed.priority_locations"),
         top_n=top_n,
         digest=digest,
+        customer_groups=customer_groups,
+        placeholder_item_codes=placeholders,
     )
+
+
+def _customer_groups(raw, views):
+    """Validate the customer_groups block (optional). Returns {} when it is not set."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or set(raw) != CUSTOMER_GROUP_KEYS:
+        raise BuildError("settings", f"customer_groups needs exactly {sorted(CUSTOMER_GROUP_KEYS)}")
+    channel_names = {v.name for v in views if v.group == "channel"}
+    allocated = {v.name for v in views if v.allocate}
+    channels = _str_list(raw["channels"], "customer_groups.channels")
+    if not channels or set(channels) - channel_names or set(channels) & allocated:
+        raise BuildError("settings", "customer_groups.channels must name channel views other than the marketplace view")
+    groups = raw["groups"]
+    if not isinstance(groups, list) or not groups:
+        raise BuildError("settings", "customer_groups.groups must be a non-empty list")
+    out_groups = []
+    for g in groups:
+        if not isinstance(g, dict) or set(g) - {"name", "label"} or not isinstance(g.get("name"), str) or not g["name"]:
+            raise BuildError("settings", "each customer group needs a name (and an optional label)")
+        label = g.get("label", g["name"])
+        if not isinstance(label, str) or not label:
+            raise BuildError("settings", f"customer group {g['name']}: label must be a non-empty string")
+        out_groups.append({"name": g["name"], "label": label})
+    names = [g["name"] for g in out_groups]
+    if len(set(names)) != len(names):
+        raise BuildError("settings", "customer group names must be unique")
+    if raw["default_group"] not in names:
+        raise BuildError("settings", "customer_groups.default_group must be one of the groups")
+    codes = raw["debtor_codes"]
+    if not isinstance(codes, dict) or not all(isinstance(k, str) and k for k in codes):
+        raise BuildError("settings", "customer_groups.debtor_codes must map customer codes to group names")
+    if any(v not in names for v in codes.values()):
+        raise BuildError("settings", "customer_groups.debtor_codes names a group that is not listed")
+    return {"channels": channels, "groups": out_groups, "default_group": raw["default_group"],
+            "debtor_codes": dict(codes)}
+
+
+def customer_group_of(line, channel, settings):
+    """(group name, matched) of a line in a channel the customer groups split, else (None, None).
+
+    A customer code that is not in the private list takes the default group and is counted as
+    unmatched (Data checks), so a new customer is never dropped or guessed silently.
+    """
+    cg = settings.customer_groups
+    if not cg or channel not in cg["channels"]:
+        return None, None
+    group = cg["debtor_codes"].get(line.debtor_code)
+    if group is None:
+        return cg["default_group"], False
+    return group, True
 
 
 # ---------------------------------------------------------------------------------------------
@@ -552,9 +619,40 @@ def check_credit_note_signs(lines, kinds):
 
 
 def brand_of(description):
-    """Brand = the item description's prefix before the first underscore (MB_, IB_ ...)."""
+    """The item description's prefix before the first underscore (MB_, IB_ ...): the fallback
+    brand when the item has no AutoCount brand (see brand_label)."""
     head, sep, _ = (description or "").partition("_")
-    return head.strip().upper() if sep and head.strip() else "(no brand)"
+    return head.strip().upper() if sep and head.strip() else NO_BRAND
+
+
+def brand_label(item_brand, description):
+    """(brand, source): one brand rule for every output (owner, 8 Dec 2026, Q1 A).
+
+    The item's AutoCount Brand (ItemBrand) when it is filled; else the description prefix,
+    labelled "(from description)"; else "(no brand)". Source is item_brand, description or none.
+    """
+    brand = (item_brand or "").strip()
+    if brand:
+        return brand, "item_brand"
+    prefix = brand_of(description)
+    if prefix == NO_BRAND:
+        return NO_BRAND, "none"
+    return prefix + DESCRIPTION_BRAND_SUFFIX, "description"
+
+
+def item_brands(lines):
+    """{item code: (brand, source)} from each item's latest non-blank ItemBrand over all lines
+    (a Final month keeps the brand it was read with; the newest value wins for every month), else
+    its latest description's prefix."""
+    latest_brand, latest_line = {}, {}
+    for line in lines:
+        order = (line.doc_date, line.seq)
+        if line.item_code not in latest_line or order > latest_line[line.item_code][0]:
+            latest_line[line.item_code] = (order, line)
+        if line.item_brand.strip() and order > latest_brand.get(line.item_code, ((date.min, -1), ""))[0]:
+            latest_brand[line.item_code] = (order, line.item_brand)
+    return {code: brand_label(latest_brand.get(code, (None, ""))[1], line.item_description)
+            for code, (_, line) in latest_line.items()}
 
 
 # ---------------------------------------------------------------------------------------------
