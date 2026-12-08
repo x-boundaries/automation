@@ -16,7 +16,7 @@ browser starts is decided by a read-only guard before it is sent:
 |---|---|
 | Writes (anything but GET, HEAD, OPTIONS) | Refused unless they match an exact entry in the config **and** that entry's step is open. An entry may also pin the request's operation query key (for example `_m=login` on a shared API gateway path); the write must then carry exactly that key and value. The login entry must pin one. The login entry is open only from the bot's submit click until the login outcome, for one request whose body carries the bot's own username. The statement export entry, if the portal needs one, is open only inside one file download, for one request. Refused even then if the path or query names an order, wallet, top-up, payment, team, user or similar action. |
 | Page loads (main page and popups) and in-page route changes | Only the login page, the statement page, any listed landing page and the statement download paths. |
-| Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. |
+| Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. A GET to any other host is allowed only as a listed read operation (see Config): exact path, a pinned `name=value` operation key, and an exact host or one whose first label starts with `{region}`. HEAD, OPTIONS, writes and page loads to those hosts follow the rules above. |
 | Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops with `LL_CAPTCHA`. |
 | Websockets | Taken by the guard and never connected onward. |
 
@@ -44,7 +44,7 @@ download paths, page paths and read hosts take no `{n}`.
 1. Takes the single-run lock (a second run exits with `LL_RUN_IN_PROGRESS`).
 2. For `download`: if both files for the month are already filed, stops with `LL_ALREADY_FILED` without opening the portal.
 3. If an earlier run the same day (Singapore time) was refused at login, met a one-time code or a bot check, or ended with any result other than `LL_OK` after the login was submitted, stops with that result without opening the portal. An unclear result may have sent a one-time code, so the bot never retries a submitted login the same day. Just before it clicks the login button, the bot writes a login record to disk; if the run is killed or crashes after that, the record stays as `LL_RUN_INTERRUPTED` and still counts.
-4. Opens a fresh headless browser (no saved session), logs in once with the password option, and reads the statement rows. Where a row shows the month name only, the year comes from the page's year picker; `list` reads the year picker's year and, while fewer than 12 months are listed, the year before; `download` switches the picker to the month's year first. An error the code does not expect ends the run with `LL_UNEXPECTED_ERROR` and its JSON line (the error's type name only, never its text). A run stopped by hand (Ctrl+C) or killed can still end with a traceback and no JSON line; the day's login stop holds either way, because the login record was written before the click.
+4. Opens a fresh headless browser (no saved session) set to Singapore English (`en-SG`) and Singapore time, as the owner's Chrome is, and logs in once with the username and password. The courier's login uses username and password only, so no one-time code step is expected; if a code page ever shows, the run still stops with `LL_OTP_REQUIRED`. It then reads the statement rows. Where a row shows the month name only, the year comes from the page's year picker; `list` reads the year picker's year and, while fewer than 12 months are listed, the year before; `download` switches the picker to the month's year first. An error the code does not expect ends the run with `LL_UNEXPECTED_ERROR` and its JSON line (the error's type name only, never its text). A run stopped by hand (Ctrl+C) or killed can still end with a traceback and no JSON line; the day's login stop holds either way, because the login record was written before the click.
 5. `list` reports the months shown and which are filed. `download` takes each file as a browser download (a link, a navigation or a file the page builds itself), files it under its own name, and deletes the browser's copy. If the portal's own file name carries the statement's dates, both the from-date and the to-date must be in the month asked for, or the run ends with `LL_FILE_INVALID` and files nothing; that name is never printed, and each filed file's `server_month_checked` says whether the check ran. It then checks they are a real PDF and a real Excel workbook (no macros), checks the guard refused nothing during the run, and only then stages both.
 6. Staged files are never overwritten. A second copy of a month with different contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
 
@@ -61,6 +61,17 @@ segment shows as `{x}` when it is long or looks like an id or token, and digit
 runs show as `{n}`. Anything holding an `@`, `%40` or the bot's username (in
 any case or encoding) is masked in paths and queries alike. No body or other
 value is ever printed.
+
+When a run ends with `LL_LAYOUT_DRIFT`, the line also holds a `drift` block:
+`key` names the step that did not match (`login form`, `after login`,
+`no statement rows`, or a selector's config key such as `username` when it
+matched more or fewer than one element), and `selectors` gives, for each login
+selector (or, on the statement page, each statement selector) in the config,
+how many elements `matched` and how many were `visible` (at most 50 checked).
+For example, `"username": {"matched": 1, "visible": 0}` with `password` at 0
+means the login form was on the page but never shown. Only config key names and
+numbers are printed: never the selector text, page text, values or a
+screenshot.
 
 ## Commands
 
@@ -114,6 +125,20 @@ are required. `year_picker` (optional) names the statement page's year control;
 for a picker that is not a `<select>`, `year_option` names one year's option and
 holds `{year}` (for example `role=option[name="{year}"]`).
 
+`read_operations` (optional) lists GETs the portal's pages make to a host
+that is not a read host, such as a regional gateway's country list. Each
+entry has a `host`, an exact `path` and one or more `operations` pins written
+as `name=value`; the GET must carry exactly one of them, once. The host is
+exact, or starts with `{region}` (2-12 lower-case letters) followed by the
+exact rest of the host, for example
+`{"host": "{region}-gw.example.com", "path": "/index.php/", "operations": ["_m=country_list"]}`.
+That entry allows `br-gw.example.com` and `sg-gw.example.com`, never
+`evil-gw.example.com.example.net`, `x.br-gw.example.com` or any other
+operation on the same path. The reader refuses a bare-name pin, `{region}`
+anywhere but the start of the host or over a whole top-level domain, an entry
+that could match a bot-check host, and an operation or path naming a money or
+account action. `check-config` prints the entries as `read_operations`.
+
 Known limits, both failing closed (such a portal needs a code change, not a
 config change): a login or export path that holds the word `user` or
 `password` (for example `/api/user/login`) cannot be allowed, because those
@@ -128,7 +153,7 @@ its query cannot be allowed either, because the login entry must pin one.
 | `LL_OK` / `LL_ALREADY_FILED` | 0 | Done, or nothing to do | Nobody |
 | `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody until the 12th, then the owner |
 | `LL_LOGIN_FAILED`, `LL_OTP_REQUIRED`, `LL_CAPTCHA` | 20 | The login needs a person | The owner checks the login in a browser |
-| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new | The owner or a builder looks before the next run |
+| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block (see above) | The owner or a builder looks before the next run. After a drift in a supervised live run, the next login waits for the next Singapore day and the owner's go-ahead again, even when the code would allow a same-day retry (a drift before the submit does not use up the day's login) |
 | `LL_RUN_INTERRUPTED` | 30 | An earlier run today was killed or crashed after the login was sent | The owner checks the portal; the bot tries again the next day |
 | `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review`; the month's other file may already be filed | The owner or a builder compares the copies |
 | `LL_CONFIG_INVALID`, `LL_CREDENTIALS_MISSING`, `LL_BROWSER_UNAVAILABLE` | 2 | Local set-up problem | The owner fixes the config, login or browser |
@@ -170,6 +195,11 @@ submitted login with an unclear result is not retried the same day, that a run
 killed (as a real process kill) between the login and its result still stops
 a second login that day, that a websocket the page opens is taken by the
 guard, and that the login never appears in the output, state or staged files.
+They show that a login form that never shows, a doubled username field and a
+statement page with no rows each print the drift key and the selector counts
+(numbers only), that a run stopped by the day's record prints no drift block,
+and that the browser reports `en-SG` and `Asia/Singapore` and sends `en-SG` as
+its language.
 
 Chromium blocks some loopback traffic from a page the bot served itself: a
 cross-host redirect to another loopback address, and a websocket to the fake
@@ -178,4 +208,7 @@ tested by driving the portal's handlers directly with stand-in objects
 (`tests/test_portal_wiring.py`): the follow-on check for redirected reads, the
 exact redirect handling for writes and page loads, that a websocket is never
 connected onward, and that the request, websocket, response and new-page
-handlers are all registered on the browser context.
+handlers are all registered on the browser context. A regional read operation
+is tested the same way, because its `{region}` host cannot be served on
+127.0.0.1: the country-list GET goes through, while another operation and a
+POST to the same host are aborted, and the POST stops the run.

@@ -76,6 +76,8 @@ class StatementRun:
                     code = self._locked(store, command, result)
                 except CourierError as error:
                     code = error.code
+                    if error.drift is not None:  # LL_LAYOUT_DRIFT from the portal: key + counts only
+                        result["drift"] = error.drift
                     if code == "LL_NOT_YET_AVAILABLE":
                         result["alert_due"] = alert_due(self._today)
                 except Exception as exc:

@@ -16,7 +16,10 @@ in; redirects are covered there, see PlaywrightPortal):
   on the login, landing, statement or statement-download paths;
 * reads go only to the portal host and the configured read hosts. A read to
   the portal host is allowed whatever its path: this assumes the portal never
-  changes anything on a GET request;
+  changes anything on a GET request. A GET to another host is allowed only as a
+  configured read operation: exact path, a pinned name=value operation key, and
+  a host that is exact or ``{region}`` (2-12 lower-case letters) followed by an
+  exact rest ("{region}-gw.example.com");
 * websockets never reach a server.
 
 In shape-capture mode (a first run against a portal whose login request is
@@ -79,6 +82,9 @@ _SEGMENT_PATTERNS = {
 _LITERAL_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,128}\Z")
 _DIGITS_SEGMENT = re.compile(r"([A-Za-z0-9._~-]{0,64})\{n\}([A-Za-z0-9._~-]{0,64})\Z")
 _HOST_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+# A read operation's host may start with {region}: 2-12 lower-case ASCII letters.
+REGION = "{region}"
+_REGION_NAME = re.compile(r"[a-z]{2,12}")
 # Operation keys: a query name alone, or name=value, as a gateway path uses them.
 OPERATION_KEY = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}(=[A-Za-z0-9_.-]{1,64})?\Z")
 # Query names and values shown in a shape log: a short plain word only, so an
@@ -172,7 +178,28 @@ def parse_host_pattern(text: str, *, allow_digits: bool) -> str:
     return text
 
 
+def parse_region_host(text: str) -> str:
+    """A read operation's host: a bare host name, or one whose first label
+    starts with ``{region}`` ("{region}-gw.example.com"). Raises ValueError otherwise."""
+
+    if text.count(REGION) > 1 or (REGION in text and not text.startswith(REGION)):
+        raise ValueError("host pattern")
+    parse_host_pattern(text.replace(REGION, "aa", 1), allow_digits=False)
+    if REGION in text and "." not in text[len(REGION):].partition(".")[2]:
+        raise ValueError("host pattern")  # the rest must be a whole domain, not one label
+    return text
+
+
 def host_matches(pattern: str, host: str) -> bool:
+    if pattern.startswith(REGION):
+        # Exact after the region: the rest of the first label and every later
+        # label must match, so "{region}-gw.example.com" never matches
+        # "eu-gw.example.com.other.net" or "eu-gw.example.community".
+        want_first, _, want_rest = pattern.partition(".")
+        got_first, _, got_rest = host.partition(".")
+        suffix = want_first[len(REGION):]
+        region = got_first[:len(got_first) - len(suffix)] if got_first.endswith(suffix) else ""
+        return want_rest == got_rest and bool(_REGION_NAME.fullmatch(region))
     if "{n}" not in pattern:
         return pattern == host
     want_first, _, want_rest = pattern.partition(".")
@@ -192,6 +219,20 @@ class WriteRule:
         if self.method != method or not host_matches(self.host, host) or not self.path.matches(path):
             return False
         return not self.operations or _operation_pinned(self.operations, query)
+
+
+@dataclass(frozen=True)
+class ReadRule:
+    """A GET to a host outside read_hosts, allowed only for pinned operations
+    (a gateway's regional country list, say). Never a write or a page load."""
+
+    host: str                       # exact, or "{region}..." (see parse_region_host)
+    path: PathTemplate
+    operations: tuple[str, ...]     # name=value pins; one must be in the query, once
+
+    def matches(self, method: str, host: str, path: str, query: str) -> bool:
+        return (method == "GET" and host_matches(self.host, host) and self.path.matches(path)
+                and _operation_pinned(self.operations, query))
 
 
 def _operation_pinned(operations: tuple[str, ...], query: str) -> bool:
@@ -314,6 +355,7 @@ class ReadOnlyGuard:
         download_paths: Iterable[PathTemplate],
         quiet_writes: Iterable[WriteRule] = (),
         capture_login: bool = False,
+        read_operations: Iterable[ReadRule] = (),
     ) -> None:
         if portal_scheme not in ("https", "http"):
             raise ValueError("portal scheme must be https")
@@ -338,6 +380,13 @@ class ReadOnlyGuard:
         for host in self._read_hosts | self._download_hosts:
             if host in CAPTCHA_HOSTS:
                 raise ValueError("a bot-check host cannot be allowed")
+        self._read_operations = tuple(read_operations)
+        for rule in self._read_operations:
+            parse_region_host(rule.host)
+            if (not rule.operations or not all("=" in o for o in rule.operations)
+                    or has_forbidden_token(rule.path.text, *rule.operations)
+                    or any(host_matches(rule.host, h) for h in CAPTCHA_HOSTS)):
+                raise ValueError("a read operation needs name=value pins, no forbidden action, no bot-check host")
         self.refused: list[Decision] = []
         self.violations: list[Decision] = []
         self._open: dict[str, _WriteWindow] = {}
@@ -398,6 +447,8 @@ class ReadOnlyGuard:
             return Decision(False, "read", "captcha_host", method, host, shape, True)
         if host in self._read_hosts or host in self._download_hosts:
             return Decision(True, "read", "read_host", method, host, shape)
+        if any(rule.matches(method, host, path, query) for rule in self._read_operations):
+            return Decision(True, "read", "read_operation", method, host, shape)
         return Decision(False, "read", "host_not_allowed", method, host, shape)
 
     def _decide_write(self, method, host, path, query, shape, captcha, body: bytes) -> Decision:

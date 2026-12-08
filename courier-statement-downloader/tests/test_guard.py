@@ -9,6 +9,7 @@ from courier_statement_downloader.guard import (
     PathTemplate,
     body_markers,
     ReadOnlyGuard,
+    ReadRule,
     TemplateError,
     WriteRule,
     has_forbidden_token,
@@ -499,6 +500,88 @@ class ForbiddenTokens(unittest.TestCase):
         self.assertEqual(path_shape("/api/orders/12345"), "/api/orders/{n}")
         self.assertEqual(path_shape("/f/0123456789abcdef"), "/f/{x}")
         self.assertEqual(path_shape("relative"), "/?")
+
+
+COUNTRY_LIST = ReadRule("{region}-gw.example.com", P("/index.php/"), ("_m=country_list",))
+GW = "https://br-gw.example.com/index.php/"
+
+
+class RegionalReadOperations(unittest.TestCase):
+    """Ruling 8 Dec: a regional gateway's country list is a GET-only, pinned read."""
+
+    def guard(self, **overrides) -> ReadOnlyGuard:
+        return make_guard(read_operations=[COUNTRY_LIST], **overrides)
+
+    def test_decisions(self) -> None:
+        guard = self.guard(capture_login=True)
+        guard.open_write("login", uses=99, markers=body_markers(USERNAME))
+        cases = [
+            # (method, url, navigation, allowed, reason)
+            ("GET", GW + "?_m=country_list&hlang=es_mx&args=x", False, True, "read_operation"),
+            ("GET", "https://sg-gw.example.com/index.php/?_m=country_list", False, True, "read_operation"),
+            ("GET", GW + "?hlang=es_mx&_m=country_list", False, True, "read_operation"),
+            # any other operation, a second pin, no pin, another path: refused reads
+            ("GET", GW + "?_m=get_geo_ip_location", False, False, "host_not_allowed"),
+            ("GET", GW + "?_m=country_list&_m=login", False, False, "host_not_allowed"),
+            ("GET", GW, False, False, "host_not_allowed"),
+            ("GET", GW + "?m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://br-gw.example.com/index.php?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://br-gw.example.com/index.php/x/?_m=country_list", False, False, "host_not_allowed"),
+            # only GET: HEAD and OPTIONS are not this rule's
+            ("HEAD", GW + "?_m=country_list", False, False, "host_not_allowed"),
+            ("OPTIONS", GW + "?_m=country_list", False, False, "host_not_allowed"),
+            # hosts: an exact suffix on the domain, never a substring
+            ("GET", "https://evil-gw.example.com.example.net/index.php/?_m=country_list", False, False,
+             "host_not_allowed"),
+            ("GET", "https://br-gw.example.community/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://br-gw.example.com.evil.test/index.php/?_m=country_list", False, False,
+             "host_not_allowed"),
+            ("GET", "https://x.br-gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://br-gwx.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://b-gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://b2-gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "https://br.x-gw.example.com/index.php/?_m=country_list", False, False, "host_not_allowed"),
+            ("GET", "http://br-gw.example.com/index.php/?_m=country_list", False, False, "scheme_refused"),
+            # writes and page loads to those hosts still follow the existing rules
+            ("POST", GW + "?_m=country_list", False, False, "write_not_allowed"),
+            ("PUT", GW + "?_m=country_list", False, False, "write_not_allowed"),
+            ("GET", GW + "?_m=country_list", True, False, "page_not_allowed"),
+        ]
+        for method, url, navigation, allowed, reason in cases:
+            with self.subTest(method=method, url=url, navigation=navigation):
+                decision = guard.decide(method, url, navigation=navigation, body=LOGIN_BODY)
+                self.assertEqual((decision.allowed, decision.reason), (allowed, reason))
+
+    def test_a_post_to_a_regional_host_is_a_violation(self) -> None:
+        guard = self.guard(capture_login=True)
+        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
+        guard.record(guard.decide("POST", GW + "?_m=country_list", navigation=False, body=LOGIN_BODY))
+        self.assertEqual([d.reason for d in guard.violations], ["write_not_allowed"])
+
+    def test_without_the_rule_the_regional_read_is_refused(self) -> None:
+        decision = make_guard().decide("GET", GW + "?_m=country_list", navigation=False)
+        self.assertEqual((decision.allowed, decision.reason), (False, "host_not_allowed"))
+
+    def test_exact_host_rule(self) -> None:
+        guard = make_guard(read_operations=[ReadRule("br-gw.example.com", P("/index.php/"), ("_m=country_list",))])
+        self.assertTrue(guard.decide("GET", GW + "?_m=country_list", navigation=False).allowed)
+        self.assertFalse(guard.decide("GET", "https://sg-gw.example.com/index.php/?_m=country_list",
+                                      navigation=False).allowed)
+
+    def test_guard_refuses_wide_or_unsafe_rules(self) -> None:
+        bad = {
+            "no pin": ReadRule("{region}-gw.example.com", P("/index.php/"), ()),
+            "bare name pin": ReadRule("{region}-gw.example.com", P("/index.php/"), ("_m",)),
+            "money operation": ReadRule("{region}-gw.example.com", P("/index.php/"), ("_m=wallet_list",)),
+            "order path": ReadRule("{region}-gw.example.com", P("/orders"), ("_m=country_list",)),
+            "region mid-label": ReadRule("gw-{region}.example.com", P("/index.php/"), ("_m=country_list",)),
+            "region over a top domain": ReadRule("{region}.com", P("/index.php/"), ("_m=country_list",)),
+            "bot-check host": ReadRule("{region}.google.com", P("/index.php/"), ("_m=country_list",)),
+        }
+        for name, rule in bad.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                make_guard(read_operations=[rule])
 
 
 if __name__ == "__main__":
