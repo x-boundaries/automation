@@ -100,12 +100,19 @@
 
   // ---- Tools
   // A tool may only read the page's data. Ruling (8 Dec 2026): Ask Claude drafts, but never sends anything,
-  // so a tool whose name says it sends, posts, saves or changes something is refused when the page registers it.
-  var WRITE_NAME_RE = /^(send|e?mail|post|publish|share|forward|reply|notify|message|whatsapp|sms|write|save|store|delete|remove|update|create|set|put|upload|submit|pay|order)(_|$)/i;
+  // so a tool whose name holds a word that sends, posts, saves or changes something (anywhere in the name:
+  // gmail_send, draft_and_send) is refused when the page registers it. Nouns such as store, share and order
+  // are read words here (store_sales, share_by_size, order_lines). A refused read tool is renamed, loudly.
+  var WRITE_WORDS = ["send", "email", "mail", "post", "publish", "forward", "reply", "notify", "whatsapp", "sms", "telegram",
+    "write", "save", "delete", "remove", "update", "create", "set", "put", "upload", "submit", "pay", "sync", "import",
+    "push", "insert", "edit", "modify", "cancel", "approve", "transfer", "refund"];
+  function writesSomething(name) {
+    return str(name).toLowerCase().split("_").some(function (w) { return WRITE_WORDS.indexOf(w) >= 0; });
+  }
   function checkToolDef(def) {
     if (!def || typeof def !== "object") throw fail("tool_def", "not an object");
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(str(def.name))) throw fail("tool_def", "bad name " + str(def.name));
-    if (WRITE_NAME_RE.test(def.name)) throw fail("tool_def", def.name + " looks like it sends or changes something; Ask Claude tools only read");
+    if (writesSomething(def.name)) throw fail("tool_def", def.name + " looks like it sends or changes something; Ask Claude tools only read");
     if (!str(def.description)) throw fail("tool_def", def.name + " has no description");
     if (typeof def.run !== "function") throw fail("tool_def", def.name + " has no run()");
     if (!def.source) throw fail("tool_def", def.name + " names no source file");
@@ -188,13 +195,18 @@
     return maxCount > 0 ? list.slice(0, maxCount) : list;
   }
 
-  // ---- Snapshot mode: every view, at the most detail that fits.
+  // ---- Snapshot mode: every view, at the most detail that fits. The same rule as tools mode: a view result
+  // with no period or as-of time is not data (its figures may not have loaded), so it is sent as "not available".
   function snapshotAll(views, level) {
     var out = {};
     views.forEach(function (v) {
-      var data;
-      try { data = v.snapshot({}, level); } catch (e) { data = "not available: " + str(e && e.message); }
-      out[v.key] = { label: v.label, source: [].concat(v.source || []).map(str), data: data };
+      var data, period = "";
+      try {
+        data = v.snapshot({}, level);
+        if (!data || typeof data !== "object" || Array.isArray(data)) data = "not available: the view returned no data";
+        else if (!(period = periodOf(data))) data = "not available: no period or as-of time (its figures may not have loaded)";
+      } catch (e) { data = "not available: " + str(e && e.message); }
+      out[v.key] = { label: v.label, source: { files: [].concat(v.source || []).map(str), period: period }, data: data };
     });
     return { views: out, detail_level: level };
   }
@@ -237,7 +249,8 @@
     { re: /finance[- ](group|team)? ?only|for the finance group/i, why: "the finance-only rule is dropped (ruling 2)" },
     { re: /\b(do not|don't|never) draft\b|\bno drafts\b/i, why: "drafts are allowed for anyone (ruling 2)" },
     { re: /\b(outside|external) part(y|ies)\b[^.\n]{0,80}\b(refuse|never|not allowed|do not)\b/i, why: "the outside-party draft guard is dropped (ruling 2)" },
-    { re: /exactly two lines|two-line refusal/i, why: "no scripted refusals; answer first (ruling 5)" }
+    { re: /exactly two lines|two-line refusal/i, why: "no scripted refusals; answer first (ruling 5)" },
+    { re: /\b(from|in|on|to|into|of) the (hub |manual )?inputs? sheet\b|\bmanual tab\b/i, why: "there is no inputs sheet; a manual figure is used only when the viewer gives it (ruling 4)" }
   ];
   var RULES_REQUIRED = [
     { re: /answer first/i, why: "answer first (ruling 5)" },
@@ -291,8 +304,7 @@
       if (!/\d/.test(v)) return;
       if (v.length <= 120) led.strs[v] = 1;
       // Dates and seasons inside a string are not figures ("2026-08-01 to 2026-12-07" must not add 1, 8 or 12).
-      var t = v, m;
-      DATE_RES.forEach(function (re) { t = t.replace(re, " "); });
+      var t = stripDates(v), m;
       NUM_IN_TEXT.lastIndex = 0;
       while ((m = NUM_IN_TEXT.exec(t))) led.nums.push(parseFloat(m[0].replace(/,/g, "")));
       // Words that hold a digit (item codes, sizes, labels) are known strings too.
@@ -322,10 +334,20 @@
     /\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g,                                                      // 8/12/2026
     /\b\d{1,2}:\d{2}(?::\d{2})?\b/g,                                                       // 19:00
     /\b\d{2}(?:SS|FW|AW)\b/gi,                                                             // seasons 26FW
-    /\b(?:FY|Q|H|T|W)\d{1,4}\b/g,                                                          // FY2026, Q1, H2, T1, week W49
-    /\b20(?:1[5-9]|2\d|3[0-5])\b(?!\s*(?:%|units|pcs|pieces|items|orders|styles))/g       // a year on its own (2015-2035)
+    /\b(?:FY|Q|H|T|W)\d{1,4}\b/g                                                           // FY2026, Q1, H2, T1, week W49
   ];
-  var LABEL_RE = /\b(suggest(?:ion|ed)?|forecast(?:s|ed)?|estimat(?:e|es|ed|ion)|projection|projected|assum(?:e|es|ed|ption|ptions))\b/i;
+  // A year on its own (2015-2035) is a date, unless it is money (S$2025) or a count (2030 pairs).
+  var YEAR_RE = /(S\$|\$|SGD\s?|USD\s?|RM\s?)?\b20(?:1[5-9]|2\d|3[0-5])\b(?!\s*(?:%|units?|pcs|pieces|pairs?|items?|orders?|styles?|lines?|sets?|skus?|customers?|members?|dollars?|sgd))/gi;
+  function stripDates(s) {
+    DATE_RES.forEach(function (re) { s = s.replace(re, " "); });
+    return s.replace(YEAR_RE, function (m, money) { return money ? m : " "; });
+  }
+  // A label word marks a worked-out figure (ruling 3 and 4). An actual word states a figure as a fact of the
+  // past or present; a label never covers a figure an actual word applies to.
+  var LABEL_RE = /\b(suggest(?:ion|ions|ed)?|forecast(?:s|ed)?|estimat(?:e|es|ed|ion)|projection|projected|assum(?:e|es|ed|ing|ption|ptions))\b/i;
+  var ACTUAL_RE = /\b(sold|actuals?|actually|was|were|had|received|ordered|bought|went out|shipped|on hand|in stock|so far|to date|invoiced|booked|recorded)\b/i;
+  var CUE_RE = new RegExp(LABEL_RE.source + "|" + ACTUAL_RE.source, "gi");
+  function cueOf(text) { return ACTUAL_RE.test(text) ? "actual" : LABEL_RE.test(text) ? "label" : null; }
   var LIMITS_FIRST_RE = /^(?:[#>*_\s]*)(sorry|unfortunately|i (?:can'?t|cannot|am unable|'m unable|am not able)|limitations?\b|what i can'?t do|what i cannot do|before i (?:start|answer)|i don'?t have access)/i;
   var CANT_DO_RE = /^\s*(?:#{1,6}\s*|\*\*|__)?\s*(what i (?:can'?t|cannot|can not|am not able to) do|limitations|what (?:this|the) (?:page|dashboard|data) (?:can'?t|cannot) (?:do|answer))\b/im;
   var MISSING_RE = /not in the data/i;
@@ -333,32 +355,75 @@
   var CODE_RE = /\b[A-Z]{1,6}[-/]?\d{3,}[A-Z0-9-]*\b/g;   // document, order or member number shapes
 
   function decimals(s) { var i = s.indexOf("."); return i < 0 ? 0 : s.length - i - 1; }
-  // Pull the figures out of one line, after known strings, dates, seasons and list numbers are taken out.
+  var WORDCH = /[A-Za-z0-9]/;
+  // Cut every whole-token occurrence of the known strings (each holds a letter and a digit: item codes,
+  // seasons, labels). Never part of a longer token: "FK-1001" must not cut "FK-10012".
+  function cutKnown(s, known) {
+    known.forEach(function (k) {
+      var i = s.indexOf(k);
+      while (i >= 0) {
+        if (!WORDCH.test(s.charAt(i - 1)) && !WORDCH.test(s.charAt(i + k.length))) s = s.slice(0, i) + " ".repeat(k.length) + s.slice(i + k.length);
+        i = s.indexOf(k, i + 1);
+      }
+    });
+    return s;
+  }
+  // Figures the page's rules state with their wording ("about 9 months ahead" gives "9 months"; a ratio such as
+  // 3:2:1 as it stands). Only these count as given by the rules, never a bare number in the rules text.
+  function rulesPhrases(text) {
+    var out = [], seen = {}, m, re = /(^|[^A-Za-z0-9.,])((?:\d+:)+\d+|\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(%?)(?:[ \t]+([A-Za-z]+))?/g;
+    while ((m = re.exec(str(text)))) {
+      var p = /:/.test(m[2]) ? m[2] : m[4] ? m[2] + m[3] + " " + m[4].toLowerCase() : "";
+      if (p && !seen[p]) { seen[p] = 1; out.push({ phrase: p, figure: m[2] + m[3] }); }
+    }
+    return out;
+  }
+  function cutRules(s, phrases, found) {
+    phrases.forEach(function (r) {
+      var low = s.toLowerCase(), i = low.indexOf(r.phrase);
+      while (i >= 0) {
+        if (!/[A-Za-z0-9.,]/.test(s.charAt(i - 1)) && !WORDCH.test(s.charAt(i + r.phrase.length))) {
+          s = s.slice(0, i) + " ".repeat(r.phrase.length) + s.slice(i + r.phrase.length);
+          found.push(r.figure);
+          low = s.toLowerCase();
+        }
+        i = low.indexOf(r.phrase, i + 1);
+      }
+    });
+    return s;
+  }
+  // Pull the figures out of one line or cell, after known strings, dates, seasons and list numbers are taken
+  // out (each replaced by spaces of the same length, so positions still match the words around a figure).
+  // A sign counts only when it is attached to the figure ("-120.50", "+S$120.50"); "- 5" is a list dash.
   function figuresIn(line, knownStrs) {
-    var s = " " + line + " ";
-    knownStrs.forEach(function (k) { if (s.indexOf(k) >= 0) s = s.split(k).join(" "); });
-    DATE_RES.forEach(function (re) { s = s.replace(re, " "); });
-    s = s.replace(/^\s*(?:[-*>]\s*)?\d+[.)]\s+/, " ");          // "1. " list number
+    var s = cutKnown(" " + line + " ", knownStrs);
+    s = stripDates(s);
+    s = s.replace(/^\s*(?:[-*>]\s*)?\d+[.)]\s+/, function (x) { return " ".repeat(x.length); });   // "1. " list number
     s = s.replace(/\b(SGD|USD|MYR|RM)(?=\d)/g, "$1 ");             // "SGD1200" is money, not a code
     var codes = [], m;
     CODE_RE.lastIndex = 0;
     while ((m = CODE_RE.exec(s))) codes.push(m[0]);
-    s = s.replace(CODE_RE, " ");
-    var out = [], re = /(^|[^A-Za-z0-9_.])(-|−)?\s?(S\$|\$|SGD\s?|RM\s?)?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(\s?%|\s?[kKmM]\b)?/g;
+    s = s.replace(CODE_RE, function (x) { return " ".repeat(x.length); });
+    var out = [], re = /(^|[^A-Za-z0-9_.])([-−+])?(S\$|\$|SGD\s?|RM\s?)?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(\s?%|\s?[kKmM]\b|\s(?:thousand|million|mil)\b)?/g;
     while ((m = re.exec(s))) {
-      var txt = m[4] + (m[5] || ""), v = parseFloat(txt.replace(/,/g, "")), d = decimals(txt), suf = str(m[6]).trim();
-      if (suf === "k" || suf === "K") { v *= 1000; d = Math.max(0, d - 3); }
-      else if (suf === "m" || suf === "M") { if (m[3] || /\d\.\d/.test(txt)) { v *= 1e6; d = Math.max(0, d - 6); } }
-      out.push({ text: m[0].replace(/^[^-−S$R\d]+/, "").trim(), value: m[2] ? -v : v, dec: d, pct: suf === "%", money: !!m[3] });
+      var txt = m[4] + (m[5] || ""), v = parseFloat(txt.replace(/,/g, "")), d = decimals(txt), suf = str(m[6]).trim().toLowerCase();
+      if (suf === "k" || suf === "thousand") { v *= 1000; d = Math.max(0, d - 3); }
+      else if (suf === "million" || suf === "mil" || (suf === "m" && (m[3] || /\d\.\d/.test(txt)))) { v *= 1e6; d = Math.max(0, d - 6); }
+      var sign = m[2] === "+" ? 1 : m[2] ? -1 : 0, at = m.index + m[1].length;
+      out.push({ text: m[0].replace(/^[^-−+S$R\d]+/, "").trim(), value: sign < 0 ? -v : v, sign: sign, dec: d, pct: suf === "%", money: !!m[3],
+        at: at, end: m.index + m[0].length });
     }
-    return { figures: out, codes: codes };
+    return { figures: out, codes: codes, s: s };
   }
   function near(a, b, tol) { return Math.abs(a - b) <= tol; }
+  // A figure read from the data: within half a unit of its last shown place. A figure with no sign may be the
+  // size of a negative value (a fee of -120.50 stated as "fees of S$120.50"); a stated sign must match.
   function directMatch(f, sorted) {
     var tol = 0.5 * Math.pow(10, -f.dec) + 1e-9;
-    if (hasNear(sorted, f.value, tol) || hasNear(sorted, -f.value, tol)) return true;
+    var at = function (x, t) { return hasNear(sorted, x, t) || (!f.sign && hasNear(sorted, -x, t)); };
+    if (at(f.value, tol)) return true;
     // 32.9% may be stored as the fraction 0.329: the same tolerance, in fraction terms.
-    return f.pct && (hasNear(sorted, f.value / 100, tol / 100) || hasNear(sorted, -f.value / 100, tol / 100));
+    return f.pct && at(f.value / 100, tol / 100);
   }
   // Simple arithmetic on figures shown in the answer (and the column totals of its tables): sum,
   // difference, ratio (per day, per week), percentage share and percentage change. One unit of the last
@@ -366,7 +431,7 @@
   // A percentage may be a share (a / b) or a change ((a - b) / b) of plain figures, or a difference of two
   // percentages (points). A plain figure may be a sum or difference of plain figures, or, when it shows
   // decimals, their ratio (units per day). Half a unit of the last shown place, as for figures read
-  // straight from the data. pool: [{ value, pct }].
+  // straight from the data. pool: [{ value, pct }], traced figures only.
   function derivedMatch(f, pool) {
     var tol = 0.5 * Math.pow(10, -f.dec) + 1e-9, ax = Math.abs(f.value);
     // The same figure shown again (a total quoted in the text after its table).
@@ -390,62 +455,102 @@
   }
   var TOTAL_ROW_RE = /^\s*(\*\*)?\s*(total|sum|all|grand total|overall)\b/i;
   function tableCells(line) { return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|"); }
+  // The nearest label or actual word before and after a figure, inside its clause (a clause ends at . ; ! ?).
+  function cuesAround(s, f) {
+    var start = 0, end = s.length, m, re = /[.;!?](?=\s|$)/g;
+    while ((m = re.exec(s))) { if (m.index < f.at) start = m.index + 1; else if (m.index >= f.end - 1) { end = m.index; break; } }
+    var before = null, after = null, clause = s.slice(start, end);
+    CUE_RE.lastIndex = 0;
+    while ((m = CUE_RE.exec(clause))) {
+      var kind = LABEL_RE.test(m[0]) ? "label" : "actual";
+      if (start + m.index + m[0].length <= f.at) before = kind;
+      else if (start + m.index >= f.end && !after) after = kind;
+    }
+    return { before: before, after: after };
+  }
+  // A heading, a bold line or a line ending with ":" can caption the block that follows it.
+  function isCaption(line) { return /^\s*#{1,6}\s/.test(line) || /^\s*(\*\*|__)[^*_]+(\*\*|__):?\s*$/.test(line) || /:\s*(\*\*|__)?\s*$/.test(line); }
 
-  /* checkAnswer(text, ctx) -> { ok, figures: {verified, given, derived, labelled, unverified}, codes, opensWithLimits,
+  /* checkAnswer(text, ctx) -> { ok, figures: {verified, given, rules, derived, labelled, unverified}, codes, opensWithLimits,
    *   cantDoSection, missingNoHint, firstLine, words }
-   * ctx: { ledger, questions: [the viewer's own messages], allowEstimates: true on pages where forecasts and
-   *   estimates are allowed (labelled "Suggestion", "Forecast", "Estimate" or "Assumption"); false on the stock page } */
+   * ctx: { ledger, questions: [the viewer's own messages], rules: the page's rules text (its figures count only
+   *   with their wording), allowEstimates: true on pages where forecasts and estimates are allowed; false on the stock page }
+   * Labels: a figure counts as worked out ("labelled": allowed only with allowEstimates) when it is not in the data,
+   * not arithmetic on traced figures, and a label word (suggestion, forecast, estimate, assumption) covers it:
+   *   - in prose, of the label and actual words (sold, was, were, received, on hand ...) in its clause, the
+   *     nearest one before it is a label word and the nearest one after it is not an actual word; a caption
+   *     (heading, bold line or "...:" line) with a label word counts as a label word at the start of every
+   *     clause of the next block (up to a blank line), and of no block after that;
+   *   - in a table, its column header, its row's first cell or its own cell has a label word and none of those
+   *     has an actual word; a caption labels a table only when the table has one column of figures.
+   * An actual a label does not cover must be in the data: "## Forecast" over "26FW sold 9,999" is flagged. */
   function checkAnswer(text, ctx) {
     ctx = ctx || {};
     var led = ctx.ledger || newLedger(), sorted = ledgerSorted(led);
-    var known = Object.keys(led.strs).filter(function (k) { return k.length >= 2; }).sort(function (a, b) { return b.length - a.length; });
+    var known = Object.keys(led.strs).filter(function (k) { return k.length >= 2 && /[A-Za-z]/.test(k); }).sort(function (a, b) { return b.length - a.length; });
     var given = newLedger();
     (ctx.questions || []).forEach(function (q) { ledgerAdd(given, q); });
-    var givenSorted = ledgerSorted(given);
+    var givenSorted = ledgerSorted(given), phrases = rulesPhrases(ctx.rules);
     var lines = str(text).replace(/\r/g, "").split("\n");
-    var res = { verified: [], given: [], derived: [], labelled: [], unverified: [] }, codes = [], all = [], pending = [];
-    var label = "", table = null, cols = [], inCode = false, words = 0;
+    var res = { verified: [], given: [], rules: [], derived: [], labelled: [], unverified: [] }, codes = [], all = [], pending = [];
+    var table = null, tables = [], inCode = false, words = 0, cap = false, blockCap = false;
     lines.forEach(function (line) {
       if (/^\s*```/.test(line)) { inCode = !inCode; return; }
       var isRow = !inCode && /^\s*\|/.test(line);
       if (/^\s*\|?\s*:?-{2,}[-|:\s]*$/.test(line) && /\|/.test(line)) return;          // table separator
-      if (!isRow) { table = null; if (!line.trim()) label = /^#{1,6}\s/.test(label) ? label : ""; }
-      if (/^\s*#{1,6}\s/.test(line) || /^\s*(\*\*|__)[^*_]+(\*\*|__):?\s*$/.test(line)) label = line;
-      if (isRow && !table) { table = { cols: {} }; cols.push(table); }
-      if (!isRow) words += line.split(/\s+/).filter(Boolean).length;
+      if (!line.trim()) { table = null; blockCap = false; return; }
+      if (!isRow) { words += line.split(/\s+/).filter(Boolean).length; if (table) { table = null; blockCap = false; } }
+      if (isRow && !table) { table = { cols: {}, colCue: {}, figCols: {}, rows: 0, caption: cap || blockCap }; tables.push(table); cap = false; }
+      var caption = !isRow && isCaption(line);
+      if (!isRow && !caption && cap) { blockCap = true; cap = false; }
       var cells = isRow ? tableCells(line) : [line];
-      var totalRow = isRow && TOTAL_ROW_RE.test(cells[0]);
-      var rowLabelled = LABEL_RE.test(line) || LABEL_RE.test(label) || (table && table.labelled);
-      if (isRow && LABEL_RE.test(line) && !table.seenRow) table.labelled = true;   // a labelled header row
+      var header = isRow && table.rows === 0, rowCue = isRow && !header ? cueOf(cells[0]) : null;
+      var totalRow = isRow && !header && TOTAL_ROW_RE.test(cells[0]);
       cells.forEach(function (cell, ci) {
-        var got = figuresIn(cell, known);
+        if (header) table.colCue[ci] = cueOf(cell);
+        var found = [], got = figuresIn(cutRules(cell, phrases, found), known);
+        found.forEach(function (t) { res.rules.push(t); });
         got.codes.forEach(function (c) { if (!led.strs[c] && !given.strs[c]) codes.push(c); });
         got.figures.forEach(function (f) {
-          f.labelled = !!rowLabelled;
+          if (isRow) {
+            var srcs = [header ? null : table.colCue[ci], ci > 0 ? rowCue : null, cueOf(cell)];
+            f.labelled = srcs.indexOf("label") >= 0 && srcs.indexOf("actual") < 0;
+            f.actual = srcs.indexOf("actual") >= 0;
+            if (!header) { f.table = table; table.figCols[ci] = 1; }
+          } else {
+            var cue = cuesAround(got.s, f);
+            f.labelled = (cue.before === "label" || (!cue.before && blockCap)) && cue.after !== "actual";
+          }
           f.total = totalRow;
           all.push(f);
-          if (isRow) (table.cols[ci] = table.cols[ci] || []).push(f);
-          if (hasNear(givenSorted, f.value, 0.5 * Math.pow(10, -f.dec) + 1e-9)) { f.kind = "given"; return; }
+          if (isRow && !header) (table.cols[ci] = table.cols[ci] || []).push(f);
           if (directMatch(f, sorted)) { f.kind = "verified"; return; }
+          if (hasNear(givenSorted, f.value, 0.5 * Math.pow(10, -f.dec) + 1e-9)) { f.kind = "given"; return; }
           pending.push(f);
         });
       });
-      if (isRow) table.seenRow = true;
+      if (isRow) table.rows++;
+      if (caption) { cap = !!(LABEL_RE.test(line) && !ACTUAL_RE.test(line)); blockCap = false; }
     });
-    // Column totals of each table (every number in the column but a Total row), as inputs for shares.
-    var colSums = [];
-    cols.forEach(function (t) { Object.keys(t.cols).forEach(function (k) {
-      var c = t.cols[k].filter(function (f) { return !f.total; });
-      if (c.length > 1) colSums.push({ value: c.reduce(function (n, f) { return n + f.value; }, 0), pct: c.every(function (f) { return f.pct; }) });
-    }); });
+    // A caption labels a table only when the table has a single column of figures.
+    all.forEach(function (f) { if (f.table && f.table.caption && !f.actual && Object.keys(f.table.figCols).length === 1) f.labelled = true; });
+    var traced = function (f) { return !!f.kind; };
     for (var pass = 0; pass < 2; pass++) {
-      var pool = all.filter(function (f) { return f.kind; }).concat(colSums).slice(0, 300);
+      // Column totals of each table whose figures are all traced (a Total row left out), as inputs for shares.
+      var colSums = [];
+      tables.forEach(function (t) { Object.keys(t.cols).forEach(function (k) {
+        var c = t.cols[k].filter(function (f) { return !f.total; });
+        if (c.length > 1 && c.every(traced)) colSums.push({ value: c.reduce(function (n, f) { return n + f.value; }, 0), pct: c.every(function (f) { return f.pct; }) });
+      }); });
+      var pool = all.filter(traced).concat(colSums).slice(0, 300);
       pending = pending.filter(function (f) {
-        var inCol = cols.some(function (t) { return Object.keys(t.cols).some(function (k) {
+        // A column total: the sum of the other figures in its column, when every one of them is traced.
+        var inCol = tables.some(function (t) { return Object.keys(t.cols).some(function (k) {
           var c = t.cols[k];
           if (c.indexOf(f) < 0 || c.length < 2) return false;
-          var others = c.filter(function (g) { return g !== f; }).reduce(function (n, g) { return n + g.value; }, 0);
-          return near(Math.abs(f.value), Math.abs(others), Math.pow(10, -f.dec) * c.length + 1e-9);
+          var others = c.filter(function (g) { return g !== f; });
+          if (!others.every(traced)) return false;
+          return near(Math.abs(f.value), Math.abs(others.reduce(function (n, g) { return n + g.value; }, 0)), Math.pow(10, -f.dec) * c.length + 1e-9);
         }); });
         if (inCol || derivedMatch(f, pool)) { f.kind = "derived"; return false; }
         return true;
@@ -465,12 +570,18 @@
     out.ok = !out.opensWithLimits && !out.cantDoSection && !res.unverified.length && !codes.length && !missingNoHint.length;
     return out;
   }
-  // The line under an answer when its check found something. Empty when the answer passed.
+  function listOf(xs, n) { return xs.slice(0, n).join(", ") + (xs.length > n ? " and " + (xs.length - n) + " more" : ""); }
+  // The line under an answer when its check found something, with the figures by value. Empty when it passed
+  // with nothing to point out.
   function checkMeta(c) {
     var parts = [];
-    if (c.figures.unverified.length) parts.push("Check these figures: " + c.figures.unverified.slice(0, 8).join(", ") + (c.figures.unverified.length > 8 ? " and " + (c.figures.unverified.length - 8) + " more" : "") + ". The page could not find them in the data Claude read for this chat.");
-    if (c.codes.length) parts.push("Check these codes: " + c.codes.slice(0, 5).join(", ") + ". They are not in the data Claude read.");
-    if (c.figures.labelled.length) parts.push("Figures marked as a suggestion, forecast or estimate are worked out, not read from the data.");
+    if (c.opensWithLimits) parts.push("The answer opens with what it cannot do instead of the answer.");
+    if (c.cantDoSection) parts.push("The answer has a \"what I can't do\" section.");
+    if (c.missingNoHint.length) parts.push("It says something is not in the data without saying how to get it.");
+    if (c.figures.unverified.length) parts.push("Check these figures: " + listOf(c.figures.unverified, 8) + ". The page could not find them in the data Claude read for this chat.");
+    if (c.codes.length) parts.push("Check these codes: " + listOf(c.codes, 5) + ". They are not in the data Claude read.");
+    if (c.figures.labelled.length) parts.push("Worked out, not read from the data (marked as a suggestion, forecast or estimate): " + listOf(c.figures.labelled, 8) + ".");
+    if (c.figures.given.length) parts.push("Taken from your message, not found in the data: " + listOf(c.figures.given, 8) + ".");
     return parts.join(" ");
   }
 
@@ -562,6 +673,8 @@
     }
     function today() { return cfg.today ? cfg.today() : new Date().toLocaleDateString("en-SG", { timeZone: "Asia/Singapore", day: "numeric", month: "short", year: "numeric" }); }
     function record(entry) { ledgerAdd(S.ledger, entry.result); }
+    // Figures the page's own rules state with their wording (for example "about 9 months ahead") count as given.
+    function checkCtx() { return { ledger: S.ledger, questions: S.questions, rules: str(cfg.rules.page), allowEstimates: !!cfg.allowEstimates }; }
     function clear() { S.gen++; S.history = []; S.questions = []; S.ledger = newLedger(); S.noTools = false; }
     function lead(useTools, toolNames, snapJson) {
       var rules = buildRules({ skeleton: cfg.rules.skeleton, page: cfg.rules.page, pageName: cfg.rules.pageName, today: today(), toolsOn: useTools, toolNames: toolNames });
@@ -582,6 +695,7 @@
           return { text: g.text, meta: g.meta || "", warn: false, blocked: true, check: null };
         }
       }
+      if (!retried) S.questions.push(q);
       try {
         var lim = await limits();
         var useTools = !!(lim && lim.tools) && !S.noTools;
@@ -591,16 +705,14 @@
         if (!useTools && !snap) throw fail("prompt_too_large");
         var built = buildTurns(lead(useTools, tools ? tools.map(function (t) { return t.name; }) : [], snap ? JSON.stringify(snap) : ""), S.history, q, lim && lim.maxPromptBytes);
         if (!built) throw fail("prompt_too_large");
-        if (snap) ledgerAdd(S.ledger, snap);
+        if (snap) ledgerAdd(S.ledger, snap.views);          // not detail_level: it is not a figure of the data
         if (cfg.viewNow) ledgerAdd(S.ledger, cfg.viewNow());
         var opts = Object.assign({ signal: o.signal, cache: false, onText: function (ev) { if (gen === S.gen && o.onText) o.onText(str(ev && ev.text)); } }, sampleOpts(o.pick));
         if (tools) opts.tools = tools;
         var res = await cfg.sample(built.turns, opts);
         if (gen !== S.gen) return { text: "", meta: "", stale: true };
         var text = str(res && res.text);
-        S.questions.push(q);
-        // Figures the page's own rules state (for example "about 18 months ahead") count as given, like the viewer's.
-        var check = checkAnswer(text, { ledger: S.ledger, questions: S.questions.concat([str(cfg.rules.page)]), allowEstimates: !!cfg.allowEstimates });
+        var check = checkAnswer(text, checkCtx());
         var who = answeredBy(o.pick, res), cm = checkMeta(check);
         S.history.push({ role: "user", content: q }, { role: "assistant", content: text });
         return {
@@ -616,8 +728,10 @@
         // Tools refused by the host: answer the same question once more, in snapshot mode.
         if (er.noTools && !S.noTools && !retried) { S.noTools = true; return send(question, o, true); }
         var partial = er.keep && e && typeof e.text === "string" ? e.text : "";
+        // An interrupted answer is checked too: its figures reach the viewer like a whole answer's.
+        var pc = partial ? checkAnswer(partial, checkCtx()) : null;
         S.history.push({ role: "user", content: q }, { role: "assistant", content: partial ? partial + "\n[answer interrupted]" : "[no answer: " + er.text + "]" });
-        return { text: partial, meta: (partial ? "Answer interrupted. " : "") + er.text, warn: true, off: !!er.off, error: str(e && e.code) || "error", check: null };
+        return { text: partial, meta: [partial ? "Answer interrupted." : "", er.text, pc ? checkMeta(pc) : ""].filter(Boolean).join(" "), warn: true, off: !!er.off, error: str(e && e.code) || "error", check: pc };
       }
     }
     return {

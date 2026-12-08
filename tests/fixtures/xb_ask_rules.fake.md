@@ -16,7 +16,7 @@ Today is {{today}}.
 ```
 
 ```rules page_hub
-Fake hub data block. Orders go to suppliers about 18 months ahead.
+Fake hub data block. Orders go to suppliers about 9 months ahead.
 Forecasts are allowed here; a suggested split or order quantity is labelled Suggestion.
 ```
 

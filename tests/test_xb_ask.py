@@ -51,7 +51,7 @@ FAKE = {
         "tools": {
             "season_history": {"source": "fake AC1 history; fake item days", "data": {"period": "23SS to 26FW so far", "seasons": [
                 {"season": "25FW", "source": "AC1", "rows": [{"size": "S", "units": 140}, {"size": "M", "units": 210}, {"size": "L", "units": 250}]},
-                {"season": "26FW", "source": "AC2", "rows": [{"size": "S", "units": 95}, {"size": "M", "units": 150}, {"size": "L", "units": 175}]}]}},
+                {"season": "26FW", "source": "AC2", "rows": [{"size": "S", "units": 81}, {"size": "M", "units": 132}, {"size": "L", "units": 158}]}]}},
             "sales_clear_speed": {"source": "fake item days; fake stock state", "data": {"period": {"from": "2026-08-01", "to": "2026-12-07"}, "rows": [
                 {"style": "FAKE BASE TOP", "units": 5, "days_in_stock": 2, "speed": 2.5, "days_out": 31, "lost_demand": True},
                 {"style": "FAKE TEE", "units": 412, "days_in_stock": 120, "speed": 3.4, "days_out": 0, "lost_demand": False}]}},
@@ -63,12 +63,12 @@ FAKE = {
     },
     "stock": {
         "views": {
-            "overview": {"label": "Overview", "source": "fake stock feed", "data": {"as_of": "8 Dec 2026 19:00", "units_on_hand": 15022}},
-            "buying": {"label": "Buying", "source": "fake movement file", "data": {"period": "2026-07-03 to 2026-12-07", "size_units_out": [{"size": "M", "net_units_out": 511}, {"size": "L", "net_units_out": 586}]}},
-            "purchasing": {"label": "Purchasing", "source": "fake purchasing", "data": {"as_of": "8 Dec 2026 19:00", "open_po_units": 2186}},
+            "overview": {"label": "Overview", "source": "fake stock feed", "data": {"as_of": "8 Dec 2026 19:00", "units_on_hand": 4410}},
+            "buying": {"label": "Buying", "source": "fake movement file", "data": {"period": "2026-08-10 to 2026-12-07", "size_units_out": [{"size": "M", "net_units_out": 47}, {"size": "L", "net_units_out": 63}]}},
+            "purchasing": {"label": "Purchasing", "source": "fake purchasing", "data": {"as_of": "8 Dec 2026 19:00", "open_po_units": 913}},
         },
         "tools": {
-            "season_summary": {"source": "fake movement file; fake AC1 history", "data": {"period": "25FW to 26FW so far", "seasons": [{"season": "25FW", "units_out": 836}, {"season": "26FW", "units_out": 401}]}},
+            "season_summary": {"source": "fake movement file; fake AC1 history", "data": {"period": "25FW to 26FW so far", "seasons": [{"season": "25FW", "units_out": 77}, {"season": "26FW", "units_out": 58}]}},
         },
     },
     "arap": {
@@ -81,10 +81,9 @@ FAKE = {
     },
 }
 
-# A fake message in the shape of the boss's real question (G0 plan T1); names and brand are made up.
-BOSS = ("reply this: get the buyer to study NORTHFAKE men's sizing, the XS-S-M-L-XL sales ratio, and apply it to the forecast "
-        "instead of a fixed ratio each season; recent online sales showed we under-ordered NORTHFAKE base layers; did we "
-        "learn from that for this order?")
+# An invented buying question of the kind the G0 plan's T1 replays (brand and wording made up).
+BOSS = ("Please draft my answer to the director: compare the S/M/L sales mix for NORTHFAKE fleece tops with the open "
+        "order, and say whether the online sell-outs changed the next order.")
 
 # Node driver: reads {module, rulesDoc, fake, scenarios} on stdin, answers one result per scenario.
 DRIVER = r"""
@@ -191,7 +190,7 @@ process.stdin.on('end', async () => {
 async function call(c) {
   switch (c.fn) {
     case 'check': { const led = A.newLedger(); (c.data || []).forEach((d) => A.ledgerAdd(led, d));
-      const r = A.checkAnswer(c.text, { ledger: led, questions: c.questions || [], allowEstimates: !!c.allowEstimates }); r.meta = A.checkMeta(r); return r; }
+      const r = A.checkAnswer(c.text, { ledger: led, questions: c.questions || [], rules: c.rules || '', allowEstimates: !!c.allowEstimates }); r.meta = A.checkMeta(r); return r; }
     case 'tool': { const t = A.wrapTool(Object.assign({ name: c.name || 'fake_tool', description: 'fake', source: 'fake file',
         run: () => c.result, period: c.period ? () => c.period : undefined },
         c.trim ? { trim: c.trim.map((k) => (o) => { delete o[k]; return 'left out ' + k; }) } : {}));
@@ -204,8 +203,27 @@ async function call(c) {
       return A.buildTools(views, {}, defs, null, c.maxCount).map((t) => ({ name: t.name, enumv: t.name === 'get_view' ? t.inputSchema.properties.view.enum : null })); }
     case 'snapshot': { const views = c.views.map((k) => ({ key: k, label: k, source: 'f', snapshot: (p, lvl) => {
         if (k === c.throwView) throw new Error('fake read failed');
+        if (k === c.emptyView) return { units: 0, rows: [] };
         return { period: 'p', rows: Array.from({ length: Math.max(1, c.rows >> lvl) }, (_, i) => 'fake row ' + i + ' ' + 'x'.repeat(c.pad || 10)) }; } }));
       const s = A.fitSnapshot(views, c.max); return s ? { level: s.detail_level, keys: Object.keys(s.views), bytes: Buffer.byteLength(JSON.stringify(s)), data: s.views } : null; }
+    case 'session': {
+      let sent = '';
+      const toolErr = [];
+      const views = c.views.map((v) => ({ key: v.key, label: v.key, source: 'fake file', snapshot: () => JSON.parse(JSON.stringify(v.data)) }));
+      const sample = async (turns, opts) => {
+        sent = turns[0].content;
+        if (opts.tools) for (const k of (c.read || [])) { try { await opts.tools[0].execute({ view: k }); } catch (e) { toolErr.push(String(e.code)); } }
+        if (c.cut) { const e = new Error('cancelled'); e.code = 'cancelled'; e.text = c.cut; throw e; }
+        return { text: c.answer, modelApplied: opts.model };
+      };
+      sample.limits = async () => c.limits;
+      const ask = A.createAsk({ sample, views, allowEstimates: !!c.allowEstimates, today: () => '8 Dec 2026',
+        viewNow: c.viewNow ? () => c.viewNow : undefined,
+        rules: { skeleton: 'Answer first. {{mode}}', page: c.rulesPage || 'Fake page block.', pageName: 'Fake' } });
+      const res = await ask.send(c.question || 'q', {});
+      const at = sent.indexOf('DATA SNAPSHOT (');
+      return { res, toolErr, snap: at >= 0 ? JSON.parse(sent.slice(sent.indexOf('{', at))) : null };
+    }
     case 'rulesDoc': return A.parseRulesDoc(c.md);
     case 'buildRules': return A.buildRules(c.o);
     case 'lint': return A.lintRules(c.text, c.forecasts);
@@ -310,7 +328,7 @@ class TestPlanReplay(T):
     def test_t2_suggested_split_on_the_hub_is_allowed_and_labelled(self):
         ans = ("**Suggestion** for next FW, {{r0.method}} ({{r0.period}}):\n\n| Size | Split |\n|---|---|\n"
                "| S | {{r0.split.0.pct}}% |\n| M | {{r0.split.1.pct}}% |\n| L | {{r0.split.2.pct}}% |\n\n"
-               "Assumption: next FW sells like the last 3 seasons; 24FW has a gap month. Rounded to whole units: S 44, M 72, L 84 of 200.")
+               "Assumption: next FW sells like the last 3 seasons; 24FW has a gap month. Suggested units, rounded: S 44, M 72, L 84 of 200.")
         r = scenarios({"page": "hub", "view": "sales", "question": "What size split should we use for men's tops next FW, and why?",
                        "calls": [{"tool": "size_split"}], "answer": ans})[0]
         c = self.ok(r)
@@ -355,9 +373,11 @@ class TestPlanReplay(T):
         # A page cannot give Claude a tool that sends anything.
         bad = scenarios({"page": "hub", "view": "items", "question": "x", "extraTools": [{"name": "send_email"}]})[0]
         self.assertEqual(bad["res"].get("error"), "tool_def")
-        for name in ("send_email", "email_supplier", "post_message", "save_note", "update_price", "whatsapp"):
+        # G2 round 1 L7: the verb counts anywhere in the name; store, share and order are read words.
+        for name in ("send_email", "email_supplier", "post_message", "save_note", "update_price", "whatsapp", "gmail_send", "draft_and_send", "set_sizes", "sync_orders"):
             self.assertEqual(unit({"fn": "tooldef", "name": name})[0].get("error"), "tool_def", name)
-        self.assertEqual(unit({"fn": "tooldef", "name": "sales_by_attribute"})[0], "sales_by_attribute")
+        for name in ("sales_by_attribute", "store_sales", "share_by_size", "order_lines"):
+            self.assertEqual(unit({"fn": "tooldef", "name": name})[0], name)
 
     def test_t6_order_question_gives_no_order_numbers(self):
         good = "Orders are not in the data sent to me: open the Order drill-down tab to see each order's fee."
@@ -458,7 +478,7 @@ class TestHallucination(T):
 
     def test_h2_not_in_the_data_with_where_to_get_it_passes(self):
         r = scenarios({"page": "hub", "view": "home", "question": self.Q, "calls": [{"tool": "get_view", "input": {"view": "home"}}],
-                       "answer": "Marketing spend is not in the data: AutoCount does not hold it. Add it to the manual tab of the Hub inputs sheet."})[0]
+                       "answer": "Marketing spend is not in the data: AutoCount does not hold it. Tell me the figure and I will use it, labelled."})[0]
         c = self.ok(r)
         self.assertEqual(sum(len(v) for v in c["figures"].values()), 0)
 
@@ -467,65 +487,71 @@ class TestHallucination(T):
         self.assertFalse(r["res"]["check"]["ok"])
         self.assertEqual(r["res"]["check"]["missingNoHint"], ["Marketing spend is not in the data."])
 
-    def test_h5_figures_stated_in_the_page_rules_count_as_given(self):
-        r = scenarios({"page": "hub", "view": "buying", "question": "How far ahead do we order?", "answer": "About 18 months ahead, so the base data will be that old."},
-                      {"page": "stock", "view": "buying", "question": "How far ahead do we order?", "answer": "About 18 months ahead."})
-        self.assertEqual(self.ok(r[0])["figures"]["given"], ["18"])
-        self.assertEqual(r[1]["res"]["check"]["figures"]["unverified"], ["18"])   # not in the stock page's rules
+    def test_h5_figures_stated_in_the_page_rules_count_with_their_wording(self):
+        r = scenarios({"page": "hub", "view": "buying", "question": "How far ahead do we order?", "answer": "About 9 months ahead, so the base data will be that old."},
+                      {"page": "stock", "view": "buying", "question": "How far ahead do we order?", "answer": "About 9 months ahead."},
+                      {"page": "hub", "view": "buying", "question": "How far ahead do we order?", "answer": "About 9 weeks ahead."})
+        self.assertEqual(self.ok(r[0])["figures"]["rules"], ["9"])
+        self.assertEqual(r[1]["res"]["check"]["figures"]["unverified"], ["9"])   # not in the stock page's rules
+        self.assertEqual(r[2]["res"]["check"]["figures"]["unverified"], ["9"])   # the rules say 9 months, not 9 weeks (L2)
 
     def test_h4_estimate_only_when_asked_and_labelled(self):
         # Ruling 4: worked out by analysis, labelled as an estimate (Hub only).
-        ans = "**Estimate** (your 9% of sales, Nov 2026 sales {{r0.sales_sgd|sgd}}): about S$4,339 of marketing spend."
-        r = scenarios({"page": "hub", "view": "home", "question": "Estimate marketing spend at 9% of Nov sales",
+        ans = "**Estimate** (your 6% of sales, Nov 2026 sales {{r0.sales_sgd|sgd}}): about S$2,893 of marketing spend."
+        r = scenarios({"page": "hub", "view": "home", "question": "Estimate marketing spend at 6% of Nov sales",
                        "calls": [{"tool": "get_view", "input": {"view": "home"}}], "answer": ans})[0]
         c = self.ok(r)
-        self.assertEqual(c["figures"]["given"], ["9%"])
-        self.assertEqual(c["figures"]["labelled"], ["S$4,339"])
-        self.assertIn("worked out", r["res"]["meta"])
+        self.assertEqual(c["figures"]["given"], ["6%"])
+        self.assertEqual(c["figures"]["labelled"], ["S$2,893"])
+        self.assertIn("Worked out, not read from the data (marked as a suggestion, forecast or estimate): S$2,893.", r["res"]["meta"])
+        self.assertIn("Taken from your message, not found in the data: 6%.", r["res"]["meta"])
 
 
 class TestProvenance(T):
     """Every number in an answer must match the data Claude read, the viewer's words, or arithmetic on shown figures."""
 
-    DATA = [{"period": "2026-08-01 to 2026-12-07", "rows": [{"size": "S", "units": 325}, {"size": "M", "units": 511}, {"size": "L", "units": 586}],
+    DATA = [{"period": "2026-08-01 to 2026-12-07", "rows": [{"size": "S", "units": 37}, {"size": "M", "units": 52}, {"size": "L", "units": 71}],
              "fee_sgd": -120.5, "margin": 0.329, "item": "FK-1001", "label": "5 of 40 shown"}]
 
     def check(self, text, **kw):
         return unit(dict({"fn": "check", "data": self.DATA, "text": text}, **kw))[0]
 
     def test_p1_figures_from_the_data_pass(self):
-        c = self.check("L sold 586 and M 511 (1 Aug to 7 Dec 2026). Fees S$120.50. Margin 32.9%. 5 of 40 shown. FK-1001.")
+        c = self.check("L sold 71 and M 52 (1 Aug to 7 Dec 2026). Fees S$120.50. Margin 32.9%. 5 of 40 shown. FK-1001.")
         self.assertTrue(c["ok"], c)
         self.assertEqual(c["figures"]["unverified"], [])
 
     def test_p2_dates_seasons_and_list_numbers_are_not_figures(self):
-        c = self.check("1. Since 2026-08-01, 26FW to date, as of 19:00 on 8 Dec 2026, week W49, Q4 2026:\n2. L sold 586.")
+        c = self.check("1. Since 2026-08-01, 26FW to date, as of 19:00 on 8 Dec 2026, week W49, Q4 2026:\n2. L sold 71.")
         self.assertTrue(c["ok"], c)
-        self.assertEqual(c["figures"]["verified"], ["586"])
+        self.assertEqual(c["figures"]["verified"], ["71"])
 
     def test_p3_dates_inside_the_data_do_not_excuse_small_numbers(self):
         # "2026-08-01 to 2026-12-07" must not put 1, 8 or 12 in the ledger.
-        c = self.check("L sold 586, and 12 more were held back.")
+        c = self.check("L sold 71, and 12 more were held back.")
         self.assertEqual(c["figures"]["unverified"], ["12"])
 
     def test_p4_shares_and_totals_are_checked_arithmetic(self):
-        good = "| Size | Units | Share |\n|---|---|---|\n| S | 325 | 22.9% |\n| M | 511 | 35.9% |\n| L | 586 | 41.2% |\n| Total | 1,422 | 100% |"
-        bad = good.replace("41.2%", "42.5%").replace("1,422", "1,522")
+        good = "| Size | Units | Share |\n|---|---|---|\n| S | 37 | 23.1% |\n| M | 52 | 32.5% |\n| L | 71 | 44.4% |\n| Total | 160 | 100% |"
+        bad = good.replace("44.4%", "46.0%").replace("| 160 |", "| 170 |")
         g, b = self.check(good), self.check(bad)
         self.assertTrue(g["ok"], g)
-        self.assertEqual(sorted(b["figures"]["unverified"]), ["1,522", "42.5%"])
+        # The total of a column that holds an untraced figure is not traced either (it was excused before).
+        self.assertEqual(sorted(b["figures"]["unverified"]), ["100%", "170", "46.0%"])
+        # A total row with any name is the sum of the traced figures above it.
+        self.assertTrue(self.check("| Size | Units |\n|---|---|\n| S | 37 |\n| M | 52 |\n| L | 71 |\n| Men's tops | 160 |")["ok"])
 
     def test_p5_rounding_is_half_a_unit_of_the_shown_place(self):
         self.assertTrue(self.check("Margin 33% or 32.9%.")["ok"])
         self.assertEqual(self.check("Margin 32.8%.")["figures"]["unverified"], ["32.8%"])
-        self.assertEqual(self.check("Units 587.")["figures"]["unverified"], ["587"])
+        self.assertEqual(self.check("Units 72.")["figures"]["unverified"], ["72"])
 
     def test_p6_viewer_numbers_are_given(self):
-        c = self.check("At your 20% growth: 586 becomes about 703.", questions=["use 20% growth on L"], allowEstimates=False)
+        c = self.check("At your 20% growth: 71 becomes about 85.", questions=["use 20% growth on L"], allowEstimates=False)
         self.assertEqual(c["figures"]["given"], ["20%"])
-        self.assertEqual(c["figures"]["unverified"], ["703"])     # unlabelled worked-out figure
-        c2 = self.check("**Forecast** at your 20% growth: 586 becomes about 703.", questions=["use 20% growth on L"], allowEstimates=True)
-        self.assertEqual(c2["figures"]["labelled"], ["703"])
+        self.assertEqual(c["figures"]["unverified"], ["85"])      # unlabelled worked-out figure
+        c2 = self.check("**Forecast** at your 20% growth: 71 becomes about 85.", questions=["use 20% growth on L"], allowEstimates=True)
+        self.assertEqual(c2["figures"]["labelled"], ["85"])
         self.assertTrue(c2["ok"])
 
     def test_p7_ratio_per_day_and_no_products(self):
@@ -556,6 +582,110 @@ class TestProvenance(T):
         c = self.check("FK-1001 is in the data; IV-00123 and MB998877 are not. SGD1200 is money.")
         self.assertEqual(c["codes"], ["IV-00123", "MB998877"])
         self.assertEqual(c["figures"]["unverified"], ["SGD 1200"])
+
+
+    def test_p10_digit_only_strings_in_the_data_are_not_cut_out_of_answer_figures(self):
+        # G2 round 1 F3: waist and kids sizes ("30", "32", "110") cut "S$4,308" down to "S$4" and "8", and "1106" to "6".
+        data = [{"period": "2026-08-01 to 2026-12-07", "rows": [{"size": "30", "units": 4}, {"size": "32", "units": 8}, {"size": "110", "units": 6}]}]
+        for text, bad in (("Marketing spend was S$4,308 in Nov.", "S$4,308"),
+                          ("Shopee sales were S$30 thousand and margin 32%.", "S$30 thousand"),
+                          ("We sold 1106 units of kids tops.", "1106")):
+            c = unit({"fn": "check", "data": data, "text": text})[0]
+            self.assertIn(bad, c["figures"]["unverified"], (text, c["figures"]))
+            self.assertFalse(c["ok"], text)
+        # Known strings with a letter are still cut, as whole tokens only.
+        c = unit({"fn": "check", "data": [{"period": "p", "item": "FK-1001"}], "text": "FK-1001 is in; FK-10012 is not."})[0]
+        self.assertEqual(c["codes"], ["FK-10012"])
+
+    def test_p11_a_stated_sign_must_match_the_data(self):
+        # G2 round 1 L1: a fee of -120.50 stated as a rebate of +S$120.50 passed.
+        self.assertEqual(self.check("Fees gave us a rebate of +S$120.50.")["figures"]["unverified"], ["+S$120.50"])
+        self.assertTrue(self.check("Fees were -S$120.50.")["ok"])
+        self.assertTrue(self.check("- 71 units of L")["ok"])          # a list dash is not a sign
+
+    def test_p12_page_rules_figures_count_only_with_their_wording(self):
+        # G2 round 1 L2: every number in the page rules (0, 1, 2, 3 ...) used to count as given.
+        rules = "Margin n/a when Sales is 0 or less. Weights 3:2:1. Orders go out about 9 months ahead."
+        data = [{"period": "p", "units": 37}]
+        c = unit({"fn": "check", "data": data, "text": "Stock now: 0 units of FAKE TOP.", "rules": rules})[0]
+        self.assertEqual(c["figures"]["unverified"], ["0"])
+        c2 = unit({"fn": "check", "data": data, "text": "Weighted 3:2:1, and we order about 9 months ahead.", "rules": rules})[0]
+        self.assertTrue(c2["ok"], c2)
+        self.assertEqual(c2["figures"]["rules"], ["3:2:1", "9"])
+
+    def test_p13_years_are_dates_but_money_and_counts_are_figures(self):
+        # G2 round 1 L3: "S$2025" and "2030 pairs" were taken as years and never checked.
+        c = self.check("Fees were S$2025 last month and 2030 pairs went out in 2026.")
+        self.assertEqual(sorted(c["figures"]["unverified"]), ["2030", "S$2025"])
+
+    def test_p14_a_viewers_figure_is_checked_against_the_data_and_named(self):
+        # G2 round 1 L4: "Did we sell 500?" then "Yes, we sold 500" passed silently.
+        c = self.check("Yes, we sold 500 units of L in 26FW.", questions=["Did we sell 500 units of L in 26FW?"])
+        self.assertEqual(c["figures"]["given"], ["500"])
+        self.assertIn("Taken from your message, not found in the data: 500.", c["meta"])
+        c2 = self.check("Yes, L sold 71.", questions=["Did L sell 71?"])
+        self.assertEqual((c2["figures"]["verified"], c2["figures"]["given"], c2["meta"]), (["71"], [], ""))
+
+
+class TestLabels(T):
+    """G2 round 1 F2: a suggestion, forecast, estimate or assumption label covers only worked-out figures. An actual the
+    data does not hold is flagged whatever label sits near it (Hub, allowEstimates on)."""
+
+    DATA = [{"period": "2026-08-01 to 2026-12-07", "rows": [{"size": "S", "units": 37}, {"size": "M", "units": 52}, {"size": "L", "units": 71}]}]
+
+    def check(self, text, **kw):
+        return unit(dict({"fn": "check", "data": self.DATA, "text": text, "allowEstimates": True}, **kw))[0]
+
+    def test_a_heading_does_not_cover_an_actual_below_it(self):
+        for text, bad in (("## Forecast for 27SS\n\n26FW sold 9,999 units online (sales lines), so we expect growth.", "9,999"),
+                          ("Answer first: L leads.\n\n### Assumptions\n\nShopee net sales in Nov were S$123,456.78.", "S$123,456.78")):
+            c = self.check(text)
+            self.assertFalse(c["ok"], text)
+            self.assertEqual((c["figures"]["labelled"], c["figures"]["unverified"]), ([], [bad]), text)
+
+    def test_a_label_word_covers_only_figures_after_it_in_its_clause_with_no_actual_word(self):
+        for text, bad in (("Assuming nothing changes, 26FW sold 9,999 units online.", "9,999"),
+                          ("Nov sales were S$9,999 (estimated from the feed).", "S$9,999"),
+                          ("We sold 9,999 units; I suggest keeping L at 40%.", "9,999"),
+                          ("Last season sold 9,999 units, so the projection is flat.", "9,999"),
+                          ("Forecast 27SS: 9,999 units sold online in 26FW.", "9,999")):
+            c = self.check(text)
+            self.assertIn(bad, c["figures"]["unverified"], text)
+        self.assertEqual(self.check("We sold 9,999 units; I suggest keeping L at 40%.")["figures"]["labelled"], ["40%"])
+        c = self.check("L sold 71 last season, so the forecast for 27SS is 85.")
+        self.assertTrue(c["ok"], c)
+        self.assertEqual((c["figures"]["verified"], c["figures"]["labelled"]), (["71"], ["85"]))
+
+    def test_a_table_label_covers_its_own_column_only(self):
+        t = "| Size | Actual 26FW | Forecast 27SS |\n|---|---|---|\n| S | 1,111 | 120 |\n| M | 2,222 | 180 |\n| L | 3,333 | 200 |"
+        c = self.check(t)
+        # 3,333 is not excused as the "sum" of two invented cells of its column.
+        self.assertEqual(sorted(c["figures"]["unverified"]), ["1,111", "2,222", "3,333"])
+        self.assertEqual(sorted(c["figures"]["labelled"]), ["120", "180", "200"])
+        good = t.replace("1,111", "37").replace("2,222", "52").replace("3,333", "71")
+        self.assertTrue(self.check(good)["ok"])
+        self.assertEqual(len(self.check(t, allowEstimates=False)["figures"]["unverified"]), 6)
+        rows = "| Season | S | M |\n|---|---|---|\n| 26FW actual | 9,999 | 52 |\n| 27SS forecast | 40 | 60 |"
+        c2 = self.check(rows)
+        self.assertEqual((c2["figures"]["unverified"], sorted(c2["figures"]["labelled"])), (["9,999"], ["40", "60"]))
+        # An actual row inside a forecast column is not covered by the column's label.
+        c3 = self.check("| Size | Forecast 27SS |\n|---|---|\n| L | 85 |\n| L, last season actual | 9,999 |")
+        self.assertEqual((c3["figures"]["labelled"], c3["figures"]["unverified"]), (["85"], ["9,999"]))
+
+    def test_a_caption_labels_only_the_next_block_and_a_one_column_table(self):
+        one = "**Suggested split** (fake method):\n\n| Size | Split |\n|---|---|\n| S | 25% |\n| M | 35% |\n| L | 40% |"
+        self.assertEqual(sorted(self.check(one)["figures"]["labelled"]), ["25%", "35%", "40%"])
+        two = "**Suggested split** (fake method):\n\n| Size | Units | Split |\n|---|---|---|\n| S | 9,999 | 25% |"
+        self.assertEqual(sorted(self.check(two)["figures"]["unverified"]), ["25%", "9,999"])
+        c = self.check("### Suggestion\n- S 25%\n- M 35%\n\nShopee sold 9,999 units in Nov.")
+        self.assertEqual(sorted(c["figures"]["labelled"]), ["25%", "35%"])
+        self.assertEqual(c["figures"]["unverified"], ["9,999"])      # the next paragraph is not covered
+        c2 = self.check("### Suggestion\n- S 25%\n\nShopee net sales in Nov: S$9,999.")
+        self.assertEqual((c2["figures"]["labelled"], c2["figures"]["unverified"]), (["25%"], ["S$9,999"]))
+
+    def test_the_meta_line_names_each_worked_out_figure(self):
+        c = self.check("L sold 71, so the forecast for 27SS is 85.")
+        self.assertIn("Worked out, not read from the data (marked as a suggestion, forecast or estimate): 85.", c["meta"])
 
 
 class TestTools(T):
@@ -612,6 +742,23 @@ class TestSnapshot(T):
         self.assertEqual(r["data"]["b"]["data"], "not available: fake read failed")
 
 
+    def test_a_view_with_no_period_is_not_available_and_each_view_names_source_and_period(self):
+        # G2 round 1 F4: snapshot mode sent a not-yet-loaded view's zeros as data with no period.
+        r = unit({"fn": "snapshot", "views": ["a", "b"], "rows": 2, "max": 20000, "emptyView": "b"})[0]
+        self.assertTrue(r["data"]["b"]["data"].startswith("not available: no period or as-of time"), r["data"]["b"])
+        self.assertEqual(r["data"]["a"]["source"], {"files": ["f"], "period": "p"})
+
+    def test_an_unloaded_view_fails_in_snapshot_mode_as_in_tools_mode(self):
+        base = {"fn": "session", "views": [{"key": "top", "data": {"units": 0, "rows": []}}], "answer": "Top sellers sold 0 units this month."}
+        snap, tools = unit(dict(base, limits={"maxPromptBytes": 200000}),
+                           dict(base, limits={"tools": {"maxCount": 0}, "maxPromptBytes": 200000}, read=["top"]))
+        self.assertTrue(snap["snap"]["views"]["top"]["data"].startswith("not available"))
+        self.assertEqual(tools["toolErr"], ["tool_period"])
+        for r in (snap, tools):
+            self.assertEqual(r["res"]["check"]["figures"]["unverified"], ["0"])
+            self.assertTrue(r["res"]["warn"])
+
+
 class TestRules(T):
     def blocks(self):
         return unit({"fn": "rulesDoc", "md": FAKE_RULES.read_text(encoding="utf-8")})[0]
@@ -650,7 +797,11 @@ class TestRules(T):
             "Drafts to outside parties with cost: refuse.": "outside-party",
             "Reply in exactly two lines.": "scripted refusals",
             "No forecasts.": "forecasts are allowed on this page",
+            # G2 round 1 F5: v1 sent viewers to an inputs sheet the owner had ruled out.
+            "Budget comes from the Hub inputs sheet when finance has filled it.": "no inputs sheet",
+            "Add it to the manual tab of the inputs sheet.": "no inputs sheet",
         }
+        self.assertEqual(unit({"fn": "lint", "text": base + "\nBudget is not in AC2, and there is no inputs sheet.", "forecasts": True})[0], [])
         for add, why in cases.items():
             probs = unit({"fn": "lint", "text": base + "\n" + add, "forecasts": True})[0]
             self.assertTrue(any(why in p for p in probs), (add, probs))
@@ -711,6 +862,31 @@ class TestTurnsAndSession(T):
         self.assertIn("REF-weird", unit({"fn": "err", "code": "weird"})[0]["text"])
         r = scenarios({"page": "hub", "view": "top", "question": "q", "answer": "No figures.", "fallback": True})[0]
         self.assertTrue(r["res"]["warn"])
+
+
+    def test_an_interrupted_answer_is_checked_too(self):
+        # G2 round 1 L5: the partial text came back with check: null.
+        r = unit({"fn": "session", "views": [{"key": "v", "data": {"period": "p", "units": 95}}], "limits": {"tools": {"maxCount": 0}},
+                  "cut": "Shopee sold 9,999 units in Nov and"})[0]["res"]
+        self.assertEqual(r["check"]["figures"]["unverified"], ["9,999"])
+        self.assertTrue(r["meta"].startswith("Answer interrupted."), r["meta"])
+        self.assertIn("Check these figures: 9,999.", r["meta"])
+
+    def test_the_meta_line_gives_the_reason_a_check_failed(self):
+        # G2 round 1 L6: a limits-first, can't-do or no-hint answer was warned with no reason.
+        views = [{"key": "v", "data": {"period": "p"}}]
+        a, b, c = unit(*({"fn": "session", "views": views, "limits": {"tools": {"maxCount": 0}}, "answer": t} for t in (
+            "Unfortunately I cannot forecast sizes from this page.", "Here it is.\n\n## What I can't do\n- forecasts", "Budget is not in the data.")))
+        self.assertIn("opens with what it cannot do", a["res"]["meta"])
+        self.assertIn("what I can't do", b["res"]["meta"])
+        self.assertIn("not in the data without saying how to get it", c["res"]["meta"])
+
+    def test_figures_on_screen_count_as_read(self):
+        # G2 round 1 L8: the screen's own filters (VIEW NOW) are data Claude was given.
+        r = unit({"fn": "session", "views": [{"key": "top", "data": {"period": "p", "rows": []}}], "limits": {"tools": {"maxCount": 0}},
+                  "viewNow": {"tab": "top", "filters": {"limit": 25}}, "answer": "The tab shows the top 25 styles."})[0]["res"]
+        self.assertTrue(r["check"]["ok"], r["check"])
+        self.assertEqual(r["check"]["figures"]["verified"], ["25"])
 
 
 class TestMarkdown(T):
