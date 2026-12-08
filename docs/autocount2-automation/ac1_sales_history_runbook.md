@@ -1,6 +1,9 @@
-# AC1 sales history build runbook (#292)
+# AC1 sales history build runbook (#292, #246)
 
-One-off, offline build of a units-only AutoCount 1 (AC1) sales history for the dashboard's Buying tab, so size mix and seasonality can reach back before AC2 go-live (31 Jul 2026).
+One-off, offline builds of an AutoCount 1 (AC1) sales history from the old monthly profit-margin reports, so the dashboards can reach back before AC2 go-live (31 Jul 2026):
+
+- **Units** (#292, default): units per item per month for the Buying tab (size mix and seasonality), published to the stock folder.
+- **Money** (#246, `--money`): units, Subtotal and Total Cost per item per month, with AC1's own brand (Item Type) and category (Item Group), for the XB Performance Hub's multi-year sales and margin history. **Finance folder only.** See [Money build](#money-build-246).
 
 Script: `scripts/ac1_sales_history_build.py` (stdlib only). Tests: `tests/test_ac1_sales_history_build.py` (synthetic workbooks only).
 
@@ -66,7 +69,59 @@ The script refuses to write into the Drive folder by design, so every publish is
 6. Touch nothing else in the folder: no other file is added, renamed or removed, and no `.ac1_*.tmp` file is left behind. The exporter's files keep their normal hourly or nightly modified times.
 7. Record the time, sha256 and bytes in the private mailbox (never in this repository).
 
+## Money build (#246)
+
+Adds the money columns of the same AC1 reports, so the Hub can show sales, cost and margin by month, item, brand and category from Feb 2023. The units file above is not changed: the units build still reads only columns A and G, and gives byte-identical output.
+
+**Owner decisions (8 Dec 2026, G0 L8 addendum):** use the AC1 data too (Q4); one source per month as for units (AC1 up to and including Jul 2026, AC2 from Aug 2026), so AC2's July till sales are not added; money goes to the finance folder only, never the stock folder. Label: **"AC1 history (channel mix unconfirmed)"**. The figures look like the MG store alone, but that is not confirmed; until it is, never present them as all channels.
+
+**What is read:** columns A (Item Code), D (Item Group), E (Item Type), G (Sold Qty), H (Subtotal), I (Total Cost) and J (Profit, a check only). Never the descriptions (B, C), UOM (F) or the ratio and average columns (K-N).
+
+**Extra checks (the build stops, writing nothing):**
+
+- each month's item rows must add up to the report's grand-total row in Sold Qty, Subtotal and Total Cost (within S$0.01, for binary-float noise in the export); a month file without a grand-total row is refused;
+- on every row and on the total row, Profit must equal Subtotal minus Total Cost (within S$0.01);
+- a Subtotal, Total Cost or Profit cell that is not a number, and an Item Group or Item Type cell that is not text.
+
+A blank Item Type or Item Group is kept blank (`null`), never guessed.
+
+**Rounding:** each row keeps Subtotal to the cent and Total Cost to 4 decimals (AC1 costs carry fractions of a cent), half-up, which drops only the float noise. Month and year totals are exact sums, given to the cent, and equal the report's own total rows; each source file in the manifest keeps its total row and the difference (`rounding_diff`, 0.00 when consistent).
+
+**Outputs** (default folder `autocount_outputs\ac1_history_money` in the clone, gitignored):
+
+| File | Schema | Content |
+| --- | --- | --- |
+| `ac1_sales_monthly_money.json.gz` | `xb.ac1.sales_monthly_money` v1 | As the units file, plus `money_rule`, `brand_rule`, `groups`, `types`, `item_group` and `item_type` (indexes per item, the item's latest value, `null` when blank), `fields` = `item, month, sold, subtotal, cost` with `columns`, `month_subtotal`, `month_cost`, `year_totals` and money `counts` (`subtotal`, `cost`, `unmapped_subtotal`, items without or with a changed type or group). Deterministic gzip. |
+| `ac1_sales_monthly_money_manifest.json` | `xb.ac1.sales_monthly_money_manifest` v1 | As the units manifest, plus each source file's `total_row` and `rounding_diff`, and `year_totals`. Written last. |
+
+Neither file holds a description, UOM, price ratio, customer, location or document field.
+
+**Folder guard:** besides the AC1-folder and exporter-archive guards above, the money build refuses an output folder that holds stock-folder files (`ac1_sales_monthly.json.gz`, `stock_item_index.json.gz`, `stock_balance_latest.csv`, `stock_dashboard_feed.json.gz`, `analysis_manifest.json`), so cost and margin can never be written beside the stock files.
+
+**Command** (from the clone; off-peak, never between :55 and :05 past the hour):
+
+```powershell
+python scripts\ac1_sales_history_build.py --money --ac1-dir "<AC1 export folder>" --item-index "<copy of stock_item_index.json.gz>" --out-dir "<private scratch folder outside the repo>"
+```
+
+The other options are the same as the units build. The console prints each year's months, units, Subtotal and Total Cost, and the data file hash. Check the year totals against the AC1 reports (or the private build report in the mailbox) before any publish.
+
+### Publish the money file to the finance folder (manual, owner OK each time)
+
+**Not done yet.** The first copy needs the owner's OK for this exact step; so does every later copy. The script refuses to write into the Drive folder (it holds the nightly job's `last_run_status.json`), so every publish is a manual copy.
+
+1. Check the time: never between 02:30 and 03:30 SGT (the nightly sales job writes to this folder at 02:40), and never between :55 and :05 past the hour.
+2. Run the money build (above) into a private scratch folder and keep its console output. It must end with `OK:` and print the data sha256.
+3. Copy `ac1_sales_monthly_money.json.gz` **first** into the top level of the Drive folder `Report/AC2 Sales Margin - finance (cost)`. **Never** into `AC2 Stock Balance (daily)` or the no-cost sales folder.
+4. Copy `ac1_sales_monthly_money_manifest.json` **last** into the same place.
+5. Check: the SHA-256 of the copied gz (`Get-FileHash -Algorithm SHA256 <Drive copy>`) equals the manifest's `data_file.sha256`, and the byte size equals `data_file.bytes`.
+6. Touch nothing else in the folder: the nightly job's files (feed, workbooks, `latest_manifest.json`, `last_run_status.json`, `sales_item_days.json.gz`) keep their times, and no `.ac1_*.tmp` file is left behind.
+7. Delete the scratch copy, and record the time, sha256, bytes and year totals in the private mailbox (never in this repository).
+
+**Rollback:** move the two copied files to the Drive bin. Nothing else reads them until the Hub does.
+
 ## Not in this step (each needs its own owner OK)
 
 - The dashboard reads the file in Buying > History (dashboard Version 9 and later; the page source is a claude.ai artifact, with copies in the private mailbox).
 - Re-exporting AC1 months (2024-12 is missing; 2025-01 looks partial), or an AC1 export by location that would settle the channel question.
+- The first copy of the money file to the finance folder, and the Hub reading it.
