@@ -5,7 +5,9 @@ browser starts is decided here before it is sent (the portal module wires it
 in; redirects are covered there, see PlaywrightPortal):
 
 * writes (any method except GET/HEAD/OPTIONS) are refused unless they match an
-  exact allowlist entry whose step is open: the login entry only from the bot's
+  exact allowlist entry (method, host, path and, where the entry pins them,
+  the operation query keys of a gateway path) whose step is open: the login
+  entry only from the bot's
   submit click until the login outcome, once, and only with a body carrying the
   bot's own username; the statement export entry only inside one download,
   once. They are refused even then if their path or query names an order,
@@ -17,19 +19,33 @@ in; redirects are covered there, see PlaywrightPortal):
   changes anything on a GET request;
 * websockets never reach a server.
 
-Path templates are a small default-deny language: literal segments plus
-``{id}`` and ``{month}``. Nothing else (no regex, no wildcards).
+In shape-capture mode (a first run against a portal whose login request is
+not known yet) the login step also admits one write to a configured host
+whose body carries the bot's username and that names no refused action.
+Every decision is kept as a shape (method, host, path shape and query keys,
+never bodies). A shape shows a query name or value only when it is a short
+plain word (see _PLAIN_WORD), and never any text holding an @, %40 or the
+bot's username: everything else is masked.
+
+Path templates are a small default-deny language: literal segments, ``{id}``
+and ``{month}`` as whole segments, and an optional trailing slash (a
+telemetry path such as ``/api/{n}/envelope/`` ends with one; matching stays
+exact, so ``/a/`` matches only ``/a/``). Quiet-write templates may also hold
+``{n}`` (1-12 ASCII digits) once, inside one segment, and their host may hold
+``{n}`` once in its first label. Nothing else (no regex, no wildcards).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import re
 from typing import Iterable
 from urllib.parse import parse_qsl, quote, quote_plus, urlsplit
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+WRITE_CAPTURE_METHODS = frozenset({"POST"})
+MAX_SHAPES = 300
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 # A write, navigation or download whose path or query holds one of these tokens
@@ -61,6 +77,19 @@ _SEGMENT_PATTERNS = {
     "{month}": re.compile(r"(?:\d{4}-\d{2}|\d{6})\Z"),
 }
 _LITERAL_SEGMENT = re.compile(r"[A-Za-z0-9._~-]{1,128}\Z")
+_DIGITS_SEGMENT = re.compile(r"([A-Za-z0-9._~-]{0,64})\{n\}([A-Za-z0-9._~-]{0,64})\Z")
+_HOST_LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+# Operation keys: a query name alone, or name=value, as a gateway path uses them.
+OPERATION_KEY = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}(=[A-Za-z0-9_.-]{1,64})?\Z")
+# Query names and values shown in a shape log: a short plain word only, so an
+# operation name such as "login", "sync_state" or "getTrialRecords" shows and
+# ids, phone numbers, emails and tokens (mixed-case or not) are masked. One
+# letter alone, or up to 4 words of lower-case letters, each later word joined
+# by "_", "." or "-" and/or starting with a capital: the first word 2-12
+# letters (it may start with a capital), each later one 2-12 after its joiner.
+# A name may start with "_" ("_m").
+_PLAIN_WORD = re.compile(r"_?(?:[A-Za-z]|[A-Za-z][a-z]{1,11}(?:(?:[._-][A-Z]?|[A-Z])[a-z]{2,11}){0,3})\Z")
+MAX_SHOWN = 32
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
@@ -77,17 +106,26 @@ class PathTemplate:
     segments: tuple[str, ...]
 
     @classmethod
-    def parse(cls, text: object) -> "PathTemplate":
+    def parse(cls, text: object, *, digits: bool = False) -> "PathTemplate":
+        """digits: the template is a quiet write's and may hold ``{n}`` once."""
+
         if not isinstance(text, str) or not text.startswith("/") or len(text) > 256:
             raise TemplateError("path template must be a string starting with /")
         if text == "/":
             return cls(text, ())
+        if text.count("{n}") > (1 if digits else 0):
+            raise TemplateError("{n} only once, and only in a quiet write's path")
         parts = text[1:].split("/")
-        for part in parts:
+        for index, part in enumerate(parts):
             if part in _SEGMENT_PATTERNS:
                 continue
-            if part in (".", "..") or not _LITERAL_SEGMENT.match(part):
+            if part == "" and index == len(parts) - 1 and index > 0:
+                continue  # one trailing slash
+            if part in (".", ".."):
                 raise TemplateError("path template segment is not a plain literal or placeholder")
+            if _LITERAL_SEGMENT.match(part) or _DIGITS_SEGMENT.match(part):
+                continue
+            raise TemplateError("path template segment is not a plain literal or placeholder")
         return cls(text, tuple(parts))
 
     def matches(self, path: str) -> bool:
@@ -99,21 +137,73 @@ class PathTemplate:
         if len(parts) != len(self.segments):
             return False
         for want, got in zip(self.segments, parts):
-            pattern = _SEGMENT_PATTERNS.get(want)
-            if pattern is None:
-                if want != got:
-                    return False
-            elif got in (".", "..") or not pattern.match(got):
+            if not _segment_matches(want, got):
                 return False
         return True
+
+
+def _segment_matches(want: str, got: str) -> bool:
+    pattern = _SEGMENT_PATTERNS.get(want)
+    if pattern is not None:
+        return got not in (".", "..") and bool(pattern.match(got))
+    digits = _DIGITS_SEGMENT.match(want)
+    if digits:
+        prefix, suffix = digits.groups()
+        middle = got[len(prefix):len(got) - len(suffix)] if len(got) > len(prefix) + len(suffix) else ""
+        return (got.startswith(prefix) and got.endswith(suffix) and middle.isdigit()
+                and middle.isascii() and len(middle) <= 12)
+    return want == got
+
+
+def parse_host_pattern(text: str, *, allow_digits: bool) -> str:
+    """A bare host name; with allow_digits, ``{n}`` may stand once inside the
+    first label ("o{n}.ingest.example.net"). Raises ValueError otherwise."""
+
+    labels = text.split(".")
+    if len(labels) < 2 or len(text) > 253:
+        raise ValueError("host pattern")
+    for index, label in enumerate(labels):
+        if "{n}" in label:
+            if not allow_digits or index != 0 or text.count("{n}") != 1:
+                raise ValueError("host pattern")
+            label = label.replace("{n}", "0")
+        if not _HOST_LABEL.match(label):
+            raise ValueError("host pattern")
+    return text
+
+
+def host_matches(pattern: str, host: str) -> bool:
+    if "{n}" not in pattern:
+        return pattern == host
+    want_first, _, want_rest = pattern.partition(".")
+    got_first, _, got_rest = host.partition(".")
+    return want_rest == got_rest and _segment_matches(want_first, got_first)
 
 
 @dataclass(frozen=True)
 class WriteRule:
     purpose: str
     method: str
-    host: str
+    host: str                       # exact, or a {n} pattern for quiet writes
     path: PathTemplate
+    operations: tuple[str, ...] = ()  # pinned operation keys; empty = path only
+
+    def matches(self, method: str, host: str, path: str, query: str) -> bool:
+        if self.method != method or not host_matches(self.host, host) or not self.path.matches(path):
+            return False
+        return not self.operations or _operation_pinned(self.operations, query)
+
+
+def _operation_pinned(operations: tuple[str, ...], query: str) -> bool:
+    """True when the query carries one pinned key, and that key appears once."""
+
+    pairs = parse_qsl(query, keep_blank_values=True)
+    for key in operations:
+        name, _, value = key.partition("=")
+        values = [v for k, v in pairs if k == name]
+        if values == [value]:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -126,6 +216,7 @@ class Decision:
     path_shape: str
     captcha: bool = False
     purpose: str = ""
+    query_shape: str = ""
 
 
 @dataclass
@@ -141,18 +232,48 @@ def body_markers(text: str) -> tuple[bytes, ...]:
     return tuple(sorted(f.encode("utf-8") for f in forms if f))
 
 
-def path_shape(path: str) -> str:
-    """The path with digit runs and opaque segments masked. Never the query."""
+def _holds_hidden(text: str, hidden: tuple[str, ...]) -> bool:
+    """True when the text may carry the login: an @ (raw or %40) or one of the
+    username's forms, in any case."""
+
+    lowered = text.lower()
+    return "@" in lowered or "%40" in lowered or any(h in lowered for h in hidden)
+
+
+def path_shape(path: str, hidden: Iterable[str] = ()) -> str:
+    """The path with digit runs, opaque segments and anything that may carry
+    the login masked. Never the query."""
 
     if not path.startswith("/"):
         return "/?"
+    hidden = tuple(hidden)
     shaped = []
     for part in path[1:].split("/")[:12]:
-        if len(part) > 24 or re.search(r"[0-9a-f]{12,}", part, re.I):
+        if len(part) > 24 or re.search(r"[0-9a-f]{12,}", part, re.I) or _holds_hidden(part, hidden):
             shaped.append("{x}")
         else:
             shaped.append(re.sub(r"\d+", "{n}", part))
     return "/" + "/".join(shaped)
+
+
+def _shown(text: str, hidden: tuple[str, ...]) -> bool:
+    return len(text) <= MAX_SHOWN and bool(_PLAIN_WORD.match(text)) and not _holds_hidden(text, hidden)
+
+
+def query_shape(query: str, hidden: Iterable[str] = ()) -> str:
+    """Query keys for a shape log. A name or value shows only when it is a
+    short plain word (an operation name) and holds nothing of the login; other
+    names show as {k} and other values as {v}."""
+
+    hidden = tuple(hidden)
+    shaped = []
+    for name, value in parse_qsl(query, keep_blank_values=True)[:20]:
+        name = name if _shown(name, hidden) else "{k}"
+        if value == "":
+            shaped.append(name)
+        else:
+            shaped.append(name + "=" + (value if _shown(value, hidden) else "{v}"))
+    return "&".join(shaped)
 
 
 def _path_is_plain(path: str) -> bool:
@@ -192,6 +313,7 @@ class ReadOnlyGuard:
         download_hosts: Iterable[str],
         download_paths: Iterable[PathTemplate],
         quiet_writes: Iterable[WriteRule] = (),
+        capture_login: bool = False,
     ) -> None:
         if portal_scheme not in ("https", "http"):
             raise ValueError("portal scheme must be https")
@@ -206,14 +328,22 @@ class ReadOnlyGuard:
         self._download_paths = tuple(download_paths)
         self._quiet_writes = tuple(quiet_writes)
         for rule in self._writes:
-            if has_forbidden_token(rule.path.text):
-                raise ValueError("an allowed write names a forbidden action")
+            if has_forbidden_token(rule.path.text, *rule.operations) or "{n}" in rule.host + rule.path.text:
+                raise ValueError("an allowed write names a forbidden action or a digit pattern")
+        if any("{n}" in t.text for t in self._download_paths):
+            raise ValueError("a download path cannot hold a digit pattern")
+        self._capture_login = capture_login
+        # Hosts a shape-capture login write may go to: the ones the config names.
+        self._capture_hosts = frozenset({portal_host, *read_hosts, *(r.host for r in self._writes)})
         for host in self._read_hosts | self._download_hosts:
             if host in CAPTCHA_HOSTS:
                 raise ValueError("a bot-check host cannot be allowed")
         self.refused: list[Decision] = []
         self.violations: list[Decision] = []
         self._open: dict[str, _WriteWindow] = {}
+        self._shapes: dict[tuple, int] = {}
+        # The username's forms (lower case), masked in every shape for the whole run.
+        self._hidden: tuple[str, ...] = ()
 
     # --- write steps -----------------------------------------------------
 
@@ -224,6 +354,13 @@ class ReadOnlyGuard:
         if uses < 1 or (purpose == "login" and not markers):
             raise ValueError("a write step needs uses, and the login step needs a body marker")
         self._open[purpose] = _WriteWindow(uses, tuple(markers))
+        self.hide(markers)
+
+    def hide(self, markers: Iterable[bytes]) -> None:
+        """Mask these forms of the login (see body_markers) in every later shape."""
+
+        forms = {m.decode("utf-8", "replace").lower() for m in markers}
+        self._hidden = tuple(sorted(set(self._hidden) | {f for f in forms if len(f) >= 3}))
 
     def close_write(self, purpose: str) -> None:
         self._open.pop(purpose, None)
@@ -240,7 +377,11 @@ class ReadOnlyGuard:
             query = parts.query
         except ValueError:
             return Decision(False, "navigation" if navigation else "read", "unparsable_url", method, "", "/?")
-        shape = path_shape(path)
+        decision = self._decide(method, scheme, host, path, query, navigation, body)
+        return replace(decision, query_shape=query_shape(query, self._hidden))
+
+    def _decide(self, method, scheme, host, path, query, navigation, body) -> Decision:
+        shape = path_shape(path, self._hidden)
         captcha = host in CAPTCHA_HOSTS
         is_write = method not in READ_METHODS
         category = "write" if is_write else ("navigation" if navigation else "read")
@@ -263,18 +404,22 @@ class ReadOnlyGuard:
         if has_forbidden_token(path, _query_text(query)):
             return Decision(False, "write", "forbidden_action", method, host, shape, captcha)
         for rule in self._writes:
-            if rule.method == method and rule.host == host and rule.path.matches(path):
-                window = self._open.get(rule.purpose)
-                if window is None or window.uses < 1:
-                    return Decision(False, "write", "write_step_closed", method, host, shape)
-                if window.markers and not any(m in body for m in window.markers):
-                    return Decision(False, "write", "write_body_mismatch", method, host, shape)
-                return Decision(True, "write", "allowed_" + rule.purpose, method, host, shape,
-                                purpose=rule.purpose)
+            if rule.matches(method, host, path, query):
+                return self._open_step(rule.purpose, "allowed_" + rule.purpose, method, host, shape, body)
         for rule in self._quiet_writes:
-            if rule.method == method and rule.host == host and rule.path.matches(path):
+            if rule.matches(method, host, path, query):
                 return Decision(False, "write", "quiet_refused", method, host, shape)
+        if self._capture_login and method in WRITE_CAPTURE_METHODS and host in self._capture_hosts:
+            return self._open_step("login", "allowed_login_capture", method, host, shape, body)
         return Decision(False, "write", "write_not_allowed", method, host, shape, captcha)
+
+    def _open_step(self, purpose, reason, method, host, shape, body: bytes) -> Decision:
+        window = self._open.get(purpose)
+        if window is None or window.uses < 1:
+            return Decision(False, "write", "write_step_closed", method, host, shape)
+        if window.markers and not any(m in body for m in window.markers):
+            return Decision(False, "write", "write_body_mismatch", method, host, shape)
+        return Decision(True, "write", reason, method, host, shape, purpose=purpose)
 
     def _decide_navigation(self, method, host, path, query, shape, captcha) -> Decision:
         if has_forbidden_token(path, _query_text(query)):
@@ -300,6 +445,7 @@ class ReadOnlyGuard:
         """Remember a refusal. A refused navigation or write ends the run, except
         writes the config lists as quiet (still refused, not alarming)."""
 
+        self._keep_shape(decision)
         if decision.allowed:
             window = self._open.get(decision.purpose) if decision.purpose else None
             if window is not None:
@@ -320,6 +466,21 @@ class ReadOnlyGuard:
                             decision.host, decision.path_shape, decision.captcha)
             self.refused.append(leak)
             self.violations.append(leak)
+            self._keep_shape(replace(leak, query_shape=decision.query_shape))
+
+    def _keep_shape(self, d: Decision) -> None:
+        key = (d.category, d.allowed, d.reason, d.method, d.host, d.path_shape, d.query_shape)
+        if key in self._shapes or len(self._shapes) < MAX_SHAPES:
+            self._shapes[key] = self._shapes.get(key, 0) + 1
+
+    def shape_log(self) -> list[dict[str, object]]:
+        """Every request the guard decided, as shapes only (see query_shape)."""
+
+        return [
+            {"category": k[0], "allowed": k[1], "reason": k[2], "method": k[3], "host": k[4],
+             "path": k[5], "query": k[6], "count": n}
+            for k, n in self._shapes.items()
+        ]
 
     @property
     def captcha_seen(self) -> bool:

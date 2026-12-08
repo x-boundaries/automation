@@ -168,7 +168,7 @@ class PortalWiringTests(unittest.TestCase):
 
     def test_response_for_a_passed_request_is_not_checked_again(self) -> None:
         self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
-        request = FakeRequest("POST", API + "/api/login", body=LOGIN_BODY)
+        request = FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY)
         self.route(request, FakeResponse(None, 200))
         self.assertIn(request, self.portal._passed)
         self.portal._on_response(FakeResponse(request))  # its step is used up by now
@@ -182,24 +182,24 @@ class PortalWiringTests(unittest.TestCase):
 
     def test_write_redirect_keeping_the_method_is_never_followed(self) -> None:
         self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
-        request = FakeRequest("POST", API + "/api/login", body=LOGIN_BODY)
+        request = FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY)
         route = self.route(request, FakeResponse(None, 307, "/api/login"))
         self.assertEqual(route.actions, ["fetch", "abort:blockedbyclient"])
         self.assertEqual(self.reasons(), ["write_redirect_refused"])
 
     def test_write_redirect_to_a_page_get_is_checked(self) -> None:
         self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
-        ok = self.route(FakeRequest("POST", API + "/api/login", body=LOGIN_BODY),
+        ok = self.route(FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY),
                         FakeResponse(None, 303, PORTAL + "/assets/done.json"))
         self.assertEqual(ok.actions, ["fetch", "fulfill"])
         self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
-        bad = self.route(FakeRequest("POST", API + "/api/login", body=LOGIN_BODY),
+        bad = self.route(FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY),
                          FakeResponse(None, 303, "https://elsewhere.example.net/next"))
         self.assertEqual(bad.actions, ["fetch", "abort:blockedbyclient"])
         self.assertEqual(self.reasons(), ["redirect_refused"])
 
     def test_refused_write_is_never_fetched(self) -> None:
-        route = self.route(FakeRequest("POST", API + "/api/login", body=LOGIN_BODY))
+        route = self.route(FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY))
         self.assertEqual(route.actions, ["abort:blockedbyclient"])
         self.assertEqual(self.reasons(), ["write_step_closed"])
 

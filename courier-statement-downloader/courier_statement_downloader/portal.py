@@ -11,9 +11,10 @@ decides every request the browser starts with the ReadOnlyGuard:
   own; a response for a target the guard refuses stops the run afterwards;
 * websockets are never connected; in-page route changes are checked too.
 
-It logs in once, reads the statement rows and clicks only the two download
-buttons of one row. Any refused page or write ends the run with
-LL_GUARD_BLOCKED; a bot check ends it with LL_CAPTCHA.
+It logs in once, reads the statement rows (switching the page's year picker
+where rows show the month name only) and clicks only the two download buttons
+of one row. Any refused page or write ends the run with LL_GUARD_BLOCKED; a
+bot check ends it with LL_CAPTCHA.
 """
 
 from __future__ import annotations
@@ -26,12 +27,15 @@ from urllib.parse import urljoin
 
 from .config import Config
 from .errors import CourierError
-from .files import parse_month_text
+from .files import parse_month_text, server_name_months
 from .guard import Decision, ReadOnlyGuard, body_markers
 
 POLL_MS = 100
 CAPTCHA_FRAME_HINTS = ("recaptcha", "hcaptcha", "turnstile", "captcha", "arkoselabs")
 METHOD_KEEPING_REDIRECTS = (307, 308)
+LIST_MONTHS = 12          # with a year picker, read the year before while fewer are listed
+YEAR_SETTLE_MS = 2000     # wait at most this long for rows to change after a year switch
+_YEAR = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 
 
 @dataclass(frozen=True)
@@ -50,12 +54,13 @@ class PlaywrightPortal:
         self._config = config
         self._guard = guard
         self._credentials = credentials
+        # The username never shows in a request shape, even before the login step.
+        guard.hide(body_markers(credentials.username))
         self._headed = headed
         self._playwright = None
         self._browser = None
         self._context = None
         self._page = None
-        self._rows: dict[str, Any] = {}
         self._logged_in = False
         self._passed: set[Any] = set()
         # Called just before the submit click; StatementRun uses it to write the
@@ -320,10 +325,40 @@ class PlaywrightPortal:
             raise CourierError("LL_LOGIN_FAILED")
         raise CourierError("LL_LAYOUT_DRIFT", "after login")
 
+    def wait_for_landing(self) -> None:
+        """Shape capture ends here: let the page after the login finish loading
+        and its requests settle (at most one step's time each), so the shapes
+        hold the landing page's own requests too."""
+
+        for state in ("load", "networkidle"):
+            try:
+                self._page.wait_for_load_state(state, timeout=self._config.step_ms)
+            except Exception:
+                pass  # a slow or busy landing page still ends the capture; the guard has the shapes
+        self._check_guard()
+
+    @property
+    def _has_picker(self) -> bool:
+        return "year_picker" in self._config.selectors
+
     def list_statements(self) -> list[str]:
-        """Months listed on the statement page, newest first as the page shows them."""
+        """Months listed on the statement page, newest first as the page shows them.
+        With a year picker: the picker's year and, while fewer than 12 months are
+        listed, the year before."""
 
         self._goto(self._config.statements_path)
+        if not self._has_picker:
+            months = [m for m, _ in self._read_rows(None)]
+            self._check_guard()
+            return months
+        year = self._picker_year()
+        months = [m for m, _ in self._read_rows(year)]
+        if len(months) < LIST_MONTHS and self._select_year(year - 1, missing_ok=True):
+            months += [m for m, _ in self._read_rows(year - 1)]
+        self._check_guard()
+        return months
+
+    def _read_rows(self, year: int | None) -> list[tuple[str, Any]]:
         rows_selector = self._config.selectors["statement_row"]
 
         def rows_ready() -> int | None:
@@ -338,8 +373,7 @@ class PlaywrightPortal:
         if not count:
             raise CourierError("LL_LAYOUT_DRIFT", "no statement rows")
         rows = self._page.locator(rows_selector)
-        self._rows = {}
-        months: list[str] = []
+        found: list[tuple[str, Any]] = []
         for index in range(min(count, 60)):
             row = rows.nth(index)
             try:
@@ -348,16 +382,83 @@ class PlaywrightPortal:
                 raise
             except Exception as exc:
                 raise CourierError("LL_LAYOUT_DRIFT", "row month") from exc
-            month = parse_month_text(text)
-            if month is None or month in self._rows:
+            month = parse_month_text(text, year)
+            if month is None or month in dict(found) or (year is not None and not month.startswith(str(year))):
                 raise CourierError("LL_LAYOUT_DRIFT", "row month")
-            self._rows[month] = row
-            months.append(month)
+            found.append((month, row))
         self._check_guard()
-        return months
+        return found
 
-    def download(self, month: str, kind: str) -> bytes:
-        row = self._rows.get(month)
+    def _picker_year(self) -> int:
+        picker = self._single(self._page, "year_picker")
+        try:
+            if "year_option" in self._config.selectors:
+                text = picker.inner_text() or picker.input_value()
+            else:  # a <select>: its chosen option
+                text = picker.locator("option:checked").inner_text()
+        except Exception as exc:
+            raise CourierError("LL_LAYOUT_DRIFT", "year picker") from exc
+        years = set(_YEAR.findall(text or ""))
+        if len(years) != 1:
+            raise CourierError("LL_LAYOUT_DRIFT", "year picker")
+        return int(years.pop())
+
+    def _select_year(self, year: int, *, missing_ok: bool = False) -> bool:
+        """Switch the year picker (a page control; any request it sends is still
+        decided by the guard). False when the year is not offered and missing_ok."""
+
+        picker = self._single(self._page, "year_picker")
+        before = self._row_texts()
+        try:
+            option_selector = self._config.selectors.get("year_option")
+            if option_selector is None:
+                labels = [t.strip() for t in picker.locator("option").all_inner_texts()]
+                if str(year) not in labels:
+                    return self._year_missing(missing_ok)
+                picker.select_option(label=str(year))
+            else:
+                picker.click()
+                option = self._page.locator(option_selector.replace("{year}", str(year)))
+                if self._wait_for(lambda: option.count() or None, self._config.step_ms) is None:
+                    self._page.keyboard.press("Escape")
+                    return self._year_missing(missing_ok)
+                if option.count() != 1:
+                    raise CourierError("LL_LAYOUT_DRIFT", "year option")
+                option.click()
+        except CourierError:
+            raise
+        except Exception as exc:
+            self._check_guard()
+            raise CourierError("LL_LAYOUT_DRIFT", "year picker") from exc
+        if self._wait_for(lambda: True if self._picker_year() == year else None, self._config.step_ms) is None:
+            raise CourierError("LL_LAYOUT_DRIFT", "year picker")
+        # Give the rows a moment to change; a stale row is still caught when a
+        # download's server-named file shows another month.
+        self._wait_for(lambda: True if self._row_texts() != before else None, min(YEAR_SETTLE_MS, self._config.step_ms))
+        self._check_guard()
+        return True
+
+    def _year_missing(self, missing_ok: bool) -> bool:
+        if missing_ok:
+            return False
+        raise CourierError("LL_LAYOUT_DRIFT", "year not offered")
+
+    def _row_texts(self) -> list[str]:
+        try:
+            return self._page.locator(self._config.selectors["statement_row"]).all_inner_texts()
+        except Exception:
+            return []
+
+    def download(self, month: str, kind: str) -> tuple[bytes, bool]:
+        """The file's bytes, and whether the server's file name carried dates
+        that were checked against the month."""
+
+        year = None
+        if self._has_picker:
+            year = int(month[:4])
+            if self._picker_year() != year:
+                self._select_year(year)
+        row = dict(self._read_rows(year)).get(month)
         if row is None:
             raise CourierError("LL_LAYOUT_DRIFT", "row missing")
         key = {"summary": "summary_download", "breakdown": "breakdown_download"}[kind]
@@ -372,8 +473,19 @@ class PlaywrightPortal:
             if failure:
                 self._check_guard()
                 raise CourierError("LL_FILE_INVALID", "download failed")
-            with open(download.path(), "rb") as handle:
-                data = handle.read()
+            try:
+                with open(download.path(), "rb") as handle:
+                    data = handle.read()
+                # The server's own file name (never printed) may carry the
+                # statement's dates: both must be in the month asked for.
+                named = server_name_months(download.suggested_filename)
+            finally:
+                try:
+                    download.delete()
+                except Exception:
+                    pass
+            if named is not None and named != (month, month):
+                raise CourierError("LL_FILE_INVALID", "statement month mismatch")
         except CourierError:
             raise
         except Exception as exc:
@@ -382,4 +494,4 @@ class PlaywrightPortal:
         finally:
             self._guard.close_write("statement_export")
         self._check_guard()
-        return data
+        return data, named is not None
