@@ -58,7 +58,7 @@
         -20
       ],
       "parameters": {
-        "content": "# Look up and decide\n\n- One read per row, 1 every 500 ms: `customerByIdentifier` (exact email), the customer search on the quoted email and `codeDiscountNodeByCode` (the row's code name, plus the other code names of the same invoice). Reads are retried.\n- Decide: a new account (none has the email), NEEDS_SHOPIFY_ACCOUNT, CHECK_EMAIL, CONFLICT, EXPIRED_NO_ACCOUNT, ERROR, ADOPTED (no write needed), or a create / adopt write.\n- Brakes, first rows in sheet order go: at most 30 travellers a day (never fewer than the rows made today; a retry of a code counted today is free), `ACCOUNT_CREATE_CAP` new accounts and 30 code writes a run; the rest HELD for later runs.",
+        "content": "# Look up and decide\n\n- One read per row, 1 every 500 ms: `customerByIdentifier` (exact email), the customer search on the quoted email and `codeDiscountNodeByCode` (the row's code name, plus the other code names of the same invoice). Reads are retried.\n- Decide: a new account (none has the email), NEEDS_SHOPIFY_ACCOUNT, CHECK_EMAIL, CONFLICT, EXPIRED_NO_ACCOUNT, ERROR, ADOPTED (no write needed), or a create / adopt write.\n- Brakes, first rows in sheet order go: at most 30 travellers a day (never fewer than the rows made today; a retry of a code counted today is free), `ACCOUNT_CREATE_CAP` new accounts and 30 code writes a run; the rest HELD for later runs, no email (`queue_stuck` only when still HELD after the next day).",
         "height": 240,
         "width": 720
       }

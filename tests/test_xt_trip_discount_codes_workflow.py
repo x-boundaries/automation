@@ -548,7 +548,8 @@ class XtShapeTests(XtBase):
         # G2 R1 and R2 (8 Dec 2026), and the owner's ruling that the queue drains by itself: the floor and the overlap
         # window are named; the no-running-execution check, not a run length, protects the X9 writes.
         for text in ("they are done automatically at later runs, up to 30 a day, in the order they appear in the sheet",
-                     "the queue drains by itself", "**Durable floor",
+                     "**No email for a queue that drains", "| `queue_stuck` |", "| `day_record_unreadable` |",
+                     "**Held since (`xtHeld`", "**Durable floor",
                      "**What the floor cannot cover:**", "takes more than 15 minutes", "An alert may then be emailed twice",
                      "that check is what protects the X9 writes", "node:Every 15 Min 09:00-21:45 SGT"):
             self.assertIn(text, runbook)
@@ -556,6 +557,8 @@ class XtShapeTests(XtBase):
                      "The brake holds all of them", "until some are unticked", "none is made, they show `HELD`"):
             self.assertNotIn(text, runbook)
         self.assertIn("never below the rows the sheet shows made today", stickies)
+        self.assertIn("`queue_stuck`", stickies)
+        self.assertNotIn("You get one email that day", runbook)  # held rows send no email (Controller, 8 Dec 2026)
         for text in ("every 15 minutes", "`xtDay`", "at most once a Singapore day", "Unexpected Alert Once A Day"):
             self.assertIn(text, stickies)
         self.assertNotIn("daily 10:00", stickies)
