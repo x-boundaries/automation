@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XB dashboard top harness (fake data)</title>
+<!-- Test page for tests/test_xb_dash_top.py. scripts/dashboard_embed.py fills the two EMBED lines
+     with the repository files; the test then loads this page in iframes of fixed widths, and
+     window.name picks the scenario. Every figure, name and label here is made up. -->
+<style>
+:root {
+  --bg: #fafaf7; --surface: #ffffff; --sunk: #f2f0ea; --ink: #1d1d1b; --muted: #5f5b55; --line: #e3dfd6; --line-strong: #8c867d;
+  --accent: #0f1e3d; --accent-soft: #f6f4ee; --crit: #b3261e; --warn: #8a5300; --focus: #0f1e3d;
+  --action: #393939; --on-action: #ffffff; --navy: #0f1e3d; --on-navy: #ffffff; --on-navy-muted: #c9d2e3;
+  --font-display: "Abel", "Arial Narrow", Arial, sans-serif; --font-body: "Open Sans", "Segoe UI", Arial, sans-serif;
+  --font-code: ui-monospace, Consolas, monospace; --radius: 10px; --radius-control: 0;
+}
+:root[data-theme="dark"] {
+  --bg: #141312; --surface: #1e1c1b; --sunk: #262422; --ink: #e8e8e1; --muted: #a8a29a; --line: #34312e; --line-strong: #6e6862;
+  --accent: #9fb4dd; --accent-soft: #0f1e3d; --crit: #f28b82; --warn: #e6b35c; --focus: #9fb4dd; --action: #e8e8e1; --on-action: #141312;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.55; padding: 20px 16px 48px; }
+.wrap { max-width: 1200px; margin: 0 auto; display: grid; gap: 20px; min-width: 0; }
+</style>
+<!-- EMBED dashboards/shared/xb_dash_top.css -->
+</head>
+<body>
+<div id="splash"></div>
+<div class="wrap" id="app">
+  <div id="top"></div>
+  <section id="figures"></section>
+</div>
+<!-- EMBED dashboards/shared/xb_dash_top.js -->
+<script>
+(function () {
+  "use strict";
+  var T = window.XBDashTop;
+  var scenario = window.name || "top";
+  var out = { scenario: scenario, steps: [] };
+  function done() { window.__xbt_result = out; window.__xbt_done = true; }
+  function rect(el) {
+    if (!el) return null;
+    var r = el.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+  }
+  function visible(el) { return !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden"; }
+  function name(el) {
+    var lab = el.labels && el.labels[0];
+    if (lab) return (lab.querySelector(".xbt-label") || lab).textContent.trim();
+    return (el.getAttribute("aria-label") || el.textContent || el.id || el.tagName).trim().slice(0, 60);
+  }
+  function contentBox(el) {
+    var r = rect(el), cs = getComputedStyle(el);
+    return { left: r.left + parseFloat(cs.paddingLeft) + parseFloat(cs.borderLeftWidth),
+             right: r.right - parseFloat(cs.paddingRight) - parseFloat(cs.borderRightWidth), top: r.top, bottom: r.bottom };
+  }
+  function kids(el) {
+    return Array.prototype.filter.call(el.children, visible).map(function (c) {
+      return { name: name(c), tag: c.tagName, primary: c.classList.contains("xbt-primary"), rect: rect(c), align: getComputedStyle(c).textAlign };
+    });
+  }
+  function tabbables() {
+    var sel = "a[href], button, select, textarea, input, [tabindex]";
+    return Array.prototype.filter.call(document.querySelectorAll(sel), function (el) {
+      return visible(el) && !el.disabled && el.tabIndex >= 0 && !el.closest("[inert]");
+    }).map(function (el) { return { name: name(el), tag: el.tagName, tabIndex: el.tabIndex, rect: rect(el) }; });
+  }
+  function layoutBreakers(root) {
+    var bad = [];
+    Array.prototype.forEach.call(root.querySelectorAll("*"), function (el) {
+      var cs = getComputedStyle(el);
+      if (/reverse/.test(cs.flexDirection) || /reverse/.test(cs.flexWrap) || (cs.order && cs.order !== "0")) bad.push(name(el));
+      if (el.hasAttribute("tabindex") && el.tabIndex > 0) bad.push("tabindex>0: " + name(el));
+    });
+    return bad;
+  }
+  function targets(root) {
+    return Array.prototype.filter.call(root.querySelectorAll("button, select, textarea"), visible).map(function (el) {
+      return { name: name(el), height: rect(el).height };
+    });
+  }
+  function q(s) { return document.querySelector(s); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function mountFull(theme) {
+    if (theme) document.documentElement.setAttribute("data-theme", theme);
+    var sent = [];
+    var top = T.mountTop(document.getElementById("top"), {
+      idPrefix: "h",
+      band: { eyebrow: "X-Boundaries · Example hub · fake data", title: "Example Performance Hub", meta: "Data as of 1 Jan 2030, 09:00" },
+      controls: {
+        filters: [
+          { id: "group", label: "Group", kind: "segment", value: "a", options: [{ value: "a", label: "Group A" }, { value: "b", label: "Group B" }] },
+          { id: "channel", label: "Channel", value: "c1", options: [{ value: "c1", label: "Example channel one" }, { value: "c2", label: "Example channel two" }] },
+          { id: "month", label: "Month", value: "2030-01", options: [{ value: "2030-01", label: "Jan 2030" }, { value: "2029-12", label: "Dec 2029" }] }
+        ],
+        // Reload is listed first on purpose: the component must still put the primary action last.
+        actions: [{ id: "reload", label: "Reload", primary: true }, { id: "export", label: "Export" }]
+      },
+      ask: {
+        subline: "Reads every page of this example. Runs only when you press Send.",
+        starters: ["Which example item sold best?", "Compare <brand> by size", "What changed since last month?", "A fourth starter is dropped"],
+        onSend: function (t) { sent.push(t); }
+      }
+    });
+    top.ask.setState({ ready: true });
+    return { top: top, sent: sent };
+  }
+
+  function measureTop() {
+    var band = q(".xbt-band"), controls = q(".xbt-controls"), ask = q(".xbt-ask"), bar = q(".xbt-bar"), starters = q(".xbt-starters");
+    return {
+      viewport: { clientWidth: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth },
+      band: { rect: rect(band), box: contentBox(band), bg: getComputedStyle(band).backgroundColor,
+              eyebrow: rect(q(".xbt-eyebrow")), title: rect(q(".xbt-title")), titleText: q(".xbt-title").textContent, meta: rect(q(".xbt-band-meta")) },
+      controls: { box: contentBox(controls), kids: kids(controls) },
+      ask: { box: contentBox(ask), bg: getComputedStyle(ask).backgroundColor, h2: rect(q(".xbt-ask-head h2")), subline: rect(q(".xbt-ask-head p")),
+             inputLabel: rect(q(".xbt-in label")), textarea: rect(q(".xbt-in textarea")) },
+      starters: { box: contentBox(starters), kids: kids(starters) },
+      bar: { box: contentBox(bar), status: rect(q(".xbt-status")), statusText: q(".xbt-status").textContent, kids: kids(q(".xbt-bar-controls")),
+             fieldLabels: Array.prototype.map.call(document.querySelectorAll(".xbt-bar-controls .xbt-pick"), function (f) {
+               return { label: rect(f.querySelector(".xbt-label")), select: rect(f.querySelector("select")) };
+             }) },
+      tabbables: tabbables(),
+      breakers: layoutBreakers(document.getElementById("top")),
+      targets: targets(document.getElementById("top"))
+    };
+  }
+
+  function askSnap(label) {
+    var s = function (n) { return q('[data-xbt="' + n + '"]'); };
+    return {
+      label: label,
+      offShown: visible(s("off")), bodyShown: visible(s("body")),
+      sendShown: visible(s("send")), sendDisabled: s("send").disabled, stopShown: visible(s("stop")),
+      modelDisabled: s("model").disabled, newDisabled: s("new").disabled,
+      reason: visible(s("reason")) ? s("reason").textContent : "", reasonError: s("reason").classList.contains("xbt-error"),
+      status: s("status").textContent, startersShown: visible(s("starters")), starterCount: s("starters").children.length,
+      logShown: visible(s("log")), messages: s("log").children.length, input: s("input").value
+    };
+  }
+
+  function key(el, k, shift) {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: k, shiftKey: !!shift, bubbles: true, cancelable: true }));
+  }
+
+  function fakeFiles(spec, log) {
+    // spec: [{key, label, ms, fail}]; log counts starts and the most loads running at once.
+    log.active = 0; log.maxActive = 0; log.started = [];
+    return spec.map(function (f) {
+      return { key: f.key, label: f.label, load: function () {
+        log.started.push(f.key); log.active++; log.maxActive = Math.max(log.maxActive, log.active);
+        return new Promise(function (res, rej) {
+          setTimeout(function () {
+            log.active--;
+            if (typeof f.fail === "function" ? f.fail() : f.fail) { var e = new Error("fake failure"); e.code = f.code || "fake"; rej(e); }
+            else res({ file: f.key, rows: 3 });
+          }, f.ms);
+        });
+      } };
+    });
+  }
+
+  var EIGHT = [
+    { key: "feed", label: "Sales and margin figures", ms: 40 }, { key: "days", label: "Sales by item and day", ms: 25 },
+    { key: "items", label: "Item list", ms: 60 }, { key: "hist", label: "Stock history", ms: 15 },
+    { key: "po", label: "Purchase orders", ms: 35 }, { key: "old", label: "Sales before go-live", ms: 20 },
+    { key: "arap", label: "AR and AP", ms: 10 }, { key: "budget", label: "Budget and targets", ms: 30 }
+  ];
+
+  function splashSnap(label) {
+    var card = q(".xbt-splash-card"), app = document.getElementById("app"), retry = q('[data-xbt="retry"]');
+    return {
+      label: label,
+      splashShown: visible(document.getElementById("splash")) && visible(card),
+      failed: card ? card.classList.contains("xbt-failed") : false,
+      heading: card ? q(".xbt-splash-head").textContent : "",
+      count: card ? q(".xbt-count").textContent : "",
+      progress: card ? [q("progress").value, q("progress").max] : null,
+      rows: card ? Array.prototype.map.call(document.querySelectorAll(".xbt-file"), function (li) {
+        return [li.getAttribute("data-key"), li.querySelector(".xbt-file-state").textContent];
+      }) : [],
+      slow: visible(q(".xbt-slow")) ? q(".xbt-slow").textContent : "",
+      cause: visible(q(".xbt-cause")) ? q(".xbt-cause").textContent : "",
+      ref: visible(q(".xbt-ref")) ? q(".xbt-ref").textContent : "",
+      retryShown: visible(retry), retry: visible(retry) ? rect(retry) : null, retryHeight: visible(retry) ? rect(retry).height : 0,
+      cardBox: card ? contentBox(card) : null,
+      appHidden: app.hidden, appInert: app.hasAttribute("inert") && app.inert === true,
+      figures: document.getElementById("figures").textContent,
+      reloadBar: !!q(".xbt-reloading"),
+      viewport: { clientWidth: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth },
+      focused: document.activeElement ? name(document.activeElement) : ""
+    };
+  }
+
+  function splash(files, extra) {
+    var ready = [];
+    var ctl = T.mountSplash(document.getElementById("splash"), Object.assign({
+      eyebrow: "X-Boundaries · Example hub", files: files, app: document.getElementById("app"),
+      makeRef: function () { return "XB-TEST-" + (ready.length + out.steps.length); },
+      onReady: function (results, timings, how) {
+        ready.push({ keys: Object.keys(results).sort(), timed: Object.keys(timings).length, reload: how.reload });
+        document.getElementById("figures").textContent = "figures for " + Object.keys(results).length + " files";
+      }
+    }, extra || {}));
+    return { ctl: ctl, ready: ready };
+  }
+
+  var scenarios = {
+    top: function () { mountFull(); out.top = measureTop(); },
+    "top-dark": function () { mountFull("dark"); out.top = measureTop(); },
+    "ask-states": function () {
+      var calls = { stop: 0, newChat: 0, picks: [] }, sent = [];
+      try { localStorage.removeItem("xb.dash.ask.pick"); } catch (e) { /* no store */ }
+      var ask = T.mountAsk(document.getElementById("top"), {
+        idPrefix: "s", starters: ["Compare <brand> by size", "Second starter"],
+        onSend: function (t) { sent.push(t); return t.indexOf("keep") >= 0 ? false : undefined; },
+        onStop: function () { calls.stop++; }, onNewChat: function () { calls.newChat++; }, onPick: function (p) { calls.picks.push(p); }
+      });
+      var input = q('[data-xbt="input"]');
+      out.steps.push(askSnap("waiting"));
+      input.value = "early question"; q('[data-xbt="send"]').click();
+      out.steps.push(askSnap("send while waiting"));
+      ask.setState({ ready: true });
+      out.steps.push(askSnap("ready"));
+      q('[data-xbt="starters"] button').click();
+      out.starter = { value: input.value, selStart: input.selectionStart, selEnd: input.selectionEnd, focused: document.activeElement === input };
+      input.value = "line one"; key(input, "Enter", true);
+      out.steps.push(askSnap("shift enter"));
+      input.value = "  first question  "; key(input, "Enter");
+      out.steps.push(askSnap("enter sent"));
+      input.value = "please keep this"; q('[data-xbt="send"]').click();
+      out.steps.push(askSnap("send returned false"));
+      input.value = "";
+      ask.addMessage({ role: "user", text: "first question <b>not bold</b>" });
+      var reply = ask.addMessage({ role: "assistant", text: "Thinking…" });
+      ask.setState({ busy: true });
+      out.steps.push(askSnap("busy"));
+      q('[data-xbt="stop"]').click();
+      reply.setText("Answer **one**");
+      reply.setMeta("Answered by Opus 5.5", false);
+      ask.setState({ busy: false });
+      out.userHtml = q(".xbt-user .xbt-body").innerHTML;
+      out.steps.push(askSnap("answered"));
+      ask.showError("The question was too long for the model.", "XB-ABC12-3D4");
+      out.steps.push(askSnap("error"));
+      ask.setState({ stale: true });
+      out.steps.push(askSnap("stale"));
+      ask.setState({ stale: false });
+      var model = q('[data-xbt="model"]');
+      model.value = "haiku"; model.dispatchEvent(new Event("change", { bubbles: true }));
+      var stored = null;
+      try { stored = localStorage.getItem("xb.dash.ask.pick"); } catch (e) { stored = "blocked"; }
+      out.steps.push(askSnap("haiku picked"));
+      q('[data-xbt="new"]').click();
+      out.steps.push(askSnap("new chat"));
+      ask.setState({ available: false });
+      out.steps.push(askSnap("not available"));
+      out.calls = calls; out.sent = sent; out.stored = stored;
+      // A second mount reads the stored choice back.
+      var again = T.mountAsk(document.createElement("div"), { idPrefix: "s2" });
+      out.reloadedPick = again.getPick();
+    },
+    "splash-ok": async function () {
+      var log = {}, s = splash(fakeFiles(EIGHT, log));
+      var p = s.ctl.start();
+      await sleep(5);
+      out.steps.push(splashSnap("loading"));
+      var res = await p;
+      out.steps.push(splashSnap("done"));
+      out.ok = res.ok; out.maxActive = log.maxActive; out.started = log.started.length; out.ready = s.ready;
+    },
+    "splash-slow": async function () {
+      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 600 : 10 }); });
+      var log = {}, s = splash(fakeFiles(spec, log), { slowAfterMs: 100 });
+      var p = s.ctl.start();
+      await sleep(50);
+      out.steps.push(splashSnap("before slow line"));
+      await sleep(250);
+      out.steps.push(splashSnap("slow"));
+      await p;
+      out.steps.push(splashSnap("done"));
+      out.ready = s.ready;
+    },
+    "splash-fail": async function () {
+      var broken = true;
+      var spec = EIGHT.map(function (f) {
+        return Object.assign({}, f, f.key === "hist" ? { ms: 15, fail: function () { return broken; }, code: "not_found" } : { ms: f.ms * 4 });
+      });
+      var log = {}, s = splash(fakeFiles(spec, log), {
+        describeError: function (err, file) {
+          return { text: err.code === "not_found" ? "The file " + file.label + " is missing from the Drive folder." : "Unknown." };
+        }
+      });
+      var res = await s.ctl.start();
+      out.failedKey = res.failed && res.failed.key; out.ref = res.ref;
+      // Read focus at once: the other test frames move the page's focus later.
+      out.focusedAtFailure = document.activeElement ? name(document.activeElement) : "";
+      out.startedAtFailure = log.started.slice();
+      await sleep(400);
+      out.steps.push(splashSnap("failed"));
+      out.startedAfterWait = log.started.slice();
+      out.readyAfterFail = s.ready.length;
+      broken = false;
+      q('[data-xbt="retry"]').click();
+      await sleep(5);
+      out.steps.push(splashSnap("retrying"));
+      await sleep(600);
+      out.steps.push(splashSnap("after retry"));
+      out.ready = s.ready;
+    },
+    "splash-reload": async function () {
+      var broken = false;
+      var spec = EIGHT.map(function (f) { return Object.assign({}, f, f.key === "po" ? { fail: function () { return broken; } } : {}); });
+      var reloadFails = [];
+      var log = {}, s = splash(fakeFiles(spec, log), { onReloadFail: function (f) { reloadFails.push(f.key); } });
+      await s.ctl.start();
+      out.steps.push(splashSnap("unlocked"));
+      var p = s.ctl.reload();
+      await sleep(5);
+      out.steps.push(splashSnap("reloading"));
+      await p;
+      out.steps.push(splashSnap("reloaded"));
+      broken = true;
+      await s.ctl.reload();
+      out.steps.push(splashSnap("reload failed"));
+      out.reloadFails = reloadFails; out.ready = s.ready;
+      s.ctl.lock({ key: "po", label: "Purchase orders", error: { code: "denied" } });
+      out.steps.push(splashSnap("locked"));
+    }
+  };
+
+  Promise.resolve().then(function () { return scenarios[scenario](); }).then(done, function (e) {
+    out.error = String(e && e.stack || e); done();
+  });
+})();
+</script>
+</body>
+</html>

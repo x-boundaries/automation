@@ -1,2 +1,6 @@
 # The tracked pre-commit hook is a POSIX shell script; CRLF would break it on Windows checkouts.
 /.githooks/** text eol=lf
+
+# Shared dashboard parts are copied byte for byte into the private page sources with their sha256
+# (scripts/dashboard_embed.py), so every checkout, Windows included, must hold the same LF bytes.
+/dashboards/** text eol=lf
