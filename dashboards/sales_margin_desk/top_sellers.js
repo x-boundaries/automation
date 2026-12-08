@@ -409,7 +409,8 @@
     var t = TAB_DATA[tab] ? tab : "top";
     return "RULES\n" +
       "You answer questions about X-Boundaries sales, cost and margin, from the AutoCount finance files loaded on the Sales Margin Desk page. X-Boundaries is a Singapore outdoor equipment retailer. The viewer opened these figures from the restricted finance folder, so cost, margin and profit questions may be answered.\n" +
-      "The viewer is on the " + TAB_LABELS[t] + " tab. The DATA SNAPSHOT is that tab's view on screen and nothing else.\n" +
+      "The viewer is on the " + TAB_LABELS[t] + " tab. The DATA SNAPSHOT is that tab's view on screen" +
+      (t === "top" ? ", plus month totals per channel over the whole file (months_by_channel).\n" : " and nothing else.\n") +
       "WHAT THE DATA IS\n" +
       (t === "top" ? TOP_DATA : FEED_DATA + TAB_DATA[t]) +
       "STRICT RULES\n" +

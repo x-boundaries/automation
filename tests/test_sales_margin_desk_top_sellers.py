@@ -601,7 +601,8 @@ class TopSellersFakeDataTest(unittest.TestCase):
         by_tab = dict(zip(tabs, out))
         # Top sellers (and no tab or an unknown one) keeps the per-item definitions; the other tabs get the feed's.
         for tab in (None, "top", "no-such-tab"):
-            self.assertIn("The viewer is on the Top sellers tab.", by_tab[tab])
+            self.assertIn("The viewer is on the Top sellers tab. The DATA SNAPSHOT is that tab's view on screen, plus month "
+                          "totals per channel over the whole file (months_by_channel).\n", by_tab[tab])
             self.assertIn("before platform fees", by_tab[tab])
             self.assertIn("Weeks of cover", by_tab[tab])
         self.assertEqual(by_tab[None], by_tab["top"])
