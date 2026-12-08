@@ -839,7 +839,7 @@ class JudgeTests(unittest.TestCase):
         self.assertIs(through_sender(plan)[0]["valid"], True)
 
     def test_xt_code_error_alerts_are_counted_as_a_warn(self):
-        # #355: each XT trip discount codes run with a problem sends exactly one XT-CODES ERROR alert; the rows of
+        # #355: XT trip discount codes emails each problem key at most once a day (one XT-CODES ERROR alert); the rows of
         # the 24 h before the check are counted under the n8n workflows job, as a WARN, never named.
         def row(at, system="XT-CODES", severity="ERROR", outcome="sent"):
             return {"system": system, "key": "lookup_failed", "severity": severity, "outcome": outcome,
