@@ -8,6 +8,7 @@ CI sets COURIER_REQUIRE_BROWSER=1 so a missing browser fails instead of skipping
 from __future__ import annotations
 
 import contextlib
+import copy
 from datetime import date
 import json
 import os
@@ -138,6 +139,7 @@ class PortalSyntheticTests(unittest.TestCase):
             config = parse_config(portal_config(portal, self.root))
             result = run_command(config, "download", today=TODAY, environ=environ)
             self.assertEqual(result["code"], "LL_LOGIN_FAILED")
+            self.assertNotIn("drift", result)  # only a layout drift prints the drift block
             again = run_command(config, "download", today=TODAY,
                                 environ={USERNAME_VARIABLE: "x@example.com", PASSWORD_VARIABLE: "y"})
             self.assertEqual(again["code"], "LL_LOGIN_FAILED")
@@ -152,6 +154,7 @@ class PortalSyntheticTests(unittest.TestCase):
         portal, result = self.run_case(Scenario(captcha=True))
         self.assertEqual(result["code"], "LL_CAPTCHA")
         self.assertEqual(portal.count("POST", "/api/session"), 0)
+        self.assertNotIn("drift", result)
 
     # --- statement page outcomes ------------------------------------------
 
@@ -165,6 +168,79 @@ class PortalSyntheticTests(unittest.TestCase):
         _, result = self.run_case(Scenario(drift=True), timeouts={"step_ms": 1500, "download_ms": 1500})
         self.assertEqual(result["code"], "LL_LAYOUT_DRIFT")
         self.assertEqual(self.staged(), {})
+        self.assertEqual(result["drift"]["key"], "no statement rows")
+        self.assertEqual(result["drift"]["selectors"]["statement_row"], {"matched": 0, "visible": 0})
+
+    # --- drift diagnostics: key and counts only ------------------------------
+
+    def assert_counts_only(self, result) -> None:
+        text = json.dumps(result)
+        for selector_text in ("#username", "#password", "#use-password", "#otp-input", "Loading", "Log in"):
+            self.assertNotIn(selector_text, text)
+        for counts in result["drift"]["selectors"].values():
+            self.assertEqual(sorted(counts), ["matched", "visible"])
+            self.assertTrue(all(isinstance(n, int) for n in counts.values()), counts)
+
+    def test_login_form_that_never_shows_prints_the_drift_key_and_counts(self) -> None:
+        portal, result = self.run_case(Scenario(login_never_shows=True), command="list",
+                                       timeouts={"step_ms": 1500, "download_ms": 1500})
+        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
+        self.assertEqual(result["drift"]["key"], "login form")
+        none = {"matched": 0, "visible": 0}
+        self.assertEqual(result["drift"]["selectors"], {
+            "username": {"matched": 1, "visible": 0}, "password": none, "password_mode": none,
+            "submit": none, "otp_marker": none, "login_error": none, "logged_in": none,
+        })
+        self.assert_counts_only(result)
+        self.assertEqual(portal.count("POST", "/api/session"), 0)
+
+    def test_two_username_fields_print_the_selector_key(self) -> None:
+        portal, result = self.run_case(Scenario(two_username_fields=True), command="list",
+                                       timeouts={"step_ms": 1500, "download_ms": 1500})
+        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
+        self.assertEqual(result["drift"]["key"], "username")
+        self.assertEqual(result["drift"]["selectors"]["username"], {"matched": 2, "visible": 2})
+        self.assertEqual(result["drift"]["selectors"]["password"], {"matched": 1, "visible": 1})
+        self.assert_counts_only(result)
+        self.assertEqual(portal.count("POST", "/api/session"), 0)
+
+    def test_download_button_drift_prints_the_statement_counts(self) -> None:
+        portal, result = self.run_case(Scenario(), selectors={"summary_download": "button.dl-missing"})
+        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
+        self.assertEqual(result["drift"]["key"], "summary_download")
+        selectors = result["drift"]["selectors"]
+        self.assertEqual(selectors["summary_download"], {"matched": 0, "visible": 0})
+        self.assertEqual(selectors["statement_row"], {"matched": 3, "visible": 3})
+        self.assertNotIn("username", selectors)  # statement selectors only
+        self.assert_counts_only(result)
+        self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+        self.assertEqual(self.staged(), {})
+
+    def test_login_stopped_earlier_today_prints_no_drift(self) -> None:
+        # An unrecognised page after the submit drifts with its key; the next run
+        # the same day is stopped by the day's record, not by a page, so it
+        # prints no drift block.
+        overrides = dict(command="list", selectors={"otp_marker": "#not-on-page"},
+                         timeouts={"step_ms": 1500, "download_ms": 1500})
+        _, first = self.run_case(Scenario(otp=True), **copy.deepcopy(overrides))
+        self.assertEqual((first["code"], first["drift"]["key"]), ("LL_LAYOUT_DRIFT", "after login"), first)
+        portal, again = self.run_case(Scenario(otp=True), **copy.deepcopy(overrides))
+        self.assertEqual((again["code"], again["detail"]), ("LL_LAYOUT_DRIFT", "login stopped earlier today"))
+        self.assertNotIn("drift", again)
+        self.assertEqual(portal.requests, [])
+
+    # --- the browser looks like the owner's Chrome -----------------------------
+
+    def test_browser_context_uses_singapore_english_and_time(self) -> None:
+        scenario = Scenario(username=self.username, password=self.password)
+        with SyntheticPortal(scenario) as portal:
+            config = parse_config(portal_config(portal, self.root))
+            with PlaywrightPortal(config, config.build_guard(), Credentials(self.username, self.password)) as browser:
+                browser._goto(config.login_path)
+                seen = browser._page.evaluate(
+                    "() => [navigator.language, Intl.DateTimeFormat().resolvedOptions().timeZone]")
+        self.assertEqual(seen, ["en-SG", "Asia/Singapore"])
+        self.assertTrue(portal.languages and all(h.startswith("en-SG") for h in portal.languages), portal.languages)
 
     def test_invalid_file_files_nothing(self) -> None:
         _, result = self.run_case(Scenario(files={"summary-2026-11": fake_html()}))
