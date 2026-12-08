@@ -340,7 +340,9 @@
     model.unallocated.forEach(function (u) {
       if (touched.indexOf(u.month) >= 0 && chans.indexOf(u.channel) >= 0) { unalloc.discounts += u.discounts; unalloc.fees += u.fees; }
     });
-    var provisional = model.months.filter(function (m) { return touched.indexOf(m.month) >= 0 && m.provisional.length; });
+    // Final or Provisional is the Shopee and Lazada settlement status: it only applies when the marketplace
+    // is in the view. Store, Shopify and other sales are complete once the month ends.
+    var provisional = chans.indexOf(MARKETPLACE) < 0 ? [] : model.months.filter(function (m) { return touched.indexOf(m.month) >= 0 && m.provisional.length; });
     var splitStyles = Object.keys(catsByProduct).filter(function (pk) { return Object.keys(catsByProduct[pk]).length > 1 && pk.charAt(0) !== "I"; })
       .map(function (pk) { var c = catsByProduct[pk], ks = Object.keys(c).sort(); return { product: c[ks[0]], groups: ks }; });
     return {
