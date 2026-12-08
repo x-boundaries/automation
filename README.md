@@ -1,8 +1,27 @@
 # X-Boundaries Automation
 
-This page lists only the automations that are finished and ready to deploy, with a Claude prompt to set each one up. Work that is not ready yet is named under [In progress](#in-progress).
+This page lists the automations that are running today, what is built but waiting for a live step, what is still being built, and what has been retired. Status as of **24 Nov 2026**. Day-to-day progress is tracked on [issue #117](https://github.com/x-boundaries/automation/issues/117) and its child issues.
 
-## Ready to deploy
+**Keep this page current: every PR that ships or changes a live automation updates it.**
+
+No runtime below uses an AI model. Every live change (installing, importing, switching on, scheduling) needs the owner's OK for that step, as each runbook says.
+
+Each task on the AC2 server runs its code from its own **pinned clone** (`C:\XB\golive\automation-<purpose>-<sha7>`), updated only by an approved step; the installers refuse any other folder. See [pinned clones runbook](docs/autocount2-automation/vm_pinned_clones_runbook.md). The hourly stock export and AR/AP aging moved onto their own pinned clones on 1 Dec 2026 (`automation-stock-d92bfce` and `automation-arap-534d9a0`), so a merge to `main` no longer reaches them; each new commit needs its own re-point step. Their settings files stay where they were (stock: `C:\XB\automation\config`; AR/AP: `C:\XB\automation-arap\config`), named by absolute path in each task's `--config`.
+
+## Live automations
+
+| Automation | Where it runs | When | Issue |
+| --- | --- | --- | --- |
+| [EnergyGrid bills](#energygrid-bills) | Server PC (Task Scheduler + local n8n) | Daily 11:30 SGT; log cleanup 19:30 SGT | #226, #257 |
+| [AC2 stock balance, daily close and buying analysis](#ac2-stock-balance-daily-close-and-buying-analysis) | AutoCount 2 (AC2) server, Task Scheduler `\XB\` | Hourly at :00; close and analysis just after midnight | #245, #292 |
+| [AC2 AR/AP aging](#ac2-arap-aging) | AC2 server, Task Scheduler `\XB\` | Hourly at :30 | #321 |
+| [AC2 sales and margin](#ac2-sales-and-margin) | AC2 server, Task Scheduler `\XB\` | Nightly 02:40 SGT | Sales margin |
+| [AC2 member sync](#ac2-member-sync-and-member-core) | AC2 server, Task Scheduler `\XB\` | Every 15 minutes (the 06:40 summary email is off since 7 Dec 2026) | #155 |
+| [Member core (S$300 upgrade), observe only](#ac2-member-sync-and-member-core) | AC2 server, Task Scheduler `\XB\` | Every 15 minutes | #268 |
+| [Shopify kit re-tagger](#shopify-kit-re-tagger) | Server PC n8n | Daily 03:00 SGT | #269 |
+| [Error alerts by email](#error-alerts-and-daily-health-check) | Server PC n8n (`XB Ops Alert Email`) | When a job reports an error | #288 |
+| [Daily health check](#error-alerts-and-daily-health-check) | Server PC, Task Scheduler `\XB\` + n8n | Daily 07:30 SGT | #325 |
+| [Drive mirror of `main`](#drive-mirror-of-main) | Server PC, Task Scheduler `\XB\` | Sunday 03:00 SGT | #273 |
 
 ### EnergyGrid bills
 
@@ -10,7 +29,7 @@ Gets every new EnergyGrid EB Bill and Tenant Bill into Google Drive, checked aga
 
 - **Where it runs:** one Windows PC with Task Scheduler (the user must be signed in), Google Drive for desktop, and a local n8n.
 - **Daily bills (11:30 SGT):** downloads the newest bills, saves each PDF to Drive, checks Google's copy, and emails the owner. Runbook: [Claude-free daily run](energygrid-bill-downloader/docs/native_daily_claude_free.md).
-- **Run monitor:** a Telegram alert if the daily run has not reported by 14:00 SGT or a bill is still pending. Runbook: [run monitor](n8n-workflows/energygrid_local_failure_monitor/README.md).
+- **Run monitor:** an email alert (through the shared XB Ops Alert Email workflow) if the daily run has not reported by 14:00 SGT or a bill is still pending. If the monitor itself fails, the failure is written to a small n8n error log (no failed runs are saved) and the daily health check reports it (#288, live 21 Nov 2026). Runbook: [run monitor](n8n-workflows/energygrid_local_failure_monitor/README.md).
 - **Log cleanup (19:30 SGT):** keeps 90 days of clean run logs and archives every run that had a problem. Runbook: [run-log retention](energygrid-bill-downloader/docs/run_log_retention.md).
 
 <details>
@@ -24,8 +43,8 @@ n8n-workflows/energygrid_local_failure_monitor/README.md, and
 energygrid-bill-downloader/docs/run_log_retention.md (sections 1 to 6).
 
 I will give you the private values when you ask: the EnergyGrid portal sign-in, the Google Drive
-folder and its account, the owner email address, the n8n header token, and the Telegram bot and
-chat. Never write them into the repo, a commit, or a log.
+folder and its account, the owner email address, the n8n header token, and the ID of the live
+XB Ops Alert Email workflow. Never write them into the repo, a commit, or a log.
 
 Ask me separately before each live action: installing or copying files, changing ACLs, importing
 into n8n, binding credentials, creating the Data Table, activating a workflow, daily-preflight,
@@ -44,8 +63,9 @@ Do these steps in order:
 3. Import into the local n8n as inactive, then bind credentials:
    n8n-workflows/energygrid_drive_verify.workflow.json,
    n8n-workflows/energygrid_owner_email.workflow.json, and
-   n8n-workflows/energygrid_local_failure_monitor.workflow.json (set ENABLE_OWNER_ALERTS to true
-   in the live copy only). Create the email claim Data Table.
+   n8n-workflows/energygrid_local_failure_monitor.workflow.json (in the live copy only, set
+   ENABLE_OWNER_ALERTS to true and the XB Ops Alert Email workflow ID, which must already be
+   published). Create the email claim Data Table.
 4. Prove the Drive Verify and Owner Email webhooks are not reachable from the internet
    (section 6), activate the three workflows, then prove it again.
 5. Run daily-preflight as the signed-in task user.
@@ -65,36 +85,116 @@ you checked and what changed.
 
 </details>
 
+### AC2 stock balance, daily close and buying analysis
+
+Publishes AutoCount 2 stock to Google Drive for the owner's dashboard and for staff (and their AI agents) to read. Read-only: nothing writes to AutoCount. Units only, no prices or costs.
+
+- **Where it runs:** the AC2 server, as a Task Scheduler task in `\XB\`, writing into a Drive for desktop folder.
+- **Hourly (:00):** checks AutoCount's stored stock balance against the stock ledger, then replaces one verified latest set in Drive: the stock balance CSV, an item index and a dashboard feed. If the two disagree, nothing new is published that hour.
+- **Just after midnight:** the first run of the day also writes the previous day's stock close (kept from 1 Aug 2026) and rebuilds the nightly buying analysis files (sales units by item, outlet, day and channel; stock-outs; placement; size mix) and the purchasing file (open PO units, goods received, vendor lead days; switched on 22 Nov 2026, first nightly confirmation 23 Nov). Each build attempt also adds one line (statuses and file hashes only) to a local history file on the server, kept 60 days, so a past night can still be checked.
+- **Errors:** a failed or flagged run sends one email to the operations inbox through `XB Ops Alert Email` (system `AC2-STOCK`).
+- **How files reach Drive:** each file is first written as a temp file and checked by hash, then written into the existing Drive file in place (and checked again), with the manifest last. Files are never swapped in by a rename, because Drive for desktop keeps every renamed-over file as a stray `name (n)` copy in the My Drive root (seen from about 2 Dec 2026). AR/AP aging and the sales extract use the same write code.
+- **Runbooks:** [hourly stock balance export](docs/autocount2-automation/stock_balance_hourly_runbook.md) (set-up, settings, alert steps) and the [AC2 data guide](docs/autocount2-automation/AC2_DATA_GUIDE.md) (what each file is and how to read it).
+
+### AC2 AR/AP aging
+
+What customers owe us and what we owe suppliers, as a latest-only picture in a private Drive folder. Read-only.
+
+- **Where it runs:** the AC2 server, Task Scheduler `\XB\`.
+- **Hourly (:30):** replaces one verified latest set (open items, parties, a tracker feed, manifest and status). No history. Checked against AutoCount's own Debtor and Creditor Aging reports on 18 Nov 2026.
+- **Errors:** one email through `XB Ops Alert Email` (system `AC2-ARAP`).
+- **Tracker and weekly summary (built, off):** per-customer and per-supplier tracker files (overdue, oldest overdue days, last payment, change since last week) beside the export, and a Monday summary email of overdue customers and supplier payments due. Both are off by default; the email stays off until the AR records are cleaned up (runbook "Tracker and weekly summary").
+- **Runbook:** [AR/AP aging](docs/autocount2-automation/arap_aging_runbook.md); reading the files: [AC2 data guide](docs/autocount2-automation/AC2_DATA_GUIDE.md).
+
+### AC2 sales and margin
+
+Replaces the finance team's monthly AutoCount margin export by hand. Every night it reads the sales documents from AutoCount 2, works out the marketplace margin before and after platform fees, and delivers the files to two Drive folders. Read-only: nothing writes to AutoCount.
+
+- **Where it runs:** the AC2 server, task `\XB\AC2 Sales Extract`, from its own pinned clone (`automation-sales-9552d2f`). Live since 2 Dec 2026: the first run by hand passed that day, and the first nightly run is 3 Dec.
+- **Nightly (02:40 SGT):** re-reads every month that can still change (the current and previous month, and any month whose marketplace figures are not Final yet), from Aug 2026, and rebuilds their files. It publishes only when the whole run passed, so a failed night leaves the last good files in place.
+- **Two Drive folders** in `Automation/Report`:
+  - `AC2 Sales Margin - finance (cost)`: cost and margin. The margin feed, the finance team's two monthly workbooks (`Mkp Margin` and `Mkp Expenses`, one pair per month), the manifest and the run status. Owner-restricted: shared only with the people the owner names.
+  - `AC2 Sales - stores and channels (no cost)`: sales lines and marketplace deductions per month, and a weekly store sales workbook. No cost or margin.
+- **Errors:** not emailed yet. The alert workflow (system `AC2-SALES`) is built but not switched on (its n8n steps need their own owner OK), and the daily health check does not watch this job yet. Until then, `last_run_status.json` in the finance folder says how the last night went.
+- **Runbooks:** [sales extract](docs/autocount2-automation/sales_extract_runbook.md) (set-up, settings, failure classes) and [sales margin builder](docs/autocount2-automation/sales_margin_runbook.md) (sharing, Final or Provisional months, outputs); reading the files: [AC2 data guide, section 7](docs/autocount2-automation/AC2_DATA_GUIDE.md#7-sales-and-margin).
+
+### AC2 member sync and member core
+
+Keeps Shopify members and AutoCount members in step. Shopify is the source of truth for sign-ups.
+
+- **Member sync (#155), every 15 minutes on the AC2 server:** links each Shopify sign-up to the AC2 member that staff keyed (phone rule), and when none appears by the next morning creates it in AutoCount as type `GUEST` (capped per run). Shopify creates from AutoCount are off. Runbook: [member sync phase 1](docs/autocount2-automation/member_sync_phase1.md).
+- **Daily summary (06:40 SGT): off** (VM task disabled 6 Dec 2026, n8n workflow deactivated 7 Dec 2026, owner decision). It used to send one email to the operations inbox (`Member Sync - Daily Summary`, through `XB Ops Alert Email`). Member-sync errors will email through the errors-only member-sync error alert (`Member Sync - Error Alert`) once its live steps are done; until then no member-sync problem is emailed.
+- **Member core (#268), every 15 minutes, about 7 minutes after the sync, observe only:** reads paid Shopify orders and records which customers would move to `MEMBER` (one order of S$300 or more, 2-year expiry). AutoCount writes are switched off until the owner approves them. Runbook: [member core](docs/autocount2-automation/member_benefits_runbook.md).
+
+### Shopify kit re-tagger
+
+Keeps the "Pack for this trip" gear-kit tags on the Shopify store in line with the kit rules, so new products join the right kit collections.
+
+- **Where it runs:** n8n on the server PC (`XB Kit Re-tagger`).
+- **Daily (03:00 SGT):** reads every active product and adds or removes only its own kit tags. Staff overrides (`kit-no`, `kit-pin-<kit>`) and every other tag are left alone. A safety brake stops the run and emails the owner if it would remove far more than usual.
+- **Errors:** one email through `XB Ops Alert Email` (system `KIT-RETAG`).
+- **Runbook:** [kit re-tagger](docs/xb_kit_retagger.md) (live since 21 Nov 2026).
+
+### Error alerts and daily health check
+
+- **Error alerts by email (#288):** every job sends its errors through one n8n sub-workflow on the server PC, `XB Ops Alert Email`, which holds the only Gmail send for alerts, folds repeats and logs each alert. Errors only, no "all is well" messages. Each email has the plain text plus a laid-out HTML version (colour by severity, and a "Next: forward this email to Claude." box on every ERROR and WARN); if the HTML fails, the text goes alone. Callers: `AC2-STOCK`, `AC2-ARAP`, `ENERGYGRID`, `MEMBER-SYNC`, `HEALTH` and `KIT-RETAG`; `MEMBER-POS`, `XT-TILL` and `AC2-SALES` are built, not live yet. Telegram is retired. Docs: [workflow exports](n8n-workflows/README.md) and the [alert log table](docs/ops_alert_email_log.md).
+- **Daily health check (#325, 07:30 SGT):** a read-only checker on the server PC judges every scheduled job OK, WARN or FAIL and emails the owner only when something needs a look, plus a heartbeat every Monday. **No `[XB health]` email on a Monday by 09:00 means the checker is down.** Runbook: [daily health check](docs/daily_health_check.md).
+
+### Drive mirror of `main`
+
+Once a week (Sunday 03:00 SGT) the server PC copies this repository's `main` branch into one company Drive folder, read-only, so people without GitHub can read it. Runbook: [Drive mirror](docs/drive_mirror_runbook.md).
+
+## Built, waiting for a live step
+
+| What | Issue | Waiting for |
+| --- | --- | --- |
+| Member core upgrades (S$300 order to `MEMBER`) | [#268](https://github.com/x-boundaries/automation/issues/268) | Owner OK to switch AutoCount writes on; runs in observe mode now. |
+| Member removals (expired `MEMBER` to `GUEST`, refund revoke, undo) | [#268](https://github.com/x-boundaries/automation/issues/268) | Built, off: every write switch is off and nothing is installed. Waiting for the test-book rehearsal, an observe install and the daily summary block (slice E3), then the owner's OK for each pilot ([member removals runbook](docs/autocount2-automation/member_removals_runbook.md)). |
+| Member tags `member-qualified` and `member-bday-month` | [#268](https://github.com/x-boundaries/automation/issues/268) | Scheduled observe runs, then the owner's OK for the write switches ([member tags runbook](docs/autocount2-automation/member_tags_runbook.md)). |
+| Monthly in-store member discount check (member rate keyed at the till for a member record that does not qualify) | [#268](https://github.com/x-boundaries/automation/issues/268) | Built, switched off. Install on the AC2 server, import its email workflow and switch the email on, each with its own owner OK ([runbook](docs/autocount2-automation/member_pos_exceptions_runbook.md)). Read-only; emails (system `MEMBER-POS`) only when there is something to act on. |
+| XT trip discount codes (15% Shopify code per X-Trekkers traveller, from the intake sheet) | [#355](https://github.com/x-boundaries/automation/issues/355) | Live since 1 Dec 2026 (daily 10:00 SGT). The sheet uses layout v3 (the consultant's columns on the left, the automation's on the right with warning-only protection). A traveller without a Shopify account gets one (email and name only, tag `xt-traveller`, not subscribed, no invite, at most 30 a day) and the code locked to it; this reaches the live workflow at runbook step X8 ([runbook](docs/xt_trip_discount_codes.md)). Errors (system `XT-CODES`) go to the daily health check. |
+| XT till status (in-store uses of an XT trip code counted from the till receipts and struck off the Shopify code: its use limit lowered, the code closed at 3 uses) | XT trip codes, in-store part | Built, off (slices S1 and S2): every switch is off and nothing is installed. S2 adds the AutoCount member type `TREKKERS` while a code is live (back to `GUEST` after the trip, a `MEMBER` never changed), an AutoCount record for a traveller who has none, and the Shopify customer tag `trekkers-trip`; its AutoCount switch waits for the member tools' slice S3, and creates also for the sign-up sync's slice S4. Next, each with its own owner OK: the tool's own Shopify app, an observe install on the AutoCount server, then each write switch ([runbook](docs/xt_till_status.md)). Errors (system `XT-TILL`) email once a day per problem. |
+| AutoCount member import into Shopify, clean matches only (existing members linked or created; doubtful ones held for staff; phone-only members never created; every imported customer "not subscribed") | Member journey | Built, switched off: clean-only rules, consent read-back, undo and hold report, and the link void (an undone create can be linked or created again later). Next, each with its own owner OK: the owner's own import app, a dry run, a probe and a batch of 5; the large batches wait for the readers' move and the readers-ready mark ([runbook section](docs/autocount2-automation/member_sync_phase1.md#autocount-member-import-clean-matches-only)). |
+| Town Council S&CC e-notice filing (email to Drive, PDF filed as received) | Town Council notices | Built, off: inactive n8n export, not imported. Needs the info@ automatic forward (a person), then import, binding, the alert sub-workflow re-import (system `TC-NOTICE`) and activation, each with its own owner OK ([runbook](docs/town_council_notice_intake.md)). |
+| SIMBA invoice intake (email to Drive) | [#244](https://github.com/x-boundaries/automation/issues/244) | On hold until the intake mailbox is set up; redesign in [PR #265](https://github.com/x-boundaries/automation/pull/265). Runbook: [SIMBA intake](docs/simba_invoice_intake.md). |
+
+## Cancelled
+
+- **Shopify creates from AutoCount in the live sync** ([#155](https://github.com/x-boundaries/automation/issues/155), S6): cancelled by the owner on 22 Nov 2026. The live sync stays one way (Shopify to AutoCount); the code stays in the repository, switched off. The one-off import of existing members (BF2) was cancelled the same day and re-approved on 1 Dec 2026 as the clean-only member import (above).
+
 ## In progress
 
-Not ready yet, so not listed above: SIMBA invoice intake (waiting on its live test with a real bill), AutoCount member sync from Shopify, and the AutoCount stock and buying-data exports (#245, #246). Progress for all of them is tracked on [issue #117](https://github.com/x-boundaries/automation/issues/117).
+- [#268](https://github.com/x-boundaries/automation/issues/268) member journey: member types, discounts and tags (the discount codes go live only on the partner's say).
+- [#155](https://github.com/x-boundaries/automation/issues/155) member sync: forms watch (default off) and the two-way backfill.
+- [#292](https://github.com/x-boundaries/automation/issues/292) analysis dashboard: an "Ask Claude" panel in owner testing.
+- [#269](https://github.com/x-boundaries/automation/issues/269) gear kits Part B: the trip discount code (waiting on partner input).
+- [#342](https://github.com/x-boundaries/automation/issues/342) courier monthly statement to the accounts Drive (design).
+- [#332](https://github.com/x-boundaries/automation/issues/332) n8n 3.0 readiness.
+- Sales margin: the nightly files are live (see [AC2 sales and margin](#ac2-sales-and-margin)); the finance dashboard (Sales Margin Desk) is live with its Top sellers tab (logic in `dashboards/sales_margin_desk/top_sellers.js`); its next version moves the Ask Claude box to the top of the page on every tab, answering about the active tab's view only, takes the brand guide look, and drops the sample data for a Google Drive loading screen (built; publishing the page needs the owner's OK). Next is switching on the error email (`AC2-SALES`). See the [sales margin runbook](docs/autocount2-automation/sales_margin_runbook.md#finance-dashboard-top-sellers-tab).
+- Weekly sales emails by channel (the sales reporting work): five Monday reports (All channels, Shopify, MG POS, JBM POS, Shopee and Lazada) built from the nightly AC2 sales files. The report builder and its server-PC task are installed (disabled, step W1); the n8n send workflow `Sales Weekly - Send Report` and the shared `XB Accounts Notice Email` sender are imported and published in test mode (step W2), and the first send by hand went to the operations inbox (step W3). The operations inbox only until the owner switches each channel on. Runbook: [weekly sales by channel](docs/sales_weekly.md).
+- Consignment invoices: when a consignor replies to our monthly sales report email with an invoice PDF, an n8n workflow checks the invoice against the report (quantity and unit cost per item, totals, GST, dates), files the PDF and a check note in the supplier's Drive folder and tells accounts (MATCH, MISMATCH or CANNOT_CHECK). Built and tested offline, not imported; it never changes AutoCount or email ([runbook](docs/consignment_invoice_check.md)).
+- Paused or scoping only: X-Trekkers operational flow, RFID / barcode for inventory, and supplier invoice and expense-claim tracking into AutoCount payables drafts.
+
+## Retired
+
+| What | Replaced by |
+| --- | --- |
+| Telegram alerts (credential deleted and bot revoked, 21 Nov 2026) | Email through `XB Ops Alert Email` (#288). |
+| EnergyGrid Claude routine | The Claude-free native daily task (#226, 19 Oct 2026). |
+| EnergyGrid alert ingress and download error handler workflows (never live / archived) | The email run monitor (#288). |
+| Member gateway worker and its Google Forms gateway workflow (never activated) | AC2 member sync phase 1 (#155). |
+| Member intake lookup bridge (Gates 3-5) and the n8n member intake UAT workflows (earlier member intake design, not in use) | AC2 member sync phase 1 (#155). The scripts and runbooks stay below as reference. |
 
 ## Developers and CI
 
-The full repository reference (scripts, config templates, output folders, runbooks, and data rules) is in the section below. CI workflows are in [.github/workflows/](.github/workflows/) and run offline tests only.
+The full repository reference (scripts, config templates, output folders, runbooks, and data rules) is in the section below. Many member-intake scripts listed there belong to the earlier member intake design and are kept as reference only (see [Retired](#retired)). CI workflows are in [.github/workflows/](.github/workflows/) and run offline tests only.
 
 <details>
 <summary>Repository reference</summary>
 
 This repository contains AutoCount 2 automation work: local extraction scripts, SQL/API investigation notes, configuration templates, and runbooks for safe read-only automation around the AutoCount 2 environment. It also contains the isolated Energy@Grid bill downloader documented below.
 
-Task tracking, pending-work dashboards, completed-task logs, and personal planning notes are intentionally kept outside this repo.
-
-
-## Interim delivery-first controller procedure — 6 October 2026
-
-Automation XB continues to consume the canonical Toolkit Controller; it does **not** maintain a repository-local Controller copy. At the next safe reconciliation boundary, Web applies the merged Toolkit delivery-first procedure manually while preserving XB-owned architecture, accepted contracts, safety/assurance floors, consumed attempts, and active-worker boundaries.
-
-For the current milestone:
-
-- advance the smallest authorised action that moves the accepted usable workflow end to end;
-- classify newly surfaced work as **required for this milestone**, **immediate post-delivery**, or **later hardening** under its existing owner;
-- do not restart or widen a healthy or ambiguously active worker merely because Controller law changed;
-- hold only for a concrete local safety, authority, evidence, dependency, or code blocker;
-- preserve required independent assurance, controlled UAT, release acceptance, and finality;
-- treat this as interim controller procedure, **not** automatic runtime interception or enforcement.
-
-The live milestone/child mapping and next action are projected on programme parent #117 and the owning child CURRENT records.
+Task tracking, pending-work dashboards, completed-task logs, and personal planning notes are intentionally kept outside this repo. Programme status lives on parent issue #117 and its child issues; this repository uses the canonical Toolkit Controller and keeps no local Controller copy.
 
 ## XB Automation Operating Model
 
@@ -137,7 +237,7 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `scripts/ac2_member_no_save_schema_probe.ps1`: explicit opt-in local MemberCommand no-save schema probe for an in-memory MemberEntity only.
 - `scripts/ac2_member_no_save_assignment_probe.ps1`: explicit opt-in local MemberCommand fake-data no-save assignment probe for an in-memory MemberEntity row only.
 - `scripts/ac2_member_fake_create_probe.ps1`: explicitly gated local write probe that creates exactly one synthetic fake AutoCount member only after all write confirmations are supplied.
-- `scripts/ac2_member_gateway_worker.ps1` (with `scripts/ac2_member_gateway_worker_lib.ps1` and `scripts/ac2_member_gateway_autocount_adapter.ps1`): the bounded production member-first worker seam. It is outbound-only, disabled by default, uses only the reviewed `member.create` AutoCount API surface, and never contacts AutoCount from repository tests. Production activation, credentials, and the effective MemberNo constraint remain external prerequisites.
+- `scripts/ac2_member_gateway_worker.ps1` (with `scripts/ac2_member_gateway_worker_lib.ps1` and `scripts/ac2_member_gateway_autocount_adapter.ps1`): the bounded production member-first worker seam. **Retired, never activated:** the AC2 member sync (#155, below) replaced it; the member sync still reuses helpers from the adapter. It is outbound-only, disabled by default, uses only the reviewed `member.create` AutoCount API surface, and never contacts AutoCount from repository tests.
 - `scripts/ac2_member_expiry_capability_probe.ps1` (with pure helper library `scripts/member_expiry_capability_probe_lib.ps1`): explicitly gated, inactive-by-default synthetic capability probe that creates exactly one synthetic member with `ExpiryDate=2028-06-30`, verifies the value after a `GetMember` read-back, and never updates, deletes, rolls back, or cleans up. Its permanent single-use attempt claim and its authoritative durable result both live in the fixed canonical machine-local state root `C:\XB\create_uat\expiry_probe_state`, which is fixed in reviewed code and not operator-selectable; the root must already exist and is validated before any AutoCount contact, and the probe never creates, repairs, redirects, migrates or cleans it. Before the irreversible save it atomically creates the claim there exclusively and durably (no-clobber, never overwritten or deleted, so crashes and concurrent launches fail closed), which is the concurrency and no-retry boundary. The result is durably written to a no-clobber `*.incomplete` staging artefact and then published by an atomic no-replace move, with authority bound to the exact final path, so a failed publication is nonzero and leaves only a non-authoritative staging artefact. Evidence is bound to the run via `operation_id`, `-ApprovalReference`, and a non-secret target fingerprint; terminal outcomes are honest (a confirmed save with a failed read-back is `WRITE_CONFIRMED_READBACK_FAILED`, never a pre-write failure), and it returns exit `0` only for an authoritative `EXPIRY_VERIFIED`. It exists only to prove ExpiryDate persistence before the main creation UAT enables it; it requires current-turn owner approval naming the AutoCount target and one synthetic record, and any uncertain save is terminal and never retried. See [Synthetic ExpiryDate capability probe runbook](docs/autocount2-automation/member_expiry_capability_probe_runbook.md).
 - `scripts/ac2_member_browse_extract_review.ps1`: explicit opt-in read-only local member browse extract for migration reconciliation review; output contains PII and must not be committed.
 - `scripts/ac2_member_lookup_review.ps1`: explicit opt-in read-only local member lookup for future duplicate checking; the Windows AC2 lookup bridge should pass form values with `MemberNoBase64Utf8`, AC2 is source of truth, Google Form mobile/member number maps to AutoCount `MemberNo`, AutoCount `MobilePhone` is intentionally unused, and it does not create/update/delete members.
@@ -160,12 +260,32 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `scripts/autocount_migration_preflight.py` (with pure contract library `scripts/autocount_migration_preflight_contract.py`): repository-only migration preflight for the AutoCount 2.0 cutover and import data contract. It binds a frozen source dataset to a manifest by cryptographic hash, validates the explicit bounded paste range, checks contract-qualified source-to-destination field mappings, and validates the two external evidence documents (effective import-time field routing, and the actual import execution context across both account-book/company and import surface/entity). It prepares and validates migration evidence only: it never contacts AutoCount, never opens the vendor `.xls` templates, never reads live AutoCount settings or a live session, never writes to production SQL, and never performs, triggers or approves an import. Unknown, partial, stale or unverifiable authority fails closed as `UNKNOWN` and `NOT_IMPORT_READY`, and unrecognised input columns block rather than being silently dropped. The strongest outcome is `REPOSITORY_PREFLIGHT_SATISFIED`, which is not production import approval; production import remains a human/vendor-controlled AutoCount action. Manifest and evidence contracts live in `schemas/autocount_migration_preflight_manifest.schema.json`, `schemas/autocount_migration_routing_evidence.schema.json`, and `schemas/autocount_migration_execution_context_evidence.schema.json`. See [AutoCount migration preflight and manifest runbook](docs/autocount2-automation/migration_preflight_manifest_runbook.md).
 - `scripts/autocount_stock_extract.py`: stock extraction/archive workflow for AutoCount stock master, stock balance, and stock movement datasets.
 - `scripts/install_autocount_stock_extract_task.ps1`: Windows Task Scheduler installer for the stock extraction job.
-- `scripts/autocount_stock_balance_hourly.py`: hourly read-only AC2 stock balance export (#245, offline build, not scheduled): every run checks the stock ledger against the stored balance and replaces one verified latest pair, a gzipped dashboard feed and `last_run_status.json` in a Drive for desktop sync folder (no hourly folders in Drive); the first run after midnight also publishes the previous day's ledger close (`--backfill` from 1 Aug 2026, 7-day restate window); local hourly folders and daily files are pruned behind a setting.
-- `scripts/install_autocount_stock_balance_hourly_task.ps1`: Task Scheduler installer for the hourly stock balance export (#245): one hourly trigger with no daily trigger, `\XB\` folder, `-DryRun`; not run, registering it needs a separate owner OK.
-- `scripts/autocount_arap_aging.py`: hourly read-only AC2 AR/AP aging export (#321): replaces one verified latest set (open items, parties, tracker feed, manifest, `last_run_status.json`) in the archive folder and the private Drive folder; no history. See [AR/AP aging runbook](docs/autocount2-automation/arap_aging_runbook.md).
-- `scripts/install_autocount_arap_aging_task.ps1`: Task Scheduler installer for the AR/AP aging export (#321 slice A2): task `\XB\AC2 ARAP Aging`, one hourly trigger at `schedule.run_minute` (:30), `-DryRun`; not run, registering it needs a separate owner OK.
-- `scripts/mirror_main_to_drive.py`: weekly read-only copy of GitHub `main` into one marked company Drive folder (#273); no-op when `main` has not moved, never writes outside the marked folder.
+- `scripts/autocount_stock_balance_hourly.py`: hourly read-only AC2 stock balance export (#245, **live** on the AC2 server): every run checks the stock ledger against the stored balance and replaces one verified latest pair, a gzipped dashboard feed, an item index and `last_run_status.json` in a Drive for desktop sync folder (no hourly folders in Drive); the first run after midnight also publishes the previous day's ledger close (`--backfill` from 1 Aug 2026, 7-day restate window) and, when analysis is on, the nightly buying analysis set built by `scripts/autocount_stock_analysis.py` (#292; the purchasing file is on since 22 Nov 2026); local hourly folders and daily files are pruned behind a setting. Errors go by email through `XB Ops Alert Email` (`n8n-workflows/ac2_stock_alert.workflow.json`).
+- `scripts/install_autocount_stock_balance_hourly_task.ps1`: Task Scheduler installer for the hourly stock balance export (#245): one hourly trigger with no daily trigger, `\XB\` folder, `-DryRun` by default; each registration needs a separate owner OK.
+- `scripts/ac1_sales_history_build.py`: one-off, units-only AC1 monthly sales history for the Buying view (#292); republishing needs the owner's OK. See [AC1 sales history build runbook](docs/autocount2-automation/ac1_sales_history_runbook.md).
+- `scripts/autocount_arap_aging.py`: hourly read-only AC2 AR/AP aging export (#321, **live** on the AC2 server): replaces one verified latest set (open items, parties, tracker feed, manifest, `last_run_status.json`) in the archive folder and the private Drive folder; no history. Errors go by email (`n8n-workflows/ac2_arap_alert.workflow.json`). See [AR/AP aging runbook](docs/autocount2-automation/arap_aging_runbook.md).
+- `scripts/autocount_arap_tracking.py`: the AR/AP export's tracker files, weekly summary email and daily AP due reminder, called by the hourly export after each successful run; all off by default (`tracker.enabled`, `summary.enabled`, `reminder.enabled`), and the emails name only the suppliers in `ap_scope` (none by default; a list of codes, or `"all"` for every supplier in each export, new ones included). The emails go through `n8n-workflows/ac2_arap_weekly_summary.workflow.json` (live since 2 Dec 2026, still sending through `XB Ops Alert Email` until the accounts notices step moves it) and `n8n-workflows/accounts_reminder.workflow.json` (not imported yet) to `XB Accounts Notice Email`; the weekly summary also sends its figures as a staff report (`report`), shown as the email's HTML layout with the lines as the plain-text part.
+- `scripts/install_autocount_arap_aging_task.ps1`: Task Scheduler installer for the AR/AP aging export (#321 slice A2): task `\XB\AC2 ARAP Aging`, one hourly trigger at `schedule.run_minute` (:30), `-DryRun` by default; each registration needs a separate owner OK.
+- `directlocal/xb_member_sync.py` (with `scripts/ac2_directlocal_member_bridge.ps1`, `scripts/ac2_member_sync_member.ps1` and the installer `scripts/install_member_sync_task.ps1`): the #155 two-way member create sync, **live** on the AC2 server every 15 minutes (AutoCount `GUEST` creates on, Shopify creates off). The daily summary `directlocal/xb_member_sync_daily_summary.py` (installer `scripts/install_member_sync_summary_task.ps1`) is **off** (VM task disabled 6 Dec 2026, n8n workflow deactivated 7 Dec 2026, owner decision); when it ran at 06:40 SGT it sent, under the #288 errors-only rule, nothing on a clean morning unless it carries an action alert (an alert from the runbook's "Hypercare alerts that need action" list, FIRST CREATE or the forms watch's `forms_flow_silent`); a clean morning is only logged (`clean_not_sent`); the daily health check no longer watches the summary (owner, 6 Dec 2026). See [member sync phase 1](docs/autocount2-automation/member_sync_phase1.md).
+- `directlocal/xb_member_benefits.py` (with `scripts/ac2_member_benefits_bridge.ps1`, `scripts/ac2_member_benefits.ps1` and `scripts/install_member_benefits_task.ps1`): the #268 member core (S$300 online order to `MEMBER`, plus claim links), scheduled on the AC2 server in observe mode; AutoCount writes stay off until the owner approves them. See [member core runbook](docs/autocount2-automation/member_benefits_runbook.md).
+- `directlocal/xb_member_sync_alert.py` (n8n workflow `n8n-workflows/member_sync_error_alert.workflow.json`): the member sync's errors-only alert (owner, 6 Dec 2026). The sync task runs the sync through it with the same arguments; it emails a refusal, a stopped or crashed run, runs that did not finish, open uncertain writes, a possible duplicate member, a missing member type, an unexpected Shopify write or any other run alert that is not on its closed staff list through `XB Ops Alert Email` (system `MEMBER-SYNC`), at most once per problem per day, and sends nothing while all is fine. Built, not live yet: the n8n import, the settings and the task's switch to it each need the owner's OK. See [member sync phase 1](docs/autocount2-automation/member_sync_phase1.md), "Error alerts".
+- `directlocal/xb_member_removals.py` (with `scripts/ac2_member_removals_bridge.ps1`, `scripts/ac2_member_removals.ps1` and `scripts/install_member_removals_task.ps1`): the #268 slice E member removals (an expired `MEMBER` back to `GUEST`; a refunded member core upgrade revoked; undo list and restore). Built, off: observe by default, every write switch off, not installed. See [member removals runbook](docs/autocount2-automation/member_removals_runbook.md).
+- `directlocal/xb_member_tags.py` (installer `scripts/install_member_tags_task.ps1`): the #268 Shopify tags `member-qualified` and `member-bday-month`; observe by default, both write switches off. See [member tags runbook](docs/autocount2-automation/member_tags_runbook.md).
+- `directlocal/xb_member_type_move.py` (with `scripts/ac2_member_type_move_bridge.ps1` and `scripts/ac2_member_type_move.ps1`): the attended one-off move of existing members from type `Default` to `MEMBER` / `GUEST` (#268); no standing schedule. See [member type move runbook](docs/autocount2-automation/member_type_move_runbook.md).
+- `scripts/xb_daily_health.py` (installer `scripts/install_daily_health_task.ps1`, workflow `n8n-workflows/xb_daily_health.workflow.json`): the read-only daily health check (#325, **live**, 07:30 SGT on the server PC). It also WARNs on the AR/AP export's tracker, weekly summary and AP due reminder failures (AR/AP accounts notices, slice H; live since 7 Dec 2026). It no longer watches the member-sync daily summary (owner, 6 Dec 2026; live since 7 Dec 2026). See [daily health check](docs/daily_health_check.md).
+- `scripts/sales_weekly.py` (installer `scripts/install_sales_weekly_task.ps1`): the weekly sales-by-channel reports (slice SW1). Installed disabled (step W1): reads the Drive copies of the nightly AC2 sales files, checks them against the S2 feed and manifest, and posts five tier 2 reports (or one held alert) to n8n on the server PC; also an offline Shopify reconciliation command. See [weekly sales by channel](docs/sales_weekly.md).
+- `n8n-workflows/sales_weekly_send.workflow.json`: `Sales Weekly - Send Report` (slice SW2, **live, test mode**: imported and published at step W2; the task that calls it is still disabled). Receives the weekly sales task's events on a Header Auth webhook, sends each report through `XB Accounts Notice Email` (the five `SALES_WEEKLY_*` kinds, `[XB sales TEST]` to the operations inbox until a kind is in the sender's `live_kinds`) and a held week through `XB Ops Alert Email` (system `AC2-SALES`); a send it could not hand over is logged as a `SALES-WEEKLY` `send_failed` row for the daily health check. See [weekly sales by channel](docs/sales_weekly.md).
+- `n8n-workflows/xb_kit_retagger.workflow.json`: the daily Shopify kit re-tagger (#269 Part A, **live**, 03:00 SGT in n8n on the server PC). See [kit re-tagger runbook](docs/xb_kit_retagger.md).
+- `n8n-workflows/xt_trip_discount_codes.workflow.json`: the daily XT trip discount codes (#355, **live** since 1 Dec 2026, daily 10:00 SGT). See [XT trip discount codes runbook](docs/xt_trip_discount_codes.md).
+- `n8n-workflows/consignment_invoice_check.workflow.json`: the consignment invoice check (**built, off**: not imported). Errors go through `XB Ops Alert Email` (system `CONSIGN-INV`); results go to accounts through `XB Accounts Notice Email`. See [consignment invoice check runbook](docs/consignment_invoice_check.md).
+- `apps-script/xt_intake_sheet/Code.js`: the XT intake sheet's own bound script that fills `Row no.` and stamps each traveller's participant no. once (**live** since 1 Dec 2026; the version here adds a lock so two quick edits cannot stamp a row twice, applied by its README steps with an owner OK). See [its README](apps-script/xt_intake_sheet/README.md).
+- `n8n-workflows/ops_alert_email.workflow.json`: the shared alert email sub-workflow `XB Ops Alert Email` (#288, **live**) that every job above sends its errors through. See [n8n-workflows/README.md](n8n-workflows/README.md) and [alert log table](docs/ops_alert_email_log.md).
+- `n8n-workflows/accounts_notice_email.workflow.json`: the shared accounts notice email sub-workflow `XB Accounts Notice Email` (AR/AP accounts notices and the weekly sales reports, **live, test mode**: imported and published at weekly sales step W2, no kind in `live_kinds`; test mode sends only to the operations inbox, and a kind goes for real only once it is listed in `live_kinds`). The only route that emails staff about accounts (overdue customers, supplier payments due, invoice checks) and the weekly sales reports. Each email has a plain-text part and a formatted HTML part (a polished report layout when the caller sends a `report`), sent through the Gmail API; the renderer's one source is `n8n-workflows/shared/xb_email_render.js`. See [accounts notice email runbook](docs/accounts_notice_email.md).
+- `n8n-workflows/accounts_reminder.workflow.json`: `AC2 AP Due Reminder` (AR/AP accounts notices, **built, off**: not imported). Receives the AR/AP export's daily AP due reminder and sends it through `XB Accounts Notice Email` (kind `AP_DUE`); a day with nothing due answers without an email. See [AR/AP aging runbook](docs/autocount2-automation/arap_aging_runbook.md) (AP due reminder).
+- `scripts/mirror_main_to_drive.py`: weekly read-only copy of GitHub `main` into one marked company Drive folder (#273, **live**); no-op when `main` has not moved, never writes outside the marked folder.
 - `scripts/install_mirror_main_to_drive_task.ps1`: registers the Sunday 03:00 mirror task for the signed-in user; registering needs a separate owner OK.
+- `scripts/xb_pinned_clone.ps1` and `scripts/xb_repoint_task_clone.ps1`: the pinned-clone check every AC2 server installer runs before registering, and the tool that re-points an existing task to a new pinned clone (dry run by default; backup, readback and a rollback line). See [pinned clones runbook](docs/autocount2-automation/vm_pinned_clones_runbook.md).
+- `scripts/pii_guard.py`: CI guard that blocks personal data in added lines (#211, #270).
 
 ## Configuration Templates
 
@@ -180,6 +300,16 @@ The isolated Energy@Grid utility surface is documented in [energygrid-bill-downl
 - `config/autocount_stock_balance_hourly.example.json` (#245 hourly stock balance export; fake values only, the real file is the gitignored `config/autocount_stock_balance_hourly.local.json`)
 - `config/member_gateway.production.example.json` (closed `xb.member.gateway.config.v2` example; MemberNo is fixed at 20, activation is disabled, the kill switch is on, the adapter is not ready, and all real source, database, network, watermark, and credential bindings remain external)
 - `config/mirror_main_to_drive.example.json` (Drive mirror settings with placeholder folders; copy to the gitignored `config/mirror_main_to_drive.local.json`)
+- `config/autocount_arap_aging.example.json` (#321 AR/AP aging export)
+- `config/member_sync.example.json`, `config/member_sync.live.example.json` and `config/member_sync_daily_summary.example.json` (#155 member sync and its daily summary)
+- `config/member_sync_error_alert.example.json` (member sync errors-only alert)
+- `config/member_import.live.example.json` (member import: the import's own config copy with its own Shopify app)
+- `config/member_benefits.example.json` and `config/member_benefits.live.example.json` (#268 member core)
+- `config/member_tags.example.json` and `config/member_tags.live.example.json` (#268 member tags)
+- `config/member_removals.example.json` and `config/member_removals.live.example.json` (#268 slice E member removals)
+- `config/member_type_move.example.json` and `config/member_type_move.live.example.json` (#268 member type move)
+- `config/daily_health.example.json` (#325 daily health check)
+- `config/sales_weekly.example.json` (weekly sales by channel)
 
 Copy example files to local ignored config paths before use. Do not commit credentials, connection strings, production exports, or real operational data.
 
@@ -208,8 +338,27 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [SQL Server local probe runbook](docs/autocount_sql_probe.md)
 - [AutoCount stock extraction runbook](docs/autocount_stock_extraction.md)
 - [AC2 data guide for people and AI agents](docs/autocount2-automation/AC2_DATA_GUIDE.md) (what each AC2 data file is, where, how fresh, traps; #292, #321)
+- [Pinned clones for the AC2 server's scheduled tasks](docs/autocount2-automation/vm_pinned_clones_runbook.md)
 - [AC2 hourly stock balance export runbook](docs/autocount2-automation/stock_balance_hourly_runbook.md) (#245)
 - [AC1 sales history build runbook](docs/autocount2-automation/ac1_sales_history_runbook.md) (#292)
+- [AC2 AR/AP aging runbook](docs/autocount2-automation/arap_aging_runbook.md) (#321)
+- [Sales margin builder runbook](docs/autocount2-automation/sales_margin_runbook.md) (runs nightly inside the sales extract)
+- [AC2 sales extract runbook](docs/autocount2-automation/sales_extract_runbook.md) (nightly, read-only; live since 2 Dec 2026)
+- [Member sync phase 1](docs/autocount2-automation/member_sync_phase1.md) (#155)
+- [Member core runbook](docs/autocount2-automation/member_benefits_runbook.md) (#268)
+- [Member tags runbook](docs/autocount2-automation/member_tags_runbook.md) (#268)
+- [Member removals runbook](docs/autocount2-automation/member_removals_runbook.md) (#268 slice E)
+- [Member type move runbook](docs/autocount2-automation/member_type_move_runbook.md) (#268)
+- [Shopify kit re-tagger runbook](docs/xb_kit_retagger.md) (#269)
+- [XT trip discount codes runbook](docs/xt_trip_discount_codes.md) (#355)
+- [Daily health check](docs/daily_health_check.md) (#325)
+- [Weekly sales by channel](docs/sales_weekly.md) (task installed disabled; n8n send workflow live in test mode)
+- [Consignment invoice check runbook](docs/consignment_invoice_check.md) (not live yet)
+- [Ops alert email log table](docs/ops_alert_email_log.md) (#288)
+- [Accounts notice email](docs/accounts_notice_email.md) (AR/AP accounts notices and the weekly sales reports)
+- [n8n workflow exports](n8n-workflows/README.md)
+- [SIMBA invoice intake](docs/simba_invoice_intake.md) (#244, on hold)
+- [Town Council notice intake](docs/town_council_notice_intake.md) (built, off)
 - [Drive mirror of main runbook](docs/drive_mirror_runbook.md)
 - [AutoCount 2 automation architecture](docs/autocount2-automation/architecture.md)
 - [AutoCount 2 API research](docs/autocount2-automation/api_research.md)
@@ -241,8 +390,8 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [Member intake n8n node contract](docs/autocount2-automation/member_intake_n8n_node_contract.md)
 - [Member form intake contract (dry-run validator)](docs/autocount2-automation/member_form_intake_contract.md)
 - [Member intake decision review runbook](docs/autocount2-automation/member_intake_decision_review_runbook.md)
-- [Member gateway production contract](docs/autocount2-automation/member_gateway_production_contract.md)
-- [Member gateway production runbook](docs/autocount2-automation/member_gateway_production_runbook.md)
+- [Member gateway production contract](docs/autocount2-automation/member_gateway_production_contract.md) (retired, never activated)
+- [Member gateway production runbook](docs/autocount2-automation/member_gateway_production_runbook.md) (retired, never activated)
 - [Single-member creation UAT runbook](docs/autocount2-automation/member_create_uat_runbook.md)
 - [AutoCount migration preflight and manifest runbook](docs/autocount2-automation/migration_preflight_manifest_runbook.md)
 - [AutoCount 2 MVP plan](docs/autocount2-automation/mvp_plan.md)

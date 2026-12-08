@@ -65,7 +65,7 @@ never dot-sources an entry script and never reads a caller's `$PSScriptRoot`.
 | Component | Pinned contract | Evidence in repository |
 | --- | --- | --- |
 | Application runtime | Python 3.14.x | `energygrid-bill-downloader/README.md`; workflow `python-version: "3.14"` |
-| Browser automation | `playwright==1.61.0` | `energygrid-bill-downloader/requirements.txt` |
+| Browser automation | the `playwright` version pinned in `requirements.txt` | `energygrid-bill-downloader/requirements.txt` |
 | Production shell boundary | Windows PowerShell 5.1 on .NET Framework 4.x, `PSEdition` `Desktop` | design section 12.1 |
 | Portable shell tier | whichever host PowerShell is available (`pwsh` or `powershell`) | `tests/test_member_create_uat_runner_ps.py` |
 | Test framework | standard-library `unittest`, discovery pattern `test*.py` | workflow `python -m unittest discover -s tests -v` |

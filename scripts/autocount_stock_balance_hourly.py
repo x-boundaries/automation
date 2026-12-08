@@ -18,8 +18,10 @@ Safety contract (see docs/autocount2-automation/stock_balance_hourly_runbook.md)
   AUTOCOUNT_EXPECTED_SQL_* context and the database pin must match. Messages carry contract
   classes only, never observed or expected values.
 * Nothing is ever overwritten: hourly files use exclusive create, a rerun makes a new folder,
-  and the latest pair is replaced (temp file + os.replace) only after the new hourly CSV
-  re-reads to the hash that was written.
+  and the latest pair is replaced only after the new hourly CSV re-reads to the hash that was
+  written. Published files (latest pairs, feeds, daily files, last_run_status.json) are staged
+  as verified temp files, then written into the existing target in place and re-hashed, never
+  renamed over: Drive for desktop keeps a renamed-over file as a stray copy in the My Drive root.
 * Every outcome writes a manifest. A failed run writes no CSV and never touches the latest pair.
 * Every run checks that the ledger summed over all dates equals the stored balance per key, read
   inside the same ChangeCount window. A mismatch fails the run (ledger_mismatch): no latest pair,
@@ -33,11 +35,12 @@ Safety contract (see docs/autocount2-automation/stock_balance_hourly_runbook.md)
   rows its CSV already holds.
 * Error alerts are off by default. When on, a failed or flagged run POSTs at most one sanitized
   event (closed keys and values: run id, hour, failure class, condition names, statuses and two
-  counts; never an item, quantity, location, path or message) to an n8n webhook, which sends it
-  to Telegram. The shared secret comes from an environment variable or Credential Manager at
-  runtime. An alert failure is recorded as alert_status and never changes the run's result.
-  Every run also keeps its alert_status and the webhook's HTTP status in alert_record.json in
-  its own hourly folder (written once after the alert, local only, pruned with the folder).
+  counts; never an item, quantity, location, path or message) to an n8n webhook, which emails it
+  through the shared XB Ops Alert Email sub-workflow. The shared secret comes from an environment
+  variable or Credential Manager at runtime. An alert failure is recorded as alert_status and
+  never changes the run's result. Every run also keeps its alert_status and the webhook's HTTP
+  status in alert_record.json in its own hourly folder (written once after the alert, local
+  only, pruned with the folder).
 
 pyodbc is imported only inside SqlServerSource so the tests run without it.
 """
@@ -212,6 +215,18 @@ ANALYSIS_NOT_DUE = "not_due"
 ANALYSIS_PUBLISHED = "published"
 ANALYSIS_FAILED = "failed"
 ANALYSIS_SKIPPED = "skipped_failed_run"
+
+# #292: one line per nightly analysis build attempt (published or failed), kept beside
+# last_run_status.json in the local archive only (never Drive), because the status file and the
+# analysis manifest are overwritten. Statuses, failure classes, close day and file hashes only.
+BUILD_HISTORY_NAME = "analysis_build_history.jsonl"
+BUILD_HISTORY_SCHEMA = "xb.ac2.analysis_build_history"
+BUILD_HISTORY_SCHEMA_VERSION = 1
+BUILD_HISTORY_KEEP_DAYS = 60
+# Retries can add more than one line a day; this bounds the file whatever happens.
+BUILD_HISTORY_MAX_LINES = 500
+HISTORY_WRITTEN = "written"
+HISTORY_FAILED = "failed"
 # #292 S4: the purchasing file inside the analysis set. Its failure never stops the buying files.
 FAILURE_PURCHASING_READ = "purchasing_read_failed"
 FAILURE_PURCHASING_BUILD = "purchasing_build_failed"
@@ -229,7 +244,7 @@ DELIVERY_SKIPPED = "skipped_failed_run"
 # Written into the run manifest before delivery; the result is in last_run_status.json.
 DELIVERY_PENDING = "pending_see_last_run_status"
 
-# Error alerts (Telegram through an n8n webhook). Errors only: no heartbeat, no success message.
+# Error alerts (email through an n8n webhook). Errors only: no heartbeat, no success message.
 ALERT_STATE_NAME = "alert_state.json"
 ALERT_STATE_SCHEMA = "xb.ac2.stock_alert_state.v1"
 # One per run, beside the manifest: the manifest is written (and hashed) before the alert runs.
@@ -1646,7 +1661,12 @@ def file_sha256(path):
 
 
 def replace_atomic(path, data, tag):
-    """Write a temp file, then os.replace. A sync client holding the target briefly is retried."""
+    """Write a temp file, then os.replace. A sync client holding the target briefly is retried.
+
+    For local state files only (close state, alert state, history). Never use it for a file in a
+    Drive for desktop sync folder: Drive keeps every file a rename replaces as a parentless
+    numbered copy in the My Drive root. Published files go through publish_verified_set.
+    """
     path = Path(path)
     temp = path.with_name(".%s.%s.tmp" % (path.name, tag))
     write_exclusive(temp, data)
@@ -1674,15 +1694,52 @@ def copy_bytes_exclusive(path, data):
     write_exclusive(path, data)
 
 
+def overwrite_in_place(path, data):
+    """Write data into the file at path, keeping the same file: never a rename or a delete.
+
+    An existing file is opened for update, written from the start, cut to the new length, flushed
+    and fsynced, so it keeps its identity (NTFS file ID, Drive file ID: a new revision of the same
+    Drive file). A missing file is created. Patched in tests to simulate a bad write.
+    """
+    try:
+        handle = open(path, "r+b")
+    except FileNotFoundError:
+        handle = open(path, "xb")
+    with handle:
+        handle.write(data)
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _overwrite_with_retry(path, data):
+    """overwrite_in_place; a sync client holding the target briefly is retried, as for a move."""
+    for attempt in range(3):
+        try:
+            overwrite_in_place(path, data)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(1)
+
+
 def publish_verified_set(entries, tag):
-    """Replace a set of files together: every temp copy is written and verified before any move.
+    """Replace a set of files together: every temp copy is written and verified before any target.
 
     entries is a list of (path, data). Each file is first written to a temp name beside its
-    target and must re-read to its data's hash. Only when every temp has verified are they moved
-    over their targets with os.replace, in the given order. On any write or check failure every
-    temp is removed and no target is replaced, so a reader never sees a new file next to its old
-    partner. Used for both latest pairs (Drive: + feed), each day's CSV + manifest and the feed.
-    Raises VerifyError on a hash mismatch and OSError on a write error. Returns the sha256s.
+    target and must re-read to its data's hash. Only when every temp has verified are the targets
+    written, in the given order (the manifest is passed last, so it is written last). On any temp
+    write or check failure every temp is removed and no target is touched, so a reader never sees
+    a new file next to its old partner. Used for every published file: both latest pairs (Drive:
+    + feed), each day's CSV + manifest, the feeds and last_run_status.json.
+
+    Targets are overwritten in place (overwrite_in_place), never renamed over: Google Drive for
+    desktop keeps a file that a rename replaces as a parentless "name (n)" copy in the My Drive
+    root, so os.replace left one stray copy per file per run (#117, Dec 2026). Each target is
+    re-read after its write and must match the hash, then its temp is removed.
+    Raises VerifyError on a hash mismatch (temp or target) and OSError on a write error.
+    Returns the sha256s.
     """
     staged = []
     try:
@@ -1691,24 +1748,46 @@ def publish_verified_set(entries, tag):
             path.parent.mkdir(parents=True, exist_ok=True)
             temp = path.with_name(".%s.%s.tmp" % (path.name, tag))
             expected = hashlib.sha256(data).hexdigest()
-            staged.append((temp, path, expected))
+            staged.append((temp, path, expected, data))
             copy_bytes_exclusive(temp, data)
             if file_sha256(temp) != expected:
                 raise VerifyError("copy did not re-read to the written hash")
     except OSError:
-        for temp, _, _ in staged:
+        for temp, _, _, _ in staged:
             _remove_quietly(temp)
         raise
-    # Moves only from here. A target still held after the retries (a sync client) stops the set:
-    # the earlier moves stand, the rest are dropped and the caller reports the failure.
-    for index, (temp, path, _) in enumerate(staged):
+    # Target writes only from here. A target still held after the retries (a sync client), a
+    # write error or a target that does not re-read to its hash stops the set: the earlier targets
+    # stand, the rest are dropped and the caller reports the failure. A target left wrong by a
+    # failed write no longer matches the manifest's hash, and the next good run rewrites it.
+    for index, (temp, path, expected, data) in enumerate(staged):
         try:
-            _replace_with_retry(temp, path)
+            _overwrite_with_retry(path, data)
+            if file_sha256(path) != expected:
+                raise VerifyError("target did not re-read to the written hash")
         except OSError:
-            for left, _, _ in staged[index:]:
+            for left, _, _, _ in staged[index:]:
                 _remove_quietly(left)
             raise
-    return [expected for _, _, expected in staged]
+        _remove_temp_with_retry(temp)
+    return [expected for _, _, expected, _ in staged]
+
+
+def _remove_temp_with_retry(temp):
+    """Remove a used temp; a sync client briefly holding the new file is retried. The target is
+    already written and verified, so a temp that still cannot be removed is left, not raised."""
+    for attempt in range(3):
+        try:
+            os.remove(temp)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 2:
+                return
+            time.sleep(1)
+        except OSError:
+            return
 
 
 def publish_verified(path, data, tag):
@@ -2442,7 +2521,8 @@ def read_analysis_rows(source, settings, environ, start, last_day):
 
 def _analysis_result(status, failure_class=None):
     return {"status": status, "failure_class": failure_class, "published_close_day": None, "seconds": None,
-            "purchasing_status": None, "purchasing_failure_class": None}
+            "purchasing_status": None, "purchasing_failure_class": None, "built_close_day": None,
+            "manifest_sha256": None}
 
 
 def run_analysis(settings, source, environ, archive_root, delivery_root, work, run_id, written_at, as_of_local,
@@ -2464,6 +2544,7 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
         result["status"] = ANALYSIS_NOT_DUE
         return result
     result["status"] = ANALYSIS_FAILED
+    result["built_close_day"] = last_day.isoformat()
     ledger = work["ledger"]
     first_day = ledger["counts"]["first_day"]
     first = date.fromisoformat(first_day) if first_day else None
@@ -2534,7 +2615,8 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
             parts = dict(parts, purchasing=purchasing)
             result["purchasing_failure_class"] = purchasing["failure_class"]
         manifest = analysis.manifest_payload(dict(header, built_at=written_at), files, parts)
-        entries.append((analysis.MANIFEST_NAME, json_bytes(manifest)))
+        manifest_data = json_bytes(manifest)
+        entries.append((analysis.MANIFEST_NAME, manifest_data))
     except Exception:  # noqa: BLE001 - a builder bug must not touch the hourly files.
         result["failure_class"] = FAILURE_ANALYSIS_BUILD
         result["purchasing_failure_class"] = FAILURE_PURCHASING_BUILD if purchasing_on else None
@@ -2555,8 +2637,68 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
         published_close_day=last_day.isoformat(),
         seconds=round(monotonic() - began, 3),
         files=[{"name": f["name"], "sha256": f["sha256"], "bytes": f["bytes"]} for f in files],
+        manifest_sha256=hashlib.sha256(manifest_data).hexdigest(),
     )
     return result
+
+
+def build_history_line(status, analysis_result, source, exit_code, recorded_at):
+    """One closed history entry for a nightly analysis build attempt. No path, message, item,
+    vendor or business figure: statuses, failure classes, the close day and file hashes only."""
+    return {
+        "schema": BUILD_HISTORY_SCHEMA,
+        "schema_version": BUILD_HISTORY_SCHEMA_VERSION,
+        "run_id": status["run_id"],
+        "started_at": status["started_at"],
+        "recorded_at": recorded_at,
+        "run_status": status["status"],
+        "exit_code": exit_code,
+        "built_close_day": analysis_result["built_close_day"],
+        "analysis_status": analysis_result["status"],
+        "analysis_failure_class": analysis_result["failure_class"],
+        "analysis_seconds": analysis_result["seconds"],
+        "purchasing_status": analysis_result["purchasing_status"],
+        "purchasing_failure_class": analysis_result["purchasing_failure_class"],
+        "files": [{"name": f["name"], "sha256": f["sha256"], "bytes": f["bytes"]}
+                  for f in analysis_result.get("files") or []],
+        "manifest_sha256": analysis_result["manifest_sha256"],
+        "settings_sha256": source.get("settings_sha256"),
+        "git_commit": source.get("git_commit"),
+    }
+
+
+def write_build_history(archive_root, line, now, tag):
+    """Add one line to the archive's analysis_build_history.jsonl. Never raises.
+
+    Keeps lines started within BUILD_HISTORY_KEEP_DAYS of now, then the newest
+    BUILD_HISTORY_MAX_LINES, and rewrites the file atomically (temp + replace), so a crash leaves
+    the previous file whole. An unreadable line cannot be dated, so it is dropped and counted in
+    the new line (dropped_unreadable_lines). Returns HISTORY_WRITTEN or HISTORY_FAILED; the caller
+    records that in last_run_status.json, and the run, its files and its exit code go on.
+    """
+    try:
+        path = Path(archive_root) / BUILD_HISTORY_NAME
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = ""
+        cutoff = now - timedelta(days=BUILD_HISTORY_KEEP_DAYS)
+        kept, dropped = [], 0
+        for raw in text.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                if datetime.fromisoformat(json.loads(raw)["started_at"]) >= cutoff:
+                    kept.append(raw)
+            except (ValueError, KeyError, TypeError):
+                dropped += 1
+        line = dict(line, dropped_unreadable_lines=dropped)
+        kept.append(json.dumps(line, sort_keys=True, separators=(",", ":")))
+        data = ("\n".join(kept[-BUILD_HISTORY_MAX_LINES:]) + "\n").encode("utf-8")
+        replace_atomic(path, data, tag)
+        return HISTORY_WRITTEN
+    except Exception:  # noqa: BLE001 - the history must never stop the run; the status file says it failed.
+        return HISTORY_FAILED
 
 
 # ---------------------------------------------------------------------------------------------
@@ -3129,7 +3271,8 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
         final_delivery = DELIVERY_SKIPPED
 
     # #292 S2: last, after every hourly file is in place, so the nightly build can never delay or
-    # block them. Its outcome is recorded only in last_run_status.json and analysis_manifest.json.
+    # block them. Its outcome is recorded in last_run_status.json and analysis_manifest.json (both
+    # replaced) and, per build attempt, in the local analysis_build_history.jsonl.
     if not settings["analysis"]["enabled"]:
         analysis_result = _analysis_result(ANALYSIS_DISABLED)
     elif manifest["status"] == "success" and work is not None:
@@ -3175,6 +3318,17 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
         # #292 S4: only with purchasing on, so the status file is unchanged while it is off.
         status["analysis_purchasing_status"] = analysis_result["purchasing_status"]
         status["analysis_purchasing_failure_class"] = analysis_result["purchasing_failure_class"]
+    if settings["analysis"]["enabled"]:
+        # #292: only with the analysis on. written / failed when this run attempted a build,
+        # null otherwise. A failed history line or write never changes the run's status or exit code.
+        status["analysis_history_status"] = None
+        if analysis_result["status"] in (ANALYSIS_PUBLISHED, ANALYSIS_FAILED):
+            try:
+                line = build_history_line(status, analysis_result, manifest["source"], run_exit_code(status),
+                                          _now(tz, clock).isoformat())
+                status["analysis_history_status"] = write_build_history(archive_root, line, started, run_id[:8])
+            except Exception:  # noqa: BLE001 - G2 L1: building the line must not stop the status, alert or lock.
+                status["analysis_history_status"] = HISTORY_FAILED
     # Last step before the status file: the alert reads the final status, and its own outcome is
     # recorded beside it. It never changes the status, the exit code or any other file.
     status["alert_status"], status["alert_http_status"] = send_run_alert(
@@ -3187,7 +3341,7 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
             continue
         try:
             root.mkdir(parents=True, exist_ok=True)
-            replace_atomic(root / LAST_RUN_STATUS_NAME, json_bytes(status), run_id[:8])
+            publish_verified(root / LAST_RUN_STATUS_NAME, json_bytes(status), run_id[:8])
         except OSError:
             pass
     if lock_path is not None:
@@ -3198,9 +3352,11 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
 def deliver_latest(run_dir, delivery_root, manifest, manifest_sha, extras, run_id):
     """Replace the Drive latest pair, the feed and the item index as one set (publish_verified_set).
 
-    extras is a list of (file name, data) published after the pair. No hourly folder goes to
-    Drive. Every temp copy is written and verified before any is moved, so a bad copy of any of
-    them leaves Drive with the previous verified pair, feed and item index.
+    extras is a list of (file name, data) written after the CSV and before the manifest: the
+    manifest names the hashes of all of them, so it is written last and a reader never sees it
+    point at a file still being written. No hourly folder goes to Drive. Every temp copy is
+    written and verified before any target is written, so a bad copy of any of them leaves Drive
+    with the previous verified pair, feed and item index.
     """
     tag = run_id[:8]
     try:
@@ -3210,8 +3366,9 @@ def deliver_latest(run_dir, delivery_root, manifest, manifest_sha, extras, run_i
         if manifest_sha is None or file_sha256(Path(run_dir, MANIFEST_NAME)) != manifest_sha:
             return DELIVERY_VERIFY_FAILED
         latest = {key: value for key, value in manifest.items() if not key.startswith("_")}
-        entries = [(delivery_root / LATEST_CSV_NAME, data), (delivery_root / LATEST_MANIFEST_NAME, json_bytes(latest))]
+        entries = [(delivery_root / LATEST_CSV_NAME, data)]
         entries.extend((delivery_root / name, extra) for name, extra in extras)
+        entries.append((delivery_root / LATEST_MANIFEST_NAME, json_bytes(latest)))
         publish_verified_set(entries, tag)
     except VerifyError:
         return DELIVERY_VERIFY_FAILED
@@ -3263,7 +3420,7 @@ def publish_latest(root, run_dir, manifest, run_id):
 
 
 # ---------------------------------------------------------------------------------------------
-# Error alerts (Telegram through an n8n webhook). Errors only; never changes a run's outcome.
+# Error alerts (email through an n8n webhook). Errors only; never changes a run's outcome.
 # ---------------------------------------------------------------------------------------------
 
 
@@ -3611,7 +3768,7 @@ def config_failure_manifest(raw, message, failure_class=FAILURE_CONFIG, clock=No
             if index and _same_path(status_root, root):
                 continue
             Path(status_root).mkdir(parents=True, exist_ok=True)
-            replace_atomic(Path(status_root) / LAST_RUN_STATUS_NAME, json_bytes(status), run_id[:8])
+            publish_verified(Path(status_root) / LAST_RUN_STATUS_NAME, json_bytes(status), run_id[:8])
         except (OSError, ValueError):
             pass
     return manifest
@@ -3698,8 +3855,15 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
             "message": manifest["message"],
             **({"analysis_purchasing_status": status["analysis_purchasing_status"]}
                if "analysis_purchasing_status" in status else {}),
+            **({"analysis_history_status": status["analysis_history_status"]}
+               if "analysis_history_status" in status else {}),
         }
     )
+    return run_exit_code(status)
+
+
+def run_exit_code(status):
+    """The process exit code for one run's status. Also recorded in the analysis build history."""
     if status["status"] != "success":
         return EXIT_FAILED
     if status["delivery_status"] not in (DELIVERY_HANDED, DELIVERY_NOT_CONFIGURED):
@@ -3714,7 +3878,8 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
     if status.get("analysis_purchasing_status") == ANALYSIS_FAILED:
         # #292 S4: a purchasing failure is visible too; the buying files were still published.
         return EXIT_FAILED
-    # alert_status is deliberately not read: an alert outcome never changes the exit code.
+    # alert_status and analysis_history_status are deliberately not read: neither the alert outcome
+    # nor the local build history ever changes the exit code.
     return EXIT_OK
 
 

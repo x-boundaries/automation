@@ -50,6 +50,21 @@ NEW_EXPIRY = "2028-11-18T00:00:00"
 PAST_DEADLINE = 120 + dl.WRITER_GRACE_SECONDS + 1
 
 
+# The committed example configs carry placeholders, never the real store (as member_tags.live.example.json
+# does, Controller answer 5). A test that needs one to parse copies the qualified store's two values in, as the
+# operator does in the private config.
+PLACEHOLDER_STORE = ("gid://shopify/Shop/1", "example.myshopify.com")
+((QUALIFIED_GID, QUALIFIED_DOMAIN),) = dl.QUALIFIED_CONNECTOR_STORES.items()
+
+
+def example_config(name: str) -> dict:
+    value = json.loads((ROOT / "config" / name).read_text(encoding="utf-8"))
+    shopify = value["shopify"]
+    assert (shopify["store_gid"], shopify["shop_domain"]) == PLACEHOLDER_STORE, name
+    shopify.update(store_gid=QUALIFIED_GID, shop_domain=QUALIFIED_DOMAIN)
+    return value
+
+
 def local(n: int) -> str:
     """Eight fake Singapore digits, built in code (never a literal number)."""
     return "9" + f"{n:07d}"
@@ -1736,12 +1751,33 @@ class ConfigTests(Base):
     def test_example_configs_parse_in_observe_mode(self):
         for name in ("member_benefits.example.json", "member_benefits.live.example.json"):
             with self.subTest(name=name):
-                cfg = bm.load_config(ROOT / "config" / name)
+                cfg = bm.parse_config(example_config(name)) if "live" in name else bm.load_config(ROOT / "config" / name)
                 self.assertFalse(cfg.benefits_write_enabled)
                 self.assertEqual((cfg.max_upgrades_per_run, cfg.qualify_threshold_cents, cfg.shopify.api_version), (3, 30000, "2026-10"))
                 self.assertTrue(cfg.amount_before_discounts and cfg.amount_exclude_shipping and cfg.same_day_signup_counts)
                 self.assertIs(cfg.amount_exclude_gift_cards, False)
                 self.assertEqual(cfg.gift_card_gateways, ("gift_card",))
+
+    def test_an_unqualified_store_is_refused(self):
+        # G2 #347 G-1: member_benefits' own proof that a store outside the pin is refused (test_member_tags.py has
+        # one for member_tags). The committed live example holds the placeholders and is refused as it stands; so
+        # are a fake *.myshopify.com domain with the pinned GID, and another GID with the pinned domain.
+        raw = (ROOT / "config" / "member_benefits.live.example.json").read_text(encoding="utf-8")
+        for gid, domain in (PLACEHOLDER_STORE, (QUALIFIED_GID, "other-store.myshopify.com"),
+                            ("gid://shopify/Shop/2", QUALIFIED_DOMAIN)):
+            value = json.loads(raw)
+            value["shopify"].update(store_gid=gid, shop_domain=domain)
+            with self.subTest(store_gid=gid[-3:]):
+                self.assertEqual(self.code(lambda: bm.parse_config(value)), "benefits_config_store_not_qualified")
+
+    def test_b0_runbook_says_to_replace_the_store_placeholders(self):
+        # G2 #347 doc note: a re-install from the live example must fill in the two store values first.
+        runbook = (ROOT / "docs" / "autocount2-automation" / "member_benefits_runbook.md").read_text(encoding="utf-8")
+        start = runbook.index("| B0 |")
+        b0 = runbook[start:runbook.index("\n", start)]
+        self.assertIn("Live config from `member_benefits.live.example.json`: replace its two placeholders (`store_gid`, "
+                      "`shop_domain`) with the qualified store's values", b0)
+        self.assertIn("the placeholders are refused, `benefits_config_store_not_qualified`", b0)
 
     def test_other_tools_configs_are_refused_both_ways(self):
         for name in ("member_sync.example.json", "member_type_move.example.json"):
@@ -1768,7 +1804,7 @@ class ConfigTests(Base):
                 with self.subTest(extra=extra):
                     self.assertEqual(self.code(lambda: bm.parse_config(raw_config(self.root, self.sync_root, **extra))), code)
         live = raw_config(self.root, self.sync_root, autocount_book="AED_XBOUNDARIES", shopify={
-            "store_gid": "gid://shopify/Shop/48759472277", "shop_domain": "xboundariessg.myshopify.com", "api_version": "2026-10",
+            "store_gid": QUALIFIED_GID, "shop_domain": QUALIFIED_DOMAIN, "api_version": "2026-10",
             "auth": {"method": "client_credentials", "client_id_env": "XB_SHOPIFY_BENEFITS_CLIENT_ID", "client_secret_env": "XB_SHOPIFY_BENEFITS_CLIENT_SECRET"}},
             ac2_credential_target=sync.LIVE_CREDENTIAL_TARGET, ac2_login_mode="owner_shared")
         self.assertEqual(self.code(lambda: bm.parse_config(live)), "benefits_config_type_move_state_root_required")
@@ -1792,6 +1828,48 @@ class ConfigTests(Base):
         sync.SyncLedger(other, check_custody=False).close()
         (other / sync.LEDGER_FILE).rename(other / bm.LEDGER_FILE)
         self.assertEqual(self.code(lambda: bm.BenefitsLedger(other)), "benefits_ledger_not_recognised")
+
+
+def make_voided_sync_ledger(root: Path, store: str, shop: str) -> Path:
+    """#268 PR-B: a sync ledger (made by the sync's own code) where customer 1
+    was an import create for sg(1), deleted and voided, and the member then
+    linked again to customer 3; customer 2 is an ordinary link."""
+
+    ledger = sync.SyncLedger(root, check_custody=False)
+    try:
+        ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=store, shop_domain=shop)
+        with ledger.tx() as conn:
+            ledger.add_link(conn, customer_gid(1), sg(1), "created_in_shopify", "bf2_created")
+            ledger.add_link(conn, customer_gid(2), sg(2), "matched", "test")
+        ledger.mark_readers_ready()
+        ledger.record_void(ledger.ref("c", customer_gid(1)), customer_gid(1))
+        with ledger.tx() as conn:
+            ledger.add_link(conn, customer_gid(3), sg(1), "matched", "phone_and_name_match")
+    finally:
+        ledger.close()
+    return root / sync.LINK_VOIDS_FILE
+
+
+class SyncLinkVoidTests(Base):
+    """#268 PR-B (design 5): the member core reads the sync's links through the sync's own reader:
+    a voided import link is out, the member's new link is in; one read-only connection; the
+    sidecar's bytes never change."""
+
+    def test_voided_out_relink_in(self):
+        sidecar = make_voided_sync_ledger(self.sync_root, STORE_GID, SHOP)
+        before = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        uris = []
+        real = sqlite3.connect
+
+        def spy(target, *args, **kwargs):
+            uris.append(str(target))
+            return real(target, *args, **kwargs)
+        with mock.patch.object(bm.sqlite3, "connect", spy):
+            links = bm.SyncLinks.load(self.sync_root, self.cfg())
+        self.assertEqual(links.by_gid, {customer_gid(2): sg(2), customer_gid(3): sg(1)})
+        self.assertEqual(links.by_key[sync.member_no_key(sg(1))], customer_gid(3))
+        self.assertEqual(len(uris), 1)
+        self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
 
 
 class SyncLedgerReadOnlyTests(Base):
@@ -4940,7 +5018,7 @@ class B2NoReinitGuardTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(), digest)
         for name in ("member_benefits.example.json", "member_benefits.live.example.json"):
             with self.subTest(name=name):
-                value = json.loads((ROOT / "config" / name).read_text(encoding="utf-8"))
+                value = example_config(name) if "live" in name else json.loads((ROOT / "config" / name).read_text(encoding="utf-8"))
                 self.assertEqual(bm.parse_config(value).rule_fingerprint(), self.EXAMPLE_FINGERPRINT)
 
 
@@ -5117,6 +5195,182 @@ class NF2MemberNoGuardTests(Base):
                     self.assertNotIn(member_no, json.dumps(out))
                 else:
                     self.assertEqual(self.code(call), "unlink_arguments_invalid")
+
+
+class NF2LaterTests(Base):
+    """PR #328 G2 LATER items. L1: ``held --code <code>``, a read-only
+    listing of held receipts for the VM screen (full MemberNo, order link and
+    day), never through ``_emit``. L2: ``_MemberNoUnsupported`` reaching
+    ``run()`` from a caller without its own handler stops the run with the
+    run row finished, never a crash that leaves it unfinished."""
+
+    run_main = CliTests.run_main
+    linked_odd_member = NF2MemberNoGuardTests.linked_odd_member
+
+    def run_held(self, *args: str, cfg: dict | None = None) -> tuple[int, str]:
+        path = self.temp / "config.json"
+        path.write_text(json.dumps(raw_config(self.root, self.sync_root, **(cfg or {}))), encoding="utf-8")
+        out = io.StringIO()
+        with private_root_allowed(self.temp / "elsewhere"), contextlib.redirect_stdout(out):
+            code = bm.main(["held", "--config", str(path), *args], clock=lambda: self.now)
+        return code, out.getvalue()
+
+    def tables(self) -> dict:
+        return B2ClaimLinksTests.tables(self)
+
+    def unfinished_runs(self) -> int:
+        return self.ledger.conn.execute("SELECT COUNT(*) FROM runs WHERE finished_at IS NULL").fetchone()[0]
+
+    # -- L2 ----------------------------------------------------------------------
+    def test_l2_the_guard_error_is_a_directlocalerror_with_its_own_code(self):
+        error = bm._MemberNoUnsupported()
+        self.assertIsInstance(error, dl.DirectLocalError)
+        self.assertNotIsInstance(error, dl.BridgeError)  # run() finishes the row and returns; it does not re-raise
+        self.assertEqual(error.code, "member_no_unsupported")
+
+    def test_l2_an_unguarded_caller_stops_the_run_with_the_run_row_finished(self):
+        # A future caller of _read_member without its own handler (here: the
+        # sign-up re-check, patched to read an odd member). Before L2 the plain
+        # Exception escaped run() and left the run row unfinished.
+        odd = nf2_shapes()["plus_and_spaces"]
+        self.book.members[odd] = fake_member(odd)
+        normal = self.guest_with_order(2)
+        engine = self.engine()
+        with mock.patch.object(bm.BenefitsEngine, "_recheck_signups", lambda eng, summary: eng._read_member(odd)):
+            out = engine.run(apply=True)
+        self.assertEqual((out["stopped"], out["alerts"], out["saves"]), ("member_no_unsupported", ["member_no_unsupported"], 0))
+        self.assertEqual((self.book.reads, self.book.saves), (0, 0))  # nothing sent to the bridge
+        self.assertEqual(self.unfinished_runs(), 0)
+        stored = json.loads(self.ledger.conn.execute("SELECT summary FROM runs").fetchone()[0])
+        self.assertEqual(stored["stopped"], "member_no_unsupported")
+        self.assertEqual(self.receipt(2)["state"], "ready")  # not decided in the stopped run; the next run goes on
+        self.advance(minutes=15)
+        out = engine.run(apply=True)
+        self.assertEqual((out["stopped"], out["saves"], self.book.members[normal]["type"]), (None, 1, "MEMBER"))
+
+    def test_l2_the_cli_exits_3_and_the_digest_shows_no_unfinished_run(self):
+        odd = nf2_shapes()["email"]
+        self.book.members[odd] = fake_member(odd)
+        self.assertEqual(self.run_main("init")[0], 0)
+        with mock.patch.object(bm.BenefitsEngine, "_recheck_signups", lambda eng, summary: eng._read_member(odd)):
+            code, out, _ = self.run_main("observe")
+        self.assertEqual((code, out["stopped"], out["alerts"]), (3, "member_no_unsupported", ["member_no_unsupported"]))
+        code, digest, _ = self.run_main("digest", "--hours", "24")
+        self.assertEqual((code, digest["runs"], digest["alerts"]), (0, {"completed": 1, "unfinished": 0}, {"member_no_unsupported": 1}))
+
+    # -- L1 ----------------------------------------------------------------------
+    def test_l1_held_lists_the_code_with_full_member_no_order_link_and_day_on_screen_only(self):
+        shapes = nf2_shapes()
+        self.linked_odd_member(1, shapes["leading_space"])
+        self.linked_odd_member(2, shapes["tab"])
+        self.guest_with_order(3)
+        self.engine()
+        self.ledger.add_claim(customer_gid(4), sg(4), "index", "phone_and_name_match")
+        self.links_by_gid[customer_gid(4)] = sg(5)  # a link conflict: held with another code
+        self.shopify.add(order_node(4))
+        self.assertEqual(sorted(self.engine().run(apply=False)["alerts"]), ["link_conflict", "member_no_unsupported"])
+        self.assertEqual(self.receipt(4)["code"], "link_conflict")
+        _, digest, _ = self.run_main("digest", "--hours", "24")
+        emitted = len(self.emitted)
+        before = self.tables()
+        code, text = self.run_held("--code", "member_no_unsupported")  # self.ledger still holds the lock, as a running task would
+        self.assertEqual(code, 0)
+        self.assertEqual(self.tables(), before)  # read only: no run row, nothing written
+        self.assertEqual(len(self.emitted), emitted)  # never through _emit (the JSON line other tools read)
+        self.assertIn("Held receipts with code member_no_unsupported: 2\n", text)
+        self.assertIn("VM screen only", text)
+        refs = {entry["ref"] for entry in digest["alert_refs"] if entry["code"] == "member_no_unsupported"}
+        for n, member_no in ((1, shapes["leading_space"]), (2, shapes["tab"])):
+            with self.subTest(member_no=bm.mask(member_no)):
+                ref = self.ledger.ref("o", order_gid(n))
+                self.assertIn(ref, refs)  # the ref the digest shows
+                self.assertIn(f"ref {ref}\n", text)
+                self.assertIn(f"https://{SHOP}/admin/orders/{order_number(n)}\n", text)
+                self.assertIn(f"MemberNo: {json.dumps(member_no)}   link: sync155\n", text)
+                self.assertIn(f"Order of {self.receipt(n)['order_date_sgt']} (Singapore day)", text)
+        self.assertIn("\\t", text)  # the tab is shown escaped, never as a raw tab
+        self.assertNotIn("\t", text)
+        for n in (3, 4):  # a ready receipt and a receipt held with another code are not listed
+            self.assertNotIn(str(order_number(n)), text)
+            self.assertNotIn(self.ledger.ref("o", order_gid(n)), text)
+        code, text = self.run_held("--code", "link_conflict")
+        self.assertEqual(code, 0)
+        self.assertIn("Held receipts with code link_conflict: 1\n", text)
+        self.assertIn(f"/admin/orders/{order_number(4)}\n", text)
+
+    def test_l1_a_claim_path_hold_shows_no_member_and_none_held_shows_zero(self):
+        code, text = self.run_held("--code", "member_no_unsupported")
+        self.assertEqual((code, json.loads(text)), (2, {"status": "refused", "code": "benefits_ledger_missing"}))
+        self.engine()
+        code, text = self.run_held("--code", "member_no_unsupported")
+        self.assertEqual((code, text.splitlines()[0]), (0, "Held receipts with code member_no_unsupported: 0"))
+        odd = nf2_shapes()["plus"]
+        self.book.members[odd] = fake_member(odd)
+        self.shopify.add(order_node(1))
+        with mock.patch.object(bm, "phone_forms", return_value=(sg(1), {odd})):
+            self.engine().run(apply=False)
+        code, text = self.run_held("--code", "member_no_unsupported")
+        self.assertEqual(code, 0)
+        self.assertIn("MemberNo: (none recorded)   link: (none)\n", text)
+
+    def test_l1_at_most_500_then_a_count_of_the_rest(self):
+        for n in (1, 2, 3):
+            self.linked_odd_member(n, nf2_shapes(n)["plus"])
+        self.engine().run(apply=False)
+        with mock.patch.object(bm, "HELD_LIST_MAX", 2):
+            code, text = self.run_held("--code", "member_no_unsupported")
+        self.assertEqual(code, 0)
+        self.assertIn("Held receipts with code member_no_unsupported: 3\n", text)
+        self.assertEqual(text.count("Shopify order: "), 2)
+        self.assertIn("... 1 more not shown (at most 2).\n", text)
+        self.assertEqual(bm.HELD_LIST_MAX, 500)
+
+    def test_l1_refusals_are_a_json_code_only(self):
+        self.engine()
+        for args in ((), ("--code", "Member No"), ("--code", "")):
+            with self.subTest(args=args):
+                code, text = self.run_held(*args)
+                self.assertEqual((code, json.loads(text)), (2, {"status": "refused", "code": "held_code_invalid"}))
+        code, text = self.run_held("--code", "member_no_unsupported",
+                                   cfg={"shopify": {**raw_config(self.root, self.sync_root)["shopify"], "store_gid": "gid://shopify/Shop/2"}})
+        self.assertEqual((code, json.loads(text)), (2, {"status": "refused", "code": "benefits_ledger_binding_mismatch"}))
+
+    def test_l1_a_v1_ledger_is_refused_and_left_as_it_is(self):
+        before = make_v1_ledger(self.root)
+        code, text = self.run_held("--code", "member_no_unsupported")
+        self.assertEqual((code, json.loads(text)), (2, {"status": "refused", "code": "benefits_ledger_not_recognised"}))
+        self.assertEqual((self.root / bm.LEDGER_FILE).read_bytes(), before)
+        self.assertFalse((self.root / (bm.LEDGER_FILE + "-wal")).exists())
+
+    # -- PR #338 G2 L1: the read-only open --------------------------------------
+    def test_338_l1_the_shared_read_only_open_is_mode_ro_and_query_only(self):
+        # _open_read_only (held and claim-links) opens the ledger as the digest
+        # does. Each guard is pinned on its own: the ?mode=ro URI, query_only on
+        # the returned connection, and mode=ro still refusing a write once
+        # query_only is switched off, so dropping either one fails this test.
+        self.engine()
+        real_connect = sqlite3.connect
+        calls = []
+
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return real_connect(*args, **kwargs)
+
+        with mock.patch.object(bm.sqlite3, "connect", spy):
+            conn, _meta = bm._open_read_only(self.root, config=self.cfg())
+        try:
+            self.assertEqual(len(calls), 1)
+            (target,), kwargs = calls[0]
+            self.assertEqual(target, (self.root / bm.LEDGER_FILE).resolve().as_uri() + "?mode=ro")
+            self.assertIs(kwargs.get("uri"), True)
+            self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("UPDATE meta SET id = id")
+            conn.execute("PRAGMA query_only=OFF")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                conn.execute("UPDATE meta SET id = id")
+        finally:
+            conn.close()
 
 
 class ClassifySaveTests(unittest.TestCase):

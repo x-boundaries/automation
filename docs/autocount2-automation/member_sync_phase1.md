@@ -1,5 +1,7 @@
 # Member Sync Phase 1: Two-Way Create (#155)
 
+**Cancelled (owner, 22 Nov 2026):** AutoCount -> Shopify creates (S6) and the backfill of AutoCount members to Shopify (BF2) will not go live. The sync stays one way, Shopify -> AutoCount; this code stays in the repository, switched off (`shopify_create_enabled` and `backfill_members_enabled` false, no `write_customers` scope). The S6 and BF2 text below is kept as the record of what was built.
+
 Status (2026-10-27): source and offline tests, draft PR, round 10 after
 Owner UAT r4 on the test book (23-24 October 2026, PASS). Nothing here has
 run against production AutoCount or Shopify. Every write
@@ -557,7 +559,7 @@ example) is `membership.birthday_month` / `single_line_text_field` (13 Nov
 - The immediate path (`immediate_create_enabled`), probe wakes
   (`probe_wake_enabled`), and the probe task until step P3.
 - #155 BF2a: `backfill_members_enabled` and the `write_customers` scope.
-  S6 goes on only at the attended S6 sitting (design 6.4), and stays on
+  S6 and BF2 are cancelled (owner, 22 Nov 2026): both stay off for good. Before that, S6 was to go on only at the attended S6 sitting (design 6.4), and stay on
   overnight only with the BF2b daily summary and its setting
   `shopify_creates_expected: true` (Controller Q2). The Forms "attached but not applied" alert Flow is a
   separate owner-approved item (Controller Q3).
@@ -1093,6 +1095,12 @@ or a shared phone, a person decides whether to key or link by hand.
 
 ### Backfill of AutoCount members to Shopify (#155 slice BF2a, one-off)
 
+**Cancelled by the owner on 22 Nov 2026; not run.** On 1 Dec 2026 the owner
+approved importing existing AutoCount members with this same command, clean
+matches only (member journey): see [AutoCount member import](#autocount-member-import-clean-matches-only)
+below, which tightens the rules in this table and replaces the procedure at
+the end of this section. S6 (creates from the live 15-minute run) stays off.
+
 `backfill-members` brings every in-scope AutoCount member to Shopify: linked
 to the customer they already are, created (only with an email), or held for
 a person. It is attended and one-off; S6 (the live 15-minute run) uses the
@@ -1120,12 +1128,16 @@ created, a link is permanent):
 | A8 | Both forms of the number are MemberNos (or two MemberNos with the same key) | person | `bf2_memberno_conflict` |
 | A7 | Phone shared with another member (the sync's phone rule) | person | `bf2_phone_shared_in_ac2` |
 | A9 | Name blank, over 255 characters or with a control character | person | `bf2_no_name` |
+| H7 | A `MEMBER` whose expiry is blank, not a date, or before 2020-01-01 (member import; checked right after the type and active checks, before the expiry rule) | person | `bf2_member_expiry_unreadable` |
+| H5 | A placeholder email: local part (any case) `na`, `nil`, `none`, `no`, `noemail`, `nomail`, `null`, `test`, `xxx`, `abc`, `-` or `.`, or a domain listed in `import_refused_email_domains` (member import) | person; never linked or created on it | `bf2_email_placeholder` |
+| H6 | A placeholder name (any case, spaces collapsed): `cash`, `cash sales`, `walk in`, `walkin`, `customer`, `guest`, `member`, `test`, `staff`, `na`, `nil` (member import) | person | `bf2_name_placeholder` |
 | A10 | Shopify refused an earlier create for exactly this member's current name, email and phone (BF2b, G2 LATER 3) | person, never re-sent; the class is counted (`shopify_user_errors_email`, `_phone`, `_metafield`, `_other`) | `bf2_create_rejected_held` |
 | B1 | Phone on more than one customer | person | `bf2_phone_on_multiple_customers` |
 | B2/C1 | The customer found is linked to someone else (either ledger, or used earlier in this call) | person | `bf2_customer_linked_elsewhere` |
 | B3/C1 | Staff unlinked exactly this pair in the member core | person | `bf2_claim_pair_unlinked` |
 | B4/C3 | The customer to link has an open Shopify -> AC2 write (INTENT or UNCERTAIN), as `initial-link` and BF1 | hold, never linked meanwhile | `bf2_customer_held_by_open_write` |
-| B4 | One customer by phone, the two-word name rule matches | **link** | `bf2_linked` + `bf2_phone_and_name` (note `bf2_link_email_differs`) |
+| B4 | One customer by phone, the two-word name rule matches, and the emails agree or one side has none | **link** | `bf2_linked` + `bf2_phone_and_name` |
+| H1 | As B4, but both have a usable email and they differ (member import; was a link with the note `bf2_link_email_differs`) | person | `bf2_phone_link_email_differs` |
 | B5 | One customer by phone, another name | person; the email is not tried | `bf2_phone_other_name` |
 | C2 | Nobody by phone; the email customer has another phone | person | `bf2_email_customer_other_phone` |
 | C3 | Nobody by phone; one customer by email, the name rule matches | **link** | `bf2_linked` + `bf2_email_and_name` |
@@ -1136,6 +1148,7 @@ created, a link is permanent):
 | D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created` |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
+| C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Which clone the daily summary reads" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
 
 A member with the decline marker found by B4 or C3 **is linked** (Controller
 Q1, 13 Nov 2026: the link writes nothing to Shopify; counted
@@ -1273,6 +1286,189 @@ phone for the probe (design 6.1).
 backfill made carry the tag `ac2-backfill` and can be deleted by hand while
 they have no orders.
 
+### AutoCount member import (clean matches only)
+
+The owner approved on 1 Dec 2026 importing existing AutoCount members into
+the live Shopify store with `backfill-members`: clean matches only, anything
+doubtful held for staff, every imported customer "not subscribed", phone-only
+members never created, and every live step its own owner OK. Design: the
+import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; nothing in the live
+15-minute run changes.
+
+**What the first slice adds**
+
+- Clean-only rules H1, H5, H6 and H7 (rows above). A held member is on the
+  staff list with its code and is decided again on the next pass, so a staff
+  fix in AutoCount clears it.
+- The consent read-back C1 (row above): `customer(id)` with
+  `defaultEmailAddress.marketingState` and `defaultPhoneNumber.marketingState`
+  (a read; the create still sends no consent key).
+- `population_by_type` and `counts_by_type` in every call's output: the same
+  classes split by member type (a configured type by name, any other type
+  `other`); each adds up to its total.
+- `call_id` in every call's output (`bf2-...` for an applied call, its run
+  id; `bf2dry-...` for a dry run) and `held_file` (`written` or
+  `unwritten`). Each call writes `<state root>\import_reports\<call id>.held.json`:
+  the full MemberNo and code of every member it held. Private (the state
+  root's own access rule); never printed, never in the ledger.
+- `backfill-members-report --config <copy> --run <call id>` (one call) or
+  `--since <UTC time> --until <UTC time>` (a sitting, at most 31 days;
+  `YYYY-MM-DDTHH:MM:SSZ`), optional `--out <file name>`: writes one new file
+  in `<state root>\import_reports` with the **undo list** (customer GID and
+  MemberNo of every customer those calls created: joined on the calls' own
+  create rows, never on time alone; an uncertain create found later belongs
+  to the call that sent it) and the **held list** (MemberNo and code). The
+  screen shows counts, codes, keyed refs and masked MemberNos only; `--out -`
+  (stdout), a path, another folder or an existing file is refused. A call
+  whose held file is missing is counted in `held_files_missing`, never
+  skipped silently. Read-only ledger, no lock, no Shopify or AutoCount call.
+- `import_refused_email_domains`: the shop's own email domains (lowercase,
+  at most 20; to be confirmed from the R0 counts). On the live book
+  `backfill-members --apply` is refused (`import_refused_email_domains_unset`)
+  until the key is stated; `[]` states "none".
+
+**Separate Shopify app.** The import uses its own app ("XB Member Import",
+`read_customers` and `write_customers`), created and installed by the owner
+(step O1), never `write_customers` on the live sync app: the live run's scope
+check is exact, so adding the scope there would stop it or force S6 on.
+`config/member_import.live.example.json` is the import's config copy: the
+live config plus the import app's variable names
+(`XB_SHOPIFY_IMPORT_CLIENT_ID` / `_SECRET`, set by the owner on the VM, never
+in chat), `token_cache` `none` (the shared state root keeps the live sync's
+cached token; a second app's cache would replace it), `shopify_create_enabled`
+true, `backfill_members_enabled` false until a batch, types `["MEMBER"]`,
+the member core's root, the backfill caps and the domain list. The live
+task's config is never changed. Uninstalling the app at the end removes all
+write power.
+
+**Steps after merge (each with its own owner OK; design section 6):** R0
+read-only counts; O1 the app; V1 a pinned clone and the config copy
+(`check-config`; the live config's sha256 unchanged); D1 a full dry run with
+`XB-MemberSync` and `XB-MemberBenefits` paused (resumed in `finally`), then
+`backfill-members-report --since/--until` for the hold list; W1 the summary's
+`backfill_members_window`; P0 the probe (as BF2 step 4, now also C1 passing);
+L1 `--apply --max 5`, one call, then the report and the owner's admin check;
+L2 the rest in sittings (only after R1 below, the readers' move and the
+readers-ready mark); L3 a last dry run, switches off, window removed, the app
+uninstalled, the hold list to staff.
+
+**Undo for a batch:** U0 the stop file `STOP-backfill-members`; U1
+`backfill_members_enabled` false in the copy; U2 `backfill-members-report`
+for the call or sitting (the undo list); U3 the owner deletes those customers
+in the Shopify admin (only while they have no orders); U4 `void-import-link`
+for each deleted customer (below), so the member can be linked or created
+again later; U5 uninstall the app. Before R1 (no readers-ready mark) U4 is
+refused: a deleted import customer's member then stays "linked" in the
+ledger, and their later online sign-up is held for staff.
+
+**Exit 3 `bf2_created_consent_unexpected`:** the customer was created and is
+linked. Open it in the admin: if email or SMS is not "not subscribed", the
+owner decides (set it back, or delete the customer: U3, then U4). Do not run
+another call until the Controller says.
+
+**Exit 3 `bf2_create_uncertain`:** the create may or may not have landed.
+When the tasks resume, the live run may find and link that customer
+without any consent read (the read-back runs only for creates DONE in an
+import call or found by an import call's own settle). Once the customer
+shows in the admin (or the next import call or live run counts
+`uncertain_write_resolved_linked`), check its email and SMS marketing
+state there; anything but "not subscribed" goes to the owner as above.
+
+**Which clone the daily summary reads.** The daily summary runs
+`xb_member_sync.py digest` from its own clone: today the live member-sync
+clone the `XB-MemberSync` task runs, not the import's clone. A digest from a
+commit before the import has no `consent_unexpected` count, so on a consent
+stop day the summary stays CLEAN and the exit 3 in the VM chat is the only
+signal. R1 below moves that clone to the link-void commit, after which the
+summary stops on a consent stop as the C1 (consent) row says. Do R1 before
+the probe (P0) and the batch of 5 (L1) where the dates allow; if P0 or L1
+runs before R1, its prompt must say that exit 3 is the only consent signal.
+
+**What the second slice adds (link void)**
+
+The ledger's `links` table keeps exactly one row per MemberNo and per
+customer and is never changed or deleted, so without this slice a member
+whose imported customer the owner deleted stays "linked" to a customer that
+no longer exists.
+
+- A sidecar file `link_voids.sqlite3` beside the ledger, in the same private
+  state root (no ledger schema change; schema 3 stays). It holds the
+  readers-ready mark, one row per void (customer GID, MemberNo, the link's
+  code, `customer_read` `not_found`, time) and the links made again for a
+  voided member (`relinks`). Nothing in it is ever changed or deleted.
+  Missing file = no voids: every reader then works exactly as before.
+- Every reader of the sync's links uses the same view (the ledger's links
+  and the relinks, less every voided customer): the live run and
+  `backfill-members` (link checks, open-write checks, settle), `digest`
+  (the `links` count, plus a `link_voids` block with `voids` and `relinks`
+  only when the sidecar exists), `coverage`, `status` (a `link_voids` block
+  when it exists), `backfill-members-report`, the probe, the tags tool and
+  the member core. Readers open the sidecar `mode=ro`; a sidecar that is
+  unreadable, of another version, or made for another ledger is a refusal
+  (`link_voids_unreadable`, `link_voids_version_unknown`,
+  `link_voids_binding_mismatch`), never "no voids". A reader on an older
+  commit never opens it and keeps seeing the old link (the status quo).
+- A voided member is UNSEEN again: the next import pass may link or create
+  (its old DONE create no longer holds it), and a later online sign-up with
+  the same mobile and name links. That new link goes to `relinks` in the
+  same transaction as the rest of the step; still one live link per member
+  and per customer, and a voided customer is never linked again.
+- `link-void-readers-ready --config <config>` (dry run: shows whether the
+  mark exists) and `--apply`: makes the sidecar with the mark, built under
+  a temporary name and renamed into place; never changes an existing one.
+  No login.
+- `void-import-link --config <import copy> --customer-ref <c-...>`, dry run
+  by default, `--apply` writes the void. The `c-...` ref is on
+  `backfill-members-report`'s screen (`undo_refs[].customer_ref`; a keyed
+  ref, never the GID). Refused, each before any Shopify login:
+  `link_void_readers_not_ready` (no mark), `link_void_ref_invalid`,
+  `link_void_link_unknown`, `link_void_already_voided`,
+  `link_void_not_import_link` (only a `created_in_shopify` link with code
+  `bf2_created`, or with `uncertain_write_found`: the latter is any found
+  uncertain create, by the import's settle or by the live run's own, since
+  the ledger cannot tell them apart; harmless, as the customer must already
+  be gone),
+  `link_void_open_write` (an INTENT or UNCERTAIN write for the member).
+  Then one `customer(id)` read with the import app: refused while the
+  customer exists (`link_void_customer_exists`) or when the read fails
+  (`link_void_customer_read_failed`). Output: refs and a masked MemberNo
+  only. Never writes to Shopify or AutoCount.
+- `backfill-members-report`: the undo list includes creates made again
+  after a void and marks a voided one (`voided`, and `voided_count` on the
+  screen); each create is listed under exactly one call, the oldest whose
+  span holds it (two calls can share a second); the held list follows the
+  calls' own start times (the latest call's code wins, dry and applied calls
+  mixed), and a member on the undo list is not also on the held list.
+
+**Crash window (accepted).** The ledger runs in WAL mode, so the two files
+are not committed as one: a crash, power loss or I/O failure in the instant
+a relink commits can keep the ledger's part (a DONE create) without the
+sidecar's (the relink). Effect: that member is held
+(`bf2_member_held_by_open_write`, which a DONE write never releases) and
+the customer stays unlinked in the sync ledger. Nothing links it
+automatically (the live run's sign-up path only takes customers with the
+registration tag, which an import create does not carry); no second
+customer is ever created. The member stays on the held list until a person
+decides. No step edits either file by hand.
+
+**Keep the two files together.** Never copy, move or restore the ledger
+without the sidecar beside it (or the sidecar without its ledger). A
+ledger found without its sidecar reads as "no voids" with no refusal, so
+voided links would come back and relinks would disappear.
+
+**R1: readers' move and the readers-ready mark (after the slice merges;
+its own owner OK; before L2).** Readers before writers: move the live
+member-sync clone (the `XB-MemberSync` task and the daily summary run it),
+the tags tool's clone and the member core's clone to the merge commit (the
+member-removals tool, not installed yet, also reads the links through the
+member core: install it at or after this commit), each
+after the usual full-diff check and two clean scheduled runs; then
+`link-void-readers-ready --config <live config> --apply`. Rollback before
+any void: move the clones back (the sidecar then sits unread). After a
+void, moving a reader back makes it see the deleted customer's old link
+again (the status quo before the slice: safe, but the member's later
+sign-up is held for staff).
+
 ### Releasing a customer held by an open write
 
 There is no release command (checked at `017ec98`): the CLI has only
@@ -1390,7 +1586,12 @@ refused earlier reads nothing):
    a second count of anything read again. Only a complete read moves the
    read day (the cursor is then cleared). A cursor from another read day is
    not used; a read that fails without moving from a kept cursor clears it
-   (the next run reads the day again from its start).
+   (the next run reads the day again from its start). #155 FH1c: so does a
+   kept cursor whose first page comes back empty with no next page.
+   Shopify documents nothing on cursor stability, so that answer is not
+   taken as the end: moving the read day there could skip customers never
+   read. It costs one run (`forms_read_incomplete` and
+   `forms_read_stalled`), and the seen-marks stop a second count.
 6. A run that stops before the end counts `forms_read_incomplete`; one that
    also made no progress at all counts `forms_read_stalled`.
 
@@ -1420,8 +1621,14 @@ than one day ahead of the run is unreadable (`forms_record_invalid`). The
 seen-mark of an unreadable record is named by a keyed digest of the customer
 and the raw values, and is never pruned, so the same unreadable record is
 counted once however long it stays; a new submission changes the values and
-is counted as new. A readable record's mark is pruned after 120 days, and a
-readable record older than 119 days is never classified, so a pruned mark
+is counted as new. #155 FH1c: a record refused only because its
+`submitted_at` is too far ahead is marked under its submission id instead
+(still `forms_record_invalid`, still never pruned). When its time later
+comes within range, the same submission finds that mark and is not counted
+again, so it stays counted once as `forms_record_invalid`. A Flow that
+writes wrong times shows as a steady `forms_record_invalid`; fix the Flow,
+and new submissions are classified normally. A readable record's mark is
+pruned after 120 days, and a readable record older than 119 days is never classified, so a pruned mark
 can never lead to a second count.
 
 **"Unused"** (design B9) means all four of: `numberOfOrders` "0",
@@ -1473,6 +1680,13 @@ shape (check its inputs against the table above). A steady
 `forms_read_stalled` means the reads cannot keep up or keep failing: raise
 `forms_watch_max_pages` (up to 20) and check the run's errors before
 blaming the Flow; the counts may be behind until it clears.
+
+**Switch-on probe (#155 FH1c G2 N1).** If `forms_read_stalled` alternates
+on consecutive runs (one run stalled, the next not) with no read errors and
+no new sign-ups, raise `forms_watch_max_pages` by 1. That pattern is a
+full last page at exactly the page cap, when Shopify still reports a next
+page; it stops at the next tagged update, and the seen-marks stop any
+second count meanwhile.
 
 ### UAT checklist
 
@@ -1568,7 +1782,7 @@ and `tests/test_member_sync_bridge_ps.py`.
 | S3 | `initial_link_enabled` true, `initial-link --apply` until complete, back to false | OK-2 "INITIAL LINK" (may be merged with OK-3, Q8) | `initial_link_linked` = the last dry run's would-link; one linked member unchanged in AutoCount | Before S5 only: archive the live ledger and redo S1-S3 (no external effect). After S5, never delete the live ledger |
 | S4 | Shadow schedule: `changelog_xml_column` `"Content"`, installer dry run (no `-Register`) output reviewed, one manual `run --direction both` as the task account, then `-Register` | OK-3 "SHADOW SCHEDULE" | 3 scheduled runs with result 0 or 3 and only expected alerts (`waiting_for_staff` counts, `sign_up_past_cutoff_create_disabled`, `no_phone_sign_up_needs_staff`, `memberno_*`, `ac2_pending_would_create_backlog`); 0 writes; `digest` readable and its `runs.duration_seconds_max` well under 600 s (above about 300 s: lower `max_pending_rechecks_per_run` first, "Schedule" below); then at least 2 days in shadow | Disable `\XB\XB-MemberSync` in Task Scheduler |
 | S5 | `max_writes_per_run` 1 and `ac2_create_enabled` true before a 06:00 run; check the first create in AutoCount and at one till; then `max_writes_per_run` 5 | OK-4 "AC2 CREATES" (never merged) | First create correct (MemberNo, type = `ac2_create_member_type`, live `GUEST`, name, mobile, DOB, RegisterDate, no ExpiryDate) and seen at a till; no `uncertain` write; `created_after_wait` raised; no duplicate next run | `ac2_create_enabled` false (next run). A wrong record is fixed or deleted by the Owner in AutoCount; the sync has no update or delete |
-| S6 | (#155 BF2b rewrite; design 6.3-6.4, the BF2a procedure steps 2-6.) Before: the live task moved to the merged BF2b commit (its own VM step, switches as now, two clean scheduled runs). One attended sitting, owner present: the three tasks paused; the Flow list re-checked (nothing on "Customer created"); owner adds `write_customers` to **XB AutoCount Member Sync**; live config `shopify_create_enabled: true` (backup first) and `check-config`; the P0 probe (test-book config, the owner's test email and phone, the dry run showing only the probe member first); the P1 pilot of 3 live members (`backfill-members --apply --max 1`, three calls); the daily summary settings `shopify_creates_expected: true`; the tasks resumed. No other test-book probe is needed (the old Q3/Q9 probe is replaced by P0) | OK-5 "SHOPIFY CREATES" (never merged) | P0: first name, email, phone, tags `ac2-member` + `ac2-backfill`, MemberNo metafield, birthday month as a month NAME, email and SMS "not subscribed", not invited, no email in the timeline or the test mailbox, one "MG member dates" Flow run ending "None"; P1: each of the 3 checked the same way; the next live run and `digest --hours 1` clean; the next daily summary CLEAN with S6 creates counted | `shopify_create_enabled` false AND remove `write_customers` (with only one of them every run refuses on scope, `shopify_token_scope_not_expected`, which is safe but stops the sync); summary setting `shopify_creates_expected` back to false; created customers carry `ac2-member` (and `ac2-backfill` for the backfill's) and can be deleted by hand while they have no orders |
+| S6 | **Cancelled (owner, 22 Nov 2026); not run.** (#155 BF2b rewrite; design 6.3-6.4, the BF2a procedure steps 2-6.) Before: the live task moved to the merged BF2b commit (its own VM step, switches as now, two clean scheduled runs). One attended sitting, owner present: the three tasks paused; the Flow list re-checked (nothing on "Customer created"); owner adds `write_customers` to **XB AutoCount Member Sync**; live config `shopify_create_enabled: true` (backup first) and `check-config`; the P0 probe (test-book config, the owner's test email and phone, the dry run showing only the probe member first); the P1 pilot of 3 live members (`backfill-members --apply --max 1`, three calls); the daily summary settings `shopify_creates_expected: true`; the tasks resumed. No other test-book probe is needed (the old Q3/Q9 probe is replaced by P0) | OK-5 "SHOPIFY CREATES" (never merged) | P0: first name, email, phone, tags `ac2-member` + `ac2-backfill`, MemberNo metafield, birthday month as a month NAME, email and SMS "not subscribed", not invited, no email in the timeline or the test mailbox, one "MG member dates" Flow run ending "None"; P1: each of the 3 checked the same way; the next live run and `digest --hours 1` clean; the next daily summary CLEAN with S6 creates counted | `shopify_create_enabled` false AND remove `write_customers` (with only one of them every run refuses on scope, `shopify_token_scope_not_expected`, which is safe but stops the sync); summary setting `shopify_creates_expected` back to false; created customers carry `ac2-member` (and `ac2-backfill` for the backfill's) and can be deleted by hand while they have no orders |
 | S7 | Hypercare, 14 days: `digest --hours 24` and `status` daily, masked counts and `runs.duration_seconds_max` to the Controller | none (read-only) | No action-needing alert left open; `duration_seconds_max` stays under about 300 s (else lower `max_pending_rechecks_per_run`) | Disable the task after two non-0/3 results in a row |
 | P3 | Probe in observe mode, after S5 has passed: VM clone to the merged #155 P1+P2 SHA, the probe task registered with `probe_wake_enabled` false, 3 days ("Immediate create (after S5)" below) | "PROBE OBSERVE" | Would-wake times match real sign-ups (one `would_wake` per new sign-up, within about 2 minutes of it); no wake storm (fewer than about 3 per sign-up, digest `probe.days`); the probe finishes in under 10 s; no AutoCount session from the probe in AutoCount's logged-in users list; the main task unchanged | Disable `\XB\XB-MemberSync-Probe` |
 | P4 | Immediate creates: staff briefed on the procedure below first; blocker A6 cleared; the A5 test-book UAT passed (one immediate create, plus a duplicate-MemberNo save in the HQ screen, which AutoCount must refuse); `immediate_create_enabled` and `probe_wake_enabled` true, window `all_day`, caps 6 and 144; 7 days | "IMMEDIATE CREATES" (never merged with OK-4 or OK-5) | 7 days: digest `create_latency_seconds.p95` at most 120 (sign-up to HQ create at most 2 minutes); every counter case seen at the till, with its time recorded; 0 till-side duplicate MemberNos; no `uncertain_*`; the Owner's session never signed out; caps never hit by real traffic (`caps.create_rate_capped` 0) | Any of the three off switches below |
@@ -1604,7 +1818,8 @@ credential migration first, so the probe does not fail
   long one login takes on the VM is not known yet; S4 measures it (`digest`
   prints `runs.duration_seconds_max` and `duration_seconds_median`).
 - Run-time check (S4, then daily in S7): compare the digest's
-  `duration_seconds_max` with the 600 s execution limit. If it passes about
+  `duration_seconds_max` with the 520 s limit (the error-alert wrapper stops
+  a run at 520 s, before the task's own 600 s limit). If it passes about
   300 s, lower `max_pending_rechecks_per_run` (config edit, next run). A
   longer interval does not help: it does not shorten a run, only spaces the
   runs out, and a run that reaches the limit is still stopped part-way.
@@ -1723,35 +1938,168 @@ The dry run prints the task XML that `-Register` registers: folder `\XB\`
 (pinned: `-TaskPath` accepts only exactly `\XB\`, G2 #281 LATER-4),
 name `XB-MemberSync`, one trigger repeating every `-IntervalMinutes` with no
 end, `IgnoreNew`, `PT10M`, `LeastPrivilege`, logon `Password`, action
-`python <repo>\directlocal\xb_member_sync.py run --config <live config> --direction both`.
+`python <repo>\directlocal\xb_member_sync_alert.py run --config <live config> --direction both`
+(the sync through its errors-only alert wrapper: "Error alerts" below).
 It never replaces an existing task.
 
 ### Hypercare alerts that need action
 
-`create_rate_capped` (#155 P1: a cap was reached; the held sign-ups wait
-for room or the 06:00 rule; at most one alert per hour), `possible_duplicate_member`, `memberno_exists_outside_window`,
-`memberno_conflict`, `initial_link_member_no_conflict`,
-`customer_held_by_open_write`, `uncertain_write_*`, `ac2_member_hold_stuck`,
-`shopify_pending_backlog`, `no_phone_sign_up_needs_staff` (staff key that
-member by hand; it stays unlinked in phase 1), `member_type_unknown`
-(the configured type is missing in the book; every create is refused until
-fixed), `ac2_pending_would_create_backlog` (expected in shadow; after S6 it
-means the backlog is draining: once `shopify_create_enabled` is true the
-whole AC2 queue is read oldest first by ChangeLog ID, so a new walk-in waits
-behind the older backlog, G2 #281 LATER-1), and any refusal (exit 2), for example
-`ac2_credential_user_refused`. They reach the Owner by email in the daily
-summary at 06:40 (#288 slice 3, below); there is no real-time push for them
-until S6 is reviewed (#288 G0 Q8).
+These alert codes need someone to act. This list is, code for code, the
+closed list `ACTION_ALERTS` in `Member Sync - Daily Summary` (a test checks
+that the two match; no prefix match): a CLEAN morning that carries one of
+them is still emailed (#288 fix 1, G2 C1).
+
+- `create_rate_capped`: #155 P1: a cap was reached; the held sign-ups wait
+  for room or the 06:00 rule; at most one alert per hour.
+- `possible_duplicate_member`
+- `memberno_exists_outside_window`
+- `memberno_conflict`
+- `initial_link_member_no_conflict`
+- `customer_held_by_open_write`
+- `ac2_member_hold_stuck`
+- `shopify_pending_backlog`
+- `no_phone_sign_up_needs_staff`: staff key that member by hand; it stays
+  unlinked in phase 1.
+- `member_type_unknown`: the configured type is missing in the book; every
+  create is refused until fixed.
+- `ac2_pending_would_create_backlog`: expected in shadow; after S6 it means
+  the backlog is draining: once `shopify_create_enabled` is true the whole
+  AC2 queue is read oldest first by ChangeLog ID, so a new walk-in waits
+  behind the older backlog (G2 #281 LATER-1).
+
+Also needing action, but not alert codes: an uncertain write (the sync
+counts it under `uncertain_write_*`; the summary's open uncertain writes
+make the morning STOP, `uncertain_writes`) and a refusal (exit 2, for
+example `ac2_credential_user_refused`; the summary makes the morning STOP,
+`task_last_result`, when it is the sync task's last result). A morning whose
+alert list was cut to 20 codes (`other_alert_codes`) is emailed too, since a
+cut code may be one of the above. The daily summary that emailed them is off
+(owner, 6 and 7 Dec 2026). The errors-only alert ("Error alerts", next)
+emails `possible_duplicate_member`, `member_type_unknown`, open uncertain
+writes, refusals and every alert that is not a staff matter within the run
+that finds them; the staff matters listed there are not emailed.
+
+### Error alerts
+
+Owner, 6 Dec 2026: a member-sync failure is emailed as a short errors-only
+alert, silent while all is fine (the daily summary is off). The task
+`\XB\XB-MemberSync` runs `directlocal\xb_member_sync_alert.py` with the same
+arguments as before (`run --config <live config> --direction both`). The
+wrapper:
+
+1. runs `xb_member_sync.py run` (unchanged) as a child with the same
+   interpreter and arguments, and passes its output through;
+2. stops the child after 520 seconds, before the task's own 10-minute limit,
+   the same way the limit stopped it before (an open write stays UNCERTAIN and
+   holds its customer); the task's last result is then 1;
+3. after a completed run only, runs `xb_member_sync.py digest --hours 1`
+   (read-only: no lock, no login, no write);
+4. when something needs fixing, POSTs one codes-only
+   `xb.member_sync.error_alert.v1` event to the n8n workflow
+   `Member Sync - Error Alert` (`n8n-workflows/member_sync_error_alert.workflow.json`),
+   which emails it through `XB Ops Alert Email`: subject
+   `[XB alert] MEMBER-SYNC ERROR <first code>` (`+N` when there are more);
+5. exits with the sync's own exit code, so the task's last result means what
+   it meant before.
+
+| Code | Means | First look |
+| --- | --- | --- |
+| `sync_refused` (with the refusal code) | exit 2: the sync refused to run (credential, config, ledger, lock ...). An AutoCount login or read failure is a refusal too, for example `bridge_read_failed:autocount_login_rejected` or `bridge_read_failed:autocount_sql_connection_failed` | the refusal code in this runbook; for `bridge_read_failed:*`, AutoCount and its bridge |
+| `sync_timed_out` | the run took over 520 seconds and was stopped | the next run's result; open uncertain writes |
+| `sync_crashed` (with the exit code) | an exit code other than 0, 2 or 3 | run `run` by hand on the VM |
+| `sync_no_answer` | exit 0 or 3 without the result line | as `sync_crashed` |
+| `runs_unfinished` (with a count) | runs of the last hour that did not finish (digest) | the digest |
+| `uncertain_writes` (with a count) | open UNCERTAIN writes; each holds its customer (digest) | `digest --hours 1`; never send the write again by hand |
+| `possible_duplicate_member` | the alert of that name | "Hypercare alerts that need action" |
+| `member_type_unknown` | every create is refused until the type exists in the book | "Hypercare alerts that need action" |
+| `shopify_write` | a Shopify customer create while `shopify_create_enabled` is false, or an uncertain create | stop the sync first (off switch), then look |
+| `alert_unexpected` (with the alert codes) | a run alert that is not a staff matter (below), for example `changelog_id_reset_detected`, `changelog_row_unparsed`, `member_linked_to_other_customer`, `shopify_customer_linked_to_other_member`, `ac2_member_hold_stuck`, `created_time_missing`, or any code added to the sync later | the alert's row in "Hypercare alerts that need action" or the sync's code; `digest --hours 1` |
+| `digest_failed` | the digest after a completed run refused or did not answer | run `digest --hours 1` by hand |
+
+- Errors only: a clean run sends nothing, and so does a run whose only
+  alerts are staff matters. The staff matters are a closed list:
+  `waiting_for_staff`, `created_after_wait`, `no_phone_sign_up_needs_staff`,
+  `max_writes_per_run_reached`, `shopify_pending_backlog`,
+  `ac2_pending_would_create_backlog`, `customer_held_by_open_write`,
+  `create_rate_capped` and every `memberno_*` code. Every other alert is
+  emailed (`alert_unexpected`), so a new alert never goes silent. There is
+  no heartbeat and no daily OK mail.
+- Once per problem per Singapore day: the same code is not sent again that
+  day; a refusal counts per refusal code and an unexpected alert per alert
+  code, so a different AutoCount refusal later the same day is still sent.
+  One email names at most 5 unexpected alert codes; the rest go at the next
+  run. Only n8n's 200 answer counts as sent: a 400, 500, 502 or no answer
+  is not, so the next run (15 minutes later) tries again.
+- The event carries closed codes, the sync's refusal and alert codes, two
+  counts, the exit code and the time only: never a name, phone, email,
+  MemberNo, customer reference or path.
+- Settings: `member_sync_error_alert.json` in the same folder as the live
+  sync config (no new key in the sync config); example
+  `config/member_sync_error_alert.example.json`. `output_dir` is a local
+  folder outside the sync state root; it holds
+  `member_sync_error_alert_state.json`: today's sent codes and `last`, the
+  latest outcome (`at`, `status`, `http_status`, `codes`) whenever a run
+  found a problem, including `already_sent_today`, `disabled`,
+  `secret_unavailable`, `send_failed` and `internal_error`. The webhook secret is a Windows Credential Manager generic
+  credential of the task account (`send.secret_credential_target`), sent in
+  the header `send.auth_header_name`. Check the file with
+  `python <clone>\directlocal\xb_member_sync_alert.py check-settings --config <live config>`.
+- The alert never stops or changes the sync: missing or refused settings, a
+  missing secret or a failed POST only change the wrapper's last stderr line
+  (`{"member_sync_error_alert": <status>, ...}`), which Task Scheduler does
+  not keep, and `last` in the state file (missing or refused settings and an
+  invalid output folder leave no state file, only the stderr line). Until the
+  health check reads `last` and watches `Member Sync - Error Alert`
+  (planned), a broken alert route is seen only on the VM.
+- Off, keeping the sync: set `send.enabled` to `false`. Back to the plain
+  sync: `scripts\xb_repoint_task_clone.ps1 -RestoreFromXml <backup> -Apply`
+  with the backup the re-point wrote (the action goes back to
+  `xb_member_sync.py run`). On: re-point the task to a pinned clone with
+  `-NewScript xb_member_sync_alert.py` (vm_pinned_clones_runbook.md).
 
 ### Daily summary email (#288 slice 3)
 
+**Off (owner decision).** The VM task `\XB\XB-MemberSync-DailySummary` was disabled on
+6 Dec 2026 and the n8n workflow `Member Sync - Daily Summary` was deactivated on
+7 Dec 2026 (it stays in n8n, not archived). The daily health check no longer
+watches it. Member-sync errors will email through the errors-only member-sync
+error alert (`Member Sync - Error Alert`) once its live steps are done; until
+then no member-sync problem is emailed. Turning the summary back on needs the
+owner's OK: activate the n8n workflow first, then re-enable the VM task, so the
+VM never posts into an inactive workflow. The rest of this section describes
+how it worked.
+
 A separate read-only task, `\XB\XB-MemberSync-DailySummary`, runs once a day
 at 06:40 SGT (after the 06:00 deferred-create run and the 06:15 and 06:30
-runs) as the sync's own task account, and emails one summary that replaces
-the manual daily check: `[XB daily] MEMBER-SYNC CLEAN <date>` or
-`[XB daily] MEMBER-SYNC STOP <date>` (and `WARN` once a member tool is
-switched on: see "Member tools in the email" below). Design: #288 G0
-sections 3, 4 and 6.
+runs) as the sync's own task account, and reports one summary that replaces
+the manual daily check: `[XB daily] MEMBER-SYNC STOP <date>` (and `WARN` once
+a member tool is switched on: see "Member tools in the email" below). Design:
+#288 G0 sections 3, 4 and 6.
+
+**Errors only (owner, 22 Nov 2026: "Yes, errors only").** A CLEAN morning is
+not emailed. The task still POSTs its event every morning, because n8n's
+answer is the proof that the summary ran:
+
+| Morning | n8n `Member Sync - Daily Summary` | Answer | VM record `email_status` | `xb_alert_email_log` row |
+|---|---|---|---|---|
+| WARN or STOP | emails `[XB daily] MEMBER-SYNC WARN/STOP <date>` | 200 | `sent` | `sent` (by `XB Ops Alert Email`) |
+| CLEAN with FIRST CREATE, the forms watch's `forms_flow_silent`, an action alert ("Hypercare alerts that need action" above) or a cut alert list (`other_alert_codes`) | emails `[XB daily] MEMBER-SYNC CLEAN <date>` (it asks for an action) | 200 | `sent` | `sent` |
+| any other CLEAN morning | **no email**; `Log Clean Summary` writes one row | 202 | `logged_clean` | `clean_not_sent` (system `MEMBER-SYNC`, key `daily_summary`, severity `INFO`) |
+| email or row failed | none | 502 / 500 | `send_failed` | `send_failed` or none |
+
+The daily health check (`XB Daily Health`) no longer watches this summary
+(owner, 6 Dec 2026: taken out after it FAILed `summary_missing` every morning
+from 2 Dec; [daily_health_check.md](../daily_health_check.md), "Member-sync
+summary taken out"). Its `clean_not_sent` rows are still written, but nothing
+reads them. A failed summary email is still seen: `XB Ops Alert Email` logs it
+as a `send_failed` row (system `MEMBER-SYNC`), and the health check's `n8n
+workflows` job reports every `send_failed` row as WARN `alert_email_failed`.
+Every email ends its action with "Next: forward this email to Claude." (owner
+rule, 21 Nov 2026): the STOP line and the FIRST CREATE line carry it, and an
+email with neither has it as its last line.
+So a summary that stops running, a failed POST or a failed row insert is not
+reported to anyone; only a failed summary email is (above).
+The CLEAN email text itself is unchanged; it is simply not sent.
 Script `directlocal/xb_member_sync_daily_summary.py`, settings
 `config/member_sync_daily_summary.example.json`, installer
 `scripts/install_member_sync_summary_task.ps1`, n8n workflow
@@ -1853,9 +2201,11 @@ mornings and its own owner OK.
 **Email failure never fails the task.** The task writes
 `daily_summary_<YYYY-MM-DD>.json` in its own output folder (never inside the
 sync state root) before the POST (`email_status: pending`) and after it
-(`sent`, `send_failed` with `http_status`, `secret_unavailable`, `disabled`
-or `not_sent_check_only`), and exits 0. A missing morning email is itself
-the signal that the email route is down. Exit 2 (no record, no email) only
+(`sent`, `logged_clean` (202: a CLEAN morning logged, no email),
+`send_failed` with `http_status`, `secret_unavailable`, `disabled` or
+`not_sent_check_only`), and exits 0. Since errors only, a missing morning
+email is normal on a CLEAN day, and since 6 Dec 2026 nothing checks that
+the summary ran (the daily health check no longer watches it). Exit 2 (no record, no email) only
 when the summary's own set-up is wrong: its settings file is unreadable or
 refused, its output folder is missing or cannot be written, or its output
 folder sits inside the sync state root (the one in the settings, or the one
@@ -1882,6 +2232,9 @@ and 20 for the tools, 15 and 20, so 255 seconds with both tools on).
 `sql.timeout_seconds` is both the
 login timeout and the query timeout of every statement. `daily --no-send`
 builds and records the summary without posting it.
+The POST sends its own User-Agent (`xb-member-sync-daily-summary/1`),
+because the public webhook is behind Cloudflare, which blocks the default
+Python one with HTTP 403.
 
 **Where to install it.** The summary runs the `xb_member_sync.py` that sits
 next to it. Install the summary task from the same deployed clone as the
@@ -1909,7 +2262,7 @@ does any of them):
    `daily --no-send` once as the task account and read the record (read
    only). The live settings must set `first_create_already_seen` to `true`
    (S5 creates have run since 5 Nov 2026, before this task existed;
-   otherwise the first email says "FIRST CREATE: run S5 Part B"), and
+   otherwise the first email says "FIRST CREATE: S5 Part B is due"), and
    `sync_state_root` to the `state_root` of the live sync config.
 6. AC2 VM: dry-run the installer, then `-Register` (OK: VM task
    registration). Then one `Start-ScheduledTask` and check the record and
@@ -2018,7 +2371,7 @@ names each part, so a tool problem never reads as a sync problem:
 
 ```
 MEMBER-SYNC daily summary 2026-11-19: WARN (sync CLEAN, member core CLEAN, tags WARN)
-Sync: no stop condition found.          (a sync stop: "Sync STOP: <codes> (check the sync now; ...)")
+Sync: no stop condition found.          (a sync stop: "Sync STOP: <codes>. Next: forward this email to Claude.")
 Auto off (observe mode, nothing was switched): no action
 ... the sync lines, unchanged ...
 Owner AutoCount session: not checked (manual glance)
@@ -2031,6 +2384,8 @@ Tags latest run: would_tag=3 would_untag=0 would_bday_tag=2 would_bday_untag=0
 Tags alerts 24h: none
 
 Generated ... SGT. Record: daily_summary_<date>.json on the VM.
+Runbook: ...
+Next: forward this email to Claude.
 ```
 
 An unreadable tool is one line: `Tags: STOP (digest_failed: tags_ledger_missing)`.

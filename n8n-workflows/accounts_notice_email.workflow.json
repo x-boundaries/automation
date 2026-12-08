@@ -1,0 +1,1030 @@
+{
+  "id": "xbAccountsNotice01",
+  "name": "XB Accounts Notice Email",
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "kind",
+              "type": "string"
+            },
+            {
+              "name": "ref",
+              "type": "string"
+            },
+            {
+              "name": "short",
+              "type": "string"
+            },
+            {
+              "name": "lines",
+              "type": "array"
+            },
+            {
+              "name": "report",
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "id": "00000000-0000-4000-8321-000000000001",
+      "name": "When Called By Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000020",
+              "name": "test_mode",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000200",
+              "name": "live_kinds",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000021",
+              "name": "test_recipient",
+              "value": "REPLACE_WITH_OPERATIONS_INBOX_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000022",
+              "name": "director",
+              "value": "REPLACE_WITH_DIRECTOR_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000023",
+              "name": "accounts_lead",
+              "value": "REPLACE_WITH_ACCOUNTS_LEAD_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000024",
+              "name": "accounts_inbox",
+              "value": "REPLACE_WITH_ACCOUNTS_INBOX_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000201",
+              "name": "sales_lead",
+              "value": "REPLACE_WITH_SALES_LEAD_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000202",
+              "name": "owner",
+              "value": "REPLACE_WITH_OWNER_EMAIL",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000002",
+      "name": "Notice Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Closed input of XB Accounts Notice Email (#321 B1). The only route that may email staff about accounts.\n// Input: { kind, ref, short, lines } plus an optional `report` (null or absent when the caller has none). Recipients are never taken from the input: each kind has a\n// fixed label and fixed roles (to, cc), and Notice Settings holds the one address of each role.\n// Test mode (test_mode true, the import default) sends every kind to test_recipient only, with a TEST\n// subject and a first line naming the roles it would go to (roles, never addresses).\n// Real mode needs every role the kind uses, plus ACCOUNTS_INBOX (Reply-To), set to one real address.\n// Every check that fails returns { valid: false, reason } with a fixed code and no email.\n// `lines` stay required with a report: they are the text-only fallback if the HTML cannot be built.\n// The report check below is generated from n8n-workflows/shared/xb_email_render.js (do not edit it here).\n// ==== BEGIN xb_email_render.js block \"report-check\" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====\n// Closed `report` input of a tier 2 (staff report) email. xbReportProblem(report) returns '' when the\n// report is valid, otherwise one fixed code:\n//   NOTICE_REPORT_TYPE  a value has the wrong type (not an object, array, string or integer)\n//   NOTICE_REPORT_KEYS  an unknown key, or a required key missing\n//   NOTICE_REPORT_TEXT  a string is not printable ASCII, too long, or blank where text is required\n//   NOTICE_REPORT_LIMIT too many kpis, sections, columns, rows or notes, or over 60,000 characters of JSON\n//   NOTICE_REPORT_VALUE an enum, `bar` or `delta` value outside its set, or cells that do not fit the columns\nconst XB_REPORT = {\n  KEYS: ['headline', 'kpis', 'notes', 'period', 'sections', 'title'],\n  KPI_KEYS: ['delta', 'label', 'note', 'tone', 'value'],\n  KPI_REQUIRED: ['label', 'tone', 'value'],\n  SECTION_KEYS: ['columns', 'heading', 'intro', 'kind', 'rows'],\n  SECTION_REQUIRED: ['columns', 'heading', 'kind', 'rows'],\n  COLUMN_KEYS: ['align', 'label'],\n  ROW_KEYS: ['bar', 'cells', 'style', 'sub', 'tag', 'tones'],\n  ROW_REQUIRED: ['cells'],\n  KINDS: ['table', 'bullets'],\n  TONES: ['none', 'pos', 'neg'],\n  CELL_TONES: ['none', 'pos', 'neg', 'muted'],\n  STYLES: ['none', 'item', 'muted', 'total', 'band_red', 'band_amber', 'band_navy'],\n  ALIGNS: ['left', 'right'],\n  MAX_KPIS: 4,\n  MAX_SECTIONS: 6,\n  MAX_COLUMNS: 4,\n  MAX_ROWS: 25,\n  MAX_NOTES: 4,\n  MAX_TEXT: 200,\n  MAX_CELL: 120,\n  MAX_LABEL: 60,\n  MAX_TAG: 40,\n  MAX_JSON: 60000,\n  DELTA_RE: /^[+=-][\\x20-\\x7E]{0,39}$/,\n};\n\nfunction xbReportProblem(report) {\n  const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);\n  const keysOk = (obj, allowed, required) => {\n    const keys = Object.keys(obj);\n    return keys.every((k) => allowed.includes(k)) && required.every((k) => keys.includes(k));\n  };\n  // A printable ASCII string of min..max characters; `needText` also refuses an all-space string.\n  const text = (v, max, needText) => typeof v === 'string' && /^[\\x20-\\x7E]*$/.test(v) && v.length <= max\n    && (!needText || v.trim() !== '');\n  const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);\n  let size;\n  try {\n    size = JSON.stringify(report).length;\n  } catch (error) {\n    return 'NOTICE_REPORT_TYPE';\n  }\n  if (!isObject(report)) return 'NOTICE_REPORT_TYPE';\n  if (size > XB_REPORT.MAX_JSON) return 'NOTICE_REPORT_LIMIT';\n  if (!keysOk(report, XB_REPORT.KEYS, XB_REPORT.KEYS)) return 'NOTICE_REPORT_KEYS';\n  if (typeof report.title !== 'string' || typeof report.period !== 'string' || typeof report.headline !== 'string') {\n    return 'NOTICE_REPORT_TYPE';\n  }\n  if (!text(report.title, XB_REPORT.MAX_TEXT, true) || !text(report.period, XB_REPORT.MAX_TEXT, false)\n    || !text(report.headline, XB_REPORT.MAX_TEXT, true)) return 'NOTICE_REPORT_TEXT';\n  if (!Array.isArray(report.kpis) || !Array.isArray(report.sections) || !Array.isArray(report.notes)) {\n    return 'NOTICE_REPORT_TYPE';\n  }\n  if (report.kpis.length > XB_REPORT.MAX_KPIS || report.sections.length < 1\n    || report.sections.length > XB_REPORT.MAX_SECTIONS || report.notes.length > XB_REPORT.MAX_NOTES) {\n    return 'NOTICE_REPORT_LIMIT';\n  }\n  for (const kpi of report.kpis) {\n    if (!isObject(kpi)) return 'NOTICE_REPORT_TYPE';\n    if (!keysOk(kpi, XB_REPORT.KPI_KEYS, XB_REPORT.KPI_REQUIRED)) return 'NOTICE_REPORT_KEYS';\n    for (const key of ['label', 'value', 'tone', 'delta', 'note']) {\n      if (has(kpi, key) && typeof kpi[key] !== 'string') return 'NOTICE_REPORT_TYPE';\n    }\n    if (!text(kpi.label, XB_REPORT.MAX_LABEL, true) || !text(kpi.value, XB_REPORT.MAX_LABEL, true)) return 'NOTICE_REPORT_TEXT';\n    if (has(kpi, 'note') && !text(kpi.note, XB_REPORT.MAX_CELL, true)) return 'NOTICE_REPORT_TEXT';\n    if (!XB_REPORT.TONES.includes(kpi.tone)) return 'NOTICE_REPORT_VALUE';\n    if (has(kpi, 'delta') && !XB_REPORT.DELTA_RE.test(kpi.delta)) return 'NOTICE_REPORT_VALUE';\n  }\n  for (const note of report.notes) {\n    if (typeof note !== 'string') return 'NOTICE_REPORT_TYPE';\n    if (!text(note, XB_REPORT.MAX_TEXT, true)) return 'NOTICE_REPORT_TEXT';\n  }\n  for (const section of report.sections) {\n    if (!isObject(section)) return 'NOTICE_REPORT_TYPE';\n    if (!keysOk(section, XB_REPORT.SECTION_KEYS, XB_REPORT.SECTION_REQUIRED)) return 'NOTICE_REPORT_KEYS';\n    if (typeof section.heading !== 'string' || typeof section.kind !== 'string'\n      || (has(section, 'intro') && typeof section.intro !== 'string')) return 'NOTICE_REPORT_TYPE';\n    if (!text(section.heading, XB_REPORT.MAX_CELL, true)) return 'NOTICE_REPORT_TEXT';\n    if (has(section, 'intro') && !text(section.intro, XB_REPORT.MAX_TEXT, true)) return 'NOTICE_REPORT_TEXT';\n    if (!XB_REPORT.KINDS.includes(section.kind)) return 'NOTICE_REPORT_VALUE';\n    if (!Array.isArray(section.columns) || !Array.isArray(section.rows)) return 'NOTICE_REPORT_TYPE';\n    if (section.columns.length > XB_REPORT.MAX_COLUMNS || section.rows.length < 1\n      || section.rows.length > XB_REPORT.MAX_ROWS) return 'NOTICE_REPORT_LIMIT';\n    // A table has 1-4 columns and every row fills each one; a bullet list has no columns and one cell a row.\n    const width = section.kind === 'table' ? section.columns.length : 1;\n    if (section.kind === 'table' ? width < 1 : section.columns.length !== 0) return 'NOTICE_REPORT_VALUE';\n    for (const column of section.columns) {\n      if (!isObject(column)) return 'NOTICE_REPORT_TYPE';\n      if (!keysOk(column, XB_REPORT.COLUMN_KEYS, XB_REPORT.COLUMN_KEYS)) return 'NOTICE_REPORT_KEYS';\n      if (typeof column.label !== 'string' || typeof column.align !== 'string') return 'NOTICE_REPORT_TYPE';\n      if (!text(column.label, XB_REPORT.MAX_LABEL, true)) return 'NOTICE_REPORT_TEXT';\n      if (!XB_REPORT.ALIGNS.includes(column.align)) return 'NOTICE_REPORT_VALUE';\n    }\n    for (const row of section.rows) {\n      if (!isObject(row)) return 'NOTICE_REPORT_TYPE';\n      if (!keysOk(row, XB_REPORT.ROW_KEYS, XB_REPORT.ROW_REQUIRED)) return 'NOTICE_REPORT_KEYS';\n      if (!Array.isArray(row.cells) || (has(row, 'tones') && !Array.isArray(row.tones))) return 'NOTICE_REPORT_TYPE';\n      if (!row.cells.every((cell) => typeof cell === 'string')) return 'NOTICE_REPORT_TYPE';\n      for (const key of ['sub', 'tag', 'style']) {\n        if (has(row, key) && typeof row[key] !== 'string') return 'NOTICE_REPORT_TYPE';\n      }\n      if (has(row, 'bar') && typeof row.bar !== 'number') return 'NOTICE_REPORT_TYPE';\n      if (row.cells.length !== width) return 'NOTICE_REPORT_VALUE';\n      if (!row.cells.every((cell) => text(cell, XB_REPORT.MAX_CELL, false))) return 'NOTICE_REPORT_TEXT';\n      if (row.cells[0].trim() === '') return 'NOTICE_REPORT_TEXT';\n      if (has(row, 'sub') && !text(row.sub, XB_REPORT.MAX_TEXT, true)) return 'NOTICE_REPORT_TEXT';\n      if (has(row, 'tag') && !text(row.tag, XB_REPORT.MAX_TAG, true)) return 'NOTICE_REPORT_TEXT';\n      if (has(row, 'style') && !XB_REPORT.STYLES.includes(row.style)) return 'NOTICE_REPORT_VALUE';\n      if (has(row, 'bar') && (!Number.isInteger(row.bar) || row.bar < 0 || row.bar > 100)) return 'NOTICE_REPORT_VALUE';\n      if (has(row, 'bar') && section.kind !== 'table') return 'NOTICE_REPORT_VALUE';\n      if (has(row, 'tones')) {\n        if (row.tones.length !== width || !row.tones.every((t) => XB_REPORT.CELL_TONES.includes(t))) {\n          return 'NOTICE_REPORT_VALUE';\n        }\n      }\n    }\n  }\n  return '';\n}\n// ==== END xb_email_render.js block \"report-check\" ====\n\n// Kinds: subject label, fixed roles (never from the input) and the family that decides the subject tag,\n// the Reply-To role, the brand line and the footer. Accounts notices reply to the accounts inbox; the weekly\n// sales reports (#246 SW2) reply to the owner.\nconst FAMILIES = {\n  accounts: { tag: 'XB accounts', replyTo: 'ACCOUNTS_INBOX', brand: 'X-BOUNDARIES - ACCOUNTS',\n    replies: 'Replies go to the accounts inbox.' },\n  sales: { tag: 'XB sales', replyTo: 'OWNER', brand: 'X-BOUNDARIES - SALES', replies: 'Replies go to the owner.' },\n};\nconst SALES = { label: 'Weekly sales', to: ['DIRECTOR', 'SALES_LEAD'], cc: ['OWNER'], family: 'sales' };\nconst KINDS = {\n  AR_OVERDUE_WEEKLY: { label: 'Overdue customers', to: ['DIRECTOR'], cc: ['ACCOUNTS_LEAD'], family: 'accounts' },\n  AP_DUE: { label: 'Supplier payment due', to: ['DIRECTOR'], cc: ['ACCOUNTS_LEAD'], family: 'accounts' },\n  AP_NOT_KEYED: { label: 'Not in AutoCount yet', to: ['ACCOUNTS_INBOX'], cc: ['ACCOUNTS_LEAD'], family: 'accounts' },\n  CONSIGN_MATCH: { label: 'Invoice check', to: ['ACCOUNTS_INBOX'], cc: [], family: 'accounts' },\n  CONSIGN_REVIEW: { label: 'Invoice check - please review', to: ['ACCOUNTS_INBOX'], cc: ['DIRECTOR'], family: 'accounts' },\n  TC_MISSING: { label: 'Town Council notice missing', to: ['ACCOUNTS_INBOX'], cc: [], family: 'accounts' },\n  SALES_WEEKLY_SHOPIFY: SALES,\n  SALES_WEEKLY_MG: SALES,\n  SALES_WEEKLY_JBM: SALES,\n  SALES_WEEKLY_MARKETPLACE: SALES,\n  SALES_WEEKLY_ALL: SALES,\n};\nconst ROLE_FIELD = { DIRECTOR: 'director', ACCOUNTS_LEAD: 'accounts_lead', ACCOUNTS_INBOX: 'accounts_inbox',\n  SALES_LEAD: 'sales_lead', OWNER: 'owner' };\nconst KEYS = ['kind', 'lines', 'ref', 'short'];\nconst KEYS_WITH_REPORT = ['kind', 'lines', 'ref', 'report', 'short'];\nconst SETTING_KEYS = ['accounts_inbox', 'accounts_lead', 'director', 'live_kinds', 'owner', 'sales_lead', 'test_mode',\n  'test_recipient'];\nconst REF_RE = /^[A-Za-z0-9_:.+-]{1,80}$/;\nconst SHORT_RE = /^[\\x20-\\x7E]{1,100}$/;\nconst LINE_RE = /^[\\x20-\\x7E]{0,300}$/;\nconst ADDRESS_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}$/;\nconst LIVE_KINDS_RE = /^[A-Z_]+(,[A-Z_]+)*$/;\nconst MAX_LINES = 40;\nconst MAX_BODY = 6000;\nconst has = (object, key) => Object.prototype.hasOwnProperty.call(object, key);\n\nconst reject = (reason) => [{ json: { valid: false, reason } }];\nconst items = $('When Called By Another Workflow').all();\nif (items.length !== 1) return reject('NOTICE_ITEM_COUNT');\nconst req = items[0].json;\nif (!req || typeof req !== 'object' || Array.isArray(req)) return reject('NOTICE_INPUT');\nconst keys = Object.keys(req).sort().join('|');\nif (keys !== KEYS.join('|') && keys !== KEYS_WITH_REPORT.join('|')) return reject('NOTICE_KEYS');\nif (typeof req.kind !== 'string' || !has(KINDS, req.kind)) return reject('NOTICE_KIND');\nif (typeof req.ref !== 'string' || !REF_RE.test(req.ref)) return reject('NOTICE_REF');\nif (typeof req.short !== 'string' || !SHORT_RE.test(req.short) || req.short.trim() === '') return reject('NOTICE_SHORT');\nconst lines = req.lines;\nif (!Array.isArray(lines) || lines.length === 0 || lines.length > MAX_LINES) return reject('NOTICE_LINES');\nif (!lines.every((line) => typeof line === 'string' && LINE_RE.test(line))) return reject('NOTICE_LINES');\nif (lines.join('\\n').length > MAX_BODY) return reject('NOTICE_LINES');\nconst report = req.report === undefined || req.report === null ? null : req.report;\nif (report !== null) {\n  const problem = xbReportProblem(report);\n  if (problem !== '') return reject(problem);\n}\n\nconst settings = $('Notice Settings').first().json;\nif (!settings || typeof settings !== 'object' || Object.keys(settings).sort().join('|') !== SETTING_KEYS.join('|')) {\n  return reject('NOTICE_SETTINGS');\n}\nif (typeof settings.test_mode !== 'boolean') return reject('NOTICE_SETTINGS');\n// live_kinds: the kinds allowed to reach their real roles once test_mode is false, comma-separated without\n// spaces ('' = none). A name that is not a kind is refused, so a typo never goes unnoticed.\nif (typeof settings.live_kinds !== 'string') return reject('NOTICE_SETTINGS');\nconst liveKinds = settings.live_kinds === '' ? [] : settings.live_kinds.split(',');\nif (settings.live_kinds !== '' && !LIVE_KINDS_RE.test(settings.live_kinds)) return reject('NOTICE_SETTINGS');\nif (!liveKinds.every((name) => has(KINDS, name))) return reject('NOTICE_SETTINGS');\nconst isAddress = (value) => typeof value === 'string' && ADDRESS_RE.test(value);\nconst kind = KINDS[req.kind];\nconst family = FAMILIES[kind.family];\n// Test unless the switch is off AND this kind is listed: one kind can go live while the others stay in test.\nconst test = settings.test_mode || !liveKinds.includes(req.kind);\nlet to;\nlet cc;\nlet replyTo;\nif (test) {\n  if (!isAddress(settings.test_recipient)) return reject('NOTICE_SETTINGS');\n  to = settings.test_recipient;\n  cc = '';\n  replyTo = settings.test_recipient;\n} else {\n  const roles = [...kind.to, ...kind.cc, family.replyTo];\n  if (!roles.every((role) => isAddress(settings[ROLE_FIELD[role]]))) return reject('NOTICE_SETTINGS');\n  const addresses = (list) => list.map((role) => settings[ROLE_FIELD[role]]);\n  to = addresses(kind.to).join(', ');\n  cc = addresses(kind.cc).join(', ');\n  replyTo = settings[ROLE_FIELD[family.replyTo]];\n}\n\nconst subject = '[' + family.tag + (test ? ' TEST] ' : '] ') + kind.label + ' ' + req.short;\nconst head = test ? ['TEST: would go to ' + kind.to.join(', ') + (kind.cc.length ? ', cc ' + kind.cc.join(', ') : ''), '']\n  : [];\nconst foot = ['', '--', 'Automatic notice from XB automation. Kind: ' + req.kind + ' | Ref: ' + req.ref,\n  test ? 'Test mode: sent to the operations inbox only.' : family.replies];\nreturn [{ json: {\n  valid: true,\n  system: test ? 'ACCOUNTS-TEST' : 'ACCOUNTS',\n  kind: req.kind,\n  ref: req.ref,\n  key: req.kind + ':' + req.ref,\n  to,\n  cc,\n  reply_to: replyTo,\n  report,\n  mail: { subject, text: [...head, ...lines, ...foot].join('\\n'), banner: test ? head[0] : '', label: kind.label,\n    brand: family.brand, lines: [...lines], foot: foot.slice(2) },\n} }];"
+      },
+      "id": "00000000-0000-4000-8321-000000000003",
+      "name": "Validate Notice Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8321-000000000040",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000004",
+      "name": "Request Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ALERT_LOG_TABLE_ID",
+          "mode": "id"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "system",
+              "condition": "eq",
+              "keyValue": "={{ $json.system }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 500,
+        "orderBy": true,
+        "orderByColumn": "id",
+        "orderByDirection": "DESC"
+      },
+      "id": "00000000-0000-4000-8321-000000000005",
+      "name": "Read Recent Notices",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        200
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Duplicate and flood rules over the recent rows of xb_alert_email_log (#321 B1), read for this request's\n// own system only: ACCOUNTS (real mode) or ACCOUNTS-TEST (test mode), so test rows never hold back real ones.\n// - Duplicate: a `sent` row with the same key (<kind>:<ref>) in the last DEDUPE_DAYS days -> held, NOTICE_DUPLICATE.\n// - Flood: KIND_CAP `sent` rows of this kind, or TOTAL_CAP in all, in the last 24 hours -> held, NOTICE_FLOOD.\n// - Log unreadable: nothing is sent (a duplicate to staff is worse than a delay) -> send_failed,\n//   NOTICE_LOG_READ_FAILED; the caller retries later. Read Recent Notices continues on its regular output,\n//   so this node sees log rows, the single empty item `{}` (no rows), an item carrying `error`, or the bare\n//   request echo (`valid === true`, which the Data Table node returns for some failures).\n// Rows dated in the future (a clock that ran ahead) are ignored. Every row this decides is INFO with\n// folded_count 0: the log holds keys and codes only, never line text, amounts or addresses.\nconst DEDUPE_DAYS = 30;\nconst KIND_CAP = 10;\nconst TOTAL_CAP = 25;\nconst DAY_MS = 24 * 60 * 60 * 1000;\n\nconst req = $('Validate Notice Request').first().json;\nconst read = $input.all();\nconst readFailed = read.some((item) => item.error !== undefined\n  || (item.json && (item.json.error !== undefined || item.json.valid === true)));\nconst nowMs = Date.now();\nconst logRow = (outcome, code) => ({ system: req.system, key: req.key, severity: 'INFO', outcome, code,\n  folded_count: 0, sent_at: new Date(nowMs).toISOString() });\nconst decide = (send, outcome, code) => [{ json: { send, log_row: logRow(outcome, code) } }];\n\nif (readFailed) return decide(false, 'send_failed', 'NOTICE_LOG_READ_FAILED');\nconst sent = read\n  .map((item) => item.json)\n  .filter((row) => row && row.system === req.system && row.outcome === 'sent' && typeof row.key === 'string')\n  .map((row) => ({ key: row.key, at: Date.parse(row.sent_at) }))\n  .filter((row) => Number.isFinite(row.at) && row.at <= nowMs);\nconst within = (row, ms) => nowMs - row.at < ms;\n\nif (sent.some((row) => row.key === req.key && within(row, DEDUPE_DAYS * DAY_MS))) {\n  return decide(false, 'held', 'NOTICE_DUPLICATE');\n}\nconst lastDay = sent.filter((row) => within(row, DAY_MS));\nif (lastDay.filter((row) => row.key.startsWith(req.kind + ':')).length >= KIND_CAP || lastDay.length >= TOTAL_CAP) {\n  return decide(false, 'held', 'NOTICE_FLOOD');\n}\nreturn decide(true, 'sent', '');\n"
+      },
+      "id": "00000000-0000-4000-8321-000000000006",
+      "name": "Decide Send Or Hold",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8321-000000000070",
+              "leftValue": "={{ $json.send === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000007",
+      "name": "Send It",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Render Email (email format, tier 2 accounts notices): builds the MIME message that Send Notice Email\n// posts to the Gmail API. Always a text/plain part; an HTML part too when it can be built:\n// - a `report` request: the tier 2 report layout, and a text part rendered from the same report;\n// - a lines-only request: the tier 1 layout of those lines, and a text part exactly as before.\n// Fallback (narrow, visible): if the HTML cannot be built, or is over XB_MAX_HTML characters, the message\n// is sent text-only with the lines text, and render_code 'render_failed' goes to the log row and the answer.\n// Recipients and the subject come only from Validate Notice Request (fixed by kind), never from the report.\n// The renderer below is generated from n8n-workflows/shared/xb_email_render.js (do not edit it here).\n// ==== BEGIN xb_email_render.js block \"render\" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====\n// Email rendering for the XB automation senders: a tier 1 alert or notice built from plain lines, a tier 2\n// report built from a checked `report`, and the multipart/alternative MIME message the Gmail API sends.\n// Every caller string passes through xbEsc and lands in element text only. Over XB_MAX_HTML characters the\n// sender drops to the text-only message (Gmail clips messages over about 102 KB).\nconst XB_MAX_HTML = 80000;\n// Design tokens: every colour, font, size and spacing value the builders below use, in this one place.\n// The values are the approved mock values; a brand guide changes values here only. The builders hold no\n// colour, font or px value of their own (tests/test_xb_email_render.py checks this).\nconst XB_TOKENS = {\n  colour: {\n    navy: '#1f3864', ink: '#101828', body: '#222222', soft: '#344054', grey: '#475467', muted: '#667085',\n    faint: '#8a94a6', tag: '#98a2b3', rule: '#e4e7ec', hair: '#f0f2f5', tile: '#f2f5fa', zebra: '#f7f9fc',\n    page: '#e9ecf1', frame: '#d9dee7', card: '#ffffff', onNavy: '#ffffff', green: '#067647', greenBg: '#e7f6ec',\n    red: '#b42318', redBg: '#fde8e6', amber: '#93370d', amberBg: '#fef0c7', note: '#f9fafb', next: '#f4f6fa',\n    bandText: '#d6deee', brand: '#b9c6e0',\n  },\n  font: {\n    family: 'Arial,Helvetica,sans-serif',\n    tiny: '11px', small: '12px', base: '13px', body: '14px', lead: '15px', headline: '19px', title: '22px',\n    lineTitle: '1.25', lineHead: '1.3', lineTable: '1.35', lineList: '1.45', lineBody: '1.5',\n    trackLabel: '0.4px', track: '0.5px', trackHeading: '0.6px', trackBrand: '2px',\n  },\n  size: {\n    card: '640px', toneBar: '6px', shareBar: '4px', statusColumn: '56px', hairline: '1px', accent: '2px',\n    nextBar: '3px', radius: '3px', tileRadius: '6px', pillRadius: '10px', tileGap: '6px',\n  },\n  space: {\n    // tier 1 and shared\n    page: '16px 8px', banner: '10px 20px', header: '18px 20px 6px 20px', section: '10px 20px 0 20px',\n    footer: '16px 20px 18px 20px', footerRule: '10px', meta: '6px', headline: '10px', subline: '2px', badge: '3px 8px',\n    block: '4px', listIndent: '18px', listItem: '3px', labelCell: '2px 14px 2px 0', valueCell: '2px 0',\n    statusCell: '4px 0', nextBox: '9px 12px', nextMargin: '6px 0',\n    // tier 2 report\n    reportHeader: '18px 22px 16px 22px', reportTitle: '6px', reportPeriod: '4px', reportHeadline: '18px 22px 4px 22px',\n    kpiRow: '12px 16px 4px 16px', tile: '12px 14px', tileLine: '4px', tileNote: '5px', pill: '2px 7px',\n    sectionHead: '20px 22px 6px 22px', sectionRule: '5px', sectionBody: '4px 22px 0 22px', headCell: '6px 8px',\n    cell: '8px', itemCell: '6px 8px', itemIndent: '20px', barGap: '5px', bulletItem: '4px',\n    notesRow: '18px 22px 0 22px', notesBox: '10px 12px',\n  },\n  // Tone -> colour names: [bar, badge background, badge text].\n  tone: {\n    error: ['red', 'redBg', 'red'], warn: ['amber', 'amberBg', 'amber'], ok: ['green', 'greenBg', 'green'],\n    info: ['navy', 'tile', 'navy'], test: ['amber', 'amberBg', 'amber'],\n  },\n  // Ops alert severity -> tone: ERROR red, WARN amber, INFO green.\n  severity: { ERROR: 'error', WARN: 'warn', INFO: 'ok' },\n};\nconst XB_C = XB_TOKENS.colour;\nconst XB_F = XB_TOKENS.font;\nconst XB_Z = XB_TOKENS.size;\nconst XB_S = XB_TOKENS.space;\nconst XB_FONT = 'font-family:' + XB_F.family + ';';\n// Tone -> [bar colour, badge background, badge text colour].\nconst XB_TONE = Object.fromEntries(Object.entries(XB_TOKENS.tone).map(([tone, names]) => [tone, names.map((n) => XB_C[n])]));\n// Status words that start a status row -> tone.\nconst XB_STATUS = { FAIL: 'error', ERROR: 'error', STOP: 'error', WARN: 'warn', OK: 'ok', CLEAN: 'ok' };\nconst XB_CELL_TONE = { none: '', pos: XB_C.green, neg: XB_C.red, muted: XB_C.muted };\n// Row style -> [row background, cell style shared by every cell, first-cell extra style].\nconst XB_ROW = {\n  none: ['', 'padding:' + XB_S.cell + ';border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';vertical-align:top;',\n    'font-weight:bold;'],\n  item: ['', 'padding:' + XB_S.itemCell + ';border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.hair + ';vertical-align:top;',\n    'padding-left:' + XB_S.itemIndent + ';'],\n  muted: ['', 'padding:' + XB_S.cell + ';color:' + XB_C.grey + ';vertical-align:top;', 'font-size:' + XB_F.small + ';'],\n  total: [XB_C.tile, 'padding:' + XB_S.cell + ';border-top:' + XB_Z.accent + ' solid ' + XB_C.navy\n    + ';font-weight:bold;vertical-align:top;', ''],\n  band_red: [XB_C.redBg, 'padding:' + XB_S.cell + ';color:' + XB_C.red + ';font-weight:bold;vertical-align:top;', ''],\n  band_amber: [XB_C.amberBg, 'padding:' + XB_S.cell + ';color:' + XB_C.amber + ';font-weight:bold;vertical-align:top;', ''],\n  band_navy: [XB_C.tile, 'padding:' + XB_S.cell + ';color:' + XB_C.navy + ';font-weight:bold;vertical-align:top;', ''],\n};\n\nfunction xbEsc(value) {\n  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n    .replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\n}\n\nfunction xbPick(table, key, fallback) {\n  return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : table[fallback];\n}\n\n// The outer frame shared by both tiers: a light page, one card of XB_Z.card width, rows of content.\nfunction xbFrame(title, rows) {\n  return '<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">'\n    + '<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>' + xbEsc(title) + '</title></head>'\n    + '<body style=\"margin:0;padding:' + XB_S.page + ';background:' + XB_C.page + ';' + XB_FONT + 'color:' + XB_C.body + '\">'\n    + '<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"max-width:' + XB_Z.card + ';'\n    + 'margin:0 auto;background:' + XB_C.card + ';border:' + XB_Z.hairline + ' solid ' + XB_C.frame + ';border-collapse:collapse\">'\n    + rows.join('') + '</table></body></html>';\n}\n\nfunction xbRow(style, inner) {\n  return '<tr><td style=\"' + style + '\">' + inner + '</td></tr>';\n}\n\nfunction xbBanner(text) {\n  return xbRow('padding:' + XB_S.banner + ';background:' + XB_C.amberBg + ';color:' + XB_C.amber + ';font-size:' + XB_F.base\n    + ';font-weight:bold', xbEsc(text));\n}\n\nfunction xbFooter(lines) {\n  return xbRow('padding:' + XB_S.footer, '<div style=\"border-top:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';padding-top:'\n    + XB_S.footerRule + ';font-size:' + XB_F.tiny + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.faint + '\">'\n    + lines.map(xbEsc).join('<br>') + '</div>');\n}\n\nfunction xbSmallHeading(text) {\n  return '<div style=\"font-size:' + XB_F.tiny + ';font-weight:bold;color:' + XB_C.muted + ';letter-spacing:' + XB_F.trackHeading\n    + ';padding-bottom:' + XB_S.block + '\">' + xbEsc(text) + '</div>';\n}\n\nfunction xbBadge(word, tone) {\n  const t = xbPick(XB_TONE, tone, 'info');\n  return '<span style=\"display:inline-block;background:' + t[1] + ';color:' + t[2] + ';font-size:' + XB_F.tiny + ';font-weight:bold;'\n    + 'letter-spacing:' + XB_F.track + ';padding:' + XB_S.badge + ';border-radius:' + XB_Z.radius + '\">' + xbEsc(word) + '</span>';\n}\n\n// The highlighted \"Next:\" box of tier 1.\nfunction xbNextBox(text) {\n  return '<div style=\"background:' + XB_C.next + ';border-left:' + XB_Z.nextBar + ' solid ' + XB_C.navy + ';padding:' + XB_S.nextBox\n    + ';margin:' + XB_S.nextMargin + ';font-size:' + XB_F.base + ';color:' + XB_C.body + '\"><strong>Next:</strong> ' + xbEsc(text)\n    + '</div>';\n}\n\n// ---- tier 1: plain lines ---- //\n\n// \"6 Dec 2026 14:05 SGT\" for an epoch time in ms (Singapore has no daylight saving time).\nfunction xbSgtStamp(ms) {\n  if (typeof ms !== 'number' || !Number.isFinite(ms)) throw new Error('bad time');\n  const d = new Date(ms + 8 * 60 * 60 * 1000);\n  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\n  const two = (n) => String(n).padStart(2, '0');\n  return d.getUTCDate() + ' ' + months[d.getUTCMonth()] + ' ' + d.getUTCFullYear() + ' ' + two(d.getUTCHours()) + ':'\n    + two(d.getUTCMinutes()) + ' SGT';\n}\n\n// The shape of one plain line, decided on the raw text before escaping. Shapes:\n//   blank, footer (exactly \"--\"), sub_item (\"  - x\"), item (\"- x\"), next (\"Next: x\"), status (\"FAIL x\",\n//   \"OK: x\"), heading (an UPPER-CASE label before \":\", or a line ending in \":\"), label (\"Hour: x\"), para.\nfunction xbLineShape(line) {\n  let m;\n  if (line.trim() === '') return { shape: 'blank' };\n  if (line === '--') return { shape: 'footer' };\n  if ((m = /^ {2,}- (.*\\S.*)$/.exec(line))) return { shape: 'sub_item', text: m[1] };\n  if ((m = /^- (.*\\S.*)$/.exec(line))) return { shape: 'item', text: m[1] };\n  if ((m = /^Next: (.*\\S.*)$/.exec(line))) return { shape: 'next', text: m[1] };\n  if ((m = /^(FAIL|ERROR|STOP|WARN|OK|CLEAN)(?::\\s*|\\s+)(.*\\S.*)$/.exec(line))) {\n    return { shape: 'status', word: m[1], text: m[2] };\n  }\n  if ((m = /^([A-Z][A-Z0-9 &/(),.'+-]*[A-Z0-9)]):(?: (.*))?$/.exec(line)) && (m[1].match(/[A-Z]/g) || []).length >= 3) {\n    return { shape: 'heading', text: m[1], rest: (m[2] || '').trim() };\n  }\n  if (/^\\S.*:$/.test(line) && line.length <= 160) return { shape: 'heading', text: line.slice(0, -1), rest: '' };\n  if ((m = /^([A-Z][A-Za-z0-9 ]{0,23}): (.*\\S.*)$/.exec(line))) return { shape: 'label', label: m[1], text: m[2] };\n  return { shape: 'para', text: line.trim() };\n}\n\n// opts: { title, badge, tone, meta, banner, lines, headSplit, next }. `lines` is the text body: the first\n// non-blank line is the headline and everything after the last \"--\" line is the footer. With `headSplit`, a\n// headline \"A: B\" shows B as the headline and A as a smaller line under it. With `next` (text), a fixed\n// \"Next:\" box closes the body unless a \"Next:\" line is already there. HTML only: the text part never\n// changes. Returns { html }.\nfunction xbRenderLines(opts) {\n  const lines = opts.lines.map((line) => String(line));\n  const cut = lines.lastIndexOf('--');\n  const body = cut === -1 ? lines : lines.slice(0, cut);\n  const foot = cut === -1 ? [] : lines.slice(cut + 1).filter((line) => line.trim() !== '');\n  const first = body.findIndex((line) => line.trim() !== '');\n  let headline = first === -1 ? '' : body[first].trim();\n  let subline = '';\n  const split = headline.indexOf(': ');\n  if (opts.headSplit && split > 0 && headline.slice(split + 2).trim() !== '') {\n    subline = headline.slice(0, split);\n    headline = headline.slice(split + 2).trim();\n  }\n  const rest = first === -1 ? [] : body.slice(first + 1);\n  const tone = xbPick(XB_TONE, opts.tone, 'info');\n  const rows = [];\n  rows.push(xbRow('background:' + tone[0] + ';height:' + XB_Z.toneBar + ';font-size:0;line-height:0', '&nbsp;'));\n  if (opts.banner) rows.push(xbBanner(opts.banner));\n  rows.push(xbRow('padding:' + XB_S.header, xbBadge(opts.badge, opts.tone)\n    + '<span style=\"font-size:' + XB_F.tiny + ';color:' + XB_C.muted + ';letter-spacing:' + XB_F.track + ';padding-left:'\n    + XB_S.meta + '\">' + xbEsc(opts.meta) + '</span>'\n    + '<div style=\"font-size:' + XB_F.headline + ';font-weight:bold;line-height:' + XB_F.lineHead + ';color:' + XB_C.ink\n    + ';padding-top:' + XB_S.headline + '\">' + xbEsc(headline) + '</div>'\n    + (subline ? '<div style=\"font-size:' + XB_F.base + ';color:' + XB_C.grey + ';padding-top:' + XB_S.subline + '\">'\n      + xbEsc(subline) + '</div>' : '')));\n  // Group consecutive lines into blocks: list, labels, statuses; others stand alone.\n  let open = null;\n  let parts = [];\n  let hasNext = false;\n  const flush = () => {\n    if (!open) return;\n    if (open.kind === 'list') {\n      parts.push('<ul style=\"margin:0;padding-left:' + XB_S.listIndent + '\">' + open.items.join('') + '</ul>');\n    } else {\n      parts.push('<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"font-size:' + XB_F.base + ';'\n        + 'line-height:' + XB_F.lineList + ';border-collapse:collapse\">' + open.items.join('') + '</table>');\n    }\n    open = null;\n  };\n  const add = (kind, item) => {\n    if (!open || open.kind !== kind) {\n      flush();\n      open = { kind, items: [] };\n    }\n    open.items.push(item);\n  };\n  const section = () => {\n    flush();\n    if (parts.length) {\n      rows.push(xbRow('padding:' + XB_S.section + ';font-size:' + XB_F.body + ';line-height:' + XB_F.lineBody + ';color:'\n        + XB_C.body, parts.join('')));\n    }\n    parts = [];\n  };\n  for (const line of rest) {\n    const s = xbLineShape(line);\n    if (s.shape === 'blank') {\n      section();\n    } else if (s.shape === 'item') {\n      add('list', '<li style=\"padding-bottom:' + XB_S.listItem + '\">' + xbEsc(s.text) + '</li>');\n    } else if (s.shape === 'sub_item') {\n      add('list', '<li style=\"padding-bottom:' + XB_S.listItem + ';margin-left:' + XB_S.listIndent + ';color:' + XB_C.soft + '\">'\n        + xbEsc(s.text) + '</li>');\n    } else if (s.shape === 'label') {\n      add('labels', '<tr><td style=\"color:' + XB_C.muted + ';padding:' + XB_S.labelCell + ';white-space:nowrap;vertical-align:top\">'\n        + xbEsc(s.label) + '</td><td style=\"color:' + XB_C.body + ';padding:' + XB_S.valueCell + '\">' + xbEsc(s.text) + '</td></tr>');\n    } else if (s.shape === 'status') {\n      add('status', '<tr><td style=\"width:' + XB_Z.statusColumn + ';vertical-align:top;padding:' + XB_S.statusCell + '\">'\n        + xbBadge(s.word, XB_STATUS[s.word]) + '</td><td style=\"vertical-align:top;padding:' + XB_S.statusCell + ';color:'\n        + XB_C.soft + '\">' + xbEsc(s.text) + '</td></tr>');\n    } else if (s.shape === 'next') {\n      flush();\n      hasNext = true;\n      parts.push(xbNextBox(s.text));\n    } else if (s.shape === 'heading') {\n      flush();\n      parts.push('<div style=\"padding-top:' + XB_S.block + '\">' + xbSmallHeading(s.text) + '</div>');\n      if (s.rest) parts.push('<div style=\"padding-bottom:' + XB_S.block + '\">' + xbEsc(s.rest) + '</div>');\n    } else {\n      // A paragraph, or a \"--\" line in the body (only the last \"--\" starts the footer): shown as written.\n      flush();\n      parts.push('<div style=\"padding-bottom:' + XB_S.block + '\">' + xbEsc(s.shape === 'footer' ? line.trim() : s.text) + '</div>');\n    }\n  }\n  section();\n  if (opts.next && !hasNext) {\n    parts.push(xbNextBox(opts.next));\n    section();\n  }\n  if (foot.length) rows.push(xbFooter(foot));\n  return { html: xbFrame(opts.title, rows) };\n}\n\n// ---- tier 2: report ---- //\n\nfunction xbKpiTile(kpi) {\n  const toneColour = xbPick(XB_CELL_TONE, kpi.tone, 'none');\n  const pill = { pos: [XB_C.greenBg, XB_C.green], neg: [XB_C.redBg, XB_C.red], none: [XB_C.rule, XB_C.grey] };\n  const p = xbPick(pill, kpi.tone, 'none');\n  const hasDelta = typeof kpi.delta === 'string' && kpi.delta !== '';\n  let html = '<div style=\"font-size:' + XB_F.tiny + ';color:' + XB_C.grey + ';font-weight:bold;letter-spacing:' + XB_F.trackLabel\n    + '\">' + xbEsc(String(kpi.label).toUpperCase()) + '</div>'\n    + '<div style=\"font-size:' + XB_F.title + ';font-weight:bold;color:' + (hasDelta || !toneColour ? XB_C.ink : toneColour)\n    + ';padding-top:' + XB_S.tileLine + '\">' + xbEsc(kpi.value) + '</div>';\n  if (hasDelta) {\n    html += '<div style=\"padding-top:' + XB_S.tileLine + '\"><span style=\"display:inline-block;background:' + p[0] + ';color:' + p[1]\n      + ';font-size:' + XB_F.small + ';font-weight:bold;padding:' + XB_S.pill + ';border-radius:' + XB_Z.pillRadius + '\">'\n      + xbEsc(kpi.delta) + '</span></div>';\n  }\n  if (typeof kpi.note === 'string' && kpi.note !== '') {\n    html += '<div style=\"font-size:' + XB_F.small + ';color:' + XB_C.grey + ';padding-top:' + XB_S.tileNote + '\">'\n      + xbEsc(kpi.note) + '</div>';\n  }\n  return '<td width=\"50%\" style=\"background:' + XB_C.tile + ';border-radius:' + XB_Z.tileRadius + ';padding:' + XB_S.tile\n    + ';vertical-align:top\">' + html + '</td>';\n}\n\nfunction xbTableSection(section) {\n  const columns = section.columns;\n  const head = '<tr>' + columns.map((c) => '<td' + (c.align === 'right' ? ' align=\"right\"' : '') + ' style=\"background:'\n    + XB_C.navy + ';color:' + XB_C.onNavy + ';padding:' + XB_S.headCell + ';font-size:' + XB_F.small\n    + ';font-weight:bold;white-space:nowrap\">' + xbEsc(c.label) + '</td>').join('') + '</tr>';\n  let plain = 0;\n  const body = section.rows.map((row) => {\n    const styleName = typeof row.style === 'string' ? row.style : 'none';\n    const style = xbPick(XB_ROW, styleName, 'none');\n    let background = style[0];\n    if (styleName === 'none') {\n      if (plain % 2 === 1) background = XB_C.zebra;\n      plain += 1;\n    }\n    const tones = Array.isArray(row.tones) ? row.tones : [];\n    const cells = row.cells.map((cell, i) => {\n      const colour = xbPick(XB_CELL_TONE, tones[i], 'none');\n      const right = columns[i] && columns[i].align === 'right';\n      let inner = xbEsc(cell);\n      if (i === 0) {\n        if (typeof row.tag === 'string' && row.tag !== '') {\n          inner += ' <span style=\"color:' + XB_C.tag + ';font-size:' + XB_F.tiny + ';font-weight:normal\">' + xbEsc(row.tag) + '</span>';\n        }\n        if (typeof row.sub === 'string' && row.sub !== '') {\n          inner += '<br><span style=\"font-size:' + XB_F.small + ';color:' + XB_C.muted + ';font-weight:normal\">' + xbEsc(row.sub)\n            + '</span>';\n        }\n        if (Number.isInteger(row.bar) && row.bar >= 0 && row.bar <= 100) {\n          inner += '<div style=\"background:' + XB_C.rule + ';height:' + XB_Z.shareBar + ';margin-top:' + XB_S.barGap\n            + ';width:100%\"><div style=\"background:' + XB_C.navy + ';height:' + XB_Z.shareBar + ';width:' + row.bar + '%\"></div></div>';\n        }\n      }\n      return '<td' + (right ? ' align=\"right\"' : '') + ' style=\"' + style[1] + (i === 0 ? style[2] : 'white-space:nowrap;')\n        + (colour ? 'color:' + colour + ';' : '') + '\">' + inner + '</td>';\n    }).join('');\n    return '<tr' + (background ? ' style=\"background:' + background + '\"' : '') + '>' + cells + '</tr>';\n  }).join('');\n  return '<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:collapse;'\n    + 'font-size:' + XB_F.base + ';line-height:' + XB_F.lineTable + '\">' + head + body + '</table>';\n}\n\nfunction xbBulletSection(section) {\n  return '<ul style=\"margin:0;padding-left:' + XB_S.listIndent + ';font-size:' + XB_F.base + ';line-height:' + XB_F.lineList + '\">'\n    + section.rows.map((row) => {\n      const colour = xbPick(XB_CELL_TONE, Array.isArray(row.tones) ? row.tones[0] : 'none', 'none');\n      let inner = xbEsc(row.cells[0]);\n      if (typeof row.sub === 'string' && row.sub !== '') {\n        inner += '<br><span style=\"font-size:' + XB_F.small + ';color:' + XB_C.muted + '\">' + xbEsc(row.sub) + '</span>';\n      }\n      return '<li style=\"padding-bottom:' + XB_S.bulletItem + (colour ? ';color:' + colour : '') + '\">' + inner + '</li>';\n    }).join('') + '</ul>';\n}\n\n// The text part of a report: headline, figures, numbered sections, notes, footer.\nfunction xbReportText(report, ctx) {\n  const out = [];\n  if (ctx.banner) out.push(ctx.banner, '');\n  out.push(String(report.title).toUpperCase());\n  if (report.period) out.push(report.period);\n  out.push('', report.headline);\n  if (report.kpis.length) {\n    out.push('');\n    for (const kpi of report.kpis) {\n      const extra = [kpi.delta, kpi.note].filter((v) => typeof v === 'string' && v !== '');\n      const label = kpi.label + ' ';\n      out.push('  ' + label + '.'.repeat(Math.max(3, 28 - label.length)) + ' ' + kpi.value\n        + (extra.length ? ' (' + extra.join('; ') + ')' : ''));\n    }\n  }\n  report.sections.forEach((section, n) => {\n    out.push('', (n + 1) + '. ' + String(section.heading).toUpperCase());\n    if (section.intro) out.push(section.intro);\n    for (const row of section.rows) {\n      const style = typeof row.style === 'string' ? row.style : 'none';\n      const name = row.cells[0] + (row.tag ? ' [' + row.tag + ']' : '');\n      const values = row.cells.slice(1).map((cell, i) => {\n        const label = section.columns[i + 1] ? section.columns[i + 1].label : '';\n        return cell === '' ? '' : (label ? label + ' ' : '') + cell;\n      }).filter((v) => v !== '');\n      const line = name + (values.length ? ': ' + values.join(', ') : '');\n      if (section.kind === 'bullets' || style === 'none') out.push('- ' + line);\n      else if (style === 'item') out.push('  - ' + line);\n      else if (style.startsWith('band_')) out.push(line);\n      else out.push('  ' + line);\n      if (row.sub) out.push('    ' + row.sub);\n    }\n  });\n  if (report.notes.length) {\n    out.push('', 'Notes');\n    for (const note of report.notes) out.push('- ' + note);\n  }\n  out.push('', '--', ...ctx.footer);\n  return out.join('\\n');\n}\n\n// ctx: { brand, banner, footer: [lines] }. Returns { html, text }.\nfunction xbRenderReport(report, ctx) {\n  const rows = [];\n  if (ctx.banner) rows.push(xbBanner(ctx.banner));\n  rows.push(xbRow('background:' + XB_C.navy + ';padding:' + XB_S.reportHeader,\n    '<div style=\"font-size:' + XB_F.tiny + ';letter-spacing:' + XB_F.trackBrand + ';color:' + XB_C.brand + ';font-weight:bold\">'\n    + xbEsc(ctx.brand) + '</div>'\n    + '<div style=\"font-size:' + XB_F.title + ';font-weight:bold;color:' + XB_C.onNavy + ';padding-top:' + XB_S.reportTitle\n    + ';line-height:' + XB_F.lineTitle + '\">' + xbEsc(report.title) + '</div>'\n    + (report.period ? '<div style=\"font-size:' + XB_F.base + ';color:' + XB_C.bandText + ';padding-top:' + XB_S.reportPeriod + '\">'\n      + xbEsc(report.period) + '</div>' : '')));\n  rows.push(xbRow('padding:' + XB_S.reportHeadline + ';font-size:' + XB_F.lead + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.ink,\n    '<strong>' + xbEsc(report.headline) + '</strong>'));\n  if (report.kpis.length) {\n    const pairs = [];\n    for (let i = 0; i < report.kpis.length; i += 2) {\n      const pair = report.kpis.slice(i, i + 2).map(xbKpiTile);\n      if (pair.length === 1) pair.push('<td width=\"50%\"></td>');\n      pairs.push('<tr>' + pair.join('') + '</tr>');\n    }\n    rows.push(xbRow('padding:' + XB_S.kpiRow, '<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" '\n      + 'border=\"0\" style=\"border-collapse:separate;border-spacing:' + XB_Z.tileGap + '\">' + pairs.join('') + '</table>'));\n  }\n  report.sections.forEach((section, n) => {\n    rows.push(xbRow('padding:' + XB_S.sectionHead, '<div style=\"font-size:' + XB_F.lead + ';font-weight:bold;color:' + XB_C.navy\n      + ';border-bottom:' + XB_Z.accent + ' solid ' + XB_C.navy + ';padding-bottom:' + XB_S.sectionRule + '\">' + (n + 1) + '. '\n      + xbEsc(section.heading) + '</div>'\n      + (section.intro ? '<div style=\"font-size:' + XB_F.small + ';color:' + XB_C.muted + ';padding-top:' + XB_S.sectionRule + '\">'\n        + xbEsc(section.intro) + '</div>' : '')));\n    rows.push(xbRow('padding:' + XB_S.sectionBody, section.kind === 'bullets' ? xbBulletSection(section) : xbTableSection(section)));\n  });\n  if (report.notes.length) {\n    rows.push(xbRow('padding:' + XB_S.notesRow, '<div style=\"background:' + XB_C.note + ';border:' + XB_Z.hairline + ' solid '\n      + XB_C.rule + ';border-radius:' + XB_Z.tileRadius + ';padding:' + XB_S.notesBox + ';font-size:' + XB_F.small + ';line-height:'\n      + XB_F.lineBody + ';color:' + XB_C.grey + '\">'\n      + '<strong style=\"color:' + XB_C.soft + '\">Notes</strong><br>'\n      + report.notes.map((note) => '&bull; ' + xbEsc(note)).join('<br>') + '</div>'));\n  }\n  rows.push(xbFooter(ctx.footer));\n  return { html: xbFrame(report.title, rows), text: xbReportText(report, ctx) };\n}\n\n// ---- MIME ---- //\n\nfunction xbUtf8(text) {\n  const bytes = [];\n  for (let i = 0; i < text.length; i += 1) {\n    let code = text.charCodeAt(i);\n    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {\n      const low = text.charCodeAt(i + 1);\n      if (low >= 0xdc00 && low <= 0xdfff) {\n        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);\n        i += 1;\n      }\n    }\n    if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;\n    if (code < 0x80) bytes.push(code);\n    else if (code < 0x800) bytes.push(0xc0 | (code >> 6), 0x80 | (code & 63));\n    else if (code < 0x10000) bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));\n    else bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 63), 0x80 | ((code >> 6) & 63), 0x80 | (code & 63));\n  }\n  return bytes;\n}\n\nfunction xbBase64(bytes) {\n  const abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';\n  let out = '';\n  for (let i = 0; i < bytes.length; i += 3) {\n    const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);\n    out += abc[(n >> 18) & 63] + abc[(n >> 12) & 63]\n      + (i + 1 < bytes.length ? abc[(n >> 6) & 63] : '=') + (i + 2 < bytes.length ? abc[n & 63] : '=');\n  }\n  return out;\n}\n\n// RFC 5322 date in UTC, for example \"Wed, 02 Dec 2026 06:30:00 +0000\".\nfunction xbMailDate(ms) {\n  const d = new Date(ms);\n  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\n  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\n  const two = (n) => String(n).padStart(2, '0');\n  return days[d.getUTCDay()] + ', ' + two(d.getUTCDate()) + ' ' + months[d.getUTCMonth()] + ' ' + d.getUTCFullYear() + ' '\n    + two(d.getUTCHours()) + ':' + two(d.getUTCMinutes()) + ':' + two(d.getUTCSeconds()) + ' +0000';\n}\n\n// m: { to, cc, replyTo, subject, date, text, html }. html '' gives a text-only message. Returns the\n// base64url `raw` the Gmail API messages.send call takes. Throws on a header value with CR, LF or a\n// non-ASCII address; a non-ASCII subject is RFC 2047 encoded. The boundary starts \"=_\", which can never\n// occur inside base64 bodies.\nfunction xbBuildMime(m) {\n  const header = (name, value) => {\n    if (typeof value !== 'string' || /[\\r\\n]/.test(value)) throw new Error('bad header ' + name);\n    return value;\n  };\n  const address = (name, value) => {\n    header(name, value);\n    if (!/^[\\x21-\\x7E]*$/.test(value.replace(/, /g, ','))) throw new Error('bad address ' + name);\n    return value;\n  };\n  const subject = header('Subject', m.subject);\n  const encodedSubject = /^[\\x20-\\x7E]*$/.test(subject) ? subject : '=?UTF-8?B?' + xbBase64(xbUtf8(subject)) + '?=';\n  const wrap = (text) => xbBase64(xbUtf8(String(text).replace(/\\r?\\n/g, '\\r\\n'))).replace(/.{1,76}/g, '$&\\r\\n');\n  const out = ['MIME-Version: 1.0', 'Date: ' + header('Date', m.date), 'To: ' + address('To', m.to)];\n  if (m.cc) out.push('Cc: ' + address('Cc', m.cc));\n  if (m.replyTo) out.push('Reply-To: ' + address('Reply-To', m.replyTo));\n  out.push('Subject: ' + encodedSubject);\n  const boundary = '=_xb_alt_0001';\n  if (typeof m.html === 'string' && m.html !== '') {\n    out.push('Content-Type: multipart/alternative; boundary=\"' + boundary + '\"', '', '--' + boundary,\n      'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', wrap(m.text) + '--' + boundary,\n      'Content-Type: text/html; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', wrap(m.html) + '--' + boundary + '--', '');\n  } else {\n    out.push('Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', '', wrap(m.text));\n  }\n  return xbBase64(xbUtf8(out.join('\\r\\n'))).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');\n}\n// ==== END xb_email_render.js block \"render\" ====\n\nconst req = $('Validate Notice Request').first().json;\nconst mail = req.mail;\nconst brand = mail.brand;\nlet text = mail.text;\nlet html = '';\nlet renderCode = '';\ntry {\n  const out = req.report\n    ? xbRenderReport(req.report, { brand, banner: mail.banner, footer: mail.foot })\n    : { text: mail.text, html: xbRenderLines({ title: mail.subject, badge: mail.banner ? 'TEST' : 'NOTICE',\n      tone: mail.banner ? 'test' : 'info', meta: brand + ' - ' + mail.label, banner: mail.banner,\n      lines: [...mail.lines, '', '--', ...mail.foot] }).html };\n  if (typeof out.html !== 'string' || out.html === '' || out.html.length > XB_MAX_HTML || typeof out.text !== 'string') {\n    throw new Error('html not usable');\n  }\n  html = out.html;\n  text = out.text;\n} catch (error) {\n  html = '';\n  text = mail.text;\n  renderCode = 'render_failed';\n}\nconst raw = xbBuildMime({ to: req.to, cc: req.cc, replyTo: req.reply_to, subject: mail.subject,\n  date: xbMailDate(Date.now()), text, html });\nreturn [{ json: { raw, render_code: renderCode } }];\n"
+      },
+      "id": "00000000-0000-4000-8321-000000000025",
+      "name": "Render Email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        100
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "gmailOAuth2",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ raw: $('Render Email').first().json.raw }) }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "id": "00000000-0000-4000-8321-000000000008",
+      "name": "Send Notice Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        100
+      ],
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ALERT_LOG_TABLE_ID",
+          "mode": "id"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "={{ $('Decide Send Or Hold').first().json.log_row.system }}",
+            "key": "={{ $('Decide Send Or Hold').first().json.log_row.key }}",
+            "severity": "={{ $('Decide Send Or Hold').first().json.log_row.severity }}",
+            "outcome": "sent",
+            "code": "={{ $('Render Email').first().json.render_code }}",
+            "folded_count": "={{ $('Decide Send Or Hold').first().json.log_row.folded_count }}",
+            "sent_at": "={{ $('Decide Send Or Hold').first().json.log_row.sent_at }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "outcome",
+              "displayName": "outcome",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code",
+              "displayName": "code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "folded_count",
+              "displayName": "folded_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000009",
+      "name": "Log Notice Sent",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1980,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000100",
+              "name": "send_code",
+              "value": "={{ (() => { const e = $json.error; const raw = e && typeof e === 'object' ? [e.httpCode, e.status, e.code, e.message].join(' ') : String(e ?? ''); const m = raw.match(/\\b([45][0-9][0-9])\\b/); return m ? 'http_' + m[1] : 'gmail_error'; })() }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000010",
+      "name": "Classify Send Error",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1980,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ALERT_LOG_TABLE_ID",
+          "mode": "id"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "={{ $('Decide Send Or Hold').first().json.log_row.system }}",
+            "key": "={{ $('Decide Send Or Hold').first().json.log_row.key }}",
+            "severity": "={{ $('Decide Send Or Hold').first().json.log_row.severity }}",
+            "outcome": "send_failed",
+            "code": "={{ $('Classify Send Error').first().json.send_code }}",
+            "folded_count": "={{ $('Decide Send Or Hold').first().json.log_row.folded_count }}",
+            "sent_at": "={{ $('Decide Send Or Hold').first().json.log_row.sent_at }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "outcome",
+              "displayName": "outcome",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code",
+              "displayName": "code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "folded_count",
+              "displayName": "folded_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000011",
+      "name": "Log Send Failed",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2200,
+        200
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ALERT_LOG_TABLE_ID",
+          "mode": "id"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "={{ $('Decide Send Or Hold').first().json.log_row.system }}",
+            "key": "={{ $('Decide Send Or Hold').first().json.log_row.key }}",
+            "severity": "={{ $('Decide Send Or Hold').first().json.log_row.severity }}",
+            "outcome": "={{ $('Decide Send Or Hold').first().json.log_row.outcome }}",
+            "code": "={{ $('Decide Send Or Hold').first().json.log_row.code }}",
+            "folded_count": "={{ $('Decide Send Or Hold').first().json.log_row.folded_count }}",
+            "sent_at": "={{ $('Decide Send Or Hold').first().json.log_row.sent_at }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "outcome",
+              "displayName": "outcome",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "code",
+              "displayName": "code",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "folded_count",
+              "displayName": "folded_count",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "sent_at",
+              "displayName": "sent_at",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "readOnly": false,
+              "removed": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000012",
+      "name": "Log Not Sent",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1540,
+        400
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000130",
+              "name": "outcome",
+              "value": "sent",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000131",
+              "name": "reason",
+              "value": "={{ $('Render Email').first().json.render_code }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000013",
+      "name": "Return Sent",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2200,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000140",
+              "name": "outcome",
+              "value": "send_failed",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000141",
+              "name": "reason",
+              "value": "={{ $('Classify Send Error').first().json.send_code }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000014",
+      "name": "Return Send Failed",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2420,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000150",
+              "name": "outcome",
+              "value": "={{ $('Decide Send Or Hold').first().json.log_row.outcome }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000151",
+              "name": "reason",
+              "value": "={{ $('Decide Send Or Hold').first().json.log_row.code }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000015",
+      "name": "Return Not Sent",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1760,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000160",
+              "name": "outcome",
+              "value": "rejected",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000161",
+              "name": "reason",
+              "value": "={{ $json.reason }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000016",
+      "name": "Return Rejected",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        880,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4000-8321-000000000170",
+              "name": "outcome",
+              "value": "send_failed",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4000-8321-000000000171",
+              "name": "reason",
+              "value": "NOTICE_INTERNAL",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "00000000-0000-4000-8321-000000000017",
+      "name": "Return Internal Error",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1320,
+        600
+      ]
+    },
+    {
+      "parameters": {
+        "content": "# START HERE: XB Accounts Notice Email (shared sub-workflow)\n\n- **What:** the only route that emails staff about accounts (overdue customers, supplier payments due, invoices not in AutoCount yet, consignment invoice checks, a missing Town Council notice) and the weekly sales reports. Operations alerts stay in XB Ops Alert Email.\n- **When:** another n8n workflow calls it with Execute Workflow (the weekly AR/AP summary, the AP due reminder, the consignment invoice check, Sales Weekly - Send Report). No webhook, no schedule.\n- **Input (closed):** `kind`, `ref` (the caller's idempotency key), `short` (subject tail), `lines[]` (1-40 plain ASCII lines, 300 characters each, 6,000 in all), plus an optional `report` (a closed staff report: title, period, headline, up to 4 figures, 1-6 sections of tables or bullets, up to 4 notes; plain ASCII; runbook). `lines` stay required: they are the text fallback. Anything else -> `rejected` with a fixed reason (`NOTICE_*`, `NOTICE_REPORT_*`) and no email.\n- **Kinds and roles (fixed, never from the input):** AR_OVERDUE_WEEKLY and AP_DUE to DIRECTOR cc ACCOUNTS_LEAD; AP_NOT_KEYED to ACCOUNTS_INBOX cc ACCOUNTS_LEAD; CONSIGN_MATCH to ACCOUNTS_INBOX; CONSIGN_REVIEW to ACCOUNTS_INBOX cc DIRECTOR; TC_MISSING to ACCOUNTS_INBOX (Reply-To ACCOUNTS_INBOX). SALES_WEEKLY_SHOPIFY, SALES_WEEKLY_MG, SALES_WEEKLY_JBM, SALES_WEEKLY_MARKETPLACE and SALES_WEEKLY_ALL to DIRECTOR and SALES_LEAD cc OWNER (Reply-To OWNER).\n- **Test mode (the import default):** every kind goes only to the operations inbox, subject `[XB accounts TEST] <label> <short>` (sales kinds `[XB sales TEST]`), first line naming the roles it would go to. A kind reaches its real roles only when `test_mode` is false AND it is listed in `live_kinds` (empty = none): `[XB accounts] <label> <short>` or `[XB sales] <label> <short>`.\n- **Duplicates:** the same kind + ref sent in the last 30 days -> `held` NOTICE_DUPLICATE. **Flood:** 10 of one kind or 25 in all in 24 hours -> `held` NOTICE_FLOOD. Test rows never hold back real ones.\n- **Format:** **Render Email** builds one message with a plain-text part and an HTML part: the report layout for a `report`, else the lines laid out with headings and lists. If the HTML cannot be built or is over 80,000 characters, the lines text goes alone and the log row and answer carry `render_failed`. Its renderer is generated from `n8n-workflows/shared/xb_email_render.js`: edit there, never in the node.\n- **Send:** **Send Notice Email** posts that message to the Gmail API (messages.send) with the Gmail OAuth2 credential: the Gmail node cannot send a plain-text part with HTML.\n- **Log:** one row per accepted request in Data Table `xb_alert_email_log` (system ACCOUNTS or ACCOUNTS-TEST): key, outcome, code only. No line text, amount or address.\n- **Answer (never throws):** `{ outcome: sent | held | rejected | send_failed, reason }`. A Gmail API error or a **Render Email** error (code `gmail_error` or `http_<status>`), an unreadable log or another internal error is `send_failed` (nothing sent; the caller retries later). The send has no automatic retry (a retry can double-send).\n- **Privacy:** no executions are saved (lines carry customer and supplier amounts).",
+        "height": 700,
+        "width": 900
+      },
+      "id": "00000000-0000-4000-8321-000000000018",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -600
+      ]
+    },
+    {
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import inactive. Publishing it so callers can run it is a separate owner OK.\n- Keep `test_mode` true and `live_kinds` empty until the owner's go-live step for a kind; then set `test_mode` false, list that kind in `live_kinds` and fill its roles.\n\n## Required manual configuration:\n\n- **Notice Settings**\n  - `test_recipient`: the operations inbox (test mode sends only here).\n  - `director`, `accounts_lead`, `accounts_inbox`, `sales_lead`, `owner`: one address each, set at the go-live step of a kind that uses them.\n  - `live_kinds`: comma-separated kinds allowed to reach staff (no spaces; empty = none).\n- **Read Recent Notices**, **Log Notice Sent**, **Log Send Failed**, **Log Not Sent**\n  - `Data table`: the ID of `xb_alert_email_log`.\n\nThe Gmail OAuth2 credential is bound on **Send Notice Email** in n8n only (HTTP Request, predefined credential type Gmail OAuth2). Limits: `DEDUPE_DAYS`, `KIND_CAP`, `TOTAL_CAP` in **Decide Send Or Hold**. Runbook: docs/accounts_notice_email.md.",
+        "height": 580,
+        "width": 680
+      },
+      "id": "00000000-0000-4000-8321-000000000019",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        940,
+        -600
+      ]
+    }
+  ],
+  "connections": {
+    "When Called By Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Notice Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notice Settings": {
+      "main": [
+        [
+          {
+            "node": "Validate Notice Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Notice Request": {
+      "main": [
+        [
+          {
+            "node": "Request Is Valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Is Valid": {
+      "main": [
+        [
+          {
+            "node": "Read Recent Notices",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Recent Notices": {
+      "main": [
+        [
+          {
+            "node": "Decide Send Or Hold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide Send Or Hold": {
+      "main": [
+        [
+          {
+            "node": "Send It",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send It": {
+      "main": [
+        [
+          {
+            "node": "Render Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Not Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Render Email": {
+      "main": [
+        [
+          {
+            "node": "Send Notice Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Send Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Notice Email": {
+      "main": [
+        [
+          {
+            "node": "Log Notice Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Send Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Notice Sent": {
+      "main": [
+        [
+          {
+            "node": "Return Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Send Error": {
+      "main": [
+        [
+          {
+            "node": "Log Send Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Send Failed": {
+      "main": [
+        [
+          {
+            "node": "Return Send Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Not Sent": {
+      "main": [
+        [
+          {
+            "node": "Return Not Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false,
+    "callerPolicy": "workflowsFromSameOwner",
+    "timezone": "Asia/Singapore",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8321-000000001000",
+  "sourceWorkflowId": null
+}

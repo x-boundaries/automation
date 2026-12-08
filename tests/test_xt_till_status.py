@@ -1,0 +1,1138 @@
+"""#355 slice S1: the XT till status tool ``xb_xt_till_status``.
+
+No AutoCount, Shopify, PowerShell or network. The engine runs against
+``FakeShopify`` (XT codes as the tool parses them; the real Shopify client is
+also run over ``FakeTransport`` with Shopify's documented 2026-10 shapes) and
+``FakeBook`` (rows in the shape the pinned SQL returns). The link ledgers are
+injected as plain lists here; the tags tool's tests cover the real readers,
+which this tool calls unchanged. Fake data only: example.com, a synthetic
+store, MemberNos and code numbers built in code (``XT-INV0000xx``).
+
+Plan test numbers (G0 plan section 6, addendum r1 section 7) are named in
+each test's docstring.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "directlocal"))
+
+import xb_directlocal as dl  # noqa: E402
+import xb_shopify_direct as direct  # noqa: E402
+import xb_xt_till_status as xt  # noqa: E402
+
+STORE_GID = "gid://shopify/Shop/1"
+SHOP = "fake-store.synthetic.invalid"
+# Tue 1 Dec 2026, 12:00 Singapore.
+NOW = datetime(2026, 12, 1, 4, 0, tzinfo=timezone.utc)
+TODAY = date(2026, 12, 1)
+SERVER_NOW = datetime(2026, 12, 1, 12, 0)  # AutoCount server local time (Singapore)
+FRESH_SYNC = datetime(2026, 12, 1, 11, 50)
+EXAMPLE_CONFIG = ROOT / "config" / "xt_till_status.example.json"
+LIVE_EXAMPLE_CONFIG = ROOT / "config" / "xt_till_status.live.example.json"
+
+
+def local(n: int) -> str:
+    """Eight fake Singapore digits, built in code."""
+    return "9" + f"{n:07d}"
+
+
+def sg(n: int) -> str:
+    return "65" + local(n)
+
+
+def customer_gid(n: int) -> str:
+    return f"gid://shopify/Customer/{10 ** 15 + n}"
+
+
+def code_gid(n: int) -> str:
+    return f"gid://shopify/DiscountCodeNode/{10 ** 12 + n}"
+
+
+def code_name(n: int, suffix: str = "") -> str:
+    return f"XT-INV{n:06d}{suffix}"
+
+
+def make_code(n: int, *, phone_n: int | None = None, created=date(2026, 11, 1), ends=date(2027, 11, 1), limit=3, online=0,
+              status="ACTIVE", problem=None, customer_n: int | None = None, name: str | None = None) -> xt.XtCode:
+    return xt.XtCode(code_gid(n), name or code_name(n), status, created, ends, limit, online, customer_gid(customer_n or n),
+                     None if phone_n is None else "+" + sg(phone_n), problem)
+
+
+def raw_config(root: Path, sync_root: Path, core_root: Path, **overrides) -> dict:
+    value = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+    value.pop("_comment", None)
+    value.update({"state_root": str(root), "member_sync_state_root": str(sync_root), "member_core_state_root": str(core_root)})
+    value.update(overrides)
+    return value
+
+
+class FakeShopify:
+    """The client surface the engine uses, over in-memory codes. ``write``
+    applies a DONE write to the stored code, as Shopify would."""
+
+    def __init__(self):
+        self.store: dict[str, xt.XtCode] = {}
+        self.writes: list[tuple[str, str, int | None]] = []
+        self.fail_read: str | None = None
+        self.answer: tuple[str, str | None] | None = None
+        self.raise_on_write: Exception | None = None
+        self.complete = True
+        self.scope = "customer_write"
+
+    def add(self, code: xt.XtCode) -> xt.XtCode:
+        self.store[code.gid] = code
+        return code
+
+    def verify_session(self, *, store_gid):
+        assert store_gid == STORE_GID
+        if self.fail_read:
+            raise direct.ShopifyDirectError(self.fail_read)
+        return self.scope
+
+    def codes(self, max_pages):
+        if self.fail_read:
+            raise direct.ShopifyDirectError(self.fail_read)
+        return dict(self.store), self.complete
+
+    def write(self, op, gid, value=None):
+        xt.check_write(op, gid, value)
+        self.writes.append((op, gid, value))
+        if self.raise_on_write is not None:
+            raise self.raise_on_write
+        state, code = self.answer or (xt.DONE, None)
+        if state == xt.DONE:
+            old = self.store[gid]
+            self.store[gid] = xt.XtCode(old.gid, old.name, "EXPIRED" if op == "close" else old.status, old.created_day, old.ends_day,
+                                        value if op == "limit" else old.usage_limit, old.online, old.customer_gid, old.phone, old.problem)
+        return state, code
+
+
+class FakeBook:
+    """Rows in the pinned SQL's shapes; ``calls`` records each read."""
+
+    def __init__(self):
+        self.members: dict[str, str] = {}
+        self.receipts: list[dict] = []
+        self.remarks: list[dict] = []
+        self.sync = [{"Location": "OUT01", "LastSyncTime": FRESH_SYNC}, {"Location": "OUT02", "LastSyncTime": FRESH_SYNC}]
+        self.clock = SERVER_NOW
+        self.calls: list[tuple] = []
+        self.fail: Exception | None = None
+        self.doc = 0
+
+    def __call__(self, numbers, start, end):
+        self.calls.append((tuple(numbers), start, end))
+        if self.fail is not None:
+            raise self.fail
+        keys = {n.strip().casefold() for n in numbers}
+        members = [{"MemberNo": no, "MemberType": t} for no, t in self.members.items() if no.strip().casefold() in keys]
+        found = {m["MemberNo"].strip().casefold() for m in members}
+        start_at, end_at = datetime.combine(start, datetime.min.time()), datetime.combine(end, datetime.min.time())
+        receipts = [r for r in self.receipts if r["MemberNo"] is not None and r["MemberNo"].strip().casefold() in found
+                    and start_at <= r["DocDate"] < end_at]
+        remarks = [r for r in self.remarks if start_at <= r["DocDate"] < end_at]
+        return {"clock": self.clock, "sync": self.sync, "members": members, "receipts": receipts, "remarks": remarks}
+
+    def receipt(self, member_no, day: date, *, discount="15.00%", cancelled="F", positive=1, lines=1) -> int:
+        self.doc += 1
+        for _ in range(lines):
+            self.receipts.append({"DocKey": self.doc, "DocDate": datetime.combine(day, datetime.min.time()), "Cancelled": cancelled,
+                                  "IsPositive": positive, "MemberNo": member_no, "Discount": discount})
+        return self.doc
+
+    def remark(self, text, day: date, *, doc_key=None, cancelled="F", positive=1) -> int:
+        if doc_key is None:
+            self.doc += 1
+            doc_key = self.doc
+        self.remarks.append({"DocKey": doc_key, "DocDate": datetime.combine(day, datetime.min.time()), "Cancelled": cancelled,
+                             "IsPositive": positive, "RemarkCode": text})
+        return doc_key
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp(prefix="xb-xt-till-"))
+        self.addCleanup(shutil.rmtree, self.temp, True)
+        self.root = self.temp / "state"
+        self.sync_root = self.temp / "sync"
+        self.core_root = self.temp / "core"
+        for path in (self.root, self.sync_root, self.core_root):
+            path.mkdir()
+        self.now = NOW
+        self.shopify = FakeShopify()
+        self.book = FakeBook()
+        self.sync_links: list[tuple[str, str]] = []
+        self.claims: list[tuple[str, str]] = []
+        self.voided: list[tuple[str, str]] = []
+        self.ledgers: list[xt.XtLedger] = []
+
+    def tearDown(self):
+        for ledger in self.ledgers:
+            try:
+                ledger.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def cfg(self, **overrides) -> xt.XtConfig:
+        return xt.parse_config(raw_config(self.root, self.sync_root, self.core_root, **overrides))
+
+    def code(self, call) -> str:
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            call()
+        return caught.exception.code
+
+    def ledger(self, config=None) -> xt.XtLedger:
+        ledger = xt.XtLedger(self.root, clock=lambda: self.now)
+        self.ledgers.append(ledger)
+        ledger.init_meta(config or self.cfg())
+        return ledger
+
+    def engine(self, config=None, ledger=None) -> xt.XtEngine:
+        config = config or self.cfg()
+        ledger = ledger or (self.ledgers[0] if self.ledgers else self.ledger(config))
+        return xt.XtEngine(config, ledger, shopify=self.shopify, book=self.book,
+                           inputs=lambda: (list(self.sync_links), list(self.claims), list(self.voided)))
+
+    def run_engine(self, *, apply=False, **overrides) -> dict:
+        config = self.cfg(shopify_write_enabled=True, **overrides) if apply else self.cfg(**overrides)
+        result = self.engine(config).run(apply=apply)
+        self.assert_private(result)
+        return result
+
+    def guest_code(self, n=1, *, member_type="GUEST", link=True, **kw) -> tuple[xt.XtCode, str]:
+        member_no = sg(n)
+        self.book.members[member_no] = member_type
+        if link:
+            self.sync_links.append((customer_gid(n), member_no))
+        return self.shopify.add(make_code(n, **kw)), member_no
+
+    def assert_private(self, result: dict) -> None:
+        """Outputs carry codes, counts, code names and masked MemberNos only."""
+        text = json.dumps(result, default=str)
+        for member_no in self.book.members:
+            self.assertNotIn(member_no.strip(), text)
+        for code in self.shopify.store.values():
+            self.assertNotIn(code.customer_gid or "-", text)
+            if code.phone:
+                self.assertNotIn(code.phone, text)
+
+
+# --------------------------------------------------------------------------
+# Configuration and the names-as-settings rule (r2 section 2)
+# --------------------------------------------------------------------------
+
+class ConfigTests(Base):
+    def test_example_configs_parse_with_every_switch_off(self):
+        for path in (EXAMPLE_CONFIG, LIVE_EXAMPLE_CONFIG):
+            value = json.loads(path.read_text(encoding="utf-8"))
+            value.pop("_comment", None)
+            config = xt.parse_config(value)
+            self.assertFalse(config.shopify_write_enabled, path.name)
+            for key in xt.S2_SWITCHES:
+                self.assertIs(value[key], False, (path.name, key))
+            self.assertFalse(config.alert["webhook_enabled"], path.name)
+        live = json.loads(LIVE_EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+        self.assertEqual(live["autocount_book"], "AED_XBOUNDARIES")
+
+    def test_g2_m3_live_example_state_roots_are_plain_ascii_paths(self):
+        """G2 round 1 M3: the three roots once held a superscript where a
+        backslash-x belonged, so a copied config failed every run."""
+        live = json.loads(LIVE_EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+        expected = {"state_root": r"C:\XB\xb355-xt-till-status-live", "member_sync_state_root": r"C:\XB\xb155-member-sync-live",
+                    "member_core_state_root": r"C:\XB\xb268-member-benefits-live"}
+        self.assertEqual({key: live[key] for key in expected}, expected)
+        for path in (EXAMPLE_CONFIG, LIVE_EXAMPLE_CONFIG):
+            self.assertTrue(path.read_bytes().isascii(), path.name)
+            for key in expected:
+                value = json.loads(path.read_text(encoding="utf-8"))[key]
+                self.assertRegex(value, r"\AC:\\XB\\xb[0-9]{3}-[a-z-]+\Z", (path.name, key))
+
+    def test_s2_switches_wait_for_s3_and_s4(self):
+        """r2 5: AutoCount writes need S3 merged, creates also S4; creates
+        need the moves; the tag switch stands alone."""
+        self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True)), "xt_config_ac2_write_needs_s3")
+        self.assertEqual(self.code(lambda: self.cfg(create_enabled=True)), "xt_config_create_needs_ac2_write")
+        self.assertTrue(self.cfg(tag_write_enabled=True).tag_write_enabled)
+        for key in xt.S2_SWITCHES:
+            self.assertEqual(self.code(lambda: self.cfg(**{key: "yes"})), f"xt_config_{key}_invalid")
+        with mock.patch.object(xt, "AC2_WRITES_NEED_S3", False):
+            self.assertTrue(self.cfg(ac2_write_enabled=True).ac2_write_enabled)
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, create_enabled=True)), "xt_config_create_needs_s4")
+            with mock.patch.object(xt, "CREATES_NEED_S4", False):
+                self.assertTrue(self.cfg(ac2_write_enabled=True, create_enabled=True).create_enabled)
+        self.assertEqual((xt.AC2_WRITES_NEED_S3, xt.CREATES_NEED_S4), (True, True))  # each dependency's PR clears its flag
+
+    def test_live_book_ac2_writes_need_lock_credential_and_login_mode(self):
+        """As the removals tool: the shared lock root, the live Credential
+        Manager target and a login mode, before any AutoCount write."""
+        live = {"autocount_book": "AED_XBOUNDARIES"}
+        with mock.patch.object(xt, "AC2_WRITES_NEED_S3", False):
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live)), "xt_config_type_move_state_root_required")
+            move = {"type_move_state_root": str(self.temp / "move")}
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live, **move)), "xt_config_ac2_credential_target_live_required")
+            cred = {"ac2_credential_target": "XB-AC2-MemberSync"}
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live, **move, **cred)), "xt_config_ac2_login_mode_live_required")
+            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, ac2_login_mode="dedicated", **live, **move, **cred)),
+                             "xt_config_ac2_refused_user_ids_live_required")
+            config = self.cfg(ac2_write_enabled=True, ac2_login_mode="owner_shared", **live, **move, **cred)
+            self.assertEqual(config.summary()["s2_switches"], {"ac2_write_enabled": True, "create_enabled": False, "tag_write_enabled": False})
+        self.assertEqual(self.code(lambda: self.cfg(ac2_credential_target="XB-AC2-MemberSync")), "xt_config_ac2_credential_target_live_only")
+        self.assertEqual(self.code(lambda: self.cfg(ac2_login_mode="shared")), "xt_config_ac2_login_mode_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(ac2_login_mode="owner_shared", ac2_refused_user_ids=["OWNER1"])),
+                         "xt_config_ac2_refused_user_ids_owner_shared_refused")
+        for key, bad in (("write_deadline_seconds", 10), ("max_creates_per_run", 0), ("max_moves_per_day", 500), ("surge_stop_count", True)):
+            self.assertEqual(self.code(lambda: self.cfg(**{key: bad})), f"xt_config_{key}_invalid")
+        # The type-move lock root is never this tool's own root.
+        with mock.patch.object(xt.dl, "verify_private_state", lambda root: None),                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")}):
+            self.assertEqual(xt.state_root(self.cfg(type_move_state_root=str(self.temp / "move"))), self.root.resolve())
+            self.assertEqual(self.code(lambda: xt.state_root(self.cfg(type_move_state_root=str(self.root)))), "xt_state_root_shared")
+
+    def test_type_name_rules(self):
+        for bad in ("MEMBER", "member", "Guest", "DEFAULT", "", "has space", "x" * 21, "-lead", 7):
+            self.assertEqual(self.code(lambda: self.cfg(xt_member_type=bad)), "xt_config_xt_member_type_invalid", bad)
+        self.assertEqual(self.cfg(xt_member_type="TRAVEL1").xt_member_type, "TRAVEL1")
+
+    def test_tag_name_rules(self):
+        for bad in ("member-qualified", "Member-Qualified", "member_bday_month", "member-mg", "x-trekkers", "xtrekkers", "UPPER", "a b", ""):
+            self.assertEqual(self.code(lambda: self.cfg(shopify_customer_tag=bad)), "xt_config_shopify_customer_tag_invalid", bad)
+
+    def test_names_have_no_default_and_live_only_in_configs(self):
+        """r2 2: the type and tag placeholders appear in no Python, PowerShell
+        or SQL text: only the example configs, their docs and the tests."""
+        value = raw_config(self.root, self.sync_root, self.core_root)
+        for key in ("xt_member_type", "shopify_customer_tag"):
+            missing = dict(value)
+            del missing[key]
+            self.assertEqual(self.code(lambda: xt.parse_config(missing)), "xt_config_keys_invalid")
+        example = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
+        placeholders = (example["xt_member_type"], example["shopify_customer_tag"])
+        self.assertEqual(placeholders, ("TREKKERS", "trekkers-trip"))  # owner inputs (1 Dec 2026)
+        # A whole-name match: the code's own "X-Trekkers" discount tag is not the type name.
+        patterns = [re.compile(r"(?<![A-Za-z0-9-])%s(?![A-Za-z0-9-])" % re.escape(name), re.IGNORECASE) for name in placeholders]
+        texts = {path.name: path.read_text(encoding="utf-8")
+                 for path in (ROOT / "directlocal" / "xb_xt_till_status.py", ROOT / "directlocal" / "xb_xt_till_moves.py",
+                              ROOT / "scripts" / "install_xt_till_status_task.ps1", ROOT / "scripts" / "ac2_xt_till_status.ps1",
+                              ROOT / "scripts" / "ac2_xt_till_status_bridge.ps1")}
+        texts.update(xt.all_query_texts("Remark"))
+        for where, text in texts.items():
+            for pattern in patterns:
+                self.assertIsNone(pattern.search(text), (where, pattern.pattern))
+
+    def test_type_name_no_longer_than_the_membertype_column(self):
+        self.assertEqual(self.code(lambda: self.cfg(xt_member_type="TREKKERS", xt_member_type_max_length=7)), "xt_config_xt_member_type_too_long")
+        self.assertEqual(self.cfg(xt_member_type="TREKKERS", xt_member_type_max_length=8).xt_member_type, "TREKKERS")
+        for bad in (0, 21, True, "10", None):
+            self.assertEqual(self.code(lambda: self.cfg(xt_member_type_max_length=bad)), "xt_config_xt_member_type_max_length_invalid", bad)
+
+    def test_no_token_cache_on_disk(self):
+        shopify = dict(raw_config(self.root, self.sync_root, self.core_root)["shopify"], token_cache="dpapi_current_user")
+        self.assertEqual(self.code(lambda: self.cfg(shopify=shopify)), "xt_config_shopify_token_cache_not_used")
+        source = (ROOT / "directlocal" / "xb_xt_till_status.py").read_text(encoding="utf-8")
+        for word in ("TokenCache", "self.cache", "DpapiProtector", "cache_path"):
+            self.assertNotIn(word, source)
+
+    def test_sql_block(self):
+        base = raw_config(self.root, self.sync_root, self.core_root)["sql"]
+        self.assertEqual(self.code(lambda: self.cfg(sql={**base, "sql_login": "SA "})), "xt_config_sql_login_sa_refused")
+        self.assertEqual(self.code(lambda: self.cfg(sql={**base, "remark_column": "Remark;DROP"})), "xt_config_sql_remark_column_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(sql={**base, "extra": 1})), "xt_config_sql_keys_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(sql={**base, "allowed_databases": ["OTHER"]})), "xt_config_sql_allowed_databases_invalid")
+        windows = {**base, "auth_mode": "windows_integrated", "sql_login": None, "credential_target": None}
+        self.assertEqual(self.cfg(sql=windows).sql["auth_mode"], "windows_integrated")
+
+    def test_other_bounds_and_keys(self):
+        self.assertEqual(self.code(lambda: self.cfg(max_code_writes_per_run=0)), "xt_config_max_code_writes_per_run_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(member_rates=[0])), "xt_config_member_rates_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(outlets=[])), "xt_config_outlets_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(shopify_write_enabled="yes")), "xt_config_shopify_write_enabled_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(unknown=1)), "xt_config_keys_invalid")
+        self.assertEqual(self.code(lambda: self.cfg(schema="xb.directlocal.member_tags.config.v1")), "xt_config_is_other_tool")
+        alert = dict(raw_config(self.root, self.sync_root, self.core_root)["alert"], webhook_enabled=True)
+        self.assertEqual(self.code(lambda: self.cfg(alert=alert)), "xt_config_alert_invalid")
+
+    def test_summary_names_no_server_login_or_url(self):
+        summary = self.cfg().summary()
+        text = json.dumps(summary)
+        sql = self.cfg().sql
+        for value in (sql["server"], sql["sql_login"], sql["credential_target"], sql["expected_database"]):
+            self.assertNotIn(value, text)
+        self.assertEqual(summary["shopify_write_enabled"], False)
+
+
+# --------------------------------------------------------------------------
+# Pinned texts (T21) and the no-customer-write rule
+# --------------------------------------------------------------------------
+
+class PinnedTextTests(unittest.TestCase):
+    PINNED = {
+        "identity": "5429df38941a267a8ece8d3c8e3a6b4b9543974ee4e11d13d0386b1d17ba36f6",
+        "clock": "a314ef8734a87477c596f0042636e5b70d9eab5562c8baa331eb061280bce6af",
+        "sync": "b0b93832f16f5fd1c3bb1e08c3068a628ca37f3170501a2e2d150526951c7440",
+        "members": "8e3b67c7c6d02fab6ee43a51c41c95d0521a8754e3a1f2b26386ff6054ec2e6d",
+        "receipts": "d8053ae16990b0fed46039e6a55b3b57450b673899df2706646a038f8fa1c2ed",
+        "remark": "c9528bb19d3ee2fda61d3f346eb18956183c1939df78e0ec674ef39c8387f0a2",
+    }
+
+    def test_sql_texts_are_pinned_single_read_only_selects(self):
+        """T21: every text is one read-only SELECT (the POS check's guard) and hash-pinned."""
+        self.assertEqual(xt.queries_sha256("Remarks"), self.PINNED)
+        for column in (None,) + xt.REMARK_COLUMNS:
+            for text in xt.all_query_texts(column).values():
+                xt.pos.assert_read_only(text)
+        with self.assertRaises(dl.DirectLocalError):
+            xt.remark_query("Remark] FROM dbo.Member --")
+
+    def test_member_and_receipt_reads_take_no_personal_column(self):
+        for text in (xt.MEMBERS_QUERY, xt.RECEIPTS_QUERY, xt.remark_query("Remark")):
+            for column in ("Name", "Phone", "Mobile", "Email", "Address", "FinalTotal >", "Amount"):
+                if column == "FinalTotal >":
+                    continue
+                self.assertNotRegex(text, rf"\b{column}\b")
+        self.assertIn("CASE WHEN p.Total > 0 THEN 1 ELSE 0 END", xt.RECEIPTS_QUERY)  # V-XT0: Pos.Total
+        self.assertIn("SUBSTRING(p.[Remarks], PATINDEX", xt.remark_query("Remarks"))  # V-XT0: Pos.Remarks
+        self.assertEqual(xt.MEMBERS_QUERY.count("?"), xt.MEMBER_BATCH)
+
+    def test_only_two_code_and_two_tag_mutations_and_no_other_customer_write(self):
+        """r2 4 and 5: the code mutations, and (S2) tagsAdd / tagsRemove with
+        one tag; no customer create, update or delete, no metafield."""
+        import xb_xt_till_moves as mv
+        self.assertEqual(set(xt.MUTATIONS), {"limit", "close"})
+        texts = " ".join(xt.MUTATION_TEXTS)
+        for word in ("customer", "tagsAdd", "tagsRemove", "metafieldsSet", "Delete", "Create", "discountCodeActivate", "endsAt"):
+            self.assertNotIn(word.casefold(), texts.casefold(), word)
+        self.assertEqual(set(mv.TAG_MUTATIONS), {"add", "remove"})
+        sources = {name: (ROOT / "directlocal" / name).read_text(encoding="utf-8") for name in ("xb_xt_till_status.py", "xb_xt_till_moves.py")}
+        self.assertEqual(re.findall(r'"""mutation\s+(\w+)', sources["xb_xt_till_status.py"]), ["XbXtTillLimit", "XbXtTillClose"])
+        self.assertEqual(re.findall(r'"""mutation\s+(\w+)', sources["xb_xt_till_moves.py"]), ["XbXtTillTagAdd", "XbXtTillTagRemove"])
+        for text in sources.values():
+            for word in ("customerUpdate", "customerCreate", "customerDelete", "metafieldsSet", "discountCodeActivate"):
+                self.assertNotIn(word, text)
+            self.assertNotRegex(text, r"\.SaveMember\(")  # the AutoCount write is only in the PowerShell child
+        self.assertEqual(xt.READ_QUERIES, frozenset({direct.SESSION_QUERY, xt.CODES_QUERY, mv.CUSTOMER_QUERY}))
+        self.assertIn("customers { id tags defaultPhoneNumber", xt.CODES_QUERY)
+
+    def test_write_variables_checked_before_anything(self):
+        for op, gid, value in (("limit", code_gid(1), 0), ("limit", code_gid(1), 4), ("limit", code_gid(1), True), ("limit", "gid://shopify/Customer/1", 2),
+                               ("close", code_gid(1), 2), ("delete", code_gid(1), None)):
+            with self.assertRaises(dl.DirectLocalError):
+                xt.check_write(op, gid, value)
+        xt.check_write("limit", code_gid(1), 1)
+        xt.check_write("close", code_gid(1), None)
+
+
+# --------------------------------------------------------------------------
+# Counting (pure): T1-T6, T19, T25
+# --------------------------------------------------------------------------
+
+class CountingTests(unittest.TestCase):
+    RATES = (Decimal("15"),)
+
+    def setUp(self):
+        self.book = FakeBook()
+        self.code = make_code(1)
+        self.person = xt.Traveller(sg(1), "GUEST", None, "matched")
+
+    def count(self, codes=None, people=None):
+        codes = codes or [self.code]
+        people = people or {self.code.gid: self.person}
+        return xt.count_uses(codes, people, xt.group_receipts(self.book.receipts, self.book.remarks), self.RATES)
+
+    def test_t1_member_no_and_15_percent_is_one_use_however_many_lines(self):
+        self.book.receipt(sg(1), date(2026, 11, 20), lines=3)
+        self.book.receipt(sg(1), date(2026, 11, 21), discount="15%")
+        self.assertEqual(self.count(), {self.code.gid: 2})
+
+    def test_t2_cancelled_zero_and_return_receipts_are_not_uses(self):
+        self.book.receipt(sg(1), date(2026, 11, 20), cancelled="T")
+        self.book.receipt(sg(1), date(2026, 11, 20), positive=0)
+        self.book.receipt(sg(1), date(2026, 11, 20), cancelled=None)
+        self.assertEqual(self.count(), {self.code.gid: 0})
+
+    def test_no_member_rate_line_or_another_rate_is_not_a_use(self):
+        self.book.receipt(sg(1), date(2026, 11, 20), discount=None)
+        self.book.receipt(sg(1), date(2026, 11, 20), discount="10%")
+        self.book.receipt(sg(1), date(2026, 11, 20), discount="15 off")
+        self.assertEqual(self.count(), {self.code.gid: 0})
+
+    def test_t3_remark_code_counts_without_member_no(self):
+        self.book.remark(code_name(1) + " paid", date(2026, 11, 20))
+        self.book.remark(code_name(1).lower(), date(2026, 11, 21))
+        self.assertEqual(self.count(people={self.code.gid: xt.Traveller(None, None, None, "no_till_record")}), {self.code.gid: 2})
+
+    def test_remark_token_must_be_the_whole_code(self):
+        for text in (code_name(1) + "5", code_name(1) + "-0", code_name(1) + "x", "XT-INV", code_name(11)):
+            self.book.remark(text, date(2026, 11, 20))
+        self.assertEqual(self.count(), {self.code.gid: 0})
+
+    def test_t4_remark_and_member_on_one_receipt_is_one_use(self):
+        doc = self.book.receipt(sg(1), date(2026, 11, 20))
+        self.book.remark(code_name(1), date(2026, 11, 20), doc_key=doc)
+        self.assertEqual(self.count(), {self.code.gid: 1})
+
+    def test_t5_before_creation_or_after_end_is_not_a_use(self):
+        self.book.receipt(sg(1), date(2026, 10, 31))
+        self.book.receipt(sg(1), date(2027, 11, 2))
+        self.book.remark(code_name(1), date(2026, 10, 31))
+        self.book.receipt(sg(1), date(2026, 11, 1))  # first day and last day both count
+        self.book.receipt(sg(1), date(2027, 11, 1))
+        self.assertEqual(self.count(), {self.code.gid: 2})
+
+    def test_t6_member_record_receipts_are_never_xt_uses(self):
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 1), "member")
+        self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 0})
+
+    def test_became_member_counts_receipts_before_that_day_only(self):
+        """T11 (S1 form): the day the tool first saw MEMBER ends (b) counting."""
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        self.book.receipt(sg(1), date(2026, 11, 28))
+        member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 28), "member")
+        self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 1})
+
+    def test_unknown_type_is_never_counted_by_member_no(self):
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        other = xt.Traveller(sg(1), "OTHER", None, "type_other")
+        self.assertEqual(self.count(people={self.code.gid: other}), {self.code.gid: 0})
+
+    def test_t19_two_codes_one_person(self):
+        """T19: a member-no receipt goes to the code that ends first and has uses left."""
+        first = make_code(1, ends=date(2027, 1, 31), online=2)
+        second = make_code(2, ends=date(2027, 6, 30), customer_n=1)
+        people = {first.gid: self.person, second.gid: self.person}
+        self.book.receipt(sg(1), date(2026, 11, 20))  # first has 2 online + this = 3
+        self.book.receipt(sg(1), date(2026, 11, 21))  # first is full: goes to second
+        self.book.remark(code_name(2), date(2026, 11, 22))  # named: always the named code
+        self.assertEqual(self.count([first, second], people), {first.gid: 1, second.gid: 2})
+
+    def test_t25_voided_receipt_drops_out_of_the_recount(self):
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        self.assertEqual(self.count(), {self.code.gid: 1})
+        self.book.receipts[-1]["Cancelled"] = "T"
+        self.assertEqual(self.count(), {self.code.gid: 0})
+
+    def test_member_no_compared_like_autocount(self):
+        self.book.receipt(" " + sg(1) + " ", date(2026, 11, 20))
+        self.assertEqual(self.count(), {self.code.gid: 1})
+
+
+# --------------------------------------------------------------------------
+# Decisions (pure): T7, T8, T27, r1 6.3
+# --------------------------------------------------------------------------
+
+class DecideTests(unittest.TestCase):
+    def test_t7_online_two_in_store_one_closes(self):
+        plan, problem = xt.decide(make_code(1, online=2), 1, {"original": None, "last_limit": None})
+        self.assertEqual((plan.op, plan.value_after, problem), ("close", None, None))
+
+    def test_t8_online_one_in_store_one_sets_limit_two(self):
+        plan, _ = xt.decide(make_code(1, online=1), 1, {"original": None, "last_limit": None})
+        self.assertEqual((plan.op, plan.value_before, plan.value_after, plan.word), ("limit", 3, 2, "lower"))
+
+    def test_over_three_closes_and_says_so(self):
+        plan, problem = xt.decide(make_code(1, online=2), 2, {"original": None, "last_limit": None})
+        self.assertEqual((plan.op, problem), ("close", "over_three_uses"))
+
+    def test_nothing_to_do(self):
+        self.assertEqual(xt.decide(make_code(1, online=2), 0, {"original": None, "last_limit": None}), (None, None))
+
+    def test_t27_limit_never_at_or_below_online(self):
+        for online in range(3):
+            for in_store in range(4):
+                plan, _ = xt.decide(make_code(1, online=online), in_store, {"original": None, "last_limit": None})
+                if plan is not None and plan.op == "limit":
+                    self.assertGreater(plan.value_after, online)
+                    self.assertLessEqual(plan.value_after, 3)
+                if online + in_store >= 3:
+                    self.assertEqual(plan.op, "close")
+
+    def test_raise_back_only_up_to_what_the_tool_lowered_from(self):
+        """r1 6.3: a voided receipt lets the limit go back up, never above 3
+        and never above the value this tool started from."""
+        plan, _ = xt.decide(make_code(1, limit=2), 0, {"original": 3, "last_limit": 2})
+        self.assertEqual((plan.value_after, plan.word), (3, "raise"))
+
+    def test_limit_changed_by_hand_is_left_alone(self):
+        self.assertEqual(xt.decide(make_code(1, limit=5), 1, {"original": 3, "last_limit": 2}), (None, "limit_changed_outside"))
+        self.assertEqual(xt.decide(make_code(1, limit=2), 1, {"original": None, "last_limit": None}), (None, "limit_changed_outside"))
+        self.assertEqual(xt.decide(make_code(1, limit=None), 1, {"original": None, "last_limit": None}), (None, "limit_changed_outside"))
+
+
+# --------------------------------------------------------------------------
+# The engine: T9-type matching, T15-T18, T20, T26, T34
+# --------------------------------------------------------------------------
+
+class EngineTests(Base):
+    def test_observe_counts_and_writes_nothing(self):
+        code, member_no = self.guest_code(1, online=1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        result = self.run_engine()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["counts"]["would_lower"], 1)
+        self.assertEqual(result["counts"]["in_store_uses"], 1)
+        self.assertEqual(self.shopify.writes, [])
+        self.assertEqual(self.shopify.store[code.gid].usage_limit, 3)
+        ref = [r for r in result["refs"] if r["code"] == "would_lower"][0]
+        self.assertEqual((ref["xt_code"], ref["limit_after"], ref["in_store"], ref["online"]), (code.name, 2, 1, 1))
+
+    def test_apply_lowers_then_closes_and_never_writes_again(self):
+        code, member_no = self.guest_code(1, online=1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["lowered"], 1)
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2)])
+        self.assertEqual(self.run_engine(apply=True)["counts"].get("would_lower"), None)
+        self.book.receipt(member_no, date(2026, 11, 25))
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["closed"], 1)
+        self.assertEqual(self.shopify.writes[-1], ("close", code.gid, None))
+        self.assertEqual(self.shopify.store[code.gid].status, "EXPIRED")
+        writes = len(self.shopify.writes)
+        self.run_engine(apply=True)
+        self.assertEqual(len(self.shopify.writes), writes)
+
+    def test_apply_needs_the_switch(self):
+        self.guest_code(1)
+        engine = self.engine(self.cfg())
+        self.assertEqual(self.code(lambda: engine.run(apply=True)), "xt_writes_disabled")
+
+    def test_phone_match_both_forms_and_conflict(self):
+        """T20: both MemberNo forms present is memberno_conflict: no match."""
+        self.shopify.add(make_code(1, phone_n=1))
+        self.book.members[sg(1)] = "GUEST"
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        result = self.run_engine()
+        self.assertEqual(result["counts"]["till_status:matched"], 1)
+        self.assertEqual(result["counts"]["in_store_uses"], 1)
+        self.book.members[local(1)] = "GUEST"
+        result = self.run_engine()
+        self.assertEqual(result["counts"]["till_status:memberno_conflict"], 1)
+        self.assertEqual(result["counts"]["in_store_uses"], 0)
+        self.assertIn("memberno_conflict", result["alerts"])
+        self.assertNotIn("memberno_conflict", self.run_engine()["alerts"])  # alerted once
+
+    def test_no_phone_and_no_record_count_by_remark_only(self):
+        self.shopify.add(make_code(1))
+        self.shopify.add(make_code(2, phone_n=2))
+        self.book.remark(code_name(1), date(2026, 11, 20))
+        self.book.receipt(sg(2), date(2026, 11, 20))  # no record for this number: never read
+        result = self.run_engine()
+        self.assertEqual((result["counts"]["till_status:no_phone"], result["counts"]["till_status:no_till_record"]), (1, 1))
+        self.assertEqual(result["counts"]["in_store_uses"], 1)
+
+    def test_t6_member_record_gets_no_write(self):
+        code, member_no = self.guest_code(1, member_type="MEMBER")
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.book.receipt(member_no, date(2026, 11, 21))
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["till_status:member"], 1)
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_t11_became_member_is_remembered_and_one_way(self):
+        code, member_no = self.guest_code(1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 1)
+        self.book.members[member_no] = "MEMBER"
+        self.now = NOW + timedelta(days=1)
+        self.book.clock = SERVER_NOW + timedelta(days=1)
+        self.book.sync = [{"Location": o, "LastSyncTime": FRESH_SYNC + timedelta(days=1)} for o in ("OUT01", "OUT02")]
+        self.book.receipt(member_no, date(2026, 12, 2))  # a member-rate sale on the day it was first seen as MEMBER
+        self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 1)
+        self.book.members[member_no] = "GUEST"  # expired member moved back: still not counted after that day
+        self.book.receipt(member_no, date(2026, 12, 2))
+        self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 1)
+
+    def test_link_conflict_is_never_matched(self):
+        self.guest_code(1)
+        self.claims.append((customer_gid(1), sg(9)))
+        self.book.members[sg(9)] = "GUEST"
+        result = self.run_engine()
+        self.assertEqual(result["counts"]["till_status:link_conflict"], 1)
+        self.assertIn("link_conflict", result["alerts"])
+
+    def test_t15_stale_till_sync_blocks_every_write_but_counts(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.book.sync = [{"Location": "OUT01", "LastSyncTime": FRESH_SYNC}, {"Location": "OUT02", "LastSyncTime": datetime(2026, 12, 1, 7, 59)}]
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["would_close"], 1)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertFalse(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [])
+        self.book.sync[1]["LastSyncTime"] = datetime(2026, 12, 1, 8, 1)  # 239 minutes: V-XT0 saw 138 on a shop day
+        self.assertNotIn("pos_sync_stale", self.run_engine()["alerts"])
+        self.book.sync = self.book.sync[:1]  # an outlet with no sync row at all
+        self.assertIn("pos_sync_stale", self.run_engine(apply=True)["alerts"])
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_t18_clock_mismatch_blocks_writes(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.book.clock = SERVER_NOW + timedelta(minutes=11)
+        result = self.run_engine(apply=True)
+        self.assertIn("clock_mismatch", result["alerts"])
+        self.assertEqual(self.shopify.writes, [])
+        self.book.clock = SERVER_NOW + timedelta(minutes=9)
+        self.run_engine(apply=True)
+        self.assertEqual(self.shopify.writes, [("close", code.gid, None)])
+
+    def test_t16_shopify_read_failure_writes_nothing_and_reads_no_book(self):
+        self.guest_code(1, online=2)
+        self.shopify.fail_read = "shopify_graphql_error"
+        result = self.run_engine(apply=True)
+        self.assertEqual((result["status"], result["failure_code"]), ("failed", "shopify_read_failed"))
+        self.assertEqual((self.shopify.writes, self.book.calls), ([], []))
+
+    def test_incomplete_code_search_is_a_failed_read(self):
+        self.guest_code(1, online=2)
+        self.shopify.complete = False
+        self.assertEqual(self.run_engine(apply=True)["failure_code"], "shopify_read_failed")
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_sql_failures_write_nothing(self):
+        self.guest_code(1, online=2)
+        for error, code in ((xt.ReadFailure("identity_refused"), "identity_refused"), (RuntimeError("boom"), "sql_read_failed")):
+            self.book.fail = error
+            result = self.run_engine(apply=True)
+            self.assertEqual(result["failure_code"], code)
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_links_unreadable_is_a_failure(self):
+        self.guest_code(1)
+        engine = xt.XtEngine(self.cfg(), self.ledger(), shopify=self.shopify, book=self.book,
+                             inputs=lambda: (_ for _ in ()).throw(dl.DirectLocalError("sync_ledger_missing")))
+        self.assertEqual(engine.run(apply=False)["failure_code"], "links_unreadable")
+
+    def test_t18_cap_and_stop_file(self):
+        for n in range(1, 4):
+            code, member_no = self.guest_code(n, online=2)
+            self.book.receipt(member_no, date(2026, 11, 20))
+        result = self.run_engine(apply=True, max_code_writes_per_run=2)
+        self.assertEqual(len(self.shopify.writes), 2)
+        self.assertIn("writes_capped", result["alerts"])
+        (self.root / xt.STOP_FILE).write_text("stop", encoding="utf-8")
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["stopped"], "stop_file_present")
+        self.assertEqual(len(self.shopify.writes), 2)
+
+    def test_t34_uncertain_write_stops_and_is_settled_by_the_next_read(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.shopify.raise_on_write = OSError("reset")
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["stopped"], "write_uncertain")
+        self.assertIn("write_uncertain", result["alerts"])
+        self.shopify.raise_on_write = None
+        old = self.shopify.store[code.gid]
+        self.shopify.store[code.gid] = xt.XtCode(old.gid, old.name, "EXPIRED", old.created_day, old.ends_day, old.usage_limit, old.online,
+                                                 old.customer_gid, old.phone)  # it had landed
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["write_settled_done"], 1)
+        self.assertEqual(len(self.shopify.writes), 1)  # never sent again
+        rows = self.ledgers[0].conn.execute("SELECT op, state FROM code_writes").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("close", "DONE")])
+
+    def test_uncertain_write_that_did_not_land_is_settled_not_written_and_planned_again(self):
+        code, member_no = self.guest_code(1, online=1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.shopify.raise_on_write = OSError("reset")
+        self.run_engine(apply=True)
+        self.shopify.raise_on_write = None
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["write_settled_not_written"], 1)
+        self.assertEqual(result["counts"]["lowered"], 1)
+        rows = self.ledgers[0].conn.execute("SELECT state, code FROM code_writes ORDER BY rowid").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("NOT_WRITTEN", "resolved_by_read"), ("DONE", None)])
+
+    def test_an_uncertain_write_stops_the_run_before_the_next_write(self):
+        for n in (1, 2):
+            code, member_no = self.guest_code(n, online=2)
+            self.book.receipt(member_no, date(2026, 11, 20))
+        self.shopify.raise_on_write = OSError("reset")
+        self.run_engine(apply=True)
+        self.assertEqual(len(self.shopify.writes), 1)
+
+    def test_g2_m1_uncertain_close_still_active_settles_not_written_and_is_planned_again(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.shopify.raise_on_write = OSError("reset")
+        self.run_engine(apply=True)
+        self.assertEqual(self.shopify.store[code.gid].status, "ACTIVE")  # it had not landed
+        self.shopify.raise_on_write = None
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["write_settled_not_written"], 1)
+        self.assertEqual(result["counts"]["closed"], 1)
+        rows = self.ledgers[0].conn.execute("SELECT op, state, code FROM code_writes ORDER BY rowid").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("close", "NOT_WRITTEN", "resolved_by_read"), ("close", "DONE", None)])
+
+    def test_unresolved_open_write_leaves_the_code_alone(self):
+        code, member_no = self.guest_code(1, online=1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.shopify.raise_on_write = OSError("reset")
+        self.run_engine(apply=True)
+        self.shopify.raise_on_write = None
+        del self.shopify.store[code.gid]  # not listed this run
+        result = self.run_engine(apply=True)
+        self.assertIn("write_unresolved", result["alerts"])
+        self.assertEqual(len(self.shopify.writes), 1)
+
+    def test_rejected_write_is_alerted(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.shopify.answer = (xt.REJECTED, "shopify_user_error")
+        result = self.run_engine(apply=True)
+        self.assertIn("write_rejected", result["alerts"])
+        self.assertEqual(self.shopify.store[code.gid].status, "ACTIVE")
+
+    def test_t25_voided_receipt_raises_the_limit_back_while_open(self):
+        code, member_no = self.guest_code(1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.run_engine(apply=True)
+        self.assertEqual(self.shopify.store[code.gid].usage_limit, 2)
+        self.book.receipts[-1]["Cancelled"] = "T"
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["raised"], 1)
+        self.assertEqual(self.shopify.store[code.gid].usage_limit, 3)
+
+    def test_t26_closed_then_voided_alerts_and_never_reopens(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.run_engine(apply=True)
+        self.book.receipts[-1]["Cancelled"] = "T"
+        result = self.run_engine(apply=True)
+        self.assertIn("closed_then_voided", result["alerts"])
+        self.assertEqual(self.shopify.writes, [("close", code.gid, None)])
+
+    def test_unexpected_code_shape_is_left_alone_and_alerted_once(self):
+        self.shopify.add(make_code(1, problem="combines"))
+        result = self.run_engine(apply=True)
+        self.assertIn("xt_code_unexpected", result["alerts"])
+        self.assertNotIn("xt_code_unexpected", self.run_engine()["alerts"])
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_old_codes_are_out_of_scope(self):
+        self.guest_code(1, created=TODAY - timedelta(days=500), online=2)
+        self.assertEqual(self.run_engine()["counts"]["codes_read"], 0)
+
+    def test_undo_skips_a_limit_changed_by_hand_and_needs_settled_writes(self):
+        code, member_no = self.guest_code(1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.run_engine(apply=True)
+        old = self.shopify.store[code.gid]
+        self.shopify.store[code.gid] = xt.XtCode(old.gid, old.name, old.status, old.created_day, old.ends_day, 1, old.online,
+                                                 old.customer_gid, old.phone)  # changed by hand after the tool set 2
+        writes = len(self.shopify.writes)
+        result = self.engine(self.cfg(shopify_write_enabled=True)).undo_shopify(limit=5)
+        self.assertEqual(result["counts"], {"undo_skipped_changed": 1})
+        self.assertEqual(len(self.shopify.writes), writes)
+        self.shopify.store[code.gid] = old
+        self.book.receipt(member_no, date(2026, 11, 21))
+        self.shopify.raise_on_write = OSError("reset")
+        self.run_engine(apply=True)  # leaves an UNCERTAIN write
+        self.shopify.raise_on_write = None
+        engine = self.engine(self.cfg(shopify_write_enabled=True))
+        self.assertEqual(self.code(lambda: engine.undo_shopify(limit=5)), "xt_open_writes_settle_first")
+
+    def test_undo_puts_back_limits_and_never_reopens(self):
+        lowered, a = self.guest_code(1)
+        closed, b = self.guest_code(2, online=2)
+        self.book.receipt(a, date(2026, 11, 20))
+        self.book.receipt(b, date(2026, 11, 20))
+        self.run_engine(apply=True)
+        engine = self.engine(self.cfg(shopify_write_enabled=True))
+        result = engine.undo_shopify(limit=5)
+        self.assertEqual(result["counts"], {"closed_by_tool_left_closed": 1, "undo:done": 1})
+        self.assertEqual(self.shopify.store[lowered.gid].usage_limit, 3)
+        self.assertEqual(self.shopify.store[closed.gid].status, "EXPIRED")
+        self.assertEqual(self.engine(self.cfg(shopify_write_enabled=True)).undo_shopify(limit=5)["counts"], {"closed_by_tool_left_closed": 1})
+
+
+# --------------------------------------------------------------------------
+# Ledger CHECKs: the safety floor in the database too
+# --------------------------------------------------------------------------
+
+class LedgerTests(Base):
+    def insert(self, ledger, **values):
+        row = {"write_id": "w1", "run_id": "r", "code_gid": code_gid(1), "code_name": code_name(1), "op": "limit", "value_before": 3,
+               "value_after": 2, "in_store": 1, "online": 0, "state": "INTENT", "created_at": "t", "updated_at": "t"}
+        row.update(values)
+        with ledger.tx() as conn:
+            conn.execute("INSERT INTO code_writes(%s) VALUES (%s)" % (", ".join(row), ", ".join("?" for _ in row)), tuple(row.values()))
+
+    def test_checks_refuse_what_python_refuses(self):
+        ledger = self.ledger()
+        for bad in ({"value_after": 0}, {"value_after": 4}, {"op": "customer_tag"}, {"op": "close"}, {"code_gid": customer_gid(1)},
+                    {"code_name": "MG-1"}, {"state": "DONE"}):
+            with self.assertRaises(sqlite3.DatabaseError, msg=bad):
+                self.insert(ledger, **bad)
+        self.insert(ledger, op="close", value_after=None)
+        with self.assertRaises(sqlite3.DatabaseError):
+            with ledger.tx() as conn:
+                conn.execute("DELETE FROM code_writes")
+
+    def test_binding_and_member_since_once(self):
+        ledger = self.ledger()
+        other = raw_config(self.root, self.sync_root, self.core_root)
+        other["shopify"] = dict(other["shopify"], store_gid="gid://shopify/Shop/2")
+        self.assertEqual(self.code(lambda: ledger.check_binding(xt.parse_config(other))), "xt_ledger_binding_mismatch")
+        self.assertEqual(ledger.traveller(code_gid(1), sg(1), "MEMBER", TODAY, date(2026, 11, 1)), date(2026, 11, 1))
+        with self.assertRaises(sqlite3.DatabaseError):
+            with ledger.tx() as conn:
+                conn.execute("UPDATE travellers SET member_since = NULL")
+
+
+# --------------------------------------------------------------------------
+# The real Shopify client over a fake transport (2026-10 shapes)
+# --------------------------------------------------------------------------
+
+class FakeTransport:
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.bodies = []
+
+    def __call__(self, url, body, headers, timeout):
+        self.bodies.append(json.loads(body))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        if isinstance(answer, int):  # a bare HTTP status, no body
+            return direct.HttpResponse(answer, {}, b"")
+        if isinstance(answer, tuple) and answer[0] == "raw":  # a whole GraphQL answer (errors)
+            return direct.HttpResponse(200, {}, json.dumps(answer[1]).encode("utf-8"))
+        return direct.HttpResponse(200, {}, json.dumps({"data": answer}).encode("utf-8"))
+
+
+class FailingTokens:
+    """A token provider whose sign-in fails before any GraphQL request."""
+
+    def token(self):
+        raise direct.ShopifyDirectError("shopify_token_request_failed")
+
+    def invalidate(self):
+        return False
+
+
+def node(n=1, *, title=None, percentage=0.15, customers=1, combines=False, phone=None, typename="DiscountCodeBasic", tags=()):
+    title = title or code_name(n)
+    return {"id": code_gid(n), "codeDiscount": {
+        "__typename": typename, "title": title, "status": "ACTIVE", "createdAt": "2026-11-01T02:00:00Z", "endsAt": "2027-11-01T15:59:59Z",
+        "usageLimit": 3, "asyncUsageCount": 1, "appliesOncePerCustomer": False, "codes": {"nodes": [{"code": title}]},
+        "combinesWith": {"orderDiscounts": combines, "productDiscounts": False, "shippingDiscounts": False},
+        "customerGets": {"value": {"__typename": "DiscountPercentage", "percentage": percentage}},
+        "context": {"__typename": "DiscountCustomers", "customers": [{"id": customer_gid(i), "tags": list(tags),
+                                                                      "defaultPhoneNumber": {"phoneNumber": phone or "+" + sg(1)}}
+                                                                    for i in range(1, customers + 1)]}}}
+
+
+class ClientTests(unittest.TestCase):
+    def client(self, answers, *, mutations=True):
+        transport = FakeTransport(answers)
+        client = xt.XtShopifyClient(mutations_enabled=mutations, shop_domain=SHOP, api_version="2026-10",
+                                    token_provider=direct.StaticTokenProvider("x" * 32), transport=transport, sleep=lambda s: None)
+        return client, transport
+
+    def test_parse_code_shapes(self):
+        code = xt.parse_code(node())
+        self.assertEqual((code.name, code.created_day, code.ends_day, code.online, code.problem), (code_name(1), date(2026, 11, 1), date(2027, 11, 1), 1, None))
+        self.assertEqual(xt.parse_code(node(percentage=0.2)).problem, "not_15_percent")
+        self.assertEqual(xt.parse_code(node(customers=2)).problem, "not_one_customer")
+        self.assertEqual(xt.parse_code(node(combines=True)).problem, "combines")
+        once = node()
+        once["codeDiscount"]["appliesOncePerCustomer"] = True
+        self.assertEqual(xt.parse_code(once).problem, "once_per_customer")
+        self.assertIsNone(xt.parse_code(node(title="SUMMER10")))
+        self.assertIsNone(xt.parse_code(node(typename="DiscountCodeBxgy")))
+        with self.assertRaises(direct.ShopifyDirectError):
+            xt.parse_code({"id": "gid://shopify/Customer/1", "codeDiscount": {}})
+
+    def test_codes_reads_both_searches_and_dedupes(self):
+        page = {"codeDiscountNodes": {"nodes": [node(1), node(2, title="OTHER")], "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+        client, transport = self.client([page, page])
+        codes, complete = client.codes(5)
+        self.assertEqual((list(codes), complete), ([code_gid(1)], True))
+        self.assertEqual([b["variables"]["search"] for b in transport.bodies], list(xt.CODE_SEARCHES))
+
+    def test_codes_page_cap_is_incomplete(self):
+        page = {"codeDiscountNodes": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "c"}}}
+        client, _ = self.client([page] * 4)
+        self.assertFalse(client.codes(2)[1])
+
+    def test_limit_and_close_answers(self):
+        ok = {"discountCodeBasicUpdate": {"codeDiscountNode": {"id": code_gid(1), "codeDiscount": {"__typename": "DiscountCodeBasic",
+              "usageLimit": 2, "status": "ACTIVE"}}, "userErrors": []}}
+        client, transport = self.client([ok])
+        self.assertEqual(client.write("limit", code_gid(1), 2), (xt.DONE, None))
+        self.assertEqual(transport.bodies[0]["variables"], {"id": code_gid(1), "basicCodeDiscount": {"usageLimit": 2}})
+        wrong = {"discountCodeBasicUpdate": {"codeDiscountNode": {"id": code_gid(1), "codeDiscount": {"usageLimit": 3}}, "userErrors": []}}
+        client, _ = self.client([wrong])
+        self.assertEqual(client.write("limit", code_gid(1), 2), (xt.UNCERTAIN, "code_response_unproven"))
+        closed = {"discountCodeDeactivate": {"codeDiscountNode": {"id": code_gid(1), "codeDiscount": {"status": "EXPIRED"}}, "userErrors": []}}
+        client, transport = self.client([closed])
+        self.assertEqual(client.write("close", code_gid(1)), (xt.DONE, None))
+        self.assertEqual(transport.bodies[0]["variables"], {"id": code_gid(1)})
+        rejected = {"discountCodeDeactivate": {"codeDiscountNode": None, "userErrors": [{"field": ["id"], "message": "x"}]}}
+        client, _ = self.client([rejected])
+        self.assertEqual(client.write("close", code_gid(1)), (xt.REJECTED, "shopify_user_error"))
+        client, _ = self.client([OSError("reset")])
+        with self.assertRaises(OSError):  # the engine records it as UNCERTAIN (test_t34)
+            client.write("close", code_gid(1))
+
+    def test_g2_m1_a_failure_after_the_send_is_uncertain_never_not_written(self):
+        """G2 round 1 M1: once the request was sent, any failure is UNCERTAIN
+        (the next run settles it by reading); only a failure before any send
+        is NOT_WRITTEN."""
+        for answer in (direct.ShopifyDirectError("shopify_transport_failed", retryable=True), 500, 502):
+            client, transport = self.client([answer])
+            self.assertEqual(client.write("limit", code_gid(1), 2)[0], xt.UNCERTAIN, answer)
+            self.assertEqual(len(transport.bodies), 1)  # a mutation is never sent twice
+        client, transport = self.client([])
+        client._tokens = FailingTokens()
+        self.assertEqual(client.write("close", code_gid(1)), (xt.NOT_WRITTEN, "shopify_token_request_failed"))
+        self.assertEqual(transport.bodies, [])
+
+    def test_g2_m1_always_throttled_is_not_written_after_four_sends(self):
+        throttled = ("raw", {"errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}]})
+        client, transport = self.client([throttled] * 4)
+        self.assertEqual(client.write("close", code_gid(1)), (xt.NOT_WRITTEN, "shopify_retry_budget_exhausted"))
+        self.assertEqual(len(transport.bodies), 4)
+
+    def test_g2_m1_close_read_back_must_say_expired(self):
+        """Plan T34, the failing side: a close answered ACTIVE is unproven."""
+        still_active = {"discountCodeDeactivate": {"codeDiscountNode": {"id": code_gid(1), "codeDiscount": {"status": "ACTIVE"}},
+                                                   "userErrors": []}}
+        client, _ = self.client([still_active])
+        self.assertEqual(client.write("close", code_gid(1)), (xt.UNCERTAIN, "code_response_unproven"))
+
+    def test_mutations_off_never_sends(self):
+        client, transport = self.client([], mutations=False)
+        with self.assertRaises(direct.ShopifyDirectError):
+            client.write("close", code_gid(1))
+        self.assertEqual(transport.bodies, [])
+
+    def test_scope_sets(self):
+        for scopes in (["read_customers", "read_discounts", "write_discounts"], ["write_customers", "write_discounts"]):
+            client, _ = self.client([{"shop": {"id": STORE_GID, "myshopifyDomain": SHOP},
+                                      "currentAppInstallation": {"accessScopes": [{"handle": s} for s in scopes]}}])
+            client.verify_session(store_gid=STORE_GID)
+        client, _ = self.client([{"shop": {"id": STORE_GID, "myshopifyDomain": SHOP},
+                                  "currentAppInstallation": {"accessScopes": [{"handle": "read_discounts"}, {"handle": "write_orders"}]}}])
+        with self.assertRaises(direct.ShopifyDirectError):
+            client.verify_session(store_gid=STORE_GID)
+
+
+# --------------------------------------------------------------------------
+# Alerts and the CLI
+# --------------------------------------------------------------------------
+
+class AlertTests(Base):
+    def alert_cfg(self):
+        alert = dict(raw_config(self.root, self.sync_root, self.core_root)["alert"], webhook_enabled=True,
+                     webhook_url="https://n8n.example.com/webhook/xt-till", secret_env_var="XB_XT_ALERT_SECRET")
+        return self.cfg(alert=alert)
+
+    def test_payload_is_closed(self):
+        payload = xt.build_alert_payload("a" * 32, None, ["pos_sync_stale", "made_up", "pos_sync_stale"], {"codes_read": 2, "x": 5, "closed": -1})
+        self.assertEqual(tuple(payload), xt.ALERT_PAYLOAD_KEYS)
+        self.assertEqual(payload["alerts"], ["pos_sync_stale"])
+        self.assertEqual(payload["counts"], dict.fromkeys(xt.EMAIL_COUNT_KEYS, 0) | {"codes_read": 2})
+        failed = xt.build_alert_payload("bad id", "made_up", [], {})
+        self.assertEqual((failed["run_id"], failed["status"], failed["failure_code"]), ("unknown", "failed", "internal_error"))
+
+    def test_once_a_day_per_problem(self):
+        config = self.alert_cfg()
+        sent = []
+
+        def transport(url, headers, body, timeout):
+            sent.append(json.loads(body))
+            return 200
+
+        env = {"XB_XT_ALERT_SECRET": "fake-secret-not-real"}
+        call = lambda now, **kw: xt.send_alert(config, self.root, run_id="b" * 32, now=now, environ=env, transport=transport, **kw)
+        self.assertEqual(call(NOW, failure_code=None, alerts=["pos_sync_stale"], counts={}), "sent")
+        self.assertEqual(call(NOW + timedelta(hours=1), failure_code=None, alerts=["pos_sync_stale"], counts={}), "suppressed")
+        self.assertEqual(call(NOW + timedelta(hours=2), failure_code=None, alerts=["pos_sync_stale", "write_uncertain"], counts={}), "sent")
+        self.assertEqual(sent[-1]["alerts"], ["write_uncertain"])
+        self.assertEqual(call(NOW + timedelta(days=1), failure_code=None, alerts=["pos_sync_stale"], counts={}), "sent")
+        self.assertEqual(call(NOW, failure_code="sql_read_failed", alerts=[], counts={}), "sent")
+        self.assertEqual(call(NOW, failure_code=None, alerts=[], counts={}), "no_alert")
+        for body in sent:
+            self.assertNotIn("fake-secret", json.dumps(body))
+
+    def test_failed_send_retries_next_run(self):
+        config = self.alert_cfg()
+        env = {"XB_XT_ALERT_SECRET": "fake-secret-not-real"}
+        self.assertEqual(xt.send_alert(config, self.root, run_id="c" * 32, now=NOW, failure_code=None, alerts=["clock_mismatch"], counts={},
+                                       environ=env, transport=lambda *a: 500), "send_failed")
+        self.assertEqual(xt.send_alert(config, self.root, run_id="c" * 32, now=NOW, failure_code=None, alerts=["clock_mismatch"], counts={},
+                                       environ=env, transport=lambda *a: 204), "sent")
+
+
+class CliTests(Base):
+    def write_config(self, **overrides) -> Path:
+        path = self.temp / "xt.json"
+        path.write_text(json.dumps(raw_config(self.root, self.sync_root, self.core_root, **overrides)), encoding="utf-8")
+        return path
+
+    def main(self, *argv, factory=None):
+        from io import StringIO
+
+        out = StringIO()
+        with mock.patch.object(sys, "stdout", out), mock.patch.object(xt.dl, "verify_private_state", lambda root: None), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")}):
+            code = xt.main(list(argv), engine_factory=factory, clock=lambda: self.now, environ={})
+        return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def factory(self, config, ledger, apply):
+        return xt.XtEngine(config, ledger, shopify=self.shopify, book=self.book, inputs=lambda: (self.sync_links, self.claims, self.voided))
+
+    def test_check_config_init_observe_status_digest(self):
+        path = str(self.write_config())
+        code, out = self.main("check-config", "--config", path)
+        self.assertEqual((code, out["status"]), (0, "ok"))
+        self.assertEqual(self.main("init", "--config", path)[1], {"status": "initialised"})
+        code, member_no = self.guest_code(1, online=1)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        code, out = self.main("observe", "--config", path, factory=self.factory)
+        self.assertEqual((code, out["counts"]["would_lower"], out["alert_status"]), (0, 1, "disabled"))
+        self.assert_private(out)
+        self.assertEqual(self.main("status", "--config", path)[1]["runs"], 1)
+        code, digest = self.main("digest", "--config", path)
+        self.assertEqual((digest["runs"]["completed"], digest["latest"]["would_lower"]), (1, 1))
+
+    def test_apply_and_undo_refused_with_switch_off_before_any_read(self):
+        path = str(self.write_config())
+        self.main("init", "--config", path)
+        for command, refusal in ((("apply",), "xt_writes_disabled"), (("undo-shopify", "--max", "1"), "xt_shopify_write_disabled"),
+                                 (("undo", "--max", "1"), "xt_ac2_write_disabled")):
+            code, out = self.main(*command, "--config", path, factory=self.factory)
+            self.assertEqual((code, out["code"]), (2, refusal))
+        self.assertEqual(self.book.calls, [])
+
+    def test_uninitialised_ledger_is_refused(self):
+        path = str(self.write_config())
+        code, out = self.main("observe", "--config", path, factory=self.factory)
+        self.assertEqual((code, out["code"]), (2, "xt_ledger_not_initialised"))
+
+    def test_failed_run_exits_1(self):
+        path = str(self.write_config())
+        self.main("init", "--config", path)
+        self.shopify.fail_read = "shopify_graphql_error"
+        code, out = self.main("observe", "--config", path, factory=self.factory)
+        self.assertEqual((code, out["failure_code"]), (1, "shopify_read_failed"))
+
+
+if __name__ == "__main__":
+    unittest.main()

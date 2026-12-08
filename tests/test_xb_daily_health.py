@@ -99,7 +99,7 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(value, health.THRESHOLDS[name][0], name)
         # Brief, 18 Nov 2026: the AR/AP hourly task is registered, so V6 starts `on`.
         self.assertEqual(raw["expected"]["arap_export"], "on")
-        for job in ("member_sync_summary", "member_tags", "simba_intake"):
+        for job in ("member_tags", "simba_intake"):
             self.assertEqual(raw["expected"][job], "not_installed", job)
         with self.assertRaises(health.SettingsError) as caught:
             health.parse_settings(raw, NOW)
@@ -151,6 +151,24 @@ class SettingsTests(unittest.TestCase):
         bad("settings_send_target_invalid", lambda r: r["send"].update(secret_credential_target="REPLACE-WITH-X"))
         bad("settings_send_timeout_invalid", lambda r: r["send"].update(timeout_seconds=30))
 
+    def test_member_sync_summary_is_not_a_job_any_more(self):
+        # Owner, 6 Dec 2026: the member-sync daily summary is out of the health check. Settings that still
+        # name it (the live file before its edit) are refused loudly rather than half-read.
+        self.assertNotIn("member_sync_summary", health.JOBS)
+        self.assertNotIn("member_sync_summary", health.N8N_JOBS)
+        self.assertNotIn("member_sync_summary", health.REASONS)
+        self.assertEqual(health.N8N_JOBS, ("member_tags", "n8n_workflows", "simba_intake"))
+        legacy = raw_settings("C:\\fake-root")
+        legacy["expected"]["member_sync_summary"] = "on"
+        with self.assertRaises(health.SettingsError) as caught:
+            health.parse_settings(legacy, NOW)
+        self.assertEqual(caught.exception.code, "settings_expected_keys")
+        paused = raw_settings("C:\\fake-root", pauses=[{"job": "member_sync_summary", "until": "2026-11-20T18:00",
+                                                        "reason_code": "sitting"}])
+        with self.assertRaises(health.SettingsError) as caught:
+            health.parse_settings(paused, NOW)
+        self.assertEqual(caught.exception.code, "settings_pause_job")
+
     def test_a_pause_up_to_seven_days_ahead_is_accepted(self):
         parsed = settings(pauses=[{"job": "checker", "until": "2026-11-26T07:30", "reason_code": "vm_work"}])
         self.assertEqual(parsed["pauses"][0]["until"], datetime(2026, 11, 26, 7, 30, tzinfo=SGT))
@@ -159,13 +177,18 @@ class SettingsTests(unittest.TestCase):
 class RuleTests(unittest.TestCase):
     def test_a_healthy_morning_is_all_ok_and_n8n_jobs_are_left_to_n8n(self):
         event = judge()
+        # 13 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026) is still reported.
+        self.assertEqual([e["job"] for e in event["jobs"]], [
+            "member_tags", "ac2_stock_export", "stock_alert_route", "arap_export", "arap_alert_route",
+            "energygrid_daily_bills", "energygrid_retention", "drive_mirror", "n8n_workflows", "simba_intake",
+            "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
         self.assertEqual([e["job"] for e in event["jobs"]], list(health.JOBS))
         self.assertEqual(event["notes"], [])
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
-                if e["job"] in ("member_sync_summary", "member_tags", "simba_intake"):
+                if e["job"] in ("member_tags", "simba_intake"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -185,7 +208,16 @@ class RuleTests(unittest.TestCase):
             ({"delivery_status": "verify_failed"}, "WARN", ["delivery_failed"]),
             ({"delivery_status": "copy_failed"}, "WARN", ["delivery_failed"]),
             ({"daily_close_status": "failed"}, "WARN", ["daily_close_failed"]),
-            ({"analysis_failure_class": "purchasing_read_failed"}, "WARN", ["analysis_failed"]),
+            ({"analysis_failure_class": "analysis_read_failed"}, "WARN", ["analysis_failed"]),
+            ({"analysis_failure_class": "analysis_publish_failed"}, "WARN", ["analysis_failed"]),
+            # A purchasing-only failure: the buying files still publish, so analysis_failure_class stays null.
+            ({"analysis_failure_class": None, "analysis_purchasing_status": "failed",
+              "analysis_purchasing_failure_class": "purchasing_read_failed"}, "WARN", ["analysis_failed"]),
+            ({"analysis_failure_class": None, "analysis_purchasing_status": "failed",
+              "analysis_purchasing_failure_class": "purchasing_build_failed"}, "WARN", ["analysis_failed"]),
+            # Both set: one reason, never two.
+            ({"analysis_failure_class": "analysis_read_failed", "analysis_purchasing_status": "failed",
+              "analysis_purchasing_failure_class": "purchasing_read_failed"}, "WARN", ["analysis_failed"]),
             ({"started_at": "2026-11-19T06:55:00+08:00"}, "WARN", ["run_slow"]),  # 8 min 10 s
             ({"started_at": "2026-11-19T06:50:00+08:00"}, "FAIL", ["run_too_slow"]),  # 13 min 10 s
             ({"status": "failed", "finished_at": None, "started_at": "2026-11-19T07:00:05+08:00"}, "WARN", ["run_failed"]),
@@ -197,6 +229,16 @@ class RuleTests(unittest.TestCase):
                 self.assertEqual(e["since"], "2026-11-19")
         e = self.stock(finished_at="2026-11-18T23:30:00+08:00", started_at="2026-11-18T23:27:00+08:00")
         self.assertEqual((e["verdict"], e["reasons"], e["age_min"]), ("FAIL", ["last_run_too_old"], 480))
+
+    def test_stock_purchasing_published_or_off_is_ok(self):
+        # Purchasing published, and purchasing off (no purchasing keys in the status file at all).
+        published = self.stock(analysis_failure_class=None, analysis_purchasing_status="published",
+                               analysis_purchasing_failure_class=None)
+        self.assertEqual((published["verdict"], published["reasons"]), ("OK", []))
+        obs = healthy_obs()
+        self.assertNotIn("analysis_purchasing_status", obs["stock_status"])
+        off = entry(judge(obs), "ac2_stock_export")
+        self.assertEqual((off["verdict"], off["reasons"]), ("OK", []))
 
     def test_stock_failed_run_depends_on_the_last_good_manifest(self):
         obs = healthy_obs()
@@ -235,6 +277,111 @@ class RuleTests(unittest.TestCase):
             obs = healthy_obs()
             obs["stock_status"]["alert_status"] = status
             self.assertEqual(entry(judge(obs), "stock_alert_route")["verdict"], "OK", status)
+
+    def test_arap_alert_route_rules(self):
+        # #321 L3: the same closed rule as the stock route, read from the AR/AP status file only.
+        for status, reason in (("send_failed", "alert_send_failed"), ("secret_unavailable", "alert_secret_unavailable"),
+                               ("error", "alert_error")):
+            obs = healthy_obs()
+            obs["arap_status"]["alert_status"] = status
+            e = entry(judge(obs), "arap_alert_route")
+            self.assertEqual((e["verdict"], e["reasons"], e["since"]), ("WARN", [reason], "2026-11-19"))
+            # An AR/AP alert outcome never reaches the stock route.
+            self.assertEqual(entry(judge(obs), "stock_alert_route")["verdict"], "OK")
+        obs = healthy_obs()
+        obs["stock_status"]["alert_status"] = "send_failed"
+        self.assertEqual(entry(judge(obs), "arap_alert_route")["verdict"], "OK")
+        # `suppressed` is the steady state after the one-time AP notice: fine (PR #331 G2 note).
+        for status in ("no_alert", "sent", "suppressed", "disabled", "skipped_config", None):
+            obs = healthy_obs()
+            obs["arap_status"]["alert_status"] = status
+            self.assertEqual(entry(judge(obs), "arap_alert_route")["verdict"], "OK", status)
+        # A missing AR/AP status file is the export's FAIL, never a second line for the alert route.
+        obs = healthy_obs()
+        obs["arap_status"] = None
+        self.assertEqual(entry(judge(obs), "arap_export")["verdict"], "FAIL")
+        self.assertEqual(entry(judge(obs), "arap_alert_route")["verdict"], "OK")
+        # Switched off in the settings, it is not judged.
+        obs = healthy_obs()
+        obs["arap_status"]["alert_status"] = "error"
+        expected = dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], arap_alert_route="off")
+        e = entry(health.judge(settings(expected=expected), obs, {}, NOW), "arap_alert_route")
+        self.assertEqual((e["state"], e["verdict"], e["reasons"]), ("off", "NA", []))
+
+    def test_arap_tracker_weekly_and_reminder_failures_warn_under_the_export(self):
+        # #321 accounts notices H: each failure code of the export's own steps is a WARN on the AR/AP
+        # export line, naming the step; it never changes the run's own verdict to FAIL.
+        cases = (
+            ("tracker_status", "failed", "tracker_failed"),
+            ("tracker_status", "error", "tracker_failed"),
+            ("tracker_status", "delivery_failed", "tracker_delivery_failed"),
+            ("summary_status", "send_failed", "weekly_send_failed"),
+            ("summary_status", "secret_unavailable", "weekly_secret_unavailable"),
+            ("summary_status", "error", "weekly_error"),
+            ("reminder_status", "secret_unavailable", "ap_reminder_secret_unavailable"),
+            ("reminder_status", "state_unreadable", "ap_reminder_state_unreadable"),
+        )
+        for key, value, reason in cases:
+            obs = healthy_obs()
+            obs["arap_status"][key] = value
+            e = entry(judge(obs), "arap_export")
+            self.assertEqual((e["verdict"], e["reasons"], e["since"]), ("WARN", [reason], "2026-11-19"), value)
+            self.assertEqual(entry(judge(obs), "arap_alert_route")["verdict"], "OK")
+        # A send that failed or broke also leaves yesterday without a reminder: both are named.
+        for value, reason in (("send_failed", "ap_reminder_send_failed"), ("error", "ap_reminder_error")):
+            obs = healthy_obs()
+            obs["arap_status"].update(reminder_status=value, reminder_last_sent_day="2026-11-17")
+            e = entry(judge(obs), "arap_export")
+            self.assertEqual((e["verdict"], e["reasons"]), ("WARN", [reason, "ap_reminder_missed"]))
+        # Several at once, in a fixed order, at most six.
+        obs = healthy_obs()
+        obs["arap_status"].update(status="failed", tracker_status="error", summary_status="secret_unavailable",
+                                  reminder_status="state_unreadable")
+        e = entry(judge(obs), "arap_export")
+        self.assertEqual(e["reasons"], ["run_failed", "tracker_failed", "weekly_secret_unavailable",
+                                        "ap_reminder_state_unreadable"])
+
+    def test_arap_business_outcomes_and_an_older_exporter_are_ok(self):
+        fine = {
+            "tracker_status": ("disabled", "updated", "skipped_failed_run", "skipped_config_invalid", None),
+            "summary_status": ("disabled", "not_due", "sent", "skipped_tracker_failed", "skipped_failed_run",
+                               "skipped_config_invalid", None),
+            "reminder_status": ("disabled", "skipped_failed_run", "skipped_config_invalid", None),
+        }
+        for key, values in fine.items():
+            for value in values:
+                obs = healthy_obs()
+                obs["arap_status"][key] = value
+                self.assertEqual(entry(judge(obs), "arap_export")["verdict"], "OK", (key, value))
+        # A reminder that is on: fine while the last one went out yesterday or today (the 06:30 run
+        # before the 07:30 check is always not_due).
+        for status, day in (("not_due", "2026-11-18"), ("not_due", "2026-11-19"), ("sent", "2026-11-19")):
+            obs = healthy_obs()
+            obs["arap_status"].update(reminder_status=status, reminder_last_sent_day=day)
+            self.assertEqual(entry(judge(obs), "arap_export")["verdict"], "OK", (status, day))
+
+    def test_a_day_without_an_ap_reminder_warns_the_next_morning(self):
+        for day in ("2026-11-17", None, "", "not a date", 20261118):
+            obs = healthy_obs()
+            obs["arap_status"].update(reminder_status="not_due", reminder_last_sent_day=day)
+            e = entry(judge(obs), "arap_export")
+            self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["ap_reminder_missed"]), day)
+        # Judged by the check's own SGT day: at 00:10 on the 20th, the 19th's reminder counts as yesterday.
+        obs = healthy_obs()
+        obs["arap_status"].update(reminder_status="not_due", reminder_last_sent_day="2026-11-19",
+                                  finished_at="2026-11-20T00:05:00+08:00", started_at="2026-11-20T00:04:00+08:00")
+        late = datetime(2026, 11, 20, 0, 10, tzinfo=SGT)
+        self.assertEqual(entry(judge(obs, now=late), "arap_export")["reasons"], [])
+        # Off in the export's settings: never judged, whatever the state says.
+        obs = healthy_obs()
+        obs["arap_status"].update(reminder_status="disabled", reminder_last_sent_day="2026-01-01")
+        self.assertEqual(entry(judge(obs), "arap_export")["verdict"], "OK")
+
+    def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
+        jobs = list(health.JOBS)
+        self.assertEqual(len(jobs), 13)
+        self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
+        self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
     def test_arap_export_rules(self):
         cases = [
@@ -366,9 +513,9 @@ class PauseTests(unittest.TestCase):
         e = entry(judge(self.broken_stock(), pauses=pauses), "ac2_stock_export")
         self.assertEqual((e["until"], e["pause_reason"]), ("2026-11-21T09:00", "vm_work"))
         # n8n-judged jobs can be paused too.
-        expected = dict(raw_settings("C:\\fake-root")["expected"], member_sync_summary="on")
-        e = entry(judge(expected=expected, pauses=[{"job": "member_sync_summary", "until": "2026-11-19T12:00",
-                                                    "reason_code": "maintenance"}]), "member_sync_summary")
+        expected = dict(raw_settings("C:\\fake-root")["expected"], member_tags="on")
+        e = entry(judge(expected=expected, pauses=[{"job": "member_tags", "until": "2026-11-19T12:00",
+                                                    "reason_code": "maintenance"}]), "member_tags")
         self.assertEqual((e["state"], e["verdict"]), ("paused", "NA"))
 
     def test_an_expired_pause_on_a_job_that_is_still_down_is_a_fail(self):

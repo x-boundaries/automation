@@ -1109,7 +1109,8 @@ class GoLiveInstallerTests(unittest.TestCase):
         self.assertEqual(Path(exec_.findtext(f"{ns}Command")), Path(sys.executable))
         arguments = exec_.findtext(f"{ns}Arguments")
         # The runner's temp folder may be an 8.3 short path, so only the shape is compared.
-        self.assertRegex(arguments, r'^"[^"]+\\directlocal\\xb_member_sync\.py" run --config "[^"]+\\member_sync\.json" --direction both$')
+        # #155 (owner, 6 Dec 2026): the main task runs the sync through its errors-only alert wrapper.
+        self.assertRegex(arguments, r'^"[^"]+\\directlocal\\xb_member_sync_alert\.py" run --config "[^"]+\\member_sync\.json" --direction both$')
         self.assertNotRegex(out, r"(?i)password\s*[:=]")
         # The interval: 15 by default, the safe minimum 10, nothing lower.
         code, out = self.run_installer("-IntervalMinutes", "10")

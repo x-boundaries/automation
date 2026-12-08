@@ -59,7 +59,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         line = "        run: " + self.CRYPTO_COMMAND
         self.assertEqual(text.count(self.CRYPTO_COMMAND), 1)
         self.assertEqual(job.count(line), 1)
-        self.assertLess(job.index("      - uses: actions/setup-python@v5"), job.index(line))
+        self.assertLess(job.index("      - uses: actions/setup-python@v7"), job.index(line))
         self.assertLess(job.index(line), job.index("python -m unittest discover -s member_gateway/tests"))
 
     def setUp(self):
@@ -69,7 +69,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         job = text.split("  full-offline-regression:", 1)[1]
         command_line = re.compile(r"(?m)^[ \t]*run:[ \t]*" + re.escape(self.TZDATA_COMMAND) + r"[ \t]*$")
         self.assertEqual(command_line.findall(job), ["        run: " + self.TZDATA_COMMAND])
-        setup_index = job.index("      - uses: actions/setup-python@v5")
+        setup_index = job.index("      - uses: actions/setup-python@v7")
         install_index = job.index("        run: " + self.TZDATA_COMMAND)
         suite_index = job.index("run: python tests/_run_ci_full_suite.py")
         self.assertLess(setup_index, install_index)
@@ -98,6 +98,8 @@ class MemberGatewayCiTests(unittest.TestCase):
             '"schemas/member_gateway_operator_status.v1.schema.json"',
             '"schemas/member_gateway_operator_reconciliation.v1.schema.json"',
             '"member_gateway/migrations/0004_forms_ingest_cursor.sql"',
+            # #316 G2 L1: the validator job reads the repo-root policy file, so a policy-only change runs it.
+            '"n8n-workflow-policy.json"',
         ):
             self.assertEqual(self.text.count(required_path), 2, required_path)
 
@@ -108,7 +110,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^    - cron: (.+)$", on_block), ['"17 14 * * 0"'])
         self.assertEqual(self.text.count("cron:"), 1)
         self.assertIn("\n  schedule:\n    - cron:", on_block)
-        self.assertIn("\n  workflow_dispatch: {}\n", on_block)
+        self.assertIn("\n  workflow_dispatch:\n", on_block)
 
     def test_every_checkout_binds_to_literal_event_head(self):
         head_ref = chr(36) + "{{ github.event.pull_request.head.sha || github.sha }}"

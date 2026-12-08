@@ -97,6 +97,9 @@ on:
       # trigger this workflow. Exact entries, not globs.
       - "scripts/autocount_arap_aging.py"
       - "tests/test_autocount_arap_aging.py"
+      # Its tracker files and weekly summary (#321 tracking) and their offline test (`rest` shard).
+      - "scripts/autocount_arap_tracking.py"
+      - "tests/test_autocount_arap_tracking.py"
       - "tests/fixtures/arap_dashboard_feed.fake.fixture"
       - "scripts/install_autocount_arap_aging_task.ps1"
       - "config/autocount_arap_aging.example.json"
@@ -125,6 +128,23 @@ on:
       # (`rest` shard), which also reads the README entry and the ARAP runbook. Exact entries.
       - "n8n-workflows/ac2_arap_alert.workflow.json"
       - "tests/test_ac2_arap_alert_workflow.py"
+      # The weekly summary n8n workflow (#321 tracking) and its offline contract test (`rest` shard).
+      - "n8n-workflows/ac2_arap_weekly_summary.workflow.json"
+      - "tests/test_ac2_arap_weekly_summary_workflow.py"
+      # The shared accounts notice email sub-workflow (#321 B1), its offline contract test (`rest`
+      # shard) and its runbook, which that test reads. Exact entries, not globs.
+      - "n8n-workflows/accounts_notice_email.workflow.json"
+      - "tests/test_accounts_notice_email_workflow.py"
+      - "docs/accounts_notice_email.md"
+      # The shared email renderer (one source, generated into the senders' Code nodes), its
+      # generator and its offline test (`rest` shard). Exact entries, not globs.
+      - "n8n-workflows/shared/xb_email_render.js"
+      - "n8n-workflows/scripts/generate_email_render.py"
+      - "tests/test_xb_email_render.py"
+      # The AP due reminder n8n workflow (AR/AP accounts notices B3a) and its offline contract test
+      # (`rest` shard), which also reads the README entry and the ARAP runbook. Exact entries.
+      - "n8n-workflows/accounts_reminder.workflow.json"
+      - "tests/test_accounts_reminder_workflow.py"
       # Weekly read-only Drive mirror of main (#273). The Windows job's full-repository suite
       # exercises tests/test_mirror_main_to_drive.py (offline, temp folders and a local
       # throwaway git repo only), so a pull request confined to the mirror script, its
@@ -148,7 +168,86 @@ on:
       - "n8n-workflows/xb_daily_health.workflow.json"
       - "tests/test_xb_daily_health.py"
       - "tests/test_xb_daily_health_workflow.py"
-  workflow_dispatch: {}
+      # Repo-wide n8n export guards (#288 T2 no Telegram, #332 T4 Always Output Data on a multi-output
+      # node). Both run in the same full-repository suite (`rest` shard). Exact entries, not globs.
+      - "tests/test_no_telegram_nodes.py"
+      - "tests/test_n8n3_always_output_data_guard.py"
+      # Monthly in-store member discount check (#268). The Windows job's full-repository suite
+      # (`rest` shard) exercises tests/test_member_pos_exceptions.py (including the installer's
+      # Windows PowerShell 5.1 -DryRun test) and tests/test_member_pos_exceptions_alert_workflow.py
+      # (the n8n export through the shared sender above), so a pull request confined to the check,
+      # its installer, example settings, runbook, workflow export or tests must still trigger this
+      # workflow. Exact entries, not globs.
+      - "scripts/xb_member_pos_exceptions.py"
+      - "scripts/install_member_pos_exceptions_task.ps1"
+      - "config/member_pos_exceptions.example.json"
+      - "docs/autocount2-automation/member_pos_exceptions_runbook.md"
+      - "n8n-workflows/member_pos_exceptions_alert.workflow.json"
+      - "tests/test_member_pos_exceptions.py"
+      - "tests/test_member_pos_exceptions_alert_workflow.py"
+      # XT till status (#355 S1). The `rest` shard runs its tool, installer (-DryRun under Windows
+      # PowerShell 5.1) and alert workflow tests. Exact entries, not globs.
+      - "directlocal/xb_xt_till_status.py"
+      - "scripts/install_xt_till_status_task.ps1"
+      - "config/xt_till_status.example.json"
+      - "config/xt_till_status.live.example.json"
+      - "docs/xt_till_status.md"
+      - "n8n-workflows/xt_till_status_alert.workflow.json"
+      - "tests/test_xt_till_status.py"
+      - "tests/test_xt_till_status_ps.py"
+      - "tests/test_xt_till_status_alert_workflow.py"
+      # #355 S2: the traveller type and tag (module, AutoCount child, tests).
+      - "directlocal/xb_xt_till_moves.py"
+      - "scripts/ac2_xt_till_status.ps1"
+      - "scripts/ac2_xt_till_status_bridge.ps1"
+      - "tests/test_xt_till_moves.py"
+      - "tests/test_xt_till_moves_ps.py"
+      # Sales margin builder (#246 S1). The Windows job's full-repository suite (`rest` shard)
+      # exercises tests/test_sales_margin_build.py and tests/test_sales_margin_item_days.py (#246
+      # S3b-1; offline, fake fixture, temp folders only) and tests/test_sales_margin_desk_top_sellers.py
+      # (#246 S3b-2; the finance page's top-sellers logic run under Node, fake data), so a pull
+      # request confined to the builder, its modules, example settings, fixture, runbook, the
+      # top-sellers module or tests must still trigger this workflow.
+      # Exact entries, not globs.
+      - "scripts/sales_margin_build.py"
+      - "scripts/sales_margin_model.py"
+      - "scripts/sales_margin_outputs.py"
+      - "scripts/sales_margin_xlsx.py"
+      - "config/sales_margin.example.json"
+      - "tests/fixtures/sales_margin_lines.fake.fixture"
+      - "tests/test_sales_margin_build.py"
+      - "tests/test_sales_margin_item_days.py"
+      - "tests/test_sales_margin_desk_top_sellers.py"
+      - "dashboards/sales_margin_desk/top_sellers.js"
+      - "docs/autocount2-automation/sales_margin_runbook.md"
+      # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite (`rest` shard)
+      # exercises tests/test_autocount_sales_extract.py (fake SQL source, the real builder, temp
+      # folders only; the installer's Windows PowerShell 5.1 -DryRun) and
+      # tests/test_ac2_sales_alert_workflow.py (the n8n export through the shared sender), so a pull
+      # request confined to the extract, its installer, example settings, runbook, workflow export or
+      # tests must still trigger this workflow. Exact entries, not globs.
+      - "scripts/autocount_sales_extract.py"
+      - "scripts/install_autocount_sales_extract_task.ps1"
+      - "config/autocount_sales_extract.example.json"
+      - "docs/autocount2-automation/sales_extract_runbook.md"
+      - "n8n-workflows/ac2_sales_alert.workflow.json"
+      - "tests/test_autocount_sales_extract.py"
+      - "tests/test_ac2_sales_alert_workflow.py"
+      # Weekly sales by channel (#246 SW1). The Windows job's full-repository suite (`rest` shard)
+      # exercises tests/test_sales_weekly.py (fake extract lines through the real S2 builder, temp
+      # folders only, fake poster; the installer's Windows PowerShell 5.1 -DryRun), so a pull request
+      # confined to the script, its installer, example settings, runbook or tests must still trigger
+      # this workflow. Exact entries, not globs.
+      - "scripts/sales_weekly.py"
+      - "scripts/install_sales_weekly_task.ps1"
+      - "config/sales_weekly.example.json"
+      - "docs/sales_weekly.md"
+      - "tests/test_sales_weekly.py"
+      # The weekly sales send workflow (#246 SW2) and its offline contract test (`rest` shard), which
+      # runs the task's real events through it and reads its README entry and runbooks. Exact entries.
+      - "n8n-workflows/sales_weekly_send.workflow.json"
+      - "tests/test_sales_weekly_send_workflow.py"
+  workflow_dispatch:
 
 jobs:
   # The full repository suite runs as four parallel whole-module shards on the same
@@ -165,7 +264,7 @@ jobs:
       # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
       # tree under test is exactly the reviewed commit. On workflow_dispatch the pull_request
       # context is empty and this falls back to github.sha.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Assert literal exact-head checkout
@@ -180,7 +279,7 @@ jobs:
             echo "checked-out commit is not the literal event head"
             exit 1
           fi
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install tzdata (Windows Python has no system zoneinfo database)
@@ -218,7 +317,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Same literal-head binding as the Windows job: never the merge ref.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Assert literal exact-head checkout
@@ -233,7 +332,7 @@ jobs:
             echo "checked-out commit is not the literal event head"
             exit 1
           fi
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: PowerShell parse check (no execution)

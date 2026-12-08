@@ -40,6 +40,7 @@ on:
       - "tests/test_member_directlocal.py"
       - "tests/test_member_directlocal_poller.py"
       - "tests/test_member_sync.py"
+      - "tests/test_member_sync_forms_watch.py"
       - "tests/test_member_sync_bridge_ps.py"
       - "tests/test_member_type_move.py"
       - "tests/test_member_type_move_ps.py"
@@ -56,6 +57,14 @@ on:
       - "config/member_benefits.example.json"
       - "config/member_benefits.live.example.json"
       - "docs/autocount2-automation/member_benefits_runbook.md"
+      - "tests/test_member_removals.py"
+      - "tests/test_member_removals_ps.py"
+      - "scripts/ac2_member_removals.ps1"
+      - "scripts/ac2_member_removals_bridge.ps1"
+      - "scripts/install_member_removals_task.ps1"
+      - "config/member_removals.example.json"
+      - "config/member_removals.live.example.json"
+      - "docs/autocount2-automation/member_removals_runbook.md"
       - "directlocal/xb_member_tags.py"
       - "tests/test_member_tags.py"
       - "tests/test_member_tags_ps.py"
@@ -63,6 +72,18 @@ on:
       - "config/member_tags.example.json"
       - "config/member_tags.live.example.json"
       - "docs/autocount2-automation/member_tags_runbook.md"
+      # #355 S1 XT till status (the VM tool, its installer and settings; directlocal/** also matches).
+      - "tests/test_xt_till_status.py"
+      - "tests/test_xt_till_status_ps.py"
+      - "scripts/install_xt_till_status_task.ps1"
+      - "config/xt_till_status.example.json"
+      - "config/xt_till_status.live.example.json"
+      - "docs/xt_till_status.md"
+      # #355 S2 (the traveller type and tag: the AutoCount child and its tests).
+      - "tests/test_xt_till_moves.py"
+      - "tests/test_xt_till_moves_ps.py"
+      - "scripts/ac2_xt_till_status.ps1"
+      - "scripts/ac2_xt_till_status_bridge.ps1"
       - "config/member_sync.example.json"
       - "config/member_sync.live.example.json"
       - "scripts/install_member_sync_task.ps1"
@@ -73,6 +94,11 @@ on:
       - "scripts/install_member_sync_summary_task.ps1"
       - "config/member_sync_daily_summary.example.json"
       - "n8n-workflows/member_sync_daily_summary.workflow.json"
+      # #155 member-sync errors-only alert (run wrapper, its settings, n8n export; directlocal/** also matches).
+      - "tests/test_member_sync_alert.py"
+      - "tests/test_member_sync_error_alert_workflow.py"
+      - "config/member_sync_error_alert.example.json"
+      - "n8n-workflows/member_sync_error_alert.workflow.json"
       - "config/directlocal_shopify_poller.example.json"
       - "config/directlocal_shopify_poller.task.template.xml"
       - "docs/autocount2-automation/member_directlocal_shopify_poller.md"
@@ -109,6 +135,7 @@ on:
       - "n8n-workflows/member_welcome_email_outbox.workflow.json"
       - "n8n-workflows/README.md"
       - "n8n-workflows/scripts/README.md"
+      - "n8n-workflow-policy.json"
       - "n8n-workflows/scripts/import-member-forms-gateway-bounded.ps1"
       - "n8n-workflows/scripts/import-member-welcome-email-bounded.ps1"
       - "member_gateway/migrations/0003_writer_termination_quarantine.sql"
@@ -157,6 +184,7 @@ on:
       - "tests/test_member_directlocal.py"
       - "tests/test_member_directlocal_poller.py"
       - "tests/test_member_sync.py"
+      - "tests/test_member_sync_forms_watch.py"
       - "tests/test_member_sync_bridge_ps.py"
       - "tests/test_member_type_move.py"
       - "tests/test_member_type_move_ps.py"
@@ -173,6 +201,14 @@ on:
       - "config/member_benefits.example.json"
       - "config/member_benefits.live.example.json"
       - "docs/autocount2-automation/member_benefits_runbook.md"
+      - "tests/test_member_removals.py"
+      - "tests/test_member_removals_ps.py"
+      - "scripts/ac2_member_removals.ps1"
+      - "scripts/ac2_member_removals_bridge.ps1"
+      - "scripts/install_member_removals_task.ps1"
+      - "config/member_removals.example.json"
+      - "config/member_removals.live.example.json"
+      - "docs/autocount2-automation/member_removals_runbook.md"
       - "directlocal/xb_member_tags.py"
       - "tests/test_member_tags.py"
       - "tests/test_member_tags_ps.py"
@@ -180,6 +216,18 @@ on:
       - "config/member_tags.example.json"
       - "config/member_tags.live.example.json"
       - "docs/autocount2-automation/member_tags_runbook.md"
+      # #355 S1 XT till status (the VM tool, its installer and settings; directlocal/** also matches).
+      - "tests/test_xt_till_status.py"
+      - "tests/test_xt_till_status_ps.py"
+      - "scripts/install_xt_till_status_task.ps1"
+      - "config/xt_till_status.example.json"
+      - "config/xt_till_status.live.example.json"
+      - "docs/xt_till_status.md"
+      # #355 S2 (the traveller type and tag: the AutoCount child and its tests).
+      - "tests/test_xt_till_moves.py"
+      - "tests/test_xt_till_moves_ps.py"
+      - "scripts/ac2_xt_till_status.ps1"
+      - "scripts/ac2_xt_till_status_bridge.ps1"
       - "config/member_sync.example.json"
       - "config/member_sync.live.example.json"
       - "scripts/install_member_sync_task.ps1"
@@ -190,6 +238,11 @@ on:
       - "scripts/install_member_sync_summary_task.ps1"
       - "config/member_sync_daily_summary.example.json"
       - "n8n-workflows/member_sync_daily_summary.workflow.json"
+      # #155 member-sync errors-only alert (run wrapper, its settings, n8n export; directlocal/** also matches).
+      - "tests/test_member_sync_alert.py"
+      - "tests/test_member_sync_error_alert_workflow.py"
+      - "config/member_sync_error_alert.example.json"
+      - "n8n-workflows/member_sync_error_alert.workflow.json"
       - "config/directlocal_shopify_poller.example.json"
       - "config/directlocal_shopify_poller.task.template.xml"
       - "docs/autocount2-automation/member_directlocal_shopify_poller.md"
@@ -226,6 +279,7 @@ on:
       - "n8n-workflows/member_welcome_email_outbox.workflow.json"
       - "n8n-workflows/README.md"
       - "n8n-workflows/scripts/README.md"
+      - "n8n-workflow-policy.json"
       - "n8n-workflows/scripts/import-member-forms-gateway-bounded.ps1"
       - "n8n-workflows/scripts/import-member-welcome-email-bounded.ps1"
       - "member_gateway/migrations/0003_writer_termination_quarantine.sql"
@@ -238,7 +292,7 @@ on:
   # top-of-hour peak when GitHub delays scheduled runs.
   schedule:
     - cron: "17 14 * * 0"
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -250,7 +304,7 @@ jobs:
   gateway-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -262,7 +316,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install pinned Shopify protected-payload AEAD (PyCA cryptography)
@@ -276,7 +330,7 @@ jobs:
       - name: Run offline repository/static/privacy checks
         shell: bash
         run: |
-          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_type_move tests.test_member_benefits tests.test_member_tags -v
+          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_sync_forms_watch tests.test_member_type_move tests.test_member_benefits tests.test_member_removals tests.test_member_tags tests.test_xt_till_status tests.test_xt_till_moves -v
       - name: Check whitespace
         shell: bash
         run: git diff --check HEAD^ HEAD
@@ -284,7 +338,7 @@ jobs:
   powershell-static:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -296,7 +350,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: DirectLocal state-root ACL diagnostic (sanitised classes; never fails)
@@ -318,14 +372,17 @@ jobs:
           tests.test_member_sync_bridge_ps
           tests.test_member_type_move_ps
           tests.test_member_benefits_ps
+          tests.test_member_removals_ps
           tests.test_member_tags_ps
+          tests.test_xt_till_status_ps
+          tests.test_xt_till_moves_ps
 
   powershell-worker-tooling:
     # The worker tooling module is the largest single module, so it runs in its own
     # parallel job instead of serially inside powershell-static (#211).
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -337,7 +394,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Run worker tooling offline tests
@@ -347,7 +404,7 @@ jobs:
   bounded-import-security:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -359,7 +416,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Run bounded import security regressions
@@ -372,7 +429,7 @@ jobs:
   n8n-offline:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -384,13 +441,13 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
       - name: Validate repository n8n exports offline
         shell: bash
         run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Validate inactive export shape
@@ -400,7 +457,7 @@ jobs:
   existing-member-regression:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -412,7 +469,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Run relevant synthetic member regression tests
@@ -427,7 +484,7 @@ jobs:
   full-offline-regression:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -439,7 +496,7 @@ jobs:
         run: |
           ACTUAL_SHA="$(git rev-parse HEAD)"
           test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install tzdata (Windows Python has no system zoneinfo database)

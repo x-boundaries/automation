@@ -1,0 +1,50 @@
+{
+  "timezone": "Asia/Singapore",
+  "schedule": {
+    "frequency": "daily",
+    "run_time": "02:40",
+    "logon_type": "S4U"
+  },
+  "source": {
+    "server": "EXAMPLE-SQL-HOST\\EXAMPLE",
+    "odbc_driver": "ODBC Driver 17 for SQL Server",
+    "expected_database": "AED_EXAMPLE_BOOK",
+    "allowed_databases": ["AED_EXAMPLE_BOOK"],
+    "encrypt": false,
+    "trust_server_certificate": false
+  },
+  "identity": {
+    "auth_mode": "windows_integrated",
+    "sql_login": null,
+    "credential_target": null,
+    "allow_privileged_identity": false
+  },
+  "read": {
+    "lock_timeout_ms": 5000,
+    "query_timeout_seconds": 120,
+    "max_attempts": 3,
+    "retry_backoff_seconds": 5
+  },
+  "output": {
+    "archive_root": "C:\\EXAMPLE\\xb-sales\\archive",
+    "finance_delivery_root": null,
+    "sales_delivery_root": null
+  },
+  "extract": {
+    "first_month": "2026-08",
+    "include_pos": false
+  },
+  "build": {
+    "settings_path": "C:\\EXAMPLE\\xb-sales\\sales_margin.local.json",
+    "timeout_seconds": 900
+  },
+  "alert": {
+    "webhook_enabled": false,
+    "webhook_url": null,
+    "auth_header_name": "X-XB-Alert-Token",
+    "secret_env_var": null,
+    "secret_credential_target": null,
+    "timeout_seconds": 10,
+    "repeat_hours": 20
+  }
+}

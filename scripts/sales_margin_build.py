@@ -1,0 +1,704 @@
+"""Build the sales margin outputs from the AutoCount sales line dataset (#246).
+
+Reads one or more line files (CSV or CSV.GZ, oldest first) written by the read-only VM extract,
+and writes, under --out-dir:
+
+  finance/sales_margin_feed.json                       the dashboard feed (cost and margin: finance only)
+  finance/sales_item_days.json.gz                      per day x channel x item sales, cost and fees (finance only)
+  finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx       Kar Han's margin workbook
+  finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx   Kar Han's expenses workbook
+  sales/sales_lines_<YYYY-MM>.csv                      all sales lines, no cost
+  sales/marketplace_deductions_<YYYY-MM>.csv           marketplace vouchers and fees per document, no cost
+  sales/marketplace_held_orders.csv                    orders Unicart+ has not posted (only with --pending-orders)
+  sales/store_sales_week_ending_<YYYY-MM-DD>.xlsx      the last complete Monday-Sunday week, no cost
+
+It changes nothing anywhere else: no AutoCount, Drive or network access. Prints a JSON summary.
+Exit 0 = built; exit 2 = a hard error (`failure_class` in the JSON), nothing trustworthy written.
+
+Usage:
+  python scripts/sales_margin_build.py --settings config/sales_margin.example.json \
+      --lines lines_2026-10.csv --lines lines_2026-11.csv --out-dir out \
+      [--as-of 2026-12-01T09:00:00] [--pending-orders unicart_status.csv] [--previous-feed feed.json]
+
+Runbook: docs/autocount2-automation/sales_margin_runbook.md
+"""
+
+import argparse
+import csv
+import gzip
+import hashlib
+import io
+import json
+import os
+import sys
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from csv_safety import safe_csv_row  # noqa: E402
+import sales_margin_model as model  # noqa: E402
+import sales_margin_outputs as outputs  # noqa: E402
+
+FEED_SCHEMA = "xb.ac2.sales_margin_feed"
+FEED_VERSION = 1
+FEED_NAME = "sales_margin_feed.json"
+MAX_WEEKS_IN_FEED = 8
+
+
+def money(value):
+    return None if value is None else float(Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def rate(value):
+    return None if value is None else round(value, 6)
+
+
+def read_csv_file(path):
+    raw = Path(path).read_bytes()
+    if str(path).lower().endswith(".gz"):
+        raw = gzip.decompress(raw)
+    text = raw.decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    rows = list(reader)
+    return reader.fieldnames, rows, hashlib.sha256(raw).hexdigest()
+
+
+class SalesMarginBuild:
+    """One build run: owns the inputs it read and writes every output under out_dir."""
+
+    def __init__(self, settings, out_dir, as_of, data_from=None):
+        self.settings = settings
+        self.out_dir = Path(out_dir)
+        self.as_of = as_of
+        self.data_from = data_from
+        self.inputs = []
+        self.pending = None
+        self.pending_input = None
+        self.previous = None
+
+    # -- inputs ---------------------------------------------------------------------------
+    def read_lines(self, paths):
+        files, seq = [], 0
+        for path in paths:
+            header, rows, sha = read_csv_file(path)
+            lines = model.parse_lines(rows, header, Path(path).name, start_seq=seq)
+            seq += len(lines)
+            files.append(lines)
+            self.inputs.append({"name": Path(path).name, "sha256": sha, "rows": len(lines)})
+        self.lines = model.merge_files(files)
+        if not self.lines:
+            raise model.BuildError("no_lines", "the line files hold no rows")
+
+    def read_pending(self, path):
+        header, rows, sha = read_csv_file(path)
+        self.pending = model.parse_pending_orders(rows, header, self.settings, Path(path).name)
+        self.pending_input = {"name": Path(path).name, "sha256": sha, "rows": len(rows)}
+
+    def read_previous_feed(self, path):
+        try:
+            prev = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise model.BuildError("previous_feed", f"cannot read the previous feed: {exc.__class__.__name__}")
+        if not isinstance(prev, dict) or prev.get("schema") != FEED_SCHEMA or prev.get("version") != FEED_VERSION:
+            raise model.BuildError("previous_feed", "the previous feed has another schema or version")
+        self.previous = {m["month"]: m for m in prev.get("months", [])}
+
+    # -- run ------------------------------------------------------------------------------
+    def run(self):
+        s = self.settings
+        self.channel, self.members = model.assign_views(self.lines, s)
+        self.kinds, self.warnings = model.classify_lines(self.lines, s)
+        self.shares = model.share_discounts(self.lines, self.kinds)
+        model.check_credit_note_signs(self.lines, self.kinds)
+        market_view = next(v for v in s.views if v.allocate)
+        self.market_channel = market_view.name
+        market_lines = self.members.get(market_view.name, [])
+        self.docs = model.build_documents(market_lines, s, self.kinds)
+        for doc in self.docs.values():
+            if not doc.order_id:
+                raise model.BuildError("missing_order_id", f"{doc.doc_no}: marketplace document has no Order ID")
+        self.allocation = model.allocate(self.docs)
+        self._check_allocation_totals()
+        first = min(l.doc_date for l in self.lines)
+        if self.data_from is None:
+            self.data_from = first.replace(day=1)
+        elif first < self.data_from:
+            # The per-day file counts days from data_from: a line before it has no valid day.
+            raise model.BuildError("arguments", "--data-from is after the first line's date")
+
+        finance = self.out_dir / "finance"
+        sales = self.out_dir / "sales"
+        finance.mkdir(parents=True, exist_ok=True)
+        sales.mkdir(parents=True, exist_ok=True)
+        months = sorted({d.month for d in self.docs.values()})
+        month_entries = [self._month(m, finance) for m in months]
+        stores = self._stores(sales)
+        written = self._sales_csvs(sales)
+        feed = {
+            "schema": FEED_SCHEMA,
+            "version": FEED_VERSION,
+            "built_at": datetime.now().replace(microsecond=0).isoformat(),
+            "as_of_local": self.as_of.isoformat(),
+            "data_from": self.data_from.isoformat(),
+            "settings_digest": s.digest,
+            "inputs": {"lines": self.inputs, "pending_orders": self.pending_input},
+            "platforms": s.platform_names,
+            "months": month_entries,
+            "stores": stores,
+            "location_views": self._location_views(),
+            "notes": [
+                "Sales are ex-GST and net of vouchers and discounts; credit notes are included in their own month.",
+                "Item and brand margins share each document's vouchers and fees pro rata to SubTotal; cost never moves.",
+                "Marketing spend outside AutoCount is not included.",
+            ],
+        }
+        feed_path = finance / FEED_NAME
+        feed_path.write_text(json.dumps(feed, indent=1, ensure_ascii=False), encoding="utf-8")
+        item_days = self._item_days(finance, month_entries)
+        return {
+            "status": "success",
+            "as_of_local": self.as_of.isoformat(),
+            "months": months,
+            "feed": str(feed_path),
+            "item_days": item_days,
+            "workbooks": [e["workbooks"] for e in month_entries],
+            "sales_files": written,
+            "status_by_month": {e["month"]: {p: e["status"][p]["reason"] for p in e["status"]} for e in month_entries},
+            "warnings": list(self.warnings),
+        }
+
+    def _check_allocation_totals(self):
+        """Every cent of every voucher and fee lands on a product line or in "unallocated"."""
+        docs = self.docs.values()
+        discounts = sum((d.total("discount") for d in docs), model.ZERO)
+        fees = sum((d.total("fee") for d in docs), model.ZERO)
+        got_d = sum((r.discount_share for r in self.allocation.products), model.ZERO)
+        got_f = sum((r.fee_share for r in self.allocation.products), model.ZERO)
+        got_d += sum((u["discounts"] for u in self.allocation.unallocated), model.ZERO)
+        got_f += sum((u["fees"] for u in self.allocation.unallocated), model.ZERO)
+        if got_d != discounts or got_f != fees:
+            raise model.BuildError("allocation_mismatch", "allocated deductions do not add up to the documents")
+
+    # -- months ---------------------------------------------------------------------------
+    def _month(self, month, finance):
+        s = self.settings
+        platforms = s.platform_names
+        month_dir = finance / month
+        month_dir.mkdir(parents=True, exist_ok=True)
+        margin_name, expenses_name = outputs.workbook_names(month)
+        margin = outputs.margin_workbook(month_dir / margin_name, self.docs, month, platforms)
+        expenses = outputs.expenses_workbook(month_dir / expenses_name, self.docs, month, platforms,
+                                             margin["totals"])
+        figures = {p: model.platform_month_figures(self.docs, p, month) for p in platforms}
+        # The workbooks and the feed must agree to the cent (they are built from the same lines).
+        for p in platforms:
+            t = margin["totals"][p]
+            if t["subtotal"] != figures[p]["sales"] or t["cost"] != figures[p]["cost"]:
+                raise model.BuildError("workbook_mismatch", f"{month} {p}: workbook totals differ from the feed")
+            after = expenses["profit_after"][p]["profit"]
+            if after != figures[p]["profit_after_fees"]:
+                raise model.BuildError("workbook_mismatch", f"{month} {p}: profit after fees differs")
+
+        status, held = {}, {}
+        for p in platforms:
+            rule = s.final_rules[p]
+            pending = self._pending_for(p)
+            st = model.month_status(self.docs, p, month, self.as_of, rule, pending)
+            status[p] = self._sticky_status(month, p, st)
+            if rule["rule"] == "settlement":
+                held[p] = self._held_json(model.held_orders(
+                    pending, p, month, self.as_of, s.pending_orders.get("amount_basis"),
+                    rule["final_on_day_of_month_after_next"]))
+
+        whole = self._whole(figures)
+        items, brands = self._items_and_brands(month)
+        return {
+            "month": month,
+            "label": outputs.month_labels(month)[1],
+            "status": status,
+            "platforms": {p: self._figures_json(figures[p]) for p in platforms},
+            "whole": whole,
+            "fee_items": self._item_breakdown(month, "fee"),
+            "discount_items": self._item_breakdown(month, "discount"),
+            "held_orders": held,
+            "unallocated": self._unallocated(month),
+            "items": items,
+            "brands": brands,
+            "orders": self._orders(month),
+            "issues": self._issues(month),
+            "workbooks": {"margin": margin_name, "expenses": expenses_name},
+        }
+
+    def _pending_for(self, platform):
+        if self.pending is None or self.settings.pending_orders.get("platform") != platform:
+            return None
+        return self.pending
+
+    def _sticky_status(self, month, platform, st):
+        st = dict(st)
+        st["fingerprint"] = model.month_fingerprint(self.docs, platform, month)
+        st["final_since"] = None
+        st["restated"] = []
+        prev = ((self.previous or {}).get(month) or {}).get("status", {}).get(platform)
+        if prev:
+            st["restated"] = list(prev.get("restated") or [])
+            if prev.get("state") == "final":
+                # Final stays final. A later change is shown as "restated", never a new provisional.
+                st["state"] = "final"
+                st["reason"] = "Final"
+                st["reasons"] = []
+                st["final_since"] = prev.get("final_since")
+                if prev.get("fingerprint") != st["fingerprint"]:
+                    st["restated"].append({
+                        "detected_at": self.as_of.isoformat(),
+                        "previous_fingerprint": prev.get("fingerprint"),
+                    })
+        if st["state"] == "final" and not st["final_since"]:
+            st["final_since"] = self.as_of.date().isoformat()
+        return st
+
+    @staticmethod
+    def _figures_json(f):
+        out = {}
+        for key, value in f.items():
+            if key == "no_fee_orders":
+                out[key] = {"count": value["count"], "value": money(value["value"]),
+                            "pct_of_sales": rate(value["pct_of_sales"])}
+            elif key in ("orders", "documents"):
+                out[key] = value
+            elif key.startswith("margin") or key.endswith("pct_of_sales"):
+                out[key] = rate(value)
+            else:
+                out[key] = money(value)
+        return out
+
+    def _whole(self, figures):
+        keys = ("sales", "discounts", "cost", "profit_before_fees", "fees", "profit_after_fees")
+        tot = {k: sum((figures[p][k] for p in figures), model.ZERO) for k in keys}
+        orders = sum(figures[p]["orders"] for p in figures)
+        return {
+            "orders": orders,
+            **{k: money(v) for k, v in tot.items()},
+            "margin_before_fees": rate(model.ratio(tot["profit_before_fees"], tot["sales"])),
+            "fees_pct_of_sales": rate(model.ratio(-tot["fees"], tot["sales"])),
+            "margin_after_fees": rate(model.ratio(tot["profit_after_fees"], tot["sales"])),
+        }
+
+    def _item_breakdown(self, month, kind):
+        sums = defaultdict(lambda: defaultdict(lambda: model.ZERO))
+        for d in self.docs.values():
+            if d.month != month:
+                continue
+            for l in d.of_kind(kind):
+                sums[l.item_description][d.platform] += l.subtotal
+        rows = []
+        for name in sorted(sums, key=lambda k: (sum(sums[k].values(), model.ZERO), k)):
+            rows.append({
+                "name": name,
+                "by_platform": {p: money(v) for p, v in sums[name].items()},
+                "total": money(sum(sums[name].values(), model.ZERO)),
+            })
+        return rows
+
+    @staticmethod
+    def _held_json(held):
+        held = dict(held)
+        held["value"] = money(held["value"])
+        held["orders"] = [dict(o, amount=money(o["amount"])) for o in held["orders"]]
+        return held
+
+    def _unallocated(self, month):
+        out = defaultdict(lambda: {"discounts": model.ZERO, "fees": model.ZERO, "documents": 0})
+        for u in self.allocation.unallocated:
+            if u["month"] == month:
+                b = out[u["platform"]]
+                b["discounts"] += u["discounts"]
+                b["fees"] += u["fees"]
+                b["documents"] += 1
+        return {p: {"discounts": money(b["discounts"]), "fees": money(b["fees"]), "documents": b["documents"]}
+                for p, b in out.items()}
+
+    def _items_and_brands(self, month):
+        items, brands = {}, {}
+        for r in self.allocation.products:
+            if r.doc.month != month:
+                continue
+            line = r.line
+            brand = model.brand_of(line.item_description)
+            for bucket, key, extra in (
+                (items, (r.doc.platform, line.item_code),
+                 {"item_code": line.item_code, "description": line.item_description, "brand": brand}),
+                (brands, (r.doc.platform, brand), {"brand": brand}),
+            ):
+                agg = bucket.setdefault(key, {
+                    "channel": self.market_channel, "platform": r.doc.platform, **extra,
+                    "units": model.ZERO, "orders": set(),
+                    "gross": model.ZERO, "discount": model.ZERO, "cost": model.ZERO, "fees": model.ZERO,
+                    "late_fees": model.ZERO, "giveaway_lines": 0,
+                })
+                agg["units"] += line.qty
+                agg["orders"].add(r.doc.order_id)
+                agg["gross"] += line.subtotal
+                agg["discount"] += r.discount_share
+                agg["cost"] += line.cost
+                agg["fees"] += r.fee_share
+                agg["late_fees"] += r.late_fee_share
+                agg["giveaway_lines"] += 1 if "giveaway" in r.flags else 0
+
+        def finish(agg):
+            net = agg["gross"] + agg["discount"]
+            net_profit = net - agg["cost"]
+            after = net_profit + agg["fees"]
+            out = {k: v for k, v in agg.items() if k not in ("orders",)}
+            out.update({
+                "units": float(agg["units"]),
+                "orders": len(agg["orders"]),
+                "gross": money(agg["gross"]), "discount": money(agg["discount"]), "net_sale": money(net),
+                "cost": money(agg["cost"]), "net_profit": money(net_profit),
+                "net_margin": rate(model.ratio(net_profit, net)),
+                "fees": money(agg["fees"]), "late_fees": money(agg["late_fees"]),
+                "profit_after_fees": money(after), "margin_after_fees": rate(model.ratio(after, net)),
+            })
+            return out
+
+        key = lambda x: (-x["net_sale"], x["platform"], x.get("item_code", x["brand"]))  # noqa: E731
+        return (sorted((finish(a) for a in items.values()), key=key),
+                sorted((finish(a) for a in brands.values()), key=key))
+
+    def _orders(self, month):
+        by_seq = {r.line.seq: r for r in self.allocation.products}
+        targets = {i["doc"].doc_no: i["detail"] for i in self.allocation.issues if i["kind"] == "late_deductions"}
+        unalloc = {u["doc"].doc_no: u["reason"] for u in self.allocation.unallocated}
+        orders = {}
+        for d in sorted(self.docs.values(), key=lambda d: (d.order_id, d.doc_date, d.doc_no)):
+            if d.month != month:
+                continue
+            o = orders.setdefault(d.order_id, {
+                "channel": self.market_channel, "order_id": d.order_id, "mp_order_id": d.mp_order_id,
+                "platform": d.platform, "documents": []})
+            note = None
+            if d.doc_no in targets:
+                note = "deductions shared over " + ", ".join(targets[d.doc_no])
+            elif d.doc_no in unalloc:
+                note = "deductions unallocated: " + unalloc[d.doc_no]
+            o["documents"].append({
+                "doc_no": d.doc_no,
+                "doc_type": d.doc_type,
+                "date": d.doc_date.isoformat(),
+                # [item_code, description, qty, gross, cost, discount_share, fee_share, late_fee_share]
+                "products": [
+                    [l.item_code, l.item_description, float(l.qty), money(l.subtotal), money(l.cost),
+                     money(by_seq[l.seq].discount_share), money(by_seq[l.seq].fee_share),
+                     money(by_seq[l.seq].late_fee_share)]
+                    for l in d.of_kind("product")
+                ],
+                "discounts": [[l.item_description, money(l.subtotal)] for l in d.of_kind("discount")],
+                "fees": [[l.item_description, money(l.subtotal)] for l in d.of_kind("fee")],
+                "note": note,
+            })
+        return list(orders.values())
+
+    def _issues(self, month):
+        out = {"no_fee_orders": [], "unallocated": [], "giveaways": [], "mixed_sign": [], "late_deductions": []}
+        today = self.as_of.date()
+        pending_ids = {p.mp_order_id for p in (self.pending or []) if p.state == "pending"}
+        for p in self.settings.platform_names:
+            rule = self.settings.final_rules[p]
+            sel = [d for d in self.docs.values() if d.platform == p and d.month == month]
+            for d, value in model.no_fee_invoices(sel):
+                age = (today - d.doc_date).days
+                if rule["rule"] == "date":
+                    state = "information"
+                elif age >= rule["accepted_exception_days"] and d.mp_order_id not in pending_ids:
+                    state = "no fees after %d days: check with %s" % (rule["accepted_exception_days"], p)
+                else:
+                    state = "waiting for fees"
+                out["no_fee_orders"].append({
+                    "platform": p, "doc_no": d.doc_no, "order_id": d.order_id, "mp_order_id": d.mp_order_id,
+                    "date": d.doc_date.isoformat(), "value": money(value), "age_days": age, "state": state,
+                })
+        for i in self.allocation.issues:
+            d = i["doc"]
+            if d.month != month:
+                continue
+            entry = {"platform": d.platform, "doc_no": d.doc_no, "order_id": d.order_id, "date": d.doc_date.isoformat()}
+            if i["kind"] == "giveaway":
+                entry.update(item_code=i["line"].item_code, description=i["line"].item_description,
+                             cost=money(i["line"].cost))
+                out["giveaways"].append(entry)
+            elif i["kind"] == "unallocated":
+                u = next(u for u in self.allocation.unallocated if u["doc"] is d)
+                entry.update(reason=i["detail"], discounts=money(u["discounts"]), fees=money(u["fees"]))
+                out["unallocated"].append(entry)
+            elif i["kind"] == "mixed_sign":
+                out["mixed_sign"].append(entry)
+            elif i["kind"] == "late_deductions":
+                entry.update(shared_over=i["detail"])
+                out["late_deductions"].append(entry)
+        return out
+
+    # -- per-item, per-day finance file --------------------------------------------------
+    def _item_days(self, finance, month_entries):
+        """Write finance/sales_item_days.json.gz and check it ties to the lines to the cent."""
+        channels = [v for v in self.settings.views if v.group == "channel"]
+        names = [v.name for v in channels]
+        items, rows, unallocated = outputs.item_day_rows(
+            self.lines, self.kinds, self.channel, self.shares, self.allocation, self.market_channel, names,
+            self.data_from)
+        self._check_item_days(rows, unallocated, names)
+        statuses = {e["month"]: {p: {"state": st["state"], "reason": st["reason"]} for p, st in e["status"].items()}
+                    for e in month_entries}
+        last = max(l.doc_date for l in self.lines)
+        data = {
+            "schema": outputs.ITEM_DAYS_SCHEMA,
+            "version": outputs.ITEM_DAYS_VERSION,
+            # The run's as-of time, not the wall clock: the same input gives the same bytes, so the
+            # extract skips an unchanged file.
+            "built_at": self.as_of.isoformat(),
+            "as_of_local": self.as_of.isoformat(),
+            "data_from": self.data_from.isoformat(),
+            "data_to": max(last, self.as_of.date()).isoformat(),
+            "basis": outputs.ITEM_DAYS_BASIS,
+            "months": [{"month": m, "status": statuses.get(m, {})} for m in sorted({l.month for l in self.lines})],
+            "channels": [{"name": v.name, "label": v.label} for v in channels],
+            "item_fields": list(outputs.ITEM_FIELDS),
+            "items": items,
+            "row_fields": list(outputs.ROW_FIELDS),
+            "rows": rows,
+            "unallocated_fields": list(outputs.UNALLOCATED_FIELDS),
+            "unallocated": unallocated,
+        }
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        (finance / outputs.ITEM_DAYS_NAME).write_bytes(gzip.compress(body, compresslevel=9, mtime=0))
+        return outputs.ITEM_DAYS_NAME
+
+    def _check_item_days(self, rows, unallocated, names):
+        """Rows + unallocated must equal every month and channel's lines: sales, discounts and fees
+        exactly, and cost rounded per platform as the feed rounds it."""
+        want = defaultdict(lambda: {"sales": 0, "discounts": 0, "cost": 0, "fees": 0})
+        exact = defaultdict(lambda: {"sales": model.ZERO, "discounts": model.ZERO, "fees": model.ZERO})
+        cost = defaultdict(lambda: model.ZERO)
+        market_docs = {(d.doc_type, d.doc_no): d.platform for d in self.docs.values()}
+        for l in self.lines:
+            channel, kind = self.channel[l.seq], self.kinds[l.seq]
+            key = (l.month, names.index(channel))
+            if kind == "fee":
+                exact[key]["fees"] += l.subtotal
+                continue
+            exact[key]["sales"] += l.subtotal
+            if kind == "discount":
+                exact[key]["discounts"] += l.subtotal
+            cost[key + (market_docs.get(l.doc_key, ""),)] += l.cost
+        for key, t in exact.items():
+            want[key].update({k: outputs.to_cents(v) for k, v in t.items()})
+        for (month, channel, _), value in cost.items():
+            want[(month, channel)]["cost"] += outputs.to_cents(value)
+        got = outputs.item_days_month_totals(rows, unallocated, self.data_from)
+        for key in set(want) | set(got):
+            if want[key] != got[key]:
+                raise model.BuildError("item_days_mismatch", f"{key[0]} {names[key[1]]}: item days do not add up")
+
+    # -- stores and sales files ------------------------------------------------------------
+    def _complete_weeks(self):
+        last_sunday = self.as_of.date() - timedelta(days=self.as_of.date().weekday() + 1)
+        weeks = []
+        end = last_sunday
+        while end - timedelta(days=6) >= self.data_from:
+            weeks.append((end - timedelta(days=6), end))
+            end -= timedelta(days=7)
+        return weeks  # newest first
+
+    def _store_lines(self, view_name):
+        return self.members.get(view_name, [])
+
+    def _stores(self, sales_dir):
+        s = self.settings
+        views = [s.view(n) for n in s.weekly_report_views]
+        weeks = self._complete_weeks()
+        week_rows = []
+        for start, end in weeks[:MAX_WEEKS_IN_FEED]:
+            week_rows.append({
+                "week_start": start.isoformat(), "week_end": end.isoformat(),
+                "views": {v.name: self._store_json(outputs.store_week_figures(
+                    self._store_lines(v.name), self.kinds, self.shares, start, end, s.top_n)) for v in views},
+            })
+        months = sorted({l.month for v in views for l in self._store_lines(v.name)})
+        month_rows = []
+        for m in months:
+            first, last = model.month_bounds(m)
+            month_rows.append({"month": m, "views": {v.name: self._store_json(outputs.store_week_figures(
+                self._store_lines(v.name), self.kinds, self.shares, first, last, s.top_n)) for v in views}})
+        weekly_file = None
+        if weeks and views:
+            start, end = weeks[0]
+            rows = []
+            for v in views:
+                lines = self._store_lines(v.name)
+                this = outputs.store_week_figures(lines, self.kinds, self.shares, start, end, s.top_n)
+                prev_start, prev_end = start - timedelta(days=7), end - timedelta(days=7)
+                prev = (outputs.store_week_figures(lines, self.kinds, self.shares, prev_start, prev_end, s.top_n)
+                        if prev_start >= self.data_from else None)
+                ly_start, ly_end = start - timedelta(days=364), end - timedelta(days=364)
+                last_year = (outputs.store_week_figures(lines, self.kinds, self.shares, ly_start, ly_end, s.top_n)
+                             if ly_start >= self.data_from else None)
+                rows.append((v.label, this, prev, last_year))
+            weekly_file = f"store_sales_week_ending_{end.isoformat()}.xlsx"
+            outputs.store_week_workbook(sales_dir / weekly_file, end, rows)
+        return {
+            "views": [{"name": v.name, "label": v.label} for v in views],
+            "weeks": week_rows,
+            "months": month_rows,
+            "weekly_file": weekly_file,
+        }
+
+    @staticmethod
+    def _store_json(f):
+        return {
+            "sales": money(f["sales"]), "documents": f["documents"], "returns_documents": f["returns_documents"],
+            "units": float(f["units"]), "average_basket": money(f["average_basket"]),
+            "top_items": [dict(i, sales=money(i["sales"]), units=float(i["units"])) for i in f["top_items"]],
+            "top_brands": [dict(b, sales=money(b["sales"]), units=float(b["units"])) for b in f["top_brands"]],
+        }
+
+    def _location_views(self):
+        out = []
+        for v in self.settings.views:
+            if v.group != "overlay":
+                continue
+            months = defaultdict(lambda: defaultdict(lambda: {"sales": model.ZERO, "discounts": model.ZERO,
+                                                              "fees": model.ZERO, "units": model.ZERO,
+                                                              "documents": set()}))
+            for l in self.members.get(v.name, []):
+                kind = self.kinds[l.seq]
+                b = months[l.month][self.channel[l.seq]]
+                b["documents"].add(l.doc_no)
+                if kind == "fee":
+                    b["fees"] += l.subtotal
+                else:
+                    b["sales"] += l.subtotal
+                    if kind == "discount":
+                        b["discounts"] += l.subtotal
+                    else:
+                        b["units"] += l.qty
+            out.append({"name": v.name, "label": v.label, "months": [
+                {"month": m, "by_channel": {c: {"sales": money(b["sales"]), "discounts": money(b["discounts"]),
+                                                "fees": money(b["fees"]), "units": float(b["units"]),
+                                                "documents": len(b["documents"])}
+                                            for c, b in sorted(months[m].items())}}
+                for m in sorted(months)]})
+        return out
+
+    def _sales_csvs(self, sales_dir):
+        s = self.settings
+        priority = {loc: i for i, loc in enumerate(s.priority_locations)}
+        written = []
+        months = sorted({l.month for l in self.lines})
+        market = next(v for v in s.views if v.allocate)
+        for m in months:
+            sel = [l for l in self.lines if l.month == m]
+            sel.sort(key=lambda l: (priority.get(l.location, len(priority)), l.doc_date, l.doc_no, l.item_code))
+            rows = [{
+                "doc_date": l.doc_date.isoformat(), "doc_type": l.doc_type, "doc_no": l.doc_no,
+                "order_id": l.order_id, "mp_order_id": l.mp_order_id, "channel": self.channel[l.seq],
+                "platform": s.platforms.get(l.debtor_code, "") if self.channel[l.seq] == market.name else "",
+                "location": l.location, "outlet": l.outlet, "item_code": l.item_code,
+                "item_description": l.item_description, "kind": self.kinds[l.seq], "qty": l.qty,
+                "subtotal": l.subtotal,
+                # Fees are deductions, not sales: no net sale. Other lines: their share of the
+                # document's discounts (a discount line gives its own amount away) and the net sale.
+                "allocated_discount": "" if self.kinds[l.seq] == "fee" else self.shares[l.seq],
+                "net_subtotal": "" if self.kinds[l.seq] == "fee" else l.subtotal + self.shares[l.seq],
+            } for l in sel]
+            name = f"sales_lines_{m}.csv"
+            outputs.write_csv(sales_dir / name, outputs.SALES_LINE_FIELDS, rows, safe_csv_row)
+            written.append(name)
+            deductions = defaultdict(lambda: model.ZERO)
+            info = {}
+            for d in self.docs.values():
+                if d.month != m:
+                    continue
+                for l in d.lines:
+                    kind = d.kinds[l.seq]
+                    if kind == "product":
+                        continue
+                    key = (d.doc_no, l.item_code)
+                    deductions[key] += l.subtotal
+                    info[key] = (d, l, kind)
+            ded_rows = []
+            for key in sorted(deductions, key=lambda k: (priority.get(info[k][1].location, len(priority)),
+                                                         info[k][0].doc_date, k)):
+                d, l, kind = info[key]
+                ded_rows.append({
+                    "doc_date": d.doc_date.isoformat(), "doc_type": d.doc_type, "doc_no": d.doc_no,
+                    "order_id": d.order_id, "mp_order_id": d.mp_order_id, "channel": market.name,
+                    "platform": d.platform, "location": l.location, "kind": kind, "item_code": l.item_code, "name": l.item_description,
+                    "amount": deductions[key],
+                })
+            name = f"marketplace_deductions_{m}.csv"
+            outputs.write_csv(sales_dir / name, outputs.DEDUCTION_FIELDS, ded_rows, safe_csv_row)
+            written.append(name)
+        if self.pending is not None:
+            rows = [{"mp_order_id": p.mp_order_id, "order_date": p.order_date.isoformat(),
+                     "days_pending": (self.as_of.date() - p.order_date).days,
+                     "amount": p.amount if s.pending_orders.get("amount_basis") else ""}
+                    for p in sorted(self.pending, key=lambda p: (p.order_date, p.mp_order_id)) if p.state == "pending"]
+            outputs.write_csv(sales_dir / "marketplace_held_orders.csv",
+                              ("mp_order_id", "order_date", "days_pending", "amount"), rows, safe_csv_row)
+            written.append("marketplace_held_orders.csv")
+        return written
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description="Build the sales margin workbooks, feed and sales files.")
+    ap.add_argument("--settings", required=True)
+    ap.add_argument("--lines", action="append", required=True, help="line file (CSV or CSV.GZ); oldest first")
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--as-of", help="local date-time the data was read (default: now)")
+    ap.add_argument("--data-from", help="first day the line files cover (default: 1st of the earliest month)")
+    ap.add_argument("--pending-orders", help="Unicart+ order status export (only when it is stored)")
+    ap.add_argument("--previous-feed", help="the last published feed, to keep Final months Final")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        try:
+            raw = json.loads(Path(args.settings).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise model.BuildError("settings", f"cannot read settings: {exc.__class__.__name__}")
+        settings = model.load_settings(raw)
+        try:
+            as_of = datetime.fromisoformat(args.as_of) if args.as_of else datetime.now().replace(microsecond=0)
+            data_from = date.fromisoformat(args.data_from) if args.data_from else None
+        except ValueError:
+            raise model.BuildError("arguments", "--as-of / --data-from are not ISO dates")
+        if as_of.tzinfo is not None:
+            raise model.BuildError("arguments", "--as-of is local time without a zone")
+        build = SalesMarginBuild(settings, args.out_dir, as_of, data_from)
+        build.read_lines(args.lines)
+        if args.pending_orders:
+            build.read_pending(args.pending_orders)
+        previous_feed = "not given"
+        if args.previous_feed:
+            # The first run has no published feed yet; say so instead of failing.
+            previous_feed = "missing (first run)"
+            if os.path.exists(args.previous_feed):
+                build.read_previous_feed(args.previous_feed)
+                previous_feed = "read"
+        result = build.run()
+        result["previous_feed"] = previous_feed
+    except model.BuildError as exc:
+        print(json.dumps({"status": "failed", "failure_class": exc.failure_class, "message": str(exc)}))
+        return 2
+    print(json.dumps(result, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,441 @@
+{
+  "id": "xtTillAlert001",
+  "name": "XT Till Status - Error Email",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4000-8355-000000000001",
+      "name": "XT Till Status Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "REPLACE_WITH_XT_TILL_STATUS_WEBHOOK_PATH",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000002",
+      "name": "Validate Alert Event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "jsCode": "// Strict allowlist for the xb.xt.till_status_alert.v1 event from the hourly XT till status tool on the\n// AutoCount server (#355). Anything outside the closed contract is rejected with a fixed reason code\n// (HTTP 400 to the VM); nothing unvalidated reaches the email. Request headers are never read or passed\n// on. Only closed codes and integer counts reach the email: no name, phone, email, member number, code\n// value, receipt number or amount exists in the event. The call node pins system XT-TILL.\nconst items = $input.all();\nconst reject = (reason) => [{ json: { valid: false, reason } }];\nif (items.length !== 1) return reject('TILL_XS_ITEM_COUNT');\nconst body = items[0].json && items[0].json.body;\nif (!body || typeof body !== 'object' || Array.isArray(body)) return reject('TILL_XS_BODY');\n\n// Keys must appear exactly in this order; any extra or missing key is invalid.\nconst KEYS = ['schema', 'event', 'run_id', 'status', 'failure_code', 'alerts', 'counts'];\nconst COUNT_KEYS = ['codes_read', 'codes_open', 'in_store_uses', 'would_lower', 'would_raise', 'would_close', 'lowered', 'raised', 'closed'];\nconst FAILURE_CODES = ['shopify_read_failed', 'sql_read_failed', 'identity_refused', 'credential_unavailable', 'sql_lock_timeout', 'links_unreadable', 'ledger_refused', 'internal_error'];\n// Sorted ascending: the event lists its alerts in this order, so a strictly rising list is also unique.\nconst ALERT_CODES = ['clock_mismatch', 'closed_then_voided', 'create_unstorable', 'limit_changed_outside', 'link_conflict', 'memberno_conflict', 'move_held', 'move_refused', 'move_uncertain', 'move_unresolved', 'moves_capped', 'over_three_uses', 'pos_sync_stale', 'stop_file_present', 'tag_not_ours', 'tag_scope_missing', 'tag_write_failed', 'write_rejected', 'write_uncertain', 'write_unresolved', 'writer_busy', 'writes_capped', 'xt_changed_at_till', 'xt_code_unexpected', 'xt_move_surge', 'xt_type_changed_open_records', 'xt_type_missing', 'xt_type_not_ours', 'xt_type_without_code'];\nconst ERROR_ALERTS = ['write_uncertain', 'write_rejected', 'write_unresolved', 'closed_then_voided', 'limit_changed_outside', 'move_held', 'move_uncertain', 'move_unresolved', 'move_refused', 'xt_type_missing', 'xt_type_changed_open_records', 'xt_move_surge', 'tag_write_failed', 'tag_scope_missing'];\nconst MAX_ALERTS = 30;\n// The sender's own limits (XB Ops Alert Email): lines, body and line length.\nconst MAX_LINES = 30;\nconst MAX_BODY = 4000;\nconst MAX_LINE = 300;\nconst MAX_KEY = 120;\nconst exactKeys = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).join('|') === keys.join('|');\nconst isCount = (value) => Number.isInteger(value) && value >= 0 && value <= 1000000;\n\nif (!exactKeys(body, KEYS)) return reject('TILL_XS_KEYS');\nif (body.schema !== 'xb.xt.till_status_alert.v1') return reject('TILL_XS_SCHEMA');\nif (body.event !== 'xt_till_status') return reject('TILL_XS_EVENT');\nif (typeof body.run_id !== 'string' || !/^([0-9a-f]{32}|unknown)$/.test(body.run_id)) return reject('TILL_XS_RUN_ID');\nconst status = body.status;\nif (status !== 'alerts' && status !== 'failed') return reject('TILL_XS_STATUS');\nconst failed = status === 'failed';\nif (failed ? !FAILURE_CODES.includes(body.failure_code) : body.failure_code !== null) return reject('TILL_XS_FAILURE_CODE');\nconst alerts = body.alerts;\nif (!Array.isArray(alerts) || alerts.length > MAX_ALERTS) return reject('TILL_XS_ALERTS');\nif (!alerts.every((code, i) => typeof code === 'string' && ALERT_CODES.includes(code) && (i === 0 || alerts[i - 1] < code))) return reject('TILL_XS_ALERTS');\nif (!failed && alerts.length === 0) return reject('TILL_XS_ALERTS');\nif (!exactKeys(body.counts, COUNT_KEYS) || !COUNT_KEYS.every((key) => isCount(body.counts[key]))) return reject('TILL_XS_COUNTS');\n\n// What each closed code means, in plain words: what happened and what the tool did about it.\nconst ALERT_LINES = {\n  clock_mismatch: 'clock_mismatch: the AutoCount server clock and the VM clock are more than 10 minutes apart, so no Shopify use limit was changed and no code was closed this run.',\n  closed_then_voided: 'closed_then_voided: a code the tool closed at 3 uses now counts fewer, because an in-store sale was voided. The tool never reopens a code. Decide whether to reopen it by hand.',\n  create_unstorable: 'create_unstorable: a traveller with an XT code has no AutoCount record, and their name or details cannot be stored in AutoCount, so no record was made. Add them at the till.',\n  limit_changed_outside: 'limit_changed_outside: the use limit of a code is not what the tool last set (or not 3 before its first change), so someone changed it in Shopify. The tool leaves that code alone.',\n  link_conflict: 'link_conflict: the Shopify account of the traveller is linked to more than one AutoCount member number, or that number to another account. That code is counted from the receipt remark only.',\n  memberno_conflict: 'memberno_conflict: the phone of the traveller is in AutoCount twice (with and without 65). That code is counted from the receipt remark only.',\n  move_held: 'move_held: an AutoCount member type change saved, but the check after saving did not match (another column changed, or the type is not the expected one). AutoCount changes are paused until it is checked and released.',\n  move_refused: 'move_refused: the AutoCount helper refused to read or save a member (login, book or set-up check), so no AutoCount change was made this run.',\n  move_uncertain: 'move_uncertain: an AutoCount member type change got no clear result. AutoCount changes stopped; the next run reads the member and records whether it was saved, never saving it twice.',\n  move_unresolved: 'move_unresolved: an earlier unclear AutoCount change is still not settled, so no new AutoCount change was made this run.',\n  moves_capped: 'moves_capped: more members needed a traveller type change than the per-run or per-day limit; the rest are done in later runs.',\n  over_three_uses: 'over_three_uses: a code was used more than 3 times (online and in store before the next run could close it). The tool closed it; nothing is taken back.',\n  pos_sync_stale: 'pos_sync_stale: a shop till has not synced to AutoCount within the set time; in-store uses may be low, so no Shopify use limit was changed and no code was closed this run.',\n  stop_file_present: 'stop_file_present: the STOP file is in the folder of the tool on the AutoCount server, so it stopped before its next Shopify change.',\n  tag_not_ours: 'tag_not_ours: a Shopify customer has the traveller tag, but the tool never tagged or moved them. The tool leaves that tag alone.',\n  tag_scope_missing: 'tag_scope_missing: the Shopify app cannot write customers (write_customers), so the traveller tag was not changed. Add that permission to the app.',\n  tag_write_failed: 'tag_write_failed: adding or removing the traveller tag on a Shopify customer failed or got no clear answer. The tool leaves that customer until a later read shows the tag.',\n  write_rejected: 'write_rejected: Shopify refused a change to a code. The code was left as it was. Check it in Shopify.',\n  write_uncertain: 'write_uncertain: a change to a code got no clear answer from Shopify. The run stopped; the next run reads the code and records whether it was saved, never sending it twice.',\n  write_unresolved: 'write_unresolved: an earlier unclear change could not be checked because the code was not found in Shopify. The tool leaves that code alone. Check it in Shopify.',\n  writer_busy: 'writer_busy: another member tool was changing AutoCount member types, so this run made no AutoCount change. The next run tries again.',\n  writes_capped: 'writes_capped: more codes needed a change than the per-run limit; the rest are done in the next hourly run.',\n  xt_changed_at_till: 'xt_changed_at_till: staff changed or removed the AutoCount record of a traveller the tool moved. The tool stops tracking that trip and leaves the record as staff set it.',\n  xt_code_unexpected: 'xt_code_unexpected: a code named XT-INV is not the XT shape (one customer, 15%, combines with nothing, one code). The tool leaves it alone.',\n  xt_move_surge: 'xt_move_surge: far more members needed a traveller type change than one hour of trips explains, so no AutoCount change was made this run. Check the XT codes and the till data.',\n  xt_type_changed_open_records: 'xt_type_changed_open_records: the traveller member type in the settings is not the type of members the tool moved earlier, so no AutoCount change was made. Put the setting back.',\n  xt_type_missing: 'xt_type_missing: the traveller member type in the settings does not exist in AutoCount, so no AutoCount change was made. Create it in AutoCount or fix the setting.',\n  xt_type_not_ours: 'xt_type_not_ours: a member with a live XT code already has the traveller type, but the tool did not move them and their member number is not the phone of the traveller. The tool leaves them alone.',\n  xt_type_without_code: 'xt_type_without_code: a member has the traveller type but no live XT code, and the tool did not move them. Check them in AutoCount.',\n};\nconst FAILURE_LINES = {\n  shopify_read_failed: 'The tool could not read the XT codes from Shopify.',\n  sql_read_failed: 'The tool could not read the till sales from the AutoCount server.',\n  identity_refused: 'The SQL login, database or rights are not the expected read-only ones (the sa login is always refused), so nothing was read.',\n  credential_unavailable: 'A saved password the tool needs (SQL login) could not be read from Credential Manager.',\n  sql_lock_timeout: 'The till database was busy and the tool gave up waiting.',\n  links_unreadable: 'The member sign-up links (the #155 sync ledger or the member core ledger) could not be read.',\n  ledger_refused: 'The record file of the tool is missing, not set up or belongs to another store or book, so the run did not start.',\n  internal_error: 'The tool hit an unexpected error.',\n};\nconst COUNT_LABELS = COUNT_KEYS.map((key) => key + ': ' + body.counts[key]);\n\nconst severity = failed || alerts.some((code) => ERROR_ALERTS.includes(code)) ? 'ERROR' : 'WARN';\nlet key;\nif (failed) {\n  key = 'failed:' + body.failure_code;\n} else {\n  key = 'alerts:' + alerts.join('+');\n  if (key.length > MAX_KEY) {\n    // Too long for the sender's key rule: use the exact set as a 29-bit mask, so two different sets never share a key.\n    const mask = alerts.reduce((sum, code) => sum + Math.pow(2, ALERT_CODES.indexOf(code)), 0);\n    key = 'alerts:many-' + mask.toString(16).padStart(8, '0');\n  }\n}\nconst head = [\n  failed ? 'XT till status: the hourly run FAILED (' + body.failure_code + ').' : 'XT till status: the hourly run found ' + alerts.length + ' problem(s).',\n  ...(failed ? [FAILURE_LINES[body.failure_code], 'The run stopped before finishing.'] : []),\n  ...(failed && alerts.length ? ['Also flagged before it stopped:'] : []),\n];\nconst tail = ['Counts for this run:', ...COUNT_LABELS, 'Ask Claude to check.'];\n// Alerts whose plain lines do not fit the sender's limits are still named, by code only, in short packed lines.\nconst packCodes = (codes) => {\n  if (codes.length === 0) return [];\n  const out = [];\n  let line = 'More problems (codes only):';\n  for (const code of codes) {\n    if ((line + ' ' + code).length > MAX_LINE) {\n      out.push(line);\n      line = 'More problems (codes only): ' + code;\n    } else {\n      line += ' ' + code;\n    }\n  }\n  out.push(line);\n  return out;\n};\nconst build = (shown) => [...head, ...alerts.slice(0, shown).map((code) => ALERT_LINES[code]), ...packCodes(alerts.slice(shown)), ...tail];\nlet shown = alerts.length;\nlet lines = build(shown);\nwhile (shown > 0 && (lines.length > MAX_LINES || lines.join('\\n').length > MAX_BODY)) {\n  shown -= 1;\n  lines = build(shown);\n}\nreturn [{ json: { valid: true, severity, key, short: key, lines } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000003",
+      "name": "Event Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8355-000000000004",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000005",
+      "name": "Send Alert Email",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        720,
+        200
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "XT-TILL",
+            "severity": "={{ $json.severity }}",
+            "key": "={{ $json.key }}",
+            "short": "={{ $json.short }}",
+            "lines": "={{ $json.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000012",
+      "name": "Email Was Handled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8355-000000000013",
+              "leftValue": "={{ ['sent', 'folded', 'folded_flood'].includes($json.outcome) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000014",
+      "name": "Email Send Failed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4000-8355-000000000015",
+              "leftValue": "={{ $json.outcome === 'send_failed' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000006",
+      "name": "Respond Alert Sent",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1200,
+        100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true } }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000007",
+      "name": "Respond Email Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        1200,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'upstream_error', message: 'email send failed' } }}",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000008",
+      "name": "Respond Event Rejected",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        720,
+        420
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'validation_error', message: $json.reason } }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000009",
+      "name": "Respond Internal Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.3,
+      "position": [
+        480,
+        560
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'internal_error', message: 'Alert event could not be checked' } }}",
+        "options": {
+          "responseCode": 500
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000010",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -260
+      ],
+      "parameters": {
+        "content": "# START HERE: XT Till Status - Error Email\n\n- **When:** the hourly XT till status tool on the AutoCount server POSTs one event, only when it has a new problem to report (at most once a day per problem) or a failed run. No email when all is well.\n- **Input:** `xb.xt.till_status_alert.v1`: a status (`alerts` or `failed`), closed alert and failure codes and whole-number counts only. No name, phone, email, member number, code value, receipt number or amount.\n- **Flow:** Header Auth on the webhook -> strict schema check (any extra, missing, unknown or misordered field: 400) -> one call to the shared **XB Ops Alert Email** sub-workflow (system `XT-TILL`) -> 200 when the email was sent or folded. A failed email answers 502, an unexpected error 500; the tool records it and tries again.\n- **Changes nothing:** this workflow reads no Shopify or AutoCount data and writes nothing to either; it only sends the email.\n- **Saved data:** no executions are saved (the request headers carry the shared secret).\n- Do not add HTTP Request, Execute Command, file, database or AI nodes. Keep it inactive until the owner approves activation.",
+        "height": 360,
+        "width": 760
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8355-000000000011",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        760,
+        -260
+      ],
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import inactive; activation is a separate owner OK. **XB Ops Alert Email** must already be published with system `XT-TILL` (re-import it first).\n\n## Required manual configuration:\n\n- **XT Till Status Webhook**\n  - `Path`: replace `REPLACE_WITH_XT_TILL_STATUS_WEBHOOK_PATH` with a new private, unguessable path under `/webhook/` (never another alert's path).\n- **Send Alert Email**\n  - `Workflow`: replace `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID` with the imported XB Ops Alert Email workflow.\n\nThe Header Auth credential (its own, not another alert's) is bound on the webhook in n8n only, with the same header name as the tool's `alert.auth_header_name`. The email recipient and the Gmail credential live only in XB Ops Alert Email.",
+        "height": 360,
+        "width": 520
+      }
+    }
+  ],
+  "connections": {
+    "XT Till Status Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Alert Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Alert Event": {
+      "main": [
+        [
+          {
+            "node": "Event Is Valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Event Is Valid": {
+      "main": [
+        [
+          {
+            "node": "Send Alert Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Event Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Alert Email": {
+      "main": [
+        [
+          {
+            "node": "Email Was Handled",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Was Handled": {
+      "main": [
+        [
+          {
+            "node": "Respond Alert Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email Send Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Send Failed": {
+      "main": [
+        [
+          {
+            "node": "Respond Email Failed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Internal Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false,
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8355-000000000100",
+  "sourceWorkflowId": null
+}

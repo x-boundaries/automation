@@ -1,0 +1,142 @@
+# AC2 sales extract runbook (nightly, read-only)
+
+**Status:** live since 2 Dec 2026 on the AutoCount VM: task `\XB\AC2 Sales Extract`, nightly at 02:40 SGT, from the pinned clone `automation-sales-9552d2f`. The first run by hand passed on 2 Dec 2026; the first nightly run is 3 Dec. [Error alerts](#error-alerts) are still off: their live steps E1-E4 each need their own owner OK. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
+
+Every example value in this file is fake. This repository is public: never add real figures, customer codes, document numbers, folder paths or IDs to it.
+
+## What it is for
+
+The finance team used to export AutoCount's "Advanced Multi Dimensional" (AMD) report by hand every month to work out the marketplace margin. This job reads the same data from AutoCount every night, the way the hourly stock export reads stock, and feeds the [sales margin builder](sales_margin_runbook.md). The builder then writes the margin dashboard feed, the finance team's two monthly workbooks and the sales team's files (no cost). Nobody needs to export anything by hand.
+
+## What it does each night
+
+`scripts/autocount_sales_extract.py`, task `\XB\AC2 Sales Extract`, daily at `schedule.run_time` (02:40, after the midnight stock close), on the AutoCount VM, from its own [pinned clone](vm_pinned_clones_runbook.md).
+
+1. **Read (read-only).** It opens one connection, checks the identity (below), reads the SQL Server clock, works out the **open months**, and reads each open month **twice** on the same connection. Both reads must give the same rows and sums, or the attempt is retried (`read.max_attempts`, then `unstable_snapshot`).
+2. **Stage.** One line file per open month, `ac2_sales_lines_<YYYY-MM>.csv.gz`, in `<archive_root>\staging\<run>\lines`.
+3. **Build.** It runs `scripts/sales_margin_build.py` as a child process, with the staged files of the open months, the archived files of the other months, `--as-of` = the SQL Server clock, and `--previous-feed` = the archived feed (so a Final month stays Final). **Any exit other than 0 is a failed run** (`build_failed`, with the builder's own class in `build_failure_class`).
+4. **Archive.** Only now: the new month files, the feed and `latest_manifest.json` replace the archived copies together (every copy is written and re-read before any is moved).
+5. **Deliver.** The builder's `finance/` files and the manifest are copied to `output.finance_delivery_root`, and its `sales/` files to `output.sales_delivery_root`. A file whose bytes did not change is not rewritten (no needless Drive versions). Changed files go through the stock exporter's `publish_verified_set`: a verified temp file, then an in-place write into the existing file (re-read and hashed), the manifest last, never a rename over the file, because Drive for desktop keeps a renamed-over file as a stray `name (n)` copy in the My Drive root (Dec 2026; see the [stock runbook](stock_balance_hourly_runbook.md#outputs-and-folder-layout)). `last_run_status.json` is written the same way. The job **never creates** a delivery folder (a missing folder is `folder_missing`, so an unmounted drive cannot become a local folder) and **never deletes** anything there.
+6. **Status and alert.** `last_run_status.json` in the archive root and the finance folder; an error alert when switched on (below).
+
+A failed step before 4 publishes nothing: the archive and both Drive folders keep the last good files. The failed run's staging folder is kept as `<archive_root>\staging\last_failed_run` (only the latest one) for diagnosis; a successful run removes its staging folder.
+
+### Open months
+
+| Month | Read again tonight? |
+| --- | --- |
+| No archived file yet (from `extract.first_month` on: the first run reads them all) | Yes |
+| The current month and the previous month | Yes, always |
+| Any other month the last feed shows **Provisional** for any platform | Yes, until it is Final |
+| A month the last feed shows **Final** for every platform | No: its archived file is used as it is |
+| An archived month with no marketplace document (no Final rule) older than the previous month | No |
+
+Each file holds a **whole month**: the builder takes each month whole from the newest file that holds it, so a document cancelled since the last read drops out. Final follows the builder's rules ([Final or Provisional](sales_margin_runbook.md#final-or-provisional)): Lazada about the 5th of the month after next, with no missing fee lines and 3 days without changes; Shopee the 10th of the next month. **A change to a month after it turned Final is not read** (its file is kept); re-reading it needs its archived file removed by hand (owner OK), which makes the next night read it again.
+
+## What it reads
+
+Fixed `SELECT` texts with `?` parameter markers for the month window only. Their SHA-256s are in the manifest and in `--dry-run-config`.
+
+| Query | Source | Proven by |
+| --- | --- | --- |
+| `invoice_lines` | Invoices (`IV`/`IVDTL`) and credit notes (`CN`/`CNDTL`) of **every customer**, `Cancelled = 'F'`, `DocDate` in the month. One row per document, item code and stock location: SubTotal = `LocalSubTotalExTax` (ex-GST), cost = `IVDTL.LocalTotalCost` or `CNDTL.Qty * UnitCost`, credit notes x -1, description from the item master, Order ID and marketplace order number from the header UDFs, the header's `LastModified`, the item's group, category and brand | Read-only VM check of 1 Dec 2026: reproduces the finance team's October AMD export document for document (every difference was a document re-saved after the export) |
+| `pos_lines` | Till receipts (`Pos`/`PosDtl`), `Cancelled = 'F'`, one row per receipt and item code; outlet and stock location from the till terminal (`PosTerminal`); cost from the till's stock-ledger rows (`StockDTL` DocType `OS`, same DocKey) as `-SUM(Qty * Cost)`. Read when `extract.include_pos` is `true` (the setting for install) | Outlet and `OS` link: read-only VM check of 1 Dec 2026. Line amount: the S2 dry run matched every receipt's ex-GST total to the cent, August to November 2026, on both tills |
+| `other_documents` | Counts of cash sales (`CS`) and debit notes (`DN`) in the month. None exist today; one appearing stops the run (`unsupported_documents`) rather than leaving sales out | Read-only VM check of 1 Dec 2026 |
+
+Lines with no item code keep their amounts as item `NO-ITEM-CODE` ("Line without an item code"); the manifest counts them per month (`no_item_code_rows`).
+
+## Safety contract
+
+- **Read-only.** `SELECT` only (each text is checked for write, DDL, `INTO`, `EXEC`, separators and comments before use), `ApplicationIntent=ReadOnly`, `READ COMMITTED`, `SET LOCK_TIMEOUT`, a query timeout, one connection per attempt.
+- **Identity**, on every connection before any business query (the stock export's check): the `sa` login is always refused; `DB_NAME()` must be `source.expected_database`; login, user and database must equal the machine's `AUTOCOUNT_EXPECTED_SQL_*` variables (the ones the stock export already uses); a sysadmin or db_owner identity only with `identity.allow_privileged_identity: true` (a warning is recorded).
+- **Fail closed:** two documents with one number in a month (`duplicate_document`), a row outside its month, a non-number in a number column, cash sales or debit notes, an unreadable archived feed, a builder stop or a failed archive write publish nothing.
+- **Privacy:** the console output, `last_run_status.json` and `latest_manifest.json` carry counts, sums per month, file hashes, status texts, month reasons and the builder's warnings (item codes only): never a customer name or code or a document number. The line files (with cost, customer codes and document numbers) stay in the VM archive and are never copied to Drive. The finance folder holds cost and margin (finance team and owner only); the sales folder holds no cost.
+- A lock (`.ac2_sales.lock`, the stock export's rule) stops a second run from overlapping.
+
+## Settings
+
+Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_sales_extract.example.json) (fake values). The real file lives on the VM, outside the pinned clone. Unknown keys stop the run.
+
+| Key | Meaning |
+| --- | --- |
+| `timezone` | `Asia/Singapore` (needs `tzdata` for the task's Python) |
+| `schedule.run_time`, `schedule.logon_type` | Daily start `HH:MM`; `S4U` with Windows sign-in (or `Password` with a SQL login) |
+| `source.*`, `identity.*`, `read.*` | As the stock and AR/AP exports. `identity.allow_privileged_identity` must be `true` while the task account is a sysadmin |
+| `output.archive_root` | Local VM folder: `lines\`, `sales_margin_feed.json`, `latest_manifest.json`, `last_run_status.json`, `alert_state.json`, `staging\`, the lock |
+| `output.finance_delivery_root` | The finance Drive for desktop folder (feed, workbooks, per-item per-day file, manifest, status). `null` = not delivered |
+| `output.sales_delivery_root` | The sales Drive for desktop folder (sales lines, deductions, weekly store file: no cost). `null` = not delivered |
+| `extract.first_month` | The first month ever read (`YYYY-MM`) |
+| `extract.include_pos` | Read till receipts too. `true` for install (the dry run proved the till line amount); `false` leaves the store views without till sales |
+| `build.settings_path` | The builder's settings file on the VM ([sales margin runbook, Settings](sales_margin_runbook.md#settings)): real customer codes, fee codes, views. Its `discount_item_codes` must list `NO-ITEM-CODE` (the extract's placeholder for a line with no item code), or the settings check refuses it |
+| `build.timeout_seconds` | The builder's time limit (default 900, at most 1800: half the task's 60-minute limit, so a slow build is a failed run with a status and an alert, not a silent kill) |
+| `alert.*` | Error alerts, below. Off by default |
+
+`--dry-run-config` checks the settings (and the builder settings file) and prints the query hashes; it reads no data.
+
+## Exit codes and status
+
+- `0`: success, and each configured Drive folder got its files.
+- `1`: anything else (failed run, or a Drive copy failed). Task Scheduler shows the code; `last_run_status.json` says why.
+
+`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
+
+`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256 (or `"source": "kept"`); the query and settings hashes; every output file's SHA-256.
+
+### Failure classes
+
+| `failure_class` | Meaning | What to do |
+| --- | --- | --- |
+| `config_invalid`, `timezone_unavailable` | Settings (or the builder settings file) invalid; no time zone data | Fix the file; install `tzdata` for that Python |
+| `already_running`, `stale_lock` | Another run holds the lock; a lock left by a killed run could not be cleared | Check no run is active, then remove `.ac2_sales.lock` |
+| `identity_refused` | `sa`, another database, a context mismatch, or a privileged identity without the setting | Fix the task account or settings; never use `sa` |
+| `credential_unavailable`, `source_error` | SQL login password unreadable; connection or query failed (a missing column shows here) | Check SQL Server; compare the columns with this runbook |
+| `lock_timeout`, `unstable_snapshot` | Locked or changing data on every attempt | Usually passes the next night; repeated: check for a long posting job |
+| `duplicate_document` | Two AutoCount documents of one type share a number in a month | Check the numbering in AutoCount |
+| `unsupported_documents` | A cash sale or debit note appeared | Extend the extract (new slice) before relying on the figures |
+| `previous_feed_unreadable` | The archived feed is damaged | Rename it aside (owner OK): the next run rebuilds and Final months are decided again |
+| `build_failed` | The builder stopped; `build_failure_class` names why ([builder hard errors](sales_margin_runbook.md#hard-errors)), `crashed` or `timeout` | Follow the builder's table; the inputs are in `staging\last_failed_run` |
+| `latest_publish_failed` | The archive copies could not be replaced | Check disk space and permissions |
+| `internal_error` | A bug | Keep `staging\last_failed_run` and report it |
+
+Delivery statuses (per folder): `handed_to_drive_sync_folder`, `not_configured`, `folder_missing` (the folder does not exist: Drive for desktop not running or path wrong), `verify_failed`, `copy_failed`, `skipped_failed_run`.
+
+## Error alerts
+
+Built offline, **off by default** (`alert.webhook_enabled: false`); the n8n workflow ships inactive. A copy of the AR/AP export's alert path ([AR/AP runbook, A3](arap_aging_runbook.md#a3-error-alerts)): same settings, secret handling (`alert.secret_env_var`; Credential Manager only with a Password logon), de-duplication and `alert_status` values, reusing the stock exporter's helpers.
+
+- Conditions: `run_failed` (keyed by `failure_class`, and by `build_failure_class` for a builder stop, so a different problem is a new alert) and `delivery_failed` (`folder_missing`, `verify_failed` or `copy_failed`). Severity ERROR. A still-open problem is repeated each night (`alert.repeat_hours` 20); recovery sends nothing. Not alerted: a run that never starts (VM off, task disabled) and invalid settings (`alert_status: skipped_config_invalid`).
+- Event `xb.ac2.sales_alert.v1`, exactly: `schema`, `event` (`ac2_sales_alert`), `run_id`, `run_day_local`, `alert_kind`, `status`, `failure_class`, `build_failure_class`, `conditions`, `delivery_status`. No customer, document, item, amount, path or message.
+- n8n workflow `AC2 Sales Extract - Error Alert` ([`n8n-workflows/ac2_sales_alert.workflow.json`](../../n8n-workflows/ac2_sales_alert.workflow.json)) checks it and calls `XB Ops Alert Email` with system **`AC2-SALES`** (added to that sub-workflow's closed list). Email subject example: `[XB alert] AC2-SALES ERROR run_failed:build_failed:unknown_fee_item`.
+- An alert, sent or lost, never changes the run's status, exit code or files.
+
+Live steps (each its own owner OK, n8n via the local API only):
+
+1. E1: re-import `XB Ops Alert Email` with `AC2-SALES` and publish it (read it back first; back it up).
+2. E2: import `AC2 Sales Extract - Error Alert` inactive; set a new private webhook path and the sub-workflow ID; bind its own Header Auth credential; publish.
+3. E3: set the shared secret as a machine variable on the VM for the task account, and `alert.webhook_enabled: true`, `alert.webhook_url`, `alert.secret_env_var` in the VM settings; `--dry-run-config`.
+4. E4: one test event from the VM (a fake failed run with a temporary settings copy), check the email and `alert_status: sent`.
+
+## Install (VM)
+
+Only after the PR is merged, the read-only dry run has passed and the owner has said OK for this install. The VM prompt for these steps lives in the private mailbox. Run in Windows PowerShell 5.1 from `C:\XB\vm-work`; never inside `C:\XB\automation` or a pinned clone, never with `sa`.
+
+1. **Folders (owner hand step).** In Google Drive, create the finance folder and the sales folder, each shared only with the people the owner names (the finance folder holds cost and margin); confirm both appear under the VM's Drive for desktop drive.
+2. **Pinned clone** at the approved merge commit: `C:\XB\golive\automation-sales-<sha7>` ([pinned clones runbook](vm_pinned_clones_runbook.md) steps 2 and 3; the check must print nothing).
+3. **Settings** outside the clone: the extract settings (real server, book, archive root, both Drive folders, `first_month`) and the builder settings (real customer codes, fee codes, views; from the dry run). `identity.allow_privileged_identity: true` while the account is a sysadmin.
+4. **Check:** `python.exe <clone>\scripts\autocount_sales_extract.py --config <settings> --dry-run-config` with the task's own `python.exe` (full path).
+5. **Installer dry run, then register:**
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File <clone>\scripts\install_autocount_sales_extract_task.ps1 -UserId "<VM>\<account>" -ConfigPath <settings> -PythonExe <python.exe> -DryRun
+   ```
+
+   It must print `Pinned clone: yes.` and `(disabled)`. Then the same line without `-DryRun`. The task is created **disabled**.
+6. **First run by hand** with the same `python.exe` and settings (not through the task): exit code 0, `last_run_status.json` `status: success`, both delivery statuses `handed_to_drive_sync_folder`, the files visible in both Drive folders, the October figures as in the dry run.
+7. **Enable** (owner OK): `Enable-ScheduledTask -TaskPath '\XB\' -TaskName 'AC2 Sales Extract'`. Check the next morning: Task Scheduler last result `0`, a new `last_run_status.json`.
+
+**Stop it:** `Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'AC2 Sales Extract'`. Nothing else needs undoing: the job writes only its archive root and the two Drive folders.
+
+## Tests
+
+- [`tests/test_autocount_sales_extract.py`](../../tests/test_autocount_sales_extract.py): the read-only query contract, settings, the month windows and the open-month matrix, the line rows, end to end with a fake SQL source and the real builder (first run, unchanged second run, Final month kept, every fail-closed path publishing nothing, Drive folder missing, till receipts, privacy canaries), alerts, the CLI and the installer (static, parse, Windows PowerShell 5.1 `-DryRun`).
+- [`tests/test_ac2_sales_alert_workflow.py`](../../tests/test_ac2_sales_alert_workflow.py): the n8n alert export, run with Node against real events and the shared sender's own check.

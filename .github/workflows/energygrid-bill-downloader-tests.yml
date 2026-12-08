@@ -6,13 +6,14 @@ on:
       - "energygrid-bill-downloader/**"
       - "scripts/energygrid_one_shot_supervisor.ps1"
       - ".github/workflows/energygrid-bill-downloader-tests.yml"
-      # EnergyGrid n8n error handler (#141): the source-controlled export, its focused
-      # offline test, and the directory README that documents it. Exact entries, not a
-      # broad n8n-workflows/** or tests/** glob, which would widen the reviewed trigger
-      # surface beyond what this workflow owns.
-      - "n8n-workflows/energygrid_download_error_handler.workflow.json"
-      - "n8n-workflows/energygrid_alert_ingress.workflow.json"
-      - "tests/test_energygrid_n8n_error_handler.py"
+      # EnergyGrid n8n exports and their focused offline tests, with exact entries, not a broad
+      # n8n-workflows/** or tests/** glob, which would widen the reviewed trigger surface beyond
+      # what this workflow owns. Run monitor (#288 T1): the export and its package folder.
+      - "n8n-workflows/energygrid_local_failure_monitor.workflow.json"
+      - "n8n-workflows/energygrid_local_failure_monitor/**"
+      # Monitor error log (#288 option (c)): the monitor's error workflow and its focused test.
+      - "n8n-workflows/energygrid_monitor_error_log.workflow.json"
+      - "tests/test_energygrid_monitor_error_log_workflow.py"
       # Invoice delivery (#226/#228): inactive sanitized export and focused offline test.
       - "n8n-workflows/energygrid_invoice_delivery.workflow.json"
       - "tests/test_energygrid_invoice_delivery_workflow.py"
@@ -29,7 +30,7 @@ on:
       - "n8n-workflows/README.md"
       - "README.md"
       - ".gitignore"
-  workflow_dispatch: {}
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -50,7 +51,7 @@ jobs:
           - bridge-state-orchestration
           - rest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
@@ -94,7 +95,7 @@ jobs:
           Write-Host ("candidate head=" + (git rev-parse HEAD).Trim())
           Write-Host ("windows_version=" + [Environment]::OSVersion.Version)
           Write-Host ("powershell_version=" + $PSVersionTable.PSVersion)
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
       - name: Install pinned test dependency
@@ -167,13 +168,24 @@ jobs:
         if: matrix.shard == 'rest' && steps.supervisor_custody.outputs.applicable == 'true'
         shell: powershell
         run: python -m unittest discover -s energygrid-bill-downloader/tests -p "test_one_shot_supervisor.py" -v
-      - name: EnergyGrid n8n error handler focused test
+      - name: EnergyGrid n8n run monitor focused offline tests
         if: matrix.shard == 'rest'
-        # The project suite above discovers only energygrid-bill-downloader/tests, so the
-        # root-level focused test needs its own step. Standard library plus the runner's
-        # Node, which executes the committed n8n expressions offline; no n8n instance.
+        # #288 T1: the project suite above discovers only energygrid-bill-downloader/tests, so the
+        # monitor package needs its own step: the reporter unit tests, then Node runs the committed
+        # Code nodes and the XB Ops Alert Email request contract offline; no n8n or Gmail contact.
         shell: pwsh
-        run: python -m unittest discover -s tests -p "test_energygrid_n8n_error_handler.py" -v
+        working-directory: n8n-workflows/energygrid_local_failure_monitor
+        run: |
+          python -m unittest -v test_energygrid_monitor.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node test_n8n_workflow_code.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: EnergyGrid n8n monitor error log focused offline test
+        if: matrix.shard == 'rest'
+        # #288 option (c): Node runs the committed reducer Code node on fake Error Trigger items;
+        # no n8n, Data Table or email contact.
+        shell: pwsh
+        run: python -m unittest discover -s tests -p "test_energygrid_monitor_error_log_workflow.py" -v
       - name: EnergyGrid n8n invoice delivery focused offline test
         if: matrix.shard == 'rest'
         # Root-level export coverage runs the committed Code-node JavaScript with Node;
@@ -200,6 +212,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p "test_energygrid_owner_email_workflow.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: EnergyGrid n8n exports offline validator
+        if: matrix.shard == 'rest'
+        # #316 C2: the repository's offline n8n validator, so a change to an EnergyGrid export (the
+        # Owner Email export included) is validated in CI. It checks every committed export and reads
+        # no secret; the step also fails if the output does not name the Owner Email export as checked.
+        shell: pwsh
+        run: |
+          $output = @(node n8n-workflows/scripts/validate-n8n-workflows.cjs)
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) { exit $code }
+          if (-not ($output -match '^Checked n8n-workflows[\\/]energygrid_owner_email\.workflow\.json: ')) {
+            throw "The validator did not check the EnergyGrid Owner Email export."
+          }
       - name: Scope and whitespace check
         if: matrix.shard == 'rest'
         shell: pwsh
@@ -207,10 +233,16 @@ jobs:
           $base = (git merge-base HEAD origin/main).Trim()
           git diff --check $base HEAD
           $files = @(git diff --name-only $base HEAD)
+          # #288 T1 deleted the download error handler, the alert ingress and their test. Their entries
+          # stay owned so the pull request that deletes them stays in scope; they are inert on main.
           $owned = @($files | Where-Object {
             $_ -match '^energygrid-bill-downloader/' -or
+            $_ -match '^n8n-workflows/energygrid_local_failure_monitor/' -or
             $_ -eq 'scripts/energygrid_one_shot_supervisor.ps1' -or
             $_ -eq '.github/workflows/energygrid-bill-downloader-tests.yml' -or
+            $_ -eq 'n8n-workflows/energygrid_local_failure_monitor.workflow.json' -or
+            $_ -eq 'n8n-workflows/energygrid_monitor_error_log.workflow.json' -or
+            $_ -eq 'tests/test_energygrid_monitor_error_log_workflow.py' -or
             $_ -eq 'n8n-workflows/energygrid_download_error_handler.workflow.json' -or
             $_ -eq 'n8n-workflows/energygrid_alert_ingress.workflow.json' -or
             $_ -eq 'tests/test_energygrid_n8n_error_handler.py' -or
@@ -230,8 +262,12 @@ jobs:
           } else {
             foreach ($file in $files) {
               if ($file -notmatch '^energygrid-bill-downloader/' -and
+                  $file -notmatch '^n8n-workflows/energygrid_local_failure_monitor/' -and
                   $file -ne 'scripts/energygrid_one_shot_supervisor.ps1' -and
                   $file -ne '.github/workflows/energygrid-bill-downloader-tests.yml' -and
+                  $file -ne 'n8n-workflows/energygrid_local_failure_monitor.workflow.json' -and
+                  $file -ne 'n8n-workflows/energygrid_monitor_error_log.workflow.json' -and
+                  $file -ne 'tests/test_energygrid_monitor_error_log_workflow.py' -and
                   $file -ne 'n8n-workflows/energygrid_download_error_handler.workflow.json' -and
                   $file -ne 'n8n-workflows/energygrid_alert_ingress.workflow.json' -and
                   $file -ne 'tests/test_energygrid_n8n_error_handler.py' -and
@@ -268,7 +304,7 @@ jobs:
           }
       - name: Upload supervisor synthetic summary
         if: always() && matrix.shard == 'rest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: energygrid-supervisor-synthetic-summary
           path: ${{ runner.temp }}/energygrid-supervisor-summary.txt

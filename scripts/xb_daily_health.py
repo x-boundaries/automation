@@ -54,12 +54,13 @@ EXIT_OK = 0
 EXIT_SETTINGS = 2
 
 # Every job the health check knows, in email order. The n8n workflow holds the same list.
+# The member-sync daily summary is not watched (owner, 6 Dec 2026: taken out of the health check).
 JOBS = (
-    "member_sync_summary",
     "member_tags",
     "ac2_stock_export",
     "stock_alert_route",
     "arap_export",
+    "arap_alert_route",
     "energygrid_daily_bills",
     "energygrid_retention",
     "drive_mirror",
@@ -70,7 +71,7 @@ JOBS = (
     "drive_folder",
 )
 # Judged inside n8n (the checker cannot see them): the event marks them "N8N".
-N8N_JOBS = ("member_sync_summary", "member_tags", "n8n_workflows", "simba_intake")
+N8N_JOBS = ("member_tags", "n8n_workflows", "simba_intake")
 EXPECTED_VALUES = ("on", "off", "not_installed")
 PAUSE_REASONS = ("sitting", "maintenance", "vm_work", "owner_request")
 PAUSE_MAX_DAYS = 7
@@ -91,6 +92,15 @@ REASONS: dict[str, dict[str, str]] = {
     "arap_export": {
         "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "manifest_missing": FAIL,
         "manifest_too_old": FAIL, "last_run_old": WARN, "run_failed": WARN, "delivery_failed": WARN,
+        # #321 accounts notices H: the export's own tracker, weekly summary and AP due reminder steps.
+        "tracker_failed": WARN, "tracker_delivery_failed": WARN, "weekly_send_failed": WARN,
+        "weekly_secret_unavailable": WARN, "weekly_error": WARN, "ap_reminder_send_failed": WARN,
+        "ap_reminder_secret_unavailable": WARN, "ap_reminder_state_unreadable": WARN, "ap_reminder_error": WARN,
+        "ap_reminder_missed": WARN,
+    },
+    # #321 L3: the AR/AP alert route, judged exactly like the stock alert route.
+    "arap_alert_route": {
+        "pause_expired": FAIL, "alert_send_failed": WARN, "alert_secret_unavailable": WARN, "alert_error": WARN,
     },
     "energygrid_daily_bills": {
         "pause_expired": FAIL, "task_missing": FAIL, "task_disabled": FAIL, "last_run_too_old": FAIL,
@@ -147,9 +157,27 @@ TASK_INFO_RESULTS = (
 RETENTION_HELD, RETENTION_REFUSED = 20, 64
 MIRROR_WARN_EXITS = {4: "mirror_fetch_failed", 7: "mirror_locked"}
 MIRROR_FAIL_EXITS = (1, 2, 3, 5, 6)
-STOCK_ALERT_REASONS = {"send_failed": "alert_send_failed", "secret_unavailable": "alert_secret_unavailable",
-                       "error": "alert_error"}
+# alert_status values that mean an alert did not reach n8n. The stock and the AR/AP exporters write the
+# same values (`suppressed`, `no_alert`, `sent`, `disabled` and `skipped_config` are fine).
+ALERT_REASONS = {"send_failed": "alert_send_failed", "secret_unavailable": "alert_secret_unavailable",
+                 "error": "alert_error"}
 DELIVERY_FAILURES = ("verify_failed", "copy_failed")
+# The AR/AP export's own steps (#321 accounts notices H): a failure code in last_run_status.json -> the
+# arap_export reason. Every other value (disabled, updated, not_due, sent, skipped_*) or a missing key
+# (older exporter) is fine: a skipped step follows a failure that has its own reason.
+ARAP_STEP_REASONS = (
+    ("tracker_status", {"failed": "tracker_failed", "error": "tracker_failed",
+                        "delivery_failed": "tracker_delivery_failed"}),
+    ("summary_status", {"send_failed": "weekly_send_failed", "secret_unavailable": "weekly_secret_unavailable",
+                        "error": "weekly_error"}),
+    ("reminder_status", {"send_failed": "ap_reminder_send_failed",
+                         "secret_unavailable": "ap_reminder_secret_unavailable",
+                         "state_unreadable": "ap_reminder_state_unreadable", "error": "ap_reminder_error"}),
+)
+# reminder_status values of a reminder that is on and read its state: then the last reminder must have
+# gone out yesterday or today. The 07:30 check reads a run before the send hour (always not_due), so a
+# failed day shows only here.
+REMINDER_RAN = ("not_due", "sent", "send_failed", "error")
 STATUS_FILE = "last_run_status.json"
 MANIFEST_FILE = "latest_manifest.json"
 MAX_JSON_BYTES = 1024 * 1024
@@ -451,10 +479,15 @@ def judge_export(job: str, status: Mapping[str, Any] | None, manifest: Mapping[s
             reasons.append("run_failed")
     if status.get("delivery_status") in DELIVERY_FAILURES:
         reasons.append("delivery_failed")
+    if prefix == "arap":
+        reasons += arap_step_reasons(status, now)
     if prefix == "stock":
         if status.get("daily_close_status") == "failed":
             reasons.append("daily_close_failed")
-        if status.get("analysis_failure_class") not in (None, ""):
+        # The analysis set failed, or only its purchasing block did: a purchasing read or build failure
+        # still publishes the buying files, so it leaves analysis_failure_class null (#292).
+        if (status.get("analysis_failure_class") not in (None, "")
+                or status.get("analysis_purchasing_status") == "failed"):
             reasons.append("analysis_failed")
         if finished is not None and started is not None:
             seconds = (finished - started).total_seconds()
@@ -465,12 +498,25 @@ def judge_export(job: str, status: Mapping[str, Any] | None, manifest: Mapping[s
     return _judged(job, reasons, age=age)
 
 
-def judge_alert_route(status: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The stock alert route, from ``alert_status`` in the stock status file. A missing file is the
-    export's FAIL, not this job's."""
+def arap_step_reasons(status: Mapping[str, Any], now: datetime) -> list[str]:
+    """The AR/AP export's tracker, weekly summary and AP due reminder failures (#321 accounts notices H)."""
 
-    reason = STOCK_ALERT_REASONS.get((status or {}).get("alert_status"))
-    return _judged("stock_alert_route", [reason] if reason else [])
+    reasons = [codes[status[key]] for key, codes in ARAP_STEP_REASONS
+               if isinstance(status.get(key), str) and status[key] in codes]
+    if status.get("reminder_status") in REMINDER_RAN:
+        yesterday = (now.astimezone(SGT).date() - timedelta(days=1)).isoformat()
+        last = status.get("reminder_last_sent_day")
+        if not (isinstance(last, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", last) and last >= yesterday):
+            reasons.append("ap_reminder_missed")
+    return reasons
+
+
+def judge_alert_route(job: str, status: Mapping[str, Any] | None) -> dict[str, Any]:
+    """An export's alert route (``stock_alert_route`` or ``arap_alert_route``), from ``alert_status`` in
+    that export's status file. A missing file is the export's FAIL, not this job's."""
+
+    reason = ALERT_REASONS.get((status or {}).get("alert_status"))
+    return _judged(job, [reason] if reason else [])
 
 
 def _find_task(tasks: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
@@ -556,8 +602,9 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
     judged = {
         "ac2_stock_export": judge_export("ac2_stock_export", obs["stock_status"], obs["stock_manifest"], now,
                                          limits, "stock"),
-        "stock_alert_route": judge_alert_route(obs["stock_status"]),
+        "stock_alert_route": judge_alert_route("stock_alert_route", obs["stock_status"]),
         "arap_export": judge_export("arap_export", obs["arap_status"], obs["arap_manifest"], now, limits, "arap"),
+        "arap_alert_route": judge_alert_route("arap_alert_route", obs["arap_status"]),
         "energygrid_daily_bills": judge_task("energygrid_daily_bills", names["energygrid_daily_bills"], tasks, now,
                                              limits["energygrid_bills_warn_age"], limits["energygrid_bills_fail_age"]),
         "energygrid_retention": judge_task("energygrid_retention", names["energygrid_retention"], tasks, now,

@@ -470,6 +470,37 @@ class DecisionTests(SummaryTestCase):
         self.assertEqual(stops, [c for c in summary.STOP_CODES if c not in ("task_state_unavailable", "check_config_failed", "digest_failed")])
         self.assertEqual(auto_off, list(summary.AUTO_OFF_CODES))
 
+    def test_317_an_unreadable_part_never_stops_with_the_codes_it_replaces(self):
+        # PR #317 G2 LATER 6 (carried): the n8n node's fit() cannot shorten the STOP line, and a line with 13 to 15
+        # stop codes is over 300 characters. decide() never gives one: each "could not read" stop replaces the
+        # codes that need that part, so at most 12 codes. tests/test_member_sync_daily_summary_workflow.py checks
+        # that the 12-code line fits.
+        replaces = {
+            "task_state_unavailable": {"task_last_result", "task_disabled"},
+            "check_config_failed": {"config_unexpected", "writes_over_cap"},
+            "digest_failed": {"no_runs", "unfinished_runs", "shopify_write", "uncertain_writes", "possible_duplicate_member",
+                              "member_type_unknown", "login_refused", "writes_over_cap", "alert_unexpected"},
+        }
+        worst_task = summary.task_section(task_fixture(last_result=1, state="Disabled"))
+        worst_config = summary.config_section(config_fixture(ac2_create_member_type="X"), True)
+        worst_digest = summary.digest_section(digest_fixture(runs={"completed": 0, "unfinished": 5}, counts={"shopify_customer_created": 1},
+                                                             opened={"uncertain_writes": 2}, creates={"writes_per_hour_max": 99},
+                                                             alerts={"possible_duplicate_member": 1, "member_type_unknown": 1,
+                                                                     "autocount_x": 1, "zzz_new": 1}), None)
+        for task_ok in (True, False):
+            for config_ok in (True, False):
+                for digest_ok in (True, False):
+                    with self.subTest(task=task_ok, config=config_ok, digest=digest_ok):
+                        stops, _ = summary.decide(worst_task if task_ok else summary.task_section(None),
+                                                  worst_config if config_ok else summary.config_section(None, None),
+                                                  worst_digest if digest_ok else summary.digest_section(None, None), "GUEST")
+                        for code, ok in (("task_state_unavailable", task_ok), ("check_config_failed", config_ok),
+                                         ("digest_failed", digest_ok)):
+                            self.assertEqual(code in stops, not ok, code)
+                            if not ok:
+                                self.assertFalse(replaces[code] & set(stops), code)
+                        self.assertLessEqual(len(stops), 12)
+
 
 # ------------------------------------------------------------------------------------------------
 # Event privacy, history, SQL
@@ -750,13 +781,92 @@ class SendTests(SummaryTestCase):
         self.run_daily()
         (call,) = self.poster.calls
         self.assertEqual(call["url"], "https://n8n.example.com/webhook/example-summary-path")
-        self.assertEqual(call["headers"], {"Content-Type": "application/json", "X-XB-Summary-Token": "FAKE-SECRET-0001"})
+        self.assertEqual(call["headers"], {"Content-Type": "application/json", "User-Agent": "xb-member-sync-daily-summary/1",
+                                           "X-XB-Summary-Token": "FAKE-SECRET-0001"})
         self.assertEqual(call["body"], self.record["event"])
         self.assertNotIn("FAKE-SECRET", json.dumps(self.record))
+
+    def test_the_post_sends_its_own_user_agent(self):
+        # The webhook is behind Cloudflare, which answers 403 to the default Python-urllib
+        # User-Agent (20 Nov first live send). The stock and AR/AP senders send their own too.
+        self.assertEqual(summary.USER_AGENT, "xb-member-sync-daily-summary/1")
+        self.run_daily()
+        (call,) = self.poster.calls
+        agents = [value for name, value in call["headers"].items() if name.lower() == "user-agent"]
+        self.assertEqual(agents, ["xb-member-sync-daily-summary/1"])
+
+    def test_user_agent_reaches_the_wire_through_post_event(self):
+        # A loopback-only listener (no network): urllib must send this User-Agent, not its own.
+        import http.server
+        import threading
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - http.server hook
+                seen.append(self.headers.get_all("User-Agent"))
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            status = summary.post_event(f"http://127.0.0.1:{server.server_address[1]}/webhook/example",
+                                        {"Content-Type": "application/json", "User-Agent": summary.USER_AGENT,
+                                         "X-XB-Summary-Token": "FAKE-SECRET-0001"}, b"{}", 5)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual((status, seen), (200, [["xb-member-sync-daily-summary/1"]]))
+
+    def test_the_headers_are_cleared_after_every_send(self):
+        for status, error, outcome in (
+            (200, None, ("sent", 200, None)),
+            (202, None, ("logged_clean", 202, None)),
+            (403, None, ("send_failed", 403, "http_status")),
+            (None, OSError("down"), ("send_failed", None, "no_answer")),
+        ):
+            held, seen = [], []
+
+            def poster(url, headers, body, timeout, status=status, error=error, held=held, seen=seen):
+                # Record only: an assert in here would be swallowed by send_event's catch-all
+                # (as no_answer), so every check runs after the send.
+                held.append(headers)
+                seen.append(dict(headers))
+                if error is not None:
+                    raise error
+                return status
+            with self.subTest(status=status, error=error):
+                self.run_daily(poster=poster)
+                (headers,), (sent,) = held, seen
+                # The poster got the secret and the summary's own User-Agent ...
+                self.assertEqual(sent["X-XB-Summary-Token"], "FAKE-SECRET-0001")
+                self.assertEqual(sent["User-Agent"], summary.USER_AGENT)
+                # ... and the same dict is empty after the send: secret and User-Agent gone.
+                self.assertEqual(headers, {})
+                self.assertEqual((self.record["email_status"], self.record["http_status"], self.record["send_error"]),
+                                 outcome)
+                self.assertEqual(self.result["email_status"], outcome[0])
+
+    def test_the_secret_header_name_can_never_be_a_reserved_header(self):
+        # HEADER_RE takes X- names only, so the secret header can never replace Content-Type,
+        # User-Agent or Host (the stock sender's ALERT_RESERVED_HEADERS, by construction).
+        for bad in ("User-Agent", "user-agent", "Content-Type", "Content-Length", "Host", "Connection", "Transfer-Encoding"):
+            with self.subTest(bad=bad), self.assertRaises(summary.SummaryError) as caught:
+                self.settings(send={"auth_header_name": bad})
+            self.assertEqual(caught.exception.code, "settings_send_header_invalid")
 
     def test_send_failure_is_recorded_and_never_fails_the_task(self):
         for poster, status, http_status, error in (
             (Poster(status=502), "send_failed", 502, "http_status"),
+            # #288 slice 3: only 200 (emailed) and 202 (CLEAN, logged) are answers n8n gives on success.
+            (Poster(status=201), "send_failed", 201, "http_status"),
+            (Poster(status=204), "send_failed", 204, "http_status"),
             (Poster(status=500), "send_failed", 500, "http_status"),
             (Poster(status=400), "send_failed", 400, "http_status"),
             (Poster(error=OSError("unreachable")), "send_failed", None, "no_answer"),
@@ -1461,6 +1571,43 @@ class Bf2cUnfinishedBackfillTests(SummaryTestCase):
 # cases and fixtures; scripted, BF2b G1) and is equal for this source with the keys absent and
 # with them written at their defaults.
 SUMMARY_GOLDEN_SHA256 = "72b3b53bdc8084f7d12964dda26ed8ed1c832dab66c1e0d80b07b5c0e49b2bb0"
+
+
+class ImportConsentStopTests(SummaryTestCase):
+    """#268 PR-A (import design 2.2 C1, N3): a backfill create whose consent read-back was not
+    NOT_SUBSCRIBED stops the summary as shopify_write (the closed STOP list and the n8n event are
+    unchanged), inside a window or not, with or without the BF2b settings; shown by name."""
+
+    run_with = Bf2bDecisionTests.run_with
+
+    def test_a_consent_stop_stops_everywhere(self):
+        part = backfill_part(consent_unexpected=1)
+        for name, kwargs in (("window", dict(expected=True, window=dict(WINDOW))), ("window_not_expected", dict(expected=False, window=dict(WINDOW))),
+                             ("expected_no_window", dict(expected=True, window=None))):
+            with self.subTest(name=name):
+                event = self.run_with(creates_digest(created=41, backfill=part, hour_max=41), **kwargs)
+                self.assertIn("shopify_write", event["stop_reasons"])
+                self.assertEqual(event["digest"]["alerts"][summary.BACKFILL_CONSENT_SHOWN], 1)
+                summary.check_event(event)
+        plain = self.run_daily(runner=FakeRunner(digest=creates_digest(backfill=backfill_part(creates=0, writes=0, writes_per_call_max=0,
+                                                                                                  writes_per_hour_max=0, consent_unexpected=2))))
+        self.assertEqual(plain["stop_reasons"], ["shopify_write"])
+        self.assertEqual(plain["digest"]["alerts"][summary.BACKFILL_CONSENT_SHOWN], 2)
+
+    def test_without_a_consent_stop_nothing_changes(self):
+        for part in (backfill_part(), backfill_part(consent_unexpected=0)):
+            with self.subTest(part=part):
+                event = self.run_with(creates_digest(created=41, backfill=part, hour_max=41), expected=True, window=dict(WINDOW))
+                self.assertEqual(event["stop_reasons"], [])
+                self.assertNotIn(summary.BACKFILL_CONSENT_SHOWN, event["digest"]["alerts"])
+        self.assertNotIn("bf2_created_consent_unexpected", summary.STOP_CODES)  # the closed list is unchanged
+
+    def test_the_reader_is_bounded_and_fails_to_zero(self):
+        for raw, expected in ((None, 0), ({}, 0), ({"backfill_members": None}, 0), ({"backfill_members": {}}, 0),
+                              ({"backfill_members": {"consent_unexpected": "1"}}, 0), ({"backfill_members": {"consent_unexpected": True}}, 0),
+                              ({"backfill_members": {"consent_unexpected": -1}}, 0), ({"backfill_members": {"consent_unexpected": 3}}, 3), ("x", 0)):
+            with self.subTest(raw=raw):
+                self.assertEqual(summary.backfill_consent_unexpected(raw), expected)
 
 
 def summary_golden_cases():
@@ -2449,7 +2596,11 @@ class FormsSummaryTests(SummaryTestCase):
     def test_the_n8n_event_shape_is_unchanged(self):
         event = self.daily_with(forms_block(sign_up=hours_ago(1), **FORMS_COUNTS))
         self.assertEqual(tuple(event), summary.EVENT_KEYS)
-        self.assertNotIn("forms_", WORKFLOW.read_text(encoding="utf-8"))  # FH1 does not touch the n8n workflow
+        # FH1 does not touch the n8n workflow's event handling. #288 slice 3 errors only (owner 22 Nov 2026): its gate
+        # names exactly one forms code, the forms watch's WARN, so a CLEAN morning with that WARN is still emailed.
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("'%s'" % summary.FORMS_FLOW_SILENT, text)
+        self.assertNotIn("forms_", text.replace(summary.FORMS_FLOW_SILENT, ""))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,38 @@
+{
+  "schema": "courier-statement-config/v1",
+  "portal": {
+    "base_url": "https://REPLACE_WITH_PORTAL_HOST",
+    "login_path": "/REPLACE_WITH_LOGIN_PATH",
+    "statements_path": "/settings/statements",
+    "landing_paths": []
+  },
+  "guard": {
+    "read_hosts": [],
+    "writes": [
+      {"purpose": "login", "method": "POST", "host": "REPLACE_WITH_LOGIN_API_HOST", "path": "/REPLACE_WITH_LOGIN_API_PATH",
+       "operations": ["REPLACE_WITH_LOGIN_OPERATION_KEY"]}
+    ],
+    "quiet_writes": [],
+    "download_hosts": [],
+    "download_paths": ["/REPLACE_WITH_DOWNLOAD_PATH/{id}"]
+  },
+  "selectors": {
+    "password_mode": "REPLACE_WITH_PASSWORD_LOGIN_OPTION",
+    "username": "REPLACE_WITH_USERNAME_FIELD",
+    "password": "REPLACE_WITH_PASSWORD_FIELD",
+    "submit": "REPLACE_WITH_SUBMIT_BUTTON",
+    "logged_in": "REPLACE_WITH_LOGGED_IN_MARKER",
+    "login_error": "REPLACE_WITH_LOGIN_ERROR",
+    "otp_marker": "REPLACE_WITH_CODE_FIELD",
+    "statement_row": "REPLACE_WITH_STATEMENT_ROW",
+    "row_month": "REPLACE_WITH_ROW_MONTH_CELL",
+    "summary_download": "REPLACE_WITH_SUMMARY_PDF_BUTTON",
+    "breakdown_download": "REPLACE_WITH_BREAKDOWN_XLS_BUTTON"
+  },
+  "files": {"label": "REPLACE_WITH_FILE_LABEL"},
+  "paths": {
+    "state_dir": "C:\\REPLACE_WITH_PRIVATE_STATE_FOLDER",
+    "staging_dir": "C:\\REPLACE_WITH_STAGING_FOLDER"
+  },
+  "timeouts": {"step_ms": 30000, "download_ms": 60000}
+}

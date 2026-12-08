@@ -1,0 +1,1958 @@
+"""Weekly sales-by-channel reports from the nightly AC2 sales files (#246 slice SW1).
+
+Runs on the server PC as the scheduled task \\XB\\XB-SalesWeekly (Monday 09:00, again hourly to
+12:00). It only READS the files the nightly AC2 sales extract (S2) delivers through Google Drive
+for desktop:
+
+  finance folder:  last_run_status.json, latest_manifest.json, sales_margin_feed.json
+                   (only as_of_local, data_from, stores and each month's platform status are used;
+                   no cost or margin field is ever read into an output)
+  sales folder:    sales_lines_<YYYY-MM>.csv, every month listed in the manifest
+
+It checks that the data is fresh and complete (freshness, run status, file hashes against the
+manifest, and every channel's weekly and monthly totals against the S2 feed, to the cent). If any
+check fails, no report is built for anyone: the week is "held" and, on the last attempt (from
+12:00 on the Monday after the week), ONE held event is posted so n8n raises one operations alert.
+
+When every check passes it builds five tier 2 `report` notices (Shopify, MG POS, JBM POS,
+Marketplace, then the All-channels summary) and posts each, one POST per notice, as an
+`xb.sales_weekly.v1` event to the loopback n8n webhook (Header Auth secret from Windows Credential
+Manager). Python never sends email; n8n hands each notice to the shared accounts notice sender.
+A notice whose POST fails is retried on the next run; notices already accepted are not resent.
+
+Commands:
+  check-settings --config FILE             validate the settings file only
+  check --config FILE [--write-event FILE]  read and check, print the verdict; posts and records nothing
+  run --config FILE                        the scheduled run
+  recon --sales-folder DIR --week-end YYYY-MM-DD --shopify-orders FILE [--apps-script FILE]
+        --adjustment-code CODE --out FILE   offline Shopify reconciliation (private report)
+
+Exit codes: 0 done (sent, already sent, or held); 1 a POST failed or a report did not pass the
+renderer check (retried next run); 2 settings invalid; 3 internal error (no detail printed).
+
+Standard library only. Docs: docs/sales_weekly.md
+"""
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import tempfile
+import unicodedata
+import urllib.error
+import urllib.request
+import uuid
+from collections import defaultdict, namedtuple
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from pathlib import Path
+from time import sleep as _sleep
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SGT = timezone(timedelta(hours=8))
+
+SETTINGS_SCHEMA = "xb.sales_weekly.settings.v1"
+EVENT_SCHEMA = "xb.sales_weekly.v1"
+STATE_SCHEMA = "xb.sales_weekly.state.v1"
+RECORD_SCHEMA = "xb.sales_weekly.record.v1"
+RECON_ORDERS_SCHEMA = "xb.shopify_orders_week.v1"
+RECON_SCRIPT_SCHEMA = "xb.shopify_apps_script_week.v1"
+
+STATUS_FILE = "last_run_status.json"
+MANIFEST_FILE = "latest_manifest.json"
+FEED_FILE = "sales_margin_feed.json"
+STATE_FILE = "sales_weekly_state.json"
+SALES_CSV_RE = re.compile(r"^sales_lines_(\d{4}-\d{2})\.csv$")
+SALES_LINE_FIELDS = (
+    "doc_date", "doc_type", "doc_no", "order_id", "mp_order_id", "channel", "platform", "location", "outlet",
+    "item_code", "item_description", "kind", "qty", "subtotal", "allocated_discount", "net_subtotal",
+)
+MAX_FILE_BYTES = 64 * 1024 * 1024
+R_MAX_CELL = 120  # the renderer's MAX_CELL (see R below)
+
+# Channels as S2 writes them in sales_lines_<YYYY-MM>.csv. The first four are feed store views.
+FEED_VIEWS = ("mg_pos", "jbm_pos", "shopify", "marketplace")
+CHANNELS = FEED_VIEWS + ("other",)
+PLATFORMS = ("Shopee", "Lazada")
+LINE_KINDS = ("product", "discount", "fee")
+
+# Sender kinds, in sending order: the summary last so it sits on top in the inbox.
+KIND_SHOPIFY = "SALES_WEEKLY_SHOPIFY"
+KIND_MG = "SALES_WEEKLY_MG"
+KIND_JBM = "SALES_WEEKLY_JBM"
+KIND_MARKETPLACE = "SALES_WEEKLY_MARKETPLACE"
+KIND_ALL = "SALES_WEEKLY_ALL"
+KINDS = (KIND_SHOPIFY, KIND_MG, KIND_JBM, KIND_MARKETPLACE, KIND_ALL)
+
+# Hold codes (closed list; the n8n send workflow checks them).
+HOLD_FILES_MISSING = "files_missing"
+HOLD_UNREADABLE = "unreadable"
+HOLD_RUN_FAILED = "run_failed"
+HOLD_STALE = "stale_data"
+HOLD_TIE_OUT = "tie_out"
+HOLD_REPORT_INVALID = "report_invalid"
+HOLD_CODES = (HOLD_FILES_MISSING, HOLD_UNREADABLE, HOLD_RUN_FAILED, HOLD_STALE, HOLD_TIE_OUT, HOLD_REPORT_INVALID)
+# held_channel values: a channel, "files" (manifest, hashes, status), "state" or "report".
+HELD_CHANNELS = CHANNELS + ("files", "state", "report")
+
+EXIT_OK = 0
+EXIT_POST_FAILED = 1
+EXIT_SETTINGS = 2
+EXIT_INTERNAL = 3
+
+ZERO = Decimal("0")
+CENT = Decimal("0.01")
+GST = Decimal("1.09")
+RESTATED_MIN = Decimal("1.00")
+FLAT_PCT = Decimal("1.0")
+TOP_ROWS = 8
+REFUND_ROWS = 24
+MONTH_ROWS = 24
+ITEM_CHARS = 60
+STATE_WEEKS_KEPT = 12
+
+# --------------------------------------------------------------------------------------------- #
+# Settings (default-deny: exact keys, every value checked)
+# --------------------------------------------------------------------------------------------- #
+
+SETTINGS_KEYS = {"schema", "finance_folder", "sales_folder", "record_dir", "max_data_age_hours",
+                 "final_attempt_hour", "shopify_adjustment_item_codes", "send"}
+SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
+# Loopback only: the request carries the webhook secret, so it must never leave this PC.
+WEBHOOK_RE = re.compile(r"^http://(127\.0\.0\.1|localhost):[0-9]{2,5}/webhook/[A-Za-z0-9_-]{8,128}$")
+HEADER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,63}$")
+RESERVED_HEADERS = ("content-type", "content-length", "host", "user-agent", "connection", "transfer-encoding")
+CREDENTIAL_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,127}$")
+ITEM_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,39}$")
+PLACEHOLDER = "REPLACE"
+USER_AGENT = "xb-sales-weekly/1"
+
+
+class SettingsError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _require(condition, code):
+    if not condition:
+        raise SettingsError(code)
+
+
+def _int_in(value, low, high):
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
+def _folder(value, code):
+    _require(isinstance(value, str) and bool(value) and PLACEHOLDER not in value, code)
+    _require(os.path.isabs(value) and not value.startswith("\\\\") and ".." not in Path(value).parts, code)
+    return value
+
+
+def parse_settings(raw):
+    """Check every value; raise SettingsError with a closed code on the first problem."""
+    _require(isinstance(raw, dict), "settings_not_object")
+    _require(set(raw) - {"_comment"} == SETTINGS_KEYS, "settings_keys")
+    _require(raw["schema"] == SETTINGS_SCHEMA, "settings_schema")
+    s = {key: _folder(raw[key], "settings_%s_invalid" % key) for key in ("finance_folder", "sales_folder", "record_dir")}
+    # The record holds the full reports (business figures): never inside the (public) repository clone.
+    _require(not _inside_repo(s["record_dir"]), "settings_record_dir_inside_repo")
+    _require(_int_in(raw["max_data_age_hours"], 6, 72), "settings_max_data_age_hours_invalid")
+    _require(_int_in(raw["final_attempt_hour"], 9, 23), "settings_final_attempt_hour_invalid")
+    s["max_data_age_hours"] = raw["max_data_age_hours"]
+    s["final_attempt_hour"] = raw["final_attempt_hour"]
+    codes = raw["shopify_adjustment_item_codes"]
+    _require(isinstance(codes, list) and 1 <= len(codes) <= 10
+             and all(isinstance(c, str) and ITEM_CODE_RE.fullmatch(c) and PLACEHOLDER not in c for c in codes),
+             "settings_shopify_adjustment_item_codes_invalid")
+    s["shopify_adjustment_item_codes"] = tuple(codes)
+    send = raw["send"]
+    _require(isinstance(send, dict) and set(send) == SEND_KEYS, "settings_send_keys")
+    _require(isinstance(send["enabled"], bool), "settings_send_enabled")
+    _require(isinstance(send["webhook_url"], str) and WEBHOOK_RE.fullmatch(send["webhook_url"]) is not None
+             and PLACEHOLDER not in send["webhook_url"], "settings_send_url_invalid")
+    header = send["auth_header_name"]
+    _require(isinstance(header, str) and HEADER_RE.fullmatch(header) is not None
+             and header.lower() not in RESERVED_HEADERS, "settings_send_header_invalid")
+    target = send["secret_credential_target"]
+    _require(isinstance(target, str) and CREDENTIAL_TARGET_RE.fullmatch(target) is not None
+             and PLACEHOLDER not in target, "settings_send_target_invalid")
+    _require(_int_in(send["timeout_seconds"], 5, 30), "settings_send_timeout_invalid")
+    s["send"] = dict(send)
+    return s
+
+
+def load_settings(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        raise SettingsError("settings_unreadable") from None
+    return parse_settings(raw)
+
+
+# --------------------------------------------------------------------------------------------- #
+# Small pure helpers: dates, money, text
+# --------------------------------------------------------------------------------------------- #
+
+def last_sunday(day):
+    """The Sunday that ends the last complete Monday-Sunday week before `day`."""
+    return day - timedelta(days=day.weekday() + 1)
+
+
+def week_start(end):
+    return end - timedelta(days=6)
+
+
+def to_decimal(text):
+    try:
+        value = Decimal(text)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return value if value.is_finite() else None
+
+
+def cents(value):
+    return value.quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def feed_money(value):
+    """A feed money number (float, 2 decimals) as Decimal cents; None when not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return cents(Decimal(repr(value)))
+
+
+def money(value):
+    """Table money: 2 decimals with thousands separators."""
+    return "{:,.2f}".format(cents(value))
+
+
+def money_whole(value):
+    return "SGD {:,.0f}".format(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def qty_text(value):
+    value = Decimal(value)
+    if value == value.to_integral_value():
+        return "{:,.0f}".format(value)
+    return "{:,.2f}".format(value)
+
+
+def pct(this, prior):
+    """Change in percent (1 decimal) or None when there is no meaningful base. Two negative
+    figures (returns, discounts, fees) compare by size: -11 against -30 is -63.3%."""
+    if prior is not None and prior < 0 and this <= 0:
+        this, prior = -this, -prior
+    if prior is None or prior <= 0:
+        return None
+    return ((this - prior) * 100 / prior).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+
+
+def change_cell(this, prior):
+    p = pct(this, prior)
+    if p is None:
+        return "new" if (prior == 0 and this > 0) else "-"
+    return "{}{}%".format("+" if p >= 0 else "", p)
+
+
+def change_delta(this, prior):
+    """A KPI delta pill: must start with +, - or = (renderer DELTA_RE)."""
+    p = pct(this, prior)
+    if p is None:
+        return "+ new" if (prior == 0 and this > 0) else "= no change"
+    if abs(p) < FLAT_PCT:
+        return "= flat"
+    return "{}{}%".format("+" if p > 0 else "", p)
+
+
+def change_tone(this, prior):
+    p = pct(this, prior)
+    if p is None:
+        return "pos" if (prior == 0 and this > 0) else "none"
+    if abs(p) < FLAT_PCT:
+        return "none"
+    return "pos" if p > 0 else "neg"
+
+
+def ascii_text(value, limit):
+    """Printable ASCII only (accents folded, symbols dropped), spaces collapsed, cut to `limit`."""
+    text = unicodedata.normalize("NFKD", str(value))
+    text = "".join(ch if 32 <= ord(ch) < 127 else (" " if ch.isspace() else "") for ch in text)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[:limit - 3].rstrip() + "..."
+    return text
+
+
+def day_label(d):
+    return "{} {} {}".format(d.strftime("%a"), d.day, d.strftime("%b %Y"))
+
+
+def short_day(d):
+    return "{} {}".format(d.day, d.strftime("%b"))
+
+
+def ordinal(n):
+    suffix = "th" if 11 <= n % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return "{}{}".format(n, suffix)
+
+
+def month_bounds(month):
+    first = date(int(month[:4]), int(month[5:7]), 1)
+    nxt = date(first.year + (first.month == 12), first.month % 12 + 1, 1)
+    return first, nxt - timedelta(days=1)
+
+
+def months_between(first, last):
+    out, y, m = [], first.year, first.month
+    while (y, m) <= (last.year, last.month):
+        out.append("%04d-%02d" % (y, m))
+        y, m = (y + (m == 12), m % 12 + 1)
+    return out
+
+
+# --------------------------------------------------------------------------------------------- #
+# Figures from the sales lines (pure)
+# --------------------------------------------------------------------------------------------- #
+
+Line = namedtuple("Line", "doc_date doc_type doc_no mp_order_id channel platform item_code kind qty subtotal")
+
+
+def figures(lines, start, end, adjustment_codes=()):
+    """Every figure the reports use for one set of lines and one date range (ex-GST SGD).
+
+    Same definitions as the S2 feed's store figures (scripts/sales_margin_outputs.py
+    store_week_figures): fee lines are never sales; documents are the documents whose non-fee
+    total is above 0; average = the total of those documents / their number.
+    """
+    sel = [l for l in lines if start <= l.doc_date <= end]
+    nonfee = [l for l in sel if l.kind != "fee"]
+    by_doc = defaultdict(lambda: ZERO)
+    for l in nonfee:
+        by_doc[(l.doc_type, l.doc_no)] += l.subtotal
+    positive = [v for v in by_doc.values() if v > 0]
+
+    def total(pred):
+        return sum((l.subtotal for l in nonfee if pred(l)), ZERO)
+
+    not_cn = [l for l in nonfee if l.doc_type != "CN"]
+    f = {
+        "net": sum((l.subtotal for l in nonfee), ZERO),
+        "documents": len(positive),
+        "returns_documents": sum(1 for v in by_doc.values() if v < 0),
+        "average": (sum(positive, ZERO) / len(positive)) if positive else None,
+        "units": sum((l.qty for l in nonfee if l.kind == "product"), ZERO),
+        "fees": sum((l.subtotal for l in sel if l.kind == "fee"), ZERO),
+        "qty_pos": total(lambda l: l.qty > 0),
+        "qty_neg": total(lambda l: l.qty < 0),
+        "qty_zero": total(lambda l: l.qty == 0),
+        "neg_lines": sum(1 for l in nonfee if l.qty < 0),
+        "sale_days": len({l.doc_date for l in nonfee}),
+        "cn": total(lambda l: l.doc_type == "CN"),
+        "cn_documents": len({l.doc_no for l in nonfee if l.doc_type == "CN"}),
+        "goods": sum((l.subtotal for l in not_cn if l.kind == "product"), ZERO),
+        "gross": sum((l.subtotal for l in not_cn if l.kind == "product" and l.qty > 0), ZERO),
+        "other_invoice": sum((l.subtotal for l in not_cn if l.kind == "product" and l.qty <= 0), ZERO),
+        "adjustments": sum((l.subtotal for l in not_cn if l.kind == "discount" and l.item_code in adjustment_codes), ZERO),
+        "discounts": sum((l.subtotal for l in not_cn if l.kind == "discount" and l.item_code not in adjustment_codes), ZERO),
+    }
+    return f
+
+
+# --------------------------------------------------------------------------------------------- #
+# Reading the S2 files (read-only) and the all-or-nothing checks
+# --------------------------------------------------------------------------------------------- #
+
+class Hold(Exception):
+    def __init__(self, code, channel=None):
+        super().__init__(code)
+        self.code = code
+        self.channel = channel
+
+
+Snapshot = namedtuple("Snapshot", "as_of week_end data_from lines feed_weeks month_status")
+
+
+def _read_bytes(path):
+    try:
+        if not path.is_file():
+            raise Hold(HOLD_FILES_MISSING, "files")
+        if path.stat().st_size > MAX_FILE_BYTES:
+            raise Hold(HOLD_UNREADABLE, "files")
+        return path.read_bytes()
+    except OSError:
+        raise Hold(HOLD_FILES_MISSING, "files") from None
+
+
+def _json(data):
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Hold(HOLD_UNREADABLE, "files") from None
+    if not isinstance(value, dict):
+        raise Hold(HOLD_UNREADABLE, "files")
+    return value
+
+
+def _as_of(value):
+    if not isinstance(value, str):
+        raise Hold(HOLD_UNREADABLE, "files")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise Hold(HOLD_UNREADABLE, "files") from None
+    if parsed.tzinfo is not None:
+        raise Hold(HOLD_UNREADABLE, "files")
+    return parsed
+
+
+def _parse_lines(data, month):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Hold(HOLD_UNREADABLE, "files") from None
+    reader = csv.reader(io.StringIO(text, newline=""))
+    header = next(reader, None)
+    if tuple(header or ()) != SALES_LINE_FIELDS:
+        raise Hold(HOLD_UNREADABLE, "files")
+    idx = {name: i for i, name in enumerate(SALES_LINE_FIELDS)}
+    lines = []
+    for row in reader:
+        if len(row) != len(SALES_LINE_FIELDS):
+            raise Hold(HOLD_UNREADABLE, "files")
+        try:
+            day = date.fromisoformat(row[idx["doc_date"]])
+        except ValueError:
+            raise Hold(HOLD_UNREADABLE, "files") from None
+        qty, subtotal = to_decimal(row[idx["qty"]]), to_decimal(row[idx["subtotal"]])
+        channel, kind = row[idx["channel"]], row[idx["kind"]]
+        if (qty is None or subtotal is None or channel not in CHANNELS or kind not in LINE_KINDS
+                or day.strftime("%Y-%m") != month or not row[idx["doc_no"]] or not row[idx["doc_type"]]):
+            raise Hold(HOLD_UNREADABLE, "files")
+        lines.append(Line(day, row[idx["doc_type"]], row[idx["doc_no"]], row[idx["mp_order_id"]], channel,
+                          row[idx["platform"]], row[idx["item_code"]], kind, qty, subtotal))
+    return lines
+
+
+def _view_ok(v):
+    return (isinstance(v, dict) and feed_money(v.get("sales")) is not None
+            and all(_int_in(v.get(k), 0, 10 ** 7) for k in ("documents", "returns_documents"))
+            and isinstance(v.get("top_items"), list) and isinstance(v.get("top_brands"), list))
+
+
+def _feed_rows(rows, key):
+    if not isinstance(rows, list):
+        raise Hold(HOLD_UNREADABLE, "files")
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get(key), str) or not isinstance(row.get("views"), dict)
+                or not all(_view_ok(row["views"].get(v)) for v in FEED_VIEWS)):
+            raise Hold(HOLD_UNREADABLE, "files")
+    return rows
+
+
+def _month_status(feed):
+    months = feed.get("months")
+    if not isinstance(months, list):
+        raise Hold(HOLD_UNREADABLE, "files")
+    out = {}
+    for entry in months:
+        if not isinstance(entry, dict) or not isinstance(entry.get("month"), str) or not isinstance(entry.get("status"), dict):
+            raise Hold(HOLD_UNREADABLE, "files")
+        states = {}
+        for platform, st in entry["status"].items():
+            if not isinstance(st, dict) or st.get("state") not in ("final", "provisional"):
+                raise Hold(HOLD_UNREADABLE, "files")
+            states[platform] = st["state"]
+        out[entry["month"]] = states
+    return out
+
+
+def _tie(lines_by_channel, start, end, view):
+    f = figures(lines_by_channel[view["name"]], start, end)
+    return (cents(f["net"]) == feed_money(view["sales"]) and f["documents"] == view["documents"]
+            and f["returns_documents"] == view["returns_documents"])
+
+
+def read_snapshot(settings, now):
+    """Read the S2 files and run every check. Returns a Snapshot or raises Hold(code, channel).
+
+    `now` is local (Singapore) time without a zone, like the files' as_of_local.
+    """
+    fin, sales = Path(settings["finance_folder"]), Path(settings["sales_folder"])
+    status = _json(_read_bytes(fin / STATUS_FILE))
+    manifest = _json(_read_bytes(fin / MANIFEST_FILE))
+    feed_bytes = _read_bytes(fin / FEED_FILE)
+    feed = _json(feed_bytes)
+
+    if status.get("status") != "success" or manifest.get("status") != "success":
+        raise Hold(HOLD_RUN_FAILED, "files")
+    stamps = [_as_of(x.get("as_of_local")) for x in (status, manifest, feed)]
+    if len(set(stamps)) != 1:
+        raise Hold(HOLD_STALE, "files")
+    as_of = stamps[0]
+    week_end = last_sunday(now.date())
+    if (as_of < datetime.combine(week_end + timedelta(days=1), time(0, 0))
+            or as_of > now + timedelta(minutes=10)
+            or now - as_of > timedelta(hours=settings["max_data_age_hours"])):
+        raise Hold(HOLD_STALE, "files")
+    stores = feed.get("stores")
+    if not isinstance(stores, dict):
+        raise Hold(HOLD_UNREADABLE, "files")
+    feed_weeks = _feed_rows(stores.get("weeks"), "week_end")
+    feed_months = _feed_rows(stores.get("months"), "month")
+    if not feed_weeks or feed_weeks[0]["week_end"] != week_end.isoformat():
+        raise Hold(HOLD_STALE, "files")
+    month_status = _month_status(feed)
+    try:
+        data_from = date.fromisoformat(feed.get("data_from"))
+    except (TypeError, ValueError):
+        raise Hold(HOLD_UNREADABLE, "files") from None
+
+    outputs = manifest.get("outputs")
+    months_meta = manifest.get("months")
+    if (not isinstance(outputs, dict) or not isinstance(outputs.get("finance"), dict)
+            or not isinstance(outputs.get("sales"), dict) or not isinstance(months_meta, dict)):
+        raise Hold(HOLD_UNREADABLE, "files")
+    if outputs["finance"].get(FEED_FILE) != hashlib.sha256(feed_bytes).hexdigest():
+        raise Hold(HOLD_TIE_OUT, "files")
+    names = {}
+    for name in outputs["sales"]:
+        m = SALES_CSV_RE.match(name) if isinstance(name, str) else None
+        if m:
+            names[m.group(1)] = name
+    for month in months_between(data_from, week_end):
+        if month not in names:
+            raise Hold(HOLD_FILES_MISSING, "files")
+
+    lines_by_channel = {c: [] for c in CHANNELS}
+    for month in sorted(names):
+        data = _read_bytes(sales / names[month])
+        if hashlib.sha256(data).hexdigest() != outputs["sales"][names[month]]:
+            raise Hold(HOLD_TIE_OUT, "files")
+        lines = _parse_lines(data, month)
+        meta = months_meta.get(month)
+        if not isinstance(meta, dict):
+            raise Hold(HOLD_TIE_OUT, "files")
+        total = meta.get("total")
+        if total is not None:
+            # A month read on this run: row count and SubTotal (fees included) as the manifest says.
+            if (not isinstance(total, dict) or total.get("rows") != len(lines)
+                    or to_decimal(str(total.get("subtotal"))) != sum((l.subtotal for l in lines), ZERO)):
+                raise Hold(HOLD_TIE_OUT, "files")
+        elif meta.get("source") != "kept":
+            raise Hold(HOLD_TIE_OUT, "files")
+        for l in lines:
+            lines_by_channel[l.channel].append(l)
+
+    # Every marketplace line names its platform, so Shopee + Lazada = the feed's marketplace.
+    if any(l.platform not in PLATFORMS for l in lines_by_channel["marketplace"]):
+        raise Hold(HOLD_TIE_OUT, "marketplace")
+    for name in FEED_VIEWS:
+        for row in feed_weeks:
+            try:
+                end = date.fromisoformat(row["week_end"])
+            except ValueError:
+                raise Hold(HOLD_UNREADABLE, "files") from None
+            if not _tie(lines_by_channel, week_start(end), end, dict(row["views"][name], name=name)):
+                raise Hold(HOLD_TIE_OUT, name)
+        for row in feed_months:
+            if not re.fullmatch(r"\d{4}-\d{2}", row["month"]):
+                raise Hold(HOLD_UNREADABLE, "files")
+            first, last = month_bounds(row["month"])
+            if not _tie(lines_by_channel, first, last, dict(row["views"][name], name=name)):
+                raise Hold(HOLD_TIE_OUT, name)
+    return Snapshot(as_of, week_end, data_from, lines_by_channel, feed_weeks, month_status)
+
+
+# --------------------------------------------------------------------------------------------- #
+# Report building (pure): five tier 2 `report` notices
+# --------------------------------------------------------------------------------------------- #
+
+def _col(label, align="right"):
+    return {"label": label, "align": align}
+
+
+def _table(heading, columns, rows, intro=None):
+    section = {"heading": heading, "kind": "table", "columns": columns, "rows": rows}
+    if intro:
+        section["intro"] = intro
+    return section
+
+
+def _bullets(heading, texts):
+    # A bullet is one table cell: at most 120 characters (the templates stay well under it).
+    return {"heading": heading, "kind": "bullets", "columns": [],
+            "rows": [{"cells": [ascii_text(t, R_MAX_CELL)]} for t in texts[:5]]}
+
+
+def _figure_row(label, this, prior, style=None, money_value=True):
+    fmt = money if money_value else qty_text
+    row = {"cells": [label, fmt(this), fmt(prior), change_cell(this, prior)]}
+    if style:
+        row["style"] = style
+    return row
+
+
+def _bar(value, top):
+    if top <= 0 or value <= 0:
+        return 0
+    return max(0, min(100, int((value * 100 / top).quantize(Decimal("1"), rounding=ROUND_HALF_UP))))
+
+
+class ReportContext:
+    """Read-only view of one checked snapshot: figure lookups for the builders."""
+
+    def __init__(self, snap, adjustment_codes, shown):
+        self.snap = snap
+        self.adj = adjustment_codes
+        self.shown = shown  # {kind: net shown last week (Decimal) or None}
+        self.end = snap.week_end
+        self.start = week_start(snap.week_end)
+        self.prior_end = snap.week_end - timedelta(days=7)
+
+    def lines(self, channel, platform=None):
+        lines = self.snap.lines[channel]
+        return [l for l in lines if l.platform == platform] if platform else lines
+
+    def week(self, channel, end=None, platform=None):
+        end = end or self.end
+        return figures(self.lines(channel, platform), week_start(end), end, self.adj)
+
+    def prior(self, channel, platform=None):
+        return self.week(channel, self.prior_end, platform)
+
+    def trend_ends(self):
+        ends = []
+        end = self.end
+        while len(ends) < 8 and week_start(end) >= self.snap.data_from:
+            ends.append(end)
+            end -= timedelta(days=7)
+        return ends  # newest first
+
+    def months(self):
+        months = months_between(self.snap.data_from, self.end)[-MONTH_ROWS:]
+        out = []
+        for m in months:
+            first, last = month_bounds(m)
+            out.append((m, max(first, self.snap.data_from), min(last, self.end), last > self.end))
+        return out
+
+    def month_net(self, channels, first, last):
+        return sum((figures(self.lines(c), first, last)["net"] for c in channels), ZERO)
+
+    def top(self, view, key):
+        return self.snap.feed_weeks[0]["views"][view][key][:TOP_ROWS]
+
+    def provisional(self, months):
+        flagged = []
+        for m in months:
+            for platform, state in sorted(self.snap.month_status.get(m, {}).items()):
+                if state == "provisional":
+                    flagged.append("%s %s" % (platform, month_bounds(m)[0].strftime("%b %Y")))
+        return flagged
+
+    def week_months(self):
+        return sorted({self.start.strftime("%Y-%m"), self.end.strftime("%Y-%m")})
+
+    def restated(self, kind, prior_net):
+        shown = self.shown.get(kind)
+        if shown is None or abs(prior_net - shown) < RESTATED_MIN:
+            return None
+        return "Last week's figure was revised from SGD %s to SGD %s after later documents reached AutoCount." % (
+            money(shown), money(prior_net))
+
+    def period(self):
+        return "Week to %s - SGD ex-GST - AutoCount - compared with the week to %s" % (
+            day_label(self.end), short_day(self.prior_end))
+
+    def read_at(self):
+        """When S2 read AutoCount, from the files' as_of_local (never a fixed time)."""
+        a = self.snap.as_of
+        return "as read at %s on %s %d %s" % (a.strftime("%H:%M"), a.strftime("%a"), a.day, a.strftime("%b"))
+
+    def short(self, label):
+        return "%s: week to %s" % (label, day_label(self.end))
+
+
+def _trend_section(ctx, channels, heading="Last 8 weeks"):
+    ends = ctx.trend_ends()
+    nets = [sum((ctx.week(c, e)["net"] for c in channels), ZERO) for e in ends]
+    docs = [sum(ctx.week(c, e)["documents"] for c in channels) for e in ends]
+    top = max(nets) if nets else ZERO
+    rows = []
+    for i, e in enumerate(ends):
+        prior = nets[i + 1] if i + 1 < len(nets) else None
+        row = {"cells": [short_day(e), money(nets[i]), str(docs[i]), change_cell(nets[i], prior) if prior is not None else "-"],
+               "bar": _bar(nets[i], top)}
+        if i == 0:
+            row["style"] = "band_navy"
+        rows.append(row)
+    return _table(heading, [_col("Week to", "left"), _col("Net sales"), _col("Docs"), _col("Change")], rows,
+                  intro="Newest first; the bar shows each week against the largest.")
+
+
+def _month_section(ctx, channels, provisional_marks=False):
+    rows, prev = [], None
+    for m, first, last, partial in ctx.months():
+        f = [figures(ctx.lines(c), first, last) for c in channels]
+        net = sum((x["net"] for x in f), ZERO)
+        docs = sum(x["documents"] for x in f)
+        label = month_bounds(m)[0].strftime("%b %Y")
+        if partial:
+            label = "%s (to %s)" % (month_bounds(m)[0].strftime("%b"), ordinal(last.day))
+        row = {"cells": [label, money(net), str(docs), "part month" if partial else
+                         (change_cell(net, prev) if prev is not None else "-")]}
+        if partial:
+            row["style"] = "muted"
+        if provisional_marks and ctx.provisional([m]):
+            row["tag"] = "provisional"
+        rows.append(row)
+        prev = net
+    return _table("Month by month since %s" % month_bounds(ctx.months()[0][0])[0].strftime("%b %Y"),
+                  [_col("Month", "left"), _col("Net sales"), _col("Docs"), _col("Change")], rows)
+
+
+def _top_section(ctx, view, key, heading, label_key, empty):
+    entries = ctx.top(view, key)
+    rows = []
+    for e in entries:
+        name = ascii_text(e.get(label_key) or "", ITEM_CHARS) or "(no description)"
+        sales, units = feed_money(e.get("sales")), e.get("units")
+        if sales is None or isinstance(units, bool) or not isinstance(units, (int, float)):
+            raise Hold(HOLD_UNREADABLE, "files")
+        rows.append({"cells": [name, qty_text(Decimal(repr(units))), money(sales)], "style": "item"})
+    if not rows:
+        rows = [{"cells": [empty, "", ""], "style": "muted"}]
+    return _table(heading, [_col("Item" if key == "top_items" else "Brand", "left"), _col("Qty"), _col("Net (SGD)")], rows)
+
+
+def _kpi(label, value, this=None, prior=None, tone=None, note=None):
+    k = {"label": label, "value": value, "tone": tone or "none"}
+    if this is not None and prior is not None:
+        k["delta"] = change_delta(this, prior)
+        k["tone"] = tone or change_tone(this, prior)
+    if note:
+        k["note"] = note
+    return k
+
+
+def _move_sentence(name, this, prior, doc_word, average=None):
+    """`average`: (this, prior) when the channel's average is not the feed's (Shopify)."""
+    if this["net"] == 0 and this["documents"] == 0:
+        return "No %s sales this week (prior week SGD %s)." % (name, money(prior["net"]))
+    a, pa = average or (this["average"], prior["average"])
+    avg = money(a) if a is not None else "n/a"
+    pavg = money(pa) if pa is not None else "n/a"
+    return "%s: SGD %s (%s), %d %s (prior %d), average SGD %s (prior %s)." % (
+        name, money(this["net"]), change_cell(this["net"], prior["net"]), this["documents"], doc_word,
+        prior["documents"], avg, pavg)
+
+
+STORE_NOTES = [
+    "Net sales are ex-GST, after till discounts and returns. A return counts on the day it is processed; an "
+    "exchange shows the returned item under Returns and the new item under Sales.",
+    "Average sale = the value of sale receipts / the number of sale receipts (return-only receipts are left out).",
+    "Year-on-year comparisons start in Aug 2027 (AutoCount 2 store data begins Aug 2026).",
+]
+
+
+def build_store(ctx, kind, view, name):
+    this, prior = ctx.week(view), ctx.prior(view)
+    no_sale_days = 7 - this["sale_days"]
+    rows = [
+        _figure_row("Sales before returns", this["qty_pos"], prior["qty_pos"]),
+        _figure_row("Returns", this["qty_neg"], prior["qty_neg"]),
+    ]
+    if this["qty_zero"] != 0 or prior["qty_zero"] != 0:
+        rows.append(_figure_row("Other adjustments", this["qty_zero"], prior["qty_zero"]))
+    rows += [
+        _figure_row("Net sales", this["net"], prior["net"], style="total"),
+        _figure_row("Receipts", Decimal(this["documents"]), Decimal(prior["documents"]), money_value=False),
+        {"cells": ["Average sale", money(this["average"]) if this["average"] is not None else "-",
+                   money(prior["average"]) if prior["average"] is not None else "-",
+                   change_cell(this["average"] or ZERO, prior["average"] or ZERO)]},
+        _figure_row("Units", this["units"], prior["units"], money_value=False),
+        {"cells": ["Days with no sale", str(no_sale_days), str(7 - prior["sale_days"]), "-"]},
+    ]
+    if kind == KIND_MG:
+        kpi4 = _kpi("Units", qty_text(this["units"]), this["units"], prior["units"])
+    else:
+        kpi4 = _kpi("Days with a sale", str(this["sale_days"]), tone="none")
+    kpis = [
+        _kpi("Net sales", money_whole(this["net"]), this["net"], prior["net"]),
+        _kpi("Receipts", str(this["documents"]), Decimal(this["documents"]), Decimal(prior["documents"])),
+        _kpi("Average sale", money_whole(this["average"]) if this["average"] is not None else "no sales",
+             this["average"] or ZERO, prior["average"] or ZERO),
+        kpi4,
+    ]
+    happened = [_move_sentence(name, this, prior, "receipts")]
+    if this["qty_neg"] != 0:
+        happened.append("Returns this week: SGD %s on %d line(s)." % (money(-this["qty_neg"]), this["neg_lines"]))
+    if no_sale_days:
+        happened.append("%d day(s) this week with no sale." % no_sale_days)
+    restated = ctx.restated(kind, prior["net"])
+    if restated:
+        happened.append(restated)
+    if kind == KIND_JBM:
+        happened.append("JBM has only a few receipts a week, so one receipt more or less moves these figures a lot.")
+    if this["documents"] == 0 and this["net"] == 0:
+        headline = "No %s sales in the week to %s." % (name, day_label(ctx.end))
+    else:
+        headline = "%s net sales SGD %s, %s on the prior week, on %d receipts." % (
+            name, money(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
+    report = {
+        "title": "%s weekly sales" % name,
+        "period": ctx.period(),
+        "headline": headline,
+        "kpis": kpis,
+        "sections": [
+            _table("This week against last week", [_col("Figure", "left"), _col("This week"), _col("Prior week"),
+                                                   _col("Change")], rows),
+            _trend_section(ctx, [view]),
+            _month_section(ctx, [view]),
+            _top_section(ctx, view, "top_items", "Top items this week", "description",
+                         "No %s sales this week" % name),
+            _top_section(ctx, view, "top_brands", "Top brands this week", "brand", "No %s sales this week" % name),
+            _bullets("What happened", happened),
+        ],
+        "notes": STORE_NOTES[:2] + ["Data: AutoCount till receipts %s. No cost or margin in this email." % ctx.read_at()]
+                 + STORE_NOTES[2:],
+    }
+    return report, this["net"]
+
+
+SHOPIFY_NOTES = [
+    "AutoCount basis: invoices on the order day, refunds on the credit-note day, ex-GST. It differs from the "
+    "live Shopify report by refund timing and shipping GST.",
+    "Net sales leave out shipping; Net receipts = net sales + shipping. Average order = net receipts / orders.",
+    "Rows marked 'also adjusted on invoice' have an invoice adjustment and a credit note for the same amount: "
+    "a possible double count, being checked with finance.",
+    "Year-on-year comparisons start in Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin here.",
+]
+
+
+def shopify_refund_rows(ctx):
+    """Credit notes and invoice adjustments dated in the week, by order name (no document numbers)."""
+    lines = ctx.lines("shopify")
+    adj_any, cn_any = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
+    for l in lines:
+        if l.kind == "discount" and l.doc_type != "CN" and l.item_code in ctx.adj:
+            adj_any[l.mp_order_id] += l.subtotal
+        if l.doc_type == "CN":
+            cn_any[l.mp_order_id] += l.subtotal
+
+    def double(order):
+        if not order:  # lines without an order name never pair up with each other
+            return False
+        return (adj_any[order] != 0 and cn_any[order] != 0
+                and abs(abs(adj_any[order]) - abs(cn_any[order])) <= Decimal("0.05"))
+
+    entries = defaultdict(lambda: ZERO)
+    for l in lines:
+        if not (ctx.start <= l.doc_date <= ctx.end):
+            continue
+        if l.doc_type == "CN":
+            entries[(l.doc_date, l.mp_order_id, "cn")] += l.subtotal
+        elif l.kind == "discount" and l.item_code in ctx.adj:
+            entries[(l.doc_date, l.mp_order_id, "adj")] += l.subtotal
+    rows, flagged = [], set()
+    for (day, order, kind), amount in sorted(entries.items()):
+        label = "Refund (credit note)" if kind == "cn" else "Adjustment on invoice"
+        is_double = double(order)
+        if is_double:
+            label += " - also adjusted on invoice" if kind == "cn" else " - credit note also issued"
+            flagged.add(order)
+        row = {"cells": [ascii_text(order, 30) or "(no order ref)", short_day(day), label, money(amount)]}
+        if is_double:
+            row["style"] = "band_amber"
+        rows.append(row)
+    return rows, flagged
+
+
+def build_shopify(ctx):
+    this, prior = ctx.week("shopify"), ctx.prior("shopify")
+
+    def receipts(f):
+        return f["net"] + f["fees"]
+
+    def aov(f):
+        return (receipts(f) / f["documents"]) if f["documents"] else None
+
+    rows = [
+        _figure_row("Gross sales", this["gross"], prior["gross"]),
+        _figure_row("Discounts", this["discounts"], prior["discounts"]),
+    ]
+    if this["adjustments"] != 0 or prior["adjustments"] != 0:
+        rows.append(_figure_row("Adjustments on invoices", this["adjustments"], prior["adjustments"]))
+    if this["other_invoice"] != 0 or prior["other_invoice"] != 0:
+        rows.append(_figure_row("Other invoice lines", this["other_invoice"], prior["other_invoice"]))
+    rows += [
+        _figure_row("Refunds (credit notes)", this["cn"], prior["cn"]),
+        _figure_row("Net sales", this["net"], prior["net"], style="total"),
+        _figure_row("Shipping", this["fees"], prior["fees"]),
+        _figure_row("Net receipts", receipts(this), receipts(prior), style="total"),
+        _figure_row("Orders", Decimal(this["documents"]), Decimal(prior["documents"]), money_value=False),
+        {"cells": ["Average order", money(aov(this)) if aov(this) is not None else "-",
+                   money(aov(prior)) if aov(prior) is not None else "-",
+                   change_cell(aov(this) or ZERO, aov(prior) or ZERO)]},
+    ]
+    refund_rows, flagged = shopify_refund_rows(ctx)
+    if len(refund_rows) > REFUND_ROWS:
+        more = len(refund_rows) - REFUND_ROWS
+        refund_rows = refund_rows[:REFUND_ROWS] + [{"cells": ["and %d more" % more, "", "", ""], "style": "muted"}]
+    if not refund_rows:
+        refund_rows = [{"cells": ["No refunds or adjustments this week", "", "", ""], "style": "muted"}]
+    kpis = [
+        _kpi("Net sales", money_whole(this["net"]), this["net"], prior["net"]),
+        _kpi("Orders", str(this["documents"]), Decimal(this["documents"]), Decimal(prior["documents"])),
+        _kpi("Average order", money_whole(aov(this)) if aov(this) is not None else "no orders",
+             aov(this) or ZERO, aov(prior) or ZERO),
+        _kpi("Refunds", money_whole(-this["cn"]), tone="none",
+             note="%d credit note(s) this week" % this["cn_documents"]),
+    ]
+    happened = [_move_sentence("Shopify", this, prior, "orders", (aov(this), aov(prior)))]
+    if this["cn"] != 0:
+        happened.append("Refunds this week: SGD %s on %d credit note(s)." % (money(-this["cn"]), this["cn_documents"]))
+    if flagged:
+        happened.append("%d order(s) have an invoice adjustment and a credit note for the same amount "
+                        "(possible double count, with finance)." % len(flagged))
+    restated = ctx.restated(KIND_SHOPIFY, prior["net"])
+    if restated:
+        happened.append(restated)
+    headline = "Shopify net sales SGD %s, %s on the prior week, on %d orders." % (
+        money(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
+    report = {
+        "title": "Shopify weekly sales",
+        "period": ctx.period(),
+        "headline": headline,
+        "kpis": kpis,
+        "sections": [
+            _table("This week against last week", [_col("Figure", "left"), _col("This week"), _col("Prior week"),
+                                                   _col("Change")], rows),
+            _trend_section(ctx, ["shopify"]),
+            _month_section(ctx, ["shopify"]),
+            _top_section(ctx, "shopify", "top_items", "Top items this week", "description", "No Shopify sales this week"),
+            _table("Refunds and adjustments this week",
+                   [_col("Order", "left"), _col("Date", "left"), _col("Type", "left"), _col("SGD")], refund_rows),
+            _bullets("What happened", happened),
+        ],
+        "notes": list(SHOPIFY_NOTES),
+    }
+    return report, this["net"]
+
+
+MARKETPLACE_NOTES = [
+    "Net sales are ex-GST, after vouchers and discounts and after returns (credit notes on their own day). "
+    "Platform fees are deductions, not sales.",
+    "Average order = the value of orders above 0 / their number.",
+    "Months marked provisional can still change: Shopee is final from the 10th of the next month, Lazada after "
+    "its re-save window.",
+    "Year-on-year comparisons start in Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin here.",
+]
+
+
+def build_marketplace(ctx):
+    this, prior = ctx.week("marketplace"), ctx.prior("marketplace")
+    rows = [
+        _figure_row("Sales before vouchers", this["goods"], prior["goods"]),
+        _figure_row("Vouchers and discounts", this["discounts"] + this["adjustments"],
+                    prior["discounts"] + prior["adjustments"]),
+        _figure_row("Returns (credit notes)", this["cn"], prior["cn"]),
+        _figure_row("Net sales", this["net"], prior["net"], style="total"),
+        _figure_row("Platform fees", this["fees"], prior["fees"]),
+        _figure_row("After fees", this["net"] + this["fees"], prior["net"] + prior["fees"], style="total"),
+        _figure_row("Orders", Decimal(this["documents"]), Decimal(prior["documents"]), money_value=False),
+        {"cells": ["Average order", money(this["average"]) if this["average"] is not None else "-",
+                   money(prior["average"]) if prior["average"] is not None else "-",
+                   change_cell(this["average"] or ZERO, prior["average"] or ZERO)]},
+    ]
+    per = {p: ctx.week("marketplace", platform=p) for p in PLATFORMS}
+    by_platform = [
+        {"cells": ["Net sales"] + [money(per[p]["net"]) for p in PLATFORMS] + [money(this["net"])], "style": "total"},
+        {"cells": ["Orders"] + [str(per[p]["documents"]) for p in PLATFORMS] + [str(this["documents"])]},
+        {"cells": ["Returns"] + [money(per[p]["cn"]) for p in PLATFORMS] + [money(this["cn"])]},
+        {"cells": ["Platform fees"] + [money(per[p]["fees"]) for p in PLATFORMS] + [money(this["fees"])]},
+    ]
+    kpis = [
+        _kpi("Net sales", money_whole(this["net"]), this["net"], prior["net"]),
+        _kpi("Orders", str(this["documents"]), Decimal(this["documents"]), Decimal(prior["documents"])),
+        _kpi("Average order", money_whole(this["average"]) if this["average"] is not None else "no orders",
+             this["average"] or ZERO, prior["average"] or ZERO),
+        _kpi("Platform fees", money_whole(-this["fees"]), tone="none", note="Deductions, not in net sales"),
+    ]
+    happened = [_move_sentence("Marketplace", this, prior, "orders"),
+                "Shopee SGD %s on %d orders; Lazada SGD %s on %d orders." % (
+                    money(per["Shopee"]["net"]), per["Shopee"]["documents"],
+                    money(per["Lazada"]["net"]), per["Lazada"]["documents"])]
+    if this["cn"] != 0:
+        happened.append("Returns (credit notes) this week: SGD %s on %d document(s)." % (
+            money(-this["cn"]), this["cn_documents"]))
+    restated = ctx.restated(KIND_MARKETPLACE, prior["net"])
+    if restated:
+        happened.append(restated)
+    provisional = ctx.provisional(ctx.week_months())
+    if provisional:
+        happened.append("Still provisional and may change: %s." % ", ".join(provisional))
+    headline = "Shopee and Lazada net sales SGD %s, %s on the prior week, on %d orders." % (
+        money(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
+    report = {
+        "title": "Marketplace weekly sales",
+        "period": ctx.period(),
+        "headline": headline,
+        "kpis": kpis,
+        "sections": [
+            _table("This week against last week", [_col("Figure", "left"), _col("This week"), _col("Prior week"),
+                                                   _col("Change")], rows),
+            _trend_section(ctx, ["marketplace"]),
+            _month_section(ctx, ["marketplace"], provisional_marks=True),
+            _top_section(ctx, "marketplace", "top_items", "Top items this week", "description",
+                         "No marketplace sales this week"),
+            _table("By platform this week", [_col("Figure", "left")] + [_col(p) for p in PLATFORMS] + [_col("Total")],
+                   by_platform),
+            _bullets("What happened", happened),
+        ],
+        "notes": list(MARKETPLACE_NOTES),
+    }
+    return report, this["net"]
+
+
+ALL_ROWS = (("MG POS", "mg_pos", None), ("JBM POS", "jbm_pos", None), ("Shopify", "shopify", None),
+            ("Shopee", "marketplace", "Shopee"), ("Lazada", "marketplace", "Lazada"),
+            ("Other / wholesale", "other", None))
+STORES = ("mg_pos", "jbm_pos")
+ONLINE = ("shopify", "marketplace")
+
+
+def build_all(ctx):
+    this = {label: ctx.week(c, platform=p)["net"] for label, c, p in ALL_ROWS}
+    prior = {label: ctx.prior(c, platform=p)["net"] for label, c, p in ALL_ROWS}
+    total, prior_total = sum(this.values(), ZERO), sum(prior.values(), ZERO)
+    stores = this["MG POS"] + this["JBM POS"]
+    online = this["Shopify"] + this["Shopee"] + this["Lazada"]
+    rows = [{"cells": [label, money(this[label]), money(prior[label]), change_cell(this[label], prior[label])]}
+            for label, _, _ in ALL_ROWS]
+    rows.append({"cells": ["Total", money(total), money(prior_total), change_cell(total, prior_total)], "style": "total"})
+
+    def three(nets_by_channel):
+        s = sum((nets_by_channel[c] for c in STORES), ZERO)
+        o = sum((nets_by_channel[c] for c in ONLINE), ZERO)
+        return s, o, sum(nets_by_channel.values(), ZERO)
+
+    ends = ctx.trend_ends()
+    trend = [three({c: ctx.week(c, e)["net"] for c in CHANNELS}) for e in ends]
+    top = max((t[2] for t in trend), default=ZERO)
+    trend_rows = []
+    for i, e in enumerate(ends):
+        row = {"cells": [short_day(e), money(trend[i][0]), money(trend[i][1]), money(trend[i][2])],
+               "bar": _bar(trend[i][2], top)}
+        if i == 0:
+            row["style"] = "band_navy"
+        trend_rows.append(row)
+    month_rows = []
+    for m, first, last, partial in ctx.months():
+        s, o, a = three({c: ctx.month_net([c], first, last) for c in CHANNELS})
+        label = month_bounds(m)[0].strftime("%b %Y")
+        if partial:
+            label = "%s (to %s)" % (month_bounds(m)[0].strftime("%b"), ordinal(last.day))
+        row = {"cells": [label, money(s), money(o), money(a)]}
+        if partial:
+            row["style"] = "muted"
+        month_rows.append(row)
+    share_rows = []
+    for label, _, _ in ALL_ROWS:
+        share = (this[label] * 100 / total).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) if total > 0 else None
+        share_rows.append({"cells": [label, "%s%%" % share if share is not None else "-", money(this[label])],
+                           "bar": _bar(this[label], max(this.values()))})
+    online_share = (online * 100 / total).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) if total > 0 else None
+    prior_stores = prior["MG POS"] + prior["JBM POS"]
+    prior_online = prior["Shopify"] + prior["Shopee"] + prior["Lazada"]
+    kpis = [
+        _kpi("All channels", money_whole(total), total, prior_total),
+        _kpi("Stores (MG + JBM)", money_whole(stores), stores, prior_stores),
+        _kpi("Online (Shopify + marketplace)", money_whole(online), online, prior_online),
+        _kpi("Online share", "%s%%" % online_share if online_share is not None else "-", tone="none"),
+    ]
+    headline = "All channels net sales SGD %s, %s on the prior week." % (money(total), change_cell(total, prior_total))
+    restated = ctx.restated(KIND_ALL, prior_total)
+    notes = [
+        "Net sales are ex-GST, after discounts, vouchers and returns; fees and shipping are not sales. "
+        "Each channel has its own weekly email with the detail.",
+        "Stores = MG and JBM tills. Online = Shopify and Shopee + Lazada. All also includes Other / wholesale.",
+        " ".join(x for x in ("Data: AutoCount %s." % ctx.read_at(), restated) if x),
+        "Year-on-year starts Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin in these emails.",
+    ]
+    report = {
+        "title": "All channels weekly sales",
+        "period": ctx.period(),
+        "headline": headline,
+        "kpis": kpis,
+        "sections": [
+            _table("By channel", [_col("Channel", "left"), _col("This week"), _col("Prior week"), _col("Change")], rows),
+            _table("Last 8 weeks", [_col("Week to", "left"), _col("Stores"), _col("Online"), _col("All")], trend_rows,
+                   intro="Newest first; the bar shows All against the largest week."),
+            _table("Month by month since %s" % month_bounds(ctx.months()[0][0])[0].strftime("%b %Y"),
+                   [_col("Month", "left"), _col("Stores"), _col("Online"), _col("All")], month_rows),
+            _table("Share of sales this week", [_col("Channel", "left"), _col("Share"), _col("Net (SGD)")], share_rows),
+        ],
+        "notes": notes,
+    }
+    return report, total
+
+
+def report_lines(report):
+    """The text-only fallback (`lines`): headline, KPIs, the first section and the notes."""
+    out = [report["headline"]]
+    for k in report["kpis"]:
+        out.append("%s: %s%s" % (k["label"], k["value"], (" (%s)" % k["delta"]) if "delta" in k else ""))
+    first = report["sections"][0]
+    out.append("## %s" % first["heading"])
+    labels = [c["label"] for c in first["columns"]]
+    for row in first["rows"]:
+        out.append("- " + "; ".join("%s %s" % (labels[i], v) if i else v for i, v in enumerate(row["cells"]) if v))
+    for section in report["sections"][1:]:
+        if section["kind"] == "bullets":
+            out.append("## %s" % section["heading"])
+            out += ["- " + r["cells"][0] for r in section["rows"]]
+    out.append("## Notes")
+    out += ["- " + n for n in report["notes"]]
+    return [ascii_text(line, 300) for line in out][:40]
+
+
+CHANNEL_SHORTS = {
+    KIND_SHOPIFY: "Shopify (AutoCount)", KIND_MG: "MG store", KIND_JBM: "JBM store",
+    KIND_MARKETPLACE: "Shopee and Lazada", KIND_ALL: "All channels",
+}
+
+
+def build_notices(snap, adjustment_codes, shown):
+    """[(kind, notice, net shown)] in sending order. Pure: no clock, no I/O."""
+    ctx = ReportContext(snap, adjustment_codes, shown)
+    built = {
+        KIND_SHOPIFY: build_shopify(ctx),
+        KIND_MG: build_store(ctx, KIND_MG, "mg_pos", "MG store"),
+        KIND_JBM: build_store(ctx, KIND_JBM, "jbm_pos", "JBM store"),
+        KIND_MARKETPLACE: build_marketplace(ctx),
+        KIND_ALL: build_all(ctx),
+    }
+    out = []
+    for kind in KINDS:
+        report, net = built[kind]
+        notice = {"kind": kind, "ref": "week:%s" % snap.week_end.isoformat(), "short": ctx.short(CHANNEL_SHORTS[kind]),
+                  "lines": report_lines(report), "report": report}
+        out.append((kind, notice, net))
+    return out
+
+
+# --------------------------------------------------------------------------------------------- #
+# Renderer contract check: a Python copy of xbReportProblem (PR #406, xb_email_render.js
+# "report-check") and the sender's kind/ref/short/lines rules (docs/accounts_notice_email.md).
+# Replace with a node run of the merged renderer once #406 is on main.
+# --------------------------------------------------------------------------------------------- #
+
+R = {
+    "KEYS": {"headline", "kpis", "notes", "period", "sections", "title"},
+    "KPI_KEYS": {"delta", "label", "note", "tone", "value"}, "KPI_REQUIRED": {"label", "tone", "value"},
+    "SECTION_KEYS": {"columns", "heading", "intro", "kind", "rows"}, "SECTION_REQUIRED": {"columns", "heading", "kind", "rows"},
+    "COLUMN_KEYS": {"align", "label"}, "ROW_KEYS": {"bar", "cells", "style", "sub", "tag", "tones"},
+    "KINDS": ("table", "bullets"), "TONES": ("none", "pos", "neg"), "CELL_TONES": ("none", "pos", "neg", "muted"),
+    "STYLES": ("none", "item", "muted", "total", "band_red", "band_amber", "band_navy"), "ALIGNS": ("left", "right"),
+    "MAX_KPIS": 4, "MAX_SECTIONS": 6, "MAX_COLUMNS": 4, "MAX_ROWS": 25, "MAX_NOTES": 4, "MAX_TEXT": 200,
+    "MAX_CELL": 120, "MAX_LABEL": 60, "MAX_TAG": 40, "MAX_JSON": 60000,
+}
+DELTA_RE = re.compile(r"^[+=-][\x20-\x7E]{0,39}$")
+ASCII_RE = re.compile(r"^[\x20-\x7E]*$")
+REF_RE = re.compile(r"^[A-Za-z0-9_:.+-]{1,80}$")
+
+
+def _text_ok(v, limit, need_text):
+    return isinstance(v, str) and ASCII_RE.fullmatch(v) is not None and len(v) <= limit and (not need_text or v.strip() != "")
+
+
+def report_problem(report):
+    """'' when the report fits the tier 2 contract, else the renderer's code."""
+    try:
+        size = len(json.dumps(report, separators=(",", ":"), ensure_ascii=False))
+    except (TypeError, ValueError):
+        return "NOTICE_REPORT_TYPE"
+    if not isinstance(report, dict):
+        return "NOTICE_REPORT_TYPE"
+    if size > R["MAX_JSON"]:
+        return "NOTICE_REPORT_LIMIT"
+    if set(report) != R["KEYS"]:
+        return "NOTICE_REPORT_KEYS"
+    if not all(isinstance(report[k], str) for k in ("title", "period", "headline")):
+        return "NOTICE_REPORT_TYPE"
+    if not (_text_ok(report["title"], R["MAX_TEXT"], True) and _text_ok(report["period"], R["MAX_TEXT"], False)
+            and _text_ok(report["headline"], R["MAX_TEXT"], True)):
+        return "NOTICE_REPORT_TEXT"
+    if not all(isinstance(report[k], list) for k in ("kpis", "sections", "notes")):
+        return "NOTICE_REPORT_TYPE"
+    if (len(report["kpis"]) > R["MAX_KPIS"] or not 1 <= len(report["sections"]) <= R["MAX_SECTIONS"]
+            or len(report["notes"]) > R["MAX_NOTES"]):
+        return "NOTICE_REPORT_LIMIT"
+    for kpi in report["kpis"]:
+        if not isinstance(kpi, dict):
+            return "NOTICE_REPORT_TYPE"
+        if not set(kpi) <= R["KPI_KEYS"] or not R["KPI_REQUIRED"] <= set(kpi):
+            return "NOTICE_REPORT_KEYS"
+        if not all(isinstance(v, str) for v in kpi.values()):
+            return "NOTICE_REPORT_TYPE"
+        if not (_text_ok(kpi["label"], R["MAX_LABEL"], True) and _text_ok(kpi["value"], R["MAX_LABEL"], True)):
+            return "NOTICE_REPORT_TEXT"
+        if "note" in kpi and not _text_ok(kpi["note"], R["MAX_CELL"], True):
+            return "NOTICE_REPORT_TEXT"
+        if kpi["tone"] not in R["TONES"] or ("delta" in kpi and not DELTA_RE.fullmatch(kpi["delta"])):
+            return "NOTICE_REPORT_VALUE"
+    for note in report["notes"]:
+        if not isinstance(note, str):
+            return "NOTICE_REPORT_TYPE"
+        if not _text_ok(note, R["MAX_TEXT"], True):
+            return "NOTICE_REPORT_TEXT"
+    for section in report["sections"]:
+        if not isinstance(section, dict):
+            return "NOTICE_REPORT_TYPE"
+        if not set(section) <= R["SECTION_KEYS"] or not R["SECTION_REQUIRED"] <= set(section):
+            return "NOTICE_REPORT_KEYS"
+        if not isinstance(section["heading"], str) or not isinstance(section["kind"], str) or (
+                "intro" in section and not isinstance(section["intro"], str)):
+            return "NOTICE_REPORT_TYPE"
+        if not _text_ok(section["heading"], R["MAX_CELL"], True):
+            return "NOTICE_REPORT_TEXT"
+        if "intro" in section and not _text_ok(section["intro"], R["MAX_TEXT"], True):
+            return "NOTICE_REPORT_TEXT"
+        if section["kind"] not in R["KINDS"]:
+            return "NOTICE_REPORT_VALUE"
+        if not isinstance(section["columns"], list) or not isinstance(section["rows"], list):
+            return "NOTICE_REPORT_TYPE"
+        if len(section["columns"]) > R["MAX_COLUMNS"] or not 1 <= len(section["rows"]) <= R["MAX_ROWS"]:
+            return "NOTICE_REPORT_LIMIT"
+        width = len(section["columns"]) if section["kind"] == "table" else 1
+        if (width < 1) if section["kind"] == "table" else (len(section["columns"]) != 0):
+            return "NOTICE_REPORT_VALUE"
+        for column in section["columns"]:
+            if not isinstance(column, dict):
+                return "NOTICE_REPORT_TYPE"
+            if set(column) != R["COLUMN_KEYS"]:
+                return "NOTICE_REPORT_KEYS"
+            if not isinstance(column["label"], str) or not isinstance(column["align"], str):
+                return "NOTICE_REPORT_TYPE"
+            if not _text_ok(column["label"], R["MAX_LABEL"], True):
+                return "NOTICE_REPORT_TEXT"
+            if column["align"] not in R["ALIGNS"]:
+                return "NOTICE_REPORT_VALUE"
+        for row in section["rows"]:
+            if not isinstance(row, dict):
+                return "NOTICE_REPORT_TYPE"
+            if not set(row) <= R["ROW_KEYS"] or "cells" not in row:
+                return "NOTICE_REPORT_KEYS"
+            if not isinstance(row["cells"], list) or ("tones" in row and not isinstance(row["tones"], list)):
+                return "NOTICE_REPORT_TYPE"
+            if not all(isinstance(c, str) for c in row["cells"]):
+                return "NOTICE_REPORT_TYPE"
+            if any(k in row and not isinstance(row[k], str) for k in ("sub", "tag", "style")):
+                return "NOTICE_REPORT_TYPE"
+            if "bar" in row and (isinstance(row["bar"], bool) or not isinstance(row["bar"], (int, float))):
+                return "NOTICE_REPORT_TYPE"
+            if len(row["cells"]) != width:
+                return "NOTICE_REPORT_VALUE"
+            if not all(_text_ok(c, R["MAX_CELL"], False) for c in row["cells"]) or row["cells"][0].strip() == "":
+                return "NOTICE_REPORT_TEXT"
+            if "sub" in row and not _text_ok(row["sub"], R["MAX_TEXT"], True):
+                return "NOTICE_REPORT_TEXT"
+            if "tag" in row and not _text_ok(row["tag"], R["MAX_TAG"], True):
+                return "NOTICE_REPORT_TEXT"
+            if "style" in row and row["style"] not in R["STYLES"]:
+                return "NOTICE_REPORT_VALUE"
+            if "bar" in row and (not isinstance(row["bar"], int) or not 0 <= row["bar"] <= 100 or section["kind"] != "table"):
+                return "NOTICE_REPORT_VALUE"
+            if "tones" in row and (len(row["tones"]) != width or not all(t in R["CELL_TONES"] for t in row["tones"])):
+                return "NOTICE_REPORT_VALUE"
+    return ""
+
+
+def notice_problem(notice):
+    """'' when the notice fits the sender's input rules, else a closed code."""
+    if set(notice) != {"kind", "ref", "short", "lines", "report"}:
+        return "NOTICE_KEYS"
+    if notice["kind"] not in KINDS:
+        return "NOTICE_KIND"
+    if not isinstance(notice["ref"], str) or not REF_RE.fullmatch(notice["ref"]):
+        return "NOTICE_REF"
+    if not _text_ok(notice["short"], 100, True) or len(notice["short"]) < 1:
+        return "NOTICE_SHORT"
+    lines = notice["lines"]
+    if (not isinstance(lines, list) or not 1 <= len(lines) <= 40
+            or not all(_text_ok(l, 300, False) for l in lines) or len("\n".join(lines)) > 6000):
+        return "NOTICE_LINES"
+    return report_problem(notice["report"])
+
+
+# --------------------------------------------------------------------------------------------- #
+# Posting (loopback only, Header Auth secret from Windows Credential Manager)
+# --------------------------------------------------------------------------------------------- #
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):  # noqa: D401 - urllib hook
+        return None
+
+
+def post_event(url, headers, body, timeout):
+    """POST once: no proxy, no redirect, no retry. Returns the HTTP status; raises OSError when
+    there is no answer. The response body is never read."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirect())
+    request = urllib.request.Request(url, data=body, method="POST", headers=dict(headers))
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return exc.code
+    with response:
+        return response.status
+
+
+class CredentialUnavailable(Exception):
+    pass
+
+
+def read_credential_secret(target):
+    """The generic credential's secret from Windows Credential Manager (CredReadW). Only the value
+    is returned; it is never printed, logged or written."""
+    if os.name != "nt":
+        raise CredentialUnavailable()
+    import ctypes
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class CREDENTIALW(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+            ("Comment", wintypes.LPWSTR), ("LastWritten", FILETIME), ("CredentialBlobSize", wintypes.DWORD),
+            ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wintypes.DWORD),
+            ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+            ("UserName", wintypes.LPWSTR),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    cred_read = advapi32.CredReadW
+    cred_read.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(CREDENTIALW))]
+    cred_read.restype = wintypes.BOOL
+    cred_free = advapi32.CredFree
+    cred_free.argtypes = [ctypes.c_void_p]
+    pointer = ctypes.POINTER(CREDENTIALW)()
+    if not cred_read(target, 1, 0, ctypes.byref(pointer)):  # 1: CRED_TYPE_GENERIC
+        raise CredentialUnavailable()
+    try:
+        blob = ctypes.string_at(pointer.contents.CredentialBlob, pointer.contents.CredentialBlobSize)
+    finally:
+        cred_free(pointer)
+    try:
+        secret = blob.decode("utf-16-le")
+    except UnicodeDecodeError:
+        raise CredentialUnavailable() from None
+    if not secret:
+        raise CredentialUnavailable()
+    return secret
+
+
+# On Windows another process (a sync client, the virus scanner, the search indexer) can hold a file
+# for a moment, and os.replace onto it then fails with PermissionError. Retry a few times, 1.5 s in all.
+REPLACE_TRIES = 5
+REPLACE_WAIT_SECONDS = (0.1, 0.2, 0.4, 0.8)
+
+
+def _replace_retrying(temp, path):
+    """os.replace, retried only on PermissionError; the last failure (or any other error) raises."""
+    for wait in REPLACE_WAIT_SECONDS[:REPLACE_TRIES - 1]:
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            _sleep(wait)
+    os.replace(temp, path)
+
+
+def _write_json_atomic(path, value):
+    folder = path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(prefix=".sales_weekly_", suffix=".tmp", dir=str(folder))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=1, sort_keys=True)
+            stream.write("\n")
+        _replace_retrying(temp, str(path))
+    except BaseException:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        raise
+
+
+# --------------------------------------------------------------------------------------------- #
+# The run: owner of the state file, the record and the posts
+# --------------------------------------------------------------------------------------------- #
+
+class StateUnreadable(Exception):
+    pass
+
+
+class SalesWeeklyRun:
+    """One scheduled (or by-hand) run. Owns the state file (what was sent or alerted per week),
+    the week's record and the POSTs, in this order: read and check, build, post each unsent kind,
+    mark it sent only after a 2xx answer, save the state after every accepted POST."""
+
+    def __init__(self, settings, now, *, reader=read_snapshot, poster=post_event,
+                 cred_reader=read_credential_secret, run_id=None):
+        self.settings = settings
+        self.now = now  # local Singapore time, no zone
+        self.reader = reader
+        self.poster = poster
+        self.cred_reader = cred_reader
+        self.run_id = run_id or "sw-%s-%s" % (now.strftime("%Y%m%dT%H%M%S"), uuid.uuid4().hex[:6])
+        self.week_end = last_sunday(now.date())
+        self.record_dir = Path(settings["record_dir"])
+
+    # -- state ------------------------------------------------------------------------------
+    def load_state(self):
+        path = self.record_dir / STATE_FILE
+        if not path.exists():
+            return {"schema": STATE_SCHEMA, "weeks": {}}
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise StateUnreadable() from None
+        if not isinstance(state, dict) or state.get("schema") != STATE_SCHEMA or not isinstance(state.get("weeks"), dict):
+            raise StateUnreadable()
+        for week in state["weeks"].values():
+            if (not isinstance(week, dict) or not isinstance(week.get("sent"), dict)
+                    or not isinstance(week.get("held_posted"), list)):
+                raise StateUnreadable()
+        return state
+
+    def save_state(self, state):
+        weeks = state["weeks"]
+        for old in sorted(weeks)[:-STATE_WEEKS_KEPT]:
+            del weeks[old]
+        _write_json_atomic(self.record_dir / STATE_FILE, state)
+
+    def week_state(self, state, end=None):
+        return state["weeks"].setdefault((end or self.week_end).isoformat(), {"sent": {}, "held_posted": []})
+
+    def shown_last_week(self, state):
+        prior = state["weeks"].get((self.week_end - timedelta(days=7)).isoformat(), {}).get("sent", {})
+        out = {}
+        for kind in KINDS:
+            value = to_decimal(str(prior.get(kind, {}).get("net"))) if kind in prior else None
+            out[kind] = value
+        return out
+
+    # -- events -----------------------------------------------------------------------------
+    def event(self, outcome, notices=(), hold=None):
+        return {
+            "schema": EVENT_SCHEMA, "event": "sales_weekly", "run_id": self.run_id,
+            "week_end": self.week_end.isoformat(), "outcome": outcome,
+            "hold_code": hold.code if hold else None, "held_channel": hold.channel if hold else None,
+            "notices": list(notices),
+        }
+
+    def final_attempt(self):
+        cutoff = datetime.combine(self.week_end + timedelta(days=1), time(self.settings["final_attempt_hour"], 0))
+        return self.now >= cutoff
+
+    def post(self, event):
+        """'posted' or a closed failure code. Never raises."""
+        send = self.settings["send"]
+        try:
+            secret = self.cred_reader(send["secret_credential_target"])
+        except Exception:  # noqa: BLE001 - any credential failure is one closed code
+            return "secret_unavailable"
+        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT, send["auth_header_name"]: secret}
+        body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("ascii")
+        try:
+            status = self.poster(send["webhook_url"], headers, body, send["timeout_seconds"])
+        except OSError:
+            return "no_answer"
+        except Exception:  # noqa: BLE001 - never fail the task over the POST
+            return "post_error"
+        return "posted" if isinstance(status, int) and 200 <= status < 300 else "http_status"
+
+    # -- verdict ----------------------------------------------------------------------------
+    def verdict(self, shown):
+        """(notices, hold): five checked notices, or None and the Hold."""
+        try:
+            snap = self.reader(self.settings, self.now)
+            built = build_notices(snap, self.settings["shopify_adjustment_item_codes"], shown)
+        except Hold as hold:
+            return None, hold
+        for kind, notice, _ in built:
+            if notice_problem(notice):
+                return None, Hold(HOLD_REPORT_INVALID, "report")
+        return built, None
+
+    def check(self):
+        """Read and check only: no POST, no state or record write."""
+        try:
+            shown = self.shown_last_week(self.load_state())
+        except StateUnreadable:
+            return {"week_end": self.week_end.isoformat(), "outcome": "held", "hold_code": HOLD_UNREADABLE,
+                    "held_channel": "state", "notices": []}, None
+        built, hold = self.verdict(shown)
+        if hold:
+            return {"week_end": self.week_end.isoformat(), "outcome": "held", "hold_code": hold.code,
+                    "held_channel": hold.channel, "notices": []}, None
+        summary = {"week_end": self.week_end.isoformat(), "outcome": "send", "hold_code": None, "held_channel": None,
+                   "notices": [{"kind": k, "ref": n["ref"], "short": n["short"]} for k, n, _ in built]}
+        return summary, self.event("send", [n for _, n, _ in built])
+
+    def run(self):
+        """(exit code, summary). The summary carries codes and kinds only, never figures."""
+        summary = {"week_end": self.week_end.isoformat(), "outcome": None, "hold_code": None, "held_channel": None,
+                   "sent": [], "failed": [], "final_attempt": self.final_attempt()}
+        try:
+            state = self.load_state()
+        except StateUnreadable:
+            # Never overwrite a state file we cannot read: it may hold what was already sent.
+            hold = Hold(HOLD_UNREADABLE, "state")
+            summary.update(outcome="held", hold_code=hold.code, held_channel=hold.channel)
+            if self.final_attempt() and self.settings["send"]["enabled"]:
+                result = self.post(self.event("held", hold=hold))
+                summary["held_post"] = result
+                return (EXIT_OK if result == "posted" else EXIT_POST_FAILED), summary
+            return EXIT_OK, summary
+        week = self.week_state(state)
+        if all(kind in week["sent"] for kind in KINDS):
+            summary["outcome"] = "already_sent"
+            return EXIT_OK, summary
+
+        built, hold = self.verdict(self.shown_last_week(state))
+        record = {"schema": RECORD_SCHEMA, "week_end": self.week_end.isoformat(), "run_id": self.run_id,
+                  "run_at": self.now.isoformat(), "outcome": None, "hold_code": None, "held_channel": None,
+                  "posts": [], "notices": []}
+        exit_code = EXIT_OK
+        if hold:
+            summary.update(outcome="held", hold_code=hold.code, held_channel=hold.channel)
+            record.update(outcome="held", hold_code=hold.code, held_channel=hold.channel)
+            if self.final_attempt() and self.settings["send"]["enabled"] and hold.code not in week["held_posted"]:
+                result = self.post(self.event("held", hold=hold))
+                record["posts"].append({"post": "held", "result": result})
+                summary["held_post"] = result
+                if result == "posted":
+                    week["held_posted"].append(hold.code)
+                else:
+                    exit_code = EXIT_POST_FAILED
+            if hold.code == HOLD_REPORT_INVALID:
+                exit_code = EXIT_POST_FAILED
+        else:
+            summary["outcome"] = "send"
+            record.update(outcome="send", notices=[n for _, n, _ in built])
+            for kind, notice, net in built:
+                if kind in week["sent"]:
+                    continue
+                if not self.settings["send"]["enabled"]:
+                    record["posts"].append({"post": kind, "result": "send_disabled"})
+                    continue
+                result = self.post(self.event("send", [notice]))
+                record["posts"].append({"post": kind, "result": result})
+                if result == "posted":
+                    week["sent"][kind] = {"at": self.now.isoformat(), "net": str(cents(net))}
+                    summary["sent"].append(kind)
+                    self.save_state(state)
+                else:
+                    summary["failed"].append(kind)
+                    exit_code = EXIT_POST_FAILED
+        self.save_state(state)
+        _write_json_atomic(self.record_dir / ("sales_weekly_%s.json" % self.week_end.isoformat()), record)
+        return exit_code, summary
+
+
+# --------------------------------------------------------------------------------------------- #
+# Offline Shopify reconciliation (addendum section 4): AutoCount (S2) against Shopify's own orders
+# and, optionally, the Apps Script weekly figures. Private output only.
+# --------------------------------------------------------------------------------------------- #
+
+class ReconInputError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+ORDERS_TOP = {"schema", "week_end", "orders"}
+ORDER_REQUIRED = {"name", "created_at_sgt", "subtotal", "total_tax", "shipping"}
+ORDER_OPTIONAL = {"cancelled", "edited", "refunds"}
+REFUND_KEYS = {"created_at_sgt", "amount"}
+SCRIPT_FIGURES = ("orders", "gross_sales", "discounts", "refunds", "net_sales", "shipping", "net_receipts")
+ORDER_NAME_RE = re.compile(r"^#?[A-Za-z0-9-]{1,30}$")
+MONEY_RE = re.compile(r"^-?\d{1,9}(\.\d{1,2})?$")
+TOL = Decimal("0.05")
+BUCKETS = {
+    "R1": "Refund counted twice in AutoCount (invoice adjustment + credit note, same amount)",
+    "R2": "Refund or credit-note timing (refund and credit note in different weeks)",
+    "R3": "Order edited after creation (invoice holds the edited order)",
+    "R5": "Zero-rated order (Shopify tax 0)",
+    "R6": "Cancelled before invoicing (never in AutoCount)",
+    "R8": "Rounding (cents)",
+    "U": "Unexplained",
+}
+
+
+def _recon_money(value, code):
+    if isinstance(value, bool):
+        raise ReconInputError(code)
+    if isinstance(value, (int, float)):
+        value = repr(value) if isinstance(value, float) else str(value)
+    if not isinstance(value, str) or not MONEY_RE.fullmatch(value):
+        raise ReconInputError(code)
+    return Decimal(value)
+
+
+def _recon_day(value, code):
+    if not isinstance(value, str):
+        raise ReconInputError(code)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ReconInputError(code) from None
+    if parsed.tzinfo is not None:
+        raise ReconInputError(code)
+    return parsed.date()
+
+
+def parse_shopify_orders(raw, week_end):
+    """Default-deny reader: exact keys at every level, so no customer field can come in."""
+    if not isinstance(raw, dict) or set(raw) != ORDERS_TOP or raw["schema"] != RECON_ORDERS_SCHEMA:
+        raise ReconInputError("recon_input_keys")
+    if raw["week_end"] != week_end.isoformat() or not isinstance(raw["orders"], list):
+        raise ReconInputError("recon_input_week")
+    orders = {}
+    for o in raw["orders"]:
+        if not isinstance(o, dict) or not ORDER_REQUIRED <= set(o) or not set(o) <= ORDER_REQUIRED | ORDER_OPTIONAL:
+            raise ReconInputError("recon_input_keys")
+        name = o["name"]
+        if not isinstance(name, str) or not ORDER_NAME_RE.fullmatch(name) or name in orders:
+            raise ReconInputError("recon_input_order_name")
+        for flag in ("cancelled", "edited"):
+            if flag in o and not isinstance(o[flag], bool):
+                raise ReconInputError("recon_input_flag")
+        refunds = o.get("refunds", [])
+        if not isinstance(refunds, list):
+            raise ReconInputError("recon_input_keys")
+        parsed_refunds = []
+        for r in refunds:
+            if not isinstance(r, dict) or set(r) != REFUND_KEYS:
+                raise ReconInputError("recon_input_keys")
+            parsed_refunds.append((_recon_day(r["created_at_sgt"], "recon_input_date"),
+                                   _recon_money(r["amount"], "recon_input_money")))
+        orders[name] = {
+            "created": _recon_day(o["created_at_sgt"], "recon_input_date"),
+            "subtotal": _recon_money(o["subtotal"], "recon_input_money"),
+            "tax": _recon_money(o["total_tax"], "recon_input_money"),
+            "shipping": _recon_money(o["shipping"], "recon_input_money"),
+            "cancelled": o.get("cancelled", False), "edited": o.get("edited", False), "refunds": parsed_refunds,
+        }
+    return orders
+
+
+def parse_apps_script(raw, week_end):
+    if (not isinstance(raw, dict) or not {"schema", "week_end"} <= set(raw)
+            or not set(raw) <= {"schema", "week_end"} | set(SCRIPT_FIGURES) or raw["schema"] != RECON_SCRIPT_SCHEMA):
+        raise ReconInputError("recon_script_keys")
+    if raw["week_end"] != week_end.isoformat():
+        raise ReconInputError("recon_script_week")
+    return {k: _recon_money(raw[k], "recon_script_money") for k in SCRIPT_FIGURES if k in raw}
+
+
+def _ex(amount, tax):
+    return amount if tax == 0 else cents(amount / GST)
+
+
+def reconcile(lines, orders, week_end, adjustment_codes, script=None):
+    """Week-level and per-order reconciliation. Every AutoCount - Shopify difference lands in one
+    bucket; the buckets add up to the whole difference by construction."""
+    start = week_start(week_end)
+    in_week = [l for l in lines if start <= l.doc_date <= week_end]
+    core, adj, cn_week = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO), defaultdict(lambda: ZERO)
+    cn_any, adj_any, cn_dates = defaultdict(lambda: ZERO), defaultdict(lambda: ZERO), defaultdict(set)
+    invoiced_any = set()
+    for l in lines:
+        if l.doc_type == "CN":
+            cn_any[l.mp_order_id] += l.subtotal
+            cn_dates[l.mp_order_id].add(l.doc_date)
+        else:
+            invoiced_any.add(l.mp_order_id)
+            if l.kind == "discount" and l.item_code in adjustment_codes:
+                adj_any[l.mp_order_id] += l.subtotal
+    for l in in_week:
+        if l.doc_type == "CN":
+            cn_week[l.mp_order_id] += l.subtotal
+        elif l.kind == "discount" and l.item_code in adjustment_codes:
+            adj[l.mp_order_id] += l.subtotal
+        else:
+            core[l.mp_order_id] += l.subtotal
+    ac_invoiced = {o for o in core if o and core[o] > 0}
+    # R6: cancelled in Shopify and never invoiced in any month read. Its sale and its refund both land in R6.
+    r6 = {n for n, o in orders.items() if o["cancelled"] and n not in invoiced_any}
+    # A cancelled order counts only if it was paid (has a refund): the refund then nets it out, as on the
+    # AutoCount side (invoice + credit note). A cancelled order with no refund was never a sale.
+    sh_week = {n: o for n, o in orders.items() if start <= o["created"] <= week_end
+               and (not o["cancelled"] or any(amount != 0 for _, amount in o["refunds"]))}
+    sh_order = {n: _ex(o["subtotal"] + o["shipping"], o["tax"]) for n, o in sh_week.items()}
+    sh_ref = {}
+    for n, o in orders.items():
+        for day, amount in o["refunds"]:
+            if start <= day <= week_end:
+                sh_ref[n] = sh_ref.get(n, ZERO) + _ex(amount, o["tax"])
+    components = []
+
+    def add(order, part, bucket, amount, note=""):
+        if amount != 0 or bucket != "match":
+            components.append({"order": order, "part": part, "bucket": bucket, "amount": amount, "note": note})
+
+    core, adj, cn_week = dict(core), dict(adj), dict(cn_week)  # plain dicts: membership tests below stay true
+    for order in sorted(set(core) | set(sh_week) | set(adj)):
+        if order == "":
+            add("(no order ref)", "invoice", "U", core.get(order, ZERO) + adj.get(order, ZERO),
+                "AutoCount lines without an order name")
+            continue
+        diff = core.get(order, ZERO) - sh_order.get(order, ZERO)
+        if order in sh_week and order in core:
+            if abs(diff) <= TOL:
+                add(order, "invoice", "R8" if diff else "match", diff)
+            elif sh_week[order]["tax"] == 0:
+                add(order, "invoice", "R5", diff, "Shopify tax 0; AutoCount divides by 1.09")
+            elif sh_week[order]["edited"]:
+                add(order, "invoice", "R3", diff)
+            else:
+                add(order, "invoice", "U", diff, "invoice differs from the Shopify order")
+        elif order in sh_week and order in r6:
+            # Only the part Shopify refunded (in any week) pairs off with its refund as R6. A part Shopify
+            # kept (for example a cancellation fee) never reached AutoCount, so it is unexplained.
+            refunded = sum((_ex(amount, sh_week[order]["tax"]) for _, amount in sh_week[order]["refunds"]), ZERO)
+            if abs(diff + refunded) <= TOL:
+                add(order, "invoice", "R6", diff, "cancelled in Shopify before invoicing")
+            else:
+                add(order, "invoice", "R6", -refunded, "cancelled in Shopify before invoicing (refunded part)")
+                add(order, "invoice", "U", diff + refunded, "kept by Shopify after cancelling, never in AutoCount")
+        elif order in sh_week:
+            note = "invoiced in another week" if order in invoiced_any else "no AutoCount invoice yet"
+            add(order, "invoice", "U", diff, note)
+        elif order in core:
+            o = orders.get(order)
+            note = ("cancelled in Shopify" if o and o["cancelled"] else
+                    "order created in another week" if o else "order not in the Shopify file")
+            add(order, "invoice", "U", diff, note)
+        if adj.get(order):
+            matched = cn_any[order] != 0 and abs(abs(adj[order]) - abs(cn_any[order])) <= TOL
+            add(order, "adjustment", "R1" if matched else "R3", adj[order],
+                "credit note for the same amount" if matched else "invoice adjustment without a matching credit note")
+    for order in sorted(set(cn_week) | set(sh_ref)):
+        diff = cn_week.get(order, ZERO) + sh_ref.get(order, ZERO)
+        if order in cn_week and order in sh_ref:
+            add(order, "refund", "R8" if abs(diff) <= TOL and diff else ("match" if not diff else "U"), diff,
+                "" if abs(diff) <= TOL else "credit note differs from the Shopify refund")
+        elif order in sh_ref and order in r6:
+            add(order, "refund", "R6", diff, "refund of an order cancelled before invoicing")
+        elif order in sh_ref:
+            later = sorted(d for d in cn_dates[order] if d > week_end)
+            add(order, "refund", "R2", diff, "credit note on %s" % later[0].isoformat() if later else "no credit note yet")
+        else:
+            refunded = any(d < start or d > week_end for d, _ in orders.get(order, {}).get("refunds", []))
+            add(order, "refund", "R2" if refunded else "U", diff,
+                "Shopify refund in another week" if refunded else "credit note without a Shopify refund")
+
+    ac_total = sum((l.subtotal for l in in_week), ZERO)
+    sh_total = sum(sh_order.values(), ZERO) - sum(sh_ref.values(), ZERO)
+    buckets = defaultdict(lambda: ZERO)
+    for c in components:
+        if c["bucket"] != "match":
+            buckets[c["bucket"]] += c["amount"]
+    unexplained = buckets.get("U", ZERO)
+    limit = max(Decimal("10"), cents(abs(sh_total) * Decimal("0.005")))
+    missing = sorted(set(sh_week) - ac_invoiced - r6)
+    extra = sorted(ac_invoiced - set(sh_week))
+    result = {
+        "week_end": week_end.isoformat(),
+        "autocount_net_receipts": ac_total, "shopify_net_receipts": sh_total, "difference": ac_total - sh_total,
+        "orders": {"autocount": len(ac_invoiced), "shopify": len(sh_week), "missing_in_autocount": missing,
+                   "cancelled_before_invoicing": sorted(set(sh_week) & r6),
+                   "not_in_shopify_week": extra, "ok": not missing and not extra},
+        "buckets": dict(buckets), "components": components, "unexplained": unexplained,
+        "unexplained_limit": limit, "unexplained_ok": abs(unexplained) <= limit,
+    }
+    if script is not None:
+        f = figures(lines, start, week_end, adjustment_codes)
+        ac = {"orders": Decimal(f["documents"]), "gross_sales": f["gross"],
+              "discounts": f["discounts"] + f["adjustments"], "refunds": f["cn"], "net_sales": f["net"],
+              "shipping": f["fees"], "net_receipts": f["net"] + f["fees"]}
+        rows = {k: {"apps_script": script[k], "autocount": ac[k], "difference": ac[k] - script[k]} for k in script}
+        explained = sum((v for k, v in buckets.items() if k != "U"), ZERO)
+        r4 = (ac["shipping"] - script["shipping"]) if "shipping" in script else ZERO
+        remainder = None
+        if "net_receipts" in script:
+            remainder = ac["net_receipts"] - script["net_receipts"] - explained - r4
+        b_limit = max(Decimal("25"), cents(abs(script.get("net_receipts", ZERO)) * Decimal("0.01")))
+        result["apps_script"] = {
+            "rows": rows, "r4_shipping_basis": r4, "remainder": remainder, "limit": b_limit,
+            "r9_apps_script_only": (remainder - unexplained) if remainder is not None else None,
+            "ok": remainder is not None and abs(remainder) <= b_limit,
+        }
+    result["verdict"] = "PASS" if (result["orders"]["ok"] and result["unexplained_ok"]
+                                   and result.get("apps_script", {}).get("ok", True)) else "FLAG"
+    return result
+
+
+def recon_markdown(r):
+    out = ["# Shopify reconciliation, week to %s" % r["week_end"], "",
+           "PRIVATE: order names and amounts. Verdict: **%s**" % r["verdict"], "",
+           "| Figure | SGD ex-GST |", "|---|---|",
+           "| AutoCount net receipts (net sales + shipping) | %s |" % money(r["autocount_net_receipts"]),
+           "| Shopify net receipts (orders created in the week + shipping - refunds in the week) | %s |" % money(r["shopify_net_receipts"]),
+           "| Difference (AutoCount - Shopify) | %s |" % money(r["difference"]),
+           "| Unexplained (limit %s) | %s |" % (money(r["unexplained_limit"]), money(r["unexplained"])), "",
+           "Orders: AutoCount %d, Shopify %d. Missing in AutoCount: %s. Not in the Shopify week: %s. "
+           "Cancelled before invoicing (R6): %s." % (
+               r["orders"]["autocount"], r["orders"]["shopify"], ", ".join(r["orders"]["missing_in_autocount"]) or "none",
+               ", ".join(r["orders"]["not_in_shopify_week"]) or "none",
+               ", ".join(r["orders"]["cancelled_before_invoicing"]) or "none"), "",
+           "## Buckets", "", "| Code | What | SGD |", "|---|---|---|"]
+    for code in sorted(r["buckets"]):
+        out.append("| %s | %s | %s |" % (code, BUCKETS[code], money(r["buckets"][code])))
+    out += ["", "## By order", "", "| Order | Part | Bucket | SGD | Note |", "|---|---|---|---|---|"]
+    for c in r["components"]:
+        out.append("| %s | %s | %s | %s | %s |" % (c["order"], c["part"], c["bucket"], money(c["amount"]), c["note"]))
+    if "apps_script" in r:
+        b = r["apps_script"]
+        out += ["", "## Against the Apps Script email (week level)", "",
+                "| Figure | Apps Script | AutoCount | Difference |", "|---|---|---|---|"]
+        for k, v in b["rows"].items():
+            out.append("| %s | %s | %s | %s |" % (k, money(v["apps_script"]), money(v["autocount"]), money(v["difference"])))
+        out += ["", "R4 shipping GST basis: %s. Remainder after R1-R8: %s (limit %s). Named R9 (Apps Script only): %s." % (
+            money(b["r4_shipping_basis"]), money(b["remainder"]) if b["remainder"] is not None else "n/a",
+            money(b["limit"]), money(b["r9_apps_script_only"]) if b["r9_apps_script_only"] is not None else "n/a")]
+    return "\n".join(out) + "\n"
+
+
+def read_recon_lines(folder, week_end):
+    """Shopify-channel lines from the sales CSVs of the week's months and the month before
+    (for invoice adjustments and credit notes just outside the week)."""
+    start = week_start(week_end)
+    first = (start.replace(day=1) - timedelta(days=1)).replace(day=1)
+    lines = []
+    for month in months_between(first, week_end + timedelta(days=31)):
+        path = Path(folder) / ("sales_lines_%s.csv" % month)
+        if path.is_file():
+            lines += [l for l in _parse_lines(_read_bytes(path), month) if l.channel == "shopify"]
+    return lines
+
+
+def _inside_repo(path):
+    try:
+        Path(path).resolve().relative_to(REPO_ROOT)
+        return True
+    except ValueError:
+        return False
+
+
+def run_recon(args):
+    try:
+        week_end = date.fromisoformat(args.week_end)
+    except ValueError:
+        return {"ok": False, "code": "recon_week_end"}, EXIT_SETTINGS
+    if week_end.weekday() != 6:
+        return {"ok": False, "code": "recon_week_end"}, EXIT_SETTINGS
+    if _inside_repo(args.out):
+        # The report holds order names and amounts: never inside the (public) repository clone.
+        return {"ok": False, "code": "recon_out_inside_repo"}, EXIT_SETTINGS
+    codes = tuple(args.adjustment_code)
+    if not codes or not all(ITEM_CODE_RE.fullmatch(c) for c in codes):
+        return {"ok": False, "code": "recon_adjustment_code"}, EXIT_SETTINGS
+    try:
+        orders = parse_shopify_orders(json.loads(Path(args.shopify_orders).read_text(encoding="utf-8")), week_end)
+        script = None
+        if args.apps_script:
+            script = parse_apps_script(json.loads(Path(args.apps_script).read_text(encoding="utf-8")), week_end)
+    except ReconInputError as exc:
+        return {"ok": False, "code": exc.code}, EXIT_SETTINGS
+    except (OSError, ValueError):
+        return {"ok": False, "code": "recon_input_unreadable"}, EXIT_SETTINGS
+    try:
+        lines = read_recon_lines(args.sales_folder, week_end)
+    except Hold as hold:
+        return {"ok": False, "code": "recon_sales_%s" % hold.code}, EXIT_SETTINGS
+    result = reconcile(lines, orders, week_end, codes, script)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(recon_markdown(result), encoding="utf-8")
+    return {"ok": True, "week_end": week_end.isoformat(), "verdict": result["verdict"],
+            "orders_ok": result["orders"]["ok"], "unexplained_ok": result["unexplained_ok"],
+            "apps_script_ok": result.get("apps_script", {}).get("ok")}, EXIT_OK
+
+
+# --------------------------------------------------------------------------------------------- #
+# Command line
+# --------------------------------------------------------------------------------------------- #
+
+def local_now():
+    return datetime.now(SGT).replace(tzinfo=None, microsecond=0)
+
+
+def _print(value):
+    print(json.dumps(value, separators=(",", ":"), sort_keys=True))
+
+
+def main(argv=None, *, now=None, **hooks):
+    parser = argparse.ArgumentParser(description="Weekly sales-by-channel reports (#246 SW1).")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("check-settings", "check", "run"):
+        p = sub.add_parser(name)
+        p.add_argument("--config", required=True)
+        if name == "check":
+            p.add_argument("--write-event", help="write the built event (with the reports) to this private file")
+    r = sub.add_parser("recon")
+    r.add_argument("--sales-folder", required=True)
+    r.add_argument("--week-end", required=True)
+    r.add_argument("--shopify-orders", required=True)
+    r.add_argument("--apps-script")
+    r.add_argument("--adjustment-code", action="append", default=[])
+    r.add_argument("--out", required=True)
+    args = parser.parse_args(argv)
+
+    if args.command == "recon":
+        summary, code = run_recon(args)
+        _print(summary)
+        return code
+    try:
+        settings = load_settings(args.config)
+    except SettingsError as exc:
+        _print({"ok": False, "code": exc.code})
+        return EXIT_SETTINGS
+    if args.command == "check-settings":
+        _print({"ok": True})
+        return EXIT_OK
+    job = SalesWeeklyRun(settings, now or local_now(), **hooks)
+    try:
+        if args.command == "check":
+            summary, event = job.check()
+            if args.write_event and event is not None:
+                if _inside_repo(args.write_event):
+                    _print({"ok": False, "code": "event_out_inside_repo"})
+                    return EXIT_SETTINGS
+                _write_json_atomic(Path(args.write_event), event)
+            _print(summary)
+            return EXIT_OK
+        code, summary = job.run()
+    except Exception:  # noqa: BLE001 - one closed code, no traceback or path in the task log
+        _print({"ok": False, "code": "internal_error"})
+        return EXIT_INTERNAL
+    _print(summary)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
