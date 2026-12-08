@@ -18,6 +18,12 @@ from courier_statement_downloader.guard import (
 )
 
 P = PathTemplate.parse
+
+
+def Q(text: str) -> PathTemplate:
+    """A quiet write's template, which may hold {n} once."""
+
+    return PathTemplate.parse(text, digits=True)
 USERNAME = "bot@example.com"
 LOGIN_BODY = b'{"u": "bot@example.com", "p": "x"}'
 
@@ -260,20 +266,29 @@ class PathTemplateReader(unittest.TestCase):
         self.assertFalse(P("/").matches("/x"))
 
     def test_digits_inside_a_segment_and_a_trailing_slash(self) -> None:
-        collect = P("/api/v{n}/collect")
+        collect = Q("/api/v{n}/collect")
         self.assertTrue(collect.matches("/api/v2/collect"))
         self.assertTrue(collect.matches("/api/v10/collect"))
         for path in ("/api/v/collect", "/api/vx/collect", "/api/2/collect", "/api/v2/collect/",
                      "/api/v2/collect/x", "/api/v2a/collect", "/api/v٢/collect", "/api/v" + "9" * 13 + "/collect"):
             with self.subTest(path=path):
                 self.assertFalse(collect.matches(path))
-        envelope = P("/api/{n}/envelope/")
+        envelope = Q("/api/{n}/envelope/")
         self.assertTrue(envelope.matches("/api/4501/envelope/"))
         for path in ("/api/4501/envelope", "/api/4501/envelope//", "/api/x/envelope/", "/api/4501/envelope/x"):
             with self.subTest(path=path):
                 self.assertFalse(envelope.matches(path))
         self.assertTrue(P("/index.php/").matches("/index.php/"))
         self.assertFalse(P("/index.php/").matches("/index.php"))
+
+    def test_digit_pattern_only_once_and_only_in_quiet_templates(self) -> None:
+        for text in ("/api/v{n}/collect", "/api/{n}/envelope/", "/a/{n}"):
+            with self.subTest(text=text), self.assertRaises(TemplateError):
+                P(text)
+        for text in ("/a{n}/b{n}", "/api/v{n}/{n}", "/a/{n}{n}"):
+            with self.subTest(text=text), self.assertRaises(TemplateError):
+                Q(text)
+        self.assertEqual(Q("/api/v{n}/collect").segments, ("api", "v{n}", "collect"))
 
 
 class HostPatterns(unittest.TestCase):
@@ -289,7 +304,7 @@ class HostPatterns(unittest.TestCase):
 
     def test_quiet_write_host_pattern_matches_digits_only(self) -> None:
         guard = make_guard(quiet_writes=[WriteRule("ignored", "POST", "o{n}.ingest.example.net",
-                                                   P("/api/{n}/envelope/"))])
+                                                   Q("/api/{n}/envelope/"))])
         quiet = guard.decide("POST", "https://o4501.ingest.example.net/api/77/envelope/", navigation=False)
         self.assertEqual(quiet.reason, "quiet_refused")
         for url in ("https://ox.ingest.example.net/api/77/envelope/",
@@ -303,6 +318,12 @@ class HostPatterns(unittest.TestCase):
     def test_allowed_writes_never_take_a_host_pattern(self) -> None:
         with self.assertRaises(ValueError):
             make_guard(writes=[WriteRule("login", "POST", "o{n}.example.com", P("/api/login"))])
+
+    def test_allowed_writes_and_download_paths_never_take_a_digit_pattern(self) -> None:
+        with self.assertRaises(ValueError):
+            make_guard(writes=[WriteRule("login", "POST", "api.example.com", Q("/api/v{n}/login"))])
+        with self.assertRaises(ValueError):
+            make_guard(download_paths=[Q("/statements/files/{n}")])
 
 
 GATEWAY = "https://api.example.com/index.php/"
@@ -375,6 +396,12 @@ class ShapeCapture(unittest.TestCase):
         guard.close_write("login")
         self.assertEqual(guard.decide("POST", GATEWAY, navigation=False, body=LOGIN_BODY).reason, "write_step_closed")
 
+    def test_capture_lets_only_a_post_through(self) -> None:
+        for method in ("PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                decision = self.guard().decide(method, GATEWAY + "?_m=login", navigation=False, body=LOGIN_BODY)
+                self.assertEqual((decision.allowed, decision.reason), (False, "write_not_allowed"))
+
     def test_without_capture_mode_an_unlisted_write_is_refused(self) -> None:
         guard = make_guard(writes=[])
         guard.open_write("login", uses=1, markers=body_markers(USERNAME))
@@ -394,6 +421,66 @@ class ShapeCapture(unittest.TestCase):
         for secret in ("0001112223", "bot@example.com", "bot%40", "abcDEF123", "\"p\""):
             self.assertNotIn(secret, text)
         self.assertEqual(query_shape("a=Bob%20Tan"), "a={v}")
+
+    def test_username_in_a_path_is_masked(self) -> None:
+        guard = self.guard()
+        for url in ("https://portal.example.com/api/accounts/bot@example.com/status",
+                    "https://portal.example.com/api/accounts/bot%40example.com/status",
+                    "https://portal.example.com/api/accounts/BOT%40EXAMPLE.COM/status"):
+            guard.record(guard.decide("GET", url, navigation=False))
+        text = repr(guard.shape_log())
+        for leak in ("bot@", "bot%40", "BOT", "example.com/status"):
+            self.assertNotIn(leak, text)
+        self.assertIn("/api/accounts/{x}/status", text)
+
+    def test_any_email_in_a_path_is_masked(self) -> None:
+        # Not the bot's username: any @ or %40 is masked on its own.
+        guard = make_guard(writes=[])
+        for url in ("https://portal.example.com/api/someone@example.com/x",
+                    "https://portal.example.com/api/someone%40example.com/x"):
+            guard.record(guard.decide("GET", url, navigation=False))
+        self.assertEqual({s["path"] for s in guard.shape_log()}, {"/api/{x}/x"})
+
+    def test_the_login_step_hides_its_username(self) -> None:
+        guard = make_guard(writes=[], capture_login=True)
+        guard.open_write("login", uses=1, markers=body_markers("fakebotname"))
+        guard.close_write("login")
+        guard.record(guard.decide("GET", "https://portal.example.com/api/fakebotname/x", navigation=False))
+        self.assertEqual(guard.shape_log()[0]["path"], "/api/{x}/x")
+
+    def test_letter_only_token_in_a_query_is_masked(self) -> None:
+        guard = make_guard(writes=[])
+        guard.record(guard.decide("GET", "https://portal.example.com/api?sess=AbCdEfGhIjKlMnOpQr",
+                                  navigation=False))
+        self.assertNotIn("AbCdEfGhIjKlMnOpQr", repr(guard.shape_log()))
+
+    def test_bare_key_in_a_query_is_masked(self) -> None:
+        guard = make_guard(writes=[])
+        for url in ("https://portal.example.com/api?AbCdEfGhIjKl", "https://portal.example.com/api?eyJhbGciOiJ",
+                    "https://portal.example.com/api?bot%40example.com", "https://portal.example.com/api?x=1&Ab=CdEf"):
+            guard.record(guard.decide("GET", url, navigation=False))
+        text = repr(guard.shape_log())
+        for leak in ("AbCdEfGhIjKl", "eyJhbGciOiJ", "bot", "CdEf"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(query_shape("AbCdEfGhIjKl"), "{k}")
+
+    def test_a_plain_word_username_is_masked_wherever_it_appears(self) -> None:
+        # A username with no @ and no digits is still never shown, in any case or
+        # encoding, from the moment the portal hands it to the guard.
+        guard = make_guard(writes=[])
+        guard.hide(body_markers("fakebotname"))
+        guard.record(guard.decide("GET", "https://portal.example.com/api/fakebotname/exists?u=FakeBotName"
+                                  "&FAKEBOTNAME&_m=check", navigation=False))
+        log = guard.shape_log()
+        self.assertNotIn("fakebot", repr(log).lower())
+        self.assertEqual((log[0]["path"], log[0]["query"]), ("/api/{x}/exists", "u={v}&{k}&_m=check"))
+
+    def test_operation_names_still_show(self) -> None:
+        self.assertEqual(query_shape("_m=login&lang=en&op=sync_state&a=getTrialRecords&v=wallet-balance"),
+                         "_m=login&lang=en&op=sync_state&a=getTrialRecords&v=wallet-balance")
+        for value in ("AbCd", "getById", "SG", "abcdefghijklmnopq", "a.b", "x" * 40, "sync__state"):
+            with self.subTest(value=value):
+                self.assertEqual(query_shape("k=" + value), "k={v}")
 
 
 class ForbiddenTokens(unittest.TestCase):

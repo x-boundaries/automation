@@ -27,7 +27,7 @@ from urllib.parse import urljoin
 
 from .config import Config
 from .errors import CourierError
-from .files import parse_month_text, server_name_month
+from .files import parse_month_text, server_name_months
 from .guard import Decision, ReadOnlyGuard, body_markers
 
 POLL_MS = 100
@@ -54,6 +54,8 @@ class PlaywrightPortal:
         self._config = config
         self._guard = guard
         self._credentials = credentials
+        # The username never shows in a request shape, even before the login step.
+        guard.hide(body_markers(credentials.username))
         self._headed = headed
         self._playwright = None
         self._browser = None
@@ -324,12 +326,15 @@ class PlaywrightPortal:
         raise CourierError("LL_LAYOUT_DRIFT", "after login")
 
     def wait_for_landing(self) -> None:
-        """Shape capture ends here: let the page after the login finish loading."""
+        """Shape capture ends here: let the page after the login finish loading
+        and its requests settle (at most one step's time each), so the shapes
+        hold the landing page's own requests too."""
 
-        try:
-            self._page.wait_for_load_state("load", timeout=self._config.step_ms)
-        except Exception:
-            pass  # a slow landing page still ends the capture; the guard has the shapes
+        for state in ("load", "networkidle"):
+            try:
+                self._page.wait_for_load_state(state, timeout=self._config.step_ms)
+            except Exception:
+                pass  # a slow or busy landing page still ends the capture; the guard has the shapes
         self._check_guard()
 
     @property
@@ -444,7 +449,10 @@ class PlaywrightPortal:
         except Exception:
             return []
 
-    def download(self, month: str, kind: str) -> bytes:
+    def download(self, month: str, kind: str) -> tuple[bytes, bool]:
+        """The file's bytes, and whether the server's file name carried dates
+        that were checked against the month."""
+
         year = None
         if self._has_picker:
             year = int(month[:4])
@@ -469,14 +477,14 @@ class PlaywrightPortal:
                 with open(download.path(), "rb") as handle:
                     data = handle.read()
                 # The server's own file name (never printed) may carry the
-                # statement's dates: they must be the month asked for.
-                named = server_name_month(download.suggested_filename)
+                # statement's dates: both must be in the month asked for.
+                named = server_name_months(download.suggested_filename)
             finally:
                 try:
                     download.delete()
                 except Exception:
                     pass
-            if named is not None and named != month:
+            if named is not None and named != (month, month):
                 raise CourierError("LL_FILE_INVALID", "statement month mismatch")
         except CourierError:
             raise
@@ -486,4 +494,4 @@ class PlaywrightPortal:
         finally:
             self._guard.close_write("statement_export")
         self._check_guard()
-        return data
+        return data, named is not None

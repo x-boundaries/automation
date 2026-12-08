@@ -121,10 +121,10 @@ class _Reader:
             raise self.fail(where + " must be a short list")
         return tuple(self.host(v, where) for v in value)
 
-    def template(self, value: Any, where: str) -> PathTemplate:
+    def template(self, value: Any, where: str, *, digits: bool = False) -> PathTemplate:
         self.text(value, where, 256)
         try:
-            return PathTemplate.parse(value)
+            return PathTemplate.parse(value, digits=digits)
         except TemplateError as exc:
             raise self.fail(where + " is not a plain path template") from exc
 
@@ -145,11 +145,16 @@ class _Reader:
                 raise self.fail(where + " purpose or method is outside the closed list")
             operations = entry.get("operations", [])
             if not isinstance(operations, list) or len(operations) > 10 or not all(
-                    isinstance(o, str) and OPERATION_KEY.match(o) for o in operations):
+                    isinstance(o, str) and OPERATION_KEY.match(o) and PLACEHOLDER not in o for o in operations):
                 raise self.fail(where + " operations must be short query keys (name or name=value)")
+            # The courier's login goes to a shared gateway path, so a login entry
+            # must pin its operation key; a path-only entry would admit any
+            # operation on that path during the login step.
+            if entry["purpose"] == "login" and not operations:
+                raise self.fail(where + " login entry must pin its operation key")
             rules.append(WriteRule(entry["purpose"], entry["method"],
                                    self.host(entry["host"], where, allow_digits=quiet),
-                                   self.template(entry["path"], where), tuple(operations)))
+                                   self.template(entry["path"], where, digits=quiet), tuple(operations)))
         return tuple(rules)
 
     def number(self, value: Any, where: str, low: int, high: int) -> int:

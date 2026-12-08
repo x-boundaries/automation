@@ -93,6 +93,7 @@ class PortalSyntheticTests(unittest.TestCase):
     def test_download_files_both_statements_with_one_login(self) -> None:
         portal, result = self.run_case(Scenario())
         self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual([f["server_month_checked"] for f in result["files"]], [False, False])
         self.assertEqual(self.staged(), {
             "2026-11 Courier statement.pdf": fake_pdf("2026-11"),
             "2026-11 Courier statement breakdown.xlsx": fake_xlsx("2026-11"),
@@ -342,6 +343,31 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(portal.count("POST", "/index.php/"), 1)
         self.assertIn("write_step_closed", {s["reason"] for s in result["shapes"]})
 
+    def test_landing_page_write_after_the_login_ends_the_capture(self) -> None:
+        portal, result = self.gateway_case(Scenario(gateway=True, landing_post=True), command="capture-shapes",
+                                           guard={"writes": []})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertEqual(portal.count("POST", "/index.php/?_m=login"), 1)
+        self.assertEqual(portal.count("POST", "/index.php/?_m=home_feed"), 0)
+        writes = {(s["reason"], s["query"]) for s in result["shapes"] if s["category"] == "write"}
+        self.assertEqual(writes, {("allowed_login_capture", "_m=login"), ("write_step_closed", "_m=home_feed")})
+        # The day's one login is used: a second capture the same day never opens the portal.
+        again, second = self.gateway_case(Scenario(gateway=True), command="capture-shapes", guard={"writes": []})
+        self.assertEqual(second["code"], "LL_GUARD_BLOCKED", second)
+        self.assertEqual(second["detail"], "login stopped earlier today")
+        self.assertEqual(again.requests, [])
+
+    def test_username_never_shows_in_the_shapes(self) -> None:
+        # A username with no @ and no digits, sent by the page as the bot types it
+        # (before the login step opens), is still masked.
+        self.username = "fakebotname"
+        portal, result = self.gateway_case(Scenario(gateway=True, username_probe=True), command="capture-shapes",
+                                           guard={"writes": []})
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(portal.count("GET", "/api/accounts/fakebotname/status"), 1)
+        self.assertIn("/api/accounts/{x}/status", {s["path"] for s in result["shapes"]})
+        self.assertNotIn("fakebot", json.dumps(result).lower())
+
     def test_list_refuses_to_start_without_a_login_entry(self) -> None:
         portal, result = self.gateway_case(Scenario(gateway=True), guard={"writes": []})
         self.assertEqual(result["code"], "LL_CONFIG_INVALID", result)
@@ -401,6 +427,12 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(result["code"], "LL_OK", result)
         self.assertEqual([m["month"] for m in result["months"]], list(months))
 
+    def test_dated_row_outside_the_pickers_year_is_drift(self) -> None:
+        months = tuple(f"2026-{m:02d}" for m in range(11, 0, -1))
+        _, result = self.run_case(Scenario(year_picker="select", months=months, stray_dated_row="2025-12"),
+                                  command="list", selectors=self.PICKERS["select"])
+        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
+
     def test_month_name_rows_without_a_picker_are_drift(self) -> None:
         _, result = self.run_case(Scenario(year_picker="select", months=self.TWO_YEARS), command="list")
         self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
@@ -418,6 +450,7 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(sorted(self.staged()), ["2026-11 Courier statement breakdown.xlsx",
                                                  "2026-11 Courier statement.pdf"])
         self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+        self.assertEqual([f["server_month_checked"] for f in result["files"]], [True, True])
         for text in (json.dumps(result), *self.staged()):
             self.assertNotIn("Statement_en", text)
             self.assertNotIn("00000999", text)
@@ -426,6 +459,31 @@ class PortalSyntheticTests(unittest.TestCase):
         _, result = self.run_case(Scenario(blob_download=True, server_name_month="2026-10"))
         self.assertEqual(result["code"], "LL_FILE_INVALID", result)
         self.assertEqual(self.staged(), {})
+
+    def test_server_name_ending_in_another_month_files_nothing(self) -> None:
+        _, result = self.run_case(Scenario(blob_download=True, server_name_to_month="2026-12"))
+        self.assertEqual(result["code"], "LL_FILE_INVALID", result)
+        self.assertEqual(self.staged(), {})
+
+    def test_browser_copy_of_each_download_is_deleted(self) -> None:
+        from playwright.sync_api import Download
+
+        original = Download.delete
+        left_behind: list[bool] = []
+
+        def delete_and_look(download) -> None:
+            path = download.path()
+            original(download)
+            left_behind.append(os.path.exists(path))
+
+        for scenario in (Scenario(), Scenario(blob_download=True)):
+            with self.subTest(blob=scenario.blob_download):
+                self.fresh_root()
+                left_behind.clear()
+                with mock.patch.object(Download, "delete", delete_and_look):
+                    _, result = self.run_case(scenario)
+                self.assertEqual(result["code"], "LL_OK", result)
+                self.assertEqual(left_behind, [False, False])
 
     # --- export write: open only inside one download -------------------
 
@@ -472,7 +530,8 @@ class PortalSyntheticTests(unittest.TestCase):
 
     @staticmethod
     def login_write() -> list[dict]:
-        return [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session"}]
+        return [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session",
+                 "operations": ["_m=login"]}]
 
     # --- a run killed between submit and result ------------------------
 

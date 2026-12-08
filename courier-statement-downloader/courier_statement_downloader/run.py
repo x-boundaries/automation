@@ -130,16 +130,17 @@ class StatementRun:
             if month not in months:
                 raise CourierError("LL_NOT_YET_AVAILABLE")
             filed = store.filed(month)
-            downloaded: dict[str, tuple[str, bytes]] = {}
+            downloaded: dict[str, tuple[str, bytes, bool]] = {}
             for kind in KINDS:
                 if kind in filed:
                     continue
-                data = portal.download(month, kind)
+                data, server_month_checked = portal.download(month, kind)
                 try:
                     extension = validate_statement(kind, data)
                 except FileInvalid as exc:
                     raise CourierError("LL_FILE_INVALID", kind) from exc
-                downloaded[kind] = (statement_filename(month, kind, self._config.label, extension), data)
+                downloaded[kind] = (statement_filename(month, kind, self._config.label, extension), data,
+                                    server_month_checked)
 
         # Last check before anything is filed: no refusal may have happened at all.
         if self._guard.violations:
@@ -147,10 +148,11 @@ class StatementRun:
         files = []
         for kind in KINDS:
             if kind in downloaded:
-                filename, data = downloaded[kind]
+                filename, data, server_month_checked = downloaded[kind]
                 status = store.stage(month, kind, filename, data)
                 files.append({"kind": kind, "filename": filename, "size": len(data),
-                              "sha256": sha256_hex(data), "status": status})
+                              "sha256": sha256_hex(data), "status": status,
+                              "server_month_checked": server_month_checked})
             else:
                 files.append(dict(kind=kind, status="already_filed", **filed[kind]))
         result["files"] = files

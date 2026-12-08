@@ -76,21 +76,25 @@ def parse_month_text(text: str, year: int | None = None) -> str | None:
     return None
 
 
-_SERVER_NAME_DATES = re.compile(r"_(\d{4})-?(\d{2})-?\d{2}_\d{4}-?\d{2}-?\d{2}\.[A-Za-z0-9]{1,5}\Z")
+_SERVER_NAME_DATES = re.compile(r"_(\d{4})-?(\d{2})-?\d{2}_(\d{4})-?(\d{2})-?\d{2}\.[A-Za-z0-9]{1,5}\Z")
 
 
-def server_name_month(name: str) -> str | None:
-    """The month of a server-named statement file such as
-    ``Statement_en_<account>_<from>_<to>.pdf`` (from and to as YYYYMMDD or
-    YYYY-MM-DD), taken from its from-date. None when the name has no such dates."""
+def server_name_months(name: str) -> tuple[str | None, str | None] | None:
+    """The months of the from- and to-dates in a server-named statement file
+    such as ``Statement_en_<account>_<from>_<to>.pdf`` (each date YYYYMMDD or
+    YYYY-MM-DD); a date that is not a real month gives None in its place.
+    None when the name has no such dates."""
 
     match = _SERVER_NAME_DATES.search(name or "")
     if not match:
         return None
-    try:
-        return month_key(int(match.group(1)), int(match.group(2)))
-    except ValueError:
-        return None
+    months: list[str | None] = []
+    for year, month in ((match.group(1), match.group(2)), (match.group(3), match.group(4))):
+        try:
+            months.append(month_key(int(year), int(month)))
+        except ValueError:
+            months.append(None)
+    return months[0], months[1]
 
 
 def today_sgt(now: datetime | None = None) -> date:

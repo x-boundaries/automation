@@ -12,7 +12,7 @@ from courier_statement_downloader.files import (
     alert_due,
     parse_month_text,
     previous_month,
-    server_name_month,
+    server_name_months,
     statement_filename,
     today_sgt,
     validate_month_key,
@@ -59,12 +59,16 @@ class MonthNameAndServerNameTests(unittest.TestCase):
         self.assertIsNone(parse_month_text("NOVEMBRE", 2026))
         self.assertEqual(parse_month_text("Nov 2025", 2026), "2025-11")  # an explicit year wins
 
-    def test_server_name_month(self) -> None:
-        self.assertEqual(server_name_month("Statement_en_00000999_20261101_20261130.pdf"), "2026-11")
-        self.assertEqual(server_name_month("Statement_en_999_2026-11-01_2026-11-30.xlsx"), "2026-11")
-        for name in ("statement.pdf", "Statement_en_20261101.pdf", "x_20261301_20261330.pdf", "", None):
+    def test_server_name_months(self) -> None:
+        self.assertEqual(server_name_months("Statement_en_00000999_20261101_20261130.pdf"), ("2026-11", "2026-11"))
+        self.assertEqual(server_name_months("Statement_en_999_2026-11-01_2026-11-30.xlsx"), ("2026-11", "2026-11"))
+        # Both dates are read: a to-date in another month, or a date that is not
+        # a real month, can never pass as the asked month.
+        self.assertEqual(server_name_months("Statement_en_999_20261101_20261201.pdf"), ("2026-11", "2026-12"))
+        self.assertEqual(server_name_months("x_20261301_20261330.pdf"), (None, None))
+        for name in ("statement.pdf", "Statement_en_20261101.pdf", "", None):
             with self.subTest(name=name):
-                self.assertIsNone(server_name_month(name))
+                self.assertIsNone(server_name_months(name))
 
 
 class NameTests(unittest.TestCase):

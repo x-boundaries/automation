@@ -89,7 +89,7 @@ class ScriptedPortal:
             raise CourierError(self.script.download_error)
         if self.script.silent_violation:
             self.guard.record(self.guard.decide("POST", "https://api.example.com/api/v3/submit", navigation=False))
-        return self.script.files[kind]
+        return self.script.files[kind], False
 
 
 def config_for(root: Path, writes=None):
@@ -97,7 +97,8 @@ def config_for(root: Path, writes=None):
         "schema": "courier-statement-config/v1",
         "portal": {"base_url": "https://portal.example.com", "login_path": "/login",
                    "statements_path": "/settings/statements"},
-        "guard": {"writes": [{"purpose": "login", "method": "POST", "host": "api.example.com", "path": "/api/login"}]
+        "guard": {"writes": [{"purpose": "login", "method": "POST", "host": "api.example.com", "path": "/api/login",
+                              "operations": ["_m=login"]}]
                   if writes is None else writes,
                   "download_paths": ["/files/{id}"]},
         "selectors": {k: "#" + k for k in ("username", "password", "submit", "logged_in", "login_error",

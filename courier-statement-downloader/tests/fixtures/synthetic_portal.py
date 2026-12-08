@@ -52,6 +52,10 @@ class Scenario:
     year_picker: str = ""                       # "select" or "combobox": rows show the month name only
     blob_download: bool = False                 # files come as a blob with a server-made name
     server_name_month: str = ""                 # month the server-made name claims, if not the row's
+    server_name_to_month: str = ""              # month of the name's to-date, if not the from-date's
+    landing_post: bool = False                  # the landing page posts an unlisted gateway operation
+    username_probe: bool = False                # typing the username reads /api/accounts/<it>/status
+    stray_dated_row: str = ""                   # a "Mon YYYY" row for this month in the newest year's list
     files: dict[str, bytes] = field(default_factory=dict)
 
     def file_for(self, name: str) -> bytes:
@@ -157,7 +161,7 @@ class SyntheticPortal:
                 parts = urlsplit(self.path)
                 is_gateway_login = (parts.path == "/index.php/"
                                     and parse_qs(parts.query).get("_m") == ["login"])
-                if self.path == "/api/session" or is_gateway_login:
+                if parts.path == "/api/session" or is_gateway_login:
                     if portal.scenario.hang_login:
                         portal.release.wait(60)
                         try:
@@ -214,11 +218,14 @@ class SyntheticPortal:
             return b"""<!doctype html><html><body>
 <p>Enter the code we sent to your phone.</p><input id="otp-input" placeholder="code">
 </body></html>"""
-        login_url = "/index.php/?_m=login" if self.scenario.gateway else "/api/session"
+        login_url = "/index.php/?_m=login" if self.scenario.gateway else "/api/session?_m=login"
         landing = "/" if self.scenario.gateway else "/settings/statements"
         decoy = ("await fetch('/index.php/?_m=sync_state', {method: 'POST', headers: {'Content-Type': 'application/json'},"
                  " body: JSON.stringify({u: document.getElementById('username').value})}).catch(() => {});"
                  if self.scenario.gateway_decoy else "")
+        probe = ("document.getElementById('username').oninput = e =>"
+                 " fetch('/api/accounts/' + encodeURIComponent(e.target.value) + '/status').catch(() => {});"
+                 if self.scenario.username_probe else "")
         return f"""<!doctype html><html><body>
 <div id="code-first"><p>We will send a code to your phone.</p>
 <button id="use-password" type="button">Log in with password</button></div>
@@ -230,6 +237,7 @@ class SyntheticPortal:
 {captcha}
 <script>
 {self._telemetry_js()}
+{probe}
 document.getElementById('use-password').onclick = () => {{
   document.getElementById('pw-form').style.display = 'block';
   document.getElementById('code-first').style.display = 'none';
@@ -246,9 +254,13 @@ document.getElementById('submit').onclick = async () => {{
 </script></body></html>""".encode("utf-8")
 
     def landing_page(self) -> bytes:
+        # The landing post comes a little after the page shows, as a home-page
+        # widget's would: after the login step has closed.
+        post = ("setTimeout(() => fetch('/index.php/?_m=home_feed', {method: 'POST', body: '{}'})"
+                ".catch(() => {}), 400);" if self.scenario.landing_post else "")
         return f"""<!doctype html><html><body>
 <h1 id="statements-title">Home</h1><p>Signed in.</p>
-<script>{self._telemetry_js()}</script></body></html>""".encode("utf-8")
+<script>{self._telemetry_js()}{post}</script></body></html>""".encode("utf-8")
 
     def _row_html(self, month: str, label: str, row_class: str) -> str:
         return (f'<tr class="{row_class}"><td class="month">{label}</td>'
@@ -266,6 +278,9 @@ document.getElementById('submit').onclick = async () => {{
             for year in years:
                 rows = "".join(self._row_html(m, _MONTH_NAMES[int(m[5:]) - 1], row_class)
                                for m in self.scenario.months if m.startswith(year))
+                if self.scenario.stray_dated_row and year == years[0]:
+                    rows += self._row_html(self.scenario.stray_dated_row, _label(self.scenario.stray_dated_row),
+                                           row_class)
                 templates += f'<template id="rows-{year}">{rows}</template>'
             if self.scenario.year_picker == "select":
                 options = "".join(f"<option>{y}</option>" for y in years)
@@ -310,11 +325,13 @@ document.getElementById('submit').onclick = async () => {{
 <script>
 const BLOB = {"true" if self.scenario.blob_download else "false"};
 const SERVER_MONTH = '{self.scenario.server_name_month}';
+const SERVER_TO_MONTH = '{self.scenario.server_name_to_month}';
 function serverName(f) {{
   const kind = f.split('-')[0];
   const month = SERVER_MONTH || f.slice(kind.length + 1);
   const ym = month.replace('-', '');
-  return 'Statement_en_{FAKE_ACCOUNT}_' + ym + '01_' + ym + '28.' + (kind === 'summary' ? 'pdf' : 'xlsx');
+  const toYm = (SERVER_TO_MONTH || month).replace('-', '');
+  return 'Statement_en_{FAKE_ACCOUNT}_' + ym + '01_' + toYm + '28.' + (kind === 'summary' ? 'pdf' : 'xlsx');
 }}
 async function fetchFile(b) {{
   {refused_post}
@@ -365,7 +382,8 @@ def portal_config(portal: SyntheticPortal, root: Path, **overrides) -> dict:
             "statements_path": "/settings/statements",
         },
         "guard": {
-            "writes": [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session"}],
+            "writes": [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session",
+                        "operations": ["_m=login"]}],
             "download_paths": ["/statements/files/{id}"],
         },
         "selectors": {

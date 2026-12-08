@@ -20,6 +20,7 @@ FAKE_VALUES = {
     "/REPLACE_WITH_LOGIN_PATH": "/login",
     "REPLACE_WITH_LOGIN_API_HOST": "api.example.com",
     "/REPLACE_WITH_LOGIN_API_PATH": "/api/login",
+    "REPLACE_WITH_LOGIN_OPERATION_KEY": "_m=login",
     "/REPLACE_WITH_DOWNLOAD_PATH/{id}": "/statements/files/{id}",
     "REPLACE_WITH_FILE_LABEL": "Courier",
     "C:\\REPLACE_WITH_PRIVATE_STATE_FOLDER": ROOT + "-state",
@@ -142,6 +143,21 @@ class ConfigReaderTests(unittest.TestCase):
         data["guard"]["writes"] = []
         self.assertFalse(parse_config(data).has_login_write)
 
+    def test_login_entry_must_pin_its_operation_key(self) -> None:
+        for operations in ([], None, ["REPLACE_WITH_LOGIN_OPERATION_KEY"]):
+            with self.subTest(operations=operations):
+                data = filled_example()
+                if operations is None:
+                    data["guard"]["writes"][0].pop("operations")
+                else:
+                    data["guard"]["writes"][0]["operations"] = operations
+                self.assert_refused(data)
+        # An export entry needs no pin.
+        data = filled_example()
+        data["guard"]["writes"].append({"purpose": "statement_export", "method": "POST",
+                                        "host": "api.example.com", "path": "/api/statements/export"})
+        self.assertEqual(parse_config(data).writes[1].operations, ())
+
     def test_loopback_http_allowed_for_tests(self) -> None:
         data = filled_example()
         data["portal"]["base_url"] = "http://127.0.0.1:8123"
@@ -174,6 +190,8 @@ class ConfigReaderTests(unittest.TestCase):
             self.assertEqual(result["code"], "LL_OK")
             self.assertEqual(result["writes"][0]["purpose"], "login")
             self.assertIs(result["login_write"], True)
+            self.assertEqual(result["login_operations"], ["_m=login"])
+            self.assertEqual(result["writes"][0]["operations"], ["_m=login"])
             self.assertEqual(result["quiet_writes"], [])
 
             out = io.StringIO()
@@ -192,6 +210,29 @@ class ConfigReaderTests(unittest.TestCase):
                 with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), \
                         self.assertRaises(SystemExit):
                     main(["--config", str(path), *argv])
+
+
+class DigitPatternsOnlyWhereRuled(unittest.TestCase):
+    """Ruling 2: {n} only in quiet_writes, once, in one path segment or the first host label."""
+
+    def refused(self, mutate) -> None:
+        data = copy.deepcopy(filled_example())
+        mutate(data)
+        with self.assertRaises(CourierError):
+            parse_config(data)
+
+    def test_allowed_write_path_takes_no_digit_pattern(self) -> None:
+        self.refused(lambda c: c["guard"]["writes"][0].update(path="/api/v{n}/login"))
+
+    def test_download_path_takes_no_digit_pattern(self) -> None:
+        self.refused(lambda c: c["guard"].update(download_paths=["/files/{n}"]))
+
+    def test_quiet_path_takes_digit_pattern_in_one_segment_only(self) -> None:
+        self.refused(lambda c: c["guard"].update(quiet_writes=[
+            {"purpose": "ignored", "method": "POST", "host": "t.example.net", "path": "/a{n}/b{n}"}]))
+
+    def test_page_paths_take_no_digit_pattern(self) -> None:
+        self.refused(lambda c: c["portal"].update(landing_paths=["/home{n}"]))
 
 
 if __name__ == "__main__":

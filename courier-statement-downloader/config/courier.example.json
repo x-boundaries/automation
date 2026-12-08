@@ -10,7 +10,7 @@
     "read_hosts": [],
     "writes": [
       {"purpose": "login", "method": "POST", "host": "REPLACE_WITH_LOGIN_API_HOST", "path": "/REPLACE_WITH_LOGIN_API_PATH",
-       "operations": []}
+       "operations": ["REPLACE_WITH_LOGIN_OPERATION_KEY"]}
     ],
     "quiet_writes": [],
     "download_hosts": [],

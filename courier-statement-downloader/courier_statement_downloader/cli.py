@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
             "quiet_writes": [{"method": w.method, "host": w.host, "path": w.path.text}
                              for w in config.quiet_writes],
             "login_write": config.has_login_write,
+            "login_operations": [o for w in config.writes if w.purpose == "login" for o in w.operations],
             "download_paths": [t.text for t in config.download_paths],
         })
 
