@@ -222,7 +222,7 @@ on:
       # Hub buying tools (#246 L3): Node runs the module over a fake fixture in the `rest` shard.
       - "dashboards/sales_margin_desk/buying_tools.js"
       - "tests/test_sales_margin_desk_buying_tools.py"
-      - "tests/fixtures/buying_tools.fake.json"
+      - "tests/fixtures/buying_tools.fake.fixture"
       - "docs/autocount2-automation/sales_margin_runbook.md"
       # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite (`rest` shard)
       # exercises tests/test_autocount_sales_extract.py (fake SQL source, the real builder, temp

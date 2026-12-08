@@ -1,7 +1,7 @@
 """Offline tests for the XB Performance Hub buying tools (#246 lane L3).
 
 The logic lives in dashboards/sales_margin_desk/buying_tools.js; the private Hub page embeds that file
-unchanged. Node runs the real module here over fake data only (tests/fixtures/buying_tools.fake.json:
+unchanged. Node runs the real module here over fake data only (tests/fixtures/buying_tools.fake.fixture:
 fake item codes, fake brands, fake figures). Expected figures are either hand sums written as literals
 (the owner's "5 sold in 2 days, then out" example) or summed independently in Python from the same
 fake rows.
@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "dashboards" / "sales_margin_desk" / "buying_tools.js"
-FIXTURE = ROOT / "tests" / "fixtures" / "buying_tools.fake.json"
+FIXTURE = ROOT / "tests" / "fixtures" / "buying_tools.fake.fixture"
 
 # Node driver: reads {raw: {...}, calls: [...]} on stdin and answers one result per call.
 DRIVER = r"""
