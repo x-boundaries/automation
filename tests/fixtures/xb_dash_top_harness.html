@@ -335,7 +335,19 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   };
 
   // Only the scenarios defined above may run; any other frame name is an error.
-  var run = Object.prototype.hasOwnProperty.call(scenarios, scenario) ? scenarios[scenario] : null;
+  function pick(n) {
+    switch (n) {
+      case "top": return scenarios.top;
+      case "top-dark": return scenarios["top-dark"];
+      case "ask-states": return scenarios["ask-states"];
+      case "splash-ok": return scenarios["splash-ok"];
+      case "splash-slow": return scenarios["splash-slow"];
+      case "splash-fail": return scenarios["splash-fail"];
+      case "splash-reload": return scenarios["splash-reload"];
+      default: return null;
+    }
+  }
+  var run = pick(scenario);
   Promise.resolve().then(function () {
     if (typeof run !== "function") throw new Error("unknown scenario");
     return run();
