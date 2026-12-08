@@ -334,7 +334,12 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     }
   };
 
-  Promise.resolve().then(function () { return scenarios[scenario](); }).then(done, function (e) {
+  // Only the scenarios defined above may run; any other frame name is an error.
+  var run = Object.prototype.hasOwnProperty.call(scenarios, scenario) ? scenarios[scenario] : null;
+  Promise.resolve().then(function () {
+    if (typeof run !== "function") throw new Error("unknown scenario");
+    return run();
+  }).then(done, function (e) {
     out.error = String(e && e.stack || e); done();
   });
 })();
