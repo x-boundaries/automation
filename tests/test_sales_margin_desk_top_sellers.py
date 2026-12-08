@@ -361,6 +361,14 @@ class TopSellersFakeDataTest(unittest.TestCase):
         aug = self.view(**{"from": "2026-08-01", "to": "2026-08-31"})
         self.assertEqual(aug["provisional"], [])
 
+    def test_p7_only_marketplace_months_are_provisional(self):
+        # Final or Provisional is the Shopee and Lazada settlement status. Store, Shopify and other
+        # sales are complete once the month ends, so a view without the marketplace has none.
+        stores = self.view(channels=["mg_pos", "shopify"])
+        self.assertEqual(stores["provisional"], [])
+        mixed = self.view(channels=["marketplace", "mg_pos"])
+        self.assertEqual([m["month"] for m in mixed["provisional"]], ["2026-09"])
+
     def test_vouchers_and_fees_on_no_item_follow_months_and_channels(self):
         v = self.view()
         self.assertEqual((v["unallocated"]["discounts"], v["unallocated"]["fees"]), (-700, -150))
