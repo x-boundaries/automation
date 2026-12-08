@@ -10,7 +10,7 @@ name: pii-guard
 # live system is used. tests/test_pii_guard.py pins this file and rejects drift.
 
 on:
-  pull_request: {}
+  pull_request:
 
 permissions:
   contents: read
