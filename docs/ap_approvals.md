@@ -101,7 +101,7 @@ to the subtotal within S$0.05, or a subtotal plus tax that is not the total with
 Through `XB Accounts Notice Email` (kinds and their closed lines: docs/accounts_notice_email.md):
 
 - `AP_APPROVE`, every day at 09:00 when rows are `WAITING`: how many, up to 20 named (supplier, invoice number last 3
-  characters, invoice date), the approval page and Sheet links. Ref `apapprove:<date>`, so one per day.
+  characters, invoice date), the approval page link and where to find the Sheet. Ref `apapprove:<date>`, so one per day.
 - `AP_POSTED`, every day at 09:00 when the poster answered in the last 24 hours: posted (with the AutoCount number),
   held (with reason codes), cancelled, dry run. Ref `apposted:<date>`.
 

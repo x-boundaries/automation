@@ -115,7 +115,7 @@ Sent once a day by AP Approvals - Daily Notices ([ap_approvals.md](ap_approvals.
 | --- | --- |
 | `ref` | `apapprove:<YYYY-MM-DD>` or `apposted:<YYYY-MM-DD>` (`NOTICE_REF`): one of each a day, a second is `held` `NOTICE_DUPLICATE` |
 | `short` | `<n> waiting`, or `<p> posted, <h> held, <c> cancelled, <d> dry run` (`NOTICE_SHORT`) |
-| `lines` | in this order (`NOTICE_LINES`): `Invoices waiting for approval: <n>.` or `In the last 24 hours: <short>.`; one entry per row, at most 20 (`Waiting: <Supplier> invoice ...<last 3>, dated <YYYY-MM-DD>`; `Posted: <Supplier> invoice ...<last 3>, AutoCount <PI number>`, `Held: ... (<reason codes>)`, `Cancelled: ...`, `Dry run: ..., would post` or `would hold`), as many as the counts say; `And <m> more.` when over 20; optionally `Approval page: https://claude.ai/...`; `Approval Sheet: https://docs.google.com/spreadsheets/d/<id>/edit`; one fixed last line |
+| `lines` | in this order (`NOTICE_LINES`): `Invoices waiting for approval: <n>.` or `In the last 24 hours: <short>.`; one entry per row, at most 20 (`Waiting: <Supplier> invoice ...<last 3>, dated <YYYY-MM-DD>`; `Posted: <Supplier> invoice ...<last 3>, AutoCount <PI number>`, `Held: ... (<reason codes>)`, `Cancelled: ...`, `Dry run: ..., would post` or `would hold`), as many as the counts say; `And <m> more.` when over 20; optionally `Approval page: https://claude.ai/...`; `Approval Sheet: "AP approvals" in Google Drive, Shared with me.`; one fixed last line |
 | `report` | not allowed (`NOTICE_KEYS`) |
 
 - No amount, address or free text can fit these lines: the amounts are on the approval page and in the Sheet.

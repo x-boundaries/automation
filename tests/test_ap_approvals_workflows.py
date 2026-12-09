@@ -816,7 +816,7 @@ class DailyNoticeTests(unittest.TestCase):
             "Invoices waiting for approval: 1.",
             "Waiting: Example Consignor invoice ...001, dated 2026-11-05",
             "Approval page: https://claude.ai/artifact/example-page",
-            "Approval Sheet: https://docs.google.com/spreadsheets/d/" + SHEET_ID + "/edit",
+            'Approval Sheet: "AP approvals" in Google Drive, Shared with me.',
             "Nothing is posted into AutoCount until someone ticks Approve. Totals and the invoice PDF are on the page and in the Sheet."]},
             approve)
         self.assertEqual("1 posted, 1 held, 0 cancelled, 0 dry run", posted["short"])
