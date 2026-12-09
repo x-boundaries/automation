@@ -7,7 +7,7 @@ Slice S2 also puts the traveller on the `TREKKERS` member type in AutoCount whil
 **Status:** live in observe since 8 Dec 2026, every write switch off.
 - The scheduled task `\XB\XB-XtTillStatus` on the AutoCount server runs `observe` hourly from 10:20 to 22:20 from a pinned clone. `shopify_write_enabled`, `ac2_write_enabled`, `create_enabled` and `tag_write_enabled` are all false, so it counts and keeps its run record but changes nothing in Shopify or AutoCount.
 - Installed with it: the tool's Shopify app "XB XT Till Status", the error emails (system `XT-TILL`, through "XT Till Status - Error Email" and "XB Ops Alert Email"), and the member type `TREKKERS` in AutoCount (S2-L2). Steps L1 to L3 and S2-L1 to S2-L3 below are done.
-- `outlet_hours` is `{}` on the server (every hour counts) until step H-L1 sets the owner's till hours, so the evening `pos_sync_stale` email continues until then (see "Till sync and shop hours").
+- `outlet_hours` is `{}` on the server (every hour counts) until step H-L1 sets the owner's till hours, so the evening `pos_sync_stale` email continues until then. XB05's value waits for the owner's answer (see "Till sync and shop hours").
 - Merging changes nothing live: the task runs its pinned clone, and a new commit reaches the server only through a VM step with the owner's OK.
 
 The S2 AutoCount switch is refused until the member tools' slice S3 (member core and the tags tool read the traveller type) is merged, and creates also until the member sign-up sync's slice S4 (it links a created record); each of those PRs clears its own flag (`AC2_WRITES_NEED_S3`, `CREATES_NEED_S4`). Each live step below needs the owner's OK at the time.
@@ -67,17 +67,18 @@ One completed till receipt (not cancelled, total above zero) dated from the day 
 
 ### Till sync and shop hours
 
-A till syncs its receipts to AutoCount only while its shop is open, and some outlets close early. The tool used to measure the lag on the wall clock, so every run after closing or before the first sync of the morning raised `pos_sync_stale` and emailed a WARN that cleared by itself (9 Dec 2026: last syncs 20:54 and 16:59, then 10:18 and 10:12 the next morning).
+A till syncs its receipts to AutoCount only while its till PC is on, and some till PCs go off before others. The tool used to measure the lag on the wall clock, so every run after a till PC went off, or before the first sync of the morning, raised `pos_sync_stale` and emailed a WARN that cleared by itself (last syncs 20:54 and 16:59 on 8 Dec 2026, then 10:18 and 10:12 on the morning of 9 Dec).
 
 - **The rule (owner choice A, 9 Dec 2026):** with `outlet_hours` set for an outlet, a till is stale when the open minutes since its last finished sync are over `sync_stale_minutes`. Closed hours do not count. Example with 10:00-17:00 and 240: last sync 16:59 is 1 minute behind all night; from 10:00 the next day it gains a minute a minute, and if nothing syncs it is stale at 14:00.
 - **A real lag still alerts:** a till that stops syncing while its shop is open goes stale after 240 open minutes, and stays stale overnight and the next morning until it syncs.
 - **Unknown is stale:** an outlet with no sync row, or a sync time that is not a time, holds writes and alerts, as before.
-- **Not used:** "a till is stale when it has receipts newer than its last sync". AutoCount only holds the receipts a sync has already brought in (9 Dec: newest receipts 20:51 and 11:20, both before the last sync), so the unsent receipts that make a till stale are never visible there, and the check could never fire.
-- **Limits:** a day the shop is shut (a public holiday) still counts its hours, so a whole closed day alerts once that afternoon (writes held, the safe side). An outlet's hours set later than its real closing time bring back the evening email; set them earlier and a real evening lag waits until the next open hours. Use the real hours.
+- **Not used:** "a till is stale when it has receipts newer than its last sync". AutoCount only holds the receipts a sync has already brought in (8 Dec: newest receipts 20:51 and 11:20, both before that day's last sync), so the unsent receipts that make a till stale are never visible there, and the check could never fire.
+- **Limits:** one window per outlet, the same every day. A day the shop is shut (a public holiday, or a weekly closed day) still counts its hours, so a whole closed day alerts once that afternoon (writes held, the safe side). An outlet's hours set later than its real closing time bring back the evening email; set them earlier and a real evening lag waits until the next open hours. Use the real hours.
 - The run-level hold is unchanged: any stale till means no Shopify write that run.
-- **Planned live values (step H-L1):** XB01 and XB05 `10:00` to `22:00`, the owner's till hours (9 Dec 2026). Any other outlet is open 24/7 and gets no entry.
-  - XB05's sync client went offline at 17:04 on 8 Dec. If it does that again with the shop open to 22:00, the till passes 240 open minutes at about 21:00, so the 21:20 and 22:20 runs still raise `pos_sync_stale`. That counts as a real lag under this rule.
-  - If that keeps happening, check whether the XB05 till PC stays on until closing, rather than shortening its hours.
+- **Planned live values (step H-L1):** XB01 `10:00` to `22:00`, the owner's till hours (9 Dec 2026). **XB05: WAITING for the owner's answer.** Any other outlet is open 24/7 and gets no entry.
+  - XB05's till PC stops syncing at about 17:00 on every observed day (last syncs 17:12 on 1 Dec and 16:59 on 8 Dec), while the owner gives its hours as 10:00 to 22:00.
+  - With `10:00` to `22:00`, the 21:20 and 22:20 runs **will** raise `pos_sync_stale` (one `XT-TILL` WARN email at 21:20) on every day the XB05 till PC is off by about 17:00. The next day's 10:20 run also warns if XB05 has not synced by then. These hours do not stop XB05's evening email.
+  - The tool cannot tell a till PC switched off (nothing left to sync) from a broken sync while sales go on, so this is settled in the config, not the code. The owner decides: set XB05 to the hours its till PC is really on (if nothing is rung after it goes off), or keep `10:00` to `22:00` and have the till PC left on and syncing until closing.
 
 ## Slice S2: the traveller type and the customer tag
 
@@ -167,7 +168,7 @@ Exit codes: 0 ok, 3 alerts or a stop (or a hold), 1 a failed run, 2 refused. `re
 | S2-L4 | After the member tools' slice S3 merges: the pinned clone at a commit where `check-config` accepts the AutoCount switch, a copy of the private config, then `ac2_write_enabled` true with the live lock root, credential and login mode; one `apply` by hand with caps of 1; read back each record | VM Claude, owner OK |
 | S2-L5 | `tag_write_enabled` true (app has `write_customers`), one `apply` by hand, read back the tags | VM Claude, owner OK |
 | S2-L6 | After the sign-up sync's slice S4 merges: `create_enabled` true; one create by hand, read back | VM Claude, owner OK |
-| H-L1 | Shop hours (after the shop-hours change merges). Point the task at a pinned clone at a commit with `outlet_hours`. Add `"outlet_hours": {"XB01": ["10:00", "22:00"], "XB05": ["10:00", "22:00"]}` to the private config (owner's till hours, 9 Dec 2026; any other outlet is open 24/7 and gets no entry). Run `check-config`: it shows `outlet_hours` 2. Read `stale_outlets` in the next 21:20, 22:20 and 10:20 runs | VM Claude, owner OK |
+| H-L1 | Shop hours (after the shop-hours change merges). First point the task at a pinned clone at a commit with `outlet_hours` (older code refuses the key and the run fails). Then add to the private config `"outlet_hours": {"XB01": ["10:00", "22:00"], "XB05": [<WAITING: the owner's answer, see "Till sync and shop hours">]}`. These are the owner's till hours from 9 Dec 2026; any other outlet is open 24/7 and gets no entry. With XB05 at `10:00` to `22:00`, its 21:20 WARN goes on while its till PC goes off at about 17:00. Run `check-config`: it shows `outlet_hours` 2. Read `stale_outlets` in the next 21:20, 22:20 and 10:20 runs | VM Claude, owner OK |
 
 Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UAT: none in S1 (nothing changes at the till). S2 owner UAT after S2-L4: at the till, a traveller with a live code shows `TREKKERS`; after the trip ends it shows `GUEST`.
 

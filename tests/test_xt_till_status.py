@@ -728,6 +728,37 @@ class EngineTests(Base):
         self.assertFalse(result["writes_allowed"])
         self.assertEqual(self.shopify.writes, [])
 
+    def test_lag_exactly_at_limit_by_closing_keeps_counting_next_day(self):
+        """OUT01 last synced at 17:00: 240 open minutes by its 21:00 close,
+        exactly the limit. The count must go on the next morning: 10:00 is
+        quiet and 10:01 is stale (a sum that stopped at the limit would read
+        the till as fresh until it synced again)."""
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.at(datetime(2026, 12, 2, 10, 0), datetime(2026, 12, 1, 17, 0), datetime(2026, 12, 2, 9, 59))
+        self.assertNotIn("pos_sync_stale", self.run_engine(outlet_hours=self.HOURS)["alerts"])
+        self.at(datetime(2026, 12, 2, 10, 1), datetime(2026, 12, 1, 17, 0), datetime(2026, 12, 2, 9, 59))
+        result = self.run_engine(apply=True, outlet_hours=self.HOURS)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(result["counts"]["stale_outlets"], 1)
+        self.assertFalse(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_sync_after_closing_adds_no_negative_time(self):
+        """OUT02 (closes 17:00) last synced at 17:30: that evening adds
+        nothing, never minus 30 minutes. Next day 14:00 is quiet (240 open
+        minutes) and 14:01 is stale."""
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.at(datetime(2026, 12, 2, 14, 0), datetime(2026, 12, 2, 13, 59), datetime(2026, 12, 1, 17, 30))
+        self.assertNotIn("pos_sync_stale", self.run_engine(outlet_hours=self.HOURS)["alerts"])
+        self.at(datetime(2026, 12, 2, 14, 1), datetime(2026, 12, 2, 14, 0), datetime(2026, 12, 1, 17, 30))
+        result = self.run_engine(apply=True, outlet_hours=self.HOURS)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(result["counts"]["stale_outlets"], 1)
+        self.assertFalse(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [])
+
     def test_unknown_sync_with_shop_hours_still_alerts_and_holds_writes(self):
         code, member_no = self.guest_code(1, online=2)
         self.book.receipt(member_no, date(2026, 11, 20))
