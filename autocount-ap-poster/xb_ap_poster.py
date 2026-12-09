@@ -74,6 +74,17 @@ CRED_TARGET_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,127}\Z")
 AC2_USER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 DOC_NO_RE = re.compile(r"\A[\x21-\x7e]{1,30}\Z")
 BRIDGE_CODE_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z")
+# What the bridge may say about a failed call, each kept only when it matches:
+# type and call names, an assembly name or bare file name, an HRESULT.
+_TYPE_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.+`]{0,119}\Z")
+BRIDGE_DETAIL_RES = {
+    "exception_type": _TYPE_NAME_RE,
+    "call": re.compile(r"\A[A-Za-z][A-Za-z0-9_.]{0,79}\Z"),
+    "load_exception_type": _TYPE_NAME_RE,
+    "assembly": re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.,= -]{0,159}\Z"),
+    "hresult": re.compile(r"\A0x[0-9A-F]{8}\Z"),
+    "inner_exception_type": _TYPE_NAME_RE,
+}
 
 MONEY_TOLERANCE = Decimal("0.01")
 TOTAL_TOLERANCE = Decimal("0.05")
@@ -480,6 +491,7 @@ class RowState:
     fence: str | None = None
     posted_keys: set[str] = field(default_factory=set)
     refused_keys: set[str] = field(default_factory=set)
+    detail: dict[str, Any] | None = None  # why the last post or cancel was not made
 
 
 class Ledger:
@@ -523,6 +535,8 @@ class Ledger:
         if not isinstance(row_id, str):
             return
         r = self.row(row_id)
+        if kind in ("evaluated", "post_intent", "posted", "post_released", "cancel_intent", "cancelled", "post_not_made", "cancel_not_made"):
+            r.detail = e.get("detail")
         if kind == "evaluated":
             r.status, r.approval_key, r.payload_sha256 = e["status"], e["approval_key"], e["payload_sha256"]
             r.reasons, r.would = list(e.get("reasons", [])), e.get("would")
@@ -793,6 +807,20 @@ def load_credential(target: str, cred_read: Callable[[str], tuple[str, str] | No
     return Ac2Credential(user_id, password)
 
 
+def bridge_detail(answer: Mapping[str, Any] | None) -> dict[str, str]:
+    """The bridge's diagnostic fields that match their patterns; others are dropped."""
+    return {key: value for key, rule in BRIDGE_DETAIL_RES.items()
+            if isinstance(value := (answer or {}).get(key), str) and rule.match(value)}
+
+
+def failure_detail(answer: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The audit's `detail` for a post or cancel that was not made: where it
+    stopped and what the bridge could name (call, assembly, HRESULT, types)."""
+    if not answer or "error" not in answer:
+        return {}
+    return {"detail": {"stage": answer.get("stage"), **bridge_detail(answer)}}
+
+
 class BridgeOutcomeUnknown(Exception):
     """The bridge did not return a readable answer; SQL decides what happened."""
 
@@ -847,7 +875,7 @@ class Bridge:
         if "error" in answer:
             code = answer["error"] if isinstance(answer["error"], str) and BRIDGE_CODE_RE.match(answer["error"]) else "bridge_failed"
             return {"error": code, "stage": answer.get("stage") if answer.get("stage") in ("before_save", "save") else "save",
-                    "exception_type": str(answer.get("exception_type", ""))[:120]}
+                    **bridge_detail(answer)}
         return answer
 
     def probe(self) -> dict[str, Any]:
@@ -984,6 +1012,8 @@ def result_record(row: RowState, settings: Settings, at: str) -> dict[str, Any] 
               "reason": ",".join(row.reasons) if row.reasons else None, "payload_sha256": row.payload_sha256, "at": at}
     if row.status == "DRY_RUN":
         record["would"] = row.would
+    if row.detail:
+        record["detail"] = row.detail
     return record
 
 
@@ -1191,7 +1221,7 @@ class Poster:
         else:
             code = answer["error"] if answer else "bridge_no_answer"
         # Not retried for this approval: a new tick (new approval) tries again.
-        self.ledger.append("post_not_made", row_id=row_id, approval_key=approval_key, reasons=[code], exception_type=(answer or {}).get("exception_type"))
+        self.ledger.append("post_not_made", row_id=row_id, approval_key=approval_key, reasons=[code], **failure_detail(answer))
         if not code.startswith("ac2_refused_"):
             self._attention(code)
         self.summary.bump("held")
@@ -1282,7 +1312,7 @@ class Poster:
             self.summary.bump("cancelled")
         else:
             code = (answer or {}).get("error") or ("cancel_unconfirmed" if answer is not None else "bridge_no_answer")
-            self.ledger.append("cancel_not_made", row_id=row_id, reasons=["undo_" + code], exception_type=(answer or {}).get("exception_type"))
+            self.ledger.append("cancel_not_made", row_id=row_id, reasons=["undo_" + code], **failure_detail(answer))
             self._attention("undo_failed")
         if undo_key is not None:
             self.ledger.append("undo_processed", row_id=row_id, undo_key=undo_key, outcome=self.ledger.row(row_id).status)

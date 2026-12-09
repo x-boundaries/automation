@@ -153,6 +153,11 @@ class FakeBridge:
             return {"error": "ac2_refused_duplicate", "stage": "save", "exception_type": "AutoCount.Example.DuplicateException"}
         if self.mode == "surface":
             return {"error": "sdk_surface_transfer_unknown", "stage": "before_save", "exception_type": ""}
+        if self.mode == "load_failed":
+            return {"error": "ac2_call_failed", "stage": "before_save", "exception_type": "System.IO.FileLoadException",
+                    "call": "PurchaseInvoice.PartialTransfer", "load_exception_type": "System.IO.FileLoadException",
+                    "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040",
+                    "inner_exception_type": "not a type name!"}
         if self.mode == "claims_ok_no_save":
             return {"ok": True, "doc_no": "PI-GHOST", "doc_key": 999}
         if self.mode == "error_but_saved":
@@ -422,6 +427,24 @@ class PostTests(PosterCase):
         self.run_poster(self.posting())
         self.assertEqual(self.result()["status"], "POSTED")
 
+    def test_failed_call_detail_goes_to_the_audit_and_the_result(self):
+        # VM proof r4: only the exception type was kept, so the failing call and assembly were unknown.
+        self.bridge.mode = "load_failed"
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        want = {"stage": "before_save", "exception_type": "System.IO.FileLoadException", "call": "PurchaseInvoice.PartialTransfer",
+                "load_exception_type": "System.IO.FileLoadException", "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040"}
+        self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["ac2_call_failed"]))
+        self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["detail"]), ("HELD", "ac2_call_failed", want))
+        # a new tick that posts clears the detail
+        self.bridge.mode = "ok"
+        self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "POSTED")
+        self.assertNotIn("detail", self.result())
+
     def test_sdk_surface_problem_is_held_and_alerts(self):
         self.bridge.mode = "surface"
         self.put(approved())
@@ -689,6 +712,27 @@ class CredentialAndBridgeClientTests(unittest.TestCase):
         bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
         with self.assertRaises(ap.BridgeOutcomeUnknown):
             bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+
+    def test_bridge_error_detail_keeps_only_names_and_numbers(self):
+        # VM proof r4: a FileLoadException before Save, with no way to tell which call or assembly.
+        tmp = Path(tempfile.mkdtemp(prefix="xb-ap-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        settings = ap.parse_settings(base_settings(tmp))
+        answer = {"error": "ac2_call_failed", "stage": "before_save", "exception_type": "System.IO.FileLoadException",
+                  "call": "PurchaseInvoice.PartialTransfer", "load_exception_type": "System.IO.FileLoadException",
+                  "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040",
+                  "inner_exception_type": "C:\\Users\\someone\\private", "message": "vendor text"}
+
+        class Proc:
+            stdout = (json.dumps(answer) + "\n").encode()
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
+        out = bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+        self.assertEqual(out, {"error": "ac2_call_failed", "stage": "before_save", "exception_type": "System.IO.FileLoadException",
+                               "call": "PurchaseInvoice.PartialTransfer", "load_exception_type": "System.IO.FileLoadException",
+                               "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040"})
+        for bad in ("C:\\Program Files\\x.dll", "../x.dll", "x;y", ""):
+            self.assertNotIn("assembly", ap.bridge_detail({"assembly": bad}), bad)
 
 
 class ContractTests(unittest.TestCase):

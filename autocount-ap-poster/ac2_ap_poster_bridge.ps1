@@ -233,6 +233,65 @@ function Get-XbApMarker {
     return [string]$value
 }
 
+function Register-XbApAssemblyResolver {
+    # One resolver for the probe and the real session: any version of a name
+    # the AutoCount folder holds is served from that folder (as AutoCount's own
+    # binding redirects would in Accounting.exe; powershell.exe has none).
+    # Bound to the folder by closure, .NET calls only: a cmdlet or an
+    # out-of-scope variable inside a resolve handler can recurse until the
+    # process dies (the member adapter's handler does that after it returns).
+    param([Parameter(Mandatory)][string]$Root)
+    $folder = [System.IO.Path]::GetFullPath($Root)
+    $busy = @{}
+    $handler = [System.ResolveEventHandler] {
+        param($sender, $eventArgs)
+        $name = $null
+        try { $name = ([System.Reflection.AssemblyName]::new([string]$eventArgs.Name)).Name } catch { return $null }
+        if ([string]::IsNullOrEmpty($name) -or $name.EndsWith(".resources", [StringComparison]::OrdinalIgnoreCase) -or $name.IndexOfAny([char[]]@('\', '/', ':')) -ge 0) { return $null }
+        if ($busy.ContainsKey($name)) { return $null }
+        $candidate = [System.IO.Path]::Combine($folder, $name + ".dll")
+        if (-not [System.IO.File]::Exists($candidate)) { return $null }
+        $busy[$name] = $true
+        try { return [System.Reflection.Assembly]::LoadFrom($candidate) }
+        finally { $busy.Remove($name) }
+    }.GetNewClosure()
+    [System.AppDomain]::CurrentDomain.add_AssemblyResolve($handler)
+}
+
+function Get-XbApAssemblyLabel {
+    # An assembly name and version, or a bare file name: never a folder path
+    # (it could hold a Windows user name).
+    param([AllowNull()][string]$FileName)
+    if ([string]::IsNullOrWhiteSpace($FileName)) { return $null }
+    $label = $null
+    if ($FileName.IndexOfAny([char[]]@('\', '/', ':')) -lt 0) {
+        try {
+            $parsed = [System.Reflection.AssemblyName]::new($FileName)
+            $label = $parsed.Name + $(if ($null -ne $parsed.Version) { ", Version=" + $parsed.Version } else { "" })
+        }
+        catch { $label = $null }
+    }
+    if ($null -eq $label) {
+        $label = [System.IO.Path]::GetFileName(($FileName -replace '^file:/+', '').Replace('/', '\'))
+    }
+    if ($label -cmatch '^[A-Za-z0-9_][A-Za-z0-9_.,= -]{0,159}$') { return $label }
+    return "unreadable"
+}
+
+function Get-XbApLoadDetail {
+    # For an assembly that would not load: which one, its HRESULT and the type
+    # of what stopped it. Names and numbers only, never the message text.
+    param([Parameter(Mandatory)][System.Exception]$Exception)
+    for ($e = $Exception; $null -ne $e; $e = $e.InnerException) {
+        if ($e -is [System.IO.FileLoadException] -or $e -is [System.IO.FileNotFoundException] -or $e -is [System.BadImageFormatException]) {
+            $detail = [ordered]@{ load_exception_type = $e.GetType().FullName; assembly = (Get-XbApAssemblyLabel -FileName $e.FileName); hresult = ("0x{0:X8}" -f $e.HResult) }
+            if ($null -ne $e.InnerException) { $detail["inner_exception_type"] = $e.InnerException.GetType().FullName }
+            return $detail
+        }
+    }
+    return $null
+}
+
 function Get-XbApInnerException {
     param([Parameter(Mandatory)][System.Exception]$Exception)
     $current = $Exception
@@ -244,8 +303,9 @@ function Get-XbApInnerException {
 }
 
 function New-XbApVendorError {
-    # A vendor exception becomes a fixed code plus its type name only.
-    param([Parameter(Mandatory)][System.Exception]$Exception, [Parameter(Mandatory)][string]$Stage)
+    # A vendor exception becomes a fixed code, the call that threw and the
+    # type name only (plus the assembly detail when a load failed).
+    param([Parameter(Mandatory)][System.Exception]$Exception, [Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$CallName)
     $inner = Get-XbApInnerException -Exception $Exception
     $typeName = $inner.GetType().FullName
     $code = "ac2_call_failed"
@@ -260,16 +320,19 @@ function New-XbApVendorError {
     $err = [System.Exception]::new($code)
     $err.Data["xb_stage"] = $Stage
     $err.Data["xb_exception_type"] = $typeName
+    $err.Data["xb_call"] = $CallName
+    $load = Get-XbApLoadDetail -Exception $Exception
+    if ($null -ne $load) { $err.Data["xb_load"] = $load }
     return $err
 }
 
 function Invoke-XbApVendor {
-    param([Parameter(Mandatory)][scriptblock]$VendorBlock, [Parameter(Mandatory)][string]$Stage)
+    param([Parameter(Mandatory)][scriptblock]$VendorBlock, [Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$CallName)
     try { return (& $VendorBlock) }
     catch {
         $exception = $_.Exception
         if ($exception.Data.Contains("xb_stage")) { throw }
-        throw (New-XbApVendorError -Exception $exception -Stage $Stage)
+        throw (New-XbApVendorError -Exception $exception -Stage $Stage -CallName $CallName)
     }
 }
 
@@ -298,10 +361,10 @@ function Set-XbApHeader {
         $Doc.SupplierInvoiceNo = [string]$Request.supplier_invoice_no
         $Doc.Description = [string]$Request.description
     }
-    catch { throw (New-XbApVendorError -Exception $_.Exception -Stage "before_save") }
+    catch { throw (New-XbApVendorError -Exception $_.Exception -Stage "before_save" -CallName "PurchaseInvoice.SetHeader") }
     $master = Get-XbApMasterRow -Doc $Doc
     try { $master[$script:XbApMarkerColumn] = [string]$Request.ref_no2 }
-    catch { throw (New-XbApVendorError -Exception $_.Exception -Stage "before_save") }
+    catch { throw (New-XbApVendorError -Exception $_.Exception -Stage "before_save" -CallName "PurchaseInvoice.SetMarker") }
 }
 
 function Assert-XbApHeader {
@@ -334,13 +397,13 @@ function Assert-XbApPostRequest {
 function Invoke-XbApPost {
     param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)][string]$ClaimPath)
     $command = $Session.Command
-    $doc = Invoke-XbApVendor -Stage "before_save" -VendorBlock { $command.AddNew() }
+    $doc = Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoiceCommand.AddNew" -VendorBlock { $command.AddNew() }
     Set-XbApHeader -Doc $doc -Request $Request
     $docType = $doc.GetType()
     foreach ($line in @($Request.lines)) {
         $call = Resolve-XbApCall -Type $docType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $line)
         if ($null -eq $call) { throw "sdk_surface_transfer_unknown" }
-        [void](Invoke-XbApVendor -Stage "before_save" -VendorBlock { $call.Method.Invoke($doc, [object[]]$call.Arguments) })
+        [void](Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoice.PartialTransfer" -VendorBlock { $call.Method.Invoke($doc, [object[]]$call.Arguments) })
     }
     # Nothing is saved unless the transferred lines are exactly the plan.
     Assert-XbApHeader -Doc $doc -Request $Request
@@ -358,7 +421,7 @@ function Invoke-XbApPost {
     $save = $docType.GetMethod("Save", [Type[]]@())
     if ($null -eq $save) { throw "sdk_surface_save_unknown" }
     New-XbApClaim -ClaimPath $ClaimPath
-    [void](Invoke-XbApVendor -Stage "save" -VendorBlock { $save.Invoke($doc, [object[]]@()) })
+    [void](Invoke-XbApVendor -Stage "save" -CallName "PurchaseInvoice.Save" -VendorBlock { $save.Invoke($doc, [object[]]@()) })
     return [ordered]@{ ok = $true; doc_no = [string]$doc.DocNo; doc_key = [long]$doc.DocKey }
 }
 
@@ -368,20 +431,20 @@ function Invoke-XbApCancel {
     $call = Resolve-XbApCall -Type $command.GetType() -Name "CancelDocument" -Values (Get-XbApCommandCancelValues -DocKey ([long]$Request.doc_key) -UserId ([string]$Session.UserId))
     if ($null -ne $call) {
         New-XbApClaim -ClaimPath $ClaimPath
-        [void](Invoke-XbApVendor -Stage "save" -VendorBlock { $call.Method.Invoke($command, [object[]]$call.Arguments) })
+        [void](Invoke-XbApVendor -Stage "save" -CallName "PurchaseInvoiceCommand.CancelDocument" -VendorBlock { $call.Method.Invoke($command, [object[]]$call.Arguments) })
         return [ordered]@{ ok = $true; route = "command" }
     }
     $edit = Resolve-XbApCall -Type $command.GetType() -Name "Edit" -Values (Get-XbApEditValues -DocKey ([long]$Request.doc_key))
     if ($null -eq $edit) { throw "sdk_surface_cancel_unknown" }
-    $doc = Invoke-XbApVendor -Stage "before_save" -VendorBlock { $edit.Method.Invoke($command, [object[]]$edit.Arguments) }
+    $doc = Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoiceCommand.Edit" -VendorBlock { $edit.Method.Invoke($command, [object[]]$edit.Arguments) }
     if ($null -eq $doc) { throw "cancel_pi_not_found" }
     if (-not (Test-XbApOrdinal (Get-XbApMarker -Doc $doc) ([string]$Request.ref_no2)) -or -not (Test-XbApOrdinal ([string]$doc.DocNo) ([string]$Request.doc_no))) { throw "cancel_not_our_pi" }
     $docCancel = Resolve-XbApCall -Type $doc.GetType() -Name "CancelDocument" -Values (Get-XbApDocumentCancelValues -UserId ([string]$Session.UserId))
     $save = $doc.GetType().GetMethod("Save", [Type[]]@())
     if ($null -eq $docCancel -or $null -eq $save) { throw "sdk_surface_cancel_unknown" }
     New-XbApClaim -ClaimPath $ClaimPath
-    [void](Invoke-XbApVendor -Stage "save" -VendorBlock { $docCancel.Method.Invoke($doc, [object[]]$docCancel.Arguments) })
-    [void](Invoke-XbApVendor -Stage "save" -VendorBlock { $save.Invoke($doc, [object[]]@()) })
+    [void](Invoke-XbApVendor -Stage "save" -CallName "PurchaseInvoice.CancelDocument" -VendorBlock { $docCancel.Method.Invoke($doc, [object[]]$docCancel.Arguments) })
+    [void](Invoke-XbApVendor -Stage "save" -CallName "PurchaseInvoice.Save" -VendorBlock { $save.Invoke($doc, [object[]]@()) })
     return [ordered]@{ ok = $true; route = "document" }
 }
 
@@ -413,7 +476,16 @@ function New-XbApSession {
     $user = [Environment]::GetEnvironmentVariable("XB_AC2_USER_ID", "Process")
     if ([string]::IsNullOrWhiteSpace($user) -or $user.Trim().ToLowerInvariant() -eq "sa") { throw "ac2_user_refused" }
     Assert-XbApAssemblyPins -Root $AcRoot -Pins $Pins
+    # Registered first, so it answers before the member adapter's handler.
+    Register-XbApAssemblyResolver -Root $AcRoot
     $real = Initialize-XbAutoCountReviewedSession -AssemblyRoot $AcRoot
+    # The adapter's handler reads a variable of the function that has just
+    # returned and calls cmdlets: once outside it, a load that reaches that
+    # handler recurses until the process dies. The bridge's resolver stays.
+    $adapterHandler = $real.PSObject.Properties["AssemblyResolveHandler"]
+    if ($null -ne $adapterHandler -and $adapterHandler.Value -is [System.ResolveEventHandler]) {
+        [System.AppDomain]::CurrentDomain.remove_AssemblyResolve($adapterHandler.Value)
+    }
     [void][System.Reflection.Assembly]::LoadFrom((Join-Path $AcRoot "AutoCount.Purchase.dll"))
     $dbName = [string]$real.DBSetting.ExecuteScalar("SELECT DB_NAME()", [object[]]@())
     if (-not (Test-XbApOrdinal $dbName $TargetBook)) { throw "book_identity_mismatch" }
@@ -425,7 +497,7 @@ function New-XbApSession {
     if ($null -eq $commandType) { throw "sdk_surface_command_unknown" }
     $create = Find-XbAutoCountPublicStaticMethodByTypes -Type $commandType -Name "Create" -ParameterTypeNames @("AutoCount.Authentication.UserSession", "AutoCount.Data.DBSetting")
     if ($null -eq $create) { throw "sdk_surface_command_unknown" }
-    $command = Invoke-XbApVendor -Stage "before_save" -VendorBlock { $create.Invoke($null, @($real.UserSession, $real.DBSetting)) }
+    $command = Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoiceCommand.Create" -VendorBlock { $create.Invoke($null, @($real.UserSession, $real.DBSetting)) }
     return [pscustomobject]@{ Command = $command; UserId = $user }
 }
 
@@ -435,6 +507,41 @@ function Get-XbApMethodText {
     return ("{0}{1}.{2}({3})" -f $(if ($Method.IsStatic) { "static " } else { "" }), $Method.DeclaringType.Name, $Method.Name, $params)
 }
 
+function Test-XbApDependencies {
+    # Read only: loads every assembly the AutoCount assemblies reference, the
+    # way a post would (through the bridge's resolver), following only those
+    # that come from the AutoCount folder. Reports each one that will not load
+    # by name, HRESULT and exception types; no messages, no paths.
+    param([Parameter(Mandatory)][string]$Root, [int]$Limit = 400)
+    $prefix = $Root.TrimEnd('\') + '\'
+    $seen = @{}
+    $queue = [System.Collections.Generic.Queue[object]]::new()
+    foreach ($assembly in [System.AppDomain]::CurrentDomain.GetAssemblies()) {
+        $seen[$assembly.GetName().Name] = $true
+        if (-not $assembly.IsDynamic -and $assembly.Location.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $queue.Enqueue($assembly) }
+    }
+    $checked = 0
+    $failed = @()
+    while ($queue.Count -gt 0 -and $checked -lt $Limit) {
+        foreach ($reference in $queue.Dequeue().GetReferencedAssemblies()) {
+            if ($seen.ContainsKey($reference.Name)) { continue }
+            $seen[$reference.Name] = $true
+            $checked++
+            try {
+                $loaded = [System.Reflection.Assembly]::Load($reference)
+                if (-not $loaded.IsDynamic -and $loaded.Location.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $queue.Enqueue($loaded) }
+            }
+            catch {
+                $detail = Get-XbApLoadDetail -Exception $_.Exception
+                if ($null -eq $detail) { $detail = [ordered]@{ load_exception_type = (Get-XbApInnerException -Exception $_.Exception).GetType().FullName } }
+                $detail["requested"] = Get-XbApAssemblyLabel -FileName $reference.FullName
+                if ($failed.Count -lt 20) { $failed += , $detail }
+            }
+        }
+    }
+    return [ordered]@{ checked = $checked; failed = $failed; complete = ($queue.Count -eq 0) }
+}
+
 function Invoke-XbApProbe {
     # Read only: loads the assemblies (no login, no database) and reports.
     $root = [System.IO.Path]::GetFullPath($AcRoot)
@@ -442,15 +549,8 @@ function Invoke-XbApProbe {
     foreach ($name in $script:XbApAssemblies) {
         if (-not [System.IO.File]::Exists([System.IO.Path]::Combine($root, $name))) { throw "autocount_assembly_missing" }
     }
-    # .NET calls only inside the handler: a cmdlet there can itself need an
-    # assembly load and recurse until the process dies.
-    $handler = [System.ResolveEventHandler] {
-        param($sender, $eventArgs)
-        $candidate = [System.IO.Path]::Combine($root, ([System.Reflection.AssemblyName]::new($eventArgs.Name)).Name + ".dll")
-        if ([System.IO.File]::Exists($candidate)) { return [System.Reflection.Assembly]::LoadFrom($candidate) }
-        return $null
-    }
-    [System.AppDomain]::CurrentDomain.add_AssemblyResolve($handler)
+    # The same resolver a post or cancel uses.
+    Register-XbApAssemblyResolver -Root $root
     foreach ($name in $script:XbApAssemblies) {
         $path = [System.IO.Path]::Combine($root, $name)
         $hashes[$name] = Get-XbApSha256Hex -Path $path
@@ -508,6 +608,7 @@ function Invoke-XbApProbe {
     }
     $report["shapes"] = $shapes
     $report["resolved"] = $resolved
+    $report["dependencies"] = Test-XbApDependencies -Root $root
     $report["supported"] = [bool]($shapes.Contains("transfer") -and $shapes["transfer"] -and $shapes["save"] -and $shapes["details"] -and $shapes["master"] -and
         $shapes["create"] -and ($shapes["command_cancel"] -or ($shapes["edit"] -and $shapes["document_cancel"])))
     return $report
@@ -570,8 +671,20 @@ try {
 catch {
     $exception = $_.Exception
     $out = [ordered]@{ error = (ConvertTo-XbApCode -Message $exception.Message); stage = "before_save" }
-    if ($exception.Data.Contains("xb_stage")) { $out.stage = [string]$exception.Data["xb_stage"] }
-    if ($exception.Data.Contains("xb_exception_type")) { $out["exception_type"] = [string]$exception.Data["xb_exception_type"] }
+    $load = $null
+    if ($exception.Data.Contains("xb_stage")) {
+        $out.stage = [string]$exception.Data["xb_stage"]
+        $out["exception_type"] = [string]$exception.Data["xb_exception_type"]
+        $out["call"] = [string]$exception.Data["xb_call"]
+        if ($exception.Data.Contains("xb_load")) { $load = $exception.Data["xb_load"] }
+    }
+    else {
+        # An assembly that would not load outside a wrapped call (for example
+        # while reading the SDK's method signatures) is still named.
+        $load = Get-XbApLoadDetail -Exception $exception
+        if ($null -ne $load) { $out.error = "assembly_load_failed" }
+    }
+    if ($null -ne $load) { foreach ($key in $load.Keys) { $out[$key] = $load[$key] } }
     if ($out.error -eq "fence_already_claimed") { $exitCode = 3 }
     Write-XbApResult -Value $out
 }

@@ -103,7 +103,12 @@ namespace XbApFake {
   public class FakeCommand {
     public string Mode;
     public FakeCommand(string mode) { Mode = mode; }
-    public object AddNew() { if (Mode == "odd") { return new OddPI(); } return new FakePI(Mode); }
+    public object AddNew() {
+      if (Mode == "odd") { return new OddPI(); }
+      if (Mode == "load_failed") { throw new System.IO.FileLoadException("vendor text", "Example.Dependency, Version=1.2.3.4, Culture=neutral, PublicKeyToken=null", new InvalidOperationException("inner vendor text")); }
+      if (Mode == "load_failed_path") { throw new System.IO.FileLoadException("vendor text", "file:///C:/Users/someone/AppData/Example.Dependency.dll"); }
+      return new FakePI(Mode);
+    }
     public object AddNew(bool suppressFormulaException) { throw new WrongOverloadException(); }
     public void CancelDocument(long docKey, string userID) {
       if (Mode == "cancel_refused") { throw new InvalidOperationException("vendor text"); }
@@ -185,10 +190,12 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(lines, out + proc.stderr.decode("utf-8", "replace"))
         return proc.returncode, json.loads(lines[-1])
 
-    def direct(self, *extra: str, stdin: str = "\n") -> tuple[int, dict]:
+    def direct(self, *extra: str, stdin: str = "\n", env: dict | None = None) -> tuple[int, dict]:
         args = [powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(BRIDGE), *extra]
-        proc = subprocess.run(args, input=stdin.encode("utf-8"), capture_output=True, timeout=180, check=False, env={"SystemRoot": "C:\\Windows", "PATH": ""})
+        proc = subprocess.run(args, input=stdin.encode("utf-8"), capture_output=True, timeout=180, check=False,
+                              env={"SystemRoot": "C:\\Windows", "PATH": "", **(env or {})})
         lines = [ln for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.strip().startswith("{")]
+        self.assertTrue(lines, f"exit {proc.returncode}: " + proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace"))
         return proc.returncode, json.loads(lines[-1])
 
     def claim(self) -> Path:
@@ -232,6 +239,20 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((out["error"], out["stage"], out["exception_type"]), ("ac2_call_failed", "save", "XbApFake.FakeDuplicateSupplierDocumentException"))
         self.assertNotIn("example vendor text", json.dumps(out))
         self.assertTrue(self.claim().exists())
+
+    def test_assembly_load_failure_names_the_call_and_assembly_only(self):
+        # VM proof r4: FileLoadException before Save, and the call and assembly were unknown.
+        code, out = self.harness("load_failed", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out), (1, {"error": "ac2_call_failed", "stage": "before_save", "exception_type": "System.IO.FileLoadException",
+                                           "call": "PurchaseInvoiceCommand.AddNew", "load_exception_type": "System.IO.FileLoadException",
+                                           "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131621",
+                                           "inner_exception_type": "System.InvalidOperationException"}))
+        self.assertFalse(self.claim().exists())
+        # A path is cut to its file name: a folder could hold a Windows user name.
+        _code, out = self.harness("load_failed_path", "post", request(self.fence, post_payload()))
+        self.assertEqual(out["assembly"], "Example.Dependency.dll")
+        self.assertNotIn("someone", json.dumps(out))
+        self.assertNotIn("vendor text", json.dumps(out))
 
     def test_existing_claim_exits_3_without_save(self):
         self.claim().write_text("", encoding="ascii")
@@ -332,6 +353,48 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(resolved["master"], "InvoicingDocument.DataTableMaster : System.Data.DataTable")
         self.assertIsNone(resolved["refno2_property"])
 
+    def build_real_stand_in(self) -> Path:
+        """A stand-in AutoCount folder for the bridge's REAL session path
+        (login through the member adapter, pins, book check, post). Its
+        Invoicing assembly was built against a strong-named dependency 1.0.0.0
+        while the folder holds 2.0.0.0, as AutoCount's own binding redirects
+        expect; and it references one assembly the folder does not have."""
+
+        root, work = self.temp / "ac-real", self.temp / "ac-real-build"
+        build = self.temp / "build_real.ps1"
+        build.write_text(REAL_BUILD, encoding="utf-8")
+        proc = subprocess.run([powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(build),
+                               "-Root", str(root), "-Work", str(work)], capture_output=True, timeout=180, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace"))
+        return root
+
+    def real_env(self) -> dict:
+        return {"TEMP": str(self.temp), "TMP": str(self.temp), "XB_AC2_SERVER_NAME": "example-server", "XB_AC2_DATABASE_NAME": "AED_TESTINGAPI",
+                "XB_AC2_USER_ID": "AUTOPOST", "XB_AC2_PASSWORD_ENV_VAR": "XB_AP_TEST_SECRET", "XB_AP_TEST_SECRET": "example-only"}
+
+    def test_real_session_resolves_dependencies_from_the_autocount_folder(self):
+        # VM proof r4 stopped on a FileLoadException inside a call before Save. In
+        # powershell.exe no binding redirect applies, and the member adapter's own
+        # resolve handler cannot be reached safely once its function has returned.
+        root = self.build_real_stand_in()
+        pins = {name: ap.sha256_hex((root / name).read_bytes()) for name in ap.BRIDGE_ASSEMBLIES}
+        stdin = dict(request(self.fence, post_payload()), assembly_pins=pins)
+        code, out = self.direct("-Operation", "post", "-EnableProductionAdapter", "-TargetBook", "AED_TESTINGAPI", "-FenceId", self.fence,
+                                "-ClaimDirectory", str(self.claims), "-WriteDeadlineUtc", self.deadline(), "-AcRoot", str(root),
+                                stdin=json.dumps(stdin) + "\n", env=self.real_env())
+        self.assertEqual((code, out), (0, {"ok": True, "doc_no": "PI-EX900", "doc_key": 900}))
+        self.assertTrue(self.claim().exists())
+
+    def test_probe_reports_dependencies_that_will_not_load(self):
+        code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.build_real_stand_in()), env={"TEMP": str(self.temp), "TMP": str(self.temp)})
+        self.assertEqual(code, 0, out)
+        deps = out["dependencies"]
+        self.assertTrue(deps["complete"])
+        # The 1.0.0.0 reference is served by the folder's 2.0.0.0; only the absent assembly fails.
+        self.assertEqual(deps["failed"], [{"load_exception_type": "System.IO.FileNotFoundException", "assembly": "XbApGone, Version=0.0.0.0",
+                                           "hresult": "0x80070002", "requested": "XbApGone, Version=0.0.0.0"}])
+        self.assertGreaterEqual(deps["checked"], 2)
+
     def test_probe_without_a_master_table_is_not_supported(self):
         code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.build_stand_in(master=False)))
         self.assertEqual(code, 0, out)
@@ -401,6 +464,114 @@ namespace AutoCount.Invoicing.Purchase.PurchaseInvoice {
 }
 '@
 Add-Type -OutputAssembly (Join-Path $Root "AutoCount.Purchase.dll") -TypeDefinition $purchase -ReferencedAssemblies $core, (Join-Path $Root "AutoCount.Invoicing.dll"), System.Data, System.Xml
+"""
+
+
+REAL_BUILD = r"""
+param([string]$Root, [string]$Work)
+$ErrorActionPreference = "Stop"
+New-Item -ItemType Directory -Force $Root, $Work | Out-Null
+$csp = [System.Security.Cryptography.CspParameters]::new()
+$csp.KeyNumber = 2
+$csp.Flags = [System.Security.Cryptography.CspProviderFlags]::CreateEphemeralKey
+$snk = Join-Path $Work "key.snk"
+[System.IO.File]::WriteAllBytes($snk, [System.Security.Cryptography.RSACryptoServiceProvider]::new(1024, $csp).ExportCspBlob($true))
+function Build-XbApStandIn {
+    # Compiled to disk only, never loaded here.
+    param([string]$Out, [string]$Source, [string[]]$References = @(), [switch]$Signed)
+    $cp = [System.CodeDom.Compiler.CompilerParameters]::new()
+    $cp.OutputAssembly = $Out
+    $cp.GenerateInMemory = $false
+    foreach ($r in @("System.dll", "System.Data.dll", "System.Xml.dll") + $References) { [void]$cp.ReferencedAssemblies.Add($r) }
+    if ($Signed) { $cp.CompilerOptions = '/keyfile:"' + $snk + '"' }
+    $result = [Microsoft.CSharp.CSharpCodeProvider]::new().CompileAssemblyFromSource($cp, $Source)
+    if ($result.Errors.HasErrors) { throw (($result.Errors | ForEach-Object { $_.ToString() }) -join "`n") }
+}
+$dep = '[assembly: System.Reflection.AssemblyVersion("VERSION")] namespace XbApDep { public static class Marker { public static string Tag() { return "dep"; } } }'
+Build-XbApStandIn -Out (Join-Path $Work "XbApDep.dll") -Source $dep.Replace("VERSION", "1.0.0.0") -Signed
+Build-XbApStandIn -Out (Join-Path $Root "XbApDep.dll") -Source $dep.Replace("VERSION", "2.0.0.0") -Signed
+Build-XbApStandIn -Out (Join-Path $Work "XbApGone.dll") -Source 'namespace XbApGone { public static class Thing { public static string Name() { return "gone"; } } }'
+Build-XbApStandIn -Out (Join-Path $Root "AutoCount.dll") -Source @'
+namespace AutoCount.Data {
+  public class DBSetting {
+    public string Database;
+    public static DBSetting CreateAutoCountDefaultDBSetting(string server, string database) { DBSetting s = new DBSetting(); s.Database = database; return s; }
+    public object ExecuteScalar(string sql, object[] args) { return sql == "SELECT DB_NAME()" ? Database : null; }
+  }
+}
+namespace AutoCount.Authentication {
+  public class UserSession {
+    public UserSession(AutoCount.Data.DBSetting dbSetting) {}
+    public static void Authenticate(AutoCount.Data.DBSetting dbSetting, string userID, string password) {}
+    public bool Login(string userID, string password) { return userID == "AUTOPOST" && password == "example-only"; }
+    public void SetAsCurrent() {}
+  }
+}
+'@
+foreach ($name in "Accounting", "ImportExport", "Tools") {
+    Build-XbApStandIn -Out (Join-Path $Root "AutoCount.$name.dll") -Source "namespace AutoCount.$name { public class Placeholder {} }"
+}
+Build-XbApStandIn -Out (Join-Path $Root "AutoCount.Invoicing.dll") -References (Join-Path $Work "XbApDep.dll"), (Join-Path $Work "XbApGone.dll") -Source @'
+using System;
+using System.Data;
+namespace AutoCount.Invoicing {
+  public class InvoicingDocument {
+    public string DocNo { get; set; }
+    public long DocKey { get; set; }
+    public DateTime DocDate { get; set; }
+    public string Description { get; set; }
+    public DataTable DataTableMaster { get; private set; }
+    public DataTable DataTableDetail { get; private set; }
+    public InvoicingDocument() {
+      DocNo = "<<New>>";
+      DataTableMaster = new DataTable();
+      DataTableMaster.Columns.Add("RefNo2", typeof(string));
+      DataTableMaster.Rows.Add(DataTableMaster.NewRow());
+      DataTableDetail = new DataTable();
+      foreach (string c in new[] { "ItemCode", "UOM", "FromDocType" }) { DataTableDetail.Columns.Add(c, typeof(string)); }
+      DataTableDetail.Columns.Add("Qty", typeof(decimal));
+      DataTableDetail.Columns.Add("UnitPrice", typeof(decimal));
+      DataTableDetail.Columns.Add("FromDocDtlKey", typeof(long));
+    }
+    public void CancelDocument(string userID) {}
+    public void Save() { DocNo = "PI-EX900"; DocKey = 900; }
+    public void Save(bool saveAsDraft) { throw new InvalidOperationException(); }
+    // Never called by a post: only the probe's dependency check reaches XbApGone.
+    public static string Unused() { return XbApGone.Thing.Name(); }
+  }
+  public class InvoicingCommonCommand {
+    public void CancelDocument(long docKey, string userID) {}
+    public void CancelDocument(string docNo, string userID) { throw new InvalidOperationException(); }
+  }
+  public class PurchaseWithStockCommonCommand : InvoicingCommonCommand {}
+}
+namespace AutoCount.Invoicing.Purchase {
+  public enum TransferFrom { PurchaseRequest, RequestForQuotation, PurchaseOrder, PurchaseInvoice, GoodsReceiveNote, SalesOrder, PurchaseConsignment, PurchaseConsignmentReturn }
+  public class PurchaseDocument : AutoCount.Invoicing.InvoicingDocument {
+    public string CreditorCode { get; set; }
+    public string SupplierInvoiceNo { get; set; }
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty, long fromDocDtlKey) {
+      // Needs XbApDep 1.0.0.0; the folder has 2.0.0.0 (a binding redirect in AutoCount's own app).
+      if (XbApDep.Marker.Tag() != "dep" || transferFrom != TransferFrom.PurchaseConsignment) { throw new InvalidOperationException(); }
+      DataRow r = DataTableDetail.NewRow();
+      r["ItemCode"] = itemCode; r["UOM"] = uom; r["Qty"] = qty; r["FromDocType"] = "PG"; r["FromDocDtlKey"] = fromDocDtlKey;
+      r["UnitPrice"] = fromDocDtlKey == 11 ? 10.00m : 4.50m;
+      DataTableDetail.Rows.Add(r);
+    }
+  }
+  public class PurchaseWithStockDocument : PurchaseDocument {}
+}
+'@
+Build-XbApStandIn -Out (Join-Path $Root "AutoCount.Purchase.dll") -References (Join-Path $Root "AutoCount.dll"), (Join-Path $Root "AutoCount.Invoicing.dll") -Source @'
+namespace AutoCount.Invoicing.Purchase.PurchaseInvoice {
+  public class PurchaseInvoice : AutoCount.Invoicing.Purchase.PurchaseWithStockDocument {}
+  public class PurchaseInvoiceCommand : AutoCount.Invoicing.PurchaseWithStockCommonCommand {
+    public static PurchaseInvoiceCommand Create(AutoCount.Authentication.UserSession userSession, AutoCount.Data.DBSetting dbSetting) { return new PurchaseInvoiceCommand(); }
+    public PurchaseInvoice AddNew() { return new PurchaseInvoice(); }
+    public PurchaseInvoice Edit(long docKey) { return null; }
+  }
+}
+'@
 """
 
 

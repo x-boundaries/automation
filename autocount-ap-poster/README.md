@@ -124,6 +124,15 @@ Each `requested_at` is acted on once. An undo for a row that is not posted is ig
 | `POSTED` | The PI exists; `ac2_doc_no` is its number. | normally null; `readback_mismatch_*` or `posted_after_bridge_error` need a person to check the PI; `undo_*` means an undo was refused and the PI is still live |
 | `CANCELLED` | The PI was cancelled by an undo. | null |
 
+When the last post or undo was tried and not made, the file also carries `detail`: where it stopped (`stage`) and what the bridge could name, as in:
+
+```json
+"detail": {"stage": "before_save", "call": "PurchaseInvoice.PartialTransfer", "exception_type": "System.IO.FileLoadException",
+           "load_exception_type": "System.IO.FileLoadException", "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040"}
+```
+
+These fields are type, call and assembly names and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
+
 The file is replaced whole (written to a temporary name, then renamed). The poster rewrites it only when something changed, and rewrites a missing one.
 
 ## Settings
@@ -182,7 +191,12 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 - `PartialTransfer(TransferFrom.PurchaseConsignment, PC document number, item code, PC line UOM, quantity, FOC 0, PC line key)`;
 - `CancelDocument(document key, user)`, or else `Edit(document key)` then the document's own `CancelDocument(user)` and `Save()`.
 
-`probe` reports the exact overload each call resolved to (`resolved`). The PI has no public `RefNo2` property, so the marker is written to and read from the `RefNo2` column of the PI's master row (`DataTableMaster`). Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes and the .NET exception type name.
+`probe` reports the exact overload each call resolved to (`resolved`). The PI has no public `RefNo2` property, so the marker is written to and read from the `RefNo2` column of the PI's master row (`DataTableMaster`). Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes, the call that failed and the .NET exception type name. When an assembly would not load, the bridge also gives its name and version (or bare file name), the HRESULT, and the type of what stopped it.
+
+**Loading AutoCount's assemblies.** `Accounting.exe` has binding redirects in its own config; `powershell.exe` has none. So the bridge registers one resolver, before login, for both `probe` and the session. It serves any version of a name the AutoCount folder holds from that folder.
+- It uses .NET calls only and is bound to the folder by closure.
+- The member adapter's own handler reads a variable of the function that registered it and calls cmdlets. Once that function has returned, a load that reaches it fails as a `FileLoadException`, or recurses until the process dies. So the bridge removes that handler right after login.
+- `probe` reports `dependencies`: every assembly the AutoCount assemblies reference is loaded the same way, and each one that will not load is listed (name, HRESULT, exception types). This is read only, with no login.
 
 AutoCount's own SDK connects to SQL Server with its built-in admin login whichever AutoCount user logs in (as for the member tools). The poster never uses or changes that login; its own reads use the read-only Windows login.
 
@@ -202,5 +216,5 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 ## Tests
 
 - `python -m unittest tests.test_autocount_ap_poster` (any OS): decision matrix, guards, crash recovery, undo, settings, file contract.
-- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes.
+- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes, including the real session path (login through the member adapter, pins, book check, post) against a stand-in AutoCount folder whose assemblies need a version redirect.
 - CI: `.github/workflows/autocount-ap-poster-tests.yml`.
