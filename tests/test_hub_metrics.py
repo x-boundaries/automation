@@ -11,12 +11,16 @@ the real module here over fake data only:
   checks are proven against what the writer really produces;
 - the real L3 buying tools over their own fake fixture, for the lost-demand alert.
 
+Every metric carries a "How this is worked out" text (owner, 9 Dec 2026). HowTextTests evaluates every
+worked sum in every text the module returns and checks it against the figure it explains.
+
 No Google Drive, Claude, AutoCount or network access. A missing Node runtime fails the tests.
 """
 
 import copy
 import gzip
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +34,6 @@ sys.path.insert(0, str(ROOT / "tests"))
 MODULE = ROOT / "dashboards" / "hub" / "hub_metrics.js"
 TOP_SELLERS = ROOT / "dashboards" / "sales_margin_desk" / "top_sellers.js"
 FIXTURE = ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture"
-ARAP = ROOT / "tests" / "fixtures" / "arap_dashboard_feed.fake.fixture"
 
 # Node driver: reads {calls: [...]} on stdin and answers one result per call ({error: code} on a throw).
 DRIVER = r"""
@@ -52,11 +55,10 @@ process.stdin.on('end', () => {
         case 'budget': return H.budgetPace(model, c.supplied, c.sel);
         case 'target': return H.targetPace(feed, c.supplied, c.sel);
         case 'report': return H.monthlyReport(feed, c.month, Object.assign({}, c.opts || {}, { model: model }));
-        case 'arap': return H.arapFacts(c.arap, c.opts);
         case 'stock': return H.topSellerStock(model, T.parseStockIndex(c.index, null), c.sel, c.opts);
+        case 'plan': return H.orderPlan(c.rows);
         case 'alerts': {
           const input = { feed: feed, month: c.month, targetPace: c.targetPace, speed: c.speed, files: c.files, now: c.now };
-          if (c.arap) input.arap = H.arapFacts(c.arap);
           if (c.index) input.stock = H.topSellerStock(model, T.parseStockIndex(c.index, null), c.stockSel);
           return H.homeAlerts(input);
         }
@@ -84,6 +86,63 @@ def run_node(calls):
     return json.loads(proc.stdout)
 
 
+# ---- "How this is worked out" texts: "<rule> Here: <words> <sum> = <result>; ...".
+RESULT = re.compile(r"^(-?[\d,]+(?:\.\d+)?)(%| points| weeks)?")
+EXPR_OK = re.compile(r"^[\d.\s+\-*/()]+$")
+
+
+def how_parts(text):
+    """[(words, expression, result text, unit)] for every worked sum in a how text."""
+    if " Here: " not in text:
+        return []
+    out = []
+    for seg in text.split(" Here: ", 1)[1].rstrip(".").split("; "):
+        if " = " not in seg:
+            continue
+        left, right = seg.rsplit(" = ", 1)
+        m = re.search(r"[\d(]", left)
+        words, expr = left[:m.start()].strip(), left[m.start():]
+        r = RESULT.match(right)
+        out.append((words, expr, r.group(1), (r.group(2) or "").strip()))
+    return out
+
+
+def evaluate(expr):
+    clean = expr.replace(",", "").replace(" x ", " * ").replace("%", "")
+    if not EXPR_OK.match(clean):
+        raise AssertionError("not a plain sum: " + expr)
+    return eval(clean, {"__builtins__": {}})  # noqa: S307 - digits and + - * / ( ) only, checked above
+
+
+def check_how(case, text, where):
+    """Every worked sum in the text evaluates to the result it states."""
+    case.assertTrue(text and text.strip(), "empty how text at " + where)
+    for words, expr, result, unit in how_parts(text):
+        value = evaluate(expr)
+        stated = float(result.replace(",", ""))
+        if unit == "%":
+            value *= 100
+        # Rounded parts (2-place percentages, cents of a pro rata figure) may move the last place.
+        tol = 0.011 if ("/" in expr or "%" in expr or " x " in expr) else 0.0051
+        case.assertLessEqual(abs(value - stated), tol, "%s: %s %s = %s%s (evaluates to %s)" % (where, words, expr, result, unit, value))
+
+
+def walk_hows(obj, path="$"):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "how":
+                yield path, v
+            else:
+                yield from walk_hows(v, path + "." + k)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from walk_hows(v, "%s[%d]" % (path, i))
+
+
+def results(text):
+    return [r + (("" if u in ("", "weeks", "points") else u)) for _, _, r, u in how_parts(text)]
+
+
 class HubCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -108,6 +167,22 @@ class HubCase(unittest.TestCase):
 
     def pace_call(self, fn, **kw):
         return self.call(fn=fn, itemDays=self.pace["item_days"], feed=self.pace["feed"], **kw)
+
+    def speed_result(self):
+        import test_sales_margin_desk_buying_tools as l3
+        raw = l3.load_fixture()
+        raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
+        out = l3.run_node(raw, [{"fn": "speed", "opts": {"channels": ["marketplace"], "level": "item"}}])[0]
+        self.assertNotIn("error", out)
+        return out
+
+
+PLAN_ROWS = [
+    {"key": "S", "forecast": 20, "stockNow": 3, "openPoBeforeSeason": 12, "salesBeforeSeason": 10},
+    {"key": "M", "forecast": 30.4, "stockNow": 10, "openPoBeforeSeason": 0, "salesBeforeSeason": 4},
+    {"key": "L", "forecast": 10, "stockNow": 2, "openPoBeforeSeason": 0, "salesBeforeSeason": 9},
+    {"key": "XL", "forecast": 5, "stockNow": 20, "openPoBeforeSeason": 5, "salesBeforeSeason": 10},
+]
 
 
 class FilterTests(HubCase):
@@ -147,6 +222,7 @@ class ChannelGroupTests(HubCase):
         self.assertEqual(t["total"]["totals"]["fees"], -24000)
         self.assertAlmostEqual(sum(r["share"] for r in t["rows"]), 1.0)
         self.assertIsNone(t["compare"])  # September is before the file starts
+        self.assertEqual(t["total"]["how"], "All channels = the sum of the rows above. Here: net sales 1,500.00 + 300.00 + 120.00 + 495.00 + 250.00 + 0.00 = 2,665.00.")
 
     def test_november_to_date_compares_with_the_same_days_on_item_lines(self):
         t = self.main_call("groups", month="2026-11")
@@ -157,6 +233,8 @@ class ChannelGroupTests(HubCase):
         self.assertAlmostEqual(rows["wholesale"]["change"], (20000 - 50000) / 50000)
         self.assertIsNone(rows["jbm"]["change"])  # nothing to compare with: not a 0% or -100%
         self.assertAlmostEqual(t["total"]["change"], (105000 - 190000) / 190000)
+        self.assertIn("change (600.00 - 1,100.00) / 1,100.00 = -45.45%", rows["esales"]["how"])
+        self.assertIn("no change shown (nothing to compare with)", rows["jbm"]["how"])
 
 
 class HomeTileTests(HubCase):
@@ -176,14 +254,30 @@ class HomeTileTests(HubCase):
         self.assertEqual((tiles["orders"]["count"], tiles["orders"]["units"], tiles["orders"]["averageCents"]), (7, 4, 8571))
         self.assertEqual([s["state"] for s in out["status"]], ["provisional", "provisional"])
 
+    def test_tile_how_texts_state_the_tiles_figures(self):
+        out = self.main_call("tiles", sel={"month": "2026-11", "channels": ["esales"]})
+        tiles = {t["key"]: t for t in out["tiles"]}
+        self.assertEqual(tiles["net_sales"]["how"],
+                         "Net sales = the item lines' sales ex-GST after vouchers and discounts (returns count as minus), plus vouchers on no item."
+                         " The change compares with 1 Oct 2026 to 10 Oct 2026, on item lines only (vouchers and fees on no item are dated by month, not by day)."
+                         " Here: net sales 600.00 + 0.00 = 600.00; change (600.00 - 1,100.00) / 1,100.00 = -45.45%.")
+        self.assertEqual(results(tiles["margin_before_fees"]["how"]), ["230.00", "38.33%", "-47.73%"])
+        self.assertEqual(results(tiles["fees"]["how"]), ["-90.00", "15.00%"])
+        self.assertEqual(results(tiles["margin_after_fees"]["how"]), ["140.00", "23.33%", "-1.21"])
+        self.assertEqual(results(tiles["orders"]["how"]), ["85.71"])
+        for t in out["tiles"]:
+            check_how(self, t["how"], t["key"])
+
     def test_all_channels_october_shows_no_orders_instead_of_zero(self):
         out = self.main_call("tiles", sel={"month": "2026-10", "channels": ["All"]})
         tiles = {t["key"]: t for t in out["tiles"]}
         self.assertEqual(out["channels"]["label"], "All channels")
         self.assertEqual(tiles["net_sales"]["cents"], 266500)
+        # Item lines 2,680.00 plus vouchers on no item -10.00 (marketplace) and -5.00 (wholesale).
+        self.assertIn("net sales 2,680.00 + (-15.00) = 2,665.00", tiles["net_sales"]["how"])
         self.assertEqual(tiles["margin_before_fees"]["cents"], 266500 - 176200)
         self.assertIsNone(tiles["orders"]["count"])
-        self.assertIn("Esales only", tiles["orders"]["note"])
+        self.assertIn("Esales only", tiles["orders"]["how"])
         self.assertIsNone(out["compare"])
         self.assertIn("No earlier period in the file to compare with.", out["notes"])
 
@@ -208,9 +302,12 @@ class ReportTests(HubCase):
             ("Shipping fee", [-3500, -2000], -5500),
             ("Shipping rebate", [500, 500], 1000),
         ])
-        self.assertEqual(r["expenses"]["total"], {"name": "Total expenses (net)", "values": [-15000, -9000], "total": -24000})
+        total = r["expenses"]["total"]
+        self.assertEqual((total["name"], total["values"], total["total"]), ("Total expenses (net)", [-15000, -9000], -24000))
         for i in range(2):
-            self.assertEqual(sum(x["values"][i] for x in r["expenses"]["rows"]), r["expenses"]["total"]["values"][i])
+            self.assertEqual(sum(x["values"][i] for x in r["expenses"]["rows"]), total["values"][i])
+        self.assertEqual(results(total["how"]), ["-150.00", "-90.00", "-240.00"])
+        self.assertIn("Shopee (-80.00) + (-40.00) + (-35.00) + 5.00 = -150.00", total["how"])
 
     def test_october_sales_profit_and_margin_rows(self):
         r = self.main_call("report", month="2026-10")
@@ -227,6 +324,14 @@ class ReportTests(HubCase):
         fmt = self.call(fn="format", cents=rows["sales"]["cents"], ratios=rows["margin_before_fees"]["ratio"] + rows["expenses_pct"]["ratio"] + rows["margin_after_fees"]["ratio"])
         self.assertEqual(fmt["money"], ["1,000.00", "500.00", "1,500.00"])
         self.assertEqual(fmt["pct"], ["40.00%", "36.00%", "38.67%", "15.00%", "18.00%", "16.00%", "25.00%", "18.00%", "22.67%"])
+        # Each row's text states the same figures the row shows.
+        self.assertEqual(results(rows["profit_before_fees"]["how"]), ["400.00", "180.00", "580.00"])
+        self.assertEqual(results(rows["margin_before_fees"]["how"]), fmt["pct"][0:3])
+        self.assertEqual(results(rows["expenses_pct"]["how"]), fmt["pct"][3:6])
+        self.assertEqual(results(rows["margin_after_fees"]["how"]), fmt["pct"][6:9])
+        self.assertEqual(rows["margin_after_fees"]["how"],
+                         "Margin after fees = profit after fees / sales. Here: Shopee 250.00 / 1,000.00 = 25.00%; Lazada 90.00 / 500.00 = 18.00%;"
+                         " whole month 340.00 / 1,500.00 = 22.67%.")
 
     def test_status_brands_items_and_the_marketing_note(self):
         r = self.main_call("report", month="2026-10")
@@ -235,16 +340,22 @@ class ReportTests(HubCase):
         self.assertFalse(r["allFinal"])
         self.assertEqual([(b["key"], b["netSale"], b["profitAfterFees"], b["units"]) for b in r["topBrands"]],
                          [("ZZ Alpha", 101000, 21000, 8), ("ZZ Beta", 40000, 10000, 3), ("ZZ Gamma", 10000, 4000, 1)])
+        self.assertEqual(r["topBrands"][0]["how"], "Each platform's figures added together; margin = profit after fees / net sales."
+                         " Here: net sales 600.00 + 410.00 = 1,010.00; profit after fees 150.00 + 60.00 = 210.00; margin 210.00 / 1,010.00 = 20.79%.")
         self.assertEqual([i["key"] for i in r["topItems"]], ["ZZA001", "ZZB001", "ZZG001"])
-        self.assertEqual(r["marketing"], {"state": "none", "text": "Marketing spend outside AutoCount is not included."})
+        self.assertEqual(r["marketing"]["state"], "none")
+        self.assertEqual(r["marketing"]["text"], "Marketing spend outside AutoCount is not included.")
 
     def test_missing_budget_shows_no_budget_loaded_yet(self):
         """Draft UAT: a missing budget gives "No budget loaded yet"; never a made-up figure."""
         r = self.main_call("report", month="2026-10")
-        self.assertEqual(r["pace"]["budget"], {"state": "none", "text": "No budget loaded yet"})
-        self.assertEqual(r["pace"]["target"], {"state": "none", "platform": "Shopee", "text": "No target loaded yet"})
+        self.assertEqual((r["pace"]["budget"]["state"], r["pace"]["budget"]["text"]), ("none", "No budget loaded yet"))
+        self.assertEqual((r["pace"]["target"]["state"], r["pace"]["target"]["text"]), ("none", "No target loaded yet"))
+        for pace in r["pace"].values():
+            self.assertFalse({"plan", "expectedToDate", "actualToDate", "gap"} & set(pace))
         b = self.main_call("budget", supplied=None, sel={"asOfMonth": "2026-11", "channels": ["All"]})
-        self.assertEqual(b, {"state": "none", "text": "No budget loaded yet"})
+        self.assertEqual(b["text"], "No budget loaded yet")
+        self.assertNotIn("plan", b)
 
     def test_supplied_marketing_is_labelled_and_adds_up(self):
         r = self.main_call("report", month="2026-10", opts={"supplied": self.fx["supplied_2026"]})
@@ -252,11 +363,14 @@ class ReportTests(HubCase):
         self.assertEqual(mk["label"], "Manual figure: fake ads spend")
         self.assertEqual(mk["spend"], [9000, 4500, 13500])
         self.assertEqual(mk["profitAfterMarketing"], [16000, 4500, 20500])
+        self.assertEqual(results(mk["how"])[:3], ["160.00", "45.00", "205.00"])
         # 2026 budget: Jan-Sep 2026 are before the file, so no pace figure is shown.
         b = r["pace"]["budget"]
         self.assertEqual(b["state"], "missing_actuals")
         self.assertEqual(b["missingMonths"], ["2026-%02d" % m for m in range(1, 10)])
         self.assertNotIn("actualToDate", b)
+        bad = copy.deepcopy(self.fx["supplied_2026"]); bad["marketing"]["months"]["2026-10"]["Shopee"] = -9000
+        self.assertEqual(self.error(fn="report", feed=self.main["feed"], month="2026-10", opts={"supplied": bad}), "supplied_shape")
 
     def test_report_for_a_month_not_in_the_feed_throws(self):
         self.assertEqual(self.error(fn="report", feed=self.main["feed"], month="2026-09"), "month_not_in_feed")
@@ -277,11 +391,15 @@ class PaceTests(HubCase):
         self.assertEqual(b["remaining"], 1154000)
         self.assertEqual(b["monthsLeft"], 9.57)  # 291 days left of 365, x 12
         self.assertEqual(b["neededPerMonth"], 120621)
+        self.assertIn("Here: expected to date 1,100.00 + 1,100.00 + 1,240.00 x 15 / 31 = 2,800.00; actual to date 1,000.00 + 1,200.00 + 500.00 = 2,700.00;"
+                      " gap 2,700.00 - 2,800.00 = -100.00; needed per month (14,240.00 - 2,700.00) / (291 / 365 x 12) = 1,206.21.", b["how"])
+        self.assertIn("The budget is a Manual figure: fake budget typed for the test.", b["how"])
 
     def test_budget_pace_two_groups_and_all_without_every_group(self):
         b = self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["esales", "shopify_mg"]})
         self.assertEqual((b["plan"], b["expectedToDate"], b["actualToDate"], b["gap"]), (1785000, 355000, 340000, -15000))
         self.assertEqual(b["neededPerMonth"], 151038)
+        self.assertEqual(results(b["how"]), ["3,550.00", "3,400.00", "-150.00", "1,510.38"])
         b = self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["All"]})
         self.assertEqual(b["state"], "none")
         self.assertEqual(b["text"], "No budget loaded yet for JBM store, Wholesale and other (not split by customer yet).")
@@ -294,10 +412,12 @@ class PaceTests(HubCase):
         self.assertEqual((t["expectedToDate"], t["actualToDate"], t["gap"]), (222000, 180000, -42000))
         self.assertEqual(t["text"], "Shopee behind target pace by S$420.00.")
         self.assertEqual(t["neededPerMonth"], 95640)
+        self.assertEqual(results(t["how"]), ["2,220.00", "1,800.00", "-420.00", "956.40"])
+        self.assertIn("expected to date 10,950.00 x 74 / 365 = 2,220.00", t["how"])
         feb = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-02"})
         self.assertEqual((feb["asOf"], feb["expectedToDate"], feb["actualToDate"]), ("2027-02-28", 177000, 150000))
         none = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Lazada", "asOfMonth": "2027-03"})
-        self.assertEqual(none, {"state": "none", "platform": "Lazada", "text": "No target loaded yet for Lazada."})
+        self.assertEqual((none["state"], none["text"]), ("none", "No target loaded yet for Lazada."))
 
     def test_budget_year_not_started(self):
         b = self.main_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2026-11", "channels": ["esales"]})
@@ -314,6 +434,83 @@ class PaceTests(HubCase):
         bad = copy.deepcopy(self.fx["supplied_2027"])
         bad["budget"]["groups"]["esales"]["months"]["2027-01"] = 1100.5
         self.assertEqual(self.error(fn="budget", itemDays=self.pace["item_days"], supplied=bad, sel={"asOfMonth": "2027-03", "channels": ["esales"]}), "money")
+
+
+class OrderPlanTests(HubCase):
+    """Owner rule (9 Dec): left at season start = stock + open POs before the season - sales before the season
+    (not below 0); order = season forecast - left at season start."""
+
+    def test_rows_and_total(self):
+        p = self.call(fn="plan", rows=PLAN_ROWS)
+        self.assertEqual([(r["key"], r["leftAtStart"], r["order"]) for r in p["rows"]], [("S", 5, 15), ("M", 6, 24), ("L", 0, 10), ("XL", 15, 0)])
+        self.assertEqual((p["total"]["leftAtStart"], p["total"]["order"], p["label"]), (26, 49, "Suggestion"))
+        hows = {r["key"]: r["how"].split(" Here: ")[1] for r in p["rows"]}
+        self.assertEqual(hows, {
+            "S": "left 3 + 12 - 10 = 5; order 20 - 5 = 15.",
+            "M": "left 10 + 0 - 4 = 6; order 30.40 - 6 = 24.40, rounded 24.",
+            "L": "left 2 + 0 - 9 = -7, so 0; order 10 - 0 = 10.",
+            "XL": "left 20 + 5 - 10 = 15; order 5 - 15 = -10, so 0.",
+        })
+        self.assertEqual(p["total"]["how"], "Total order = the rows above added together. Here: total order 15 + 24 + 10 + 0 = 49.")
+        for r in p["rows"] + [p["total"]]:
+            check_how(self, r["how"], "plan")
+
+    def test_part_units_round_to_the_nearest_unit(self):
+        p = self.call(fn="plan", rows=[{"key": "XS", "forecast": 7.6, "stockNow": 0, "openPoBeforeSeason": 0, "salesBeforeSeason": 0}])
+        self.assertEqual(p["rows"][0]["order"], 8)
+        self.assertTrue(p["rows"][0]["how"].endswith("order 7.60 - 0 = 7.60, rounded 8."))
+
+    def test_bad_rows_throw(self):
+        self.assertEqual(self.error(fn="plan", rows=[]), "plan_rows")
+        self.assertEqual(self.error(fn="plan", rows=[dict(PLAN_ROWS[0], forecast=-1)]), "plan_rows")
+        row = dict(PLAN_ROWS[0]); del row["stockNow"]
+        self.assertEqual(self.error(fn="plan", rows=[row]), "shape")
+
+
+class HowTextTests(HubCase):
+    """Every metric has a how text, and every worked sum in it evaluates to the figure it states."""
+
+    def test_every_how_text_adds_up(self):
+        target = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-03"})
+        outs = {
+            "tiles_nov": self.main_call("tiles", sel={"month": "2026-11", "channels": ["esales"]}),
+            "tiles_oct_all": self.main_call("tiles", sel={"month": "2026-10", "channels": ["All"]}),
+            "groups_oct": self.main_call("groups", month="2026-10"),
+            "groups_nov": self.main_call("groups", month="2026-11"),
+            "report_oct": self.main_call("report", month="2026-10", opts={"supplied": self.fx["supplied_2026"]}),
+            "report_nov": self.main_call("report", month="2026-11"),
+            "budget": self.pace_call("budget", supplied=self.fx["supplied_2027"], sel={"asOfMonth": "2027-03", "channels": ["esales", "shopify_mg"]}),
+            "target": target,
+            "stock": self.call(fn="stock", itemDays=self.main["item_days"], index=self.fx["index"], sel={"from": "2026-10-01", "to": "2026-10-31", "channels": ["All"]}),
+            "plan": self.call(fn="plan", rows=PLAN_ROWS),
+            "alerts": self.main_call("alerts", month="2026-11", targetPace=target, speed=self.speed_result(), index=self.fx["index"],
+                                     stockSel={"from": "2026-10-01", "to": "2026-10-31", "channels": ["All"]}, now="2026-11-10T19:30:00+08:00", files=[]),
+        }
+        sums = 0
+        for name, out in outs.items():
+            for path, text in walk_hows(out, name):
+                check_how(self, text, path)
+                sums += len(how_parts(text))
+        self.assertGreater(sums, 60)
+
+    def test_every_metric_carries_a_how(self):
+        r = self.main_call("report", month="2026-10")
+        for row in r["summary"]["rows"] + r["expenses"]["rows"] + [r["expenses"]["total"]] + r["topBrands"] + r["topItems"]:
+            self.assertTrue(row.get("how"), row.get("key") or row.get("name"))
+        for pace in r["pace"].values():
+            self.assertTrue(pace.get("how"))
+        t = self.main_call("tiles", sel={"month": "2026-10", "channels": ["All"]})
+        self.assertTrue(all(x.get("how") for x in t["tiles"]))
+        g = self.main_call("groups", month="2026-10")
+        self.assertTrue(all(x.get("how") for x in g["rows"] + [g["total"]]))
+        a = self.main_call("alerts", month="2026-11")
+        self.assertTrue(all(x.get("how") for x in a))
+
+    def test_a_text_that_disagrees_with_its_sum_is_caught(self):
+        with self.assertRaises(AssertionError):
+            check_how(self, "Rule. Here: margin 600.00 - 370.00 = 231.00.", "probe")
+        with self.assertRaises(AssertionError):
+            check_how(self, "Rule. Here: share 150.00 / 600.00 = 26.00%.", "probe")
 
 
 class FailLoudlyTests(HubCase):
@@ -366,50 +563,37 @@ class FailLoudlyTests(HubCase):
 
 
 class AlertTests(HubCase):
-    def speed_result(self):
-        import test_sales_margin_desk_buying_tools as l3
-        raw = l3.load_fixture()
-        raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
-        out = l3.run_node(raw, [{"fn": "speed", "opts": {"channels": ["marketplace"], "level": "item"}}])[0]
-        self.assertNotIn("error", out)
-        return out
-
-    def test_arap_facts_add_up(self):
-        a = self.call(fn="arap", arap=json.loads(ARAP.read_text(encoding="utf-8")))
-        # Fake feed: by_bucket_due 800 / 1295.50 / 0 / 0 / 250 / 300; over 90 days = 250 + 300.
-        self.assertEqual((a["arOverdueOver"], a["arOverdue"], a["apThisWeek"], a["apThisWeekParties"]), (55000, 184550, 56000, 1))
-        bad = json.loads(ARAP.read_text(encoding="utf-8")); bad["ar"]["totals"]["by_bucket_due"][0] = 801.0
-        self.assertEqual(self.error(fn="arap", arap=bad), "arap_inconsistent")
-
     def test_top_seller_stock(self):
         s = self.call(fn="stock", itemDays=self.main["item_days"], index=self.fx["index"], sel={"from": "2026-10-01", "to": "2026-10-31", "channels": ["All"]})
         self.assertEqual([(r["item"], r["units"], r["stockNow"], r["state"]) for r in s["rows"]], [
             ("ZZF001", 15, 1, "low"), ("ZZA001", 6, -2, "below_zero"), ("ZZG001", 4, None, "not_in_item_list"),
             ("ZZB001", 3, 0, "zero"), ("ZZE001", 2, 40, "ok"), ("ZZD001", 1, 3, "ok")])
         self.assertEqual(s["counts"], {"belowZero": 1, "zero": 1, "low": 1, "notInItemList": 1})
+        self.assertIn("cover 1 / (15 / (31 / 7)) = 0.30 weeks", s["rows"][0]["how"])
 
-    def test_needs_attention_list_in_plan_order(self):
+    def test_needs_attention_list_in_plan_order_without_ar_ap(self):
         target = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-03"})
         out = self.main_call("alerts", month="2026-11", targetPace=target, speed=self.speed_result(),
                              index=self.fx["index"], stockSel={"from": "2026-10-01", "to": "2026-10-31", "channels": ["All"]},
-                             arap=json.loads(ARAP.read_text(encoding="utf-8")), now="2026-11-10T19:30:00+08:00",
+                             now="2026-11-10T19:30:00+08:00",
                              files=[{"name": "Sales and margin figures", "asOf": "2026-11-10T19:00:00+08:00", "staleAfterMinutes": 90},
-                                    {"name": "AR and AP", "asOf": "2026-11-10T07:00:00+08:00", "staleAfterMinutes": 70}])
+                                    {"name": "Item list", "asOf": "2026-11-10T07:00:00+08:00", "staleAfterMinutes": 70}])
         self.assertEqual([(a["kind"], a["level"]) for a in out], [
             ("target", "warn"), ("provisional", "warn"), ("data_checks", "warn"), ("lost_demand", "crit"),
-            ("stock", "crit"), ("ar", "crit"), ("ap", "info"), ("files", "warn")])
+            ("stock", "crit"), ("files", "warn")])
         by = {a["kind"]: a for a in out}
         self.assertEqual(by["target"]["title"], "Shopee behind target pace by S$420.00.")
+        self.assertEqual(by["target"]["how"], target["how"])
         self.assertEqual(by["data_checks"]["counts"], {"noFee": 1, "unallocated": 0, "held": 1})
         self.assertIn("sold 5 in 2 days", by["lost_demand"]["detail"])
-        self.assertEqual(by["ar"]["title"], "AR overdue over 90 days: S$550.00")
-        self.assertEqual(by["files"]["detail"], "AR and AP")
+        self.assertTrue(by["lost_demand"]["how"].startswith("Lost demand = sold out within 14 days of stocking"))
+        self.assertEqual(by["files"]["detail"], "Item list")
 
     def test_sources_not_loaded_are_listed_not_dropped(self):
         out = self.main_call("alerts", month="2026-11")
         self.assertEqual([(a["kind"], a["word"]) for a in out], [
             ("target", "Not loaded"), ("provisional", "Provisional"), ("data_checks", "Data"), ("lost_demand", "Not loaded"),
-            ("stock", "Not loaded"), ("ar", "Not loaded"), ("ap", "Not loaded"), ("files", "Not loaded")])
+            ("stock", "Not loaded"), ("files", "Not loaded")])
 
 
 class RealBuilderTests(unittest.TestCase):
@@ -445,6 +629,8 @@ class RealBuilderTests(unittest.TestCase):
             report, groups, tiles = out[3 * i: 3 * i + 3]
             for o in (report, groups, tiles):
                 self.assertNotIn("error", o, ym)
+                for path, text in walk_hows(o, ym):
+                    check_how(self, text, path)
             whole = next(m for m in self.feed["months"] if m["month"] == ym)["whole"]
             rows = {r["key"]: r for r in report["summary"]["rows"]}
             self.assertEqual(rows["sales"]["cents"][-1], round(whole["sales"] * 100), ym)

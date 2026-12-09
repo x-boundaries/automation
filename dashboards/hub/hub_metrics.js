@@ -1,8 +1,9 @@
-/* XB Performance Hub: metrics for Home, budget and target pace, and the monthly report (#246 lane H1).
+/* XB Performance Hub: metrics for Home, budget and target pace, the monthly report and the order
+ * planner (#246 lane H1).
  *
  * Pure functions only: no DOM, no network, no clock, no module state. The private Hub page embeds this
- * file unchanged (lanes H2 and H3 wire it in), and tests/test_hub_metrics.py runs it with Node over fake
- * data. Fields are always read by name, never by position.
+ * file unchanged (lanes H2-H4 wire it in), and tests/test_hub_metrics.py runs it with Node over fake data.
+ * Fields are always read by name, never by position.
  *
  * Inputs (read by the page through the viewer's own Google Drive connector):
  *   - finance/sales_item_days.json.gz    xb.ac2.sales_item_days v1: sales, cost and fees per day x channel
@@ -10,10 +11,10 @@
  *     come from here, so all groups share one definition of sales.
  *   - finance/sales_margin_feed.json(.gz) xb.ac2.sales_margin_feed v1: the marketplace month figures per
  *     platform (Shopee, Lazada), month status, fee lines, brands and items, data issues. Money in SGD.
- *   - arap_dashboard_feed.json.gz        xb.ac2.arap_dashboard_feed v1: AR ageing and the AP schedule.
  *   - Budget, target and marketing figures: there is no inputs file (owner ruling Q3, 8 Dec 2026). They
  *     exist only when someone supplies them on request, and every figure carries its source label
  *     ("Manual figure" or "AI analysis"). With none, pace shows "No budget loaded yet". Never invented.
+ *   AR and AP are not part of the Hub (owner, 9 Dec 2026): they stay on their own dashboard.
  *
  * Correctness rules (owner, 8 Dec 2026: data must be 100% correct):
  *   - money is summed in integer cents; every total is the sum of the parts shown beside it;
@@ -21,6 +22,11 @@
  *     profit = sales - cost + fees) and reconcile() ties the marketplace channel of the item days file to
  *     the feed to the cent. Any mismatch, missing field or unknown channel throws: no figure is shown
  *     rather than a wrong one, and nothing missing ever becomes a silent zero.
+ *
+ * "How this is worked out" (owner, 9 Dec 2026): every metric carries `how`, a short plain text the page
+ * shows in bold under the figure. It is the rule in words, then "Here: " and the sum with the real
+ * figures, each part as "<words> <sum> = <result>", parts split by "; ". The tests evaluate every sum and
+ * check it against the figure shown, so the text cannot drift from the maths.
  *
  * Filters (owner, 9 Dec 2026): list filters are multi-select with "All" first and as the default.
  * selection(picked, options) turns a list of picks into the values to use; "All" means no filter.
@@ -35,7 +41,6 @@
 
   var ITEM_DAYS_SCHEMA = "xb.ac2.sales_item_days";
   var FEED_SCHEMA = "xb.ac2.sales_margin_feed";
-  var ARAP_SCHEMA = "xb.ac2.arap_dashboard_feed";
   var ALL = "All";
   var NO_BUDGET = "No budget loaded yet";
   var NO_TARGET = "No target loaded yet";
@@ -51,7 +56,7 @@
   ];
   var REST_UNSPLIT = { key: "rest", label: "Wholesale and other (not split by customer yet)" };
   var SOURCE_LABELS = { manual: "Manual figure", ai_analysis: "AI analysis" };
-  var DEFAULTS = { top: 5, topSellers: 20, lowCoverWeeks: 2, arOverDays: 90 };
+  var DEFAULTS = { top: 5, topSellers: 20, lowCoverWeeks: 2 };
   var NOTE_FEES = "Fees are marketplace fees only: other channels' fees are not in AutoCount.";
   var NOTE_SALES = "Sales are ex-GST, after vouchers and discounts; credit notes and till returns are negative.";
   var NOTE_MARKETING = "Marketing spend outside AutoCount is not included.";
@@ -71,7 +76,7 @@
     need.forEach(function (k) { if (m[k] === undefined) throw fail("shape", what + " field " + k + " missing"); });
     return m;
   }
-  // Whole cents from the item days file: must already be an integer.
+  // Whole cents from the item days file or a supplied figure: must already be an integer.
   function intCents(v, what) {
     if (typeof v !== "number" || !isFinite(v) || Math.round(v) !== v) throw fail("money", what + " is not whole cents");
     return v;
@@ -88,6 +93,32 @@
     return v;
   }
   function ratio(a, b) { return b > 0 ? a / b : null; }
+
+  // ---- Formatting for tables, copy and the "how" texts: "1,234.56" (cents in), "32.08%" (ratio in).
+  function formatCents(c) {
+    if (typeof c !== "number" || !isFinite(c)) return "n/a";
+    var neg = c < 0, a = Math.abs(Math.round(c)), whole = String(Math.floor(a / 100)), frac = String(a % 100);
+    return (neg && a ? "-" : "") + whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "." + (frac.length < 2 ? "0" : "") + frac;
+  }
+  function formatPct(r, dp) {
+    if (typeof r !== "number" || !isFinite(r)) return "n/a";
+    return (r * 100).toFixed(dp === undefined ? 2 : dp) + "%";
+  }
+  function formatUnits(n) { return Math.round(n) === n ? String(n) : (Math.round(n * 100) / 100).toFixed(2); }
+  // A term inside a sum: negatives in brackets, so "600.00 + (-90.00)" reads and evaluates plainly.
+  function tc(c) { return c < 0 ? "(" + formatCents(c) + ")" : formatCents(c); }
+  function tu(n) { return n < 0 ? "(" + formatUnits(n) + ")" : formatUnits(n); }
+  function sumSeg(label, list, total) { return label + " " + list.map(tc).join(" + ") + " = " + formatCents(total); }
+  function pctSeg(label, a, b, r) {
+    return r === null ? label + " n/a (no sales)" : label + " " + tc(a) + " / " + tc(b) + " = " + formatPct(r);
+  }
+  function changeSeg(now, then, r) {
+    return r === null ? "no change shown (nothing to compare with)" : "change (" + tc(now) + " - " + tc(then) + ") / " + tc(then) + " = " + formatPct(r);
+  }
+  function how(rule, segs) {
+    segs = (segs || []).filter(Boolean);
+    return rule + (segs.length ? " Here: " + segs.join("; ") + "." : "");
+  }
 
   // ---- Dates: plain calendar days counted since 1970-01-01 (SGT dates as written in the files).
   var DAY_MS = 24 * 60 * 60 * 1000;
@@ -223,10 +254,10 @@
    * period holds whole months, and listed as left out when it does not. */
   function totals(model, from, to, keys, opts) {
     opts = opts || {};
-    var t = { sales: 0, cost: 0, fees: 0, units: 0, unallocatedDiscounts: 0, unallocatedFees: 0, leftOut: null };
+    var t = { sales: 0, cost: 0, fees: 0, units: 0, lineSales: 0, lineFees: 0, unallocatedDiscounts: 0, unallocatedFees: 0, leftOut: null };
     model.rows.forEach(function (r) {
       if (r.day < from || r.day > to || keys.indexOf(r.group) < 0) return;
-      t.sales += r.sales; t.cost += r.cost; t.fees += r.fees; t.units += r.units;
+      t.lineSales += r.sales; t.cost += r.cost; t.lineFees += r.fees; t.units += r.units;
     });
     var ud = 0, uf = 0, m0 = monthOf(from), m1 = monthOf(to);
     model.unallocated.forEach(function (u) {
@@ -234,10 +265,12 @@
       ud += u.discounts; uf += u.fees;
     });
     if (!opts.itemLinesOnly && holdsWholeMonths(model, from, to)) {
-      t.sales += ud; t.fees += uf; t.unallocatedDiscounts = ud; t.unallocatedFees = uf;
+      t.unallocatedDiscounts = ud; t.unallocatedFees = uf;
     } else if (ud || uf) {
       t.leftOut = { discounts: ud, fees: uf };
     }
+    t.sales = t.lineSales + t.unallocatedDiscounts;
+    t.fees = t.lineFees + t.unallocatedFees;
     return finishTotals(t);
   }
   function finishTotals(t) {
@@ -274,7 +307,8 @@
         fig[p] = o;
       });
       // The whole month: sales, discounts and fees to the cent; cost (and the profits) may differ by the
-      // rounding of each platform's cost, at most 1 cent per platform.
+      // rounding of each platform's cost, at most 1 cent per platform. The report shows the sum of the
+      // platforms, so its columns always add up.
       ["sales", "discounts", "fees"].forEach(function (k) {
         if (toCents(m.whole[k], what + " whole " + k) !== whole[k]) throw fail("feed_inconsistent", what + " whole " + k + " is not the sum of the platforms");
       });
@@ -370,7 +404,7 @@
 
   /* homeTiles(model, feed, sel) -> the Home tiles for a month and the picked channel groups.
    * sel: { month: "YYYY-MM", channels: [picked group keys or "All"] }. feed may be null only when Esales
-   * is not picked (orders and month status come from it). */
+   * is not picked (orders and month status come from it). Each tile has `how`. */
   function homeTiles(model, feed, sel) {
     var pick = selection(sel.channels || [], groupOptions(model)), keys = pick.values;
     var p = monthPeriod(model, sel.month);
@@ -390,20 +424,34 @@
       fm = feedMonth(feed, sel.month);
     }
     var orders = esalesOnly ? fm.whole.orders : null;
+    var avg = orders ? Math.round(cur.sales / orders) : null;
+    var cmpWords = prev ? " The change compares with " + prev.label + (basis === "item_lines" ? ", on item lines only (vouchers and fees on no item are dated by month, not by day)." : ".") : "";
+    var ch = function (k) { return prev ? change(prev.now[k], prev.then[k]) : null; };
+    var chSeg = function (k) { return prev ? changeSeg(prev.now[k], prev.then[k], ch(k)) : ""; };
+    var pts = prev && prev.now.marginAfterFees !== null && prev.then.marginAfterFees !== null ? (prev.now.marginAfterFees - prev.then.marginAfterFees) * 100 : null;
     var tiles = [
-      { key: "net_sales", label: "Net sales (ex-GST)", cents: cur.sales, change: prev ? change(prev.now.sales, prev.then.sales) : null },
-      { key: "margin_before_fees", label: "Margin before fees", cents: cur.profitBeforeFees, pctOfSales: cur.marginBeforeFees, change: prev ? change(prev.now.profitBeforeFees, prev.then.profitBeforeFees) : null },
-      { key: "fees", label: "Platform fees and vouchers", cents: cur.fees, pctOfSales: cur.feesPctOfSales },
-      { key: "margin_after_fees", label: "Margin after fees", cents: cur.profitAfterFees, pctOfSales: cur.marginAfterFees,
-        pointsChange: prev && prev.now.marginAfterFees !== null && prev.then.marginAfterFees !== null ? (prev.now.marginAfterFees - prev.then.marginAfterFees) * 100 : null },
-      { key: "orders", label: "Orders", count: orders, units: cur.units, averageCents: orders ? Math.round(cur.sales / orders) : null,
-        note: orders === null ? "Orders are counted for Esales only (from the marketplace documents)." : "" }
+      { key: "net_sales", label: "Net sales (ex-GST)", cents: cur.sales, change: ch("sales"),
+        how: how("Net sales = the item lines' sales ex-GST after vouchers and discounts (returns count as minus), plus vouchers on no item." + cmpWords,
+          [sumSeg("net sales", [cur.lineSales, cur.unallocatedDiscounts], cur.sales), chSeg("sales")]) },
+      { key: "margin_before_fees", label: "Margin before fees", cents: cur.profitBeforeFees, pctOfSales: cur.marginBeforeFees, change: ch("profitBeforeFees"),
+        how: how("Margin before fees = net sales - AutoCount stock cost of the items sold; % = margin / net sales." + cmpWords,
+          ["margin " + tc(cur.sales) + " - " + tc(cur.cost) + " = " + formatCents(cur.profitBeforeFees), pctSeg("% of net sales", cur.profitBeforeFees, cur.sales, cur.marginBeforeFees), chSeg("profitBeforeFees")]) },
+      { key: "fees", label: "Platform fees", cents: cur.fees, pctOfSales: cur.feesPctOfSales,
+        how: how("Platform fees = the marketplace fee lines shared over the items, plus fees on no item; costs are minus, rebates plus. Other channels' fees are not in AutoCount.",
+          [sumSeg("fees", [cur.lineFees, cur.unallocatedFees], cur.fees), pctSeg("% of net sales", -cur.fees, cur.sales, cur.feesPctOfSales)]) },
+      { key: "margin_after_fees", label: "Margin after fees", cents: cur.profitAfterFees, pctOfSales: cur.marginAfterFees, pointsChange: pts,
+        how: how("Margin after fees = margin before fees + platform fees; % = margin after fees / net sales." + cmpWords,
+          ["margin after fees " + tc(cur.profitBeforeFees) + " + " + tc(cur.fees) + " = " + formatCents(cur.profitAfterFees), pctSeg("% of net sales", cur.profitAfterFees, cur.sales, cur.marginAfterFees),
+            pts === null ? "" : "change " + formatPct(prev.now.marginAfterFees) + " - " + formatPct(prev.then.marginAfterFees) + " = " + pts.toFixed(2) + " points"]) },
+      { key: "orders", label: "Orders", count: orders, units: cur.units, averageCents: avg,
+        how: orders === null
+          ? how("Orders are counted for Esales only (from the marketplace documents); units = item units sold, net of returns.", ["units " + tu(cur.units)])
+          : how("Orders = Esales orders with at least one item line, from the marketplace documents; average order = net sales / orders; units = item units sold, net of returns.",
+            [avg === null ? "no orders, so no average" : "average order " + tc(cur.sales) + " / " + orders + " = " + formatCents(avg)]) }
     ];
     var notes = [NOTE_SALES, NOTE_FEES];
     if (p.startsLate) notes.push("The file starts on " + dayLabel(model.dataFrom) + ", so " + monthLabel(p.month) + " starts there.");
-    if (prev && basis === "item_lines") notes.push("Compared on item lines only: vouchers and fees on no item are dated by month, not by day.");
     if (!cp) notes.push("No earlier period in the file to compare with.");
-    if (cur.leftOut) notes.push("Vouchers and fees on no item are left out of this period.");
     return {
       month: p.month, label: p.partial ? dayLabel(p.from) + " to " + dayLabel(p.to) : monthLabel(p.month),
       period: { from: dayIso(p.from), to: dayIso(p.to), partial: p.partial },
@@ -420,22 +468,31 @@
   function channelGroupTable(model, ym) {
     var p = monthPeriod(model, ym), cp = comparePeriod(model, p);
     var linesOnly = cp ? !holdsWholeMonths(model, cp.from, cp.to) : false;
-    var all = { sales: 0, cost: 0, fees: 0, units: 0, unallocatedDiscounts: 0, unallocatedFees: 0, leftOut: null }, nowAll = 0, thenAll = 0;
+    var all = { sales: 0, cost: 0, fees: 0, units: 0, lineSales: 0, lineFees: 0, unallocatedDiscounts: 0, unallocatedFees: 0, leftOut: null }, nowAll = 0, thenAll = 0;
     var rows = model.groups.map(function (g) {
       var t = totals(model, p.from, p.to, [g.key]);
-      ["sales", "cost", "fees", "units", "unallocatedDiscounts", "unallocatedFees"].forEach(function (k) { all[k] += t[k]; });
-      var row = { key: g.key, label: g.label, totals: t, change: null };
+      ["sales", "cost", "fees", "units", "lineSales", "lineFees", "unallocatedDiscounts", "unallocatedFees"].forEach(function (k) { all[k] += t[k]; });
+      var row = { key: g.key, label: g.label, totals: t, change: null, now: null, then: null };
       if (cp) {
-        var now = linesOnly ? totals(model, p.from, p.to, [g.key], { itemLinesOnly: true }).sales : t.sales;
-        var then = totals(model, cp.from, cp.to, [g.key], { itemLinesOnly: linesOnly }).sales;
-        nowAll += now; thenAll += then;
-        row.change = change(now, then);
+        row.now = linesOnly ? totals(model, p.from, p.to, [g.key], { itemLinesOnly: true }).sales : t.sales;
+        row.then = totals(model, cp.from, cp.to, [g.key], { itemLinesOnly: linesOnly }).sales;
+        nowAll += row.now; thenAll += row.then;
+        row.change = change(row.now, row.then);
       }
       return row;
     });
     finishTotals(all);
-    rows.forEach(function (r) { r.share = ratio(r.totals.sales, all.sales); });
-    return { month: ym, rows: rows, total: { key: "all", label: "All channels", totals: all, share: all.sales > 0 ? 1 : null, change: cp ? change(nowAll, thenAll) : null },
+    var cmpWords = cp ? " The change compares net sales with " + (linesOnly ? dayLabel(cp.from) + " to " + dayLabel(cp.to) + ", on item lines only." : monthLabel(cp.month) + ".") : "";
+    rows.forEach(function (r) {
+      r.share = ratio(r.totals.sales, all.sales);
+      r.how = how("Share = this group's net sales / all channels' net sales." + cmpWords,
+        [pctSeg("share", r.totals.sales, all.sales, r.share), cp ? changeSeg(r.now, r.then, r.change) : ""]);
+    });
+    var totalChange = cp ? change(nowAll, thenAll) : null;
+    return { month: ym, rows: rows,
+      total: { key: "all", label: "All channels", totals: all, share: all.sales > 0 ? 1 : null, change: totalChange,
+        how: how("All channels = the sum of the rows above." + cmpWords,
+          [sumSeg("net sales", rows.map(function (r) { return r.totals.sales; }), all.sales), cp ? changeSeg(nowAll, thenAll, totalChange) : ""]) },
       compare: cp ? { from: dayIso(cp.from), to: dayIso(cp.to), basis: linesOnly ? "item_lines" : "whole" } : null };
   }
 
@@ -446,37 +503,42 @@
   }
   /* paceCore: the plan (per month, or an annual figure spread by days) against actual sales to a day.
    * actualByMonth: {ym: cents}; covered(ym): the data holds that whole month (up to asOf in its month). */
-  function paceCore(year, planMonths, annual, actualByMonth, covered, asOf) {
-    if (asOf < dayNum(year + "-01-01")) return { year: year, state: "not_started", text: "The " + year + " figures start on 1 Jan " + year + ".", assumptions: [] };
+  function paceCore(year, planMonths, annual, actualByMonth, covered, asOf, rule) {
+    if (asOf < dayNum(year + "-01-01")) return { year: year, state: "not_started", text: "The " + year + " figures start on 1 Jan " + year + ".", assumptions: [], how: how(rule) };
     asOf = Math.min(asOf, dayNum(year + "-12-31"));
     var ymAsOf = monthOf(asOf);
     var months = [], missing = [];
     for (var k = 0; k < 12; k++) months.push(addMonths(year + "-01", k));
     var elapsed = months.filter(function (ym) { return ym <= ymAsOf; });
     elapsed.forEach(function (ym) { if (!covered(ym)) missing.push(ym); });
-    var yearDays = dayNum((year + 1) + "-01-01") - dayNum(year + "-01-01");
+    var yearDays = dayNum((year + 1) + "-01-01") - dayNum(year + "-01-01"), dayOfYear = asOf - dayNum(year + "-01-01") + 1;
     var dayOfMonth = asOf - monthStart(ymAsOf) + 1, monthDays = monthEnd(ymAsOf) - monthStart(ymAsOf) + 1;
-    var plan, expected, assumptions = [];
+    var plan, expected = 0, expTerms = [], assumptions = [];
     if (planMonths) {
       plan = months.reduce(function (n, ym) { return n + (planMonths[ym] || 0); }, 0);
-      expected = 0;
       elapsed.forEach(function (ym) {
-        expected += ym < ymAsOf ? (planMonths[ym] || 0) : Math.round((planMonths[ym] || 0) * dayOfMonth / monthDays);
+        var v = planMonths[ym] || 0;
+        if (ym < ymAsOf) { expected += v; expTerms.push(tc(v)); }
+        else { expected += Math.round(v * dayOfMonth / monthDays); expTerms.push(tc(v) + " x " + dayOfMonth + " / " + monthDays); }
       });
       assumptions.push(monthLabel(ymAsOf) + " counts pro rata by day: " + dayOfMonth + " of " + monthDays + " days.");
     } else {
       plan = annual;
-      expected = Math.round(annual * (asOf - dayNum(year + "-01-01") + 1) / yearDays);
-      assumptions.push("The annual figure is spread evenly by day: " + (asOf - dayNum(year + "-01-01") + 1) + " of " + yearDays + " days.");
+      expected = Math.round(annual * dayOfYear / yearDays);
+      expTerms.push(tc(annual) + " x " + dayOfYear + " / " + yearDays);
+      assumptions.push("The annual figure is spread evenly by day: " + dayOfYear + " of " + yearDays + " days.");
     }
     var out = { year: year, asOf: dayIso(asOf), plan: plan, expectedToDate: expected, assumptions: assumptions };
+    var expSeg = "expected to date " + expTerms.join(" + ") + " = " + formatCents(expected);
     if (missing.length) {
       out.state = "missing_actuals";
       out.missingMonths = missing;
       out.text = "Actual sales for " + missing.map(monthLabel).join(", ") + " are not in the data, so the pace is not shown.";
+      out.how = how(rule + " " + out.text);
       return out;
     }
-    var actual = elapsed.reduce(function (n, ym) { return n + (actualByMonth[ym] || 0); }, 0);
+    var actualTerms = elapsed.map(function (ym) { return actualByMonth[ym] || 0; });
+    var actual = actualTerms.reduce(function (n, v) { return n + v; }, 0);
     var daysLeft = dayNum((year + 1) + "-01-01") - asOf - 1, monthsLeft = daysLeft / yearDays * 12;
     out.actualToDate = actual;
     out.gap = actual - expected;
@@ -484,7 +546,10 @@
     out.remaining = plan - actual;
     out.monthsLeft = Math.round(monthsLeft * 100) / 100;
     out.neededPerMonth = daysLeft > 0 ? Math.round(out.remaining / monthsLeft) : null;
-    assumptions.push("Needed per month = what is left of the year's figure / months left (days left in the year / days in the year x 12).");
+    out.how = how(rule + " Gap = actual to date - expected to date. Needed per month = (the year's figure - actual to date) / months left (days left / days in the year x 12).", [
+      expSeg, sumSeg("actual to date", actualTerms, actual), "gap " + tc(actual) + " - " + tc(expected) + " = " + formatCents(out.gap),
+      out.neededPerMonth === null ? "" : "needed per month (" + tc(plan) + " - " + tc(actual) + ") / (" + daysLeft + " / " + yearDays + " x 12) = " + formatCents(out.neededPerMonth)
+    ]);
     return out;
   }
   function planOf(s, what) {
@@ -509,12 +574,15 @@
    * last month, else the month end. */
   function budgetPace(model, supplied, sel) {
     var b = supplied && supplied.budget;
-    if (!b) return { state: "none", text: NO_BUDGET };
+    if (!b) return { state: "none", text: NO_BUDGET, how: "No budget figure has been supplied, so nothing is compared." };
     var label = suppliedLabel(b, "budget");
     var pick = selection(sel.channels || [], groupOptions(model)), keys = pick.values;
     Object.keys(b.groups || {}).forEach(function (k) { if (groupOptions(model).indexOf(k) < 0) throw fail("supplied_shape", "budget group " + k + " is not a channel group"); });
     var lacking = keys.filter(function (k) { return !b.groups || !b.groups[k]; });
-    if (lacking.length) return { state: "none", label: label, text: NO_BUDGET + " for " + lacking.map(function (k) { return groupLabel(model, k); }).join(", ") + "." };
+    if (lacking.length) {
+      return { state: "none", label: label, text: NO_BUDGET + " for " + lacking.map(function (k) { return groupLabel(model, k); }).join(", ") + ".",
+        how: "A budget is compared only when every picked channel group has one." };
+    }
     var plans = keys.map(function (k) { return planOf(Object.assign({ year: b.year }, b.groups[k]), "budget " + k); });
     var byMonth = plans.every(function (pl) { return pl.months; }), annualOnly = plans.every(function (pl) { return !pl.months; });
     if (!byMonth && !annualOnly) throw fail("supplied_shape", "budget groups mix monthly and annual figures");
@@ -526,11 +594,14 @@
     var ymAsOf = checkMonth(sel.asOfMonth), asOf = Math.min(monthEnd(ymAsOf), model.dataTo);
     if (asOf < monthStart(ymAsOf)) throw fail("month_not_in_data", ymAsOf);
     var actual = {};
-    model.months.forEach(function (ym) { if (ym <= ymAsOf) actual[ym] = totals(model, monthPeriod(model, ym).from, monthPeriod(model, ym).to, keys).sales; });
+    model.months.forEach(function (ym) { if (ym <= ymAsOf) { var mp = monthPeriod(model, ym); actual[ym] = totals(model, mp.from, mp.to, keys).sales; } });
     var covered = function (ym) { return model.dataFrom <= monthStart(ym) && model.months.indexOf(ym) >= 0; };
-    var out = paceCore(b.year, planMonths, annual, actual, covered, asOf);
+    var channelsLabel = selectionLabel(pick, function (k) { return groupLabel(model, k); }, "All channels");
+    var out = paceCore(b.year, planMonths, annual, actual, covered, asOf,
+      "Expected to date = the budget for the months so far" + (planMonths ? ", the current month pro rata by day." : ", spread evenly by day.") +
+      " Actual = AC2 net sales for " + channelsLabel + ". The budget is a " + label + ".");
     out.label = label;
-    out.channels = selectionLabel(pick, function (k) { return groupLabel(model, k); }, "All channels");
+    out.channels = channelsLabel;
     out.assumptions.unshift("Actual = AC2 sales ex-GST after vouchers, for " + out.channels + ".");
     return out;
   }
@@ -542,7 +613,9 @@
     var t = supplied && supplied.targets;
     var platform = str(sel.platform);
     if (feed.platforms.indexOf(platform) < 0) throw fail("selection_unknown", platform);
-    if (!t || !t.platforms || !t.platforms[platform]) return { state: "none", platform: platform, text: NO_TARGET + (t ? " for " + platform + "." : "") };
+    if (!t || !t.platforms || !t.platforms[platform]) {
+      return { state: "none", platform: platform, text: NO_TARGET + (t ? " for " + platform + "." : ""), how: "No target figure has been supplied, so nothing is compared." };
+    }
     var label = suppliedLabel(t, "target");
     var pl = planOf(Object.assign({ year: t.year }, t.platforms[platform]), "target " + platform);
     var ymAsOf = checkMonth(sel.asOfMonth), last = feed.months.length ? feed.months[feed.months.length - 1].month : null;
@@ -553,7 +626,9 @@
     var covered = function (ym) {
       return feed.months.some(function (m) { return m.month === ym; }) && (feed.dataFrom === null || feed.dataFrom <= monthStart(ym));
     };
-    var out = paceCore(pl.year, pl.months, pl.annual, actual, covered, asOf);
+    var out = paceCore(pl.year, pl.months, pl.annual, actual, covered, asOf,
+      "Expected to date = the target for the months so far" + (pl.months ? ", the current month pro rata by day." : ", spread evenly by day.") +
+      " Actual = " + platform + " sales in AutoCount 2, ex-GST after vouchers (the platform's own \"net sales\" may be defined differently). The target is a " + label + ".");
     out.label = label;
     out.platform = platform;
     out.assumptions.unshift("Actual = " + platform + " sales in AutoCount 2, ex-GST after vouchers. The platform's own \"net sales\" may be defined differently.");
@@ -563,15 +638,24 @@
   }
 
   // ---- Monthly report (plan r2 section 10): laid out like the finance lead's monthly Esales email.
+  // The result is plain data, so H3 can keep it as the frozen sent copy and build the PDF and CSV from it.
   function topBy(rows, key, n) {
     var by = {};
     rows.forEach(function (r) {
       var k = r[key];
-      var o = by[k] || (by[k] = { key: k, description: r.description, brand: r.brand, units: 0, netSale: 0, profitAfterFees: 0 });
-      o.units += r.units; o.netSale += r.netSale; o.profitAfterFees += r.profitAfterFees;
+      var o = by[k] || (by[k] = { key: k, description: r.description, brand: r.brand, units: 0, netSale: 0, profitAfterFees: 0, parts: [] });
+      o.units += r.units; o.netSale += r.netSale; o.profitAfterFees += r.profitAfterFees; o.parts.push(r);
     });
-    return Object.keys(by).map(function (k) { var o = by[k]; o.marginAfterFees = ratio(o.profitAfterFees, o.netSale); return o; })
-      .sort(function (a, b) { return b.profitAfterFees - a.profitAfterFees || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0); })
+    return Object.keys(by).map(function (k) {
+      var o = by[k];
+      o.marginAfterFees = ratio(o.profitAfterFees, o.netSale);
+      o.how = how("Each platform's figures added together; margin = profit after fees / net sales.", [
+        sumSeg("net sales", o.parts.map(function (x) { return x.netSale; }), o.netSale),
+        sumSeg("profit after fees", o.parts.map(function (x) { return x.profitAfterFees; }), o.profitAfterFees),
+        pctSeg("margin", o.profitAfterFees, o.netSale, o.marginAfterFees)]);
+      delete o.parts;
+      return o;
+    }).sort(function (a, b) { return b.profitAfterFees - a.profitAfterFees || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0); })
       .slice(0, n);
   }
   /* monthlyReport(feed, ym, opts) -> the report's tables for one month. opts: { supplied, model,
@@ -580,39 +664,62 @@
   function monthlyReport(feed, ym, opts) {
     opts = opts || {};
     var m = feedMonth(feed, checkMonth(ym)), ps = feed.platforms, top = opts.top || DEFAULTS.top;
+    var names = ps.concat(["whole month"]);
     var sum = function (k) { return ps.reduce(function (n, p) { return n + m.platforms[p][k]; }, 0); };
-    var expenseRows = m.feeLines.map(function (r) { return { name: r.name, values: ps.map(function (p) { return r.byPlatform[p]; }), total: r.total }; });
+    var expenseRows = m.feeLines.map(function (r) {
+      return { name: r.name, values: ps.map(function (p) { return r.byPlatform[p]; }), total: r.total,
+        how: how("Total = the platforms added together.", [sumSeg("total", ps.map(function (p) { return r.byPlatform[p]; }), r.total)]) };
+    });
     var expenseTotal = { name: "Total expenses (net)", values: ps.map(function (p) { return m.platforms[p].fees; }), total: sum("fees") };
+    expenseTotal.how = how("Total expenses = the fee lines above added together; the Total column = the platforms added together.",
+      ps.map(function (p, i) { return sumSeg(p, m.feeLines.map(function (r) { return r.byPlatform[p]; }), expenseTotal.values[i]); })
+        .concat([sumSeg("total", expenseTotal.values, expenseTotal.total)]));
     var col = function (k) { return ps.map(function (p) { return m.platforms[p][k]; }).concat([sum(k)]); };
-    var sales = col("sales"), before = col("profit_before_fees"), fees = col("fees"), after = col("profit_after_fees");
+    var sales = col("sales"), cost = col("cost"), before = col("profit_before_fees"), fees = col("fees"), after = col("profit_after_fees");
     var pcts = function (a) { return a.map(function (v, i) { return ratio(v, sales[i]); }); };
     var check = before.map(function (v, i) { return v + fees[i] - after[i]; });
     if (check.some(function (c) { return c !== 0; })) throw fail("report_inconsistent", ym + " profit before fees + expenses - profit after fees is not 0");
+    var mb = pcts(before), ep = pcts(fees.map(function (v) { return -v; })), ma = pcts(after);
+    var lastSum = function (label, arr) { return sumSeg(label, arr.slice(0, ps.length), arr[ps.length]); };
+    var each = function (fn) { return names.map(function (n, i) { return fn(n, i); }); };
     var summary = [
-      { key: "sales", label: "Sales", cents: sales },
-      { key: "profit_before_fees", label: "Profit before fees", cents: before },
-      { key: "margin_before_fees", label: "Margin before fees", ratio: pcts(before) },
-      { key: "expenses", label: "Total expenses (net)", cents: fees },
-      { key: "expenses_pct", label: "Expenses as % of sales", ratio: pcts(fees.map(function (v) { return -v; })) },
-      { key: "profit_after_fees", label: "Profit after fees", cents: after },
-      { key: "margin_after_fees", label: "Margin after fees", ratio: pcts(after) }
+      { key: "sales", label: "Sales", cents: sales,
+        how: how("Sales = the month's invoice and credit note lines ex-GST, vouchers included, before platform fees. Whole month = the platforms added together.", [lastSum("whole month", sales)]) },
+      { key: "profit_before_fees", label: "Profit before fees", cents: before,
+        how: how("Profit before fees = sales - AutoCount stock cost.", each(function (n, i) { return n + " " + tc(sales[i]) + " - " + tc(cost[i]) + " = " + formatCents(before[i]); })) },
+      { key: "margin_before_fees", label: "Margin before fees", ratio: mb,
+        how: how("Margin before fees = profit before fees / sales.", each(function (n, i) { return pctSeg(n, before[i], sales[i], mb[i]); })) },
+      { key: "expenses", label: "Total expenses (net)", cents: fees,
+        how: how("Total expenses = the fee lines in the expense table; costs are minus, rebates plus.", [lastSum("whole month", fees)]) },
+      { key: "expenses_pct", label: "Expenses as % of sales", ratio: ep,
+        how: how("Expenses as % of sales = total expenses (as a positive cost) / sales.", each(function (n, i) { return pctSeg(n, -fees[i], sales[i], ep[i]); })) },
+      { key: "profit_after_fees", label: "Profit after fees", cents: after,
+        how: how("Profit after fees = profit before fees + total expenses.", each(function (n, i) { return n + " " + tc(before[i]) + " + " + tc(fees[i]) + " = " + formatCents(after[i]); })) },
+      { key: "margin_after_fees", label: "Margin after fees", ratio: ma,
+        how: how("Margin after fees = profit after fees / sales.", each(function (n, i) { return pctSeg(n, after[i], sales[i], ma[i]); })) }
     ];
-    var marketing = { state: "none", text: NOTE_MARKETING };
+    var marketing = { state: "none", text: NOTE_MARKETING, how: "No marketing figure has been supplied; AutoCount does not hold the ads bought on the platforms." };
     var mk = opts.supplied && opts.supplied.marketing;
     if (mk && mk.months && mk.months[ym]) {
-      var mm = mk.months[ym];
+      var mm = mk.months[ym], mlabel = suppliedLabel(mk, "marketing");
       var spend = ps.map(function (p) {
         if (!has(mm, p)) throw fail("supplied_shape", "marketing " + ym + " has no " + p + " figure");
-        return intCents(mm[p], "marketing " + ym + " " + p);
+        var v = intCents(mm[p], "marketing " + ym + " " + p);
+        if (v < 0) throw fail("supplied_shape", "marketing " + ym + " " + p + " is a spend: give it as a positive amount");
+        return v;
       });
       spend.push(spend.reduce(function (n, v) { return n + v; }, 0));
-      var net = after.map(function (v, i) { return v - spend[i]; });
-      marketing = { state: "supplied", label: suppliedLabel(mk, "marketing"), spend: spend, profitAfterMarketing: net, marginAfterMarketing: pcts(net),
-        text: "Marketing spend outside AutoCount, as supplied (" + suppliedLabel(mk, "marketing") + "). Not AutoCount data." };
+      var net = after.map(function (v, i) { return v - spend[i]; }), mam = pcts(net);
+      marketing = { state: "supplied", label: mlabel, spend: spend, profitAfterMarketing: net, marginAfterMarketing: mam,
+        text: "Marketing spend outside AutoCount, as supplied (" + mlabel + "). Not AutoCount data.",
+        how: how("Profit after marketing = profit after fees - the supplied marketing spend; margin = that / sales. The spend is a " + mlabel + ", not AutoCount data.",
+          each(function (n, i) { return n + " " + tc(after[i]) + " - " + tc(spend[i]) + " = " + formatCents(net[i]); })
+            .concat(each(function (n, i) { return pctSeg(n + " margin", net[i], sales[i], mam[i]); }))) };
     }
     var allFinal = ps.every(function (p) { return m.status[p].state === "final"; });
     var pace = {
-      budget: opts.model ? budgetPace(opts.model, opts.supplied || null, { asOfMonth: ym, channels: opts.budgetChannels || ["esales"] }) : { state: "none", text: NO_BUDGET },
+      budget: opts.model ? budgetPace(opts.model, opts.supplied || null, { asOfMonth: ym, channels: opts.budgetChannels || ["esales"] })
+        : { state: "none", text: NO_BUDGET, how: "No budget figure has been supplied, so nothing is compared." },
       target: targetPace(feed, opts.supplied || null, { platform: opts.targetPlatform || ps[0], asOfMonth: ym })
     };
     return {
@@ -627,36 +734,10 @@
     };
   }
 
-  // ---- Home alerts (plan r2 section 9), in the plan's order. A source the page has not loaded gives a
-  // "Not loaded" line instead of disappearing.
-  function notLoaded(what, page) { return { kind: what.kind, level: "idle", word: "Not loaded", title: what.title + " not loaded on this page", detail: "", page: page }; }
-  function arapCheck(side, what) {
-    var t = side && side.totals;
-    if (!t || !Array.isArray(t.by_bucket_due)) throw fail("arap_shape", what + " totals missing");
-    var buckets = t.by_bucket_due.map(function (v, i) { return toCents(v, what + " bucket " + i); });
-    if (buckets.reduce(function (n, v) { return n + v; }, 0) + toCents(t.unapplied, what + " unapplied") !== toCents(t.outstanding, what + " outstanding")) {
-      throw fail("arap_inconsistent", what + " buckets + unapplied do not add up to outstanding");
-    }
-    return buckets;
-  }
-  /* arapFacts(raw, opts) -> AR overdue over N days (default 90) and AP due this week, checked to add up. */
-  function arapFacts(raw, opts) {
-    opts = opts || {};
-    if (!raw || raw.schema !== ARAP_SCHEMA) throw fail("arap_schema");
-    if (parseInt(raw.schema_version, 10) !== 1) throw fail("arap_version");
-    var over = opts.arOverDays || DEFAULTS.arOverDays;
-    var bounds = raw.aging && raw.aging.boundaries, k = Array.isArray(bounds) ? bounds.indexOf(over) : -1;
-    if (k < 0) throw fail("arap_shape", "no ageing boundary at " + over + " days");
-    var ar = arapCheck(raw.ar, "AR"), arOver = ar.slice(k + 1).reduce(function (n, v) { return n + v; }, 0);
-    var parties = (raw.ar.parties || []).filter(function (p) {
-      return (p.by_bucket_due || []).slice(k + 1).some(function (v) { return toCents(v, "AR party bucket") !== 0; });
-    });
-    var sch = raw.ap && raw.ap.schedule, wk = sch && sch.this_week;
-    if (!wk) throw fail("arap_shape", "AP schedule missing");
-    var apWeek = toCents(wk.total, "AP this week"), apParties = (wk.parties || []);
-    if (apParties.reduce(function (n, p) { return n + toCents(p.amount, "AP this week party"); }, 0) !== apWeek) throw fail("arap_inconsistent", "AP this week parties do not add up to its total");
-    return { asAt: str(raw.as_at_local), staleAfterMinutes: raw.stale_after_minutes, overDays: over, arOverdueOver: arOver, arOverParties: parties.length,
-      arOverdue: toCents(raw.ar.totals.overdue, "AR overdue"), apWeekStart: str(sch.week_starts), apThisWeek: apWeek, apThisWeekParties: apParties.length };
+  // ---- Home alerts (plan r2 section 9, without AR and AP: owner, 9 Dec 2026), in the plan's order. A
+  // source the page has not loaded gives a "Not loaded" line instead of disappearing.
+  function notLoaded(kind, title, page) {
+    return { kind: kind, level: "idle", word: "Not loaded", title: title + " not loaded on this page", detail: "", page: page, how: "The page has not read this file yet." };
   }
 
   /* topSellerStock(model, index, sel, opts) -> the period's top sellers by units with their stock now.
@@ -671,13 +752,17 @@
     var units = {};
     model.rows.forEach(function (r) { if (r.day >= from && r.day <= to && keys.indexOf(r.group) >= 0) units[r.item] = (units[r.item] || 0) + r.units; });
     var low = opts.lowCoverWeeks || DEFAULTS.lowCoverWeeks;
+    var rule = "Weeks of cover = stock now / (units sold in the period / (days in the period / 7)); low = under " + low + " weeks.";
     var rows = Object.keys(units).filter(function (c) { return units[c] > 0; })
       .sort(function (a, b) { return units[b] - units[a] || (a < b ? -1 : 1); }).slice(0, opts.top || DEFAULTS.topSellers)
       .map(function (code) {
         var ix = index.byCode[codeKey(code)], stock = ix ? ix.stockNow : null;
         var cover = stock === null ? null : stock <= 0 ? 0 : stock / (units[code] / (days / 7));
         var state = stock === null ? "not_in_item_list" : stock < 0 ? "below_zero" : stock === 0 ? "zero" : cover < low ? "low" : "ok";
-        return { item: code, description: ix ? ix.description : "", units: units[code], stockNow: stock, coverWeeks: cover, state: state };
+        var h = stock === null ? how("Not in the item list, so its stock is not known.")
+          : stock <= 0 ? how("Stock now is 0 or below, so there is no cover.", ["stock now " + tu(stock)])
+          : how(rule, ["cover " + tu(stock) + " / (" + tu(units[code]) + " / (" + days + " / 7)) = " + cover.toFixed(2) + " weeks"]);
+        return { item: code, description: ix ? ix.description : "", units: units[code], stockNow: stock, coverWeeks: cover, state: state, how: h };
       });
     return { from: dayIso(from), to: dayIso(to), lowCoverWeeks: low, rows: rows,
       counts: { belowZero: rows.filter(function (r) { return r.state === "below_zero"; }).length, zero: rows.filter(function (r) { return r.state === "zero"; }).length,
@@ -686,64 +771,59 @@
 
   /* homeAlerts(input) -> the Needs attention list.
    * input: { feed, month, targetPace, speed (buying_tools salesClearSpeed result), stock (topSellerStock),
-   *   arap (arapFacts), files: [{ name, asOf (ISO with offset), staleAfterMinutes }], now (ISO with offset) }. */
+   *   files: [{ name, asOf (ISO with offset), staleAfterMinutes }], now (ISO with offset) }. */
   function homeAlerts(input) {
     var out = [], m = input.feed ? feedMonth(input.feed, input.month) : null;
     // 1. Target pace.
     var tp = input.targetPace;
-    if (!tp) out.push(notLoaded({ kind: "target", title: "Target pace" }, "sales"));
-    else if (tp.state === "behind") out.push({ kind: "target", level: "warn", word: "Behind target", title: tp.text, detail: tp.label, page: "sales" });
-    else if (tp.state === "ahead") out.push({ kind: "target", level: "ok", word: "On pace", title: tp.text, detail: tp.label, page: "sales" });
-    else out.push({ kind: "target", level: "idle", word: tp.state === "none" ? "No target" : "Not shown", title: tp.text, detail: "", page: "sales" });
+    if (!tp) out.push(notLoaded("target", "Target pace", "sales"));
+    else if (tp.state === "behind") out.push({ kind: "target", level: "warn", word: "Behind target", title: tp.text, detail: tp.label, page: "sales", how: tp.how });
+    else if (tp.state === "ahead") out.push({ kind: "target", level: "ok", word: "On pace", title: tp.text, detail: tp.label, page: "sales", how: tp.how });
+    else out.push({ kind: "target", level: "idle", word: tp.state === "none" ? "No target" : "Not shown", title: tp.text, detail: "", page: "sales", how: tp.how });
     // 2. Month still provisional; 3. data checks.
     if (!m) {
-      out.push(notLoaded({ kind: "provisional", title: "Month status" }, "report"));
-      out.push(notLoaded({ kind: "data_checks", title: "Sales data checks" }, "checks"));
+      out.push(notLoaded("provisional", "Month status", "report"));
+      out.push(notLoaded("data_checks", "Sales data checks", "checks"));
     } else {
       var prov = input.feed.platforms.filter(function (p) { return m.status[p].state !== "final"; });
+      var provHow = "Shopee is final from the 10th of the next month; Lazada after its re-save window (the 5th of the month after next). From the sales feed's month status.";
       out.push(prov.length
         ? { kind: "provisional", level: "warn", word: "Provisional", title: m.label + " figures are still provisional",
-            detail: prov.map(function (p) { return p + ": " + statusText(m.status[p]); }).join(" "), page: "report" }
-        : { kind: "provisional", level: "ok", word: "Final", title: m.label + " figures are final on every platform", detail: "", page: "report" });
+            detail: prov.map(function (p) { return p + ": " + statusText(m.status[p]); }).join(" "), page: "report", how: provHow }
+        : { kind: "provisional", level: "ok", word: "Final", title: m.label + " figures are final on every platform", detail: "", page: "report", how: provHow });
       var nf = m.issues.noFee.length, un = m.issues.unallocated.length, held = m.held.reduce(function (n, h) { return n + h.orders; }, 0);
+      var dcHow = "Counted from the sales feed for " + m.label + ": marketplace invoices with items but no fee line, vouchers or fees not shared to any item, and orders held for payment reconciliation.";
       out.push(nf || un || held
         ? { kind: "data_checks", level: "warn", word: "Data", title: nf + " marketplace orders with no fee lines, " + un + " unallocated vouchers or fees, " + held + " held orders",
-            detail: "Margin after fees is overstated for orders whose fees have not arrived.", page: "checks", counts: { noFee: nf, unallocated: un, held: held } }
-        : { kind: "data_checks", level: "ok", word: "Data", title: "No open sales data checks for " + m.label, detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 } });
+            detail: "Margin after fees is overstated for orders whose fees have not arrived.", page: "checks", counts: { noFee: nf, unallocated: un, held: held }, how: dcHow }
+        : { kind: "data_checks", level: "ok", word: "Data", title: "No open sales data checks for " + m.label, detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: dcHow });
     }
     // 4. Lost demand.
     var sp = input.speed;
-    if (!sp) out.push(notLoaded({ kind: "lost_demand", title: "Lost demand" }, "buying"));
+    if (!sp) out.push(notLoaded("lost_demand", "Lost demand", "buying"));
     else {
       var lost = sp.rows.filter(function (r) { return r.lostDemand; }).sort(function (a, b) { return b.units - a.units || (a.key < b.key ? -1 : 1); });
+      // The buying tool states its own rule (with the days it used) in its notes; reuse it word for word.
+      var ldHow = (sp.notes || []).filter(function (n) { return /^Lost demand = /.test(str(n)); })[0];
+      if (!ldHow) throw fail("speed_shape", "the buying tool result has no lost demand rule note");
       out.push(lost.length
         ? { kind: "lost_demand", level: "crit", word: "Lost demand", title: lost.length + " sold out fast and are still out",
-            detail: lost.slice(0, 3).map(function (r) { return r.label + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }).join(" "), page: "buying", count: lost.length }
-        : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "Nothing sold out fast and stayed out", detail: "", page: "buying", count: 0 });
+            detail: lost.slice(0, 3).map(function (r) { return r.label + ": " + r.signal + (r.onOrder ? " (" + r.onOrder + " on order)" : ""); }).join(" "), page: "buying", count: lost.length, how: ldHow }
+        : { kind: "lost_demand", level: "ok", word: "Lost demand", title: "Nothing sold out fast and stayed out", detail: "", page: "buying", count: 0, how: ldHow });
     }
     // 5. Top sellers at or below zero, or low.
     var st = input.stock;
-    if (!st) out.push(notLoaded({ kind: "stock", title: "Top seller stock" }, "stock"));
+    if (!st) out.push(notLoaded("stock", "Top seller stock", "stock"));
     else {
       var c = st.counts, bad = c.belowZero + c.zero + c.low;
+      var stHow = "The top " + st.rows.length + " sellers by units from " + st.from + " to " + st.to + ", with stock now across sellable locations. Weeks of cover = stock now / weekly units sold; low = under " + st.lowCoverWeeks + " weeks.";
       out.push(bad
         ? { kind: "stock", level: c.belowZero ? "crit" : "warn", word: "Stock", title: bad + " of the top " + st.rows.length + " sellers are low, out or below zero",
-            detail: c.belowZero + " below zero, " + c.zero + " at zero, " + c.low + " under " + st.lowCoverWeeks + " weeks of cover.", page: "stock", counts: c }
-        : { kind: "stock", level: "ok", word: "Stock", title: "Top sellers all have " + st.lowCoverWeeks + " weeks of cover or more", detail: "", page: "stock", counts: c });
+            detail: c.belowZero + " below zero, " + c.zero + " at zero, " + c.low + " under " + st.lowCoverWeeks + " weeks of cover.", page: "stock", counts: c, how: stHow }
+        : { kind: "stock", level: "ok", word: "Stock", title: "Top sellers all have " + st.lowCoverWeeks + " weeks of cover or more", detail: "", page: "stock", counts: c, how: stHow });
     }
-    // 6. AR overdue; 7. AP due this week.
-    var a = input.arap;
-    if (!a) {
-      out.push(notLoaded({ kind: "ar", title: "AR" }, "stock"));
-      out.push(notLoaded({ kind: "ap", title: "AP" }, "stock"));
-    } else {
-      out.push(a.arOverdueOver > 0
-        ? { kind: "ar", level: "crit", word: "AR", title: "AR overdue over " + a.overDays + " days: S$" + formatCents(a.arOverdueOver), detail: a.arOverParties + " customer" + (a.arOverParties === 1 ? "" : "s") + ". Total AR overdue S$" + formatCents(a.arOverdue) + ".", page: "stock" }
-        : { kind: "ar", level: "ok", word: "AR", title: "Nothing overdue over " + a.overDays + " days", detail: "Total AR overdue S$" + formatCents(a.arOverdue) + ".", page: "stock" });
-      out.push({ kind: "ap", level: a.apThisWeek ? "info" : "ok", word: "AP", title: "AP due this week: S$" + formatCents(a.apThisWeek), detail: a.apThisWeekParties + " supplier" + (a.apThisWeekParties === 1 ? "" : "s") + ", week from " + a.apWeekStart + ".", page: "stock" });
-    }
-    // 8. Data files older than their schedule.
-    if (!input.files) out.push(notLoaded({ kind: "files", title: "Data file times" }, "checks"));
+    // 6. Data files older than their schedule.
+    if (!input.files) out.push(notLoaded("files", "Data file times", "checks"));
     else {
       var now = Date.parse(str(input.now));
       if (!isFinite(now)) throw fail("now", "a time with its offset is needed");
@@ -752,23 +832,42 @@
         if (!isFinite(at) || typeof f.staleAfterMinutes !== "number") throw fail("files", str(f.name) + " time or schedule missing");
         return now - at > f.staleAfterMinutes * 60000;
       });
+      var fHow = "A file is late when its data time is older than its schedule allows.";
       out.push(late.length
         ? { kind: "files", level: "warn", word: "Late", title: late.length + " data file" + (late.length === 1 ? " is" : "s are") + " older than " + (late.length === 1 ? "its" : "their") + " schedule",
-            detail: late.map(function (f) { return f.name; }).join(", "), page: "checks" }
-        : { kind: "files", level: "ok", word: "On time", title: "All data files are on schedule", detail: "", page: "checks" });
+            detail: late.map(function (f) { return f.name; }).join(", "), page: "checks", how: fHow }
+        : { kind: "files", level: "ok", word: "On time", title: "All data files are on schedule", detail: "", page: "checks", how: fHow });
     }
     return out;
   }
 
-  // ---- Formatting for tables and copy: "1,234.56" (cents in), "32.08%" (ratio in), "n/a" for null.
-  function formatCents(c) {
-    if (typeof c !== "number" || !isFinite(c)) return "n/a";
-    var neg = c < 0, a = Math.abs(Math.round(c)), whole = String(Math.floor(a / 100)), frac = String(a % 100);
-    return (neg ? "-" : "") + whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "." + (frac.length < 2 ? "0" : "") + frac;
-  }
-  function formatPct(r, dp) {
-    if (typeof r !== "number" || !isFinite(r)) return "n/a";
-    return (r * 100).toFixed(dp === undefined ? 2 : dp) + "%";
+  // ---- Order planner (owner ruling, 9 Dec 2026; the Buying page wires it in lane H4).
+  // Left at season start = stock today + open PO units arriving before the season - expected sales before
+  // the season, not below 0. Order = season forecast - left at season start, rounded to whole units, not
+  // below 0. Every input is in units and comes from the caller, labelled there.
+  /* orderPlan(rows) -> per row (a size, colour or style) and the total, which is the sum of the rows.
+   * rows: [{ key, label, forecast, stockNow, openPoBeforeSeason, salesBeforeSeason }]. */
+  function orderPlan(rows) {
+    if (!Array.isArray(rows) || !rows.length) throw fail("plan_rows", "no rows");
+    var rule = "Left at season start = stock today + open POs arriving before the season - expected sales before the season, not below 0. " +
+      "Order = season forecast - left at season start, rounded to whole units, not below 0.";
+    var tot = { forecast: 0, stockNow: 0, openPoBeforeSeason: 0, salesBeforeSeason: 0, leftAtStart: 0, order: 0 };
+    var out = rows.map(function (r, i) {
+      var what = "plan row " + (r && r.key !== undefined ? r.key : i);
+      var f = number(r.forecast, what + " forecast"), s = number(r.stockNow, what + " stock now");
+      var po = number(r.openPoBeforeSeason, what + " open POs"), sb = number(r.salesBeforeSeason, what + " sales before the season");
+      if (f < 0 || po < 0 || sb < 0) throw fail("plan_rows", what + " has a negative forecast, PO or sales figure");
+      var rawLeft = s + po - sb, left = Math.max(0, rawLeft), rawOrder = f - left, order = Math.max(0, Math.round(rawOrder));
+      var leftSeg = "left " + tu(s) + " + " + tu(po) + " - " + tu(sb) + " = " + formatUnits(Math.round(rawLeft * 100) / 100) + (rawLeft < 0 ? ", so 0" : "");
+      var orderSeg = "order " + tu(f) + " - " + tu(left) + " = " + formatUnits(Math.round(rawOrder * 100) / 100) +
+        (rawOrder < 0 ? ", so 0" : Math.round(rawOrder) !== rawOrder ? ", rounded " + order : "");
+      ["forecast", "stockNow", "openPoBeforeSeason", "salesBeforeSeason"].forEach(function (k) { tot[k] += r[k]; });
+      tot.leftAtStart += left; tot.order += order;
+      return { key: str(r.key), label: str(r.label || r.key), forecast: f, stockNow: s, openPoBeforeSeason: po, salesBeforeSeason: sb,
+        leftAtStart: left, order: order, how: how(rule, [leftSeg, orderSeg]) };
+    });
+    tot.how = how("Total order = the rows above added together.", ["total order " + out.map(function (r) { return tu(r.order); }).join(" + ") + " = " + formatUnits(tot.order)]);
+    return { rows: out, total: tot, label: "Suggestion" };
   }
 
   return {
@@ -779,7 +878,7 @@
     groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
-    arapFacts: arapFacts, topSellerStock: topSellerStock, homeAlerts: homeAlerts,
-    formatCents: formatCents, formatPct: formatPct
+    topSellerStock: topSellerStock, homeAlerts: homeAlerts, orderPlan: orderPlan,
+    formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits
   };
 });
