@@ -8,8 +8,9 @@ Two real paths, fake data only:
   inlined the real CSS and JS into it (the same way the private pages are built), inside iframes of
   exactly 1400px to 360px, and measures the layout: controls on the right with the main action
   last, text on the left, stacking and 44px targets at phone width, no sideways scroll, focus order
-  equal to visual order, the Ask Claude bubble and its side or full-screen panel, the multi-select
-  filter, and the splash's success, slow-load and failure behaviour.
+  equal to visual order, the Ask Claude bubble and its full-screen panel (and, from a second build with
+  the shell's one layout word set to "side", the side panel), every waiting state of the chat, the
+  multi-select filter, and the splash's success, slow-load and failure behaviour.
 
 No Google Drive, Claude or network access. A missing Node or Chrome fails the tests (set XB_CHROME
 to the browser path if it is not in a standard place).
@@ -133,7 +134,7 @@ function tryCall(fn) { try { return { value: fn() }; } catch (e) { return { erro
         ? [{ key: 'a', label: 'A', load: () => 1 }, { key: 'a', label: 'B', load: () => 1 }]
         : c.files === 'empty' ? [] : [{ key: 'a', label: '', load: () => 1 }])));
     else if (c.fn === 'consts') out.push({ q: T.Q_MAX, starters: T.MAX_STARTERS, slow: T.SLOW_AFTER_MS, conc: T.CONCURRENCY, timeout: T.FILE_TIMEOUT_MS,
-                                          dock: T.DOCK_FULL_QUERY, find: T.MULTI_FIND_AT });
+                                          layout: T.DOCK_LAYOUT, dock: T.DOCK_FULL_QUERY, slowAnswer: T.SLOW_ANSWER_MS, find: T.MULTI_FIND_AT });
     else if (c.fn === 'multiSummary') out.push(T.multiSummary(c.f, c.values));
     else if (c.fn === 'multiNext') out.push(T.multiNext(c.options, c.values, c.value, c.checked));
   }
@@ -156,11 +157,15 @@ class PureParts(unittest.TestCase):
     def test_constants_match_the_plan(self):
         (c,) = run_node([{"fn": "consts"}])
         self.assertEqual(c, {"q": 8000, "starters": 3, "slow": 15000, "conc": 4, "timeout": 120000,
-                             "dock": "(max-width: 800px)", "find": 11})
+                             "layout": "full", "dock": "all", "slowAnswer": 10000, "find": 11})
         css = CSS.read_text(encoding="utf-8")
-        self.assertIn("@media (max-width: 800px)", css, "the JS full-screen query matches the CSS breakpoint")
-        self.assertIn("@media (min-width: 801px)", css)
-        self.assertIn("--xbt-dock-w: clamp(360px, 40vw, 880px)", css, "the panel is about 40% of the window")
+        # The layout is chosen in one place (DOCK_LAYOUT in the JS); the CSS follows its classes and
+        # keeps no width breakpoint of its own for the panel.
+        self.assertIn("html.xbt-dock-full .xbt-dock", css)
+        self.assertNotIn("min-width: 801px", css)
+        self.assertIn("--xbt-dock-w: clamp(360px, 40vw, 880px)", css, "the side layout's panel is about 40% of the window")
+        src = MODULE.read_text(encoding="utf-8")
+        self.assertEqual(src.count(SIDE_SWITCH[0]), 1, "the layout is one line in the shell")
 
     def test_multi_select_rules(self):
         brands = [{"value": "b1", "label": "Brand one"}, {"value": "b2", "label": "Brand two"}, {"value": "b3", "label": "Brand three"}]
@@ -250,6 +255,14 @@ class PureParts(unittest.TestCase):
                                           'data-xbt="send"', 'data-xbt="stop"')]
         self.assertEqual(order, sorted(order), "chat bar DOM order must be status, Model, Reasoning, New chat, Send, Stop")
         self.assertIn('<option value="high" selected>High</option>', html)
+        self.assertIn('data-xbt="wait" role="status" hidden', html, "the Loading data line is there, hidden until needed")
+        # Docked (with a Close button): New chat moves to the heading row, before Close, as in the Hub mock-up.
+        (d,) = run_node([{"fn": "ask", "cfg": {"closeButton": True}}])
+        dock = d["value"]
+        self.assertEqual(dock.count('data-xbt="new"'), 1)
+        head_end = dock.index('data-xbt="off"')
+        self.assertLess(dock.index('data-xbt="new"'), dock.index('data-xbt="close"'))
+        self.assertLess(dock.index('data-xbt="close"'), head_end, "New chat and Close are in the heading row")
 
     def test_ask_state_table(self):
         states = run_node([{"fn": "state", "s": s} for s in (
@@ -264,6 +277,8 @@ class PureParts(unittest.TestCase):
         off, waiting, ready, busy, stale, err, stale_busy = states
         self.assertTrue(off["hidden"])
         self.assertTrue(waiting["sendDisabled"])
+        self.assertTrue(waiting["loading"], "not ready yet: the Loading data line shows")
+        self.assertEqual([x["loading"] for x in states], [False, True, False, False, False, False, False])
         self.assertEqual(waiting["reason"], "Send is off until this page's figures have loaded.")
         self.assertFalse(ready["sendDisabled"])
         self.assertEqual(ready["reason"], "")
@@ -346,8 +361,12 @@ FRAMES = [
     ("top", 1400), ("top", 375), ("top-dark", 1400), ("ask-states", 1400),
     ("splash-ok", 1400), ("splash-slow", 1400), ("splash-fail", 1400), ("splash-fail", 375), ("splash-reload", 1400),
     ("top", 680), ("splash-lock", 1400), ("splash-retry-now", 1400),
-    ("top", 360), ("multi", 1400), ("multi", 375), ("dock-lock", 1400),
+    ("top", 360), ("multi", 1400), ("multi", 375), ("dock-lock", 1400), ("ask-waits", 1400), ("ask-waits", 375),
 ]
+# A second build of the same harness with the shell's one layout word set to "side": the side panel
+# of #448 must still work, so going back to it stays a one-line change.
+SIDE_FRAMES = [("top", 1400), ("top", 375)]
+SIDE_SWITCH = ('var DOCK_LAYOUT = "full";', 'var DOCK_LAYOUT = "side";')
 
 RUNNER = """<!doctype html><meta charset="utf-8"><body style="margin:0"><pre id="out">pending</pre><script>
 var PAGE = %s, FRAMES = %s, frames = [];
@@ -395,11 +414,17 @@ def build_harness(tmp):
     return page.read_text(encoding="utf-8")
 
 
-def run_chrome(page_html, tmp):
-    runner = Path(tmp) / "runner.html"
-    runner.write_text(RUNNER % (json.dumps(page_html).replace("</", "<\\/"), json.dumps(FRAMES)), encoding="utf-8")
+def side_layout(page_html):
+    if page_html.count(SIDE_SWITCH[0]) != 1:
+        raise AssertionError("the built harness must hold the layout line exactly once")
+    return page_html.replace(*SIDE_SWITCH)
+
+
+def run_chrome(page_html, tmp, frames=FRAMES, name="runner"):
+    runner = Path(tmp) / (name + ".html")
+    runner.write_text(RUNNER % (json.dumps(page_html).replace("</", "<\\/"), json.dumps(frames)), encoding="utf-8")
     cmd = [find_chrome(), "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-           "--disable-extensions", "--hide-scrollbars", "--user-data-dir=" + str(Path(tmp) / "profile"),
+           "--disable-extensions", "--hide-scrollbars", "--user-data-dir=" + str(Path(tmp) / ("profile-" + name)),
            "--window-size=1500,1200", "--virtual-time-budget=30000", "--dump-dom", runner.as_uri()]
     if sys.platform.startswith("linux"):
         cmd.insert(1, "--no-sandbox")
@@ -418,15 +443,18 @@ class BrowserLayout(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with tempfile.TemporaryDirectory() as tmp:
-            frames = run_chrome(build_harness(tmp), tmp)
-        cls.r = {}
-        for f in frames:
-            res = f["result"]
-            if res is None:
-                raise AssertionError(f"{f['scenario']} @ {f['width']}px did not finish")
-            if res.get("error"):
-                raise AssertionError(f"{f['scenario']} @ {f['width']}px failed in the page: {res['error']}")
-            cls.r[(f["scenario"], f["width"])] = res
+            page = build_harness(tmp)
+            frames = run_chrome(page, tmp)
+            side = run_chrome(side_layout(page), tmp, SIDE_FRAMES, "side")
+        cls.r, cls.side = {}, {}
+        for into, got in ((cls.r, frames), (cls.side, side)):
+            for f in got:
+                res = f["result"]
+                if res is None:
+                    raise AssertionError(f"{f['scenario']} @ {f['width']}px did not finish")
+                if res.get("error"):
+                    raise AssertionError(f"{f['scenario']} @ {f['width']}px failed in the page: {res['error']}")
+                into[(f["scenario"], f["width"])] = res
 
     # ---- helpers
     def near(self, a, b, msg):
@@ -483,16 +511,27 @@ class BrowserLayout(unittest.TestCase):
             self.assertEqual(len(bottoms), 1, f"{label}: one row at 1400px")
         self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload")
         self.assertTrue(t["controls"]["kids"][-1]["primary"])
-        self.assertEqual([k["name"] for k in o["bar"]["kids"]][-2:], ["New chat", "Send"])
+        self.assertEqual([k["name"][:9] for k in o["bar"]["kids"]], ["ModelOpus", "Reasoning", "Send"],
+                         "the docked bar holds Model, Reasoning and Send (New chat is in the heading row)")
         self.assertEqual(len(o["starters"]["kids"]), 3, "at most 3 starter questions")
 
     def test_desktop_text_stays_left(self):
         o = self.r[("top", 1400)]["dock"]["open"]
-        left = o["ask"]["box"]["left"]
-        for key in ("h2", "subline", "inputLabel", "textarea"):
-            self.near(o["ask"][key]["left"], left, f"{key} starts at the panel's left edge")
-        self.near(o["ask"]["close"]["right"], o["ask"]["box"]["right"], "Close sits at the panel's right edge")
+        # Full screen on a wide window: the content keeps to a centred column of 960px.
+        head, inbox = o["ask"]["head"], o["ask"]["inBox"]
+        self.near(head["left"], (1400 - 960) / 2, "the heading row's content starts at the column's left edge")
+        self.near(head["right"], 1400 - (1400 - 960) / 2, "and ends at its right edge")
+        self.near(inbox["left"], head["left"], "the question box keeps to the same column")
+        self.near(inbox["right"], head["right"], "the question box keeps to the same column")
+        for key in ("h2", "subline"):
+            self.near(o["ask"][key]["left"], head["left"], f"{key} starts at the column's left edge")
+        for key in ("inputLabel", "textarea"):
+            self.near(o["ask"][key]["left"], inbox["left"], f"{key} starts at the column's left edge")
+        self.near(o["ask"]["close"]["right"], head["right"], "Close sits at the column's right edge")
         self.assertLess(o["ask"]["close"]["top"], o["ask"]["h2"]["bottom"], "Close shares the heading's row")
+        self.assertTrue(o["ask"]["newInHead"], "New chat is in the heading row, as in the Hub mock-up")
+        self.near(o["ask"]["newChat"]["top"], o["ask"]["close"]["top"], "New chat sits beside Close")
+        self.assertLess(o["ask"]["newChat"]["right"], o["ask"]["close"]["left"], "New chat comes before Close")
         self.near(o["bar"]["status"]["left"], o["bar"]["box"]["left"], "status line starts at the left")
         self.assertIn("Opus 5.5 · High reasoning · uses your Claude usage", o["bar"]["statusText"])
         for f in o["bar"]["fieldLabels"]:
@@ -517,14 +556,15 @@ class BrowserLayout(unittest.TestCase):
             self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload", "Reload is at the bottom")
             for k in o["starters"]["kids"]:
                 self.assertIn(k["align"], ("left", "start"), "starter text stays left inside the full-width button")
-            kids = {k["name"]: k["rect"] for k in o["bar"]["kids"]}
+            kids = {k["name"].split("Opus")[0].split("Low")[0]: k["rect"] for k in o["bar"]["kids"]}
             bar = o["bar"]["box"]
-            for f in o["bar"]["fieldLabels"]:
-                self.near(f["select"]["left"], bar["left"], "dropdown is full width")
-                self.near(f["select"]["right"], bar["right"], "dropdown is full width")
-            self.near(kids["New chat"]["top"], kids["Send"]["top"], "New chat and Send share a row")
-            self.near(kids["New chat"]["left"], bar["left"], "New chat on the left of the pair")
-            self.near(kids["Send"]["right"], bar["right"], "Send last, on the right")
+            # Docked chat bar on a phone: Model and Reasoning side by side, then Send full width.
+            self.near(kids["Model"]["top"], kids["Reasoning"]["top"], "Model and Reasoning share a row")
+            self.near(kids["Model"]["left"], bar["left"], "Model on the left")
+            self.near(kids["Reasoning"]["right"], bar["right"], "Reasoning on the right")
+            self.assertGreaterEqual(kids["Send"]["top"], kids["Model"]["bottom"] - TOL, "Send under the dropdowns")
+            self.near(kids["Send"]["left"], bar["left"], "Send is full width")
+            self.near(kids["Send"]["right"], bar["right"], "Send is full width")
             self.near(o["bar"]["status"]["left"], bar["left"], f"the status line stays left at {w}px")
             for target in t["targets"] + o["targets"]:
                 self.assertGreaterEqual(target["height"], 44 - 0.01, f"touch target {target['name']!r} at {w}px")
@@ -542,9 +582,9 @@ class BrowserLayout(unittest.TestCase):
             self.assertEqual(t["tabbables"][-1]["name"], "Ask Claude", "the bubble is last, like its place on screen")
             self.assert_focus_follows_screen(o["tabbables"], f"Ask panel at {w}px")
             names = [x["name"] for x in o["tabbables"]]
-            self.assertEqual(names[0], "Close Ask Claude")
-            self.assertLess(names.index("Model"), names.index("New chat"))
-            self.assertLess(names.index("New chat"), names.index("Send"))
+            self.assertEqual(names[:2], ["New chat", "Close Ask Claude"])
+            self.assertLess(names.index("Model"), names.index("Send"))
+            self.assertEqual(names[-1], "Send")
 
     # ---- Ask Claude behind the bubble (owner ruling, 9 Dec 2026)
     def test_bubble_sits_at_the_bottom_right_and_the_chat_is_not_under_the_controls(self):
@@ -560,48 +600,60 @@ class BrowserLayout(unittest.TestCase):
             self.near(b["rect"]["bottom"], v["innerHeight"] - 16, f"bubble at the bottom at {w}px")
             self.assertTrue(b["lastInBody"], "the bubble and panel are added at the end of the page")
 
-    def test_desktop_panel_is_40_percent_and_the_page_shrinks_beside_it(self):
-        o = self.r[("top", 1400)]["dock"]["open"]
-        v = o["viewport"]
-        self.assertTrue(o["shown"])
-        self.near(o["rect"]["width"], 0.4 * v["clientWidth"], "about 40% of the window")
-        self.near(o["rect"]["right"], v["clientWidth"], "panel at the right edge")
-        self.near(o["rect"]["top"], 0, "full height")
-        self.near(o["rect"]["bottom"], v["innerHeight"], "full height")
-        self.assertLessEqual(o["wrap"]["right"], o["rect"]["left"] + TOL, "the page shrinks beside the panel, not under it")
-        self.assertLessEqual(v["scrollWidth"], v["clientWidth"], "no horizontal scroll with the panel open")
-        self.assertEqual((o["role"], o["ariaModal"], o["labelledBy"]), ("dialog", "false", "Ask Claude"))
-        self.assertEqual(o["bodyOverflow"], "visible", "the page still scrolls beside the panel")
-        self.assertFalse(o["bubbleShown"])
-        self.assertEqual(o["bubbleExpanded"], "true")
-        self.assertTrue(o["focusInDock"] and o["focusTag"] == "TEXTAREA", "focus moves into the panel, to the question box")
-        tab = self.r[("top", 1400)]["dock"]["tabFromLast"]
-        self.assertEqual(tab["to"], tab["from"], "no Tab trap beside the page")
-        closed = self.r[("top", 1400)]["dock"]["steps"][0]
-        self.near(closed["wrap"]["right"], 1300, "the page takes its full width again after closing")
-
-    def test_narrow_panel_fills_the_screen(self):
-        for w in (680, 375, 360):
+    def test_panel_fills_the_screen_at_every_width(self):
+        # Owner, 9 Dec 2026: full screen on every screen size for now, like the Hub mock-up.
+        for w in (1400, 680, 375, 360):
             d = self.r[("top", w)]["dock"]
             o = d["open"]
+            v = o["viewport"]
+            self.assertTrue(o["shown"])
             self.assertEqual((o["rect"]["left"], o["rect"]["top"]), (0, 0), f"full screen at {w}px")
             self.near(o["rect"]["right"], w, f"full width at {w}px")
-            self.near(o["rect"]["bottom"], o["viewport"]["innerHeight"], f"full height at {w}px")
-            self.assertEqual(o["ariaModal"], "true")
+            self.near(o["rect"]["bottom"], v["innerHeight"], f"full height at {w}px")
+            self.assertEqual((o["role"], o["ariaModal"], o["labelledBy"]), ("dialog", "true", "Ask Claude"))
             self.assertEqual(o["bodyOverflow"], "hidden", "the page behind does not scroll")
-            self.assertLessEqual(o["viewport"]["scrollWidth"], o["viewport"]["clientWidth"])
-            self.assertTrue(o["focusInDock"])
-            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Send", "Close Ask Claude"),
+            self.assertLessEqual(v["scrollWidth"], v["clientWidth"], "no horizontal scroll with the panel open")
+            self.assertIn("xbt-dock-full", o["htmlClass"])
+            self.near(o["wrap"]["right"], d["steps"][0]["wrap"]["right"], "the page keeps its width under the panel")
+            self.assertFalse(o["bubbleShown"])
+            self.assertEqual(o["bubbleExpanded"], "false", "the hidden bubble does not claim to be expanded")
+            self.assertTrue(o["focusInDock"] and o["focusTag"] == "TEXTAREA", "focus moves into the panel, to the question box")
+            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Send", "New chat"),
                              "Tab stays inside the full-screen panel")
+            # The heading row is navy with white text (the one navy band on screen), in light and dark.
+            self.assertEqual(o["ask"]["headBg"], "rgb(15, 30, 61)")
+            self.assertEqual(o["ask"]["headColor"], "rgb(255, 255, 255)")
             # The bar keeps its controls on the right, Send last.
             self.near(o["bar"]["kids"][-1]["rect"]["right"], o["bar"]["box"]["right"], "Send at the bar's right edge")
             self.assertEqual(o["bar"]["kids"][-1]["name"], "Send")
+        self.assertEqual(self.r[("top-dark", 1400)]["dock"]["open"]["ask"]["headBg"], "rgb(15, 30, 61)")
+
+    def test_side_layout_is_one_word_away(self):
+        # The same harness built with DOCK_LAYOUT = "side": the side panel of #448 still works.
+        d = self.side[("top", 1400)]["dock"]
+        o, v = d["open"], d["open"]["viewport"]
+        self.near(o["rect"]["width"], 0.4 * v["clientWidth"], "about 40% of the window")
+        self.near(o["rect"]["right"], v["clientWidth"], "panel at the right edge")
+        self.near(o["rect"]["bottom"], v["innerHeight"], "full height")
+        self.assertLessEqual(o["wrap"]["right"], o["rect"]["left"] + TOL, "the page shrinks beside the panel, not under it")
+        self.assertLessEqual(v["scrollWidth"], v["clientWidth"])
+        self.assertEqual(o["ariaModal"], "false")
+        self.assertEqual(o["bodyOverflow"], "visible", "the page still scrolls beside the panel")
+        self.assertEqual(d["tabFromLast"]["to"], d["tabFromLast"]["from"], "no Tab trap beside the page")
+        self.near(d["steps"][0]["wrap"]["right"], 1300, "the page takes its full width again after closing")
+        bar = o["bar"]
+        self.assertGreaterEqual(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"] - TOL, "the bar wraps in the 560px panel")
+        self.near(bar["kids"][-1]["rect"]["right"], bar["box"]["right"], "Send ends at the bar's right edge")
+        self.assertEqual(self.side[("top", 1400)]["dock"]["steps"][-1]["dockShown"], False, "Esc on the page beside it closes it")
+        n = self.side[("top", 375)]["dock"]
+        self.assertEqual((n["open"]["rect"]["left"], n["open"]["ariaModal"]), (0, "true"), "still full screen on a phone")
+        self.near(n["open"]["rect"]["right"], 375, "full width on a phone")
 
     def test_esc_and_close_return_focus_and_keep_the_conversation(self):
         for w in (1400, 375):
             d = self.r[("top", w)]["dock"]
-            esc, reopened, closed, api_closed = d["steps"]
-            for snap in (esc, closed):
+            esc, reopened, closed, api_closed, esc_outside = d["steps"]
+            for snap in (esc, closed, esc_outside):
                 self.assertFalse(snap["dockShown"], f"{snap['label']} closes the panel at {w}px")
                 self.assertTrue(snap["bubbleShown"])
                 self.assertEqual(snap["bubbleExpanded"], "false")
@@ -616,6 +668,58 @@ class BrowserLayout(unittest.TestCase):
             self.assertTrue(d["apiOpen"]["isOpen"])
             self.assertEqual(api_closed["focused"], "Ask about this table")
             self.assertEqual(d["secondMount"], "XBT_CONFIG", "a second Ask panel on the same page is refused")
+            self.assertEqual(d["secondMountOtherPrefix"], "XBT_CONFIG", "also with another idPrefix")
+            self.assertEqual(d["bubbles"], 1, "one bubble on the page")
+
+    def test_the_chat_is_never_blank_while_waiting(self):
+        thinking = "◌Thinking…"
+        slow_hint = "Still waiting for Claude. If a permission prompt is showing, answer it to go on, or press Stop."
+        denied = "Ask Claude is turned off for this page. You can allow it in the artifact's Permissions menu, then reload the page."
+        for w in (1400, 375):
+            r = self.r[("ask-waits", w)]
+            s = {x["label"]: x for x in r["steps"]}
+            # Opened before the page's figures (or its Ask engine) are ready.
+            early = s["opened before ready"]
+            self.assertEqual(early["wait"], "◌Loading data…")
+            # The mark turns, unless the viewer asks for reduced motion (some CI runners do): then it stands still.
+            self.assertEqual(early["waitAnimated"], not early["reduceMotion"], "the Loading data mark follows the motion setting")
+            self.assertEqual(early["waitRole"], "status")
+            self.assertTrue(early["sendDisabled"])
+            self.assertEqual(early["reason"], "Send is off until this page's figures have loaded.", "Send is off with its reason")
+            self.assertEqual(s["ready"]["wait"], "", "the Loading data line goes once the page is ready")
+            # Sent, no text yet: the reproduced blank answer box now says Thinking, with a turning mark.
+            (m,) = s["sent, no text yet"]["messages"]
+            self.assertEqual(m["body"], thinking)
+            self.assertTrue(m["waiting"])
+            self.assertEqual(m["spinAnimated"], not s["sent, no text yet"]["reduceMotion"], "the mark follows the motion setting")
+            self.assertGreater(m["height"], 50, "the answer box is not an empty strip")
+            self.assertTrue(s["sent, no text yet"]["stopShown"] and not s["sent, no text yet"]["sendShown"])
+            self.assertEqual(s["sent, no text yet"]["status"], "Thinking…")
+            # Slow first answer (a first-use permission prompt or a slow start): it says what may hold it.
+            self.assertEqual(s["slow first answer"]["messages"][0]["body"], thinking + slow_hint)
+            first = s["first text"]["messages"][0]
+            self.assertEqual((first["body"], first["waiting"]), ("Partial example answer", False), "streamed text replaces the line")
+            self.assertEqual(s["answered"]["messages"][0]["meta"], "Answered by Opus 5.5")
+            # Ended with no text and no message from the page.
+            none = s["ended with no text"]["messages"][1]
+            self.assertEqual((none["body"], none["meta"], none["warn"]), ("", "No answer came back. Try again.", True))
+            # A denied permission or an error from the page is shown as that plain message.
+            no = s["permission denied"]["messages"][2]
+            self.assertEqual((no["body"], no["meta"], no["warn"]), ("", denied, True))
+            # The next question: only the new answer waits; the ended ones keep their message.
+            nxt = s["next question while earlier ones ended"]["messages"]
+            self.assertEqual([x["body"] for x in nxt], ["Partial example answer", "", "", thinking])
+            self.assertEqual(nxt[1]["meta"], "No answer came back. Try again.")
+            self.assertEqual(s["stopped before any text"]["messages"][3]["meta"], "Stopped.")
+            for st in r["steps"]:
+                if st["off"]:
+                    continue  # Ask Claude off: the conversation is hidden and the off line is the message
+                for i, x in enumerate(st["messages"]):
+                    self.assertTrue(x["body"] or x["meta"], f"{st['label']}: answer {i + 1} is blank at {w}px")
+            self.assertEqual(s["stale"]["wait"], "", "a failed read is a plain message, not a loading line")
+            self.assertEqual(s["stale"]["reason"], "The last read failed, so the chat is off until Reload reads it again.")
+            self.assertEqual(s["not available"]["off"], "Ask Claude is not available in this view.")
+            self.assertEqual(r["afterClear"]["messages"], 0, "New chat clears a waiting answer and its timer")
 
     def test_splash_hides_the_bubble_until_every_file_has_loaded(self):
         locked, unlocked, relocked = self.r[("dock-lock", 1400)]["steps"]
@@ -835,10 +939,10 @@ class BrowserLayout(unittest.TestCase):
                 if snap["splashShown"]:
                     self.assertEqual(snap["liveRegions"], ["status//xbt-muted xbt-count"], f"{key} {snap['label']}")
 
-    def test_chat_bar_wraps_with_controls_kept_right(self):
-        # In the 560px desktop panel the bar wraps; the controls must still sit at the right, Send last.
+    def test_chat_bar_keeps_controls_right(self):
+        # Full screen at 1400px: the status line on the left and the controls on the right of one row.
         bar = self.r[("top", 1400)]["dock"]["open"]["bar"]
-        self.assertGreaterEqual(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"] - TOL, "the bar wraps in the panel")
+        self.assertLess(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"], "status and controls share the row")
         self.near(bar["kids"][-1]["rect"]["right"], bar["box"]["right"], "Send ends at the bar's right edge")
         self.assertGreater(bar["kids"][0]["rect"]["left"], bar["box"]["left"] + 50, "controls are not on the left")
         self.assertEqual(bar["kids"][-1]["name"], "Send")

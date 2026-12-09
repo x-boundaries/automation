@@ -18,11 +18,17 @@
  *                     (Model, Reasoning, New chat, Send or Stop) on the right with a status line on
  *                     the left. It sends nothing itself: the page's Ask engine gets onSend, onStop,
  *                     onNewChat and onPick callbacks and writes the answers back with addMessage.
+ *                     While it waits, it always says so: an empty answer shows an animated
+ *                     "Thinking…" line (and after 10 seconds says a permission prompt may be
+ *                     waiting), an answer that never came says so, and before the page is ready
+ *                     an animated "Loading data…" line shows with Send off and its reason.
  *      mountAskDock   the same shell behind a chat bubble at the bottom right (owner, 9 Dec 2026).
- *                     The bubble opens a side panel about 40% wide on desktop, and the page shrinks
- *                     beside it instead of being covered; at 800px and under the panel fills the
- *                     screen. Esc and the Close button close it, and focus goes back to the bubble.
- *                     The panel is mounted once at the end of the page and is never redrawn, so the
+ *                     The bubble opens the panel full screen at every width (owner, 9 Dec 2026,
+ *                     like the Hub mock-up: a navy heading row with New chat and Close, the
+ *                     conversation, then the question box and chat bar at the bottom). DOCK_LAYOUT
+ *                     below switches to the earlier side panel (#448) in one word. Esc and the
+ *                     Close button close it, and focus goes back to the bubble. The panel is
+ *                     mounted once at the end of the page and is never redrawn, so the
  *                     conversation stays across the page's own page and tab changes. mountTop uses it.
  *   4. mountSplash    the full-page Google Drive splash: loads every listed file (at most 4 at a
  *                     time), ticks each one off, says which file is still loading after 15
@@ -54,7 +60,12 @@
   var CONCURRENCY = 4;
   var FILE_TIMEOUT_MS = 120000;
   var STORAGE_KEY = "xb.dash.ask.pick";
-  var DOCK_FULL_QUERY = "(max-width: 800px)"; // the Ask panel fills the screen at this width (matches the CSS)
+  // Where the open Ask Claude panel goes. "full" (owner, 9 Dec 2026): it fills the screen at every
+  // width. "side": a side panel of --xbt-dock-w beside the page over 800px, full screen at 800px and
+  // under (as in #448). Change this one word to switch; the CSS follows the classes set from it.
+  var DOCK_LAYOUT = "full";
+  var DOCK_FULL_QUERY = DOCK_LAYOUT === "side" ? "(max-width: 800px)" : "all";
+  var SLOW_ANSWER_MS = 10000;                 // an answer with no text yet after this long says what may be holding it
   var MULTI_FIND_AT = 11;                     // a multi-select with this many options or more gets a Find box
 
   var DEFAULT_MODELS = [
@@ -76,6 +87,9 @@
     waiting: "Send is off until this page's figures have loaded.",
     stale: "The last read failed, so the chat is off until Reload reads it again.",
     thinking: "Thinking…",
+    slowAnswer: "Still waiting for Claude. If a permission prompt is showing, answer it to go on, or press Stop.",
+    noAnswer: "No answer came back. Try again.",
+    loading: "Loading data…",
     usage: "uses your Claude usage",
     you: "You",
     claude: "Claude",
@@ -125,6 +139,8 @@
   // Filters: [{id, label, kind: "select" (default) | "segment" | "multi", options: [{value, label}], value}]
   //   "segment" and "select" take one value (use them for periods). "multi" takes an array of values,
   //   where [] means All, plus `plural` (required, e.g. "brands") and optional `allLabel` ("All brands").
+  //   Every value the controls hand back (value(), onChange) is a string, also for numeric options:
+  //   a multi-select gives ["3", "7"], not [3, 7].
   // Actions: [{id, label, primary, title}]; the primary action (at most one) is always last.
 
   // ---- multi-select rules (pure). values: the picked option values in option order; [] = All.
@@ -246,6 +262,9 @@
     }).join("");
   }
 
+  // The turning mark the splash also uses; it stands still when the viewer asks for reduced motion.
+  function spinHtml() { return '<span class="xbt-mark xbt-spin" aria-hidden="true">◌</span>'; }
+
   function pickOptions(list, current) {
     return list.map(function (m) {
       return '<option value="' + esc(m.key) + '"' + (m.key === current ? " selected" : "") + ">" + esc(m.label) + "</option>";
@@ -259,15 +278,20 @@
     var efforts = cfg.efforts || DEFAULT_EFFORTS;
     var head = '<div class="xbt-ask-head"><h2 id="' + idp + '-askHead">' + esc(cfg.heading || TEXT.askHeading) + "</h2>" +
       '<p class="xbt-muted">' + esc(cfg.subline || TEXT.askSubline) + "</p></div>";
-    // In the docked panel the Close button sits on the heading's row, at the right.
+    var newChat = '<button type="button" class="xbt-btn" data-xbt="new">New chat</button>';
+    // In the docked panel New chat and Close sit on the heading's row, at the right (as in the Hub
+    // mock-up); in the plain panel New chat stays in the chat bar.
     if (cfg.closeButton) {
-      head = '<div class="xbt-ask-headrow">' + head + '<button type="button" class="xbt-btn xbt-dock-close" data-xbt="close" aria-label="' +
-        esc(TEXT.closeLabel) + '">' + esc(TEXT.close) + "</button></div>";
+      head = '<div class="xbt-ask-headrow">' + head + '<div class="xbt-head-acts">' + newChat +
+        '<button type="button" class="xbt-btn xbt-dock-close" data-xbt="close" aria-label="' +
+        esc(TEXT.closeLabel) + '">' + esc(TEXT.close) + "</button></div></div>";
     }
     return '<section class="xbt-ask" aria-labelledby="' + idp + '-askHead">' + head +
-      '<p class="xbt-off xbt-muted" data-xbt="off" hidden>' + esc(cfg.offText || TEXT.off) + "</p>" +
+      '<p class="xbt-off" data-xbt="off" hidden>' + esc(cfg.offText || TEXT.off) + "</p>" +
       '<div class="xbt-ask-body" data-xbt="body">' +
       '<div class="xbt-log" role="log" aria-live="polite" aria-label="Conversation" data-xbt="log" hidden></div>' +
+      // Shown until the page says it is ready, so an early open never looks empty.
+      '<p class="xbt-wait" data-xbt="wait" role="status" hidden>' + spinHtml() + "<span>" + esc(TEXT.loading) + "</span></p>" +
       '<div class="xbt-starters" role="group" aria-label="Starter questions" data-xbt="starters">' + startersHtml(cfg.starters) + "</div>" +
       '<div class="xbt-in"><label class="xbt-label" for="' + idp + '-askIn">' + esc(TEXT.inputLabel) + "</label>" +
       '<textarea id="' + idp + '-askIn" data-xbt="input" maxlength="' + Q_MAX + '"' +
@@ -281,18 +305,19 @@
       '<label class="xbt-field xbt-pick" for="' + idp + '-askEffort"><span class="xbt-label">Reasoning</span>' +
       '<select id="' + idp + '-askEffort" data-xbt="effort" title="How much the model thinks before it answers">' +
       pickOptions(efforts, efforts[efforts.length - 1].key) + "</select></label>" +
-      '<button type="button" class="xbt-btn" data-xbt="new">New chat</button>' +
+      (cfg.closeButton ? "" : newChat) +
       '<button type="button" class="xbt-btn xbt-primary" data-xbt="send">Send</button>' +
       '<button type="button" class="xbt-btn xbt-primary" data-xbt="stop" hidden>Stop</button>' +
       "</div></div></div></section>";
   }
 
   // What the shell shows for a given state. s: {available, ready, stale, busy, error: {text, ref}}.
+  // loading: the animated "Loading data…" line shows (the page has not said it is ready).
   function askControlState(s) {
     s = s || {};
     var out = {
       hidden: !s.available, sendDisabled: false, sendHidden: false, stopHidden: true,
-      pickersDisabled: false, newDisabled: false, reason: "", reasonIsError: false
+      pickersDisabled: false, newDisabled: false, reason: "", reasonIsError: false, loading: false
     };
     if (out.hidden) return out;
     if (s.busy) {
@@ -300,7 +325,8 @@
       return out;
     }
     if (s.stale) { out.sendDisabled = true; out.reason = TEXT.stale; return out; }
-    if (!s.ready) { out.sendDisabled = true; out.reason = s.waitingText || TEXT.waiting; return out; }
+    // Not ready yet: Send is off with its reason, and the animated "Loading data…" line shows.
+    if (!s.ready) { out.sendDisabled = true; out.loading = true; out.reason = s.waitingText || TEXT.waiting; return out; }
     if (s.error && s.error.text) {
       out.reason = s.error.text + (s.error.ref ? " Reference: " + s.error.ref : "");
       out.reasonIsError = true;
@@ -610,22 +636,29 @@
 
   // cfg: {heading, subline, offText, placeholder, starters, models, efforts, storageKey, idPrefix,
   //       renderAnswer(text) -> sanitised HTML string, onSend(text) -> false to keep the text,
-  //       onStop(), onNewChat(), onPick({model, effort})}
+  //       onStop(), onNewChat(), onPick({model, effort}),
+  //       slowAnswerMs (default 10000: when an empty answer starts saying what may be holding it)}
+  // An assistant message added with no text is an answer still on its way: it shows an animated
+  // "Thinking…" line until its first text arrives. When the page then sets busy back to false with
+  // the answer still empty, it shows its meta line (the page's error), or "No answer came back".
   function mountAsk(root, cfg) {
     cfg = cfg || {};
     var idp = cfg.idPrefix || "xbt";
     var models = cfg.models || DEFAULT_MODELS;
     var efforts = cfg.efforts || DEFAULT_EFFORTS;
     var storageKey = cfg.storageKey || STORAGE_KEY;
+    var slowAnswerMs = cfg.slowAnswerMs == null ? SLOW_ANSWER_MS : cfg.slowAnswerMs;
     root.innerHTML = askHtml(cfg, idp);
     var el = {
-      off: q(root, "off"), body: q(root, "body"), log: q(root, "log"), starters: q(root, "starters"),
+      off: q(root, "off"), body: q(root, "body"), log: q(root, "log"), wait: q(root, "wait"), starters: q(root, "starters"),
       input: q(root, "input"), reason: q(root, "reason"), status: q(root, "status"),
       model: q(root, "model"), effort: q(root, "effort"), send: q(root, "send"), stop: q(root, "stop"), nw: q(root, "new")
     };
     var state = { available: true, ready: false, stale: false, busy: false, error: null };
     var statusOverride = null;
     var count = 0;
+    var pending = [];     // answers added with no text that have not settled yet
+    var wasBusy = false;
 
     var saved = readPick(storageKey) || {};
     var pick = {
@@ -637,9 +670,13 @@
 
     function paint() {
       var v = askControlState(state);
+      // The page's question ended (busy went back to false): an answer still empty now says why.
+      if (wasBusy && !state.busy) pending.slice().forEach(function (p) { p.settle(); });
+      wasBusy = !!state.busy;
       el.off.hidden = !v.hidden;
       el.body.hidden = v.hidden;
       if (v.hidden) return;
+      el.wait.hidden = !v.loading;
       el.send.hidden = v.sendHidden;
       el.send.disabled = v.sendDisabled;
       el.stop.hidden = v.stopHidden;
@@ -713,20 +750,54 @@
       // sanitised HTML); without it, and for user text, the text is shown as plain text.
       addMessage: function (m) {
         m = m || {};
+        var isUser = m.role === "user";
         var box = document.createElement("div");
-        box.className = "xbt-msg " + (m.role === "user" ? "xbt-user" : "xbt-assistant");
-        box.innerHTML = '<div class="xbt-who"><span>' + esc(m.role === "user" ? TEXT.you : TEXT.claude) + "</span>" +
+        box.className = "xbt-msg " + (isUser ? "xbt-user" : "xbt-assistant");
+        box.innerHTML = '<div class="xbt-who"><span>' + esc(isUser ? TEXT.you : TEXT.claude) + "</span>" +
           '<span class="xbt-who-actions"></span></div><div class="xbt-body"></div><div class="xbt-meta" hidden></div>';
         var body = box.querySelector(".xbt-body"), meta = box.querySelector(".xbt-meta");
+        // An answer with no text yet: "waiting" (animated line, then the slow hint) until text
+        // arrives or the page's question ends; "settled" once it ended with no text.
+        var p = { phase: "", timer: null, settle: function () { if (p.phase === "waiting") show("settled"); } };
+        var pageMeta = { text: "", warn: false };
+        function paintMeta() {
+          var t = pageMeta.text || (p.phase === "settled" ? TEXT.noAnswer : "");
+          meta.textContent = t;
+          meta.hidden = !t;
+          meta.classList.toggle("xbt-warn", pageMeta.text ? pageMeta.warn : !!t);
+        }
+        function show(phase, slow) {
+          if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+          p.phase = phase;
+          var i = pending.indexOf(p);
+          if (phase === "waiting" && i < 0) pending.push(p);
+          if (phase !== "waiting" && i >= 0) pending.splice(i, 1);
+          box.classList.toggle("xbt-waiting", phase === "waiting");
+          box.classList.toggle("xbt-noanswer", phase === "settled");
+          body.hidden = phase === "settled";
+          if (phase === "waiting") {
+            body.innerHTML = '<div class="xbt-pending">' + spinHtml() + "<span>" + esc(TEXT.thinking) + "</span>" +
+              (slow ? '<span class="xbt-pending-slow">' + esc(TEXT.slowAnswer) + "</span>" : "") + "</div>";
+            if (!slow && slowAnswerMs > 0) p.timer = setTimeout(function () { if (p.phase === "waiting") show("waiting", true); }, slowAnswerMs);
+          }
+          paintMeta();
+        }
         function setText(t) {
-          if (m.role !== "user" && cfg.renderAnswer) body.innerHTML = cfg.renderAnswer(String(t == null ? "" : t));
-          else body.textContent = String(t == null ? "" : t);
+          var s = String(t == null ? "" : t);
+          if (!isUser && !s) {
+            // Still no text: keep (or start) the waiting line; a settled answer stays settled.
+            if (p.phase !== "waiting" && p.phase !== "settled") show("waiting");
+          } else {
+            if (p.phase) show("");
+            if (!isUser && cfg.renderAnswer) body.innerHTML = cfg.renderAnswer(s);
+            else body.textContent = s;
+          }
           el.log.scrollTop = el.log.scrollHeight;
         }
         var h = {
           el: box,
           setText: setText,
-          setMeta: function (t, warn) { meta.textContent = t || ""; meta.hidden = !t; meta.classList.toggle("xbt-warn", !!warn); },
+          setMeta: function (t, warn) { pageMeta = { text: t || "", warn: !!warn }; paintMeta(); },
           setActions: function (a) { msgActions(box, a); }
         };
         setText(m.text);
@@ -738,7 +809,11 @@
         el.log.scrollTop = el.log.scrollHeight;
         return h;
       },
-      clear: function () { el.log.innerHTML = ""; count = 0; state.error = null; paint(); },
+      clear: function () {
+        pending.slice().forEach(function (p) { if (p.timer) clearTimeout(p.timer); p.phase = ""; });
+        pending = [];
+        el.log.innerHTML = ""; count = 0; state.error = null; paint();
+      },
       count: function () { return count; },
       setState: function (patch) {
         Object.keys(patch || {}).forEach(function (k) { state[k] = patch[k]; });
@@ -767,24 +842,25 @@
     });
   }
 
-  // The Ask Claude shell behind a chat bubble (owner ruling, 9 Dec 2026).
+  // The Ask Claude shell behind a chat bubble (owner rulings, 9 Dec 2026).
   // host: where the bubble and panel are added, at the end, so they come last in the focus order
   //   (default document.body). The panel uses position: fixed, so no ancestor of host may set
   //   transform, filter or contain.
   // cfg: every mountAsk setting, plus
-  //   shrink    the element that makes room for the open panel on desktop (default document.body);
+  //   shrink    the element that makes room for an open side panel (DOCK_LAYOUT "side" only; default
+  //             document.body);
   //   onOpen(), onClose().
   // Returns the mountAsk controller plus open(), close(), toggle(), isOpen(), panel and bubble.
   // Mount it once per page: the conversation lives in this panel, which page and tab changes never
-  // redraw. A second mount with the same idPrefix is refused.
+  // redraw. A second mount on the same page is refused, whatever its idPrefix.
   function mountAskDock(host, cfg) {
     cfg = cfg || {};
     var idp = cfg.idPrefix || "xbt";
     if (!idOk(idp)) fail("idPrefix must be a plain name");
-    if (document.getElementById(idp + "-dock")) fail("Ask Claude is already on this page; mount it once");
+    var docEl = document.documentElement;
+    if (docEl.hasAttribute("data-xbt-ask")) fail("Ask Claude is already on this page; mount it once");
     host = host || document.body;
     var shrink = cfg.shrink || document.body;
-    var docEl = document.documentElement;
     var wrap = document.createElement("div");
     wrap.className = "xbt-dock-root";
     wrap.innerHTML = fabHtml(cfg, idp) +
@@ -794,20 +870,18 @@
     var closeBtn = panel.querySelector('[data-xbt="close"]');
     var mq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia(DOCK_FULL_QUERY) : null;
     var open = false, returnTo = null;
+    docEl.setAttribute("data-xbt-ask", idp);
     shrink.classList.add("xbt-dock-shrink");
     host.appendChild(wrap);
 
     function full() { return open && !!(mq && mq.matches); }
-    // Desktop: a side panel beside the page (not modal). At 800px and under: full screen, so it acts
-    // as a modal dialog: the page behind does not scroll and Tab stays inside the panel.
+    // Full screen (every width while DOCK_LAYOUT is "full"): a modal dialog, so the page behind does
+    // not scroll and Tab stays inside the panel. The "side" layout's side panel is not modal.
     function syncMode() {
       panel.setAttribute("aria-modal", full() ? "true" : "false");
       docEl.classList.toggle("xbt-dock-full", full());
     }
-    if (mq) {
-      if (mq.addEventListener) mq.addEventListener("change", syncMode);
-      else if (mq.addListener) mq.addListener(syncMode);
-    }
+    if (mq && mq.addEventListener) mq.addEventListener("change", syncMode);
 
     function focusIn() {
       var input = panel.querySelector('[data-xbt="input"]');
@@ -820,10 +894,12 @@
       returnTo = active && active !== document.body && active !== fab ? active : null;
       open = true;
       panel.hidden = false;
+      // The bubble is hidden while the panel is open, so it keeps aria-expanded="false" (a hidden
+      // control announces nothing); the panel's Close button is the way back.
       fab.hidden = true;
-      fab.setAttribute("aria-expanded", "true");
       docEl.classList.add("xbt-dock-open");
       syncMode();
+      document.addEventListener("keydown", onDocKey);
       focusIn();
       if (cfg.onOpen) cfg.onOpen();
     }
@@ -832,8 +908,8 @@
       open = false;
       panel.hidden = true;
       fab.hidden = false;
-      fab.setAttribute("aria-expanded", "false");
       docEl.classList.remove("xbt-dock-open");
+      document.removeEventListener("keydown", onDocKey);
       syncMode();
       // Focus goes back to what opened the panel: the bubble, or a page control that called open().
       var back = returnTo && returnTo.isConnected && !returnTo.disabled && returnTo.getClientRects().length ? returnTo : fab;
@@ -842,10 +918,15 @@
       if (cfg.onClose) cfg.onClose();
     }
 
+    // Esc closes the open panel wherever focus is (also on the page beside a side panel), unless
+    // something inside handled it first (an open multi-select list stops its own Esc).
+    function onDocKey(ev) {
+      if (ev.key === "Escape" && open && !ev.isComposing && !ev.defaultPrevented) { ev.preventDefault(); doClose(); }
+    }
+
     fab.addEventListener("click", doOpen);
     closeBtn.addEventListener("click", doClose);
     panel.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape" && !ev.isComposing && !ev.defaultPrevented) { ev.preventDefault(); doClose(); return; }
       if (ev.key !== "Tab" || !full()) return;
       var list = focusables(panel);
       if (!list.length) return;
@@ -1023,7 +1104,7 @@
 
   return {
     Q_MAX: Q_MAX, MAX_STARTERS: MAX_STARTERS, SLOW_AFTER_MS: SLOW_AFTER_MS, CONCURRENCY: CONCURRENCY, FILE_TIMEOUT_MS: FILE_TIMEOUT_MS,
-    DOCK_FULL_QUERY: DOCK_FULL_QUERY, MULTI_FIND_AT: MULTI_FIND_AT,
+    DOCK_LAYOUT: DOCK_LAYOUT, DOCK_FULL_QUERY: DOCK_FULL_QUERY, SLOW_ANSWER_MS: SLOW_ANSWER_MS, MULTI_FIND_AT: MULTI_FIND_AT,
     TEXT: TEXT, DEFAULT_MODELS: DEFAULT_MODELS, DEFAULT_EFFORTS: DEFAULT_EFFORTS,
     esc: esc, bandHtml: bandHtml, controlsHtml: controlsHtml, orderedActions: orderedActions,
     multiSummary: multiSummary, multiNext: multiNext,
