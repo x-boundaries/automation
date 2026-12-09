@@ -33,6 +33,21 @@ if str(ROOT / "scripts") not in sys.path:
 import autocount_arap_aging as arap  # noqa: E402
 
 SGT = ZoneInfo("Asia/Singapore")
+# A failure message ends with "(run <first 8 hex of a random uuid4>)". A digit check on the message must not match
+# inside it: CI run 48057557798 failed once when the run id was fb1199f6 and the check looked for "1199".
+RUN_REF = re.compile(r"\(run [0-9a-f]{8}\)")
+
+
+def without_run_ref(message):
+    """The message with its run reference blanked; it must have one, so the check stays a real check."""
+    assert RUN_REF.search(message), message
+    return RUN_REF.sub("(run <id>)", message)
+
+
+def run_id_with(digits):
+    """A fixed uuid4 whose first 8 hex characters contain `digits`, the case that once failed by chance."""
+    return uuid.UUID(hex=(digits + "f" * 32)[:8] + "0" * 24)
+
 FIXED_NOW = datetime(2026, 11, 17, 14, 30, 5, tzinfo=SGT)
 SQL_NOW = datetime(2026, 11, 17, 14, 30, 6, tzinfo=SGT)
 AS_AT = date(2026, 11, 17)
@@ -604,10 +619,12 @@ class OpenItemTests(TempDirTestCase):
         with self.assertRaises(arap.RunFailure) as ctx:
             self.view(data)
         self.assertEqual(ctx.exception.failure_class, "outstanding_mismatch")
-        result = self.run_export(data)
+        with mock.patch.object(arap.uuid, "uuid4", return_value=run_id_with("249")):
+            result = self.run_export(data)
         self.assertEqual(result["failure_class"], "outstanding_mismatch")
         self.assertFalse((self.tmp / "archive" / arap.LATEST_MANIFEST_NAME).exists())
-        self.assertNotIn("249", result["message"])
+        self.assertIn("(run 249fffff)", result["message"])
+        self.assertNotIn("249", without_run_ref(result["message"]))
 
     def test_orphan_knockoff_fails(self):
         data = fixture_data()
@@ -1218,9 +1235,11 @@ class CsvAndPrivacyTests(TempDirTestCase):
     def test_failure_messages_carry_counts_only(self):
         data = fixture_data()
         data["ar_invoice"][0]["Outstanding"] = D("1199.99")
-        result = self.run_export(data)
+        with mock.patch.object(arap.uuid, "uuid4", return_value=run_id_with("fb1199f6")):
+            result = self.run_export(data)
         self.assertRegex(result["message"], r"\AAR stored outstanding disagrees with the knock-offs: 1 document")
-        self.assertNotIn("1199", result["message"])
+        self.assertIn("(run fb1199f6)", result["message"])
+        self.assertNotIn("1199", without_run_ref(result["message"]))
         self.assertNotIn("DEBT", result["message"])
 
 

@@ -780,14 +780,13 @@ def timezone_database_available():
 def settings_sha256(settings):
     """sha256 of the validated settings (manifest source.settings_sha256 and --dry-run-config).
 
-    #292 S4 (G2 L1): while analysis.purchasing is off, its block (the default one included) is left
-    out, the same rule as the analysis settings_digest. So pulling the purchasing code does not
-    change the hash of settings that do not switch purchasing on.
+    #292 S4 (G2 L1), #246 L8-A: while analysis.purchasing or analysis.adjustments is off, its block
+    (the default one included) is left out, the same rule as the analysis settings_digest. So
+    pulling that code does not change the hash of settings that do not switch it on.
     """
     analysis_cfg = settings.get("analysis") if isinstance(settings, dict) else None
-    purchasing = analysis_cfg.get("purchasing") if isinstance(analysis_cfg, dict) else None
-    if isinstance(purchasing, dict) and not purchasing.get("enabled"):
-        settings = dict(settings, analysis={k: v for k, v in analysis_cfg.items() if k != "purchasing"})
+    if isinstance(analysis_cfg, dict):
+        settings = dict(settings, analysis=analysis.inert_blocks_removed(analysis_cfg))
     return hashlib.sha256(json.dumps(settings, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -1059,6 +1058,10 @@ class SqlServerSession:
 
     def read_purchasing(self, sql, params):
         """#292 S4: one purchasing read (autocount_stock_analysis.purchasing_queries)."""
+        return self._fetch_dicts(sql, params)
+
+    def read_analysis_adjustments(self, sql, params):
+        """#246 L8-A: the adjustment read (autocount_stock_analysis.adjustments_query)."""
         return self._fetch_dicts(sql, params)
 
     def read_sync(self):
@@ -2476,19 +2479,33 @@ def published_purchasing_ok(root):
         return False
 
 
-def plan_analysis(archive_root, delivery_root, last_day, force, purchasing=False):
+def published_adjustments_ok(root):
+    """True when the analysis manifest in root carries an adjustments block (#246 L8-A)."""
+    try:
+        data = json.loads((Path(root) / analysis.MANIFEST_NAME).read_text(encoding="utf-8"))
+        return isinstance(data.get("adjustments"), dict)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def plan_analysis(archive_root, delivery_root, last_day, force, purchasing=False, adjustments=False):
     """(due, archive_day). Due on the first successful run after local midnight: when the archive
     or the Drive copy has no set for last_day yet. A failed build or publish is retried by the next
     run, the same self-healing rule as the daily close. --backfill always rebuilds.
 
     #292 S4: with analysis.purchasing on, the set is also due while either copy has no published
     purchasing block, so the first run after switching it on builds the file (no --backfill), and a
-    failed purchasing read or build is retried by the next run like any other analysis failure."""
+    failed purchasing read or build is retried by the next run like any other analysis failure.
+
+    #246 L8-A: likewise, with analysis.adjustments on the set is due while either copy's manifest
+    has no adjustments block, so the first run after switching it on adds the new fields."""
     roots = [archive_root] + ([delivery_root] if delivery_root else [])
     days = [published_analysis_day(root) for root in roots]
     due = force or any(day is None or day < last_day.isoformat() for day in days)
     if purchasing and not due:
         due = not all(published_purchasing_ok(root) for root in roots)
+    if adjustments and not due:
+        due = not all(published_adjustments_ok(root) for root in roots)
     return due, days[0]
 
 
@@ -2499,16 +2516,23 @@ def read_analysis_rows(source, settings, environ, start, last_day):
     window on purpose, so its failure can never fail the hourly snapshot; it only reads rows dated
     up to last_day, and the next nightly build picks up any backdated posting.
 
-    Returns (rows, purchasing). With analysis.purchasing on, the two purchasing reads follow on the
-    same connection: purchasing is {"po_lines": rows, "gr_lines": rows}, or None when they failed
-    (the buying files still build). With it off, purchasing is None and nothing more is read.
+    Returns (rows, purchasing, adjust_rows). With analysis.adjustments on (#246 L8-A), the
+    adjustment read follows the sales read; its failure fails the analysis read like the sales
+    read (the stock-state file needs it). With it off, adjust_rows is None. With analysis.purchasing
+    on, the two purchasing reads follow on the same connection: purchasing is {"po_lines": rows,
+    "gr_lines": rows}, or None when they failed (the buying files still build). With it off,
+    purchasing is None and nothing more is read.
     """
     cfg = settings["analysis"]
     with source.open_session() as session:
         check_identity(session.read_identity(), settings, environ)
         rows = session.read_analysis_sales(analysis.sales_query(cfg), analysis.sales_params(cfg, start, last_day))
+        adjust_rows = None
+        if analysis.adjustments_enabled(cfg):
+            adjust_rows = session.read_analysis_adjustments(
+                analysis.adjustments_query(cfg), analysis.adjustments_params(cfg, last_day))
         if not analysis.purchasing_enabled(cfg):
-            return rows, None
+            return rows, None, adjust_rows
         try:
             purchasing = {
                 name: session.read_purchasing(sql, analysis.purchasing_params(last_day))
@@ -2516,7 +2540,7 @@ def read_analysis_rows(source, settings, environ, start, last_day):
             }
         except Exception:  # noqa: BLE001 - lock, SQL or column failure: purchasing only.
             purchasing = None
-        return rows, purchasing
+        return rows, purchasing, adjust_rows
 
 
 def _analysis_result(status, failure_class=None):
@@ -2538,7 +2562,8 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
         return result
     began = monotonic()
     last_day = work["today"] - timedelta(days=1)
-    due, archive_day = plan_analysis(archive_root, delivery_root, last_day, force, analysis.purchasing_enabled(cfg))
+    due, archive_day = plan_analysis(archive_root, delivery_root, last_day, force, analysis.purchasing_enabled(cfg),
+                                     analysis.adjustments_enabled(cfg))
     result["published_close_day"] = archive_day
     if not due:
         result["status"] = ANALYSIS_NOT_DUE
@@ -2552,7 +2577,7 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
     if purchasing_on:
         result["purchasing_status"] = ANALYSIS_FAILED
     try:
-        rows, purchasing_rows = read_analysis_rows(
+        rows, purchasing_rows, adjust_rows = read_analysis_rows(
             source, settings, environ, analysis.window_from(first, last_day, cfg), last_day)
     except Exception:  # noqa: BLE001 - identity, lock, SQL or credential failure: analysis only.
         result["failure_class"] = FAILURE_ANALYSIS_READ
@@ -2575,7 +2600,7 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
             "built_from_close_day": last_day.isoformat(),
         }
         payloads, parts = analysis.build_analysis(
-            cfg, rows, ledger["movements"], items, is_non_stock, first, last_day, header
+            cfg, rows, ledger["movements"], items, is_non_stock, first, last_day, header, adjust_rows
         )
         entries = []
         files = []
@@ -3036,6 +3061,10 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
                 **(
                     {"analysis_sales": query_sha256(analysis.sales_query(settings["analysis"]))}
                     if settings["analysis"]["enabled"] else {}
+                ),
+                **(
+                    {"analysis_adjustments": query_sha256(analysis.adjustments_query(settings["analysis"]))}
+                    if analysis.adjustments_enabled(settings["analysis"]) else {}
                 ),
                 **(
                     {"analysis_purchasing_" + name: query_sha256(sql)

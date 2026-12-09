@@ -8,12 +8,13 @@ writes and page loads.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import re
 import tempfile
 import unittest
 
-from courier_statement_downloader.guard import body_markers
+from courier_statement_downloader.guard import PathTemplate, ReadRule, body_markers
 from courier_statement_downloader.portal import Credentials, PlaywrightPortal
 from tests.test_run_matrix import config_for
 
@@ -231,6 +232,25 @@ class PortalWiringTests(unittest.TestCase):
     def test_allowed_read_goes_through_the_browser(self) -> None:
         route = self.route(FakeRequest("GET", PORTAL + "/assets/app.js"))
         self.assertEqual(route.actions, ["continue"])
+
+    def test_regional_read_operation_goes_through_and_its_writes_do_not(self) -> None:
+        rule = ReadRule("{region}-gw.example.com", PathTemplate.parse("/index.php/"), ("_m=country_list",))
+        config = replace(config_for(Path(self._tmp.name)), read_operations=(rule,))
+        guard = config.build_guard(capture_login=True)
+        portal = PlaywrightPortal(config, guard, Credentials("bot@example.com", "x"))
+        gateway = "https://br-gw.example.com/index.php/"
+        actions = {}
+        for name, request in {
+            "country list": FakeRequest("GET", gateway + "?_m=country_list&hlang=es_mx"),
+            "other operation": FakeRequest("GET", gateway + "?_m=get_geo_ip_location"),
+            "post": FakeRequest("POST", gateway + "?_m=country_list", body=LOGIN_BODY),
+        }.items():
+            route = FakeRoute(request, FakeResponse(None, 200))
+            portal._on_route(route)
+            actions[name] = route.actions
+        self.assertEqual(actions, {"country list": ["continue"], "other operation": ["abort:blockedbyclient"],
+                                   "post": ["abort:blockedbyclient"]})
+        self.assertEqual([d.reason for d in guard.violations], ["write_not_allowed"])
 
     def test_refused_read_is_aborted_without_a_violation(self) -> None:
         route = self.route(FakeRequest("GET", "https://tracker.example.net/t.js"))

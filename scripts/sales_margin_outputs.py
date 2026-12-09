@@ -17,7 +17,7 @@ from collections import defaultdict
 from datetime import timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from sales_margin_model import ZERO, brand_of
+from sales_margin_model import ZERO, brand_label
 from sales_margin_xlsx import Formula, Style, Workbook, column_letter
 
 GREY_FILL = "F0F0F0"
@@ -359,8 +359,11 @@ def _div(a, b):
 # Weekly store sales (no cost) and the sales / deductions CSVs (no cost)
 
 
-def store_week_figures(lines, kinds, shares, week_start, week_end, top_n):
+def store_week_figures(lines, kinds, shares, week_start, week_end, top_n, brands=None):
     """Sales figures for one store view and one Monday-Sunday week. Cost never appears.
+
+    `brands` is {item code: (brand, source)} (sales_margin_model.item_brands); without it each
+    line's own brand rule is used.
 
     Fee lines are left out: they are marketplace deductions, not sales, so the marketplace row
     shows the same sales as the finance workbooks (net of vouchers, before fees). Discount and
@@ -374,15 +377,16 @@ def store_week_figures(lines, kinds, shares, week_start, week_end, top_n):
         by_doc[(l.doc_type, l.doc_no)] += l.subtotal
     sale_docs = [v for v in by_doc.values() if v > 0]
     units = sum((l.qty for l in sel if kinds[l.seq] == "product"), ZERO)
-    items, brands = defaultdict(lambda: [ZERO, ZERO]), defaultdict(lambda: [ZERO, ZERO])
+    items, by_brand = defaultdict(lambda: [ZERO, ZERO]), defaultdict(lambda: [ZERO, ZERO])
     for l in sel:
         if kinds[l.seq] != "product":
             continue
-        for bucket, key in ((items, (l.item_code, l.item_description)), (brands, brand_of(l.item_description))):
+        brand = brands[l.item_code][0] if brands else brand_label(l.item_brand, l.item_description)[0]
+        for bucket, key in ((items, (l.item_code, l.item_description)), (by_brand, brand)):
             bucket[key][0] += l.subtotal + shares[l.seq]
             bucket[key][1] += l.qty
     top_items = sorted(items.items(), key=lambda kv: (-kv[1][0], kv[0]))[:top_n]
-    top_brands = sorted(brands.items(), key=lambda kv: (-kv[1][0], kv[0]))[:top_n]
+    top_brands = sorted(by_brand.items(), key=lambda kv: (-kv[1][0], kv[0]))[:top_n]
     return {
         "sales": sales,
         "documents": len(sale_docs),
@@ -482,9 +486,11 @@ ITEM_DAYS_SCHEMA = "xb.ac2.sales_item_days"
 ITEM_DAYS_VERSION = 1
 ITEM_DAYS_NAME = "sales_item_days.json.gz"
 ITEM_FIELDS = ("code", "description", "category", "brand", "group")
+# customer_group (appended, #246 L8-B): index into the file's customer_groups list for rows of a
+# channel the customer groups split (wholesale, key accounts ...), else null. Readers read by name.
 ROW_FIELDS = ("day", "channel", "item", "units", "gross", "discount", "net_sale", "cost", "fees",
-              "giveaway_units", "returned_units", "returned_sales")
-UNALLOCATED_FIELDS = ("month", "channel", "discounts", "fees")
+              "giveaway_units", "returned_units", "returned_sales", "customer_group")
+UNALLOCATED_FIELDS = ("month", "channel", "discounts", "fees", "customer_group")
 ITEM_DAYS_BASIS = (
     "Ex-GST. Sales after shared vouchers and discounts. Credit notes and till returns negative. "
     "Cost = AutoCount stock cost. Fees = marketplace fees shared over items (other channels' fees are not "
@@ -509,8 +515,10 @@ def _row_sums():
                               "returned_sales")}
 
 
-def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, channels, data_from):
-    """One row per day x channel x item of product lines, with every voucher and fee inside it.
+def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, channels, data_from,
+                  brands=None, group_of=None, group_names=()):
+    """One row per day x channel x item (x customer group) of product lines, with every voucher
+    and fee inside it.
 
     - Marketplace products take their allocated voucher and fee shares. A share that came from a
       later document with no products (a fee-only document) is dated on that document's day, so
@@ -522,19 +530,31 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
       add up to the rounded month total.
     - Returned units and sales come from lines with a negative quantity (credit notes, till
       returns), positive; `units` and `net_sale` stay net.
+    - `group_of` is {seq: customer group name or None}; `group_names` the file's group list. A
+      row's customer_group is that group's index, or None outside the split channels.
+    - `brands` is {item code: (brand, source)}: the item's brand by the one brand rule.
     Returns (items, rows, unallocated) in the file's list shapes (money in integer cents).
     """
     channel_index = {name: i for i, name in enumerate(channels)}
+    group_index = {name: i for i, name in enumerate(group_names)}
+    group_of = group_of or {}
+
+    def group_at(l):
+        name = group_of.get(l.seq)
+        return None if name is None else group_index[name]
+
+    def sort_key(key):
+        return key[:3] + (-1 if key[3] is None else key[3],)
     results = {r.line.seq: r for r in allocation.products}
     sums = defaultdict(_row_sums)
     costs = defaultdict(list)  # (month, channel, platform) -> [(row key, seq, cost)]
-    unallocated = defaultdict(lambda: [ZERO, ZERO])  # (month, channel) -> [discounts, fees]
+    unallocated = defaultdict(lambda: [ZERO, ZERO])  # (month, channel, group) -> [discounts, fees]
     latest, latest_attr = {}, {}
     for l in lines:
         kind, channel = kinds[l.seq], channel_of[l.seq]
         if kind != "product":
             if channel != market_channel:
-                bucket = unallocated[(l.month, channel)]
+                bucket = unallocated[(l.month, channel, group_at(l))]
                 if kind == "fee":
                     bucket[1] += l.subtotal
                 else:  # a discount line: whatever share_discounts could not give to a product
@@ -547,7 +567,7 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
             value = getattr(l, attr)
             if value and order > latest_attr.get((l.item_code, attr), _NONE)[0]:
                 latest_attr[(l.item_code, attr)] = (order, value)
-        key = ((l.doc_date - data_from).days, channel_index[channel], l.item_code)
+        key = ((l.doc_date - data_from).days, channel_index[channel], l.item_code, group_at(l))
         platform = ""
         if channel == market_channel:
             result = results[l.seq]
@@ -556,7 +576,7 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
             for late_doc, d_share, f_share in result.late_parts:
                 discount -= d_share
                 fees -= f_share
-                late = sums[((late_doc.doc_date - data_from).days, key[1], l.item_code)]
+                late = sums[((late_doc.doc_date - data_from).days, key[1], l.item_code, key[3])]
                 late["discount"] += d_share
                 late["fees"] += f_share
         else:
@@ -573,21 +593,21 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
             row["returned_sales"] -= l.subtotal + discount
         costs[(l.month, channel, platform)].append((key, l.seq, l.cost))
     for u in allocation.unallocated:
-        bucket = unallocated[(u["month"], market_channel)]
+        bucket = unallocated[(u["month"], market_channel, None)]
         bucket[0] += u["discounts"]
         bucket[1] += u["fees"]
 
     cost_cents = defaultdict(int)
     for group in costs.values():
         running, done = ZERO, 0
-        for key, _, cost in sorted(group, key=lambda part: (part[0], part[1])):
+        for key, _, cost in sorted(group, key=lambda part: (sort_key(part[0]), part[1])):
             running += cost
             now = to_cents(running)
             cost_cents[key] += now - done
             done = now
 
     kept = []
-    for key in sorted(sums):
+    for key in sorted(sums, key=sort_key):
         v = sums[key]
         money = [to_cents(v["gross"]), to_cents(v["discount"]), to_cents(v["gross"] + v["discount"]),
                  cost_cents[key], to_cents(v["fees"])]
@@ -600,13 +620,15 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
     items = []
     for code in codes:
         line = latest[code][1]
+        brand = brands[code][0] if brands else latest_attr.get((code, "item_brand"), _NONE)[1]
         items.append([code, line.item_description, latest_attr.get((code, "item_category"), _NONE)[1],
-                      latest_attr.get((code, "item_brand"), _NONE)[1], line.item_group])
+                      brand, line.item_group])
     rows = [[key[0], key[1], item_index[key[2]], _number(units[0]), *money, _number(units[1]), _number(units[2]),
-             returned_sales] for key, units, money, returned_sales in kept]
-    unalloc = [[month, channel_index[channel], to_cents(d), to_cents(f)]
-               for (month, channel), (d, f) in sorted(unallocated.items(),
-                                                       key=lambda kv: (kv[0][0], channel_index[kv[0][1]]))
+             returned_sales, key[3]] for key, units, money, returned_sales in kept]
+    unalloc = [[month, channel_index[channel], to_cents(d), to_cents(f), grp]
+               for (month, channel, grp), (d, f) in sorted(
+                   unallocated.items(),
+                   key=lambda kv: (kv[0][0], channel_index[kv[0][1]], -1 if kv[0][2] is None else kv[0][2]))
                if to_cents(d) or to_cents(f)]
     return items, rows, unalloc
 
@@ -620,7 +642,8 @@ def item_days_month_totals(rows, unallocated, data_from):
         t["discounts"] += r[5]
         t["cost"] += r[7]
         t["fees"] += r[8]
-    for month, channel, discounts, fees in unallocated:
+    for u in unallocated:
+        month, channel, discounts, fees = u[:4]
         t = out[(month, channel)]
         t["sales"] += discounts
         t["discounts"] += discounts

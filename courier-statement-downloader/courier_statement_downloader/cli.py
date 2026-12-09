@@ -63,6 +63,8 @@ def main(argv: list[str] | None = None) -> int:
                         "operations": list(w.operations)} for w in config.writes],
             "quiet_writes": [{"method": w.method, "host": w.host, "path": w.path.text}
                              for w in config.quiet_writes],
+            "read_operations": [{"method": "GET", "host": r.host, "path": r.path.text,
+                                 "operations": list(r.operations)} for r in config.read_operations],
             "login_write": config.has_login_write,
             "login_operations": [o for w in config.writes if w.purpose == "login" for o in w.operations],
             "download_paths": [t.text for t in config.download_paths],

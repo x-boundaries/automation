@@ -108,6 +108,22 @@ class FakeSession:
                     r.pop(k, None)
         return rows
 
+    def read_check(self, key, params):
+        # Kept apart from calls, so "this month was not read again" stays checkable.
+        self.source.check_calls.append((key,) + tuple(params[:3]))
+        if key == "delivered_not_invoiced":
+            return [dict(r) for r in self.source.delivered]
+        start, end, since = params[:3]
+        self.source.test.assertEqual(tuple(params[3:]), (start, end, since))
+        out = []
+        for doc_type in ("IV", "CN"):
+            changed = {r["DocKey"]: r["LastModified"] for r in self.source.rows + self.source.cancelled
+                       if r["DocType"] == doc_type and start <= r["DocDate"] < end and r.get("LastModified")
+                       and r["LastModified"] > since}
+            out.append({"DocType": doc_type, "Documents": len(changed),
+                        "LastChange": max(changed.values()) if changed else None})
+        return out
+
 
 class FakeSource:
     def __init__(self, rows=None, now=datetime(2026, 12, 1, 2, 40, tzinfo=SGT), identity=IDENTITY):
@@ -116,6 +132,10 @@ class FakeSource:
         self.identity = identity
         self.other = {}
         self.calls = []
+        self.check_calls = []
+        self.cancelled = []  # cancelled documents: not sales, but a change to their month
+        self.delivered = []  # delivered_not_invoiced rows
+        self.test = unittest.TestCase()
         self.on_read = None
         self.opened = 0
 
@@ -394,6 +414,9 @@ class EndToEndTests(unittest.TestCase):
         # Drive folders: finance gets feed, workbooks and the manifest; sales gets no cost.
         finance, sales = tree(self.tmp / "finance"), tree(self.tmp / "sales")
         self.assertIn("sales_margin_feed.json", finance)
+        # The gzipped twin (#246 L8-B): finance folder only, the same bytes as the .json.
+        self.assertEqual(gzip.decompress(finance["sales_margin_feed.json.gz"]), finance["sales_margin_feed.json"])
+        self.assertNotIn("sales_margin_feed.json.gz", tree(self.tmp / "sales"))
         self.assertIn("2026-10/Mkp Margin Oct 26 - with totals.xlsx", finance)
         self.assertIn("latest_manifest.json", finance)
         self.assertIn("last_run_status.json", finance)
@@ -457,7 +480,7 @@ class EndToEndTests(unittest.TestCase):
         finance_after = tree(self.tmp / "finance")
         changed = {k for k in finance_after if finance_after[k] != finance_before.get(k)} - {"last_run_status.json"}
         self.assertIn("latest_manifest.json", changed)
-        self.assertLessEqual(changed, {"latest_manifest.json", "sales_margin_feed.json"})
+        self.assertLessEqual(changed, {"latest_manifest.json", "sales_margin_feed.json", "sales_margin_feed.json.gz"})
         self.assertEqual(second["files_written"]["finance"], len(changed))
 
     def test_final_month_is_kept_and_not_read_again(self):
@@ -670,6 +693,174 @@ class EndToEndTests(unittest.TestCase):
         payload = json.loads(texts[0])
         self.assertEqual(tuple(payload), ext.ALERT_PAYLOAD_KEYS)
         self.assertEqual(payload["failure_class"], ext.FAILURE_UNSUPPORTED_DOCUMENTS)
+
+
+class ChangedSinceFinalTests(unittest.TestCase):
+    """#246 L8-B: each night, count the documents of kept (Final) months that AutoCount changed
+    after the month was last read, and the DO units not yet invoiced. Never re-read a month."""
+
+    RUN1 = datetime(2027, 1, 10, 2, 40, tzinfo=SGT)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "finance").mkdir()
+        self.settings = settings_for(self.tmp, finance_delivery_root=str(self.tmp / "finance"))
+        self.archive = Path(self.settings["output"]["archive_root"])
+        first = run(self.settings, FakeSource(now=self.RUN1))
+        self.assertEqual(first["status"], "success", first)
+        self.assertIn("2026-10", ext.final_months(self.feed()))
+        self.oct_feed = next(m for m in self.feed()["months"] if m["month"] == "2026-10")
+        self.oct_file = (self.archive / "lines" / "ac2_sales_lines_2026-10.csv.gz").read_bytes()
+
+    def feed(self):
+        return json.loads((self.archive / "sales_margin_feed.json").read_text(encoding="utf-8"))
+
+    def manifest(self):
+        return json.loads((self.archive / "latest_manifest.json").read_text(encoding="utf-8"))
+
+    def edited_source(self, now):
+        """67 October invoices and one cancelled October credit note edited after the first run
+        read October (the shape the VM saw on 8 Dec 2026: 67 October invoices edited after 15 Nov)."""
+        source = FakeSource(now=now)
+        template = next(r for r in source.rows if r["DocType"] == "IV" and r["DocDate"].month == 10)
+        for n in range(67):
+            source.rows.append(dict(template, DocKey=900000 + n, DocNo="IV-2610-9%03d" % n,
+                                    LastModified=datetime(2027, 1, 10, 15, 0) + timedelta(minutes=n)))
+        source.cancelled.append(dict(template, DocType="CN", DocKey=990000, DocNo="CN-2610-9999",
+                                     LastModified=datetime(2027, 1, 10, 9, 30)))
+        source.delivered = [
+            {"DocYear": 2026, "DocMonth": 11, "Location": "FAKE-LOC-WH", "Documents": 2, "LineCount": 40,
+             "Units": Decimal("188.00000000")},
+            {"DocYear": 2026, "DocMonth": 8, "Location": "FAKE-LOC-WH", "Documents": 1, "LineCount": 54,
+             "Units": Decimal("226")},
+        ]
+        return source
+
+    def test_edited_final_month_is_counted_shown_and_never_read_again(self):
+        source = self.edited_source(datetime(2027, 1, 11, 2, 40, tzinfo=SGT))
+        result = run(self.settings, source)
+        self.assertEqual(result["status"], "success", result)
+        # Never re-read: October stays kept, its window is not read and its file is unchanged.
+        self.assertIn("2026-10", result["months_kept"])
+        self.assertNotIn(datetime(2026, 10, 1), {c[1] for c in source.calls})
+        self.assertEqual((self.archive / "lines" / "ac2_sales_lines_2026-10.csv.gz").read_bytes(), self.oct_file)
+        # Counted against the time the first run read October.
+        since = datetime(2027, 1, 10, 2, 40)
+        self.assertIn(("changed_since_read", datetime(2026, 10, 1), datetime(2026, 11, 1), since), source.check_calls)
+        self.assertEqual(result["changed_since_final"], {"2026-10": 68})
+        manifest = self.manifest()
+        entry = manifest["months"]["2026-10"]["changed_since_read"]
+        self.assertEqual(entry, {"checked": True, "since": "2027-01-10T02:40:00", "basis": ext.READ_AT_RECORDED,
+                                 "documents": 68, "by_doc_type": {"CN": 1, "IV": 67},
+                                 "last_change": "2027-01-10T16:06:00"})
+        self.assertEqual(manifest["changed_since_final"], {"2026-10": 68})
+        self.assertTrue(any(w.startswith("2026-10: 68 document(s) changed") for w in manifest["warnings"]))
+        # The feed marks the month and no figure moves.
+        oct_feed = next(m for m in self.feed()["months"] if m["month"] == "2026-10")
+        self.assertEqual(oct_feed["changed_since_final"], entry)
+        # (issues carry each order's age in days, which moves with the date by design.)
+        for key in ("status", "platforms", "whole", "items", "brands", "orders", "fee_items", "discount_items"):
+            self.assertEqual(oct_feed[key], self.oct_feed[key], key)
+        self.assertEqual(oct_feed["status"]["Shopee"]["state"], "final")
+        # DO units not yet invoiced, counts only, sorted.
+        self.assertEqual(manifest["data_checks"]["delivered_not_invoiced"], [
+            {"month": "2026-08", "location": "FAKE-LOC-WH", "documents": 1, "lines": 54, "units": "226"},
+            {"month": "2026-11", "location": "FAKE-LOC-WH", "documents": 2, "lines": 40, "units": "188.00"},
+        ])
+        self.assertEqual(manifest["data_checks"]["customer_group_unmatched"], 0)
+        # The next night: still kept, still counted from the same recorded read time.
+        third = run(self.settings, self.edited_source(datetime(2027, 1, 12, 2, 40, tzinfo=SGT)))
+        self.assertEqual(third["changed_since_final"], {"2026-10": 68})
+        later = self.manifest()["months"]["2026-10"]
+        self.assertEqual((later["source"], later["read_at_local"], later["changed_since_read"]["since"]),
+                         ("kept", "2027-01-10T02:40:00", "2027-01-10T02:40:00"))
+
+    def test_unchanged_final_month_counts_zero_and_raises_no_warning(self):
+        result = run(self.settings, FakeSource(now=datetime(2027, 1, 11, 2, 40, tzinfo=SGT)))
+        self.assertEqual((result["status"], result["changed_since_final"]), ("success", {}), result)
+        manifest = self.manifest()
+        self.assertEqual(manifest["months"]["2026-10"]["changed_since_read"]["documents"], 0)
+        self.assertFalse(any("changed in AutoCount" in w for w in manifest["warnings"]))
+        self.assertEqual(manifest["months"]["2026-12"]["read_at_local"], "2027-01-11T02:40:00")
+
+    def test_first_run_after_the_change_falls_back_to_the_files_newest_change(self):
+        # The manifest of a run before this change records no read time for a kept month.
+        manifest = self.manifest()
+        manifest["months"]["2026-10"] = {"source": "kept", "sha256": manifest["months"]["2026-10"]["sha256"]}
+        (self.archive / "latest_manifest.json").write_bytes(stock.json_bytes(manifest))
+        with FIXTURE.open(encoding="utf-8", newline="") as fh:
+            newest = max(datetime.fromisoformat(r["last_modified"]) for r in csv.DictReader(fh)
+                         if r["doc_date"].startswith("2026-10") and r["doc_type"] in ("IV", "CN") and r["last_modified"])
+        result = run(self.settings, self.edited_source(datetime(2027, 1, 11, 2, 40, tzinfo=SGT)))
+        self.assertEqual(result["status"], "success", result)
+        entry = self.manifest()["months"]["2026-10"]
+        self.assertEqual((entry["changed_since_read"]["basis"], entry["changed_since_read"]["since"]),
+                         (ext.READ_AT_FROM_FILE, (newest + timedelta(seconds=1)).isoformat()))
+        self.assertIsNone(entry["read_at_local"], "a fallback time is never recorded as a read time")
+        self.assertEqual(result["changed_since_final"], {"2026-10": 68})
+
+    def test_fallback_time_is_rounded_up_so_sub_second_saves_are_not_counted(self):
+        # G2 M1: AutoCount keeps milliseconds (22:43:01.160) but the archived file keeps whole
+        # seconds, so an unchanged month must not be counted against its own truncated time.
+        root = self.tmp / "sub_second"
+        (root / "finance").mkdir(parents=True)
+        settings = settings_for(root, finance_delivery_root=str(root / "finance"))
+        archive = Path(settings["output"]["archive_root"])
+
+        def source(now):
+            fake = FakeSource(now=now)
+            for row in fake.rows:
+                if row["LastModified"] is not None:
+                    row["LastModified"] = row["LastModified"].replace(microsecond=160000)
+            return fake
+
+        self.assertEqual(run(settings, source(self.RUN1))["status"], "success")
+        manifest = json.loads((archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        manifest["months"]["2026-10"] = {"source": "kept", "sha256": manifest["months"]["2026-10"]["sha256"]}
+        (archive / "latest_manifest.json").write_bytes(stock.json_bytes(manifest))
+        for day in (11, 12):
+            result = run(settings, source(datetime(2027, 1, day, 2, 40, tzinfo=SGT)))
+            self.assertEqual((result["status"], result["changed_since_final"]), ("success", {}), (day, result))
+            entry = json.loads((archive / "latest_manifest.json").read_text(encoding="utf-8"))["months"]["2026-10"]
+            self.assertEqual((entry["changed_since_read"]["basis"], entry["changed_since_read"]["documents"]),
+                             (ext.READ_AT_FROM_FILE, 0), day)
+
+    def test_month_read_at_rules(self):
+        body = ext.render_lines(ext.to_line_rows("2026-10", fixture_rows()[:1], []))
+        recorded = {"as_of_local": "2027-01-10T02:40:00", "months": {"2026-10": {"source": "kept",
+                                                                             "read_at_local": "2026-12-01T02:40:00"}}}
+        self.assertEqual(ext.month_read_at("2026-10", recorded, body),
+                         (datetime(2026, 12, 1, 2, 40), ext.READ_AT_RECORDED))
+        read_then = {"as_of_local": "2026-11-05T02:40:00", "months": {"2026-10": {"source": "read"}}}
+        self.assertEqual(ext.month_read_at("2026-10", read_then, body),
+                         (datetime(2026, 11, 5, 2, 40), ext.READ_AT_RECORDED))
+        newest = fixture_rows()[0]["LastModified"]
+        for manifest in (None, {"months": {"2026-10": {"source": "kept"}}}, {"months": {"2026-10": {"read_at_local": "x"}}},
+                         {"months": "bad"}):
+            self.assertEqual(ext.month_read_at("2026-10", manifest, body),
+                             (newest + timedelta(seconds=1), ext.READ_AT_FROM_FILE), manifest)
+        empty = ext.render_lines([])
+        self.assertEqual(ext.month_read_at("2026-10", None, empty), (None, ext.READ_AT_UNKNOWN))
+        self.assertEqual(ext.changed_summary(None, None, ext.READ_AT_UNKNOWN)["checked"], False)
+
+    def test_check_queries_are_read_only_and_bind_their_markers(self):
+        changed = ext.CHANGED_SINCE_READ_QUERY
+        self.assertEqual(re.findall(r"(>=|<|>) \?", changed), [">=", "<", ">"] * 2)
+        self.assertEqual(changed.count("?"), ext.CHECK_QUERIES["changed_since_read"][1])
+        self.assertNotIn("Cancelled", changed, "a cancellation is a change too")
+        self.assertIn("x.LastModified > ?", changed)
+        delivered = ext.DELIVERED_NOT_INVOICED_QUERY
+        self.assertEqual(delivered.count("?"), 0)
+        self.assertIn("h.Cancelled = N'F'", delivered)
+        self.assertIn("l.Qty - ISNULL(l.TransferedQty, 0) > 0", delivered)
+        for text in (changed, delivered):
+            ext.assert_read_only(text)
+            self.assertIn(text, ext.all_query_texts().values())
+        self.assertIn("changed_since_read", ext.queries_sha256())
+        session = ext.SqlServerSession.__new__(ext.SqlServerSession)
+        with self.assertRaises(ext.SourceReadError):
+            session.read_check("changed_since_read", (1, 2, 3))
 
 
 class AlertTests(unittest.TestCase):

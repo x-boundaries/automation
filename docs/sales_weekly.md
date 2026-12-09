@@ -10,7 +10,7 @@ Status: slice SW1 (this page's script, installer and reconciliation) is merged a
 |---|---|
 | Runs | Server PC, task `\XB\XB-SalesWeekly`: Mondays 09:00, again at 10:00, 11:00 and 12:00 (a missed Monday runs at the next logon) |
 | Script | `scripts/sales_weekly.py run --config <settings file outside the clone>` (standard library only) |
-| Reads | The Drive for desktop copies of the S2 delivery folders. Finance folder: `last_run_status.json`, `latest_manifest.json`, `sales_margin_feed.json` (only `as_of_local`, `data_from`, `stores` and each month's platform `status`). Sales folder: every `sales_lines_<YYYY-MM>.csv` the manifest lists |
+| Reads | The Drive for desktop copies of the S2 delivery folders. Finance folder: `last_run_status.json`, `latest_manifest.json`, `sales_margin_feed.json.gz` when the manifest lists it, else `sales_margin_feed.json` (the same feed; only `as_of_local`, `data_from`, `stores` and each month's platform `status`). Sales folder: every `sales_lines_<YYYY-MM>.csv` the manifest lists |
 | Writes | Only its own record folder: `sales_weekly_state.json` (what was sent or alerted per week) and `sales_weekly_<week end>.json` (the last run's outcome and the built reports). Nothing in Drive, AutoCount or the repository |
 | Sends | One POST per report to the n8n webhook on `127.0.0.1` (Header Auth, secret from Windows Credential Manager). **Sales Weekly - Send Report** hands each report to the accounts notice sender. Python never sends email |
 | Week | The last complete Monday-Sunday week before the run day (a Tuesday run by hand still reports the week to the last Sunday) |

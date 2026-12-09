@@ -387,8 +387,10 @@ class HardErrorTest(TempDirCase):
         self.assert_fails(self.build(lines=[self.write_lines("dup.csv", header, rows)]), "double_count")
 
     def test_line_without_a_channel_stops_when_there_is_no_rest_view(self):
-        path = self.settings_with(lambda raw: raw.update(views=[v for v in raw["views"] if v.get("match") != "rest"]))
-        self.assert_fails(self.build(settings=path), "view_unmatched")
+        def no_rest(raw):
+            raw.update(views=[v for v in raw["views"] if v.get("match") != "rest"])
+            raw.pop("customer_groups")  # it splits the rest view, which is gone here
+        self.assert_fails(self.build(settings=self.settings_with(no_rest)), "view_unmatched")
 
     def test_view_with_no_source_cannot_carry_a_filter(self):
         def bad(raw):
