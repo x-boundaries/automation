@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -48,11 +49,11 @@ class FakeBook:
         self.creditors = {CREDITOR: True}
         self.admins = {"ADMIN-USER"}
         self.pc = [
-            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 11, "item_code": "ITEMA01", "qty": Decimal("5"), "unit_price": Decimal("10.00"),
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 11, "item_code": "ITEMA01", "uom": "UNIT", "qty": Decimal("5"), "unit_price": Decimal("10.00"),
              "tax_code": "NR", "transfered_qty": Decimal("0")},
-            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 12, "item_code": "ITEMB02", "qty": Decimal("5"), "unit_price": Decimal("4.50"),
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 12, "item_code": "ITEMB02", "uom": "UNIT", "qty": Decimal("5"), "unit_price": Decimal("4.50"),
              "tax_code": "NR", "transfered_qty": Decimal("0")},
-            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 13, "item_code": "ITEMC03", "qty": Decimal("5"), "unit_price": Decimal("7.25"),
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 13, "item_code": "ITEMC03", "uom": "UNIT", "qty": Decimal("5"), "unit_price": Decimal("7.25"),
              "tax_code": "NR", "transfered_qty": Decimal("0")},
         ]
         self.pis: dict[int, dict] = {}
@@ -290,8 +291,11 @@ class GuardTests(PosterCase):
         def tax():
             self.book.pc[0]["tax_code"] = "TX"
 
+        def no_uom():
+            self.book.pc[0]["uom"] = "  "
+
         for reason, mutate in (("creditor_not_found", missing), ("creditor_inactive", inactive), ("supplier_invoice_no_used", duplicate),
-                               ("marker_already_used", marker), ("pc_tax_code_mismatch", tax)):
+                               ("marker_already_used", marker), ("pc_tax_code_mismatch", tax), ("pc_uom_missing", no_uom)):
             with self.subTest(reason=reason):
                 self.setUp()
                 mutate()
@@ -332,7 +336,9 @@ class PostTests(PosterCase):
         sent = self.bridge.posts[0]
         self.assertEqual((sent["book"], sent["creditor_code"], sent["from_doc_type"], sent["ref_no2"]),
                          ("AED_TESTINGAPI", CREDITOR, "PG", ap.marker_for("consign-ex000001")))
-        self.assertEqual([(l["pc_dtl_key"], l["qty"]) for l in sent["lines"]], [(11, "2"), (12, "5")])
+        # The real PartialTransfer takes the PC document number, item code, UOM, quantity and PC line key.
+        self.assertEqual([(l["pc_doc_no"], l["pc_dtl_key"], l["item_code"], l["uom"], l["qty"]) for l in sent["lines"]],
+                         [("PC-EX01", 11, "ITEMA01", "UNIT", "2"), ("PC-EX01", 12, "ITEMB02", "UNIT", "5")])
         result = self.result()
         self.assertEqual((result["status"], result["ac2_doc_no"], result["reason"], result["dry_run"]), ("POSTED", "PI-EX101", None, False))
         # second run: nothing new is posted
@@ -340,7 +346,7 @@ class PostTests(PosterCase):
         self.assertEqual(len(self.bridge.posts), 1)
 
     def test_one_line_split_across_two_pc_lines(self):
-        self.book.pc.append({"pc_doc_key": 2, "pc_doc_no": "PC-EX02", "pc_dtl_key": 21, "item_code": "itema01", "qty": Decimal("3"),
+        self.book.pc.append({"pc_doc_key": 2, "pc_doc_no": "PC-EX02", "pc_dtl_key": 21, "item_code": "itema01", "uom": "UNIT", "qty": Decimal("3"),
                              "unit_price": Decimal("10.00"), "tax_code": "NR", "transfered_qty": Decimal("0")})
         self.put(approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "7", "unit_cost": "10.00"}], subtotal="70.00", total="70.00")))
         self.run_poster(self.posting())
@@ -657,9 +663,11 @@ class ContractTests(unittest.TestCase):
         poster.settings = ap.parse_settings(base_settings(Path(tempfile.gettempdir())))
         body = payload()
         approval = ap.parse_approved(approved(body=body), "consign-ex000001")
-        keys = sorted(poster.post_payload(approval, poster.settings.suppliers["brimag"], [ap.Allocation(1, "PC", 11, "ITEMA01", Decimal(1), Decimal(1))]))
-        for key in keys:
-            self.assertIn(f'"{key}"', source.split("$script:XbApPostKeys", 1)[1].split("\n", 1)[0])
+        sent = poster.post_payload(approval, poster.settings.suppliers["brimag"], [ap.Allocation(1, "PC", 11, "ITEMA01", "UNIT", Decimal(1), Decimal(1))])
+        post_line = source.split("$script:XbApPostKeys", 1)[1].split("\n", 1)[0]
+        line_line = source.split("$script:XbApLineKeys", 1)[1].split("\n", 1)[0]
+        self.assertEqual(sorted(sent), sorted(re.findall(r'"([a-z0-9_]+)"', post_line)))
+        self.assertEqual(sorted(sent["lines"][0]), sorted(re.findall(r'"([a-z0-9_]+)"', line_line)))
 
 
 class CliTests(unittest.TestCase):

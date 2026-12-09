@@ -50,6 +50,7 @@ Expense bills (utilities, telco, Town Council, courier) are **out of scope**: Au
 | `line_item_not_on_pc` | every line's item code is on an open PC of the creditor |
 | `line_unit_cost_not_pc_price` | the PC unit price equals the invoice unit cost, within S$0.01 |
 | `pc_tax_code_mismatch` | the PC line's tax code equals the supplier's `tax_code` (when set) |
+| `pc_uom_missing` | the PC line has a unit of measure (AutoCount's transfer call needs it) |
 | `pc_qty_not_enough` | enough quantity remains on the PC lines (oldest PC first; remaining = PC qty minus the larger of AutoCount's own counter and the live PI transfers) |
 
 No amount cap: a person approves each invoice, and the PC caps both quantity and price.
@@ -174,7 +175,11 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 
 ## Bridge
 
-[ac2_ap_poster_bridge.ps1](ac2_ap_poster_bridge.ps1) is the only code that calls the AutoCount SDK, one operation per process (`probe`, `post`, `cancel`). It logs in through the reviewed member-gateway adapter (`scripts/ac2_member_gateway_autocount_adapter.ps1`, unchanged). Calls into the SDK are matched by parameter name (`PartialTransfer` with the PC document key, detail key, quantity and a zero FOC quantity; `CancelDocument` with the document key or number and the user); an overload with any unknown parameter is never called. Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes and the .NET exception type name.
+[ac2_ap_poster_bridge.ps1](ac2_ap_poster_bridge.ps1) is the only code that calls the AutoCount SDK, one operation per process (`probe`, `post`, `cancel`). It logs in through the reviewed member-gateway adapter (`scripts/ac2_member_gateway_autocount_adapter.ps1`, unchanged). Calls into the SDK are matched by parameter name, and an overload is called only when its parameters take exactly the values the bridge supplies (an unknown or missing parameter, or a supplied value left unused, rules it out). On AutoCount 2.2.29.41 this picks:
+- `PartialTransfer(TransferFrom.PurchaseConsignment, PC document number, item code, PC line UOM, quantity, FOC 0, PC line key)`;
+- `CancelDocument(document key, user)`, or else `Edit(document key)` then the document's own `CancelDocument(user)` and `Save()`.
+
+`probe` reports the exact overload each call resolved to (`resolved`). The PI has no public `RefNo2` property, so the marker is written to and read from the `RefNo2` column of the PI's master row (`DataTableMaster`). Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes and the .NET exception type name.
 
 AutoCount's own SDK connects to SQL Server with its built-in admin login whichever AutoCount user logs in (as for the member tools). The poster never uses or changes that login; its own reads use the read-only Windows login.
 

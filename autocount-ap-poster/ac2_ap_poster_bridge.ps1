@@ -46,11 +46,14 @@ $script:XbApPiType = "AutoCount.Invoicing.Purchase.PurchaseInvoice.PurchaseInvoi
 # Must equal Poster.post_payload / _handle_undo in xb_ap_poster.py.
 $script:XbApRequestKeys = @("fence_id", "payload_canonical", "payload_digest", "digest_salt", "assembly_pins")
 $script:XbApPostKeys = @("book", "creditor_code", "doc_date", "supplier_invoice_no", "ref_no2", "description", "from_doc_type", "lines")
-$script:XbApLineKeys = @("pc_doc_key", "pc_doc_no", "pc_dtl_key", "item_code", "qty", "unit_price")
+$script:XbApLineKeys = @("pc_doc_key", "pc_doc_no", "pc_dtl_key", "item_code", "uom", "qty", "unit_price")
 $script:XbApCancelKeys = @("book", "doc_key", "doc_no", "ref_no2")
-$script:XbApFromDocTypeNames = @("PG", "PurchaseConsignment")
+# AutoCount 2.2's TransferFrom enum names the Purchase Consignment "PurchaseConsignment".
+$script:XbApFromDocTypeNames = @("PurchaseConsignment")
 $script:XbApProbeMethods = @("Create", "AddNew", "Edit", "View", "CancelDocument", "Save", "PartialTransfer", "FullTransfer", "AddPartialTransferRow", "SetPartialTransfer")
-$script:XbApProbeProperties = @("DataTableDetail", "DocNo", "DocKey", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Description")
+$script:XbApProbeProperties = @("DataTableMaster", "DataTableDetail", "DocNo", "DocKey", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Description")
+# The PI has no public RefNo2 property in 2.2.29.41: the marker lives in this column of the master row.
+$script:XbApMarkerColumn = "RefNo2"
 
 function Write-XbApResult {
     param([Parameter(Mandatory)]$Value)
@@ -123,11 +126,13 @@ function Get-XbApParamRole {
     # positions: an overload with any unknown parameter is never called.
     param([Parameter(Mandatory)][string]$Name)
     $n = $Name.ToLowerInvariant()
-    if ($n -match 'foc') { return "foc_qty" }
-    if ($n -match '^(from|source)?doc(ument)?type$') { return "from_doc_type" }
+    if ($n -match '^foc(qty)?$') { return "foc_qty" }
+    if ($n -match '^transferfrom$|^(from|source)?doc(ument)?type$') { return "from_doc_type" }
     if ($n -match '^(from|source)?(doc)?(dtl|detail)key$') { return "dtl_key" }
     if ($n -match '^(from|source)?dockey$') { return "doc_key" }
-    if ($n -match '^(from|source)?docno$') { return "doc_no" }
+    if ($n -match '^(transferfrom|from|source)?docno$') { return "doc_no" }
+    if ($n -match '^itemcode$') { return "item_code" }
+    if ($n -match '^uom$') { return "uom" }
     if ($n -match '^(transfer(ed)?)?qty$|^quantity$') { return "qty" }
     if ($n -match '^(login)?user(id|name)?$') { return "user_id" }
     return $null
@@ -156,26 +161,76 @@ function ConvertTo-XbApArgument {
 }
 
 function Resolve-XbApCall {
-    # The single public overload named $Name whose every parameter maps to a
-    # supplied role and converts; none or several -> $null.
+    # The single public overload named $Name whose parameters map one to one
+    # onto EXACTLY the supplied roles (each converts; none missing, none
+    # left over). An overload with an unknown parameter, or one that would
+    # leave a supplied value unused (for example PartialTransfer without the
+    # PC line key, or CancelDocument by number when the key is given), is
+    # never called. None or several -> $null.
     param([Parameter(Mandatory)][Type]$Type, [Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][hashtable]$Values, [switch]$Static)
     $flags = [System.Reflection.BindingFlags]::Public -bor ($(if ($Static) { [System.Reflection.BindingFlags]::Static } else { [System.Reflection.BindingFlags]::Instance }))
     $found = @()
     foreach ($method in $Type.GetMethods($flags)) {
         if ($method.Name -cne $Name) { continue }
+        $parameters = $method.GetParameters()
+        if ($parameters.Count -ne $Values.Count) { continue }
         $callArgs = @()
+        $used = @{}
         $ok = $true
-        foreach ($parameter in $method.GetParameters()) {
+        foreach ($parameter in $parameters) {
             $role = Get-XbApParamRole -Name $parameter.Name
-            if ($null -eq $role -or -not $Values.ContainsKey($role)) { $ok = $false; break }
+            if ($null -eq $role -or -not $Values.ContainsKey($role) -or $used.ContainsKey($role)) { $ok = $false; break }
             $converted = ConvertTo-XbApArgument -Type $parameter.ParameterType -Value $Values[$role]
             if (-not $converted[0]) { $ok = $false; break }
+            $used[$role] = $true
             $callArgs += , $converted[1]
         }
         if ($ok) { $found += , @{ Method = $method; Arguments = $callArgs } }
     }
     if ($found.Count -ne 1) { return $null }
     return $found[0]
+}
+
+# The values each SDK call is given. Shared by the real calls and the probe,
+# so the probe proves the very overloads a post or cancel will use.
+function Get-XbApTransferValues {
+    param([Parameter(Mandatory)]$Line)
+    return @{ from_doc_type = $script:XbApFromDocTypeNames; doc_no = [string]$Line.pc_doc_no; item_code = [string]$Line.item_code
+        uom = [string]$Line.uom; qty = [decimal]$Line.qty; foc_qty = [decimal]0; dtl_key = [long]$Line.pc_dtl_key }
+}
+
+function Get-XbApCommandCancelValues {
+    param([Parameter(Mandatory)][long]$DocKey, [Parameter(Mandatory)][string]$UserId)
+    return @{ doc_key = $DocKey; user_id = $UserId }
+}
+
+function Get-XbApEditValues {
+    param([Parameter(Mandatory)][long]$DocKey)
+    return @{ doc_key = $DocKey }
+}
+
+function Get-XbApDocumentCancelValues {
+    param([Parameter(Mandatory)][string]$UserId)
+    return @{ user_id = $UserId }
+}
+
+function Get-XbApMasterRow {
+    # The PI's master row (DataTableMaster, one live row) holding the marker column.
+    param([Parameter(Mandatory)]$Doc)
+    $property = $Doc.GetType().GetProperty("DataTableMaster")
+    if ($null -eq $property) { throw "sdk_surface_master_unknown" }
+    $table = $property.GetValue($Doc, $null)
+    if ($table -isnot [System.Data.DataTable] -or -not $table.Columns.Contains($script:XbApMarkerColumn)) { throw "sdk_surface_master_unknown" }
+    $rows = @($table.Rows | Where-Object { $_.RowState -ne [System.Data.DataRowState]::Deleted })
+    if ($rows.Count -ne 1) { throw "sdk_surface_master_unknown" }
+    return $rows[0]
+}
+
+function Get-XbApMarker {
+    param([Parameter(Mandatory)]$Doc)
+    $value = (Get-XbApMasterRow -Doc $Doc)[$script:XbApMarkerColumn]
+    if ($value -is [System.DBNull]) { return "" }
+    return [string]$value
 }
 
 function Get-XbApInnerException {
@@ -241,9 +296,11 @@ function Set-XbApHeader {
         $Doc.CreditorCode = [string]$Request.creditor_code
         $Doc.DocDate = [datetime]::ParseExact([string]$Request.doc_date, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture)
         $Doc.SupplierInvoiceNo = [string]$Request.supplier_invoice_no
-        $Doc.RefNo2 = [string]$Request.ref_no2
         $Doc.Description = [string]$Request.description
     }
+    catch { throw (New-XbApVendorError -Exception $_.Exception -Stage "before_save") }
+    $master = Get-XbApMasterRow -Doc $Doc
+    try { $master[$script:XbApMarkerColumn] = [string]$Request.ref_no2 }
     catch { throw (New-XbApVendorError -Exception $_.Exception -Stage "before_save") }
 }
 
@@ -251,7 +308,7 @@ function Assert-XbApHeader {
     param([Parameter(Mandatory)]$Doc, [Parameter(Mandatory)]$Request)
     if (-not (Test-XbApOrdinal ([string]$Doc.CreditorCode) ([string]$Request.creditor_code)) -or
         -not (Test-XbApOrdinal ([string]$Doc.SupplierInvoiceNo) ([string]$Request.supplier_invoice_no)) -or
-        -not (Test-XbApOrdinal ([string]$Doc.RefNo2) ([string]$Request.ref_no2))) {
+        -not (Test-XbApOrdinal (Get-XbApMarker -Doc $Doc) ([string]$Request.ref_no2))) {
         throw "transfer_changed_header"
     }
 }
@@ -269,6 +326,8 @@ function Assert-XbApPostRequest {
         [void](ConvertTo-XbApRecord -Raw $line -Names $script:XbApLineKeys -Code "post_request_invalid")
         if ([string]$line.qty -cnotmatch '^[0-9]{1,9}(\.[0-9]{1,4})?$' -or [decimal]$line.qty -le 0) { throw "post_request_invalid" }
         if ([string]$line.unit_price -cnotmatch '^[0-9]{1,9}(\.[0-9]{1,6})?$') { throw "post_request_invalid" }
+        if ($line.uom -isnot [string] -or $line.uom -cnotmatch '^\S(.{0,28}\S)?$') { throw "post_request_invalid" }
+        if ($line.pc_doc_no -isnot [string] -or [string]::IsNullOrWhiteSpace($line.pc_doc_no)) { throw "post_request_invalid" }
     }
 }
 
@@ -279,8 +338,7 @@ function Invoke-XbApPost {
     Set-XbApHeader -Doc $doc -Request $Request
     $docType = $doc.GetType()
     foreach ($line in @($Request.lines)) {
-        $values = @{ from_doc_type = $script:XbApFromDocTypeNames; doc_key = [long]$line.pc_doc_key; dtl_key = [long]$line.pc_dtl_key; qty = [decimal]$line.qty; foc_qty = [decimal]0 }
-        $call = Resolve-XbApCall -Type $docType -Name "PartialTransfer" -Values $values
+        $call = Resolve-XbApCall -Type $docType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $line)
         if ($null -eq $call) { throw "sdk_surface_transfer_unknown" }
         [void](Invoke-XbApVendor -Stage "before_save" -VendorBlock { $call.Method.Invoke($doc, [object[]]$call.Arguments) })
     }
@@ -307,19 +365,18 @@ function Invoke-XbApPost {
 function Invoke-XbApCancel {
     param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)][string]$ClaimPath)
     $command = $Session.Command
-    $values = @{ doc_key = [long]$Request.doc_key; doc_no = [string]$Request.doc_no; user_id = [string]$Session.UserId }
-    $call = Resolve-XbApCall -Type $command.GetType() -Name "CancelDocument" -Values $values
+    $call = Resolve-XbApCall -Type $command.GetType() -Name "CancelDocument" -Values (Get-XbApCommandCancelValues -DocKey ([long]$Request.doc_key) -UserId ([string]$Session.UserId))
     if ($null -ne $call) {
         New-XbApClaim -ClaimPath $ClaimPath
         [void](Invoke-XbApVendor -Stage "save" -VendorBlock { $call.Method.Invoke($command, [object[]]$call.Arguments) })
         return [ordered]@{ ok = $true; route = "command" }
     }
-    $edit = Resolve-XbApCall -Type $command.GetType() -Name "Edit" -Values @{ doc_key = [long]$Request.doc_key; doc_no = [string]$Request.doc_no }
+    $edit = Resolve-XbApCall -Type $command.GetType() -Name "Edit" -Values (Get-XbApEditValues -DocKey ([long]$Request.doc_key))
     if ($null -eq $edit) { throw "sdk_surface_cancel_unknown" }
     $doc = Invoke-XbApVendor -Stage "before_save" -VendorBlock { $edit.Method.Invoke($command, [object[]]$edit.Arguments) }
     if ($null -eq $doc) { throw "cancel_pi_not_found" }
-    if (-not (Test-XbApOrdinal ([string]$doc.RefNo2) ([string]$Request.ref_no2)) -or -not (Test-XbApOrdinal ([string]$doc.DocNo) ([string]$Request.doc_no))) { throw "cancel_not_our_pi" }
-    $docCancel = Resolve-XbApCall -Type $doc.GetType() -Name "CancelDocument" -Values @{ user_id = [string]$Session.UserId }
+    if (-not (Test-XbApOrdinal (Get-XbApMarker -Doc $doc) ([string]$Request.ref_no2)) -or -not (Test-XbApOrdinal ([string]$doc.DocNo) ([string]$Request.doc_no))) { throw "cancel_not_our_pi" }
+    $docCancel = Resolve-XbApCall -Type $doc.GetType() -Name "CancelDocument" -Values (Get-XbApDocumentCancelValues -UserId ([string]$Session.UserId))
     $save = $doc.GetType().GetMethod("Save", [Type[]]@())
     if ($null -eq $docCancel -or $null -eq $save) { throw "sdk_surface_cancel_unknown" }
     New-XbApClaim -ClaimPath $ClaimPath
@@ -401,6 +458,14 @@ function Invoke-XbApProbe {
     }
     $report = [ordered]@{ ok = $true; assembly_sha256 = $hashes; types = [ordered]@{} }
     $shapes = [ordered]@{}
+    # The exact overload or property each shape resolved to (null = none, or ambiguous).
+    $resolved = [ordered]@{}
+    $sampleLine = [pscustomobject]@{ pc_doc_no = "PC-PROBE"; item_code = "ITEM"; uom = "UNIT"; qty = "1"; pc_dtl_key = 1 }
+    $note = {
+        param([string]$Shape, $Call)
+        $shapes[$Shape] = ($null -ne $Call)
+        $resolved[$Shape] = $(if ($null -eq $Call) { $null } elseif ($Call -is [System.Reflection.MethodInfo]) { Get-XbApMethodText -Method $Call } else { Get-XbApMethodText -Method $Call.Method })
+    }
     foreach ($typeName in @($script:XbApPiCommandType, $script:XbApPiType)) {
         $type = $null
         foreach ($assembly in [System.AppDomain]::CurrentDomain.GetAssemblies()) {
@@ -419,20 +484,32 @@ function Invoke-XbApProbe {
         $props = @($script:XbApProbeProperties | Where-Object { $null -ne $type.GetProperty($_) })
         $report.types[$typeName] = [ordered]@{ base_chain = $chain; methods = @($methods | Sort-Object); properties = $props }
         if ($typeName -ceq $script:XbApPiType) {
-            $shapes["transfer"] = ($null -ne (Resolve-XbApCall -Type $type -Name "PartialTransfer" -Values @{ from_doc_type = $script:XbApFromDocTypeNames; doc_key = [long]1; dtl_key = [long]1; qty = [decimal]1; foc_qty = [decimal]0 }))
-            $shapes["save"] = ($null -ne $type.GetMethod("Save", [Type[]]@()))
-            $shapes["details"] = ($props -ccontains "DataTableDetail")
-            $shapes["document_cancel"] = ($null -ne (Resolve-XbApCall -Type $type -Name "CancelDocument" -Values @{ user_id = "x" }))
+            $transfer = Resolve-XbApCall -Type $type -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $sampleLine)
+            & $note "transfer" $transfer
+            # The enum value the transfer passes as its first argument.
+            $resolved["transfer_from"] = $(if ($null -eq $transfer) { $null } else { [string]$transfer.Arguments[0] })
+            & $note "save" $type.GetMethod("Save", [Type[]]@())
+            foreach ($tableName in @("DataTableDetail", "DataTableMaster")) {
+                $property = $type.GetProperty($tableName)
+                $shape = $(if ($tableName -ceq "DataTableDetail") { "details" } else { "master" })
+                $ok = ($null -ne $property -and $property.PropertyType -eq [System.Data.DataTable])
+                $shapes[$shape] = $ok
+                $resolved[$shape] = $(if ($ok) { "{0}.{1} : System.Data.DataTable" -f $property.DeclaringType.Name, $property.Name } else { $null })
+            }
+            # Present only when a public RefNo2 property exists; the bridge uses the master row column either way.
+            $resolved["refno2_property"] = $(if ($null -ne $type.GetProperty("RefNo2")) { "RefNo2" } else { $null })
+            & $note "document_cancel" (Resolve-XbApCall -Type $type -Name "CancelDocument" -Values (Get-XbApDocumentCancelValues -UserId "x"))
         }
         else {
-            $shapes["create"] = ($null -ne (Find-XbAutoCountPublicStaticMethodByTypes -Type $type -Name "Create" -ParameterTypeNames @("AutoCount.Authentication.UserSession", "AutoCount.Data.DBSetting")))
-            $shapes["command_cancel"] = ($null -ne (Resolve-XbApCall -Type $type -Name "CancelDocument" -Values @{ doc_key = [long]1; doc_no = "x"; user_id = "x" }))
-            $shapes["edit"] = ($null -ne (Resolve-XbApCall -Type $type -Name "Edit" -Values @{ doc_key = [long]1; doc_no = "x" }))
+            & $note "create" (Find-XbAutoCountPublicStaticMethodByTypes -Type $type -Name "Create" -ParameterTypeNames @("AutoCount.Authentication.UserSession", "AutoCount.Data.DBSetting"))
+            & $note "command_cancel" (Resolve-XbApCall -Type $type -Name "CancelDocument" -Values (Get-XbApCommandCancelValues -DocKey 1 -UserId "x"))
+            & $note "edit" (Resolve-XbApCall -Type $type -Name "Edit" -Values (Get-XbApEditValues -DocKey 1))
         }
     }
     $report["shapes"] = $shapes
-    $report["supported"] = [bool]($shapes.Contains("transfer") -and $shapes["transfer"] -and $shapes["save"] -and $shapes["details"] -and $shapes["create"] -and
-        ($shapes["command_cancel"] -or ($shapes["edit"] -and $shapes["document_cancel"])))
+    $report["resolved"] = $resolved
+    $report["supported"] = [bool]($shapes.Contains("transfer") -and $shapes["transfer"] -and $shapes["save"] -and $shapes["details"] -and $shapes["master"] -and
+        $shapes["create"] -and ($shapes["command_cancel"] -or ($shapes["edit"] -and $shapes["document_cancel"])))
     return $report
 }
 

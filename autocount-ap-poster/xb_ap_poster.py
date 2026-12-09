@@ -586,7 +586,7 @@ SQL = {
                 "WHERE TABLE_NAME IN ('PI', 'PIDTL', 'PurchaseConsignment', 'PurchaseConsignmentDTL', 'APInvoice', 'Creditor', 'UsersGroup')"),
     "creditor": "SELECT AccNo, IsActive FROM Creditor WHERE AccNo = ?",
     "user_admin": "SELECT COUNT(*) AS n FROM UsersGroup WHERE UPPER(UserID) = UPPER(?) AND UPPER(GroupID) = 'ADMINS'",
-    "pc_lines": ("SELECT h.DocKey AS pc_doc_key, h.DocNo AS pc_doc_no, d.DtlKey AS pc_dtl_key, d.ItemCode AS item_code, d.Qty AS qty, "
+    "pc_lines": ("SELECT h.DocKey AS pc_doc_key, h.DocNo AS pc_doc_no, d.DtlKey AS pc_dtl_key, d.ItemCode AS item_code, d.UOM AS uom, d.Qty AS qty, "
                  "d.UnitPrice AS unit_price, d.TaxCode AS tax_code, ISNULL(d.TransferedQty, 0) AS transfered_qty, "
                  "(SELECT ISNULL(SUM(p.Qty), 0) FROM PIDTL p JOIN PI x ON x.DocKey = p.DocKey "
                  "WHERE x.Cancelled = 'F' AND p.FromDocType = 'PG' AND p.FromDocDtlKey = d.DtlKey) AS pi_qty "
@@ -607,7 +607,7 @@ REQUIRED_COLUMNS = {
     "PI": ("DocKey", "DocNo", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Cancelled"),
     "PIDTL": ("DocKey", "DtlKey", "ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey"),
     "PurchaseConsignment": ("DocKey", "DocNo", "DocDate", "CreditorCode", "Cancelled"),
-    "PurchaseConsignmentDTL": ("DocKey", "DtlKey", "ItemCode", "Qty", "UnitPrice", "TaxCode", "TransferedQty"),
+    "PurchaseConsignmentDTL": ("DocKey", "DtlKey", "ItemCode", "UOM", "Qty", "UnitPrice", "TaxCode", "TransferedQty"),
     "APInvoice": ("CreditorCode", "SupplierInvoiceNo", "Cancelled"),
     "Creditor": ("AccNo", "IsActive"),
     "UsersGroup": ("UserID", "GroupID"),
@@ -873,6 +873,7 @@ class Allocation:
     pc_doc_no: str
     pc_dtl_key: int
     item_code: str
+    uom: str
     qty: Decimal
     unit_price: Decimal
 
@@ -900,13 +901,17 @@ def allocate(approval: Approval, pc_rows: list[dict[str, Any]], tax_code: str | 
         if tax_code is not None and any(_norm(r["tax_code"]) != _norm(tax_code) for r in priced):
             reasons.append("pc_tax_code_mismatch")
             continue
+        if any(not str(r["uom"] or "").strip() for r in priced):
+            # AutoCount's transfer call needs the PC line's unit of measure.
+            reasons.append("pc_uom_missing")
+            continue
         need = line.qty
         for r in priced:
             key = int(r["pc_dtl_key"])
             take = min(need, remaining[key])
             if take <= 0:
                 continue
-            allocations.append(Allocation(int(r["pc_doc_key"]), str(r["pc_doc_no"]), key, str(r["item_code"]), take, _d(r["unit_price"])))
+            allocations.append(Allocation(int(r["pc_doc_key"]), str(r["pc_doc_no"]), key, str(r["item_code"]), str(r["uom"]).strip(), take, _d(r["unit_price"])))
             remaining[key] -= take
             need -= take
             if need == 0:
@@ -1093,7 +1098,7 @@ class Poster:
             "book": self.settings.book, "creditor_code": supplier.creditor_code, "doc_date": approval.invoice_date.isoformat(),
             "supplier_invoice_no": approval.invoice_no, "ref_no2": marker_for(approval.row_id), "description": supplier.description,
             "from_doc_type": PC_DOC_TYPE,
-            "lines": [{"pc_doc_key": a.pc_doc_key, "pc_doc_no": a.pc_doc_no, "pc_dtl_key": a.pc_dtl_key, "item_code": a.item_code,
+            "lines": [{"pc_doc_key": a.pc_doc_key, "pc_doc_no": a.pc_doc_no, "pc_dtl_key": a.pc_dtl_key, "item_code": a.item_code, "uom": a.uom,
                        "qty": str(a.qty), "unit_price": str(a.unit_price)} for a in allocations],
         }
 

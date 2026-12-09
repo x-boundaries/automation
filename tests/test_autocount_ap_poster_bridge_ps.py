@@ -30,63 +30,95 @@ FAKES = r"""
 using System;
 using System.Data;
 namespace XbApFake {
+  // Same member names and signatures as AutoCount 2.2.29.41 (VM probe, 9 Dec 2026).
+  public enum TransferFrom { PurchaseRequest, RequestForQuotation, PurchaseOrder, PurchaseInvoice, GoodsReceiveNote, SalesOrder, PurchaseConsignment, PurchaseConsignmentReturn }
   public class FakeDuplicateSupplierDocumentException : Exception {
     public FakeDuplicateSupplierDocumentException() : base("example vendor text that must never leave the bridge") {}
+  }
+  public class WrongOverloadException : Exception {
+    public WrongOverloadException() : base("the bridge called an overload it must not use") {}
   }
   public class FakePI {
     public string CreditorCode { get; set; }
     public DateTime DocDate { get; set; }
     public string SupplierInvoiceNo { get; set; }
-    public string RefNo2 { get; set; }
     public string Description { get; set; }
     public string DocNo { get; set; }
     public long DocKey { get; set; }
+    // No public RefNo2 property: the marker is the RefNo2 column of the master row.
+    public DataTable DataTableMaster { get; private set; }
     public DataTable DataTableDetail { get; private set; }
     public string Mode;
     public bool Cancelled;
     public FakePI(string mode) {
       Mode = mode; DocNo = "<<New>>";
+      DataTableMaster = new DataTable();
+      DataTableMaster.Columns.Add("DocNo", typeof(string));
+      if (mode != "no_marker_column") { DataTableMaster.Columns.Add("RefNo2", typeof(string)); }
+      DataTableMaster.Rows.Add(DataTableMaster.NewRow());
       DataTableDetail = new DataTable();
       DataTableDetail.Columns.Add("ItemCode", typeof(string));
+      DataTableDetail.Columns.Add("UOM", typeof(string));
       DataTableDetail.Columns.Add("Qty", typeof(decimal));
       DataTableDetail.Columns.Add("UnitPrice", typeof(decimal));
       DataTableDetail.Columns.Add("FromDocType", typeof(string));
       DataTableDetail.Columns.Add("FromDocDtlKey", typeof(long));
     }
-    public void PartialTransfer(string fromDocType, long fromDocKey, long fromDtlKey, decimal qty, decimal focQty) {
+    public void SetMarker(string value) { DataTableMaster.Rows[0]["RefNo2"] = value; }
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty) {
+      throw new WrongOverloadException();
+    }
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty, long fromDocDtlKey) {
+      if (transferFrom != TransferFrom.PurchaseConsignment || transferFromDocNo != "PC-EX01" || uom != "UNIT" || focQty != 0m) { throw new WrongOverloadException(); }
       DataRow r = DataTableDetail.NewRow();
-      r["ItemCode"] = fromDtlKey == 11 ? "ITEMA01" : "ITEMB02";
+      r["ItemCode"] = itemCode;
+      r["UOM"] = uom;
       r["Qty"] = Mode == "badqty" ? qty + 1 : qty;
-      r["UnitPrice"] = fromDtlKey == 11 ? 10.00m : 4.50m;
-      r["FromDocType"] = fromDocType;
-      r["FromDocDtlKey"] = fromDtlKey;
+      r["UnitPrice"] = fromDocDtlKey == 11 ? 10.00m : 4.50m;
+      r["FromDocType"] = "PG";
+      r["FromDocDtlKey"] = fromDocDtlKey;
       DataTableDetail.Rows.Add(r);
       if (Mode == "header") { CreditorCode = "OTHER"; }
+      if (Mode == "marker_reset") { DataTableMaster.Rows[0]["RefNo2"] = DBNull.Value; }
     }
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string packageCode, decimal qty) { throw new WrongOverloadException(); }
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string packageCode, decimal qty, long fromDocDtlKey) { throw new WrongOverloadException(); }
     public void Save() {
       if (Mode == "dup") { throw new FakeDuplicateSupplierDocumentException(); }
       DocNo = "PI-EX900"; DocKey = 900;
     }
+    public void Save(bool saveAsDraft) { throw new WrongOverloadException(); }
+    public void Edit() {}
     public void CancelDocument(string userID) { Cancelled = true; }
   }
   public class OddPI {
     public string CreditorCode { get; set; }
     public DateTime DocDate { get; set; }
     public string SupplierInvoiceNo { get; set; }
-    public string RefNo2 { get; set; }
     public string Description { get; set; }
-    public void PartialTransfer(string fromDocType, long fromDocKey, long fromDtlKey, decimal qty, decimal focQty, bool mystery) { }
+    public DataTable DataTableMaster { get; private set; }
+    public OddPI() { DataTableMaster = new DataTable(); DataTableMaster.Columns.Add("RefNo2", typeof(string)); DataTableMaster.Rows.Add(DataTableMaster.NewRow()); }
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty, long fromDocDtlKey, bool mystery) { }
   }
   public class FakeCommand {
     public string Mode;
     public FakeCommand(string mode) { Mode = mode; }
     public object AddNew() { if (Mode == "odd") { return new OddPI(); } return new FakePI(Mode); }
-    public void CancelDocument(long docKey, string userID) { if (Mode == "cancel_refused") { throw new InvalidOperationException("vendor text"); } }
+    public object AddNew(bool suppressFormulaException) { throw new WrongOverloadException(); }
+    public void CancelDocument(long docKey, string userID) {
+      if (Mode == "cancel_refused") { throw new InvalidOperationException("vendor text"); }
+      if (docKey != 900 || userID != "AUTOPOST") { throw new WrongOverloadException(); }
+    }
+    public void CancelDocument(string docNo, string userID) { throw new WrongOverloadException(); }
+    public FakePI Edit(long docKey) { throw new WrongOverloadException(); }
+    public FakePI Edit(string docNo) { throw new WrongOverloadException(); }
   }
   public class EditOnlyCommand {
     public FakePI Doc;
-    public EditOnlyCommand(string marker) { Doc = new FakePI("ok"); Doc.RefNo2 = marker; Doc.DocNo = "PI-EX900"; }
-    public FakePI Edit(string docNo) { return Doc; }
+    public EditOnlyCommand(string marker) { Doc = new FakePI("ok"); Doc.SetMarker(marker); Doc.DocNo = "PI-EX900"; }
+    public FakePI Edit(long docKey) { if (docKey != 900) { throw new WrongOverloadException(); } return Doc; }
+    public FakePI Edit(string docNo) { throw new WrongOverloadException(); }
+    public FakePI View(long docKey) { throw new WrongOverloadException(); }
   }
 }
 """
@@ -112,8 +144,8 @@ def powershell() -> str | None:
 def post_payload(**over) -> dict:
     value = {"book": "AED_TESTINGAPI", "creditor_code": "400-X001", "doc_date": "2027-01-05", "supplier_invoice_no": "INV-EX-0001",
              "ref_no2": ap.marker_for("consign-ex000001"), "description": "Consignment invoice (auto)", "from_doc_type": "PG",
-             "lines": [{"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 11, "item_code": "ITEMA01", "qty": "2", "unit_price": "10.00"},
-                       {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 12, "item_code": "ITEMB02", "qty": "5", "unit_price": "4.50"}]}
+             "lines": [{"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 11, "item_code": "ITEMA01", "uom": "UNIT", "qty": "2", "unit_price": "10.00"},
+                       {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 12, "item_code": "ITEMB02", "uom": "UNIT", "qty": "5", "unit_price": "4.50"}]}
     value.update(over)
     return value
 
@@ -163,9 +195,22 @@ class BridgeTests(unittest.TestCase):
         return self.claims / (self.fence + ".claim")
 
     def test_post_maps_parameters_by_name_checks_lines_then_saves(self):
+        # The fake has AutoCount's four PartialTransfer overloads; every one but the
+        # (TransferFrom, docNo, itemCode, uom, qty, focQty, fromDocDtlKey) overload throws.
+        # The marker is written to and read back from the master row (no RefNo2 property).
         code, out = self.harness("ok", "post", request(self.fence, post_payload()))
         self.assertEqual((code, out), (0, {"ok": True, "doc_no": "PI-EX900", "doc_key": 900}))
         self.assertTrue(self.claim().exists())
+
+    def test_marker_lost_in_the_master_row_stops_before_save(self):
+        code, out = self.harness("marker_reset", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out["error"]), (1, "transfer_changed_header"))
+        self.assertFalse(self.claim().exists())
+
+    def test_no_marker_column_stops_before_any_transfer(self):
+        code, out = self.harness("no_marker_column", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out["error"], out["stage"]), (1, "sdk_surface_master_unknown", "before_save"))
+        self.assertFalse(self.claim().exists())
 
     def test_wrong_transferred_qty_stops_before_save(self):
         code, out = self.harness("badqty", "post", request(self.fence, post_payload()))
@@ -202,6 +247,8 @@ class BridgeTests(unittest.TestCase):
             ("live book", lambda: self.harness("ok", "post", request(self.fence, post_payload(book="AED_XBOUNDARIES"))), "target_book_not_allowed"),
             ("marker", lambda: self.harness("ok", "post", request(self.fence, post_payload(ref_no2="MANUAL"))), "post_request_invalid"),
             ("doc type", lambda: self.harness("ok", "post", request(self.fence, post_payload(from_doc_type="PO"))), "post_request_invalid"),
+            ("no uom", lambda: self.harness("ok", "post", request(self.fence, post_payload(
+                lines=[dict(post_payload()["lines"][0], uom=" ")]))), "post_request_invalid"),
             ("extra key", lambda: self.harness("ok", "post", request(self.fence, {**post_payload(), "x": 1})), "post_request_invalid"),
             ("unmarked", lambda: self.harness("unmarked", "post", request(self.fence, post_payload())), "synthetic_session_marker_missing"),
         ]
@@ -223,6 +270,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(out["error"], "book_environment_mismatch")
 
     def test_cancel_by_command_route(self):
+        # CancelDocument(long docKey, string userID) and (string docNo, string userID) both
+        # exist; only the docKey overload is called (the other throws in the fake).
         payload = {"book": "AED_TESTINGAPI", "doc_key": 900, "doc_no": "PI-EX900", "ref_no2": ap.marker_for("consign-ex000001")}
         code, out = self.harness("ok", "cancel", request(self.fence, payload))
         self.assertEqual((code, out), (0, {"ok": True, "route": "command"}))
@@ -234,6 +283,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((code, out["error"], out["exception_type"]), (1, "ac2_call_failed", "System.InvalidOperationException"))
 
     def test_cancel_by_document_route_checks_the_marker(self):
+        # Edit(long docKey) is picked over Edit(string docNo); the marker is read from the master row.
         payload = {"book": "AED_TESTINGAPI", "doc_key": 900, "doc_no": "PI-EX900", "ref_no2": ap.marker_for("consign-ex000001")}
         code, out = self.harness("edit_only", "cancel", request(self.fence, payload))
         self.assertEqual((code, out), (0, {"ok": True, "route": "document"}))
@@ -247,56 +297,110 @@ class BridgeTests(unittest.TestCase):
         code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.temp))
         self.assertEqual((code, out["error"]), (1, "autocount_assembly_missing"))
 
-    def test_probe_reads_a_stand_in_sdk(self):
-        """Stand-in DLLs with AutoCount's type names (never real AutoCount)."""
+    def build_stand_in(self, *, master: bool) -> Path:
+        """Stand-in DLLs with AutoCount 2.2.29.41's type names and member
+        signatures as the VM probe listed them (never real AutoCount)."""
 
-        root = self.temp / "ac"
+        root = self.temp / ("ac-master" if master else "ac-no-master")
         root.mkdir()
         build = self.temp / "build.ps1"
         build.write_text(PROBE_BUILD, encoding="utf-8")
-        proc = subprocess.run([powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(build), "-Root", str(root)],
-                              capture_output=True, timeout=180, check=False)
+        args = [powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(build), "-Root", str(root)]
+        if master:
+            args.append("-WithMaster")
+        proc = subprocess.run(args, capture_output=True, timeout=180, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace"))
-        code, out = self.direct("-Operation", "probe", "-AcRoot", str(root))
+        return root
+
+    def test_probe_resolves_the_real_overloads_and_reports_them(self):
+        code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.build_stand_in(master=True)))
         self.assertEqual(code, 0, out)
         self.assertTrue(out["supported"], out)
         self.assertEqual(sorted(out["assembly_sha256"]), sorted(ap.BRIDGE_ASSEMBLIES))
         self.assertTrue(all(ap.SHA_RE.match(v) for v in out["assembly_sha256"].values()))
-        methods = out["types"]["AutoCount.Invoicing.Purchase.PurchaseInvoice.PurchaseInvoice"]["methods"]
-        self.assertIn("PurchaseInvoice.PartialTransfer(System.String fromDocType, System.Int64 fromDocKey, System.Int64 fromDtlKey, System.Decimal qty, "
-                      "System.Decimal focQty)", methods)
+        self.assertEqual(out["shapes"], {"transfer": True, "save": True, "details": True, "master": True, "document_cancel": True,
+                                         "create": True, "command_cancel": True, "edit": True})
+        resolved = out["resolved"]
+        self.assertEqual(resolved["transfer"], "PurchaseDocument.PartialTransfer(AutoCount.Invoicing.Purchase.TransferFrom transferFrom, "
+                         "System.String transferFromDocNo, System.String itemCode, System.String uom, System.Decimal qty, System.Decimal focQty, "
+                         "System.Int64 fromDocDtlKey)")
+        self.assertEqual(resolved["transfer_from"], "PurchaseConsignment")
+        self.assertEqual(resolved["command_cancel"], "InvoicingCommonCommand.CancelDocument(System.Int64 docKey, System.String userID)")
+        self.assertEqual(resolved["edit"], "PurchaseInvoiceCommand.Edit(System.Int64 docKey)")
+        self.assertEqual(resolved["document_cancel"], "InvoicingDocument.CancelDocument(System.String userID)")
+        self.assertEqual(resolved["save"], "InvoicingDocument.Save()")
+        self.assertEqual(resolved["master"], "InvoicingDocument.DataTableMaster : System.Data.DataTable")
+        self.assertIsNone(resolved["refno2_property"])
+
+    def test_probe_without_a_master_table_is_not_supported(self):
+        code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.build_stand_in(master=False)))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(out["supported"])
+        self.assertFalse(out["shapes"]["master"])
+        self.assertIsNone(out["resolved"]["master"])
 
 
 PROBE_BUILD = r"""
-param([string]$Root)
+param([string]$Root, [switch]$WithMaster)
 $ErrorActionPreference = "Stop"
 $core = Join-Path $Root "AutoCount.dll"
 Add-Type -OutputAssembly $core -TypeDefinition 'namespace AutoCount.Authentication { public class UserSession {} } namespace AutoCount.Data { public class DBSetting {} }'
-Add-Type -OutputAssembly (Join-Path $Root "AutoCount.Invoicing.dll") -TypeDefinition 'namespace AutoCount.Invoicing { public class Marker {} }'
-$purchase = @'
+$master = $(if ($WithMaster) { 'public DataTable DataTableMaster { get { return null; } }' } else { '' })
+$invoicing = @'
 using System;
 using System.Data;
-namespace AutoCount.Invoicing.Purchase.PurchaseInvoice {
-  public class PurchaseInvoice {
-    public string CreditorCode { get; set; }
-    public DateTime DocDate { get; set; }
-    public string SupplierInvoiceNo { get; set; }
-    public string RefNo2 { get; set; }
-    public string Description { get; set; }
+namespace AutoCount.Invoicing {
+  public class InvoicingDocument {
     public string DocNo { get; set; }
     public long DocKey { get; set; }
+    public DateTime DocDate { get; set; }
+    public string Description { get; set; }
     public DataTable DataTableDetail { get { return null; } }
-    public void PartialTransfer(string fromDocType, long fromDocKey, long fromDtlKey, decimal qty, decimal focQty) {}
+    MASTER
+    public void CancelDocument(string userID) {}
+    public void Edit() {}
     public void Save() {}
+    public void Save(bool saveAsDraft) {}
   }
-  public class PurchaseInvoiceCommand {
+  public enum FullTransferOption { A, B }
+  public class InvoicingCommonCommand {
+    public void CancelDocument(long docKey, string userID) {}
+    public void CancelDocument(string docNo, string userID) {}
+  }
+  public class PurchaseCommonCommand : InvoicingCommonCommand {}
+  public class PurchaseWithStockCommonCommand : PurchaseCommonCommand {}
+}
+namespace AutoCount.Invoicing.Purchase {
+  public enum TransferFrom { PurchaseRequest, RequestForQuotation, PurchaseOrder, PurchaseInvoice, GoodsReceiveNote, SalesOrder, PurchaseConsignment, PurchaseConsignmentReturn }
+  public class PurchaseDocument : AutoCount.Invoicing.InvoicingDocument {
+    public string CreditorCode { get; set; }
+    public string SupplierInvoiceNo { get; set; }
+    public void AddPartialTransferRow(DataRow newRow, DataRow fromRow) {}
+    public void FullTransfer(string[] fromDocNos, TransferFrom transferFrom, AutoCount.Invoicing.FullTransferOption transferOption) {}
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty) {}
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty, long fromDocDtlKey) {}
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string packageCode, decimal qty) {}
+    public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string packageCode, decimal qty, long fromDocDtlKey) {}
+  }
+  public class PurchaseWithStockDocument : PurchaseDocument {}
+}
+'@
+Add-Type -OutputAssembly (Join-Path $Root "AutoCount.Invoicing.dll") -TypeDefinition $invoicing.Replace("MASTER", $master) -ReferencedAssemblies System.Data, System.Xml
+$purchase = @'
+namespace AutoCount.Invoicing.Purchase.PurchaseInvoice {
+  public class PurchaseInvoice : AutoCount.Invoicing.Purchase.PurchaseWithStockDocument {}
+  public class PurchaseInvoiceCommand : AutoCount.Invoicing.PurchaseWithStockCommonCommand {
     public static PurchaseInvoiceCommand Create(AutoCount.Authentication.UserSession userSession, AutoCount.Data.DBSetting dbSetting) { return null; }
     public PurchaseInvoice AddNew() { return null; }
-    public void CancelDocument(long docKey, string userID) {}
+    public PurchaseInvoice AddNew(bool suppressFormulaException) { return null; }
+    public PurchaseInvoice Edit(long docKey) { return null; }
+    public PurchaseInvoice Edit(string docNo) { return null; }
+    public PurchaseInvoice View(long docKey) { return null; }
+    public PurchaseInvoice View(string docNo) { return null; }
   }
 }
 '@
-Add-Type -OutputAssembly (Join-Path $Root "AutoCount.Purchase.dll") -TypeDefinition $purchase -ReferencedAssemblies $core, System.Data, System.Xml
+Add-Type -OutputAssembly (Join-Path $Root "AutoCount.Purchase.dll") -TypeDefinition $purchase -ReferencedAssemblies $core, (Join-Path $Root "AutoCount.Invoicing.dll"), System.Data, System.Xml
 """
 
 
