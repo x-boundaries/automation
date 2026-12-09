@@ -400,7 +400,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         deps = out["dependencies"]
         self.assertTrue(deps["complete"])
-        # The 1.0.0.0 reference is served by the folder's 2.0.0.0; only the absent assembly fails.
+        # The 1.0.0.0 reference is served by the folder's 2.0.0.0 and the CefSharp one from x64\ or x86\;
+        # only the absent assembly fails.
         self.assertEqual(deps["failed"], [{"load_exception_type": "System.IO.FileNotFoundException", "assembly": "XbApGone, Version=0.0.0.0",
                                            "hresult": "0x80070002", "requested": "XbApGone, Version=0.0.0.0"}])
         self.assertGreaterEqual(deps["checked"], 2)
@@ -522,7 +523,11 @@ namespace AutoCount.Authentication {
 foreach ($name in "Accounting", "ImportExport", "Tools") {
     Build-XbApStandIn -Out (Join-Path $Root "AutoCount.$name.dll") -Source "namespace AutoCount.$name { public class Placeholder {} }"
 }
-Build-XbApStandIn -Out (Join-Path $Root "AutoCount.Invoicing.dll") -References (Join-Path $Work "XbApDep.dll"), (Join-Path $Work "XbApGone.dll") -Source @'
+# A per-CPU assembly kept only in x64\ or x86\, as CefSharp.Core.Runtime is in AutoCount's folder.
+$cpu = Join-Path $Root $(if ([Environment]::Is64BitProcess) { "x64" } else { "x86" })
+New-Item -ItemType Directory -Force $cpu | Out-Null
+Build-XbApStandIn -Out (Join-Path $cpu "CefSharp.XbApRuntime.dll") -Source 'namespace CefSharp.XbApRuntime { public static class Probe { public static string Name() { return "cpu"; } } }'
+Build-XbApStandIn -Out (Join-Path $Root "AutoCount.Invoicing.dll") -References (Join-Path $Work "XbApDep.dll"), (Join-Path $Work "XbApGone.dll"), (Join-Path $cpu "CefSharp.XbApRuntime.dll") -Source @'
 using System;
 using System.Data;
 namespace AutoCount.Invoicing {
@@ -563,7 +568,7 @@ namespace AutoCount.Invoicing.Purchase {
     public string SupplierInvoiceNo { get; set; }
     public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty, long fromDocDtlKey) {
       // Needs XbApDep 1.0.0.0; the folder has 2.0.0.0 (a binding redirect in AutoCount's own app).
-      if (XbApDep.Marker.Tag() != "dep" || transferFrom != TransferFrom.PurchaseConsignment) { throw new InvalidOperationException(); }
+      if (XbApDep.Marker.Tag() != "dep" || CefSharp.XbApRuntime.Probe.Name() != "cpu" || transferFrom != TransferFrom.PurchaseConsignment) { throw new InvalidOperationException(); }
       // An optional component the folder does not hold (as CefSharp.Core.Runtime on the VM). With no PowerShell
       // handler left in the chain its load fails as FileNotFoundException, which vendor code would catch; a
       // scriptblock handler still registered (the member adapter's) turns it into a FileLoadException or a crash.

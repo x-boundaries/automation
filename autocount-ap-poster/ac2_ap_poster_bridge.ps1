@@ -246,7 +246,9 @@ function Register-XbApAssemblyResolver {
     # So this handler: re-pins the neutral UI culture on every resolve (the
     # adapter's handler, still registered during login, runs after it), never
     # re-enters on a thread, returns null at once for a name the folder does
-    # not hold (CefSharp.Core.Runtime on the VM), and never throws.
+    # not hold, and never throws. A CefSharp.* name missing from the folder
+    # itself is looked for in its x64\ or x86\ subfolder, for this process's
+    # CPU type (CefSharp.Core.Runtime on the VM); nothing outside the folder.
     param([Parameter(Mandatory)][string]$Root)
     if ($null -eq ("XbApPoster.AssemblyResolver" -as [type])) {
         try {
@@ -281,6 +283,11 @@ namespace XbApPoster {
                 string name = new AssemblyName(args.Name).Name;
                 if (string.IsNullOrEmpty(name) || name.EndsWith(".resources", StringComparison.OrdinalIgnoreCase) || name.IndexOfAny(new char[] { '\\', '/', ':' }) >= 0) { return null; }
                 string candidate = Path.Combine(folder, name + ".dll");
+                if (!File.Exists(candidate) && name.StartsWith("CefSharp.", StringComparison.OrdinalIgnoreCase)) {
+                    // CefSharp keeps its per-CPU assemblies (CefSharp.Core.Runtime) in x64\ or x86\;
+                    // Accounting.exe picks the one for its own CPU type at start-up, as this does.
+                    candidate = Path.Combine(Path.Combine(folder, Environment.Is64BitProcess ? "x64" : "x86"), name + ".dll");
+                }
                 if (!File.Exists(candidate)) { return null; }
                 return Assembly.LoadFrom(candidate);
             }
