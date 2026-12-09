@@ -4,7 +4,13 @@
 
 Slice S2 also puts the traveller on the `TREKKERS` member type in AutoCount while the trip code is live (so staff see it at the till), makes an AutoCount record for a traveller who has none, and tags the Shopify customer `trekkers-trip`; at trip end the record goes back to `GUEST`.
 
-**Status:** built, off. Merging changes nothing live. Every switch is off and nothing is installed. The S2 AutoCount switch is refused until the member tools' slice S3 (member core and the tags tool read the traveller type) is merged, and creates also until the member sign-up sync's slice S4 (it links a created record); each of those PRs clears its own flag (`AC2_WRITES_NEED_S3`, `CREATES_NEED_S4`). Each live step below needs the owner's OK at the time.
+**Status:** live in observe since 8 Dec 2026, every write switch off.
+- The scheduled task `\XB\XB-XtTillStatus` on the AutoCount server runs `observe` hourly from 10:20 to 22:20 from a pinned clone. `shopify_write_enabled`, `ac2_write_enabled`, `create_enabled` and `tag_write_enabled` are all false, so it counts and keeps its run record but changes nothing in Shopify or AutoCount.
+- Installed with it: the tool's Shopify app "XB XT Till Status", the error emails (system `XT-TILL`, through "XT Till Status - Error Email" and "XB Ops Alert Email"), and the member type `TREKKERS` in AutoCount (S2-L2). Steps L1 to L3 and S2-L1 to S2-L3 below are done.
+- `outlet_hours` stays `{}` (every hour counts) until the owner confirms each outlet's shop hours, so the evening `pos_sync_stale` email continues until then (see "Till sync and shop hours").
+- Merging changes nothing live: the task runs its pinned clone, and a new commit reaches the server only through a VM step with the owner's OK.
+
+The S2 AutoCount switch is refused until the member tools' slice S3 (member core and the tags tool read the traveller type) is merged, and creates also until the member sign-up sync's slice S4 (it links a created record); each of those PRs clears its own flag (`AC2_WRITES_NEED_S3`, `CREATES_NEED_S4`). Each live step below needs the owner's OK at the time.
 
 ## For the owner
 
@@ -147,14 +153,14 @@ Exit codes: 0 ok, 3 alerts or a stop (or a hold), 1 a failed run, 2 refused. `re
 
 | Step | What | Who |
 | --- | --- | --- |
-| L0 | Done: V-XT0 read-only facts (1 Dec 2026, below) and the till look T1 (2 Dec 2026, above). Still open: the `MemberType` code length, confirmed by the owner in the AutoCount screen when creating `TREKKERS` (slice S2) | owner |
-| L1 | Shopify app "XB XT Till Status" with `read_customers`, `write_customers`, `read_discounts`, `write_discounts`, installed on the XB store; client ID and secret into the task account's environment variables (never in chat) | owner |
-| L2 | Pinned clone on the VM, private config (switch off), `init`, one `observe` by hand, then the task with `scripts/install_xt_till_status_task.ps1 -Mode observe` (dry run first: `-DryRun`) | VM Claude |
-| L3 | Import "XT Till Status - Error Email" inactive, re-import `XB Ops Alert Email` with `XT-TILL`, bind credentials, then the alert switch | owner + Controller |
+| L0 | Done: V-XT0 read-only facts (1 Dec 2026, below) and the till look T1 (2 Dec 2026, above). The `MemberType` code length was confirmed at S2-L2 | owner |
+| L1 | Done 8 Dec 2026. Shopify app "XB XT Till Status" with `read_customers`, `write_customers`, `read_discounts`, `write_discounts`, installed on the XB store; client ID and secret into the task account's environment variables (never in chat) | owner |
+| L2 | Done 8 Dec 2026 (S2 code, hourly observe, alert on). Pinned clone on the VM, private config (switch off), `init`, one `observe` by hand, then the task with `scripts/install_xt_till_status_task.ps1 -Mode observe` (dry run first: `-DryRun`) | VM Claude |
+| L3 | Done 8 Dec 2026 (with S2-L1). Import "XT Till Status - Error Email" inactive, re-import `XB Ops Alert Email` with `XT-TILL`, bind credentials, then the alert switch | owner + Controller |
 | L4 | `shopify_write_enabled` true, first `apply` by hand with `max_code_writes_per_run` low, read back each code; then the task in `apply` mode | VM Claude, owner OK |
-| S2-L1 | Before any S2 code runs on the VM: re-import "XT Till Status - Error Email" with the S2 alert codes (the old one refuses them) | owner + Controller |
-| S2-L2 | Create the member type `TREKKERS` in AutoCount (owner, screen) and confirm the `MemberType` length; set `xt_member_type_max_length` | owner |
-| S2-L3 | S2 observe (needs L2 done): disable the task, copy the ledger folder and the private config, then the pinned clone at the S2 commit, run `observe`, read the `would_type_*`, `would_create`, `would_tag_*` counts | VM Claude |
+| S2-L1 | Done 8 Dec 2026. Before any S2 code runs on the VM: re-import "XT Till Status - Error Email" with the S2 alert codes (the old one refuses them) | owner + Controller |
+| S2-L2 | Done 8 Dec 2026. Create the member type `TREKKERS` in AutoCount (owner, screen) and confirm the `MemberType` length; set `xt_member_type_max_length` | owner |
+| S2-L3 | Done 9 Dec 2026. S2 observe (needs L2 done): disable the task, copy the ledger folder and the private config, then the pinned clone at the S2 commit, run `observe`, read the `would_type_*`, `would_create`, `would_tag_*` counts | VM Claude |
 | S2-L4 | After the member tools' slice S3 merges: the pinned clone at a commit where `check-config` accepts the AutoCount switch, a copy of the private config, then `ac2_write_enabled` true with the live lock root, credential and login mode; one `apply` by hand with caps of 1; read back each record | VM Claude, owner OK |
 | S2-L5 | `tag_write_enabled` true (app has `write_customers`), one `apply` by hand, read back the tags | VM Claude, owner OK |
 | S2-L6 | After the sign-up sync's slice S4 merges: `create_enabled` true; one create by hand, read back | VM Claude, owner OK |

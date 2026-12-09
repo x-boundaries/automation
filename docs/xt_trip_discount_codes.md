@@ -15,7 +15,7 @@ Owner rules (24 Nov 2026; account rule 1 Dec 2026): a code is locked only to the
 - At most 30 travellers a day get a new code or account (the same ceiling as the old once-a-day run). If more are ticked, the first ones in sheet order are made and the rest show `HELD`: they are done automatically at later runs, up to 30 a day, in the order they appear in the sheet (owner, 8 Dec 2026). That is normal, so there is no email and nothing needs unticking. You get one email (at most once a day) only if a row is still `HELD` after the last run of the day after it was first held.
 - To stop it, ask Claude to switch it off. Codes already made stay valid; nothing else depends on it.
 
-**In-store uses:** Shopify counts only online orders. The separate VM tool [XT till status](xt_till_status.md) (slice S1, built, off) counts the uses at the shop tills from AutoCount receipts and lowers the code's `usageLimit` to 3 minus the in-store uses, closing the code at 3 uses in total. This workflow does not depend on it.
+**In-store uses:** Shopify counts only online orders. The separate VM tool [XT till status](xt_till_status.md) (live in observe since 8 Dec 2026, every write switch off) counts the uses at the shop tills from AutoCount receipts and lowers the code's `usageLimit` to 3 minus the in-store uses, closing the code at 3 uses in total. This workflow does not depend on it.
 
 ## What a code is
 
