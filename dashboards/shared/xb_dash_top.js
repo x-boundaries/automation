@@ -9,13 +9,21 @@
  * CSS variables, so each page keeps its own tokens):
  *   1. mountBand      the navy band: eyebrow line and page title on the left, an optional
  *                     "Data as of ..." line on the right.
- *   2. mountControls  the page's filters (dropdowns or segmented buttons) and its actions, all
- *                     right-aligned, with the primary action (Reload) last.
+ *   2. mountControls  the page's filters and its actions, all right-aligned, with the primary action
+ *                     (Reload) last. A filter is a dropdown, segmented buttons (single choice, for
+ *                     periods) or a multi-select ("All" first and ticked by default; the button
+ *                     reads "All brands", one item's name, or "3 brands").
  *   3. mountAsk       the Ask Claude panel shell: heading and one muted line on the left; the
  *                     conversation log; up to 3 starter questions; the question box; the chat bar
  *                     (Model, Reasoning, New chat, Send or Stop) on the right with a status line on
  *                     the left. It sends nothing itself: the page's Ask engine gets onSend, onStop,
  *                     onNewChat and onPick callbacks and writes the answers back with addMessage.
+ *      mountAskDock   the same shell behind a chat bubble at the bottom right (owner, 9 Dec 2026).
+ *                     The bubble opens a side panel about 40% wide on desktop, and the page shrinks
+ *                     beside it instead of being covered; at 800px and under the panel fills the
+ *                     screen. Esc and the Close button close it, and focus goes back to the bubble.
+ *                     The panel is mounted once at the end of the page and is never redrawn, so the
+ *                     conversation stays across the page's own page and tab changes. mountTop uses it.
  *   4. mountSplash    the full-page Google Drive splash: loads every listed file (at most 4 at a
  *                     time), ticks each one off, says which file is still loading after 15
  *                     seconds, and unlocks the page only when every file has loaded. A failed file
@@ -28,7 +36,7 @@
  * visual order (no row-reverse, no CSS order, no positive tabindex), so keyboard focus follows the
  * screen.
  *
- * Privacy: the conversation lives in the page's memory only. The Model and Reasoning choice is kept
+ * Privacy: the conversation lives in the page's memory only (it is not kept across a reload). The Model and Reasoning choice is kept
  * in localStorage (wrapped, so a blocked store changes nothing). No business data or rules text
  * lives here; per-page wording, files and rules stay in the private page source.
  */
@@ -46,6 +54,8 @@
   var CONCURRENCY = 4;
   var FILE_TIMEOUT_MS = 120000;
   var STORAGE_KEY = "xb.dash.ask.pick";
+  var DOCK_FULL_QUERY = "(max-width: 800px)"; // the Ask panel fills the screen at this width (matches the CSS)
+  var MULTI_FIND_AT = 11;                     // a multi-select with this many options or more gets a Find box
 
   var DEFAULT_MODELS = [
     { key: "opus", label: "Opus 5.5" },
@@ -74,7 +84,9 @@
     splashIntro: "This page reads its figures from the company Google Drive using your own Google Drive connection.",
     failCause: "Google Drive did not return this file. Check your connection, then try again.",
     tryAgain: "Try again",
-    reloading: "Reloading…"
+    reloading: "Reloading…",
+    close: "Close",
+    closeLabel: "Close Ask Claude"
   };
 
   // ---------------------------------------------------------------- small helpers (pure)
@@ -110,8 +122,74 @@
 
   // ---------------------------------------------------------------- 2. controls row
 
-  // Filters: [{id, label, kind: "select" (default) | "segment", options: [{value, label}], value}]
+  // Filters: [{id, label, kind: "select" (default) | "segment" | "multi", options: [{value, label}], value}]
+  //   "segment" and "select" take one value (use them for periods). "multi" takes an array of values,
+  //   where [] means All, plus `plural` (required, e.g. "brands") and optional `allLabel` ("All brands").
   // Actions: [{id, label, primary, title}]; the primary action (at most one) is always last.
+
+  // ---- multi-select rules (pure). values: the picked option values in option order; [] = All.
+
+  // The button text: "All brands" when nothing is picked, the item's own name for one, "3 brands" for more.
+  function multiSummary(f, values) {
+    values = values || [];
+    if (!values.length) return f.allLabel || "All " + f.plural;
+    if (values.length === 1) {
+      var hit = (f.options || []).filter(function (o) { return String(o.value) === String(values[0]); })[0];
+      return hit ? hit.label : String(values[0]);
+    }
+    return values.length + " " + f.plural;
+  }
+
+  // The values after one box changes. value null is the All box: ticking it clears every item, and
+  // unticking it while it is the only tick changes nothing (All stays ticked). Ticking an item unticks
+  // All; unticking the last item goes back to All.
+  function multiNext(options, values, value, checked) {
+    if (value === null || value === undefined) return [];
+    var want = {};
+    (values || []).forEach(function (v) { want[String(v)] = true; });
+    if (checked) want[String(value)] = true; else delete want[String(value)];
+    return multiOrder(options, Object.keys(want));
+  }
+
+  // The given values as strings, in option order, without repeats or unknown values.
+  function multiOrder(options, values) {
+    var want = {};
+    (values || []).forEach(function (v) { want[String(v)] = true; });
+    return (options || []).map(function (o) { return String(o.value); }).filter(function (v) { return want[v]; });
+  }
+
+  function multiCheck(f) {
+    if (!f.plural) fail("multi-select filter " + f.id + " needs a plural, e.g. \"brands\"");
+    var vals = {};
+    f.options.forEach(function (o) {
+      if (vals[String(o.value)]) fail("multi-select filter " + f.id + " has a repeated option value");
+      vals[String(o.value)] = true;
+    });
+    if (f.value != null && !Array.isArray(f.value)) fail("multi-select filter " + f.id + " takes an array value ([] = All)");
+    (f.value || []).forEach(function (v) { if (!vals[String(v)]) fail("multi-select filter " + f.id + " value is not one of its options"); });
+    return multiOrder(f.options, f.value);
+  }
+
+  function multiHtml(f, idp) {
+    var values = multiCheck(f);
+    var picked = {};
+    values.forEach(function (v) { picked[v] = true; });
+    var base = idp + "-f-" + f.id;
+    var find = f.options.length >= MULTI_FIND_AT
+      ? '<input type="search" class="xbt-multi-find" data-xbt="find" aria-label="Find in ' + esc(f.label) + '" placeholder="Find">' : "";
+    return '<div class="xbt-field xbt-multi" data-xbt-filter="' + f.id + '" data-kind="multi">' +
+      '<span class="xbt-label" id="' + base + '-l">' + esc(f.label) + "</span>" +
+      '<button type="button" class="xbt-multi-btn" id="' + base + '" aria-expanded="false" aria-controls="' + base + '-pop"' +
+      ' aria-labelledby="' + base + "-l " + base + '-v"><span class="xbt-multi-val" id="' + base + '-v">' +
+      esc(multiSummary(f, values)) + '</span><span class="xbt-caret" aria-hidden="true">▾</span></button>' +
+      '<div class="xbt-multi-pop" id="' + base + '-pop" role="group" aria-labelledby="' + base + '-l" tabindex="-1" hidden>' + find +
+      '<label class="xbt-check xbt-check-all"><input type="checkbox" data-all' + (values.length ? "" : " checked") + ">" +
+      "<span>" + esc(f.allLabel || "All " + f.plural) + "</span></label>" +
+      f.options.map(function (o) {
+        return '<label class="xbt-check"><input type="checkbox" value="' + esc(o.value) + '"' + (picked[String(o.value)] ? " checked" : "") +
+          "><span>" + esc(o.label) + "</span></label>";
+      }).join("") + "</div></div>";
+  }
   function orderedActions(actions) {
     var list = (actions || []).slice();
     var primaries = list.filter(function (a) { return a.primary; });
@@ -128,6 +206,7 @@
       seen[f.id] = true;
       var opts = f.options || [];
       if (!opts.length) fail("filter " + f.id + " has no options");
+      if (f.kind === "multi") return multiHtml(f, idp);
       if (f.kind === "segment") {
         return '<div class="xbt-field xbt-seg-field"><span class="xbt-label" id="' + idp + "-f-" + f.id + '-l">' + esc(f.label) + "</span>" +
           '<div class="xbt-seg" role="group" aria-labelledby="' + idp + "-f-" + f.id + '-l" data-xbt-filter="' + f.id + '">' +
@@ -178,9 +257,14 @@
     idp = idp || "xbt";
     var models = cfg.models || DEFAULT_MODELS;
     var efforts = cfg.efforts || DEFAULT_EFFORTS;
-    return '<section class="xbt-ask" aria-labelledby="' + idp + '-askHead">' +
-      '<div class="xbt-ask-head"><h2 id="' + idp + '-askHead">' + esc(cfg.heading || TEXT.askHeading) + "</h2>" +
-      '<p class="xbt-muted">' + esc(cfg.subline || TEXT.askSubline) + "</p></div>" +
+    var head = '<div class="xbt-ask-head"><h2 id="' + idp + '-askHead">' + esc(cfg.heading || TEXT.askHeading) + "</h2>" +
+      '<p class="xbt-muted">' + esc(cfg.subline || TEXT.askSubline) + "</p></div>";
+    // In the docked panel the Close button sits on the heading's row, at the right.
+    if (cfg.closeButton) {
+      head = '<div class="xbt-ask-headrow">' + head + '<button type="button" class="xbt-btn xbt-dock-close" data-xbt="close" aria-label="' +
+        esc(TEXT.closeLabel) + '">' + esc(TEXT.close) + "</button></div>";
+    }
+    return '<section class="xbt-ask" aria-labelledby="' + idp + '-askHead">' + head +
       '<p class="xbt-off xbt-muted" data-xbt="off" hidden>' + esc(cfg.offText || TEXT.off) + "</p>" +
       '<div class="xbt-ask-body" data-xbt="body">' +
       '<div class="xbt-log" role="log" aria-live="polite" aria-label="Conversation" data-xbt="log" hidden></div>' +
@@ -376,6 +460,12 @@
     if (on) { el.setAttribute("inert", ""); el.inert = true; } else { el.removeAttribute("inert"); el.inert = false; }
   }
 
+  // While the splash holds the page, the Ask Claude bubble and panel (which sit outside the page
+  // element) are hidden too, through this class on <html>.
+  function setLocked(on) {
+    if (typeof document !== "undefined") document.documentElement.classList.toggle("xbt-locked", !!on);
+  }
+
   function mountBand(root, cfg) {
     root.innerHTML = bandHtml(cfg);
     var meta = q(root, "meta"), title = root.querySelector(".xbt-title");
@@ -394,13 +484,85 @@
     var acts = {};
     (cfg.actions || []).forEach(function (a) { acts[a.id] = a; });
     function filterEl(id) { return root.querySelector('[data-xbt-filter="' + id + '"]'); }
+
+    // ---- multi-select state and behaviour
+    var multi = {};
+    (cfg.filters || []).forEach(function (f) { if (f.kind === "multi") multi[f.id] = multiOrder(f.options, f.value); });
+    function multiField(node) {
+      var el = node && node.closest ? node.closest('[data-kind="multi"]') : null;
+      return el && root.contains(el) ? el : null;
+    }
+    function paintMulti(id) {
+      var el = filterEl(id), vals = multi[id], on = {};
+      vals.forEach(function (v) { on[v] = true; });
+      Array.prototype.forEach.call(el.querySelectorAll('input[type="checkbox"]'), function (box) {
+        box.checked = box.hasAttribute("data-all") ? !vals.length : !!on[box.value];
+      });
+      el.querySelector(".xbt-multi-val").textContent = multiSummary(byId[id], vals);
+    }
+    function multiBoxes(el) {
+      return Array.prototype.filter.call(el.querySelectorAll(".xbt-multi-pop input"), function (x) {
+        return x.getClientRects().length > 0;
+      });
+    }
+    function openMulti(el, on, focusButton) {
+      var pop = el.querySelector(".xbt-multi-pop"), btn = el.querySelector(".xbt-multi-btn");
+      if (on && btn.disabled) return;
+      pop.hidden = !on;
+      btn.setAttribute("aria-expanded", on ? "true" : "false");
+      if (on) { var first = multiBoxes(el)[0]; if (first) first.focus(); }
+      else if (focusButton) btn.focus();
+    }
+    root.addEventListener("keydown", function (ev) {
+      var el = multiField(ev.target);
+      if (!el || el.querySelector(".xbt-multi-pop").hidden) return;
+      if (ev.key === "Escape") {
+        // Handled here, so an Esc that closes the list does not also close anything around it.
+        ev.preventDefault(); ev.stopPropagation();
+        openMulti(el, false, true);
+      } else if ((ev.key === "ArrowDown" || ev.key === "ArrowUp") && ev.target.tagName === "INPUT") {
+        var boxes = multiBoxes(el), i = boxes.indexOf(ev.target);
+        if (i < 0) return;
+        ev.preventDefault();
+        var j = Math.max(0, Math.min(boxes.length - 1, i + (ev.key === "ArrowDown" ? 1 : -1)));
+        boxes[j].focus();
+      }
+    });
+    // Focus leaving the field (Tab away, a click elsewhere) closes the list.
+    root.addEventListener("focusout", function (ev) {
+      var el = multiField(ev.target);
+      if (!el || el.querySelector(".xbt-multi-pop").hidden) return;
+      if (!ev.relatedTarget || !el.contains(ev.relatedTarget)) openMulti(el, false, false);
+    });
+    root.addEventListener("input", function (ev) {
+      if (!ev.target.matches || !ev.target.matches(".xbt-multi-find")) return;
+      var needle = ev.target.value.trim().toLowerCase();
+      Array.prototype.forEach.call(multiField(ev.target).querySelectorAll(".xbt-check:not(.xbt-check-all)"), function (row) {
+        row.hidden = !!needle && row.textContent.toLowerCase().indexOf(needle) < 0;
+      });
+    });
+
     root.addEventListener("change", function (ev) {
+      var mf = multiField(ev.target);
+      if (mf) {
+        if (ev.target.type !== "checkbox") return;
+        var mid = mf.getAttribute("data-xbt-filter");
+        multi[mid] = multiNext(byId[mid].options, multi[mid], ev.target.hasAttribute("data-all") ? null : ev.target.value, ev.target.checked);
+        paintMulti(mid);
+        if (byId[mid].onChange) byId[mid].onChange(multi[mid].slice());
+        return;
+      }
       var id = ev.target.getAttribute && ev.target.getAttribute("data-xbt-filter");
       if (id && byId[id] && byId[id].onChange) byId[id].onChange(ev.target.value);
     });
     root.addEventListener("click", function (ev) {
       var btn = ev.target.closest ? ev.target.closest("button") : null;
       if (!btn || !root.contains(btn) || btn.disabled) return;
+      if (btn.classList.contains("xbt-multi-btn")) {
+        var mf = multiField(btn);
+        openMulti(mf, mf.querySelector(".xbt-multi-pop").hidden, true);
+        return;
+      }
       var aid = btn.getAttribute("data-xbt-action");
       if (aid && acts[aid] && acts[aid].onClick) { acts[aid].onClick(); return; }
       var seg = btn.parentNode && btn.parentNode.getAttribute("data-xbt-filter");
@@ -410,9 +572,11 @@
       }
     });
     var api = {
+      // A multi-select returns an array of the picked values ([] = All); the others return one value.
       value: function (id) {
         var el = filterEl(id);
         if (!el) return null;
+        if (multi[id]) return multi[id].slice();
         if (el.tagName === "SELECT") return el.value;
         var on = el.querySelector('[aria-pressed="true"]');
         return on ? on.getAttribute("data-value") : null;
@@ -420,6 +584,12 @@
       setValue: function (id, v) {
         var el = filterEl(id);
         if (!el) return;
+        if (multi[id]) {
+          multiCheck({ id: id, plural: byId[id].plural, options: byId[id].options, value: v });
+          multi[id] = multiOrder(byId[id].options, v);
+          paintMulti(id);
+          return;
+        }
         if (el.tagName === "SELECT") { el.value = v; return; }
         Array.prototype.forEach.call(el.querySelectorAll("button"), function (b) {
           b.setAttribute("aria-pressed", b.getAttribute("data-value") === String(v) ? "true" : "false");
@@ -428,7 +598,10 @@
       setDisabled: function (id, on) {
         var el = root.querySelector('[data-xbt-action="' + id + '"]') || filterEl(id);
         if (!el) return;
-        if (el.tagName === "DIV") Array.prototype.forEach.call(el.querySelectorAll("button"), function (b) { b.disabled = !!on; });
+        if (multi[id]) {
+          if (on) openMulti(el, false, false);
+          el.querySelector(".xbt-multi-btn").disabled = !!on;
+        } else if (el.tagName === "DIV") Array.prototype.forEach.call(el.querySelectorAll("button"), function (b) { b.disabled = !!on; });
         else el.disabled = !!on;
       }
     };
@@ -581,16 +754,127 @@
     return api;
   }
 
+  function fabHtml(cfg, idp) {
+    return '<button type="button" class="xbt-fab" data-xbt="fab" aria-haspopup="dialog" aria-expanded="false" aria-controls="' + idp + '-dock">' +
+      '<svg class="xbt-fab-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false">' +
+      '<path d="M4 4.5h16v11.5H10l-5 4v-4H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>' +
+      "<span>" + esc(cfg.heading || TEXT.askHeading) + "</span></button>";
+  }
+
+  function focusables(el) {
+    return Array.prototype.filter.call(el.querySelectorAll("a[href], button, select, textarea, input"), function (x) {
+      return !x.disabled && x.tabIndex >= 0 && x.getClientRects().length > 0;
+    });
+  }
+
+  // The Ask Claude shell behind a chat bubble (owner ruling, 9 Dec 2026).
+  // host: where the bubble and panel are added, at the end, so they come last in the focus order
+  //   (default document.body). The panel uses position: fixed, so no ancestor of host may set
+  //   transform, filter or contain.
+  // cfg: every mountAsk setting, plus
+  //   shrink    the element that makes room for the open panel on desktop (default document.body);
+  //   onOpen(), onClose().
+  // Returns the mountAsk controller plus open(), close(), toggle(), isOpen(), panel and bubble.
+  // Mount it once per page: the conversation lives in this panel, which page and tab changes never
+  // redraw. A second mount with the same idPrefix is refused.
+  function mountAskDock(host, cfg) {
+    cfg = cfg || {};
+    var idp = cfg.idPrefix || "xbt";
+    if (!idOk(idp)) fail("idPrefix must be a plain name");
+    if (document.getElementById(idp + "-dock")) fail("Ask Claude is already on this page; mount it once");
+    host = host || document.body;
+    var shrink = cfg.shrink || document.body;
+    var docEl = document.documentElement;
+    var wrap = document.createElement("div");
+    wrap.className = "xbt-dock-root";
+    wrap.innerHTML = fabHtml(cfg, idp) +
+      '<div class="xbt-dock" id="' + idp + '-dock" role="dialog" aria-modal="false" aria-labelledby="' + idp + '-askHead" hidden></div>';
+    var fab = wrap.querySelector('[data-xbt="fab"]'), panel = wrap.querySelector(".xbt-dock");
+    var ask = mountAsk(panel, Object.assign({}, cfg, { idPrefix: idp, closeButton: true }));
+    var closeBtn = panel.querySelector('[data-xbt="close"]');
+    var mq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia(DOCK_FULL_QUERY) : null;
+    var open = false, returnTo = null;
+    shrink.classList.add("xbt-dock-shrink");
+    host.appendChild(wrap);
+
+    function full() { return open && !!(mq && mq.matches); }
+    // Desktop: a side panel beside the page (not modal). At 800px and under: full screen, so it acts
+    // as a modal dialog: the page behind does not scroll and Tab stays inside the panel.
+    function syncMode() {
+      panel.setAttribute("aria-modal", full() ? "true" : "false");
+      docEl.classList.toggle("xbt-dock-full", full());
+    }
+    if (mq) {
+      if (mq.addEventListener) mq.addEventListener("change", syncMode);
+      else if (mq.addListener) mq.addListener(syncMode);
+    }
+
+    function focusIn() {
+      var input = panel.querySelector('[data-xbt="input"]');
+      if (input && input.getClientRects().length && !input.disabled) input.focus();
+      else closeBtn.focus();
+    }
+    function doOpen() {
+      if (open) { focusIn(); return; }
+      var active = document.activeElement;
+      returnTo = active && active !== document.body && active !== fab ? active : null;
+      open = true;
+      panel.hidden = false;
+      fab.hidden = true;
+      fab.setAttribute("aria-expanded", "true");
+      docEl.classList.add("xbt-dock-open");
+      syncMode();
+      focusIn();
+      if (cfg.onOpen) cfg.onOpen();
+    }
+    function doClose() {
+      if (!open) return;
+      open = false;
+      panel.hidden = true;
+      fab.hidden = false;
+      fab.setAttribute("aria-expanded", "false");
+      docEl.classList.remove("xbt-dock-open");
+      syncMode();
+      // Focus goes back to what opened the panel: the bubble, or a page control that called open().
+      var back = returnTo && returnTo.isConnected && !returnTo.disabled && returnTo.getClientRects().length ? returnTo : fab;
+      returnTo = null;
+      back.focus();
+      if (cfg.onClose) cfg.onClose();
+    }
+
+    fab.addEventListener("click", doOpen);
+    closeBtn.addEventListener("click", doClose);
+    panel.addEventListener("keydown", function (ev) {
+      if (ev.key === "Escape" && !ev.isComposing && !ev.defaultPrevented) { ev.preventDefault(); doClose(); return; }
+      if (ev.key !== "Tab" || !full()) return;
+      var list = focusables(panel);
+      if (!list.length) return;
+      var first = list[0], last = list[list.length - 1];
+      if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+      else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+    });
+
+    return Object.assign({}, ask, {
+      open: doOpen,
+      close: doClose,
+      toggle: function () { if (open) doClose(); else doOpen(); },
+      isOpen: function () { return open; },
+      panel: panel,
+      bubble: fab
+    });
+  }
+
+  // cfg: {band, controls, ask, idPrefix}. The band and controls go into root; Ask Claude goes behind
+  // the chat bubble (mountAskDock), added at the end of cfg.ask.host (default document.body).
   function mountTop(root, cfg) {
     cfg = cfg || {};
     root.innerHTML = '<div class="xbt-top"><div data-xbt-slot="band"></div>' +
-      (cfg.controls ? '<div data-xbt-slot="controls"></div>' : "") +
-      (cfg.ask ? '<div data-xbt-slot="ask"></div>' : "") + "</div>";
+      (cfg.controls ? '<div data-xbt-slot="controls"></div>' : "") + "</div>";
     function slot(n) { return root.querySelector('[data-xbt-slot="' + n + '"]'); }
     return {
       band: mountBand(slot("band"), cfg.band),
       controls: cfg.controls ? mountControls(slot("controls"), Object.assign({ idPrefix: cfg.idPrefix }, cfg.controls)) : null,
-      ask: cfg.ask ? mountAsk(slot("ask"), Object.assign({ idPrefix: cfg.idPrefix }, cfg.ask)) : null
+      ask: cfg.ask ? mountAskDock(cfg.ask.host, Object.assign({ idPrefix: cfg.idPrefix }, cfg.ask)) : null
     };
   }
 
@@ -678,7 +962,7 @@
       return ref;
     }
 
-    function lockApp() { setInert(cfg.app, true); }
+    function lockApp() { setInert(cfg.app, true); setLocked(true); }
 
     function run(isReload) {
       if (inFlight) return inFlight;
@@ -705,6 +989,7 @@
         if (res.ok) {
           root.hidden = true;
           setInert(cfg.app, false);
+          setLocked(false);
           unlocked = true;
           if (cfg.onReady) cfg.onReady(res.results, res.timings, { reload: !!isReload });
         } else if (isReload && cfg.onReloadFail) {
@@ -738,10 +1023,13 @@
 
   return {
     Q_MAX: Q_MAX, MAX_STARTERS: MAX_STARTERS, SLOW_AFTER_MS: SLOW_AFTER_MS, CONCURRENCY: CONCURRENCY, FILE_TIMEOUT_MS: FILE_TIMEOUT_MS,
+    DOCK_FULL_QUERY: DOCK_FULL_QUERY, MULTI_FIND_AT: MULTI_FIND_AT,
     TEXT: TEXT, DEFAULT_MODELS: DEFAULT_MODELS, DEFAULT_EFFORTS: DEFAULT_EFFORTS,
     esc: esc, bandHtml: bandHtml, controlsHtml: controlsHtml, orderedActions: orderedActions,
+    multiSummary: multiSummary, multiNext: multiNext,
     askHtml: askHtml, askControlState: askControlState, statusLine: statusLine, limitStarters: limitStarters,
     runPreload: runPreload, makeRef: makeRef,
-    mountBand: mountBand, mountControls: mountControls, mountAsk: mountAsk, mountTop: mountTop, mountSplash: mountSplash
+    mountBand: mountBand, mountControls: mountControls, mountAsk: mountAsk, mountAskDock: mountAskDock,
+    mountTop: mountTop, mountSplash: mountSplash
   };
 });

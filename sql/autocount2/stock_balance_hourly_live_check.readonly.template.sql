@@ -226,4 +226,43 @@ WHERE l.ItemCode IS NOT NULL
     AND COALESCE(l.Qty, 0) > COALESCE(l.TransferedQty, 0)
     AND DATEDIFF(day, CAST(h.DocDate AS date), DATEADD(day, -1, CAST(GETDATE() AS date))) > 60;
 
+-- 11. #246 L8-A stock adjustments. Run before setting analysis.adjustments.enabled to true.
+--     11a. Columns the adjustment read uses: a NULL means the column is missing and the analysis
+--     read would fail as analysis_read_failed.
+SELECT
+    COL_LENGTH(N'dbo.StockDTL', N'DocType') AS StockDTLDocTypeLength,
+    COL_LENGTH(N'dbo.StockDTL', N'DocKey') AS StockDTLDocKeyLength,
+    COL_LENGTH(N'dbo.ADJ', N'DocKey') AS ADJDocKeyLength,
+    COL_LENGTH(N'dbo.ADJ', N'Description') AS ADJDescriptionLength,
+    COL_LENGTH(N'dbo.StockTake', N'ToAdjDocKey') AS StockTakeToAdjDocKeyLength;
+
+--     11b. Totals per kind, to compare with the analysis manifest's "adjustments.kinds" after the
+--     first build (ledger_rows, units_in, units_out). Same rule as the exporter: SA rows after
+--     golive_day (2026-07-31) and before today; stock items only; placeholder out. The patterns are
+--     the default settings: use the VM's analysis.adjustments values if they differ. Totals only:
+--     no item, description or document number comes back.
+SELECT
+    k.AdjustKind,
+    COUNT_BIG(*) AS LedgerRows,
+    SUM(CASE WHEN k.Qty > 0 THEN k.Qty ELSE 0 END) AS UnitsIn,
+    SUM(CASE WHEN k.Qty < 0 THEN 0 - k.Qty ELSE 0 END) AS UnitsOut
+FROM (
+    SELECT d.Qty,
+        CASE
+            WHEN EXISTS (SELECT 1 FROM dbo.StockTake AS t WHERE t.ToAdjDocKey = d.DocKey) THEN N'stock_take'
+            WHEN UPPER(h.Description) LIKE N'POSTED FROM STOCK TAKE%' THEN N'stock_take'
+            WHEN UPPER(h.Description) LIKE N'%STAFF PURCHASE%' THEN N'staff_purchase'
+            ELSE N'correction'
+        END AS AdjustKind
+    FROM dbo.StockDTL AS d
+    LEFT JOIN dbo.ADJ AS h ON h.DocKey = d.DocKey
+    LEFT JOIN dbo.Item AS i ON i.ItemCode = d.ItemCode
+    WHERE d.DocType = N'SA'
+        AND d.DocDate >= '2026-08-01' AND d.DocDate < CAST(GETDATE() AS date)
+        AND COALESCE(i.StockControl, N'T') <> N'F'
+        AND d.ItemCode NOT IN (N'Default Item')
+) AS k
+GROUP BY k.AdjustKind
+ORDER BY k.AdjustKind;
+
 SET NOEXEC OFF;

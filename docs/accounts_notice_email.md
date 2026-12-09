@@ -3,7 +3,7 @@
 `XB Accounts Notice Email` ([`n8n-workflows/accounts_notice_email.workflow.json`](../n8n-workflows/accounts_notice_email.workflow.json)) is the shared n8n sub-workflow that emails staff about accounts and sends the weekly sales reports. It is the only route allowed to do that: `XB Ops Alert Email` stays the operations-only route and is not widened.
 
 - **What starts it:** another n8n workflow, through Execute Workflow. It has no webhook and no schedule.
-- **Callers:** the weekly AR/AP summary and the AP due reminder (AR/AP accounts notices), the consignment invoice check, **Sales Weekly - Send Report** (the five weekly sales reports, [sales_weekly.md](sales_weekly.md)), and later the Town Council missing-notice check.
+- **Callers:** the weekly AR/AP summary and the AP due reminder (AR/AP accounts notices), the consignment invoice check, **Sales Weekly - Send Report** (the five weekly sales reports, [sales_weekly.md](sales_weekly.md)), the Town Council notice intake and the SIMBA invoice intake (trial copies only, see [Intake trial copy](#intake-trial-copy-intake_trial)), and later the Town Council missing-notice check.
 - **Status:** live in test mode. It was imported and published at weekly sales step W2, with `test_mode` true and no kind in `live_kinds`, so every notice goes as a TEST email to the operations inbox. Each further live step below needs its own owner OK.
 
 ## The contract
@@ -12,8 +12,8 @@
 
 | Key | Rule |
 | --- | --- |
-| `kind` | The accounts family: `AR_OVERDUE_WEEKLY`, `AP_DUE`, `AP_NOT_KEYED`, `CONSIGN_MATCH`, `CONSIGN_REVIEW`, `TC_MISSING`. The sales family: `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`. |
-| `ref` | The caller's idempotency key, `^[A-Za-z0-9_:.+-]{1,80}$`. Examples: `week:2026-12-07`, `apdue:2026-12-09`, `consign:<supplier>-<invoice no>`, `notkeyed:<supplier>-<invoice no>`, `tc:2027-01`. |
+| `kind` | The accounts family: `AR_OVERDUE_WEEKLY`, `AP_DUE`, `AP_NOT_KEYED`, `CONSIGN_MATCH`, `CONSIGN_REVIEW`, `TC_MISSING`, and the test-only `INTAKE_TRIAL`. The sales family: `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`. |
+| `ref` | The caller's idempotency key, `^[A-Za-z0-9_:.+-]{1,80}$`. Examples: `week:2026-12-07`, `apdue:2026-12-09`, `consign:<supplier>-<invoice no>`, `notkeyed:<supplier>-<invoice no>`, `tc:2027-01`, `trial:<source>-<Gmail message id>`. |
 | `short` | The subject tail: 1-100 printable ASCII characters, not blank. |
 | `lines` | The body: 1-40 strings of printable ASCII, each at most 300 characters, at most 6,000 characters joined. Rendered by the caller from fixed templates. Required even with a `report`: it is the text-only fallback. |
 | `report` | Optional (`null` or left out when the caller has none). A closed staff report for the polished layout; see [The report input](#the-report-input). |
@@ -68,6 +68,7 @@ Recipients are roles, fixed per kind. Each role has one address, set only in the
 | `CONSIGN_MATCH` | Invoice check | ACCOUNTS_INBOX | - |
 | `CONSIGN_REVIEW` | Invoice check - please review | ACCOUNTS_INBOX | DIRECTOR |
 | `TC_MISSING` | Town Council notice missing | ACCOUNTS_INBOX | - |
+| `INTAKE_TRIAL` | Intake trial copy | `test_recipient` only, always | - |
 | `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL` | Weekly sales | DIRECTOR, SALES_LEAD | OWNER |
 
 | Family | Subject tag | Reply-To | Footer in real mode | Header band |
@@ -84,7 +85,25 @@ A kind is sent for real only when `test_mode` is false **and** the kind is liste
 - **Test mode** (`test_mode` true, the import default, or the kind not in `live_kinds`): the notice goes only to `test_recipient` (the operations inbox, which is the owner's). Subject `[XB accounts TEST] <label> <short>` or `[XB sales TEST] <label> <short>`. The first body line names the roles it would go to, for example `TEST: would go to DIRECTOR, SALES_LEAD, cc OWNER`: roles, never addresses. Only `test_recipient` must be set.
 - **Real mode** (`test_mode` false and the kind in `live_kinds`): subject `[XB accounts] <label> <short>` or `[XB sales] <label> <short>`. Every role the kind sends to, copies or replies to must hold exactly one address; otherwise the notice is `rejected` `NOTICE_SETTINGS` and nothing is sent.
 - `live_kinds` is empty or a comma-separated list of kind names with no spaces (for example `AR_OVERDUE_WEEKLY,AP_DUE`). Any other value, or a name that is not a kind, is `rejected` `NOTICE_SETTINGS` for every call.
+- `INTAKE_TRIAL` is test-only: it goes to `test_recipient` whatever `test_mode` and `live_kinds` say, and listing it in `live_kinds` is `rejected` `NOTICE_SETTINGS` for every call.
 - Every body ends with a fixed footer: the kind and ref, and either "Replies go to the accounts inbox." or "Test mode: sent to the operations inbox only."
+
+### Intake trial copy (`INTAKE_TRIAL`)
+
+While the supplier invoice intakes are trialled (owner, 8 Dec 2026), every intake run that acts on an email (files an invoice, writes a review note, or raises a consignment check result) sends the owner one short copy. Runs that ignore an email send nothing. The intake's `trial_copy` setting switches it on (true at go-live) and off (a settings-only live edit, owner phrase "OK stop intake trial copies").
+
+- **Recipient:** always `test_recipient` (the operations inbox), even after `test_mode` is false, so it can never reach staff. Subject `[XB accounts TEST] Intake trial copy <short>`; first body line `TEST: intake trial copy, always sent to the operations inbox only`; logged as `ACCOUNTS-TEST`.
+- **Closed shape** (anything else is `rejected` and nothing is sent):
+
+| Field | Rule |
+| --- | --- |
+| `ref` | `trial:<tc, consign or simba>-<the full Gmail message id, lowercase hex>` (`NOTICE_REF`) |
+| `short` | `<SOURCE> <RESULT> <MON YYYY>`, or `<SOURCE> <RESULT> month unknown`, matching lines 1-3 (`NOTICE_SHORT`) |
+| `lines` | exactly six, in this order (`NOTICE_LINES`): `Source: TC` / `CONSIGN` / `SIMBA`; `Result: <RESULT>` (TC and SIMBA: `FILED` or `REVIEW`; CONSIGN: `MATCH`, `MISMATCH` or `CANNOT_CHECK`); `Month: <MON YYYY>` or `Month: unknown`; `Invoice number: ...<last 1-3 letters or digits>` or `Invoice number: none`; `Drive file: https://drive.google.com/file/d/<file id>/view` or `Drive file: none`; `Gmail message: ...<last 3 characters of the ref's message id>` |
+| `report` | not allowed (`NOTICE_KEYS`); `null` is the same as none |
+
+- No amount, address, supplier invoice text or email text can fit these lines.
+- **Answer:** as every kind. The intakes treat `sent`, or `held` `NOTICE_DUPLICATE` (the same email run again), as done; anything else is a trial copy failure: the filing stays, and the run fails after the batch with one `TC-NOTICE` or `CONSIGN-INV` alert naming the Gmail message id's last 3 characters.
 
 ### Duplicates and flood
 
@@ -141,6 +160,7 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
 3. **One test call** from the n8n editor with test input (for example kind `CONSIGN_MATCH`, ref `test:1`, short `TEST 1`, one fake line): one `[XB accounts TEST] Invoice check TEST 1` email reaches the operations inbox, with no Cc and Reply-To the operations inbox; one `ACCOUNTS-TEST` `sent` row in the log, `code` empty. In Gmail, Show original lists a `text/plain` and a `text/html` part. A second identical call answers `held` `NOTICE_DUPLICATE`. A second test call with a fake `report` shows the report layout.
 4. **Go live** (only after the test emails were seen): set `test_mode` false, fill `director`, `accounts_lead`, `accounts_inbox`, and list the accounts kinds being switched on in `live_kinds`; read back. Staff receive real notices of those kinds from the next call; every other kind stays in test.
 5. **Sales kinds** (the weekly sales install, [sales_weekly.md](sales_weekly.md)): the update that adds them keeps `live_kinds` as it is and leaves `sales_lead` and `owner` as placeholders, so every sales report stays a `[XB sales TEST]` email to the operations inbox. Each sales kind goes live only by adding it to `live_kinds` (with `director`, `sales_lead` and `owner` filled), one owner OK per channel.
+6. **Intake trial copies** (executor step S0b of the intakes go-live, "OK invoice intakes setup"): back up the live copy, update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and the published state; read back: the diff is the kind list, its checks and the two notes only. Rollback: re-apply the backup. Nothing else changes for the other kinds.
 
 ## Rollback
 
@@ -151,4 +171,4 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
 
 ## Tests
 
-[tests/test_accounts_notice_email_workflow.py](../tests/test_accounts_notice_email_workflow.py) runs the committed Code nodes offline with fake data: every kind in test and real mode, `live_kinds` (one family live while the other stays in test), each refusal (the `report` rules included), the settings rules, duplicates, the flood caps, an unreadable log, the error code, both email layouts and the text-only fallback. [tests/test_xb_email_render.py](../tests/test_xb_email_render.py) covers the shared renderer: HTML escaping, the line layout, the report check, the MIME message and that every copy matches the source. `tests/test_ops_alert_email_workflow.py` proves `ACCOUNTS` rows never change an ops alert's fold or flood decision.
+[tests/test_accounts_notice_email_workflow.py](../tests/test_accounts_notice_email_workflow.py) runs the committed Code nodes offline with fake data: every kind in test and real mode, `INTAKE_TRIAL` (always to the test recipient, its closed lines and short), `live_kinds` (one family live while the other stays in test), each refusal (the `report` rules included), the settings rules, duplicates, the flood caps, an unreadable log, the error code, both email layouts and the text-only fallback. [tests/test_xb_email_render.py](../tests/test_xb_email_render.py) covers the shared renderer: HTML escaping, the line layout, the report check, the MIME message and that every copy matches the source. `tests/test_ops_alert_email_workflow.py` proves `ACCOUNTS` rows never change an ops alert's fold or flood decision.

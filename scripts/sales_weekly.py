@@ -4,9 +4,10 @@ Runs on the server PC as the scheduled task \\XB\\XB-SalesWeekly (Monday 09:00, 
 12:00). It only READS the files the nightly AC2 sales extract (S2) delivers through Google Drive
 for desktop:
 
-  finance folder:  last_run_status.json, latest_manifest.json, sales_margin_feed.json
-                   (only as_of_local, data_from, stores and each month's platform status are used;
-                   no cost or margin field is ever read into an output)
+  finance folder:  last_run_status.json, latest_manifest.json, sales_margin_feed.json.gz when
+                   the manifest lists it, else sales_margin_feed.json (the same feed; only
+                   as_of_local, data_from, stores and each month's platform status are used; no
+                   cost or margin field is ever read into an output)
   sales folder:    sales_lines_<YYYY-MM>.csv, every month listed in the manifest
 
 It checks that the data is fresh and complete (freshness, run status, file hashes against the
@@ -35,6 +36,7 @@ Standard library only. Docs: docs/sales_weekly.md
 
 import argparse
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -65,6 +67,9 @@ RECON_SCRIPT_SCHEMA = "xb.shopify_apps_script_week.v1"
 STATUS_FILE = "last_run_status.json"
 MANIFEST_FILE = "latest_manifest.json"
 FEED_FILE = "sales_margin_feed.json"
+# The same feed gzipped (#246 L8-B). Read first when the manifest lists it; the .json stays the
+# fallback for runs that wrote only the .json.
+FEED_GZ_FILE = FEED_FILE + ".gz"
 STATE_FILE = "sales_weekly_state.json"
 SALES_CSV_RE = re.compile(r"^sales_lines_(\d{4}-\d{2})\.csv$")
 SALES_LINE_FIELDS = (
@@ -389,6 +394,27 @@ def _read_bytes(path):
         raise Hold(HOLD_FILES_MISSING, "files") from None
 
 
+def read_feed(fin, finance_outputs):
+    """(feed bytes as published, its manifest name). The .gz first when the manifest lists it,
+    else the .json; the hash is checked against the manifest by the caller, on the bytes read."""
+    name = FEED_GZ_FILE if isinstance(finance_outputs, dict) and FEED_GZ_FILE in finance_outputs else FEED_FILE
+    return _read_bytes(fin / name), name
+
+
+def feed_text(published, name):
+    """The feed's JSON bytes: the .gz decompressed (bounded), the .json as is."""
+    if name != FEED_GZ_FILE:
+        return published
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(published)) as fh:
+            data = fh.read(MAX_FILE_BYTES + 1)
+    except (OSError, EOFError):
+        raise Hold(HOLD_UNREADABLE, "files") from None
+    if len(data) > MAX_FILE_BYTES:
+        raise Hold(HOLD_UNREADABLE, "files")
+    return data
+
+
 def _json(data):
     try:
         value = json.loads(data.decode("utf-8"))
@@ -486,8 +512,9 @@ def read_snapshot(settings, now):
     fin, sales = Path(settings["finance_folder"]), Path(settings["sales_folder"])
     status = _json(_read_bytes(fin / STATUS_FILE))
     manifest = _json(_read_bytes(fin / MANIFEST_FILE))
-    feed_bytes = _read_bytes(fin / FEED_FILE)
-    feed = _json(feed_bytes)
+    outputs = manifest.get("outputs")
+    feed_bytes, feed_name = read_feed(fin, outputs.get("finance") if isinstance(outputs, dict) else None)
+    feed = _json(feed_text(feed_bytes, feed_name))
 
     if status.get("status") != "success" or manifest.get("status") != "success":
         raise Hold(HOLD_RUN_FAILED, "files")
@@ -518,7 +545,7 @@ def read_snapshot(settings, now):
     if (not isinstance(outputs, dict) or not isinstance(outputs.get("finance"), dict)
             or not isinstance(outputs.get("sales"), dict) or not isinstance(months_meta, dict)):
         raise Hold(HOLD_UNREADABLE, "files")
-    if outputs["finance"].get(FEED_FILE) != hashlib.sha256(feed_bytes).hexdigest():
+    if outputs["finance"].get(feed_name) != hashlib.sha256(feed_bytes).hexdigest():
         raise Hold(HOLD_TIE_OUT, "files")
     names = {}
     for name in outputs["sales"]:

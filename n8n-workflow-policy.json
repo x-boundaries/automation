@@ -6,7 +6,10 @@
     "https://drive.google.com/file/d/",
     "https://gmail.googleapis.com/gmail/v1/users/me/messages/",
     "https://gmail.googleapis.com/gmail/v1/users/me/messages/{{expr}}",
+    "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+    "https://gmail.googleapis.com/gmail/v1/users/me/labels",
     "https://gmail.googleapis.com/gmail/v1/users/me/messages/{{expr}}/attachments/{{expr}}",
+    "https://gmail.googleapis.com/gmail/v1/users/me/messages/{{expr}}/modify",
     "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
     "https://gmail.googleapis.com/gmail/v1/users/me/threads/",
     "https://gmail.googleapis.com/gmail/v1/users/me/threads/{{expr}}"

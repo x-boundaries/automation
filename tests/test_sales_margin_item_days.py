@@ -88,8 +88,11 @@ class ItemDaysFixtureTest(TempDirCase):
         self.assertEqual(d["channels"][2]["label"], "MG store (till)")
         self.assertEqual(d["item_fields"], ["code", "description", "category", "brand", "group"])
         self.assertEqual(d["row_fields"], ["day", "channel", "item", "units", "gross", "discount", "net_sale", "cost",
-                                           "fees", "giveaway_units", "returned_units", "returned_sales"])
-        self.assertEqual(d["unallocated_fields"], ["month", "channel", "discounts", "fees"])
+                                           "fees", "giveaway_units", "returned_units", "returned_sales",
+                                           "customer_group"])
+        self.assertEqual(d["unallocated_fields"], ["month", "channel", "discounts", "fees", "customer_group"])
+        self.assertEqual([g["name"] for g in d["customer_groups"]], ["wholesale", "key_account", "other"])
+        self.assertEqual(d["customer_group_channels"], ["other"])
         self.assertEqual(d["items"], [
             ["ZP001", "ZZ_000001_Test Jacket", "JACKETS", "ZZ", "FAKE-STOCK"],
             ["ZP002", "ZZ_000002_Test Socks", "SOCKS", "ZZ", "FAKE-STOCK"],
@@ -121,7 +124,7 @@ class ItemDaysFixtureTest(TempDirCase):
                 g = got[r["date"][:7]]
                 for k in ("net_sale", "discount", "cost", "fees"):
                     g[k] += r[k]
-        for month, channel, discounts, fees in self.data["unallocated"]:
+        for month, channel, discounts, fees, _ in self.data["unallocated"]:
             if self.data["channels"][channel]["name"] == "marketplace":
                 got[month]["net_sale"] += discounts
                 got[month]["discount"] += discounts
@@ -130,7 +133,7 @@ class ItemDaysFixtureTest(TempDirCase):
             want = {k: sum(cents(p[f]) for p in m["platforms"].values())
                     for k, f in (("net_sale", "sales"), ("discount", "discounts"), ("cost", "cost"), ("fees", "fees"))}
             self.assertEqual(dict(got[m["month"]]), want, m["month"])
-        self.assertIn(["2026-10", 0, 0, -150], self.data["unallocated"], "IV-2610-0106 fee on no invoice")
+        self.assertIn(["2026-10", 0, 0, -150, None], self.data["unallocated"], "IV-2610-0106 fee on no invoice")
 
     def test_t2_store_views_tie_to_the_feed_store_months(self):
         for m in self.run_.feed["stores"]["months"]:
@@ -251,7 +254,8 @@ class ItemDaysVariantTest(TempDirCase):
                          (9500, -1200, 8300))
         self.assertEqual(pick(find(item_rows, "2026-11-10", "other", "ZP001"), "gross", "discount", "net_sale"),
                          (6000, -2400, 3600))
-        self.assertIn(["2026-11", CHANNELS.index("other"), -500, 0], data["unallocated"])
+        # The wholesale customer is in the example's private list: group 0 (wholesale).
+        self.assertIn(["2026-11", CHANNELS.index("other"), -500, 0, 0], data["unallocated"])
 
     def test_late_fee_in_the_next_month_ties_both_months(self):
         header, rows = self.fixture_rows()
@@ -300,7 +304,9 @@ class ItemDaysVariantTest(TempDirCase):
             r.pop("item_category")
             r.pop("item_brand")
         _, _, data = self.built(rows, header)
-        self.assertEqual({(i[2], i[3]) for i in data["items"]}, {("", "")})
+        # No ItemBrand column: the brand falls back to the description prefix, labelled as such.
+        self.assertEqual({(i[2], i[3]) for i in data["items"]},
+                         {("", "ZZ (from description)"), ("", "YY (from description)")})
 
     def test_newest_category_wins_and_blank_does_not_hide_it(self):
         header, rows = self.fixture_rows()

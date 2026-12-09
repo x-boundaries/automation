@@ -98,6 +98,14 @@ class Transport:
         return answer
 
 
+def without_status_run_id(text, run_id):
+    """The run status text with its run id blanked. The status carries the full random uuid4 hex, so a digit
+    check on it once failed by chance (main run 48110293664 found "560" inside the run id). The text must
+    carry `run_id` exactly once, in the run_id field, so the check that follows stays a real check."""
+    assert text.count(run_id.hex) == 1 and '"run_id": "%s"' % run_id.hex in text, text
+    return text.replace(run_id.hex, "<id>")
+
+
 def paid_book():
     """The fake book a week later: DEBT-A01's 1,200.00 invoice paid, DEBT-A04's old invoice cleared."""
     data = base.fixture_data()
@@ -510,8 +518,10 @@ class TrackerTests(TrackingTestCase):
         self.assertEqual(list(self.state()["weeks"]), ["2026-11-16"])
 
     def test_status_carries_codes_only(self):
-        self.run_at(TUE)
-        text = (self.drive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8")
+        run_id = base.run_id_with("1450")
+        with mock.patch.object(arap.uuid, "uuid4", return_value=run_id):
+            self.run_at(TUE)
+        text = without_status_run_id((self.drive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"), run_id)
         for leak in ("DEBT-A01", "Example Trading", "1450", "CRED-B03"):
             self.assertNotIn(leak, text)
 
@@ -1079,7 +1089,9 @@ class ReminderTests(TrackingTestCase):
 
     def test_the_post(self):
         transport = Transport()
-        self.run_reminder(at(17), transport)
+        run_id = base.run_id_with("560")
+        with mock.patch.object(arap.uuid, "uuid4", return_value=run_id):
+            self.run_reminder(at(17), transport)
         call = transport.calls[-1]
         self.assertEqual(call["url"], REMINDER_URL)
         self.assertEqual(call["headers"]["X-XB-Alert-Token"], FAKE_SECRET)
@@ -1088,11 +1100,11 @@ class ReminderTests(TrackingTestCase):
         self.assertEqual(tuple(payload), tracking.REMINDER_PAYLOAD_KEYS)
         self.assertEqual((payload["schema"], payload["event"], payload["day"]),
                          ("xb.ac2.ap_due_reminder.v1", "ac2_ap_due_reminder", "2026-11-17"))
-        self.assertRegex(payload["run_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(payload["run_id"], run_id.hex)
         # Every open selected invoice, listed or not, for the not-keyed check.
         self.assertEqual(payload["keyed"], [{"creditor": "CRED-B03", "doc_no": "PI-0503", "ref": "REF-503"},
                                             {"creditor": "CRED-B03", "doc_no": "PI-0504", "ref": "REF-504"}])
-        status = (self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8")
+        status = without_status_run_id((self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"), run_id)
         for leak in ("CRED-B03", "PI-0503", "Example Supplier", "560"):
             self.assertNotIn(leak, status)
 
