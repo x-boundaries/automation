@@ -7,7 +7,7 @@ Slice S2 also puts the traveller on the `TREKKERS` member type in AutoCount whil
 **Status:** live in observe since 8 Dec 2026, every write switch off.
 - The scheduled task `\XB\XB-XtTillStatus` on the AutoCount server runs `observe` hourly from 10:20 to 22:20 from a pinned clone. `shopify_write_enabled`, `ac2_write_enabled`, `create_enabled` and `tag_write_enabled` are all false, so it counts and keeps its run record but changes nothing in Shopify or AutoCount.
 - Installed with it: the tool's Shopify app "XB XT Till Status", the error emails (system `XT-TILL`, through "XT Till Status - Error Email" and "XB Ops Alert Email"), and the member type `TREKKERS` in AutoCount (S2-L2). Steps L1 to L3 and S2-L1 to S2-L3 below are done.
-- `outlet_hours` stays `{}` (every hour counts) until the owner confirms each outlet's shop hours, so the evening `pos_sync_stale` email continues until then (see "Till sync and shop hours").
+- `outlet_hours` is `{}` on the server (every hour counts) until step H-L1 sets the owner's till hours, so the evening `pos_sync_stale` email continues until then (see "Till sync and shop hours").
 - Merging changes nothing live: the task runs its pinned clone, and a new commit reaches the server only through a VM step with the owner's OK.
 
 The S2 AutoCount switch is refused until the member tools' slice S3 (member core and the tags tool read the traveller type) is merged, and creates also until the member sign-up sync's slice S4 (it links a created record); each of those PRs clears its own flag (`AC2_WRITES_NEED_S3`, `CREATES_NEED_S4`). Each live step below needs the owner's OK at the time.
@@ -75,6 +75,9 @@ A till syncs its receipts to AutoCount only while its shop is open, and some out
 - **Not used:** "a till is stale when it has receipts newer than its last sync". AutoCount only holds the receipts a sync has already brought in (9 Dec: newest receipts 20:51 and 11:20, both before the last sync), so the unsent receipts that make a till stale are never visible there, and the check could never fire.
 - **Limits:** a day the shop is shut (a public holiday) still counts its hours, so a whole closed day alerts once that afternoon (writes held, the safe side). An outlet's hours set later than its real closing time bring back the evening email; set them earlier and a real evening lag waits until the next open hours. Use the real hours.
 - The run-level hold is unchanged: any stale till means no Shopify write that run.
+- **Planned live values (step H-L1):** XB01 and XB05 `10:00` to `22:00`, the owner's till hours (9 Dec 2026). Any other outlet is open 24/7 and gets no entry.
+  - XB05's sync client went offline at 17:04 on 8 Dec. If it does that again with the shop open to 22:00, the till passes 240 open minutes at about 21:00, so the 21:20 and 22:20 runs still raise `pos_sync_stale`. That counts as a real lag under this rule.
+  - If that keeps happening, check whether the XB05 till PC stays on until closing, rather than shortening its hours.
 
 ## Slice S2: the traveller type and the customer tag
 
@@ -164,6 +167,7 @@ Exit codes: 0 ok, 3 alerts or a stop (or a hold), 1 a failed run, 2 refused. `re
 | S2-L4 | After the member tools' slice S3 merges: the pinned clone at a commit where `check-config` accepts the AutoCount switch, a copy of the private config, then `ac2_write_enabled` true with the live lock root, credential and login mode; one `apply` by hand with caps of 1; read back each record | VM Claude, owner OK |
 | S2-L5 | `tag_write_enabled` true (app has `write_customers`), one `apply` by hand, read back the tags | VM Claude, owner OK |
 | S2-L6 | After the sign-up sync's slice S4 merges: `create_enabled` true; one create by hand, read back | VM Claude, owner OK |
+| H-L1 | Shop hours (after the shop-hours change merges). Point the task at a pinned clone at a commit with `outlet_hours`. Add `"outlet_hours": {"XB01": ["10:00", "22:00"], "XB05": ["10:00", "22:00"]}` to the private config (owner's till hours, 9 Dec 2026; any other outlet is open 24/7 and gets no entry). Run `check-config`: it shows `outlet_hours` 2. Read `stale_outlets` in the next 21:20, 22:20 and 10:20 runs | VM Claude, owner OK |
 
 Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UAT: none in S1 (nothing changes at the till). S2 owner UAT after S2-L4: at the till, a traveller with a live code shows `TREKKERS`; after the trip ends it shows `GUEST`.
 
