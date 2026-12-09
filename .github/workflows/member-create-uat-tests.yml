@@ -261,6 +261,11 @@ on:
       # runs the task's real events through it and reads its README entry and runbooks. Exact entries.
       - "n8n-workflows/sales_weekly_send.workflow.json"
       - "tests/test_sales_weekly_send_workflow.py"
+      # Shared Ask Claude engine for the dashboards (#246 Hub L2). The `rest` shard runs
+      # tests/test_xb_ask.py (Node over fake pages, fake tools and a scripted fake Claude). Exact entries.
+      - "dashboards/shared/xb_ask.js"
+      - "tests/test_xb_ask.py"
+      - "tests/fixtures/xb_ask_rules.fake.md"
   workflow_dispatch:
 
 jobs:

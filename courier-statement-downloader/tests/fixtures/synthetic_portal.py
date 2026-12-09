@@ -56,6 +56,8 @@ class Scenario:
     landing_post: bool = False                  # the landing page posts an unlisted gateway operation
     username_probe: bool = False                # typing the username reads /api/accounts/<it>/status
     stray_dated_row: str = ""                   # a "Mon YYYY" row for this month in the newest year's list
+    login_never_shows: bool = False             # the login page stays on a loader; its form never shows
+    two_username_fields: bool = False           # the password form holds two username fields
     files: dict[str, bytes] = field(default_factory=dict)
 
     def file_for(self, name: str) -> bytes:
@@ -82,6 +84,7 @@ class SyntheticPortal:
         self.scenario = scenario
         self.requests: list[tuple[str, str]] = []
         self.bodies: list[bytes] = []
+        self.languages: list[str] = []  # Accept-Language of each request
         self._lock = threading.Lock()
         self.release = threading.Event()  # ends a hung login answer
         portal = self
@@ -93,6 +96,7 @@ class SyntheticPortal:
             def _record(self, body: bytes = b"") -> None:
                 with portal._lock:
                     portal.requests.append((self.command, self.path))
+                    portal.languages.append(self.headers.get("Accept-Language") or "")
                     if body:
                         portal.bodies.append(body)
 
@@ -218,6 +222,12 @@ class SyntheticPortal:
             return b"""<!doctype html><html><body>
 <p>Enter the code we sent to your phone.</p><input id="otp-input" placeholder="code">
 </body></html>"""
+        if self.scenario.login_never_shows:
+            return b"""<!doctype html><html><body>
+<div id="loader">Loading</div>
+<form id="pw-form" style="display:none"><input id="username" autocomplete="off"></form>
+</body></html>"""
+        second_username = '<input id="username" name="again">' if self.scenario.two_username_fields else ""
         login_url = "/index.php/?_m=login" if self.scenario.gateway else "/api/session?_m=login"
         landing = "/" if self.scenario.gateway else "/settings/statements"
         decoy = ("await fetch('/index.php/?_m=sync_state', {method: 'POST', headers: {'Content-Type': 'application/json'},"
@@ -230,7 +240,7 @@ class SyntheticPortal:
 <div id="code-first"><p>We will send a code to your phone.</p>
 <button id="use-password" type="button">Log in with password</button></div>
 <form id="pw-form" style="display:none" onsubmit="return false;">
-<input id="username" autocomplete="off"><input id="password" type="password">
+<input id="username" autocomplete="off">{second_username}<input id="password" type="password">
 <button id="submit" type="button">Log in</button></form>
 <div id="login-error" style="display:none">Wrong login</div>
 <input id="otp-input" style="display:none" placeholder="code">
