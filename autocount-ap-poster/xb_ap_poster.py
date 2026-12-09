@@ -492,6 +492,15 @@ class RowState:
     posted_keys: set[str] = field(default_factory=set)
     refused_keys: set[str] = field(default_factory=set)
     detail: dict[str, Any] | None = None  # why the last post or cancel was not made
+    approved_at: str | None = None  # the approval the latest post or hold answer answers
+    requested_at: str | None = None  # the undo the latest undo answer answers (None after a new approval answer)
+
+
+def _key_time(key: Any, row_id: str) -> str | None:
+    """`approved_at` or `requested_at` back from a "<row_id>@<time>" key."""
+    if isinstance(key, str) and key.startswith(row_id + "@"):
+        return key[len(row_id) + 1:]
+    return None
 
 
 class Ledger:
@@ -537,6 +546,11 @@ class Ledger:
         r = self.row(row_id)
         if kind in ("evaluated", "post_intent", "posted", "post_released", "cancel_intent", "cancelled", "post_not_made", "cancel_not_made"):
             r.detail = e.get("detail")
+        if kind in ("evaluated", "post_intent", "posted", "post_not_made", "approval_used_up"):
+            # A post or hold answer: it answers this approval, not an earlier undo.
+            r.approved_at, r.requested_at = _key_time(e.get("approval_key"), row_id), None
+        elif kind in ("cancel_intent", "undo_processed"):
+            r.requested_at = _key_time(e.get("undo_key"), row_id)
         if kind == "evaluated":
             r.status, r.approval_key, r.payload_sha256 = e["status"], e["approval_key"], e["payload_sha256"]
             r.reasons, r.would = list(e.get("reasons", [])), e.get("would")
@@ -552,6 +566,8 @@ class Ledger:
             r.status, r.reasons = "HELD", list(e.get("reasons", []))
             if e.get("approval_key"):
                 r.refused_keys.add(e["approval_key"])
+        elif kind == "approval_used_up":
+            r.refused_keys.add(e["approval_key"])
         elif kind == "post_released":
             r.status, r.reasons = "NEW", []
         elif kind == "cancel_intent":
@@ -1039,6 +1055,12 @@ def result_record(row: RowState, settings: Settings, at: str) -> dict[str, Any] 
         record["would"] = row.would
     if row.detail:
         record["detail"] = row.detail
+    # The key this result answers, so the approval workflow can tell a fresh
+    # answer from an old one: approved_at for a post or hold answer (null only
+    # when the approved file could not be read), requested_at for an undo answer.
+    record["approved_at"] = row.approved_at
+    if row.requested_at:
+        record["requested_at"] = row.requested_at
     return record
 
 
@@ -1159,8 +1181,10 @@ class Poster:
         if row.status in ("POSTING", "CANCELLING"):
             return 0  # reconciled at start or waiting for the bridge deadline
         if row.status == "POSTED":
-            if row.approval_key != approval.key:
-                self.ledger.append("approval_ignored", row_id=approval.row_id, reason="row_already_posted")
+            if approval.key != row.approval_key and approval.key not in row.posted_keys and approval.key not in row.refused_keys:
+                # A tick seen while the PI stands is used up: it must never post
+                # later, after an Undo (only a tick made after that may).
+                self.ledger.append("approval_used_up", row_id=approval.row_id, approval_key=approval.key, reason="row_already_posted")
             return 0
         if approval.key in row.posted_keys or approval.key in row.refused_keys:
             return 0  # posted (maybe undone since) or refused once: only a new tick makes a new approval

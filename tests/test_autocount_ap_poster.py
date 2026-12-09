@@ -497,7 +497,10 @@ class PostTests(PosterCase):
         self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))
         self.run_poster(self.posting())
         self.assertEqual(len(self.bridge.posts), 1)
-        self.assertIn("approval_ignored", [e["event"] for e in self.audit()])
+        self.assertEqual([e["event"] for e in self.audit()].count("approval_used_up"), 1)
+        # seen again on the next run: already used up, no new line
+        self.run_poster(self.posting())
+        self.assertEqual([e["event"] for e in self.audit()].count("approval_used_up"), 1)
 
     def test_stop_file_stops_everything(self):
         self.put(approved())
@@ -587,6 +590,65 @@ class UndoTests(PosterCase):
         self.undo(at="2027-01-10T12:00:00+08:00")
         self.run_poster(self.posting())
         self.assertEqual(self.result()["status"], "CANCELLED")
+
+    def results_written(self) -> int:
+        return [e["event"] for e in self.audit()].count("result_written")
+
+    def test_trace_a_a_new_tick_held_again_for_the_same_reason_gets_a_fresh_answer(self):
+        # G2 of the approval workflow, trace A: the second tick left the result as it
+        # was, so the Sheet could not tell it had been answered and the row stayed APPROVED.
+        self.put(approved(body=payload(invoice_date="2026-12-31")))
+        self.run_poster(self.posting())
+        self.assertEqual((self.result()["status"], self.result()["reason"]), ("HELD", "before_from_date"))
+        first_answer = self.result()
+        written = self.results_written()
+        self.put(approved(approved_at="2027-01-10T10:00:00+08:00", body=payload(invoice_date="2026-12-31")))
+        self.run_poster(self.posting())
+        self.assertEqual(self.results_written(), written + 1)
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["approved_at"]), ("HELD", "before_from_date", "2027-01-10T10:00:00+08:00"))
+        self.assertNotIn("requested_at", result)
+        self.assertEqual(first_answer["approved_at"], "2027-01-09T09:00:00+08:00")
+
+    def test_trace_c_a_tick_seen_while_posted_never_posts_after_the_undo(self):
+        # Trace C: K2 written while the poster had the row POSTED was ignored but not
+        # used up; after the Undo cancelled the PI, the next run posted K2 as a second PI.
+        self.posted()
+        self.put(approved(approved_at="2027-01-10T08:00:00+08:00"))
+        self.run_poster(self.posting())
+        posted_answer = self.result()
+        self.undo()
+        self.run_poster(self.posting())
+        self.run_poster(self.posting())
+        self.run_poster(self.posting())
+        self.assertEqual((len(self.bridge.posts), self.result()["status"]), (1, "CANCELLED"))
+        self.assertEqual([pi["head"]["cancelled"] for pi in self.book.pis.values()], ["T"])
+        # K2 was answered (POSTED) while the PI stood; the Undo was answered too
+        self.assertEqual((posted_answer["status"], posted_answer["approved_at"]), ("POSTED", "2027-01-10T08:00:00+08:00"))
+        self.assertEqual(self.result()["requested_at"], "2027-01-10T09:30:00+08:00")
+        # a tick made after the Undo still posts
+        self.put(approved(approved_at="2027-01-10T11:00:00+08:00"))
+        self.run_poster(self.posting())
+        self.assertEqual((len(self.bridge.posts), self.result()["status"]), (2, "POSTED"))
+        self.assertNotIn("requested_at", self.result())
+
+    def test_trace_d_a_retried_undo_refused_again_gets_a_fresh_answer(self):
+        # Trace D: the second Undo was tried and refused for the same reason, and the
+        # result was not rewritten, so the row stayed UNDO_REQUESTED with no alert.
+        self.posted()
+        self.bridge.cancel_mode = "refused"
+        self.undo()
+        self.run_poster(self.posting())
+        first_answer = self.result()
+        written = self.results_written()
+        self.undo(at="2027-01-10T12:00:00+08:00")
+        self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.cancels), 2)
+        self.assertEqual(self.results_written(), written + 1)
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["requested_at"], result["approved_at"]),
+                         ("POSTED", "undo_ac2_refused_cancel", "2027-01-10T12:00:00+08:00", "2027-01-09T09:00:00+08:00"))
+        self.assertEqual(first_answer["requested_at"], "2027-01-10T09:30:00+08:00")
 
     def test_undo_for_a_row_not_posted_is_ignored(self):
         self.undo()

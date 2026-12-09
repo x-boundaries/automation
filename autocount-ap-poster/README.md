@@ -91,6 +91,7 @@ All files are UTF-8 JSON. `<row_id>` matches `^[a-z0-9][a-z0-9_-]{7,63}$` and eq
 - `payload` is the `pending/<row_id>.json` payload, copied unchanged. `item_code` is **our** AutoCount item code (from our sales report), not the supplier's.
 - `payload_sha256` = sha256 of the canonical form of `payload`: keys sorted at every level, no whitespace (`,` and `:` separators), UTF-8, non-ASCII characters written as is (not `\u` escaped). A mismatch holds the row (`approval_payload_sha256_mismatch`).
 - `approved_at` (with a time zone) identifies the approval. Each approval is posted at most once. After an undo, a **new tick** (new `approved_at`) is needed to post the row again. A row the poster held because AutoCount refused it is not retried until a new tick.
+- A tick the poster first sees while the row is `POSTED` is **used up**: it is answered (`POSTED`, with its `approved_at`) and never posts later, even after an undo. Only a tick made after the undo posts the row again.
 - Keys are closed: an unknown key holds the row (`approval_payload_keys_invalid`). Currency must be `SGD`.
 
 ### `undo/<row_id>.json` (written by n8n when Undo is ticked on a POSTED row)
@@ -113,9 +114,15 @@ Each `requested_at` is acted on once. An undo for a row that is not posted is ig
   "book": "AED_TESTINGAPI",
   "dry_run": false,
   "payload_sha256": "<64 hex>",
+  "approved_at": "2027-01-09T09:00:00+08:00",
   "at": "2027-01-10T10:00:05+08:00"
 }
 ```
+
+Each result names the tick it answers, so the approval workflow can tell a fresh answer from an old one:
+- `approved_at`: the approval the latest post or hold answer answers. It is null only when the approved file could not be read (`approval_*` hold reasons).
+- `requested_at`: present only when the latest answer is to an undo (`CANCELLED`, an `undo_*` reason on `POSTED`, or an undo for a row that was not posted). A later approval answer drops it.
+- A reader takes a result only when the key matches the row's current approval or undo, and ignores keys it does not know.
 
 | `status` | Meaning | `reason` |
 | --- | --- | --- |
@@ -138,7 +145,7 @@ When the bridge gave no answer at all (reason `bridge_no_answer`), `detail` says
 - `exit_code`: the process exit code in hex (`0xC00000FD` is a stack overflow);
 - `last_step`: the last step the bridge named on its error output before it stopped, such as `PurchaseInvoice.PartialTransfer`. The bridge writes only fixed step names there.
 
-The file is replaced whole (written to a temporary name, then renamed). The poster rewrites it only when something changed, and rewrites a missing one.
+The file is replaced whole (written to a temporary name, then renamed). The poster rewrites it only when something changed (a new answered `approved_at` or `requested_at` counts, even with the same status and reason), and rewrites a missing one.
 
 ## Settings
 
