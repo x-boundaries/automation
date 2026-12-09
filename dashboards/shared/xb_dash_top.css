@@ -12,11 +12,15 @@
  * row-reverse or `order`: they break keyboard focus order. At 640px and under, controls stack full
  * width and every target is at least 44px tall (also under pointer: coarse).
  *
- * Ask Claude (owner, 9 Dec 2026): a chat bubble at the bottom right. Open, it is a side panel of
- * --xbt-dock-w (about 40% of the window) and the element marked .xbt-dock-shrink (the body by default)
- * gets the same right margin, so the page shrinks beside the panel instead of being covered. At
- * 800px and under the panel fills the screen. The page should keep about 80px of space at its bottom
- * so the closed bubble does not sit on its last row. Optional page variable: --radius-bubble.
+ * Ask Claude (owner, 9 Dec 2026): a chat bubble at the bottom right. Open, it fills the screen at every
+ * width, like the Hub mock-up: a navy heading row (the one navy band on screen) with New chat and Close,
+ * the conversation, then the question box and chat bar at the bottom; on a wide screen the content
+ * keeps to a centred column. Which layout applies is set in xb_dash_top.js (DOCK_LAYOUT), which puts
+ * html.xbt-dock-full on the page while the panel is full screen; these rules follow that class and
+ * never a fixed width. With DOCK_LAYOUT "side" the panel is --xbt-dock-w wide over 800px and the
+ * element marked .xbt-dock-shrink (the body by default) gets the same right margin. The page should
+ * keep about 80px of space at its bottom so the closed bubble does not sit on its last row.
+ * Optional page variable: --radius-bubble.
  */
 
 :root { --xbt-dock-w: clamp(360px, 40vw, 880px); }
@@ -143,32 +147,52 @@
   position: fixed; top: 0; right: 0; bottom: 0; z-index: 45; width: var(--xbt-dock-w); max-width: 100%;
   display: flex; flex-direction: column; min-width: 0; background: var(--surface); color: var(--ink);
   border-left: 1px solid var(--line-strong);
+  /* Side padding that keeps the content to a centred column of at most 960px on a wide screen. */
+  --xbt-dock-pad: max(16px, calc((100% - 960px) / 2));
 }
 .xbt-dock-root [hidden], .xbt-dock[hidden], .xbt-fab[hidden] { display: none !important; }
 .xbt-dock > .xbt-ask {
-  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 12px;
-  border: 0; border-radius: 0; padding: 16px 18px; overflow: hidden;
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 0;
+  border: 0; border-radius: 0; padding: 0; overflow: hidden;
 }
-.xbt-ask-headrow { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; min-width: 0; }
+/* Heading row: navy, with New chat and Close at the right (as in the Hub mock-up). */
+.xbt-ask-headrow {
+  display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; min-width: 0; flex: none;
+  background: var(--navy); color: var(--on-navy);
+  padding: calc(14px + env(safe-area-inset-top, 0px)) var(--xbt-dock-pad) 14px;
+}
 .xbt-ask-headrow .xbt-ask-head { min-width: 0; }
-.xbt-dock-close { flex: none; }
-.xbt-dock .xbt-off { flex: none; }
-.xbt-dock .xbt-ask-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
-.xbt-dock .xbt-log { flex: 1 1 auto; min-height: 0; max-height: none; align-content: start; }
-/* With no conversation yet, the starter questions sit just above the question box. */
-.xbt-dock .xbt-starters { margin-top: auto; }
+.xbt-ask-headrow .xbt-ask-head h2 { color: var(--on-navy); }
+.xbt-ask-headrow .xbt-ask-head p { color: var(--on-navy-muted); }
+.xbt-head-acts { display: flex; gap: 8px; margin-left: auto; flex: none; }
+.xbt-ask-headrow .xbt-btn { background: transparent; color: var(--on-navy); border-color: var(--on-navy-muted); }
+.xbt-ask-headrow .xbt-btn:hover { border-color: var(--on-navy); }
+.xbt-ask-headrow .xbt-btn:focus-visible { outline-color: var(--on-navy); }
+.xbt-dock .xbt-off { flex: none; padding: 16px var(--xbt-dock-pad); }
+/* Conversation: scrolls between the heading row and the question box. */
+.xbt-dock .xbt-ask-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 0; }
+.xbt-dock .xbt-log { flex: 0 1 auto; min-height: 0; max-height: none; align-content: start; padding: 12px var(--xbt-dock-pad) 4px; }
+.xbt-dock .xbt-wait, .xbt-dock .xbt-starters { flex: none; padding: 12px var(--xbt-dock-pad) 0; }
+/* The question box, reason, chat bar and status stay at the bottom, under a line. */
+.xbt-dock .xbt-in { margin-top: auto; border-top: 1px solid var(--line); padding: 10px var(--xbt-dock-pad) 0; }
+.xbt-dock .xbt-reason { padding: 6px var(--xbt-dock-pad) 0; }
+.xbt-dock .xbt-bar { padding: 8px var(--xbt-dock-pad) calc(10px + env(safe-area-inset-bottom, 0px)); }
 .xbt-dock .xbt-in textarea { min-height: 80px; max-height: 40vh; }
-/* Desktop: the page makes room for the panel. */
-@media (min-width: 801px) {
-  html.xbt-dock-open:not(.xbt-locked) .xbt-dock-shrink { margin-right: var(--xbt-dock-w); }
-}
-/* 800px and under: the panel fills the screen and the page behind it does not scroll. */
-@media (max-width: 800px) {
-  .xbt-dock { width: 100%; border-left: 0; }
-  html.xbt-dock-full, html.xbt-dock-full body { overflow: hidden; }
-}
+/* Side layout only (DOCK_LAYOUT "side", over 800px): the page makes room for the panel. */
+html.xbt-dock-open:not(.xbt-locked):not(.xbt-dock-full) .xbt-dock-shrink { margin-right: var(--xbt-dock-w); }
+/* Full screen: the panel covers the page, and the page behind it does not scroll. */
+html.xbt-dock-full .xbt-dock { left: 0; width: 100%; border-left: 0; }
+html.xbt-dock-full:not(.xbt-locked), html.xbt-dock-full:not(.xbt-locked) body { overflow: hidden; }
 /* While the splash holds the page, no bubble and no panel. */
 html.xbt-locked .xbt-dock-root { display: none !important; }
+
+/* Waiting states: the chat is never blank while something is on its way. */
+.xbt-wait, .xbt-pending { display: flex; align-items: baseline; gap: 8px; color: var(--muted); margin: 0; font-size: .92rem; }
+.xbt-pending { flex-wrap: wrap; }
+.xbt-pending-slow { flex-basis: 100%; font-size: .85rem; }
+.xbt-wait .xbt-mark, .xbt-pending .xbt-mark { color: var(--accent); }
+/* An answer that ended with no text: its meta line (the page's error, or "No answer came back") is the message. */
+.xbt-msg.xbt-noanswer .xbt-meta { font-size: .92rem; }
 
 /* 4. Preload splash: the only thing on the page until every file has loaded */
 .xbt-splash { min-height: calc(100vh - 68px); min-height: calc(100dvh - 68px); display: grid; place-items: center; }
@@ -225,7 +249,9 @@ html.xbt-locked .xbt-dock-root { display: none !important; }
   /* The tick list opens in the flow under its button, full width, so it never runs off the screen. */
   .xbt-multi-pop { position: static; min-width: 0; max-width: none; margin-top: 4px; }
   .xbt-multi-find { font-size: 16px; }
-  .xbt-dock > .xbt-ask { padding: 12px 14px; }
+  /* Docked chat bar: Model and Reasoning side by side, then Send (or Stop) full width. */
+  .xbt-dock .xbt-bar-controls .xbt-pick { grid-column: auto; }
+  .xbt-dock .xbt-bar-controls .xbt-btn { grid-column: 1 / -1; }
 }
 @media (max-width: 640px), (pointer: coarse) {
   .xbt-btn, .xbt-ask select, .xbt-controls select, .xbt-multi-btn, .xbt-multi-find, .xbt-check { min-height: 44px; }
