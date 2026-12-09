@@ -6,9 +6,10 @@ Two real paths, fake data only:
   hand-driven loads and a fake clock).
 - Headless Chrome loads tests/fixtures/xb_dash_top_harness.html after scripts/dashboard_embed.py has
   inlined the real CSS and JS into it (the same way the private pages are built), inside iframes of
-  exactly 1400px and 375px, and measures the layout: controls on the right with the main action
+  exactly 1400px to 360px, and measures the layout: controls on the right with the main action
   last, text on the left, stacking and 44px targets at phone width, no sideways scroll, focus order
-  equal to visual order, and the splash's success, slow-load and failure behaviour.
+  equal to visual order, the Ask Claude bubble and its side or full-screen panel, the multi-select
+  filter, and the splash's success, slow-load and failure behaviour.
 
 No Google Drive, Claude or network access. A missing Node or Chrome fails the tests (set XB_CHROME
 to the browser path if it is not in a standard place).
@@ -131,7 +132,10 @@ function tryCall(fn) { try { return { value: fn() }; } catch (e) { return { erro
     else if (c.fn === 'preloadConfig') out.push(await tryCall(() => T.runPreload(c.files === 'dup'
         ? [{ key: 'a', label: 'A', load: () => 1 }, { key: 'a', label: 'B', load: () => 1 }]
         : c.files === 'empty' ? [] : [{ key: 'a', label: '', load: () => 1 }])));
-    else if (c.fn === 'consts') out.push({ q: T.Q_MAX, starters: T.MAX_STARTERS, slow: T.SLOW_AFTER_MS, conc: T.CONCURRENCY, timeout: T.FILE_TIMEOUT_MS });
+    else if (c.fn === 'consts') out.push({ q: T.Q_MAX, starters: T.MAX_STARTERS, slow: T.SLOW_AFTER_MS, conc: T.CONCURRENCY, timeout: T.FILE_TIMEOUT_MS,
+                                          dock: T.DOCK_FULL_QUERY, find: T.MULTI_FIND_AT });
+    else if (c.fn === 'multiSummary') out.push(T.multiSummary(c.f, c.values));
+    else if (c.fn === 'multiNext') out.push(T.multiNext(c.options, c.values, c.value, c.checked));
   }
   process.stdout.write(JSON.stringify(out));
 })().catch((e) => { process.stderr.write(String(e.stack || e)); process.exit(1); });
@@ -151,7 +155,57 @@ def run_node(job):
 class PureParts(unittest.TestCase):
     def test_constants_match_the_plan(self):
         (c,) = run_node([{"fn": "consts"}])
-        self.assertEqual(c, {"q": 8000, "starters": 3, "slow": 15000, "conc": 4, "timeout": 120000})
+        self.assertEqual(c, {"q": 8000, "starters": 3, "slow": 15000, "conc": 4, "timeout": 120000,
+                             "dock": "(max-width: 800px)", "find": 11})
+        css = CSS.read_text(encoding="utf-8")
+        self.assertIn("@media (max-width: 800px)", css, "the JS full-screen query matches the CSS breakpoint")
+        self.assertIn("@media (min-width: 801px)", css)
+        self.assertIn("--xbt-dock-w: clamp(360px, 40vw, 880px)", css, "the panel is about 40% of the window")
+
+    def test_multi_select_rules(self):
+        brands = [{"value": "b1", "label": "Brand one"}, {"value": "b2", "label": "Brand two"}, {"value": "b3", "label": "Brand three"}]
+        f = {"plural": "brands", "options": brands}
+        out = run_node([
+            {"fn": "multiSummary", "f": f, "values": []},
+            {"fn": "multiSummary", "f": f, "values": ["b2"]},
+            {"fn": "multiSummary", "f": f, "values": ["b1", "b2", "b3"]},
+            {"fn": "multiSummary", "f": dict(f, allLabel="Every brand"), "values": []},
+            # Picking an item from All, picking a second (kept in option order), clearing back to All.
+            {"fn": "multiNext", "options": brands, "values": [], "value": "b2", "checked": True},
+            {"fn": "multiNext", "options": brands, "values": ["b2"], "value": "b1", "checked": True},
+            {"fn": "multiNext", "options": brands, "values": ["b2"], "value": "b2", "checked": False},
+            # The All box: ticking it clears the items; unticking it alone leaves All.
+            {"fn": "multiNext", "options": brands, "values": ["b1", "b3"], "value": None, "checked": True},
+            {"fn": "multiNext", "options": brands, "values": [], "value": None, "checked": False},
+        ])
+        self.assertEqual(out[:4], ["All brands", "Brand two", "3 brands", "Every brand"])
+        self.assertEqual(out[4:], [["b2"], ["b1", "b2"], [], [], []])
+
+    def test_multi_select_html_puts_all_first_and_ticked(self):
+        brands = [{"value": "b1", "label": "Brand <one>"}, {"value": "b2", "label": "Brand two"}]
+        many = [{"value": "c%d" % i, "label": "Cat %d" % i} for i in range(11)]
+        ok, picked, find, noplural, notarray, unknown, dup = run_node([{"fn": "controls", "cfg": {"filters": [f]}} for f in (
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands},
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands, "value": ["b2"]},
+            {"id": "cat", "label": "Category", "kind": "multi", "plural": "categories", "options": many},
+            {"id": "brand", "label": "Brand", "kind": "multi", "options": brands},
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands, "value": "b1"},
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands, "value": ["zz"]},
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands + brands[:1]},
+        )])
+        html = ok["value"]
+        self.assertLess(html.index("data-all"), html.index('value="b1"'), "All is the first tick box")
+        self.assertIn('<input type="checkbox" data-all checked><span>All brands</span>', html)
+        self.assertIn('<input type="checkbox" value="b1"><span>Brand &lt;one&gt;</span>', html)
+        self.assertIn('<span class="xbt-multi-val" id="p-f-brand-v">All brands</span>', html)
+        self.assertIn('aria-expanded="false" aria-controls="p-f-brand-pop" aria-labelledby="p-f-brand-l p-f-brand-v"', html)
+        self.assertNotIn("xbt-multi-find", html, "no Find box for a short list")
+        self.assertIn('<input type="checkbox" data-all><span>', picked["value"])
+        self.assertIn('value="b2" checked', picked["value"])
+        self.assertIn('id="p-f-brand-v">Brand two</span>', picked["value"])
+        self.assertIn('class="xbt-multi-find"', find["value"], "a Find box from 11 options")
+        for r in (noplural, notarray, unknown, dup):
+            self.assertEqual(r.get("error"), "XBT_CONFIG")
 
     def test_band_escapes_and_hides_an_empty_meta(self):
         a, b, c = run_node([
@@ -292,6 +346,7 @@ FRAMES = [
     ("top", 1400), ("top", 375), ("top-dark", 1400), ("ask-states", 1400),
     ("splash-ok", 1400), ("splash-slow", 1400), ("splash-fail", 1400), ("splash-fail", 375), ("splash-reload", 1400),
     ("top", 680), ("splash-lock", 1400), ("splash-retry-now", 1400),
+    ("top", 360), ("multi", 1400), ("multi", 375), ("dock-lock", 1400),
 ]
 
 RUNNER = """<!doctype html><meta charset="utf-8"><body style="margin:0"><pre id="out">pending</pre><script>
@@ -404,77 +459,220 @@ class BrowserLayout(unittest.TestCase):
         self.near(narrow["meta"]["left"], narrow["box"]["left"], "date line is left-aligned when stacked")
 
     def test_band_stays_navy_in_dark_mode(self):
-        dark = self.r[("top-dark", 1400)]["top"]
-        self.assertEqual(dark["band"]["bg"], "rgb(15, 30, 61)")
-        self.assertNotEqual(dark["ask"]["bg"], self.r[("top", 1400)]["top"]["ask"]["bg"], "the panel follows the dark tokens")
+        dark = self.r[("top-dark", 1400)]
+        self.assertEqual(dark["top"]["band"]["bg"], "rgb(15, 30, 61)")
+        self.assertNotEqual(dark["dock"]["open"]["ask"]["bg"], self.r[("top", 1400)]["dock"]["open"]["ask"]["bg"],
+                            "the Ask panel follows the dark tokens")
 
     # ---- 1400px: controls right, text left
     def test_desktop_controls_are_right_aligned_with_the_main_action_last(self):
         t = self.r[("top", 1400)]["top"]
+        o = self.r[("top", 1400)]["dock"]["open"]
         rows = {
-            "page filters": (t["controls"]["box"], t["controls"]["kids"]),
-            "starter questions": (t["starters"]["box"], t["starters"]["kids"]),
-            "chat bar": (t["bar"]["box"], t["bar"]["kids"]),
+            "page filters": (t["controls"]["box"], t["controls"]["kids"], 200),
+            "starter questions": (o["starters"]["box"], o["starters"]["kids"], 100),
+            "chat bar": (o["bar"]["box"], o["bar"]["kids"], 100),
         }
-        for label, (box, kids) in rows.items():
+        for label, (box, kids, gap) in rows.items():
             self.assertTrue(kids, label)
             self.near(kids[-1]["rect"]["right"], box["right"], f"{label}: last control ends at the row's right edge")
-            self.assertGreater(kids[0]["rect"]["left"], box["left"] + 200, f"{label}: controls are not on the left")
-            # Controls of different heights share one row, aligned on their bottom edge.
-            bottoms = {round(k["rect"]["bottom"]) for k in kids}
+            self.assertGreater(kids[0]["rect"]["left"], box["left"] + gap, f"{label}: controls are not on the left")
+        # Controls of different heights share one row, aligned on their bottom edge.
+        for label in ("page filters", "chat bar"):
+            bottoms = {round(k["rect"]["bottom"]) for k in rows[label][1]}
             self.assertEqual(len(bottoms), 1, f"{label}: one row at 1400px")
         self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload")
         self.assertTrue(t["controls"]["kids"][-1]["primary"])
-        self.assertEqual([k["name"] for k in t["bar"]["kids"]][-2:], ["New chat", "Send"])
-        self.assertEqual(len(t["starters"]["kids"]), 3, "at most 3 starter questions")
+        self.assertEqual([k["name"] for k in o["bar"]["kids"]][-2:], ["New chat", "Send"])
+        self.assertEqual(len(o["starters"]["kids"]), 3, "at most 3 starter questions")
 
     def test_desktop_text_stays_left(self):
-        t = self.r[("top", 1400)]["top"]
-        left = t["ask"]["box"]["left"]
+        o = self.r[("top", 1400)]["dock"]["open"]
+        left = o["ask"]["box"]["left"]
         for key in ("h2", "subline", "inputLabel", "textarea"):
-            self.near(t["ask"][key]["left"], left, f"{key} starts at the panel's left edge")
-        self.near(t["bar"]["status"]["left"], t["bar"]["box"]["left"], "status line starts at the left")
-        self.assertIn("Opus 5.5 · High reasoning · uses your Claude usage", t["bar"]["statusText"])
-        for f in t["bar"]["fieldLabels"]:
+            self.near(o["ask"][key]["left"], left, f"{key} starts at the panel's left edge")
+        self.near(o["ask"]["close"]["right"], o["ask"]["box"]["right"], "Close sits at the panel's right edge")
+        self.assertLess(o["ask"]["close"]["top"], o["ask"]["h2"]["bottom"], "Close shares the heading's row")
+        self.near(o["bar"]["status"]["left"], o["bar"]["box"]["left"], "status line starts at the left")
+        self.assertIn("Opus 5.5 · High reasoning · uses your Claude usage", o["bar"]["statusText"])
+        for f in o["bar"]["fieldLabels"]:
             self.near(f["label"]["left"], f["select"]["left"], "dropdown label sits directly above its dropdown")
             self.assertLessEqual(f["label"]["bottom"], f["select"]["top"] + TOL)
 
-    # ---- 375px: stacked, full width, 44px, no sideways scroll
+    # ---- 375px and 360px: stacked, full width, 44px, no sideways scroll
     def test_phone_stacks_controls_full_width_with_44px_targets(self):
-        t = self.r[("top", 375)]["top"]
-        self.assertLessEqual(t["viewport"]["scrollWidth"], t["viewport"]["clientWidth"], "no horizontal scroll at 375px")
-        self.assertEqual(t["viewport"]["clientWidth"], 375)
-        for label, part in (("page filters", t["controls"]), ("starter questions", t["starters"])):
-            box = part["box"]
-            for k in part["kids"]:
-                self.near(k["rect"]["left"], box["left"], f"{label}: {k['name']} starts at the left edge")
-                self.near(k["rect"]["right"], box["right"], f"{label}: {k['name']} reaches the right edge")
-            tops = [k["rect"]["top"] for k in part["kids"]]
-            self.assertEqual(tops, sorted(tops), f"{label}: stacked top to bottom in DOM order")
-        self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload", "Reload is at the bottom")
-        for k in t["starters"]["kids"]:
-            self.assertIn(k["align"], ("left", "start"), "starter text stays left inside the full-width button")
-        kids = {k["name"]: k["rect"] for k in t["bar"]["kids"]}
-        bar = t["bar"]["box"]
-        for f in t["bar"]["fieldLabels"]:
-            self.near(f["select"]["left"], bar["left"], "dropdown is full width")
-            self.near(f["select"]["right"], bar["right"], "dropdown is full width")
-        self.near(kids["New chat"]["top"], kids["Send"]["top"], "New chat and Send share a row")
-        self.near(kids["New chat"]["left"], bar["left"], "New chat on the left of the pair")
-        self.near(kids["Send"]["right"], bar["right"], "Send last, on the right")
-        for target in t["targets"]:
-            self.assertGreaterEqual(target["height"], 44 - 0.01, f"touch target {target['name']!r} at 375px")
-        self.assertGreaterEqual(t["band"]["meta"]["top"], t["band"]["title"]["bottom"] - TOL)
+        for w in (375, 360):
+            t = self.r[("top", w)]["top"]
+            o = self.r[("top", w)]["dock"]["open"]
+            for v in (t["viewport"], o["viewport"]):
+                self.assertLessEqual(v["scrollWidth"], v["clientWidth"], f"no horizontal scroll at {w}px")
+                self.assertEqual(v["clientWidth"], w)
+            for label, part in (("page filters", t["controls"]), ("starter questions", o["starters"])):
+                box = part["box"]
+                for k in part["kids"]:
+                    self.near(k["rect"]["left"], box["left"], f"{label}: {k['name']} starts at the left edge at {w}px")
+                    self.near(k["rect"]["right"], box["right"], f"{label}: {k['name']} reaches the right edge at {w}px")
+                tops = [k["rect"]["top"] for k in part["kids"]]
+                self.assertEqual(tops, sorted(tops), f"{label}: stacked top to bottom in DOM order")
+            self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload", "Reload is at the bottom")
+            for k in o["starters"]["kids"]:
+                self.assertIn(k["align"], ("left", "start"), "starter text stays left inside the full-width button")
+            kids = {k["name"]: k["rect"] for k in o["bar"]["kids"]}
+            bar = o["bar"]["box"]
+            for f in o["bar"]["fieldLabels"]:
+                self.near(f["select"]["left"], bar["left"], "dropdown is full width")
+                self.near(f["select"]["right"], bar["right"], "dropdown is full width")
+            self.near(kids["New chat"]["top"], kids["Send"]["top"], "New chat and Send share a row")
+            self.near(kids["New chat"]["left"], bar["left"], "New chat on the left of the pair")
+            self.near(kids["Send"]["right"], bar["right"], "Send last, on the right")
+            self.near(o["bar"]["status"]["left"], bar["left"], f"the status line stays left at {w}px")
+            for target in t["targets"] + o["targets"]:
+                self.assertGreaterEqual(target["height"], 44 - 0.01, f"touch target {target['name']!r} at {w}px")
+            self.assertGreaterEqual(t["bubble"]["rect"]["height"], 44, "the bubble is a 44px target")
+            self.assertGreaterEqual(t["band"]["meta"]["top"], t["band"]["title"]["bottom"] - TOL)
 
     # ---- focus order
     def test_focus_order_equals_visual_order(self):
-        for w in (1400, 375):
+        for w in (1400, 375, 360):
             t = self.r[("top", w)]["top"]
+            o = self.r[("top", w)]["dock"]["open"]
             self.assertEqual(t["breakers"], [], f"no reversed flex, CSS order or positive tabindex at {w}px")
-            self.assert_focus_follows_screen(t["tabbables"], f"top at {w}px")
-            names = [x["name"] for x in t["tabbables"]]
-            self.assertLess(names.index("Reload"), names.index("Model"))
+            self.assertEqual(o["breakers"], [], f"the Ask panel at {w}px")
+            self.assert_focus_follows_screen(t["tabbables"], f"page at {w}px")
+            self.assertEqual(t["tabbables"][-1]["name"], "Ask Claude", "the bubble is last, like its place on screen")
+            self.assert_focus_follows_screen(o["tabbables"], f"Ask panel at {w}px")
+            names = [x["name"] for x in o["tabbables"]]
+            self.assertEqual(names[0], "Close Ask Claude")
+            self.assertLess(names.index("Model"), names.index("New chat"))
             self.assertLess(names.index("New chat"), names.index("Send"))
+
+    # ---- Ask Claude behind the bubble (owner ruling, 9 Dec 2026)
+    def test_bubble_sits_at_the_bottom_right_and_the_chat_is_not_under_the_controls(self):
+        for w in (1400, 680, 375, 360):
+            t = self.r[("top", w)]["top"]
+            b, v = t["bubble"], t["viewport"]
+            self.assertFalse(t["askInTop"], f"no Ask panel under the controls at {w}px")
+            self.assertFalse(t["dockShown"], "the panel starts closed")
+            self.assertTrue(b["shown"])
+            self.assertEqual((b["tag"], b["type"], b["name"]), ("BUTTON", "button", "Ask Claude"), "a real button with a label")
+            self.assertEqual((b["expanded"], b["controls"]), ("false", "h-dock"))
+            self.near(b["rect"]["right"], v["clientWidth"] - 16, f"bubble at the right edge at {w}px")
+            self.near(b["rect"]["bottom"], v["innerHeight"] - 16, f"bubble at the bottom at {w}px")
+            self.assertTrue(b["lastInBody"], "the bubble and panel are added at the end of the page")
+
+    def test_desktop_panel_is_40_percent_and_the_page_shrinks_beside_it(self):
+        o = self.r[("top", 1400)]["dock"]["open"]
+        v = o["viewport"]
+        self.assertTrue(o["shown"])
+        self.near(o["rect"]["width"], 0.4 * v["clientWidth"], "about 40% of the window")
+        self.near(o["rect"]["right"], v["clientWidth"], "panel at the right edge")
+        self.near(o["rect"]["top"], 0, "full height")
+        self.near(o["rect"]["bottom"], v["innerHeight"], "full height")
+        self.assertLessEqual(o["wrap"]["right"], o["rect"]["left"] + TOL, "the page shrinks beside the panel, not under it")
+        self.assertLessEqual(v["scrollWidth"], v["clientWidth"], "no horizontal scroll with the panel open")
+        self.assertEqual((o["role"], o["ariaModal"], o["labelledBy"]), ("dialog", "false", "Ask Claude"))
+        self.assertEqual(o["bodyOverflow"], "visible", "the page still scrolls beside the panel")
+        self.assertFalse(o["bubbleShown"])
+        self.assertEqual(o["bubbleExpanded"], "true")
+        self.assertTrue(o["focusInDock"] and o["focusTag"] == "TEXTAREA", "focus moves into the panel, to the question box")
+        tab = self.r[("top", 1400)]["dock"]["tabFromLast"]
+        self.assertEqual(tab["to"], tab["from"], "no Tab trap beside the page")
+        closed = self.r[("top", 1400)]["dock"]["steps"][0]
+        self.near(closed["wrap"]["right"], 1300, "the page takes its full width again after closing")
+
+    def test_narrow_panel_fills_the_screen(self):
+        for w in (680, 375, 360):
+            d = self.r[("top", w)]["dock"]
+            o = d["open"]
+            self.assertEqual((o["rect"]["left"], o["rect"]["top"]), (0, 0), f"full screen at {w}px")
+            self.near(o["rect"]["right"], w, f"full width at {w}px")
+            self.near(o["rect"]["bottom"], o["viewport"]["innerHeight"], f"full height at {w}px")
+            self.assertEqual(o["ariaModal"], "true")
+            self.assertEqual(o["bodyOverflow"], "hidden", "the page behind does not scroll")
+            self.assertLessEqual(o["viewport"]["scrollWidth"], o["viewport"]["clientWidth"])
+            self.assertTrue(o["focusInDock"])
+            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Send", "Close Ask Claude"),
+                             "Tab stays inside the full-screen panel")
+            # The bar keeps its controls on the right, Send last.
+            self.near(o["bar"]["kids"][-1]["rect"]["right"], o["bar"]["box"]["right"], "Send at the bar's right edge")
+            self.assertEqual(o["bar"]["kids"][-1]["name"], "Send")
+
+    def test_esc_and_close_return_focus_and_keep_the_conversation(self):
+        for w in (1400, 375):
+            d = self.r[("top", w)]["dock"]
+            esc, reopened, closed, api_closed = d["steps"]
+            for snap in (esc, closed):
+                self.assertFalse(snap["dockShown"], f"{snap['label']} closes the panel at {w}px")
+                self.assertTrue(snap["bubbleShown"])
+                self.assertEqual(snap["bubbleExpanded"], "false")
+                self.assertEqual(snap["focused"], "Ask Claude", "focus goes back to the bubble")
+                self.assertEqual(snap["htmlClass"], "")
+            # Closed, the page changed tab, reopened: the same conversation and the unsent draft are there.
+            self.assertEqual(reopened["messages"], 2)
+            self.assertEqual(reopened["input"], "draft kept")
+            self.assertEqual(reopened["meta"], "Answered by Opus 5.5", "the Answered by line is kept")
+            self.assertEqual(reopened["copy"], "Copy", "Copy is kept")
+            # A page control that opened the panel gets the focus back.
+            self.assertTrue(d["apiOpen"]["isOpen"])
+            self.assertEqual(api_closed["focused"], "Ask about this table")
+            self.assertEqual(d["secondMount"], "XBT_CONFIG", "a second Ask panel on the same page is refused")
+
+    def test_splash_hides_the_bubble_until_every_file_has_loaded(self):
+        locked, unlocked, relocked = self.r[("dock-lock", 1400)]["steps"]
+        self.assertFalse(locked["bubbleShown"])
+        self.assertIn("xbt-locked", locked["htmlClass"])
+        self.assertTrue(unlocked["bubbleShown"])
+        self.assertNotIn("xbt-locked", unlocked["htmlClass"])
+        self.assertFalse(relocked["bubbleShown"] or relocked["dockShown"], "a locked page shows no chat")
+        self.assertEqual(relocked["bodyMargin"], "0px", "and keeps no room for a hidden panel")
+
+    # ---- multi-select filter
+    def test_multi_select_all_first_then_items_then_back_to_all(self):
+        for w in (1400, 375):
+            r = self.r[("multi", w)]
+            s = {x["label"]: x for x in r["steps"]}
+            ticked = lambda snap: [b[0] for b in snap["boxes"] if b[2]]
+            self.assertEqual(s["start"]["summary"], "All brands")
+            self.assertEqual(ticked(s["start"]), ["ALL"], "All is ticked by default")
+            self.assertEqual(s["start"]["boxes"][0][:2], ["ALL", "All brands"], "All is first")
+            self.assertEqual((s["start"]["expanded"], s["start"]["popShown"]), ("false", False))
+            self.assertEqual((s["open"]["expanded"], s["open"]["popShown"]), ("true", True))
+            self.assertEqual(s["open"]["focused"], "ALL", "focus moves into the list")
+            self.assertEqual((s["one"]["summary"], ticked(s["one"])), ("Example brand two", ["b2"]), "picking an item unticks All")
+            self.assertEqual((s["two"]["summary"], ticked(s["two"])), ("2 brands", ["b2", "b3"]))
+            self.assertEqual((s["three"]["summary"], ticked(s["three"])), ("3 brands", ["b1", "b2", "b3"]))
+            self.assertEqual((s["cleared"]["summary"], ticked(s["cleared"])), ("All brands", ["ALL"]), "clearing goes back to All")
+            self.assertEqual(ticked(s["all ticked"]), ["ALL"], "ticking All clears the items")
+            self.assertEqual(ticked(s["all unticked alone"]), ["ALL"], "All cannot be unticked on its own")
+            self.assertEqual(r["calls"], [["b2"], ["b2", "b3"], ["b1", "b2", "b3"], ["b1", "b3"], ["b1"], [], ["b4"], [], []])
+            self.assertEqual(r["arrow"], "b3", "arrow keys move through the list")
+            self.assertEqual((s["esc"]["popShown"], s["esc"]["focused"], s["esc"]["expanded"]), (False, "All brands▾", "false"),
+                             "Esc closes the list and puts focus back on its button")
+            self.assertEqual(r["value"], [])
+            self.assertEqual((s["set by page"]["summary"], r["valueAfterSet"]), ("2 brands", ["b1", "b4"]),
+                             "setValue keeps option order and does not call onChange")
+            self.assertEqual(r["badSet"], "XBT_CONFIG")
+            self.assertTrue(s["reopened"]["popShown"])
+            self.assertFalse(s["focus left"]["popShown"], "focus leaving the field closes the list")
+            self.assertTrue(s["disabled"]["btnDisabled"] and not s["disabled"]["popShown"])
+            self.assertTrue(r["find"]["shown"] and r["find"]["focused"], "a long list opens on its Find box")
+            shown = [b[0] for b in s["find"]["boxes"] if b[3]]
+            self.assertEqual(shown, ["ALL", "c1", "c10", "c11", "c12"], "Find keeps All and the matching rows")
+            self.assertEqual(s["find"]["summary"], "Example category 3", "a preset value shows on the button")
+            self.assertEqual(r["period"], "m", "period controls stay single-choice")
+            self.assertLessEqual(r["viewport"]["scrollWidth"], r["viewport"]["clientWidth"])
+            pop = s["open"]["pop"]
+            self.assertGreaterEqual(pop["left"], 0)
+            self.assertLessEqual(pop["right"], r["viewport"]["clientWidth"])
+        wide = {x["label"]: x for x in self.r[("multi", 1400)]["steps"]}["open"]
+        self.near(wide["pop"]["right"], wide["btn"]["right"], "the list opens under the button's right edge")
+        narrow = {x["label"]: x for x in self.r[("multi", 375)]["steps"]}["open"]
+        self.near(narrow["btn"]["left"], 16, "full-width button at 375px")
+        self.near(narrow["btn"]["right"], 359, "full-width button at 375px")
+        self.near(narrow["pop"]["left"], narrow["btn"]["left"], "the list is full width under its button")
+        self.near(narrow["pop"]["right"], narrow["btn"]["right"], "the list is full width under its button")
+        for h in narrow["rowHeights"] + [narrow["btn"]["height"]]:
+            self.assertGreaterEqual(h, 44 - 0.01, "44px rows at 375px")
 
     # ---- Ask shell behaviour
     def test_ask_shell_states_and_keys(self):
@@ -637,15 +835,15 @@ class BrowserLayout(unittest.TestCase):
                 if snap["splashShown"]:
                     self.assertEqual(snap["liveRegions"], ["status//xbt-muted xbt-count"], f"{key} {snap['label']}")
 
-    def test_mid_width_chat_bar_keeps_controls_right(self):
-        # About 680px wide the bar wraps; the controls must still sit at the right, Send last.
-        t = self.r[("top", 680)]["top"]
-        bar = t["bar"]
-        self.assertGreaterEqual(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"] - TOL, "the bar wraps at 680px")
+    def test_chat_bar_wraps_with_controls_kept_right(self):
+        # In the 560px desktop panel the bar wraps; the controls must still sit at the right, Send last.
+        bar = self.r[("top", 1400)]["dock"]["open"]["bar"]
+        self.assertGreaterEqual(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"] - TOL, "the bar wraps in the panel")
         self.near(bar["kids"][-1]["rect"]["right"], bar["box"]["right"], "Send ends at the bar's right edge")
         self.assertGreater(bar["kids"][0]["rect"]["left"], bar["box"]["left"] + 50, "controls are not on the left")
         self.assertEqual(bar["kids"][-1]["name"], "Send")
-        self.near(t["controls"]["kids"][-1]["rect"]["right"], t["controls"]["box"]["right"], "Reload at the right")
+        t = self.r[("top", 680)]["top"]
+        self.near(t["controls"]["kids"][-1]["rect"]["right"], t["controls"]["box"]["right"], "Reload at the right at 680px")
         self.assertLessEqual(t["viewport"]["scrollWidth"], t["viewport"]["clientWidth"])
         self.assert_focus_follows_screen(t["tabbables"], "top at 680px")
 
