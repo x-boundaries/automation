@@ -51,6 +51,7 @@ Expense bills (utilities, telco, Town Council, courier) are **out of scope**: Au
 | `line_unit_cost_not_pc_price` | the PC unit price equals the invoice unit cost, within S$0.01 |
 | `pc_tax_code_mismatch` | the PC line's tax code equals the supplier's `tax_code` (when set) |
 | `pc_uom_missing` | the PC line has a unit of measure (AutoCount's transfer call needs it) |
+| `pc_price_too_precise`, `pc_qty_too_precise` | the PC unit price needs at most 6 decimals and each quantity taken from a PC line at most 4, which is what the bridge accepts. AutoCount stores 8 decimals (`10.00000000`); the poster sends them without trailing zeros (`10`) and never rounds |
 | `pc_qty_not_enough` | enough quantity remains on the PC lines (oldest PC first; remaining = PC qty minus the larger of AutoCount's own counter and the live PI transfers) |
 
 No amount cap: a person approves each invoice, and the PC caps both quantity and price.

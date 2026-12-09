@@ -43,19 +43,31 @@ def base_settings(tmp: Path, **over) -> dict:
     return value
 
 
+BRIDGE_SOURCE = (ROOT / "autocount-ap-poster" / "ac2_ap_poster_bridge.ps1").read_text(encoding="utf-8")
+# The bridge's own line checks, read from its source, so the fake bridge
+# refuses exactly what the real one refuses (post_request_invalid).
+BRIDGE_LINE_RULES = {key: re.compile(rule) for key, rule in re.findall(r"\$line\.(qty|unit_price) -cnotmatch '([^']+)'", BRIDGE_SOURCE)}
+
+
+def sql8(value: str) -> Decimal:
+    """A value as pyodbc returns AutoCount's decimal(18,8) columns."""
+    return Decimal(value).quantize(Decimal("0.00000001"))
+
+
 class FakeBook:
     """In-memory AutoCount book: open PC lines, PIs, AP invoices."""
 
     def __init__(self):
         self.creditors = {CREDITOR: True}
         self.admins = {"ADMIN-USER"}
+        # AutoCount's detail columns carry 8 decimals, so SQL returns 5.00000000.
         self.pc = [
-            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 11, "item_code": "ITEMA01", "uom": "UNIT", "qty": Decimal("5"), "unit_price": Decimal("10.00"),
-             "tax_code": "NR", "transfered_qty": Decimal("0")},
-            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 12, "item_code": "ITEMB02", "uom": "UNIT", "qty": Decimal("5"), "unit_price": Decimal("4.50"),
-             "tax_code": "NR", "transfered_qty": Decimal("0")},
-            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 13, "item_code": "ITEMC03", "uom": "UNIT", "qty": Decimal("5"), "unit_price": Decimal("7.25"),
-             "tax_code": "NR", "transfered_qty": Decimal("0")},
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 11, "item_code": "ITEMA01", "uom": "UNIT", "qty": sql8("5"), "unit_price": sql8("10"),
+             "tax_code": "NR", "transfered_qty": sql8("0")},
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 12, "item_code": "ITEMB02", "uom": "UNIT", "qty": sql8("5"), "unit_price": sql8("4.5"),
+             "tax_code": "NR", "transfered_qty": sql8("0")},
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 13, "item_code": "ITEMC03", "uom": "UNIT", "qty": sql8("5"), "unit_price": sql8("7.25"),
+             "tax_code": "NR", "transfered_qty": sql8("0")},
         ]
         self.pis: dict[int, dict] = {}
         self.ap_invoices: list[dict] = []
@@ -132,6 +144,8 @@ class FakeBridge:
     def post(self, fence, deadline, payload, claims):
         assert fence.startswith("fence-") and deadline > NOW
         self.posts.append(payload)
+        if any(not rule.match(str(line[key])) for line in payload["lines"] for key, rule in BRIDGE_LINE_RULES.items()):
+            return {"error": "post_request_invalid", "stage": "request", "exception_type": ""}
         if self.mode == "ok":
             doc_no, key = self.book.save_pi(payload, tamper=self.tamper)
             return {"ok": True, "doc_no": doc_no, "doc_key": key}
@@ -347,12 +361,46 @@ class PostTests(PosterCase):
         self.assertEqual(len(self.bridge.posts), 1)
 
     def test_one_line_split_across_two_pc_lines(self):
-        self.book.pc.append({"pc_doc_key": 2, "pc_doc_no": "PC-EX02", "pc_dtl_key": 21, "item_code": "itema01", "uom": "UNIT", "qty": Decimal("3"),
-                             "unit_price": Decimal("10.00"), "tax_code": "NR", "transfered_qty": Decimal("0")})
+        self.book.pc.append({"pc_doc_key": 2, "pc_doc_no": "PC-EX02", "pc_dtl_key": 21, "item_code": "itema01", "uom": "UNIT", "qty": sql8("3"),
+                             "unit_price": sql8("10"), "tax_code": "NR", "transfered_qty": sql8("0")})
         self.put(approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "7", "unit_cost": "10.00"}], subtotal="70.00", total="70.00")))
         self.run_poster(self.posting())
+        # The first quantity is the PC line's remaining 5.00000000 from SQL, sent as "5".
         self.assertEqual([(l["pc_dtl_key"], l["qty"]) for l in self.bridge.posts[0]["lines"]], [(11, "5"), (21, "2")])
         self.assertEqual(self.result()["status"], "POSTED")
+
+    def test_sql_scale_prices_are_sent_as_plain_decimals(self):
+        # VM proof r3: SQL's 10.00000000 was sent as is and the bridge refused it (post_request_invalid).
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        self.assertEqual(code, ap.EXIT_OK, poster.summary.attention)
+        self.assertEqual([(l["qty"], l["unit_price"]) for l in self.bridge.posts[0]["lines"]], [("2", "10"), ("5", "4.5")])
+        self.assertEqual(self.result()["status"], "POSTED")
+
+    def test_plain_and_fits_places(self):
+        self.assertEqual([ap.plain(sql8(v)) for v in ("10", "4.5", "0.0001", "120", "0")], ["10", "4.5", "0.0001", "120", "0"])
+        self.assertTrue(ap.fits_places(sql8("7.123456"), ap.PRICE_PLACES))
+        self.assertFalse(ap.fits_places(sql8("7.1234567"), ap.PRICE_PLACES))
+        self.assertTrue(ap.fits_places(sql8("2.5"), ap.QTY_PLACES))
+        self.assertFalse(ap.fits_places(sql8("2.33333333"), ap.QTY_PLACES))
+
+    def test_values_finer_than_the_bridge_allows_hold_without_rounding(self):
+        def price():
+            self.book.pc[0]["unit_price"] = Decimal("10.00000049")  # within the 0.01 price match, but 8 decimals
+
+        def qty():
+            self.book.pc[0]["qty"] = Decimal("1.33333333")  # the rest of the 2 comes from a second line
+            self.book.pc.append({"pc_doc_key": 2, "pc_doc_no": "PC-EX02", "pc_dtl_key": 21, "item_code": "ITEMA01", "uom": "UNIT", "qty": sql8("5"),
+                                 "unit_price": sql8("10"), "tax_code": "NR", "transfered_qty": sql8("0")})
+
+        for reason, mutate in (("pc_price_too_precise", price), ("pc_qty_too_precise", qty)):
+            with self.subTest(reason=reason):
+                self.setUp()
+                mutate()
+                self.put(approved())
+                self.run_poster(self.posting())
+                self.assertEqual(self.bridge.posts, [])
+                self.assertEqual((self.result()["status"], self.result()["reason"]), ("HELD", reason))
 
     def test_readback_mismatch_is_posted_with_reason_and_attention(self):
         self.bridge.tamper = lambda head, lines: lines[0].update(qty=Decimal("3"))
@@ -669,6 +717,11 @@ class ContractTests(unittest.TestCase):
         line_line = source.split("$script:XbApLineKeys", 1)[1].split("\n", 1)[0]
         self.assertEqual(sorted(sent), sorted(re.findall(r'"([a-z0-9_]+)"', post_line)))
         self.assertEqual(sorted(sent["lines"][0]), sorted(re.findall(r'"([a-z0-9_]+)"', line_line)))
+        # The fake bridge's line checks are the real bridge's, and they match the poster's limits.
+        self.assertEqual(set(BRIDGE_LINE_RULES), {"qty", "unit_price"})
+        self.assertTrue(BRIDGE_LINE_RULES["qty"].match("1.2345") and not BRIDGE_LINE_RULES["qty"].match("1.23456"))
+        self.assertTrue(BRIDGE_LINE_RULES["unit_price"].match("1.234567") and not BRIDGE_LINE_RULES["unit_price"].match("1.2345678"))
+        self.assertEqual((ap.QTY_PLACES, ap.PRICE_PLACES), (4, 6))
 
 
 class SqliteAsOdbc:

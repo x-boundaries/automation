@@ -888,6 +888,23 @@ def _d(value: Any) -> Decimal:
     return Decimal(str(value))
 
 
+# The bridge accepts at most this many decimals (ac2_ap_poster_bridge.ps1,
+# Assert-XbApPostRequest). AutoCount's SQL columns carry 8, e.g. 10.00000000.
+QTY_PLACES = 4
+PRICE_PLACES = 6
+
+
+def plain(value: Decimal) -> str:
+    """Decimal as plain text without trailing zeros: 10.00000000 -> "10"."""
+    return format(value.normalize(), "f")
+
+
+def fits_places(value: Decimal, places: int) -> bool:
+    """True when the value needs at most `places` decimals. Nothing is rounded:
+    a value that does not fit holds the row instead."""
+    return value.is_finite() and value.normalize().as_tuple().exponent >= -places
+
+
 @dataclass(frozen=True)
 class Allocation:
     pc_doc_key: int
@@ -926,12 +943,17 @@ def allocate(approval: Approval, pc_rows: list[dict[str, Any]], tax_code: str | 
             # AutoCount's transfer call needs the PC line's unit of measure.
             reasons.append("pc_uom_missing")
             continue
+        if any(not fits_places(_d(r["unit_price"]), PRICE_PLACES) for r in priced):
+            reasons.append("pc_price_too_precise")
+            continue
         need = line.qty
         for r in priced:
             key = int(r["pc_dtl_key"])
             take = min(need, remaining[key])
             if take <= 0:
                 continue
+            if not fits_places(take, QTY_PLACES):
+                reasons.append("pc_qty_too_precise")
             allocations.append(Allocation(int(r["pc_doc_key"]), str(r["pc_doc_no"]), key, str(r["item_code"]), str(r["uom"]).strip(), take, _d(r["unit_price"])))
             remaining[key] -= take
             need -= take
@@ -1120,7 +1142,7 @@ class Poster:
             "supplier_invoice_no": approval.invoice_no, "ref_no2": marker_for(approval.row_id), "description": supplier.description,
             "from_doc_type": PC_DOC_TYPE,
             "lines": [{"pc_doc_key": a.pc_doc_key, "pc_doc_no": a.pc_doc_no, "pc_dtl_key": a.pc_dtl_key, "item_code": a.item_code, "uom": a.uom,
-                       "qty": str(a.qty), "unit_price": str(a.unit_price)} for a in allocations],
+                       "qty": plain(a.qty), "unit_price": plain(a.unit_price)} for a in allocations],
         }
 
     def _post(self, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], *, proof: bool = False) -> None:
