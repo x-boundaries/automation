@@ -42,6 +42,8 @@ AFTER_FILING_GMAIL = {"List Mailbox Labels": "GET", "Create Gmail Label": "POST"
 AFTER_FILING_SOFT = {"List Mailbox Labels", "Find Labels To Create", "One Item Per Missing Label",
                      "Collect Created Labels", "Label And Archive Email", "Check Labels Applied", "Send Trial Copy",
                      "Check Trial Copy Sent"}
+# The AP approval row (#117 G1-AP1) after the trial copy: a problem is noted on the email, never a stop.
+AFTER_FILING_APPROVAL = {"Add Approval Row", "Check Approval Row Added"}
 SYSTEM = "CONSIGN-INV"
 
 SUPPLIER = "Example Consignor"
@@ -317,12 +319,15 @@ class ExportContractTests(unittest.TestCase):
         self.assertEqual(values, {"suppliers": "REPLACE_WITH_SUPPLIER_TABLE_PLACEHOLDER",
                                   "internal_domain": "REPLACE_WITH_INTERNAL_DOMAIN",
                                   "forwarder_addresses": "REPLACE_WITH_FORWARDER_ADDRESSES_PLACEHOLDER",
-                                  "gst_rate": "0.09", "review_label": "Automation/Needs review", "trial_copy": True})
+                                  "gst_rate": "0.09", "review_label": "Automation/Needs review", "trial_copy": True,
+                                  "approval_rows": False})
         for name in ("Send Result To Accounts", "Send Trial Copy"):
             self.assertEqual(self.nodes[name]["parameters"]["workflowId"]["value"],
                              "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID", name)
         self.assertEqual(self.nodes["Send Ops Alert"]["parameters"]["workflowId"]["value"],
                          "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID")
+        self.assertEqual(self.nodes["Add Approval Row"]["parameters"]["workflowId"]["value"],
+                         "REPLACE_WITH_AP_APPROVALS_ADD_ROW_WORKFLOW_ID")
 
     def test_trigger_reads_sales_report_emails_only(self) -> None:
         trigger = self.nodes["Watch Mailbox For Sales Report Emails"]
@@ -370,6 +375,9 @@ class ExportContractTests(unittest.TestCase):
                 self.assertEqual(len(outputs), 2, node["name"])
                 if node["name"] in AFTER_FILING_SOFT:
                     self.assertIn(outputs[1], [["Note Label Problem"], ["Note Trial Copy Problem"]], node["name"])
+                    continue
+                if node["name"] in AFTER_FILING_APPROVAL:
+                    self.assertEqual(outputs[1], ["Note Approval Row Problem"], node["name"])
                     continue
                 self.assertEqual(outputs[1], [ALERT], node["name"])
                 self.assertTrue(outputs[0], node["name"])

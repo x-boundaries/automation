@@ -1,0 +1,210 @@
+# AP approvals (approve before posting into AutoCount)
+
+A consignment invoice that the consignment invoice check filed as `MATCH` gets one row in a private Google Sheet,
+`AP approvals`. A person approves it there (or on the approval page); only then does the AutoCount AP poster on the
+AutoCount server key it as a Purchase Invoice. The poster's answer comes back into the same row. Nothing is ever
+posted without a tick, and this lane never touches AutoCount itself.
+
+Status: **built, off**. Four inactive n8n exports, a change to the consignment check (switched off by its
+`approval_rows` setting) and two new kinds in `XB Accounts Notice Email`. Every live step below needs its own owner
+OK. The AutoCount AP poster is a separate lane (`autocount-ap-poster/`, its own switch-on holds).
+
+```text
+consignment check (MATCH) --> AP Approvals - Add Row --> Sheet row WAITING + pending/<row_id>.json
+person ticks Approve      --> AP Approvals - Sync (every 15 min) --> approved/<row_id>.json, row APPROVED
+AutoCount AP poster       --> results/<row_id>.json --> Sync copies it into the row: POSTED / HELD / CANCELLED / DRY_RUN
+person ticks Undo (POSTED) --> Sync --> undo/<row_id>.json, row UNDO_REQUESTED --> poster cancels the PI
+every day 09:00           --> AP Approvals - Daily Notices --> accounts: what waits, what was posted
+```
+
+## The workflows
+
+| Export | Live name | Starts | Does |
+| --- | --- | --- | --- |
+| `n8n-workflows/ap_approvals_add_row.workflow.json` | AP Approvals - Add Row | called by the consignment check | checks the request against the poster's rules, saves `pending/<row_id>.json` (read back), writes the row under the last row (read back) |
+| `n8n-workflows/ap_approvals_save_queue_file.workflow.json` | AP Approvals - Save Queue File | called by Add Row and Sync | creates or replaces one queue file by name in its folder, reads it back (name, folder, size, SHA-256) |
+| `n8n-workflows/ap_approvals_sync.workflow.json` | AP Approvals - Sync Ticks And Results | every 15 minutes, or by hand | turns ticks into queue files and the poster's results into row statuses |
+| `n8n-workflows/ap_approvals_daily_notices.workflow.json` | AP Approvals - Daily Notices | every day at 09:00, or by hand | sends `AP_APPROVE` and `AP_POSTED` through `XB Accounts Notice Email` |
+
+All four use the Google Drive OAuth2 credential of the intake account (digital@) for Drive and for the Sheets API
+(the Drive scope covers the Sheet's values; no separate Sheets credential). Errors go through `XB Ops Alert Email`
+under the consignment check's system `CONSIGN-INV`, with keys starting `ap_approvals:`. The shared Sheet and hash
+code lives in `n8n-workflows/shared/xb_ap_approvals.js`; `python n8n-workflows/scripts/generate_ap_approvals_code.py`
+copies it into the Code nodes (edit the shared file, never a node).
+
+## The Sheet `AP approvals`
+
+One spreadsheet owned by digital@, one tab named `Approvals`. Row 1 holds these headers (exact text, any order:
+columns are found by header name, so a moved column still works; a missing or doubled header stops the run):
+
+| Column | Who writes it | What it holds |
+| --- | --- | --- |
+| `row_id` | automation | `consign-` + 16 hex characters of SHA-256 of the intake key: the same invoice always gets the same row. Never edit it. |
+| `supplier` | automation | the supplier name from the consignment supplier table |
+| `invoice_no`, `invoice_date`, `due_date` | automation | from the invoice (`due_date` may be empty) |
+| `total` | automation | the invoice total, a decimal string such as `318.50` |
+| `check_result` | automation | always `MATCH` |
+| `pdf_link`, `check_note_link` | automation | Drive links to the filed invoice PDF and the check note |
+| `approve` | people | checkbox: tick to approve this invoice for posting |
+| `undo` | people | checkbox: tick on a `POSTED` row to cancel its PI |
+| `status` | automation | `WAITING`, `APPROVED`, `UNDO_REQUESTED`, `DRY_RUN`, `HELD`, `POSTED`, `CANCELLED` |
+| `status_at` | automation | when the status was last set (`YYYY-MM-DDTHH:MM:SS+08:00`) |
+| `ac2_doc_no` | automation | the AutoCount PI number once posted |
+| `note` | automation | what happened, in plain words, and what to do next |
+
+The item lines (our item codes, quantities, unit costs) stay out of the Sheet: they are in the pending file.
+Rows are matched by `row_id`, never by position. People may sort, filter and add their own columns to the right; the
+automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the ticks.
+
+### What each status means and what to do
+
+| Status | Meaning | What a person does |
+| --- | --- | --- |
+| `WAITING` | checked as MATCH, not approved yet | open the PDF and check note, then tick **Approve** |
+| `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
+| `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
+| `HELD` | the poster did not post it (reason codes in the note) | fix the cause, clear **Approve**, then tick it again |
+| `POSTED` | the PI is in AutoCount (`ac2_doc_no`) | check it in AutoCount; tick **Undo** only to cancel it |
+| `UNDO_REQUESTED` | the undo file is written; the poster cancels the PI on its next run | nothing |
+| `CANCELLED` | the PI was cancelled by an undo | to post it again: clear both boxes (the row goes back to `WAITING`), then tick **Approve** |
+
+A `POSTED` row whose undo was refused keeps `POSTED` with the note `Undo refused (<reason>)`: clear **Undo**, then
+tick it again to retry. Ticking both boxes, or **Undo** on a row that is not posted, only sets a note.
+
+## The queue files (the contract with the AutoCount AP poster)
+
+A private Drive folder owned by digital@ with four subfolders, synced to the AutoCount server (the poster's
+`queue_root`): `pending/`, `approved/`, `undo/`, `results/`. Contract: `autocount-ap-poster/README.md`, "The file
+contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n writes the other three and reads
+`results/`.
+
+- `pending/<row_id>.json` (Add Row): `{ schema: "xb.ap_posting.pending.v1", row_id, created_at, payload, payload_sha256 }`.
+  The payload: `supplier` (the supplier key: the supplier name lowercased, other characters as `-`), `creditor_name`,
+  `invoice_no`, `invoice_date`, `due_date` (left out when the invoice has none), `currency` `SGD`, `check_result`
+  `MATCH`, `lines` (`item_code` = our AutoCount item code from our sales report, `description`, `qty`, `unit_cost`
+  before GST), `subtotal`, `tax`, `total`, `pdf_sha256`, `drive_link`. Every amount and quantity is an exact decimal
+  string. `payload_sha256` is SHA-256 of the canonical JSON (keys sorted, no whitespace).
+- `approved/<row_id>.json` (Sync, on Approve): `{ schema: "xb.ap_posting.approved.v1", row_id, approved_at, payload,
+  payload_sha256 }`, the stored payload unchanged. A new tick after a hold, a cancel or a re-arm writes a new
+  `approved_at` (the poster posts each approval at most once).
+- `undo/<row_id>.json` (Sync, on Undo of a `POSTED` row): `{ schema: "xb.ap_posting.undo.v1", row_id, requested_at }`.
+- `results/<row_id>.json` (the poster): `status`, `ac2_doc_no`, `reason`, `at` and so on. Sync reads a result only
+  when its file changed after the row's `status_at` (5 minutes of clock slack). A row waiting for an undo takes only
+  the undo's answer (`CANCELLED`, or `POSTED` with an `undo_*` reason); a `WAITING` row takes only `POSTED`.
+
+Add Row refuses (answer `rejected`, nothing written) what the poster would refuse: an unknown key, a bad supplier
+name or invoice number, more than 100 lines, a quantity or cost with more than 4 decimals, lines that do not add up
+to the subtotal within S$0.05, or a subtotal plus tax that is not the total within S$0.01.
+
+## Notices to accounts
+
+Through `XB Accounts Notice Email` (kinds and their closed lines: docs/accounts_notice_email.md):
+
+- `AP_APPROVE`, every day at 09:00 when rows are `WAITING`: how many, up to 20 named (supplier, invoice number last 3
+  characters, invoice date), the approval page and Sheet links. Ref `apapprove:<date>`, so one per day.
+- `AP_POSTED`, every day at 09:00 when the poster answered in the last 24 hours: posted (with the AutoCount number),
+  held (with reason codes), cancelled, dry run. Ref `apposted:<date>`.
+
+No amounts in either: they are on the page and in the Sheet. Roles: to ACCOUNTS_INBOX, cc DIRECTOR and
+ACCOUNTS_LEAD. Until the go-live step both kinds stay out of `live_kinds`, so they go as TEST emails to the
+operations inbox only.
+
+## The approval page
+
+A private claude.ai artifact (source `dashboards/ap_approvals/approval_page.html`; a copy is kept in the private
+mailbox).
+It reads the Sheet at view time through the viewer's own Google Sheets connector: no invoice data is ever written
+into the page source. It shows waiting rows (supplier, invoice, dates, total, links) with **Approve** per row and
+**Approve all waiting** (a confirm dialog lists the rows), and **Undo** on posted rows (confirm dialog). Before each
+write it reads the row again by `row_id`: a row that is no longer `WAITING` (approve) or `POSTED` (undo), or whose
+total changed, is refused. It writes only the `approve` or `undo` cell, as the viewer, so the Sheet's version
+history shows who approved. After writing it reads the Sheet back: if rows were sorted or moved during the write,
+so that the tick landed on another invoice, it names that Sheet row and says to clear the box there. Without the
+connector, or if a read fails, it says so and links the Sheet, where the same ticks work by hand. The page needs the
+viewer's Google Sheets connector (tools `get_values` and `update_values`) and edit access to the Sheet.
+
+## When it stops
+
+Every failure sends one `XB Ops Alert Email` (system `CONSIGN-INV`, key `ap_approvals:<code>`, row ids by their
+last 3 characters only; never a supplier, invoice number or amount) and the run ends as failed. Ticks are not lost:
+the next run that works acts on them.
+
+| Code | Cause | What to do |
+| --- | --- | --- |
+| `AP_SETTINGS_INVALID` | an id in Approval Settings is missing or still a placeholder | fill in Approval Settings |
+| `AP_SHEET_COLUMNS` | a header in row 1 is missing, renamed or doubled | restore the header text |
+| `AP_SHEET_READ_FAILED`, `AP_SHEET_WRITE_FAILED` | the Sheets API refused (sharing, credential) | check the Sheet is owned by or shared to digital@ and the credential works |
+| `AP_SHEET_DUPLICATE_ROW` | two rows have the same `row_id` | delete the extra row (keep the one with the ticks) |
+| `AP_ROW_ID_INVALID`, `AP_ROW_STATUS_UNKNOWN` | a `row_id` or `status` cell was edited by hand | restore it from version history |
+| `AP_SHEET_TARGET_NOT_EMPTY` | the row under the last row has someone's text | clear that row or move the text |
+| `AP_SHEET_ROW_MOVED`, `AP_SHEET_WRITE_NOT_READ_BACK` | rows moved while the sync wrote, or the protection blocks digital@ | check those rows; the next run sets them again |
+| `AP_QUEUE_FILE_DUPLICATE` | two files with the same name in one queue folder | move the older one out of the folder |
+| `AP_QUEUE_TOO_MANY_FILES` | more than 1000 files in the queue folders | archive old files of finished rows (`POSTED` or `CANCELLED` long ago) into a subfolder |
+| `AP_DRIVE_*`, `AP_QUEUE_FILE_NOT_SAVED` | a Drive call or read-back failed | check Drive; the next run tries again |
+| `AP_PENDING_MISSING`, `AP_PENDING_INVALID` | an approved row's stored invoice data is gone or damaged | delete that row (and any damaged pending file), then run its email again in the consignment check: the row and its pending file are added again |
+| `AP_RESULT_FILE_INVALID` | a result file from the poster could not be read | check the poster on the AutoCount server |
+| `AP_NOTICE_FAILED` | `XB Accounts Notice Email` did not send | check that workflow; tomorrow's run sends again |
+
+### Approval row problems (from the consignment check)
+
+The consignment check never stops a batch for an approval row. After the batch it sends one alert
+`run_failed:approval_row_failed` naming each email (last 3 characters of the Gmail message id) and a code:
+
+| Code | Cause | What to do |
+| --- | --- | --- |
+| `REPORT_HAS_NO_ITEM_CODES` | our sales report has no item code on every row | fix the report's item codes; post this invoice by hand |
+| `REPORT_NUMBER_NOT_EXACT`, `REPORT_ITEM_CODE_INVALID`, `TOO_MANY_LINES` | the report's quantities, costs or codes cannot be posted exactly | post this invoice by hand |
+| `AP_ROW_PAYLOAD_CHANGED` | the same invoice came again with different data | compare the pending file with the new check note; a person decides (delete the row and its pending file to add it again) |
+| `AP_ROW_TOTAL`, `AP_ROW_LINES_NOT_SUBTOTAL` and other `AP_ROW_*` | the invoice data breaks a poster rule | post this invoice by hand |
+| `AP_SHEET_*`, `AP_DRIVE_*`, `AP_PENDING_*` | as in the table above | fix the cause, then run that email again from Run Again For One Email |
+
+Running the email again files nothing twice, sends no second notice, and adds the row once.
+
+## Settings (in n8n only)
+
+- **Approval Settings** in each workflow: `spreadsheet_id`, `sheet_tab` (`Approvals`), the folder ids
+  (`pending_folder_id`; Sync also `approved_folder_id`, `undo_folder_id`, `results_folder_id`), and for Daily Notices
+  `page_url` (the approval page link, or empty).
+- **Consignment check `Supplier Settings`**: `approval_rows` (committed `false`). `Add Approval Row` gets the id of
+  AP Approvals - Add Row.
+- **Workflow ids**: Add Row and Sync call AP Approvals - Save Queue File; Sync and Daily Notices call `XB Ops Alert
+  Email`; Daily Notices calls `XB Accounts Notice Email`.
+
+## Live steps (each needs its own owner OK through the Controller; not run by the builder)
+
+1. **"OK AP approvals setup"**: as digital@, create the spreadsheet `AP approvals` (tab `Approvals`, the 15 headers
+   in row 1). Format `approve` and `undo` as checkboxes through Data validation (Data > Data validation > Checkbox)
+   on the whole columns below row 1. Protect row 1 and the automation columns (`row_id` to `check_note_link` and
+   `status` to `note`) so only digital@ can edit them. Create the private Drive folder `AP posting queue` with the four
+   subfolders. Read back: headers, the checkbox rule, the protected ranges, the folder ids.
+2. **Same phrase**: import the four exports inactive; fill in Approval Settings; bind the digital@ Google Drive
+   credential to every HTTP node; set the workflow ids. Update `XB Accounts Notice Email` from the merged export
+   (back up first; keep every private value, `test_mode`, `live_kinds` and the published state; the diff is the two
+   kinds and their check only). Update the consignment check from the merged export with `approval_rows` still
+   `false`. Read back each workflow (inactive, bound, no placeholder left).
+3. **Same phrase**: publish the approval page privately with the Sheet's id; open it as digital@ and check it lists
+   the empty Sheet. Put its link in Daily Notices `page_url`.
+4. **"OK AP approvals on"**: activate Sync and Daily Notices; set `approval_rows` to `true` in the consignment check;
+   share the Sheet (editor) and the page to accounts@. The poster stays in dry run, so a tick gives `DRY_RUN` rows
+   only. Read back after the next consignment email: one `WAITING` row, its pending file, no alert.
+5. **"OK AP approvals go-live"** (with the poster's own switch-on): share the Sheet and the page to the director and
+   the accounts lead; add `AP_APPROVE,AP_POSTED` to `live_kinds` of `XB Accounts Notice Email` so the notices go to
+   accounts@ with the director and the accounts lead in cc. accounts@ files them under `Automation/Notices` (its
+   Gmail filter).
+
+### Rollback
+
+- Stop: deactivate Sync and Daily Notices, and set `approval_rows` to `false`. Ticks then wait; nothing new is
+  written to `approved/` or `undo/`.
+- The Sheet, the queue files and the page hold no secrets and are kept; delete them only on the owner's OK.
+- `XB Accounts Notice Email`: re-apply its backup (the new kinds are unused while the notices are off).
+
+## Tests
+
+[tests/test_ap_approvals_workflows.py](../tests/test_ap_approvals_workflows.py) runs the committed Code nodes offline
+with fake rows: the pending and approved files against the poster's file contract (canonical SHA-256 matches
+Python's), duplicate `row_id`, a stale tick, undo on a row that is not posted, a result file for an unknown or
+invalid row, moved columns, a row moved during the write, every result status, re-arming, the undo flow, the daily
+notices through the real `XB Accounts Notice Email` validator and the alerts through the real `XB Ops Alert Email`
+validator, and the consignment check's posting lines and approval row. `.github/workflows/ap-approvals-tests.yml`
+runs it with the validator and the shared-code drift check.

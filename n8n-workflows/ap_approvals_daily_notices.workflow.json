@@ -1,0 +1,520 @@
+{
+  "id": "apApprovalsDailyNotices",
+  "name": "AP Approvals - Daily Notices",
+  "nodes": [
+    {
+      "id": "00000000-0000-4117-8c04-000000000001",
+      "name": "Every Day At 9am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 9
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000002",
+      "name": "Run Once By Hand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        220
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000006",
+      "name": "Approval Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8c04-000000000003",
+              "name": "spreadsheet_id",
+              "value": "REPLACE_WITH_AP_APPROVALS_SPREADSHEET_ID",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c04-000000000004",
+              "name": "sheet_tab",
+              "value": "Approvals",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c04-000000000005",
+              "name": "page_url",
+              "value": "REPLACE_WITH_AP_APPROVALS_PAGE_URL",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000007",
+      "name": "Read Approval Sheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://sheets.googleapis.com/v4/spreadsheets/' + $('Approval Settings').first().json.spreadsheet_id + '/values/' + encodeURIComponent(\"'\" + $('Approval Settings').first().json.sheet_tab + \"'!A1:Z\") }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "valueRenderOption",
+              "value": "UNFORMATTED_VALUE"
+            },
+            {
+              "name": "dateTimeRenderOption",
+              "value": "FORMATTED_STRING"
+            },
+            {
+              "name": "majorDimension",
+              "value": "ROWS"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000008",
+      "name": "Build Daily Notices",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Every day at 09:00 Singapore time (#117 G1-AP1): reads the `AP approvals` Sheet and builds up to two requests\n// for XB Accounts Notice Email:\n// - AP_APPROVE when invoices are waiting for approval (status WAITING): how many, and up to 20 of them;\n// - AP_POSTED when the AutoCount poster answered in the last 24 hours: posted, held, cancelled and dry-run rows.\n// Each names the supplier, the last 3 characters of the invoice number and the date only: never an amount (the\n// amounts are on the approval page and in the Sheet). The ref carries the date, so a second run on the same day\n// is held as a duplicate. Nothing to tell: no request, no email.\n// ==== BEGIN xb_ap_approvals.js block \"sheet\" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====\n// The `AP approvals` Sheet: one row per checked invoice. Columns are found by their header name in row 1, so a\n// moved column still works; a missing or doubled header stops the run (AP_SHEET_COLUMNS). Rows are matched by\n// row_id, never by position. approve and undo are the only cells people tick; the last four are automation-only.\nconst AP_HEADERS = ['row_id', 'supplier', 'invoice_no', 'invoice_date', 'due_date', 'total', 'check_result', 'pdf_link',\n  'check_note_link', 'approve', 'undo', 'status', 'status_at', 'ac2_doc_no', 'note'];\nconst AP_AUTOMATION_COLUMNS = ['status', 'status_at', 'ac2_doc_no', 'note'];\nconst AP_STATUSES = ['WAITING', 'APPROVED', 'UNDO_REQUESTED', 'DRY_RUN', 'HELD', 'POSTED', 'CANCELLED'];\nconst AP_ROW_ID_RE = /^[a-z0-9][a-z0-9_-]{7,63}$/;\nconst AP_MAX_ROWS = 2000;\n// A1 column letter of a 0-based column index (0 -> A, 25 -> Z, 26 -> AA).\nfunction apColumnLetter(index) {\n  let n = index + 1;\n  let letters = '';\n  while (n > 0) {\n    const m = (n - 1) % 26;\n    letters = String.fromCharCode(65 + m) + letters;\n    n = Math.floor((n - 1) / 26);\n  }\n  return letters;\n}\n// The Sheets API range of the approval tab, quoted for any tab name.\nfunction apTabRange(tab, cells) {\n  return \"'\" + String(tab).replace(/'/g, \"''\") + \"'!\" + cells;\n}\n// values: the `values` array of a Sheets values.get answer (rows of cells, row 1 = headers), read with\n// valueRenderOption UNFORMATTED_VALUE, so a ticked checkbox is the boolean true. Only true counts as ticked.\nfunction apReadSheet(values) {\n  if (!Array.isArray(values) || values.length === 0 || !Array.isArray(values[0])) {\n    throw new Error('AP_SHEET_COLUMNS: no header row');\n  }\n  const header = values[0].map((h) => String(h === undefined || h === null ? '' : h).trim());\n  const col = {};\n  for (const name of AP_HEADERS) {\n    const at = header.indexOf(name);\n    if (at < 0 || header.indexOf(name, at + 1) >= 0) throw new Error('AP_SHEET_COLUMNS: ' + name);\n    col[name] = at;\n  }\n  if (values.length - 1 > AP_MAX_ROWS) throw new Error('AP_SHEET_TOO_LONG');\n  const rows = [];\n  const invalid = [];\n  values.slice(1).forEach((cells, index) => {\n    const get = (name) => {\n      const value = Array.isArray(cells) ? cells[col[name]] : undefined;\n      return value === undefined || value === null ? '' : value;\n    };\n    const rowId = String(get('row_id')).trim();\n    if (rowId === '') return;\n    if (!AP_ROW_ID_RE.test(rowId)) { invalid.push(index + 2); return; }\n    const row = { row_number: index + 2 };\n    for (const name of AP_HEADERS) row[name] = typeof get(name) === 'string' ? get(name).trim() : get(name);\n    row.row_id = rowId;\n    row.approve = get('approve') === true;\n    row.undo = get('undo') === true;\n    row.status = String(get('status')).trim();\n    row.status_at = String(get('status_at')).trim();\n    row.ac2_doc_no = String(get('ac2_doc_no')).trim();\n    row.note = String(get('note')).trim();\n    rows.push(row);\n  });\n  const counts = {};\n  rows.forEach((r) => { counts[r.row_id] = (counts[r.row_id] || 0) + 1; });\n  const duplicates = Object.keys(counts).filter((id) => counts[id] > 1).sort();\n  return { col, rows, invalid, duplicates, letter: (name) => apColumnLetter(col[name]) };\n}\n// ==== END xb_ap_approvals.js block \"sheet\" ====\nconst MAX_ENTRIES = 20;\nconst ID_RE = /^[A-Za-z0-9_-]{10,100}$/;\nconst TAB_RE = /^[A-Za-z0-9 _-]{1,50}$/;\nconst PAGE_RE = /^https:\\/\\/claude\\.ai\\/[A-Za-z0-9\\/._-]{1,200}$/;\nconst NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 &.'-]{0,39}$/;\nconst DOC_NO_RE = /^[A-Za-z0-9._\\/-]{1,30}$/;\nconst DAY_MS = 24 * 3600 * 1000;\nconst settings = $('Approval Settings').first().json;\nif (typeof settings.spreadsheet_id !== 'string' || !ID_RE.test(settings.spreadsheet_id)\n  || typeof settings.sheet_tab !== 'string' || !TAB_RE.test(settings.sheet_tab)\n  || typeof settings.page_url !== 'string' || !(settings.page_url === '' || PAGE_RE.test(settings.page_url))) {\n  throw new Error('AP_SETTINGS_INVALID: Approval Settings are missing or still placeholders');\n}\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body) {\n  throw new Error('AP_SHEET_READ_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nconst sheet = apReadSheet(Array.isArray(answer.body.values) ? answer.body.values : []);\nconst dupes = new Set(sheet.duplicates);\nconst rows = sheet.rows.filter((row) => !dupes.has(row.row_id));\nconst now = Date.now();\nconst today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10);\nconst who = (row) => {\n  const name = String(row.supplier).trim();\n  const tail = String(row.invoice_no).replace(/[^A-Za-z0-9]/g, '').slice(-3);\n  return (NAME_RE.test(name) ? name : 'Unknown supplier') + ' invoice ' + (tail ? '...' + tail : 'with no number');\n};\nconst dated = (row) => (/^\\d{4}-\\d{2}-\\d{2}$/.test(String(row.invoice_date)) ? row.invoice_date : 'unknown');\nconst more = (count) => (count > MAX_ENTRIES ? ['And ' + (count - MAX_ENTRIES) + ' more.'] : []);\nconst links = [...(settings.page_url ? ['Approval page: ' + settings.page_url] : []),\n  'Approval Sheet: https://docs.google.com/spreadsheets/d/' + settings.spreadsheet_id + '/edit'];\nconst out = [];\n\nconst waiting = rows.filter((row) => row.status === 'WAITING');\nif (waiting.length > 0) {\n  out.push({ json: {\n    kind: 'AP_APPROVE',\n    ref: 'apapprove:' + today,\n    short: waiting.length + ' waiting',\n    lines: ['Invoices waiting for approval: ' + waiting.length + '.',\n      ...waiting.slice(0, MAX_ENTRIES).map((row) => 'Waiting: ' + who(row) + ', dated ' + dated(row)),\n      ...more(waiting.length),\n      ...links,\n      'Nothing is posted into AutoCount until someone ticks Approve. Totals and the invoice PDF are on the page and in the Sheet.'],\n  } });\n}\n\nconst ANSWERED = ['POSTED', 'HELD', 'CANCELLED', 'DRY_RUN'];\nconst recent = rows.filter((row) => {\n  const at = Date.parse(row.status_at);\n  return ANSWERED.includes(row.status) && Number.isFinite(at) && at > now - DAY_MS && at <= now + 5 * 60 * 1000;\n});\nif (recent.length > 0) {\n  const count = (status) => recent.filter((row) => row.status === status).length;\n  const counts = count('POSTED') + ' posted, ' + count('HELD') + ' held, ' + count('CANCELLED') + ' cancelled, '\n    + count('DRY_RUN') + ' dry run';\n  const entry = (row) => {\n    if (row.status === 'POSTED') {\n      return 'Posted: ' + who(row) + (DOC_NO_RE.test(row.ac2_doc_no) ? ', AutoCount ' + row.ac2_doc_no : '');\n    }\n    if (row.status === 'HELD') {\n      const codes = /^Held \\(([a-z0-9_]{1,64}(?:,[a-z0-9_]{1,64}){0,19})\\)/.exec(row.note);\n      return 'Held: ' + who(row) + (codes && codes[1].length <= 120 ? ' (' + codes[1] + ')' : ' (see the note in the Sheet)');\n    }\n    if (row.status === 'CANCELLED') return 'Cancelled: ' + who(row);\n    return 'Dry run: ' + who(row) + ', would ' + (row.note.startsWith('Dry run: would hold') ? 'hold' : 'post');\n  };\n  out.push({ json: {\n    kind: 'AP_POSTED',\n    ref: 'apposted:' + today,\n    short: counts,\n    lines: ['In the last 24 hours: ' + counts + '.',\n      ...recent.slice(0, MAX_ENTRIES).map(entry),\n      ...more(recent.length),\n      ...links,\n      'Please check each posted invoice in AutoCount. A held invoice: fix the cause, clear Approve, then tick it again.'],\n  } });\n}\nreturn out;\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000009",
+      "name": "Send Accounts Notice",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "kind": "={{ $json.kind }}",
+            "ref": "={{ $json.ref }}",
+            "short": "={{ $json.short }}",
+            "lines": "={{ $json.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "ref",
+              "displayName": "ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000010",
+      "name": "Check Notices Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// XB Accounts Notice Email answers { outcome, reason } for each notice. Done means sent, or held as a duplicate\n// (this day's notice already went out). Anything else stops the run with an error alert.\nconst asked = $('Build Daily Notices').all();\nconst answers = $input.all().map((item) => item.json || {});\nif (answers.length !== asked.length) throw new Error('AP_NOTICE_FAILED: count');\nconst code = (value) => (typeof value === 'string' && /^[A-Za-z0-9_]{1,40}$/.test(value) ? value : 'none');\nfor (const answer of answers) {\n  if (!(answer.outcome === 'sent' || (answer.outcome === 'held' && answer.reason === 'NOTICE_DUPLICATE'))) {\n    throw new Error('AP_NOTICE_FAILED: ' + code(answer.outcome) + ':' + code(answer.reason));\n  }\n}\nreturn [{ json: { sent: answers.length } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000012",
+      "name": "Build Error Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1100,
+        440
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8c04-000000000011",
+              "name": "alert",
+              "value": "={{ (() => {\n  // The failed step's error starts with a fixed code such as AP_SHEET_READ_FAILED. Only that code and the\n  // execution id reach the email: never an amount, a supplier, an invoice number or a row of the Sheet.\n  const err = $json.error;\n  const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || '');\n  const found = raw.match(/^AP_[A-Z0-9_]{3,40}/);\n  const key = 'ap_approvals:' + (found ? found[0].toLowerCase() : 'unexpected_error');\n  return { severity: 'ERROR', key, short: key, lines: [\n    'AP approvals daily notices stopped: ' + (found ? found[0] : 'an unexpected error') + '.',\n    'n8n execution ' + String($execution.id).replace(/[^0-9A-Za-z]/g, '') + '.',\n    'No notice went out today. What to do: docs/ap_approvals.md, When it stops.',\n  ] };\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000013",
+      "name": "Send Ops Alert",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1320,
+        440
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "CONSIGN-INV",
+            "severity": "={{ $json.alert.severity }}",
+            "key": "={{ $json.alert.key }}",
+            "short": "={{ $json.alert.short }}",
+            "lines": "={{ $json.alert.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000014",
+      "name": "End Run As Failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        440
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "AP approvals daily notices ended as failed: see the alert email."
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000015",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -520
+      ],
+      "parameters": {
+        "content": "## AP Approvals - Daily Notices\nTells accounts once a day what waits in the `AP approvals` Sheet and what the AutoCount poster did.\n\n**Starts:** every day at 09:00 Singapore time, or Run Once By Hand.\n**Sends (through XB Accounts Notice Email):**\n- AP_APPROVE when invoices wait for approval: how many, up to 20 named (supplier, invoice number last 3, date).\n- AP_POSTED when the poster answered in the last 24 hours: posted, held, cancelled, dry run.\nNo amounts: they are on the approval page and in the Sheet. One of each per day (the ref carries the date).\n**Stops:** a failed read or send -> one CONSIGN-INV alert, run ends as failed.",
+        "height": 380,
+        "width": 700
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c04-000000000016",
+      "name": "Required manual configuration",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        700,
+        -520
+      ],
+      "parameters": {
+        "content": "## Required manual configuration\n- Approval Settings: the Sheet id, and the approval page link (or leave page_url empty).\n- Bind the Google Drive OAuth2 credential of digital@ to Read Approval Sheet.\n- Send Accounts Notice: the id of XB Accounts Notice Email; Send Ops Alert: the id of XB Ops Alert Email.\n- Activate only on the owner's go-ahead (docs/ap_approvals.md, Live steps).",
+        "height": 260,
+        "width": 560
+      }
+    }
+  ],
+  "connections": {
+    "Send Ops Alert": {
+      "main": [
+        [
+          {
+            "node": "End Run As Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Every Day At 9am": {
+      "main": [
+        [
+          {
+            "node": "Approval Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Once By Hand": {
+      "main": [
+        [
+          {
+            "node": "Approval Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Settings": {
+      "main": [
+        [
+          {
+            "node": "Read Approval Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Approval Sheet": {
+      "main": [
+        [
+          {
+            "node": "Build Daily Notices",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Daily Notices": {
+      "main": [
+        [
+          {
+            "node": "Send Accounts Notice",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Accounts Notice": {
+      "main": [
+        [
+          {
+            "node": "Check Notices Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Error Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Ops Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Notices Sent": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Singapore",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "pinData": {},
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4117-8c04-000000009999",
+  "sourceWorkflowId": null
+}

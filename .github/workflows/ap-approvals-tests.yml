@@ -1,0 +1,65 @@
+name: ap-approvals-tests
+
+on:
+  pull_request:
+    paths:
+      # AP approvals (#117 G1-AP1): the four inactive exports, their shared code and its generator, the focused
+      # offline test, the runbook, and the exports and test whose real Code nodes that test also runs (the
+      # consignment invoice check that adds the rows, XB Accounts Notice Email that checks the notices, XB Ops
+      # Alert Email that checks the alerts), plus the n8n README, the offline validator and its policy file.
+      # Exact entries keep the trigger surface owned.
+      - "n8n-workflows/ap_approvals_add_row.workflow.json"
+      - "n8n-workflows/ap_approvals_save_queue_file.workflow.json"
+      - "n8n-workflows/ap_approvals_sync.workflow.json"
+      - "n8n-workflows/ap_approvals_daily_notices.workflow.json"
+      - "n8n-workflows/shared/xb_ap_approvals.js"
+      - "n8n-workflows/scripts/generate_ap_approvals_code.py"
+      - "tests/test_ap_approvals_workflows.py"
+      - "docs/ap_approvals.md"
+      - "n8n-workflows/consignment_invoice_check.workflow.json"
+      - "tests/test_consignment_invoice_check_workflow.py"
+      - "n8n-workflows/accounts_notice_email.workflow.json"
+      - "n8n-workflows/ops_alert_email.workflow.json"
+      - "n8n-workflows/README.md"
+      - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
+      - "n8n-workflow-policy.json"
+      - ".github/workflows/ap-approvals-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Validate repository n8n exports offline
+        shell: bash
+        run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
+      - name: Check the shared AP approvals code in every Code node is current
+        shell: bash
+        run: python n8n-workflows/scripts/generate_ap_approvals_code.py --check
+      - name: Run AP approvals offline contracts (Node executes the committed Code nodes)
+        shell: bash
+        run: python -m unittest tests.test_ap_approvals_workflows -v
+      - name: Whitespace check
+        shell: bash
+        run: git diff --check "$(git merge-base HEAD origin/main)" HEAD
