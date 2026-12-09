@@ -12,7 +12,8 @@
     "server": "(local)\\EXAMPLE",
     "credential_target": "XB-AC2-APPoster-Test",
     "assembly_pins": {},
-    "bridge_timeout_seconds": 300
+    "bridge_timeout_seconds": 300,
+    "expected_rights": []
   },
   "sql": {
     "server": "localhost\\EXAMPLE",

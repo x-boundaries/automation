@@ -100,7 +100,9 @@ class PosterError(Exception):
 # --------------------------------------------------------------------------
 
 _SETTINGS_KEYS = {"schema", "book", "live_ok", "dry_run", "from_date", "max_posts_per_run", "queue_root", "state_root", "ac2", "sql", "suppliers"}
-_AC2_KEYS = {"assembly_root", "server", "credential_target", "assembly_pins", "bridge_timeout_seconds"}
+_AC2_KEYS = {"assembly_root", "server", "credential_target", "assembly_pins", "bridge_timeout_seconds", "expected_rights"}
+CMD_ID_RE = re.compile(r"\A[A-Za-z0-9_.\-]{1,100}\Z")
+USER_ID_RE = re.compile(r"\A[A-Za-z0-9_.\-]{1,50}\Z")
 _SQL_KEYS = {"server", "odbc_driver", "encrypt", "trust_server_certificate", "query_timeout_seconds"}
 _SUPPLIER_KEYS = {"enabled", "creditor_code", "tax_code", "description"}
 
@@ -203,6 +205,12 @@ def parse_settings(value: Any) -> Settings:
         raise PosterError("settings_ac2_assembly_pins_invalid")
     ac2["assembly_pins"] = dict(pins)
     ac2["bridge_timeout_seconds"] = _int(ac2.get("bridge_timeout_seconds", 300), "settings_ac2_bridge_timeout_invalid", 30, 1800)
+    # The AutoCount rights (CmdIDs) the posting user must hold exactly; read by check-rights.
+    rights = ac2.get("expected_rights", [])
+    if (not isinstance(rights, list) or not all(isinstance(r, str) and CMD_ID_RE.match(r) for r in rights)
+            or len({r.upper() for r in rights}) != len(rights)):
+        raise PosterError("settings_ac2_expected_rights_invalid")
+    ac2["expected_rights"] = list(rights)
 
     sql = value.get("sql")
     if not isinstance(sql, dict) or set(sql) - _SQL_KEYS:
@@ -583,9 +591,14 @@ def run_lock(state_root: Path) -> Iterator[None]:
 SQL = {
     "db_name": "SELECT DB_NAME() AS db",
     "columns": ("SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM INFORMATION_SCHEMA.COLUMNS "
-                "WHERE TABLE_NAME IN ('PI', 'PIDTL', 'PurchaseConsignment', 'PurchaseConsignmentDTL', 'APInvoice', 'Creditor', 'UsersGroup')"),
+                "WHERE TABLE_NAME IN ('PI', 'PIDTL', 'PurchaseConsignment', 'PurchaseConsignmentDTL', 'APInvoice', 'Creditor', 'UsersGroup', 'AccessRight')"),
     "creditor": "SELECT AccNo, IsActive FROM Creditor WHERE AccNo = ?",
-    "user_admin": "SELECT COUNT(*) AS n FROM UsersGroup WHERE UPPER(UserID) = UPPER(?) AND UPPER(GroupID) = 'ADMINS'",
+    # AutoCount 2.2: UsersGroup(UserID, UserGroupID) holds memberships; AccessRight(CmdID, UserID)
+    # holds granted rights, where UserID is a user ID or a group ID.
+    "user_admin": "SELECT COUNT(*) AS n FROM UsersGroup WHERE UPPER(UserID) = UPPER(?) AND UPPER(UserGroupID) = 'ADMINS'",
+    "user_groups": "SELECT UserGroupID AS group_id FROM UsersGroup WHERE UPPER(UserID) = UPPER(?) ORDER BY UserGroupID",
+    "user_rights": ("SELECT DISTINCT a.CmdID AS cmd_id FROM AccessRight a WHERE UPPER(a.UserID) = UPPER(?) "
+                    "OR UPPER(a.UserID) IN (SELECT UPPER(g.UserGroupID) FROM UsersGroup g WHERE UPPER(g.UserID) = UPPER(?)) ORDER BY a.CmdID"),
     "pc_lines": ("SELECT h.DocKey AS pc_doc_key, h.DocNo AS pc_doc_no, d.DtlKey AS pc_dtl_key, d.ItemCode AS item_code, d.UOM AS uom, d.Qty AS qty, "
                  "d.UnitPrice AS unit_price, d.TaxCode AS tax_code, ISNULL(d.TransferedQty, 0) AS transfered_qty, "
                  "(SELECT ISNULL(SUM(p.Qty), 0) FROM PIDTL p JOIN PI x ON x.DocKey = p.DocKey "
@@ -610,7 +623,8 @@ REQUIRED_COLUMNS = {
     "PurchaseConsignmentDTL": ("DocKey", "DtlKey", "ItemCode", "UOM", "Qty", "UnitPrice", "TaxCode", "TransferedQty"),
     "APInvoice": ("CreditorCode", "SupplierInvoiceNo", "Cancelled"),
     "Creditor": ("AccNo", "IsActive"),
-    "UsersGroup": ("UserID", "GroupID"),
+    "UsersGroup": ("UserID", "UserGroupID"),
+    "AccessRight": ("CmdID", "UserID"),
 }
 
 DENIED_SQL_RE = re.compile(
@@ -689,6 +703,13 @@ class SqlReader:
 
     def user_is_admin(self, user_id: str) -> bool:
         return int(self._rows("user_admin", user_id)[0]["n"]) > 0
+
+    def user_groups(self, user_id: str) -> list[str]:
+        return [str(r["group_id"]).strip() for r in self._rows("user_groups", user_id)]
+
+    def user_rights(self, user_id: str) -> list[str]:
+        """CmdIDs granted to the user directly or through any of its groups."""
+        return [str(r["cmd_id"]).strip() for r in self._rows("user_rights", user_id, user_id)]
 
     def pc_lines(self, creditor_code: str) -> list[dict[str, Any]]:
         return self._rows("pc_lines", creditor_code)
@@ -1286,7 +1307,22 @@ class Poster:
 # CLI
 # --------------------------------------------------------------------------
 
-COMMANDS = ("check-config", "probe", "check-schema", "run", "status", "counts", "proof-native-duplicate")
+COMMANDS = ("check-config", "probe", "check-schema", "check-rights", "run", "status", "counts", "proof-native-duplicate")
+
+
+def check_rights(reader: Any, user_id: str, expected: list[str]) -> dict[str, Any]:
+    """Read only: the posting user's granted AutoCount rights (its own and its
+    groups') must be exactly the expected list, and it must not be in ADMINS."""
+
+    groups = reader.user_groups(user_id)
+    granted = sorted(set(reader.user_rights(user_id)), key=str.upper)
+    want = {r.upper(): r for r in expected}
+    have = {r.upper(): r for r in granted}
+    admin = reader.user_is_admin(user_id)
+    missing = sorted((want[k] for k in want.keys() - have.keys()), key=str.upper)
+    extra = sorted((have[k] for k in have.keys() - want.keys()), key=str.upper)
+    return {"ok": bool(groups) and not admin and not missing and not extra, "user": user_id, "groups": groups, "in_admins": admin,
+            "granted": granted, "missing": missing, "extra": extra}
 
 
 def _emit(value: Mapping[str, Any]) -> None:
@@ -1299,6 +1335,7 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--settings", required=True)
     parser.add_argument("--row-id")
+    parser.add_argument("--user")
     args = parser.parse_args(argv)
     now = clock or (lambda: datetime.now(timezone(timedelta(hours=8))))
     try:
@@ -1322,6 +1359,16 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
         if args.command == "counts":
             _emit({"ok": True, "book": settings.book, "counts": reader.counts()})
             return EXIT_OK
+        if args.command == "check-rights":
+            if not args.user or not USER_ID_RE.match(args.user) or args.user.lower() == "sa":
+                _emit({"ok": False, "error": "user_invalid"})
+                return EXIT_USAGE
+            if not settings.ac2["expected_rights"]:
+                _emit({"ok": False, "error": "expected_rights_not_set"})
+                return EXIT_USAGE
+            report = check_rights(reader, args.user, settings.ac2["expected_rights"])
+            _emit(report)
+            return EXIT_OK if report["ok"] else EXIT_ATTENTION
         with run_lock(settings.state_root):
             ledger = Ledger(settings.state_root / "audit.jsonl", now)
             if args.command == "status":

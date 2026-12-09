@@ -142,6 +142,7 @@ A private JSON file on the server (template: [settings.example.json](settings.ex
 | `ac2.server` | AutoCount SQL instance as AutoCount names it |
 | `ac2.credential_target` | Windows Credential Manager entry (generic) holding the `AUTOPOST` user and password |
 | `ac2.assembly_pins` | sha256 of the three DLLs; required once any write is possible (from `probe`) |
+| `ac2.expected_rights` | the exact list of AutoCount right IDs (CmdIDs) the posting user should hold; read by `check-rights` |
 | `sql` | read-only connection (Windows login, `ApplicationIntent=ReadOnly`) |
 | `suppliers.<key>` | `enabled`, full `creditor_code`, `tax_code` (Brimag `NR`, to confirm with the accountant), PI `description` |
 
@@ -158,6 +159,7 @@ python autocount-ap-poster\xb_ap_poster.py <command> --settings <path>
 | `check-config` | validates the settings and prints a masked summary | nothing |
 | `probe` | lists the AutoCount SDK members the bridge needs and the DLL hashes; `supported: true` when every call has a shape the bridge can make | nothing (no login) |
 | `check-schema` | proves every table column the SELECTs use exists in the book | nothing |
+| `check-rights --user <id>` | the user's granted AutoCount rights (its own and its groups', `AccessRight.CmdID`) must be exactly `ac2.expected_rights`; it must be in a group and not in `ADMINS` | nothing |
 | `counts` | PI and AP invoice row counts (to prove a dry run wrote nothing) | nothing |
 | `run` | one poster run | results, audit; AutoCount only when switched on |
 | `status` | the ledger's view of each row | nothing |
@@ -189,7 +191,10 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 2. **AutoCount licence:** whether a separate AutoCount user (or SDK use) needs an extra licence or seat. Question for the AutoCount dealer, not answerable from the server. The poster never reuses an `ADMINS` login.
 3. **Invoice approval workflow** (built separately) merged and set up, writing this file contract.
 4. **Accountant confirms** the Brimag PI tax code (`NR`) and the creditor terms.
-5. **Live user:** `AUTOPOST` created in the live book with the same limited rights; credential stored on the server.
+5. **Live user:** `AUTOPOST` created in the live book; credential stored on the server.
+   - The test book gets a broad PI rights set for the proof.
+   - Before live use, that set is trimmed to what the proof showed was needed: any access-denied it hit, and the rights the transfer, post and cancel actually used.
+   - `check-rights` then proves the live user holds exactly that list.
 6. **Scheduled task** installed on the server from a pinned clone, and run failures routed to the ops alert email.
 7. Owner phrase **"OK AP posting on Brimag"**: settings `book` live, `live_ok` true, `dry_run` false, Brimag `enabled` true, `from_date` 2027-01-01.
 

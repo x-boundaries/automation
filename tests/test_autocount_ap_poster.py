@@ -12,6 +12,7 @@ import io
 import json
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -668,6 +669,125 @@ class ContractTests(unittest.TestCase):
         line_line = source.split("$script:XbApLineKeys", 1)[1].split("\n", 1)[0]
         self.assertEqual(sorted(sent), sorted(re.findall(r'"([a-z0-9_]+)"', post_line)))
         self.assertEqual(sorted(sent["lines"][0]), sorted(re.findall(r'"([a-z0-9_]+)"', line_line)))
+
+
+class SqliteAsOdbc:
+    """Lets SqlReader's pyodbc-style calls run its pinned SQL texts against an
+    in-memory SQLite copy of AutoCount 2.2 tables (the transport, not the unit
+    under test: the SQL texts and column names are)."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def cursor(self):
+        outer = self
+
+        class Cursor:
+            description = None
+
+            def execute(self, sql, *params):
+                self._cur = outer.conn.execute(sql, params)
+                self.description = self._cur.description
+
+            def fetchall(self):
+                return self._cur.fetchall()
+
+        return Cursor()
+
+    def close(self):
+        self.conn.close()
+
+
+# Columns of the AutoCount 2.2 user tables, as INFORMATION_SCHEMA showed them
+# on the test book (VM report, 9 Dec 2026). There is no UsersGroup.GroupID.
+AC22_USER_TABLES = {"UsersGroup": ("UserID", "UserGroupID", "AutoKey"), "UserGroup": ("UserGroupID", "Description"),
+                    "AccessRight": ("CmdID", "UserID")}
+
+
+def ac22_book(*, memberships=(), rights=()) -> SqliteAsOdbc:
+    conn = sqlite3.connect(":memory:")
+    conn.create_function("DB_NAME", 0, lambda: "AED_TESTINGAPI")
+    for table, cols in AC22_USER_TABLES.items():
+        conn.execute(f"CREATE TABLE {table} ({', '.join(cols)})")
+    conn.executemany("INSERT INTO UsersGroup (UserID, UserGroupID) VALUES (?, ?)", memberships)
+    conn.executemany("INSERT INTO AccessRight (CmdID, UserID) VALUES (?, ?)", rights)
+    # INFORMATION_SCHEMA.COLUMNS: the real user-table columns above; the document tables'
+    # columns are the ones the r2 VM check-schema found present (only GroupID was missing).
+    conn.execute("ATTACH DATABASE ':memory:' AS INFORMATION_SCHEMA")
+    conn.execute("CREATE TABLE INFORMATION_SCHEMA.COLUMNS (TABLE_NAME, COLUMN_NAME)")
+    columns = {t: c for t, c in ap.REQUIRED_COLUMNS.items() if t not in AC22_USER_TABLES}
+    columns.update(AC22_USER_TABLES)
+    conn.executemany("INSERT INTO INFORMATION_SCHEMA.COLUMNS VALUES (?, ?)", [(t, c) for t, cols in columns.items() for c in cols])
+    return SqliteAsOdbc(conn)
+
+
+H1_RIGHTS = ["INV_PURCHASE_PI_NEW", "INV_PURCHASE_PI_EDIT", "INV_PURCHASE_PI_CANCEL", "INV_PURCHASE_PI_VIEW"]
+
+
+class AutoCountUserTableTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="xb-ap-sql-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def reader(self, book: SqliteAsOdbc, **over) -> ap.SqlReader:
+        settings = ap.parse_settings(base_settings(self.tmp, **over))
+        reader = ap.SqlReader(settings, connect=lambda _conn_str: book)
+        self.addCleanup(reader.close)
+        return reader
+
+    def test_schema_check_passes_on_the_autocount_22_user_tables(self):
+        self.assertEqual(self.reader(ac22_book()).missing_columns(), [])
+
+    def test_admins_check_reads_usersgroup_usergroupid(self):
+        reader = self.reader(ac22_book(memberships=[("ADMIN1", "ADMINS"), ("AUTOPOST", "AUTOPOST-GROUP")]))
+        self.assertTrue(reader.user_is_admin("admin1"))
+        self.assertFalse(reader.user_is_admin("AUTOPOST"))
+
+    def test_rights_are_the_users_own_and_its_groups(self):
+        reader = self.reader(ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")],
+                                       rights=[("INV_PURCHASE_PI_NEW", "AUTOPOST-GROUP"), ("INV_PURCHASE_PI_VIEW", "autopost"),
+                                               ("INV_SALES_IV_NEW", "SALES")]))
+        self.assertEqual(reader.user_groups("AUTOPOST"), ["AUTOPOST-GROUP"])
+        self.assertEqual(reader.user_rights("AUTOPOST"), ["INV_PURCHASE_PI_NEW", "INV_PURCHASE_PI_VIEW"])
+
+    def run_check_rights(self, book: SqliteAsOdbc, expected: list[str], *args: str) -> tuple[int, dict]:
+        settings = base_settings(self.tmp)
+        settings["ac2"]["expected_rights"] = expected
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(settings), encoding="utf-8")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = ap.main(["check-rights", "--settings", str(path), *args], reader_factory=lambda s: ap.SqlReader(s, connect=lambda _c: book))
+        return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def test_check_rights_exact_list_passes(self):
+        book = ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")], rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS])
+        code, out = self.run_check_rights(book, H1_RIGHTS, "--user", "AUTOPOST")
+        self.assertEqual((code, out["ok"], out["missing"], out["extra"], out["in_admins"]), (ap.EXIT_OK, True, [], [], False))
+
+    def test_check_rights_flags_missing_extra_and_admins(self):
+        cases = {
+            "missing": (ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")], rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS[:3]]),
+                        lambda o: o["missing"] == ["INV_PURCHASE_PI_VIEW"]),
+            "extra": (ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")],
+                                rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS] + [("INV_STOCK_ITEM_EDIT", "AUTOPOST")]),
+                      lambda o: o["extra"] == ["INV_STOCK_ITEM_EDIT"]),
+            "admins": (ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP"), ("AUTOPOST", "ADMINS")], rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS]),
+                       lambda o: o["in_admins"] is True),
+            "no group": (ac22_book(rights=[(r, "AUTOPOST") for r in H1_RIGHTS]), lambda o: o["groups"] == []),
+        }
+        for name, (book, check) in cases.items():
+            with self.subTest(name=name):
+                code, out = self.run_check_rights(book, H1_RIGHTS, "--user", "AUTOPOST")
+                self.assertEqual((code, out["ok"]), (ap.EXIT_ATTENTION, False), out)
+                self.assertTrue(check(out), out)
+
+    def test_check_rights_refuses_bad_input(self):
+        self.assertEqual(self.run_check_rights(ac22_book(), H1_RIGHTS, "--user", "sa")[1]["error"], "user_invalid")
+        self.assertEqual(self.run_check_rights(ac22_book(), H1_RIGHTS)[1]["error"], "user_invalid")
+        self.assertEqual(self.run_check_rights(ac22_book(), [], "--user", "AUTOPOST")[1]["error"], "expected_rights_not_set")
+        with self.assertRaises(ap.PosterError):
+            ap.parse_settings({**base_settings(self.tmp), "ac2": {**base_settings(self.tmp)["ac2"], "expected_rights": ["A", "a"]}})
 
 
 class CliTests(unittest.TestCase):
