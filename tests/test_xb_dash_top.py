@@ -681,7 +681,8 @@ class BrowserLayout(unittest.TestCase):
             # Opened before the page's figures (or its Ask engine) are ready.
             early = s["opened before ready"]
             self.assertEqual(early["wait"], "◌Loading data…")
-            self.assertTrue(early["waitAnimated"], "the Loading data mark turns")
+            # The mark turns, unless the viewer asks for reduced motion (some CI runners do): then it stands still.
+            self.assertEqual(early["waitAnimated"], not early["reduceMotion"], "the Loading data mark follows the motion setting")
             self.assertEqual(early["waitRole"], "status")
             self.assertTrue(early["sendDisabled"])
             self.assertEqual(early["reason"], "Send is off until this page's figures have loaded.", "Send is off with its reason")
@@ -689,7 +690,8 @@ class BrowserLayout(unittest.TestCase):
             # Sent, no text yet: the reproduced blank answer box now says Thinking, with a turning mark.
             (m,) = s["sent, no text yet"]["messages"]
             self.assertEqual(m["body"], thinking)
-            self.assertTrue(m["waiting"] and m["spinAnimated"])
+            self.assertTrue(m["waiting"])
+            self.assertEqual(m["spinAnimated"], not s["sent, no text yet"]["reduceMotion"], "the mark follows the motion setting")
             self.assertGreater(m["height"], 50, "the answer box is not an empty strip")
             self.assertTrue(s["sent, no text yet"]["stopShown"] and not s["sent, no text yet"]["sendShown"])
             self.assertEqual(s["sent, no text yet"]["status"], "Thinking…")

@@ -253,6 +253,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       label: label,
       wait: visible(wait) ? wait.textContent.trim() : "", waitAnimated: !!spin && getComputedStyle(spin).animationName === "xbt-spin",
       waitRole: wait ? wait.getAttribute("role") : "",
+      reduceMotion: !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches),
       sendDisabled: s("send").disabled, sendShown: visible(s("send")), stopShown: visible(s("stop")),
       reason: visible(s("reason")) ? s("reason").textContent : "", off: visible(s("off")) ? s("off").textContent : "",
       status: s("status").textContent,
