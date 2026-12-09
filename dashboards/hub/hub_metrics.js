@@ -22,6 +22,8 @@
  *     profit = sales - cost + fees) and reconcile() ties the marketplace channel of the item days file to
  *     the feed to the cent. Any mismatch, missing field or unknown channel throws: no figure is shown
  *     rather than a wrong one, and nothing missing ever becomes a silent zero.
+ *   - The page calls reconcile(model, feed) once after loading both files, before it draws any figure:
+ *     homeTiles and monthlyReport mix the two files and do not re-check them.
  *
  * "How this is worked out" (owner, 9 Dec 2026): every metric carries `how`, a short plain text the page
  * shows in bold under the figure. It is the rule in words, then "Here: " and the sum with the real
@@ -94,7 +96,7 @@
   }
   function ratio(a, b) { return b > 0 ? a / b : null; }
 
-  // ---- Formatting for tables, copy and the "how" texts: "1,234.56" (cents in), "32.08%" (ratio in).
+  // ---- Formatting for tables, copy and the "how" texts: "1,234.56" (cents in), "12.34%" (ratio in).
   function formatCents(c) {
     if (typeof c !== "number" || !isFinite(c)) return "n/a";
     var neg = c < 0, a = Math.abs(Math.round(c)), whole = String(Math.floor(a / 100)), frac = String(a % 100);
@@ -166,9 +168,10 @@
     var RF = fieldMap(raw.row_fields, ["day", "channel", "item", "units", "net_sale", "cost", "fees"], "item days row");
     var IF = fieldMap(raw.item_fields, ["code"], "item days item");
     var UF = fieldMap(raw.unallocated_fields, ["month", "channel", "discounts", "fees"], "item days unallocated");
+    ["channels", "items", "rows", "unallocated"].forEach(function (k) { if (!Array.isArray(raw[k])) throw fail("shape", "item days " + k + " missing"); });
     var start = dayNum(raw.data_from), end = dayNum(raw.data_to);
     if (end < start) throw fail("shape", "data_to before data_from");
-    var channels = (raw.channels || []).map(function (c) { return { name: str(c.name), label: str(c.label || c.name) }; });
+    var channels = raw.channels.map(function (c) { return { name: str(c.name), label: str(c.label || c.name) }; });
     var cgList = Array.isArray(raw.customer_groups) ? raw.customer_groups : [];
     var cgChannels = Array.isArray(raw.customer_group_channels) ? raw.customer_group_channels.map(str) : [];
     cgChannels.forEach(function (c) { if (c !== REST_CHANNEL) throw fail("split_channel_unsupported", c); });
@@ -202,8 +205,8 @@
       if (typeof cg !== "number" || !cgList[cg]) throw fail("customer_group_missing", what + " on " + ch.name);
       return { channel: ch.name, group: str(cgList[cg].name) };
     }
-    var codes = (raw.items || []).map(function (r) { return str(r[IF.code]); });
-    var rows = (raw.rows || []).map(function (r, i) {
+    var codes = raw.items.map(function (r) { return str(r[IF.code]); });
+    var rows = raw.rows.map(function (r, i) {
       var what = "item days row " + i, day = r[RF.day];
       if (typeof day !== "number" || Math.round(day) !== day || day < 0 || start + day > end) throw fail("shape", what + " day outside the file's dates");
       var code = codes[r[RF.item]];
@@ -214,7 +217,7 @@
         sales: intCents(r[RF.net_sale], what + " net_sale"), cost: intCents(r[RF.cost], what + " cost"), fees: intCents(r[RF.fees], what + " fees")
       };
     });
-    var unallocated = (raw.unallocated || []).map(function (u, i) {
+    var unallocated = raw.unallocated.map(function (u, i) {
       var what = "item days unallocated " + i;
       var g = groupOf(u[UF.channel], UF.customer_group === undefined ? null : u[UF.customer_group], what);
       var ym = checkMonth(str(u[UF.month]));
@@ -360,6 +363,8 @@
         held: Object.keys(m.held_orders || {}).map(function (p) { var h = m.held_orders[p] || {}; return { platform: p, orders: Array.isArray(h.orders) ? h.orders.length : 0, text: str(h.text) }; })
       };
     });
+    // The writer sorts months; the latest month (target pace's as-of day) relies on that, so check it.
+    months.forEach(function (m, i) { if (i && m.month <= months[i - 1].month) throw fail("feed_inconsistent", "feed months are not in order at " + m.month); });
     return { asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, platforms: platforms, months: months };
   }
   function feedMonth(feed, ym) {
@@ -515,9 +520,10 @@
     var dayOfMonth = asOf - monthStart(ymAsOf) + 1, monthDays = monthEnd(ymAsOf) - monthStart(ymAsOf) + 1;
     var plan, expected = 0, expTerms = [], assumptions = [];
     if (planMonths) {
-      plan = months.reduce(function (n, ym) { return n + (planMonths[ym] || 0); }, 0);
+      // planOf has made sure every month is there.
+      plan = months.reduce(function (n, ym) { return n + planMonths[ym]; }, 0);
       elapsed.forEach(function (ym) {
-        var v = planMonths[ym] || 0;
+        var v = planMonths[ym];
         if (ym < ymAsOf) { expected += v; expTerms.push(tc(v)); }
         else { expected += Math.round(v * dayOfMonth / monthDays); expTerms.push(tc(v) + " x " + dayOfMonth + " / " + monthDays); }
       });
@@ -562,6 +568,11 @@
         if (+ym.slice(0, 4) !== year) throw fail("supplied_shape", what + " month " + ym + " is not in " + year);
         pm[ym] = intCents(s.months[ym], what + " " + ym);
       });
+      // Every month of the year must be given (an explicit 0 is fine): a missing month is never counted as 0.
+      for (var k = 0; k < 12; k++) {
+        var ym = addMonths(year + "-01", k);
+        if (!has(pm, ym)) throw fail("supplied_shape", what + " has no figure for " + ym + " (give every month, 0 where there is none)");
+      }
       return { year: year, months: pm, annual: null };
     }
     if (has(s, "annual_cents")) return { year: year, months: null, annual: intCents(s.annual_cents, what + " annual") };
@@ -717,6 +728,8 @@
             .concat(each(function (n, i) { return pctSeg(n + " margin", net[i], sales[i], mam[i]); }))) };
     }
     var allFinal = ps.every(function (p) { return m.status[p].state === "final"; });
+    // A supplied budget needs the item days model for its actuals: never report "No budget loaded yet" then.
+    if (opts.supplied && opts.supplied.budget && !opts.model) throw fail("model_missing", "a budget was supplied but the item days model was not passed");
     var pace = {
       budget: opts.model ? budgetPace(opts.model, opts.supplied || null, { asOfMonth: ym, channels: opts.budgetChannels || ["esales"] })
         : { state: "none", text: NO_BUDGET, how: "No budget figure has been supplied, so nothing is compared." },
@@ -815,11 +828,11 @@
     var st = input.stock;
     if (!st) out.push(notLoaded("stock", "Top seller stock", "stock"));
     else {
-      var c = st.counts, bad = c.belowZero + c.zero + c.low;
-      var stHow = "The top " + st.rows.length + " sellers by units from " + st.from + " to " + st.to + ", with stock now across sellable locations. Weeks of cover = stock now / weekly units sold; low = under " + st.lowCoverWeeks + " weeks.";
+      var c = st.counts, bad = c.belowZero + c.zero + c.low + c.notInItemList;
+      var stHow = "The top " + st.rows.length + " sellers by units from " + st.from + " to " + st.to + ", with stock now across sellable locations. Weeks of cover = stock now / weekly units sold; low = under " + st.lowCoverWeeks + " weeks. A seller not in the item list has no known stock.";
       out.push(bad
-        ? { kind: "stock", level: c.belowZero ? "crit" : "warn", word: "Stock", title: bad + " of the top " + st.rows.length + " sellers are low, out or below zero",
-            detail: c.belowZero + " below zero, " + c.zero + " at zero, " + c.low + " under " + st.lowCoverWeeks + " weeks of cover.", page: "stock", counts: c, how: stHow }
+        ? { kind: "stock", level: c.belowZero ? "crit" : "warn", word: "Stock", title: bad + " of the top " + st.rows.length + " sellers are low, out, below zero or not in the item list",
+            detail: c.belowZero + " below zero, " + c.zero + " at zero, " + c.low + " under " + st.lowCoverWeeks + " weeks of cover, " + c.notInItemList + " not in the item list.", page: "stock", counts: c, how: stHow }
         : { kind: "stock", level: "ok", word: "Stock", title: "Top sellers all have " + st.lowCoverWeeks + " weeks of cover or more", detail: "", page: "stock", counts: c, how: stHow });
     }
     // 6. Data files older than their schedule.

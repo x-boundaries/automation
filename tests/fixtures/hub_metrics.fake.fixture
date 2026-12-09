@@ -2,7 +2,8 @@
   "_comment": [
     "Fake inputs for tests/test_hub_metrics.py (#246 H1). JSON content; every code, brand, name and figure is invented.",
     "main: an Oct-Nov 2026 item days file and margin feed that tie to the cent. Oct is laid out like the monthly Esales email: Shopee 1,000.00 and Lazada 500.00 sales.",
-    "pace: a Jan-15 Mar 2027 item days file and feed for budget and target pace maths.",
+    "main also holds a Nov wholesale voucher on no item (-3.00), so whole-month and item-line totals differ in a running month.",
+    "pace: a Jan-15 Mar 2027 item days file and feed for budget and target pace maths, with a Feb Shopify voucher on no item (-10.00).",
     "supplied_2027: a fake budget (manual) and Shopee target (ai_analysis), as supplied on request.",
     "supplied_2026: a fake 2026 budget and October marketing spend (manual), for the report's pace and marketing rows.",
     "index: a fake stock item index for the top-seller stock alert."
@@ -55,7 +56,8 @@
       "unallocated_fields": ["month", "channel", "discounts", "fees", "customer_group"],
       "unallocated": [
         ["2026-10", 0, -1000, -1000, null],
-        ["2026-10", 4, -500, 0, 0]
+        ["2026-10", 4, -500, 0, 0],
+        ["2026-11", 4, -300, 0, 0]
       ]
     },
     "feed": {
@@ -169,7 +171,9 @@
         [70, 4, 0, 2, 8000, 0, 8000, 6000, 0, 0, 0, 0, null]
       ],
       "unallocated_fields": ["month", "channel", "discounts", "fees", "customer_group"],
-      "unallocated": []
+      "unallocated": [
+        ["2027-02", 1, -1000, 0, null]
+      ]
     },
     "feed": {
       "schema": "xb.ac2.sales_margin_feed",
