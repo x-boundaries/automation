@@ -678,6 +678,85 @@ class EngineTests(Base):
         self.assertIn("pos_sync_stale", self.run_engine(apply=True)["alerts"])
         self.assertEqual(self.shopify.writes, [])
 
+    # Shop hours (owner choice A, 9 Dec 2026): the tills sync only while their
+    # shop is open, so closed hours never count towards a stale sync. Fake
+    # hours: OUT01 10:00-21:00, OUT02 closes early at 17:00.
+    HOURS = {"OUT01": ["10:00", "21:00"], "OUT02": ["10:00", "17:00"]}
+
+    def at(self, when: datetime, sync01: datetime, sync02: datetime) -> None:
+        """Run time ``when`` (Singapore wall time) with each outlet's last sync."""
+        self.now = when.replace(tzinfo=xt.SGT).astimezone(timezone.utc)
+        self.book.clock = when
+        self.book.sync = [{"Location": "OUT01", "LastSyncTime": sync01}, {"Location": "OUT02", "LastSyncTime": sync02}]
+
+    def test_overnight_lag_outside_shop_hours_is_not_stale(self):
+        """The 9 Dec false alarm: last syncs 20:54 and 16:59 the evening before,
+        a 07:51 run and a 21:20 run. Nothing was sold while the shops were
+        shut, so no alert and writes stay allowed."""
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.at(datetime(2026, 12, 2, 7, 51), datetime(2026, 12, 1, 20, 54), datetime(2026, 12, 1, 16, 59))
+        result = self.run_engine(apply=True, outlet_hours=self.HOURS)
+        self.assertNotIn("pos_sync_stale", result["alerts"])
+        self.assertNotIn("stale_outlets", result["counts"])
+        self.assertTrue(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [("close", code.gid, None)])
+        self.at(datetime(2026, 12, 1, 21, 20), datetime(2026, 12, 1, 20, 54), datetime(2026, 12, 1, 16, 59))
+        self.assertNotIn("pos_sync_stale", self.run_engine(outlet_hours=self.HOURS)["alerts"])
+        # Without shop hours every hour counts, as before: the same morning run is stale.
+        self.at(datetime(2026, 12, 2, 7, 51), datetime(2026, 12, 1, 20, 54), datetime(2026, 12, 1, 16, 59))
+        self.assertIn("pos_sync_stale", self.run_engine()["alerts"])
+
+    def test_real_lag_in_shop_hours_still_alerts_and_holds_writes(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        # OUT02 opened at 10:00 and has not synced since 16:59 the day before:
+        # 1 + 239 open minutes at 13:59 (not over 240), 1 + 240 at 14:00.
+        self.at(datetime(2026, 12, 2, 13, 59), datetime(2026, 12, 2, 13, 55), datetime(2026, 12, 1, 16, 59))
+        self.assertNotIn("pos_sync_stale", self.run_engine(outlet_hours=self.HOURS)["alerts"])
+        self.at(datetime(2026, 12, 2, 14, 0), datetime(2026, 12, 2, 13, 55), datetime(2026, 12, 1, 16, 59))
+        result = self.run_engine(apply=True, outlet_hours=self.HOURS)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(result["counts"]["stale_outlets"], 1)
+        self.assertFalse(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [])
+        # A till that stopped syncing at 11:00 with the shop open to 21:00 is
+        # still stale overnight (600 open minutes) and the next morning.
+        self.at(datetime(2026, 12, 3, 7, 51), datetime(2026, 12, 2, 11, 0), datetime(2026, 12, 2, 16, 59))
+        result = self.run_engine(apply=True, outlet_hours=self.HOURS)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertFalse(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_unknown_sync_with_shop_hours_still_alerts_and_holds_writes(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.at(datetime(2026, 12, 2, 7, 51), datetime(2026, 12, 1, 20, 54), datetime(2026, 12, 1, 16, 59))
+        self.book.sync = self.book.sync[:1]  # no sync row for OUT02
+        result = self.run_engine(apply=True, outlet_hours=self.HOURS)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertFalse(result["writes_allowed"])
+        self.book.sync.append({"Location": "OUT02", "LastSyncTime": "2026-12-01"})  # not a time
+        self.assertIn("pos_sync_stale", self.run_engine(apply=True, outlet_hours=self.HOURS)["alerts"])
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_outlet_without_hours_counts_every_hour(self):
+        self.at(datetime(2026, 12, 2, 7, 51), datetime(2026, 12, 1, 20, 54), datetime(2026, 12, 1, 16, 59))
+        result = self.run_engine(outlet_hours={"OUT01": ["10:00", "21:00"]})
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(result["counts"]["stale_outlets"], 1)  # OUT02 only
+
+    def test_outlet_hours_are_checked(self):
+        for bad in ([], {"OUT03": ["10:00", "21:00"]}, {"OUT01": ["10:00"]}, {"OUT01": ["10:00", "21:00", "22:00"]},
+                    {"OUT01": ["21:00", "10:00"]}, {"OUT01": ["10:00", "10:00"]}, {"OUT01": ["9:00", "21:00"]},
+                    {"OUT01": ["10:00", "24:00"]}, {"OUT01": ["10:60", "21:00"]}, {"OUT01": [1000, 2100]},
+                    {"OUT01": "10:00-21:00"}, {"OUT01": ["10:00 ", "21:00"]}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.code(lambda: self.cfg(outlet_hours=bad)), "xt_config_outlet_hours_invalid")
+        config = self.cfg(outlet_hours=self.HOURS)
+        self.assertEqual(config.summary()["outlet_hours"], 2)
+        self.assertEqual(self.cfg().summary()["outlet_hours"], 0)
+
     def test_t18_clock_mismatch_blocks_writes(self):
         code, member_no = self.guest_code(1, online=2)
         self.book.receipt(member_no, date(2026, 11, 20))

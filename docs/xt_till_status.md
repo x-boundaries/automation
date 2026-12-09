@@ -57,7 +57,18 @@ One completed till receipt (not cancelled, total above zero) dated from the day 
 | Not the XT shape (not one customer, not 15%, combines with something, the code differs from its title) | Left alone: alert `xt_code_unexpected`. |
 | Ended, closed or deleted in Shopify | Nothing. |
 
-**No Shopify write at all in a run** when any till has not synced within `sync_stale_minutes` (counts could be low), the AutoCount server clock is more than 10 minutes from the VM clock, a read failed, the code search was cut off at its page cap, or the switch is off. Counting and the run record still happen. Only an under-count is accepted; a code is never closed early.
+**No Shopify write at all in a run** when any till has not synced within `sync_stale_minutes` of its shop's open time (counts could be low; alert `pos_sync_stale`), the AutoCount server clock is more than 10 minutes from the VM clock, a read failed, the code search was cut off at its page cap, or the switch is off. Counting and the run record still happen. Only an under-count is accepted; a code is never closed early.
+
+### Till sync and shop hours
+
+A till syncs its receipts to AutoCount only while its shop is open, and some outlets close early. The tool used to measure the lag on the wall clock, so every run after closing or before the first sync of the morning raised `pos_sync_stale` and emailed a WARN that cleared by itself (9 Dec 2026: last syncs 20:54 and 16:59, then 10:18 and 10:12 the next morning).
+
+- **The rule (owner choice A, 9 Dec 2026):** with `outlet_hours` set for an outlet, a till is stale when the open minutes since its last finished sync are over `sync_stale_minutes`. Closed hours do not count. Example with 10:00-17:00 and 240: last sync 16:59 is 1 minute behind all night; from 10:00 the next day it gains a minute a minute, and if nothing syncs it is stale at 14:00.
+- **A real lag still alerts:** a till that stops syncing while its shop is open goes stale after 240 open minutes, and stays stale overnight and the next morning until it syncs.
+- **Unknown is stale:** an outlet with no sync row, or a sync time that is not a time, holds writes and alerts, as before.
+- **Not used:** "a till is stale when it has receipts newer than its last sync". AutoCount only holds the receipts a sync has already brought in (9 Dec: newest receipts 20:51 and 11:20, both before the last sync), so the unsent receipts that make a till stale are never visible there, and the check could never fire.
+- **Limits:** a day the shop is shut (a public holiday) still counts its hours, so a whole closed day alerts once that afternoon (writes held, the safe side). An outlet's hours set later than its real closing time bring back the evening email; set them earlier and a real evening lag waits until the next open hours. Use the real hours.
+- The run-level hold is unchanged: any stale till means no Shopify write that run.
 
 ## Slice S2: the traveller type and the customer tag
 
@@ -109,6 +120,7 @@ Each hourly run, after the code limits, in this order (all under the shared type
 | `outlets` | `OUT01`, `OUT02` | The till `Location` codes whose sync time must be fresh (V-XT0 item 5). |
 | `member_rates` | `[15]` | The rate texts that count (`15%`, `15.00%`). |
 | `sync_stale_minutes` | `240` | Older till sync: no Shopify write that run. V-XT0 saw one outlet about two hours behind on a shop day, so 120 would stop many runs; 240 still stops a till that has not synced for half a shop day. Check the `stale_outlets` count in the first observe runs. |
+| `outlet_hours` | `{}` | Shop hours per outlet in Singapore time, for example `{"OUT01": ["10:00", "21:00"], "OUT02": ["10:00", "17:00"]}`: only open minutes count towards `sync_stale_minutes`. An outlet left out counts every hour (the old rule). Each name must be in `outlets`; open before close on the same day, `HH:MM`. See "Till sync and shop hours" below. |
 | `code_lookback_days` | `460` | Codes made earlier are not read (15 months). |
 | `sql` | read-only login | Server, database, login and Credential Manager target; `remark_column` `null` (a backup; `Remarks` is the till's column). |
 | `alert` | off | The stock exporter's alert block: https webhook, header name, one secret source. |
