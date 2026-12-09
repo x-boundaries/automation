@@ -562,13 +562,31 @@ def pending_for(row_id: str) -> dict:
     return pending
 
 
-def result_file(row_id: str, status: str, at_ms: int, reason: str = "", doc: str = "", would: str | None = None) -> dict:
+def result_file(row_id: str, status: str, at_ms: int, reason: str = "", doc: str = "", would: str | None = None,
+                approved_at: str | None = None, requested_at: str | None = None) -> dict:
+    """A result file as the AutoCount poster writes it: an approval's answer echoes that approval's approved_at, an
+    undo's answer (CANCELLED, or POSTED with an undo_* reason) the undo's requested_at. None: an older poster that
+    echoes nothing."""
     result = {"schema": "xb.ap_posting.result.v1", "row_id": row_id, "status": status, "ac2_doc_no": doc or None,
               "reason": reason or None, "book": "TEST BOOK", "dry_run": status == "DRY_RUN", "payload_sha256": "0" * 64,
               "at": sgt(at_ms)}
     if would:
         result["would"] = would
+    if approved_at is not None:
+        result["approved_at"] = approved_at
+    if requested_at is not None:
+        result["requested_at"] = requested_at
     return result
+
+
+def approved_file(row_id: str, approved_ms: int) -> dict:
+    pending = pending_for(row_id)
+    return {"schema": "xb.ap_posting.approved.v1", "row_id": row_id, "approved_at": sgt(approved_ms),
+            "payload": pending["payload"], "payload_sha256": pending["payload_sha256"]}
+
+
+def undo_file(row_id: str, requested_ms: int) -> dict:
+    return {"schema": "xb.ap_posting.undo.v1", "row_id": row_id, "requested_at": sgt(requested_ms)}
 
 
 class SyncRound:
@@ -666,7 +684,8 @@ class SyncTests(unittest.TestCase):
         cases = [
             ("POSTED", {"doc": "PI-00123"}, ("POSTED", "PI-00123", "Posted into AutoCount.")),
             ("HELD", {"reason": "supplier_not_mapped,item_not_found"},
-             ("HELD", "", "Held (supplier_not_mapped,item_not_found): fix the cause, clear Approve, then tick it again.")),
+             ("HELD", "", "Held (supplier_not_mapped,item_not_found): the poster tries it again on every run and posts it"
+                      " once the cause is fixed. No need to tick again.")),
             ("DRY_RUN", {"would": "post"}, ("DRY_RUN", "", "Dry run: would post. Nothing was posted.")),
             ("DRY_RUN", {"would": "hold", "reason": "total_mismatch"},
              ("DRY_RUN", "", "Dry run: would hold (total_mismatch). Nothing was posted.")),
@@ -676,8 +695,11 @@ class SyncTests(unittest.TestCase):
         for index, (status, extra, want) in enumerate(cases):
             row_id = "consign-0123456789ab%04d" % (index + 10)
             rows.append(sheet_row(row_id, status="APPROVED", approve=True, status_at=sgt(NOW_MS - 40 * MINUTE)))
+            files.append(queue_file("approved", row_id, NOW_MS - 40 * MINUTE))
+            contents[files[-1]["id"]] = approved_file(row_id, NOW_MS - 40 * MINUTE)
             files.append(queue_file("results", row_id, NOW_MS - 10 * MINUTE))
-            contents[files[-1]["id"]] = result_file(row_id, status, NOW_MS - 10 * MINUTE, **extra)
+            contents[files[-1]["id"]] = result_file(row_id, status, NOW_MS - 10 * MINUTE, approved_at=sgt(NOW_MS - 40 * MINUTE),
+                                                    **extra)
             expected[row_id] = want
         sync = SyncRound(rows, files, contents)
         for row_id, (status, doc, note) in expected.items():
@@ -692,20 +714,169 @@ class SyncTests(unittest.TestCase):
         self.assertEqual([], sync.plan["downloads"])
         self.assertIsNone(sync.update(self.ROW))
 
-    def test_held_or_cancelled_with_both_boxes_clear_is_ready_again(self) -> None:
-        for status in ("HELD", "CANCELLED"):
-            with self.subTest(status):
-                sync = SyncRound([sheet_row(self.ROW, status=status, note="x", ac2_doc_no="PI-1" if status == "CANCELLED" else "")], [], {})
-                self.assertEqual({"status": "WAITING", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
-                                  "note": "Ready to approve again."}, sync.update(self.ROW))
+    def test_a_cancelled_row_with_both_boxes_clear_is_ready_again(self) -> None:
+        sync = SyncRound([sheet_row(self.ROW, status="CANCELLED", note="x", ac2_doc_no="PI-1")], [], {})
+        self.assertEqual({"status": "WAITING", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
+                          "note": "Ready to approve again."}, sync.update(self.ROW))
 
-    def test_a_waiting_row_takes_only_a_posted_result(self) -> None:
-        files = [queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)]
+    def test_a_held_row_stays_held_and_a_new_tick_writes_nothing(self) -> None:
+        # The poster keeps a held approval and tries it again on every run, so a held row is never offered for a
+        # second approval (G2 #449 finding 3: a second approved file could post after an Undo).
+        files = [queue_file("pending", self.ROW, NOW_MS - 90 * MINUTE), queue_file("approved", self.ROW, NOW_MS - 60 * MINUTE)]
+        contents = {files[0]["id"]: pending_for(self.ROW)}
+        for approve in (False, True):
+            with self.subTest(approve=approve):
+                sync = SyncRound([sheet_row(self.ROW, status="HELD", approve=approve, note="Held (x)",
+                                            status_at=sgt(NOW_MS - 50 * MINUTE))], files, contents)
+                self.assertEqual([], sync.plan["downloads"])
+                self.assertEqual([], sync.writes)
+                self.assertIsNone(sync.update(self.ROW))
+                self.assertEqual([], sync.codes())
+
+    def test_a_retick_after_a_cancel_writes_a_new_approved_file(self) -> None:
+        # G2 #449 finding 2 (mutant M06): the approved file left from the cancelled approval is older than the row's
+        # WAITING status, so it is not reused: a new file with a new approved_at is written.
+        old = NOW_MS - 120 * MINUTE
+        pending = pending_for(self.ROW)
+        files = [queue_file("pending", self.ROW, NOW_MS - 200 * MINUTE), queue_file("approved", self.ROW, old)]
+        sync = SyncRound([sheet_row(self.ROW, approve=True, status_at=sgt(NOW_MS - 30 * MINUTE), note="Ready to approve again.")],
+                         files, {files[0]["id"]: pending, files[1]["id"]: approved_file(self.ROW, old)})
+        self.assertEqual([{"purpose": "pending", "row_id": self.ROW, "file_id": files[0]["id"]}], sync.plan["downloads"])
+        self.assertEqual({}, sync.plan["approved_since"])
+        (write,) = sync.writes
+        approved = json.loads(write["content"])
+        self.assertEqual(sgt(NOW_MS), approved["approved_at"])
+        self.assertNotEqual(sgt(old), approved["approved_at"])
+        assert_poster_accepts_approved(self, approved)
+        self.assertEqual(("APPROVED", sgt(NOW_MS)), (sync.update(self.ROW)["status"], sync.update(self.ROW)["status_at"]))
+
+    def test_a_waiting_row_takes_no_result_and_a_new_pi_raises_an_alert(self) -> None:
+        files = [queue_file("approved", self.ROW, NOW_MS - 120 * MINUTE), queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)]
         row = sheet_row(self.ROW, status="WAITING", status_at=sgt(NOW_MS - 12 * MINUTE))
-        held = SyncRound([row], files, {files[0]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="x_y")})
+        approval = sgt(NOW_MS - 120 * MINUTE)
+        contents = {files[0]["id"]: approved_file(self.ROW, NOW_MS - 120 * MINUTE)}
+        held = SyncRound([row], files, dict(contents, **{files[1]["id"]: result_file(
+            self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="x_y", approved_at=approval)}))
         self.assertIsNone(held.update(self.ROW))
-        posted = SyncRound([row], files, {files[0]["id"]: result_file(self.ROW, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-9")})
-        self.assertEqual("POSTED", posted.update(self.ROW)["status"])
+        self.assertEqual([], held.codes())
+        posted = SyncRound([row], files, dict(contents, **{files[1]["id"]: result_file(
+            self.ROW, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-9", approved_at=approval)}))
+        self.assertIsNone(posted.update(self.ROW))
+        self.assertEqual(["AP_RESULT_POSTED_AFTER_UNDO"], posted.codes())
+
+    def test_trace_a_a_reapproval_held_again_is_copied_only_for_its_own_key(self) -> None:
+        # G2 #449 trace A: a second approval (K2) held for the same reason as the first (K1). The poster's answer
+        # to K2 echoes K2 and is copied; an answer that echoes K1, or nothing (an older poster), is never copied.
+        k1, k2 = NOW_MS - 300 * MINUTE, NOW_MS - 40 * MINUTE
+        files = [queue_file("approved", self.ROW, k2), queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)]
+        row = sheet_row(self.ROW, status="APPROVED", approve=True, status_at=sgt(k2), note="Approved: the poster picks it up on its next run.")
+        contents = {files[0]["id"]: approved_file(self.ROW, k2)}
+
+        def answered(**echo) -> SyncRound:
+            result = result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="supplier_not_mapped", **echo)
+            return SyncRound([row], files, dict(contents, **{files[1]["id"]: result}))
+
+        own = answered(approved_at=sgt(k2))
+        self.assertEqual(["approved", "result"], sorted(d["purpose"] for d in own.plan["downloads"]))
+        self.assertEqual("HELD", own.update(self.ROW)["status"])
+        self.assertEqual([], own.codes())
+        for name, echo in (("first approval", {"approved_at": sgt(k1)}), ("older poster", {}),
+                           ("undo key only", {"requested_at": sgt(k2)})):
+            with self.subTest(name):
+                other = answered(**echo)
+                self.assertIsNone(other.update(self.ROW))
+                self.assertEqual(["AP_RESULT_KEY_MISMATCH"], other.codes())
+        bad = answered(approved_at="not a time")
+        self.assertIsNone(bad.update(self.ROW))
+        self.assertEqual(["AP_RESULT_FILE_INVALID"], bad.codes())
+        # The approved file gone or unreadable: no current approval, so nothing is copied.
+        gone = SyncRound([row], [files[1]], {files[1]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE,
+                                                                          reason="x", approved_at=sgt(k2))})
+        self.assertIsNone(gone.update(self.ROW))
+        self.assertEqual(["AP_RESULT_KEY_MISMATCH"], gone.codes())
+        keyless = SyncRound([row], [files[1]], {files[1]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="x")})
+        self.assertIsNone(keyless.update(self.ROW))
+        self.assertEqual(["AP_RESULT_KEY_MISMATCH"], keyless.codes())
+
+    def test_a_reapproved_row_waits_past_the_last_cancel_answer(self) -> None:
+        # After a cancel and a new approval (K2), the result file still holds the cancel answer to U1 until the
+        # poster answers K2: the row stays APPROVED, with no alert.
+        k2, u1 = NOW_MS - 12 * MINUTE, NOW_MS - 100 * MINUTE
+        files = [queue_file("approved", self.ROW, k2), queue_file("undo", self.ROW, u1),
+                 queue_file("results", self.ROW, NOW_MS - 14 * MINUTE)]
+        contents = {files[0]["id"]: approved_file(self.ROW, k2), files[1]["id"]: undo_file(self.ROW, u1),
+                    files[2]["id"]: result_file(self.ROW, "CANCELLED", NOW_MS - 14 * MINUTE, doc="PI-EX101", requested_at=sgt(u1))}
+        for status in ("APPROVED", "WAITING", "HELD"):
+            with self.subTest(status):
+                sync = SyncRound([sheet_row(self.ROW, status=status, approve=status != "WAITING", status_at=sgt(k2))], files, contents)
+                self.assertIn("result", [d["purpose"] for d in sync.plan["downloads"]])
+                self.assertIsNone(sync.update(self.ROW))
+                self.assertEqual([], sync.codes())
+
+    def test_trace_c_a_posting_after_an_undo_is_never_copied_over_the_row(self) -> None:
+        # G2 #449 trace C: K1 posted PI-EX101 while a second approval K2 was written. The row (APPROVED for K2)
+        # never takes K1's POSTED answer; once PI-EX101 is cancelled, a POSTED PI-EX102 for K2 is not copied onto the
+        # CANCELLED row: it raises an alert.
+        k1, k2, u1 = NOW_MS - 300 * MINUTE, NOW_MS - 200 * MINUTE, NOW_MS - 100 * MINUTE
+        approved = queue_file("approved", self.ROW, k2)
+        undo = queue_file("undo", self.ROW, u1)
+        result = queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)
+        contents = {approved["id"]: approved_file(self.ROW, k2), undo["id"]: undo_file(self.ROW, u1)}
+        waiting_k2 = sheet_row(self.ROW, status="APPROVED", approve=True, status_at=sgt(k2))
+        first = SyncRound([waiting_k2], [approved, result], dict(contents, **{result["id"]: result_file(
+            self.ROW, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-EX101", approved_at=sgt(k1))}))
+        self.assertIsNone(first.update(self.ROW))
+        self.assertEqual(["AP_RESULT_KEY_MISMATCH"], first.codes())
+        cancelled = sheet_row(self.ROW, status="CANCELLED", approve=True, undo=True, ac2_doc_no="PI-EX101",
+                              status_at=sgt(NOW_MS - 30 * MINUTE), note="Cancelled in AutoCount.")
+        second = SyncRound([cancelled], [approved, undo, result], dict(contents, **{result["id"]: result_file(
+            self.ROW, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-EX102", approved_at=sgt(k2))}))
+        self.assertEqual(["AP_RESULT_POSTED_AFTER_UNDO"], second.codes())
+        self.assertIsNone(second.update(self.ROW))
+        # The cancel answer itself, repeated, changes nothing.
+        again = SyncRound([cancelled], [approved, undo, result], dict(contents, **{result["id"]: result_file(
+            self.ROW, "CANCELLED", NOW_MS - 10 * MINUTE, doc="PI-EX101", requested_at=sgt(u1))}))
+        self.assertEqual([], again.codes())
+        self.assertEqual("CANCELLED", (again.update(self.ROW) or cancelled)["status"])
+
+    def test_trace_d_a_retried_undo_refused_again_is_copied_for_its_own_key(self) -> None:
+        # G2 #449 trace D: a second undo (U2) refused for the same reason as the first (U1).
+        u1, u2 = NOW_MS - 200 * MINUTE, NOW_MS - 20 * MINUTE
+        undo = queue_file("undo", self.ROW, u2)
+        result = queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)
+        asked = sheet_row(self.ROW, status="UNDO_REQUESTED", approve=True, undo=True, ac2_doc_no="PI-00123",
+                          status_at=sgt(u2), note="Undo asked: the poster cancels the PI on its next run.")
+        contents = {undo["id"]: undo_file(self.ROW, u2)}
+
+        def answered(requested_at: str | None) -> SyncRound:
+            return SyncRound([asked], [undo, result], dict(contents, **{result["id"]: result_file(
+                self.ROW, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-00123", reason="undo_paid", requested_at=requested_at)}))
+
+        own = answered(sgt(u2))
+        self.assertEqual(["result", "undo"], sorted(d["purpose"] for d in own.plan["downloads"]))
+        self.assertTrue(own.update(self.ROW)["note"].startswith("Undo refused (undo_paid)"))
+        self.assertEqual([], own.codes())
+        for name, key in (("first undo", sgt(u1)), ("older poster", None)):
+            with self.subTest(name):
+                other = answered(key)
+                self.assertIsNone(other.update(self.ROW))
+                self.assertEqual(["AP_RESULT_KEY_MISMATCH"], other.codes())
+
+    def test_a_stored_invoice_must_be_this_rows_matched_invoice(self) -> None:
+        # G2 #449 finding 4: the stored invoice is re-checked before an approved file is written.
+        files = [queue_file("pending", self.ROW, NOW_MS - 90 * MINUTE)]
+        good = pending_for(self.ROW)
+        self.assertEqual("MATCH", good["payload"]["check_result"])
+        not_match = json.loads(json.dumps(good))
+        not_match["payload"]["check_result"] = "MISMATCH"
+        not_match["payload_sha256"] = canonical_sha(not_match["payload"])
+        cases = {"check result": not_match, "row id": dict(good, row_id="consign-0123456789ab0099"),
+                 "schema": dict(good, schema="xb.ap_posting.pending.v2")}
+        for name, pending in cases.items():
+            with self.subTest(name):
+                sync = SyncRound([sheet_row(self.ROW, approve=True)], files, {files[0]["id"]: pending})
+                self.assertEqual([], sync.writes)
+                self.assertEqual(["AP_PENDING_INVALID"], sync.codes())
 
     def test_undo_flow(self) -> None:
         posted = sheet_row(self.ROW, status="POSTED", ac2_doc_no="PI-00123", note="Posted into AutoCount.", approve=True)
@@ -716,17 +887,23 @@ class SyncTests(unittest.TestCase):
         self.assertEqual({"schema": "xb.ap_posting.undo.v1", "row_id": self.ROW, "requested_at": sgt(NOW_MS)}, undo)
         self.assertEqual((FOLDERS["undo"], "UNDO_REQUESTED", "PI-00123"),
                          (write["folder_id"], sync.update(self.ROW)["status"], sync.update(self.ROW)["ac2_doc_no"]))
-        # UNDO_REQUESTED ignores the old POSTED result, takes CANCELLED or a refusal.
-        asked = sheet_row(self.ROW, status="UNDO_REQUESTED", status_at=sgt(NOW_MS - 12 * MINUTE), ac2_doc_no="PI-00123",
+        # UNDO_REQUESTED waits past the old POSTED answer, takes CANCELLED or a refusal for its own undo.
+        k1, u1 = NOW_MS - 60 * MINUTE, NOW_MS - 12 * MINUTE
+        asked = sheet_row(self.ROW, status="UNDO_REQUESTED", status_at=sgt(u1), ac2_doc_no="PI-00123",
                           approve=True, undo=True)
-        files = [queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)]
-        old = SyncRound([asked], files, {files[0]["id"]: result_file(self.ROW, "POSTED", NOW_MS - 15 * MINUTE, doc="PI-00123")})
+        files = [queue_file("results", self.ROW, NOW_MS - 10 * MINUTE), queue_file("approved", self.ROW, k1),
+                 queue_file("undo", self.ROW, u1)]
+        keys = {files[1]["id"]: approved_file(self.ROW, k1), files[2]["id"]: undo_file(self.ROW, u1)}
+        old = SyncRound([asked], files, dict(keys, **{files[0]["id"]: result_file(
+            self.ROW, "POSTED", NOW_MS - 15 * MINUTE, doc="PI-00123", approved_at=sgt(k1))}))
         self.assertIsNone(old.update(self.ROW))
-        done = SyncRound([asked], files, {files[0]["id"]: result_file(self.ROW, "CANCELLED", NOW_MS - 10 * MINUTE, doc="PI-00123")})
+        self.assertEqual([], old.codes())
+        done = SyncRound([asked], files, dict(keys, **{files[0]["id"]: result_file(
+            self.ROW, "CANCELLED", NOW_MS - 10 * MINUTE, doc="PI-00123", requested_at=sgt(u1))}))
         self.assertEqual(("CANCELLED", "Cancelled in AutoCount. To post it again, clear both boxes, then tick Approve."),
                          (done.update(self.ROW)["status"], done.update(self.ROW)["note"]))
-        refused = SyncRound([asked], files, {files[0]["id"]: result_file(self.ROW, "POSTED", NOW_MS - 10 * MINUTE,
-                                                                          doc="PI-00123", reason="undo_paid")})
+        refused = SyncRound([asked], files, dict(keys, **{files[0]["id"]: result_file(
+            self.ROW, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-00123", reason="undo_paid", requested_at=sgt(u1))}))
         note = refused.update(self.ROW)["note"]
         self.assertTrue(note.startswith("Undo refused (undo_paid)"), note)
         self.assertEqual([], refused.writes)  # no second undo file while Undo stays ticked
@@ -759,7 +936,7 @@ class SyncTests(unittest.TestCase):
     def test_only_automation_cells_are_written_wherever_the_columns_are(self) -> None:
         moved = ["approve", "undo", "note", "row_id", "supplier", "invoice_no", "invoice_date", "due_date", "total",
                  "check_result", "pdf_link", "check_note_link", "ac2_doc_no", "status", "status_at"]
-        rows = [sheet_row("consign-0123456789ab0001"), sheet_row(self.ROW.replace("0001", "0002"), status="HELD")]
+        rows = [sheet_row("consign-0123456789ab0001"), sheet_row(self.ROW.replace("0001", "0002"), status="CANCELLED")]
         sync = SyncRound(rows, [], {}, headers=moved)
         ranges = [d["range"] for d in sync.built["body"]["data"]]
         self.assertEqual(["'Approvals'!N3", "'Approvals'!O3", "'Approvals'!M3", "'Approvals'!C3"], ranges)

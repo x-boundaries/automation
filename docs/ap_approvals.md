@@ -53,7 +53,8 @@ columns are found by header name, so a moved column still works; a missing or do
 | `note` | automation | what happened, in plain words, and what to do next |
 
 The item lines (our item codes, quantities, unit costs) stay out of the Sheet: they are in the pending file.
-Rows are matched by `row_id`, never by position. People may sort, filter and add their own columns to the right; the
+Rows are matched by `row_id`, never by position. The protected columns stop staff from sorting the Sheet: use a
+filter view (Data, Filter views) to sort or filter for yourself. People may add their own columns to the right; the
 automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the ticks.
 
 ### What each status means and what to do
@@ -63,13 +64,14 @@ automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the
 | `WAITING` | checked as MATCH, not approved yet | open the PDF and check note, then tick **Approve** |
 | `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
 | `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
-| `HELD` | the poster did not post it (reason codes in the note) | fix the cause, clear **Approve**, then tick it again |
+| `HELD` | the poster did not post it (reason codes in the note); it keeps the approval and tries it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
 | `POSTED` | the PI is in AutoCount (`ac2_doc_no`) | check it in AutoCount; tick **Undo** only to cancel it |
 | `UNDO_REQUESTED` | the undo file is written; the poster cancels the PI on its next run | nothing |
-| `CANCELLED` | the PI was cancelled by an undo | to post it again: clear both boxes (the row goes back to `WAITING`), then tick **Approve** |
+| `CANCELLED` | the PI was cancelled by an undo | to post it again: clear both boxes, wait until the row shows `WAITING` (the next sync, at most 15 minutes), then tick **Approve** |
 
-A `POSTED` row whose undo was refused keeps `POSTED` with the note `Undo refused (<reason>)`: clear **Undo**, then
-tick it again to retry. Ticking both boxes, or **Undo** on a row that is not posted, only sets a note.
+A `POSTED` row whose undo was refused keeps `POSTED` with the note `Undo refused (<reason>)`: clear **Undo**, wait
+until the note is back to `Posted into AutoCount.` (the next sync), then tick it again to retry. A box cleared and
+ticked again between two syncs counts as never cleared. Ticking both boxes, or **Undo** on a row that is not posted, only sets a note.
 
 ## The queue files (the contract with the AutoCount AP poster)
 
@@ -85,12 +87,18 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   before GST), `subtotal`, `tax`, `total`, `pdf_sha256`, `drive_link`. Every amount and quantity is an exact decimal
   string. `payload_sha256` is SHA-256 of the canonical JSON (keys sorted, no whitespace).
 - `approved/<row_id>.json` (Sync, on Approve): `{ schema: "xb.ap_posting.approved.v1", row_id, approved_at, payload,
-  payload_sha256 }`, the stored payload unchanged. A new tick after a hold, a cancel or a re-arm writes a new
+  payload_sha256 }`, the stored payload unchanged. A new tick after a cancel writes a new
   `approved_at` (the poster posts each approval at most once).
 - `undo/<row_id>.json` (Sync, on Undo of a `POSTED` row): `{ schema: "xb.ap_posting.undo.v1", row_id, requested_at }`.
-- `results/<row_id>.json` (the poster): `status`, `ac2_doc_no`, `reason`, `at` and so on. Sync reads a result only
-  when its file changed after the row's `status_at` (5 minutes of clock slack). A row waiting for an undo takes only
-  the undo's answer (`CANCELLED`, or `POSTED` with an `undo_*` reason); a `WAITING` row takes only `POSTED`.
+- `results/<row_id>.json` (the poster): `status`, `ac2_doc_no`, `reason`, `at` and so on, plus the key of what it
+  answers: `approved_at` (copied from the approved file) for a post, hold or dry-run answer, `requested_at` (copied
+  from the undo file) for an undo answer (`CANCELLED`, or `POSTED` with an `undo_*` reason). Sync reads a result
+  only when its file changed after the row's `status_at` (5 minutes of clock slack), together with the row's approved
+  and undo files, and copies it only when its key is the one in those files now. A result with another key, or none
+  (an older poster), is never copied: alert `AP_RESULT_KEY_MISMATCH`. An answer the row has already moved past waits
+  (for example the `POSTED` answer while the row waits for its undo). `APPROVED`, `HELD`, `DRY_RUN` and `POSTED` rows
+  take approval answers; `UNDO_REQUESTED`, `POSTED` and `CANCELLED` rows take undo answers. A new PI for a
+  `CANCELLED` or `WAITING` row is never copied: alert `AP_RESULT_POSTED_AFTER_UNDO`.
 
 Add Row refuses (answer `rejected`, nothing written) what the poster would refuse: an unknown key, a bad supplier
 name or invoice number, more than 100 lines, a quantity or cost with more than 4 decimals, lines that do not add up
@@ -143,6 +151,8 @@ the next run that works acts on them.
 | `AP_DRIVE_*`, `AP_QUEUE_FILE_NOT_SAVED` | a Drive call or read-back failed | check Drive; the next run tries again |
 | `AP_PENDING_MISSING`, `AP_PENDING_INVALID` | an approved row's stored invoice data is gone or damaged | delete that row (and any damaged pending file), then run its email again in the consignment check: the row and its pending file are added again |
 | `AP_RESULT_FILE_INVALID` | a result file from the poster could not be read | check the poster on the AutoCount server |
+| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand); nothing was copied | check that PI in AutoCount and the poster version; the alert repeats every run until the next answer arrives |
+| `AP_RESULT_POSTED_AFTER_UNDO` | the poster posted a new PI for a row that was cancelled | check that PI in AutoCount and cancel it there if it is not wanted; tell the automation owner (the poster should never do this) |
 | `AP_NOTICE_FAILED` | `XB Accounts Notice Email` did not send | check that workflow; tomorrow's run sends again |
 
 ### Approval row problems (from the consignment check)
@@ -182,8 +192,9 @@ Running the email again files nothing twice, sends no second notice, and adds th
    (back up first; keep every private value, `test_mode`, `live_kinds` and the published state; the diff is the two
    kinds and their check only). Update the consignment check from the merged export with `approval_rows` still
    `false`. Read back each workflow (inactive, bound, no placeholder left).
-3. **Same phrase**: publish the approval page privately with the Sheet's id; open it as digital@ and check it lists
-   the empty Sheet. Put its link in Daily Notices `page_url`.
+3. **Same phrase**: publish the approval page privately (it holds no Sheet id: each viewer pastes the Sheet link
+   once and the page remembers it in that browser); open it as digital@, paste the Sheet link and check it lists the
+   empty Sheet. Put its link in Daily Notices `page_url`.
 4. **"OK AP approvals on"**: activate Sync and Daily Notices; set `approval_rows` to `true` in the consignment check;
    share the Sheet (editor) and the page to accounts@. The poster stays in dry run, so a tick gives `DRY_RUN` rows
    only. Read back after the next consignment email: one `WAITING` row, its pending file, no alert.
@@ -204,7 +215,8 @@ Running the email again files nothing twice, sends no second notice, and adds th
 [tests/test_ap_approvals_workflows.py](../tests/test_ap_approvals_workflows.py) runs the committed Code nodes offline
 with fake rows: the pending and approved files against the poster's file contract (canonical SHA-256 matches
 Python's), duplicate `row_id`, a stale tick, undo on a row that is not posted, a result file for an unknown or
-invalid row, moved columns, a row moved during the write, every result status, re-arming, the undo flow, the daily
+invalid row, moved columns, a row moved during the write, every result status, results matched to the approval or
+undo they answer (a re-held approval, a retried undo, a posting after an undo), re-arming, the undo flow, the daily
 notices through the real `XB Accounts Notice Email` validator and the alerts through the real `XB Ops Alert Email`
 validator, and the consignment check's posting lines and approval row. `.github/workflows/ap-approvals-tests.yml`
 runs it with the validator and the shared-code drift check.
