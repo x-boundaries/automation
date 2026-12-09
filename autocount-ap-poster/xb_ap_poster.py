@@ -822,7 +822,30 @@ def failure_detail(answer: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 class BridgeOutcomeUnknown(Exception):
-    """The bridge did not return a readable answer; SQL decides what happened."""
+    """The bridge did not return a readable answer; SQL decides what happened.
+    `detail` says what is known: how it ended, the exit code, the last step."""
+
+    def __init__(self, code: str, detail: dict[str, str] | None = None):
+        super().__init__(code)
+        self.detail = detail
+
+
+BRIDGE_STEP_RE = re.compile(r"\AXBSTEP ([A-Za-z][A-Za-z0-9_.]{0,79})\Z")
+
+
+def no_answer_detail(stage: str, returncode: Any, stderr: Any) -> dict[str, str]:
+    """For a bridge that left no answer (VM proof r5: a stack overflow killed
+    it, exit 0xC00000FD): its exit code as hex and the last step it named on
+    stderr. Only those fixed step names are read from stderr."""
+
+    detail = {"stage": stage}
+    if isinstance(returncode, int) and not isinstance(returncode, bool):
+        detail["exit_code"] = "0x{:08X}".format(returncode & 0xFFFFFFFF)
+    text = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else ""
+    steps = [m.group(1) for ln in text.splitlines() if (m := BRIDGE_STEP_RE.match(ln.strip()))]
+    if steps:
+        detail["last_step"] = steps[-1]
+    return detail
 
 
 class Bridge:
@@ -863,15 +886,17 @@ class Bridge:
         try:
             proc = self.runner(args, input=(json.dumps(request) + "\n").encode("utf-8"), capture_output=True,
                                timeout=self.settings.ac2["bridge_timeout_seconds"], check=False, env=self._child_env())
-        except subprocess.TimeoutExpired:
-            raise BridgeOutcomeUnknown("bridge_timeout") from None
+        except subprocess.TimeoutExpired as exc:
+            raise BridgeOutcomeUnknown("bridge_timeout", no_answer_detail("bridge_timeout", None, exc.stderr)) from None
         lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines() if ln.strip()]
         try:
             answer = json.loads(lines[-1]) if lines else None
         except ValueError:
             answer = None
         if not isinstance(answer, dict):
-            raise BridgeOutcomeUnknown("bridge_output_unreadable")
+            returncode = getattr(proc, "returncode", None)
+            stage = "bridge_crashed" if isinstance(returncode, int) and returncode != 0 else "bridge_output_unreadable"
+            raise BridgeOutcomeUnknown("bridge_output_unreadable", no_answer_detail(stage, returncode, getattr(proc, "stderr", None)))
         if "error" in answer:
             code = answer["error"] if isinstance(answer["error"], str) and BRIDGE_CODE_RE.match(answer["error"]) else "bridge_failed"
             return {"error": code, "stage": answer.get("stage") if answer.get("stage") in ("before_save", "save") else "save",
@@ -1184,16 +1209,19 @@ class Poster:
         self.ledger.append("post_intent", row_id=approval.row_id, approval_key=approval.key, payload_sha256=approval.payload_sha256, marker=marker,
                            fence=fence, deadline=deadline.isoformat(), lines=len(allocations), proof=proof)
         answer: dict[str, Any] | None
+        unknown: dict[str, str] | None = None
         try:
             answer = bridge.post(fence, deadline, payload, self._claims())
         except BridgeOutcomeUnknown as exc:
-            answer = None
+            answer, unknown = None, exc.detail
             self._attention(str(exc))
-        self._settle_post(approval.row_id, approval.key, marker, answer, allocations, approval, supplier)
+        self._settle_post(approval.row_id, approval.key, marker, answer, allocations, approval, supplier, unknown)
 
     def _settle_post(self, row_id: str, approval_key: str, marker: str, answer: dict[str, Any] | None, allocations: list[Allocation] | None,
-                     approval: Approval | None, supplier: SupplierSettings | None) -> None:
+                     approval: Approval | None, supplier: SupplierSettings | None, unknown: dict[str, str] | None = None) -> None:
         """SQL decides: a live PI with our marker means posted, none means not."""
+
+        detail = failure_detail(answer) or ({"detail": unknown} if unknown else {})
 
         live = [d for d in self.reader.marker_docs(marker) if str(d["cancelled"]).upper() != "T"]
         if len(live) > 1:
@@ -1213,7 +1241,7 @@ class Poster:
                     reasons.append("readback_mismatch_" + mismatch)
                     self._attention("readback_mismatch")
             self.ledger.append("posted", row_id=row_id, approval_key=approval_key, marker=marker, doc_no=str(doc["doc_no"]), doc_key=int(doc["doc_key"]),
-                               reasons=reasons)
+                               reasons=reasons, **detail)
             self.summary.bump("posted")
             return
         if answer is not None and "error" not in answer:
@@ -1221,7 +1249,7 @@ class Poster:
         else:
             code = answer["error"] if answer else "bridge_no_answer"
         # Not retried for this approval: a new tick (new approval) tries again.
-        self.ledger.append("post_not_made", row_id=row_id, approval_key=approval_key, reasons=[code], **failure_detail(answer))
+        self.ledger.append("post_not_made", row_id=row_id, approval_key=approval_key, reasons=[code], **detail)
         if not code.startswith("ac2_refused_"):
             self._attention(code)
         self.summary.bump("held")
@@ -1297,14 +1325,15 @@ class Poster:
         self.ledger.append("cancel_intent", row_id=undo.row_id, undo_key=undo.key, doc_no=row.doc_no, fence=fence, deadline=deadline.isoformat())
         payload = {"book": self.settings.book, "doc_key": row.doc_key, "doc_no": row.doc_no, "ref_no2": row.marker}
         answer: dict[str, Any] | None
+        unknown: dict[str, str] | None = None
         try:
             answer = bridge.cancel(fence, deadline, payload, self._claims())
         except BridgeOutcomeUnknown as exc:
-            answer = None
+            answer, unknown = None, exc.detail
             self._attention(str(exc))
-        self._settle_cancel(undo.row_id, undo.key, answer)
+        self._settle_cancel(undo.row_id, undo.key, answer, unknown)
 
-    def _settle_cancel(self, row_id: str, undo_key: str | None, answer: dict[str, Any] | None) -> None:
+    def _settle_cancel(self, row_id: str, undo_key: str | None, answer: dict[str, Any] | None, unknown: dict[str, str] | None = None) -> None:
         row = self.ledger.row(row_id)
         head, _lines = self.reader.pi(int(row.doc_key or 0))
         if head is not None and str(head["cancelled"]).upper() == "T":
@@ -1312,7 +1341,7 @@ class Poster:
             self.summary.bump("cancelled")
         else:
             code = (answer or {}).get("error") or ("cancel_unconfirmed" if answer is not None else "bridge_no_answer")
-            self.ledger.append("cancel_not_made", row_id=row_id, reasons=["undo_" + code], **failure_detail(answer))
+            self.ledger.append("cancel_not_made", row_id=row_id, reasons=["undo_" + code], **(failure_detail(answer) or ({"detail": unknown} if unknown else {})))
             self._attention("undo_failed")
         if undo_key is not None:
             self.ledger.append("undo_processed", row_id=row_id, undo_key=undo_key, outcome=self.ledger.row(row_id).status)

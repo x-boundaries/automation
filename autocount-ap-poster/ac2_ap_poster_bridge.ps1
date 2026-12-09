@@ -237,25 +237,65 @@ function Register-XbApAssemblyResolver {
     # One resolver for the probe and the real session: any version of a name
     # the AutoCount folder holds is served from that folder (as AutoCount's own
     # binding redirects would in Accounting.exe; powershell.exe has none).
-    # Bound to the folder by closure, .NET calls only: a cmdlet or an
-    # out-of-scope variable inside a resolve handler can recurse until the
-    # process dies (the member adapter's handler does that after it returns).
+    # Compiled, never a PowerShell scriptblock. A scriptblock handler (ours in
+    # 912fa43, or the member adapter's) needs PowerShell's own resources; once
+    # AutoCount's login has set a UI culture other than PowerShell's neutral
+    # one, that lookup probes a satellite that does not exist, the failed bind
+    # runs the handler again, and the process dies of a stack overflow
+    # (0xC00000FD, VM proof r5; the same failure as the member sync's E5).
+    # So this handler: re-pins the neutral UI culture on every resolve (the
+    # adapter's handler, still registered during login, runs after it), never
+    # re-enters on a thread, returns null at once for a name the folder does
+    # not hold (CefSharp.Core.Runtime on the VM), and never throws.
     param([Parameter(Mandatory)][string]$Root)
-    $folder = [System.IO.Path]::GetFullPath($Root)
-    $busy = @{}
-    $handler = [System.ResolveEventHandler] {
-        param($sender, $eventArgs)
-        $name = $null
-        try { $name = ([System.Reflection.AssemblyName]::new([string]$eventArgs.Name)).Name } catch { return $null }
-        if ([string]::IsNullOrEmpty($name) -or $name.EndsWith(".resources", [StringComparison]::OrdinalIgnoreCase) -or $name.IndexOfAny([char[]]@('\', '/', ':')) -ge 0) { return $null }
-        if ($busy.ContainsKey($name)) { return $null }
-        $candidate = [System.IO.Path]::Combine($folder, $name + ".dll")
-        if (-not [System.IO.File]::Exists($candidate)) { return $null }
-        $busy[$name] = $true
-        try { return [System.Reflection.Assembly]::LoadFrom($candidate) }
-        finally { $busy.Remove($name) }
-    }.GetNewClosure()
-    [System.AppDomain]::CurrentDomain.add_AssemblyResolve($handler)
+    if ($null -eq ("XbApPoster.AssemblyResolver" -as [type])) {
+        try {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Globalization;
+using System.IO;
+using System.Reflection;
+using System.Threading;
+namespace XbApPoster {
+    public static class AssemblyResolver {
+        static string folder;
+        static CultureInfo neutral;
+        [ThreadStatic] static bool busy;
+        public static string Folder { get { return folder; } }
+        public static void Install(string root, CultureInfo culture) {
+            if (folder != null) {
+                if (!string.Equals(folder, root, StringComparison.OrdinalIgnoreCase)) { throw new InvalidOperationException("resolver_root_mismatch"); }
+                return;
+            }
+            neutral = culture;
+            folder = root;
+            CultureInfo.DefaultThreadCurrentUICulture = culture;
+            Thread.CurrentThread.CurrentUICulture = culture;
+            AppDomain.CurrentDomain.AssemblyResolve += Resolve;
+        }
+        static Assembly Resolve(object sender, ResolveEventArgs args) {
+            if (busy) { return null; }
+            busy = true;
+            try {
+                if (!Thread.CurrentThread.CurrentUICulture.Equals(neutral)) { Thread.CurrentThread.CurrentUICulture = neutral; }
+                string name = new AssemblyName(args.Name).Name;
+                if (string.IsNullOrEmpty(name) || name.EndsWith(".resources", StringComparison.OrdinalIgnoreCase) || name.IndexOfAny(new char[] { '\\', '/', ':' }) >= 0) { return null; }
+                string candidate = Path.Combine(folder, name + ".dll");
+                if (!File.Exists(candidate)) { return null; }
+                return Assembly.LoadFrom(candidate);
+            }
+            catch (Exception) { return null; }
+            finally { busy = false; }
+        }
+    }
+}
+'@
+        }
+        catch { throw "assembly_resolver_unavailable" }
+    }
+    $neutral = [System.Management.Automation.PSObject].Assembly.GetCustomAttributes([System.Resources.NeutralResourcesLanguageAttribute], $false) | Select-Object -First 1
+    if ($null -eq $neutral -or [string]::IsNullOrWhiteSpace($neutral.CultureName)) { throw "assembly_resolver_unavailable" }
+    [XbApPoster.AssemblyResolver]::Install([System.IO.Path]::GetFullPath($Root), [System.Globalization.CultureInfo]::GetCultureInfo($neutral.CultureName))
 }
 
 function Get-XbApAssemblyLabel {
@@ -326,8 +366,18 @@ function New-XbApVendorError {
     return $err
 }
 
+function Write-XbApStep {
+    # One fixed name per line on stderr, written before each step, so a crash
+    # that leaves no answer (a stack overflow kills the process) still shows
+    # how far the bridge got. Names only, never values.
+    param([Parameter(Mandatory)][string]$Name)
+    [Console]::Error.WriteLine("XBSTEP " + $Name)
+    [Console]::Error.Flush()
+}
+
 function Invoke-XbApVendor {
     param([Parameter(Mandatory)][scriptblock]$VendorBlock, [Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$CallName)
+    Write-XbApStep -Name $CallName
     try { return (& $VendorBlock) }
     catch {
         $exception = $_.Exception
@@ -475,10 +525,13 @@ function New-XbApSession {
     if (-not (Test-XbApOrdinal ([Environment]::GetEnvironmentVariable("XB_AC2_DATABASE_NAME", "Process")) $TargetBook)) { throw "book_environment_mismatch" }
     $user = [Environment]::GetEnvironmentVariable("XB_AC2_USER_ID", "Process")
     if ([string]::IsNullOrWhiteSpace($user) -or $user.Trim().ToLowerInvariant() -eq "sa") { throw "ac2_user_refused" }
+    Write-XbApStep -Name "Bridge.Pins"
     Assert-XbApAssemblyPins -Root $AcRoot -Pins $Pins
     # Registered first, so it answers before the member adapter's handler.
     Register-XbApAssemblyResolver -Root $AcRoot
+    Write-XbApStep -Name "Bridge.Login"
     $real = Initialize-XbAutoCountReviewedSession -AssemblyRoot $AcRoot
+    Write-XbApStep -Name "Bridge.BookCheck"
     # The adapter's handler reads a variable of the function that has just
     # returned and calls cmdlets: once outside it, a load that reaches that
     # handler recurses until the process dies. The bridge's resolver stays.

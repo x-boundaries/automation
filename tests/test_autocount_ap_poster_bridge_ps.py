@@ -193,7 +193,8 @@ class BridgeTests(unittest.TestCase):
     def direct(self, *extra: str, stdin: str = "\n", env: dict | None = None) -> tuple[int, dict]:
         args = [powershell(), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(BRIDGE), *extra]
         proc = subprocess.run(args, input=stdin.encode("utf-8"), capture_output=True, timeout=180, check=False,
-                              env={"SystemRoot": "C:\\Windows", "PATH": "", **(env or {})})
+                              env={"SystemRoot": "C:\\Windows", "PATH": "", "TEMP": str(self.temp), "TMP": str(self.temp), **(env or {})})
+        self.last_stderr = proc.stderr.decode("utf-8", "replace")
         lines = [ln for ln in proc.stdout.decode("utf-8", "replace").splitlines() if ln.strip().startswith("{")]
         self.assertTrue(lines, f"exit {proc.returncode}: " + proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace"))
         return proc.returncode, json.loads(lines[-1])
@@ -369,13 +370,17 @@ class BridgeTests(unittest.TestCase):
         return root
 
     def real_env(self) -> dict:
-        return {"TEMP": str(self.temp), "TMP": str(self.temp), "XB_AC2_SERVER_NAME": "example-server", "XB_AC2_DATABASE_NAME": "AED_TESTINGAPI",
+        return {"XB_AC2_SERVER_NAME": "example-server", "XB_AC2_DATABASE_NAME": "AED_TESTINGAPI",
                 "XB_AC2_USER_ID": "AUTOPOST", "XB_AC2_PASSWORD_ENV_VAR": "XB_AP_TEST_SECRET", "XB_AP_TEST_SECRET": "example-only"}
 
-    def test_real_session_resolves_dependencies_from_the_autocount_folder(self):
-        # VM proof r4 stopped on a FileLoadException inside a call before Save. In
-        # powershell.exe no binding redirect applies, and the member adapter's own
-        # resolve handler cannot be reached safely once its function has returned.
+    def test_real_session_posts_through_redirects_and_a_missing_optional_assembly(self):
+        # VM proof r4 stopped on a FileLoadException inside a call before Save: in
+        # powershell.exe no binding redirect applies. VM proof r5 then died of a
+        # stack overflow (0xC00000FD): after AutoCount's login set its own UI
+        # culture, a load the folder cannot serve (CefSharp.Core.Runtime there,
+        # XbApGone here) ran a PowerShell resolve handler, whose resource lookup
+        # failed to bind and ran it again. This runs in a child process, so the
+        # old bridge's crash fails the test instead of killing it.
         root = self.build_real_stand_in()
         pins = {name: ap.sha256_hex((root / name).read_bytes()) for name in ap.BRIDGE_ASSEMBLIES}
         stdin = dict(request(self.fence, post_payload()), assembly_pins=pins)
@@ -384,9 +389,14 @@ class BridgeTests(unittest.TestCase):
                                 stdin=json.dumps(stdin) + "\n", env=self.real_env())
         self.assertEqual((code, out), (0, {"ok": True, "doc_no": "PI-EX900", "doc_key": 900}))
         self.assertTrue(self.claim().exists())
+        steps = [ln[7:] for ln in self.last_stderr.splitlines() if ln.startswith("XBSTEP ")]
+        self.assertEqual(steps, ["Bridge.Pins", "Bridge.Login", "Bridge.BookCheck", "PurchaseInvoiceCommand.Create", "PurchaseInvoiceCommand.AddNew",
+                                 "PurchaseInvoice.PartialTransfer", "PurchaseInvoice.PartialTransfer",
+                                 "PurchaseInvoice.Save"])
+        self.assertNotIn("example-only", self.last_stderr)
 
     def test_probe_reports_dependencies_that_will_not_load(self):
-        code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.build_real_stand_in()), env={"TEMP": str(self.temp), "TMP": str(self.temp)})
+        code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.build_real_stand_in()), )
         self.assertEqual(code, 0, out)
         deps = out["dependencies"]
         self.assertTrue(deps["complete"])
@@ -503,7 +513,8 @@ namespace AutoCount.Authentication {
   public class UserSession {
     public UserSession(AutoCount.Data.DBSetting dbSetting) {}
     public static void Authenticate(AutoCount.Data.DBSetting dbSetting, string userID, string password) {}
-    public bool Login(string userID, string password) { return userID == "AUTOPOST" && password == "example-only"; }
+    // AutoCount sets its own UI culture at login (VM proof r5 crashed after it).
+    public bool Login(string userID, string password) { System.Threading.Thread.CurrentThread.CurrentUICulture = new System.Globalization.CultureInfo("en-SG"); return userID == "AUTOPOST" && password == "example-only"; }
     public void SetAsCurrent() {}
   }
 }
@@ -536,8 +547,8 @@ namespace AutoCount.Invoicing {
     public void CancelDocument(string userID) {}
     public void Save() { DocNo = "PI-EX900"; DocKey = 900; }
     public void Save(bool saveAsDraft) { throw new InvalidOperationException(); }
-    // Never called by a post: only the probe's dependency check reaches XbApGone.
-    public static string Unused() { return XbApGone.Thing.Name(); }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    protected static string Optional() { return XbApGone.Thing.Name(); }
   }
   public class InvoicingCommonCommand {
     public void CancelDocument(long docKey, string userID) {}
@@ -553,6 +564,10 @@ namespace AutoCount.Invoicing.Purchase {
     public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty, long fromDocDtlKey) {
       // Needs XbApDep 1.0.0.0; the folder has 2.0.0.0 (a binding redirect in AutoCount's own app).
       if (XbApDep.Marker.Tag() != "dep" || transferFrom != TransferFrom.PurchaseConsignment) { throw new InvalidOperationException(); }
+      // An optional component the folder does not hold (as CefSharp.Core.Runtime on the VM). With no PowerShell
+      // handler left in the chain its load fails as FileNotFoundException, which vendor code would catch; a
+      // scriptblock handler still registered (the member adapter's) turns it into a FileLoadException or a crash.
+      try { Optional(); } catch (System.IO.FileNotFoundException) {}
       DataRow r = DataTableDetail.NewRow();
       r["ItemCode"] = itemCode; r["UOM"] = uom; r["Qty"] = qty; r["FromDocType"] = "PG"; r["FromDocDtlKey"] = fromDocDtlKey;
       r["UnitPrice"] = fromDocDtlKey == 11 ? 10.00m : 4.50m;

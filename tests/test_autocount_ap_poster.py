@@ -163,6 +163,9 @@ class FakeBridge:
         if self.mode == "error_but_saved":
             self.book.save_pi(payload)
             return {"error": "ac2_call_failed", "stage": "save", "exception_type": "System.TimeoutException"}
+        if self.mode == "crashed":
+            raise ap.BridgeOutcomeUnknown("bridge_output_unreadable", {"stage": "bridge_crashed", "exit_code": "0xC00000FD",
+                                                                      "last_step": "PurchaseInvoice.PartialTransfer"})
         if self.mode == "unknown_saved":
             self.book.save_pi(payload)
             raise ap.BridgeOutcomeUnknown("bridge_timeout")
@@ -445,6 +448,17 @@ class PostTests(PosterCase):
         self.assertEqual(self.result()["status"], "POSTED")
         self.assertNotIn("detail", self.result())
 
+    def test_bridge_crash_leaves_its_exit_code_and_last_step(self):
+        # VM proof r5: a stack overflow killed the bridge; the row was HELD with no detail at all.
+        self.bridge.mode = "crashed"
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        want = {"stage": "bridge_crashed", "exit_code": "0xC00000FD", "last_step": "PurchaseInvoice.PartialTransfer"}
+        self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["bridge_output_unreadable", "bridge_no_answer"]))
+        self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["detail"]), ("HELD", "bridge_no_answer", want))
+
     def test_sdk_surface_problem_is_held_and_alerts(self):
         self.bridge.mode = "surface"
         self.put(approved())
@@ -710,8 +724,28 @@ class CredentialAndBridgeClientTests(unittest.TestCase):
             stdout = b"not json\n"
 
         bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
-        with self.assertRaises(ap.BridgeOutcomeUnknown):
+        with self.assertRaises(ap.BridgeOutcomeUnknown) as caught:
             bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+        self.assertEqual(caught.exception.detail, {"stage": "bridge_output_unreadable"})
+
+    def test_crashed_bridge_gives_its_exit_code_and_last_named_step(self):
+        # VM proof r5: Windows logged 0xC00000FD and the poster kept nothing.
+        tmp = Path(tempfile.mkdtemp(prefix="xb-ap-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        settings = ap.parse_settings(base_settings(tmp))
+
+        class Proc:
+            returncode = 3221225725
+            stdout = b""
+            stderr = (b"XBSTEP Bridge.Login\r\nXBSTEP PurchaseInvoice.PartialTransfer\r\n"
+                      b"Process is terminated due to StackOverflowException.\r\nXBSTEP C:\\Users\\someone\\x\r\n")
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
+        with self.assertRaises(ap.BridgeOutcomeUnknown) as caught:
+            bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+        self.assertEqual(str(caught.exception), "bridge_output_unreadable")
+        self.assertEqual(caught.exception.detail, {"stage": "bridge_crashed", "exit_code": "0xC00000FD", "last_step": "PurchaseInvoice.PartialTransfer"})
+        self.assertEqual(ap.no_answer_detail("bridge_timeout", None, None), {"stage": "bridge_timeout"})
 
     def test_bridge_error_detail_keeps_only_names_and_numbers(self):
         # VM proof r4: a FileLoadException before Save, with no way to tell which call or assembly.

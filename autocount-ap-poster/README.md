@@ -133,6 +133,11 @@ When the last post or undo was tried and not made, the file also carries `detail
 
 These fields are type, call and assembly names and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
 
+When the bridge gave no answer at all (reason `bridge_no_answer`), `detail` says how it ended instead:
+- `stage`: `bridge_crashed` (it exited with an error and no answer), `bridge_output_unreadable` or `bridge_timeout`;
+- `exit_code`: the process exit code in hex (`0xC00000FD` is a stack overflow);
+- `last_step`: the last step the bridge named on its error output before it stopped, such as `PurchaseInvoice.PartialTransfer`. The bridge writes only fixed step names there.
+
 The file is replaced whole (written to a temporary name, then renamed). The poster rewrites it only when something changed, and rewrites a missing one.
 
 ## Settings
@@ -194,8 +199,9 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 `probe` reports the exact overload each call resolved to (`resolved`). The PI has no public `RefNo2` property, so the marker is written to and read from the `RefNo2` column of the PI's master row (`DataTableMaster`). Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes, the call that failed and the .NET exception type name. When an assembly would not load, the bridge also gives its name and version (or bare file name), the HRESULT, and the type of what stopped it.
 
 **Loading AutoCount's assemblies.** `Accounting.exe` has binding redirects in its own config; `powershell.exe` has none. So the bridge registers one resolver, before login, for both `probe` and the session. It serves any version of a name the AutoCount folder holds from that folder.
-- It uses .NET calls only and is bound to the folder by closure.
-- The member adapter's own handler reads a variable of the function that registered it and calls cmdlets. Once that function has returned, a load that reaches it fails as a `FileLoadException`, or recurses until the process dies. So the bridge removes that handler right after login.
+- It is compiled C#, never a PowerShell scriptblock. A scriptblock handler needs PowerShell's own resources. Once AutoCount's login has set a UI culture other than PowerShell's neutral one, a load the folder cannot serve runs the scriptblock, its resource lookup fails to bind and runs it again, and the process dies of a stack overflow. The member sync hit the same failure and uses the same cure.
+- On every resolve it first sets the thread's UI culture back to that neutral one, so the member adapter's handler, still registered during login, is safe too. It never re-enters on one thread, returns nothing at once for a name the folder does not hold, and never throws.
+- The member adapter's own handler reads a variable of the function that registered it, so once that function has returned, a load that reaches it fails as a `FileLoadException`. The bridge removes that handler right after login.
 - `probe` reports `dependencies`: every assembly the AutoCount assemblies reference is loaded the same way, and each one that will not load is listed (name, HRESULT, exception types). This is read only, with no login.
 
 AutoCount's own SDK connects to SQL Server with its built-in admin login whichever AutoCount user logs in (as for the member tools). The poster never uses or changes that login; its own reads use the read-only Windows login.
