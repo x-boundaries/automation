@@ -23,6 +23,9 @@ FAKE_VALUES = {
     "REPLACE_WITH_LOGIN_OPERATION_KEY": "_m=login",
     "/REPLACE_WITH_DOWNLOAD_PATH/{id}": "/statements/files/{id}",
     "REPLACE_WITH_FILE_LABEL": "Courier",
+    "REPLACE_WITH_REGIONAL_GATEWAY_HOST": "{region}-gw.example.com",
+    "/REPLACE_WITH_GATEWAY_PATH": "/index.php/",
+    "REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY": "_m=country_list",
     "C:\\REPLACE_WITH_PRIVATE_STATE_FOLDER": ROOT + "-state",
     "C:\\REPLACE_WITH_STAGING_FOLDER": ROOT + "-staging",
 }
@@ -115,6 +118,25 @@ class ConfigReaderTests(unittest.TestCase):
             "timeout too long": lambda d: d["timeouts"].update(step_ms=999999),
             "timeout bool": lambda d: d["timeouts"].update(step_ms=True),
             "not an object": lambda d: d.update(portal=[]),
+            "read operation with no pin": lambda d: d["guard"]["read_operations"][0].update(operations=[]),
+            "read operation bare name": lambda d: d["guard"]["read_operations"][0].update(operations=["_m"]),
+            "read operation names wallet": lambda d: d["guard"]["read_operations"][0].update(
+                operations=["_m=wallet_list"]),
+            "read operation path names order": lambda d: d["guard"]["read_operations"][0].update(path="/orders"),
+            "read operation unknown key": lambda d: d["guard"]["read_operations"][0].update(method="POST"),
+            "region not at the start": lambda d: d["guard"]["read_operations"][0].update(host="gw-{region}.example.com"),
+            "region twice": lambda d: d["guard"]["read_operations"][0].update(host="{region}{region}.example.com"),
+            "region over a whole top domain": lambda d: d["guard"]["read_operations"][0].update(host="{region}-gw.org"),
+            "bare region label": lambda d: d["guard"]["read_operations"][0].update(host="{region}.example.com"),
+            "bare region over a public suffix": lambda d: d["guard"]["read_operations"][0].update(host="{region}.co.uk"),
+            "region star": lambda d: d["guard"]["read_operations"][0].update(host="*-gw.example.com"),
+            "region on a read host": lambda d: d["guard"].update(read_hosts=["{region}-gw.example.com"]),
+            "region on a quiet write": lambda d: d["guard"].update(quiet_writes=[
+                {"purpose": "ignored", "method": "POST", "host": "{region}.example.net", "path": "/t"}]),
+            "region over a bot-check host": lambda d: d["guard"]["read_operations"][0].update(
+                host="{region}-api.arkoselabs.com"),
+            "read operation placeholder": lambda d: d["guard"]["read_operations"][0].update(
+                operations=["REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY"]),
         }
         for name, mutate in cases.items():
             with self.subTest(name=name):
@@ -193,6 +215,8 @@ class ConfigReaderTests(unittest.TestCase):
             self.assertEqual(result["login_operations"], ["_m=login"])
             self.assertEqual(result["writes"][0]["operations"], ["_m=login"])
             self.assertEqual(result["quiet_writes"], [])
+            self.assertEqual(result["read_operations"], [{"method": "GET", "host": "{region}-gw.example.com",
+                                                          "path": "/index.php/", "operations": ["_m=country_list"]}])
 
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

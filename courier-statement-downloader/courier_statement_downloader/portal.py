@@ -36,6 +36,12 @@ METHOD_KEEPING_REDIRECTS = (307, 308)
 LIST_MONTHS = 12          # with a year picker, read the year before while fewer are listed
 YEAR_SETTLE_MS = 2000     # wait at most this long for rows to change after a year switch
 _YEAR = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
+# Selector keys whose match counts a login drift reports (keys only, never the
+# selector text); at most MAX_COUNTED elements are checked for visibility.
+LOGIN_SELECTORS = ("username", "password", "password_mode", "submit", "otp_marker", "login_error",
+                   "logged_in", "captcha_marker")
+STATEMENT_SELECTORS = ("statement_row", "row_month", "year_picker", "summary_download", "breakdown_download")
+MAX_COUNTED = 50
 
 
 @dataclass(frozen=True)
@@ -247,7 +253,34 @@ class PlaywrightPortal:
 
     # --- portal steps ----------------------------------------------------
 
+    def _note_drift(self, error: CourierError, keys: tuple[str, ...]) -> None:
+        """On a layout drift, add the drift key and count-only selector numbers
+        (matched, visible) so the next run can tell why. No text, no values."""
+
+        if error.code != "LL_LAYOUT_DRIFT" or error.drift is not None:
+            return
+        counts: dict[str, dict[str, int | None]] = {}
+        for key in keys:
+            selector = self._config.selectors.get(key)
+            if not selector:
+                continue
+            try:
+                locator = self._page.locator(selector)
+                matched = locator.count()
+                visible = sum(1 for i in range(min(matched, MAX_COUNTED)) if locator.nth(i).is_visible())
+            except Exception:
+                matched = visible = None
+            counts[key] = {"matched": matched, "visible": visible}
+        error.drift = {"key": error.detail, "selectors": counts}
+
     def login(self) -> None:
+        try:
+            self._login()
+        except CourierError as error:
+            self._note_drift(error, LOGIN_SELECTORS)
+            raise
+
+    def _login(self) -> None:
         """One login attempt. Never enters a one-time code, never solves a bot check."""
 
         if self._logged_in:
@@ -342,6 +375,13 @@ class PlaywrightPortal:
         return "year_picker" in self._config.selectors
 
     def list_statements(self) -> list[str]:
+        try:
+            return self._list_statements()
+        except CourierError as error:
+            self._note_drift(error, STATEMENT_SELECTORS)
+            raise
+
+    def _list_statements(self) -> list[str]:
         """Months listed on the statement page, newest first as the page shows them.
         With a year picker: the picker's year and, while fewer than 12 months are
         listed, the year before."""
@@ -450,6 +490,13 @@ class PlaywrightPortal:
             return []
 
     def download(self, month: str, kind: str) -> tuple[bytes, bool]:
+        try:
+            return self._download(month, kind)
+        except CourierError as error:
+            self._note_drift(error, STATEMENT_SELECTORS)
+            raise
+
+    def _download(self, month: str, kind: str) -> tuple[bytes, bool]:
         """The file's bytes, and whether the server's file name carried dates
         that were checked against the month."""
 

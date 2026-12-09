@@ -48,7 +48,11 @@ MONTHLY = "Every Month On The 18th"
 PLAN = "Plan Monthly Notice Check"
 MONTH_SEARCH = "Look For This Month's Notice In Drive"
 MONTH_CHECK = "Check Monthly Notice Search"
-CODE_NODES = (CLASSIFY, TURN, CHECK, DECIDE, PREPARE, ATTACH, VERIFY, PLAN, MONTH_CHECK)
+PLAN_LABELS = "Plan Gmail Labels"
+REPORT_AFTER = "Report Problems After Filing"
+CODE_NODES = (CLASSIFY, TURN, CHECK, DECIDE, PREPARE, ATTACH, VERIFY, PLAN, MONTH_CHECK, PLAN_LABELS)
+# Gmail labels and the trial copy after filing (#117 G1-T): tests/test_intake_after_filing_chain.py.
+AFTER_FILING_HTTP = {"List Mailbox Labels": "GET", "Create Gmail Label": "POST", "Label And Archive Email": "POST"}
 # 18 Dec 2026 09:00 SGT, when the monthly check runs.
 CHECK_DAY_MS = 1797555600000
 MONTH_QUERY = ("(properties has { key='tcStatus' and value='FILED' } or properties has { key='tcStatus' and "
@@ -61,7 +65,12 @@ SETTINGS = {
     "forwarder_addresses": f"{FORWARDER};\nstaff@example.com",
     "notice_folder_id": "FOLDER_NOTICES",
     "review_folder_id": "FOLDER_REVIEW",
+    "gmail_label": "Automation/Town Council",
+    "review_label": "Automation/Needs review",
+    "trial_copy": True,
 }
+# Committed go-live values: not private (#117 G1-T).
+COMMITTED = {"gmail_label": "Automation/Town Council", "review_label": "Automation/Needs review", "trial_copy": True}
 PLACEHOLDERS = {
     "tc_sender": "REPLACE_WITH_TC_SENDER",
     "forwarder_addresses": "REPLACE_WITH_FORWARDER_ADDRESSES",
@@ -352,9 +361,11 @@ class StaticContractTests(unittest.TestCase):
             self.assertNotIn(forbidden, lowered)
         self.assertEqual(set(), set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", self.raw)))
         settings = self.nodes["Intake Settings"]["parameters"]["assignments"]["assignments"]
-        self.assertEqual(PLACEHOLDERS, {item["name"]: item["value"] for item in settings})
+        self.assertEqual(dict(PLACEHOLDERS, **COMMITTED), {item["name"]: item["value"] for item in settings})
         self.assertEqual("REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
                          self.nodes[SEND]["parameters"]["workflowId"]["value"])
+        self.assertEqual("REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID",
+                         self.nodes["Send Trial Copy"]["parameters"]["workflowId"]["value"])
         self.assertTrue(all(ord(ch) < 128 for ch in self.raw))
 
     def test_trigger_polls_for_notices_with_attachments_only(self) -> None:
@@ -367,25 +378,28 @@ class StaticContractTests(unittest.TestCase):
     def test_http_nodes_are_bounded_and_my_drive_only(self) -> None:
         http = {name: node for name, node in self.nodes.items() if node["type"] == "n8n-nodes-base.httpRequest"}
         self.assertEqual({"Fetch Full Email", "Fetch Notice Attachment", SEARCH, "Start Drive Upload",
-                          "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH}, set(http))
+                          "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH} | set(AFTER_FILING_HTTP), set(http))
         for name, node in http.items():
             params = node["parameters"]
             self.assertIs(False, params["options"]["redirect"]["redirect"]["followRedirects"], name)
             self.assertGreater(params["options"]["timeout"], 0, name)
             self.assertEqual("predefinedCredentialType", params["authentication"], name)
-            # A transport failure must reach a checker node, never end the run silently.
-            self.assertEqual("continueErrorOutput", node["onError"], name)
+            # A transport failure must reach a checker node, never end the run silently. Create Gmail Label
+            # passes its failure on as an item: Collect Created Labels checks it.
+            self.assertEqual("continueRegularOutput" if name == "Create Gmail Label" else "continueErrorOutput",
+                             node["onError"], name)
             for item in params.get("queryParameters", {}).get("parameters", []):
                 if item["name"] in ("supportsAllDrives", "includeItemsFromAllDrives"):
                     self.assertEqual("false", item["value"], name)
-        self.assertEqual({"Start Drive Upload": "POST", "Upload File Bytes": "PUT"},
+        self.assertEqual({"Start Drive Upload": "POST", "Upload File Bytes": "PUT", "Create Gmail Label": "POST",
+                          "Label And Archive Email": "POST"},
                          {name: node["parameters"]["method"] for name, node in http.items()
                           if node["parameters"]["method"] != "GET"})
-        for name in ("Fetch Full Email", "Fetch Notice Attachment"):
+        for name in ("Fetch Full Email", "Fetch Notice Attachment", *AFTER_FILING_HTTP):
             self.assertEqual("gmailOAuth2", http[name]["parameters"]["nodeCredentialType"], name)
         for name in (SEARCH, "Start Drive Upload", "Upload File Bytes", "Read Back Stored File", MONTH_SEARCH):
             self.assertEqual("googleDriveOAuth2Api", http[name]["parameters"]["nodeCredentialType"], name)
-        for name in ("Start Drive Upload", "Upload File Bytes"):
+        for name in ("Start Drive Upload", "Upload File Bytes", "Create Gmail Label"):
             self.assertIs(False, http[name]["retryOnFail"], name)
 
     def test_read_back_asks_for_every_checked_field(self) -> None:
@@ -413,7 +427,7 @@ class StaticContractTests(unittest.TestCase):
 
     def test_main_path_wiring(self) -> None:
         self.assertEqual(["One Email At A Time"], self.target("Intake Settings"))
-        self.assertEqual(["All New Emails Handled"], self.target(LOOP, 0))
+        self.assertEqual([REPORT_AFTER], self.target(LOOP, 0))
         self.assertEqual(["Fetch Full Email"], self.target(LOOP, 1))
         self.assertEqual(["Is Town Council Notice"], self.target(CLASSIFY))
         self.assertEqual(["Needs PDF Download"], self.target("Is Town Council Notice", 0))
@@ -431,7 +445,10 @@ class StaticContractTests(unittest.TestCase):
         self.assertEqual(["Upload File Bytes"], self.target(ATTACH))
         self.assertEqual(["Read Back Stored File"], self.target("Upload File Bytes", 0))
         self.assertEqual([VERIFY], self.target("Read Back Stored File", 0))
-        self.assertEqual([LOOP], self.target(VERIFY, 0))
+        # A stored and read-back file goes on to its Gmail labels and trial copy, then back to the loop.
+        self.assertEqual([PLAN_LABELS], self.target(VERIFY, 0))
+        self.assertEqual([SEND], self.target(REPORT_AFTER))
+        self.assertNotIn("All New Emails Handled", self.nodes)
         self.assertNotIn("Start Drive Upload", downstream(self.workflow, "Is Town Council Notice", 1))
         self.assertNotIn("Start Drive Upload", downstream(self.workflow, "Needs Storing", 1))
 
@@ -471,8 +488,11 @@ class StaticContractTests(unittest.TestCase):
         note = self.nodes["Overview"]["parameters"]["content"]
         self.assertTrue(note.startswith("# Town Council notices: email to Google Drive"))
         self.assertIn("## Required manual configuration:", note)
-        for key in list(PLACEHOLDERS) + ["REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID"]:
+        for key in list(PLACEHOLDERS) + list(COMMITTED) + ["REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+                                                            "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID"]:
             self.assertIn(key, note)
+        self.assertIn("INTAKE_TRIAL", note)
+        self.assertIn("Report Problems After Filing", self.nodes["Failures"]["parameters"]["content"])
         self.assertIn("password", note.lower())
         self.assertIn("TC-NOTICE", self.nodes["Failures"]["parameters"]["content"])
         self.assertIn("TC_NO_NOTICE_THIS_MONTH", self.nodes["Monthly Check"]["parameters"]["content"])
@@ -637,12 +657,23 @@ class ClassifyTests(unittest.TestCase):
             "review folder equals notice folder": dict(SETTINGS, review_folder_id=SETTINGS["notice_folder_id"]),
             "sender not one address": dict(SETTINGS, tc_sender="a@example.com, b@example.com"),
             "forwarder list entry not an address": dict(SETTINGS, forwarder_addresses="frontdesk"),
+            "label missing": {k: v for k, v in SETTINGS.items() if k != "gmail_label"},
+            "label with a double slash": dict(SETTINGS, gmail_label="Automation//Town Council"),
+            "label ends in a slash": dict(SETTINGS, review_label="Automation/"),
+            "label not a name": dict(SETTINGS, gmail_label="Label_123<script>"),
+            "labels the same in another case": dict(SETTINGS, review_label="automation/town council"),
+            "trial_copy not a boolean": dict(SETTINGS, trial_copy="true"),
+            "trial_copy missing": {k: v for k, v in SETTINGS.items() if k != "trial_copy"},
         }
         for label, settings in bad.items():
             with self.subTest(label):
                 result = classify(direct(), settings)
                 self.assertFalse(result["ok"])
                 self.assertIn("TC_SETTINGS:", result["error"])
+        for label in ("Automation/Town Council (TC)", "Town Council", "A/B/C", "Automation/Town Council & Co"):
+            with self.subTest(label):
+                self.assertTrue(classify(direct(), dict(SETTINGS, gmail_label=label))["ok"])
+        self.assertTrue(classify(direct(), dict(SETTINGS, trial_copy=False))["ok"])
 
     def test_gmail_failure_stops_the_run(self) -> None:
         for item in ({"error": {"message": "socket hang up"}}, {"id": "not hex!", "payload": {}}, {}):
@@ -980,6 +1011,11 @@ class DocsAndCiTests(unittest.TestCase):
                        "REPLACE_WITH_TC_SENDER", "REPLACE_WITH_FORWARDER_ADDRESSES",
                        "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "password", "Needs review"):
             self.assertIn(phrase, runbook)
+        # After filing (#117 G1-T): labels, archive and the trial copy, and the go-live steps for them.
+        for phrase in ("### After filing", "Automation/Town Council", "Automation/Needs review", "trial_copy",
+                       "INTAKE_TRIAL", "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID", "run_failed:gmail_label_failed",
+                       "run_failed:trial_copy_failed", "Label And Archive Email", "ALREADY_FILED"):
+            self.assertIn(phrase, runbook)
         n8n_readme = (REPO_ROOT / "n8n-workflows" / "README.md").read_text(encoding="utf-8")
         self.assertIn("### town_council_notice_intake.workflow.json", n8n_readme)
         self.assertIn("docs/town_council_notice_intake.md", (REPO_ROOT / "README.md").read_text(encoding="utf-8"))
@@ -1016,12 +1052,14 @@ class DocsAndCiTests(unittest.TestCase):
         for path in ("n8n-workflows/town_council_notice_intake.workflow.json",
                      "n8n-workflows/ops_alert_email.workflow.json",
                      "tests/test_town_council_notice_intake_workflow.py", "docs/town_council_notice_intake.md",
+                     "n8n-workflows/accounts_notice_email.workflow.json", "tests/test_intake_after_filing_chain.py",
                      "n8n-workflows/xb_daily_health.workflow.json",
                      "n8n-workflows/scripts/validate-n8n-workflows.cjs", "n8n-workflow-policy.json",
                      ".github/workflows/town-council-notice-intake-tests.yml"):
             self.assertEqual(1, listed.count(path), path)
         self.assertIn("run: node n8n-workflows/scripts/validate-n8n-workflows.cjs", text)
-        self.assertIn("run: python -m unittest tests.test_town_council_notice_intake_workflow -v", text)
+        self.assertIn("run: python -m unittest tests.test_town_council_notice_intake_workflow "
+                      "tests.test_intake_after_filing_chain -v", text)
 
 
 if __name__ == "__main__":

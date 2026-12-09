@@ -42,7 +42,7 @@ def raw_settings(tmp, **overrides):
     raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
     raw.update(record_dir=str(Path(tmp) / "records"), drive_root=str(Path(tmp) / "drive"),
                stock_folder=str(Path(tmp) / "drive" / "stock"), arap_folder=str(Path(tmp) / "drive" / "arap"),
-               mirror_log_dir=str(Path(tmp) / "mirror"))
+               sales_folder=str(Path(tmp) / "drive" / "sales"), mirror_log_dir=str(Path(tmp) / "mirror"))
     raw["tasks"] = {"energygrid_daily_bills": "Example Bills Task", "energygrid_retention": "Example Retention Task",
                     "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth"}
     raw["send"] = dict(raw["send"], webhook_url="http://127.0.0.1:5678/webhook/test-health-path-0001",
@@ -71,6 +71,13 @@ def healthy_obs():
         "arap_status": {"status": "success", "started_at": "2026-11-19T06:30:04+08:00",
                         "finished_at": "2026-11-19T06:31:00+08:00", "delivery_status": "handed_to_drive_sync_folder"},
         "arap_manifest": {"finished_at": "2026-11-19T06:31:00+08:00"},
+        # The nightly sales extract (02:40) as it writes its finance folder: the manifest has no
+        # finished_at, only the data time as_of_local (naive SGT, the SQL Server clock).
+        "sales_status": {"status": "success", "started_at": "2026-11-19T02:40:01.990825+08:00",
+                         "finished_at": "2026-11-19T02:40:11.192742+08:00", "as_of_local": "2026-11-19T02:40:02",
+                         "delivery_status": "handed_to_drive_sync_folder", "alert_status": "disabled"},
+        "sales_manifest": {"status": "success", "started_at": "2026-11-19T02:40:01.990825+08:00",
+                           "as_of_local": "2026-11-19T02:40:02"},
         "mirror_status": {"status": "ok"},
         "drive_root_ok": True,
     }
@@ -177,10 +184,11 @@ class SettingsTests(unittest.TestCase):
 class RuleTests(unittest.TestCase):
     def test_a_healthy_morning_is_all_ok_and_n8n_jobs_are_left_to_n8n(self):
         event = judge()
-        # 13 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026) is still reported.
+        # 15 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
+        # extract and its alert route (#246 L8-D).
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_tags", "ac2_stock_export", "stock_alert_route", "arap_export", "arap_alert_route",
-            "energygrid_daily_bills", "energygrid_retention", "drive_mirror", "n8n_workflows", "simba_intake",
+            "ac2_sales_export", "sales_alert_route", "energygrid_daily_bills", "energygrid_retention", "drive_mirror", "n8n_workflows", "simba_intake",
             "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
@@ -188,7 +196,7 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(event["notes"], [])
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
-                if e["job"] in ("member_tags", "simba_intake"):
+                if e["job"] in ("member_tags", "simba_intake", "sales_alert_route"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -379,7 +387,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 13)
+        self.assertEqual(len(jobs), 15)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -495,6 +503,172 @@ class RuleTests(unittest.TestCase):
         records["2026-11-17"] = record("2026-11-17", {"drive_mirror": "OK"})
         self.assertEqual(entry(judge(obs, records), "drive_mirror")["since"], "2026-11-18")
         self.assertEqual(entry(judge(obs, {}), "drive_mirror")["since"], "2026-11-19")
+
+
+def sales_judge(now=NOW, expected=None, **changes):
+    """The event with the sales pair changed: `status`/`manifest` replace the dicts (None = file missing),
+    `status_changes`/`manifest_changes` update them."""
+
+    obs = healthy_obs()
+    for key, name in (("status", "sales_status"), ("manifest", "sales_manifest")):
+        if key in changes:
+            obs[name] = changes[key]
+        if obs[name] is not None:
+            obs[name].update(changes.get(key + "_changes", {}))
+    overrides = {"expected": expected} if expected else {}
+    return health.judge(settings(**overrides), obs, {}, now)
+
+
+def problems(event):
+    return [(e["job"], e["verdict"], e["reasons"]) for e in event["jobs"] if e["verdict"] in ("WARN", "FAIL")]
+
+
+class SalesExportTests(unittest.TestCase):
+    """#246 L8-D: the nightly AC2 sales extract (02:40), judged on the sales manifest's data time."""
+
+    def test_a_good_night_is_silent(self):
+        event = sales_judge()
+        e = entry(event, "ac2_sales_export")
+        # 07:30 - 02:40:02 = 4 h 49 min.
+        self.assertEqual((e["state"], e["verdict"], e["reasons"], e["since"], e["age_min"]), ("on", "OK", [], None, 289))
+        self.assertEqual(health.worst(event), "OK")
+        self.assertEqual(problems(event), [])
+
+    def test_the_27_hour_rule_on_the_manifest_data_time(self):
+        cases = (
+            ("2026-11-18T04:30:00", "OK", [], 1620),              # exactly 27 h: still fine
+            ("2026-11-18T04:29:00", "WARN", ["data_old"], 1621),  # last night's run is missing
+            ("2026-11-17T04:30:00", "WARN", ["data_old"], 3060),  # exactly 51 h
+            ("2026-11-17T04:29:00", "FAIL", ["data_too_old"], 3061),  # two nights missing
+            ("2026-11-19T02:40:02+08:00", "OK", [], 289),         # an offset is read too
+            ("2026-11-19T07:45:00", "OK", [], 0),                 # a clock ahead never goes negative
+        )
+        for as_of, verdict, reasons, age in cases:
+            e = entry(sales_judge(manifest_changes={"as_of_local": as_of}), "ac2_sales_export")
+            self.assertEqual((e["verdict"], e["reasons"], e["age_min"]), (verdict, reasons, age), as_of)
+
+    def test_a_missed_night_raises_exactly_one_problem(self):
+        # The VM was off at 02:40 (or the task disabled): both files still say the night before.
+        old = {"started_at": "2026-11-18T02:40:01+08:00", "finished_at": "2026-11-18T02:40:11+08:00",
+               "as_of_local": "2026-11-18T02:40:02"}
+        event = sales_judge(status_changes=old, manifest_changes=old)
+        self.assertEqual(problems(event), [("ac2_sales_export", "WARN", ["data_old"])])
+        self.assertEqual(entry(event, "ac2_sales_export")["since"], "2026-11-19")
+        self.assertEqual(health.worst(event), "WARN")
+        # A second missed night is a FAIL, still one line.
+        older = {k: v.replace("2026-11-18", "2026-11-17") for k, v in old.items()}
+        event = sales_judge(status_changes=older, manifest_changes=older)
+        self.assertEqual(problems(event), [("ac2_sales_export", "FAIL", ["data_too_old"])])
+
+    def test_a_failed_night_names_why(self):
+        # A failed run rewrites the status file but not the manifest (nothing is published).
+        failed = {"status": "failed", "failure_class": "build_failed", "build_failure_class": "unknown_fee_item",
+                  "delivery_status": "skipped_failed_run"}
+        event = sales_judge(status_changes=failed, manifest_changes={"as_of_local": "2026-11-18T02:40:02"})
+        self.assertEqual(problems(event), [("ac2_sales_export", "WARN", ["data_old", "run_failed"])])
+
+    def test_delivery_failures_including_a_missing_folder(self):
+        for value in ("folder_missing", "verify_failed", "copy_failed"):
+            e = entry(sales_judge(status_changes={"delivery_status": value}), "ac2_sales_export")
+            self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["delivery_failed"]), value)
+        for value in ("handed_to_drive_sync_folder", "not_configured", "skipped_failed_run", None):
+            e = entry(sales_judge(status_changes={"delivery_status": value}), "ac2_sales_export")
+            self.assertEqual(e["verdict"], "OK", value)
+
+    def test_missing_or_unreadable_files_fail_once(self):
+        # No status file (never delivered, or unreadable): one FAIL; the manifest is not judged as well.
+        self.assertEqual(problems(sales_judge(status=None)), [("ac2_sales_export", "FAIL", ["status_missing"])])
+        # A status file but no manifest, or a manifest without a usable data time.
+        for manifest in (None, {}, {"as_of_local": None}, {"as_of_local": "not a time"}, {"as_of_local": 20261119},
+                         {"as_of_local": "1999-01-01T00:00:00"}):
+            event = sales_judge(manifest=manifest)
+            self.assertEqual(problems(event), [("ac2_sales_export", "FAIL", ["data_missing"])], manifest)
+            self.assertIsNone(entry(event, "ac2_sales_export")["age_min"])
+
+    def test_the_sales_alert_route(self):
+        on = dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], sales_alert_route="on")
+        for status, reason in (("send_failed", "alert_send_failed"), ("secret_unavailable", "alert_secret_unavailable"),
+                               ("error", "alert_error")):
+            event = sales_judge(expected=on, status_changes={"alert_status": status})
+            self.assertEqual(problems(event), [("sales_alert_route", "WARN", [reason])], status)
+            # Before its live step (the example's not_installed) it is not judged at all.
+            e = entry(sales_judge(status_changes={"alert_status": status}), "sales_alert_route")
+            self.assertEqual((e["state"], e["verdict"], e["reasons"]), ("not_installed", "NA", []))
+        for status in ("no_alert", "sent", "suppressed", "disabled", "skipped_config_invalid", None):
+            event = sales_judge(expected=on, status_changes={"alert_status": status})
+            self.assertEqual(entry(event, "sales_alert_route")["verdict"], "OK", status)
+        # A missing status file is the export's FAIL only; the other routes never read the sales file.
+        self.assertEqual(problems(sales_judge(expected=on, status=None)),
+                         [("ac2_sales_export", "FAIL", ["status_missing"])])
+        obs = healthy_obs()
+        obs["stock_status"]["alert_status"] = "error"
+        self.assertEqual(entry(health.judge(settings(expected=on), obs, {}, NOW), "sales_alert_route")["verdict"], "OK")
+        self.assertEqual(health.REASONS["sales_alert_route"], health.REASONS["stock_alert_route"])
+
+    def test_settings_need_the_sales_folder_and_both_jobs(self):
+        def refused(mutate):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            return caught.exception.code
+
+        # The live settings file before its edit is refused loudly, not half-read (live step HS1 edits it).
+        self.assertEqual(refused(lambda r: r.pop("sales_folder")), "settings_keys")
+        self.assertEqual(refused(lambda r: r["expected"].pop("ac2_sales_export")), "settings_expected_keys")
+        self.assertEqual(refused(lambda r: r["expected"].pop("sales_alert_route")), "settings_expected_keys")
+        self.assertEqual(refused(lambda r: r.update(sales_folder="G:\\My Drive\\REPLACE-WITH-X")),
+                         "settings_sales_folder_invalid")
+        self.assertEqual(refused(lambda r: r.update(sales_folder="sales")), "settings_sales_folder_invalid")
+        self.assertEqual(refused(lambda r: r["thresholds"].update(sales_warn_age=3060, sales_fail_age=1620)),
+                         "settings_threshold_order")
+        self.assertEqual(settings()["thresholds"]["sales_warn_age"], 27 * 60)
+        self.assertEqual(settings()["thresholds"]["sales_fail_age"], 51 * 60)
+        raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        self.assertEqual((raw["expected"]["ac2_sales_export"], raw["expected"]["sales_alert_route"]),
+                         ("on", "not_installed"))
+
+    def test_observe_reads_the_pair_from_the_sales_folder_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = settings(tmp)
+            for name, folder in (("stock", "stock_folder"), ("arap", "arap_folder"), ("sales", "sales_folder")):
+                Path(parsed[folder]).mkdir(parents=True)
+                for file in (health.STATUS_FILE, health.MANIFEST_FILE):
+                    (Path(parsed[folder]) / file).write_text(json.dumps({"from": name, "file": file}), encoding="utf-8")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+        self.assertEqual(obs["sales_status"], {"from": "sales", "file": "last_run_status.json"})
+        self.assertEqual(obs["sales_manifest"], {"from": "sales", "file": "latest_manifest.json"})
+        self.assertEqual(obs["stock_status"]["from"], "stock")
+
+    def test_files_written_by_the_real_sales_extract(self):
+        # The real extract (its tests' fake SQL source, the real builder) writes a finance folder; the checker
+        # reads that folder as it is. Needs tzdata, as the sales extract's own tests do.
+        sys.path.insert(0, str(ROOT / "tests"))
+        import test_autocount_sales_extract as sx  # noqa: E402 - the extract's own fake source and settings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            finance = Path(tmp) / "finance"
+            finance.mkdir()
+            extract = sx.settings_for(tmp, finance_delivery_root=str(finance), sales_delivery_root=None)
+            parsed = settings(tmp, sales_folder=str(finance))
+            limits = parsed["thresholds"]
+            night = datetime(2026, 12, 1, 2, 40, tzinfo=SGT)
+            self.assertEqual(sx.run(extract, sx.FakeSource(now=night))["status"], "success")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+            e = health.judge_sales_export(obs["sales_status"], obs["sales_manifest"], night + timedelta(hours=5), limits)
+            self.assertEqual((e["verdict"], e["reasons"], e["age_min"]), ("OK", [], 300))
+            # The next night the builder stops (an unlisted fee item alone on its document): nothing is
+            # published, the status file says failed, and the 07:30 check names both.
+            source = sx.FakeSource(now=night + timedelta(days=1))
+            source.rows.append(dict(source.rows[0], DocNo="IV-2610-0999", DocKey=999999, OrderId="5999",
+                                    MpOrderId="261001ZZTEST99", ItemCode="ZF999", ItemDescription="New Fee",
+                                    ItemGroup="FAKE-FEE-GROUP", SubTotal=sx.Decimal("-1.00"), Cost=sx.Decimal(0),
+                                    Qty=sx.Decimal(1)))
+            self.assertEqual(sx.run(extract, source)["status"], "failed")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+            e = health.judge_sales_export(obs["sales_status"], obs["sales_manifest"],
+                                          night + timedelta(days=1, hours=5), limits)
+            self.assertEqual((e["verdict"], e["reasons"], e["age_min"]), ("WARN", ["data_old", "run_failed"], 1740))
 
 
 class PauseTests(unittest.TestCase):

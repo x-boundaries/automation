@@ -2,7 +2,8 @@
   "notes": [
     "Example settings for scripts/sales_margin_build.py. Every code here is fake; the real settings file lives on the AutoCount VM only.",
     "Store views follow the read-only VM proof of 1 Dec 2026: the MG store is till (POS) receipts by till outlet. The JBM store is the receipts of the JBM till, which posts as its own till outlet and sells from the marketplace stock location (owner, 1 Dec 2026, after checking with the store). See docs/autocount2-automation/sales_margin_runbook.md.",
-    "The Unicart+ order status is not stored per order, so the job passes no --pending-orders and Lazada months turn final by the re-save window. pending_orders stays as an option."
+    "The Unicart+ order status is not stored per order, so the job passes no --pending-orders and Lazada months turn final by the re-save window. pending_orders stays as an option.",
+    "customer_groups splits the rest channel (other) by customer. The real customer list is private and lives only in the VM settings; a customer not listed takes default_group and is counted on Data checks (owner, 8 Dec 2026). placeholder_item_codes: the order sync's item for a line it could not match to a SKU."
   ],
   "platforms": {
     "FAKE-DEBTOR-SHOPEE": "Shopee",
@@ -81,5 +82,20 @@
   },
   "weekly_report_views": ["mg_pos", "jbm_pos", "shopify", "marketplace"],
   "sales_feed": {"priority_locations": ["FAKE-LOC-MKT"]},
-  "top_n": 10
+  "top_n": 10,
+  "customer_groups": {
+    "channels": ["other"],
+    "groups": [
+      {"name": "wholesale", "label": "Wholesale"},
+      {"name": "key_account", "label": "Key account"},
+      {"name": "other", "label": "Other customers"}
+    ],
+    "default_group": "wholesale",
+    "debtor_codes": {
+      "FAKE-DEBTOR-WHOLESALE": "wholesale",
+      "FAKE-DEBTOR-KEY": "key_account",
+      "FAKE-DEBTOR-WALKIN": "other"
+    }
+  },
+  "placeholder_item_codes": ["FAKE-DEFAULT-ITEM"]
 }

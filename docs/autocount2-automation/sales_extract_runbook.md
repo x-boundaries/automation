@@ -1,6 +1,6 @@
 # AC2 sales extract runbook (nightly, read-only)
 
-**Status:** live since 2 Dec 2026 on the AutoCount VM: task `\XB\AC2 Sales Extract`, nightly at 02:40 SGT, from the pinned clone `automation-sales-9552d2f`. The first run by hand passed on 2 Dec 2026; the first nightly run is 3 Dec. [Error alerts](#error-alerts) are still off: their live steps E1-E4 each need their own owner OK. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
+**Status:** live since 2 Dec 2026 on the AutoCount VM: task `\XB\AC2 Sales Extract`, nightly at 02:40 SGT, from the pinned clone `automation-sales-9f894a9`. The first run by hand passed on 2 Dec 2026; the first nightly run is 3 Dec. [Error alerts](#error-alerts) are still off: the shared sender already accepts `AC2-SALES` (7 Dec 2026), and the remaining live steps E2-E6 each need their own owner OK. The daily health check's sales entry (`ac2_sales_export`, 27-hour rule) is built and goes live at its step HS1 ([daily health check](../daily_health_check.md#ac2-nightly-sales-extract)). Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
 
 Every example value in this file is fake. This repository is public: never add real figures, customer codes, document numbers, folder paths or IDs to it.
 
@@ -31,7 +31,23 @@ A failed step before 4 publishes nothing: the archive and both Drive folders kee
 | A month the last feed shows **Final** for every platform | No: its archived file is used as it is |
 | An archived month with no marketplace document (no Final rule) older than the previous month | No |
 
-Each file holds a **whole month**: the builder takes each month whole from the newest file that holds it, so a document cancelled since the last read drops out. Final follows the builder's rules ([Final or Provisional](sales_margin_runbook.md#final-or-provisional)): Lazada about the 5th of the month after next, with no missing fee lines and 3 days without changes; Shopee the 10th of the next month. **A change to a month after it turned Final is not read** (its file is kept); re-reading it needs its archived file removed by hand (owner OK), which makes the next night read it again.
+Each file holds a **whole month**: the builder takes each month whole from the newest file that holds it, so a document cancelled since the last read drops out. Final follows the builder's rules ([Final or Provisional](sales_margin_runbook.md#final-or-provisional)): Lazada about the 5th of the month after next, with no missing fee lines and 3 days without changes; Shopee the 10th of the next month. **A change to a month after it turned Final is not read** (its file is kept); re-reading it needs its archived file removed by hand (owner OK), which makes the next night read it again. Each night counts those changes so they are seen: [Changed since Final](#changed-since-final).
+
+### Changed since Final
+
+Every night, for each kept month, the job counts the invoices and credit notes dated in that month whose `LastModified` is **after the month was last read** (query `changed_since_read`). A cancelled document counts too (cancelling a document saves it). The count only marks the month: the job **never re-reads a kept month by itself** and no figure changes. The marked month shows on the dashboard's Data checks (the feed's `months[].changed_since_final`), as a run warning (counts only) and in `last_run_status.json` and the manifest.
+
+The "last read" time, per kept month (`basis`):
+
+| `basis` | When | Time used |
+| --- | --- | --- |
+| `recorded` | The month's manifest entry has `read_at_local` (written by every run that reads the month, and carried forward while the month is kept) or the previous manifest read it (`source: "read"`, its `as_of_local`) | That time |
+| `latest_change_in_file` | Older archives with no recorded time | The newest invoice or credit-note `last_modified` in the month's archived file, rounded up to the next whole second (the file keeps whole seconds, AutoCount keeps milliseconds, so without it the newest document would count as changed every night). A document saved later than that is a change. Missed: a change saved in the same second as the newest saved document, and a change that happened before the read but after the newest saved document |
+| `unknown` | Neither | Not checked (`checked: false`) |
+
+Not seen by this check: till receipts (the check reads invoices and credit notes only) and deleted documents (a deleted document leaves no row to count). Both stay in the month as last read.
+
+**To take a change in (owner OK):** set the month's archived line file `lines\ac2_sales_lines_<YYYY-MM>.csv.gz` aside (move it to a dated folder outside `lines\`; never delete it). The next night reads that month again as a month with no archived file, and the builder marks any change to a Final month under `restated` (the month stays Final).
 
 ## What it reads
 
@@ -42,6 +58,8 @@ Fixed `SELECT` texts with `?` parameter markers for the month window only. Their
 | `invoice_lines` | Invoices (`IV`/`IVDTL`) and credit notes (`CN`/`CNDTL`) of **every customer**, `Cancelled = 'F'`, `DocDate` in the month. One row per document, item code and stock location: SubTotal = `LocalSubTotalExTax` (ex-GST), cost = `IVDTL.LocalTotalCost` or `CNDTL.Qty * UnitCost`, credit notes x -1, description from the item master, Order ID and marketplace order number from the header UDFs, the header's `LastModified`, the item's group, category and brand | Read-only VM check of 1 Dec 2026: reproduces the finance team's October AMD export document for document (every difference was a document re-saved after the export) |
 | `pos_lines` | Till receipts (`Pos`/`PosDtl`), `Cancelled = 'F'`, one row per receipt and item code; outlet and stock location from the till terminal (`PosTerminal`); cost from the till's stock-ledger rows (`StockDTL` DocType `OS`, same DocKey) as `-SUM(Qty * Cost)`. Read when `extract.include_pos` is `true` (the setting for install) | Outlet and `OS` link: read-only VM check of 1 Dec 2026. Line amount: the S2 dry run matched every receipt's ex-GST total to the cent, August to November 2026, on both tills |
 | `other_documents` | Counts of cash sales (`CS`) and debit notes (`DN`) in the month. None exist today; one appearing stops the run (`unsupported_documents`) rather than leaving sales out | Read-only VM check of 1 Dec 2026 |
+| `changed_since_read` (check) | Per kept month: the count and newest `LastModified` of invoices and credit notes (cancelled ones included) dated in the month and saved after the month was last read. See [Changed since Final](#changed-since-final). Read once, after the month reads are stable | Read-only VM check of 8 Dec 2026: invoices of a Final month re-saved weeks after the read |
+| `delivered_not_invoiced` (check) | Delivery orders (`DO`/`DODTL`, not cancelled) with units not yet carried to an invoice (`Qty - TransferedQty`), counted per DO month and stock location: documents, lines, units. A customer that trades on delivery orders only is not in sales until invoiced; this shows how much is waiting | Read-only VM check of 8 Dec 2026 |
 
 Lines with no item code keep their amounts as item `NO-ITEM-CODE` ("Line without an item code"); the manifest counts them per month (`no_item_code_rows`).
 
@@ -78,9 +96,9 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 - `0`: success, and each configured Drive folder got its files.
 - `1`: anything else (failed run, or a Drive copy failed). Task Scheduler shows the code; `last_run_status.json` says why.
 
-`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
+`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `changed_since_final` (kept month -> documents changed since its last read; months with none are left out), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
 
-`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256 (or `"source": "kept"`); the query and settings hashes; every output file's SHA-256.
+`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256, with `read_at_local` (or `"source": "kept"` with the carried `read_at_local` and `changed_since_read`: `checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`); `changed_since_final`; `data_checks` (`delivered_not_invoiced` rows, `customer_group_unmatched`, `placeholder_item_lines`: counts only); the query and settings hashes; every output file's SHA-256.
 
 ### Failure classes
 
@@ -109,12 +127,30 @@ Built offline, **off by default** (`alert.webhook_enabled: false`); the n8n work
 - n8n workflow `AC2 Sales Extract - Error Alert` ([`n8n-workflows/ac2_sales_alert.workflow.json`](../../n8n-workflows/ac2_sales_alert.workflow.json)) checks it and calls `XB Ops Alert Email` with system **`AC2-SALES`** (added to that sub-workflow's closed list). Email subject example: `[XB alert] AC2-SALES ERROR run_failed:build_failed:unknown_fee_item`.
 - An alert, sent or lost, never changes the run's status, exit code or files.
 
-Live steps (each its own owner OK, n8n via the local API only):
+### Live steps (E1-E6)
 
-1. E1: re-import `XB Ops Alert Email` with `AC2-SALES` and publish it (read it back first; back it up).
-2. E2: import `AC2 Sales Extract - Error Alert` inactive; set a new private webhook path and the sub-workflow ID; bind its own Header Auth credential; publish.
-3. E3: set the shared secret as a machine variable on the VM for the task account, and `alert.webhook_enabled: true`, `alert.webhook_url`, `alert.secret_env_var` in the VM settings; `--dry-run-config`.
-4. E4: one test event from the VM (a fake failed run with a temporary settings copy), check the email and `alert_status: sent`.
+Each step needs its own owner OK, given with its OK words (the Controller may put several in one prompt; each still has its own pass check and stop). n8n steps run on the server PC through the local API `http://127.0.0.1:5678/api/v1` only; VM steps run as the task's Windows account. Results go to the private mailbox only: never the secret, the webhook path or the operations inbox address. A copy of the AR/AP alert's proven steps ([AR/AP runbook, A3](arap_aging_runbook.md#a3-error-alerts), E1-E6, live since Nov 2026); the alert workflow is the same graph and settings as `AC2 ARAP Export - Error Alert` (pinned by its tests).
+
+Why it is safe to switch on: errors only (at most one ERROR email a night, only for a failed run or a failed Drive delivery); the email goes through `XB Ops Alert Email` (system `AC2-SALES`), never Telegram; the alert code already ships in the extract's pinned clone (it came with S2), so the VM change is settings only; an alert, sent or lost, never changes the run's status, exit code or files.
+
+| # | Step | OK words | Rollback |
+| --- | --- | --- | --- |
+| E1 | **Sender check (read only).** Done on 7 Dec 2026: the email-format update of `XB Ops Alert Email` brought `AC2-SALES` into its system list. Read the live workflow through the local API: `'AC2-SALES'` is in `Validate Alert Request`'s `SYSTEMS`, and the workflow is published (`activeVersionId` equals `versionId`). If it is missing, stop: re-importing the sender is its own step (back up, diff node by node, re-import, read back). | none (read only) | None. |
+| E2 | **Secret and credential.** The owner generates a new random secret and keeps it (never in chat, the repo or a mailbox file; a different secret from the stock and AR/AP alerts). On the server PC: create a new Header Auth credential, header name `X-XB-Alert-Token` (the extract's default `alert.auth_header_name`), value = that secret. On the VM, signed in as the task's account, store it without echoing it (paste with a **right-click**; Ctrl+V at `Read-Host` stores a control character): `$s = Read-Host -AsSecureString "Alert secret"` then `[Environment]::SetEnvironmentVariable("XB_AC2_SALES_ALERT_SECRET", [System.Net.NetworkCredential]::new("", $s).Password, "User")`. | "SALES ALERT SECRET" | Delete the new Header Auth credential; `[Environment]::SetEnvironmentVariable("XB_AC2_SALES_ALERT_SECRET", $null, "User")` on the VM. |
+| E3 | **Import inactive** [`ac2_sales_alert.workflow.json`](../../n8n-workflows/ac2_sales_alert.workflow.json) from the merged `main` as a new workflow. In a git-ignored local import copy only: replace `REPLACE_WITH_SALES_ALERT_WEBHOOK_PATH` with a new private, unguessable path (not another alert's) and `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID` with the sender's ID; bind the E2 Header Auth credential on the webhook. Read back: inactive, MCP off, no saved executions (`saveDataErrorExecution` and `saveDataSuccessExecution` `none`), the path and the sender ID set, the credential bound, `Send Alert Email` still pins system `AC2-SALES`. | "SALES N8N IMPORT" | Archive or delete the inactive `AC2 Sales Extract - Error Alert` (never active; nothing calls it). |
+| E4 | **Test event** (sends one email). In the editor, listen for a test event; from the server PC POST the fake event below to `http://127.0.0.1:5678/webhook-test/<private path>` with the secret header. Pass: one email `[XB alert] AC2-SALES ERROR run_failed:internal_error` reading "AC2 sales extract: ERROR ... Run: 00000000", one `sent` row with system `AC2-SALES` in `xb_alert_email_log`; the same event with an extra key answers 400 and sends nothing; without the header 403. | "SALES TEST EMAIL" | None needed (nothing is active). The one test email cannot be recalled. |
+| E5 | **Activate** `AC2 Sales Extract - Error Alert`; read back `active: true` (and `activeVersionId` equals `versionId`) through the local API. | "SALES ALERT ACTIVATE" | Deactivate it. The VM then gets 404 and records `send_failed` for a failed night; runs and exit codes are unchanged. |
+| E6 | **VM: switch alerts on** (settings only). Back up the extract's settings file next to it (`<settings>.bak-<date>`). Set `"alert": {"webhook_enabled": true, "webhook_url": "https://<n8n host>/webhook/<private path>", "secret_env_var": "XB_AC2_SALES_ALERT_SECRET"}` (other keys default), open a **new** PowerShell window and run `--dry-run-config` with the task's `python.exe` from the task's pinned clone (pass: the settings are valid). Then wait for the next 02:40 run. Pass: `last_run_status.json` shows `status: success` and `alert_status: no_alert` with `alert_http_status: null`. Because the secret is checked on every run, `no_alert` proves the S4U task sees the variable; `secret_unavailable` means it does not. | "SALES ALERTS ON" | Restore the settings backup (or set `alert.webhook_enabled` back to `false`; the next run shows `disabled`); optionally delete `alert_state.json` in the archive root. |
+
+After E6 (never before E5: a bound but inactive alert gives a false FAIL in the morning email): the daily health check's step HS2 binds the alert workflow's ID in its `WATCH` list and sets `sales_alert_route` to `on`, so a lost alert (`send_failed`, `secret_unavailable`, `error`) shows in the next morning's health email. Then update the README's "AC2 sales and margin" errors line and the AC2 data guide's rule 3 sales note (and its Drive copy) to say the alert is live.
+
+Fake test event for E4:
+
+```json
+{"schema": "xb.ac2.sales_alert.v1", "event": "ac2_sales_alert", "run_id": "00000000000000000000000000000000", "run_day_local": "2026-11-19", "alert_kind": "new", "status": "failed", "failure_class": "internal_error", "build_failure_class": null, "conditions": ["run_failed"], "delivery_status": "skipped_failed_run"}
+```
+
+**What the daily health check adds** (independent of E1-E6): the alert cannot report a night that never started (VM off, task disabled) or invalid settings. The health check's `ac2_sales_export` job covers those: it reads the finance folder's `latest_manifest.json` at 07:30 and WARNs when the sales figures are more than 27 hours old (FAIL after 51 hours, or when the manifest or status file is missing) ([rules](../daily_health_check.md#rules)).
 
 ## Install (VM)
 
@@ -138,5 +174,5 @@ Only after the PR is merged, the read-only dry run has passed and the owner has 
 
 ## Tests
 
-- [`tests/test_autocount_sales_extract.py`](../../tests/test_autocount_sales_extract.py): the read-only query contract, settings, the month windows and the open-month matrix, the line rows, end to end with a fake SQL source and the real builder (first run, unchanged second run, Final month kept, every fail-closed path publishing nothing, Drive folder missing, till receipts, privacy canaries), alerts, the CLI and the installer (static, parse, Windows PowerShell 5.1 `-DryRun`).
+- [`tests/test_autocount_sales_extract.py`](../../tests/test_autocount_sales_extract.py): the read-only query contract, settings, the month windows and the open-month matrix, the line rows, end to end with a fake SQL source and the real builder (first run, unchanged second run, Final month kept, changes after Final counted but never re-read, every fail-closed path publishing nothing, Drive folder missing, till receipts, privacy canaries), alerts, the CLI and the installer (static, parse, Windows PowerShell 5.1 `-DryRun`).
 - [`tests/test_ac2_sales_alert_workflow.py`](../../tests/test_ac2_sales_alert_workflow.py): the n8n alert export, run with Node against real events and the shared sender's own check.
