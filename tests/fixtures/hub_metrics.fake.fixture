@@ -1,0 +1,250 @@
+{
+  "_comment": [
+    "Fake inputs for tests/test_hub_metrics.py (#246 H1). JSON content; every code, brand, name and figure is invented.",
+    "main: an Oct-Nov 2026 item days file and margin feed that tie to the cent. Oct is laid out like the monthly Esales email: Shopee 1,000.00 and Lazada 500.00 sales.",
+    "pace: a Jan-15 Mar 2027 item days file and feed for budget and target pace maths.",
+    "supplied_2027: a fake budget, target and marketing figure supplied on request (source manual / ai_analysis).",
+    "index: a fake stock item index for the top-seller stock alert."
+  ],
+  "main": {
+    "item_days": {
+      "schema": "xb.ac2.sales_item_days",
+      "version": 1,
+      "as_of_local": "2026-11-10T19:00:00",
+      "data_from": "2026-10-01",
+      "data_to": "2026-11-10",
+      "channels": [
+        {"name": "marketplace", "label": "Marketplace"},
+        {"name": "shopify", "label": "Shopify"},
+        {"name": "mg_pos", "label": "MG store"},
+        {"name": "jbm_pos", "label": "JBM store"},
+        {"name": "other", "label": "Other"}
+      ],
+      "customer_groups": [
+        {"name": "wholesale", "label": "Wholesale"},
+        {"name": "key_account", "label": "Key account"},
+        {"name": "other", "label": "Other customers"}
+      ],
+      "customer_group_channels": ["other"],
+      "item_fields": ["code", "description", "category", "brand", "group"],
+      "items": [
+        ["ZZA001", "ZZ Alpha Test Jacket", "JACKETS", "ZZ Alpha", "FAKE-STOCK"],
+        ["ZZB001", "ZZ Beta Test Tee", "TEES", "ZZ Beta", "FAKE-STOCK"],
+        ["ZZG001", "ZZ Gamma Test Socks", "SOCKS", "ZZ Gamma", "FAKE-STOCK"],
+        ["ZZD001", "ZZ Delta Test Pack", "PACKS", "ZZ Delta", "FAKE-STOCK"],
+        ["ZZE001", "ZZ Echo Test Cap", "CAPS", "ZZ Echo", "FAKE-STOCK"],
+        ["ZZF001", "ZZ Foxtrot Test Bottle", "BOTTLES", "ZZ Foxtrot", "FAKE-STOCK"]
+      ],
+      "row_fields": ["day", "channel", "item", "units", "gross", "discount", "net_sale", "cost", "fees", "giveaway_units", "returned_units", "returned_sales", "customer_group"],
+      "rows": [
+        [0, 0, 0, 5, 62000, -2000, 60000, 36000, -9000, 0, 0, 0, null],
+        [2, 1, 3, 1, 20000, 0, 20000, 12000, 0, 0, 0, 0, null],
+        [4, 0, 1, 3, 51000, -1000, 50000, 30000, -8000, 0, 0, 0, null],
+        [6, 4, 5, 10, 50000, 0, 50000, 40000, 0, 0, 0, 0, 0],
+        [9, 2, 4, 2, 10000, 0, 10000, 5000, 0, 0, 0, 0, null],
+        [14, 0, 2, 4, 44000, -3000, 41000, 26000, -6000, 0, 0, 0, null],
+        [20, 3, 0, 1, 12000, 0, 12000, 7200, 0, 0, 0, 0, null],
+        [25, 4, 5, 5, 25000, 0, 25000, 20000, 0, 0, 0, 0, 1],
+        [31, 0, 0, 2, 26000, -1000, 25000, 15000, -4000, 0, 0, 0, null],
+        [32, 1, 3, 1, 20000, 0, 20000, 12000, 0, 0, 0, 0, null],
+        [33, 2, 4, 1, 5000, 0, 5000, 2500, 0, 0, 0, 0, null],
+        [34, 4, 5, 4, 20000, 0, 20000, 16000, 0, 0, 0, 0, 0],
+        [35, 0, 1, 2, 35000, 0, 35000, 22000, -5000, 0, 0, 0, null]
+      ],
+      "unallocated_fields": ["month", "channel", "discounts", "fees", "customer_group"],
+      "unallocated": [
+        ["2026-10", 0, -1000, -1000, null],
+        ["2026-10", 4, -500, 0, 0]
+      ]
+    },
+    "feed": {
+      "schema": "xb.ac2.sales_margin_feed",
+      "version": 1,
+      "as_of_local": "2026-11-10T19:00:00",
+      "data_from": "2026-10-01",
+      "platforms": ["Shopee", "Lazada"],
+      "months": [
+        {
+          "month": "2026-10",
+          "label": "Oct 2026",
+          "status": {
+            "Shopee": {"state": "final", "reason": "Final", "reasons": [], "final_since": "2026-11-10", "restated": []},
+            "Lazada": {"state": "provisional", "reason": "Final from 5 Dec 2026 (re-save window)", "reasons": ["Final from 5 Dec 2026 (re-save window)"], "final_since": null, "restated": []}
+          },
+          "platforms": {
+            "Shopee": {"orders": 10, "documents": 10, "sales": 1000.0, "discounts": -50.0, "cost": 600.0, "profit_before_fees": 400.0, "margin_before_fees": 0.4, "fees": -150.0, "fees_pct_of_sales": 0.15, "profit_after_fees": 250.0, "margin_after_fees": 0.25},
+            "Lazada": {"orders": 4, "documents": 4, "sales": 500.0, "discounts": -20.0, "cost": 320.0, "profit_before_fees": 180.0, "margin_before_fees": 0.36, "fees": -90.0, "fees_pct_of_sales": 0.18, "profit_after_fees": 90.0, "margin_after_fees": 0.18}
+          },
+          "whole": {"orders": 14, "sales": 1500.0, "discounts": -70.0, "cost": 920.0, "profit_before_fees": 580.0, "fees": -240.0, "profit_after_fees": 340.0, "margin_before_fees": 0.386667, "fees_pct_of_sales": 0.16, "margin_after_fees": 0.226667},
+          "fee_items": [
+            {"name": "Commission fee", "by_platform": {"Shopee": -80.0, "Lazada": -50.0}, "total": -130.0},
+            {"name": "Transaction fee", "by_platform": {"Shopee": -40.0, "Lazada": -25.0}, "total": -65.0},
+            {"name": "Shipping fee", "by_platform": {"Shopee": -35.0, "Lazada": -20.0}, "total": -55.0},
+            {"name": "Shipping rebate", "by_platform": {"Shopee": 5.0, "Lazada": 5.0}, "total": 10.0}
+          ],
+          "discount_items": [
+            {"name": "Seller voucher", "by_platform": {"Shopee": -50.0, "Lazada": -20.0}, "total": -70.0}
+          ],
+          "held_orders": {},
+          "unallocated": {"Lazada": {"discounts": -10.0, "fees": -10.0, "documents": 1}},
+          "brands": [
+            {"channel": "marketplace", "platform": "Shopee", "brand": "ZZ Alpha", "units": 5.0, "orders": 5, "net_sale": 600.0, "cost": 360.0, "fees": -90.0, "profit_after_fees": 150.0, "margin_after_fees": 0.25},
+            {"channel": "marketplace", "platform": "Shopee", "brand": "ZZ Beta", "units": 3.0, "orders": 3, "net_sale": 400.0, "cost": 240.0, "fees": -60.0, "profit_after_fees": 100.0, "margin_after_fees": 0.25},
+            {"channel": "marketplace", "platform": "Lazada", "brand": "ZZ Alpha", "units": 3.0, "orders": 2, "net_sale": 410.0, "cost": 260.0, "fees": -90.0, "profit_after_fees": 60.0, "margin_after_fees": 0.146341},
+            {"channel": "marketplace", "platform": "Lazada", "brand": "ZZ Gamma", "units": 1.0, "orders": 1, "net_sale": 100.0, "cost": 60.0, "fees": 0.0, "profit_after_fees": 40.0, "margin_after_fees": 0.4}
+          ],
+          "items": [
+            {"channel": "marketplace", "platform": "Shopee", "item_code": "ZZA001", "description": "ZZ Alpha Test Jacket", "brand": "ZZ Alpha", "units": 5.0, "net_sale": 600.0, "profit_after_fees": 150.0},
+            {"channel": "marketplace", "platform": "Shopee", "item_code": "ZZB001", "description": "ZZ Beta Test Tee", "brand": "ZZ Beta", "units": 3.0, "net_sale": 400.0, "profit_after_fees": 100.0},
+            {"channel": "marketplace", "platform": "Lazada", "item_code": "ZZA001", "description": "ZZ Alpha Test Jacket", "brand": "ZZ Alpha", "units": 3.0, "net_sale": 410.0, "profit_after_fees": 60.0},
+            {"channel": "marketplace", "platform": "Lazada", "item_code": "ZZG001", "description": "ZZ Gamma Test Socks", "brand": "ZZ Gamma", "units": 1.0, "net_sale": 100.0, "profit_after_fees": 40.0}
+          ],
+          "orders": [],
+          "issues": {"no_fee_orders": [], "unallocated": [{"platform": "Lazada", "doc_no": "FAKE-CN-0001", "discounts": -10.0, "fees": -10.0}], "giveaways": [], "mixed_sign": [], "late_deductions": []}
+        },
+        {
+          "month": "2026-11",
+          "label": "Nov 2026",
+          "status": {
+            "Shopee": {"state": "provisional", "reason": "Final from 10 Dec 2026", "reasons": ["Final from 10 Dec 2026"], "final_since": null, "restated": []},
+            "Lazada": {"state": "provisional", "reason": "Final from 5 Jan 2027 (re-save window)", "reasons": ["Final from 5 Jan 2027 (re-save window)"], "final_since": null, "restated": []}
+          },
+          "platforms": {
+            "Shopee": {"orders": 5, "documents": 5, "sales": 400.0, "discounts": -10.0, "cost": 240.0, "profit_before_fees": 160.0, "margin_before_fees": 0.4, "fees": -60.0, "fees_pct_of_sales": 0.15, "profit_after_fees": 100.0, "margin_after_fees": 0.25},
+            "Lazada": {"orders": 2, "documents": 2, "sales": 200.0, "discounts": 0.0, "cost": 130.0, "profit_before_fees": 70.0, "margin_before_fees": 0.35, "fees": -30.0, "fees_pct_of_sales": 0.15, "profit_after_fees": 40.0, "margin_after_fees": 0.2}
+          },
+          "whole": {"orders": 7, "sales": 600.0, "discounts": -10.0, "cost": 370.0, "profit_before_fees": 230.0, "fees": -90.0, "profit_after_fees": 140.0, "margin_before_fees": 0.383333, "fees_pct_of_sales": 0.15, "margin_after_fees": 0.233333},
+          "fee_items": [
+            {"name": "Commission fee", "by_platform": {"Shopee": -40.0, "Lazada": -20.0}, "total": -60.0},
+            {"name": "Transaction fee", "by_platform": {"Shopee": -20.0, "Lazada": -10.0}, "total": -30.0}
+          ],
+          "discount_items": [
+            {"name": "Seller voucher", "by_platform": {"Shopee": -10.0}, "total": -10.0}
+          ],
+          "held_orders": {"Lazada": {"text": "1 order waiting for payment reconciliation", "value": 20.0, "orders": [{"mp_order_id": "FAKE-ORDER-0001", "amount": 20.0}]}},
+          "unallocated": {},
+          "brands": [
+            {"channel": "marketplace", "platform": "Shopee", "brand": "ZZ Alpha", "units": 2.0, "orders": 2, "net_sale": 250.0, "profit_after_fees": 60.0},
+            {"channel": "marketplace", "platform": "Shopee", "brand": "ZZ Beta", "units": 1.0, "orders": 1, "net_sale": 150.0, "profit_after_fees": 40.0},
+            {"channel": "marketplace", "platform": "Lazada", "brand": "ZZ Beta", "units": 1.0, "orders": 1, "net_sale": 200.0, "profit_after_fees": 40.0}
+          ],
+          "items": [
+            {"channel": "marketplace", "platform": "Shopee", "item_code": "ZZA001", "description": "ZZ Alpha Test Jacket", "brand": "ZZ Alpha", "units": 2.0, "net_sale": 250.0, "profit_after_fees": 60.0},
+            {"channel": "marketplace", "platform": "Shopee", "item_code": "ZZB001", "description": "ZZ Beta Test Tee", "brand": "ZZ Beta", "units": 1.0, "net_sale": 150.0, "profit_after_fees": 40.0},
+            {"channel": "marketplace", "platform": "Lazada", "item_code": "ZZB001", "description": "ZZ Beta Test Tee", "brand": "ZZ Beta", "units": 1.0, "net_sale": 200.0, "profit_after_fees": 40.0}
+          ],
+          "orders": [],
+          "issues": {"no_fee_orders": [{"platform": "Shopee", "doc_no": "FAKE-IV-0001", "value": 12.0}], "unallocated": [], "giveaways": [], "mixed_sign": [], "late_deductions": []}
+        }
+      ]
+    }
+  },
+  "pace": {
+    "item_days": {
+      "schema": "xb.ac2.sales_item_days",
+      "version": 1,
+      "as_of_local": "2027-03-15T19:00:00",
+      "data_from": "2027-01-01",
+      "data_to": "2027-03-15",
+      "channels": [
+        {"name": "marketplace", "label": "Marketplace"},
+        {"name": "shopify", "label": "Shopify"},
+        {"name": "mg_pos", "label": "MG store"},
+        {"name": "jbm_pos", "label": "JBM store"},
+        {"name": "other", "label": "Other"}
+      ],
+      "customer_groups": [],
+      "customer_group_channels": [],
+      "item_fields": ["code", "description", "category", "brand", "group"],
+      "items": [["ZZA001", "ZZ Alpha Test Jacket", "JACKETS", "ZZ Alpha", "FAKE-STOCK"]],
+      "row_fields": ["day", "channel", "item", "units", "gross", "discount", "net_sale", "cost", "fees", "giveaway_units", "returned_units", "returned_sales", "customer_group"],
+      "rows": [
+        [9, 0, 0, 10, 100000, 0, 100000, 60000, 0, 0, 0, 0, null],
+        [14, 1, 0, 3, 30000, 0, 30000, 18000, 0, 0, 0, 0, null],
+        [40, 0, 0, 12, 120000, 0, 120000, 70000, 0, 0, 0, 0, null],
+        [45, 1, 0, 3, 30000, 0, 30000, 18000, 0, 0, 0, 0, null],
+        [63, 0, 0, 5, 50000, 0, 50000, 30000, 0, 0, 0, 0, null],
+        [68, 1, 0, 1, 10000, 0, 10000, 6000, 0, 0, 0, 0, null],
+        [70, 4, 0, 2, 8000, 0, 8000, 6000, 0, 0, 0, 0, null]
+      ],
+      "unallocated_fields": ["month", "channel", "discounts", "fees", "customer_group"],
+      "unallocated": []
+    },
+    "feed": {
+      "schema": "xb.ac2.sales_margin_feed",
+      "version": 1,
+      "as_of_local": "2027-03-15T19:00:00",
+      "data_from": "2027-01-01",
+      "platforms": ["Shopee", "Lazada"],
+      "months": [
+        {
+          "month": "2027-01", "label": "Jan 2027",
+          "status": {"Shopee": {"state": "final", "final_since": "2027-02-10"}, "Lazada": {"state": "final", "final_since": "2027-03-05"}},
+          "platforms": {
+            "Shopee": {"orders": 7, "sales": 700.0, "discounts": 0.0, "cost": 420.0, "profit_before_fees": 280.0, "fees": 0.0, "profit_after_fees": 280.0},
+            "Lazada": {"orders": 3, "sales": 300.0, "discounts": 0.0, "cost": 180.0, "profit_before_fees": 120.0, "fees": 0.0, "profit_after_fees": 120.0}
+          },
+          "whole": {"orders": 10, "sales": 1000.0, "discounts": 0.0, "cost": 600.0, "profit_before_fees": 400.0, "fees": 0.0, "profit_after_fees": 400.0},
+          "fee_items": [], "discount_items": [], "held_orders": {}, "brands": [], "items": [], "issues": {}
+        },
+        {
+          "month": "2027-02", "label": "Feb 2027",
+          "status": {"Shopee": {"state": "final", "final_since": "2027-03-10"}, "Lazada": {"state": "provisional", "reason": "Final from 5 Apr 2027"}},
+          "platforms": {
+            "Shopee": {"orders": 8, "sales": 800.0, "discounts": 0.0, "cost": 470.0, "profit_before_fees": 330.0, "fees": 0.0, "profit_after_fees": 330.0},
+            "Lazada": {"orders": 4, "sales": 400.0, "discounts": 0.0, "cost": 230.0, "profit_before_fees": 170.0, "fees": 0.0, "profit_after_fees": 170.0}
+          },
+          "whole": {"orders": 12, "sales": 1200.0, "discounts": 0.0, "cost": 700.0, "profit_before_fees": 500.0, "fees": 0.0, "profit_after_fees": 500.0},
+          "fee_items": [], "discount_items": [], "held_orders": {}, "brands": [], "items": [], "issues": {}
+        },
+        {
+          "month": "2027-03", "label": "Mar 2027",
+          "status": {"Shopee": {"state": "provisional", "reason": "Final from 10 Apr 2027"}, "Lazada": {"state": "provisional", "reason": "Final from 5 May 2027"}},
+          "platforms": {
+            "Shopee": {"orders": 3, "sales": 300.0, "discounts": 0.0, "cost": 180.0, "profit_before_fees": 120.0, "fees": 0.0, "profit_after_fees": 120.0},
+            "Lazada": {"orders": 2, "sales": 200.0, "discounts": 0.0, "cost": 120.0, "profit_before_fees": 80.0, "fees": 0.0, "profit_after_fees": 80.0}
+          },
+          "whole": {"orders": 5, "sales": 500.0, "discounts": 0.0, "cost": 300.0, "profit_before_fees": 200.0, "fees": 0.0, "profit_after_fees": 200.0},
+          "fee_items": [], "discount_items": [], "held_orders": {}, "brands": [], "items": [], "issues": {}
+        }
+      ]
+    }
+  },
+  "supplied_2027": {
+    "budget": {
+      "source": "manual",
+      "note": "fake budget typed for the test",
+      "year": 2027,
+      "groups": {
+        "esales": {"months": {"2027-01": 110000, "2027-02": 110000, "2027-03": 124000, "2027-04": 120000, "2027-05": 120000, "2027-06": 120000, "2027-07": 120000, "2027-08": 120000, "2027-09": 120000, "2027-10": 120000, "2027-11": 120000, "2027-12": 120000}},
+        "shopify_mg": {"months": {"2027-01": 30000, "2027-02": 30000, "2027-03": 31000, "2027-04": 30000, "2027-05": 30000, "2027-06": 30000, "2027-07": 30000, "2027-08": 30000, "2027-09": 30000, "2027-10": 30000, "2027-11": 30000, "2027-12": 30000}}
+      }
+    },
+    "targets": {
+      "source": "ai_analysis",
+      "note": "fake target for the test",
+      "year": 2027,
+      "platforms": {"Shopee": {"annual_cents": 1095000}}
+    }
+  },
+  "supplied_2026": {
+    "budget": {"source": "manual", "note": "fake 2026 budget", "year": 2026, "groups": {"esales": {"annual_cents": 2000000}}},
+    "marketing": {"source": "manual", "note": "fake ads spend", "months": {"2026-10": {"Shopee": 9000, "Lazada": 4500}}}
+  },
+  "index": {
+    "schema": "xb.ac2.stock_item_index",
+    "schema_version": 1,
+    "as_of_local": "2026-11-10T19:05:00",
+    "item_fields": ["code", "description", "group", "brand"],
+    "items": [
+      ["ZZA001", "ZZ Alpha Test Jacket", "FAKE-STOCK", "ZZ Alpha"],
+      ["ZZB001", "ZZ Beta Test Tee", "FAKE-STOCK", "ZZ Beta"],
+      ["ZZD001", "ZZ Delta Test Pack", "FAKE-STOCK", "ZZ Delta"],
+      ["ZZE001", "ZZ Echo Test Cap", "FAKE-STOCK", "ZZ Echo"],
+      ["ZZF001", "ZZ Foxtrot Test Bottle", "FAKE-STOCK", "ZZ Foxtrot"]
+    ],
+    "locations": ["FAKE-LOC-MKT", "FAKE-LOC-TRANSIT"],
+    "stock_fields": ["item", "location", "qty"],
+    "stock": [[0, 0, -2], [0, 1, 5], [1, 0, 0], [2, 0, 3], [3, 0, 40], [4, 0, 1]]
+  }
+}
