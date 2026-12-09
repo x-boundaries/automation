@@ -10,7 +10,7 @@ Once a month the Town Council emails a Service and Conservancy Charges (S&CC) ta
 
 - **When it runs:** the Gmail Trigger checks the intake mailbox every minute for the subject `Monthly E Notice from Tanjong Pagar Town Council` with an attached file. It only sees mail that arrives after activation; older notices are not back-filled. Mail in Spam or Trash is not seen.
 - **What it reads:** the whole email (headers to prove the sender, the text only to read the month) and the one attached PDF.
-- **What it changes:** it creates one file per notice in Google Drive. It never changes, labels, moves or deletes email, and never edits or deletes Drive files. It sends no email except an error alert to the operations inbox.
+- **What it changes:** it creates one file per notice in Google Drive. After filing it gives the email Gmail labels and archives it only when the PDF itself was filed (see "After filing"). It never marks email read, deletes or trashes it, or removes another label, and never edits or deletes Drive files. It sends no email except the owner's trial copy (while `trial_copy` is true) and an error alert, both to the operations inbox.
 - **Password:** none. The PDF stays password-protected; no password, reference number or rule is stored or used. Accounts staff open it with the rule from the Town Council's second email.
 - **Monthly check:** on the 18th of each month at 09:00 SGT a separate Schedule Trigger looks in Drive for any notice or review note this workflow stored since the 1st (Singapore time). If there is none it sends one `TC-NOTICE` alert (see "Missing notice" below). It reads no email and stores nothing.
 - **No AI:** every decision is fixed code in the workflow.
@@ -55,6 +55,28 @@ Emails are handled one at a time, so normally two copies in the same minute are 
 ### Checking what was stored
 
 After each upload the workflow reads the file back from Drive and checks its name, folder, size, description, properties and, for PDFs, Google's SHA-256 checksum against the bytes received.
+
+### After filing
+
+Once a notice or a review note is stored and read back, the email in the intake mailbox gets its Gmail labels and, while `trial_copy` is true, the owner gets one trial copy. Filing is already done, so nothing here can undo it.
+
+| Filed result | Gmail labels | Archived (`INBOX` removed) |
+| --- | --- | --- |
+| Notice filed (`FILED`) | `gmail_label` (`Automation/Town Council`) | Yes |
+| Review note (`REVIEW`) | `gmail_label` and `review_label` (`Automation/Needs review`) | No: it stays in the inbox for a person |
+
+- **Labels by name:** settings hold label names, never ids. Each email's run lists the mailbox's labels (`List Mailbox Labels`), matches each name (exactly, else the same name in another case), creates a missing one once (`Create Gmail Label`), then makes one modify call (`Label And Archive Email`) and checks Gmail's answer (`Check Labels Applied`).
+- **Never:** marks the email read, deletes or trashes it, removes any label other than `INBOX` (and only when archiving), or labels any other email.
+- **Trial copy:** one `INTAKE_TRIAL` email through `XB Accounts Notice Email` (`Send Trial Copy`). It always goes to that sub-workflow's test recipient (the operations inbox), whatever its `test_mode` or `live_kinds` say. Six fixed lines: source `TC`, result `FILED` or `REVIEW`, month, `Invoice number: none`, the Drive link of the stored file, and the Gmail message id (last 3 characters). No amounts. The ref is `trial:tc-<Gmail message id>`, so the same email run again is held as `NOTICE_DUPLICATE` and counts as done. Contract: [accounts_notice_email.md](accounts_notice_email.md) (Intake trial copy).
+- **Duplicates:** an email whose PDF or review note is already in Drive (`ALREADY_FILED` or `ALREADY_IN_DRIVE`) stores nothing, so it gets no labels, no archive and no trial copy. Label it by hand if wanted.
+- **A problem here never stops the batch.** A failed label list, label create, modify call or unconfirmed answer is noted as a label problem; a trial copy that is not `sent` (or held as `NOTICE_DUPLICATE`) is noted as a trial copy problem. The other emails of the check carry on. After the batch, `Report Problems After Filing` sends one `TC-NOTICE` alert and the run ends as failed:
+
+| Key | Meaning |
+| --- | --- |
+| `run_failed:gmail_label_failed` | At least one email was filed but not labelled or archived (a trial copy problem may be listed too). |
+| `run_failed:trial_copy_failed` | Every email was labelled, but at least one trial copy was not sent. |
+
+The alert lists the affected Gmail message ids by their last 3 characters only (at most 10, then "and N more"). What to do: nothing needs filing again. Label those emails by hand in the intake mailbox (archive only the ones filed without review), then check the intake mailbox Gmail credential (it needs the `gmail.modify` and `gmail.labels` scopes, which n8n's Gmail OAuth2 credential asks for at sign-in) and `XB Accounts Notice Email` (does it accept `INTAKE_TRIAL`?).
 
 ## Failures
 
@@ -110,11 +132,15 @@ The `no_notice_this_month` alert comes from the monthly check on the 18th.
 | `forwarder_addresses` | Intake Settings | Internal addresses allowed to forward a notice, separated by `;`, commas or new lines. Placeholder `REPLACE_WITH_FORWARDER_ADDRESSES`; left as the placeholder, every forward goes to review. |
 | `notice_folder_id` | Intake Settings | Drive folder for filed notices. Placeholder `REPLACE_WITH_TC_FOLDER_ID`. |
 | `review_folder_id` | Intake Settings | A different Drive folder for review notes. Placeholder `REPLACE_WITH_TC_REVIEW_FOLDER_ID`. |
+| `gmail_label` | Intake Settings | Gmail label name for every Town Council email this workflow stored something for. Committed value `Automation/Town Council` (not private). |
+| `review_label` | Intake Settings | Gmail label name added to an email that got a review note. Committed value `Automation/Needs review`; must differ from `gmail_label`. |
+| `trial_copy` | Intake Settings | `true` (committed) sends the owner one `INTAKE_TRIAL` copy per email acted on; `false` stops the copies. |
 | Workflow | Send Failure Alert | The n8n id of `XB Ops Alert Email`. Placeholder `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`. |
+| Workflow | Send Trial Copy | The n8n id of `XB Accounts Notice Email`. Placeholder `REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID`. |
 
-The run refuses to start (alert code `settings`) while `tc_sender`, `notice_folder_id` or `review_folder_id` is a placeholder, or when the two folders are the same. Every Drive call uses `supportsAllDrives=false`, so both folders must be in **My Drive** (a folder shared from another person's My Drive is fine), and the Google account behind the n8n Drive credential must be able to add files to them. Default folders: a `Town Council` subfolder of the utilities folder where the EnergyGrid bills are filed, and a `Needs review` subfolder inside it.
+The run refuses to start (alert code `settings`) while `tc_sender`, `notice_folder_id` or `review_folder_id` is a placeholder, or when the two folders are the same, a label name is not a plain Gmail label name (letters, digits, spaces, `&._()-` and `/` between parts), the two labels are the same, or `trial_copy` is not true or false. Every Drive call uses `supportsAllDrives=false`, so both folders must be in **My Drive** (a folder shared from another person's My Drive is fine), and the Google account behind the n8n Drive credential must be able to add files to them. Default folders: a `Town Council` subfolder of the utilities folder where the EnergyGrid bills are filed, and a `Needs review` subfolder inside it.
 
-Credentials, bound in n8n only: Gmail OAuth2 (the intake mailbox) on `Watch Mailbox For Town Council Notices`, `Fetch Full Email` and `Fetch Notice Attachment`; Google Drive OAuth2 on `Look For Existing Copy In Drive`, `Start Drive Upload`, `Upload File Bytes`, `Read Back Stored File` and `Look For This Month's Notice In Drive` (the monthly check).
+Credentials, bound in n8n only: Gmail OAuth2 (the intake mailbox) on `Watch Mailbox For Town Council Notices`, `Fetch Full Email`, `Fetch Notice Attachment`, `List Mailbox Labels`, `Create Gmail Label` and `Label And Archive Email`; Google Drive OAuth2 on `Look For Existing Copy In Drive`, `Start Drive Upload`, `Upload File Bytes`, `Read Back Stored File` and `Look For This Month's Notice In Drive` (the monthly check).
 
 ## Live steps
 
@@ -127,6 +153,16 @@ Each step is its own owner OK, in this order. The words in quotes are what the o
 5. **A-L4 "OK activate Town Council intake":** activate. The first real run is the next notice (around the 10th of the month). Pass: one file with the right name, folder, description and properties, and no alert.
 6. **A-L5 "OK bind Town Council intake in daily health":** after A-L4, back up the live `XB Daily Health`, update it from the merged export (keeping every private value) if it does not yet have the `Town Council notices` entry, and set `REPLACE_WITH_TC_NOTICE_WORKFLOW_ID` to this workflow's id. Publish and read back. From the next morning an inactive or missing intake is a FAIL and its failed runs are a WARN.
 
+### Go-live with the other invoice intakes
+
+When the intake moves to the accounts@ mailbox with the other invoice intakes, the go-live executor adds these to its steps (owner phrases "OK invoice intakes setup", then "OK invoice intakes on"):
+
+- **S0:** the accounts@ Gmail credential exists (name and type), and `XB Accounts Notice Email` accepts `INTAKE_TRIAL` (after S0b).
+- **S0b (part of "OK invoice intakes setup"):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and its published state. Read back: the diff is the kind list, its checks and the two notes only (see [accounts_notice_email.md](accounts_notice_email.md), "Live steps" step 6). Rollback: restore the backup.
+- **S2 / S5:** Intake Settings `trial_copy` = true, `gmail_label` = `Automation/Town Council`, `review_label` = `Automation/Needs review`; the accounts@ Gmail credential on every Gmail node, the label nodes included (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`); `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
+- **S8:** the daily health entries for this workflow and for the consignment check get their ids. Order: until the daily health step HS1 (from the change that makes the daily health check watch the nightly AC2 sales extract) is done, nothing may update the live `XB Daily Health` from main. So either set this id in place in the live copy's existing `WATCH` list (no re-import), or wait until HS1 is done.
+- **Pass:** one `INTAKE_TRIAL` email in the operations inbox per email acted on; the email is labelled in accounts@, and archived when filed.
+
 ## Acceptance checks still to do with real mail
 
 These cannot be proven offline:
@@ -134,6 +170,7 @@ These cannot be proven offline:
 - The automatically forwarded notice reaches the intake mailbox with `dmarc=pass` for the Town Council's domain in Gmail's top `Authentication-Results`. If not, every notice lands in review with "Gmail could not confirm it really came from the Town Council"; then list info@ as a forwarder (if the forward arrives from info@) or fix the forward.
 - The attachment is `application/pdf` and the email text holds "Tax Invoice for the month of <Mon YYYY>".
 - Drive returns `sha256Checksum` and `description` on read-back.
+- The intake mailbox's Gmail credential may list, create and apply labels: the first filed notice is labelled `Automation/Town Council` and archived, with no `run_failed:gmail_label_failed` alert.
 - The first monthly check on the 18th after activation finds that month's notice (or its review note) and ends quietly, with no alert. If activation comes after the 10th, the first check may alert `no_notice_this_month` simply because that month's notice arrived before activation: then confirm it was filed by hand.
 - n8n behaves as the workflow assumes: `$('Node').first()` returns the current loop iteration's data, the Crypto node passes the PDF through, and a Code node's error output carries the thrown message as `error`.
 

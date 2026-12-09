@@ -62,6 +62,24 @@
               "name": "review_folder_id",
               "value": "REPLACE_WITH_TC_REVIEW_FOLDER_ID",
               "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8000-000000000060",
+              "name": "gmail_label",
+              "value": "Automation/Town Council",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8000-000000000061",
+              "name": "review_label",
+              "value": "Automation/Needs review",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8000-000000000062",
+              "name": "trial_copy",
+              "value": true,
+              "type": "boolean"
             }
           ]
         },
@@ -69,7 +87,7 @@
         "options": {}
       },
       "notesInFlow": true,
-      "notes": "Sender, forwarder list and folder IDs go here, in your own n8n copy only. Never commit real values."
+      "notes": "Sender, forwarder list and folder IDs go here, in your own n8n copy only. Never commit real values. Label names and trial_copy are not private."
     },
     {
       "id": "00000000-0000-4117-8000-000000000008",
@@ -84,17 +102,6 @@
         "batchSize": 1,
         "options": {}
       }
-    },
-    {
-      "id": "00000000-0000-4117-8000-000000000009",
-      "name": "All New Emails Handled",
-      "type": "n8n-nodes-base.noOp",
-      "typeVersion": 1,
-      "position": [
-        660,
-        160
-      ],
-      "parameters": {}
     },
     {
       "id": "00000000-0000-4117-8000-000000000010",
@@ -144,7 +151,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "\n// Reads one full Gmail message and decides what happens to it. Pure logic: no network calls.\n// FILE   = a Town Council notice from a proven sender with one PDF attached -> the PDF is fetched and filed.\n// REVIEW = looks like a notice but something is unproven -> a short note in the review folder for a person.\n// IGNORE = not a notice: another subject, or no attached file (for example the separate password email).\n// The PDF is filed exactly as received (still password-protected). The email body is never stored.\nconst SUBJECT_TEXT = 'monthly e notice from tanjong pagar town council';\nconst GMAIL_AUTH_SERVER = 'mx.google.com';\nconst MIN_BYTES = 1024;\nconst MAX_BYTES = 5 * 1024 * 1024;\nconst MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september',\n  'october', 'november', 'december'];\nconst MONTH_LABELS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];\nconst EMAIL_RE = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$/i;\nconst SGT_OFFSET_MS = 8 * 60 * 60 * 1000; // Singapore has no daylight saving time.\n\nconst settings = $('Intake Settings').first().json;\nfunction configured(value) {\n  return typeof value === 'string' && value.trim() !== '' && !value.startsWith('REPLACE_WITH_');\n}\nfunction settingsError(text) {\n  return new Error('TC_SETTINGS: Town Council intake settings: ' + text);\n}\nfor (const key of ['tc_sender', 'notice_folder_id', 'review_folder_id']) {\n  if (!configured(settings[key])) throw settingsError('set ' + key + ' in the Intake Settings node before activating.');\n}\nif (settings.review_folder_id.trim() === settings.notice_folder_id.trim()) {\n  throw settingsError('review_folder_id must be a different folder from notice_folder_id, so review notes never land among filed notices.');\n}\nconst SENDER = settings.tc_sender.trim().toLowerCase();\nif (!EMAIL_RE.test(SENDER)) throw settingsError('tc_sender must be exactly one email address.');\n// forwarder_addresses: internal addresses allowed to forward a notice by hand, separated by new lines, commas\n// or semicolons. Left as the placeholder, no forward is accepted (forwards then go to review).\nconst FORWARDERS = new Set();\nif (configured(settings.forwarder_addresses)) {\n  for (const entry of settings.forwarder_addresses.split(/[\\n,;]+/).map((s) => s.trim()).filter(Boolean)) {\n    if (!EMAIL_RE.test(entry)) throw settingsError('forwarder_addresses entry \"' + entry.slice(0, 80) + '\" is not one email address.');\n    FORWARDERS.add(entry.toLowerCase());\n  }\n}\n\nconst message = $input.first().json;\nif (!message || typeof message.id !== 'string' || !/^[0-9a-f]{6,32}$/i.test(message.id) || !message.payload\n  || !/^\\d{1,15}$/.test(String(message.internalDate || ''))) {\n  throw new Error('TC_GMAIL_READ_FAILED: Gmail did not return a readable message; the Town Council intake stopped so the email is not lost silently.');\n}\nconst gmailId = message.id.toLowerCase();\n\nconst headers = Array.isArray(message.payload.headers) ? message.payload.headers : [];\nfunction valuesOf(list, name) {\n  const lower = name.toLowerCase();\n  return list.filter((h) => h && typeof h.name === 'string' && h.name.toLowerCase() === lower).map((h) => String(h.value || ''));\n}\nconst headerValues = (name) => valuesOf(headers, name);\nfunction addressesIn(text) {\n  return (String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi) || []).map((a) => a.toLowerCase());\n}\nfunction decodeBase64Url(data) {\n  if (typeof data !== 'string' || data === '') return '';\n  return Buffer.from(data.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');\n}\n\n// Collect the plain-text and HTML bodies (only to read the month) and the attached files. An inline image\n// (a signature logo: image/* with a Content-ID or an inline disposition) is not counted as an attachment.\nconst plainParts = [];\nconst htmlParts = [];\nconst attachments = [];\n(function walk(part, depth) {\n  if (!part || depth > 12) return;\n  const type = String(part.mimeType || '').toLowerCase();\n  const filename = typeof part.filename === 'string' ? part.filename : '';\n  const partHeaders = Array.isArray(part.headers) ? part.headers : [];\n  if (filename !== '' || (part.body && part.body.attachmentId)) {\n    const inlineImage = type.startsWith('image/') && (valuesOf(partHeaders, 'Content-ID').length > 0\n      || valuesOf(partHeaders, 'Content-Disposition').some((value) => /^\\s*inline/i.test(value)));\n    if (!inlineImage) {\n      attachments.push({\n        name: filename,\n        type,\n        size: Number(part.body && part.body.size) || 0,\n        id: part.body && typeof part.body.attachmentId === 'string' ? part.body.attachmentId : '',\n      });\n    }\n    return;\n  }\n  if (type === 'text/plain') plainParts.push(decodeBase64Url(part.body && part.body.data));\n  else if (type === 'text/html') htmlParts.push(decodeBase64Url(part.body && part.body.data));\n  if (Array.isArray(part.parts)) part.parts.forEach((child) => walk(child, depth + 1));\n})(message.payload, 0);\n\nconst subject = headerValues('Subject').join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();\nif (!subject.includes(SUBJECT_TEXT) || attachments.length === 0) {\n  return [{ json: { schema: 'tc.notice_intake.decision.v1', route: 'IGNORE', gmail_message_id: gmailId } }];\n}\n\nfunction htmlToText(html) {\n  return html\n    .replace(/<(script|style)[\\s\\S]*?<\\/\\1>/gi, ' ')\n    .replace(/<br\\s*\\/?>|<\\/(p|div|tr|li|h\\d)>/gi, '\\n')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&');\n}\nconst bodyText = [plainParts.join('\\n'), htmlParts.map(htmlToText).join('\\n')].join('\\n')\n  .replace(/[\u00a0\u202f\u2007]/g, ' ');\n\n// Sender trust: only Gmail's own top Authentication-Results header counts; anything lower down could have\n// been written by the sender. Exactly one DMARC result, and it must pass for the sender's own domain.\nfunction parseAuthResults(value) {\n  const cleaned = String(value || '').replace(/\\([^()]*\\)/g, ' ');\n  const parts = cleaned.split(';').map((s) => s.trim()).filter(Boolean);\n  const server = (parts.shift() || '').split(/\\s+/)[0].toLowerCase();\n  const results = [];\n  for (const part of parts) {\n    const head = part.match(/^([a-z0-9_-]+)\\s*=\\s*([a-z]+)/i);\n    if (!head) continue;\n    const props = {};\n    for (const p of part.matchAll(/([a-z]+\\.[a-z0-9_-]+)\\s*=\\s*\"?([^\\s\";]+)\"?/gi)) props[p[1].toLowerCase()] = p[2].toLowerCase();\n    results.push({ method: head[1].toLowerCase(), result: head[2].toLowerCase(), props });\n  }\n  return { server, results };\n}\nconst domainOf = (address) => address.slice(address.lastIndexOf('@') + 1);\nconst topAuth = parseAuthResults(headerValues('Authentication-Results')[0]);\nconst dmarcResults = topAuth.results.filter((r) => r.method === 'dmarc');\nconst dmarcPassFor = (domain) => topAuth.server === GMAIL_AUTH_SERVER && dmarcResults.length === 1\n  && dmarcResults[0].result === 'pass' && dmarcResults[0].props['header.from'] === domain;\n\nconst fromHeaders = headerValues('From');\nconst fromAddresses = fromHeaders.length === 1 ? addressesIn(fromHeaders[0]) : [];\nconst fromAddress = fromAddresses.length === 1 ? fromAddresses[0] : null;\nconst claimsTownCouncil = fromHeaders.some((value) => addressesIn(value).includes(SENDER));\n\nlet kind = 'UNVERIFIED';\nconst reasons = [];\nif (fromAddress === SENDER && dmarcPassFor(domainOf(SENDER))) {\n  kind = 'DIRECT_VERIFIED';\n} else if (fromAddress !== null && fromAddress !== SENDER && FORWARDERS.has(fromAddress)) {\n  // A listed internal forwarder. Its forward cannot prove the Town Council sent the PDF; that is accepted\n  // because nothing is paid or keyed from it, and it lands in one fixed folder under a fixed name.\n  if (dmarcPassFor(domainOf(fromAddress))) kind = 'FORWARD_VERIFIED';\n  else reasons.push('FORWARDER_NOT_VERIFIED');\n} else if (claimsTownCouncil) {\n  reasons.push('SENDER_NOT_VERIFIED');\n} else {\n  reasons.push('FORWARDER_NOT_LISTED');\n}\n\nlet attachment = null;\nif (attachments.length > 1) {\n  reasons.push('SEVERAL_ATTACHMENTS');\n} else {\n  attachment = attachments[0];\n  if (!/\\.pdf$/i.test(attachment.name) || attachment.type !== 'application/pdf') reasons.push('NOT_A_PDF_ATTACHMENT');\n  else if (attachment.size < MIN_BYTES || attachment.size > MAX_BYTES) reasons.push('PDF_SIZE_OUT_OF_RANGE');\n  else if (!attachment.id) reasons.push('ATTACHMENT_NOT_READABLE');\n}\n\n// Month: \"Tax Invoice for the month of Nov 2026\" in the email (quoted text of a forward included). If it is\n// missing or appears with different months, the month of the email date (SGT) is used and the name says so.\nconst months = new Set();\nfor (const m of bodyText.matchAll(/Tax\\s+Invoice\\s+for\\s+the\\s+month\\s+of\\s+([A-Za-z]{3,9})\\.?\\s+(\\d{4})/gi)) {\n  const word = m[1].toLowerCase();\n  const index = MONTH_NAMES.findIndex((name) => word === name || word === name.slice(0, 3) || (name === 'september' && word === 'sept'));\n  const year = Number(m[2]);\n  if (index >= 0 && year >= 2020 && year <= 2100) months.add(String(year) + '-' + String(index + 1).padStart(2, '0'));\n}\nconst receivedMs = Number(message.internalDate);\nconst receivedSgt = new Date(receivedMs + SGT_OFFSET_MS).toISOString();\nconst monthFromEmailDate = months.size !== 1;\nconst month = monthFromEmailDate ? receivedSgt.slice(0, 7) : [...months][0];\nconst monthLabel = MONTH_LABELS[Number(month.slice(5, 7)) - 1] + ' ' + month.slice(0, 4);\n\n// The original file name becomes part of the Drive name: safe characters only, no folders, no extension.\nlet attachmentName = '';\nif (attachment) {\n  attachmentName = attachment.name.replace(/\\.pdf$/i, '').replace(/[^A-Za-z0-9 ._()-]+/g, '-')\n    .replace(/\\s+/g, ' ').replace(/^[ .-]+|[ .-]+$/g, '').slice(0, 80).replace(/[ .-]+$/g, '');\n  if (attachmentName === '') attachmentName = 'notice';\n}\n\n// The Message-ID header is written by the sender, so it reaches the review note only in a strict shape: one\n// <left@right> of printable characters with no spaces, at most 250 long. Anything else becomes '' ('unknown').\nconst MESSAGE_ID_RE = /^<[\\x21-\\x3b\\x3d\\x3f-\\x7e]+@[\\x21-\\x3b\\x3d\\x3f-\\x7e]+>$/;\nconst strictMessageId = (value) => {\n  const id = String(value || '').trim();\n  return id.length <= 250 && MESSAGE_ID_RE.test(id) ? id : '';\n};\n\nconst route = reasons.length === 0 ? 'FILE' : 'REVIEW';\nreturn [{\n  json: {\n    schema: 'tc.notice_intake.decision.v1',\n    route,\n    kind,\n    review_reasons: reasons,\n    gmail_message_id: gmailId,\n    internet_message_id: strictMessageId(headerValues('Message-ID')[0]),\n    received_at: new Date(receivedMs).toISOString(),\n    received_date: receivedSgt.slice(0, 10),\n    month,\n    month_label: monthLabel,\n    month_from_email_date: monthFromEmailDate,\n    attachment_name: attachmentName,\n    attachment_id: route === 'FILE' ? attachment.id : '',\n    notice_key: route === 'REVIEW' ? 'review-' + gmailId : '',\n  },\n}];\n"
+        "jsCode": "\n// Reads one full Gmail message and decides what happens to it. Pure logic: no network calls.\n// FILE   = a Town Council notice from a proven sender with one PDF attached -> the PDF is fetched and filed.\n// REVIEW = looks like a notice but something is unproven -> a short note in the review folder for a person.\n// IGNORE = not a notice: another subject, or no attached file (for example the separate password email).\n// The PDF is filed exactly as received (still password-protected). The email body is never stored.\nconst SUBJECT_TEXT = 'monthly e notice from tanjong pagar town council';\nconst GMAIL_AUTH_SERVER = 'mx.google.com';\nconst MIN_BYTES = 1024;\nconst MAX_BYTES = 5 * 1024 * 1024;\nconst MONTH_NAMES = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september',\n  'october', 'november', 'december'];\nconst MONTH_LABELS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];\nconst EMAIL_RE = /^[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}$/i;\nconst SGT_OFFSET_MS = 8 * 60 * 60 * 1000; // Singapore has no daylight saving time.\n\nconst settings = $('Intake Settings').first().json;\nfunction configured(value) {\n  return typeof value === 'string' && value.trim() !== '' && !value.startsWith('REPLACE_WITH_');\n}\nfunction settingsError(text) {\n  return new Error('TC_SETTINGS: Town Council intake settings: ' + text);\n}\nfor (const key of ['tc_sender', 'notice_folder_id', 'review_folder_id']) {\n  if (!configured(settings[key])) throw settingsError('set ' + key + ' in the Intake Settings node before activating.');\n}\nif (settings.review_folder_id.trim() === settings.notice_folder_id.trim()) {\n  throw settingsError('review_folder_id must be a different folder from notice_folder_id, so review notes never land among filed notices.');\n}\n// Gmail label names (#117 G1-T): found or created by name in the intake mailbox after filing. Plain names\n// with an optional parent (`Automation/Town Council`), and two different labels.\nconst LABEL_RE = /^(?!.*\\/\\/)[A-Za-z0-9][A-Za-z0-9 &._()\\/-]{0,98}[A-Za-z0-9)]$/;\nfor (const key of ['gmail_label', 'review_label']) {\n  if (typeof settings[key] !== 'string' || !LABEL_RE.test(settings[key].trim())) {\n    throw settingsError(key + ' must be a Gmail label name such as Automation/Town Council.');\n  }\n}\nif (settings.gmail_label.trim().toLowerCase() === settings.review_label.trim().toLowerCase()) {\n  throw settingsError('review_label must be a different label from gmail_label.');\n}\nif (typeof settings.trial_copy !== 'boolean') throw settingsError('trial_copy must be true or false.');\nconst SENDER = settings.tc_sender.trim().toLowerCase();\nif (!EMAIL_RE.test(SENDER)) throw settingsError('tc_sender must be exactly one email address.');\n// forwarder_addresses: internal addresses allowed to forward a notice by hand, separated by new lines, commas\n// or semicolons. Left as the placeholder, no forward is accepted (forwards then go to review).\nconst FORWARDERS = new Set();\nif (configured(settings.forwarder_addresses)) {\n  for (const entry of settings.forwarder_addresses.split(/[\\n,;]+/).map((s) => s.trim()).filter(Boolean)) {\n    if (!EMAIL_RE.test(entry)) throw settingsError('forwarder_addresses entry \"' + entry.slice(0, 80) + '\" is not one email address.');\n    FORWARDERS.add(entry.toLowerCase());\n  }\n}\n\nconst message = $input.first().json;\nif (!message || typeof message.id !== 'string' || !/^[0-9a-f]{6,32}$/i.test(message.id) || !message.payload\n  || !/^\\d{1,15}$/.test(String(message.internalDate || ''))) {\n  throw new Error('TC_GMAIL_READ_FAILED: Gmail did not return a readable message; the Town Council intake stopped so the email is not lost silently.');\n}\nconst gmailId = message.id.toLowerCase();\n\nconst headers = Array.isArray(message.payload.headers) ? message.payload.headers : [];\nfunction valuesOf(list, name) {\n  const lower = name.toLowerCase();\n  return list.filter((h) => h && typeof h.name === 'string' && h.name.toLowerCase() === lower).map((h) => String(h.value || ''));\n}\nconst headerValues = (name) => valuesOf(headers, name);\nfunction addressesIn(text) {\n  return (String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/gi) || []).map((a) => a.toLowerCase());\n}\nfunction decodeBase64Url(data) {\n  if (typeof data !== 'string' || data === '') return '';\n  return Buffer.from(data.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');\n}\n\n// Collect the plain-text and HTML bodies (only to read the month) and the attached files. An inline image\n// (a signature logo: image/* with a Content-ID or an inline disposition) is not counted as an attachment.\nconst plainParts = [];\nconst htmlParts = [];\nconst attachments = [];\n(function walk(part, depth) {\n  if (!part || depth > 12) return;\n  const type = String(part.mimeType || '').toLowerCase();\n  const filename = typeof part.filename === 'string' ? part.filename : '';\n  const partHeaders = Array.isArray(part.headers) ? part.headers : [];\n  if (filename !== '' || (part.body && part.body.attachmentId)) {\n    const inlineImage = type.startsWith('image/') && (valuesOf(partHeaders, 'Content-ID').length > 0\n      || valuesOf(partHeaders, 'Content-Disposition').some((value) => /^\\s*inline/i.test(value)));\n    if (!inlineImage) {\n      attachments.push({\n        name: filename,\n        type,\n        size: Number(part.body && part.body.size) || 0,\n        id: part.body && typeof part.body.attachmentId === 'string' ? part.body.attachmentId : '',\n      });\n    }\n    return;\n  }\n  if (type === 'text/plain') plainParts.push(decodeBase64Url(part.body && part.body.data));\n  else if (type === 'text/html') htmlParts.push(decodeBase64Url(part.body && part.body.data));\n  if (Array.isArray(part.parts)) part.parts.forEach((child) => walk(child, depth + 1));\n})(message.payload, 0);\n\nconst subject = headerValues('Subject').join(' ').replace(/\\s+/g, ' ').trim().toLowerCase();\nif (!subject.includes(SUBJECT_TEXT) || attachments.length === 0) {\n  return [{ json: { schema: 'tc.notice_intake.decision.v1', route: 'IGNORE', gmail_message_id: gmailId } }];\n}\n\nfunction htmlToText(html) {\n  return html\n    .replace(/<(script|style)[\\s\\S]*?<\\/\\1>/gi, ' ')\n    .replace(/<br\\s*\\/?>|<\\/(p|div|tr|li|h\\d)>/gi, '\\n')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&');\n}\nconst bodyText = [plainParts.join('\\n'), htmlParts.map(htmlToText).join('\\n')].join('\\n')\n  .replace(/[\u00a0\u202f\u2007]/g, ' ');\n\n// Sender trust: only Gmail's own top Authentication-Results header counts; anything lower down could have\n// been written by the sender. Exactly one DMARC result, and it must pass for the sender's own domain.\nfunction parseAuthResults(value) {\n  const cleaned = String(value || '').replace(/\\([^()]*\\)/g, ' ');\n  const parts = cleaned.split(';').map((s) => s.trim()).filter(Boolean);\n  const server = (parts.shift() || '').split(/\\s+/)[0].toLowerCase();\n  const results = [];\n  for (const part of parts) {\n    const head = part.match(/^([a-z0-9_-]+)\\s*=\\s*([a-z]+)/i);\n    if (!head) continue;\n    const props = {};\n    for (const p of part.matchAll(/([a-z]+\\.[a-z0-9_-]+)\\s*=\\s*\"?([^\\s\";]+)\"?/gi)) props[p[1].toLowerCase()] = p[2].toLowerCase();\n    results.push({ method: head[1].toLowerCase(), result: head[2].toLowerCase(), props });\n  }\n  return { server, results };\n}\nconst domainOf = (address) => address.slice(address.lastIndexOf('@') + 1);\nconst topAuth = parseAuthResults(headerValues('Authentication-Results')[0]);\nconst dmarcResults = topAuth.results.filter((r) => r.method === 'dmarc');\nconst dmarcPassFor = (domain) => topAuth.server === GMAIL_AUTH_SERVER && dmarcResults.length === 1\n  && dmarcResults[0].result === 'pass' && dmarcResults[0].props['header.from'] === domain;\n\nconst fromHeaders = headerValues('From');\nconst fromAddresses = fromHeaders.length === 1 ? addressesIn(fromHeaders[0]) : [];\nconst fromAddress = fromAddresses.length === 1 ? fromAddresses[0] : null;\nconst claimsTownCouncil = fromHeaders.some((value) => addressesIn(value).includes(SENDER));\n\nlet kind = 'UNVERIFIED';\nconst reasons = [];\nif (fromAddress === SENDER && dmarcPassFor(domainOf(SENDER))) {\n  kind = 'DIRECT_VERIFIED';\n} else if (fromAddress !== null && fromAddress !== SENDER && FORWARDERS.has(fromAddress)) {\n  // A listed internal forwarder. Its forward cannot prove the Town Council sent the PDF; that is accepted\n  // because nothing is paid or keyed from it, and it lands in one fixed folder under a fixed name.\n  if (dmarcPassFor(domainOf(fromAddress))) kind = 'FORWARD_VERIFIED';\n  else reasons.push('FORWARDER_NOT_VERIFIED');\n} else if (claimsTownCouncil) {\n  reasons.push('SENDER_NOT_VERIFIED');\n} else {\n  reasons.push('FORWARDER_NOT_LISTED');\n}\n\nlet attachment = null;\nif (attachments.length > 1) {\n  reasons.push('SEVERAL_ATTACHMENTS');\n} else {\n  attachment = attachments[0];\n  if (!/\\.pdf$/i.test(attachment.name) || attachment.type !== 'application/pdf') reasons.push('NOT_A_PDF_ATTACHMENT');\n  else if (attachment.size < MIN_BYTES || attachment.size > MAX_BYTES) reasons.push('PDF_SIZE_OUT_OF_RANGE');\n  else if (!attachment.id) reasons.push('ATTACHMENT_NOT_READABLE');\n}\n\n// Month: \"Tax Invoice for the month of Nov 2026\" in the email (quoted text of a forward included). If it is\n// missing or appears with different months, the month of the email date (SGT) is used and the name says so.\nconst months = new Set();\nfor (const m of bodyText.matchAll(/Tax\\s+Invoice\\s+for\\s+the\\s+month\\s+of\\s+([A-Za-z]{3,9})\\.?\\s+(\\d{4})/gi)) {\n  const word = m[1].toLowerCase();\n  const index = MONTH_NAMES.findIndex((name) => word === name || word === name.slice(0, 3) || (name === 'september' && word === 'sept'));\n  const year = Number(m[2]);\n  if (index >= 0 && year >= 2020 && year <= 2100) months.add(String(year) + '-' + String(index + 1).padStart(2, '0'));\n}\nconst receivedMs = Number(message.internalDate);\nconst receivedSgt = new Date(receivedMs + SGT_OFFSET_MS).toISOString();\nconst monthFromEmailDate = months.size !== 1;\nconst month = monthFromEmailDate ? receivedSgt.slice(0, 7) : [...months][0];\nconst monthLabel = MONTH_LABELS[Number(month.slice(5, 7)) - 1] + ' ' + month.slice(0, 4);\n\n// The original file name becomes part of the Drive name: safe characters only, no folders, no extension.\nlet attachmentName = '';\nif (attachment) {\n  attachmentName = attachment.name.replace(/\\.pdf$/i, '').replace(/[^A-Za-z0-9 ._()-]+/g, '-')\n    .replace(/\\s+/g, ' ').replace(/^[ .-]+|[ .-]+$/g, '').slice(0, 80).replace(/[ .-]+$/g, '');\n  if (attachmentName === '') attachmentName = 'notice';\n}\n\n// The Message-ID header is written by the sender, so it reaches the review note only in a strict shape: one\n// <left@right> of printable characters with no spaces, at most 250 long. Anything else becomes '' ('unknown').\nconst MESSAGE_ID_RE = /^<[\\x21-\\x3b\\x3d\\x3f-\\x7e]+@[\\x21-\\x3b\\x3d\\x3f-\\x7e]+>$/;\nconst strictMessageId = (value) => {\n  const id = String(value || '').trim();\n  return id.length <= 250 && MESSAGE_ID_RE.test(id) ? id : '';\n};\n\nconst route = reasons.length === 0 ? 'FILE' : 'REVIEW';\nreturn [{\n  json: {\n    schema: 'tc.notice_intake.decision.v1',\n    route,\n    kind,\n    review_reasons: reasons,\n    gmail_message_id: gmailId,\n    internet_message_id: strictMessageId(headerValues('Message-ID')[0]),\n    received_at: new Date(receivedMs).toISOString(),\n    received_date: receivedSgt.slice(0, 10),\n    month,\n    month_label: monthLabel,\n    month_from_email_date: monthFromEmailDate,\n    attachment_name: attachmentName,\n    attachment_id: route === 'FILE' ? attachment.id : '',\n    notice_key: route === 'REVIEW' ? 'review-' + gmailId : '',\n  },\n}];\n"
       },
       "onError": "continueErrorOutput"
     },
@@ -744,7 +751,7 @@
       ],
       "parameters": {
         "errorType": "errorMessage",
-        "errorMessage": "Town Council notice intake stopped after an error email (system TC-NOTICE). Any other email in the same check was not processed; the red node names the cause."
+        "errorMessage": "Town Council notice intake run failed (one TC-NOTICE alert was sent). The red node, or the alert, names the cause and which emails are affected."
       }
     },
     {
@@ -757,8 +764,8 @@
         -420
       ],
       "parameters": {
-        "content": "# Town Council notices: email to Google Drive\n\n- Checks the intake mailbox every minute for the Town Council's monthly S&CC e-notice (subject \"Monthly E Notice from Tanjong Pagar Town Council\" with an attached file), one email at a time.\n- Files the attached PDF exactly as received: it stays password-protected; no password is stored or used.\n- Files only from a proven sender: the Town Council address below with a Gmail DMARC pass, or a listed internal forwarder with a DMARC pass for its own domain.\n- The month comes from \"Tax Invoice for the month of <Mon YYYY>\" in the email; if missing, from the email date, and the file name says so.\n- Name: `NOV 2026 - Town Council - S&CC Tax Invoice - <file name>.pdf`. A different PDF for a month already filed is filed again with ` (2)`.\n- Anything unproven (unknown or unproven sender, several attachments, not a PDF, under 1 KB or over 5 MB) gets a short \"Needs review\" note in the review folder instead. Mail without an attached file (the separate password email) is ignored.\n- Drive file properties are the duplicate record: the same PDF is never filed twice. Emails are never labelled, moved or deleted; Drive files are never changed or deleted.\n- On the 18th of each month (09:00 SGT) a separate check looks in Drive for this month's notice or review note and sends one TC-NOTICE alert when there is none.\n\n## Required manual configuration:\n\n- **Intake Settings**\n  - `tc_sender`: the Town Council's sending address, one address (`REPLACE_WITH_TC_SENDER`).\n  - `forwarder_addresses`: internal addresses allowed to forward a notice, separated by `;` (`REPLACE_WITH_FORWARDER_ADDRESSES`; left as is, forwards go to review).\n  - `notice_folder_id`: Drive folder for filed notices (`REPLACE_WITH_TC_FOLDER_ID`).\n  - `review_folder_id`: a different Drive folder for review notes (`REPLACE_WITH_TC_REVIEW_FOLDER_ID`).\n- **Send Failure Alert**\n  - `Workflow`: the id of XB Ops Alert Email (`REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`).\n- **Look For This Month's Notice In Drive**\n  - the same Google Drive credential as the other Drive nodes.\n",
-        "height": 620,
+        "content": "# Town Council notices: email to Google Drive\n\n- Checks the intake mailbox every minute for the Town Council's monthly S&CC e-notice (subject \"Monthly E Notice from Tanjong Pagar Town Council\" with an attached file), one email at a time.\n- Files the attached PDF exactly as received: it stays password-protected; no password is stored or used.\n- Files only from a proven sender: the Town Council address below with a Gmail DMARC pass, or a listed internal forwarder with a DMARC pass for its own domain.\n- The month comes from \"Tax Invoice for the month of <Mon YYYY>\" in the email; if missing, from the email date, and the file name says so.\n- Name: `NOV 2026 - Town Council - S&CC Tax Invoice - <file name>.pdf`. A different PDF for a month already filed is filed again with ` (2)`.\n- Anything unproven (unknown or unproven sender, several attachments, not a PDF, under 1 KB or over 5 MB) gets a short \"Needs review\" note in the review folder instead. Mail without an attached file (the separate password email) is ignored.\n- Drive file properties are the duplicate record: the same PDF is never filed twice. Drive files are never changed or deleted.\n- After filing, the email gets Gmail labels by name (`gmail_label`, plus `review_label` on a review) and is archived only when the PDF was filed; it is never marked read, deleted or stripped of other labels. With `trial_copy` true the owner gets one INTAKE_TRIAL copy through XB Accounts Notice Email (test inbox only, no amounts).\n- On the 18th of each month (09:00 SGT) a separate check looks in Drive for this month's notice or review note and sends one TC-NOTICE alert when there is none.\n\n## Required manual configuration:\n\n- **Intake Settings**\n  - `tc_sender`: the Town Council's sending address, one address (`REPLACE_WITH_TC_SENDER`).\n  - `forwarder_addresses`: internal addresses allowed to forward a notice, separated by `;` (`REPLACE_WITH_FORWARDER_ADDRESSES`; left as is, forwards go to review).\n  - `notice_folder_id`: Drive folder for filed notices (`REPLACE_WITH_TC_FOLDER_ID`).\n  - `review_folder_id`: a different Drive folder for review notes (`REPLACE_WITH_TC_REVIEW_FOLDER_ID`).\n  - `gmail_label`, `review_label`: Gmail label names (committed `Automation/Town Council`, `Automation/Needs review`); `trial_copy`: true while trialling.\n- **Send Trial Copy**\n  - `Workflow`: the id of XB Accounts Notice Email (`REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID`).\n- **Send Failure Alert**\n  - `Workflow`: the id of XB Ops Alert Email (`REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID`).\n- **Look For This Month's Notice In Drive**\n  - the same Google Drive credential as the other Drive nodes.\n",
+        "height": 760,
         "width": 980
       }
     },
@@ -787,7 +794,7 @@
         980
       ],
       "parameters": {
-        "content": "# Failures stop the run\n\n- A Gmail or Drive step that fails after its retries, a wrong setting, or a read-back mismatch stops the run.\n- One alert goes to the operations inbox through XB Ops Alert Email (system TC-NOTICE, severity ERROR, fixed lines only); the run then ends as failed and is kept for repair.\n- Recovery: fix the cause, then file that month's notice by hand (runbook docs/town_council_notice_intake.md).\n",
+        "content": "# Failures stop the run\n\n- A Gmail or Drive step that fails after its retries, a wrong setting, or a read-back mismatch stops the run.\n- One alert goes to the operations inbox through XB Ops Alert Email (system TC-NOTICE, severity ERROR, fixed lines only); the run then ends as failed and is kept for repair.\n- Recovery: fix the cause, then file that month's notice by hand (runbook docs/town_council_notice_intake.md).\n- A Gmail label, archive or trial copy problem never undoes filing: the email is noted, the batch carries on, and Report Problems After Filing then sends one alert (Gmail message ids, last 3 only) and fails the run.\n",
         "height": 260,
         "width": 720
       }
@@ -927,6 +934,377 @@
         "height": 240,
         "width": 900
       }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000042",
+      "name": "Plan Gmail Labels",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4620,
+        400
+      ],
+      "parameters": {
+        "jsCode": "// After a notice or review note is stored and read back (#117 G1-T, owner 8 Dec 2026): plans this email's\n// Gmail labels in the intake mailbox and the owner's trial copy. Filing is done, so nothing from here on can\n// undo it: a label, archive or trial copy problem is noted on the email, the batch carries on, and the run\n// fails after the batch (Report Problems After Filing) with one TC-NOTICE alert.\n// - Labels (names from Intake Settings, found or created by name): gmail_label on every filed notice and\n//   every review note's email, plus review_label on a review.\n// - Archive (remove INBOX) only when the PDF itself was filed (FILED): a review stays in the inbox.\n// - It never marks read, deletes, moves to trash or removes another label.\n// - Trial copy (trial_copy true): one INTAKE_TRIAL request for XB Accounts Notice Email with six fixed\n//   lines (source, result, month, invoice number, Drive link, Gmail message id last 3). No amounts.\nconst settings = $('Intake Settings').first().json;\nconst decision = $('Decide Whether To Store').first().json;\nconst stored = $input.first().json;\nconst filed = stored.route === 'FILE';\nconst id = decision.gmail_message_id;\nconst result = filed ? 'FILED' : 'REVIEW';\nconst month = /^[A-Z]{3} \\d{4}$/.test(decision.month_label) ? decision.month_label : 'unknown';\nconst driveId = typeof stored.drive_file_id === 'string' && /^[A-Za-z0-9_-]{10,100}$/.test(stored.drive_file_id)\n  ? stored.drive_file_id : '';\nconst source = settings.gmail_label.trim();\nreturn [{ json: {\n  gmail_message_id: id,\n  label_names: filed ? [source] : [source, settings.review_label.trim()],\n  archive: filed,\n  trial_copy: settings.trial_copy === true,\n  trial: {\n    kind: 'INTAKE_TRIAL',\n    ref: 'trial:tc-' + id,\n    short: 'TC ' + result + ' ' + (month === 'unknown' ? 'month unknown' : month),\n    lines: ['Source: TC', 'Result: ' + result, 'Month: ' + month, 'Invoice number: none',\n      'Drive file: ' + (driveId ? 'https://drive.google.com/file/d/' + driveId + '/view' : 'none'),\n      'Gmail message: ...' + id.slice(-3)],\n  },\n} }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000043",
+      "name": "List Mailbox Labels",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4840,
+        400
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://gmail.googleapis.com/gmail/v1/users/me/labels",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "gmailOAuth2",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000044",
+      "name": "Find Labels To Create",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5060,
+        400
+      ],
+      "parameters": {
+        "jsCode": "// Matches the wanted label names against the intake mailbox's own labels (#117 G1-T). Settings hold label\n// NAMES, never ids: only user labels count, the exact name first, else the same name in another case (Gmail\n// treats label names case-insensitively). Names not found are created next (find-or-create).\nconst plan = $('Plan Gmail Labels').first().json;\nconst answer = $input.first().json;\nif (!answer || !Array.isArray(answer.labels)) throw new Error('GMAIL_LABELS_UNREADABLE: Gmail did not list the labels.');\nconst user = answer.labels.filter((label) => label && label.type === 'user' && typeof label.id === 'string'\n  && typeof label.name === 'string');\nconst ids = {};\nconst missing = [];\nfor (const name of plan.label_names) {\n  const found = user.find((label) => label.name === name)\n    || user.find((label) => label.name.toLowerCase() === name.toLowerCase());\n  if (found) ids[name] = found.id;\n  else missing.push(name);\n}\nreturn [{ json: Object.assign({}, plan, { label_ids: ids, missing }) }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000045",
+      "name": "Any Label Missing",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        5280,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8000-000000000046",
+              "leftValue": "={{ $json.missing.length > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000047",
+      "name": "One Item Per Missing Label",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5500,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// One item per label name still missing in the mailbox, so Create Gmail Label makes each one once.\nreturn $input.first().json.missing.map((name) => ({ json: { name } }));\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000048",
+      "name": "Create Gmail Label",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5720,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://gmail.googleapis.com/gmail/v1/users/me/labels",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "gmailOAuth2",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: $json.name, labelListVisibility: 'labelShow', messageListVisibility: 'show' }) }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": false,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000049",
+      "name": "Collect Created Labels",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        5940,
+        200
+      ],
+      "parameters": {
+        "jsCode": "// Every missing label must now exist: Create Gmail Label answers with its id. A failed create (its item\n// carries `error`) or a missing answer is a label problem; filing is not touched.\nconst found = $('Find Labels To Create').first().json;\nconst created = $input.all().map((item) => item.json || {});\nif (created.some((label) => label.error !== undefined)) throw new Error('GMAIL_LABEL_CREATE_FAILED: Gmail did not create a label.');\nconst ids = Object.assign({}, found.label_ids);\nfor (const name of found.missing) {\n  const label = created.find((item) => typeof item.id === 'string' && typeof item.name === 'string'\n    && item.name.toLowerCase() === name.toLowerCase());\n  if (!label) throw new Error('GMAIL_LABEL_CREATE_FAILED: no label id came back.');\n  ids[name] = label.id;\n}\nreturn [{ json: Object.assign({}, found, { label_ids: ids, missing: [] }) }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000050",
+      "name": "Label And Archive Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        6160,
+        400
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://gmail.googleapis.com/gmail/v1/users/me/messages/' + encodeURIComponent($json.gmail_message_id) + '/modify' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "gmailOAuth2",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ addLabelIds: $json.label_names.map((name) => $json.label_ids[name]), removeLabelIds: $json.archive === true ? ['INBOX'] : [] }) }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000051",
+      "name": "Check Labels Applied",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        6380,
+        400
+      ],
+      "parameters": {
+        "jsCode": "// Gmail answers the modify call with the message's labels. Every wanted label must be on it, and an email\n// to archive must no longer carry INBOX. Anything else is a label problem (filing is not touched).\nconst found = $('Find Labels To Create').first().json;\nconst ready = found.missing.length > 0 ? $('Collect Created Labels').first().json : found;\nconst want = ready.label_names.map((name) => ready.label_ids[name]);\nconst answer = $input.first().json;\nif (!answer || answer.id !== ready.gmail_message_id || !Array.isArray(answer.labelIds)) {\n  throw new Error('GMAIL_LABEL_UNCONFIRMED: Gmail did not confirm the labels.');\n}\nif (!want.every((id) => answer.labelIds.includes(id))) throw new Error('GMAIL_LABEL_UNCONFIRMED: a label is missing.');\nif (ready.archive === true && answer.labelIds.includes('INBOX')) throw new Error('GMAIL_LABEL_UNCONFIRMED: still in the inbox.');\nreturn [{ json: { gmail_message_id: ready.gmail_message_id, label_problem: false } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000052",
+      "name": "Note Label Problem",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        6380,
+        640
+      ],
+      "parameters": {
+        "jsCode": "// The email is filed, but its labels or archive did not finish. Note it and carry on with the batch:\n// Report Problems After Filing fails the run at the end with one alert. Filing is never undone.\nconst plan = $('Plan Gmail Labels').first().json;\nreturn [{ json: { gmail_message_id: plan.gmail_message_id, label_problem: true } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000053",
+      "name": "Trial Copy Wanted",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        6600,
+        400
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8000-000000000054",
+              "leftValue": "={{ $('Plan Gmail Labels').first().json.trial_copy === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000055",
+      "name": "Send Trial Copy",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        6820,
+        400
+      ],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "kind": "={{ $('Plan Gmail Labels').first().json.trial.kind }}",
+            "ref": "={{ $('Plan Gmail Labels').first().json.trial.ref }}",
+            "short": "={{ $('Plan Gmail Labels').first().json.trial.short }}",
+            "lines": "={{ $('Plan Gmail Labels').first().json.trial.lines }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "kind",
+              "displayName": "kind",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "ref",
+              "displayName": "ref",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000056",
+      "name": "Check Trial Copy Sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        7040,
+        400
+      ],
+      "parameters": {
+        "jsCode": "// XB Accounts Notice Email answers { outcome, reason }. Done means sent, or held as a duplicate of a trial\n// copy already sent (the same email run again). Anything else is a trial copy problem (filing is not touched).\nconst answer = $input.first() ? $input.first().json : null;\nconst outcome = answer && typeof answer.outcome === 'string' ? answer.outcome : '';\nconst reason = answer && typeof answer.reason === 'string' ? answer.reason : '';\nif (outcome === 'sent' || (outcome === 'held' && reason === 'NOTICE_DUPLICATE')) {\n  return [{ json: Object.assign({}, $('Trial Copy Wanted').first().json, { trial_problem: false }) }];\n}\nconst code = (value) => (/^[A-Za-z0-9_]{1,40}$/.test(value) ? value : 'none');\nthrow new Error('TRIAL_COPY_FAILED: ' + code(outcome) + ':' + code(reason));\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000057",
+      "name": "Note Trial Copy Problem",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        7040,
+        640
+      ],
+      "parameters": {
+        "jsCode": "// The email is filed, but the owner's trial copy did not go out. Note it and carry on with the batch:\n// Report Problems After Filing fails the run at the end with one alert. Filing is never undone.\nreturn [{ json: Object.assign({}, $('Trial Copy Wanted').first().json, { trial_problem: true }) }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000058",
+      "name": "Report Problems After Filing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        160
+      ],
+      "parameters": {
+        "jsCode": "// Runs once after every email of this check was handled (#117 G1-T). Filing never waits on Gmail labels or\n// the trial copy, but a missing label, archive or trial copy must not pass silently: when any email has one,\n// this builds one TC-NOTICE alert (Gmail message ids, last 3 characters only) and the run ends as failed.\n// Nothing else reaches the alert: no address, amount, supplier, invoice number or email text.\nconst handled = $input.all().map((item) => item.json || {});\nconst tail = (id) => '...' + String(id || '').replace(/[^A-Za-z0-9]/g, '').slice(-3);\nconst list = (problem) => [...new Set(handled.filter((h) => h[problem] === true).map((h) => tail(h.gmail_message_id)))];\nconst labels = list('label_problem');\nconst trials = list('trial_problem');\nif (labels.length === 0 && trials.length === 0) return [];\nconst shown = (ids) => ids.slice(0, 10).join(', ') + (ids.length > 10 ? ' and ' + (ids.length - 10) + ' more' : '');\nconst key = labels.length ? 'run_failed:gmail_label_failed' : 'run_failed:trial_copy_failed';\nconst lines = ['Town Council notice intake: every notice in this check was filed, but a step after filing did not finish.'];\nif (labels.length) lines.push('Gmail label or archive not done for Gmail message(s) ending ' + shown(labels) + '.');\nif (trials.length) lines.push('Trial copy email not sent for Gmail message(s) ending ' + shown(trials) + '.');\nlines.push('Nothing needs filing again. What to do: label those emails by hand in the intake mailbox (archive only',\n  'the ones filed without review), check the intake mailbox Gmail credential and XB Accounts Notice Email, as',\n  'described in docs/town_council_notice_intake.md (After filing).');\nreturn [{ json: { alert: { severity: 'ERROR', key, short: key, lines } } }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8000-000000000080",
+      "name": "After Filing",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        4580,
+        -80
+      ],
+      "parameters": {
+        "content": "# After filing: Gmail labels, archive, trial copy\n\n- Runs only for an email whose notice or review note was just stored and read back.\n- Lists the intake mailbox's labels once, creates any missing name, then one modify call: add the labels; remove INBOX (archive) only for a filed notice.\n- With trial_copy true: one INTAKE_TRIAL email to the operations inbox through XB Accounts Notice Email.\n- A problem here never undoes filing: the email is noted and the run fails after the batch with one TC-NOTICE alert.\n",
+        "height": 260,
+        "width": 1500
+      }
     }
   ],
   "connections": {
@@ -956,7 +1334,7 @@
       "main": [
         [
           {
-            "node": "All New Emails Handled",
+            "node": "Report Problems After Filing",
             "type": "main",
             "index": 0
           }
@@ -1273,7 +1651,7 @@
       "main": [
         [
           {
-            "node": "One Email At A Time",
+            "node": "Plan Gmail Labels",
             "type": "main",
             "index": 0
           }
@@ -1362,6 +1740,248 @@
         [
           {
             "node": "End Run As Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Gmail Labels": {
+      "main": [
+        [
+          {
+            "node": "List Mailbox Labels",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Failure Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Mailbox Labels": {
+      "main": [
+        [
+          {
+            "node": "Find Labels To Create",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Label Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find Labels To Create": {
+      "main": [
+        [
+          {
+            "node": "Any Label Missing",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Label Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Label Missing": {
+      "main": [
+        [
+          {
+            "node": "One Item Per Missing Label",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Label And Archive Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One Item Per Missing Label": {
+      "main": [
+        [
+          {
+            "node": "Create Gmail Label",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Label Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Gmail Label": {
+      "main": [
+        [
+          {
+            "node": "Collect Created Labels",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect Created Labels": {
+      "main": [
+        [
+          {
+            "node": "Label And Archive Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Label Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Label And Archive Email": {
+      "main": [
+        [
+          {
+            "node": "Check Labels Applied",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Label Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Labels Applied": {
+      "main": [
+        [
+          {
+            "node": "Trial Copy Wanted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Label Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Note Label Problem": {
+      "main": [
+        [
+          {
+            "node": "Trial Copy Wanted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Trial Copy Wanted": {
+      "main": [
+        [
+          {
+            "node": "Send Trial Copy",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Trial Copy": {
+      "main": [
+        [
+          {
+            "node": "Check Trial Copy Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Trial Copy Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Trial Copy Sent": {
+      "main": [
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Trial Copy Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Note Trial Copy Problem": {
+      "main": [
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report Problems After Filing": {
+      "main": [
+        [
+          {
+            "node": "Send Failure Alert",
             "type": "main",
             "index": 0
           }
