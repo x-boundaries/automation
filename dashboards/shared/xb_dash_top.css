@@ -11,7 +11,15 @@
  * the left. Rows use justify-content: flex-end with DOM order equal to visual order. Never use
  * row-reverse or `order`: they break keyboard focus order. At 640px and under, controls stack full
  * width and every target is at least 44px tall (also under pointer: coarse).
+ *
+ * Ask Claude (owner, 9 Dec 2026): a chat bubble at the bottom right. Open, it is a side panel of
+ * --xbt-dock-w (about 40% of the window) and the element marked .xbt-dock-shrink (the body by default)
+ * gets the same right margin, so the page shrinks beside the panel instead of being covered. At
+ * 800px and under the panel fills the screen. The page should keep about 80px of space at its bottom
+ * so the closed bubble does not sit on its last row. Optional page variable: --radius-bubble.
  */
+
+:root { --xbt-dock-w: clamp(360px, 40vw, 880px); }
 
 .xbt-top { display: grid; gap: 16px; min-width: 0; }
 .xbt-top > * { min-width: 0; }
@@ -32,7 +40,8 @@
   border-radius: var(--radius-control); padding: 6px 10px; max-width: 100%; min-width: 0; min-height: 34px;
 }
 .xbt-btn:focus-visible, .xbt-top select:focus-visible, .xbt-ask select:focus-visible, .xbt-controls select:focus-visible,
-.xbt-ask textarea:focus-visible, .xbt-splash-head:focus-visible {
+.xbt-ask textarea:focus-visible, .xbt-splash-head:focus-visible, .xbt-multi-btn:focus-visible, .xbt-check input:focus-visible,
+.xbt-multi-find:focus-visible, .xbt-fab:focus-visible {
   outline: 2px solid var(--focus, var(--accent)); outline-offset: 2px;
 }
 .xbt-muted { color: var(--muted); }
@@ -61,6 +70,33 @@
 .xbt-controls {
   display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: 8px 12px; min-width: 0;
 }
+
+/* Multi-select filter: a button that reads "All brands" / one name / "3 brands", and a list of ticks
+   under it, "All" first. The list opens under the button's right edge (controls sit on the right). */
+.xbt-multi { position: relative; }
+.xbt-multi-btn {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control); padding: 6px 10px; min-height: 34px; min-width: 160px; max-width: 100%;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; text-align: left;
+}
+.xbt-multi-btn:hover { border-color: var(--accent); }
+.xbt-multi-btn[disabled] { opacity: .55; cursor: not-allowed; }
+.xbt-multi-val { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xbt-caret { color: var(--muted); font-size: .8em; }
+.xbt-multi-pop {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; display: grid; gap: 2px;
+  min-width: max(100%, 220px); max-width: min(360px, calc(100vw - 32px)); max-height: 320px; overflow-y: auto;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); border-radius: var(--radius); padding: 6px;
+}
+.xbt-multi-pop:focus { outline: none; }
+.xbt-multi-find {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control); padding: 6px 10px; min-height: 34px; width: 100%; min-width: 0; margin-bottom: 4px;
+}
+.xbt-check { display: flex; align-items: center; gap: 8px; padding: 6px 8px; min-height: 34px; cursor: pointer; text-align: left; }
+.xbt-check input { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; flex: none; }
+.xbt-check-all { border-bottom: 1px solid var(--line); font-weight: 600; }
+.xbt-multi-pop[hidden], .xbt-check[hidden] { display: none; }
 
 /* 3. Ask Claude panel */
 .xbt-ask {
@@ -94,6 +130,45 @@
 .xbt-bar { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 16px; min-width: 0; }
 .xbt-status { flex: 1 1 220px; min-width: 0; text-align: left; align-self: center; }
 .xbt-bar-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: 8px 12px; min-width: 0; margin-left: auto; }
+
+/* 3b. Ask Claude behind a chat bubble: the bubble at the bottom right, the panel at the right edge */
+.xbt-fab {
+  position: fixed; right: calc(16px + env(safe-area-inset-right, 0px)); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 40;
+  display: inline-flex; align-items: center; gap: 8px; min-height: 48px; padding: 10px 18px;
+  font: inherit; font-weight: 600; color: var(--on-action); background: var(--action); border: 1px solid var(--action);
+  border-radius: var(--radius-bubble, var(--radius)); cursor: pointer;
+}
+.xbt-fab-icon { flex: none; }
+.xbt-dock {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 45; width: var(--xbt-dock-w); max-width: 100%;
+  display: flex; flex-direction: column; min-width: 0; background: var(--surface); color: var(--ink);
+  border-left: 1px solid var(--line-strong);
+}
+.xbt-dock-root [hidden], .xbt-dock[hidden], .xbt-fab[hidden] { display: none !important; }
+.xbt-dock > .xbt-ask {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 12px;
+  border: 0; border-radius: 0; padding: 16px 18px; overflow: hidden;
+}
+.xbt-ask-headrow { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; min-width: 0; }
+.xbt-ask-headrow .xbt-ask-head { min-width: 0; }
+.xbt-dock-close { flex: none; }
+.xbt-dock .xbt-off { flex: none; }
+.xbt-dock .xbt-ask-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+.xbt-dock .xbt-log { flex: 1 1 auto; min-height: 0; max-height: none; align-content: start; }
+/* With no conversation yet, the starter questions sit just above the question box. */
+.xbt-dock .xbt-starters { margin-top: auto; }
+.xbt-dock .xbt-in textarea { min-height: 80px; max-height: 40vh; }
+/* Desktop: the page makes room for the panel. */
+@media (min-width: 801px) {
+  html.xbt-dock-open:not(.xbt-locked) .xbt-dock-shrink { margin-right: var(--xbt-dock-w); }
+}
+/* 800px and under: the panel fills the screen and the page behind it does not scroll. */
+@media (max-width: 800px) {
+  .xbt-dock { width: 100%; border-left: 0; }
+  html.xbt-dock-full, html.xbt-dock-full body { overflow: hidden; }
+}
+/* While the splash holds the page, no bubble and no panel. */
+html.xbt-locked .xbt-dock-root { display: none !important; }
 
 /* 4. Preload splash: the only thing on the page until every file has loaded */
 .xbt-splash { min-height: calc(100vh - 68px); min-height: calc(100dvh - 68px); display: grid; place-items: center; }
@@ -141,13 +216,18 @@
   .xbt-starter { width: 100%; }
   .xbt-log { max-height: 380px; }
   .xbt-bar { flex-direction: column; align-items: stretch; }
-  .xbt-status { flex: none; }
+  .xbt-status { flex: none; align-self: stretch; }
   .xbt-bar-controls { display: grid; grid-template-columns: 1fr 1fr; margin-left: 0; }
   .xbt-bar-controls .xbt-pick { grid-column: 1 / -1; }
   .xbt-actions { flex-direction: column; align-items: stretch; }
   .xbt-ask textarea { font-size: 16px; }
+  .xbt-multi-btn { width: 100%; }
+  /* The tick list opens in the flow under its button, full width, so it never runs off the screen. */
+  .xbt-multi-pop { position: static; min-width: 0; max-width: none; margin-top: 4px; }
+  .xbt-multi-find { font-size: 16px; }
+  .xbt-dock > .xbt-ask { padding: 12px 14px; }
 }
 @media (max-width: 640px), (pointer: coarse) {
-  .xbt-btn, .xbt-ask select, .xbt-controls select { min-height: 44px; }
+  .xbt-btn, .xbt-ask select, .xbt-controls select, .xbt-multi-btn, .xbt-multi-find, .xbt-check { min-height: 44px; }
   .xbt-btn.xbt-link { min-height: 44px; padding: 0 4px; }
 }
