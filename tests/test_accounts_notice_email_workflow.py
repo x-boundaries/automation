@@ -147,6 +147,21 @@ def request(**overrides):
     return value
 
 
+TRIAL_GMAIL_ID = "18f0a1b2c3d4e5f6"
+
+
+def trial(source="TC", result="FILED", month="NOV 2026", invoice="...042",
+          drive="https://drive.google.com/file/d/FILEID1234567/view", gmail=TRIAL_GMAIL_ID):
+    """An INTAKE_TRIAL request as the intakes build it (#117 G1-T): fake ids only."""
+    return {
+        "kind": "INTAKE_TRIAL",
+        "ref": "trial:" + source.lower() + "-" + gmail,
+        "short": source + " " + result + " " + ("month unknown" if month == "unknown" else month),
+        "lines": ["Source: " + source, "Result: " + result, "Month: " + month, "Invoice number: " + invoice,
+                  "Drive file: " + drive, "Gmail message: ..." + gmail[-3:]],
+    }
+
+
 def settings(test_mode=True, **overrides):
     """Every role filled and every kind listed in live_kinds (the committed copy lists none)."""
     value = {
@@ -419,7 +434,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         notes = "\n".join(
             n["parameters"]["content"] for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.stickyNote")
         self.assertIn("Required manual configuration", notes)
-        for kind in KINDS:
+        for kind in list(KINDS) + ["INTAKE_TRIAL"]:
             self.assertIn(kind, notes)
         for text in ("Test mode", "NOTICE_DUPLICATE", "NOTICE_FLOOD", "xb_alert_email_log", "send_failed",
                      "Reply-To", "docs/accounts_notice_email.md", "live_kinds"):
@@ -433,7 +448,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         for text in list(KINDS) + list(SETTING_PLACEHOLDERS.values()) + [
                 TABLE_PLACEHOLDER, "NOTICE_DUPLICATE", "NOTICE_FLOOD", "NOTICE_SETTINGS", "NOTICE_LOG_READ_FAILED",
                 "NOTICE_INTERNAL", "Rollback", "test_mode", "live_kinds", "[XB sales TEST]",
-                "Sales Weekly - Send Report"]:
+                "Sales Weekly - Send Report", "INTAKE_TRIAL", "Intake trial copy", "trial:<source>-"]:
             self.assertIn(text, runbook)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for text in ("`ACCOUNTS`", "`ACCOUNTS-TEST`", "`held`", "NOTICE_DUPLICATE"):
@@ -741,6 +756,80 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         committed = {"test_mode": True, "live_kinds": "", **SETTING_PLACEHOLDERS}
         (out,) = self.validate(request(), config=committed)
         self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"})
+
+    # ---- INTAKE_TRIAL: the owner's trial copy of an intake run (#117 G1-T) ---- #
+    def test_intake_trial_always_goes_to_the_test_recipient_even_in_real_mode(self):
+        body = trial()
+        configs = [settings(), settings(test_mode=False), settings(test_mode=False, live_kinds="")]
+        for config in configs:
+            (out,) = self.validate(body, config=config)
+            with self.subTest(test_mode=config["test_mode"], live_kinds=config["live_kinds"][:20]):
+                self.assertIs(out["valid"], True, out)
+                self.assertEqual((out["to"], out["cc"], out["reply_to"], out["system"]),
+                                 (TEST_INBOX, "", TEST_INBOX, "ACCOUNTS-TEST"))
+                self.assertEqual(out["mail"]["subject"], "[XB accounts TEST] Intake trial copy TC FILED NOV 2026")
+                text = out["mail"]["text"]
+                self.assertTrue(text.startswith("TEST: intake trial copy, always sent to the operations inbox only\n"))
+                self.assertIn("\n".join(body["lines"]), text)
+                self.assertIn("Test mode: sent to the operations inbox only.", text)
+                self.assertNotIn("would go to", text)
+                self.assertEqual(EMAIL_RE.findall(text), [])
+        # It renders like any other lines notice, with the test banner.
+        (out,) = self.validate(body, config=settings(test_mode=False))
+        message, code = self.render(out)
+        self.assertEqual(code, "")
+        self.assertEqual(message["To"], TEST_INBOX)
+        self.assertIsNone(message["Cc"])
+
+    def test_intake_trial_may_not_be_listed_in_live_kinds(self):
+        for live in ("INTAKE_TRIAL", "AP_DUE,INTAKE_TRIAL"):
+            for kind_body in (trial(), request()):
+                (out,) = self.validate(kind_body, config=settings(test_mode=False, live_kinds=live))
+                self.assertEqual(out, {"valid": False, "reason": "NOTICE_SETTINGS"}, live)
+
+    def test_intake_trial_accepts_each_source_and_its_own_results_only(self):
+        good = [trial(), trial(source="TC", result="REVIEW", month="unknown", invoice="none", drive="none"),
+                trial(source="SIMBA", result="FILED"), trial(source="SIMBA", result="REVIEW"),
+                trial(source="CONSIGN", result="MATCH"), trial(source="CONSIGN", result="MISMATCH"),
+                trial(source="CONSIGN", result="CANNOT_CHECK", invoice="...7")]
+        for out in self.validate(*good):
+            self.assertIs(out["valid"], True, out)
+        bad_results = [trial(source="TC", result="MATCH"), trial(source="SIMBA", result="CANNOT_CHECK"),
+                       trial(source="CONSIGN", result="FILED"), trial(result="filed")]
+        for body, out in zip(bad_results, self.validate(*bad_results)):
+            self.assertEqual(out, {"valid": False, "reason": "NOTICE_LINES"}, body)
+
+    def test_intake_trial_lines_are_closed_so_no_amount_or_text_can_pass(self):
+        base = trial()
+        def with_line(index, value):
+            lines = list(base["lines"])
+            lines[index] = value
+            return dict(base, lines=lines)
+        cases = {
+            "NOTICE_LINES": [
+                dict(base, lines=base["lines"][:5]), dict(base, lines=base["lines"] + ["Total: " + AMOUNT]),
+                with_line(0, "Source: EG"), with_line(0, "Source: CONSIGN"),
+                with_line(2, "Month: Nov 2026"), with_line(2, "Month: NOV 2026 " + AMOUNT),
+                with_line(3, "Invoice number: INV-0042"), with_line(3, "Invoice number: ...0042"),
+                with_line(3, "Invoice number: ...-42"),
+                with_line(4, "Drive file: https://example.com/file/d/FILEID1234567/view"),
+                with_line(4, "Drive file: https://drive.google.com/file/d/FILEID1234567/view?x=" + CANARY),
+                with_line(5, "Gmail message: ...abc"), with_line(5, "Gmail message: " + TRIAL_GMAIL_ID),
+                with_line(1, "Result: FILED " + AMOUNT),
+            ],
+            "NOTICE_SHORT": [dict(base, short="TC FILED OCT 2026"), dict(base, short="TC FILED NOV 2026 " + AMOUNT),
+                             dict(trial(month="unknown"), short="TC FILED unknown")],
+            "NOTICE_REF": [dict(base, ref="trial:eg-" + TRIAL_GMAIL_ID), dict(base, ref="tc:" + TRIAL_GMAIL_ID),
+                           dict(base, ref="trial:tc-" + TRIAL_GMAIL_ID.upper()), dict(base, ref="trial:tc-xyz123")],
+            "NOTICE_KEYS": [dict(base, report=small_report())],
+        }
+        for reason, bodies in cases.items():
+            for body, out in zip(bodies, self.validate(*bodies)):
+                with self.subTest(reason=reason, body=str(body)[-80:]):
+                    self.assertEqual(out, {"valid": False, "reason": reason})
+        # A null report is the same as none.
+        (out,) = self.validate(dict(base, report=None))
+        self.assertIs(out["valid"], True)
 
     # ---- duplicates, flood and log ---- #
     def test_a_new_notice_is_sent_and_its_log_row_holds_codes_only(self):
