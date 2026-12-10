@@ -195,7 +195,7 @@ Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoC
 
 ## XB Performance Hub (finance dashboard)
 
-The finance dashboard is the **XB Performance Hub**, a private claude.ai page. It replaces the Sales Margin Desk at the same link (the desk's figures, renamed, with a Home page; slice 1 of #246). The page source stays private; its figures logic lives here and is embedded in the page unchanged: `dashboards/hub/hub_metrics.js` (Home), `dashboards/sales_margin_desk/top_sellers.js` (the Sales & margin views), `dashboards/sales_margin_desk/buying_tools.js` (buying questions), with the shared top band, controls, loading screen and Ask Claude from `dashboards/shared/`.
+The finance dashboard is the **XB Performance Hub**, a private claude.ai page. It replaces the Sales Margin Desk at the same link (the desk's figures, renamed, with a Home page; the first part of the Hub). The page source stays private; its figures logic lives here and is embedded in the page unchanged: `dashboards/hub/hub_metrics.js` (Home), `dashboards/sales_margin_desk/top_sellers.js` (the Sales & margin views), `dashboards/sales_margin_desk/buying_tools.js` (buying questions), with the shared top band, controls, loading screen and Ask Claude from `dashboards/shared/`.
 
 **Loading (full preload).** A full-page Google Drive screen reads every file through the viewer's own Google Drive connection before anything shows; there is no sample data and no loading text after it. Only people the two folders are shared with (view only) see figures.
 
