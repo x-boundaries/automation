@@ -8,12 +8,13 @@ writes and page loads.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import re
 import tempfile
 import unittest
 
-from courier_statement_downloader.guard import body_markers
+from courier_statement_downloader.guard import PathTemplate, ReadRule, body_markers
 from courier_statement_downloader.portal import Credentials, PlaywrightPortal
 from tests.test_run_matrix import config_for
 
@@ -168,7 +169,7 @@ class PortalWiringTests(unittest.TestCase):
 
     def test_response_for_a_passed_request_is_not_checked_again(self) -> None:
         self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
-        request = FakeRequest("POST", API + "/api/login", body=LOGIN_BODY)
+        request = FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY)
         self.route(request, FakeResponse(None, 200))
         self.assertIn(request, self.portal._passed)
         self.portal._on_response(FakeResponse(request))  # its step is used up by now
@@ -182,24 +183,24 @@ class PortalWiringTests(unittest.TestCase):
 
     def test_write_redirect_keeping_the_method_is_never_followed(self) -> None:
         self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
-        request = FakeRequest("POST", API + "/api/login", body=LOGIN_BODY)
+        request = FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY)
         route = self.route(request, FakeResponse(None, 307, "/api/login"))
         self.assertEqual(route.actions, ["fetch", "abort:blockedbyclient"])
         self.assertEqual(self.reasons(), ["write_redirect_refused"])
 
     def test_write_redirect_to_a_page_get_is_checked(self) -> None:
         self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
-        ok = self.route(FakeRequest("POST", API + "/api/login", body=LOGIN_BODY),
+        ok = self.route(FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY),
                         FakeResponse(None, 303, PORTAL + "/assets/done.json"))
         self.assertEqual(ok.actions, ["fetch", "fulfill"])
         self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
-        bad = self.route(FakeRequest("POST", API + "/api/login", body=LOGIN_BODY),
+        bad = self.route(FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY),
                          FakeResponse(None, 303, "https://elsewhere.example.net/next"))
         self.assertEqual(bad.actions, ["fetch", "abort:blockedbyclient"])
         self.assertEqual(self.reasons(), ["redirect_refused"])
 
     def test_refused_write_is_never_fetched(self) -> None:
-        route = self.route(FakeRequest("POST", API + "/api/login", body=LOGIN_BODY))
+        route = self.route(FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY))
         self.assertEqual(route.actions, ["abort:blockedbyclient"])
         self.assertEqual(self.reasons(), ["write_step_closed"])
 
@@ -231,6 +232,25 @@ class PortalWiringTests(unittest.TestCase):
     def test_allowed_read_goes_through_the_browser(self) -> None:
         route = self.route(FakeRequest("GET", PORTAL + "/assets/app.js"))
         self.assertEqual(route.actions, ["continue"])
+
+    def test_regional_read_operation_goes_through_and_its_writes_do_not(self) -> None:
+        rule = ReadRule("{region}-gw.example.com", PathTemplate.parse("/index.php/"), ("_m=country_list",))
+        config = replace(config_for(Path(self._tmp.name)), read_operations=(rule,))
+        guard = config.build_guard(capture_login=True)
+        portal = PlaywrightPortal(config, guard, Credentials("bot@example.com", "x"))
+        gateway = "https://br-gw.example.com/index.php/"
+        actions = {}
+        for name, request in {
+            "country list": FakeRequest("GET", gateway + "?_m=country_list&hlang=es_mx"),
+            "other operation": FakeRequest("GET", gateway + "?_m=get_geo_ip_location"),
+            "post": FakeRequest("POST", gateway + "?_m=country_list", body=LOGIN_BODY),
+        }.items():
+            route = FakeRoute(request, FakeResponse(None, 200))
+            portal._on_route(route)
+            actions[name] = route.actions
+        self.assertEqual(actions, {"country list": ["continue"], "other operation": ["abort:blockedbyclient"],
+                                   "post": ["abort:blockedbyclient"]})
+        self.assertEqual([d.reason for d in guard.violations], ["write_not_allowed"])
 
     def test_refused_read_is_aborted_without_a_violation(self) -> None:
         route = self.route(FakeRequest("GET", "https://tracker.example.net/t.js"))

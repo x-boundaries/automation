@@ -1,0 +1,259 @@
+/* XB dashboards: shared top section, Ask Claude panel shell and preload splash.
+ * Pairs with dashboards/shared/xb_dash_top.js; pages embed both with scripts/dashboard_embed.py.
+ *
+ * No colour, font or radius values live here: everything comes from the page's own CSS variables
+ * (brand guide section 6), so light and dark mode follow the page. The page must define:
+ *   --navy --on-navy --on-navy-muted --surface --sunk --ink --muted --line --line-strong
+ *   --accent --accent-soft --action --on-action --crit --warn --radius --radius-control
+ *   --font-display --font-body --font-code   (optional: --focus, else --accent is the focus ring)
+ *
+ * Layout rule (owner, 8 Dec 2026): controls on the right of their row, the main action last; text on
+ * the left. Rows use justify-content: flex-end with DOM order equal to visual order. Never use
+ * row-reverse or `order`: they break keyboard focus order. At 640px and under, controls stack full
+ * width and every target is at least 44px tall (also under pointer: coarse).
+ *
+ * Ask Claude (owner, 9 Dec 2026): a chat bubble at the bottom right. Open, it fills the screen at every
+ * width, like the Hub mock-up: a navy heading row (the one navy band on screen) with New chat and Close,
+ * the conversation, then the question box and chat bar at the bottom; on a wide screen the content
+ * keeps to a centred column. Which layout applies is set in xb_dash_top.js (DOCK_LAYOUT), which puts
+ * html.xbt-dock-full on the page while the panel is full screen; these rules follow that class and
+ * never a fixed width. With DOCK_LAYOUT "side" the panel is --xbt-dock-w wide over 800px and the
+ * element marked .xbt-dock-shrink (the body by default) gets the same right margin. The page should
+ * keep about 80px of space at its bottom so the closed bubble does not sit on its last row.
+ * Optional page variable: --radius-bubble.
+ */
+
+:root { --xbt-dock-w: clamp(360px, 40vw, 880px); }
+
+.xbt-top { display: grid; gap: 16px; min-width: 0; }
+.xbt-top > * { min-width: 0; }
+
+/* Shared controls */
+.xbt-btn {
+  font: inherit; color: var(--ink); cursor: pointer; background: var(--surface);
+  border: 1px solid var(--line-strong); border-radius: var(--radius-control);
+  padding: 6px 12px; font-weight: 600; min-height: 34px;
+}
+.xbt-btn:hover { border-color: var(--accent); }
+.xbt-btn.xbt-primary { background: var(--action); color: var(--on-action); border-color: var(--action); }
+.xbt-btn[disabled] { opacity: .55; cursor: not-allowed; }
+.xbt-btn.xbt-link { border: 0; background: none; padding: 0; min-height: 0; color: var(--accent); font-size: .8rem; }
+.xbt-btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.xbt-top select, .xbt-top textarea, .xbt-ask select, .xbt-ask textarea, .xbt-controls select {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control); padding: 6px 10px; max-width: 100%; min-width: 0; min-height: 34px;
+}
+.xbt-btn:focus-visible, .xbt-top select:focus-visible, .xbt-ask select:focus-visible, .xbt-controls select:focus-visible,
+.xbt-ask textarea:focus-visible, .xbt-splash-head:focus-visible, .xbt-multi-btn:focus-visible, .xbt-check input:focus-visible,
+.xbt-multi-find:focus-visible, .xbt-fab:focus-visible {
+  outline: 2px solid var(--focus, var(--accent)); outline-offset: 2px;
+}
+.xbt-muted { color: var(--muted); }
+.xbt-label { font-size: .8rem; color: var(--muted); }
+.xbt-field { display: grid; gap: 2px; min-width: 0; text-align: left; }
+.xbt-seg { display: flex; flex-wrap: wrap; }
+.xbt-seg .xbt-btn + .xbt-btn { margin-left: -1px; }
+
+/* 1. Navy band: the one navy block on the screen, navy in light and dark */
+.xbt-band {
+  display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 24px;
+  background: var(--navy); color: var(--on-navy); border-radius: var(--radius); padding: 20px 24px; min-width: 0;
+}
+.xbt-band-text { min-width: 0; }
+.xbt-eyebrow {
+  font-family: var(--font-body); font-weight: 600; font-size: .75rem; letter-spacing: .12em;
+  text-transform: uppercase; color: var(--on-navy-muted);
+}
+.xbt-title {
+  font-family: var(--font-display); font-weight: 400; font-size: 2rem; line-height: 1.2; letter-spacing: .02em;
+  margin: 0; color: var(--on-navy); overflow-wrap: anywhere;
+}
+.xbt-band-meta { font-size: .8125rem; color: var(--on-navy-muted); text-align: right; }
+
+/* 2. Page controls row: everything right-aligned, primary action last */
+.xbt-controls {
+  display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: 8px 12px; min-width: 0;
+}
+
+/* Multi-select filter: a button that reads "All brands" / one name / "3 brands", and a list of ticks
+   under it, "All" first. The list opens under the button's right edge (controls sit on the right). */
+.xbt-multi { position: relative; }
+.xbt-multi-btn {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control); padding: 6px 10px; min-height: 34px; min-width: 160px; max-width: 100%;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; text-align: left;
+}
+.xbt-multi-btn:hover { border-color: var(--accent); }
+.xbt-multi-btn[disabled] { opacity: .55; cursor: not-allowed; }
+.xbt-multi-val { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xbt-caret { color: var(--muted); font-size: .8em; }
+.xbt-multi-pop {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 30; display: grid; gap: 2px;
+  min-width: max(100%, 220px); max-width: min(360px, calc(100vw - 32px)); max-height: 320px; overflow-y: auto;
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line-strong); border-radius: var(--radius); padding: 6px;
+}
+.xbt-multi-pop:focus { outline: none; }
+.xbt-multi-find {
+  font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control); padding: 6px 10px; min-height: 34px; width: 100%; min-width: 0; margin-bottom: 4px;
+}
+.xbt-check { display: flex; align-items: center; gap: 8px; padding: 6px 8px; min-height: 34px; cursor: pointer; text-align: left; }
+.xbt-check input { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; flex: none; }
+.xbt-check-all { border-bottom: 1px solid var(--line); font-weight: 600; }
+.xbt-multi-pop[hidden], .xbt-check[hidden] { display: none; }
+
+/* 3. Ask Claude panel */
+.xbt-ask {
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 16px 18px; display: grid; gap: 12px; min-width: 0;
+}
+.xbt-ask-head { display: grid; gap: 2px; text-align: left; }
+.xbt-ask-head h2 { font-family: var(--font-display); font-weight: 400; font-size: 1.25rem; line-height: 1.3; margin: 0; }
+.xbt-ask-head p, .xbt-off, .xbt-reason, .xbt-status { margin: 0; font-size: .85rem; }
+.xbt-ask-body { display: grid; gap: 10px; min-width: 0; }
+.xbt-log { display: grid; gap: 10px; max-height: 600px; overflow-y: auto; padding: 2px; min-width: 0; }
+.xbt-msg { border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: grid; gap: 6px; min-width: 0; }
+.xbt-msg.xbt-user { background: var(--accent-soft); border-color: transparent; justify-self: end; max-width: min(100%, 680px); }
+.xbt-msg.xbt-assistant { background: var(--sunk); }
+.xbt-who {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  font-size: .72rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+}
+.xbt-who-actions { display: flex; gap: 12px; margin-left: auto; text-transform: none; letter-spacing: 0; }
+.xbt-body { overflow-wrap: anywhere; min-width: 0; }
+.xbt-user .xbt-body { white-space: pre-wrap; }
+.xbt-assistant .xbt-body { white-space: pre-wrap; }
+.xbt-assistant .xbt-body:has(p, table, ul, ol, pre) { white-space: normal; }
+.xbt-meta { font-size: .78rem; color: var(--muted); }
+.xbt-meta.xbt-warn { color: var(--warn); }
+.xbt-starters { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; min-width: 0; }
+.xbt-starter { font-weight: 400; font-size: .85rem; padding: 4px 10px; text-align: left; }
+.xbt-in { display: grid; gap: 4px; min-width: 0; }
+.xbt-in textarea { width: 100%; min-height: 64px; resize: vertical; }
+.xbt-reason.xbt-error { color: var(--crit); }
+.xbt-bar { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 8px 16px; min-width: 0; }
+.xbt-status { flex: 1 1 220px; min-width: 0; text-align: left; align-self: center; }
+.xbt-bar-controls { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: 8px 12px; min-width: 0; margin-left: auto; }
+
+/* 3b. Ask Claude behind a chat bubble: the bubble at the bottom right, the panel at the right edge */
+.xbt-fab {
+  position: fixed; right: calc(16px + env(safe-area-inset-right, 0px)); bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 40;
+  display: inline-flex; align-items: center; gap: 8px; min-height: 48px; padding: 10px 18px;
+  font: inherit; font-weight: 600; color: var(--on-action); background: var(--action); border: 1px solid var(--action);
+  border-radius: var(--radius-bubble, var(--radius)); cursor: pointer;
+}
+.xbt-fab-icon { flex: none; }
+.xbt-dock {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 45; width: var(--xbt-dock-w); max-width: 100%;
+  display: flex; flex-direction: column; min-width: 0; background: var(--surface); color: var(--ink);
+  border-left: 1px solid var(--line-strong);
+  /* Side padding that keeps the content to a centred column of at most 960px on a wide screen. */
+  --xbt-dock-pad: max(16px, calc((100% - 960px) / 2));
+}
+.xbt-dock-root [hidden], .xbt-dock[hidden], .xbt-fab[hidden] { display: none !important; }
+.xbt-dock > .xbt-ask {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 0;
+  border: 0; border-radius: 0; padding: 0; overflow: hidden;
+}
+/* Heading row: navy, with New chat and Close at the right (as in the Hub mock-up). */
+.xbt-ask-headrow {
+  display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; min-width: 0; flex: none;
+  background: var(--navy); color: var(--on-navy);
+  padding: calc(14px + env(safe-area-inset-top, 0px)) var(--xbt-dock-pad) 14px;
+}
+.xbt-ask-headrow .xbt-ask-head { min-width: 0; }
+.xbt-ask-headrow .xbt-ask-head h2 { color: var(--on-navy); }
+.xbt-ask-headrow .xbt-ask-head p { color: var(--on-navy-muted); }
+.xbt-head-acts { display: flex; gap: 8px; margin-left: auto; flex: none; }
+.xbt-ask-headrow .xbt-btn { background: transparent; color: var(--on-navy); border-color: var(--on-navy-muted); }
+.xbt-ask-headrow .xbt-btn:hover { border-color: var(--on-navy); }
+.xbt-ask-headrow .xbt-btn:focus-visible { outline-color: var(--on-navy); }
+.xbt-dock .xbt-off { flex: none; padding: 16px var(--xbt-dock-pad); }
+/* Conversation: scrolls between the heading row and the question box. */
+.xbt-dock .xbt-ask-body { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 0; }
+.xbt-dock .xbt-log { flex: 0 1 auto; min-height: 0; max-height: none; align-content: start; padding: 12px var(--xbt-dock-pad) 4px; }
+.xbt-dock .xbt-wait, .xbt-dock .xbt-starters { flex: none; padding: 12px var(--xbt-dock-pad) 0; }
+/* The question box, reason, chat bar and status stay at the bottom, under a line. */
+.xbt-dock .xbt-in { margin-top: auto; border-top: 1px solid var(--line); padding: 10px var(--xbt-dock-pad) 0; }
+.xbt-dock .xbt-reason { padding: 6px var(--xbt-dock-pad) 0; }
+.xbt-dock .xbt-bar { padding: 8px var(--xbt-dock-pad) calc(10px + env(safe-area-inset-bottom, 0px)); }
+.xbt-dock .xbt-in textarea { min-height: 80px; max-height: 40vh; }
+/* Side layout only (DOCK_LAYOUT "side", over 800px): the page makes room for the panel. */
+html.xbt-dock-open:not(.xbt-locked):not(.xbt-dock-full) .xbt-dock-shrink { margin-right: var(--xbt-dock-w); }
+/* Full screen: the panel covers the page, and the page behind it does not scroll. */
+html.xbt-dock-full .xbt-dock { left: 0; width: 100%; border-left: 0; }
+html.xbt-dock-full:not(.xbt-locked), html.xbt-dock-full:not(.xbt-locked) body { overflow: hidden; }
+/* While the splash holds the page, no bubble and no panel. */
+html.xbt-locked .xbt-dock-root { display: none !important; }
+
+/* Waiting states: the chat is never blank while something is on its way. */
+.xbt-wait, .xbt-pending { display: flex; align-items: baseline; gap: 8px; color: var(--muted); margin: 0; font-size: .92rem; }
+.xbt-pending { flex-wrap: wrap; }
+.xbt-pending-slow { flex-basis: 100%; font-size: .85rem; }
+.xbt-wait .xbt-mark, .xbt-pending .xbt-mark { color: var(--accent); }
+/* An answer that ended with no text: its meta line (the page's error, or "No answer came back") is the message. */
+.xbt-msg.xbt-noanswer .xbt-meta { font-size: .92rem; }
+
+/* 4. Preload splash: the only thing on the page until every file has loaded */
+.xbt-splash { min-height: calc(100vh - 68px); min-height: calc(100dvh - 68px); display: grid; place-items: center; }
+.xbt-splash-card {
+  width: min(100%, 560px); background: var(--surface); border: 1px solid var(--line); border-top: 6px solid var(--accent);
+  border-radius: var(--radius); padding: 24px 20px; display: grid; gap: 12px; min-width: 0; color: var(--ink);
+}
+.xbt-splash-card .xbt-eyebrow { color: var(--muted); }
+.xbt-splash-card.xbt-failed { border-top-color: var(--crit); }
+.xbt-splash-head { font-family: var(--font-display); font-weight: 400; font-size: 1.6rem; line-height: 1.2; letter-spacing: .02em; margin: 0; overflow-wrap: anywhere; }
+.xbt-failed .xbt-splash-head { color: var(--crit); }
+.xbt-splash-card p { margin: 0; }
+.xbt-progress { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.xbt-progress progress { flex: 1 1 auto; min-width: 0; height: 8px; accent-color: var(--accent); }
+.xbt-count { font-size: .85rem; white-space: nowrap; }
+.xbt-files { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.xbt-file { display: grid; grid-template-columns: 1.25em 1fr auto; gap: 8px; align-items: baseline; font-size: .92rem; }
+.xbt-file-state { font-size: .8rem; color: var(--muted); }
+.xbt-file.xbt-done .xbt-mark { color: var(--accent); }
+.xbt-file.xbt-failed .xbt-mark, .xbt-file.xbt-failed .xbt-file-state { color: var(--crit); }
+.xbt-slow { font-size: .85rem; color: var(--muted); }
+.xbt-fail { display: grid; gap: 8px; }
+.xbt-cause { font-weight: 600; }
+.xbt-ref { font-family: var(--font-code); font-size: .8rem; color: var(--muted); }
+.xbt-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.xbt-reloading {
+  position: sticky; top: 0; z-index: 5; background: var(--accent-soft); color: var(--ink);
+  border-bottom: 2px solid var(--accent); padding: 4px 12px; font-size: .85rem;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .xbt-spin { display: inline-block; animation: xbt-spin 1s linear infinite; }
+}
+@keyframes xbt-spin { to { transform: rotate(360deg); } }
+
+/* Phone width: stack every control group full width, primary action at the bottom (or right of its pair) */
+@media (max-width: 640px) {
+  .xbt-band { flex-direction: column; align-items: flex-start; padding: 16px 18px; }
+  .xbt-band-meta { text-align: left; }
+  .xbt-title { font-size: 1.7rem; }
+  .xbt-controls { flex-direction: column; align-items: stretch; }
+  .xbt-controls > * { width: 100%; }
+  .xbt-seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+  .xbt-seg .xbt-btn + .xbt-btn { margin-left: 0; }
+  .xbt-starters { flex-direction: column; align-items: stretch; }
+  .xbt-starter { width: 100%; }
+  .xbt-log { max-height: 380px; }
+  .xbt-bar { flex-direction: column; align-items: stretch; }
+  .xbt-status { flex: none; align-self: stretch; }
+  .xbt-bar-controls { display: grid; grid-template-columns: 1fr 1fr; margin-left: 0; }
+  .xbt-bar-controls .xbt-pick { grid-column: 1 / -1; }
+  .xbt-actions { flex-direction: column; align-items: stretch; }
+  .xbt-ask textarea { font-size: 16px; }
+  .xbt-multi-btn { width: 100%; }
+  /* The tick list opens in the flow under its button, full width, so it never runs off the screen. */
+  .xbt-multi-pop { position: static; min-width: 0; max-width: none; margin-top: 4px; }
+  .xbt-multi-find { font-size: 16px; }
+  /* Docked chat bar: Model and Reasoning side by side, then Send (or Stop) full width. */
+  .xbt-dock .xbt-bar-controls .xbt-pick { grid-column: auto; }
+  .xbt-dock .xbt-bar-controls .xbt-btn { grid-column: 1 / -1; }
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .xbt-btn, .xbt-ask select, .xbt-controls select, .xbt-multi-btn, .xbt-multi-find, .xbt-check { min-height: 44px; }
+  .xbt-btn.xbt-link { min-height: 44px; padding: 0 4px; }
+}

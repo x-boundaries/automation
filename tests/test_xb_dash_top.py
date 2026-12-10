@@ -1,0 +1,956 @@
+"""Offline tests for the shared dashboard top section (dashboards/shared/xb_dash_top.js and .css).
+
+Two real paths, fake data only:
+
+- Node runs the module's pure parts (HTML builders, the Ask state table, the preload runner with
+  hand-driven loads and a fake clock).
+- Headless Chrome loads tests/fixtures/xb_dash_top_harness.html after scripts/dashboard_embed.py has
+  inlined the real CSS and JS into it (the same way the private pages are built), inside iframes of
+  exactly 1400px to 360px, and measures the layout: controls on the right with the main action
+  last, text on the left, stacking and 44px targets at phone width, no sideways scroll, focus order
+  equal to visual order, the Ask Claude bubble and its full-screen panel (and, from a second build with
+  the shell's one layout word set to "side", the side panel), every waiting state of the chat, the
+  multi-select filter, and the splash's success, slow-load and failure behaviour.
+
+No Google Drive, Claude or network access. A missing Node or Chrome fails the tests (set XB_CHROME
+to the browser path if it is not in a standard place).
+"""
+
+import html as htmllib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE = ROOT / "dashboards" / "shared" / "xb_dash_top.js"
+CSS = ROOT / "dashboards" / "shared" / "xb_dash_top.css"
+HARNESS = ROOT / "tests" / "fixtures" / "xb_dash_top_harness.html"
+EMBED = ROOT / "scripts" / "dashboard_embed.py"
+TOL = 1.5  # px
+
+# ------------------------------------------------------------------ Node: pure parts
+
+NODE_DRIVER = r"""
+const T = require(process.argv[1]);
+function deferred() { let res, rej; const p = new Promise((a, b) => { res = a; rej = b; }); return { p, res, rej }; }
+const flush = () => new Promise((r) => setImmediate(r));
+
+async function preloadCase(name) {
+  // Hand-driven loads and a fake clock: nothing depends on real time.
+  const timers = []; let clock = 0;
+  const opts = {
+    setTimer: (fn, ms) => { timers.push({ fn, at: clock + ms, live: true }); return timers.length - 1; },
+    clearTimer: (i) => { timers[i].live = false; },
+    now: () => clock,
+    onUpdate: (s) => updates.push(s),
+  };
+  const advance = (ms) => { clock += ms; timers.forEach((t) => { if (t.live && t.at <= clock) { t.live = false; t.fn(); } }); };
+  const updates = [];
+  const labels = ['Sales and margin figures', 'Sales by item and day', 'Item list', 'Stock history', 'Purchase orders', 'Sales before go-live', 'AR and AP', 'Budget and targets'];
+  const d = labels.map(() => deferred());
+  const started = [];
+  let active = 0, maxActive = 0;
+  const files = labels.map((label, i) => ({ key: 'f' + i, label, load: () => {
+    started.push(i); active++; maxActive = Math.max(maxActive, active);
+    return d[i].p.finally(() => { active--; });
+  } }));
+  if (name === 'sync-throw') files[2].load = () => { throw Object.assign(new Error('boom'), { code: 'sync' }); };
+  let result = null;
+  const run = T.runPreload(files, opts).then((r) => { result = r; });
+  await flush();
+  const out = { startedFirst: started.slice() };
+  if (name === 'ok') {
+    for (let i = 0; i < 8; i++) { advance(100); d[i].res({ n: i }); await flush(); }
+    await run;
+    out.ok = result.ok; out.keys = Object.keys(result.results); out.timings = result.timings; out.maxActive = maxActive;
+    out.lastUpdate = updates[updates.length - 1];
+    out.doneSeries = updates.map((u) => u.done);
+  } else if (name === 'slow') {
+    d[0].res(1); await flush(); advance(14999); await flush();
+    out.beforeSlow = updates[updates.length - 1].slow;
+    advance(1); await flush();
+    out.atSlow = updates[updates.length - 1].slow;
+    d[1].res(1); await flush();
+    out.afterFirstSlowDone = updates[updates.length - 1].slow;
+    for (let i = 2; i < 8; i++) { d[i].res(1); await flush(); }
+    await run;
+    out.ok = result.ok; out.finalSlow = updates[updates.length - 1].slow;
+    out.liveTimers = timers.filter((t) => t.live).length;
+  } else if (name === 'fail') {
+    d[1].res(1); await flush();
+    d[3].rej(Object.assign(new Error('nope'), { code: 'not_found' })); await flush();
+    out.startedAtFail = started.slice();
+    d[0].res(1); d[2].res(1); d[4].res(1); await flush(); await flush();
+    await run;
+    out.ok = result.ok; out.failed = { key: result.failed.key, label: result.failed.label, code: result.failed.error.code };
+    out.hasResults = 'results' in result;
+    out.startedAfter = started.slice();
+    out.lastUpdate = updates[updates.length - 1];
+    out.liveTimers = timers.filter((t) => t.live).length;
+  } else if (name === 'sync-throw') {
+    d[0].res(1); d[1].res(1); await flush(); await run;
+    out.ok = result.ok; out.failed = result.failed.key; out.code = result.failed.error.code;
+  } else if (name === 'timeout') {
+    // f0 never answers; the others do. At 2 minutes f0 fails with code "timeout".
+    for (let i = 1; i < 4; i++) d[i].res(1);
+    await flush();
+    advance(119999); await flush();
+    out.beforeLimit = result === null;
+    advance(1); await flush(); await run;
+    out.ok = result.ok; out.failed = result.failed.key; out.code = result.failed.error.code;
+  } else if (name === 'drained') {
+    // f3 fails while f0-f2 still run: the run settles at once, but drained waits for f0-f2.
+    let drained = false;
+    d[3].rej(Object.assign(new Error('nope'), { code: 'x' })); await flush(); await run;
+    result.drained.then(() => { drained = true; });
+    await flush();
+    out.ok = result.ok; out.drainedAtFailure = drained; out.activeAtFailure = active;
+    d[0].res(1); d[1].rej(new Error('late')); await flush();
+    out.drainedAfterTwo = drained;
+    d[2].res(1); await flush(); await flush();
+    out.drainedAfterAll = drained; out.startedTotal = started.length;
+  }
+  return out;
+}
+
+function tryCall(fn) { try { return { value: fn() }; } catch (e) { return { error: e.code || String(e.message) }; } }
+
+(async () => {
+  const job = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+  const out = [];
+  for (const c of job) {
+    if (c.fn === 'preload') out.push(await preloadCase(c.name));
+    else if (c.fn === 'band') out.push(tryCall(() => T.bandHtml(c.cfg)));
+    else if (c.fn === 'controls') out.push(tryCall(() => T.controlsHtml(c.cfg, 'p')));
+    else if (c.fn === 'ask') out.push(tryCall(() => T.askHtml(c.cfg, 'p')));
+    else if (c.fn === 'state') out.push(T.askControlState(c.s));
+    else if (c.fn === 'status') out.push(T.statusLine(T.DEFAULT_MODELS, T.DEFAULT_EFFORTS, c.pick));
+    else if (c.fn === 'preloadConfig') out.push(await tryCall(() => T.runPreload(c.files === 'dup'
+        ? [{ key: 'a', label: 'A', load: () => 1 }, { key: 'a', label: 'B', load: () => 1 }]
+        : c.files === 'empty' ? [] : [{ key: 'a', label: '', load: () => 1 }])));
+    else if (c.fn === 'consts') out.push({ q: T.Q_MAX, starters: T.MAX_STARTERS, slow: T.SLOW_AFTER_MS, conc: T.CONCURRENCY, timeout: T.FILE_TIMEOUT_MS,
+                                          layout: T.DOCK_LAYOUT, dock: T.DOCK_FULL_QUERY, slowAnswer: T.SLOW_ANSWER_MS, find: T.MULTI_FIND_AT });
+    else if (c.fn === 'multiSummary') out.push(T.multiSummary(c.f, c.values));
+    else if (c.fn === 'multiNext') out.push(T.multiNext(c.options, c.values, c.value, c.checked));
+  }
+  process.stdout.write(JSON.stringify(out));
+})().catch((e) => { process.stderr.write(String(e.stack || e)); process.exit(1); });
+"""
+
+
+def run_node(job):
+    if not shutil.which("node"):
+        raise AssertionError("Node is required for these tests and was not found on PATH")
+    proc = subprocess.run(["node", "-e", NODE_DRIVER, str(MODULE)], input=json.dumps(job), capture_output=True,
+                          text=True, timeout=120, encoding="utf-8")
+    if proc.returncode != 0:
+        raise AssertionError("node failed: " + proc.stderr[-2000:])
+    return json.loads(proc.stdout)
+
+
+class PureParts(unittest.TestCase):
+    def test_constants_match_the_plan(self):
+        (c,) = run_node([{"fn": "consts"}])
+        self.assertEqual(c, {"q": 8000, "starters": 3, "slow": 15000, "conc": 4, "timeout": 120000,
+                             "layout": "full", "dock": "all", "slowAnswer": 10000, "find": 11})
+        css = CSS.read_text(encoding="utf-8")
+        # The layout is chosen in one place (DOCK_LAYOUT in the JS); the CSS follows its classes and
+        # keeps no width breakpoint of its own for the panel.
+        self.assertIn("html.xbt-dock-full .xbt-dock", css)
+        self.assertNotIn("min-width: 801px", css)
+        self.assertIn("--xbt-dock-w: clamp(360px, 40vw, 880px)", css, "the side layout's panel is about 40% of the window")
+        src = MODULE.read_text(encoding="utf-8")
+        self.assertEqual(src.count(SIDE_SWITCH[0]), 1, "the layout is one line in the shell")
+
+    def test_multi_select_rules(self):
+        brands = [{"value": "b1", "label": "Brand one"}, {"value": "b2", "label": "Brand two"}, {"value": "b3", "label": "Brand three"}]
+        f = {"plural": "brands", "options": brands}
+        out = run_node([
+            {"fn": "multiSummary", "f": f, "values": []},
+            {"fn": "multiSummary", "f": f, "values": ["b2"]},
+            {"fn": "multiSummary", "f": f, "values": ["b1", "b2", "b3"]},
+            {"fn": "multiSummary", "f": dict(f, allLabel="Every brand"), "values": []},
+            # Picking an item from All, picking a second (kept in option order), clearing back to All.
+            {"fn": "multiNext", "options": brands, "values": [], "value": "b2", "checked": True},
+            {"fn": "multiNext", "options": brands, "values": ["b2"], "value": "b1", "checked": True},
+            {"fn": "multiNext", "options": brands, "values": ["b2"], "value": "b2", "checked": False},
+            # The All box: ticking it clears the items; unticking it alone leaves All.
+            {"fn": "multiNext", "options": brands, "values": ["b1", "b3"], "value": None, "checked": True},
+            {"fn": "multiNext", "options": brands, "values": [], "value": None, "checked": False},
+        ])
+        self.assertEqual(out[:4], ["All brands", "Brand two", "3 brands", "Every brand"])
+        self.assertEqual(out[4:], [["b2"], ["b1", "b2"], [], [], []])
+
+    def test_multi_select_html_puts_all_first_and_ticked(self):
+        brands = [{"value": "b1", "label": "Brand <one>"}, {"value": "b2", "label": "Brand two"}]
+        many = [{"value": "c%d" % i, "label": "Cat %d" % i} for i in range(11)]
+        ok, picked, find, noplural, notarray, unknown, dup = run_node([{"fn": "controls", "cfg": {"filters": [f]}} for f in (
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands},
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands, "value": ["b2"]},
+            {"id": "cat", "label": "Category", "kind": "multi", "plural": "categories", "options": many},
+            {"id": "brand", "label": "Brand", "kind": "multi", "options": brands},
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands, "value": "b1"},
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands, "value": ["zz"]},
+            {"id": "brand", "label": "Brand", "kind": "multi", "plural": "brands", "options": brands + brands[:1]},
+        )])
+        html = ok["value"]
+        self.assertLess(html.index("data-all"), html.index('value="b1"'), "All is the first tick box")
+        self.assertIn('<input type="checkbox" data-all checked><span>All brands</span>', html)
+        self.assertIn('<input type="checkbox" value="b1"><span>Brand &lt;one&gt;</span>', html)
+        self.assertIn('<span class="xbt-multi-val" id="p-f-brand-v">All brands</span>', html)
+        self.assertIn('aria-expanded="false" aria-controls="p-f-brand-pop" aria-labelledby="p-f-brand-l p-f-brand-v"', html)
+        self.assertNotIn("xbt-multi-find", html, "no Find box for a short list")
+        self.assertIn('<input type="checkbox" data-all><span>', picked["value"])
+        self.assertIn('value="b2" checked', picked["value"])
+        self.assertIn('id="p-f-brand-v">Brand two</span>', picked["value"])
+        self.assertIn('class="xbt-multi-find"', find["value"], "a Find box from 11 options")
+        for r in (noplural, notarray, unknown, dup):
+            self.assertEqual(r.get("error"), "XBT_CONFIG")
+
+    def test_band_escapes_and_hides_an_empty_meta(self):
+        a, b, c = run_node([
+            {"fn": "band", "cfg": {"eyebrow": "X-Boundaries · <Area>", "title": "Hub & <b>co</b>", "meta": "Data as of 1 Jan 2030"}},
+            {"fn": "band", "cfg": {"title": "No meta"}},
+            {"fn": "band", "cfg": {}},
+        ])
+        self.assertIn("Hub &amp; &lt;b&gt;co&lt;/b&gt;", a["value"])
+        self.assertIn("X-Boundaries · &lt;Area&gt;", a["value"])
+        self.assertNotIn("<b>", a["value"])
+        self.assertIn('data-xbt="meta">Data as of 1 Jan 2030<', a["value"])
+        self.assertIn('data-xbt="meta" hidden>', b["value"])
+        self.assertEqual(c["error"], "XBT_CONFIG")
+
+    def test_controls_put_the_primary_action_last_and_allow_only_one(self):
+        ok, two, dup, noopt = run_node([
+            {"fn": "controls", "cfg": {"filters": [{"id": "month", "label": "Month", "value": "b",
+                                                     "options": [{"value": "a", "label": "Jan"}, {"value": "b", "label": "Feb"}]}],
+                                       "actions": [{"id": "reload", "label": "Reload", "primary": True}, {"id": "export", "label": "Export"}]}},
+            {"fn": "controls", "cfg": {"actions": [{"id": "a", "label": "A", "primary": True}, {"id": "b", "label": "B", "primary": True}]}},
+            {"fn": "controls", "cfg": {"actions": [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]}},
+            {"fn": "controls", "cfg": {"filters": [{"id": "m", "label": "M", "options": []}]}},
+        ])
+        html = ok["value"]
+        self.assertLess(html.index('data-xbt-filter="month"'), html.index('data-xbt-action="export"'))
+        self.assertLess(html.index('data-xbt-action="export"'), html.index('data-xbt-action="reload"'))
+        self.assertTrue(html.rstrip().endswith("Reload</button></div>"))
+        self.assertIn('<option value="b" selected>Feb</option>', html)
+        self.assertIn('<label class="xbt-field" for="p-f-month"><span class="xbt-label">Month</span><select', html)
+        for r in (two, dup, noopt):
+            self.assertEqual(r.get("error"), "XBT_CONFIG")
+
+    def test_ask_shell_order_limits_and_caps_starters(self):
+        (r,) = run_node([{"fn": "ask", "cfg": {"starters": ["one", "two <x>", "three", "four"], "placeholder": "e.g. <q>"}}])
+        html = r["value"]
+        self.assertEqual(html.count('class="xbt-btn xbt-starter"'), 3)
+        self.assertNotIn("four", html)
+        self.assertIn('data-starter="two &lt;x&gt;"', html)
+        self.assertIn('maxlength="8000"', html)
+        self.assertIn('role="log" aria-live="polite"', html)
+        order = [html.index(s) for s in ('data-xbt="status"', 'data-xbt="model"', 'data-xbt="effort"', 'data-xbt="new"',
+                                          'data-xbt="send"', 'data-xbt="stop"')]
+        self.assertEqual(order, sorted(order), "chat bar DOM order must be status, Model, Reasoning, New chat, Send, Stop")
+        self.assertIn('<option value="high" selected>High</option>', html)
+        self.assertIn('data-xbt="wait" role="status" hidden', html, "the Loading data line is there, hidden until needed")
+        # Docked (with a Close button): New chat moves to the heading row, before Close, as in the Hub mock-up.
+        (d,) = run_node([{"fn": "ask", "cfg": {"closeButton": True}}])
+        dock = d["value"]
+        self.assertEqual(dock.count('data-xbt="new"'), 1)
+        head_end = dock.index('data-xbt="off"')
+        self.assertLess(dock.index('data-xbt="new"'), dock.index('data-xbt="close"'))
+        self.assertLess(dock.index('data-xbt="close"'), head_end, "New chat and Close are in the heading row")
+
+    def test_ask_state_table(self):
+        states = run_node([{"fn": "state", "s": s} for s in (
+            {"available": False, "ready": True},
+            {"available": True, "ready": False},
+            {"available": True, "ready": True},
+            {"available": True, "ready": True, "busy": True},
+            {"available": True, "ready": True, "stale": True},
+            {"available": True, "ready": True, "error": {"text": "Too long.", "ref": "XB-1"}},
+            {"available": True, "ready": True, "stale": True, "busy": True},
+        )])
+        off, waiting, ready, busy, stale, err, stale_busy = states
+        self.assertTrue(off["hidden"])
+        self.assertTrue(waiting["sendDisabled"])
+        self.assertTrue(waiting["loading"], "not ready yet: the Loading data line shows")
+        self.assertEqual([x["loading"] for x in states], [False, True, False, False, False, False, False])
+        self.assertEqual(waiting["reason"], "Send is off until this page's figures have loaded.")
+        self.assertFalse(ready["sendDisabled"])
+        self.assertEqual(ready["reason"], "")
+        self.assertTrue(busy["sendHidden"] and not busy["stopHidden"] and busy["pickersDisabled"] and busy["newDisabled"])
+        self.assertTrue(stale["sendDisabled"])
+        self.assertEqual(stale["reason"], "The last read failed, so the chat is off until Reload reads it again.")
+        self.assertEqual(err["reason"], "Too long. Reference: XB-1")
+        self.assertTrue(err["reasonIsError"])
+        self.assertFalse(err["sendDisabled"])
+        self.assertFalse(stale_busy["stopHidden"], "Stop stays reachable while an answer streams")
+
+    def test_status_line(self):
+        a, b = run_node([{"fn": "status", "pick": {"model": "opus", "effort": "high"}},
+                         {"fn": "status", "pick": {"model": "haiku", "effort": "low"}}])
+        self.assertEqual(a, "Opus 5.5 · High reasoning · uses your Claude usage")
+        self.assertEqual(b, "Haiku 5.5 · Low reasoning · uses your Claude usage · Haiku may ignore the reasoning level.")
+
+
+class PreloadRunner(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ok, cls.slow, cls.fail, cls.sync, cls.timeout, cls.drained = run_node(
+            [{"fn": "preload", "name": n} for n in ("ok", "slow", "fail", "sync-throw", "timeout", "drained")])
+
+    def test_success_loads_every_file_four_at_a_time(self):
+        self.assertEqual(self.ok["startedFirst"], [0, 1, 2, 3])
+        self.assertEqual(self.ok["maxActive"], 4)
+        self.assertTrue(self.ok["ok"])
+        self.assertEqual(sorted(self.ok["keys"]), ["f%d" % i for i in range(8)])
+        self.assertEqual(self.ok["timings"]["f0"], 100)
+        self.assertEqual(self.ok["lastUpdate"]["done"], 8)
+        self.assertEqual(self.ok["doneSeries"], sorted(self.ok["doneSeries"]))
+
+    def test_slow_line_after_15_seconds_names_the_file_still_loading(self):
+        self.assertIsNone(self.slow["beforeSlow"])
+        self.assertEqual(self.slow["atSlow"], "Sales by item and day")
+        self.assertEqual(self.slow["afterFirstSlowDone"], "Item list")
+        self.assertTrue(self.slow["ok"])
+        self.assertIsNone(self.slow["finalSlow"])
+        self.assertEqual(self.slow["liveTimers"], 0)
+
+    def test_failure_names_the_file_and_never_hands_over_a_partial_set(self):
+        self.assertFalse(self.fail["ok"])
+        self.assertEqual(self.fail["failed"], {"key": "f3", "label": "Stock history", "code": "not_found"})
+        self.assertFalse(self.fail["hasResults"])
+        # f1 finished first, so f4 had started; nothing new starts after the failure.
+        self.assertEqual(self.fail["startedAtFail"], [0, 1, 2, 3, 4])
+        self.assertEqual(self.fail["startedAfter"], [0, 1, 2, 3, 4])
+        self.assertEqual(self.fail["lastUpdate"]["failed"], {"key": "f3", "label": "Stock history"})
+        self.assertIsNone(self.fail["lastUpdate"]["slow"])
+        self.assertEqual(self.fail["liveTimers"], 0)
+
+    def test_a_load_that_throws_at_once_counts_as_a_failed_file(self):
+        self.assertFalse(self.sync["ok"])
+        self.assertEqual((self.sync["failed"], self.sync["code"]), ("f2", "sync"))
+
+    def test_a_file_that_never_answers_fails_after_two_minutes(self):
+        self.assertTrue(self.timeout["beforeLimit"], "nothing settles before the limit")
+        self.assertFalse(self.timeout["ok"])
+        self.assertEqual((self.timeout["failed"], self.timeout["code"]), ("f0", "timeout"))
+
+    def test_drained_waits_for_loads_still_running_after_a_failure(self):
+        d = self.drained
+        self.assertFalse(d["ok"])
+        self.assertEqual(d["activeAtFailure"], 3)
+        self.assertFalse(d["drainedAtFailure"])
+        self.assertFalse(d["drainedAfterTwo"])
+        self.assertTrue(d["drainedAfterAll"])
+        self.assertEqual(d["startedTotal"], 4, "nothing new starts after the failure")
+
+    def test_bad_file_lists_are_refused(self):
+        dup, empty, nolabel = run_node([{"fn": "preloadConfig", "files": f} for f in ("dup", "empty", "nolabel")])
+        for r in (dup, empty, nolabel):
+            self.assertEqual(r.get("error"), "XBT_CONFIG")
+
+
+# ------------------------------------------------------------------ Chrome: layout and DOM behaviour
+
+FRAMES = [
+    ("top", 1400), ("top", 375), ("top-dark", 1400), ("ask-states", 1400),
+    ("splash-ok", 1400), ("splash-slow", 1400), ("splash-fail", 1400), ("splash-fail", 375), ("splash-reload", 1400),
+    ("top", 680), ("splash-lock", 1400), ("splash-retry-now", 1400),
+    ("top", 360), ("multi", 1400), ("multi", 375), ("dock-lock", 1400), ("ask-waits", 1400), ("ask-waits", 375),
+]
+# A second build of the same harness with the shell's one layout word set to "side": the side panel
+# of #448 must still work, so going back to it stays a one-line change.
+SIDE_FRAMES = [("top", 1400), ("top", 375)]
+SIDE_SWITCH = ('var DOCK_LAYOUT = "full";', 'var DOCK_LAYOUT = "side";')
+
+RUNNER = """<!doctype html><meta charset="utf-8"><body style="margin:0"><pre id="out">pending</pre><script>
+var PAGE = %s, FRAMES = %s, frames = [];
+FRAMES.forEach(function (f) {
+  var el = document.createElement("iframe");
+  el.name = f[0];
+  el.style.cssText = "display:block;border:0;width:" + f[1] + "px;height:2400px";
+  el.srcdoc = PAGE;
+  document.body.appendChild(el);
+  frames.push(el);
+});
+var started = Date.now();
+(function poll() {
+  var all = frames.every(function (el) { try { return el.contentWindow.__xbt_done; } catch (e) { return false; } });
+  if (!all && Date.now() - started < 60000) return setTimeout(poll, 50);
+  document.getElementById("out").textContent = JSON.stringify(frames.map(function (el, i) {
+    var r = null; try { r = el.contentWindow.__xbt_result || null; } catch (e) { r = { error: String(e) }; }
+    return { scenario: FRAMES[i][0], width: FRAMES[i][1], result: r };
+  }));
+})();
+</script>"""
+
+
+def find_chrome():
+    env = os.environ.get("XB_CHROME")
+    if env and Path(env).is_file():
+        return env
+    for name in ("chrome", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for p in (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+              r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+              "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"):
+        if Path(p).is_file():
+            return p
+    raise AssertionError("Google Chrome or Chromium is required for the layout tests; set XB_CHROME to its path")
+
+
+def build_harness(tmp):
+    page = Path(tmp) / "harness.html"
+    proc = subprocess.run([sys.executable, str(EMBED), str(HARNESS), "--out", str(page)], capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise AssertionError("dashboard_embed failed: " + proc.stderr)
+    return page.read_text(encoding="utf-8")
+
+
+def side_layout(page_html):
+    if page_html.count(SIDE_SWITCH[0]) != 1:
+        raise AssertionError("the built harness must hold the layout line exactly once")
+    return page_html.replace(*SIDE_SWITCH)
+
+
+def run_chrome(page_html, tmp, frames=FRAMES, name="runner"):
+    runner = Path(tmp) / (name + ".html")
+    runner.write_text(RUNNER % (json.dumps(page_html).replace("</", "<\\/"), json.dumps(frames)), encoding="utf-8")
+    cmd = [find_chrome(), "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+           "--disable-extensions", "--hide-scrollbars", "--user-data-dir=" + str(Path(tmp) / ("profile-" + name)),
+           "--window-size=1500,1200", "--virtual-time-budget=30000", "--dump-dom", runner.as_uri()]
+    if sys.platform.startswith("linux"):
+        cmd.insert(1, "--no-sandbox")
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
+    start = proc.stdout.find('<pre id="out">')
+    end = proc.stdout.find("</pre>", start)
+    if start < 0 or end < 0:
+        raise AssertionError("Chrome returned no result; stderr: " + proc.stderr[-2000:])
+    text = htmllib.unescape(proc.stdout[start + len('<pre id="out">'):end])
+    if text == "pending":
+        raise AssertionError("the harness did not finish inside Chrome's time budget")
+    return json.loads(text)
+
+
+class BrowserLayout(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = build_harness(tmp)
+            frames = run_chrome(page, tmp)
+            side = run_chrome(side_layout(page), tmp, SIDE_FRAMES, "side")
+        cls.r, cls.side = {}, {}
+        for into, got in ((cls.r, frames), (cls.side, side)):
+            for f in got:
+                res = f["result"]
+                if res is None:
+                    raise AssertionError(f"{f['scenario']} @ {f['width']}px did not finish")
+                if res.get("error"):
+                    raise AssertionError(f"{f['scenario']} @ {f['width']}px failed in the page: {res['error']}")
+                into[(f["scenario"], f["width"])] = res
+
+    # ---- helpers
+    def near(self, a, b, msg):
+        self.assertLessEqual(abs(a - b), TOL, f"{msg}: {a} vs {b}")
+
+    def assert_focus_follows_screen(self, tabbables, where):
+        self.assertGreater(len(tabbables), 5)
+        for a, b in zip(tabbables, tabbables[1:]):
+            ra, rb = a["rect"], b["rect"]
+            below = rb["top"] >= ra["bottom"] - TOL
+            same_row_right = rb["top"] < ra["bottom"] and ra["top"] < rb["bottom"] and rb["left"] >= ra["right"] - TOL
+            self.assertTrue(below or same_row_right,
+                            f"{where}: focus goes from {a['name']!r} to {b['name']!r}, which is not next on screen ({ra} -> {rb})")
+        for t in tabbables:
+            self.assertLessEqual(t["tabIndex"], 0, f"{where}: positive tabindex on {t['name']}")
+
+    # ---- band
+    def test_band_is_navy_with_the_title_and_date_line(self):
+        for w in (1400, 375):
+            band = self.r[("top", w)]["top"]["band"]
+            self.assertEqual(band["bg"], "rgb(15, 30, 61)", f"band background at {w}px")
+            self.assertEqual(band["titleText"], "Example Performance Hub")
+            self.assertLessEqual(band["eyebrow"]["bottom"], band["title"]["top"] + TOL)
+        wide = self.r[("top", 1400)]["top"]["band"]
+        self.near(wide["meta"]["right"], wide["box"]["right"], "date line sits at the band's right edge at 1400px")
+        self.assertLess(wide["meta"]["top"], wide["title"]["bottom"], "date line shares the title row at 1400px")
+        self.near(wide["title"]["left"], wide["box"]["left"], "title is left-aligned")
+        narrow = self.r[("top", 375)]["top"]["band"]
+        self.assertGreaterEqual(narrow["meta"]["top"], narrow["title"]["bottom"] - TOL, "date line stacks under the title at 375px")
+        self.near(narrow["meta"]["left"], narrow["box"]["left"], "date line is left-aligned when stacked")
+
+    def test_band_stays_navy_in_dark_mode(self):
+        dark = self.r[("top-dark", 1400)]
+        self.assertEqual(dark["top"]["band"]["bg"], "rgb(15, 30, 61)")
+        self.assertNotEqual(dark["dock"]["open"]["ask"]["bg"], self.r[("top", 1400)]["dock"]["open"]["ask"]["bg"],
+                            "the Ask panel follows the dark tokens")
+
+    # ---- 1400px: controls right, text left
+    def test_desktop_controls_are_right_aligned_with_the_main_action_last(self):
+        t = self.r[("top", 1400)]["top"]
+        o = self.r[("top", 1400)]["dock"]["open"]
+        rows = {
+            "page filters": (t["controls"]["box"], t["controls"]["kids"], 200),
+            "starter questions": (o["starters"]["box"], o["starters"]["kids"], 100),
+            "chat bar": (o["bar"]["box"], o["bar"]["kids"], 100),
+        }
+        for label, (box, kids, gap) in rows.items():
+            self.assertTrue(kids, label)
+            self.near(kids[-1]["rect"]["right"], box["right"], f"{label}: last control ends at the row's right edge")
+            self.assertGreater(kids[0]["rect"]["left"], box["left"] + gap, f"{label}: controls are not on the left")
+        # Controls of different heights share one row, aligned on their bottom edge.
+        for label in ("page filters", "chat bar"):
+            bottoms = {round(k["rect"]["bottom"]) for k in rows[label][1]}
+            self.assertEqual(len(bottoms), 1, f"{label}: one row at 1400px")
+        self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload")
+        self.assertTrue(t["controls"]["kids"][-1]["primary"])
+        self.assertEqual([k["name"][:9] for k in o["bar"]["kids"]], ["ModelOpus", "Reasoning", "Send"],
+                         "the docked bar holds Model, Reasoning and Send (New chat is in the heading row)")
+        self.assertEqual(len(o["starters"]["kids"]), 3, "at most 3 starter questions")
+
+    def test_desktop_text_stays_left(self):
+        o = self.r[("top", 1400)]["dock"]["open"]
+        # Full screen on a wide window: the content keeps to a centred column of 960px.
+        head, inbox = o["ask"]["head"], o["ask"]["inBox"]
+        self.near(head["left"], (1400 - 960) / 2, "the heading row's content starts at the column's left edge")
+        self.near(head["right"], 1400 - (1400 - 960) / 2, "and ends at its right edge")
+        self.near(inbox["left"], head["left"], "the question box keeps to the same column")
+        self.near(inbox["right"], head["right"], "the question box keeps to the same column")
+        for key in ("h2", "subline"):
+            self.near(o["ask"][key]["left"], head["left"], f"{key} starts at the column's left edge")
+        for key in ("inputLabel", "textarea"):
+            self.near(o["ask"][key]["left"], inbox["left"], f"{key} starts at the column's left edge")
+        self.near(o["ask"]["close"]["right"], head["right"], "Close sits at the column's right edge")
+        self.assertLess(o["ask"]["close"]["top"], o["ask"]["h2"]["bottom"], "Close shares the heading's row")
+        self.assertTrue(o["ask"]["newInHead"], "New chat is in the heading row, as in the Hub mock-up")
+        self.near(o["ask"]["newChat"]["top"], o["ask"]["close"]["top"], "New chat sits beside Close")
+        self.assertLess(o["ask"]["newChat"]["right"], o["ask"]["close"]["left"], "New chat comes before Close")
+        self.near(o["bar"]["status"]["left"], o["bar"]["box"]["left"], "status line starts at the left")
+        self.assertIn("Opus 5.5 · High reasoning · uses your Claude usage", o["bar"]["statusText"])
+        for f in o["bar"]["fieldLabels"]:
+            self.near(f["label"]["left"], f["select"]["left"], "dropdown label sits directly above its dropdown")
+            self.assertLessEqual(f["label"]["bottom"], f["select"]["top"] + TOL)
+
+    # ---- 375px and 360px: stacked, full width, 44px, no sideways scroll
+    def test_phone_stacks_controls_full_width_with_44px_targets(self):
+        for w in (375, 360):
+            t = self.r[("top", w)]["top"]
+            o = self.r[("top", w)]["dock"]["open"]
+            for v in (t["viewport"], o["viewport"]):
+                self.assertLessEqual(v["scrollWidth"], v["clientWidth"], f"no horizontal scroll at {w}px")
+                self.assertEqual(v["clientWidth"], w)
+            for label, part in (("page filters", t["controls"]), ("starter questions", o["starters"])):
+                box = part["box"]
+                for k in part["kids"]:
+                    self.near(k["rect"]["left"], box["left"], f"{label}: {k['name']} starts at the left edge at {w}px")
+                    self.near(k["rect"]["right"], box["right"], f"{label}: {k['name']} reaches the right edge at {w}px")
+                tops = [k["rect"]["top"] for k in part["kids"]]
+                self.assertEqual(tops, sorted(tops), f"{label}: stacked top to bottom in DOM order")
+            self.assertEqual(t["controls"]["kids"][-1]["name"], "Reload", "Reload is at the bottom")
+            for k in o["starters"]["kids"]:
+                self.assertIn(k["align"], ("left", "start"), "starter text stays left inside the full-width button")
+            kids = {k["name"].split("Opus")[0].split("Low")[0]: k["rect"] for k in o["bar"]["kids"]}
+            bar = o["bar"]["box"]
+            # Docked chat bar on a phone: Model and Reasoning side by side, then Send full width.
+            self.near(kids["Model"]["top"], kids["Reasoning"]["top"], "Model and Reasoning share a row")
+            self.near(kids["Model"]["left"], bar["left"], "Model on the left")
+            self.near(kids["Reasoning"]["right"], bar["right"], "Reasoning on the right")
+            self.assertGreaterEqual(kids["Send"]["top"], kids["Model"]["bottom"] - TOL, "Send under the dropdowns")
+            self.near(kids["Send"]["left"], bar["left"], "Send is full width")
+            self.near(kids["Send"]["right"], bar["right"], "Send is full width")
+            self.near(o["bar"]["status"]["left"], bar["left"], f"the status line stays left at {w}px")
+            for target in t["targets"] + o["targets"]:
+                self.assertGreaterEqual(target["height"], 44 - 0.01, f"touch target {target['name']!r} at {w}px")
+            self.assertGreaterEqual(t["bubble"]["rect"]["height"], 44, "the bubble is a 44px target")
+            self.assertGreaterEqual(t["band"]["meta"]["top"], t["band"]["title"]["bottom"] - TOL)
+
+    # ---- focus order
+    def test_focus_order_equals_visual_order(self):
+        for w in (1400, 375, 360):
+            t = self.r[("top", w)]["top"]
+            o = self.r[("top", w)]["dock"]["open"]
+            self.assertEqual(t["breakers"], [], f"no reversed flex, CSS order or positive tabindex at {w}px")
+            self.assertEqual(o["breakers"], [], f"the Ask panel at {w}px")
+            self.assert_focus_follows_screen(t["tabbables"], f"page at {w}px")
+            self.assertEqual(t["tabbables"][-1]["name"], "Ask Claude", "the bubble is last, like its place on screen")
+            self.assert_focus_follows_screen(o["tabbables"], f"Ask panel at {w}px")
+            names = [x["name"] for x in o["tabbables"]]
+            self.assertEqual(names[:2], ["New chat", "Close Ask Claude"])
+            self.assertLess(names.index("Model"), names.index("Send"))
+            self.assertEqual(names[-1], "Send")
+
+    # ---- Ask Claude behind the bubble (owner ruling, 9 Dec 2026)
+    def test_bubble_sits_at_the_bottom_right_and_the_chat_is_not_under_the_controls(self):
+        for w in (1400, 680, 375, 360):
+            t = self.r[("top", w)]["top"]
+            b, v = t["bubble"], t["viewport"]
+            self.assertFalse(t["askInTop"], f"no Ask panel under the controls at {w}px")
+            self.assertFalse(t["dockShown"], "the panel starts closed")
+            self.assertTrue(b["shown"])
+            self.assertEqual((b["tag"], b["type"], b["name"]), ("BUTTON", "button", "Ask Claude"), "a real button with a label")
+            self.assertEqual((b["expanded"], b["controls"]), ("false", "h-dock"))
+            self.near(b["rect"]["right"], v["clientWidth"] - 16, f"bubble at the right edge at {w}px")
+            self.near(b["rect"]["bottom"], v["innerHeight"] - 16, f"bubble at the bottom at {w}px")
+            self.assertTrue(b["lastInBody"], "the bubble and panel are added at the end of the page")
+
+    def test_panel_fills_the_screen_at_every_width(self):
+        # Owner, 9 Dec 2026: full screen on every screen size for now, like the Hub mock-up.
+        for w in (1400, 680, 375, 360):
+            d = self.r[("top", w)]["dock"]
+            o = d["open"]
+            v = o["viewport"]
+            self.assertTrue(o["shown"])
+            self.assertEqual((o["rect"]["left"], o["rect"]["top"]), (0, 0), f"full screen at {w}px")
+            self.near(o["rect"]["right"], w, f"full width at {w}px")
+            self.near(o["rect"]["bottom"], v["innerHeight"], f"full height at {w}px")
+            self.assertEqual((o["role"], o["ariaModal"], o["labelledBy"]), ("dialog", "true", "Ask Claude"))
+            self.assertEqual(o["bodyOverflow"], "hidden", "the page behind does not scroll")
+            self.assertLessEqual(v["scrollWidth"], v["clientWidth"], "no horizontal scroll with the panel open")
+            self.assertIn("xbt-dock-full", o["htmlClass"])
+            self.near(o["wrap"]["right"], d["steps"][0]["wrap"]["right"], "the page keeps its width under the panel")
+            self.assertFalse(o["bubbleShown"])
+            self.assertEqual(o["bubbleExpanded"], "false", "the hidden bubble does not claim to be expanded")
+            self.assertTrue(o["focusInDock"] and o["focusTag"] == "TEXTAREA", "focus moves into the panel, to the question box")
+            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Send", "New chat"),
+                             "Tab stays inside the full-screen panel")
+            # The heading row is navy with white text (the one navy band on screen), in light and dark.
+            self.assertEqual(o["ask"]["headBg"], "rgb(15, 30, 61)")
+            self.assertEqual(o["ask"]["headColor"], "rgb(255, 255, 255)")
+            # The bar keeps its controls on the right, Send last.
+            self.near(o["bar"]["kids"][-1]["rect"]["right"], o["bar"]["box"]["right"], "Send at the bar's right edge")
+            self.assertEqual(o["bar"]["kids"][-1]["name"], "Send")
+        self.assertEqual(self.r[("top-dark", 1400)]["dock"]["open"]["ask"]["headBg"], "rgb(15, 30, 61)")
+
+    def test_side_layout_is_one_word_away(self):
+        # The same harness built with DOCK_LAYOUT = "side": the side panel of #448 still works.
+        d = self.side[("top", 1400)]["dock"]
+        o, v = d["open"], d["open"]["viewport"]
+        self.near(o["rect"]["width"], 0.4 * v["clientWidth"], "about 40% of the window")
+        self.near(o["rect"]["right"], v["clientWidth"], "panel at the right edge")
+        self.near(o["rect"]["bottom"], v["innerHeight"], "full height")
+        self.assertLessEqual(o["wrap"]["right"], o["rect"]["left"] + TOL, "the page shrinks beside the panel, not under it")
+        self.assertLessEqual(v["scrollWidth"], v["clientWidth"])
+        self.assertEqual(o["ariaModal"], "false")
+        self.assertEqual(o["bodyOverflow"], "visible", "the page still scrolls beside the panel")
+        self.assertEqual(d["tabFromLast"]["to"], d["tabFromLast"]["from"], "no Tab trap beside the page")
+        self.near(d["steps"][0]["wrap"]["right"], 1300, "the page takes its full width again after closing")
+        bar = o["bar"]
+        self.assertGreaterEqual(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"] - TOL, "the bar wraps in the 560px panel")
+        self.near(bar["kids"][-1]["rect"]["right"], bar["box"]["right"], "Send ends at the bar's right edge")
+        self.assertEqual(self.side[("top", 1400)]["dock"]["steps"][-1]["dockShown"], False, "Esc on the page beside it closes it")
+        n = self.side[("top", 375)]["dock"]
+        self.assertEqual((n["open"]["rect"]["left"], n["open"]["ariaModal"]), (0, "true"), "still full screen on a phone")
+        self.near(n["open"]["rect"]["right"], 375, "full width on a phone")
+
+    def test_esc_and_close_return_focus_and_keep_the_conversation(self):
+        for w in (1400, 375):
+            d = self.r[("top", w)]["dock"]
+            esc, reopened, closed, api_closed, esc_outside = d["steps"]
+            for snap in (esc, closed, esc_outside):
+                self.assertFalse(snap["dockShown"], f"{snap['label']} closes the panel at {w}px")
+                self.assertTrue(snap["bubbleShown"])
+                self.assertEqual(snap["bubbleExpanded"], "false")
+                self.assertEqual(snap["focused"], "Ask Claude", "focus goes back to the bubble")
+                self.assertEqual(snap["htmlClass"], "")
+            # Closed, the page changed tab, reopened: the same conversation and the unsent draft are there.
+            self.assertEqual(reopened["messages"], 2)
+            self.assertEqual(reopened["input"], "draft kept")
+            self.assertEqual(reopened["meta"], "Answered by Opus 5.5", "the Answered by line is kept")
+            self.assertEqual(reopened["copy"], "Copy", "Copy is kept")
+            # A page control that opened the panel gets the focus back.
+            self.assertTrue(d["apiOpen"]["isOpen"])
+            self.assertEqual(api_closed["focused"], "Ask about this table")
+            self.assertEqual(d["secondMount"], "XBT_CONFIG", "a second Ask panel on the same page is refused")
+            self.assertEqual(d["secondMountOtherPrefix"], "XBT_CONFIG", "also with another idPrefix")
+            self.assertEqual(d["bubbles"], 1, "one bubble on the page")
+
+    def test_the_chat_is_never_blank_while_waiting(self):
+        thinking = "◌Thinking…"
+        slow_hint = "Still waiting for Claude. If a permission prompt is showing, answer it to go on, or press Stop."
+        denied = "Ask Claude is turned off for this page. You can allow it in the artifact's Permissions menu, then reload the page."
+        for w in (1400, 375):
+            r = self.r[("ask-waits", w)]
+            s = {x["label"]: x for x in r["steps"]}
+            # Opened before the page's figures (or its Ask engine) are ready.
+            early = s["opened before ready"]
+            self.assertEqual(early["wait"], "◌Loading data…")
+            # The mark turns, unless the viewer asks for reduced motion (some CI runners do): then it stands still.
+            self.assertEqual(early["waitAnimated"], not early["reduceMotion"], "the Loading data mark follows the motion setting")
+            self.assertEqual(early["waitRole"], "status")
+            self.assertTrue(early["sendDisabled"])
+            self.assertEqual(early["reason"], "Send is off until this page's figures have loaded.", "Send is off with its reason")
+            self.assertEqual(s["ready"]["wait"], "", "the Loading data line goes once the page is ready")
+            # Sent, no text yet: the reproduced blank answer box now says Thinking, with a turning mark.
+            (m,) = s["sent, no text yet"]["messages"]
+            self.assertEqual(m["body"], thinking)
+            self.assertTrue(m["waiting"])
+            self.assertEqual(m["spinAnimated"], not s["sent, no text yet"]["reduceMotion"], "the mark follows the motion setting")
+            self.assertGreater(m["height"], 50, "the answer box is not an empty strip")
+            self.assertTrue(s["sent, no text yet"]["stopShown"] and not s["sent, no text yet"]["sendShown"])
+            self.assertEqual(s["sent, no text yet"]["status"], "Thinking…")
+            # Slow first answer (a first-use permission prompt or a slow start): it says what may hold it.
+            self.assertEqual(s["slow first answer"]["messages"][0]["body"], thinking + slow_hint)
+            first = s["first text"]["messages"][0]
+            self.assertEqual((first["body"], first["waiting"]), ("Partial example answer", False), "streamed text replaces the line")
+            self.assertEqual(s["answered"]["messages"][0]["meta"], "Answered by Opus 5.5")
+            # Ended with no text and no message from the page.
+            none = s["ended with no text"]["messages"][1]
+            self.assertEqual((none["body"], none["meta"], none["warn"]), ("", "No answer came back. Try again.", True))
+            # A denied permission or an error from the page is shown as that plain message.
+            no = s["permission denied"]["messages"][2]
+            self.assertEqual((no["body"], no["meta"], no["warn"]), ("", denied, True))
+            # The next question: only the new answer waits; the ended ones keep their message.
+            nxt = s["next question while earlier ones ended"]["messages"]
+            self.assertEqual([x["body"] for x in nxt], ["Partial example answer", "", "", thinking])
+            self.assertEqual(nxt[1]["meta"], "No answer came back. Try again.")
+            self.assertEqual(s["stopped before any text"]["messages"][3]["meta"], "Stopped.")
+            for st in r["steps"]:
+                if st["off"]:
+                    continue  # Ask Claude off: the conversation is hidden and the off line is the message
+                for i, x in enumerate(st["messages"]):
+                    self.assertTrue(x["body"] or x["meta"], f"{st['label']}: answer {i + 1} is blank at {w}px")
+            self.assertEqual(s["stale"]["wait"], "", "a failed read is a plain message, not a loading line")
+            self.assertEqual(s["stale"]["reason"], "The last read failed, so the chat is off until Reload reads it again.")
+            self.assertEqual(s["not available"]["off"], "Ask Claude is not available in this view.")
+            self.assertEqual(r["afterClear"]["messages"], 0, "New chat clears a waiting answer and its timer")
+
+    def test_splash_hides_the_bubble_until_every_file_has_loaded(self):
+        locked, unlocked, relocked = self.r[("dock-lock", 1400)]["steps"]
+        self.assertFalse(locked["bubbleShown"])
+        self.assertIn("xbt-locked", locked["htmlClass"])
+        self.assertTrue(unlocked["bubbleShown"])
+        self.assertNotIn("xbt-locked", unlocked["htmlClass"])
+        self.assertFalse(relocked["bubbleShown"] or relocked["dockShown"], "a locked page shows no chat")
+        self.assertEqual(relocked["bodyMargin"], "0px", "and keeps no room for a hidden panel")
+
+    # ---- multi-select filter
+    def test_multi_select_all_first_then_items_then_back_to_all(self):
+        for w in (1400, 375):
+            r = self.r[("multi", w)]
+            s = {x["label"]: x for x in r["steps"]}
+            ticked = lambda snap: [b[0] for b in snap["boxes"] if b[2]]
+            self.assertEqual(s["start"]["summary"], "All brands")
+            self.assertEqual(ticked(s["start"]), ["ALL"], "All is ticked by default")
+            self.assertEqual(s["start"]["boxes"][0][:2], ["ALL", "All brands"], "All is first")
+            self.assertEqual((s["start"]["expanded"], s["start"]["popShown"]), ("false", False))
+            self.assertEqual((s["open"]["expanded"], s["open"]["popShown"]), ("true", True))
+            self.assertEqual(s["open"]["focused"], "ALL", "focus moves into the list")
+            self.assertEqual((s["one"]["summary"], ticked(s["one"])), ("Example brand two", ["b2"]), "picking an item unticks All")
+            self.assertEqual((s["two"]["summary"], ticked(s["two"])), ("2 brands", ["b2", "b3"]))
+            self.assertEqual((s["three"]["summary"], ticked(s["three"])), ("3 brands", ["b1", "b2", "b3"]))
+            self.assertEqual((s["cleared"]["summary"], ticked(s["cleared"])), ("All brands", ["ALL"]), "clearing goes back to All")
+            self.assertEqual(ticked(s["all ticked"]), ["ALL"], "ticking All clears the items")
+            self.assertEqual(ticked(s["all unticked alone"]), ["ALL"], "All cannot be unticked on its own")
+            self.assertEqual(r["calls"], [["b2"], ["b2", "b3"], ["b1", "b2", "b3"], ["b1", "b3"], ["b1"], [], ["b4"], [], []])
+            self.assertEqual(r["arrow"], "b3", "arrow keys move through the list")
+            self.assertEqual((s["esc"]["popShown"], s["esc"]["focused"], s["esc"]["expanded"]), (False, "All brands▾", "false"),
+                             "Esc closes the list and puts focus back on its button")
+            self.assertEqual(r["value"], [])
+            self.assertEqual((s["set by page"]["summary"], r["valueAfterSet"]), ("2 brands", ["b1", "b4"]),
+                             "setValue keeps option order and does not call onChange")
+            self.assertEqual(r["badSet"], "XBT_CONFIG")
+            self.assertTrue(s["reopened"]["popShown"])
+            self.assertFalse(s["focus left"]["popShown"], "focus leaving the field closes the list")
+            self.assertTrue(s["disabled"]["btnDisabled"] and not s["disabled"]["popShown"])
+            self.assertTrue(r["find"]["shown"] and r["find"]["focused"], "a long list opens on its Find box")
+            shown = [b[0] for b in s["find"]["boxes"] if b[3]]
+            self.assertEqual(shown, ["ALL", "c1", "c10", "c11", "c12"], "Find keeps All and the matching rows")
+            self.assertEqual(s["find"]["summary"], "Example category 3", "a preset value shows on the button")
+            self.assertEqual(r["period"], "m", "period controls stay single-choice")
+            self.assertLessEqual(r["viewport"]["scrollWidth"], r["viewport"]["clientWidth"])
+            pop = s["open"]["pop"]
+            self.assertGreaterEqual(pop["left"], 0)
+            self.assertLessEqual(pop["right"], r["viewport"]["clientWidth"])
+        wide = {x["label"]: x for x in self.r[("multi", 1400)]["steps"]}["open"]
+        self.near(wide["pop"]["right"], wide["btn"]["right"], "the list opens under the button's right edge")
+        narrow = {x["label"]: x for x in self.r[("multi", 375)]["steps"]}["open"]
+        self.near(narrow["btn"]["left"], 16, "full-width button at 375px")
+        self.near(narrow["btn"]["right"], 359, "full-width button at 375px")
+        self.near(narrow["pop"]["left"], narrow["btn"]["left"], "the list is full width under its button")
+        self.near(narrow["pop"]["right"], narrow["btn"]["right"], "the list is full width under its button")
+        for h in narrow["rowHeights"] + [narrow["btn"]["height"]]:
+            self.assertGreaterEqual(h, 44 - 0.01, "44px rows at 375px")
+
+    # ---- Ask shell behaviour
+    def test_ask_shell_states_and_keys(self):
+        r = self.r[("ask-states", 1400)]
+        s = {x["label"]: x for x in r["steps"]}
+        self.assertTrue(s["waiting"]["sendDisabled"])
+        self.assertEqual(s["waiting"]["reason"], "Send is off until this page's figures have loaded.")
+        self.assertEqual(s["send while waiting"]["input"], "early question", "nothing is sent while waiting")
+        self.assertFalse(s["ready"]["sendDisabled"])
+        self.assertEqual(r["starter"]["value"], "Compare <brand> by size")
+        self.assertEqual((r["starter"]["selStart"], r["starter"]["selEnd"]), (8, 15), "the <...> part is selected")
+        self.assertTrue(r["starter"]["focused"])
+        self.assertEqual(s["shift enter"]["input"], "line one", "Shift+Enter does not send")
+        self.assertEqual(s["enter sent"]["input"], "")
+        self.assertEqual(r["sent"], ["first question", "please keep this", "next question"])
+        self.assertEqual(s["error kept until the next question"]["reason"],
+                         "The question was too long for the model. Reference: XB-ABC12-3D4")
+        self.assertEqual(s["sent after error"]["reason"], "", "a new question clears the old error line")
+        self.assertFalse(s["sent after error"]["reasonError"])
+        self.assertEqual(s["send returned false"]["input"], "please keep this", "onSend returning false keeps the text")
+        self.assertTrue(s["ready"]["startersShown"])
+        self.assertFalse(s["busy"]["startersShown"], "starters only while the chat is empty")
+        self.assertTrue(s["busy"]["stopShown"] and not s["busy"]["sendShown"])
+        self.assertTrue(s["busy"]["modelDisabled"] and s["busy"]["newDisabled"])
+        self.assertEqual(s["busy"]["status"], "Thinking…")
+        self.assertEqual(r["calls"]["stop"], 1)
+        self.assertEqual(r["userHtml"], "first question &lt;b&gt;not bold&lt;/b&gt;", "user text is never HTML")
+        self.assertTrue(s["answered"]["sendShown"] and not s["answered"]["stopShown"])
+        self.assertEqual(s["answered"]["messages"], 2)
+        self.assertEqual(s["error"]["reason"], "The question was too long for the model. Reference: XB-ABC12-3D4")
+        self.assertTrue(s["error"]["reasonError"])
+        self.assertTrue(s["stale"]["sendDisabled"])
+        self.assertEqual(s["stale"]["reason"], "The last read failed, so the chat is off until Reload reads it again.")
+        self.assertIn("Haiku 5.5 · High reasoning", s["haiku picked"]["status"])
+        self.assertEqual(json.loads(r["stored"]), {"model": "haiku", "effort": "high"})
+        self.assertEqual(r["calls"]["picks"], [{"model": "haiku", "effort": "high"}])
+        self.assertEqual(r["reloadedPick"], {"model": "haiku", "effort": "high"}, "the choice is read back on the next mount")
+        self.assertEqual(s["new chat"]["messages"], 0)
+        self.assertTrue(s["new chat"]["startersShown"])
+        self.assertEqual(r["calls"]["newChat"], 1)
+        self.assertTrue(s["not available"]["offShown"] and not s["not available"]["bodyShown"])
+
+    # ---- splash
+    def test_splash_success_unlocks_only_after_every_file(self):
+        r = self.r[("splash-ok", 1400)]
+        mounted, mounted_wait, loading, done = r["steps"]
+        for m in (mounted, mounted_wait):
+            self.assertTrue(m["appHidden"] and m["appInert"], "page hidden and inert from mount, before start()")
+            self.assertTrue(m["splashShown"])
+            self.assertEqual(m["count"], "0 of 8 loaded")
+            self.assertEqual({state for _, state in m["rows"]}, {"Waiting"})
+        self.assertTrue(loading["splashShown"])
+        self.assertTrue(loading["appHidden"] and loading["appInert"], "page hidden and inert while loading")
+        self.assertEqual(loading["figures"], "")
+        self.assertRegex(loading["count"], r"^[0-7] of 8 loaded$")
+        self.assertEqual(loading["heading"], "Loading figures from Google Drive…")
+        self.assertEqual(len(loading["rows"]), 8)
+        self.assertTrue(r["ok"])
+        self.assertLessEqual(r["maxActive"], 4)
+        self.assertEqual(r["started"], 8)
+        self.assertFalse(done["splashShown"])
+        self.assertFalse(done["appHidden"] or done["appInert"])
+        self.assertEqual(done["figures"], "figures for 8 files")
+        self.assertEqual(len(r["ready"]), 1)
+        self.assertEqual(r["ready"][0]["keys"], sorted(["feed", "days", "items", "hist", "po", "old", "arap", "budget"]))
+        self.assertEqual(r["ready"][0]["timed"], 8)
+
+    def test_splash_slow_load_names_the_file(self):
+        r = self.r[("splash-slow", 1400)]
+        before, slow, done = r["steps"]
+        self.assertEqual(before["slow"], "")
+        self.assertEqual(slow["slow"], "Still loading: Sales by item and day. Large files can take up to a minute.")
+        self.assertEqual(slow["count"], "7 of 8 loaded")
+        self.assertIn(["days", "Loading"], slow["rows"])
+        self.assertIn(["feed", "Loaded"], slow["rows"])
+        self.assertTrue(slow["appHidden"] and slow["appInert"])
+        self.assertFalse(done["splashShown"] or done["appHidden"])
+        self.assertEqual(len(r["ready"]), 1)
+
+    def test_splash_failure_names_the_file_offers_retry_and_shows_no_figures(self):
+        for w in (1400, 375):
+            r = self.r[("splash-fail", w)]
+            failed, retrying, after = r["steps"]
+            self.assertEqual(r["failedKey"], "hist")
+            self.assertTrue(failed["failed"])
+            self.assertEqual(failed["heading"], "Could not load Stock history")
+            self.assertEqual(failed["cause"], "The file Stock history is missing from the Drive folder.")
+            self.assertEqual(failed["ref"], "Reference: " + r["ref"])
+            self.assertRegex(failed["ref"], r"^Reference: XB-TEST-\d+$")
+            self.assertTrue(failed["retryShown"])
+            self.assertIn(["hist", "Failed"], failed["rows"])
+            self.assertTrue(failed["appHidden"] and failed["appInert"], "no page and no figures after a failure")
+            self.assertEqual(failed["figures"], "")
+            self.assertEqual(r["readyAfterFail"], 0)
+            self.assertEqual(r["startedAfterWait"], r["startedAtFailure"], "no new file starts after a failure")
+            self.assertEqual(r["focusedAtFailure"], "Could not load Stock history", "focus moves to the failure heading")
+            self.assertLessEqual(failed["viewport"]["scrollWidth"], failed["viewport"]["clientWidth"])
+            # Try again restarts the whole load, then unlocks.
+            self.assertFalse(retrying["failed"])
+            self.assertEqual(retrying["heading"], "Loading figures from Google Drive…")
+            self.assertTrue(retrying["appHidden"])
+            self.assertFalse(after["splashShown"] or after["appHidden"] or after["appInert"])
+            self.assertEqual(after["figures"], "figures for 8 files")
+            self.assertEqual(len(r["ready"]), 1)
+        wide = self.r[("splash-fail", 1400)]["steps"][0]
+        self.near(wide["retry"]["right"], wide["cardBox"]["right"], "Try again sits on the right at 1400px")
+        narrow = self.r[("splash-fail", 375)]["steps"][0]
+        self.near(narrow["retry"]["left"], narrow["cardBox"]["left"], "Try again is full width at 375px")
+        self.near(narrow["retry"]["right"], narrow["cardBox"]["right"], "Try again is full width at 375px")
+        self.assertGreaterEqual(narrow["retryHeight"], 44 - 0.01)
+
+    def test_reload_keeps_figures_and_swaps_them_at_once(self):
+        r = self.r[("splash-reload", 1400)]
+        s = {x["label"]: x for x in r["steps"]}
+        self.assertFalse(s["unlocked"]["appHidden"])
+        self.assertTrue(s["reloading"]["reloadBar"], "a thin Reloading bar over the current figures")
+        self.assertFalse(s["reloading"]["appHidden"])
+        self.assertFalse(s["reloading"]["splashShown"])
+        self.assertFalse(s["reloaded"]["reloadBar"])
+        self.assertEqual([x["reload"] for x in r["ready"]], [False, True])
+        self.assertEqual(r["reloadFails"], ["po"])
+        self.assertFalse(s["reload failed"]["appHidden"], "a failed reload keeps the last figures")
+        self.assertEqual(s["reload failed"]["figures"], "figures for 8 files")
+        self.assertFalse(s["reload failed"]["reloadBar"])
+        self.assertTrue(s["locked"]["appHidden"] and s["locked"]["appInert"])
+        self.assertEqual(s["locked"]["heading"], "Could not load Purchase orders")
+        self.assert_card_agrees(s["locked"], "po")
+
+    def assert_card_agrees(self, snap, failed_key):
+        # The failure card's list and count must agree with its heading (G2 round 1, F1).
+        rows = dict(snap["rows"])
+        self.assertEqual(rows[failed_key], "Failed")
+        loaded = sum(1 for v in rows.values() if v == "Loaded")
+        self.assertLess(loaded, 8)
+        self.assertEqual(snap["count"], f"{loaded} of 8 loaded")
+        self.assertEqual(snap["progress"], [loaded, 8])
+
+    def test_lock_after_a_good_load_marks_the_file_failed(self):
+        unlocked, locked = self.r[("splash-lock", 1400)]["steps"]
+        self.assertEqual(unlocked["count"], "8 of 8 loaded")
+        self.assertEqual(locked["heading"], "Could not load Item list")
+        self.assertTrue(locked["appHidden"] and locked["appInert"])
+        self.assert_card_agrees(locked, "items")
+        self.assertEqual(locked["count"], "7 of 8 loaded")
+
+    def test_try_again_waits_for_the_failed_run_and_stays_within_four_calls(self):
+        r = self.r[("splash-retry-now", 1400)]
+        waiting, after = r["steps"]
+        self.assertEqual(r["activeAtFailure"], 3, "three loads of the failed run were still running")
+        self.assertEqual(waiting["heading"], "Loading figures from Google Drive…")
+        self.assertEqual(waiting["count"], "0 of 8 loaded")
+        self.assertTrue(waiting["appHidden"])
+        self.assertLessEqual(r["maxActive"], 4, "never more than 4 Drive calls at once, retries included")
+        self.assertFalse(after["splashShown"] or after["appHidden"])
+        self.assertEqual(len(r["ready"]), 1)
+
+    def test_splash_has_one_live_region_the_count(self):
+        for key in (("splash-ok", 1400), ("splash-fail", 1400)):
+            for snap in self.r[key]["steps"]:
+                if snap["splashShown"]:
+                    self.assertEqual(snap["liveRegions"], ["status//xbt-muted xbt-count"], f"{key} {snap['label']}")
+
+    def test_chat_bar_keeps_controls_right(self):
+        # Full screen at 1400px: the status line on the left and the controls on the right of one row.
+        bar = self.r[("top", 1400)]["dock"]["open"]["bar"]
+        self.assertLess(bar["kids"][0]["rect"]["top"], bar["status"]["bottom"], "status and controls share the row")
+        self.near(bar["kids"][-1]["rect"]["right"], bar["box"]["right"], "Send ends at the bar's right edge")
+        self.assertGreater(bar["kids"][0]["rect"]["left"], bar["box"]["left"] + 50, "controls are not on the left")
+        self.assertEqual(bar["kids"][-1]["name"], "Send")
+        t = self.r[("top", 680)]["top"]
+        self.near(t["controls"]["kids"][-1]["rect"]["right"], t["controls"]["box"]["right"], "Reload at the right at 680px")
+        self.assertLessEqual(t["viewport"]["scrollWidth"], t["viewport"]["clientWidth"])
+        self.assert_focus_follows_screen(t["tabbables"], "top at 680px")
+
+
+if __name__ == "__main__":
+    unittest.main()

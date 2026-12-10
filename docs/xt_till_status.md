@@ -4,7 +4,13 @@
 
 Slice S2 also puts the traveller on the `TREKKERS` member type in AutoCount while the trip code is live (so staff see it at the till), makes an AutoCount record for a traveller who has none, and tags the Shopify customer `trekkers-trip`; at trip end the record goes back to `GUEST`.
 
-**Status:** built, off. Merging changes nothing live. Every switch is off and nothing is installed. The S2 AutoCount switch is refused until the member tools' slice S3 (member core and the tags tool read the traveller type) is merged, and creates also until the member sign-up sync's slice S4 (it links a created record); each of those PRs clears its own flag (`AC2_WRITES_NEED_S3`, `CREATES_NEED_S4`). Each live step below needs the owner's OK at the time.
+**Status:** live in observe since 8 Dec 2026, every write switch off.
+- The scheduled task `\XB\XB-XtTillStatus` on the AutoCount server runs `observe` hourly from 10:20 to 22:20 from a pinned clone. `shopify_write_enabled`, `ac2_write_enabled`, `create_enabled` and `tag_write_enabled` are all false, so it counts and keeps its run record but changes nothing in Shopify or AutoCount.
+- Installed with it: the tool's Shopify app "XB XT Till Status", the error emails (system `XT-TILL`, through "XT Till Status - Error Email" and "XB Ops Alert Email"), and the member type `TREKKERS` in AutoCount (S2-L2). Steps L1 to L3 and S2-L1 to S2-L3 below are done.
+- `outlet_hours` is `{}` on the server (every hour counts) until step H-L1 sets the owner's till hours, so the evening `pos_sync_stale` email continues until then (see "Till sync and shop hours").
+- Merging changes nothing live: the task runs its pinned clone, and a new commit reaches the server only through a VM step with the owner's OK.
+
+The S2 AutoCount switch is refused until the member tools' slice S3 (member core and the tags tool read the traveller type) is merged, and creates also until the member sign-up sync's slice S4 (it links a created record); each of those PRs clears its own flag (`AC2_WRITES_NEED_S3`, `CREATES_NEED_S4`). Each live step below needs the owner's OK at the time.
 
 ## For the owner
 
@@ -57,7 +63,21 @@ One completed till receipt (not cancelled, total above zero) dated from the day 
 | Not the XT shape (not one customer, not 15%, combines with something, the code differs from its title) | Left alone: alert `xt_code_unexpected`. |
 | Ended, closed or deleted in Shopify | Nothing. |
 
-**No Shopify write at all in a run** when any till has not synced within `sync_stale_minutes` (counts could be low), the AutoCount server clock is more than 10 minutes from the VM clock, a read failed, the code search was cut off at its page cap, or the switch is off. Counting and the run record still happen. Only an under-count is accepted; a code is never closed early.
+**No Shopify write at all in a run** when any till has not synced within `sync_stale_minutes` of its shop's open time (counts could be low; alert `pos_sync_stale`), the AutoCount server clock is more than 10 minutes from the VM clock, a read failed, the code search was cut off at its page cap, or the switch is off. Counting and the run record still happen. Only an under-count is accepted; a code is never closed early.
+
+### Till sync and shop hours
+
+A till syncs its receipts to AutoCount only while its till PC is on, and some till PCs go off before others. The tool used to measure the lag on the wall clock, so every run after a till PC went off, or before the first sync of the morning, raised `pos_sync_stale` and emailed a WARN that cleared by itself (last syncs 20:54 and 16:59 on 8 Dec 2026, then 10:18 and 10:12 on the morning of 9 Dec).
+
+- **The rule (owner choice A, 9 Dec 2026):** with `outlet_hours` set for an outlet, a till is stale when the open minutes since its last finished sync are over `sync_stale_minutes`. Closed hours do not count. Example with 10:00-17:00 and 240: last sync 16:59 is 1 minute behind all night; from 10:00 the next day it gains a minute a minute, and if nothing syncs it is stale at 14:00.
+- **A real lag still alerts:** a till that stops syncing while its shop is open goes stale after 240 open minutes, and stays stale overnight and the next morning until it syncs.
+- **Unknown is stale:** an outlet with no sync row, or a sync time that is not a time, holds writes and alerts, as before.
+- **Not used:** "a till is stale when it has receipts newer than its last sync". AutoCount only holds the receipts a sync has already brought in (8 Dec: newest receipts 20:51 and 11:20, both before that day's last sync), so the unsent receipts that make a till stale are never visible there, and the check could never fire.
+- **Limits:** one window per outlet, the same every day. A day the shop is shut (a public holiday, or a weekly closed day) still counts its hours, so a whole closed day alerts once that afternoon (writes held, the safe side). An outlet's hours set later than its real closing time bring back the evening email; set them earlier and a real evening lag waits until the next open hours. Use the real hours.
+- The run-level hold is unchanged: any stale till means no Shopify write that run.
+- **Planned live values (step H-L1):** XB01 `10:00` to `22:00` and XB05 `10:00` to `17:00` (owner, 9 Dec 2026). Any other outlet is open 24/7 and gets no entry.
+  - **Why XB05 ends at 17:00:** XB05's till PC is switched off at about 17:00. It stopped syncing then on every observed day (last syncs 17:12 on 1 Dec and 16:59 on 8 Dec), although the shop's hours are 10:00 to 22:00. The tool cannot tell a till PC switched off (nothing left to sync) from a broken sync while sales go on, so this is settled in the config, not the code.
+  - **Accepted by the owner:** any XB05 till sales after 17:00 reach AutoCount the next morning, and are counted then. With `10:00` to `22:00`, the 21:20 run would warn every such day; with `10:00` to `17:00` it stays quiet. A real lag still alerts: an XB05 till that stops syncing before 13:00 is stale after 240 open minutes.
 
 ## Slice S2: the traveller type and the customer tag
 
@@ -109,6 +129,7 @@ Each hourly run, after the code limits, in this order (all under the shared type
 | `outlets` | `OUT01`, `OUT02` | The till `Location` codes whose sync time must be fresh (V-XT0 item 5). |
 | `member_rates` | `[15]` | The rate texts that count (`15%`, `15.00%`). |
 | `sync_stale_minutes` | `240` | Older till sync: no Shopify write that run. V-XT0 saw one outlet about two hours behind on a shop day, so 120 would stop many runs; 240 still stops a till that has not synced for half a shop day. Check the `stale_outlets` count in the first observe runs. |
+| `outlet_hours` | `{}` | Shop hours per outlet in Singapore time, for example `{"OUT01": ["10:00", "21:00"], "OUT02": ["10:00", "17:00"]}`: only open minutes count towards `sync_stale_minutes`. An outlet left out counts every hour (the old rule). Each name must be in `outlets`; open before close on the same day, `HH:MM`. See "Till sync and shop hours" below. |
 | `code_lookback_days` | `460` | Codes made earlier are not read (15 months). |
 | `sql` | read-only login | Server, database, login and Credential Manager target; `remark_column` `null` (a backup; `Remarks` is the till's column). |
 | `alert` | off | The stock exporter's alert block: https webhook, header name, one secret source. |
@@ -135,17 +156,18 @@ Exit codes: 0 ok, 3 alerts or a stop (or a hold), 1 a failed run, 2 refused. `re
 
 | Step | What | Who |
 | --- | --- | --- |
-| L0 | Done: V-XT0 read-only facts (1 Dec 2026, below) and the till look T1 (2 Dec 2026, above). Still open: the `MemberType` code length, confirmed by the owner in the AutoCount screen when creating `TREKKERS` (slice S2) | owner |
-| L1 | Shopify app "XB XT Till Status" with `read_customers`, `write_customers`, `read_discounts`, `write_discounts`, installed on the XB store; client ID and secret into the task account's environment variables (never in chat) | owner |
-| L2 | Pinned clone on the VM, private config (switch off), `init`, one `observe` by hand, then the task with `scripts/install_xt_till_status_task.ps1 -Mode observe` (dry run first: `-DryRun`) | VM Claude |
-| L3 | Import "XT Till Status - Error Email" inactive, re-import `XB Ops Alert Email` with `XT-TILL`, bind credentials, then the alert switch | owner + Controller |
+| L0 | Done: V-XT0 read-only facts (1 Dec 2026, below) and the till look T1 (2 Dec 2026, above). The `MemberType` code length was confirmed at S2-L2 | owner |
+| L1 | Done 8 Dec 2026. Shopify app "XB XT Till Status" with `read_customers`, `write_customers`, `read_discounts`, `write_discounts`, installed on the XB store; client ID and secret into the task account's environment variables (never in chat) | owner |
+| L2 | Done 8 Dec 2026 (S2 code, hourly observe, alert on). Pinned clone on the VM, private config (switch off), `init`, one `observe` by hand, then the task with `scripts/install_xt_till_status_task.ps1 -Mode observe` (dry run first: `-DryRun`) | VM Claude |
+| L3 | Done 8 Dec 2026 (with S2-L1). Import "XT Till Status - Error Email" inactive, re-import `XB Ops Alert Email` with `XT-TILL`, bind credentials, then the alert switch | owner + Controller |
 | L4 | `shopify_write_enabled` true, first `apply` by hand with `max_code_writes_per_run` low, read back each code; then the task in `apply` mode | VM Claude, owner OK |
-| S2-L1 | Before any S2 code runs on the VM: re-import "XT Till Status - Error Email" with the S2 alert codes (the old one refuses them) | owner + Controller |
-| S2-L2 | Create the member type `TREKKERS` in AutoCount (owner, screen) and confirm the `MemberType` length; set `xt_member_type_max_length` | owner |
-| S2-L3 | S2 observe (needs L2 done): disable the task, copy the ledger folder and the private config, then the pinned clone at the S2 commit, run `observe`, read the `would_type_*`, `would_create`, `would_tag_*` counts | VM Claude |
+| S2-L1 | Done 8 Dec 2026. Before any S2 code runs on the VM: re-import "XT Till Status - Error Email" with the S2 alert codes (the old one refuses them) | owner + Controller |
+| S2-L2 | Done 8 Dec 2026. Create the member type `TREKKERS` in AutoCount (owner, screen) and confirm the `MemberType` length; set `xt_member_type_max_length` | owner |
+| S2-L3 | Done 9 Dec 2026. S2 observe (needs L2 done): disable the task, copy the ledger folder and the private config, then the pinned clone at the S2 commit, run `observe`, read the `would_type_*`, `would_create`, `would_tag_*` counts | VM Claude |
 | S2-L4 | After the member tools' slice S3 merges: the pinned clone at a commit where `check-config` accepts the AutoCount switch, a copy of the private config, then `ac2_write_enabled` true with the live lock root, credential and login mode; one `apply` by hand with caps of 1; read back each record | VM Claude, owner OK |
 | S2-L5 | `tag_write_enabled` true (app has `write_customers`), one `apply` by hand, read back the tags | VM Claude, owner OK |
 | S2-L6 | After the sign-up sync's slice S4 merges: `create_enabled` true; one create by hand, read back | VM Claude, owner OK |
+| H-L1 | Shop hours (after the shop-hours change merges). First point the task at a pinned clone at a commit with `outlet_hours` (older code refuses the key and the run fails). Then add to the private config `"outlet_hours": {"XB01": ["10:00", "22:00"], "XB05": ["10:00", "17:00"]}` (owner, 9 Dec 2026: XB05's till PC is off after about 17:00; see "Till sync and shop hours"). Any other outlet is open 24/7 and gets no entry. Run `check-config`: it shows `outlet_hours` 2. Read `stale_outlets` in the next 21:20, 22:20 and 10:20 runs | VM Claude, owner OK |
 
 Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UAT: none in S1 (nothing changes at the till). S2 owner UAT after S2-L4: at the till, a traveller with a live code shows `TREKKERS`; after the trip ends it shows `GUEST`.
 

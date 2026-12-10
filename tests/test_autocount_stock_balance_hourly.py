@@ -240,13 +240,23 @@ class FakeSession:
         name = "po_lines" if sql == hourly.analysis.PO_LINES_QUERY else "gr_lines"
         return copy.deepcopy(self.source.purchasing_rows.get(name, []))
 
+    def read_analysis_adjustments(self, sql, params):
+        self.source.adjust_reads.append((sql, list(params)))
+        if self.source.adjust_error:
+            raise hourly.SourceReadError("SQL read failed")
+        return copy.deepcopy(self.source.adjust_rows)
+
 
 class FakeSource:
     def __init__(self, balances=None, no_row_items=None, sync_rows=None, identity=None,
                  changecounts=None, multi_uom=0, lock_timeouts=None, sync_error=False, ledger=None,
                  item_master=None, locations=None, item_uoms=None, sql_now=SQL_NOW, analysis_rows=None,
-                 analysis_error=False, purchasing_rows=None, purchasing_error=False):
+                 analysis_error=False, purchasing_rows=None, purchasing_error=False, adjust_rows=None,
+                 adjust_error=False):
         self.sql_now = sql_now
+        self.adjust_rows = list(adjust_rows or [])
+        self.adjust_error = adjust_error
+        self.adjust_reads = []
         self.analysis_rows = list(analysis_rows or [])
         self.analysis_error = analysis_error
         self.analysis_reads = []
@@ -373,6 +383,11 @@ class ConfigValidationTests(TempDirTestCase):
         self.assertEqual(settings["daily_close"], {"backfill_start": "2026-08-01", "restate_days": 7})
         self.assertFalse(settings["retention"]["prune_enabled"], "pruning is switched on at the VM step only")
         self.assertTrue(settings["rows"]["exclude_non_stock_items"])
+        # #246 L8-A: adjustments off until the VM step; till rows at the e-sales location are outlet
+        # sales (S7), never "other".
+        analysis_cfg = settings["analysis"]
+        self.assertFalse(analysis_cfg["adjustments"]["enabled"])
+        self.assertEqual(hourly.analysis.resolve_channel("OS", "LOC-E", None, False, analysis_cfg), "outlet")
         # #292 S2: off by default, fake codes only; the real maps are filled at VM proof.
         analysis_cfg = settings["analysis"]
         self.assertFalse(analysis_cfg["enabled"])
@@ -2007,6 +2022,22 @@ class LiveCheckSqlTests(unittest.TestCase):
             self.assertIn("COL_LENGTH(N'dbo.%s', N'%s')" % (table, column), self.code)
         # Counts per DocType and location only: the debtor code is never selected or grouped.
         self.assertNotIn("DebtorCode,", self.code.replace("COL_LENGTH(N'dbo.IV', N'DebtorCode')", ""))
+
+    def test_step11_checks_the_adjustment_columns_and_returns_totals_only(self):
+        # #246 L8-A: the columns the adjustment read uses, and kind totals with no text coming back.
+        for table, column in (("StockDTL", "DocType"), ("StockDTL", "DocKey"), ("ADJ", "DocKey"),
+                              ("ADJ", "Description"), ("StockTake", "ToAdjDocKey")):
+            self.assertIn("COL_LENGTH(N'dbo.%s', N'%s')" % (table, column), self.code)
+        step11 = self.text.split("-- 11.", 1)[1].split("SET NOEXEC OFF", 1)[0]
+        code = "\n".join(line.split("--", 1)[0] for line in step11.splitlines())
+        totals = code.split("SELECT\n    k.AdjustKind", 1)[1].split("FROM (", 1)[0]
+        self.assertNotIn("Description", totals)
+        self.assertNotIn("ItemCode", totals)
+        self.assertIn("d.ItemCode NOT IN (N'Default Item')", code)
+        # The rule matches the exporter's defaults.
+        defaults = hourly.analysis.DEFAULT_ANALYSIS["adjustments"]
+        self.assertIn("LIKE N'%s%%'" % defaults["stock_take_prefixes"][0], code)
+        self.assertIn("LIKE N'%%%s%%'" % defaults["staff_purchase_markers"][0], code)
 
     def test_step8_leaves_out_the_placeholder_item(self):
         step8 = self.text.split("-- 8.", 1)[1].split("-- 9.", 1)[0]
@@ -4337,19 +4368,22 @@ class AnalysisRunTests(AnalysisTestCase):
     def test_settings_sha256_leaves_an_inert_purchasing_block_out(self):
         # G2 L1: pulling the purchasing code leaves the manifest's source.settings_sha256 unchanged for
         # settings that do not switch purchasing on (main's hash had no purchasing block at all).
-        def legacy(settings):
-            old = dict(settings, analysis={k: v for k, v in settings["analysis"].items() if k != "purchasing"})
+        # #246 L8-A: the same holds for an inert adjustments block.
+        def legacy(settings, keep=()):
+            old = dict(settings, analysis={k: v for k, v in settings["analysis"].items()
+                                           if k in keep or k not in ("purchasing", "adjustments")})
             return hashlib.sha256(json.dumps(old, sort_keys=True).encode("utf-8")).hexdigest()
 
         inert = copy.deepcopy(ANALYSIS_ON)
         inert["purchasing"] = {"enabled": False, "stale_days": 30}
+        inert["adjustments"] = {"enabled": False, "remove_kinds": ["stock_take"]}
         for settings in (self.settings(), self.on(), self.settings(analysis=inert)):
             self.assertIn("purchasing", settings["analysis"])
+            self.assertIn("adjustments", settings["analysis"])
             self.assertEqual(hourly.settings_sha256(settings), legacy(settings))
         on = self.purchasing_on()
         self.assertNotEqual(hourly.settings_sha256(on), legacy(on))
-        self.assertEqual(hourly.settings_sha256(on),
-                         hashlib.sha256(json.dumps(on, sort_keys=True).encode("utf-8")).hexdigest())
+        self.assertEqual(hourly.settings_sha256(on), legacy(on, keep=("purchasing",)))
         manifest, _source = self.go(self.on(), at(2026, 8, 4))
         self.assertEqual(manifest["source"]["settings_sha256"], legacy(self.on()))
 
@@ -4404,6 +4438,83 @@ class AnalysisRunTests(AnalysisTestCase):
         self.assertEqual(v12["counts"]["items_excluded"], 1)
         self.assertFalse(by_code["FAKE-A"]["excluded"])
         self.assertEqual([r[0] for r in v12["items"]], [r[0] for r in v1["items"]], "no item is dropped")
+
+
+def adjust_row(item, loc, day, kind, qty):
+    qty = Decimal(str(qty))
+    return {"ItemCode": item, "Location": loc, "DocDay": day, "AdjustKind": kind, "Qty": qty,
+            "QtyIn": max(qty, Decimal(0)), "QtyOut": max(-qty, Decimal(0)), "LedgerRows": 1}
+
+
+class AdjustmentRunTests(AnalysisTestCase):
+    """#246 L8-A: the adjustment read on the analysis connection and the new stock-state fields."""
+
+    def adjust_on(self, **overrides):
+        raw = copy.deepcopy(ANALYSIS_ON)
+        raw["adjustments"] = {"enabled": True}
+        return self.settings(analysis=raw, **overrides)
+
+    def adjust_source(self, when, **kwargs):
+        # FAKE-B's 5 opening units at LOC-B leave through a stock take on 2 Aug.
+        ledger = aug_ledger() + [led("FAKE-B", "LOC-B", -5, day=date(2026, 8, 2))]
+        kwargs.setdefault("adjust_rows", [adjust_row("FAKE-B", "LOC-B", date(2026, 8, 2), "stock_take", -5)])
+        return ledger_source(ledger, AUG_ITEMS, sql_now=when + timedelta(seconds=1),
+                             analysis_rows=aug_analysis_rows(), **kwargs)
+
+    def test_off_reads_nothing_and_writes_the_old_shape(self):
+        _manifest, source = self.go(self.on(), at(2026, 8, 4), self.adjust_source(at(2026, 8, 4)))
+        self.assertEqual(source.adjust_reads, [])
+        state = self.gz(self.archive, hourly.analysis.STATE_NAME)
+        self.assertNotIn("schema_minor", state)
+        self.assertEqual(state["fields"][-1], "group")
+        meta = json.loads((self.archive / hourly.analysis.MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertNotIn("adjustments", meta)
+
+    def test_on_reads_once_and_appends_the_fields(self):
+        settings = self.adjust_on(output={"delivery_root": str(self.delivery)})
+        manifest, source = self.go(settings, at(2026, 8, 4), self.adjust_source(at(2026, 8, 4)))
+        self.assertEqual(self.status()["analysis_status"], "published")
+        self.assertEqual(len(source.adjust_reads), 1)
+        sql, params = source.adjust_reads[0]
+        self.assertEqual(sql, hourly.analysis.adjustments_query(settings["analysis"]))
+        self.assertEqual(params[-2:], [date(2026, 8, 1), date(2026, 8, 4)], "the day after go-live to next midnight")
+        self.assertEqual(manifest["source"]["queries_sha256"]["analysis_adjustments"], hourly.query_sha256(sql))
+        state = self.gz(self.delivery, hourly.analysis.STATE_NAME)
+        self.assertEqual((state["schema_version"], state["schema_minor"]), (1, 2))
+        self.assertEqual(state["fields"][-3:], ["zero_intervals_ex_adjust", "adjust_days", "adjust_units"])
+        f = {name: n for n, name in enumerate(state["fields"])}
+        rows = {(state["items"][r[f["item"]]], state["pools"][r[f["pool"]]]["id"]): r for r in state["rows"]}
+        b = rows[("FAKE-B", "retail")]
+        day = (date(2026, 8, 2) - date.fromisoformat(state["day0"])).days
+        self.assertEqual(b[f["zero_intervals"]], [[day, day + 1]], "the stock take empties the pool")
+        self.assertEqual((b[f["zero_intervals_ex_adjust"]], b[f["adjust_days"]], b[f["adjust_units"]]), ([], 1, 5))
+        meta = json.loads((self.delivery / hourly.analysis.MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(meta["adjustments"]["kinds"]["stock_take"],
+                         {"ledger_rows": 1, "units_in": 0, "units_out": 5, "removed": True})
+
+    def test_read_failure_fails_the_analysis_and_keeps_the_hourly_files(self):
+        settings = self.adjust_on()
+        manifest, _source = self.go(settings, at(2026, 8, 4), self.adjust_source(at(2026, 8, 4), adjust_error=True))
+        self.assertEqual(manifest["status"], "success")
+        status = self.status()
+        self.assertEqual((status["feed_status"], status["item_index_status"]), ("published", "published"))
+        self.assertEqual((status["analysis_status"], status["analysis_failure_class"]), ("failed", "analysis_read_failed"))
+        self.assertEqual(self.files(self.archive), {})
+
+    def test_unknown_kind_fails_the_build(self):
+        bad = [adjust_row("FAKE-B", "LOC-B", date(2026, 8, 2), "damaged", -5)]
+        self.go(self.adjust_on(), at(2026, 8, 4), self.adjust_source(at(2026, 8, 4), adjust_rows=bad))
+        self.assertEqual((self.status()["analysis_status"], self.status()["analysis_failure_class"]),
+                         ("failed", "analysis_build_failed"))
+
+    def test_switching_on_makes_the_set_due_the_same_day(self):
+        self.go(self.on(), at(2026, 8, 4), self.adjust_source(at(2026, 8, 4)))
+        _manifest, source = self.go(self.on(), at(2026, 8, 4, 1), self.adjust_source(at(2026, 8, 4, 1)))
+        self.assertEqual(self.status()["analysis_status"], "not_due")
+        _manifest, source = self.go(self.adjust_on(), at(2026, 8, 4, 2), self.adjust_source(at(2026, 8, 4, 2)))
+        self.assertEqual((len(source.adjust_reads), self.status()["analysis_status"]), (1, "published"))
+        _manifest, source = self.go(self.adjust_on(), at(2026, 8, 4, 3), self.adjust_source(at(2026, 8, 4, 3)))
+        self.assertEqual((source.adjust_reads, self.status()["analysis_status"]), ([], "not_due"))
 
 
 class AnalysisBuildHistoryTests(AnalysisTestCase):

@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 
 from .errors import CourierError
 from .files import validate_label
-from .guard import LOOPBACK_HOSTS, PathTemplate, ReadOnlyGuard, TemplateError, WriteRule, has_forbidden_token
+from .guard import (LOOPBACK_HOSTS, OPERATION_KEY, PathTemplate, ReadOnlyGuard, ReadRule, TemplateError,
+                    WriteRule, has_forbidden_token, parse_host_pattern, parse_region_host)
 
 SCHEMA = "courier-statement-config/v1"
 WRITE_PURPOSES = frozenset({"login", "statement_export"})
@@ -27,7 +28,10 @@ REQUIRED_SELECTORS = (
     "username", "password", "submit", "logged_in", "login_error", "otp_marker",
     "statement_row", "row_month", "summary_download", "breakdown_download",
 )
-OPTIONAL_SELECTORS = ("password_mode", "captcha_marker")
+# year_picker: the statement page's year control, when rows show the month name
+# only. year_option: how to pick a year in a non-<select> picker; it holds
+# {year}. Without year_option the picker is set as a <select> by its label.
+OPTIONAL_SELECTORS = ("password_mode", "captcha_marker", "year_picker", "year_option")
 PLACEHOLDER = "REPLACE_WITH_"
 MAX_FILE_BYTES = 64 * 1024
 
@@ -45,6 +49,7 @@ class Config:
     quiet_writes: tuple[WriteRule, ...]
     download_hosts: tuple[str, ...]
     download_paths: tuple[PathTemplate, ...]
+    read_operations: tuple[ReadRule, ...]
     selectors: dict[str, str]
     label: str
     state_dir: Path
@@ -59,7 +64,11 @@ class Config:
     def host_port(self) -> str:
         return urlsplit(self.base_url).netloc
 
-    def build_guard(self) -> ReadOnlyGuard:
+    @property
+    def has_login_write(self) -> bool:
+        return any(w.purpose == "login" for w in self.writes)
+
+    def build_guard(self, *, capture_login: bool = False) -> ReadOnlyGuard:
         navigation = [PathTemplate.parse(p) for p in (self.login_path, self.statements_path, *self.landing_paths)]
         return ReadOnlyGuard(
             portal_scheme=self.scheme,
@@ -70,6 +79,8 @@ class Config:
             download_hosts=self.download_hosts,
             download_paths=self.download_paths,
             quiet_writes=self.quiet_writes,
+            capture_login=capture_login,
+            read_operations=self.read_operations,
         )
 
 
@@ -98,21 +109,24 @@ class _Reader:
             raise self.fail(where + " still holds a placeholder")
         return value
 
-    def host(self, value: Any, where: str) -> str:
+    def host(self, value: Any, where: str, *, allow_digits: bool = False) -> str:
         text = self.text(value, where, 253).lower()
-        if any(c in text for c in "/:@?#* ") or text.startswith(".") or ".." in text:
-            raise self.fail(where + " must be a bare host name")
-        return text
+        try:
+            return parse_host_pattern(text, allow_digits=allow_digits)
+        except ValueError:
+            if text in LOOPBACK_HOSTS:
+                return text
+            raise self.fail(where + " must be a bare host name") from None
 
     def hosts(self, value: Any, where: str) -> tuple[str, ...]:
         if not isinstance(value, list) or len(value) > 20:
             raise self.fail(where + " must be a short list")
         return tuple(self.host(v, where) for v in value)
 
-    def template(self, value: Any, where: str) -> PathTemplate:
+    def template(self, value: Any, where: str, *, digits: bool = False) -> PathTemplate:
         self.text(value, where, 256)
         try:
-            return PathTemplate.parse(value)
+            return PathTemplate.parse(value, digits=digits)
         except TemplateError as exc:
             raise self.fail(where + " is not a plain path template") from exc
 
@@ -121,16 +135,51 @@ class _Reader:
             raise self.fail(where + " must be a short list")
         return tuple(self.template(v, where) for v in value)
 
-    def writes(self, value: Any, where: str, purposes: frozenset[str] = WRITE_PURPOSES) -> tuple[WriteRule, ...]:
+    def writes(self, value: Any, where: str, purposes: frozenset[str] = WRITE_PURPOSES,
+               *, quiet: bool = False) -> tuple[WriteRule, ...]:
         if not isinstance(value, list) or len(value) > 10:
             raise self.fail(where + " must be a short list")
         rules = []
         for item in value:
-            entry = self.obj(item, {"purpose", "method", "host", "path"}, {"purpose", "method", "host", "path"}, where)
+            entry = self.obj(item, {"purpose", "method", "host", "path", "operations"},
+                             {"purpose", "method", "host", "path"}, where)
             if entry["purpose"] not in purposes or entry["method"] not in WRITE_METHODS:
                 raise self.fail(where + " purpose or method is outside the closed list")
-            rules.append(WriteRule(entry["purpose"], entry["method"], self.host(entry["host"], where),
-                                   self.template(entry["path"], where)))
+            operations = entry.get("operations", [])
+            if not isinstance(operations, list) or len(operations) > 10 or not all(
+                    isinstance(o, str) and OPERATION_KEY.match(o) and PLACEHOLDER not in o for o in operations):
+                raise self.fail(where + " operations must be short query keys (name or name=value)")
+            # The courier's login goes to a shared gateway path, so a login entry
+            # must pin its operation key; a path-only entry would admit any
+            # operation on that path during the login step.
+            if entry["purpose"] == "login" and not operations:
+                raise self.fail(where + " login entry must pin its operation key")
+            rules.append(WriteRule(entry["purpose"], entry["method"],
+                                   self.host(entry["host"], where, allow_digits=quiet),
+                                   self.template(entry["path"], where, digits=quiet), tuple(operations)))
+        return tuple(rules)
+
+    def read_operations(self, value: Any, where: str) -> tuple[ReadRule, ...]:
+        """GETs to a host outside read_hosts, each pinned to name=value operation keys."""
+
+        if not isinstance(value, list) or len(value) > 10:
+            raise self.fail(where + " must be a short list")
+        rules = []
+        for item in value:
+            entry = self.obj(item, {"host", "path", "operations"}, {"host", "path", "operations"}, where)
+            host = self.text(entry["host"], where, 253).lower()
+            try:
+                parse_region_host(host)
+            except ValueError:
+                raise self.fail(where + " host must be a bare host name, or start with {region}") from None
+            operations = entry["operations"]
+            if not isinstance(operations, list) or not 1 <= len(operations) <= 10 or not all(
+                    isinstance(o, str) and OPERATION_KEY.match(o) and "=" in o and PLACEHOLDER not in o
+                    for o in operations):
+                raise self.fail(where + " operations must be 1-10 name=value query keys")
+            if has_forbidden_token(*operations):
+                raise self.fail(where + " names an action the guard always refuses")
+            rules.append(ReadRule(host, self.template(entry["path"], where), tuple(operations)))
         return tuple(rules)
 
     def number(self, value: Any, where: str, low: int, high: int) -> int:
@@ -186,15 +235,17 @@ def parse_config(data: Any) -> Config:
         if has_forbidden_token(text):
             raise r.fail("a page path names an action the guard always refuses")
 
-    guard = r.obj(top["guard"], {"read_hosts", "writes", "quiet_writes", "download_hosts", "download_paths"},
-                  {"writes", "download_paths"}, "guard")
+    guard = r.obj(top["guard"], {"read_hosts", "read_operations", "writes", "quiet_writes", "download_hosts",
+                                 "download_paths"}, {"writes", "download_paths"}, "guard")
+    # The login entry may be missing only for a shape-capture run, which looks for
+    # it; list and download refuse to start without it (see StatementRun).
     writes = r.writes(guard["writes"], "guard.writes")
-    if not any(w.purpose == "login" for w in writes):
-        raise r.fail("guard.writes needs the login entry")
 
     selectors_raw = r.obj(top["selectors"], set(REQUIRED_SELECTORS) | set(OPTIONAL_SELECTORS),
                           set(REQUIRED_SELECTORS), "selectors")
     selectors = {k: r.text(v, "selectors." + k) for k, v in selectors_raw.items()}
+    if "year_option" in selectors and ("year_picker" not in selectors or "{year}" not in selectors["year_option"]):
+        raise r.fail("selectors.year_option needs year_picker and must hold {year}")
 
     files = r.obj(top["files"], {"label"}, {"label"}, "files")
     try:
@@ -214,9 +265,10 @@ def parse_config(data: Any) -> Config:
         landing_paths=landing,
         read_hosts=r.hosts(guard.get("read_hosts", []), "guard.read_hosts"),
         writes=writes,
-        quiet_writes=r.writes(guard.get("quiet_writes", []), "guard.quiet_writes", QUIET_PURPOSES),
+        quiet_writes=r.writes(guard.get("quiet_writes", []), "guard.quiet_writes", QUIET_PURPOSES, quiet=True),
         download_hosts=r.hosts(guard.get("download_hosts", []), "guard.download_hosts"),
         download_paths=r.templates(guard["download_paths"], "guard.download_paths"),
+        read_operations=r.read_operations(guard.get("read_operations", []), "guard.read_operations"),
         selectors=selectors,
         label=label,
         state_dir=r.folder(paths["state_dir"], "paths.state_dir"),

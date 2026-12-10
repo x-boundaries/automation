@@ -36,7 +36,8 @@ What one run does (``observe`` or ``apply``)
 5. Decides per open code: total = online (``asyncUsageCount``) + in-store.
    Total 3 or more: close. Else the limit is 3 - in-store, never above what
    this tool lowered it from and never above 3. No Shopify write at all when
-   a till has not synced for ``sync_stale_minutes``, the AutoCount clock is
+   a till has not synced for ``sync_stale_minutes`` (of its shop's open
+   minutes when ``outlet_hours`` gives them), the AutoCount clock is
    more than 10 minutes from the VM's, or a read failed (only an under-count
    is accepted; a code is never closed early).
 6. ``apply`` only (switch on, per-run cap, ``STOP`` file): an INTENT row is
@@ -92,6 +93,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from datetime import time as time_of_day
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
@@ -192,6 +194,10 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "code_lookback_days": 460,
     # V-XT0: one outlet was about two hours behind on a shop day.
     "sync_stale_minutes": 240,
+    # Shop hours per outlet, {"<outlet>": ["HH:MM", "HH:MM"]} in Singapore
+    # time: only open minutes count towards ``sync_stale_minutes`` (a till
+    # syncs only while its shop is open). An outlet left out counts every hour.
+    "outlet_hours": {},
     "shopify_max_code_pages": 20,
     "http_timeout_seconds": 30,
     "alert": copy.deepcopy(stock.DEFAULT_SETTINGS["alert"]),
@@ -252,6 +258,7 @@ class XtConfig:
     max_moves_per_day: int = 60
     surge_stop_count: int = 30
     max_tag_writes_per_run: int = 20
+    outlet_hours: Mapping[str, tuple[time_of_day, time_of_day]] = field(default_factory=dict)
 
     @property
     def any_write_enabled(self) -> bool:
@@ -287,7 +294,7 @@ class XtConfig:
             "xt_member_type": self.xt_member_type, "shopify_customer_tag": self.shopify_customer_tag,
             "member_rates": [str(r) for r in self.member_rates], "outlets": len(self.outlets),
             "max_code_writes_per_run": self.max_code_writes_per_run, "code_lookback_days": self.code_lookback_days,
-            "sync_stale_minutes": self.sync_stale_minutes, "remark_column": self.sql["remark_column"],
+            "sync_stale_minutes": self.sync_stale_minutes, "outlet_hours": len(self.outlet_hours), "remark_column": self.sql["remark_column"],
             "sql_auth_mode": self.sql["auth_mode"], "alert_enabled": self.alert["webhook_enabled"],
             "queries_sha256": queries_sha256(self.sql["remark_column"]),
         }
@@ -401,6 +408,7 @@ def parse_config(value: Any) -> XtConfig:
     if (not isinstance(outlets, list) or not 1 <= len(outlets) <= 10 or len(set(outlets)) != len(outlets)
             or not all(isinstance(o, str) and OUTLET_RE.match(o) for o in outlets)):
         raise dl.DirectLocalError("xt_config_outlets_invalid")
+    hours = _parse_outlet_hours(merged["outlet_hours"], outlets)
     alert = merged["alert"]
     if not isinstance(alert, dict) or set(alert) != set(stock.DEFAULT_SETTINGS["alert"]):
         raise dl.DirectLocalError("xt_config_alert_invalid")
@@ -415,8 +423,48 @@ def parse_config(value: Any) -> XtConfig:
         member_core_state_root=merged["member_core_state_root"], sql=_parse_sql(merged["sql"]), outlets=tuple(outlets),
         xt_member_type=check_type_name(merged["xt_member_type"], merged["xt_member_type_max_length"]), shopify_customer_tag=check_tag_name(merged["shopify_customer_tag"]),
         shopify_write_enabled=merged["shopify_write_enabled"], member_rates=tuple(Decimal(str(r)) for r in rates), alert=alert, **numbers,
-        **{key: merged[key] for key in S2_SWITCHES}, **ac2,
+        **{key: merged[key] for key in S2_SWITCHES}, **ac2, outlet_hours=hours,
     )
+
+
+_HHMM_RE = re.compile(r"\A([01][0-9]|2[0-3]):([0-5][0-9])\Z")
+
+
+def _parse_outlet_hours(value: Any, outlets: list[str]) -> dict[str, tuple[time_of_day, time_of_day]]:
+    """``{"<outlet>": ["HH:MM", "HH:MM"]}``: each a configured outlet, open
+    before close on the same day (no shop is open past midnight)."""
+
+    if not isinstance(value, dict) or not set(value) <= set(outlets):
+        raise dl.DirectLocalError("xt_config_outlet_hours_invalid")
+    hours = {}
+    for outlet, window in value.items():
+        if not isinstance(window, list) or len(window) != 2 or not all(isinstance(t, str) and _HHMM_RE.match(t) for t in window):
+            raise dl.DirectLocalError("xt_config_outlet_hours_invalid")
+        opens, closes = (time_of_day(int(t[:2]), int(t[3:])) for t in window)
+        if not opens < closes:
+            raise dl.DirectLocalError("xt_config_outlet_hours_invalid")
+        hours[outlet] = (opens, closes)
+    return hours
+
+
+def sync_lag(last: datetime, now: datetime, hours: tuple[time_of_day, time_of_day] | None, limit: timedelta) -> timedelta:
+    """How far a till's last finished sync is behind ``now``. With shop hours
+    only the open minutes between the two count: a till syncs only while its
+    shop is open, so a shut shop is no lag (owner choice A, 9 Dec 2026). The
+    sum stops once it is over ``limit``. A sync time ahead of ``now`` is no lag."""
+
+    if hours is None:
+        return now - last
+    opens, closes = hours
+    start, end = last.astimezone(SGT), now.astimezone(SGT)
+    lag = timedelta(0)
+    day = start.date()
+    while day <= end.date() and lag <= limit:
+        window = (max(start, datetime.combine(day, opens, SGT)), min(end, datetime.combine(day, closes, SGT)))
+        if window[1] > window[0]:
+            lag += window[1] - window[0]
+        day += timedelta(days=1)
+    return lag
 
 
 def _parse_ac2(merged: Mapping[str, Any], *, live: bool) -> dict[str, Any]:
@@ -1907,10 +1955,12 @@ class XtEngine:
 
     def _guards(self, snapshot: Mapping[str, Any], now: datetime, summary: RunSummary) -> bool:
         """Run-level: no Shopify write when a till sync is stale or the
-        AutoCount clock is off (design 3.5; counts could be low)."""
+        AutoCount clock is off (design 3.5; counts could be low). A sync is
+        stale when its lag, in the outlet's shop hours if set, is over
+        ``sync_stale_minutes``."""
 
         ok = True
-        stale_after = now - timedelta(minutes=self.config.sync_stale_minutes)
+        limit = timedelta(minutes=self.config.sync_stale_minutes)
         latest: dict[str, datetime] = {}
         for row in snapshot["sync"]:
             value = row.get("LastSyncTime")
@@ -1920,7 +1970,10 @@ class XtEngine:
             code = str(row.get("Location") or "").strip()
             if code not in latest or value > latest[code]:
                 latest[code] = value
-        stale = [o for o in self.config.outlets if o not in latest or latest[o] < stale_after]
+        # No sync time (no row, or not a time) is unknown, so stale: writes
+        # held and alerted, never taken as fine.
+        stale = [o for o in self.config.outlets
+                 if o not in latest or sync_lag(latest[o], now, self.config.outlet_hours.get(o), limit) > limit]
         if stale:
             summary.counts["stale_outlets"] = len(stale)
             summary.alert("pos_sync_stale")

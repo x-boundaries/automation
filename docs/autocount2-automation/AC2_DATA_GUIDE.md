@@ -12,9 +12,9 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 
 1. **The data is files in Google Drive**, written by scheduled jobs on the AutoCount 2 (AC2) server. Nothing here talks to AutoCount directly, and nothing here may write to AutoCount.
 2. **All of it is under `My Drive/Automation/Report`** in the owner's Drive, in four folders:
-   - `AC2 Stock Balance (daily)`: stock, sales units, buying analysis, purchasing units, and the one-off AC1 sales history;
+   - `AC2 Stock Balance (daily)`: stock, sales units, buying analysis, purchasing units, and the one-off AC1 sales history (units);
    - `AC2 ARAP Aging (latest)`: what customers owe us (AR) and what we owe suppliers (AP);
-   - `AC2 Sales Margin - finance (cost)`: sales with cost and margin, the finance team's monthly margin workbooks and the margin feed;
+   - `AC2 Sales Margin - finance (cost)`: sales with cost and margin, the finance team's monthly margin workbooks, the margin feed, and the one-off AC1 money history (once copied in);
    - `AC2 Sales - stores and channels (no cost)`: sales lines, marketplace deductions and the weekly store sales file, without cost or margin.
 3. **You can only read what has been shared with you.** The owner shares the folders with the staff who need them. If your agent cannot see a folder, ask the owner; do not ask anyone to make it public. See [Access](#access).
 4. **Check freshness first, every time,** from the published data's own as-of time in the folder's `latest_manifest.json` (for the sales files, the one in the finance folder; see [section 7](#7-sales-and-margin)). `last_run_status.json` only explains a failed or undelivered run. See [Rules for reading](#rules-for-reading).
@@ -29,11 +29,12 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 | [Buying analysis](#3-buying-analysis-files-292) (#292) | same, top level | Nightly, just after midnight | `analysis_*.json.gz`, `analysis_manifest.json` | Units sold by item, outlet, day and channel; stock-outs; placement gaps; size mix; slow sellers |
 | [Purchasing file](#4-purchasing-file-292) (#292) | same, top level | Nightly, with the buying files, **only if switched on** | `analysis_purchasing.json.gz` | Open PO units, goods received, vendor lead days |
 | [AC1 sales history](#5-ac1-sales-history-one-off-292) (#292) | same, top level | One-off; republished by hand | `ac1_sales_monthly.json.gz` | Units sold per item per month before AC2 go-live |
+| [AC1 money history](#ac1-money-history) (Performance Hub) | `AC2 Sales Margin - finance (cost)`, top level | One-off; copied in by hand with the owner's OK (**not copied yet**) | `ac1_sales_monthly_money.json.gz` | Sales, cost and margin per item per month, Feb 2023 to Jul 2026 |
 | [AR/AP aging](#6-arap-aging-321) (#321) | `AC2 ARAP Aging (latest)` | Every hour at :30 | `ar_*_latest.csv`, `ap_*_latest.csv`, `arap_dashboard_feed.json.gz` | Who owes what, how overdue, what is due to suppliers |
 | [Sales margin, finance](#7-sales-and-margin) | `AC2 Sales Margin - finance (cost)` | Nightly at 02:40 | `sales_margin_feed.json`, `<YYYY-MM>/Mkp Margin ...xlsx`, `<YYYY-MM>/Mkp Expenses ...xlsx` | Marketplace margin before and after fees by month, platform, item and brand; sales with cost |
 | [Sales, stores and channels](#7-sales-and-margin) | `AC2 Sales - stores and channels (no cost)` | Nightly at 02:40 | `sales_lines_<YYYY-MM>.csv`, `marketplace_deductions_<YYYY-MM>.csv`, `store_sales_week_ending_<YYYY-MM-DD>.xlsx` | Sales value by month, channel, store, item and brand after discounts; marketplace vouchers and fees; last week per store |
 
-**Money is in three places only.** The stock and buying files hold quantities only: no cost, price, sales value, margin or customer data. Money appears in the AR/AP files and the two sales folders; cost and margin only in the finance sales folder.
+**Money is in three places only.** The stock and buying files hold quantities only: no cost, price, sales value, margin or customer data. Money appears in the AR/AP files and the two sales folders; cost and margin only in the finance sales folder (which also holds the AC1 money history).
 
 Full technical detail lives in the runbooks; this guide summarises them:
 
@@ -63,7 +64,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
      - **AR/AP paused.** After the first supplier payment is knocked off against an invoice, every hourly AR/AP run fails with `failure_class: unknown_knockoff_target`. The status file then shows a recent time every hour, while the data stays at its last good hour.
      - **Stock copy failed.** A stock run can be `status: success` with `delivery_status: copy_failed`. The server built a new set, but Drive still holds the previous one.
    - A failed stock or AR/AP run also emails the operations inbox (`[XB alert] AC2-STOCK` or `AC2-ARAP`), and the daily health check reports a job that stopped running. You do not need to report a stale file you notice; say it is stale in your answer.
-   - **The sales files are nightly, not hourly,** and have their own staleness rule ([section 7](#7-sales-and-margin)). A failed sales night is **not emailed yet** and the daily health check does not watch it yet: if you find the sales data stale, say so in your answer and tell the person asking to let the owner know.
+   - **The sales files are nightly, not hourly,** and have their own staleness rule ([section 7](#7-sales-and-margin)). A failed sales night is **not emailed yet**: the daily health check's sales entry (the same 27-hour rule) and the `AC2-SALES` alert are built but not live yet. Until they are, if you find the sales data stale, say so in your answer and tell the person asking to let the owner know.
 2. **Quote the data's as-of time** (rule 1) with every answer, and say which folder it came from.
 3. **Read fields by name, never by position.** The item index, the analysis files and the purchasing file are compact: rows are arrays, and each file carries its own field list (`fields`, `item_fields`, `stock_fields`, `po_fields` and so on). Look the position up from that list every time; new fields are appended in later versions. The other JSON is ordinary named keys: the manifests and status files are plain objects, and the rows of the stock feed (`negatives`, `low_stock`, `movers`) and of the AR/AP feed (`parties`, `docs`) are named-key objects.
 4. **Decode indexes.** Many values are indexes into a dictionary in the same file (`items`, `locations`, `groups`, `channels`, `vendors`, `brands`). Days are often offsets from `day0` or `history_from`.
@@ -135,7 +136,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
 | File | What it is |
 | --- | --- |
 | `analysis_sales_daily.json.gz` | Column arrays (`columns`) over `fields` = `item, location, day, channel, sold, returned, group`. `item`, `location`, `channel`, `group` are indexes into `items`, `locations`, `channels`, `groups`; `day` is an offset from `day0`. `sold` = units out **net of returns** (can be negative); `returned` = units back. |
-| `analysis_stock_state.json.gz` | Per item and stock **pool** (a configured group of locations, for example the retail network): `first_stock_day`, `zero_intervals` (day ranges with zero or negative stock after it first held stock), `qty_now` (yesterday's close), `opening_at_golive`, `received` per month. |
+| `analysis_stock_state.json.gz` | Per item and stock **pool** (a configured group of locations, for example the retail network): `first_stock_day`, `zero_intervals` (day ranges with zero or negative stock after it first held stock), `qty_now` (yesterday's close), `opening_at_golive`, `received` per month. When the file has `schema_minor` 2 (not switched on yet), three more fields: `zero_intervals_ex_adjust` (the same day ranges with the units that stock takes and corrections took out after go-live put back), `adjust_days` and `adjust_units` (how many days and units were put back for the pool). |
 | `analysis_placement.json.gz` | One row per configured pair, zero location and item, last 90 days: days the zero location (an outlet) had none while the pair's holder locations together held at least 2 (`zero_days_30`, `zero_days_90`), whether it is still the case (`open_now`), and units sold at the zero location (`sold_at_zero_loc_90`). A holder can be any location named in the pair, for example a wholesale store. The complete list. |
 | `analysis_highlights.json.gz` | Ready-made rule results (`lines`): `sold_out_early`, `open_placement`, `size_drift`, `slow_seller`. Each line has `rule`, `section`, `group`, `brand`, `item` and `inputs` (the figures behind it). See the highlights trap below for scope and caps. |
 | `analysis_manifest.json` | The set's index: `built_from_close_day`, `files` (with sha256 and counts), `windows_hint` (go-live, stock take, sales and placement windows), `sold_units_by_channel`, `size_coverage`, `groups`. Read this first. |
@@ -157,6 +158,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **Net sold can be negative** when returns exceed sales in the window. Do not clip it to zero; say it.
 - **Sections and consignment.** `highlights` splits lines into `main` (the main item group, default `XB`) and `other` (each other group on its own, for example a consignment group `CSGN`). A consignment group with no stock take can show negative stock.
 - **Excluded items** (`Default Item`) are left out of every analysis file and counted in the manifest.
+- **Stock-outs and manual adjustments.** `zero_intervals` includes every stock movement, so a stock take that writes off missing units looks like a sell-out, and a correction out and back looks like a gap. Where the file has `zero_intervals_ex_adjust`, use it for days in stock and how fast an item cleared, and say so. It leaves out the units that stock takes and corrections took **out** after go-live (31 Jul 2026), so it can only remove zero days, never add them; the opening stays, staff purchases stay because the goods really left, and stock a stock take *found* stays (the manifest's `adjustments.remove_direction` is `out_only`). The units it adds back stay in the closes from then on, so after a large write-off it can show stock on days the shelf was really empty: when `adjust_units` is large next to the units sold and received, give both figures and say why. The manifest's `adjustments` block counts rows and units per kind (`stock_take`, `staff_purchase`, `correction`).
 - **Size data depends on the item master.** Items with an unrecognised size get class `other` and count as not sized. `analysis_manifest.json` counts them under `attributes`: `unrecognised_size_items`, and `unrecognised_size_values`, which lists each unrecognised size **value** with its item count (not the items). Kids categories are always gender `K`.
 - **Pools and placement.** Locations outside every pool (for example transit or defective stock) never count in stock-state. Placement does not use pools: only the locations named in its configured pairs count.
 - **Highlights are a short list, not the full picture.** They count only the highlights pool and channels (by default the retail network, and `outlet`, `marketplace` and `shopify`). Each rule keeps the top 20 lines per brand and group section; `counts[<rule>].lines_before_cap` holds the full count. `sold_out_early` fires on a first zero within 28 days of first stock, or on a sell-through of 80% or more. For a complete placement list use `analysis_placement.json.gz`.
@@ -205,6 +207,29 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - `sold` is net of returns; negatives kept.
 - **Use it for size mix and seasonality only.** Stock-based views (stock-outs, sell-through, placement) are AC2-only from 31 Jul 2026.
 - Items with `item_mapped: false` are AC1 codes that AC2 does not know; they have no size, brand or category in the item index.
+
+### AC1 money history
+
+**Answers:** sales (Subtotal), cost and margin per item, brand and category per month **before** AC2's sales files start: Feb 2023 to Jul 2026.
+
+**Where:** `ac1_sales_monthly_money.json.gz` and `ac1_sales_monthly_money_manifest.json` at the top level of `AC2 Sales Margin - finance (cost)` (folder F), **never** in the stock folder. **Not copied in yet:** the first copy needs the owner's OK. If the file is not in folder F, it is not available; do not look for it elsewhere.
+
+**Updates:** none on a schedule; built by hand from the same AC1 reports as the units file. The manifest's `data_file.sha256` and `bytes` must match the data file.
+
+**Contents:**
+
+- The same month and item lists as the units file (`months`, `gaps`, `partial_months`, `items`, `item_mapped`), with column arrays over `fields` = `item, month, sold, subtotal, cost`.
+- `subtotal` (to the cent) and `cost` (to 4 decimals) are AC1's Subtotal and Total Cost in SGD, as exported. Margin = (subtotal - cost) / subtotal; profit is not stored.
+- `month_subtotal`, `month_cost`, `month_units`, `month_items` per month and `year_totals` per year, to the cent; each month equals the AC1 report's own total row (checked at build time).
+- Brand and category from AC1 itself: `types` (AC1 Item Type, the brand) and `groups` (AC1 Item Group, the category), with `item_type` and `item_group` indexes per item (the item's latest value; `null` when blank). So items AC2 does not know still have a brand.
+
+**Traps:**
+
+- **The same label and rules as the units file:** "AC1 history (channel mix unconfirmed)"; one source per month (AC1 to Jul 2026, AC2 from Aug 2026); gaps are gaps; its own series, **never added into AC2 channel totals**.
+- **Probably the MG store only.** It is not confirmed which channels the AC1 report covered, and the figures look like the store alone. Do not call it "all sales" or compare it with AC2's all-channel totals as if like for like.
+- **Tax basis not stated** in the export: say "AC1 Subtotal" rather than "ex-GST".
+- **AC1 brand is not AC2's brand rule.** AC1's Item Type can differ from AC2's item brand: say which you used.
+- Cost and margin: folder F only. Never copy the file, or figures from it, into the stock folder or anywhere shared more widely.
 
 ## 6. AR/AP aging (#321)
 
@@ -273,12 +298,13 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | File | What it is |
 | --- | --- |
 | `sales_margin_feed.json` | The margin dashboard's feed (plain JSON, not gzipped). `months[]`, one per month (`month` = `YYYY-MM`): `status.<platform>` (`state` `final` or `provisional`, `reason`); `platforms.<platform>` and `whole` (orders, documents, sales, discounts, cost, profit and margin before fees, fees, profit and margin after fees); `fee_items`, `discount_items`; `items[]`, `brands[]` and `orders[]` after sharing, each with `channel`; `unallocated`; `issues`. Also `stores` (per store view: up to 8 complete weeks and each month) and `location_views` (sales by channel for one stock location). Field list: [builder runbook, feed schema](sales_margin_runbook.md#feed-schema-xbac2sales_margin_feed-v1) |
+| `sales_margin_feed.json.gz` | Not delivered yet (arrives when the nightly job moves to the Hub data build). The same feed gzipped; when the manifest lists it, read it first and use the `.json` only as the fallback. That build adds to the feed: `customer_groups` (the `other` channel split into the customer groups set in the private settings, per month, with an `unmatched` count of customers not in the private list), `placeholder_items` (lines on the order sync's "default item"), `months[].changed_since_final` (documents changed in AutoCount after a Final month was read: the figures do **not** include them), `brand_source` on `items[]` and `brands[]`, and `credit_note` on no-fee orders. In `sales_item_days.json.gz` it adds `customer_group` to rows |
 | `<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | The finance team's margin workbook for the month: summary tab and the margin view (fee lines left out), in their own layout |
 | `<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | The finance team's expense workbook: expense summary and every marketplace line with its platform and expense type |
-| `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. Counts and sums only: no customer or document numbers |
+| `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. With the Hub data build also `changed_since_final` and `data_checks` (delivery-order units not yet invoiced per month and location, unmatched customers, placeholder lines). Counts and sums only: no customer or document numbers |
 | `last_run_status.json` | The latest **attempt**, not the published data (see Freshness) |
-
-A per-item, per-day file with cost (`sales_item_days.json.gz`, for the finance dashboard's top-sellers view) is built in the code but **not delivered yet**: the live job runs an earlier version. If the file is not in folder F, it is not available; do not look for it elsewhere. Its layout is in the [builder runbook](sales_margin_runbook.md#per-item-per-day-file-xbac2sales_item_days-v1).
+| `sales_item_days.json.gz` | Units, sales, cost and fees per day, channel and item, for the XB Performance Hub (Home, Top sellers and the buying questions; holds cost). Rebuilt each night with the other folder F files. Layout: [builder runbook](sales_margin_runbook.md#per-item-per-day-file-xbac2sales_item_days-v1) |
+| `ac1_sales_monthly_money.json.gz` (+ manifest) | One-off AC1 money history, Feb 2023 to Jul 2026, once copied in: see [AC1 money history](#ac1-money-history) |
 
 **Folder C (no cost):**
 
@@ -301,14 +327,15 @@ The CSVs are UTF-8 with a header row and no byte-order mark; text cells are made
 
 - **Fee lines are not sales.** Leave `kind` = `fee` out of every sales total. Channel sales = the sum of `subtotal` over the rows that are not fees (the sum of `net_subtotal` over the same rows gives the same total). Item, brand and top-seller figures = `net_subtotal` of `product` rows (after the document's discounts); `subtotal` is the price before them.
 - **Provisional months still change.** Each marketplace platform's month is `provisional` until its rule passes: Shopee from the 10th of the next month, once nothing changed for 3 days; Lazada about the 5th of the month after next, once no invoice is younger than 35 days, none waits for fees and nothing changed for 3 days. Lazada re-saves invoices about 30 days after their date, adding late fees and changing cost, so a provisional Lazada month's fees and margin move. Quote a provisional month as provisional, with its `reason` (feed `months[].status.<platform>`, or `month_status` in the manifest).
-- **Final months are not read again.** Once a month is Final, a later change to it in AutoCount does not reach these files.
+- **Final months are not read again.** Once a month is Final, a later change to it in AutoCount does not reach these files. With the Hub data build, `months[].changed_since_final.documents` in the feed counts those changes (invoices and credit notes only): when it is above 0, say the month's figures predate that many changes.
+- **Delivery orders are not sales until invoiced.** A customer that trades on delivery orders only shows 0 in these files until the delivery orders are invoiced; the manifest's `data_checks.delivered_not_invoiced` (Hub data build) shows the units waiting.
 - **Lazada orders not yet in AutoCount are missing.** They reach AutoCount only after Lazada's payment reconciliation, so a recent Lazada month is understated until they arrive. There is no file of these held orders today.
 - **Margins: use the feed, do not recompute.** Margin before fees = (net sale - cost) / net sale; margin after fees = profit after fees / net sale, with vouchers and fees shared over each order's products. Cost is AutoCount's stock cost for the line and never moves in the sharing.
 - **Item rows do not add up to platform totals exactly.** A voucher or fee on a document with no product, and no earlier invoice of the same order, counts in the platform totals but in no item (feed `unallocated`). Free gifts (zero SubTotal) keep their cost and are flagged.
 - **`NO-ITEM-CODE`** is an invoice line with no item (for example a trade discount): `kind` `discount`, shared over its document's products, never an item sale. The manifest counts these per month.
 - **Not the buying analysis.** These figures come from the sales documents; the buying analysis (section 3) counts units from the stock ledger with its own channel rules. Do not mix the two in one total.
 - **No cost in folder C, and never move cost there.** Do not copy folder F files, or figures from them, into folder C or anywhere shared more widely.
-- **History:** from Aug 2026 only. Earlier sales are not in these files (units only: [AC1 sales history](#5-ac1-sales-history-one-off-292) and the buying analysis).
+- **History:** from Aug 2026 only. For earlier months use the [AC1 money history](#ac1-money-history) (Feb 2023 to Jul 2026, its own series, once copied in) or the AC1 units file and the buying analysis.
 
 ## Example questions
 
@@ -339,6 +366,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 | 21 | How did each store do last week? | newest `store_sales_week_ending_<YYYY-MM-DD>.xlsx` (C) | Read each store's row: sales, documents, average basket, against last week and last year. |
 | 22 | What was the Shopee margin after fees in Oct 2026, and is it final? | `sales_margin_feed.json` (F) | `months[]` with `month` = `2026-10`: `platforms.Shopee.margin_after_fees` (and `sales`, `fees`); `status.Shopee.state` and `reason`. |
 | 23 | Which brands made the most margin last month? | `sales_margin_feed.json` (F) | That month's `brands[]`: sort by `net_profit` (or `profit_after_fees` for the marketplace); say if the month is provisional. |
+| 24 | What were sales and margin for brand `EXAMPLEBRAND` in 2024? | `ac1_sales_monthly_money.json.gz` (F), if copied in | Rows whose item's `item_type` is that brand and whose `month` is in 2024: sum `subtotal` and `cost`; margin = (subtotal - cost) / subtotal. Report `gaps` (Dec 2024 is missing) and the label "AC1 history (channel mix unconfirmed)". |
 
 ## Traps at a glance
 
@@ -348,7 +376,8 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 - [ ] Daily closes within 7 days may still change; older files are not rewritten.
 - [ ] Analysis files cover up to **yesterday**; AC2 sales start July 2026 (July outlet-only).
 - [ ] Net `sold` can be negative.
-- [ ] AC1 history kept as its own series; gaps are not zero.
+- [ ] Days in stock from `zero_intervals_ex_adjust` when present (stock-take write-offs and corrections out left out), with a large `adjust_units` called out.
+- [ ] AC1 history (units and money) kept as its own series; gaps are not zero; AC1 money only from folder F.
 - [ ] Buying analysis used only if `analysis_status` is not `disabled` and `analysis_manifest.json` exists; purchasing only if that manifest lists it.
 - [ ] An unmatched customer's sales count as `wholesale` (the default channel), not `other`.
 - [ ] AP figures: `ap_payments_recorded` false = every supplier invoice reads unpaid.
@@ -385,9 +414,9 @@ When this guide changes in the repository, copy the new version over the old one
 
 - Member sync, member core (member benefits), member tags and member removals (#155, #268): they write to AutoCount and Shopify, not data extracts for reading. Member removals (slice E) is built and off.
 - The monthly in-store member discount check (#268, built, switched off): it reads till receipts (`dbo.Pos`, `dbo.PosDtl`, `dbo.PosTerminal`) and member types and record dates (created, last edited) read-only on the AC2 server and keeps its private monthly record there; nothing goes to Drive. Its email (system `MEMBER-POS`) carries counts and receipt numbers with member numbers masked. Facts it relies on: the member discount is keyed by hand on the receipt line as text (`PosDtl.Discount`, for example `15.00%`), member types carry no discount rule, and `Pos.Cancelled` `T` is a cancelled receipt. [Runbook](member_pos_exceptions_runbook.md).
-- XT till status (in-store uses of the XT trip codes, slice S1, built, off): hourly in shop hours it reads, read-only on the AC2 server, the member records (`dbo.Member`: MemberNo and MemberType only) of X-Trekkers travellers with a trip code, their till receipts (`dbo.Pos`, `dbo.PosDtl`: receipt key, day, cancelled flag, the sign of the total and the line discount text; with the remark column set, only the `XT-INV` code in the receipt remark) and the till sync times (`dbo.SyncRegistration`). It writes nothing in AutoCount; it lowers the Shopify code's use limit by the in-store uses and closes the code at 3. Its private ledger stays on the AC2 server; nothing goes to Drive. [Runbook](../xt_till_status.md).
-- XT till status slice S2 (built, off; the AutoCount part waits for the member tools' slice S3, creates also for the sign-up sync's slice S4): adds a member type `TREKKERS` (created by the owner in AutoCount). While a traveller's XT code is live their `dbo.Member` record moves from `GUEST` or `Default` to `TREKKERS`, and back to `GUEST` when the trip ends; only `MemberType` changes, and a `MEMBER` is never changed. A traveller with no record gets one by the member sign-up sync's create rules. Staff should not set or clear `TREKKERS` by hand; the tool notes such a change and leaves the record. Reports that count members by type see `TREKKERS` as a non-member type.
-- The daily health check (#325): it reads the two `last_run_status.json` files above and emails the owner only when something needs a look; it holds no business data.
+- XT till status (in-store uses of the XT trip codes, slice S1; live in observe since 8 Dec 2026, every write switch off, so today it only reads): hourly in shop hours it reads, read-only on the AC2 server, the member records (`dbo.Member`: MemberNo and MemberType only) of X-Trekkers travellers with a trip code, their till receipts (`dbo.Pos`, `dbo.PosDtl`: receipt key, day, cancelled flag, the sign of the total and the line discount text; with the remark column set, only the `XT-INV` code in the receipt remark) and the till sync times (`dbo.SyncRegistration`). It writes nothing in AutoCount; it lowers the Shopify code's use limit by the in-store uses and closes the code at 3. Its private ledger stays on the AC2 server; nothing goes to Drive. [Runbook](../xt_till_status.md).
+- XT till status slice S2 (runs in observe, every write switch off; `TREKKERS` exists in AutoCount; the AutoCount part waits for the member tools' slice S3, creates also for the sign-up sync's slice S4): adds a member type `TREKKERS` (created by the owner in AutoCount). While a traveller's XT code is live their `dbo.Member` record moves from `GUEST` or `Default` to `TREKKERS`, and back to `GUEST` when the trip ends; only `MemberType` changes, and a `MEMBER` is never changed. A traveller with no record gets one by the member sign-up sync's create rules. Staff should not set or clear `TREKKERS` by hand; the tool notes such a change and leaves the record. Reports that count members by type see `TREKKERS` as a non-member type.
+- The daily health check (#325): it reads the stock and AR/AP `last_run_status.json` files above (and, once its sales entry is live, the finance folder's sales status file and the manifest's `as_of_local`) and emails the owner only when something needs a look; it holds no business data.
 - The error alert emails (#288): codes and counts only, no business data.
 - The Shopify kit re-tagger (#269), the read-only Drive mirror of this repository, EnergyGrid bills and SIMBA invoices: not AutoCount data.
 - The older Phase 1 extract and discovery scripts (for example `autocount_stock_extract.py`, `autocount_selected_surface_extract.py`, and the `autocount_inventory_*` and `*_discovery.py` scripts): they write local files on the server only, and nothing from them is in these Drive folders.

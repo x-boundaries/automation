@@ -8,8 +8,13 @@
   },
   "guard": {
     "read_hosts": [],
+    "read_operations": [
+      {"host": "REPLACE_WITH_REGIONAL_GATEWAY_HOST", "path": "/REPLACE_WITH_GATEWAY_PATH",
+       "operations": ["REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY"]}
+    ],
     "writes": [
-      {"purpose": "login", "method": "POST", "host": "REPLACE_WITH_LOGIN_API_HOST", "path": "/REPLACE_WITH_LOGIN_API_PATH"}
+      {"purpose": "login", "method": "POST", "host": "REPLACE_WITH_LOGIN_API_HOST", "path": "/REPLACE_WITH_LOGIN_API_PATH",
+       "operations": ["REPLACE_WITH_LOGIN_OPERATION_KEY"]}
     ],
     "quiet_writes": [],
     "download_hosts": [],

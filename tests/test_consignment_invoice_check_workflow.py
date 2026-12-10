@@ -36,6 +36,14 @@ ALLOWED_TYPES = {
 }
 LOOP = "One Email At A Time"
 ALERT = "Build Error Alert"
+# Gmail labels and the trial copy after filing (#117 G1-T): tests/test_intake_after_filing_chain.py.
+# Their failures are noted on the email (Note ... Problem), never sent to the error alert mid-batch.
+AFTER_FILING_GMAIL = {"List Mailbox Labels": "GET", "Create Gmail Label": "POST", "Label And Archive Email": "POST"}
+AFTER_FILING_SOFT = {"List Mailbox Labels", "Find Labels To Create", "One Item Per Missing Label",
+                     "Collect Created Labels", "Label And Archive Email", "Check Labels Applied", "Send Trial Copy",
+                     "Check Trial Copy Sent"}
+# The AP approval row (#117 G1-AP1) after the trial copy: a problem is noted on the email, never a stop.
+AFTER_FILING_APPROVAL = {"Add Approval Row", "Check Approval Row Added"}
 SYSTEM = "CONSIGN-INV"
 
 SUPPLIER = "Example Consignor"
@@ -49,14 +57,15 @@ COLUMNS = {"code": ["Item Code"], "description": ["Description"], "qty": ["Qty S
 
 def supplier_row(**overrides) -> dict:
     row = {"name": SUPPLIER, "sender_addresses": [SUPPLIER_ADDR], "gst_registered": False, "invoice_layout": "xero_v1",
-           "drive_folder_id": FOLDER, "report_columns": COLUMNS}
+           "drive_folder_id": FOLDER, "report_columns": COLUMNS, "gmail_label": "Automation/Example Consignor"}
     row.update(overrides)
     return row
 
 
 def settings(**overrides) -> dict:
     value = {"suppliers": json.dumps([supplier_row()]), "internal_domain": INTERNAL,
-             "forwarder_addresses": FORWARDER, "gst_rate": "0.09"}
+             "forwarder_addresses": FORWARDER, "gst_rate": "0.09", "review_label": "Automation/Needs review",
+             "trial_copy": True}
     value.update(overrides)
     return value
 
@@ -310,11 +319,15 @@ class ExportContractTests(unittest.TestCase):
         self.assertEqual(values, {"suppliers": "REPLACE_WITH_SUPPLIER_TABLE_PLACEHOLDER",
                                   "internal_domain": "REPLACE_WITH_INTERNAL_DOMAIN",
                                   "forwarder_addresses": "REPLACE_WITH_FORWARDER_ADDRESSES_PLACEHOLDER",
-                                  "gst_rate": "0.09"})
-        self.assertEqual(self.nodes["Send Result To Accounts"]["parameters"]["workflowId"]["value"],
-                         "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID")
+                                  "gst_rate": "0.09", "review_label": "Automation/Needs review", "trial_copy": True,
+                                  "approval_rows": False})
+        for name in ("Send Result To Accounts", "Send Trial Copy"):
+            self.assertEqual(self.nodes[name]["parameters"]["workflowId"]["value"],
+                             "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID", name)
         self.assertEqual(self.nodes["Send Ops Alert"]["parameters"]["workflowId"]["value"],
                          "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID")
+        self.assertEqual(self.nodes["Add Approval Row"]["parameters"]["workflowId"]["value"],
+                         "REPLACE_WITH_AP_APPROVALS_ADD_ROW_WORKFLOW_ID")
 
     def test_trigger_reads_sales_report_emails_only(self) -> None:
         trigger = self.nodes["Watch Mailbox For Sales Report Emails"]
@@ -323,7 +336,7 @@ class ExportContractTests(unittest.TestCase):
 
     def test_http_nodes_only_read_gmail_and_write_drive(self) -> None:
         for node in self.workflow["nodes"]:
-            if node["type"] != "n8n-nodes-base.httpRequest":
+            if node["type"] != "n8n-nodes-base.httpRequest" or node["name"] in AFTER_FILING_GMAIL:
                 continue
             params = node["parameters"]
             options = params["options"]
@@ -339,6 +352,13 @@ class ExportContractTests(unittest.TestCase):
                 self.assertEqual(params["nodeCredentialType"], "googleDriveOAuth2Api", node["name"])
             for word in ("modify", "send", "trash", "delete", "batchModify", "labels"):
                 self.assertNotIn(word, url, node["name"])
+        # After filing, only the supplier's invoice email is labelled (never sent, trashed or deleted).
+        for name, method in AFTER_FILING_GMAIL.items():
+            params = self.nodes[name]["parameters"]
+            self.assertEqual((params["method"], params["nodeCredentialType"]), (method, "gmailOAuth2"), name)
+            self.assertTrue(params["url"].lstrip("={ '").startswith("https://gmail.googleapis.com/gmail/v1/users/me/"), name)
+            for word in ("send", "trash", "delete", "batchModify", "threads"):
+                self.assertNotIn(word, params["url"], name)
         self.assertEqual(self.nodes["Start Drive Upload"]["parameters"]["method"], "POST")
         self.assertEqual(self.nodes["Upload File Bytes"]["parameters"]["method"], "PUT")
         search = {p["name"]: p["value"] for p in self.nodes["Look For Earlier Copies"]["parameters"]["queryParameters"]["parameters"]}
@@ -353,6 +373,12 @@ class ExportContractTests(unittest.TestCase):
             if node.get("onError") == "continueErrorOutput":
                 outputs = self.connections(node["name"])
                 self.assertEqual(len(outputs), 2, node["name"])
+                if node["name"] in AFTER_FILING_SOFT:
+                    self.assertIn(outputs[1], [["Note Label Problem"], ["Note Trial Copy Problem"]], node["name"])
+                    continue
+                if node["name"] in AFTER_FILING_APPROVAL:
+                    self.assertEqual(outputs[1], ["Note Approval Row Problem"], node["name"])
+                    continue
                 self.assertEqual(outputs[1], [ALERT], node["name"])
                 self.assertTrue(outputs[0], node["name"])
         self.assertEqual(self.connections(ALERT), [["Send Ops Alert"]])
@@ -365,13 +391,16 @@ class ExportContractTests(unittest.TestCase):
             self.assertIs(self.nodes[name]["alwaysOutputData"], True, name)
 
     def test_every_path_returns_to_the_loop(self) -> None:
-        self.assertEqual(self.connections(LOOP), [["All New Emails Handled"], ["Fetch Email Thread"]])
+        self.assertEqual(self.connections(LOOP), [["Report Problems After Filing"], ["Fetch Email Thread"]])
+        self.assertEqual(self.connections("Report Problems After Filing"), [["Send Ops Alert"]])
+        self.assertNotIn("All New Emails Handled", self.nodes)
         self.assertEqual(self.connections("Is Invoice Email"), [["Invoice PDF To Read"], [LOOP]])
         self.assertEqual(self.connections("Invoice PDF To Read"), [["Download Invoice Attachment"], ["Check Invoice"]])
         self.assertEqual(self.connections("Report Attached"), [["Download Report Attachment"], ["Check Invoice"]])
         # Nothing new to file still asks for the notice (held as NOTICE_DUPLICATE when it was sent before).
         self.assertEqual(self.connections("Anything To File"), [["Start Drive Upload"], ["Send Result To Accounts"]])
-        self.assertEqual(self.connections("Check Notice Sent")[0], [LOOP])
+        # Accounts told: the email's Gmail labels and the trial copy come next, then the loop.
+        self.assertEqual(self.connections("Check Notice Sent")[0], ["Plan Gmail Labels"])
 
     def test_one_email_can_be_run_again_by_hand(self) -> None:
         self.assertEqual(self.nodes["Run Again For One Email"]["type"], "n8n-nodes-base.manualTrigger")
@@ -393,7 +422,8 @@ class ExportContractTests(unittest.TestCase):
         overview = self.nodes["Overview"]["parameters"]["content"]
         self.assertIn("## Required manual configuration:", overview)
         for word in ("Supplier Settings", "XB Accounts Notice Email", "XB Ops Alert Email", "CONSIGN-INV",
-                     "MATCH, MISMATCH or CANNOT_CHECK", "Never:"):
+                     "MATCH, MISMATCH or CANNOT_CHECK", "Never:", "gmail_label", "review_label", "trial_copy",
+                     "INTAKE_TRIAL", "Send Trial Copy"):
             self.assertIn(word, overview)
 
     def test_docs_and_ci_cover_the_export(self) -> None:
@@ -402,16 +432,19 @@ class ExportContractTests(unittest.TestCase):
         self.assertIn("consignment_invoice_check", ROOT_README.read_text(encoding="utf-8"))
         runbook = RUNBOOK.read_text(encoding="utf-8")
         for word in ("When it stops", "B-H0", "B-H1", "B-L1", "B-L5", "CONSIGN_MATCH", "CONSIGN_REVIEW", "NOTICE_DUPLICATE", "CONSIGN-INV",
-                     "Run Again For One Email", "Email To Run Again"):
+                     "Run Again For One Email", "Email To Run Again", "## After filing", "gmail_label",
+                     "Automation/Needs review", "trial_copy", "INTAKE_TRIAL", "run_failed:gmail_label_failed",
+                     "run_failed:trial_copy_failed", "Label And Archive Email"):
             self.assertIn(word, runbook)
         ci = CI.read_text(encoding="utf-8")
         for path in ("n8n-workflows/consignment_invoice_check.workflow.json",
                      "tests/test_consignment_invoice_check_workflow.py", "docs/consignment_invoice_check.md",
                      "n8n-workflows/ops_alert_email.workflow.json", "n8n-workflows/README.md",
+                     "n8n-workflows/accounts_notice_email.workflow.json", "tests/test_intake_after_filing_chain.py",
                      "n8n-workflows/scripts/validate-n8n-workflows.cjs", "n8n-workflow-policy.json",
                      ".github/workflows/consignment-invoice-check-tests.yml"):
             self.assertIn(f'- "{path}"', ci)
-        self.assertIn("python -m unittest tests.test_consignment_invoice_check_workflow", ci)
+        self.assertIn("python -m unittest tests.test_consignment_invoice_check_workflow tests.test_intake_after_filing_chain", ci)
 
 
 class PairingTests(unittest.TestCase):
@@ -721,7 +754,11 @@ class FilingTests(unittest.TestCase):
         # Run again (same Gmail message): nothing is stored twice, and the very same notice is asked for.
         (again,) = ok(decide(self.match, as_filed(prepared)))
         self.assertIs(again["json"]["store"], False)
-        self.assertEqual({k: again["json"][k] for k in ("kind", "ref", "short", "lines")}, first["json"])
+        notice = ("kind", "ref", "short", "lines")
+        self.assertEqual({k: again["json"][k] for k in notice}, {k: first["json"][k] for k in notice})
+        # The owner's trial copy (#117 G1-T) gets the same filed result and file on both runs.
+        self.assertEqual((again["json"]["trial_result"], again["json"]["trial_file_id"]),
+                         (first["json"]["trial_result"], first["json"]["trial_file_id"]))
         self.assertEqual(ok(run("Check Notice Sent", [j({"outcome": "sent", "reason": ""})]))[0]["json"]["notified"], True)
 
     def test_a_stop_between_the_two_uploads_stores_the_note_only(self) -> None:
@@ -822,7 +859,9 @@ class FilingTests(unittest.TestCase):
         self.assertEqual([a["json"]["mime_type"] for a in attached], ["application/pdf", "text/plain"])
         (notice,) = ok(self.upload_round(prepared))
         request = notice["json"]
-        self.assertEqual(set(request), {"kind", "ref", "short", "lines"})
+        # kind, ref, short and lines go to accounts; trial_result and trial_file_id only to Plan Gmail Labels.
+        self.assertEqual(set(request), {"kind", "ref", "short", "lines", "trial_result", "trial_file_id"})
+        self.assertEqual((request["trial_result"], request["trial_file_id"]), ("MATCH", "FILE0"))
         self.assertEqual(request["kind"], "CONSIGN_MATCH")
         self.assertEqual(request["lines"][-2:], ["Check note: https://drive.google.com/file/d/FILE1/view",
                                                  "Invoice PDF: https://drive.google.com/file/d/FILE0/view"])

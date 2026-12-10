@@ -20,8 +20,12 @@ FAKE_VALUES = {
     "/REPLACE_WITH_LOGIN_PATH": "/login",
     "REPLACE_WITH_LOGIN_API_HOST": "api.example.com",
     "/REPLACE_WITH_LOGIN_API_PATH": "/api/login",
+    "REPLACE_WITH_LOGIN_OPERATION_KEY": "_m=login",
     "/REPLACE_WITH_DOWNLOAD_PATH/{id}": "/statements/files/{id}",
     "REPLACE_WITH_FILE_LABEL": "Courier",
+    "REPLACE_WITH_REGIONAL_GATEWAY_HOST": "{region}-gw.example.com",
+    "/REPLACE_WITH_GATEWAY_PATH": "/index.php/",
+    "REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY": "_m=country_list",
     "C:\\REPLACE_WITH_PRIVATE_STATE_FOLDER": ROOT + "-state",
     "C:\\REPLACE_WITH_STAGING_FOLDER": ROOT + "-staging",
 }
@@ -86,7 +90,19 @@ class ConfigReaderTests(unittest.TestCase):
             "missing code marker": lambda d: d["selectors"].pop("otp_marker"),
             "missing login error": lambda d: d["selectors"].pop("login_error"),
             "write names order": lambda d: d["guard"]["writes"][0].update(path="/api/orders"),
-            "no login write": lambda d: d["guard"].update(writes=[]),
+            "operations not a list": lambda d: d["guard"]["writes"][0].update(operations="_m=login"),
+            "operation with space": lambda d: d["guard"]["writes"][0].update(operations=["_m=log in"]),
+            "operation with regex": lambda d: d["guard"]["writes"][0].update(operations=["_m=.*"]),
+            "operation naming wallet": lambda d: d["guard"]["writes"][0].update(operations=["_m=wallet_balance"]),
+            "operation naming user": lambda d: d["guard"]["writes"][0].update(operations=["_m=user_login"]),
+            "host pattern on an allowed write": lambda d: d["guard"]["writes"][0].update(host="api{n}.example.com"),
+            "host pattern on a read host": lambda d: d["guard"].update(read_hosts=["cdn{n}.example.com"]),
+            "quiet host pattern not in first label": lambda d: d["guard"].update(quiet_writes=[
+                {"purpose": "ignored", "method": "POST", "host": "ingest.o{n}.example.net", "path": "/t"}]),
+            "quiet host star": lambda d: d["guard"].update(quiet_writes=[
+                {"purpose": "ignored", "method": "POST", "host": "*.example.net", "path": "/t"}]),
+            "year option without picker": lambda d: d["selectors"].update(year_option="text={year}"),
+            "year option without year": lambda d: d["selectors"].update(year_picker="#year", year_option="#y"),
             "quiet purpose": lambda d: d["guard"].update(quiet_writes=[
                 {"purpose": "login", "method": "POST", "host": "api.example.com", "path": "/t"}]),
             "host with path": lambda d: d["guard"].update(read_hosts=["cdn.example.com/x"]),
@@ -102,12 +118,67 @@ class ConfigReaderTests(unittest.TestCase):
             "timeout too long": lambda d: d["timeouts"].update(step_ms=999999),
             "timeout bool": lambda d: d["timeouts"].update(step_ms=True),
             "not an object": lambda d: d.update(portal=[]),
+            "read operation with no pin": lambda d: d["guard"]["read_operations"][0].update(operations=[]),
+            "read operation bare name": lambda d: d["guard"]["read_operations"][0].update(operations=["_m"]),
+            "read operation names wallet": lambda d: d["guard"]["read_operations"][0].update(
+                operations=["_m=wallet_list"]),
+            "read operation path names order": lambda d: d["guard"]["read_operations"][0].update(path="/orders"),
+            "read operation unknown key": lambda d: d["guard"]["read_operations"][0].update(method="POST"),
+            "region not at the start": lambda d: d["guard"]["read_operations"][0].update(host="gw-{region}.example.com"),
+            "region twice": lambda d: d["guard"]["read_operations"][0].update(host="{region}{region}.example.com"),
+            "region over a whole top domain": lambda d: d["guard"]["read_operations"][0].update(host="{region}-gw.org"),
+            "bare region label": lambda d: d["guard"]["read_operations"][0].update(host="{region}.example.com"),
+            "bare region over a public suffix": lambda d: d["guard"]["read_operations"][0].update(host="{region}.co.uk"),
+            "region star": lambda d: d["guard"]["read_operations"][0].update(host="*-gw.example.com"),
+            "region on a read host": lambda d: d["guard"].update(read_hosts=["{region}-gw.example.com"]),
+            "region on a quiet write": lambda d: d["guard"].update(quiet_writes=[
+                {"purpose": "ignored", "method": "POST", "host": "{region}.example.net", "path": "/t"}]),
+            "region over a bot-check host": lambda d: d["guard"]["read_operations"][0].update(
+                host="{region}-api.arkoselabs.com"),
+            "read operation placeholder": lambda d: d["guard"]["read_operations"][0].update(
+                operations=["REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY"]),
         }
         for name, mutate in cases.items():
             with self.subTest(name=name):
                 self.assert_refused(variant(mutate))
         self.assert_refused([])
         self.assert_refused(None)
+
+    def test_l1c_shapes_are_accepted(self) -> None:
+        data = filled_example()
+        data["guard"]["writes"] = [{"purpose": "login", "method": "POST", "host": "api.example.com",
+                                    "path": "/index.php/", "operations": ["_m=login", "auth.login"]}]
+        data["guard"]["quiet_writes"] = [
+            {"purpose": "ignored", "method": "POST", "host": "watch.example.net", "path": "/api/v{n}/collect"},
+            {"purpose": "ignored", "method": "POST", "host": "portal.example.com", "path": "/cdn-cgi/rum"},
+            {"purpose": "ignored", "method": "POST", "host": "o{n}.ingest.example.net",
+             "path": "/api/{n}/envelope/"},
+        ]
+        data["selectors"].update(year_picker="#year", year_option="role=option[name=\"{year}\"]")
+        config = parse_config(data)
+        self.assertEqual(config.writes[0].operations, ("_m=login", "auth.login"))
+        self.assertEqual(config.quiet_writes[2].host, "o{n}.ingest.example.net")
+        self.assertTrue(config.has_login_write)
+
+    def test_login_entry_may_wait_for_the_shape_capture(self) -> None:
+        data = filled_example()
+        data["guard"]["writes"] = []
+        self.assertFalse(parse_config(data).has_login_write)
+
+    def test_login_entry_must_pin_its_operation_key(self) -> None:
+        for operations in ([], None, ["REPLACE_WITH_LOGIN_OPERATION_KEY"]):
+            with self.subTest(operations=operations):
+                data = filled_example()
+                if operations is None:
+                    data["guard"]["writes"][0].pop("operations")
+                else:
+                    data["guard"]["writes"][0]["operations"] = operations
+                self.assert_refused(data)
+        # An export entry needs no pin.
+        data = filled_example()
+        data["guard"]["writes"].append({"purpose": "statement_export", "method": "POST",
+                                        "host": "api.example.com", "path": "/api/statements/export"})
+        self.assertEqual(parse_config(data).writes[1].operations, ())
 
     def test_loopback_http_allowed_for_tests(self) -> None:
         data = filled_example()
@@ -140,6 +211,12 @@ class ConfigReaderTests(unittest.TestCase):
             result = json.loads(out.getvalue())
             self.assertEqual(result["code"], "LL_OK")
             self.assertEqual(result["writes"][0]["purpose"], "login")
+            self.assertIs(result["login_write"], True)
+            self.assertEqual(result["login_operations"], ["_m=login"])
+            self.assertEqual(result["writes"][0]["operations"], ["_m=login"])
+            self.assertEqual(result["quiet_writes"], [])
+            self.assertEqual(result["read_operations"], [{"method": "GET", "host": "{region}-gw.example.com",
+                                                          "path": "/index.php/", "operations": ["_m=country_list"]}])
 
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -151,6 +228,35 @@ class ConfigReaderTests(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 status = main(["--config", str(path), "download", "--month", "2026-13"])
             self.assertEqual(status, 2)
+
+            # capture-shapes takes no month and no --shapes (it always prints shapes).
+            for argv in (["capture-shapes", "--month", "2026-11"], ["capture-shapes", "--shapes"]):
+                with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), \
+                        self.assertRaises(SystemExit):
+                    main(["--config", str(path), *argv])
+
+
+class DigitPatternsOnlyWhereRuled(unittest.TestCase):
+    """Ruling 2: {n} only in quiet_writes, once, in one path segment or the first host label."""
+
+    def refused(self, mutate) -> None:
+        data = copy.deepcopy(filled_example())
+        mutate(data)
+        with self.assertRaises(CourierError):
+            parse_config(data)
+
+    def test_allowed_write_path_takes_no_digit_pattern(self) -> None:
+        self.refused(lambda c: c["guard"]["writes"][0].update(path="/api/v{n}/login"))
+
+    def test_download_path_takes_no_digit_pattern(self) -> None:
+        self.refused(lambda c: c["guard"].update(download_paths=["/files/{n}"]))
+
+    def test_quiet_path_takes_digit_pattern_in_one_segment_only(self) -> None:
+        self.refused(lambda c: c["guard"].update(quiet_writes=[
+            {"purpose": "ignored", "method": "POST", "host": "t.example.net", "path": "/a{n}/b{n}"}]))
+
+    def test_page_paths_take_no_digit_pattern(self) -> None:
+        self.refused(lambda c: c["portal"].update(landing_paths=["/home{n}"]))
 
 
 if __name__ == "__main__":

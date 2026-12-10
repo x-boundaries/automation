@@ -1,6 +1,6 @@
 # Sales margin builder runbook
 
-**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The live pinned clone (`automation-sales-9552d2f`) predates the per-item, per-day file (`sales_item_days.json.gz`), so the live job does not deliver that file until the clone is re-pointed (its own owner OK). The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
+**Status:** live since 2 Dec 2026: it runs nightly (02:40 SGT) inside the [AC2 sales extract](sales_extract_runbook.md), which reads AutoCount, runs this builder and delivers its files to the two Drive folders. The live pinned clone (`automation-sales-9f894a9`) also delivers the per-item, per-day file (`sales_item_days.json.gz`). The dashboard that reads the feed is slice S3. Reading the delivered files: [AC2 data guide, section 7](AC2_DATA_GUIDE.md#7-sales-and-margin).
 
 Every example value in this file is fake. This repository is public: never add real figures, codes, order numbers or folder IDs to it.
 
@@ -14,20 +14,21 @@ The builder replaces that monthly work:
 2. It shares each order's **vouchers and fees across its products pro rata** (equal percentage of price), so item, brand and platform margins are fair. Cost never moves.
 3. It decides whether each platform's month is **Final or Provisional**, with the reason in plain words.
 4. It writes a **dashboard feed**, a **weekly store sales workbook** and **sales and deductions files without cost** for the sales team.
-5. It writes a **per-item, per-day file** (`sales_item_days.json.gz`) for the finance dashboard's top-sellers view: units, sales, cost and fees per day, channel and item.
+5. It writes a **per-item, per-day file** (`sales_item_days.json.gz`) for the XB Performance Hub (Home, Top sellers, buying questions): units, sales, cost and fees per day, channel and item.
 
 ## How it runs
 
 ```
 python scripts/sales_margin_build.py --settings <settings.json> --lines <lines file> [--lines <newer file> ...] \
     --out-dir <folder> [--as-of 2026-12-01T09:00:00] [--pending-orders <Unicart+ status file>] \
-    [--previous-feed <last published sales_margin_feed.json>]
+    [--previous-feed <last published sales_margin_feed.json>] [--changed-since-final <file>]
 ```
 
 - Standard library only (the AutoCount VM runs its jobs without extra packages). It reads the given files and writes under `--out-dir`. It never contacts AutoCount, Drive, n8n or the network.
 - `--lines` can be given several times, **oldest first**. Each run of the extract re-reads a window of months, so files overlap: **each month is taken whole from the newest file that holds it**, so a document cancelled or deleted after an earlier read drops out. Every file must therefore hold whole months (one file per month is simplest).
 - `--as-of` is the local time (SGT) the data was read. It is "today" for every age and date rule. Default: now.
 - `--previous-feed` keeps Final months Final (see [Final or Provisional](#final-or-provisional)). On the first run the file does not exist yet; the summary says `previous_feed: "missing (first run)"`.
+- `--changed-since-final` is a JSON object `{month: {...}}` the extract writes each night: for each kept month, how many documents changed in AutoCount after it was last read ([extract runbook, Changed since Final](sales_extract_runbook.md#changed-since-final)). The builder copies each month's entry into the feed as `months[].changed_since_final` for Data checks; it changes no figure. A file that is not an object of objects stops the run (`arguments`).
 - Exit 0 prints a JSON summary (`status: success`, months, files, each month's status). Exit 2 prints `status: failed` with a `failure_class` (see [Hard errors](#hard-errors)); its outputs must not be published.
 
 ## Input: the line dataset
@@ -65,6 +66,8 @@ Example: `config/sales_margin.example.json` (fake codes). The real file lives wi
 | `final_rules` | Per platform: `date` (Shopee) or `settlement` (Lazada); see below |
 | `pending_orders` | How to read the Unicart+ order status export (column names, the "waiting for reconciliation" error text, the "posted" status, the amount's tax basis) |
 | `weekly_report_views`, `sales_feed.priority_locations`, `top_n` | The stores in the weekly file, the location listed first in the sales files, the length of top-item lists |
+| `customer_groups` | Optional. Splits channels by customer (owner, 8 Dec 2026): `channels` (channel views to split, for example `["other"]`; never the allocated marketplace view), `groups` (`name`, optional `label`, in display order, for example wholesale, a key account, other customers), `default_group` (one of the groups) and `debtor_codes` (customer account -> group name). **The real customer list is private: it lives only in the VM settings file.** A customer of a split channel that is not in `debtor_codes` takes `default_group` and is counted (warning with counts only, the feed's `customer_groups.months[].unmatched`, the manifest's `data_checks.customer_group_unmatched`), never dropped. Left out: no groups, every file keeps its old content apart from empty group fields |
+| `placeholder_item_codes` | Optional. Item codes the order sync uses for an order line it could not match to a SKU (a "default item"). Their lines stay in sales as they are and are listed in the feed's `placeholder_items` for Data checks until mapped |
 
 ### Store views and the Unicart+ status (read-only VM proof, 1 Dec 2026)
 
@@ -79,6 +82,10 @@ Example: `config/sales_margin.example.json` (fake codes). The real file lives wi
 Till receipts that match no store view land in the rest view (`other`). A till that later registers on the MG outlet is already covered by the MG filter, because the filter is the outlet, not the terminal.
 
 **Channels.** Every line carries its channel (the view name: `marketplace`, `shopify`, `mg_pos`, `jbm_pos`, `other`) in the sales files, and every item, brand and order row of the feed carries `channel`, so a dashboard page for one channel or a mix of channels is a filter on that field. Today only the marketplace channel has vouchers and fees shared over its items (`allocate: true`, exactly one view); sharing fees on another channel (for example Shopify) is a later change to the settings rules.
+
+### Brand
+
+One rule (owner, 8 Dec 2026) for every output (feed `brands[]`, store top brands, the per-day file): the item's AutoCount Brand (`item_brand`, the newest non-blank value over all lines, upper-cased so `Montbell` and `MONTBELL` stay one brand) when it is filled; else the item description's prefix before the first underscore, labelled `<PREFIX> (from description)`; else `(no brand)`. The feed's `items[]` (which also carry `brand`) and `brands[]` rows carry `brand_source` (`item_brand`, `description` or `none`) so Data checks can list items whose brand should be filled in AutoCount.
 
 ## Allocation
 
@@ -108,7 +115,7 @@ A discount or adjustment line on any channel (a voucher, a listed discount code,
 
 ## Final or Provisional
 
-Each platform's month is **Provisional** until its rule passes; the first reason is the badge text. No email for a provisional month: it is a normal state.
+Each platform's month is **Provisional** until its rule passes; the first reason is the badge text. No email for a provisional month: it is a normal state. Provisional means the marketplace figures can still change: Shopee from day 10 of the next month and Lazada from day 5 of the month after next at the earliest, and only once no document of the month changed in the last 3 days. Without the Unicart+ status it does not mean sales are missing: every AutoCount document of the month is in the feed.
 
 **Shopee (`date`):** Final from day `final_on_day_of_next_month` (10) of the next month, once no Shopee document of the month changed in the last `stable_days` (3). Shopee invoices with no fee lines are listed for information only.
 
@@ -130,9 +137,10 @@ Under `--out-dir`:
 | File | Folder (S2) | Content |
 | --- | --- | --- |
 | `finance/sales_margin_feed.json` | finance only | The dashboard feed (below). Holds cost and margin |
+| `finance/sales_margin_feed.json.gz` | finance only | The same feed bytes gzipped (fixed gzip header time). Readers try it first when the manifest lists it, and fall back to the `.json`, which is still written for older readers |
 | `finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx` | finance only | Summary tab + the margin view (no fee lines) |
 | `finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | finance only | Expense Summary tab + every line with Platform and Expense Type |
-| `finance/sales_item_days.json.gz` | finance only | Units, sales, cost and fees per day, channel and item, for the finance dashboard's top-sellers view (schema below). Holds cost |
+| `finance/sales_item_days.json.gz` | finance only | Units, sales, cost and fees per day, channel and item, for the XB Performance Hub (schema below). Holds cost |
 | `sales/sales_lines_<YYYY-MM>.csv` | sales | Every line of every view: date, document, order, channel, platform, location, outlet, item, kind, qty, SubTotal, `allocated_discount` (a product's share of its document's discounts; a discount line gives its own amount away) and `net_subtotal` (SubTotal + allocated). Fee lines leave both blank. **No cost** |
 | `sales/marketplace_deductions_<YYYY-MM>.csv` | sales | Marketplace vouchers (`discount`) and fees (`fee`) per document and item, with `channel`. **No cost** |
 | `sales/marketplace_held_orders.csv` | sales | Orders Unicart+ has not posted (only with `--pending-orders`) |
@@ -151,10 +159,13 @@ Under `--out-dir`:
   - `unallocated.<platform>`: `discounts`, `fees`, `documents`;
   - `items[]` and `brands[]` (the month the product was sold, after allocation): `channel` (the view name), `platform`, `item_code`/`brand`, `units`, `orders`, `gross`, `discount`, `net_sale`, `cost`, `net_profit`, `net_margin`, `fees`, `late_fees`, `profit_after_fees`, `margin_after_fees`, `giveaway_lines`;
   - `orders[]`: `channel`, `order_id`, `mp_order_id`, `platform`, `documents[]` with `products` as `[item_code, description, qty, gross, cost, discount_share, fee_share, late_fee_share]`, `discounts`, `fees` (`[name, amount]`) and `note`;
-  - `issues`: `no_fee_orders`, `unallocated`, `giveaways`, `mixed_sign`, `late_deductions`;
+  - `issues`: `no_fee_orders` (each with `credit_note`: a credit note on the same marketplace order exists, so a no-fee order may be a cancelled sale), `unallocated`, `giveaways`, `mixed_sign`, `late_deductions`;
+  - `changed_since_final`: the extract's count for a kept month (`checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`), else `null`;
   - `workbooks`: the two file names in `finance/<YYYY-MM>/`.
 - `stores`: `views`, `weeks[]` (up to 8 complete weeks, newest first) and `months[]`, each with per-view `sales`, `documents`, `returns_documents`, `units`, `average_basket`, `top_items`, `top_brands`; `weekly_file`.
 - `location_views[]`: per overlay view and month, `by_channel` sales, discounts, fees, units and documents.
+- `customer_groups`: `groups`, `channels`, `default_group` and `months[]`, each with `by_group.<name>` and `unmatched`: `sales` (SubTotal, discounts included), `discounts`, `cost`, `units`, `documents`, `customers` (counts). Per month the groups add up to the split channels' lines. Empty lists without the setting.
+- `placeholder_items[]`: `month`, `channel`, `doc_type`, `doc_no`, `date`, `item_code`, `qty`, `sales`, `cost` of every line on a placeholder item.
 
 Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoCount.
 
@@ -165,40 +176,66 @@ Money is rounded to cents and ratios to 6 places; amounts are signed as in AutoC
 - Header: `schema`, `version`, `built_at` (the run's `--as-of` time, not the wall clock, to keep the bytes stable), `as_of_local`, `data_from` (first day held, day 0), `data_to` (the later of the last line's date and the as-of date; that day may be partial), `basis` (plain-words definition of the figures).
 - `months[]`: every month in the lines, with `status.<platform>` = `state` and `reason` copied from the feed of the same run (empty when the month has no marketplace document).
 - `channels[]`: `name` and `label` of every channel view (not the overlays), in settings order. Rows and `unallocated` refer to a channel by its index here.
-- `item_fields` = `code, description, category, brand, group`, and `items[]` in that order, sorted by code: the item attributes from the line files, as fallbacks for items missing from the stock item index. Description and group come from the newest line; category and brand from the newest line that has them (blank in older files). `group` marks consignment items.
-- `row_fields` = `day, channel, item, units, gross, discount, net_sale, cost, fees, giveaway_units, returned_units, returned_sales`, and `rows[]` in that order, sorted by day, channel and item:
-  - one row per day x channel x item with any non-zero value, **product lines only**: fee and discount lines are never rows, their amounts sit inside `discount` and `fees`;
+- `item_fields` = `code, description, category, brand, group`, and `items[]` in that order, sorted by code: the item attributes from the line files, as fallbacks for items missing from the stock item index. Description and group come from the newest line; category from the newest line that has it (blank in older files); brand by the [brand rule](#brand). `group` marks consignment items.
+- `row_fields` = `day, channel, item, units, gross, discount, net_sale, cost, fees, giveaway_units, returned_units, returned_sales, customer_group`, and `rows[]` in that order, sorted by day, channel, item and group:
+  - one row per day x channel x item (x customer group on a split channel) with any non-zero value, **product lines only**: fee and discount lines are never rows, their amounts sit inside `discount` and `fees`;
+  - `customer_group` is an index into the top-level `customer_groups` (the settings' groups) on the channels in `customer_group_channels`, else `null`. Readers that ignore it and sum rows get the same totals as before;
   - `day` is the offset from `data_from`; `channel` and `item` are indexes into `channels` and `items`;
   - money (`gross`, `discount`, `net_sale`, `cost`, `fees`, `returned_sales`) is in **integer cents**; `net_sale` = `gross` + `discount`;
   - marketplace rows take their allocated voucher and fee shares (see [Allocation](#allocation)); a share that came from a later document with no products (a fee-only document) is dated on **that document's day**, so every month ties to the feed. Other channels take their document's discount share and no fees;
   - `cost` is rounded to cents with a running total per month, channel and platform, so the rows add up to the feed's rounded month cost;
   - `giveaway_units`: units on lines with a zero SubTotal;
   - `returned_units` and `returned_sales` (positive): units back and their net sale, from lines with a negative quantity (credit notes, till returns). `units` and `net_sale` stay net.
-- `unallocated_fields` = `month, channel, discounts, fees`, and `unallocated[]`: deductions on no item per month and channel (marketplace vouchers and fees the allocation could not place, other channels' discounts on a document with no product, and any fee line off the marketplace), so the totals tie.
+- `unallocated_fields` = `month, channel, discounts, fees, customer_group`, and `unallocated[]`: deductions on no item per month and channel (marketplace vouchers and fees the allocation could not place, other channels' discounts on a document with no product, and any fee line off the marketplace), so the totals tie.
 - No document, order, customer, location or outlet field.
 
 **Tie-out (checked on every run, `item_days_mismatch` if not):** per month and channel, rows + `unallocated` equal the lines' sales, discounts and fees to the cent, and the cost rounded per platform as the feed rounds it. So, per month, the marketplace channel equals the sum of the feed's platforms, and each store view's `net_sale` + `unallocated` equals `stores.months[].sales`.
 
 **Size (measured on fake data, 2 Dec 2026):** 12 months of about 11,000 lines each (132,000 lines, 6,000 items, random items and days) gave about 95,000 rows: 4.4 MB of JSON, **0.9 MB gzip**, under the 2 MB budget, and the step took about 2 seconds of a 32-second build. Real sales repeat best sellers more, so they should compress better. Past the budget the file would be split per year.
 
-## Finance dashboard: Top sellers tab
+## XB Performance Hub (finance dashboard)
 
-The finance dashboard (Sales Margin Desk, a private claude.ai page) gets a **Top sellers** tab. It reads `sales_item_days.json.gz` from the finance folder through the viewer's own Google Drive access, so only people the finance folder is shared with see real figures; anyone else sees made-up sample data under a "Sample data (made up)" banner. It joins the hourly stock export's `stock_item_index.json.gz` (folder `AC2 Stock Balance (daily)`) by item code for style, colour, size and stock now. The page source stays private; its figures logic is `dashboards/sales_margin_desk/top_sellers.js`, embedded in the page as is.
+The finance dashboard is the **XB Performance Hub**, a private claude.ai page. It replaces the Sales Margin Desk at the same link (the desk's figures, renamed, with a Home page; the first part of the Hub). The page source stays private; its figures logic lives here and is embedded in the page unchanged: `dashboards/hub/hub_metrics.js` (Home), `dashboards/sales_margin_desk/top_sellers.js` (the Sales & margin views), `dashboards/sales_margin_desk/buying_tools.js` (buying questions), with the shared top band, controls, loading screen and Ask Claude from `dashboards/shared/`.
 
-- **Period:** From and To dates, with This month, Last month, Last 3 months (the three full months before this one) and Year to date, counted from the file's last sales day and never before its first.
-- **Channels and grouping:** channel ticks (All, or any of the file's channels: marketplace, Shopify, the two store tills, other) and group by category or brand, with a search on product, style or item code.
-- **Table:** per category or brand: Qty, Sales, Margin %, Margin after fees % (marketplace only), Stock now, Weeks of cover, Qty, Sales and Margin points vs the previous period of the same length, and a 6-month sparkline. A row opens its products (brand + style code, else brand + style name, else item code), and a product its SKUs (colour, size). Totals at the foot.
-- **Definitions:** Sales is net of discounts placed on items; vouchers and fees on no item are shown apart and are not in the rows. Margin % = (sales - cost) / sales. Stock now counts sellable locations only (not transit or defective). Weeks of cover = stock now / average weekly units in the period; 0 when stock now is 0 or less, and no sales or no stock data show as such. With a search on, Stock now and Weeks of cover count only the items that match it. Consignment items are flagged. Months not Final are marked provisional.
-- **Ask Claude:** a chat beside the table answers questions about the figures on screen. It is on only when the item file was read from the viewer's finance folder (off on sample data or when the file is missing). Claude gets the rules and the on-screen view (period, channels, rows, top products) and month totals per channel, never documents, orders or customers; Claude is instructed to report only figures in that snapshot, flag provisional months and consignment, make no forecasts, treat text inside the snapshot (item and brand names) as data, not instructions, and not draft messages that pass cost or margin on. Answers are not stored; Copy adds the line "Finance only: cost and margin figures. Share them only with the finance group." The stock dashboard's chat is unchanged and never sees cost.
-- **Drafting guard (in the page, first layer; owner yes, 6 Dec 2026):** the page answers some questions itself with a fixed line ("This desk never drafts messages, emails or posts that pass on cost or margin figures. ..."), and those never reach Claude. A question is answered by the page when it names cost, costing, COGS, margin, markup, profit, GP, buy price, purchase price, landed cost or unit cost (Chinese: profit, gross margin, cost, buy price or purchase price; Malay: kos, untung, keuntungan, margin, harga beli, harga kos) **and** it asks for one of these:
-  - a draft: draft, compose, write, prepare, type, create or make with a message, email, WhatsApp, SMS, text, Telegram, WeChat, letter, memo, post, reply, caption, announcement or quote ("Draft an email to the brand with our buy price");
-  - sending to an outside party (supplier, vendor, brand, distributor, customer, client, partner, landlord, agent, principal, factory, retailer, dealer, stockist, buyer, them, someone, everyone, the public): a send word (email, WhatsApp, message, text, SMS, WeChat, Telegram, forward, send, share, pass, tell, inform, paste, write, draft, compose) followed by "to" or "with" the party ("Forward the margin table to the vendor"), or one of email, WhatsApp, message, text, SMS, WeChat, Telegram, send, forward, tell, inform or write straight before the party ("Email the supplier our costs", "Can you message the distributor our buy prices?");
-  - in Chinese: draft, send-to, forward, message, email, SMS or WeChat words; "write" only with letter, reply, notice or post, or "write to"; or tell, notify or "to" straight before a supplier, maker, brand, distributor, customer, agent or factory;
-  - in Malay: hantar, mesej, emel or surat; tulis, draf, karang or sediakan with WhatsApp, SMS, nota, balasan or pesanan; or beritahu, maklumkan or kongsi with pembekal, jenama, pengedar, pelanggan, kilang, ejen or mereka.
-  - Not blocked: plain margin questions ("Which brands had the best margin?"), "share of" as a noun ("What share of cost is for brands with consignment?"), a party word naming figures or picked by a figure ("Send the brand margins for September", "Share the brands with the best margin"), "for" a party ("Write a summary of the margins for each brand"), "write" in a request for figures in Chinese or Malay, and drafts with no cost or margin (a restock request).
-  - **Answers:** each answer is checked while it streams, when it ends and after an error. It is replaced by the same line, and the request is stopped, when it carries a cost or margin word and a figure **and** looks like a message: a "Dear" line, a greeting line on its own, "Hi <name>,", a "Subject:" line, a sign-off line (Regards, Thanks, Cheers ...), a heading such as "WhatsApp to supplier:" or "Email to the brand:", or words such as "here is a draft", "draft message", "ready to send", "copy and paste" or "you can send".
-  - **What it cannot catch:** it works on words. A request worded another way (another language, a code word, a party it does not list), or an answer that reads like a normal answer with no greeting, sign-off, heading or draft wording, can still reach the viewer from Claude. There, rule 7 in Claude's instructions is the second layer. The owner's test after publishing checks both layers.
-- **Data issues:** a closing panel lists items not in the item index and styles split over more than one category, so they can be fixed in AutoCount.
+**Loading (full preload).** A full-page Google Drive screen reads every file through the viewer's own Google Drive connection before anything shows; there is no sample data and no loading text after it. Only people the two folders are shared with (view only) see figures.
+
+| On the loading screen | File | Folder |
+| --- | --- | --- |
+| Sales and margin figures | `sales_margin_feed.json` | `AC2 Sales Margin - finance (cost)` |
+| Sales by item and day | `sales_item_days.json.gz` | `AC2 Sales Margin - finance (cost)` |
+| Item list and stock now | `stock_item_index.json.gz` (+ `stock_dashboard_feed.json.gz` for location names, optional) | `AC2 Stock Balance (daily)` |
+| Stock history | `analysis_stock_state.json.gz`, checked against `analysis_manifest.json` (sha256, run id) | `AC2 Stock Balance (daily)` |
+| Purchase orders | `analysis_purchasing.json.gz`, same check; when the nightly purchasing build is off or failed, the Hub says open PO units are not available (never 0) | `AC2 Stock Balance (daily)` |
+| Sales before go-live (AC1) | `ac1_sales_monthly.json.gz`, checked against `ac1_sales_monthly_manifest.json` | `AC2 Stock Balance (daily)` |
+
+- **Fails closed:** a missing folder or file, a refused file, a file that does not match its build, a feed without months or platforms, or a newer file version shows a red card naming the file, the reason, what to do and a `HUB-` reference, and no figures. Before drawing anything the Hub checks that the margin feed and the per-item file agree to the cent per month (marketplace sales, cost and fees); if they do not, it shows no figures and says so.
+- **Reload:** reads every file again. A temporary failure keeps the figures on screen with a line saying when they were read; a lost connection or folder hides the page and drops every figure. A failed read stops the reads still running, so nothing comes back after the page is hidden, and Try again searches the folders afresh.
+- **Layout:** page tabs Home and Sales & margin on the left, an AR/AP tracker link on the right, then a right-aligned controls row (filters, then Reload last). Ask Claude is a bubble at the bottom right that opens full screen.
+- **"How this is worked out":** every figure has its formula with the real numbers in bold under it (under each tile, tap to show).
+
+**Home.** Opens on this month with Esales (XB05 Marketplace: Shopee + Lazada) picked.
+
+- **Controls:** Channel (multi-select: All channels first, then Esales, Shopify + MG store, JBM store and the customer groups of the `other` channel), Month (newest first; a running month shows "to <day>") and Compare to (Month before, or No comparison).
+- **Tiles:** net sales, margin before fees, platform fees, margin after fees and orders (Esales only). With Compare on, each tile shows the earlier period, the S$ difference and the % change (green up, red down; for fees a cost rise is red). A month still running is compared with the same days of the month before, on item lines only (vouchers and fees on no item are dated by month, not by day).
+- **Needs attention:** month status (Provisional or Final, or "No sales yet" when XB05 Marketplace has not sold in the month), marketplace data checks, lost demand, top-seller stock cover and late files; each line opens its view.
+- **By channel group:** each group's net sales, share and margin before fees, with the month before; a row switches the Channel filter to it.
+- **Net sales by month:** bars for the picked groups, a hatched bar for the month to date, muted bars for the month before, and a one-line text summary.
+
+**Sales & margin views.** The Sales Margin Desk's views, with the same figures (checked figure for figure on fake data):
+
+- **Trend and fees:** a "Sales and margin by month" table for the picked channel groups (with the month before), then, with Esales picked, the marketplace chart (with a one-line text summary), the Shopee, Lazada and whole-marketplace month cards, and the fee and voucher tables for the platform picked.
+- **Items and brands, Order drill-down, Data issues:** XB05 Marketplace, for the month and platform picked; Items and brands adds each brand's month-before net sale and change.
+- **Stores:** weeks and months per store view, plus the picked month against the month before.
+- **Top sellers:** its own period and channels:
+  - **Period:** From and To dates, with This month, Last month, Last 3 months (the three full months before this one) and Year to date, counted from the file's last sales day and never before its first.
+  - **Channels and grouping:** channel ticks (All, or any of the file's channels: marketplace, Shopify, the two store tills, other) and group by category or brand, with a search on product, style or item code.
+  - **Table:** per category or brand: Qty, Sales, Margin %, Margin after fees % (marketplace only), Stock now, Weeks of cover, Qty, Sales and Margin points vs the previous period of the same length, and a 6-month sparkline. A row opens its products (brand + style code, else brand + style name, else item code), and a product its SKUs (colour, size). Totals at the foot.
+  - **Definitions:** Sales is net of discounts placed on items; vouchers and fees on no item are shown apart and are not in the rows. Margin % = (sales - cost) / sales. Stock now counts sellable locations only (not transit or defective). Weeks of cover = stock now / average weekly units in the period; 0 when stock now is 0 or less, and no sales or no stock data show as such. With a search on, Stock now and Weeks of cover count only the items that match it. Consignment items are flagged. Months whose Shopee or Lazada status is not Final are marked provisional, and only when the marketplace channel is ticked: store, Shopify and other sales have no settlement status, so a view without the marketplace is never marked provisional.
+  - **Data issues in this view:** items not in the item list and styles split over more than one category, so they can be fixed in AutoCount.
+
+**Ask Claude.** One chat (the shared engine `dashboards/shared/xb_ask.js`), opened from the bubble. Claude reads any view through `get_view` (Home, Trend and fees, Top sellers, Items and brands, Order drill-down, Stores, Data issues) with its own month, channel groups and platform, whatever is on screen, plus the buying tools (sales clear speed, sales by attribute, season history, open PO by size, size split; a size split is always labelled Suggestion). Every result names its period and source file. Orders, documents, marketplace order numbers and customers are never sent. Claude may draft messages for internal readers; nothing is ever sent from the page, and no tool can send, save or change anything. Copy gives the answer as formatted text and plain text. Answers are not stored.
+
+**Before the Hub replaces the desk (owner steps):** share `AC2 Sales Margin - finance (cost)` and `AC2 Stock Balance (daily)` with each new viewer, view only; then the owner's OK to publish the Hub over the desk's link.
 
 ## Hard errors
 
@@ -232,6 +269,8 @@ The run stops (exit 2) and publishes nothing. S2 sends these through the existin
 
 `tests/test_sales_margin_build.py` (fake fixture, offline; runs in the Windows full-suite `rest` shard). It covers the three-item order, a credit note, a fee-only document with and without an earlier invoice, a free gift, mixed signs, the workbook layout and formulas, every Final/Provisional path, the re-read window, the store and sales files and the hard errors.
 
+`tests/test_sales_margin_data_checks.py` covers the Hub data checks: customer groups adding up to the split channel (an unmatched customer counted, never dropped), files unchanged in shape without the setting, bad group settings refused, the brand rule, the gzipped feed equal to the `.json`, the workbooks unchanged, `changed_since_final` shown without changing a figure, placeholder items and the no-fee credit-note flag.
+
 `tests/test_sales_margin_item_days.py` covers the per-item, per-day file: finance only, row values in cents, the tie-out to the feed per month (marketplace) and per store view, a late fee in the same and the next month, part-cent costs, fee and discount lines never rows, credit notes and till returns, one row per day x channel x item, older files without category and brand, no document or customer field, and byte-identical output.
 
-`tests/test_sales_margin_desk_top_sellers.py` runs the Top sellers logic (`dashboards/sales_margin_desk/top_sellers.js`) under Node on fake data: totals against a Python sum of the rows, previous-period columns, presets, stock now on sellable locations only, weeks of cover, consignment and category fallback, unallocated amounts kept out of rows, the sparkline, refusing another schema, the edge cases (margin at zero sales, cover at zero units or stock, a previous period starting on the first data day), the chat gate (finance folder only), the chat snapshot (exact field sets; no document, customer, location or outlet field) the chat rules word for word (rule 7 on drafting messages, rule 10 on snapshot text being data), and the drafting guard (draft and send requests in English, Chinese and Malay blocked, in either word order; plain margin questions, the known look-alikes and drafts without cost or margin let through; drafted answers with figures replaced, including a "WhatsApp to supplier:" text with no greeting; one case for each word-list entry), and a real-builder run whose marketplace month totals tie to the feed. Needs `node` on the path; it fails, never skips, without it.
+`tests/test_sales_margin_desk_top_sellers.py` runs the Top sellers logic (`dashboards/sales_margin_desk/top_sellers.js`) under Node on fake data: totals against a Python sum of the rows, previous-period columns, presets, stock now on sellable locations only, weeks of cover, consignment and category fallback, unallocated amounts kept out of rows, the sparkline, refusing another schema, the edge cases (margin at zero sales, cover at zero units or stock, a previous period starting on the first data day), the chat gate (finance folder only; the not-loaded and failed-read lines), the chat snapshot (exact field sets; no document, customer, location or outlet field), the other tabs' snapshots over a fake margin feed (only the picked month, platform, search and brand; no order, document or marketplace order number on any tab, also over the real builder's feed), the chat rules for every tab word for word (rule 7 on drafting messages, rule 10 on snapshot text being data), and the drafting guard (draft and send requests in English, Chinese and Malay blocked, in either word order; plain margin questions, the known look-alikes and drafts without cost or margin let through; drafted answers with figures replaced, including a "WhatsApp to supplier:" text with no greeting; one case for each word-list entry), and a real-builder run whose marketplace month totals tie to the feed. Needs `node` on the path; it fails, never skips, without it.

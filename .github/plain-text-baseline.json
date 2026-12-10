@@ -810,7 +810,7 @@
       "file": "n8n-workflows/README.md",
       "rule": "number-reference",
       "fingerprint": "6e17b040c154d650480e7287d0172b4e72f2e917a0db3fea3f00526d7ef5311b",
-      "count": 2
+      "count": 1
     },
     {
       "file": "n8n-workflows/README.md",
@@ -870,12 +870,6 @@
       "file": "README.md",
       "rule": "github-link",
       "fingerprint": "03408816336bb87180a1f61d6c276a8766cbe88100926ff8e268336ece2fb8d3",
-      "count": 1
-    },
-    {
-      "file": "README.md",
-      "rule": "github-link",
-      "fingerprint": "165352fcb793a385fdb012efdf2bf460f937ea43a37a504a190fdd173f3d8c90",
       "count": 1
     },
     {
@@ -990,7 +984,7 @@
       "file": "README.md",
       "rule": "number-reference",
       "fingerprint": "40e587e22011201a7e5794d8ce218d2152452ccae43d64d905618029e8362707",
-      "count": 5
+      "count": 4
     },
     {
       "file": "README.md",
@@ -1025,14 +1019,8 @@
     {
       "file": "README.md",
       "rule": "number-reference",
-      "fingerprint": "e03c17d25429cbafb8e57cafcbeb93a1e39def040b7073c39bd822744abcb065",
-      "count": 1
-    },
-    {
-      "file": "README.md",
-      "rule": "number-reference",
       "fingerprint": "eb3012a0fd728f1e7d3802db2b38108cda841176a3e892ea0fd101ff91a0e477",
-      "count": 6
+      "count": 5
     },
     {
       "file": "README.md",

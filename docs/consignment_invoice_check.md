@@ -24,7 +24,11 @@ Status: built and tested offline only. Not imported, not active. Each live step 
    - `CANNOT_CHECK`: the note says why (a scan with no text, a locked PDF, an invoice layout it does not know, report columns not found, no report in the thread...); check by hand.
 6. It stores in the supplier's Drive folder the invoice PDF, `<MON YYYY> - <Supplier> - Invoice <number>.pdf`, and a plain-text check note, `... - <RESULT>.txt`, reads both back and checks them, then sends one result to accounts through `XB Accounts Notice Email`.
 
-It never writes AutoCount, never changes, labels or sends an email itself, never deletes a Drive file and never stores the sales report.
+7. After accounts were told, it labels the supplier's invoice email in the intake mailbox, archives it only on `MATCH`, and (while `trial_copy` is true) sends the owner one trial copy. See "After filing".
+
+8. With `approval_rows` true, an invoice filed as `MATCH` also gets one row in the `AP approvals` Sheet, where a person approves it for posting into AutoCount (see "AP approval row" and [ap_approvals.md](ap_approvals.md)).
+
+It never writes AutoCount (the approval row only waits for a person's tick), never sends an email itself, never marks email read, deletes or trashes it or removes another label, never touches our own sales report email or a colleague's forward, never deletes a Drive file and never stores the sales report.
 
 ### Duplicates
 
@@ -50,6 +54,7 @@ All settings live in the `Supplier Settings` node of the live copy. Never commit
       "gst_registered": false,
       "invoice_layout": "xero_v1",
       "drive_folder_id": "FOLDER_ID_OF_SUPPLIER_PURCHASE_INVOICE",
+      "gmail_label": "Automation/Example Consignor",
       "report_columns": {
         "code": ["Item Code", "Item No"],
         "description": ["Description"],
@@ -65,10 +70,14 @@ All settings live in the `Supplier Settings` node of the live copy. Never commit
   - `gst_registered`: `true` only if the supplier charges GST.
   - `invoice_layout`: `xero_v1` for an invoice made in Xero (the only layout so far).
   - `drive_folder_id`: the supplier's `Purchase Invoice` folder (a shared drive is fine).
+  - `gmail_label`: the Gmail label name for this supplier's invoice emails (for example `Automation/Example Consignor`). Letters, digits, spaces, `&._()-` and `/` between parts; it must differ from `review_label`.
   - `report_columns`: the header names of our sales report, tried in order for each role. `qty`, `unit_cost` and one of `code` or `description` are required. A report whose headers match none of them gives `CANNOT_CHECK`, and the note lists the headers it saw, so the setting can be corrected.
 - `internal_domain`: our own email domain (the report sender).
 - `forwarder_addresses`: colleagues whose forward of a supplier's invoice is accepted (may be empty). A forward must quote the supplier's address and the same subject, and is marked "from a forward".
 - `gst_rate`: `0.09`.
+- `review_label`: the Gmail label name added to an invoice email that needs a person (`MISMATCH`, `CANNOT_CHECK`). Committed value `Automation/Needs review` (not private).
+- `trial_copy`: `true` (committed) sends the owner one `INTAKE_TRIAL` copy per invoice email acted on; `false` stops the copies.
+- `approval_rows`: `false` (committed). `true` adds one AP approval row per invoice filed as `MATCH` (owner phrase "OK AP approvals on", [ap_approvals.md](ap_approvals.md)).
 
 Settings that are still placeholders or not valid stop the run with an error alert; nothing is filed.
 
@@ -100,6 +109,37 @@ The check calls `XB Accounts Notice Email` once per filed result with exactly fo
 - Answer: `{ "outcome": "sent" | "held" | "rejected" | "send_failed", "reason": ... }`. `sent`, or `held` with reason `NOTICE_DUPLICATE` (this notice was already sent), counts as done. Anything else (`held` `NOTICE_FLOOD`, `rejected`, `send_failed`, no answer) stops the run with the error alert `consign_notice_failed`: the files are in Drive, but accounts were not told.
 - The notice service owns the recipients, the subject label and test mode.
 
+## After filing
+
+Once the accounts notice counts as done, the supplier's invoice email (the Gmail message that brought the invoice) gets its Gmail labels and, while `trial_copy` is true, the owner gets one trial copy. Filing and the accounts notice are already done, so nothing here can undo them.
+
+| Result | Gmail labels | Archived (`INBOX` removed) |
+| --- | --- | --- |
+| `MATCH` | the supplier row's `gmail_label` | Yes |
+| `MISMATCH` or `CANNOT_CHECK` | `gmail_label` and `review_label` (`Automation/Needs review`) | No: it stays in the inbox for a person |
+
+- **Only the supplier's own invoice email.** Our sales report email in the same thread is never touched. A colleague's forward of an invoice (from our own domain) is not labelled or archived either (`Label This Email` skips it); its trial copy is still sent.
+- **Labels by name:** settings hold names, never ids. Each email's run lists the mailbox's labels (`List Mailbox Labels`), matches each name (exactly, else the same name in another case), creates a missing one once (`Create Gmail Label`), then makes one modify call (`Label And Archive Email`) and checks Gmail's answer (`Check Labels Applied`). Running an email again labels it again, which changes nothing.
+- **Never:** marks the email read, deletes or trashes it, or removes any label other than `INBOX` (and only on `MATCH`).
+- **Trial copy:** one `INTAKE_TRIAL` email through `XB Accounts Notice Email` (`Send Trial Copy`). It always goes to that sub-workflow's test recipient (the operations inbox), whatever its `test_mode` or `live_kinds` say. Six fixed lines: source `CONSIGN`, the filed result, the sales month, the invoice number's last 3 characters, the Drive link of the invoice PDF (else the check note), and the Gmail message id (last 3 characters). No amounts, no supplier name. The ref is `trial:consign-<Gmail message id>`, so running the email again is held as `NOTICE_DUPLICATE` and counts as done. Contract: [accounts_notice_email.md](accounts_notice_email.md) (Intake trial copy).
+- **A problem here never stops the batch.** A failed label list, label create, modify call or unconfirmed answer is noted as a label problem; a trial copy that is not `sent` (or held as `NOTICE_DUPLICATE`) is noted as a trial copy problem. The other emails carry on. After the batch, `Report Problems After Filing` sends one `CONSIGN-INV` alert and the run ends as failed:
+
+| Key | Meaning |
+| --- | --- |
+| `run_failed:gmail_label_failed` | At least one invoice email was filed and accounts were told, but it was not labelled or archived (a trial copy problem may be listed too). |
+| `run_failed:trial_copy_failed` | Every email was labelled, but at least one trial copy was not sent. |
+| `run_failed:approval_row_failed` | Every email was labelled and its trial copy sent, but at least one AP approval row was not added (each listed with a fixed code). |
+
+The alert lists the affected Gmail message ids by their last 3 characters only (at most 10, then "and N more"). What to do: nothing needs filing again and accounts were told. Label those emails by hand in the intake mailbox (archive only the `MATCH` ones), then check the intake mailbox Gmail credential (it needs the `gmail.modify` and `gmail.labels` scopes, which n8n's Gmail OAuth2 credential asks for at sign-in) and `XB Accounts Notice Email` (does it accept `INTAKE_TRIAL`?). Running the email again with `Run Again For One Email` also redoes the labels and trial copy.
+
+## AP approval row
+
+After the trial copy, while `approval_rows` is true, `Plan Approval Row` asks AP Approvals - Add Row for one row in the `AP approvals` Sheet, for an invoice whose filed result is `MATCH` (this check and the filed check note agree). `Check Invoice` gives each `MATCH` its posting lines: one line per sales report row with our AutoCount item code, the quantity and the unit cost before GST as exact decimal strings. A report without an item code on every row, a quantity or cost with more than 4 decimals, or more than 100 rows gets no row (`posting_problem`).
+
+- The same email again adds no second row (Add Row answers `exists`).
+- A problem never stops the batch: it is noted on the email (`approval_problem` and a fixed code), and after the batch the alert `run_failed:approval_row_failed` lists it. What each code means and what to do: [ap_approvals.md](ap_approvals.md) (Approval row problems).
+- Nothing reaches AutoCount here: the row waits for a person's tick in the Sheet or on the approval page.
+
 ## Live steps
 
 Each step needs its own owner OK, in this order.
@@ -109,10 +149,20 @@ Each step needs its own owner OK, in this order.
 | B-H0 | Purchasing | Add the intake mailbox to cc on every `<Supplier> Sales Report <Mon YYYY>` email, starting with the next monthly report. |
 | B-H1 | Purchasing (Drive) | Create the supplier's `Purchase Invoice` folder in the purchasing shared drive, and give its id for the settings. |
 | B-L1 | Agent | Import this workflow into n8n, inactive. |
-| B-L2 | Owner, then agent | Bind the Gmail (intake mailbox) and Google Drive credentials and fill in the settings. |
-| B-L3 | Agent | Import `XB Accounts Notice Email` inactive and bind it, then put its id in `Send Result To Accounts`, and the `XB Ops Alert Email` id in `Send Ops Alert`. |
+| B-L2 | Owner, then agent | Bind the Gmail (intake mailbox) credential, on the label nodes too (`List Mailbox Labels`, `Create Gmail Label`, `Label And Archive Email`), and the Google Drive credentials, and fill in the settings. |
+| B-L3 | Agent | Import `XB Accounts Notice Email` inactive and bind it, then put its id in `Send Result To Accounts` and `Send Trial Copy`, and the `XB Ops Alert Email` id in `Send Ops Alert`. |
 | B-L4 | Agent | One manual run on a real supplier thread, with the accounts notice sent to the owner only. Check the two Drive files and the note. |
 | B-L5 | Owner | Activate the check and the accounts notice (first real recipients: the accounts inbox and the boss). |
+
+### Go-live with the other invoice intakes
+
+When the check moves to the accounts@ mailbox with the other invoice intakes, the go-live executor adds these to its steps (owner phrases "OK invoice intakes setup", then "OK invoice intakes on"):
+
+- **S0:** the accounts@ Gmail credential exists (name and type), and `XB Accounts Notice Email` accepts `INTAKE_TRIAL` (after S0b).
+- **S0b (part of "OK invoice intakes setup"):** back up the live `XB Accounts Notice Email` and update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and its published state. Read back: the diff is the kind list, its checks and the two notes only (see [accounts_notice_email.md](accounts_notice_email.md), "Live steps" step 6). Rollback: restore the backup.
+- **S2 / S5:** `Supplier Settings` `trial_copy` = true, `review_label` = `Automation/Needs review`, and each supplier row's `gmail_label` (for example `Automation/Example Consignor`); the accounts@ Gmail credential on every Gmail node, the label nodes included; `Send Trial Copy` gets the id of `XB Accounts Notice Email`.
+- **S8:** the `XB Daily Health` entry `REPLACE_WITH_CONSIGN_CHECK_WORKFLOW_ID` (label `consignment invoice check`) gets this workflow's id. Order: until the daily health step HS1 (from the change that makes the daily health check watch the nightly AC2 sales extract) is done, nothing may update the live `XB Daily Health` from main. So either set this id in place in the live copy's existing `WATCH` list (no re-import), or wait until HS1 is done. See [daily_health_check.md](daily_health_check.md).
+- **Pass:** one `INTAKE_TRIAL` email in the operations inbox per invoice email acted on; the supplier's invoice email is labelled in accounts@, and archived on `MATCH`.
 
 ## When it stops
 
@@ -145,4 +195,4 @@ Running an email again is safe: the Drive records stop a second copy, and the ac
 
 ## Tests
 
-`python -m unittest tests.test_consignment_invoice_check_workflow` runs the committed Code nodes with fake suppliers, fake invoice numbers and invoice text in the `xero_v1` layout. CI runs it in `.github/workflows/consignment-invoice-check-tests.yml`, with the offline workflow validator.
+`python -m unittest tests.test_consignment_invoice_check_workflow` runs the committed Code nodes with fake suppliers, fake invoice numbers and invoice text in the `xero_v1` layout. `python -m unittest tests.test_intake_after_filing_chain` runs the after-filing steps (labels, archive, trial copy) of this check and the Town Council intake, with the trial copies checked by the real `XB Accounts Notice Email` validator and the alerts by the real `XB Ops Alert Email` validator. CI runs both in `.github/workflows/consignment-invoice-check-tests.yml`, with the offline workflow validator. The posting lines and the approval row are covered by `tests/test_ap_approvals_workflows.py` (`.github/workflows/ap-approvals-tests.yml`).

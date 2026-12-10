@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XB dashboard top harness (fake data)</title>
+<!-- Test page for tests/test_xb_dash_top.py. scripts/dashboard_embed.py fills the two EMBED lines
+     with the repository files; the test then loads this page in iframes of fixed widths, and
+     window.name picks the scenario. Every figure, name and label here is made up. -->
+<style>
+:root {
+  --bg: #fafaf7; --surface: #ffffff; --sunk: #f2f0ea; --ink: #1d1d1b; --muted: #5f5b55; --line: #e3dfd6; --line-strong: #8c867d;
+  --accent: #0f1e3d; --accent-soft: #f6f4ee; --crit: #b3261e; --warn: #8a5300; --focus: #0f1e3d;
+  --action: #393939; --on-action: #ffffff; --navy: #0f1e3d; --on-navy: #ffffff; --on-navy-muted: #c9d2e3;
+  --font-display: "Abel", "Arial Narrow", Arial, sans-serif; --font-body: "Open Sans", "Segoe UI", Arial, sans-serif;
+  --font-code: ui-monospace, Consolas, monospace; --radius: 10px; --radius-control: 0;
+}
+:root[data-theme="dark"] {
+  --bg: #141312; --surface: #1e1c1b; --sunk: #262422; --ink: #e8e8e1; --muted: #a8a29a; --line: #34312e; --line-strong: #6e6862;
+  --accent: #9fb4dd; --accent-soft: #0f1e3d; --crit: #f28b82; --warn: #e6b35c; --focus: #9fb4dd; --action: #e8e8e1; --on-action: #141312;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; }
+body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.55; padding: 20px 16px 48px; }
+.wrap { max-width: 1200px; margin: 0 auto; display: grid; gap: 20px; min-width: 0; }
+</style>
+<!-- EMBED dashboards/shared/xb_dash_top.css -->
+</head>
+<body>
+<div id="splash"></div>
+<div class="wrap" id="app">
+  <div id="top"></div>
+  <section id="figures"></section>
+</div>
+<!-- EMBED dashboards/shared/xb_dash_top.js -->
+<script>
+(function () {
+  "use strict";
+  var T = window.XBDashTop;
+  var scenario = window.name || "top";
+  var out = { scenario: scenario, steps: [] };
+  function done() { window.__xbt_result = out; window.__xbt_done = true; }
+  function rect(el) {
+    if (!el) return null;
+    var r = el.getBoundingClientRect();
+    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+  }
+  function visible(el) { return !!el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden"; }
+  function name(el) {
+    var lab = el.labels && el.labels[0];
+    if (lab) return (lab.querySelector(".xbt-label") || lab).textContent.trim();
+    return (el.getAttribute("aria-label") || el.textContent || el.id || el.tagName).trim().slice(0, 60);
+  }
+  function contentBox(el) {
+    var r = rect(el), cs = getComputedStyle(el);
+    return { left: r.left + parseFloat(cs.paddingLeft) + parseFloat(cs.borderLeftWidth),
+             right: r.right - parseFloat(cs.paddingRight) - parseFloat(cs.borderRightWidth), top: r.top, bottom: r.bottom };
+  }
+  function kids(el) {
+    return Array.prototype.filter.call(el.children, visible).map(function (c) {
+      return { name: name(c), tag: c.tagName, primary: c.classList.contains("xbt-primary"), rect: rect(c), align: getComputedStyle(c).textAlign };
+    });
+  }
+  function tabbables() {
+    var sel = "a[href], button, select, textarea, input, [tabindex]";
+    return Array.prototype.filter.call(document.querySelectorAll(sel), function (el) {
+      return visible(el) && !el.disabled && el.tabIndex >= 0 && !el.closest("[inert]");
+    }).map(function (el) { return { name: name(el), tag: el.tagName, tabIndex: el.tabIndex, rect: rect(el) }; });
+  }
+  function layoutBreakers(root) {
+    var bad = [];
+    Array.prototype.forEach.call(root.querySelectorAll("*"), function (el) {
+      var cs = getComputedStyle(el);
+      if (/reverse/.test(cs.flexDirection) || /reverse/.test(cs.flexWrap) || (cs.order && cs.order !== "0")) bad.push(name(el));
+      if (el.hasAttribute("tabindex") && el.tabIndex > 0) bad.push("tabindex>0: " + name(el));
+    });
+    return bad;
+  }
+  function targets(root) {
+    return Array.prototype.filter.call(root.querySelectorAll("button, select, textarea"), visible).map(function (el) {
+      return { name: name(el), height: rect(el).height };
+    });
+  }
+  function q(s) { return document.querySelector(s); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  var BRANDS = [{ value: "b1", label: "Example brand one" }, { value: "b2", label: "Example brand two" },
+                { value: "b3", label: "Example brand three" }, { value: "b4", label: "Example brand four" }];
+
+  function mountFull(theme) {
+    if (theme) document.documentElement.setAttribute("data-theme", theme);
+    var sent = [];
+    var top = T.mountTop(document.getElementById("top"), {
+      idPrefix: "h",
+      band: { eyebrow: "X-Boundaries · Example hub · fake data", title: "Example Performance Hub", meta: "Data as of 1 Jan 2030, 09:00" },
+      controls: {
+        filters: [
+          { id: "group", label: "Group", kind: "segment", value: "a", options: [{ value: "a", label: "Group A" }, { value: "b", label: "Group B" }] },
+          { id: "channel", label: "Channel", value: "c1", options: [{ value: "c1", label: "Example channel one" }, { value: "c2", label: "Example channel two" }] },
+          { id: "brand", label: "Brand", kind: "multi", plural: "brands", options: BRANDS },
+          { id: "month", label: "Month", value: "2030-01", options: [{ value: "2030-01", label: "Jan 2030" }, { value: "2029-12", label: "Dec 2029" }] }
+        ],
+        // Reload is listed first on purpose: the component must still put the primary action last.
+        actions: [{ id: "reload", label: "Reload", primary: true }, { id: "export", label: "Export" }]
+      },
+      ask: {
+        subline: "Reads every page of this example. Runs only when you press Send.",
+        starters: ["Which example item sold best?", "Compare <brand> by size", "What changed since last month?", "A fourth starter is dropped"],
+        onSend: function (t) { sent.push(t); }
+      }
+    });
+    top.ask.setState({ ready: true });
+    return { top: top, sent: sent };
+  }
+
+  function viewport() {
+    return { clientWidth: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth,
+             innerWidth: window.innerWidth, innerHeight: window.innerHeight };
+  }
+
+  // The page with the Ask panel closed: band, controls and the bubble.
+  function measureTop() {
+    var band = q(".xbt-band"), controls = q(".xbt-controls"), fab = q(".xbt-fab");
+    return {
+      viewport: viewport(),
+      band: { rect: rect(band), box: contentBox(band), bg: getComputedStyle(band).backgroundColor,
+              eyebrow: rect(q(".xbt-eyebrow")), title: rect(q(".xbt-title")), titleText: q(".xbt-title").textContent, meta: rect(q(".xbt-band-meta")) },
+      controls: { box: contentBox(controls), kids: kids(controls) },
+      askInTop: !!q("#top .xbt-ask"),
+      bubble: { shown: visible(fab), tag: fab.tagName, type: fab.type, name: fab.textContent.trim(), rect: rect(fab),
+                expanded: fab.getAttribute("aria-expanded"), controls: fab.getAttribute("aria-controls"),
+                lastInBody: document.body.lastElementChild.contains(fab) },
+      dockShown: visible(q(".xbt-dock")),
+      wrap: rect(q(".wrap")),
+      tabbables: tabbables(),
+      breakers: layoutBreakers(document.getElementById("top")),
+      targets: targets(document.getElementById("top"))
+    };
+  }
+
+  function tabbablesIn(root) {
+    return Array.prototype.filter.call(
+      root.querySelectorAll("a[href], button, select, textarea, input, [tabindex]"), function (el) {
+        return visible(el) && !el.disabled && el.tabIndex >= 0 && !el.closest("[inert]");
+      }).map(function (el) { return { name: name(el), tag: el.tagName, tabIndex: el.tabIndex, rect: rect(el) }; });
+  }
+
+  // The open Ask panel.
+  function measureDock(label) {
+    var dock = q(".xbt-dock"), ask = q(".xbt-dock .xbt-ask"), bar = q(".xbt-dock .xbt-bar"), starters = q(".xbt-dock .xbt-starters");
+    var active = document.activeElement;
+    return {
+      label: label,
+      shown: visible(dock), rect: rect(dock), ariaModal: dock.getAttribute("aria-modal"), role: dock.getAttribute("role"),
+      labelledBy: document.getElementById(dock.getAttribute("aria-labelledby")).textContent,
+      bubbleShown: visible(q(".xbt-fab")), bubbleExpanded: q(".xbt-fab").getAttribute("aria-expanded"),
+      focused: active ? name(active) : "", focusInDock: !!active && dock.contains(active), focusTag: active ? active.tagName : "",
+      htmlClass: document.documentElement.className, bodyOverflow: getComputedStyle(document.body).overflow,
+      wrap: rect(q(".wrap")), viewport: viewport(),
+      ask: { box: contentBox(ask), bg: getComputedStyle(ask).backgroundColor, h2: rect(q(".xbt-dock .xbt-ask-head h2")),
+             head: contentBox(q(".xbt-dock .xbt-ask-headrow")), headBg: getComputedStyle(q(".xbt-dock .xbt-ask-headrow")).backgroundColor,
+             headColor: getComputedStyle(q(".xbt-dock .xbt-ask-head h2")).color, inBox: contentBox(q(".xbt-dock .xbt-in")),
+             newChat: rect(q('.xbt-dock [data-xbt="new"]')), newInHead: !!q('.xbt-dock .xbt-ask-headrow [data-xbt="new"]'),
+             subline: rect(q(".xbt-dock .xbt-ask-head p")), close: rect(q('[data-xbt="close"]')), closeName: q('[data-xbt="close"]').getAttribute("aria-label"),
+             inputLabel: rect(q(".xbt-dock .xbt-in label")), textarea: rect(q(".xbt-dock .xbt-in textarea")) },
+      starters: { box: contentBox(starters), kids: visible(starters) ? kids(starters) : [] },
+      bar: { box: contentBox(bar), status: rect(q(".xbt-dock .xbt-status")), statusText: q(".xbt-dock .xbt-status").textContent,
+             kids: kids(q(".xbt-dock .xbt-bar-controls")),
+             fieldLabels: Array.prototype.map.call(document.querySelectorAll(".xbt-dock .xbt-pick"), function (f) {
+               return { label: rect(f.querySelector(".xbt-label")), select: rect(f.querySelector("select")) };
+             }) },
+      messages: q(".xbt-dock [data-xbt=log]").children.length, input: q(".xbt-dock [data-xbt=input]").value,
+      tabbables: tabbablesIn(dock), breakers: layoutBreakers(dock), targets: targets(dock)
+    };
+  }
+
+  function closedSnap(label) {
+    var active = document.activeElement;
+    return { label: label, dockShown: visible(q(".xbt-dock")), bubbleShown: visible(q(".xbt-fab")),
+             bubbleExpanded: q(".xbt-fab").getAttribute("aria-expanded"), focused: active ? name(active) : "",
+             htmlClass: document.documentElement.className, wrap: rect(q(".wrap")), viewport: viewport() };
+  }
+
+  // Open the panel, measure it, then check Esc, Close, the kept conversation and the focus return.
+  function dockFlow(m) {
+    var res = { steps: [] }, fab = q(".xbt-fab"), ask = m.top.ask;
+    fab.focus(); fab.click();
+    var open = measureDock("open");
+    res.open = open;
+    var input = q(".xbt-dock [data-xbt=input]");
+    // Tab trap at full screen: Tab on the last control goes back to the first.
+    var list = open.tabbables;
+    var lastEl = Array.prototype.filter.call(q(".xbt-dock").querySelectorAll("button, select, textarea, input"), function (el) {
+      return visible(el) && !el.disabled;
+    }).pop();
+    lastEl.focus();
+    key(lastEl, "Tab");
+    res.tabFromLast = { from: name(lastEl), to: document.activeElement ? name(document.activeElement) : "", first: list.length ? list[0].name : "" };
+    // A short conversation with the shell's Copy and "Answered by" line, and a draft in the box.
+    ask.addMessage({ role: "user", text: "Which example item sold best?" });
+    var reply = ask.addMessage({ role: "assistant", text: "Example item one." });
+    reply.setMeta("Answered by Opus 5.5", false);
+    reply.setActions([{ label: "Copy", onClick: function () {} }]);
+    input.value = "draft kept";
+    key(input, "Escape");
+    res.steps.push(closedSnap("esc"));
+    // The page changes tab: its content is redrawn, the panel is not.
+    document.getElementById("figures").innerHTML = "<p>Another example tab</p>";
+    fab.click();
+    var again = measureDock("reopened");
+    again.meta = q(".xbt-dock .xbt-assistant .xbt-meta").textContent;
+    again.copy = q(".xbt-dock .xbt-assistant .xbt-who-actions button") ? q(".xbt-dock .xbt-assistant .xbt-who-actions button").textContent : "";
+    res.steps.push({ label: "reopened", messages: again.messages, input: again.input, meta: again.meta, copy: again.copy, focused: again.focused });
+    q('[data-xbt="close"]').click();
+    res.steps.push(closedSnap("close button"));
+    // A page control that opens the panel gets the focus back.
+    var opener = document.createElement("button");
+    opener.type = "button"; opener.textContent = "Ask about this table";
+    document.getElementById("figures").appendChild(opener);
+    opener.focus();
+    ask.open();
+    res.apiOpen = { isOpen: ask.isOpen(), focused: document.activeElement ? name(document.activeElement) : "" };
+    ask.close();
+    res.steps.push(closedSnap("api close"));
+    // Esc with focus outside the panel (on the page itself) still closes it.
+    fab.focus(); fab.click();
+    if (document.activeElement) document.activeElement.blur();
+    key(document.body, "Escape");
+    res.steps.push(closedSnap("esc outside the panel"));
+    function mountAgain(prefix) {
+      try { T.mountAskDock(document.body, { idPrefix: prefix }); return "mounted"; } catch (e) { return e.code; }
+    }
+    res.secondMount = mountAgain("h");
+    res.secondMountOtherPrefix = mountAgain("other");
+    res.bubbles = document.querySelectorAll(".xbt-fab").length;
+    return res;
+  }
+
+  // What one chat message shows: its body text (nothing when hidden), its meta line and its state.
+  function msgSnap(box) {
+    var body = box.querySelector(".xbt-body"), meta = box.querySelector(".xbt-meta"), spin = box.querySelector(".xbt-spin");
+    return { body: visible(body) ? body.textContent.trim() : "", meta: visible(meta) ? meta.textContent : "",
+             warn: meta.classList.contains("xbt-warn"), waiting: box.classList.contains("xbt-waiting"),
+             spinAnimated: !!spin && getComputedStyle(spin).animationName === "xbt-spin", height: rect(box).height };
+  }
+  // The open panel while things load: every state must show a visible status, never a blank box.
+  function waitSnap(label) {
+    var s = function (n) { return q('.xbt-dock [data-xbt="' + n + '"]'); };
+    var wait = s("wait"), spin = wait && wait.querySelector(".xbt-spin");
+    return {
+      label: label,
+      wait: visible(wait) ? wait.textContent.trim() : "", waitAnimated: !!spin && getComputedStyle(spin).animationName === "xbt-spin",
+      waitRole: wait ? wait.getAttribute("role") : "",
+      reduceMotion: !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches),
+      sendDisabled: s("send").disabled, sendShown: visible(s("send")), stopShown: visible(s("stop")),
+      reason: visible(s("reason")) ? s("reason").textContent : "", off: visible(s("off")) ? s("off").textContent : "",
+      status: s("status").textContent,
+      messages: Array.prototype.map.call(document.querySelectorAll(".xbt-dock .xbt-msg.xbt-assistant"), msgSnap)
+    };
+  }
+
+  function multiSnap(label, id) {
+    var field = q('[data-xbt-filter="' + id + '"]'), pop = field.querySelector(".xbt-multi-pop"), btn = field.querySelector(".xbt-multi-btn");
+    var active = document.activeElement;
+    return {
+      label: label, summary: field.querySelector(".xbt-multi-val").textContent, expanded: btn.getAttribute("aria-expanded"),
+      popShown: visible(pop), btnDisabled: btn.disabled,
+      boxes: Array.prototype.map.call(field.querySelectorAll(".xbt-check"), function (row) {
+        var box = row.querySelector("input");
+        return [box.hasAttribute("data-all") ? "ALL" : box.value, row.textContent.trim(), box.checked, visible(row)];
+      }),
+      focused: active ? (active.hasAttribute("data-all") ? "ALL" : active.value || name(active)) : "",
+      focusTag: active ? active.tagName : "",
+      btn: rect(btn), pop: visible(pop) ? rect(pop) : null, field: rect(field),
+      rowHeights: Array.prototype.filter.call(field.querySelectorAll(".xbt-check"), visible).map(function (r) { return rect(r).height; }),
+      viewport: viewport()
+    };
+  }
+
+  function askSnap(label) {
+    var s = function (n) { return q('[data-xbt="' + n + '"]'); };
+    return {
+      label: label,
+      offShown: visible(s("off")), bodyShown: visible(s("body")),
+      sendShown: visible(s("send")), sendDisabled: s("send").disabled, stopShown: visible(s("stop")),
+      modelDisabled: s("model").disabled, newDisabled: s("new").disabled,
+      reason: visible(s("reason")) ? s("reason").textContent : "", reasonError: s("reason").classList.contains("xbt-error"),
+      status: s("status").textContent, startersShown: visible(s("starters")), starterCount: s("starters").children.length,
+      logShown: visible(s("log")), messages: s("log").children.length, input: s("input").value
+    };
+  }
+
+  function key(el, k, shift) {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: k, shiftKey: !!shift, bubbles: true, cancelable: true }));
+  }
+
+  function fakeFiles(spec, log) {
+    // spec: [{key, label, ms, fail}]; log counts starts and the most loads running at once.
+    log.active = 0; log.maxActive = 0; log.started = [];
+    return spec.map(function (f) {
+      return { key: f.key, label: f.label, load: function () {
+        log.started.push(f.key); log.active++; log.maxActive = Math.max(log.maxActive, log.active);
+        return new Promise(function (res, rej) {
+          setTimeout(function () {
+            log.active--;
+            if (typeof f.fail === "function" ? f.fail() : f.fail) { var e = new Error("fake failure"); e.code = f.code || "fake"; rej(e); }
+            else res({ file: f.key, rows: 3 });
+          }, f.ms);
+        });
+      } };
+    });
+  }
+
+  var EIGHT = [
+    { key: "feed", label: "Sales and margin figures", ms: 40 }, { key: "days", label: "Sales by item and day", ms: 25 },
+    { key: "items", label: "Item list", ms: 60 }, { key: "hist", label: "Stock history", ms: 15 },
+    { key: "po", label: "Purchase orders", ms: 35 }, { key: "old", label: "Sales before go-live", ms: 20 },
+    { key: "arap", label: "AR and AP", ms: 10 }, { key: "budget", label: "Budget and targets", ms: 30 }
+  ];
+
+  function splashSnap(label) {
+    var card = q(".xbt-splash-card"), app = document.getElementById("app"), retry = q('[data-xbt="retry"]');
+    return {
+      label: label,
+      splashShown: visible(document.getElementById("splash")) && visible(card),
+      failed: card ? card.classList.contains("xbt-failed") : false,
+      heading: card ? q(".xbt-splash-head").textContent : "",
+      count: card ? q(".xbt-count").textContent : "",
+      progress: card ? [q("progress").value, q("progress").max] : null,
+      rows: card ? Array.prototype.map.call(document.querySelectorAll(".xbt-file"), function (li) {
+        return [li.getAttribute("data-key"), li.querySelector(".xbt-file-state").textContent];
+      }) : [],
+      slow: visible(q(".xbt-slow")) ? q(".xbt-slow").textContent : "",
+      cause: visible(q(".xbt-cause")) ? q(".xbt-cause").textContent : "",
+      ref: visible(q(".xbt-ref")) ? q(".xbt-ref").textContent : "",
+      retryShown: visible(retry), retry: visible(retry) ? rect(retry) : null, retryHeight: visible(retry) ? rect(retry).height : 0,
+      cardBox: card ? contentBox(card) : null,
+      appHidden: app.hidden, appInert: app.hasAttribute("inert") && app.inert === true,
+      figures: document.getElementById("figures").textContent,
+      reloadBar: !!q(".xbt-reloading"),
+      liveRegions: Array.prototype.map.call(document.querySelectorAll("#splash [aria-live], #splash [role]"), function (el) {
+        return el.getAttribute("role") + "/" + (el.getAttribute("aria-live") || "") + "/" + el.className;
+      }),
+      viewport: { clientWidth: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth },
+      focused: document.activeElement ? name(document.activeElement) : ""
+    };
+  }
+
+  function splash(files, extra) {
+    var ready = [];
+    var ctl = T.mountSplash(document.getElementById("splash"), Object.assign({
+      eyebrow: "X-Boundaries · Example hub", files: files, app: document.getElementById("app"),
+      makeRef: function () { return "XB-TEST-" + (ready.length + out.steps.length); },
+      onReady: function (results, timings, how) {
+        ready.push({ keys: Object.keys(results).sort(), timed: Object.keys(timings).length, reload: how.reload });
+        document.getElementById("figures").textContent = "figures for " + Object.keys(results).length + " files";
+      }
+    }, extra || {}));
+    return { ctl: ctl, ready: ready };
+  }
+
+  var scenarios = {
+    top: function () { var m = mountFull(); out.top = measureTop(); out.dock = dockFlow(m); },
+    "top-dark": function () { var m = mountFull("dark"); out.top = measureTop(); out.dock = dockFlow(m); },
+    // Every waiting state of the open chat, wired the way the AR/AP tracker wires its engine: on Send
+    // it adds the question, adds an empty answer, sets busy, then streams text into the answer.
+    "ask-waits": async function () {
+      var reply = null;
+      var top = T.mountTop(document.getElementById("top"), {
+        idPrefix: "w",
+        band: { title: "Example tracker" },
+        ask: {
+          slowAnswerMs: 150, starters: ["Which example customer is most late?"],
+          onSend: function (t) {
+            top.ask.addMessage({ role: "user", text: t });
+            reply = top.ask.addMessage({ role: "assistant", text: "" });
+            top.ask.setState({ busy: true });
+          }
+        }
+      });
+      var ask = top.ask, input = q('.xbt-dock [data-xbt="input"]');
+      function sendQ(t) { input.value = t; q('.xbt-dock [data-xbt="send"]').click(); }
+      ask.open();
+      out.steps.push(waitSnap("opened before ready"));
+      ask.setState({ ready: true });
+      out.steps.push(waitSnap("ready"));
+      sendQ("First example question");
+      out.steps.push(waitSnap("sent, no text yet"));
+      await sleep(250);
+      out.steps.push(waitSnap("slow first answer"));
+      reply.setText("Partial example answer");
+      out.steps.push(waitSnap("first text"));
+      reply.setMeta("Answered by Opus 5.5", false);
+      ask.setState({ busy: false });
+      out.steps.push(waitSnap("answered"));
+      sendQ("Second example question");
+      reply.setText("");
+      ask.setState({ busy: false });
+      out.steps.push(waitSnap("ended with no text"));
+      sendQ("Third example question");
+      reply.setText("");
+      reply.setMeta("Ask Claude is turned off for this page. You can allow it in the artifact's Permissions menu, then reload the page.", true);
+      ask.setState({ busy: false });
+      out.steps.push(waitSnap("permission denied"));
+      sendQ("Fourth example question");
+      out.steps.push(waitSnap("next question while earlier ones ended"));
+      reply.setMeta("Stopped.", true);
+      ask.setState({ busy: false });
+      out.steps.push(waitSnap("stopped before any text"));
+      ask.setState({ stale: true });
+      out.steps.push(waitSnap("stale"));
+      ask.setState({ available: false });
+      out.steps.push(waitSnap("not available"));
+      ask.setState({ available: true, stale: false });
+      ask.clear();
+      sendQ("Fifth example question");
+      ask.clear();
+      await sleep(250);
+      out.afterClear = { messages: document.querySelectorAll(".xbt-dock .xbt-msg").length };
+    },
+    // The splash hides the bubble until every file has loaded.
+    "dock-lock": async function () {
+      var m = mountFull();
+      var log = {}, s = splash(fakeFiles(EIGHT, log));
+      out.steps.push({ label: "locked", bubbleShown: visible(q(".xbt-fab")), htmlClass: document.documentElement.className });
+      await s.ctl.start();
+      out.steps.push({ label: "unlocked", bubbleShown: visible(q(".xbt-fab")), htmlClass: document.documentElement.className });
+      m.top.ask.open();
+      s.ctl.lock({ key: "po", label: "Purchase orders", error: { code: "denied" } });
+      out.steps.push({ label: "locked while open", bubbleShown: visible(q(".xbt-fab")), dockShown: visible(q(".xbt-dock")),
+                       bodyMargin: getComputedStyle(document.body).marginRight });
+    },
+    multi: function () {
+      var calls = [];
+      var many = [];
+      for (var i = 1; i <= 12; i++) many.push({ value: "c" + i, label: "Example category " + i });
+      var ctl = T.mountControls(document.getElementById("top"), {
+        idPrefix: "m",
+        filters: [
+          { id: "period", label: "Period", kind: "segment", value: "m", options: [{ value: "m", label: "Month" }, { value: "q", label: "Quarter" }] },
+          { id: "brand", label: "Brand", kind: "multi", plural: "brands", options: BRANDS, onChange: function (v) { calls.push(v); } },
+          { id: "cat", label: "Category", kind: "multi", plural: "categories", allLabel: "All categories", options: many, value: ["c3"] }
+        ],
+        actions: [{ id: "reload", label: "Reload", primary: true }]
+      });
+      var field = q('[data-xbt-filter="brand"]'), btn = field.querySelector(".xbt-multi-btn");
+      function box(v) { return field.querySelector(v === "ALL" ? "input[data-all]" : 'input[value="' + v + '"]'); }
+      out.steps.push(multiSnap("start", "brand"));
+      btn.click();
+      out.steps.push(multiSnap("open", "brand"));
+      box("b2").click(); out.steps.push(multiSnap("one", "brand"));
+      box("b3").click(); out.steps.push(multiSnap("two", "brand"));
+      box("b1").click(); out.steps.push(multiSnap("three", "brand"));
+      box("b2").click(); box("b3").click(); box("b1").click(); out.steps.push(multiSnap("cleared", "brand"));
+      box("b4").click(); box("ALL").click(); out.steps.push(multiSnap("all ticked", "brand"));
+      box("ALL").click(); out.steps.push(multiSnap("all unticked alone", "brand"));
+      box("b2").focus(); key(box("b2"), "ArrowDown"); out.arrow = document.activeElement.value;
+      key(document.activeElement, "Escape"); out.steps.push(multiSnap("esc", "brand"));
+      out.value = ctl.value("brand");
+      ctl.setValue("brand", ["b4", "b1"]);
+      out.steps.push(multiSnap("set by page", "brand"));
+      out.valueAfterSet = ctl.value("brand");
+      try { ctl.setValue("brand", ["nope"]); out.badSet = "accepted"; } catch (e) { out.badSet = e.code; }
+      out.calls = calls;
+      // Focus leaving the field closes the list.
+      btn.click();
+      out.steps.push(multiSnap("reopened", "brand"));
+      q('[data-xbt-action="reload"]').focus();
+      out.steps.push(multiSnap("focus left", "brand"));
+      ctl.setDisabled("brand", true);
+      btn.click();
+      out.steps.push(multiSnap("disabled", "brand"));
+      // A long list gets a Find box.
+      var cat = q('[data-xbt-filter="cat"]');
+      cat.querySelector(".xbt-multi-btn").click();
+      var find = cat.querySelector(".xbt-multi-find");
+      out.find = { shown: !!find && visible(find), focused: document.activeElement === find };
+      find.value = "1"; find.dispatchEvent(new Event("input", { bubbles: true }));
+      out.steps.push(multiSnap("find", "cat"));
+      out.period = ctl.value("period");
+      out.viewport = viewport();
+    },
+    "ask-states": function () {
+      var calls = { stop: 0, newChat: 0, picks: [] }, sent = [];
+      try { localStorage.removeItem("xb.dash.ask.pick"); } catch (e) { /* no store */ }
+      var ask = T.mountAsk(document.getElementById("top"), {
+        idPrefix: "s", starters: ["Compare <brand> by size", "Second starter"],
+        onSend: function (t) { sent.push(t); return t.indexOf("keep") >= 0 ? false : undefined; },
+        onStop: function () { calls.stop++; }, onNewChat: function () { calls.newChat++; }, onPick: function (p) { calls.picks.push(p); }
+      });
+      var input = q('[data-xbt="input"]');
+      out.steps.push(askSnap("waiting"));
+      input.value = "early question"; q('[data-xbt="send"]').click();
+      out.steps.push(askSnap("send while waiting"));
+      ask.setState({ ready: true });
+      out.steps.push(askSnap("ready"));
+      q('[data-xbt="starters"] button').click();
+      out.starter = { value: input.value, selStart: input.selectionStart, selEnd: input.selectionEnd, focused: document.activeElement === input };
+      input.value = "line one"; key(input, "Enter", true);
+      out.steps.push(askSnap("shift enter"));
+      input.value = "  first question  "; key(input, "Enter");
+      out.steps.push(askSnap("enter sent"));
+      input.value = "please keep this"; q('[data-xbt="send"]').click();
+      out.steps.push(askSnap("send returned false"));
+      input.value = "";
+      ask.addMessage({ role: "user", text: "first question <b>not bold</b>" });
+      var reply = ask.addMessage({ role: "assistant", text: "Thinking…" });
+      ask.setState({ busy: true });
+      out.steps.push(askSnap("busy"));
+      q('[data-xbt="stop"]').click();
+      reply.setText("Answer **one**");
+      reply.setMeta("Answered by Opus 5.5", false);
+      ask.setState({ busy: false });
+      out.userHtml = q(".xbt-user .xbt-body").innerHTML;
+      out.steps.push(askSnap("answered"));
+      ask.showError("The question was too long for the model.", "XB-ABC12-3D4");
+      out.steps.push(askSnap("error"));
+      ask.setState({ stale: true });
+      out.steps.push(askSnap("stale"));
+      ask.setState({ stale: false });
+      out.steps.push(askSnap("error kept until the next question"));
+      input.value = "next question"; q('[data-xbt="send"]').click();
+      out.steps.push(askSnap("sent after error"));
+      var model = q('[data-xbt="model"]');
+      model.value = "haiku"; model.dispatchEvent(new Event("change", { bubbles: true }));
+      var stored = null;
+      try { stored = localStorage.getItem("xb.dash.ask.pick"); } catch (e) { stored = "blocked"; }
+      out.steps.push(askSnap("haiku picked"));
+      q('[data-xbt="new"]').click();
+      out.steps.push(askSnap("new chat"));
+      ask.setState({ available: false });
+      out.steps.push(askSnap("not available"));
+      out.calls = calls; out.sent = sent; out.stored = stored;
+      // A second mount reads the stored choice back.
+      var again = T.mountAsk(document.createElement("div"), { idPrefix: "s2" });
+      out.reloadedPick = again.getPick();
+    },
+    "splash-ok": async function () {
+      var log = {}, s = splash(fakeFiles(EIGHT, log));
+      // Mounted but not started yet: the page is already hidden and inert.
+      out.steps.push(splashSnap("mounted"));
+      await sleep(20);
+      out.steps.push(splashSnap("mounted, waiting"));
+      var p = s.ctl.start();
+      await sleep(5);
+      out.steps.push(splashSnap("loading"));
+      var res = await p;
+      out.steps.push(splashSnap("done"));
+      out.ok = res.ok; out.maxActive = log.maxActive; out.started = log.started.length; out.ready = s.ready;
+    },
+    "splash-slow": async function () {
+      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 600 : 10 }); });
+      var log = {}, s = splash(fakeFiles(spec, log), { slowAfterMs: 100 });
+      var p = s.ctl.start();
+      await sleep(50);
+      out.steps.push(splashSnap("before slow line"));
+      await sleep(250);
+      out.steps.push(splashSnap("slow"));
+      await p;
+      out.steps.push(splashSnap("done"));
+      out.ready = s.ready;
+    },
+    "splash-fail": async function () {
+      var broken = true;
+      var spec = EIGHT.map(function (f) {
+        return Object.assign({}, f, f.key === "hist" ? { ms: 15, fail: function () { return broken; }, code: "not_found" } : { ms: f.ms * 4 });
+      });
+      var log = {}, s = splash(fakeFiles(spec, log), {
+        describeError: function (err, file) {
+          return { text: err.code === "not_found" ? "The file " + file.label + " is missing from the Drive folder." : "Unknown." };
+        }
+      });
+      var res = await s.ctl.start();
+      out.failedKey = res.failed && res.failed.key; out.ref = res.ref;
+      // Read focus at once: the other test frames move the page's focus later.
+      out.focusedAtFailure = document.activeElement ? name(document.activeElement) : "";
+      out.startedAtFailure = log.started.slice();
+      await sleep(400);
+      out.steps.push(splashSnap("failed"));
+      out.startedAfterWait = log.started.slice();
+      out.readyAfterFail = s.ready.length;
+      broken = false;
+      q('[data-xbt="retry"]').click();
+      await sleep(5);
+      out.steps.push(splashSnap("retrying"));
+      await sleep(600);
+      out.steps.push(splashSnap("after retry"));
+      out.ready = s.ready;
+    },
+    "splash-reload": async function () {
+      var broken = false;
+      var spec = EIGHT.map(function (f) { return Object.assign({}, f, f.key === "po" ? { fail: function () { return broken; } } : {}); });
+      var reloadFails = [];
+      var log = {}, s = splash(fakeFiles(spec, log), { onReloadFail: function (f) { reloadFails.push(f.key); } });
+      await s.ctl.start();
+      out.steps.push(splashSnap("unlocked"));
+      var p = s.ctl.reload();
+      await sleep(5);
+      out.steps.push(splashSnap("reloading"));
+      await p;
+      out.steps.push(splashSnap("reloaded"));
+      broken = true;
+      await s.ctl.reload();
+      out.steps.push(splashSnap("reload failed"));
+      out.reloadFails = reloadFails; out.ready = s.ready;
+      s.ctl.lock({ key: "po", label: "Purchase orders", error: { code: "denied" } });
+      out.steps.push(splashSnap("locked"));
+    },
+    // The page locks itself straight after a good load (for example a failed access check of its own).
+    "splash-lock": async function () {
+      var log = {}, s = splash(fakeFiles(EIGHT, log));
+      await s.ctl.start();
+      out.steps.push(splashSnap("unlocked"));
+      s.ctl.lock({ key: "items", label: "Item list", error: { code: "denied" } });
+      out.steps.push(splashSnap("locked"));
+    },
+    // Try again pressed while the failed run's other loads are still running.
+    "splash-retry-now": async function () {
+      var broken = true;
+      var spec = EIGHT.map(function (f) {
+        return Object.assign({}, f, f.key === "days" ? { ms: 15, fail: function () { return broken; } } : { ms: 300 });
+      });
+      var log = {}, s = splash(fakeFiles(spec, log));
+      await s.ctl.start();
+      out.activeAtFailure = log.active;
+      broken = false;
+      q('[data-xbt="retry"]').click();
+      await sleep(5);
+      out.steps.push(splashSnap("retry waiting"));
+      await sleep(1500);
+      out.steps.push(splashSnap("after retry"));
+      out.maxActive = log.maxActive; out.ready = s.ready;
+    }
+  };
+
+  // Only the scenarios defined above may run; any other frame name is an error.
+  function pick(n) {
+    switch (n) {
+      case "top": return scenarios.top;
+      case "top-dark": return scenarios["top-dark"];
+      case "ask-waits": return scenarios["ask-waits"];
+      case "dock-lock": return scenarios["dock-lock"];
+      case "multi": return scenarios.multi;
+      case "ask-states": return scenarios["ask-states"];
+      case "splash-ok": return scenarios["splash-ok"];
+      case "splash-slow": return scenarios["splash-slow"];
+      case "splash-fail": return scenarios["splash-fail"];
+      case "splash-reload": return scenarios["splash-reload"];
+      case "splash-lock": return scenarios["splash-lock"];
+      case "splash-retry-now": return scenarios["splash-retry-now"];
+      default: return null;
+    }
+  }
+  var run = pick(scenario);
+  Promise.resolve().then(function () {
+    if (typeof run !== "function") throw new Error("unknown scenario");
+    return run();
+  }).then(done, function (e) {
+    out.error = String(e && e.stack || e); done();
+  });
+})();
+</script>
+</body>
+</html>

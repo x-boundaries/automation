@@ -312,5 +312,244 @@ class Ac1HistoryBuildTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
 
 
+# Money build (#246) ----------------------------------------------------------------------------
+
+RATIO = "8.88%"      # K, L: never read by either build
+AVERAGE = "7777.77"  # M, N: never read by either build
+
+
+def money_row(code, qty, sub, cost, group="FAKE-GRP", itype="FAKE-BRAND", profit=None):
+    profit = round(sub - cost, 6) if profit is None else profit
+    return [code, SECRET_DESC, SECRET_DESC, group, itype, "EACH", qty, sub, cost, profit,
+            RATIO, RATIO, AVERAGE, AVERAGE]
+
+
+def money_total(qty, sub, cost, profit=None):
+    profit = round(sub - cost, 6) if profit is None else profit
+    return [None] * 6 + [qty, sub, cost, profit, RATIO, RATIO, AVERAGE, AVERAGE]
+
+
+def money_month(*items):
+    """items: (code, qty, sub, cost[, group, type]). Appends a correct grand-total row."""
+    rows = [money_row(*it) for it in items]
+    return [HEADER] + rows + [money_total(sum(r[6] for r in rows), round(sum(r[7] for r in rows), 6),
+                                          round(sum(r[8] for r in rows), 6))]
+
+
+class Ac1MoneyBuildTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.ac1 = self.root / "ac1"
+        self.ac1.mkdir()
+        self.index = self.root / "stock_item_index.json.gz"
+        write_index(self.index, ["FAKE0001", "FAKE0002"])
+        self.out = self.root / "money_out"
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def standard_set(self):
+        # Binary-float artefacts and a cost with fractions of a cent, as in the real exports.
+        write_xlsx(self.ac1 / "2025-11.xlsx", money_month(
+            ("FAKE0001", 2, 10.100000000000001, 4.12345, "FAKE-GRP", "FAKE-BRAND-A"),
+            ("FAKE0009", -1, -5.0, -2.5, "FAKE-GRP-2", "")))
+        # 2025-12 missing -> gap
+        write_xlsx(self.ac1 / "2026-01.xlsx", money_month(
+            ("FAKE0001", 1, 20.0, 8.0, "FAKE-GRP", "FAKE-BRAND-B"),
+            ("FAKE0002", 3, 30.0, 12.0, "FAKE-GRP", "FAKE-BRAND-A")))
+        write_xlsx(self.ac1 / "2026-02.xlsx", money_month(("FAKE0002", 0, 0.0, 0.0)))
+        # After the cut-over: AC2 owns this month, so the AC1 file is excluded and listed.
+        write_xlsx(self.ac1 / "2026-03.xlsx", money_month(("FAKE0002", 50, 999.0, 1.0)))
+
+    def run_build(self, **kw):
+        kw.setdefault("last_month", "2026-02")
+        kw.setdefault("partial_months", ("2026-01",))
+        return b.build_money(self.ac1, self.index, built_at="2026-12-08T00:00:00+08:00", **kw)
+
+    def test_happy_path_money_columns_and_totals(self):
+        self.standard_set()
+        data, manifest = self.run_build()
+        self.assertEqual(data["schema"], b.MONEY_DATA_SCHEMA)
+        self.assertEqual(data["label"], b.LABEL)
+        self.assertEqual(data["fields"], ["item", "month", "sold", "subtotal", "cost"])
+        self.assertEqual(data["items"], ["FAKE0001", "FAKE0009", "FAKE0002"])
+        self.assertEqual(data["item_mapped"], [True, False, True])
+        cols = data["columns"]
+        self.assertEqual(cols["item"], [0, 1, 0, 2, 2])
+        self.assertEqual(cols["month"], [0, 0, 1, 1, 2])
+        self.assertEqual(cols["sold"], [2, -1, 1, 3, 0])
+        self.assertEqual(cols["subtotal"], [10.1, -5.0, 20.0, 30.0, 0.0])
+        self.assertEqual(cols["cost"], [4.1235, -2.5, 8.0, 12.0, 0.0])  # 4 decimals, half-up
+        self.assertEqual(data["month_subtotal"], [5.1, 50.0, 0.0])
+        self.assertEqual(data["month_cost"], [1.62, 20.0, 0.0])  # 1.6235 -> to the cent
+        self.assertEqual(data["month_units"], [1, 4, 0])
+        self.assertEqual(data["year_totals"], [
+            {"year": "2025", "months": 1, "sold": 1, "subtotal": 5.1, "cost": 1.62},
+            {"year": "2026", "months": 2, "sold": 4, "subtotal": 50.0, "cost": 20.0}])
+        self.assertEqual(manifest["year_totals"], data["year_totals"])
+        c = data["counts"]
+        self.assertEqual((c["subtotal"], c["cost"], c["units"]), (55.1, 21.62, 5))
+        self.assertEqual((c["unmapped_items"], c["unmapped_subtotal"]), (1, -5.0))
+        for src in manifest["source_files"]:
+            self.assertEqual(src["rounding_diff"], {"subtotal": 0.0, "cost": 0.0})
+        self.assertEqual(manifest["source_files"][0]["total_row"],
+                         {"sold": 1, "subtotal": 5.1, "cost": 1.62})
+
+    def test_brand_and_category_dictionaries(self):
+        self.standard_set()
+        data, _manifest = self.run_build()
+        self.assertEqual(data["groups"], ["FAKE-GRP", "FAKE-GRP-2"])
+        # Only each item's latest value is kept: FAKE0001 A -> B, FAKE0002 A -> FAKE-BRAND, so
+        # FAKE-BRAND-A is no item's latest type. FAKE0009's blank type is null, never guessed.
+        self.assertEqual(data["types"], ["FAKE-BRAND", "FAKE-BRAND-B"])
+        self.assertEqual(data["item_type"], [1, None, 0])
+        self.assertEqual(data["item_group"], [0, 1, 0])
+        c = data["counts"]
+        self.assertEqual((c["items_without_type"], c["items_type_changed"]), (1, 2))
+        self.assertEqual((c["items_without_group"], c["items_group_changed"]), (0, 0))
+
+    def test_one_source_per_month(self):
+        self.standard_set()
+        data, manifest = self.run_build()
+        self.assertEqual(data["months"], ["2025-11", "2026-01", "2026-02"])
+        self.assertEqual(data["ac2_from_month"], "2026-03")
+        self.assertTrue(all(m < data["ac2_from_month"] for m in data["months"]))
+        self.assertEqual(manifest["files_after_last_month_excluded"], ["2026-03.xlsx"])
+        self.assertNotIn(999.0, data["columns"]["subtotal"])
+        # Moving the cut-over moves the month to AC1, never into both sources.
+        data, manifest = self.run_build(last_month="2026-03")
+        self.assertEqual(data["months"][-1], "2026-03")
+        self.assertEqual(data["ac2_from_month"], "2026-04")
+        self.assertEqual(manifest["files_after_last_month_excluded"], [])
+
+    def test_gaps_and_partial_months_are_listed(self):
+        self.standard_set()
+        data, manifest = self.run_build(last_month="2026-04")
+        self.assertEqual(data["gaps"], ["2025-12", "2026-04"])
+        self.assertEqual(manifest["gaps"], ["2025-12", "2026-04"])
+        self.assertEqual(data["partial_months"], ["2026-01"])
+        self.assertEqual(manifest["partial_months"], ["2026-01"])
+        self.assertEqual(data["counts"]["gap_months"], 2)
+        self.assertNotIn("2025-12", data["months"])  # a gap is never a zero month
+
+    def assert_fails(self, rows, fragment):
+        write_xlsx(self.ac1 / "2026-01.xlsx", rows)
+        with self.assertRaises(b.BuildError) as ctx:
+            b.read_month_file(self.ac1 / "2026-01.xlsx", money=True)
+        msg = str(ctx.exception)
+        self.assertIn(fragment, msg)
+        for secret in ("FAKE0001", SECRET_DESC, "FAKE-GRP", "12.34", "3.5"):
+            self.assertNotIn(secret, msg)
+
+    def test_total_row_mismatch_stops_the_build(self):
+        items = [money_row("FAKE0001", 1, 12.34, 3.5)]
+        self.assert_fails([HEADER] + items + [money_total(1, 12.36, 3.5)],
+                          "do not add up to the total row (column H)")
+        self.assert_fails([HEADER] + items + [money_total(1, 12.34, 3.52, profit=8.82)],
+                          "do not add up to the total row (column I)")
+        self.assert_fails([HEADER] + items + [money_total(2, 12.34, 3.5)],
+                          "do not add up to the total row (column G)")
+        # A float artefact inside the tolerance passes.
+        write_xlsx(self.ac1 / "2026-01.xlsx",
+                   [HEADER] + items + [money_total(1, 12.340000000001, 3.5)])
+        rows, info = b.read_month_file(self.ac1 / "2026-01.xlsx", money=True)
+        self.assertEqual(info["total_row"], {"sold": 1, "subtotal": 12.34, "cost": 3.5})
+        # The whole build stops and main writes nothing.
+        write_xlsx(self.ac1 / "2026-01.xlsx", [HEADER] + items + [money_total(1, 99.0, 3.5)])
+        args = ["--money", "--ac1-dir", str(self.ac1), "--item-index", str(self.index),
+                "--out-dir", str(self.out), "--last-month", "2026-01"]
+        self.assertEqual(b.main(args), 2)
+        self.assertFalse(self.out.exists())
+
+    def test_money_needs_a_total_row(self):
+        self.assert_fails([HEADER, money_row("FAKE0001", 1, 12.34, 3.5)], "no grand-total row")
+
+    def test_profit_must_equal_subtotal_minus_cost(self):
+        rows = [HEADER, money_row("FAKE0001", 1, 12.34, 3.5, profit=1.0), money_total(1, 12.34, 3.5)]
+        self.assert_fails(rows, "Profit is not Subtotal minus Total Cost")
+
+    def test_text_in_a_money_column_stops(self):
+        bad = money_row("FAKE0001", 1, 12.34, 3.5)
+        bad[7] = "12.34"  # written as a shared string
+        self.assert_fails([HEADER, bad, money_total(1, 12.34, 3.5)], "column H is not a number")
+        bad = money_row("FAKE0001", 1, 12.34, 3.5, itype=42)
+        self.assert_fails([HEADER, bad, money_total(1, 12.34, 3.5)], "column E is not text")
+
+    def test_never_resolves_descriptions(self):
+        write_xlsx(self.ac1 / "2026-01.xlsx", money_month(("FAKE0001", 1, 12.34, 3.5)))
+        seen = []
+        real = b._shared_strings
+
+        def spy(z, wanted):
+            found = real(z, wanted)
+            seen.extend(found.values())
+            return found
+
+        b._shared_strings = spy
+        try:
+            b.read_month_file(self.ac1 / "2026-01.xlsx", money=True)
+        finally:
+            b._shared_strings = real
+        self.assertIn("FAKE-GRP", seen)
+        self.assertNotIn(SECRET_DESC, seen)
+        self.assertNotIn("EACH", seen)
+
+    def test_outputs_finance_only_and_deterministic(self):
+        self.standard_set()
+        data, manifest = self.run_build()
+        out, final = b.write_outputs(self.out, self.ac1, data, manifest, money=True)
+        self.assertEqual(sorted(p.name for p in out.iterdir()),
+                         sorted([b.MONEY_DATA_NAME, b.MONEY_MANIFEST_NAME]))
+        payload = (out / b.MONEY_DATA_NAME).read_bytes()
+        self.assertEqual(b.encode_data(data), payload)
+        self.assertEqual(final["data_file"]["sha256"], hashlib.sha256(payload).hexdigest())
+        text = gzip.decompress(payload).decode("ascii") + (out / b.MONEY_MANIFEST_NAME).read_text("ascii")
+        for secret in (SECRET_DESC, "EACH", RATIO, AVERAGE):
+            self.assertNotIn(secret, text)
+
+    def test_money_never_lands_beside_stock_files(self):
+        self.standard_set()
+        data, manifest = self.run_build()
+        stock_files = ("ac1_sales_monthly.json.gz", "stock_item_index.json.gz",
+                       "stock_balance_latest.csv", "stock_dashboard_feed.json.gz",
+                       "analysis_manifest.json")
+        for marker in stock_files:
+            folder = self.root / ("stock_" + marker.replace(".", "_"))
+            folder.mkdir()
+            (folder / marker).write_bytes(b"x")
+            with self.assertRaises(b.BuildError) as ctx:
+                b.write_outputs(folder, self.ac1, data, manifest, money=True)
+            self.assertIn("stock files", str(ctx.exception))
+            self.assertEqual([p.name for p in folder.iterdir()], [marker])
+        archive = self.root / "archive"
+        archive.mkdir()
+        (archive / "last_run_status.json").write_text("{}")
+        with self.assertRaises(b.BuildError):
+            b.write_outputs(archive, self.ac1, data, manifest, money=True)
+
+    def test_main_money_mode(self):
+        self.standard_set()
+        args = ["--money", "--ac1-dir", str(self.ac1), "--item-index", str(self.index),
+                "--out-dir", str(self.out), "--last-month", "2026-02"]
+        self.assertEqual(b.main(args), 0)
+        manifest = json.loads((self.out / b.MONEY_MANIFEST_NAME).read_text("ascii"))
+        self.assertEqual(manifest["schema"], b.MONEY_MANIFEST_SCHEMA)
+        self.assertEqual(manifest["data_file"]["name"], b.MONEY_DATA_NAME)
+        self.assertIn("H Subtotal", manifest["columns_read"])
+        self.assertFalse((self.out / b.DATA_NAME).exists())
+
+    def test_units_build_still_reads_only_code_and_qty(self):
+        # A money workbook through the units build: same units, no money anywhere.
+        self.standard_set()
+        data, manifest = b.build(self.ac1, self.index, last_month="2026-02",
+                                 built_at="2026-12-08T00:00:00+08:00")
+        self.assertEqual(data["fields"], ["item", "month", "sold"])
+        self.assertEqual(manifest["columns_read"], ["A Item Code", "G Sold Qty"])
+        text = json.dumps([data, manifest])
+        for secret in ("FAKE-GRP", "FAKE-BRAND", "10.1", "4.12"):
+            self.assertNotIn(secret, text)
+
+
 if __name__ == "__main__":
     unittest.main()

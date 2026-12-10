@@ -10,6 +10,7 @@ the poster and the credential reader are fakes. The installer runs only with -Dr
 
 import copy
 import csv
+import gzip
 import hashlib
 import io
 import json
@@ -254,7 +255,18 @@ class S2Folders:
         if name == sw.FEED_FILE:
             manifest = self.load(sw.MANIFEST_FILE)
             manifest["outputs"]["finance"][sw.FEED_FILE] = sha(self.finance / name)
+            packed = self.finance / sw.FEED_GZ_FILE
+            if packed.exists():  # the builder's gzipped twin holds the same bytes: keep it in step
+                packed.write_bytes(gzip.compress((self.finance / name).read_bytes(), mtime=0))
+                manifest["outputs"]["finance"][sw.FEED_GZ_FILE] = sha(packed)
             self.save(sw.MANIFEST_FILE, manifest)
+
+    def drop_gz_feed(self):
+        """The delivery of a run before the gzipped twin existed: the .json only."""
+        (self.finance / sw.FEED_GZ_FILE).unlink()
+        manifest = self.load(sw.MANIFEST_FILE)
+        del manifest["outputs"]["finance"][sw.FEED_GZ_FILE]
+        self.save(sw.MANIFEST_FILE, manifest)
 
     def set_as_of(self, value):
         for name in (sw.STATUS_FILE, sw.MANIFEST_FILE, sw.FEED_FILE):
@@ -609,9 +621,33 @@ class TieTests(Base):
         self.assert_hold(sw.HOLD_TIE_OUT, "files")
 
     def test_feed_hash(self):
+        # The gzipped feed is the one read when the manifest lists it; else the .json, as before.
+        target = self.f.finance / sw.FEED_GZ_FILE
+        packed = target.read_bytes()
+        target.write_bytes(gzip.compress(gzip.decompress(packed) + b"\n", mtime=0))
+        self.assert_hold(sw.HOLD_TIE_OUT, "files")
+        target.write_bytes(packed)
+        self.f.drop_gz_feed()
         feed = (self.f.finance / sw.FEED_FILE).read_bytes()
         (self.f.finance / sw.FEED_FILE).write_bytes(feed + b"\n")
         self.assert_hold(sw.HOLD_TIE_OUT, "files")
+
+    def test_gz_feed_is_read_first_and_the_json_alone_still_works(self):
+        self.assertTrue((self.f.finance / sw.FEED_GZ_FILE).exists(), "the builder writes the gzipped twin")
+        whole = self.snapshot()
+        (self.f.finance / sw.FEED_FILE).unlink()  # the .gz alone is enough when the manifest lists it
+        self.assertEqual(self.snapshot(), whole)
+        f = S2Folders(self.s2, tempfile.mkdtemp(dir=self.tmp))
+        f.drop_gz_feed()  # a run before the twin existed: the .json alone
+        self.assertEqual(sw.read_snapshot(f.settings(), NOW), whole)
+
+    def test_broken_gz_feed_holds_as_unreadable(self):
+        target = self.f.finance / sw.FEED_GZ_FILE
+        target.write_bytes(b"\x1f\x8bnot really gzip")
+        manifest = self.f.load(sw.MANIFEST_FILE)
+        manifest["outputs"]["finance"][sw.FEED_GZ_FILE] = sha(target)
+        self.f.save(sw.MANIFEST_FILE, manifest)
+        self.assert_hold(sw.HOLD_UNREADABLE, "files")
 
     def test_status_time_differs(self):
         status = self.f.load(sw.STATUS_FILE)
@@ -666,7 +702,7 @@ class FreshnessTests(Base):
         self.assert_hold(sw.HOLD_STALE, "files")
 
     def test_missing_files(self):
-        for path in ("finance/" + sw.STATUS_FILE, "finance/" + sw.MANIFEST_FILE, "finance/" + sw.FEED_FILE,
+        for path in ("finance/" + sw.STATUS_FILE, "finance/" + sw.MANIFEST_FILE, "finance/" + sw.FEED_GZ_FILE,
                      "sales/sales_lines_2026-11.csv"):
             with self.subTest(path=path):
                 target = self.f.root / "s2" / path

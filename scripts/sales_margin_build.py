@@ -4,6 +4,7 @@ Reads one or more line files (CSV or CSV.GZ, oldest first) written by the read-o
 and writes, under --out-dir:
 
   finance/sales_margin_feed.json                       the dashboard feed (cost and margin: finance only)
+  finance/sales_margin_feed.json.gz                    the same feed bytes, gzipped (readers try it first)
   finance/sales_item_days.json.gz                      per day x channel x item sales, cost and fees (finance only)
   finance/<YYYY-MM>/Mkp Margin <Mon YY> - with totals.xlsx       Kar Han's margin workbook
   finance/<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx   Kar Han's expenses workbook
@@ -19,6 +20,7 @@ Usage:
   python scripts/sales_margin_build.py --settings config/sales_margin.example.json \
       --lines lines_2026-10.csv --lines lines_2026-11.csv --out-dir out \
       [--as-of 2026-12-01T09:00:00] [--pending-orders unicart_status.csv] [--previous-feed feed.json]
+      [--changed-since-final changed.json]
 
 Runbook: docs/autocount2-automation/sales_margin_runbook.md
 """
@@ -47,6 +49,7 @@ import sales_margin_outputs as outputs  # noqa: E402
 FEED_SCHEMA = "xb.ac2.sales_margin_feed"
 FEED_VERSION = 1
 FEED_NAME = "sales_margin_feed.json"
+FEED_GZ_NAME = FEED_NAME + ".gz"
 MAX_WEEKS_IN_FEED = 8
 
 
@@ -80,6 +83,9 @@ class SalesMarginBuild:
         self.pending = None
         self.pending_input = None
         self.previous = None
+        # {month: {...}} from the extract: documents changed in AutoCount after a kept (Final)
+        # month was last read. Shown, never acted on: re-reading needs an owner OK.
+        self.changed_since_final = {}
 
     # -- inputs ---------------------------------------------------------------------------
     def read_lines(self, paths):
@@ -108,6 +114,15 @@ class SalesMarginBuild:
             raise model.BuildError("previous_feed", "the previous feed has another schema or version")
         self.previous = {m["month"]: m for m in prev.get("months", [])}
 
+    def read_changed_since_final(self, path):
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise model.BuildError("arguments", f"cannot read --changed-since-final: {exc.__class__.__name__}")
+        if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+            raise model.BuildError("arguments", "--changed-since-final must map months to objects")
+        self.changed_since_final = data
+
     # -- run ------------------------------------------------------------------------------
     def run(self):
         s = self.settings
@@ -124,6 +139,20 @@ class SalesMarginBuild:
                 raise model.BuildError("missing_order_id", f"{doc.doc_no}: marketplace document has no Order ID")
         self.allocation = model.allocate(self.docs)
         self._check_allocation_totals()
+        self.brands = model.item_brands(self.lines)
+        self.groups, unmatched = {}, defaultdict(set)
+        for l in self.lines:
+            group, matched = model.customer_group_of(l, self.channel[l.seq], s)
+            self.groups[l.seq] = group
+            if matched is False:
+                unmatched["customers"].add(l.debtor_code)
+                unmatched["documents"].add(l.doc_key)
+        self.unmatched_customers = len(unmatched["customers"])
+        if self.unmatched_customers:
+            # Counts only: never a customer code or name in a warning.
+            self.warnings.append(
+                f"{self.unmatched_customers} customer(s) on {len(unmatched['documents'])} document(s) are not in "
+                f"customer_groups.debtor_codes: counted as {s.customer_groups['default_group']}; add them to the list")
         first = min(l.doc_date for l in self.lines)
         if self.data_from is None:
             self.data_from = first.replace(day=1)
@@ -151,6 +180,8 @@ class SalesMarginBuild:
             "months": month_entries,
             "stores": stores,
             "location_views": self._location_views(),
+            "customer_groups": self._customer_groups(),
+            "placeholder_items": self._placeholder_items(),
             "notes": [
                 "Sales are ex-GST and net of vouchers and discounts; credit notes are included in their own month.",
                 "Item and brand margins share each document's vouchers and fees pro rata to SubTotal; cost never moves.",
@@ -158,7 +189,11 @@ class SalesMarginBuild:
             ],
         }
         feed_path = finance / FEED_NAME
-        feed_path.write_text(json.dumps(feed, indent=1, ensure_ascii=False), encoding="utf-8")
+        feed_body = json.dumps(feed, indent=1, ensure_ascii=False).encode("utf-8")
+        feed_path.write_bytes(feed_body)
+        # The same bytes gzipped (5-6 MB -> well under 1 MB): readers try the .gz first and fall
+        # back to the .json, which stays (readers before writers).
+        (finance / FEED_GZ_NAME).write_bytes(gzip.compress(feed_body, compresslevel=9, mtime=0))
         item_days = self._item_days(finance, month_entries)
         return {
             "status": "success",
@@ -169,6 +204,8 @@ class SalesMarginBuild:
             "workbooks": [e["workbooks"] for e in month_entries],
             "sales_files": written,
             "status_by_month": {e["month"]: {p: e["status"][p]["reason"] for p in e["status"]} for e in month_entries},
+            "customer_group_unmatched": self.unmatched_customers,
+            "placeholder_item_lines": len(feed["placeholder_items"]),
             "warnings": list(self.warnings),
         }
 
@@ -232,6 +269,9 @@ class SalesMarginBuild:
             "orders": self._orders(month),
             "issues": self._issues(month),
             "workbooks": {"margin": margin_name, "expenses": expenses_name},
+            # None when the month was read this run (nothing to compare); else the extract's count
+            # of documents changed in AutoCount after the month's lines were last read.
+            "changed_since_final": self.changed_since_final.get(month),
         }
 
     def _pending_for(self, platform):
@@ -329,7 +369,7 @@ class SalesMarginBuild:
             if r.doc.month != month:
                 continue
             line = r.line
-            brand = model.brand_of(line.item_description)
+            brand, source = self.brands[line.item_code]
             for bucket, key, extra in (
                 (items, (r.doc.platform, line.item_code),
                  {"item_code": line.item_code, "description": line.item_description, "brand": brand}),
@@ -349,6 +389,7 @@ class SalesMarginBuild:
                 agg["fees"] += r.fee_share
                 agg["late_fees"] += r.late_fee_share
                 agg["giveaway_lines"] += 1 if "giveaway" in r.flags else 0
+                agg["brand_source"] = source
 
         def finish(agg):
             net = agg["gross"] + agg["discount"]
@@ -407,6 +448,9 @@ class SalesMarginBuild:
         out = {"no_fee_orders": [], "unallocated": [], "giveaways": [], "mixed_sign": [], "late_deductions": []}
         today = self.as_of.date()
         pending_ids = {p.mp_order_id for p in (self.pending or []) if p.state == "pending"}
+        # A no-fee order that also has a credit note was usually returned or cancelled (VM check
+        # C9, 8 Dec 2026): flagged so Data checks can tell it from a real missing fee.
+        credited = {(d.platform, d.mp_order_id) for d in self.docs.values() if d.doc_type == "CN" and d.mp_order_id}
         for p in self.settings.platform_names:
             rule = self.settings.final_rules[p]
             sel = [d for d in self.docs.values() if d.platform == p and d.month == month]
@@ -421,6 +465,7 @@ class SalesMarginBuild:
                 out["no_fee_orders"].append({
                     "platform": p, "doc_no": d.doc_no, "order_id": d.order_id, "mp_order_id": d.mp_order_id,
                     "date": d.doc_date.isoformat(), "value": money(value), "age_days": age, "state": state,
+                    "credit_note": (p, d.mp_order_id) in credited,
                 })
         for i in self.allocation.issues:
             d = i["doc"]
@@ -447,9 +492,10 @@ class SalesMarginBuild:
         """Write finance/sales_item_days.json.gz and check it ties to the lines to the cent."""
         channels = [v for v in self.settings.views if v.group == "channel"]
         names = [v.name for v in channels]
+        group_names = [g["name"] for g in self.settings.customer_groups.get("groups", [])]
         items, rows, unallocated = outputs.item_day_rows(
             self.lines, self.kinds, self.channel, self.shares, self.allocation, self.market_channel, names,
-            self.data_from)
+            self.data_from, brands=self.brands, group_of=self.groups, group_names=group_names)
         self._check_item_days(rows, unallocated, names)
         statuses = {e["month"]: {p: {"state": st["state"], "reason": st["reason"]} for p, st in e["status"].items()}
                     for e in month_entries}
@@ -466,6 +512,10 @@ class SalesMarginBuild:
             "basis": outputs.ITEM_DAYS_BASIS,
             "months": [{"month": m, "status": statuses.get(m, {})} for m in sorted({l.month for l in self.lines})],
             "channels": [{"name": v.name, "label": v.label} for v in channels],
+            # Appended (#246 L8-B): the groups a row's customer_group points at, and the channels
+            # they split. Empty when the settings hold no customer groups.
+            "customer_groups": list(self.settings.customer_groups.get("groups", [])),
+            "customer_group_channels": list(self.settings.customer_groups.get("channels", [])),
             "item_fields": list(outputs.ITEM_FIELDS),
             "items": items,
             "row_fields": list(outputs.ROW_FIELDS),
@@ -525,26 +575,30 @@ class SalesMarginBuild:
             week_rows.append({
                 "week_start": start.isoformat(), "week_end": end.isoformat(),
                 "views": {v.name: self._store_json(outputs.store_week_figures(
-                    self._store_lines(v.name), self.kinds, self.shares, start, end, s.top_n)) for v in views},
+                    self._store_lines(v.name), self.kinds, self.shares, start, end, s.top_n, self.brands))
+                    for v in views},
             })
         months = sorted({l.month for v in views for l in self._store_lines(v.name)})
         month_rows = []
         for m in months:
             first, last = model.month_bounds(m)
             month_rows.append({"month": m, "views": {v.name: self._store_json(outputs.store_week_figures(
-                self._store_lines(v.name), self.kinds, self.shares, first, last, s.top_n)) for v in views}})
+                self._store_lines(v.name), self.kinds, self.shares, first, last, s.top_n, self.brands))
+                for v in views}})
         weekly_file = None
         if weeks and views:
             start, end = weeks[0]
             rows = []
             for v in views:
                 lines = self._store_lines(v.name)
-                this = outputs.store_week_figures(lines, self.kinds, self.shares, start, end, s.top_n)
+                this = outputs.store_week_figures(lines, self.kinds, self.shares, start, end, s.top_n, self.brands)
                 prev_start, prev_end = start - timedelta(days=7), end - timedelta(days=7)
-                prev = (outputs.store_week_figures(lines, self.kinds, self.shares, prev_start, prev_end, s.top_n)
+                prev = (outputs.store_week_figures(lines, self.kinds, self.shares, prev_start, prev_end, s.top_n,
+                                                   self.brands)
                         if prev_start >= self.data_from else None)
                 ly_start, ly_end = start - timedelta(days=364), end - timedelta(days=364)
-                last_year = (outputs.store_week_figures(lines, self.kinds, self.shares, ly_start, ly_end, s.top_n)
+                last_year = (outputs.store_week_figures(lines, self.kinds, self.shares, ly_start, ly_end, s.top_n,
+                                                        self.brands)
                              if ly_start >= self.data_from else None)
                 rows.append((v.label, this, prev, last_year))
             weekly_file = f"store_sales_week_ending_{end.isoformat()}.xlsx"
@@ -592,6 +646,56 @@ class SalesMarginBuild:
                                             for c, b in sorted(months[m].items())}}
                 for m in sorted(months)]})
         return out
+
+    def _customer_groups(self):
+        """Sales per customer group and month for the channels the groups split (wholesale, key
+        accounts ...), from the private customer list. Every month and group, plus the unmatched count: the
+        groups of a channel add up to that channel's lines exactly."""
+        cg = self.settings.customer_groups
+        if not cg:
+            return {"groups": [], "channels": [], "default_group": None, "months": []}
+        blank = lambda: {"sales": model.ZERO, "discounts": model.ZERO, "cost": model.ZERO,  # noqa: E731
+                         "units": model.ZERO, "documents": set(), "customers": set()}
+        months = defaultdict(lambda: {"groups": defaultdict(blank), "unmatched": blank()})
+        for l in self.lines:
+            group = self.groups[l.seq]
+            if group is None or self.kinds[l.seq] == "fee":
+                continue
+            entry = months[l.month]
+            targets = [entry["groups"][group]]
+            if l.debtor_code not in cg["debtor_codes"]:
+                targets.append(entry["unmatched"])
+            for b in targets:
+                b["sales"] += l.subtotal
+                b["cost"] += l.cost
+                b["documents"].add(l.doc_key)
+                b["customers"].add(l.debtor_code)
+                if self.kinds[l.seq] == "discount":
+                    b["discounts"] += l.subtotal
+                else:
+                    b["units"] += l.qty
+
+        def out(b):
+            return {"sales": money(b["sales"]), "discounts": money(b["discounts"]), "cost": money(b["cost"]),
+                    "units": float(b["units"]), "documents": len(b["documents"]), "customers": len(b["customers"])}
+        return {
+            "groups": list(cg["groups"]),
+            "channels": list(cg["channels"]),
+            "default_group": cg["default_group"],
+            "months": [{"month": m,
+                        "by_group": {g["name"]: out(months[m]["groups"][g["name"]]) for g in cg["groups"]},
+                        "unmatched": out(months[m]["unmatched"])}
+                       for m in sorted(months)],
+        }
+
+    def _placeholder_items(self):
+        """Lines on a placeholder item (an order line the order sync could not match to a SKU,
+        settings placeholder_item_codes): listed so Data checks can show them until mapped."""
+        codes = self.settings.placeholder_item_codes
+        return [{"month": l.month, "channel": self.channel[l.seq], "doc_type": l.doc_type, "doc_no": l.doc_no,
+                 "date": l.doc_date.isoformat(), "item_code": l.item_code, "qty": float(l.qty),
+                 "sales": money(l.subtotal), "cost": money(l.cost)}
+                for l in sorted(self.lines, key=lambda l: (l.doc_date, l.doc_no, l.seq)) if l.item_code in codes]
 
     def _sales_csvs(self, sales_dir):
         s = self.settings
@@ -662,6 +766,7 @@ def parse_args(argv):
     ap.add_argument("--data-from", help="first day the line files cover (default: 1st of the earliest month)")
     ap.add_argument("--pending-orders", help="Unicart+ order status export (only when it is stored)")
     ap.add_argument("--previous-feed", help="the last published feed, to keep Final months Final")
+    ap.add_argument("--changed-since-final", help="JSON {month: {...}}: documents changed after a kept month was read")
     return ap.parse_args(argv)
 
 
@@ -684,6 +789,8 @@ def main(argv=None):
         build.read_lines(args.lines)
         if args.pending_orders:
             build.read_pending(args.pending_orders)
+        if args.changed_since_final:
+            build.read_changed_since_final(args.changed_since_final)
         previous_feed = "not given"
         if args.previous_feed:
             # The first run has no published feed yet; say so instead of failing.
