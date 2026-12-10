@@ -158,6 +158,10 @@ class FakeBridge:
                     "call": "PurchaseInvoice.PartialTransfer", "load_exception_type": "System.IO.FileLoadException",
                     "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040",
                     "inner_exception_type": "not a type name!"}
+        if self.mode == "unnamed":
+            # What Bridge._call returns for an error that is not one of the bridge's codes (VM proof r6).
+            return {"error": "bridge_failed", "stage": "before_save", "step": "Bridge.CheckTransfer",
+                    "exception_type": "System.InvalidCastException", "at": "ac2_ap_poster_bridge.ps1:512"}
         if self.mode == "claims_ok_no_save":
             return {"ok": True, "doc_no": "PI-GHOST", "doc_key": 999}
         if self.mode == "error_but_saved":
@@ -458,6 +462,18 @@ class PostTests(PosterCase):
         self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
         result = self.result()
         self.assertEqual((result["status"], result["reason"], result["detail"]), ("HELD", "bridge_no_answer", want))
+
+    def test_unnamed_bridge_failure_keeps_its_step_type_and_line(self):
+        # VM proof r6: HELD bridge_failed with only {"stage": "before_save"}, so the failing step was unknown.
+        self.bridge.mode = "unnamed"
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        want = {"stage": "before_save", "step": "Bridge.CheckTransfer", "exception_type": "System.InvalidCastException",
+                "at": "ac2_ap_poster_bridge.ps1:512"}
+        self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["bridge_failed"]))
+        self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["detail"]), ("HELD", "bridge_failed", want))
 
     def test_sdk_surface_problem_is_held_and_alerts(self):
         self.bridge.mode = "surface"
@@ -829,6 +845,63 @@ class CredentialAndBridgeClientTests(unittest.TestCase):
                                "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040"})
         for bad in ("C:\\Program Files\\x.dll", "../x.dll", "x;y", ""):
             self.assertNotIn("assembly", ap.bridge_detail({"assembly": bad}), bad)
+        self.assertEqual(ap.bridge_detail({"step": "Bridge.CheckTransfer", "at": "ac2_ap_poster_bridge.ps1:512"}),
+                         {"step": "Bridge.CheckTransfer", "at": "ac2_ap_poster_bridge.ps1:512"})
+        for bad in ("C:\\x\\bridge.ps1:5", "bridge.ps1", "bridge.ps1:12a", "a b:1"):
+            self.assertNotIn("at", ap.bridge_detail({"at": bad}), bad)
+
+    def settings(self):
+        tmp = Path(tempfile.mkdtemp(prefix="xb-ap-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        return tmp, ap.parse_settings(base_settings(tmp))
+
+    def test_an_answer_that_is_not_a_code_takes_the_last_step_from_stderr(self):
+        # VM proof r6: the bridge answered with a message that is not a code and named no step.
+        tmp, settings = self.settings()
+
+        class Proc:
+            returncode = 1
+            stdout = b'{"error": "Exception calling \\"x\\" with vendor text", "stage": "before_save"}\n'
+            stderr = b"XBSTEP Bridge.Login\r\nXBSTEP Bridge.CommandType\r\nother text\r\n"
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
+        out = bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+        self.assertEqual(out, {"error": "bridge_failed", "stage": "before_save", "step": "Bridge.CommandType"})
+        # the bridge's own step wins over stderr
+        Proc.stdout = b'{"error": "bridge_failed", "stage": "before_save", "step": "Bridge.BookCheck"}\n'
+        self.assertEqual(bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")["step"], "Bridge.BookCheck")
+
+    def test_session_smoke_is_read_only_and_reports_the_steps_reached(self):
+        tmp, settings = self.settings()
+        seen = {}
+
+        class Proc:
+            returncode = 0
+            stdout = b'{"ok": true, "command": true, "transfer": true, "save": true}\n'
+            stderr = b"XBSTEP Bridge.Pins\r\nXBSTEP Bridge.Login\r\nXBSTEP PurchaseInvoiceCommand.Create\r\nXBSTEP Bridge.SmokeShapes\r\n"
+
+        def runner(args, **kw):
+            seen.update(args=args, **kw)
+            return Proc()
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "example-secret"), runner=runner, environ={})
+        out = bridge.session_smoke()
+        self.assertEqual(out, {"ok": True, "command": True, "transfer": True, "save": True,
+                               "steps": ["Bridge.Pins", "Bridge.Login", "PurchaseInvoiceCommand.Create", "Bridge.SmokeShapes"]})
+        args = seen["args"]
+        self.assertEqual(args[args.index("-Operation") + 1], "smoke")
+        for write_switch in ("-EnableProductionAdapter", "-FenceId", "-ClaimDirectory", "-WriteDeadlineUtc"):
+            self.assertNotIn(write_switch, args)
+        self.assertNotIn("example-secret", " ".join(args))
+        self.assertEqual(json.loads(seen["input"]), {"assembly_pins": settings.ac2["assembly_pins"]})
+        # a refusal names its step; a crash keeps its exit code
+        Proc.returncode, Proc.stdout = 1, b'{"error": "bridge_failed", "stage": "before_save", "step": "Bridge.BookCheck", "exception_type": "System.InvalidCastException", "at": "ac2_ap_poster_bridge.ps1:600"}\n'
+        self.assertEqual(bridge.session_smoke(), {"ok": False, "error": "bridge_failed", "steps": out["steps"], "detail": {
+            "stage": "before_save", "step": "Bridge.BookCheck", "exception_type": "System.InvalidCastException", "at": "ac2_ap_poster_bridge.ps1:600"}})
+        Proc.returncode, Proc.stdout = 3221225725, b""
+        crashed = bridge.session_smoke()
+        self.assertEqual((crashed["ok"], crashed["error"], crashed["detail"]["exit_code"], crashed["detail"]["last_step"]),
+                         (False, "bridge_no_answer", "0xC00000FD", "Bridge.SmokeShapes"))
 
 
 class ContractTests(unittest.TestCase):
@@ -1004,6 +1077,23 @@ class CliTests(unittest.TestCase):
         self.assertEqual((code, out["settings"]["dry_run"], out["settings"]["suppliers"]["brimag"]["creditor_code"]), (0, True, "*****001"))
         code, out = self.main("run")
         self.assertEqual((code, out["ok"]), (0, True))
+
+    def test_session_smoke_runs_with_dry_run_on_and_exits_2_when_not_ok(self):
+        smoke = {"ok": True, "command": True, "transfer": True, "save": True, "steps": ["Bridge.SmokeShapes"]}
+
+        class SmokeBridge:
+            def session_smoke(self):
+                return dict(smoke)
+
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(base_settings(self.tmp)), encoding="utf-8")
+        for answer, want in ((smoke, ap.EXIT_OK), ({"ok": False, "error": "bridge_failed", "steps": []}, ap.EXIT_ATTENTION)):
+            smoke = answer
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = ap.main(["session-smoke", "--settings", str(path)], reader_factory=lambda s: FakeBook(), bridge_factory=lambda s: SmokeBridge())
+            self.assertEqual((code, json.loads(out.getvalue())), (want, answer))
+        self.assertFalse((self.tmp / "state" / "audit.jsonl").exists())
 
     def test_bad_settings_exit_1(self):
         code, out = self.main("run", settings={"schema": "x"})

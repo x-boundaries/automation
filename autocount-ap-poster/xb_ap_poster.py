@@ -77,9 +77,13 @@ BRIDGE_CODE_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z")
 # What the bridge may say about a failed call, each kept only when it matches:
 # type and call names, an assembly name or bare file name, an HRESULT.
 _TYPE_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.+`]{0,119}\Z")
+_STEP_NAME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_.]{0,79}\Z")
 BRIDGE_DETAIL_RES = {
+    "step": _STEP_NAME_RE,
+    # The bridge script line that threw an error that is not one of its codes: file name and line number.
+    "at": re.compile(r"\A[A-Za-z0-9_.-]{1,64}:[0-9]{1,6}\Z"),
     "exception_type": _TYPE_NAME_RE,
-    "call": re.compile(r"\A[A-Za-z][A-Za-z0-9_.]{0,79}\Z"),
+    "call": _STEP_NAME_RE,
     "load_exception_type": _TYPE_NAME_RE,
     "assembly": re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.,= -]{0,159}\Z"),
     "hresult": re.compile(r"\A0x[0-9A-F]{8}\Z"),
@@ -849,19 +853,40 @@ class BridgeOutcomeUnknown(Exception):
 BRIDGE_STEP_RE = re.compile(r"\AXBSTEP ([A-Za-z][A-Za-z0-9_.]{0,79})\Z")
 
 
+def bridge_steps(stderr: Any) -> list[str]:
+    """The fixed step names the bridge wrote on stderr, in order. Nothing else
+    is read from stderr."""
+
+    text = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else ""
+    return [m.group(1) for ln in text.splitlines() if (m := BRIDGE_STEP_RE.match(ln.strip()))]
+
+
 def no_answer_detail(stage: str, returncode: Any, stderr: Any) -> dict[str, str]:
     """For a bridge that left no answer (VM proof r5: a stack overflow killed
     it, exit 0xC00000FD): its exit code as hex and the last step it named on
-    stderr. Only those fixed step names are read from stderr."""
+    stderr."""
 
     detail = {"stage": stage}
     if isinstance(returncode, int) and not isinstance(returncode, bool):
         detail["exit_code"] = "0x{:08X}".format(returncode & 0xFFFFFFFF)
-    text = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else ""
-    steps = [m.group(1) for ln in text.splitlines() if (m := BRIDGE_STEP_RE.match(ln.strip()))]
+    steps = bridge_steps(stderr)
     if steps:
         detail["last_step"] = steps[-1]
     return detail
+
+
+def error_answer(answer: Mapping[str, Any], stderr: Any) -> dict[str, Any]:
+    """A bridge error answer as the poster keeps it: a fixed code (anything
+    else is bridge_failed), the stage, and the detail fields that match their
+    patterns. The step comes from the answer, else from the last step on
+    stderr (VM proof r6 held only {"stage": "before_save"})."""
+
+    code = answer["error"] if isinstance(answer["error"], str) and BRIDGE_CODE_RE.match(answer["error"]) else "bridge_failed"
+    out = {"error": code, "stage": answer.get("stage") if answer.get("stage") in ("before_save", "save") else "save", **bridge_detail(answer)}
+    steps = bridge_steps(stderr)
+    if "step" not in out and steps:
+        out["step"] = steps[-1]
+    return out
 
 
 class Bridge:
@@ -914,10 +939,42 @@ class Bridge:
             stage = "bridge_crashed" if isinstance(returncode, int) and returncode != 0 else "bridge_output_unreadable"
             raise BridgeOutcomeUnknown("bridge_output_unreadable", no_answer_detail(stage, returncode, getattr(proc, "stderr", None)))
         if "error" in answer:
-            code = answer["error"] if isinstance(answer["error"], str) and BRIDGE_CODE_RE.match(answer["error"]) else "bridge_failed"
-            return {"error": code, "stage": answer.get("stage") if answer.get("stage") in ("before_save", "save") else "save",
-                    **bridge_detail(answer)}
+            return error_answer(answer, getattr(proc, "stderr", None))
         return answer
+
+    def session_smoke(self) -> dict[str, Any]:
+        """Read only: logs in as the poster's AutoCount user and runs the
+        session a post uses up to PurchaseInvoiceCommand.Create, then finds
+        the transfer and save calls. No AddNew, no Save, no claim. Reports the
+        steps reached, so a failing step shows without a write approval."""
+
+        args = ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.script),
+                "-Operation", "smoke", "-TargetBook", self.settings.book, "-AcRoot", self.settings.ac2["assembly_root"]]
+        if self.settings.live_ok:
+            args.append("-LiveOk")
+        request = {"assembly_pins": self.settings.ac2["assembly_pins"]}
+        try:
+            proc = self.runner(args, input=(json.dumps(request) + "\n").encode("utf-8"), capture_output=True,
+                               timeout=self.settings.ac2["bridge_timeout_seconds"], check=False, env=self._child_env())
+        except subprocess.TimeoutExpired as exc:
+            return {"ok": False, "error": "bridge_no_answer", "detail": no_answer_detail("bridge_timeout", None, exc.stderr),
+                    "steps": bridge_steps(exc.stderr)}
+        stderr = getattr(proc, "stderr", None)
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines() if ln.strip()]
+        try:
+            answer = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            answer = None
+        steps = bridge_steps(stderr)
+        if not isinstance(answer, dict):
+            returncode = getattr(proc, "returncode", None)
+            stage = "bridge_crashed" if isinstance(returncode, int) and returncode != 0 else "bridge_output_unreadable"
+            return {"ok": False, "error": "bridge_no_answer", "detail": no_answer_detail(stage, returncode, stderr), "steps": steps}
+        if "error" in answer:
+            failed = error_answer(answer, stderr)
+            return {"ok": False, "error": failed.pop("error"), "detail": failed, "steps": steps}
+        found = {key: answer.get(key) is True for key in ("command", "transfer", "save")}
+        return {"ok": answer.get("ok") is True and all(found.values()), **found, "steps": steps}
 
     def probe(self) -> dict[str, Any]:
         """Read only: no login, no credential, no database."""
@@ -1412,7 +1469,7 @@ class Poster:
 # CLI
 # --------------------------------------------------------------------------
 
-COMMANDS = ("check-config", "probe", "check-schema", "check-rights", "run", "status", "counts", "proof-native-duplicate")
+COMMANDS = ("check-config", "probe", "check-schema", "check-rights", "session-smoke", "run", "status", "counts", "proof-native-duplicate")
 
 
 def check_rights(reader: Any, user_id: str, expected: list[str]) -> dict[str, Any]:
@@ -1456,7 +1513,21 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
         _emit(report)
         return EXIT_OK if report.get("supported") is True else EXIT_ATTENTION
     reader = (reader_factory or SqlReader)(settings)
+
+    def make_bridge() -> Any:
+        if bridge_factory is not None:
+            return bridge_factory(settings)
+        credential = load_credential(settings.ac2["credential_target"])
+        if reader.user_is_admin(credential.user_id):
+            raise PosterError("ac2_user_is_admins_member")
+        return Bridge(settings, credential)
+
     try:
+        if args.command == "session-smoke":
+            # Read only, and the same with dry_run on or off.
+            report = make_bridge().session_smoke()
+            _emit(report)
+            return EXIT_OK if report.get("ok") is True else EXIT_ATTENTION
         if args.command == "check-schema":
             missing = reader.missing_columns()
             _emit({"ok": not missing, "book": reader.db_name(), "missing_columns": missing})
@@ -1479,15 +1550,6 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
             if args.command == "status":
                 _emit({"ok": True, "rows": {r.row_id: {"status": r.status, "doc_no": r.doc_no, "reasons": r.reasons} for r in ledger.rows.values()}})
                 return EXIT_OK
-
-            def make_bridge() -> Any:
-                if bridge_factory is not None:
-                    return bridge_factory(settings)
-                credential = load_credential(settings.ac2["credential_target"])
-                if reader.user_is_admin(credential.user_id):
-                    raise PosterError("ac2_user_is_admins_member")
-                return Bridge(settings, credential)
-
             poster = Poster(settings, ledger, QueueFolder(settings.queue_root), reader, make_bridge, now)
             if args.command == "proof-native-duplicate":
                 if not args.row_id or not ROW_ID_RE.match(args.row_id):

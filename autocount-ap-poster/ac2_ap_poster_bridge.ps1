@@ -12,6 +12,13 @@
 #           lines: AddNew, header, PartialTransfer per line, a check of the
 #           transferred lines BEFORE saving, a claim file, then Save.
 #   cancel  cancel one Purchase Invoice this poster made.
+#   smoke   read only: the real session path up to PurchaseInvoiceCommand.Create
+#           (pins, login, book check, Create), then the transfer and save
+#           overloads a post would call, found by reflection. No AddNew, no
+#           Save, no claim. Stdin: {"assembly_pins": {...}}.
+# Every error answer names the last step reached ("step"); one that is not a
+# fixed code also gives the .NET type name and the script line that threw
+# ("at": file name and line number only).
 # Session sources, chosen before stdin is read:
 #   synthetic: -SessionFactory returning a binding marked
 #     XbApPosterSyntheticFake whose Command is not an AutoCount type (tests).
@@ -23,7 +30,7 @@
 # created immediately before Save or CancelDocument. An existing claim exits 3.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet("probe", "post", "cancel")][string]$Operation,
+    [Parameter(Mandatory)][ValidateSet("probe", "post", "cancel", "smoke")][string]$Operation,
     [switch]$EnableProductionAdapter,
     [string]$FenceId,
     [string]$ClaimDirectory,
@@ -54,6 +61,8 @@ $script:XbApProbeMethods = @("Create", "AddNew", "Edit", "View", "CancelDocument
 $script:XbApProbeProperties = @("DataTableMaster", "DataTableDetail", "DocNo", "DocKey", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Description")
 # The PI has no public RefNo2 property in 2.2.29.41: the marker lives in this column of the master row.
 $script:XbApMarkerColumn = "RefNo2"
+# The last step named on stderr; every error answer repeats it.
+$script:XbApLastStep = $null
 
 function Write-XbApResult {
     param([Parameter(Mandatory)]$Value)
@@ -378,8 +387,30 @@ function Write-XbApStep {
     # that leaves no answer (a stack overflow kills the process) still shows
     # how far the bridge got. Names only, never values.
     param([Parameter(Mandatory)][string]$Name)
+    $script:XbApLastStep = $Name
     [Console]::Error.WriteLine("XBSTEP " + $Name)
     [Console]::Error.Flush()
+}
+
+function Get-XbApErrorPlace {
+    # Where an unexpected error was thrown: the script's file name and line
+    # number, never its folder (it could hold a Windows user name).
+    # The first frame of the script stack trace ("at <function>, <file>: line
+    # <n>"), not InvocationInfo: that names the outermost call in this file.
+    param([Parameter(Mandatory)]$Record)
+    $top = ([string]$Record.ScriptStackTrace -split "`r?`n")[0]
+    if ($top -notmatch ', (.+): line ([0-9]{1,6})$') { return $null }
+    try { $place = [System.IO.Path]::GetFileName($Matches[1]) + ":" + $Matches[2] } catch { return $null }
+    if ($place -cmatch '^[A-Za-z0-9_.-]{1,64}:[0-9]{1,6}$') { return $place }
+    return $null
+}
+
+function ConvertFrom-XbApCell {
+    # A detail cell's value, or $null when it is empty (DBNull): an empty cell
+    # is a mismatch, never a cast failure with no name.
+    param([AllowNull()]$Value)
+    if ($null -eq $Value -or $Value -is [System.DBNull]) { return $null }
+    return $Value
 }
 
 function Invoke-XbApVendor {
@@ -412,6 +443,7 @@ function Get-XbApDetailRows {
 
 function Set-XbApHeader {
     param([Parameter(Mandatory)]$Doc, [Parameter(Mandatory)]$Request)
+    Write-XbApStep -Name "PurchaseInvoice.SetHeader"
     try {
         $Doc.CreditorCode = [string]$Request.creditor_code
         $Doc.DocDate = [datetime]::ParseExact([string]$Request.doc_date, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture)
@@ -458,21 +490,26 @@ function Invoke-XbApPost {
     Set-XbApHeader -Doc $doc -Request $Request
     $docType = $doc.GetType()
     foreach ($line in @($Request.lines)) {
+        Write-XbApStep -Name "Bridge.TransferShape"
         $call = Resolve-XbApCall -Type $docType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line $line)
         if ($null -eq $call) { throw "sdk_surface_transfer_unknown" }
         [void](Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoice.PartialTransfer" -VendorBlock { $call.Method.Invoke($doc, [object[]]$call.Arguments) })
     }
     # Nothing is saved unless the transferred lines are exactly the plan.
+    Write-XbApStep -Name "Bridge.CheckTransfer"
     Assert-XbApHeader -Doc $doc -Request $Request
     $rows = Get-XbApDetailRows -Doc $doc
     if ($rows.Count -ne @($Request.lines).Count) { throw "transfer_result_mismatch" }
     foreach ($line in @($Request.lines)) {
-        $match = @($rows | Where-Object { [long]$_["FromDocDtlKey"] -eq [long]$line.pc_dtl_key })
+        $match = @($rows | Where-Object { $key = ConvertFrom-XbApCell $_["FromDocDtlKey"]; $null -ne $key -and [long]$key -eq [long]$line.pc_dtl_key })
         if ($match.Count -ne 1) { throw "transfer_result_mismatch" }
         $row = $match[0]
+        $qty = ConvertFrom-XbApCell $row["Qty"]
+        $price = ConvertFrom-XbApCell $row["UnitPrice"]
+        if ($null -eq $qty -or $null -eq $price) { throw "transfer_result_mismatch" }
         if (-not [string]::Equals(([string]$row["ItemCode"]).Trim(), ([string]$line.item_code).Trim(), [StringComparison]::OrdinalIgnoreCase)) { throw "transfer_result_mismatch" }
-        if ([decimal]$row["Qty"] -ne [decimal]$line.qty) { throw "transfer_result_mismatch" }
-        if ([Math]::Abs([decimal]$row["UnitPrice"] - [decimal]$line.unit_price) -gt [decimal]"0.01") { throw "transfer_result_mismatch" }
+        if ([decimal]$qty -ne [decimal]$line.qty) { throw "transfer_result_mismatch" }
+        if ([Math]::Abs([decimal]$price - [decimal]$line.unit_price) -gt [decimal]"0.01") { throw "transfer_result_mismatch" }
         if (([string]$row["FromDocType"]).Trim() -cne "PG") { throw "transfer_result_mismatch" }
     }
     $save = $docType.GetMethod("Save", [Type[]]@())
@@ -535,6 +572,7 @@ function New-XbApSession {
     Write-XbApStep -Name "Bridge.Pins"
     Assert-XbApAssemblyPins -Root $AcRoot -Pins $Pins
     # Registered first, so it answers before the member adapter's handler.
+    Write-XbApStep -Name "Bridge.Resolver"
     Register-XbApAssemblyResolver -Root $AcRoot
     Write-XbApStep -Name "Bridge.Login"
     $real = Initialize-XbAutoCountReviewedSession -AssemblyRoot $AcRoot
@@ -549,6 +587,7 @@ function New-XbApSession {
     [void][System.Reflection.Assembly]::LoadFrom((Join-Path $AcRoot "AutoCount.Purchase.dll"))
     $dbName = [string]$real.DBSetting.ExecuteScalar("SELECT DB_NAME()", [object[]]@())
     if (-not (Test-XbApOrdinal $dbName $TargetBook)) { throw "book_identity_mismatch" }
+    Write-XbApStep -Name "Bridge.CommandType"
     $commandType = $null
     foreach ($assembly in [System.AppDomain]::CurrentDomain.GetAssemblies()) {
         $t = $assembly.GetType($script:XbApPiCommandType, $false, $false)
@@ -559,6 +598,29 @@ function New-XbApSession {
     if ($null -eq $create) { throw "sdk_surface_command_unknown" }
     $command = Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoiceCommand.Create" -VendorBlock { $create.Invoke($null, @($real.UserSession, $real.DBSetting)) }
     return [pscustomobject]@{ Command = $command; UserId = $user }
+}
+
+function New-XbApSampleLine {
+    # Values of the right types for finding overloads; never sent to AutoCount.
+    return [pscustomobject]@{ pc_doc_no = "PC-PROBE"; item_code = "ITEM"; uom = "UNIT"; qty = "1"; pc_dtl_key = 1 }
+}
+
+function Invoke-XbApSessionSmoke {
+    # Read only: the session a post uses, up to PurchaseInvoiceCommand.Create,
+    # then the PartialTransfer and Save overloads a post would call, found by
+    # reflection on the PI type after login. No AddNew, no Save, no claim.
+    param($Pins)
+    $session = New-XbApSession -Pins $Pins
+    Write-XbApStep -Name "Bridge.SmokeShapes"
+    $piType = $null
+    foreach ($assembly in [System.AppDomain]::CurrentDomain.GetAssemblies()) {
+        $t = $assembly.GetType($script:XbApPiType, $false, $false)
+        if ($null -ne $t) { $piType = $t; break }
+    }
+    $transfer = $(if ($null -eq $piType) { $null } else { Resolve-XbApCall -Type $piType -Name "PartialTransfer" -Values (Get-XbApTransferValues -Line (New-XbApSampleLine)) })
+    $save = $(if ($null -eq $piType) { $null } else { $piType.GetMethod("Save", [Type[]]@()) })
+    $hasCommand = ($null -ne $session.Command)
+    return [ordered]@{ ok = [bool]($hasCommand -and $null -ne $transfer -and $null -ne $save); command = $hasCommand; transfer = ($null -ne $transfer); save = ($null -ne $save) }
 }
 
 function Get-XbApMethodText {
@@ -620,7 +682,7 @@ function Invoke-XbApProbe {
     $shapes = [ordered]@{}
     # The exact overload or property each shape resolved to (null = none, or ambiguous).
     $resolved = [ordered]@{}
-    $sampleLine = [pscustomobject]@{ pc_doc_no = "PC-PROBE"; item_code = "ITEM"; uom = "UNIT"; qty = "1"; pc_dtl_key = 1 }
+    $sampleLine = New-XbApSampleLine
     $note = {
         param([string]$Shape, $Call)
         $shapes[$Shape] = ($null -ne $Call)
@@ -681,6 +743,17 @@ try {
         Write-XbApResult -Value (Invoke-XbApProbe)
         exit 0
     }
+    if ($Operation -ceq "smoke") {
+        # The real session only: no synthetic factory, a book the bridge allows.
+        if ($null -ne $SessionFactory -or [string]::IsNullOrEmpty($TargetBook)) { throw "autocount_real_bridge_disabled" }
+        Assert-XbApBook -Book $TargetBook
+        $line = [Console]::In.ReadLine()
+        if ([string]::IsNullOrWhiteSpace($line)) { throw "bridge_input_missing" }
+        try { $raw = $line | ConvertFrom-Json } catch { throw "bridge_request_invalid" }
+        $request = ConvertTo-XbApRecord -Raw $raw -Names @("assembly_pins") -Code "bridge_request_invalid"
+        Write-XbApResult -Value (Invoke-XbApSessionSmoke -Pins $request.assembly_pins)
+        exit 0
+    }
     if (-not $EnableProductionAdapter) { throw "autocount_adapter_disabled" }
     if ($null -eq $SessionFactory -and [string]::IsNullOrEmpty($TargetBook)) { throw "autocount_real_bridge_disabled" }
     if ($null -ne $SessionFactory -and -not [string]::IsNullOrEmpty($TargetBook)) { throw "synthetic_session_with_target_book" }
@@ -729,8 +802,10 @@ try {
     $exitCode = 0
 }
 catch {
-    $exception = $_.Exception
+    $record = $_
+    $exception = $record.Exception
     $out = [ordered]@{ error = (ConvertTo-XbApCode -Message $exception.Message); stage = "before_save" }
+    if ($null -ne $script:XbApLastStep) { $out["step"] = $script:XbApLastStep }
     $load = $null
     if ($exception.Data.Contains("xb_stage")) {
         $out.stage = [string]$exception.Data["xb_stage"]
@@ -743,6 +818,13 @@ catch {
         # while reading the SDK's method signatures) is still named.
         $load = Get-XbApLoadDetail -Exception $exception
         if ($null -ne $load) { $out.error = "assembly_load_failed" }
+        # Not one of the bridge's own codes (VM proof r6 held only
+        # {"stage": "before_save"}): the type name and the line that threw.
+        if ($out.error -ceq "bridge_failed" -or $out.error -ceq "assembly_load_failed") {
+            $out["exception_type"] = (Get-XbApInnerException -Exception $exception).GetType().FullName
+            $place = Get-XbApErrorPlace -Record $record
+            if ($null -ne $place) { $out["at"] = $place }
+        }
     }
     if ($null -ne $load) { foreach ($key in $load.Keys) { $out[$key] = $load[$key] } }
     if ($out.error -eq "fence_already_claimed") { $exitCode = 3 }

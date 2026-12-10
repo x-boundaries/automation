@@ -134,11 +134,15 @@ Each result names the tick it answers, so the approval workflow can tell a fresh
 When the last post or undo was tried and not made, the file also carries `detail`: where it stopped (`stage`) and what the bridge could name, as in:
 
 ```json
-"detail": {"stage": "before_save", "call": "PurchaseInvoice.PartialTransfer", "exception_type": "System.IO.FileLoadException",
-           "load_exception_type": "System.IO.FileLoadException", "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040"}
+"detail": {"stage": "before_save", "step": "PurchaseInvoice.PartialTransfer", "call": "PurchaseInvoice.PartialTransfer",
+           "exception_type": "System.IO.FileLoadException", "load_exception_type": "System.IO.FileLoadException",
+           "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040"}
 ```
 
-These fields are type, call and assembly names and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
+- `step` is the last step the bridge reached (from its answer, else the last step it named on its error output).
+- When the error is not one of the bridge's own codes (reason `bridge_failed`), `exception_type` is the .NET type name and `at` is the bridge script line that threw, as file name and line number (`ac2_ap_poster_bridge.ps1:512`).
+
+These fields are step, type, call and assembly names, a line number and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
 
 When the bridge gave no answer at all (reason `bridge_no_answer`), `detail` says how it ended instead:
 - `stage`: `bridge_crashed` (it exited with an error and no answer), `bridge_output_unreadable` or `bridge_timeout`;
@@ -182,6 +186,7 @@ python autocount-ap-poster\xb_ap_poster.py <command> --settings <path>
 | `probe` | lists the AutoCount SDK members the bridge needs and the DLL hashes; `supported: true` when every call has a shape the bridge can make | nothing (no login) |
 | `check-schema` | proves every table column the SELECTs use exists in the book | nothing |
 | `check-rights --user <id>` | the user's granted AutoCount rights (its own and its groups', `AccessRight.CmdID`) must be exactly `ac2.expected_rights`; it must be in a group and not in `ADMINS` | nothing |
+| `session-smoke` | logs in as the posting user and runs the session a post uses up to `PurchaseInvoiceCommand.Create` (pins, login, book check), then finds the transfer and save calls; no `AddNew`, no `Save`. Prints `steps` reached and, on failure, the same `detail` as a held post. Works with `dry_run` on | nothing in the book (AutoCount may note the login itself) |
 | `counts` | PI and AP invoice row counts (to prove a dry run wrote nothing) | nothing |
 | `run` | one poster run | results, audit; AutoCount only when switched on |
 | `status` | the ledger's view of each row | nothing |
@@ -199,11 +204,11 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 
 ## Bridge
 
-[ac2_ap_poster_bridge.ps1](ac2_ap_poster_bridge.ps1) is the only code that calls the AutoCount SDK, one operation per process (`probe`, `post`, `cancel`). It logs in through the reviewed member-gateway adapter (`scripts/ac2_member_gateway_autocount_adapter.ps1`, unchanged). Calls into the SDK are matched by parameter name, and an overload is called only when its parameters take exactly the values the bridge supplies (an unknown or missing parameter, or a supplied value left unused, rules it out). On AutoCount 2.2.29.41 this picks:
+[ac2_ap_poster_bridge.ps1](ac2_ap_poster_bridge.ps1) is the only code that calls the AutoCount SDK, one operation per process (`probe`, `post`, `cancel`, `smoke`). It logs in through the reviewed member-gateway adapter (`scripts/ac2_member_gateway_autocount_adapter.ps1`, unchanged). Calls into the SDK are matched by parameter name, and an overload is called only when its parameters take exactly the values the bridge supplies (an unknown or missing parameter, or a supplied value left unused, rules it out). On AutoCount 2.2.29.41 this picks:
 - `PartialTransfer(TransferFrom.PurchaseConsignment, PC document number, item code, PC line UOM, quantity, FOC 0, PC line key)`;
 - `CancelDocument(document key, user)`, or else `Edit(document key)` then the document's own `CancelDocument(user)` and `Save()`.
 
-`probe` reports the exact overload each call resolved to (`resolved`). The PI has no public `RefNo2` property, so the marker is written to and read from the `RefNo2` column of the PI's master row (`DataTableMaster`). Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes, the call that failed and the .NET exception type name. When an assembly would not load, the bridge also gives its name and version (or bare file name), the HRESULT, and the type of what stopped it.
+`probe` reports the exact overload each call resolved to (`resolved`). The PI has no public `RefNo2` property, so the marker is written to and read from the `RefNo2` column of the PI's master row (`DataTableMaster`). Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker; an empty cell in a transferred line is a mismatch. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes, the call that failed and the .NET exception type name. When an assembly would not load, the bridge also gives its name and version (or bare file name), the HRESULT, and the type of what stopped it.
 
 **Loading AutoCount's assemblies.** `Accounting.exe` has binding redirects in its own config; `powershell.exe` has none. So the bridge registers one resolver, before login, for both `probe` and the session. It serves any version of a name the AutoCount folder holds from that folder.
 - It is compiled C#, never a PowerShell scriptblock. A scriptblock handler needs PowerShell's own resources. Once AutoCount's login has set a UI culture other than PowerShell's neutral one, a load the folder cannot serve runs the scriptblock, its resource lookup fails to bind and runs it again, and the process dies of a stack overflow. The member sync hit the same failure and uses the same cure.
@@ -230,5 +235,5 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 ## Tests
 
 - `python -m unittest tests.test_autocount_ap_poster` (any OS): decision matrix, guards, crash recovery, undo, settings, file contract.
-- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes, including the real session path (login through the member adapter, pins, book check, post) against a stand-in AutoCount folder whose assemblies need a version redirect.
+- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes, including the real session path (login through the member adapter, pins, book check, post, and the read-only session smoke) against a stand-in AutoCount folder whose assemblies need a version redirect.
 - CI: `.github/workflows/autocount-ap-poster-tests.yml`.

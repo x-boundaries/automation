@@ -74,7 +74,7 @@ namespace XbApFake {
       r["ItemCode"] = itemCode;
       r["UOM"] = uom;
       r["Qty"] = Mode == "badqty" ? qty + 1 : qty;
-      r["UnitPrice"] = fromDocDtlKey == 11 ? 10.00m : 4.50m;
+      r["UnitPrice"] = Mode == "empty_price" ? (object)DBNull.Value : (fromDocDtlKey == 11 ? 10.00m : 4.50m);
       r["FromDocType"] = "PG";
       r["FromDocDtlKey"] = fromDocDtlKey;
       DataTableDetail.Rows.Add(r);
@@ -105,6 +105,7 @@ namespace XbApFake {
     public FakeCommand(string mode) { Mode = mode; }
     public object AddNew() {
       if (Mode == "odd") { return new OddPI(); }
+      if (Mode == "no_doc") { return null; }
       if (Mode == "load_failed") { throw new System.IO.FileLoadException("vendor text", "Example.Dependency, Version=1.2.3.4, Culture=neutral, PublicKeyToken=null", new InvalidOperationException("inner vendor text")); }
       if (Mode == "load_failed_path") { throw new System.IO.FileLoadException("vendor text", "file:///C:/Users/someone/AppData/Example.Dependency.dll"); }
       return new FakePI(Mode);
@@ -244,7 +245,8 @@ class BridgeTests(unittest.TestCase):
     def test_assembly_load_failure_names_the_call_and_assembly_only(self):
         # VM proof r4: FileLoadException before Save, and the call and assembly were unknown.
         code, out = self.harness("load_failed", "post", request(self.fence, post_payload()))
-        self.assertEqual((code, out), (1, {"error": "ac2_call_failed", "stage": "before_save", "exception_type": "System.IO.FileLoadException",
+        self.assertEqual((code, out), (1, {"error": "ac2_call_failed", "stage": "before_save", "step": "PurchaseInvoiceCommand.AddNew",
+                                           "exception_type": "System.IO.FileLoadException",
                                            "call": "PurchaseInvoiceCommand.AddNew", "load_exception_type": "System.IO.FileLoadException",
                                            "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131621",
                                            "inner_exception_type": "System.InvalidOperationException"}))
@@ -254,6 +256,21 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(out["assembly"], "Example.Dependency.dll")
         self.assertNotIn("someone", json.dumps(out))
         self.assertNotIn("vendor text", json.dumps(out))
+
+    def test_an_error_that_is_not_a_code_names_its_step_type_and_line(self):
+        # VM proof r6: an error outside every wrapped call answered only {"error": "bridge_failed", "stage": "before_save"}.
+        code, out = self.harness("no_doc", "post", request(self.fence, post_payload()))
+        source = BRIDGE.read_text(encoding="utf-8").splitlines()
+        line = next(i for i, text in enumerate(source, 1) if text.strip() == "Set-XbApHeader -Doc $doc -Request $Request")
+        self.assertEqual((code, out), (1, {"error": "bridge_failed", "stage": "before_save", "step": "PurchaseInvoiceCommand.AddNew",
+                                           "exception_type": "System.Management.Automation.ParameterBindingValidationException",
+                                           "at": f"ac2_ap_poster_bridge.ps1:{line}"}))
+        self.assertFalse(self.claim().exists())
+
+    def test_an_empty_detail_cell_is_a_mismatch_not_an_unnamed_failure(self):
+        code, out = self.harness("empty_price", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out), (1, {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer"}))
+        self.assertFalse(self.claim().exists())
 
     def test_existing_claim_exits_3_without_save(self):
         self.claim().write_text("", encoding="ascii")
@@ -390,10 +407,32 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((code, out), (0, {"ok": True, "doc_no": "PI-EX900", "doc_key": 900}))
         self.assertTrue(self.claim().exists())
         steps = [ln[7:] for ln in self.last_stderr.splitlines() if ln.startswith("XBSTEP ")]
-        self.assertEqual(steps, ["Bridge.Pins", "Bridge.Login", "Bridge.BookCheck", "PurchaseInvoiceCommand.Create", "PurchaseInvoiceCommand.AddNew",
-                                 "PurchaseInvoice.PartialTransfer", "PurchaseInvoice.PartialTransfer",
-                                 "PurchaseInvoice.Save"])
+        self.assertEqual(steps, ["Bridge.Pins", "Bridge.Resolver", "Bridge.Login", "Bridge.BookCheck", "Bridge.CommandType",
+                                 "PurchaseInvoiceCommand.Create", "PurchaseInvoiceCommand.AddNew", "PurchaseInvoice.SetHeader",
+                                 "Bridge.TransferShape", "PurchaseInvoice.PartialTransfer", "Bridge.TransferShape", "PurchaseInvoice.PartialTransfer",
+                                 "Bridge.CheckTransfer", "PurchaseInvoice.Save"])
         self.assertNotIn("example-only", self.last_stderr)
+
+    def test_session_smoke_reaches_create_and_finds_the_post_calls_without_writing(self):
+        # The read-only check the VM can run without a write approval.
+        root = self.build_real_stand_in()
+        pins = {name: ap.sha256_hex((root / name).read_bytes()) for name in ap.BRIDGE_ASSEMBLIES}
+        smoke = ("-Operation", "smoke", "-TargetBook", "AED_TESTINGAPI", "-AcRoot", str(root))
+        code, out = self.direct(*smoke, stdin=json.dumps({"assembly_pins": pins}) + "\n", env=self.real_env())
+        self.assertEqual((code, out), (0, {"ok": True, "command": True, "transfer": True, "save": True}))
+        steps = [ln[7:] for ln in self.last_stderr.splitlines() if ln.startswith("XBSTEP ")]
+        self.assertEqual(steps, ["Bridge.Pins", "Bridge.Resolver", "Bridge.Login", "Bridge.BookCheck", "Bridge.CommandType",
+                                 "PurchaseInvoiceCommand.Create", "Bridge.SmokeShapes"])
+        self.assertEqual(list(self.claims.iterdir()), [])
+        self.assertNotIn("example-only", self.last_stderr)
+        # a failing step is named
+        bad = dict(pins, **{"AutoCount.dll": "0" * 64})
+        code, out = self.direct(*smoke, stdin=json.dumps({"assembly_pins": bad}) + "\n", env=self.real_env())
+        self.assertEqual((code, out), (1, {"error": "autocount_build_not_qualified", "stage": "before_save", "step": "Bridge.Pins"}))
+        # gates: the test book (or the live book with -LiveOk) only, a real session only, exactly the pins key
+        self.assertEqual(self.direct("-Operation", "smoke", "-AcRoot", str(root))[1]["error"], "autocount_real_bridge_disabled")
+        self.assertEqual(self.direct("-Operation", "smoke", "-TargetBook", "AED_STAGINGAPI", "-AcRoot", str(root))[1]["error"], "target_book_not_allowed")
+        self.assertEqual(self.direct(*smoke, stdin=json.dumps({"assembly_pins": pins, "x": 1}) + "\n")[1]["error"], "bridge_request_invalid")
 
     def test_probe_reports_dependencies_that_will_not_load(self):
         code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.build_real_stand_in()), )
