@@ -12,7 +12,7 @@
 
 | Key | Rule |
 | --- | --- |
-| `kind` | The accounts family: `AR_OVERDUE_WEEKLY`, `AP_DUE`, `AP_NOT_KEYED`, `CONSIGN_MATCH`, `CONSIGN_REVIEW`, `TC_MISSING`, and the test-only `INTAKE_TRIAL`. The sales family: `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`. |
+| `kind` | The accounts family: `AR_OVERDUE_WEEKLY`, `AP_DUE`, `AP_NOT_KEYED`, `CONSIGN_MATCH`, `CONSIGN_REVIEW`, `TC_MISSING`, `AP_APPROVE`, `AP_POSTED`, and the test-only `INTAKE_TRIAL`. The sales family: `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`. |
 | `ref` | The caller's idempotency key, `^[A-Za-z0-9_:.+-]{1,80}$`. Examples: `week:2026-12-07`, `apdue:2026-12-09`, `consign:<supplier>-<invoice no>`, `notkeyed:<supplier>-<invoice no>`, `tc:2027-01`, `trial:<source>-<Gmail message id>`. |
 | `short` | The subject tail: 1-100 printable ASCII characters, not blank. |
 | `lines` | The body: 1-40 strings of printable ASCII, each at most 300 characters, at most 6,000 characters joined. Rendered by the caller from fixed templates. Required even with a `report`: it is the text-only fallback. |
@@ -68,6 +68,8 @@ Recipients are roles, fixed per kind. Each role has one address, set only in the
 | `CONSIGN_MATCH` | Invoice check | ACCOUNTS_INBOX | - |
 | `CONSIGN_REVIEW` | Invoice check - please review | ACCOUNTS_INBOX | DIRECTOR |
 | `TC_MISSING` | Town Council notice missing | ACCOUNTS_INBOX | - |
+| `AP_APPROVE` | Invoices to approve | ACCOUNTS_INBOX | DIRECTOR, ACCOUNTS_LEAD |
+| `AP_POSTED` | Invoice posting | ACCOUNTS_INBOX | DIRECTOR, ACCOUNTS_LEAD |
 | `INTAKE_TRIAL` | Intake trial copy | `test_recipient` only, always | - |
 | `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL` | Weekly sales | DIRECTOR, SALES_LEAD | OWNER |
 
@@ -104,6 +106,19 @@ While the supplier invoice intakes are trialled (owner, 8 Dec 2026), every intak
 
 - No amount, address, supplier invoice text or email text can fit these lines.
 - **Answer:** as every kind. The intakes treat `sent`, or `held` `NOTICE_DUPLICATE` (the same email run again), as done; anything else is a trial copy failure: the filing stays, and the run fails after the batch with one `TC-NOTICE` or `CONSIGN-INV` alert naming the Gmail message id's last 3 characters.
+
+### AP approval notices (`AP_APPROVE`, `AP_POSTED`)
+
+Sent once a day by AP Approvals - Daily Notices ([ap_approvals.md](ap_approvals.md)): `AP_APPROVE` when invoices wait for approval, `AP_POSTED` when the AutoCount AP poster answered in the last 24 hours. Both stay in test until the AP approvals go-live adds them to `live_kinds`. Their shape is closed (anything else is `rejected` and nothing is sent):
+
+| Field | Rule |
+| --- | --- |
+| `ref` | `apapprove:<YYYY-MM-DD>` or `apposted:<YYYY-MM-DD>` (`NOTICE_REF`): one of each a day, a second is `held` `NOTICE_DUPLICATE` |
+| `short` | `<n> waiting`, or `<p> posted, <h> held, <c> cancelled, <d> dry run` (`NOTICE_SHORT`) |
+| `lines` | in this order (`NOTICE_LINES`): `Invoices waiting for approval: <n>.` or `In the last 24 hours: <short>.`; one entry per row, at most 20 (`Waiting: <Supplier> invoice ...<last 3>, dated <YYYY-MM-DD>`; `Posted: <Supplier> invoice ...<last 3>, AutoCount <PI number>`, `Held: ... (<reason codes>)`, `Cancelled: ...`, `Dry run: ..., would post` or `would hold`), as many as the counts say; `And <m> more.` when over 20; optionally `Approval page: https://claude.ai/...`; `Approval Sheet: "AP approvals" in Google Drive, Shared with me.`; one fixed last line |
+| `report` | not allowed (`NOTICE_KEYS`) |
+
+- No amount, address or free text can fit these lines: the amounts are on the approval page and in the Sheet.
 
 ### Duplicates and flood
 
@@ -161,6 +176,7 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
 4. **Go live** (only after the test emails were seen): set `test_mode` false, fill `director`, `accounts_lead`, `accounts_inbox`, and list the accounts kinds being switched on in `live_kinds`; read back. Staff receive real notices of those kinds from the next call; every other kind stays in test.
 5. **Sales kinds** (the weekly sales install, [sales_weekly.md](sales_weekly.md)): the update that adds them keeps `live_kinds` as it is and leaves `sales_lead` and `owner` as placeholders, so every sales report stays a `[XB sales TEST]` email to the operations inbox. Each sales kind goes live only by adding it to `live_kinds` (with `director`, `sales_lead` and `owner` filled), one owner OK per channel.
 6. **Intake trial copies** (executor step S0b of the intakes go-live, "OK invoice intakes setup"): back up the live copy, update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and the published state; read back: the diff is the kind list, its checks and the two notes only. Rollback: re-apply the backup. Nothing else changes for the other kinds.
+7. **AP approval notices** (step 2 of [ap_approvals.md](ap_approvals.md#live-steps-each-needs-its-own-owner-ok-through-the-controller-not-run-by-the-builder), "OK AP approvals setup"): back up the live copy, update it from the merged export so it accepts `AP_APPROVE` and `AP_POSTED`, keeping every private value, `test_mode`, `live_kinds` and the published state; read back: the diff is the two kinds, their check and the notes only. They go live only at "OK AP approvals go-live" (added to `live_kinds`). Rollback: re-apply the backup.
 
 ## Rollback
 
@@ -171,4 +187,4 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
 
 ## Tests
 
-[tests/test_accounts_notice_email_workflow.py](../tests/test_accounts_notice_email_workflow.py) runs the committed Code nodes offline with fake data: every kind in test and real mode, `INTAKE_TRIAL` (always to the test recipient, its closed lines and short), `live_kinds` (one family live while the other stays in test), each refusal (the `report` rules included), the settings rules, duplicates, the flood caps, an unreadable log, the error code, both email layouts and the text-only fallback. [tests/test_xb_email_render.py](../tests/test_xb_email_render.py) covers the shared renderer: HTML escaping, the line layout, the report check, the MIME message and that every copy matches the source. `tests/test_ops_alert_email_workflow.py` proves `ACCOUNTS` rows never change an ops alert's fold or flood decision.
+[tests/test_accounts_notice_email_workflow.py](../tests/test_accounts_notice_email_workflow.py) runs the committed Code nodes offline with fake data: every kind in test and real mode, `INTAKE_TRIAL` (always to the test recipient, its closed lines and short), `AP_APPROVE` and `AP_POSTED` (their closed lines, in [tests/test_ap_approvals_workflows.py](../tests/test_ap_approvals_workflows.py)), `live_kinds` (one family live while the other stays in test), each refusal (the `report` rules included), the settings rules, duplicates, the flood caps, an unreadable log, the error code, both email layouts and the text-only fallback. [tests/test_xb_email_render.py](../tests/test_xb_email_render.py) covers the shared renderer: HTML escaping, the line layout, the report check, the MIME message and that every copy matches the source. `tests/test_ops_alert_email_workflow.py` proves `ACCOUNTS` rows never change an ops alert's fold or flood decision.

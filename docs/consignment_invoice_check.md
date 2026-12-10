@@ -26,7 +26,9 @@ Status: built and tested offline only. Not imported, not active. Each live step 
 
 7. After accounts were told, it labels the supplier's invoice email in the intake mailbox, archives it only on `MATCH`, and (while `trial_copy` is true) sends the owner one trial copy. See "After filing".
 
-It never writes AutoCount, never sends an email itself, never marks email read, deletes or trashes it or removes another label, never touches our own sales report email or a colleague's forward, never deletes a Drive file and never stores the sales report.
+8. With `approval_rows` true, an invoice filed as `MATCH` also gets one row in the `AP approvals` Sheet, where a person approves it for posting into AutoCount (see "AP approval row" and [ap_approvals.md](ap_approvals.md)).
+
+It never writes AutoCount (the approval row only waits for a person's tick), never sends an email itself, never marks email read, deletes or trashes it or removes another label, never touches our own sales report email or a colleague's forward, never deletes a Drive file and never stores the sales report.
 
 ### Duplicates
 
@@ -75,6 +77,7 @@ All settings live in the `Supplier Settings` node of the live copy. Never commit
 - `gst_rate`: `0.09`.
 - `review_label`: the Gmail label name added to an invoice email that needs a person (`MISMATCH`, `CANNOT_CHECK`). Committed value `Automation/Needs review` (not private).
 - `trial_copy`: `true` (committed) sends the owner one `INTAKE_TRIAL` copy per invoice email acted on; `false` stops the copies.
+- `approval_rows`: `false` (committed). `true` adds one AP approval row per invoice filed as `MATCH` (owner phrase "OK AP approvals on", [ap_approvals.md](ap_approvals.md)).
 
 Settings that are still placeholders or not valid stop the run with an error alert; nothing is filed.
 
@@ -125,8 +128,17 @@ Once the accounts notice counts as done, the supplier's invoice email (the Gmail
 | --- | --- |
 | `run_failed:gmail_label_failed` | At least one invoice email was filed and accounts were told, but it was not labelled or archived (a trial copy problem may be listed too). |
 | `run_failed:trial_copy_failed` | Every email was labelled, but at least one trial copy was not sent. |
+| `run_failed:approval_row_failed` | Every email was labelled and its trial copy sent, but at least one AP approval row was not added (each listed with a fixed code). |
 
 The alert lists the affected Gmail message ids by their last 3 characters only (at most 10, then "and N more"). What to do: nothing needs filing again and accounts were told. Label those emails by hand in the intake mailbox (archive only the `MATCH` ones), then check the intake mailbox Gmail credential (it needs the `gmail.modify` and `gmail.labels` scopes, which n8n's Gmail OAuth2 credential asks for at sign-in) and `XB Accounts Notice Email` (does it accept `INTAKE_TRIAL`?). Running the email again with `Run Again For One Email` also redoes the labels and trial copy.
+
+## AP approval row
+
+After the trial copy, while `approval_rows` is true, `Plan Approval Row` asks AP Approvals - Add Row for one row in the `AP approvals` Sheet, for an invoice whose filed result is `MATCH` (this check and the filed check note agree). `Check Invoice` gives each `MATCH` its posting lines: one line per sales report row with our AutoCount item code, the quantity and the unit cost before GST as exact decimal strings. A report without an item code on every row, a quantity or cost with more than 4 decimals, or more than 100 rows gets no row (`posting_problem`).
+
+- The same email again adds no second row (Add Row answers `exists`).
+- A problem never stops the batch: it is noted on the email (`approval_problem` and a fixed code), and after the batch the alert `run_failed:approval_row_failed` lists it. What each code means and what to do: [ap_approvals.md](ap_approvals.md) (Approval row problems).
+- Nothing reaches AutoCount here: the row waits for a person's tick in the Sheet or on the approval page.
 
 ## Live steps
 
@@ -183,4 +195,4 @@ Running an email again is safe: the Drive records stop a second copy, and the ac
 
 ## Tests
 
-`python -m unittest tests.test_consignment_invoice_check_workflow` runs the committed Code nodes with fake suppliers, fake invoice numbers and invoice text in the `xero_v1` layout. `python -m unittest tests.test_intake_after_filing_chain` runs the after-filing steps (labels, archive, trial copy) of this check and the Town Council intake, with the trial copies checked by the real `XB Accounts Notice Email` validator and the alerts by the real `XB Ops Alert Email` validator. CI runs both in `.github/workflows/consignment-invoice-check-tests.yml`, with the offline workflow validator.
+`python -m unittest tests.test_consignment_invoice_check_workflow` runs the committed Code nodes with fake suppliers, fake invoice numbers and invoice text in the `xero_v1` layout. `python -m unittest tests.test_intake_after_filing_chain` runs the after-filing steps (labels, archive, trial copy) of this check and the Town Council intake, with the trial copies checked by the real `XB Accounts Notice Email` validator and the alerts by the real `XB Ops Alert Email` validator. CI runs both in `.github/workflows/consignment-invoice-check-tests.yml`, with the offline workflow validator. The posting lines and the approval row are covered by `tests/test_ap_approvals_workflows.py` (`.github/workflows/ap-approvals-tests.yml`).

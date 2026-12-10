@@ -1,0 +1,649 @@
+{
+  "id": "apApprovalsSaveQueueFile",
+  "name": "AP Approvals - Save Queue File",
+  "nodes": [
+    {
+      "id": "00000000-0000-4117-8c03-000000000001",
+      "name": "When Called By Another Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "inputSource": "workflowInputs",
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "folder_id",
+              "type": "string"
+            },
+            {
+              "name": "file_name",
+              "type": "string"
+            },
+            {
+              "name": "content",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000002",
+      "name": "Validate Save Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Closed input of AP Approvals - Save Queue File (#117 G1-AP1): { folder_id, file_name, content }. Saves one small\n// JSON file of the AP posting queue (pending/, approved/ or undo/) in its private Drive folder: creates it, or\n// replaces its content when a file of that name is already there. A bad request returns { valid: false, reason }\n// with a fixed code and nothing is written. The content is printable ASCII JSON (the file contract's strings).\n// ==== BEGIN xb_ap_approvals.js block \"hash\" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====\n// SHA-256 in plain JavaScript (n8n Code nodes have no crypto module), and the canonical JSON of the AP poster's\n// file contract: keys sorted at every level, no whitespace, UTF-8. Every string the approval files carry is\n// printable ASCII, so this equals Python's json.dumps(sort_keys=True, separators=(',', ':'), ensure_ascii=False).\nfunction apSha256Hex(bytes) {\n  const K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,\n    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,\n    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb,\n    0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f,\n    0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];\n  const h = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const length = bytes.length;\n  const padded = new Uint8Array(Math.ceil((length + 9) / 64) * 64);\n  padded.set(bytes);\n  padded[length] = 0x80;\n  const view = new DataView(padded.buffer);\n  view.setUint32(padded.length - 8, Math.floor(length / 0x20000000));\n  view.setUint32(padded.length - 4, (length * 8) >>> 0);\n  const w = new Uint32Array(64);\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n  for (let offset = 0; offset < padded.length; offset += 64) {\n    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);\n    for (let i = 16; i < 64; i += 1) {\n      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);\n      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);\n      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;\n    }\n    let [a, b, c, d, e, f, g, hh] = h;\n    for (let i = 0; i < 64; i += 1) {\n      const t1 = (hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) >>> 0;\n      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;\n      hh = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;\n    }\n    [a, b, c, d, e, f, g, hh].forEach((value, i) => { h[i] = (h[i] + value) >>> 0; });\n  }\n  return h.map((value) => value.toString(16).padStart(8, '0')).join('');\n}\nconst apSha256Text = (text) => apSha256Hex(Buffer.from(String(text), 'utf8'));\nfunction apCanonical(value) {\n  if (value === null || typeof value === 'boolean') return JSON.stringify(value);\n  if (typeof value === 'string') return JSON.stringify(value);\n  if (Array.isArray(value)) return '[' + value.map(apCanonical).join(',') + ']';\n  if (typeof value === 'object') {\n    return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + apCanonical(value[key])).join(',') + '}';\n  }\n  throw new Error('AP_CANONICAL_TYPE: ' + typeof value);\n}\n// Now in Singapore time, whole seconds, as ISO 8601 with +08:00 (the file contract wants a time zone).\nconst apNowSgt = (ms) => new Date((ms === undefined ? Date.now() : ms) + 8 * 3600 * 1000).toISOString().slice(0, 19) + '+08:00';\n// ==== END xb_ap_approvals.js block \"hash\" ====\nconst ID_RE = /^[A-Za-z0-9_-]{10,100}$/;\nconst NAME_RE = /^[a-z0-9][a-z0-9_-]{7,63}\\.json$/;\nconst CONTENT_RE = /^[\\x20-\\x7E\\n]+$/;\nconst MAX_BYTES = 200000;\nconst reject = (reason) => [{ json: { valid: false, reason } }];\nconst items = $('When Called By Another Workflow').all();\nif (items.length !== 1) return reject('AP_SAVE_ITEM_COUNT');\nconst req = items[0].json;\nif (!req || typeof req !== 'object' || Array.isArray(req)) return reject('AP_SAVE_INPUT');\nif (Object.keys(req).sort().join('|') !== 'content|file_name|folder_id') return reject('AP_SAVE_KEYS');\nif (typeof req.folder_id !== 'string' || !ID_RE.test(req.folder_id)) return reject('AP_SAVE_FOLDER');\nif (typeof req.file_name !== 'string' || !NAME_RE.test(req.file_name)) return reject('AP_SAVE_NAME');\nif (typeof req.content !== 'string' || !CONTENT_RE.test(req.content)) return reject('AP_SAVE_CONTENT');\nconst bytes = Buffer.from(req.content, 'utf8');\nif (bytes.length > MAX_BYTES) return reject('AP_SAVE_CONTENT');\ntry {\n  const parsed = JSON.parse(req.content);\n  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return reject('AP_SAVE_CONTENT');\n} catch (error) {\n  return reject('AP_SAVE_CONTENT');\n}\n// Both values passed the patterns above, so they hold no quote; the Drive query is exact.\nreturn [{ json: {\n  valid: true,\n  folder_id: req.folder_id,\n  file_name: req.file_name,\n  content: req.content,\n  size: bytes.length,\n  sha256: apSha256Hex(bytes),\n  drive_query: \"name = '\" + req.file_name + \"' and '\" + req.folder_id + \"' in parents and trashed = false\",\n} }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000004",
+      "name": "Request Is Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8c03-000000000003",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000008",
+      "name": "Return Rejected",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        660,
+        220
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8c03-000000000005",
+              "name": "outcome",
+              "value": "rejected",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c03-000000000006",
+              "name": "reason",
+              "value": "={{ $json.reason }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c03-000000000007",
+              "name": "file_id",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000009",
+      "name": "Find File By Name",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "q",
+              "value": "={{ $json.drive_query }}"
+            },
+            {
+              "name": "fields",
+              "value": "nextPageToken,files(id,name)"
+            },
+            {
+              "name": "pageSize",
+              "value": "10"
+            },
+            {
+              "name": "spaces",
+              "value": "drive"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000010",
+      "name": "Decide Create Or Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// The Drive search for this file name in its folder: none = create the file, one = replace its content, more than\n// one = stop (AP_QUEUE_FILE_DUPLICATE: a person moves the extra copy out of the folder; see docs/ap_approvals.md).\nconst req = $('Validate Save Request').first().json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken) {\n  throw new Error('AP_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nconst files = answer.body.files.filter((f) => f && f.name === req.file_name && typeof f.id === 'string');\nif (files.length > 1) throw new Error('AP_QUEUE_FILE_DUPLICATE');\nreturn [{ json: Object.assign({}, req, { file_id: files.length === 1 ? files[0].id : null }) }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000012",
+      "name": "File Already There",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8c03-000000000011",
+              "leftValue": "={{ $json.file_id !== null }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000013",
+      "name": "Create Empty File",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        220
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/drive/v3/files",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: $json.file_name, parents: [$json.folder_id], mimeType: 'application/json' }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000014",
+      "name": "Keep New File Id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        220
+      ],
+      "parameters": {
+        "jsCode": "// Google Drive made the empty file: carry its id to the content upload.\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || typeof answer.body.id !== 'string') {\n  throw new Error('AP_DRIVE_CREATE_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nreturn [{ json: Object.assign({}, $('Decide Create Or Update').first().json, { file_id: answer.body.id }) }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000015",
+      "name": "Write File Content",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ 'https://www.googleapis.com/upload/drive/v3/files/' + $json.file_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "uploadType",
+              "value": "media"
+            },
+            {
+              "name": "fields",
+              "value": "id"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.content }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000016",
+      "name": "Read File Back",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://www.googleapis.com/drive/v3/files/' + (($json.body && $json.body.id) || 'missing') }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googleDriveOAuth2Api",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "fields",
+              "value": "id,name,parents,size,trashed,sha256Checksum"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000017",
+      "name": "Check File Saved",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Reads the stored file back and checks it is exactly what was meant (name, folder, size, SHA-256, not trashed).\n// Any difference stops with a fixed code; the caller treats anything but `saved` as not saved.\nconst req = $('Validate Save Request').first().json;\nconst put = $('Write File Content').first().json;\nif (!put || put.statusCode !== 200 || !put.body || typeof put.body.id !== 'string') {\n  throw new Error('AP_DRIVE_UPLOAD_FAILED: HTTP ' + (put && put.statusCode));\n}\nconst answer = $input.first().json;\nconst file = answer && answer.statusCode === 200 ? answer.body : null;\nconst problems = [];\nif (!file) problems.push('read-back');\nelse {\n  if (file.id !== put.body.id) problems.push('id');\n  if (file.name !== req.file_name) problems.push('name');\n  if (!Array.isArray(file.parents) || !file.parents.includes(req.folder_id)) problems.push('folder');\n  if (String(file.size) !== String(req.size)) problems.push('size');\n  if (file.trashed === true) problems.push('trashed');\n  if (String(file.sha256Checksum || '').toLowerCase() !== req.sha256) problems.push('checksum');\n}\nif (problems.length) throw new Error('AP_DRIVE_VERIFY_FAILED: ' + problems.join(', '));\nreturn [{ json: { outcome: 'saved', reason: '', file_id: file.id } }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000021",
+      "name": "Return Failed",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2200,
+        440
+      ],
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "00000000-0000-4117-8c03-000000000018",
+              "name": "outcome",
+              "value": "failed",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c03-000000000019",
+              "name": "reason",
+              "value": "={{ (() => { const err = $json.error; const raw = String((err && typeof err === 'object' ? err.message : err) || $json.message || ''); const found = raw.match(/^AP_[A-Z0-9_]{3,40}/); return found ? found[0] : 'AP_UNEXPECTED'; })() }}",
+              "type": "string"
+            },
+            {
+              "id": "00000000-0000-4117-8c03-000000000020",
+              "name": "file_id",
+              "value": "",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000022",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -460
+      ],
+      "parameters": {
+        "content": "## AP Approvals - Save Queue File\nSaves one small JSON file of the AP posting queue in its private Drive folder (pending/, approved/ or undo/).\n\n**Starts:** called by AP Approvals - Add Row and AP Approvals - Sync Ticks And Results. Never on its own.\n**Input:** `{ folder_id, file_name, content }` (closed). The name is `<row_id>.json`; the content is printable ASCII JSON.\n**Does:** finds the file by name in the folder; creates it, or replaces its content; reads it back (name, folder, size, SHA-256).\n**Answers:** `{ outcome: saved | rejected | failed, reason, file_id }`. Only `saved` means the file is stored as sent.\n**Stops:** two files with the same name (AP_QUEUE_FILE_DUPLICATE): move the older one out of the folder.\nContract: docs/ap_approvals.md.",
+        "height": 400,
+        "width": 640
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8c03-000000000023",
+      "name": "Required manual configuration",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        700,
+        -460
+      ],
+      "parameters": {
+        "content": "## Required manual configuration\n- Bind the Google Drive OAuth2 credential of the intake account (digital@) to the four HTTP nodes.\n- Keep this workflow inactive: it runs only when called.\n- Callers need this workflow's id in place of REPLACE_WITH_AP_APPROVALS_SAVE_QUEUE_FILE_WORKFLOW_ID.",
+        "height": 240,
+        "width": 520
+      }
+    }
+  ],
+  "connections": {
+    "When Called By Another Workflow": {
+      "main": [
+        [
+          {
+            "node": "Validate Save Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Save Request": {
+      "main": [
+        [
+          {
+            "node": "Request Is Valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Is Valid": {
+      "main": [
+        [
+          {
+            "node": "Find File By Name",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Rejected",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find File By Name": {
+      "main": [
+        [
+          {
+            "node": "Decide Create Or Update",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide Create Or Update": {
+      "main": [
+        [
+          {
+            "node": "File Already There",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "File Already There": {
+      "main": [
+        [
+          {
+            "node": "Write File Content",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Create Empty File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Empty File": {
+      "main": [
+        [
+          {
+            "node": "Keep New File Id",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keep New File Id": {
+      "main": [
+        [
+          {
+            "node": "Write File Content",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write File Content": {
+      "main": [
+        [
+          {
+            "node": "Read File Back",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read File Back": {
+      "main": [
+        [
+          {
+            "node": "Check File Saved",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check File Saved": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Return Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Singapore",
+    "callerPolicy": "workflowsFromSameOwner",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "pinData": {},
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4117-8c03-000000009999",
+  "sourceWorkflowId": null
+}

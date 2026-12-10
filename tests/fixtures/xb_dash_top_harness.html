@@ -160,6 +160,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       htmlClass: document.documentElement.className, bodyOverflow: getComputedStyle(document.body).overflow,
       wrap: rect(q(".wrap")), viewport: viewport(),
       ask: { box: contentBox(ask), bg: getComputedStyle(ask).backgroundColor, h2: rect(q(".xbt-dock .xbt-ask-head h2")),
+             head: contentBox(q(".xbt-dock .xbt-ask-headrow")), headBg: getComputedStyle(q(".xbt-dock .xbt-ask-headrow")).backgroundColor,
+             headColor: getComputedStyle(q(".xbt-dock .xbt-ask-head h2")).color, inBox: contentBox(q(".xbt-dock .xbt-in")),
+             newChat: rect(q('.xbt-dock [data-xbt="new"]')), newInHead: !!q('.xbt-dock .xbt-ask-headrow [data-xbt="new"]'),
              subline: rect(q(".xbt-dock .xbt-ask-head p")), close: rect(q('[data-xbt="close"]')), closeName: q('[data-xbt="close"]').getAttribute("aria-label"),
              inputLabel: rect(q(".xbt-dock .xbt-in label")), textarea: rect(q(".xbt-dock .xbt-in textarea")) },
       starters: { box: contentBox(starters), kids: visible(starters) ? kids(starters) : [] },
@@ -221,10 +224,41 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     res.apiOpen = { isOpen: ask.isOpen(), focused: document.activeElement ? name(document.activeElement) : "" };
     ask.close();
     res.steps.push(closedSnap("api close"));
-    var twice = null;
-    try { T.mountAskDock(document.body, { idPrefix: "h" }); twice = "mounted"; } catch (e) { twice = e.code; }
-    res.secondMount = twice;
+    // Esc with focus outside the panel (on the page itself) still closes it.
+    fab.focus(); fab.click();
+    if (document.activeElement) document.activeElement.blur();
+    key(document.body, "Escape");
+    res.steps.push(closedSnap("esc outside the panel"));
+    function mountAgain(prefix) {
+      try { T.mountAskDock(document.body, { idPrefix: prefix }); return "mounted"; } catch (e) { return e.code; }
+    }
+    res.secondMount = mountAgain("h");
+    res.secondMountOtherPrefix = mountAgain("other");
+    res.bubbles = document.querySelectorAll(".xbt-fab").length;
     return res;
+  }
+
+  // What one chat message shows: its body text (nothing when hidden), its meta line and its state.
+  function msgSnap(box) {
+    var body = box.querySelector(".xbt-body"), meta = box.querySelector(".xbt-meta"), spin = box.querySelector(".xbt-spin");
+    return { body: visible(body) ? body.textContent.trim() : "", meta: visible(meta) ? meta.textContent : "",
+             warn: meta.classList.contains("xbt-warn"), waiting: box.classList.contains("xbt-waiting"),
+             spinAnimated: !!spin && getComputedStyle(spin).animationName === "xbt-spin", height: rect(box).height };
+  }
+  // The open panel while things load: every state must show a visible status, never a blank box.
+  function waitSnap(label) {
+    var s = function (n) { return q('.xbt-dock [data-xbt="' + n + '"]'); };
+    var wait = s("wait"), spin = wait && wait.querySelector(".xbt-spin");
+    return {
+      label: label,
+      wait: visible(wait) ? wait.textContent.trim() : "", waitAnimated: !!spin && getComputedStyle(spin).animationName === "xbt-spin",
+      waitRole: wait ? wait.getAttribute("role") : "",
+      reduceMotion: !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches),
+      sendDisabled: s("send").disabled, sendShown: visible(s("send")), stopShown: visible(s("stop")),
+      reason: visible(s("reason")) ? s("reason").textContent : "", off: visible(s("off")) ? s("off").textContent : "",
+      status: s("status").textContent,
+      messages: Array.prototype.map.call(document.querySelectorAll(".xbt-dock .xbt-msg.xbt-assistant"), msgSnap)
+    };
   }
 
   function multiSnap(label, id) {
@@ -330,6 +364,62 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   var scenarios = {
     top: function () { var m = mountFull(); out.top = measureTop(); out.dock = dockFlow(m); },
     "top-dark": function () { var m = mountFull("dark"); out.top = measureTop(); out.dock = dockFlow(m); },
+    // Every waiting state of the open chat, wired the way the AR/AP tracker wires its engine: on Send
+    // it adds the question, adds an empty answer, sets busy, then streams text into the answer.
+    "ask-waits": async function () {
+      var reply = null;
+      var top = T.mountTop(document.getElementById("top"), {
+        idPrefix: "w",
+        band: { title: "Example tracker" },
+        ask: {
+          slowAnswerMs: 150, starters: ["Which example customer is most late?"],
+          onSend: function (t) {
+            top.ask.addMessage({ role: "user", text: t });
+            reply = top.ask.addMessage({ role: "assistant", text: "" });
+            top.ask.setState({ busy: true });
+          }
+        }
+      });
+      var ask = top.ask, input = q('.xbt-dock [data-xbt="input"]');
+      function sendQ(t) { input.value = t; q('.xbt-dock [data-xbt="send"]').click(); }
+      ask.open();
+      out.steps.push(waitSnap("opened before ready"));
+      ask.setState({ ready: true });
+      out.steps.push(waitSnap("ready"));
+      sendQ("First example question");
+      out.steps.push(waitSnap("sent, no text yet"));
+      await sleep(250);
+      out.steps.push(waitSnap("slow first answer"));
+      reply.setText("Partial example answer");
+      out.steps.push(waitSnap("first text"));
+      reply.setMeta("Answered by Opus 5.5", false);
+      ask.setState({ busy: false });
+      out.steps.push(waitSnap("answered"));
+      sendQ("Second example question");
+      reply.setText("");
+      ask.setState({ busy: false });
+      out.steps.push(waitSnap("ended with no text"));
+      sendQ("Third example question");
+      reply.setText("");
+      reply.setMeta("Ask Claude is turned off for this page. You can allow it in the artifact's Permissions menu, then reload the page.", true);
+      ask.setState({ busy: false });
+      out.steps.push(waitSnap("permission denied"));
+      sendQ("Fourth example question");
+      out.steps.push(waitSnap("next question while earlier ones ended"));
+      reply.setMeta("Stopped.", true);
+      ask.setState({ busy: false });
+      out.steps.push(waitSnap("stopped before any text"));
+      ask.setState({ stale: true });
+      out.steps.push(waitSnap("stale"));
+      ask.setState({ available: false });
+      out.steps.push(waitSnap("not available"));
+      ask.setState({ available: true, stale: false });
+      ask.clear();
+      sendQ("Fifth example question");
+      ask.clear();
+      await sleep(250);
+      out.afterClear = { messages: document.querySelectorAll(".xbt-dock .xbt-msg").length };
+    },
     // The splash hides the bubble until every file has loaded.
     "dock-lock": async function () {
       var m = mountFull();
@@ -550,6 +640,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     switch (n) {
       case "top": return scenarios.top;
       case "top-dark": return scenarios["top-dark"];
+      case "ask-waits": return scenarios["ask-waits"];
       case "dock-lock": return scenarios["dock-lock"];
       case "multi": return scenarios.multi;
       case "ask-states": return scenarios["ask-states"];
