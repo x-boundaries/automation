@@ -254,6 +254,7 @@ class ScanLineTests(unittest.TestCase):
             _email("x", "eu-west-1.amazonses", "com"),
             _email("pass", "reviewed.gateway", "internal"),
             _email("noreply", "anthropic", "com"),
+            _email("support", "github", "com"),
             _email("a", "b", "com"),
             _email("logo", "2x", "png"),
             _email("Icon", "2x", "PNG"),
@@ -416,6 +417,7 @@ class AllowlistTests(unittest.TestCase):
         "*" + AT + "eu-west-1.amazonses.com",
         "*" + AT + "reviewed.gateway.internal",
         "noreply" + AT + "anthropic.com",
+        "support" + AT + "github.com",
         "a" + AT + "b.com",
         "*" + AT + "2x.png",
         "pkg" + AT + "1.0.0-rc.beta",
@@ -1012,6 +1014,16 @@ class GitScanTests(unittest.TestCase):
         start = self.rev("HEAD")
         self.commit("d.md", "clean\n", message="Clean change\n\nCo-Authored-By: Bot <noreply" + AT + "anthropic.com>")
         self.assertEqual(self.range_code(start)[0], 0)
+        # Dependabot signs every commit off with GitHub's vendor support mailbox (#424, #425).
+        start = self.rev("HEAD")
+        self.commit("f.md", "clean\n", message="Bump a package\n\nSigned-off-by: dependabot[bot] <support" + AT + "github.com>")
+        self.assertEqual(self.range_code(start)[0], 0)
+        # Only that exact mailbox: another address at the same domain is still flagged.
+        start = self.rev("HEAD")
+        self.commit("g.md", "clean\n", message="Bump a package\n\nSigned-off-by: Someone <synthetic.person" + AT + "github.com>")
+        code, out, _ = self.range_code(start)
+        self.assertEqual(code, 1)
+        self.assertIn("(commit message):3 email [redacted]", out)
 
     # #270: new decoders run in range mode, including a NUL-free PDF git would diff as text.
 

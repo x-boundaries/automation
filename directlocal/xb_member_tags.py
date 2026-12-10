@@ -422,16 +422,25 @@ def read_member_core(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tu
                        config, MEMBER_CORE_TOOL, read)
 
 
-def read_member_core_traveller_type(config: Any) -> tuple[str | None, str | None]:
+def read_member_core_traveller_type(config: Any) -> tuple[str | None, str | None, str | None]:
     """#355 slice S3: the traveller type the member core says it knows (its
-    ``traveller_member_type`` watermark row, set on each observe or apply
-    run) and when that row was last written; ``(None, None)`` when it knows
-    none. For the XT till status tool, which holds its AutoCount writes
-    until this names its own type and is fresh."""
+    ``traveller_member_type`` watermark row, set at the start of each observe
+    or apply run), when that row was last written, and when the member
+    core's latest observe or apply run started; ``None`` for each that is not
+    there. For the XT till status tool, which holds its AutoCount writes
+    until the row names its own type, is fresh and is from that latest run.
+    The last check catches a member core rolled back to code from before
+    slice S3: that code neither writes nor clears the row, but still records
+    its runs, so the row is then older than the latest run (G2 M1)."""
 
-    def read(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
-        row = conn.execute("SELECT value, updated_at FROM watermarks WHERE name = ?", (MEMBER_CORE_TRAVELLER_WATERMARK,)).fetchone()
-        return (None, None) if row is None else (row[0], row[1])
+    def read(conn: sqlite3.Connection) -> tuple[str | None, str | None, str | None]:
+        conn.execute("BEGIN")  # one snapshot for both reads
+        try:
+            row = conn.execute("SELECT value, updated_at FROM watermarks WHERE name = ?", (MEMBER_CORE_TRAVELLER_WATERMARK,)).fetchone()
+            started = conn.execute("SELECT MAX(started_at) FROM runs WHERE command IN ('observe', 'apply')").fetchone()[0]
+        finally:
+            conn.execute("ROLLBACK")
+        return (None, None, started) if row is None else (row[0], row[1], started)
 
     return _read_input(Path(config.member_core_state_root) / MEMBER_CORE_LEDGER_FILE, "member_core_ledger", MEMBER_CORE_LEDGER_VERSIONS,
                        config, MEMBER_CORE_TOOL, read)

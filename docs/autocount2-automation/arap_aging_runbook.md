@@ -221,9 +221,8 @@ Delivery results (`delivery_status`): `not_configured`, `handed_to_drive_sync_fo
 
 - The CSVs and the feed hold customer and supplier names, codes and amounts (confidential financial
   data). They live only in the VM archive folder and the owner's private Drive folder.
-- **Drive folder (A2): in the owner's My Drive, not shared with anyone**, like the stock dashboard
-  folder. Never "anyone with the link". The tracker (B1) reads it through the owner's own Drive
-  connector and is owner-only.
+- **Drive folder (A2): in the owner's My Drive, not shared with anyone.** Never "anyone with the
+  link". The tracker (B1) reads it through the owner's own Drive connector and is owner-only.
 - Console output, `latest_manifest.json` and `last_run_status.json` carry counts, hashes and flags
   only: no party names or codes, no document numbers, no amounts.
 - Never sent to an API, never committed. Alerts (A3) carry closed codes only (failure
