@@ -74,17 +74,19 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.task_xml(out).findtext(f"{ns}Settings/{ns}Enabled"), "false")
 
     def test_apply_needs_a_write_switch(self):
-        """S1 code limits or the S2 tag switch (the AutoCount switch waits for #268 S3: check-config refuses it)."""
+        """S1 code limits, the S2 tag switch or (since the member tools' slice S3) the AutoCount switch;
+        creates still wait for slice S4, so check-config refuses them."""
         code, out = self.run_installer("-Mode", "apply")
         self.assertNotEqual(code, 0)
         self.assertIn("Mode apply needs a write switch true", out)
-        for switches in ({"write_enabled": True}, {"write_enabled": False, "tag_write_enabled": True}):
+        for switches in ({"write_enabled": True}, {"write_enabled": False, "tag_write_enabled": True},
+                         {"write_enabled": False, "ac2_write_enabled": True}):
             with self.subTest(switches=switches):
                 self.write_config(**switches)
                 code, out = self.run_installer("-Mode", "apply")
                 self.assertEqual(code, 0, out)
                 self.assertRegex(self.task_xml(out).findtext(f"{TASK_NS}Actions/{TASK_NS}Exec/{TASK_NS}Arguments"), r'" apply --config "')
-        self.write_config(False, ac2_write_enabled=True)
+        self.write_config(False, ac2_write_enabled=True, create_enabled=True)
         code, out = self.run_installer("-Mode", "apply")
         self.assertNotEqual(code, 0)
         self.assertIn("refused by check-config", out)

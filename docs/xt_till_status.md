@@ -117,7 +117,7 @@ Each hourly run, after the code limits, in this order (all under the shared type
 | Setting | Example | Notes |
 | --- | --- | --- |
 | `shopify_write_enabled` | `false` | The only S1 write switch. |
-| `ac2_write_enabled` | `false` | S2: the AutoCount traveller type on and off. Refused until the member tools' slice S3 is merged. |
+| `ac2_write_enabled` | `false` | S2: the AutoCount traveller type on and off. Each move waits until the member core knows the type (slice S3, "Member core readiness"). |
 | `create_enabled` | `false` | S2: new AutoCount records for travellers; needs `ac2_write_enabled`. Refused until the sign-up sync's slice S4 is merged. |
 | `tag_write_enabled` | `false` | S2: the Shopify customer tag. It follows the tool's trip periods, which only AutoCount moves open, so it acts only once `ac2_write_enabled` is on. |
 | `type_move_state_root` | live: `C:\XB\xb268-type-move-live` | The member tools' shared lock folder; required on the live book with `ac2_write_enabled`. |
