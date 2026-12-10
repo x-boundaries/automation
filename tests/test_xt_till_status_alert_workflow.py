@@ -46,10 +46,12 @@ ALERT_CODES = ["pos_sync_stale", "clock_mismatch", "xt_code_unexpected", "limit_
                # #355 slice S2: the traveller type and the customer tag
                "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",
                "xt_type_not_ours", "xt_type_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
-               "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable"]
+               "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable",
+               # member tools slice S3
+               "member_core_not_ready"]
 ERROR_ALERTS = {"write_uncertain", "write_rejected", "write_unresolved", "closed_then_voided", "limit_changed_outside",
                 "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",
-                "xt_move_surge", "tag_write_failed", "tag_scope_missing"}
+                "xt_move_surge", "tag_write_failed", "tag_scope_missing", "member_core_not_ready"}
 
 def xt_module():
     sys.path.insert(0, str(ROOT / "directlocal"))
@@ -282,13 +284,13 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assert_email(res, "WARN", "alerts:over_three_uses+pos_sync_stale+stop_file_present+writes_capped")
 
     def test_every_alert_at_once_fits_the_sender_with_an_exact_short_key(self):
-        """29 codes do not fit the sender's 30 lines and 4000 characters as plain lines: as many as fit are
+        """30 codes do not fit the sender's 30 lines and 4000 characters as plain lines: as many as fit are
         described in order and the rest are still named, by code, in packed lines of at most 300 characters."""
         everything = sorted(ALERT_CODES)
         almost = everything[:-1]
         first, second, failed = self.run_cases([event(alerts=everything), event(alerts=almost),
                                                 failed_event("sql_read_failed", alerts=everything)])
-        for res, key in ((first, "alerts:many-1fffffff"), (second, "alerts:many-0fffffff"), (failed, "failed:sql_read_failed")):
+        for res, key in ((first, "alerts:many-3fffffff"), (second, "alerts:many-1fffffff"), (failed, "failed:sql_read_failed")):
             lines = self.assert_email(res, "ERROR", key)
             described = [line.split(":")[0] for line in lines if line.split(":")[0] in ALERT_CODES]
             packed = [code for line in lines if line.startswith("More problems (codes only): ")

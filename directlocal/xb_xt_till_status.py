@@ -112,7 +112,7 @@ import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 import xb_xt_till_moves as mv  # noqa: E402
 
-CONFIG_SCHEMA = "xb.directlocal.xt_till_status.config.v1"
+CONFIG_SCHEMA = mv.CONFIG_SCHEMA  # one home: the member tools read it too (slice S3)
 TOOL = "xb355_xt_till_status"
 LEDGER_FILE = "xt_till_status.sqlite3"
 LOCK_FILE = "xt_till_status.lock"
@@ -135,10 +135,9 @@ NON_MEMBER_TYPES = ("GUEST", "Default")
 # The XT discount tag set by the code-making workflow, and the name prefix
 # (codes adopted from hand-made ones may lack the tag). Both searches run.
 CODE_SEARCHES = ("tag:'X-Trekkers'", "title:XT-INV*")
-TYPE_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,19}\Z")
 TAG_NAME_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,39}\Z")
-# Names the traveller type and tag may never take (case and space variants).
-RESERVED_TYPES = ("member", "guest", "default")
+# Names the tag may never take (case and space variants); the type's rule is
+# xb_xt_till_moves.check_type_name.
 RESERVED_TAGS = ("member-qualified", "member-bday-month", "member-mg", "x-trekkers")
 CLOCK_TOLERANCE = timedelta(minutes=10)
 OUTLET_RE = pos.OUTLET_RE
@@ -151,12 +150,40 @@ MEMBER_BATCH = 50
 
 OTHER_TOOL_SCHEMAS = (sync.CONFIG_SCHEMA, tags.CONFIG_SCHEMA, tags.MEMBER_CORE_CONFIG_SCHEMA)
 
-# Dependencies of slice S2 that are not merged yet (G0 addendum r2 section 5):
-# AutoCount writes wait for S3 (member core and tags tool read the type);
-# creates also wait for S4 (#155 links a sign-up to a record this tool made).
-# Each slice's PR sets its flag to False; until then the switch is refused.
-AC2_WRITES_NEED_S3 = True
+# Dependency of slice S2 that is not merged yet (G0 addendum r2 section 5):
+# creates wait for S4 (#155 links a sign-up to a record this tool made); until
+# then the switch is refused. (The S3 flag went with the member tools' slice
+# S3: the member core and the tags tool read the traveller type, and each
+# AutoCount move now waits for the member core to say it knows the type,
+# MEMBER_CORE_FRESH below.)
 CREATES_NEED_S4 = True
+# #355 slice S3: the member core records the traveller type it knows on each
+# run (its ledger's traveller_member_type row; it runs every 15 minutes). An
+# AutoCount move needs that row to name this tool's type and to be at most
+# this old, and to be from the member core's latest observe or apply run (a
+# member core rolled back to older code leaves the row behind but records its
+# runs; G2 M1); else the move waits (alert member_core_not_ready). Without
+# this, a traveller's S$300 order read by a member core that does not know the
+# type is settled "not in scope" for good and never upgraded.
+MEMBER_CORE_FRESH = timedelta(hours=24)
+
+
+def member_core_ready(config: "XtConfig", now: datetime,
+                      read: Callable[[], tuple[str | None, str | None, str | None]] | None = None) -> bool:
+    """#355 slice S3: the member core's ledger names this tool's traveller
+    type, in a row written within ``MEMBER_CORE_FRESH`` and no earlier than
+    the start of the member core's latest observe or apply run (read only; a
+    read failure, a missing value or an unreadable time is "not ready",
+    never a guess)."""
+
+    try:
+        value, written, run_started = (read or (lambda: tags.read_member_core_traveller_type(config)))()
+    except dl.DirectLocalError:
+        return False
+    at = dl.parse_created_at(written) if isinstance(written, str) else None
+    run_at = dl.parse_created_at(run_started) if isinstance(run_started, str) else None
+    return (value == config.xt_member_type and at is not None and run_at is not None and at >= run_at
+            and -CLOCK_TOLERANCE <= now - at <= MEMBER_CORE_FRESH)
 
 
 # --------------------------------------------------------------------------
@@ -340,20 +367,6 @@ def _parse_sql(value: Any) -> dict[str, Any]:
     return sql
 
 
-def check_type_name(value: Any, max_length: Any) -> str:
-    """The traveller member type (a setting, owner decision D3): a short
-    AutoCount code that is not MEMBER, GUEST or Default in any case, and no
-    longer than the book's MemberType code column (``max_length``, set from
-    the VM read-only check V-XT0)."""
-
-    _require_int(max_length, "xt_config_xt_member_type_max_length_invalid", 1, 20)
-    if not isinstance(value, str) or not TYPE_NAME_RE.fullmatch(value) or value.strip().casefold() in RESERVED_TYPES:
-        raise dl.DirectLocalError("xt_config_xt_member_type_invalid")
-    if len(value) > max_length:
-        raise dl.DirectLocalError("xt_config_xt_member_type_too_long")
-    return value
-
-
 def check_tag_name(value: Any) -> str:
     """The Shopify customer tag of slice S2 (a setting): lower case, and never
     a member tag, the registration tag or the XT discount tag in any form."""
@@ -393,8 +406,6 @@ def parse_config(value: Any) -> XtConfig:
     for key in S2_SWITCHES:
         if not isinstance(merged[key], bool):
             raise dl.DirectLocalError(f"xt_config_{key}_invalid")
-    if merged["ac2_write_enabled"] and AC2_WRITES_NEED_S3:
-        raise dl.DirectLocalError("xt_config_ac2_write_needs_s3")
     if merged["create_enabled"] and not merged["ac2_write_enabled"]:
         raise dl.DirectLocalError("xt_config_create_needs_ac2_write")
     if merged["create_enabled"] and CREATES_NEED_S4:
@@ -421,7 +432,7 @@ def parse_config(value: Any) -> XtConfig:
     return XtConfig(
         state_root=merged["state_root"], autocount_book=book, shopify=shopify, member_sync_state_root=merged["member_sync_state_root"],
         member_core_state_root=merged["member_core_state_root"], sql=_parse_sql(merged["sql"]), outlets=tuple(outlets),
-        xt_member_type=check_type_name(merged["xt_member_type"], merged["xt_member_type_max_length"]), shopify_customer_tag=check_tag_name(merged["shopify_customer_tag"]),
+        xt_member_type=mv.check_type_name(merged["xt_member_type"], merged["xt_member_type_max_length"]), shopify_customer_tag=check_tag_name(merged["shopify_customer_tag"]),
         shopify_write_enabled=merged["shopify_write_enabled"], member_rates=tuple(Decimal(str(r)) for r in rates), alert=alert, **numbers,
         **{key: merged[key] for key in S2_SWITCHES}, **ac2, outlet_hours=hours,
     )
@@ -1627,7 +1638,9 @@ ALERT_CODES = ("pos_sync_stale", "clock_mismatch", "xt_code_unexpected", "limit_
                # slice S2: the traveller type and the customer tag
                "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",
                "xt_type_not_ours", "xt_type_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
-               "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable")
+               "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable",
+               # member tools slice S3
+               "member_core_not_ready")
 EMAIL_COUNT_KEYS = ("codes_read", "codes_open", "in_store_uses", "would_lower", "would_raise", "would_close", "lowered", "raised", "closed")
 ALERT_KEEP_DAYS = 8
 ALERT_MAX = 30  # the alert workflow's MAX_ALERTS; every code fits, so none is dropped
@@ -1792,7 +1805,8 @@ class XtEngine:
 
     def __init__(self, config: XtConfig, ledger: XtLedger, *, shopify: Any, book: Callable[[list[str], date, date], dict[str, Any]],
                  inputs: Callable[[], tuple[list, list, list]] | None = None, ac2: Any = None,
-                 writer_probe: Callable[[int, str | None], str] = dl.probe_writer, move_lock: Callable[[], Any] | None = None):
+                 writer_probe: Callable[[int, str | None], str] = dl.probe_writer, move_lock: Callable[[], Any] | None = None,
+                 core_traveller: Callable[[], tuple[str | None, str | None, str | None]] | None = None):
         self.config = config
         self.ledger = ledger
         self.shopify = shopify
@@ -1801,6 +1815,12 @@ class XtEngine:
         self.writer_probe = writer_probe
         self.move_lock = move_lock or (lambda: type_move_lock(config))
         self._inputs = inputs or (lambda: (tags.read_sync_links(config), *tags.read_member_core(config)))
+        self._core_traveller = core_traveller or (lambda: tags.read_member_core_traveller_type(config))
+
+    def member_core_ready(self, now: datetime) -> bool:
+        """#355 slice S3: see the module function ``member_core_ready``."""
+
+        return member_core_ready(self.config, now, self._core_traveller)
 
     def _alert_once(self, summary: RunSummary, code: str, subject: str, code_name: str, member_no: str | None = None) -> None:
         summary.count(code)
@@ -1862,7 +1882,8 @@ class XtEngine:
             self._write(plans, summary, run_id=run_id, apply=apply and writes_ok and self.config.shopify_write_enabled)
             XtTripStep(self, summary, run_id=run_id, now=now, today=today).run(
                 codes=codes, usable=usable, people=people, matches=travellers, uses=uses, members=snapshot["members"],
-                scope=scope, apply=apply, writes_ok=writes_ok and summary.stopped is None)
+                scope=scope, apply=apply, writes_ok=writes_ok and summary.stopped is None,
+                member_core_ready=self.config.ac2_write_enabled and self.member_core_ready(now))
         except ReadFailure as exc:
             failure = exc.code
             summary.stopped = exc.code
@@ -2379,7 +2400,8 @@ class XtTripStep:
         return {sync.member_no_key(f) for f in (digits, sync.sg_local(digits)) if f}
 
     def run(self, *, codes: Mapping[str, XtCode], usable: list[XtCode], people: Mapping[str, Traveller], matches: Mapping[str, tuple[str, Any]],
-            uses: Mapping[str, int], members: list[Mapping[str, Any]], scope: str, apply: bool, writes_ok: bool) -> None:
+            uses: Mapping[str, int], members: list[Mapping[str, Any]], scope: str, apply: bool, writes_ok: bool,
+            member_core_ready: bool = False) -> None:
         cfg, summary, xt_type = self.config, self.summary, self.xt_type
 
         def live(code: XtCode) -> bool:
@@ -2404,8 +2426,10 @@ class XtTripStep:
             summary.alert("move_unresolved")
         if self.ledger.unreleased_held():
             summary.alert("move_held")
+        if cfg.ac2_write_enabled and not member_core_ready:
+            summary.alert("member_core_not_ready")  # slice S3: no AutoCount move until the member core knows the type
         ac2_ok = (apply and cfg.ac2_write_enabled and writes_ok and not type_changed and self.engine.ac2 is not None
-                  and not self.ledger.open_moves() and not self.ledger.unreleased_held())
+                  and member_core_ready and not self.ledger.open_moves() and not self.ledger.unreleased_held())
 
         # 1. Open periods: end, keep, or note what staff or the person did.
         offs: list[sqlite3.Row] = []
@@ -2731,7 +2755,10 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, X
             _emit({"status": "refused", "code": exc.code})
             return 2
         if args.command == "status":
-            _emit(ledger.status(config))
+            # Slice S3 (G2 L1): whether the member core is ready for AutoCount
+            # moves, shown whatever the switch (the member core step before
+            # the switch checks it here); read only, never a reason to refuse.
+            _emit({**ledger.status(config), "member_core_ready": member_core_ready(config, clock())})
             return 0
         apply = args.command in ("apply", "undo-shopify")
         factory = engine_factory or (lambda cfg, led, write: build_real_engine(cfg, led, environ=environ, apply=write,

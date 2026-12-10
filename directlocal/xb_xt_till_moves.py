@@ -83,6 +83,62 @@ def type_name_ok(value: Any) -> bool:
     return isinstance(value, str) and bool(TYPE_NAME_RE.fullmatch(value)) and value.strip().casefold() not in RESERVED_TYPES
 
 
+def check_type_name(value: Any, max_length: Any) -> str:
+    """The traveller member type (a setting, owner decision D3): a short
+    AutoCount code that is not MEMBER, GUEST or Default in any case, and no
+    longer than the book's MemberType code column (``max_length``, the
+    ``xt_member_type_max_length`` setting). The XT tool's config check and
+    the member tools' read of that config (``read_traveller_type``) both use
+    this one rule."""
+
+    if isinstance(max_length, bool) or not isinstance(max_length, int) or not 1 <= max_length <= 20:
+        raise dl.DirectLocalError("xt_config_xt_member_type_max_length_invalid")
+    if not type_name_ok(value):
+        raise dl.DirectLocalError("xt_config_xt_member_type_invalid")
+    if len(value) > max_length:
+        raise dl.DirectLocalError("xt_config_xt_member_type_too_long")
+    return value
+
+
+# The XT tool's config schema has its one home here
+# (xb_xt_till_status.CONFIG_SCHEMA is this value), so the member tools can
+# recognise that file without importing the XT tool.
+CONFIG_SCHEMA = "xb.directlocal.xt_till_status.config.v1"
+CONFIG_MAX_BYTES = 65_536
+
+
+def read_traveller_type(path: Any, prefix: str) -> str:
+    """Member tools slice S3 (G0 addendum r2 section 2): the traveller member
+    type, read only from the XT tool's own private config. The type lives
+    only there; the member core and the tags tool name that file (their
+    ``xt_status_config`` setting) instead of holding a copy.
+
+    Only the schema and the two type keys are read; nothing else in that file
+    is used or kept. Each failure is one refusal code under ``prefix``:
+    ``<prefix>_xt_status_config_unreadable`` (no readable file) or
+    ``<prefix>_xt_status_config_invalid`` (not the XT config, or its type
+    fails the XT tool's own rule)."""
+
+    if not isinstance(path, str) or not path:
+        raise dl.DirectLocalError(f"{prefix}_xt_status_config_invalid")
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        raise dl.DirectLocalError(f"{prefix}_xt_status_config_unreadable") from None
+    if len(raw) > CONFIG_MAX_BYTES:
+        raise dl.DirectLocalError(f"{prefix}_xt_status_config_invalid")
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        raise dl.DirectLocalError(f"{prefix}_xt_status_config_invalid") from None
+    if not isinstance(value, dict) or value.get("schema") != CONFIG_SCHEMA:
+        raise dl.DirectLocalError(f"{prefix}_xt_status_config_invalid")
+    try:
+        return check_type_name(value.get("xt_member_type"), value.get("xt_member_type_max_length"))
+    except dl.DirectLocalError:
+        raise dl.DirectLocalError(f"{prefix}_xt_status_config_invalid") from None
+
+
 def _is_member(value: Any) -> bool:
     return isinstance(value, str) and value.strip().casefold() == MEMBER.casefold()
 

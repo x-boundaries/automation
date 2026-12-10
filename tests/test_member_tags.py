@@ -42,6 +42,8 @@ import xb_directlocal as dl  # noqa: E402
 import xb_member_benefits as bm  # noqa: E402
 import xb_member_sync as sync  # noqa: E402
 import xb_member_tags as mt  # noqa: E402
+import xb_xt_till_moves as mv  # noqa: E402
+import xb_xt_till_status as xt  # noqa: E402
 import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 
@@ -297,7 +299,9 @@ class Base(unittest.TestCase):
         "max_tag_removes_per_run", "max_member_reads_per_run", "shopify_max_carrier_pages", "ac2_credential", "ac2_login_mode",
         # slice D
         "bday_tag", "bday_tag_enabled", "max_bday_adds_per_run", "max_bday_removes_per_run", "bday_only_customers",
-        "remove_unbased_tags_enabled"})
+        "remove_unbased_tags_enabled",
+        # #355 slice S3
+        "traveller_type_known"})
     RUN_KEYS = frozenset({"status", "command", "run_id", "counts", "alerts", "refs", "stopped", "scope_set", "query_costs",
                           "tagged_now", "carriers_total",
                           # slice D
@@ -3630,6 +3634,115 @@ class LedgerCliTests(Base):
         text = json.dumps(digest)
         self.assertNotIn(full, text)
         self.assertNotIn("gid://", text)
+
+
+# --------------------------------------------------------------------------
+# #355 member tools slice S3: the tags tool knows the traveller type
+# --------------------------------------------------------------------------
+
+TRAVELLER = "TRIPX"  # a fake traveller type; the real name lives only in the XT tool's private config
+
+
+class TravellerTypeS3Tests(EngineBase):
+    """G0 addendum r1 section 5, r2 section 4 (plan T23, T32): a linked member
+    of the traveller type never gets ``member-qualified``; the type is a
+    positive "not a member" fact with its own code and count; the name is
+    read only from the XT tool's config."""
+
+    def xt_config(self, **overrides) -> str:
+        path = self.temp / "xt_till_status.json"
+        value = {"schema": mv.CONFIG_SCHEMA, "xt_member_type": TRAVELLER, "xt_member_type_max_length": 10}
+        value.update(overrides)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return str(path)
+
+    def test_a_linked_traveller_is_never_tagged_and_a_tag_comes_off_as_a_positive_fact(self):
+        self.member(1, member_type=TRAVELLER)
+        self.member(2, member_type=TRAVELLER, tags=[TAG])
+        result = self.run_tool(xt_status_config=self.xt_config())
+        self.assertEqual(self.shopify.writes, [("remove", customer_gid(2), [TAG])])
+        self.assertEqual(sorted(self.book.single_reads), [sg(1), sg(2)])  # the traveller type is not scanned
+        self.assertEqual(self.rows()[0]["reason"], "member_traveller")
+        self.assertEqual(result["counts"]["traveller_members"], 2)
+
+    def test_without_the_xt_config_a_traveller_is_still_never_tagged(self):
+        self.member(1, member_type=TRAVELLER)
+        self.member(2, member_type=TRAVELLER, tags=[TAG])
+        result = self.run_tool()
+        self.assertEqual(self.shopify.writes, [("remove", customer_gid(2), [TAG])])
+        self.assertEqual(self.rows()[0]["reason"], "member_not_member")
+        self.assertNotIn("traveller_members", result["counts"])
+
+    def test_single_read_verdict_names_the_traveller(self):
+        self.assertEqual(mt.single_read_verdict({"found": True, "member_type": TRAVELLER}, TRAVELLER), ("off", "member_traveller"))
+        self.assertEqual(mt.single_read_verdict({"found": True, "member_type": "VIP"}, TRAVELLER), ("off", "member_not_member"))
+        self.assertEqual(mt.single_read_verdict({"found": True, "member_type": "MEMBER"}, TRAVELLER), ("leave", "member_scan_missed"))
+
+    def test_the_type_comes_only_from_the_xt_config(self):
+        self.assertEqual(self.cfg(xt_status_config=self.xt_config()).traveller_type, TRAVELLER)
+        self.assertIsNone(self.cfg().traveller_type)
+        self.assertTrue(self.cfg(xt_status_config=self.xt_config()).summary()["traveller_type_known"])
+        for value, code in ((str(self.temp / "missing.json"), "tags_config_xt_status_config_unreadable"),
+                            (self.xt_config(xt_member_type="member"), "tags_config_xt_status_config_invalid"),
+                            (self.xt_config(schema=mt.CONFIG_SCHEMA), "tags_config_xt_status_config_invalid")):
+            with self.subTest(value=value):
+                self.assertEqual(self.code(lambda: self.cfg(xt_status_config=value)), code)
+        source = (ROOT / "directlocal" / "xb_member_tags.py").read_text(encoding="utf-8")
+        self.assertNotIn("TREKKERS", source)
+
+    def test_the_xt_tool_reads_which_traveller_type_the_member_core_knows(self):
+        self.assertEqual(mt.MEMBER_CORE_TRAVELLER_WATERMARK, bm.TRAVELLER_WATERMARK)
+        self.assertEqual(mt.read_member_core_traveller_type(self.cfg()), (None, None, None))
+        ledger = bm.BenefitsLedger(self.core_root, clock=lambda: self.now)
+        try:
+            ledger.set_watermark(bm.TRAVELLER_WATERMARK, TRAVELLER)
+        finally:
+            ledger.close()
+        self.assertEqual(mt.read_member_core_traveller_type(self.cfg()), (TRAVELLER, dl.ts(self.now), None))
+
+    def test_a_member_core_rolled_back_to_older_code_is_not_ready(self):
+        """G2 M1: code from before slice S3 neither writes nor clears the
+        traveller row, so after a rollback the row stays behind, still under a
+        day old. That code still records each observe or apply run, so the
+        XT tool counts the member core ready only while the row is no older
+        than the start of the latest such run: it holds its moves from the
+        first run of the old code on (else that code would settle travellers'
+        S$300 orders out of scope for good)."""
+
+        cfg = self.cfg()
+        ledger = bm.BenefitsLedger(self.core_root, clock=lambda: self.now)
+        names = mock.Mock(xt_member_type=TRAVELLER)
+        ready = lambda: xt.member_core_ready(names, self.now, lambda: mt.read_member_core_traveller_type(cfg))  # noqa: E731
+
+        def run(*, s3: bool, command: str = "observe") -> None:
+            # The member core's run() starts its run row, and (slice S3 only)
+            # then writes the traveller row; older code does only the first.
+            run_id = ledger.start_run(command)
+            if s3:
+                ledger.set_watermark(bm.TRAVELLER_WATERMARK, TRAVELLER)
+            ledger.finish_run(run_id, {"command": command})
+
+        try:
+            self.assertFalse(ready())  # no row, no run
+            run(s3=True)
+            self.assertTrue(ready())
+            self.now += timedelta(minutes=15)
+            run(s3=False)  # the first run of the rolled-back code
+            self.assertEqual(mt.read_member_core_traveller_type(cfg),
+                             (TRAVELLER, dl.ts(self.now - timedelta(minutes=15)), dl.ts(self.now)))
+            self.assertFalse(ready())
+            self.now += timedelta(minutes=15)
+            run(s3=True)  # S3 code again
+            self.assertTrue(ready())
+            self.now += timedelta(minutes=5)
+            for command in ("index_dry_run", "index_apply"):
+                run(s3=False, command=command)  # a hand index run settles no receipt and keeps it ready
+            self.assertTrue(ready())
+            self.now += timedelta(minutes=5)
+            run(s3=False, command="apply")  # an older apply run does not
+            self.assertFalse(ready())
+        finally:
+            ledger.close()
 
 
 if __name__ == "__main__":
