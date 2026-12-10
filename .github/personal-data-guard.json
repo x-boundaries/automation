@@ -7,7 +7,9 @@
     "branch_names": true,
     "pull_request_text": true
   },
-  "allow": [],
+  "allow": [
+    {"value": "support@github.com", "reason": "Dependabot Signed-off-by trailer, GitHub vendor support mailbox; listed in config/pii_guard_allowlist.json"}
+  ],
   "not_scanned": [],
   "pass_unread": [
     "images",
