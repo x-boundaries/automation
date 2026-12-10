@@ -122,6 +122,6 @@ The other options are the same as the units build. The console prints each year'
 
 ## Not in this step (each needs its own owner OK)
 
-- The dashboard reads the file in Buying > History (dashboard Version 9 and later; the page source is a claude.ai artifact, with copies in the private mailbox).
+- A page reading the file. The stock dashboard read it in Buying > History until that page was retired (deleted) on 9 Dec 2026; the XB Performance Hub is the next reader (a claude.ai artifact, with copies in the private mailbox).
 - Re-exporting AC1 months (2024-12 is missing; 2025-01 looks partial), or an AC1 export by location that would settle the channel question.
 - The first copy of the money file to the finance folder, and the Hub reading it.

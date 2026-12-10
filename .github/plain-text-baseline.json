@@ -408,7 +408,7 @@
       "file": "docs/autocount2-automation/stock_balance_hourly_runbook.md",
       "rule": "number-reference",
       "fingerprint": "446d62fe2128bb9a434a4e068158a0a60313e7ff8ea4bde6fa071cfeb876a24e",
-      "count": 15
+      "count": 14
     },
     {
       "file": "docs/autocount2-automation/stock_balance_hourly_runbook.md",
