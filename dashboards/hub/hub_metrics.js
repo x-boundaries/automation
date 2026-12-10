@@ -966,16 +966,19 @@
   function escHtml(v) {
     return str(v).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; });
   }
+  // Brand guide colours (mail apps ignore CSS variables, so the hex values go inline): ink, muted text,
+  // dimmed header cells and the borders that must be seen.
+  var EMAIL_C = { ink: "#1c1d1d", muted: "#6b6661", dim: "#f2f2f2", lineStrong: "#8c867d" };
   function reportEmail(view, opts) {
     opts = opts || {};
-    var F = "font-family:Arial,Helvetica,sans-serif;", cellB = "border:1px solid #c8c3b8;padding:4px 8px;";
-    var h = ['<div style="' + F + 'font-size:13px;color:#1c1d1d;">', '<p style="margin:0 0 4px;font-size:18px;font-weight:bold;">' + escHtml(view.title) + "</p>"];
+    var F = "font-family:Arial,Helvetica,sans-serif;", cellB = "border:1px solid " + EMAIL_C.lineStrong + ";padding:4px 8px;";
+    var h = ['<div style="' + F + 'font-size:13px;color:' + EMAIL_C.ink + ';">', '<p style="margin:0 0 4px;font-size:18px;font-weight:bold;">' + escHtml(view.title) + "</p>"];
     var p = [view.title];
     var sub = [view.unit].concat(opts.heading ? [opts.heading] : []).join(" · ");
-    h.push('<p style="margin:0 0 4px;color:#6b6661;">' + escHtml(sub) + "</p>");
+    h.push('<p style="margin:0 0 4px;color:' + EMAIL_C.muted + ';">' + escHtml(sub) + "</p>");
     p.push(sub);
     var st = view.status.map(function (s) { return s.platform + ": " + s.text; }).join(" | ");
-    h.push('<p style="margin:0 0 12px;color:#6b6661;">' + escHtml(st) + "</p>");
+    h.push('<p style="margin:0 0 12px;color:' + EMAIL_C.muted + ';">' + escHtml(st) + "</p>");
     p.push(st, "");
     if (opts.changes && opts.changes.length) {
       h.push('<p style="margin:0 0 4px;font-weight:bold;">Changed since the report was saved:</p><ul style="margin:0 0 12px;">' +
@@ -987,11 +990,11 @@
     view.tables.forEach(function (t) {
       h.push('<p style="margin:12px 0 4px;font-weight:bold;font-size:14px;">' + escHtml(t.title) + "</p>");
       p.push(t.title);
-      if (t.note) { h.push('<p style="margin:0 0 4px;color:#6b6661;">' + escHtml(t.note) + "</p>"); p.push(t.note); }
+      if (t.note) { h.push('<p style="margin:0 0 4px;color:' + EMAIL_C.muted + ';">' + escHtml(t.note) + "</p>"); p.push(t.note); }
       if (t.text) { h.push('<p style="margin:0 0 4px;">' + escHtml(t.text) + "</p>"); p.push(t.text); }
       if (t.rows.length) {
         h.push('<table style="border-collapse:collapse;' + F + 'font-size:13px;"><thead><tr>' + t.columns.map(function (c, i) {
-          return '<th style="' + cellB + "background:#f2f2f2;text-align:" + (i ? "right" : "left") + ';">' + escHtml(c) + "</th>";
+          return '<th style="' + cellB + "background:" + EMAIL_C.dim + ";text-align:" + (i ? "right" : "left") + ';">' + escHtml(c) + "</th>";
         }).join("") + "</tr></thead><tbody>" + t.rows.map(function (r) {
           var b = r.total ? "font-weight:bold;" : "";
           return "<tr>" + '<td style="' + cellB + b + '">' + escHtml(r.label) + "</td>" + r.cells.map(function (c) {
@@ -1008,7 +1011,7 @@
       p.push("");
     });
     if (view.notes.length) {
-      h.push('<p style="margin:12px 0 0;font-size:11px;color:#6b6661;">' + view.notes.map(escHtml).join("<br>") + "</p>");
+      h.push('<p style="margin:12px 0 0;font-size:11px;color:' + EMAIL_C.muted + ';">' + view.notes.map(escHtml).join("<br>") + "</p>");
       view.notes.forEach(function (n) { p.push(n); });
     }
     h.push("</div>");

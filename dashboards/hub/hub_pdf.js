@@ -37,7 +37,8 @@
   var WIN_W = { 0x80: 556, 0x82: 222, 0x84: 333, 0x85: 1000, 0x91: 222, 0x92: 222, 0x93: 333, 0x94: 333, 0x95: 350, 0x96: 556, 0x97: 1000, 0xb7: 278, 0xa0: 278 };
 
   var PAGE = { w: 595.28, h: 841.89, left: 42, right: 42, top: 48, bottom: 52 };
-  var GREY = "0.42 0.40 0.38";
+  // Brand guide colours as PDF RGB (0-1): ink #1c1d1d, muted #6b6661, line-strong #8c867d (rules that must be seen).
+  var INK = "0.11 0.11 0.11", GREY = "0.42 0.40 0.38", LINE = "0.55 0.53 0.49";
 
   function str(v) { return v === null || v === undefined ? "" : String(v); }
 
@@ -95,9 +96,9 @@
     var cw = PAGE.w - PAGE.left - PAGE.right;
     function newPage() { ops = []; pages.push(ops); y = PAGE.h - PAGE.top; }
     function text(x, yy, s, bold, size, grey) {
-      ops.push("BT " + (grey ? GREY : "0.11 0.11 0.11") + " rg /" + (bold ? "F2" : "F1") + " " + size + " Tf 1 0 0 1 " + n2(x) + " " + n2(yy) + " Tm " + pdfString(s, seen) + " Tj ET");
+      ops.push("BT " + (grey ? GREY : INK) + " rg /" + (bold ? "F2" : "F1") + " " + size + " Tf 1 0 0 1 " + n2(x) + " " + n2(yy) + " Tm " + pdfString(s, seen) + " Tj ET");
     }
-    function rule(x1, x2, yy, wgt) { ops.push((wgt || 0.5) + " w 0.62 0.60 0.56 RG " + n2(x1) + " " + n2(yy) + " m " + n2(x2) + " " + n2(yy) + " l S"); }
+    function rule(x1, x2, yy, wgt) { ops.push((wgt || 0.5) + " w " + LINE + " RG " + n2(x1) + " " + n2(yy) + " m " + n2(x2) + " " + n2(yy) + " l S"); }
     function room(h) { if (y - h < PAGE.bottom) newPage(); }
     function para(s, bold, size, grey, gap) {
       wrap(s, bold, size, cw).forEach(function (ln) { room(size + 3); y -= size + 3; text(PAGE.left, y, ln, bold, size, grey); });

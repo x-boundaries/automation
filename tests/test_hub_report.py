@@ -73,6 +73,16 @@ def run_node(calls):
     return json.loads(proc.stdout)
 
 
+# The light colours of the XB brand guide (v2, section 6). Copy for email and the PDF may use only these.
+BRAND_HEX = {"#f6f4ee", "#ffffff", "#f2f2f2", "#1c1d1d", "#343230", "#6b6661", "#e3dfd2", "#8c867d", "#0f1e3d",
+             "#c9d2e3", "#393939", "#c0392b", "#ff6600", "#1f513f", "#e4efe9", "#8a5300", "#fbf0dc", "#b3261e", "#fbe4e2"}
+
+
+def brand_rgb():
+    """Each brand colour as PDF 0-1 RGB."""
+    return [tuple(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5)) for h in BRAND_HEX]
+
+
 SAVED = {"savedAt": "2026-12-11T10:15:00+08:00", "dataAsOf": "2026-12-11T02:40:00", "builtAt": "2026-12-11T02:52:00+08:00"}
 
 
@@ -337,10 +347,26 @@ class EmailTests(ReportCase):
         self.assertIn("Changed since the report was saved:", plain)
         self.assertEqual(plain.count("How this is worked out: "), sum(len(t["how"]) for t in v["tables"]))
 
+    def test_copy_uses_brand_colours_only(self):
+        html = self.call(fn="email", view=self.view(), opts={"heading": "x", "changes": ["a line"]})["html"]
+        used = {h.lower() for h in re.findall(r"#[0-9a-fA-F]{6}(?![0-9a-fA-F])", html)}
+        self.assertTrue(used, "no colours found")
+        self.assertEqual(used - BRAND_HEX, set())
+        self.assertNotRegex(html, r"#[0-9a-fA-F]{3}(?![0-9a-fA-F])|rgb\(")
+
 
 class PdfTests(ReportCase):
     def pdf(self, view, **opts):
         return self.call(fn="pdf", view=view, opts=opts)
+
+    def test_text_and_rules_use_brand_colours_only(self):
+        pdf = self.pdf(self.view(), heading="x", changes=["a line"])["pdf"]
+        used = set(re.findall(r"(\d*\.?\d+) (\d*\.?\d+) (\d*\.?\d+) (?:rg|RG)(?![A-Za-z])", pdf))
+        self.assertTrue(used, "no colours found")
+        for c in used:
+            rgb = tuple(float(x) for x in c)
+            self.assertTrue(any(max(abs(a - b) for a, b in zip(rgb, br)) <= 0.006 for br in brand_rgb()),
+                            "PDF colour %s is not a brand colour" % " ".join(c))
 
     def test_a_valid_file_with_every_figure_in_order(self):
         v = self.view()
