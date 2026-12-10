@@ -266,6 +266,11 @@ on:
       - "dashboards/shared/xb_ask.js"
       - "tests/test_xb_ask.py"
       - "tests/fixtures/xb_ask_rules.fake.md"
+      # Performance Hub metrics (#246 Hub H1). The `rest` shard runs tests/test_hub_metrics.py (Node over
+      # a fake fixture, the real sales builder's fake output and the L3 buying tools). Exact entries.
+      - "dashboards/hub/hub_metrics.js"
+      - "tests/test_hub_metrics.py"
+      - "tests/fixtures/hub_metrics.fake.fixture"
   workflow_dispatch:
 
 jobs:
