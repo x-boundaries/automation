@@ -68,10 +68,10 @@ Full technical detail lives in the runbooks; this guide summarises them:
 2. **Quote the data's as-of time** (rule 1) with every answer, and say which folder it came from.
 3. **Read fields by name, never by position.** The item index, the analysis files and the purchasing file are compact: rows are arrays, and each file carries its own field list (`fields`, `item_fields`, `stock_fields`, `po_fields` and so on). Look the position up from that list every time; new fields are appended in later versions. The other JSON is ordinary named keys: the manifests and status files are plain objects, and the rows of the stock feed (`negatives`, `low_stock`, `movers`) and of the AR/AP feed (`parties`, `docs`) are named-key objects.
 4. **Decode indexes.** Many values are indexes into a dictionary in the same file (`items`, `locations`, `groups`, `channels`, `vendors`, `brands`). Days are often offsets from `day0` or `history_from`.
-5. **Prefer the files over the dashboards.** The owner's dashboard and AR/AP tracker are private pages built on these same files. Answer from the CSVs and JSON files, not from a screenshot or a page.
+5. **Prefer the files over the dashboards.** The XB Performance Hub and the AR/AP tracker are private pages built on these same files. Answer from the CSVs and JSON files, not from a screenshot or a page.
 6. **Prefer the CSV or JSON that answers the question directly** (the [example questions](#example-questions) say which). Recompute only when you must, and say how you computed it.
 7. **Never invent.** If a field is not in the file, or the data does not cover the period asked, say so. Do not fill gaps with zero (a missing AC1 month is a gap, not zero sales).
-8. **Never write.** Do not edit, rename, move or delete anything in these folders; the jobs and the dashboard depend on exact names and hashes. Work on a copy.
+8. **Never write.** Do not edit, rename, move or delete anything in these folders; the jobs and the dashboards depend on exact names and hashes. Work on a copy.
 9. **Keep it private.** Do not paste rows into public places. Summarise; show only what the person asking needs.
 
 ## 1. Hourly stock balance (#245)
