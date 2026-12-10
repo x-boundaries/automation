@@ -62,8 +62,12 @@ namespace XbApFake {
       DataTableDetail.Columns.Add("Qty", typeof(decimal));
       DataTableDetail.Columns.Add("UnitPrice", typeof(decimal));
       DataTableDetail.Columns.Add("FromDocType", typeof(string));
+      DataTableDetail.Columns.Add("FromDocNo", typeof(string));
       DataTableDetail.Columns.Add("FromDocDtlKey", typeof(long));
+      DataTableDetail.Columns.Add("PendingTransferredQty", typeof(decimal));
     }
+    // AutoCount 2.2 leaves FromDocDtlKey empty until Save (VM proof r8); the fake keeps the link aside and writes it at Save.
+    private System.Collections.Generic.List<long> links = new System.Collections.Generic.List<long>();
     public void SetMarker(string value) { DataTableMaster.Rows[0]["RefNo2"] = value; }
     public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string itemCode, string uom, decimal qty, decimal focQty) {
       throw new WrongOverloadException();
@@ -76,9 +80,12 @@ namespace XbApFake {
       r["Qty"] = Mode == "badqty" ? qty + 1 : qty;
       r["UnitPrice"] = Mode == "empty_price" ? (object)DBNull.Value : (fromDocDtlKey == 11 ? 10.00m : 4.50m);
       r["FromDocType"] = "PG";
-      r["FromDocDtlKey"] = Mode == "no_key" ? (object)DBNull.Value : fromDocDtlKey;
+      r["FromDocNo"] = Mode == "wrong_doc" ? "PC-EX99" : transferFromDocNo;
+      r["PendingTransferredQty"] = qty;
+      if (Mode == "wrong_key") { r["FromDocDtlKey"] = fromDocDtlKey + 1; }
+      links.Add(fromDocDtlKey);
       DataTableDetail.Rows.Add(r);
-      if (Mode == "extra_row" && fromDocDtlKey == 11) { DataTableDetail.Rows.Add(DataTableDetail.NewRow()); }
+      if (Mode == "extra_row" && fromDocDtlKey == 12) { DataTableDetail.Rows.Add(DataTableDetail.NewRow()); }
       if (Mode == "header") { CreditorCode = "OTHER"; }
       if (Mode == "marker_reset") { DataTableMaster.Rows[0]["RefNo2"] = DBNull.Value; }
     }
@@ -86,6 +93,7 @@ namespace XbApFake {
     public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string packageCode, decimal qty, long fromDocDtlKey) { throw new WrongOverloadException(); }
     public void Save() {
       if (Mode == "dup") { throw new FakeDuplicateSupplierDocumentException(); }
+      for (int i = 0; i < links.Count; i++) { DataTableDetail.Rows[i]["FromDocDtlKey"] = links[i]; }
       DocNo = "PI-EX900"; DocKey = 900;
     }
     public void Save(bool saveAsDraft) { throw new WrongOverloadException(); }
@@ -208,6 +216,8 @@ class BridgeTests(unittest.TestCase):
         # The fake has AutoCount's four PartialTransfer overloads; every one but the
         # (TransferFrom, docNo, itemCode, uom, qty, focQty, fromDocDtlKey) overload throws.
         # The marker is written to and read back from the master row (no RefNo2 property).
+        # As on AutoCount 2.2 (VM proof r8), each transferred row's FromDocDtlKey is empty until Save:
+        # rows are matched to plan lines in order, and the poster proves the PC line link by SQL after Save.
         code, out = self.harness("ok", "post", request(self.fence, post_payload()))
         self.assertEqual((code, out), (0, {"ok": True, "doc_no": "PI-EX900", "doc_key": 900}))
         self.assertTrue(self.claim().exists())
@@ -231,8 +241,11 @@ class BridgeTests(unittest.TestCase):
     def test_a_transfer_mismatch_names_the_field_and_plan_line_or_the_row_counts(self):
         # VM proof r7: HELD transfer_result_mismatch at Bridge.CheckTransfer with nothing saying which check failed.
         mismatch = {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer"}
-        code, out = self.harness("no_key", "post", request(self.fence, post_payload()))
-        self.assertEqual((code, out), (1, dict(mismatch, check_field="FromDocDtlKey", check_problem="missing", check_line="1")))
+        # a source key, when there is one, must be the planned PC line; the row must come from the planned PC
+        code, out = self.harness("wrong_key", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out), (1, dict(mismatch, check_field="FromDocDtlKey", check_problem="differs", check_line="1")))
+        code, out = self.harness("wrong_doc", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out), (1, dict(mismatch, check_field="FromDocNo", check_problem="differs", check_line="1")))
         # every planned line arrived, plus one more row: the counts, checked after the lines
         code, out = self.harness("extra_row", "post", request(self.fence, post_payload()))
         self.assertEqual((code, out), (1, dict(mismatch, check_field="row_count", check_problem="differs", rows_found="3", rows_expected="2")))
@@ -288,16 +301,19 @@ class BridgeTests(unittest.TestCase):
     def test_transfer_preview_shows_the_rows_and_the_check_without_a_claim(self):
         stdin = {"assembly_pins": {}, "payload": post_payload()}
         code, out = self.harness("ok", "preview", stdin)
-        row = {"from_doc_type": "PG", "empty": [], "filled": ["FromDocType", "FromDocDtlKey"]}
+        # VM proof r8's shape: FromDocDtlKey empty before Save, everything else as planned. That is ok now.
+        row = {"from_doc_type": "PG", "from_doc_dtl_key": None, "plan_line": None, "empty": ["FromDocDtlKey"],
+               "filled": ["FromDocType", "FromDocNo", "PendingTransferredQty"]}
         self.assertEqual((code, out), (0, {"ok": True, "header_ok": True, "problem": None, "rows_expected": 2, "rows_found": 2,
-                                           "source_columns": ["FromDocType", "FromDocDtlKey"],
-                                           "rows": [dict(row, row=1, item_last3="A01", qty="2", unit_price="10", from_doc_dtl_key="11", plan_line=1),
-                                                    dict(row, row=2, item_last3="B02", qty="5", unit_price="4.5", from_doc_dtl_key="12", plan_line=2)]}))
+                                           "source_columns": ["FromDocType", "FromDocNo", "FromDocDtlKey", "PendingTransferredQty"],
+                                           "rows": [dict(row, row=1, item_last3="A01", qty="2", unit_price="10", numbers={"PendingTransferredQty": "2"}),
+                                                    dict(row, row=2, item_last3="B02", qty="5", unit_price="4.5", numbers={"PendingTransferredQty": "5"})]}))
         code, out = self.harness("extra_row", "preview", stdin)
         self.assertEqual((code, out["ok"], out["problem"], out["rows_found"]),
                          (0, False, {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"}, 3))
-        self.assertEqual(out["rows"][1], {"row": 2, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None, "from_doc_dtl_key": None,
-                                          "plan_line": None, "empty": ["ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey"], "filled": []})
+        self.assertEqual(out["rows"][2], {"row": 3, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None, "from_doc_dtl_key": None,
+                                          "plan_line": None, "empty": ["ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocNo", "FromDocDtlKey"],
+                                          "filled": [], "numbers": {}})
         code, out = self.harness("header", "preview", stdin)
         self.assertEqual((code, out["ok"], out["header_ok"], out["problem"]), (0, False, False, None))
         self.assertEqual(list(self.claims.iterdir()), [])
@@ -473,7 +489,8 @@ class BridgeTests(unittest.TestCase):
         stdin = json.dumps({"assembly_pins": pins, "payload": post_payload()}) + "\n"
         preview = ("-Operation", "preview", "-AcRoot", str(root))
         code, out = self.direct(*preview, "-TargetBook", "AED_TESTINGAPI", stdin=stdin, env=self.real_env())
-        self.assertEqual((code, out["ok"], out["rows_found"], [r["plan_line"] for r in out["rows"]]), (0, True, 2, [1, 2]))
+        # VM proof r8's shape: the source key is empty before Save, and the preview is still ok
+        self.assertEqual((code, out["ok"], out["rows_found"], [r["empty"] for r in out["rows"]]), (0, True, 2, [["FromDocDtlKey"], ["FromDocDtlKey"]]))
         steps = [ln[7:] for ln in self.last_stderr.splitlines() if ln.startswith("XBSTEP ")]
         self.assertEqual(steps, ["Bridge.Pins", "Bridge.Resolver", "Bridge.Login", "Bridge.BookCheck", "Bridge.CommandType",
                                  "PurchaseInvoiceCommand.Create", "PurchaseInvoiceCommand.AddNew", "PurchaseInvoice.SetHeader",
@@ -636,13 +653,15 @@ namespace AutoCount.Invoicing {
       DataTableMaster.Columns.Add("RefNo2", typeof(string));
       DataTableMaster.Rows.Add(DataTableMaster.NewRow());
       DataTableDetail = new DataTable();
-      foreach (string c in new[] { "ItemCode", "UOM", "FromDocType" }) { DataTableDetail.Columns.Add(c, typeof(string)); }
+      foreach (string c in new[] { "ItemCode", "UOM", "FromDocType", "FromDocNo" }) { DataTableDetail.Columns.Add(c, typeof(string)); }
       DataTableDetail.Columns.Add("Qty", typeof(decimal));
       DataTableDetail.Columns.Add("UnitPrice", typeof(decimal));
       DataTableDetail.Columns.Add("FromDocDtlKey", typeof(long));
     }
     public void CancelDocument(string userID) {}
-    public void Save() { DocNo = "PI-EX900"; DocKey = 900; }
+    // As AutoCount 2.2 (VM proof r8): FromDocDtlKey stays empty until Save.
+    protected System.Collections.Generic.List<long> links = new System.Collections.Generic.List<long>();
+    public void Save() { for (int i = 0; i < links.Count; i++) { DataTableDetail.Rows[i]["FromDocDtlKey"] = links[i]; } DocNo = "PI-EX900"; DocKey = 900; }
     public void Save(bool saveAsDraft) { throw new InvalidOperationException(); }
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     protected static string Optional() { return XbApGone.Thing.Name(); }
@@ -666,7 +685,7 @@ namespace AutoCount.Invoicing.Purchase {
       // scriptblock handler still registered (the member adapter's) turns it into a FileLoadException or a crash.
       try { Optional(); } catch (System.IO.FileNotFoundException) {}
       DataRow r = DataTableDetail.NewRow();
-      r["ItemCode"] = itemCode; r["UOM"] = uom; r["Qty"] = qty; r["FromDocType"] = "PG"; r["FromDocDtlKey"] = fromDocDtlKey;
+      r["ItemCode"] = itemCode; r["UOM"] = uom; r["Qty"] = qty; r["FromDocType"] = "PG"; r["FromDocNo"] = transferFromDocNo; links.Add(fromDocDtlKey);
       r["UnitPrice"] = fromDocDtlKey == 11 ? 10.00m : 4.50m;
       DataTableDetail.Rows.Add(r);
     }

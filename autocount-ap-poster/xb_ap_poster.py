@@ -89,8 +89,8 @@ BRIDGE_DETAIL_RES = {
     "hresult": re.compile(r"\A0x[0-9A-F]{8}\Z"),
     "inner_exception_type": _TYPE_NAME_RE,
     # transfer_result_mismatch: the field and plan line (from 1) that differ, or the row counts. Never values.
-    "check_field": re.compile(r"\A(?:row_count|FromDocDtlKey|ItemCode|Qty|UnitPrice|FromDocType)\Z"),
-    "check_problem": re.compile(r"\A(?:missing|several|empty|unreadable|differs)\Z"),
+    "check_field": re.compile(r"\A(?:row_count|FromDocType|FromDocNo|FromDocDtlKey|ItemCode|Qty|UnitPrice)\Z"),
+    "check_problem": re.compile(r"\A(?:empty|unreadable|differs)\Z"),
     "check_line": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
     "rows_found": re.compile(r"\A[0-9]{1,4}\Z"),
     "rows_expected": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
@@ -895,7 +895,7 @@ def error_answer(answer: Mapping[str, Any], stderr: Any) -> dict[str, Any]:
     return out
 
 
-CHECK_COLUMNS = ("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey")
+CHECK_COLUMNS = ("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocNo", "FromDocDtlKey")
 _COLUMN_NAME_RE = re.compile(r"\A[A-Za-z0-9_]{1,64}\Z")
 _NUMBER_TEXT_RE = re.compile(r"\A-?[0-9]{1,15}(?:\.[0-9]{1,12})?\Z")
 PREVIEW_ROW_RES = {
@@ -915,7 +915,8 @@ def preview_report(answer: Mapping[str, Any]) -> dict[str, Any]:
     """What a transfer preview may show, each field kept only when it matches
     its pattern: the check's answer (names and counts), detail column names
     that may hold the source line, and per row the item code's last 3
-    characters, numbers, the source type code and which plan line it is."""
+    characters, numbers, the source type code, which plan line its source
+    key names, and the numbers held in its source columns."""
 
     columns = [c for c in (answer.get("source_columns") or []) if isinstance(c, str) and _COLUMN_NAME_RE.match(c)][:40]
     rows = []
@@ -928,6 +929,9 @@ def preview_report(answer: Mapping[str, Any]) -> dict[str, Any]:
             row[key] = value if isinstance(value, str) and rule.match(value) else None
         row["empty"] = [c for c in (raw.get("empty") or []) if c in CHECK_COLUMNS]
         row["filled"] = [c for c in (raw.get("filled") or []) if c in columns]
+        numbers = raw.get("numbers")
+        row["numbers"] = {c: v for c, v in numbers.items() if c in columns and isinstance(v, str) and _NUMBER_TEXT_RE.match(v)} \
+            if isinstance(numbers, dict) else {}
         rows.append(row)
     problem = answer.get("problem")
     header_ok = answer.get("header_ok") is True
@@ -1358,6 +1362,8 @@ class Poster:
         deadline = self._deadline()
         marker = marker_for(approval.row_id)
         payload = self.post_payload(approval, supplier, allocations)
+        # AutoCount's own counter on each PC line, just before the post: the read-back proves it grew by the planned quantity.
+        transfered_before = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(supplier.creditor_code)}
         self.ledger.append("post_intent", row_id=approval.row_id, approval_key=approval.key, payload_sha256=approval.payload_sha256, marker=marker,
                            fence=fence, deadline=deadline.isoformat(), lines=len(allocations), proof=proof)
         answer: dict[str, Any] | None
@@ -1367,10 +1373,11 @@ class Poster:
         except BridgeOutcomeUnknown as exc:
             answer, unknown = None, exc.detail
             self._attention(str(exc))
-        self._settle_post(approval.row_id, approval.key, marker, answer, allocations, approval, supplier, unknown)
+        self._settle_post(approval.row_id, approval.key, marker, answer, allocations, approval, supplier, unknown, transfered_before)
 
     def _settle_post(self, row_id: str, approval_key: str, marker: str, answer: dict[str, Any] | None, allocations: list[Allocation] | None,
-                     approval: Approval | None, supplier: SupplierSettings | None, unknown: dict[str, str] | None = None) -> None:
+                     approval: Approval | None, supplier: SupplierSettings | None, unknown: dict[str, str] | None = None,
+                     transfered_before: Mapping[int, Decimal] | None = None) -> None:
         """SQL decides: a live PI with our marker means posted, none means not."""
 
         detail = failure_detail(answer) or ({"detail": unknown} if unknown else {})
@@ -1388,7 +1395,7 @@ class Poster:
                 reasons.append("posted_after_bridge_error")
                 self._attention("posted_after_bridge_error")
             if allocations is not None and approval is not None and supplier is not None:
-                mismatch = self._readback_mismatch(int(doc["doc_key"]), approval, supplier, allocations, marker)
+                mismatch = self._readback_mismatch(int(doc["doc_key"]), approval, supplier, allocations, marker, transfered_before)
                 if mismatch:
                     reasons.append("readback_mismatch_" + mismatch)
                     self._attention("readback_mismatch")
@@ -1406,7 +1413,14 @@ class Poster:
             self._attention(code)
         self.summary.bump("held")
 
-    def _readback_mismatch(self, doc_key: int, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], marker: str) -> str | None:
+    def _readback_mismatch(self, doc_key: int, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], marker: str,
+                           transfered_before: Mapping[int, Decimal] | None = None) -> str | None:
+        """By SQL after Save: the head, then each PI line tied to exactly its
+        planned PC line (its FromDocDtlKey, item, qty and price), then each PC
+        line's TransferedQty grown by exactly the planned quantity. AutoCount
+        leaves FromDocDtlKey empty before Save (VM proof r8), so this, not the
+        bridge's pre-save check, is what proves the link."""
+
         head, lines = self.reader.pi(doc_key)
         if head is None:
             return "head_missing"
@@ -1427,6 +1441,13 @@ class Poster:
             return "lines"
         if any(abs(g[3] - w[3]) > MONEY_TOLERANCE for g, w in zip(got, want)):
             return "unit_price"
+        if transfered_before is not None:
+            planned: dict[int, Decimal] = {}
+            for a in allocations:
+                planned[a.pc_dtl_key] = planned.get(a.pc_dtl_key, Decimal(0)) + a.qty
+            after = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(supplier.creditor_code)}
+            if any(key not in after or key not in transfered_before or after[key] - transfered_before[key] != qty for key, qty in planned.items()):
+                return "pc_transfered_qty"
         return None
 
     # -- crash recovery --------------------------------------------------

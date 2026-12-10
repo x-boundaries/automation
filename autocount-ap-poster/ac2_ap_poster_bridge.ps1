@@ -69,7 +69,7 @@ $script:XbApProbeProperties = @("DataTableMaster", "DataTableDetail", "DocNo", "
 # The PI has no public RefNo2 property in 2.2.29.41: the marker lives in this column of the master row.
 $script:XbApMarkerColumn = "RefNo2"
 # The detail columns the pre-save check reads.
-$script:XbApCheckColumns = @("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey")
+$script:XbApCheckColumns = @("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocNo", "FromDocDtlKey")
 # The last step named on stderr; every error answer repeats it.
 $script:XbApLastStep = $null
 
@@ -479,20 +479,33 @@ function Get-XbApDetailRows {
 function Get-XbApTransferProblem {
     # The first way the transferred rows differ from the plan, or $null:
     # the field, the problem and the plan line (from 1), or the row counts.
-    # Names and numbers only, never values. Lines are checked before the row
-    # count, so an extra row still shows that every planned line arrived.
+    # Names and numbers only, never values. Each PartialTransfer adds one row,
+    # so row N answers plan line N: it must come from the planned PC (doc no,
+    # type PG) with the planned item, quantity and price. AutoCount 2.2 leaves
+    # FromDocDtlKey empty before Save (VM proof r8), so an empty key is allowed
+    # here; a key that is there must be the planned PC line. After Save the
+    # poster proves each PI line's PC line by SQL (its FromDocDtlKey, and the
+    # PC line's TransferedQty grown by exactly the planned quantity).
+    # Lines are checked before the row count, so an extra row still shows
+    # that every planned line arrived.
     param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [Parameter(Mandatory)]$Request)
     $lines = @($Request.lines)
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
         $at = [string]($i + 1)
-        $match = @($Rows | Where-Object { $key = ConvertTo-XbApLong $_["FromDocDtlKey"]; $null -ne $key -and $key -eq [long]$line.pc_dtl_key })
-        if ($match.Count -ne 1) {
-            return [ordered]@{ check_field = "FromDocDtlKey"; check_problem = $(if ($match.Count -eq 0) { "missing" } else { "several" }); check_line = $at }
-        }
-        $row = $match[0]
-        foreach ($field in @("ItemCode", "Qty", "UnitPrice", "FromDocType")) {
+        if ($i -ge $Rows.Count) { break }
+        $row = $Rows[$i]
+        foreach ($field in @("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocNo")) {
             if (Test-XbApEmptyCell $row[$field]) { return [ordered]@{ check_field = $field; check_problem = "empty"; check_line = $at } }
+        }
+        if (([string]$row["FromDocType"]).Trim() -cne "PG") { return [ordered]@{ check_field = "FromDocType"; check_problem = "differs"; check_line = $at } }
+        if (-not [string]::Equals(([string]$row["FromDocNo"]).Trim(), ([string]$line.pc_doc_no).Trim(), [StringComparison]::OrdinalIgnoreCase)) {
+            return [ordered]@{ check_field = "FromDocNo"; check_problem = "differs"; check_line = $at }
+        }
+        if (-not (Test-XbApEmptyCell $row["FromDocDtlKey"])) {
+            $key = ConvertTo-XbApLong $row["FromDocDtlKey"]
+            if ($null -eq $key) { return [ordered]@{ check_field = "FromDocDtlKey"; check_problem = "unreadable"; check_line = $at } }
+            if ($key -ne [long]$line.pc_dtl_key) { return [ordered]@{ check_field = "FromDocDtlKey"; check_problem = "differs"; check_line = $at } }
         }
         if (-not [string]::Equals(([string]$row["ItemCode"]).Trim(), ([string]$line.item_code).Trim(), [StringComparison]::OrdinalIgnoreCase)) {
             return [ordered]@{ check_field = "ItemCode"; check_problem = "differs"; check_line = $at }
@@ -503,7 +516,6 @@ function Get-XbApTransferProblem {
         $price = ConvertTo-XbApDecimal $row["UnitPrice"]
         if ($null -eq $price) { return [ordered]@{ check_field = "UnitPrice"; check_problem = "unreadable"; check_line = $at } }
         if ([Math]::Abs($price - [decimal]$line.unit_price) -gt [decimal]"0.01") { return [ordered]@{ check_field = "UnitPrice"; check_problem = "differs"; check_line = $at } }
-        if (([string]$row["FromDocType"]).Trim() -cne "PG") { return [ordered]@{ check_field = "FromDocType"; check_problem = "differs"; check_line = $at } }
     }
     if ($Rows.Count -ne $lines.Count) {
         return [ordered]@{ check_field = "row_count"; check_problem = "differs"; rows_found = [string]$Rows.Count; rows_expected = [string]$lines.Count }
@@ -550,15 +562,31 @@ function Get-XbApRowSummary {
             from_doc_type = $type; from_doc_dtl_key = $(if ($null -eq $key) { $null } else { [string]$key }); plan_line = $line
             empty = @($script:XbApCheckColumns | Where-Object { Test-XbApEmptyCell $row[$_] })
             filled = @($SourceColumns | Where-Object { -not (Test-XbApEmptyCell $row[$_]) })
+            numbers = (Get-XbApSourceNumbers -Row $row -SourceColumns $SourceColumns)
         }
     }
     return , $out
 }
 
+function Get-XbApSourceNumbers {
+    # The value of each filled source column whose cell is a number (keys and
+    # quantities), so the preview shows where AutoCount keeps the PC line link
+    # before Save (VM proof r8: FromDocDtlKey is empty then). Numbers only.
+    param([Parameter(Mandatory)]$Row, [AllowEmptyCollection()][string[]]$SourceColumns = @())
+    $numbers = [ordered]@{}
+    foreach ($column in $SourceColumns) {
+        $value = ConvertFrom-XbApCell $Row[$column]
+        if ($null -eq $value) { continue }
+        $code = [System.Type]::GetTypeCode($value.GetType())
+        if ($code -ge [System.TypeCode]::SByte -and $code -le [System.TypeCode]::Decimal) { $numbers[$column] = Get-XbApNumberText $value }
+    }
+    return $numbers
+}
+
 function Get-XbApSourceColumns {
     # Detail column names that may hold where a row came from (names only).
     param([Parameter(Mandatory)][System.Data.DataTable]$Table)
-    return , @($Table.Columns | ForEach-Object { $_.ColumnName } | Where-Object { $_ -cmatch '^[A-Za-z0-9_]{1,64}$' -and $_ -match 'from|transfer|dtl' } | Select-Object -First 40)
+    return , @($Table.Columns | ForEach-Object { $_.ColumnName } | Where-Object { $_ -cmatch '^[A-Za-z0-9_]{1,64}$' -and $_ -match 'from|src|source|transfer|dtl|key' } | Select-Object -First 40)
 }
 
 function Set-XbApHeader {

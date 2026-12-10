@@ -74,6 +74,7 @@ class FakeBook:
         self.next_key = 100
         self.reads = 0
         self.returns_qty_on_cancel = True
+        self.counts_transfers = True
 
     # reader interface -------------------------------------------------
     def creditor_active(self, code):
@@ -129,7 +130,16 @@ class FakeBook:
         if tamper:
             tamper(head, lines)
         self.pis[key] = {"head": head, "lines": lines}
+        # AutoCount's own counter on the source PC line moves at Save.
+        if self.counts_transfers:
+            self.move_transfered(lines, +1)
         return head["doc_no"], key
+
+    def move_transfered(self, lines, sign):
+        for line in lines:
+            for pc in self.pc:
+                if pc["pc_dtl_key"] == line["from_dtl_key"]:
+                    pc["transfered_qty"] += sign * line["qty"]
 
 
 class FakeBridge:
@@ -165,7 +175,7 @@ class FakeBridge:
                     "exception_type": "System.InvalidCastException", "at": "ac2_ap_poster_bridge.ps1:512"}
         if self.mode == "mismatch":
             return {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer",
-                    "check_field": "FromDocDtlKey", "check_problem": "missing", "check_line": "2"}
+                    "check_field": "FromDocDtlKey", "check_problem": "differs", "check_line": "2"}
         if self.mode == "claims_ok_no_save":
             return {"ok": True, "doc_no": "PI-GHOST", "doc_key": 999}
         if self.mode == "error_but_saved":
@@ -188,6 +198,8 @@ class FakeBridge:
         self.cancels.append(payload)
         if self.cancel_mode == "ok":
             self.book.pis[payload["doc_key"]]["head"]["cancelled"] = "T"
+            if self.book.returns_qty_on_cancel:
+                self.book.move_transfered(self.book.pis[payload["doc_key"]]["lines"], -1)
             return {"ok": True, "route": "command"}
         return {"error": "ac2_refused_cancel", "stage": "save", "exception_type": "AutoCount.Example.TransferedDocNotAllowToCancelException"}
 
@@ -430,6 +442,33 @@ class PostTests(PosterCase):
         self.assertEqual(code, ap.EXIT_ATTENTION)
         self.assertEqual((self.result()["status"], self.result()["reason"]), ("POSTED", "readback_mismatch_lines"))
 
+    def test_after_save_sql_ties_each_pi_line_to_exactly_its_planned_pc_line(self):
+        # VM proof r8: FromDocDtlKey is empty before Save, so only SQL after Save proves the PC line link.
+        cases = {
+            "readback_mismatch_lines": dict(tamper=lambda head, lines: lines[0].update(from_dtl_key=None)),  # the link never written
+            "readback_mismatch_pc_transfered_qty": dict(counts_transfers=False),  # AutoCount's counter on the PC line did not move
+        }
+        for reason, case in cases.items():
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.book.counts_transfers = case.get("counts_transfers", True)
+                self.bridge.tamper = case.get("tamper")
+                self.put(approved())
+                code, _ = self.run_poster(self.posting())
+                self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_ATTENTION, "POSTED", reason))
+        # the counter must grow by exactly the planned quantity, not just move
+        self.setUp()
+        self.bridge.tamper = lambda head, lines: self.book.pc[1].update(transfered_qty=self.book.pc[1]["transfered_qty"] + 1)
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["reason"], "readback_mismatch_pc_transfered_qty")
+        # a clean post: both proofs pass and the counters moved by the plan
+        self.setUp()
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_OK, "POSTED", None))
+        self.assertEqual([pc["transfered_qty"] for pc in self.book.pc], [Decimal("2"), Decimal("5"), Decimal("0")])
+
     def test_ac2_refusal_is_held_not_retried_and_not_an_alert(self):
         self.bridge.mode = "refused"
         self.put(approved())
@@ -489,14 +528,14 @@ class PostTests(PosterCase):
         self.bridge.mode = "mismatch"
         self.put(approved())
         code, _ = self.run_poster(self.posting())
-        want = {"stage": "before_save", "step": "Bridge.CheckTransfer", "check_field": "FromDocDtlKey", "check_problem": "missing", "check_line": "2"}
+        want = {"stage": "before_save", "step": "Bridge.CheckTransfer", "check_field": "FromDocDtlKey", "check_problem": "differs", "check_line": "2"}
         self.assertEqual(code, ap.EXIT_ATTENTION)
         self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
         self.assertEqual((self.result()["reason"], self.result()["detail"]), ("transfer_result_mismatch", want))
         # only names and small numbers are kept
         self.assertEqual(ap.bridge_detail({"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"}),
                          {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"})
-        for key, bad in (("check_field", "Description"), ("check_problem", "10.00"), ("check_line", "0"), ("check_line", "ITEMA01"),
+        for key, bad in (("check_field", "Description"), ("check_problem", "10.00"), ("check_problem", "missing"), ("check_line", "0"), ("check_line", "ITEMA01"),
                          ("rows_found", "-1"), ("rows_expected", "0")):
             self.assertNotIn(key, ap.bridge_detail({key: bad}), (key, bad))
 
@@ -935,7 +974,8 @@ class CredentialAndBridgeClientTests(unittest.TestCase):
                   "problem": {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2", "value": "10.00"},
                   "source_columns": ["FromDocType", "FromDocDtlKey", "C:\\Users\\x"],
                   "rows": [{"row": 1, "item_last3": "A01", "qty": "2", "unit_price": "10", "from_doc_type": "PG", "from_doc_dtl_key": "11",
-                            "plan_line": 1, "empty": [], "filled": ["FromDocType", "FromDocDtlKey"]},
+                            "plan_line": 1, "empty": [], "filled": ["FromDocType", "FromDocDtlKey"],
+                            "numbers": {"FromDocDtlKey": "11", "FromDocType": "PG", "Other": "5"}},
                            {"row": 2, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None, "from_doc_dtl_key": None,
                             "plan_line": None, "empty": ["Qty", "UnitPrice", "FromDocType", "FromDocDtlKey", "Description"], "filled": ["C:\\Users\\x"]},
                            {"row": 3, "item_last3": "ITEMB02", "qty": "5 PCS", "unit_price": "4.5", "from_doc_type": "PurchaseConsignment",
@@ -956,11 +996,12 @@ class CredentialAndBridgeClientTests(unittest.TestCase):
                                "problem": {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"},
                                "source_columns": ["FromDocType", "FromDocDtlKey"],
                                "rows": [{"row": 1, "plan_line": 1, "item_last3": "A01", "qty": "2", "unit_price": "10", "from_doc_type": "PG",
-                                         "from_doc_dtl_key": "11", "empty": [], "filled": ["FromDocType", "FromDocDtlKey"]},
+                                         "from_doc_dtl_key": "11", "empty": [], "filled": ["FromDocType", "FromDocDtlKey"],
+                                         "numbers": {"FromDocDtlKey": "11"}},
                                         {"row": 2, "plan_line": None, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None,
-                                         "from_doc_dtl_key": None, "empty": ["Qty", "UnitPrice", "FromDocType", "FromDocDtlKey"], "filled": []},
+                                         "from_doc_dtl_key": None, "empty": ["Qty", "UnitPrice", "FromDocType", "FromDocDtlKey"], "filled": [], "numbers": {}},
                                         {"row": 3, "plan_line": 2, "item_last3": None, "qty": None, "unit_price": "4.5", "from_doc_type": None,
-                                         "from_doc_dtl_key": "12", "empty": [], "filled": []}],
+                                         "from_doc_dtl_key": "12", "empty": [], "filled": [], "numbers": {}}],
                                "steps": ["PurchaseInvoiceCommand.AddNew", "Bridge.CheckTransfer", "Bridge.PreviewDone"]})
         args = seen["args"]
         self.assertEqual(args[args.index("-Operation") + 1], "preview")
