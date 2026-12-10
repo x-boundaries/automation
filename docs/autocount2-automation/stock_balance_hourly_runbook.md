@@ -208,7 +208,7 @@ Owner-accepted design, section 2.2: every run proves itself before anything is p
 
 ## Dashboard feed (schema v1)
 
-`stock_dashboard_feed.json.gz` is written beside the latest pair on every successful run (local archive and Drive), gzip with a fixed header time. It is the only data the planned dashboard artifact reads (the artifact itself is a later round). Quantities only: no cost, no sales value, no customer, member or document data.
+`stock_dashboard_feed.json.gz` is written beside the latest pair on every successful run (local archive and Drive), gzip with a fixed header time. It was built for the stock dashboard page, which was retired (deleted) on 9 Dec 2026; the file and its name stay because the XB Performance Hub reads it (location names) and staff and their AI agents read it (see the [AC2 data guide](AC2_DATA_GUIDE.md)). Quantities only: no cost, no sales value, no customer, member or document data.
 
 | Key | Content |
 | --- | --- |
@@ -230,7 +230,7 @@ Numbers are JSON numbers (whole quantities as integers). A feed that cannot be b
 
 ## Item index (schema v1)
 
-`stock_item_index.json.gz` (dashboard v2, 28 Oct 2026) is written beside the feed on every successful run (archive and Drive), from the same verified read, gzip with a fixed header time. The private dashboard page reads it once per open or refresh for item search ("where can I get it"), item detail (per-outlet quantity, close history, last movement), low stock by reorder level, fix-up lists, downloads and the data-issues view. Quantities and item master fields only: no cost, price, document, customer or member data. The feed keeps schema v1 unchanged.
+`stock_item_index.json.gz` (dashboard v2, 28 Oct 2026) is written beside the feed on every successful run (archive and Drive), from the same verified read, gzip with a fixed header time. It was built for the stock dashboard page's item search, item detail, low stock, fix-up lists, downloads and data-issues view; that page was retired (deleted) on 9 Dec 2026. The XB Performance Hub's buying tools and staff (and their AI agents) read it now. Quantities and item master fields only: no cost, price, document, customer or member data. The feed keeps schema v1 unchanged.
 
 | Key | Content |
 | --- | --- |
@@ -335,7 +335,7 @@ Design: private mailbox `mailbox/246/20261208-2014-g0-hub-l8-data-completeness.m
 
 **Read it right.** With `out_only` a stock take that writes off missing units no longer reads as a sell-out, and stock a stock take *found* stays, so an item stocked only through a count never reads empty because of this field. The cost: units added back stay in the closes from that day on. After a large write-off, or a correction out that a correction in later reverses, the field can show stock on days the shelf was really empty, so later sell-outs may not show; `zero_intervals` still shows those days. When `adjust_units` is large next to the units sold and received, give both figures. With `both`, found stock leaves too and an item stocked only through a stock take reads empty from its first stock day; use `adjust_units` against the units sold and received to decide which set to trust for a row.
 
-**Readers.** Appended fields only; readers find fields by name (`fields`), so the stock dashboard and the Hub's Buying tools read the file unchanged and use `zero_intervals_ex_adjust` when it is present. With the setting off the four analysis files and the manifest are byte-for-byte what they were before this change (golden test on a generated fake book).
+**Readers.** Appended fields only; readers find fields by name (`fields`), so the Hub's Buying tools read the file unchanged and use `zero_intervals_ex_adjust` when it is present. With the setting off the four analysis files and the manifest are byte-for-byte what they were before this change (golden test on a generated fake book).
 
 **Live check.** Step 11 of `sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql` (SELECT only) checks the columns the read uses (11a) and gives totals per kind (11b) to compare with the manifest's `adjustments.kinds` after the first build.
 
@@ -575,7 +575,7 @@ Needs owner OK; VM Claude runs it after the build history PR is merged. The sett
 ## Out of scope
 
 - **#246** (daily money / buying package): the owner wants AutoCount's Advanced Dimensional report there (most detailed breakdown, for example marketplace shipping fees). New marketplace fee codes can land on a default term (believed to be "Adjustment") until someone adds the term in AC2, so the #246 report should flag unmapped codes. Cost and value belong in #246, not here.
-- The dashboard page: a private Claude artifact that reads `stock_dashboard_feed.json.gz` and `stock_item_index.json.gz` (and, from #292 S3, the analysis files) through the viewer's own Drive connector. Its source lives in the private mailbox, not in this repository. This build only writes the files.
+- The pages that read these files: the XB Performance Hub, a private Claude artifact that reads them through the viewer's own Drive connector. Its source lives in the private mailbox, not in this repository. This build only writes the files. The separate stock dashboard page was retired (deleted) on 9 Dec 2026.
 - Consignment stock, a heartbeat or "still alive" alert (owner decision 29 Oct 2026: errors only), Drive API upload, Drive clean-up, SQL logins and grants.
 
 ## Error alerts (email through n8n)
@@ -605,7 +605,7 @@ The VM reaches n8n through the public `/webhook/` path (n8n sits behind Cloudfla
 | `large_balance` | `large_balance_count` above 0 |
 | `late_change` | `late_change_day_count` above 0 (only on a run that publishes a close) |
 
-Not alerted (accepted gaps): a run that never starts (VM off, task not firing; the dashboard's status badge shows the staleness); `config_invalid` and `timezone_unavailable` from `main` (both fail while the settings are loaded, so the alert settings cannot be trusted: `alert_status: skipped_config_invalid`); `--check-latest` and `--dry-run-config`, which never alert.
+Not alerted (accepted gaps): a run that never starts (VM off, task not firing; the [daily health check](../daily_health_check.md) reports it at 07:30 as `last_run_old`); `config_invalid` and `timezone_unavailable` from `main` (both fail while the settings are loaded, so the alert settings cannot be trusted: `alert_status: skipped_config_invalid`); `--check-latest` and `--dry-run-config`, which never alert.
 
 ### De-duplication rule
 

@@ -191,12 +191,22 @@ Running the email again files nothing twice, sends no second notice, and adds th
    credential to every HTTP node; set the workflow ids. Update `XB Accounts Notice Email` from the merged export
    (back up first; keep every private value, `test_mode`, `live_kinds` and the published state; the diff is the two
    kinds and their check only). Update the consignment check from the merged export with `approval_rows` still
-   `false`. Read back each workflow (inactive, bound, no placeholder left).
+   `false`. Read back each workflow (inactive, bound, no placeholder left). If the consignment check is already
+   published at this point (switched on by the invoice intakes go-live), publish Save Queue File and then Add Row
+   first, as in step 4, before updating it: n8n refuses to publish a workflow whose Execute Workflow target is not
+   published, even while `approval_rows` is `false`.
 3. **Same phrase**: publish the approval page privately (it holds no Sheet id: each viewer pastes the Sheet link
    once and the page remembers it in that browser); open it as digital@, paste the Sheet link and check it lists the
    empty Sheet. Put its link in Daily Notices `page_url`.
-4. **"OK AP approvals on"**: activate Sync and Daily Notices; set `approval_rows` to `true` in the consignment check;
-   share the Sheet (editor) and the page to accounts@. The poster stays in dry run, so a tick gives `DRY_RUN` rows
+4. **"OK AP approvals on"**, in this order (n8n refuses to publish a workflow whose Execute Workflow target is not
+   published):
+   1. publish AP Approvals - Save Queue File, then AP Approvals - Add Row (skip any already published in step 2;
+      both run only when called);
+   2. activate Sync and Daily Notices;
+   3. set `approval_rows` to `true` in the consignment check (and publish that change if the check is published);
+   4. share the Sheet (editor) and the page to accounts@.
+
+   Read back that all four AP workflows are published. The poster stays in dry run, so a tick gives `DRY_RUN` rows
    only. Read back after the next consignment email: one `WAITING` row, its pending file, no alert.
 5. **"OK AP approvals go-live"** (with the poster's own switch-on): share the Sheet and the page to the director and
    the accounts lead; add `AP_APPROVE,AP_POSTED` to `live_kinds` of `XB Accounts Notice Email` so the notices go to
@@ -206,7 +216,8 @@ Running the email again files nothing twice, sends no second notice, and adds th
 ### Rollback
 
 - Stop: deactivate Sync and Daily Notices, and set `approval_rows` to `false`. Ticks then wait; nothing new is
-  written to `approved/` or `undo/`.
+  written to `approved/` or `undo/`. Leave Save Queue File and Add Row published: they run only when called, and
+  the consignment check cannot be published again while Add Row is not.
 - The Sheet, the queue files and the page hold no secrets and are kept; delete them only on the owner's OK.
 - `XB Accounts Notice Email`: re-apply its backup (the new kinds are unused while the notices are off).
 
