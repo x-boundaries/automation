@@ -271,6 +271,11 @@ on:
       - "dashboards/hub/hub_metrics.js"
       - "tests/test_hub_metrics.py"
       - "tests/fixtures/hub_metrics.fake.fixture"
+      # AP approvals page (#117). The `rest` shard runs tests/test_ap_approval_page.py (the real page in headless
+      # Chrome on the runner image behind fake Google Drive and Sheets connectors, fake rows). Exact entries.
+      - "dashboards/ap_approvals/approval_page.html"
+      - "tests/test_ap_approval_page.py"
+      - "tests/fixtures/ap_approval_page_stub.js"
   workflow_dispatch:
 
 jobs:
