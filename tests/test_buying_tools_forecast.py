@@ -206,6 +206,16 @@ class AdjustRuleTests(unittest.TestCase):
         out = run_node(dict(self.raw, item_days=None), [{"fn": "state"}])[0]
         self.assertEqual(out.get("error"), "item_days_missing")
 
+    def test_ex_intervals_without_adjust_units_are_refused(self):
+        # G2 r1 L1: the 10% rule cannot check such a file, so it fails closed (never the ex intervals for all rows).
+        raw = copy.deepcopy(self.raw)
+        st = raw["state"]
+        drop = [st["fields"].index(k) for k in ("adjust_units", "adjust_days")]
+        st["fields"] = [k for i, k in enumerate(st["fields"]) if i not in drop]
+        st["rows"] = [[v for i, v in enumerate(r) if i not in drop] for r in st["rows"]]
+        out = run_node(raw, [{"fn": "state"}, {"fn": "state", "noRule": True}])
+        self.assertEqual([o.get("error") for o in out], ["shape", "shape"])
+
     def test_a_file_without_the_l8_fields_is_read_as_before(self):
         raw = copy.deepcopy(self.base)
         raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
@@ -338,6 +348,63 @@ class StockAndOrderTests(unittest.TestCase):
     def test_ac1_base_with_one_channel_warns_it_covers_every_channel(self):
         out = self.order({"target": "27SS", "channels": ["marketplace"]})
         self.assertTrue(any("AC1 cannot be split by channel" in n for n in out["notes"]))
+        # G2 r1 L3: company-wide open POs against one channel's demand may read low; said so.
+        self.assertIn("Open PO units are company-wide (a PO has no channel), so with marketplace picked they may cover other channels too and the need may read low.", out["notes"])
+        self.assertFalse(any("may cover other channels" in n for n in self.order({"target": "27SS"})["notes"]))
+
+    def test_a_channel_with_no_stock_pool_shows_stock_and_need_as_n_a(self):
+        # G2 r1 M1: "other" (wholesale and the rest) sells from no pool. Stock now must not read 0 by omission
+        # and the suggestion must not ignore the units on hand: both are n/a, with the reason.
+        everything = self.order({"target": "27SS"})
+        self.assertGreater(everything["totals"]["stock"], 0)
+        st = self.call({"fn": "stock", "opts": {"filter": {"brand": "FAKEBRAND"}, "channels": ["other"]}})[0]
+        self.assertEqual((st["stockCounted"], st["pools"], st["noPoolChannels"]), (False, [], ["other"]))
+        self.assertIsNone(st["totals"]["stock"])
+        self.assertTrue(st["rows"] and all(r["stock"] is None for r in st["rows"]))
+        self.assertEqual(st["totals"]["open"], everything["totals"]["open"])     # open POs stay company-wide
+        self.assertTrue(st["notes"][0].startswith("Stock now is not counted (n/a): other sells from no stock pool"))
+        out = self.order({"target": "27SS", "channels": ["other"]})
+        self.assertTrue(out["available"])
+        self.assertFalse(out["stockCounted"])
+        self.assertIsNone(out["totals"]["stock"])
+        self.assertIsNone(out["totals"]["need"])
+        self.assertTrue(all(r["need"] is None and r["stock"] is None for r in out["rows"]))
+        vals = {x["name"]: x["value"] for x in out["inputs"]}
+        self.assertTrue(vals["Stock now"].startswith("not counted (n/a): other sells from no stock pool"))
+        self.assertTrue(vals["Suggested order"].startswith("not worked out: Stock now is not counted"))
+        self.assertEqual(out["totals"]["pct"], 100.0)
+        # A pool-less channel picked with others: stock counts the others' pools and says so.
+        mix = self.call({"fn": "stock", "opts": {"filter": {"brand": "FAKEBRAND"}, "channels": ["marketplace", "other"]}})[0]
+        self.assertEqual((mix["stockCounted"], mix["pools"]), (True, ["esales"]))
+        self.assertEqual(mix["totals"]["stock"], sum(self.sizes_now(["esales"])[0].values()))
+        self.assertIn("other sells from no stock pool in the stock file, so stock now counts only the pools of the other picked channels.", mix["notes"])
+        # The draft text carries n/a, never a blank or 0.
+        text = self.call({"fn": "draft", "opts": {"target": "27SS", "filter": {"brand": "FAKEBRAND"}, "channels": ["other"]}, "title": "x"})[0]["text"]
+        self.assertTrue(any(line.startswith("Total\t100.0\t60\tn/a\t") and line.endswith("\tn/a") for line in text.split("\n")), text)
+
+    def test_one_size_items_get_one_row_with_the_whole_demand(self):
+        # G2 r1 M2: no size anywhere, so no size split. The whole target demand is one "(no size)" row at
+        # 100%, against all the stock and open PO units; never a 0 order with a 0.0% split.
+        raw = copy.deepcopy(self.raw)
+        f = raw["index"]["item_fields"]
+        for it in raw["index"]["items"]:
+            if it[f.index("brand")] == "FAKEBRAND":
+                it[f.index("size")] = it[f.index("size_raw")] = ""
+        everything = self.order({"target": "27SS"})
+        out = self.order({"target": "27SS"}, raw=raw)
+        self.assertEqual(out["split"]["from"], "none")
+        self.assertEqual(len(out["rows"]), 1)
+        r = out["rows"][0]
+        self.assertEqual((r["key"], r["pct"], r["base"]), ("(no size)", 100, 60))
+        self.assertAlmostEqual(r["demand"], 60, places=9)
+        self.assertEqual((r["stock"], r["open"]), (everything["totals"]["stock"], everything["totals"]["open"]))
+        self.assertEqual(r["need"], max(0, round(60 - r["stock"] - r["open"])))
+        self.assertEqual((out["totals"]["pct"], out["totals"]["need"]), (100, r["need"]))
+        self.assertTrue(any("one (no size) row for all of them" in n for n in out["notes"]))
+        self.assertFalse(any("spread by the split" in n for n in out["notes"]))
+        # With growth the one row carries the whole demand too.
+        grown = self.order({"target": "27SS", "growthPct": 50}, raw=raw)
+        self.assertAlmostEqual(grown["rows"][0]["demand"], 90, places=9)
 
     def test_order_draft_text_carries_the_label_table_and_inputs(self):
         text = self.call({"fn": "draft", "opts": {"target": "27SS", "filter": {"brand": "FAKEBRAND"}}, "title": "FAKEBRAND"})[0]["text"]

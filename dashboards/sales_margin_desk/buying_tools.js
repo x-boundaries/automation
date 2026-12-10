@@ -42,6 +42,7 @@
   var EXCLUDE_CODES = ["DEFAULT ITEM"];
   var NOT_IN_INDEX = "(not in item list)";
   var BLANK = "(blank)";
+  var NO_SIZE = "(no size)";   // order suggestion: the one row when no size split can be worked out
   var NO_BRAND = "(No brand)";
   // Defaults from the G0 plan (r2 sections 2 and 11); the page may pass other values.
   var DEFAULTS = {
@@ -162,10 +163,13 @@
     checkSchema(raw, "xb.ac2.analysis_stock_state", "schema_version", 1, "stock_state");
     var F = fieldMap(raw.fields, ["item", "pool", "first_stock_day", "zero_intervals", "qty_now", "opening_at_golive", "received"], "stock state");
     // L8 (optional): closes recomputed without manual adjustments and stock takes, and how many units the
-    // removed adjustments moved. With adjust_units in the file, no tool runs until applyAdjustRule has
+    // removed adjustments moved. With these fields in the file, no tool runs until applyAdjustRule has
     // chosen each row's intervals (it fails loudly; never the ex intervals for every row: #441 G2 LATER 1).
+    // The writer appends zero_intervals_ex_adjust, adjust_days and adjust_units together: ex intervals
+    // without adjust_units cannot be checked by the 10% rule, so the file is refused (fail closed).
     var trusted = F.zero_intervals_ex_adjust !== undefined;
-    var hasAdjust = trusted && F.adjust_units !== undefined;
+    if (trusted && F.adjust_units === undefined) throw fail("shape", "zero_intervals_ex_adjust without adjust_units");
+    var hasAdjust = trusted;
     var day0 = dayNum(raw.day0), closeDay = dayNum(raw.built_from_close_day);
     if (closeDay < day0) throw fail("shape", "close day before day0");
     var pools = (raw.pools || []).map(function (p) { return str(p.id); });
@@ -773,10 +777,17 @@
     return { current: list[0], list: list, defaultTarget: list[1] };
   }
   // Pools for stock now: every pool when every channel is picked, else the pools those channels sell from.
+  // noPool: picked channels that sell from no stock pool (other: wholesale and the rest). When no picked
+  // channel has a pool, stock now is not counted (n/a), never 0 by omission.
   function stockPools(model, state, channels) {
     var list = channelSet(model, channels);
     var all = !channels || !channels.length || model.channels.every(function (c) { return list.indexOf(c) >= 0; });
-    return { channels: list, all: all, pools: all ? state.pools.slice() : poolsFor(list, state, null) };
+    var noPool = all ? [] : list.filter(function (c) { return !(CHANNEL_POOLS[c] || []).length; });
+    var pools = all ? state.pools.slice() : poolsFor(list, state, null);
+    return { channels: list, all: all, pools: pools, noPool: noPool, counted: pools.length > 0 };
+  }
+  function noPoolWords(sp) {
+    return sp.noPool.join(", ") + (sp.noPool.length === 1 ? " sells" : " sell") + " from no stock pool in the stock file";
   }
 
   // ---- Tool: stock now and open PO units by size (or another attribute). Stock is the close of the
@@ -817,10 +828,18 @@
       var x = groups[k];
       return { key: x.key, label: x.label, stock: x.stock, negative: x.negative, open: x.open, ordered: x.ordered, received: x.received, items: Object.keys(x.itemSet).length };
     });
-    if (by === "size") rows.sort(bySizeThenKey); else rows.sort(function (a, b) { return b.stock - a.stock || (a.key < b.key ? -1 : 1); });
-    var notes = ["Stock now = the close on " + dayIso(state.closeDay) + " in " + (sp.all ? "every pool (" + sp.pools.join(", ") + ")" : "the pools " + sp.channels.join(", ") + " sells from (" + sp.pools.join(", ") + ")") + "; negative balances are counted as they stand and shown apart."];
+    if (!sp.counted) {
+      rows.forEach(function (x) { x.stock = null; x.negative = null; });
+      tot.stock = null; tot.negative = null;
+    }
+    if (by === "size") rows.sort(bySizeThenKey); else rows.sort(function (a, b) { return (b.stock || 0) - (a.stock || 0) || (a.key < b.key ? -1 : 1); });
+    var notes = sp.counted
+      ? ["Stock now = the close on " + dayIso(state.closeDay) + " in " + (sp.all ? "every pool (" + sp.pools.join(", ") + ")" : "the pools " + sp.channels.join(", ") + " sells from (" + sp.pools.join(", ") + ")") + "; negative balances are counted as they stand and shown apart."]
+      : ["Stock now is not counted (n/a): " + noPoolWords(sp) + ", so its stock is not known. Pick All channels to count every pool."];
+    if (sp.counted && sp.noPool.length) notes.push(noPoolWords(sp) + ", so stock now counts only the pools of the other picked channels.");
     notes.push(purchasing ? "Open PO units are company-wide (a PO has no location): ordered - received on each PO line, never below 0." : "Open PO units not loaded.");
-    return { by: by, closeDay: dayIso(state.closeDay), channels: sp.channels, pools: sp.pools, allPools: sp.all, rows: rows, totals: tot, notes: notes };
+    return { by: by, closeDay: dayIso(state.closeDay), channels: sp.channels, pools: sp.pools, allPools: sp.all, stockCounted: sp.counted, noPoolChannels: sp.noPool,
+      rows: rows, totals: tot, notes: notes };
   }
 
   // ---- Tool: suggested order for a target season (labelled "Suggestion", owner ruling R1, 8 Dec 2026;
@@ -936,23 +955,43 @@
       } else splitFrom = "none";
     }
 
-    // Stock now and open POs by size; need per size.
+    // Stock now and open POs by size; need per size. Without stock now (no pool for the picked channels)
+    // or without the purchasing file, no need is worked out (n/a, never 0).
     var stock = stockBySize(model, index, state, purchasing, { by: "size", filter: opts.filter, channels: opts.channels });
-    var stockBy = {};
-    stock.rows.forEach(function (r) { stockBy[r.key] = r; sizeLabels[r.key] = sizeLabels[r.key] || r.label; });
-    var keys = {};
-    Object.keys(pct).concat(Object.keys(stockBy), Object.keys(baseBySize)).forEach(function (k) { keys[k] = 1; });
-    var tot = { pct: 0, baseSold: baseSold, base: baseTotal, demand: 0, stock: 0, open: purchasing ? 0 : null, need: purchasing ? 0 : null };
-    var rows = Object.keys(keys).map(function (k) {
-      var p = pct[k] || 0, st = stockBy[k] || { stock: 0, open: purchasing ? 0 : null };
-      var dem = demand * p / 100, row = { key: k, label: sizeLabels[k] || { size: k }, pct: p, base: baseBySize[k] || 0, demand: dem, stock: st.stock, open: purchasing ? st.open : null, need: null };
-      if (purchasing) row.need = Math.max(0, Math.round(dem - st.stock - st.open));
-      tot.pct += p; tot.demand += dem; tot.stock += st.stock;
-      if (purchasing) { tot.open += row.open; tot.need += row.need; }
-      return row;
-    });
-    rows.sort(bySizeThenKey);
-    tot.pct = Math.round(tot.pct * 10) / 10;
+    var counted = stock.stockCounted, needOk = !!purchasing && counted;
+    var tot = { pct: 0, baseSold: baseSold, base: baseTotal, demand: 0, stock: counted ? 0 : null, open: purchasing ? 0 : null, need: needOk ? 0 : null };
+    var rows;
+    if (splitFrom === "none") {
+      // No size split (for example one-size items): the whole target demand is one row at 100%, against
+      // all their stock and open PO units.
+      var one = { key: NO_SIZE, label: { size: NO_SIZE }, pct: 100, base: baseTotal, demand: demand, stock: stock.totals.stock,
+        open: purchasing ? stock.totals.open : null, need: null };
+      if (needOk) one.need = Math.max(0, Math.round(demand - one.stock - one.open));
+      rows = [one];
+      tot.pct = 100; tot.demand = demand; tot.stock = one.stock; tot.open = one.open; tot.need = one.need;
+      splitMethod = "No size split: these items have no sales with a size in any season, so the whole target demand is one " + NO_SIZE + " row at 100%.";
+    } else {
+      var stockBy = {};
+      stock.rows.forEach(function (r) { stockBy[r.key] = r; sizeLabels[r.key] = sizeLabels[r.key] || r.label; });
+      var keys = {};
+      Object.keys(pct).concat(Object.keys(stockBy), Object.keys(baseBySize)).forEach(function (k) { keys[k] = 1; });
+      rows = Object.keys(keys).map(function (k) {
+        var p = pct[k] || 0, st = stockBy[k] || { stock: counted ? 0 : null, open: purchasing ? 0 : null };
+        var dem = demand * p / 100, row = { key: k, label: sizeLabels[k] || { size: k }, pct: p, base: baseBySize[k] || 0, demand: dem, stock: st.stock, open: purchasing ? st.open : null, need: null };
+        if (needOk) row.need = Math.max(0, Math.round(dem - st.stock - st.open));
+        tot.pct += p; tot.demand += dem;
+        if (counted) tot.stock += st.stock;
+        if (purchasing) tot.open += row.open;
+        if (needOk) tot.need += row.need;
+        return row;
+      });
+      rows.sort(bySizeThenKey);
+      tot.pct = Math.round(tot.pct * 10) / 10;
+    }
+    var why = [];
+    if (!counted) why.push("Stock now is not counted: " + noPoolWords(sp));
+    if (!purchasing) why.push("Open PO units are not available (no purchasing file)");
+    var needReason = why.length ? why.join("; ") : null;
 
     var ageMonths = monthsBetween(seasonSpan(base.season).last, tSpan.first) - 1;
     var leadMonths = monthsBetween(monthOf(model.dataTo), tSpan.first);
@@ -968,6 +1007,8 @@
       partialMonths: base.partialMonths || [], soldUnits: baseSold, units: baseTotal, corrected: corrected, scaled: scaled };
     result.demand = demand;
     result.split = { from: splitFrom, method: splitMethod, notes: split.notes, inputs: split.inputs };
+    result.stockCounted = counted;
+    result.needReason = needReason;
     result.rows = rows;
     result.totals = tot;
     result.ageMonths = ageMonths;
@@ -987,9 +1028,11 @@
       { name: "Growth", value: (growth > 0 ? "+" : "") + growth + "% (typed on this page; there is no inputs sheet)" },
       { name: "Target demand", value: r1(demand) + " units = base x " + (1 + growth / 100).toFixed(2) },
       { name: "Size split", value: splitMethod },
-      { name: "Stock now", value: stock.totals.stock + " units at the close on " + dayIso(state.closeDay) + " (" + (sp.all ? "every pool" : "pools " + sp.pools.join(", ")) + ")" },
+      { name: "Stock now", value: counted
+        ? stock.totals.stock + " units at the close on " + dayIso(state.closeDay) + " (" + (sp.all ? "every pool" : "pools " + sp.pools.join(", ")) + ")" + (sp.noPool.length ? "; " + noPoolWords(sp) : "")
+        : "not counted (n/a): " + noPoolWords(sp) + ", so no need is worked out" },
       { name: "Open PO units", value: purchasing ? stock.totals.open + " units (company-wide)" : "not available, so no need is worked out" },
-      { name: "Suggested order", value: purchasing ? tot.need + " units = per size, target demand x split - stock now - open PO units, rounded, never below 0" : "not worked out" },
+      { name: "Suggested order", value: needOk ? tot.need + " units = per size, target demand x split - stock now - open PO units, rounded, never below 0" : "not worked out: " + needReason },
       { name: "Base data age", value: ageMonths + " months between the end of " + base.season + " and the start of " + target },
       { name: "Data as of", value: "sales to " + dayIso(model.dataTo) + "; stock close " + dayIso(state.closeDay) }
     ];
@@ -1008,10 +1051,12 @@
     if (base.running) result.notes.push(base.season + " is still running: its days so far are scaled up to the whole season.");
     if (leadMonths < 18) result.notes.push("The target starts in " + leadMonths + " months, inside the usual 18-month order lead time: an in-season or late order.");
     var noSize = (baseBySize[BLANK] || 0) + (baseBySize[NOT_IN_INDEX] || 0);
-    if (noSize > 0) result.notes.push(Math.round(noSize) + " base units have no size (or are not in today's item list): they count in the target demand and are spread by the split.");
-    if (splitFrom === "none") result.notes.push("No size split could be worked out: no season has sales with a size for these items.");
+    if (noSize > 0 && splitFrom !== "none") result.notes.push(Math.round(noSize) + " base units have no size (or are not in today's item list): they count in the target demand and are spread by the split.");
+    if (splitFrom === "none") result.notes.push("No size split could be worked out: no season has sales with a size for these items, so the suggestion is one " + NO_SIZE + " row for all of them.");
+    if (!counted) result.notes.push("Stock now is not counted (n/a): " + noPoolWords(sp) + ", so the need is not worked out. Pick All channels to count every pool.");
     if (!purchasing) result.notes.push("Open PO units are not available, so the need per size is not worked out.");
-    if (stock.totals.negative < 0) result.notes.push("Stock now includes negative balances (" + stock.totals.negative + " units): check stock before ordering.");
+    if (purchasing && !sp.all) result.notes.push("Open PO units are company-wide (a PO has no channel), so with " + channels.join(", ") + " picked they may cover other channels too and the need may read low.");
+    if (counted && stock.totals.negative < 0) result.notes.push("Stock now includes negative balances (" + stock.totals.negative + " units): check stock before ordering.");
     if (state.heavyRows) result.notes.push(adjustNote(state));
     if (baseTotal <= 0) result.notes.push("Nothing sold in the base season for these items, so the suggestion is 0.");
     return result;
@@ -1022,10 +1067,10 @@
     if (!res || !res.available) return "";
     var lines = ["SUGGESTION (not an order): " + (title || "order draft") + ", target " + res.target, "", "Size\tSplit %\tTarget demand\tStock now\tOpen PO\tSuggested units"];
     res.rows.forEach(function (r) {
-      lines.push((r.label.size || r.key) + "\t" + r.pct.toFixed(1) + "\t" + Math.round(r.demand) + "\t" + r.stock + "\t" + (r.open === null ? "n/a" : r.open) + "\t" + (r.need === null ? "n/a" : r.need));
+      lines.push((r.label.size || r.key) + "\t" + r.pct.toFixed(1) + "\t" + Math.round(r.demand) + "\t" + (r.stock === null ? "n/a" : r.stock) + "\t" + (r.open === null ? "n/a" : r.open) + "\t" + (r.need === null ? "n/a" : r.need));
     });
     var t = res.totals;
-    lines.push("Total\t" + t.pct.toFixed(1) + "\t" + Math.round(t.demand) + "\t" + t.stock + "\t" + (t.open === null ? "n/a" : t.open) + "\t" + (t.need === null ? "n/a" : t.need));
+    lines.push("Total\t" + t.pct.toFixed(1) + "\t" + Math.round(t.demand) + "\t" + (t.stock === null ? "n/a" : t.stock) + "\t" + (t.open === null ? "n/a" : t.open) + "\t" + (t.need === null ? "n/a" : t.need));
     lines.push("", "Inputs:");
     res.inputs.forEach(function (x) { lines.push("- " + x.name + ": " + x.value); });
     lines.push("", "Assumptions:");
