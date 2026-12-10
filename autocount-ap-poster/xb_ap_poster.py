@@ -1681,6 +1681,15 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
         _emit({"ok": False, "error": exc.code})
         return EXIT_USAGE
     if args.command == "check-config":
+        # A queue_root the server cannot see (for example a Drive folder moved, or not shared with the server's
+        # Drive account) would otherwise fail only at the first run.
+        if not settings.queue_root.is_dir():
+            _emit({"ok": False, "error": "queue_root_missing", "settings": settings.summary()})
+            return EXIT_USAGE
+        for sub in ("approved", "undo", "results"):
+            if not (settings.queue_root / sub).is_dir():
+                _emit({"ok": False, "error": f"queue_{sub}_folder_missing", "settings": settings.summary()})
+                return EXIT_USAGE
         _emit({"ok": True, "settings": settings.summary()})
         return EXIT_OK
     if args.command == "probe":

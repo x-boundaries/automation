@@ -170,7 +170,7 @@ A private JSON file on the server (template: [settings.example.json](settings.ex
 | `dry_run` | default true |
 | `from_date` | default `2027-01-01` |
 | `max_posts_per_run` | default 10 (1-50) |
-| `queue_root` | folder holding `approved/`, `undo/` and `results/` |
+| `queue_root` | folder holding `approved/`, `undo/` and `results/`: the `AP posting queue` folder as Drive for desktop shows it on the server, `<Drive for desktop drive>\My Drive\Automation\AC2\AP posting queue` (it moved there from the My Drive root in December 2026; the folder itself is the same) |
 | `state_root` | private local folder: `audit.jsonl`, `poster.lock`, `claims/`, `STOP` |
 | `ac2.assembly_root` | AutoCount 2.2 program folder |
 | `ac2.server` | AutoCount SQL instance as AutoCount names it |
@@ -190,7 +190,7 @@ python autocount-ap-poster\xb_ap_poster.py <command> --settings <path>
 
 | Command | Does | Writes |
 | --- | --- | --- |
-| `check-config` | validates the settings and prints a masked summary | nothing |
+| `check-config` | validates the settings and prints a masked summary; fails with `queue_root_missing` (or `queue_<sub>_folder_missing`) when the server cannot see `queue_root` and its three subfolders | nothing |
 | `probe` | lists the AutoCount SDK members the bridge needs and the DLL hashes; `supported: true` when every call has a shape the bridge can make | nothing (no login) |
 | `check-schema` | proves every table column the SELECTs use exists in the book and is readable by the poster's login (including `DocTransfer`) | nothing |
 | `check-rights --user <id>` | the user's granted AutoCount rights (its own and its groups', `AccessRight.CmdID`) must be exactly `ac2.expected_rights`; it must be in a group and not in `ADMINS` | nothing |
@@ -245,7 +245,10 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 
 1. **Test-book proof passed** on `AED_TESTINGAPI`: PC to PI partial transfer, read-back by SELECT, cancel (and whether the PC quantities come back), AutoCount's duplicate refusal, a dry run that writes nothing.
 2. **AutoCount licence:** whether a separate AutoCount user (or SDK use) needs an extra licence or seat. Question for the AutoCount dealer, not answerable from the server. The poster never reuses an `ADMINS` login.
-3. **Invoice approval workflow** (built separately) merged and set up, writing this file contract.
+3. **Invoice approval workflow** (built separately) merged and set up, writing this file contract. On the server:
+   - the Google account that Drive for desktop uses there can see `My Drive\Automation\AC2` (the approvals Sheet and the `AP posting queue` folder sit there);
+   - the live settings' `queue_root` is `<Drive for desktop drive>\My Drive\Automation\AC2\AP posting queue`, not the old My Drive root path;
+   - `check-config` with the live settings answers `ok` (a `queue_root_missing` answer means a wrong path or a folder the server's Drive account cannot see).
 4. **Brimag goes live on tax code `NR`** (the accountant's answer, 10 Dec 2026): the live settings carry `suppliers.brimag.tax_code` `NR`, and Brimag's live PC lines carry `NR` (otherwise every row holds with `pc_tax_code_mismatch`). The accountant still confirms the creditor terms. The test proof runs on `TX`, the test PC's tax code.
 5. **Live user:** `AUTOPOST` created in the live book; credential stored on the server.
    - The test book gets a broad PI rights set for the proof.

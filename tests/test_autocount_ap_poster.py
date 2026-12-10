@@ -1282,6 +1282,15 @@ class CliTests(unittest.TestCase):
         code, out = self.main("run")
         self.assertEqual((code, out["ok"]), (0, True))
 
+    def test_check_config_fails_when_the_queue_folder_cannot_be_seen(self):
+        # The approvals queue moved in Drive (Dec 2026): a stale queue_root must fail at check-config, not at the first run.
+        shutil.rmtree(self.tmp / "queue" / "undo")
+        code, out = self.main("check-config")
+        self.assertEqual((code, out["ok"], out["error"]), (ap.EXIT_USAGE, False, "queue_undo_folder_missing"))
+        shutil.rmtree(self.tmp / "queue")
+        code, out = self.main("check-config")
+        self.assertEqual((code, out["ok"], out["error"]), (ap.EXIT_USAGE, False, "queue_root_missing"))
+
     def test_session_smoke_runs_with_dry_run_on_and_exits_2_when_not_ok(self):
         smoke = {"ok": True, "command": True, "transfer": True, "save": True, "steps": ["Bridge.SmokeShapes"]}
 
