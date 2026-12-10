@@ -43,6 +43,7 @@ import xb_member_benefits as bm  # noqa: E402
 import xb_member_sync as sync  # noqa: E402
 import xb_member_tags as mt  # noqa: E402
 import xb_xt_till_moves as mv  # noqa: E402
+import xb_xt_till_status as xt  # noqa: E402
 import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 
@@ -3691,13 +3692,57 @@ class TravellerTypeS3Tests(EngineBase):
 
     def test_the_xt_tool_reads_which_traveller_type_the_member_core_knows(self):
         self.assertEqual(mt.MEMBER_CORE_TRAVELLER_WATERMARK, bm.TRAVELLER_WATERMARK)
-        self.assertEqual(mt.read_member_core_traveller_type(self.cfg()), (None, None))
+        self.assertEqual(mt.read_member_core_traveller_type(self.cfg()), (None, None, None))
         ledger = bm.BenefitsLedger(self.core_root, clock=lambda: self.now)
         try:
             ledger.set_watermark(bm.TRAVELLER_WATERMARK, TRAVELLER)
         finally:
             ledger.close()
-        self.assertEqual(mt.read_member_core_traveller_type(self.cfg()), (TRAVELLER, dl.ts(self.now)))
+        self.assertEqual(mt.read_member_core_traveller_type(self.cfg()), (TRAVELLER, dl.ts(self.now), None))
+
+    def test_a_member_core_rolled_back_to_older_code_is_not_ready(self):
+        """G2 M1: code from before slice S3 neither writes nor clears the
+        traveller row, so after a rollback the row stays behind, still under a
+        day old. That code still records each observe or apply run, so the
+        XT tool counts the member core ready only while the row is no older
+        than the start of the latest such run: it holds its moves from the
+        first run of the old code on (else that code would settle travellers'
+        S$300 orders out of scope for good)."""
+
+        cfg = self.cfg()
+        ledger = bm.BenefitsLedger(self.core_root, clock=lambda: self.now)
+        names = mock.Mock(xt_member_type=TRAVELLER)
+        ready = lambda: xt.member_core_ready(names, self.now, lambda: mt.read_member_core_traveller_type(cfg))  # noqa: E731
+
+        def run(*, s3: bool, command: str = "observe") -> None:
+            # The member core's run() starts its run row, and (slice S3 only)
+            # then writes the traveller row; older code does only the first.
+            run_id = ledger.start_run(command)
+            if s3:
+                ledger.set_watermark(bm.TRAVELLER_WATERMARK, TRAVELLER)
+            ledger.finish_run(run_id, {"command": command})
+
+        try:
+            self.assertFalse(ready())  # no row, no run
+            run(s3=True)
+            self.assertTrue(ready())
+            self.now += timedelta(minutes=15)
+            run(s3=False)  # the first run of the rolled-back code
+            self.assertEqual(mt.read_member_core_traveller_type(cfg),
+                             (TRAVELLER, dl.ts(self.now - timedelta(minutes=15)), dl.ts(self.now)))
+            self.assertFalse(ready())
+            self.now += timedelta(minutes=15)
+            run(s3=True)  # S3 code again
+            self.assertTrue(ready())
+            self.now += timedelta(minutes=5)
+            for command in ("index_dry_run", "index_apply"):
+                run(s3=False, command=command)  # a hand index run settles no receipt and keeps it ready
+            self.assertTrue(ready())
+            self.now += timedelta(minutes=5)
+            run(s3=False, command="apply")  # an older apply run does not
+            self.assertFalse(ready())
+        finally:
+            ledger.close()
 
 
 if __name__ == "__main__":

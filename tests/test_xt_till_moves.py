@@ -117,7 +117,7 @@ class TripBase(Base):
         self.tagshop = TagShopify(self.shopify)
         self.busy = False
         self.now = NOW
-        self.core_marker = None  # None: the member core knows the configured type, row written now
+        self.core_marker = None  # None: the member core knows the configured type, row written now, by its latest run
         patcher = mock.patch.object(xt, "CREATES_NEED_S4", False)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -133,7 +133,7 @@ class TripBase(Base):
             marker = self.core_marker
             if isinstance(marker, Exception):
                 raise marker
-            return marker if marker is not None else (config.xt_member_type, dl.ts(self.now))
+            return marker if marker is not None else (config.xt_member_type, dl.ts(self.now), dl.ts(self.now))
         return read
 
     def trip_engine(self, config) -> xt.XtEngine:
@@ -507,24 +507,33 @@ class MoveTests(TripBase):
         names this tool's type and was written within a day; else alert
         member_core_not_ready and write nothing (a traveller's S$300 order
         read by a member core without the type would be settled out of scope
-        for good). Observe never asks; undo is never held."""
+        for good). Observe asks only while the AutoCount switch is on (it
+        alerts the same way and moves nobody anyway); undo is never held."""
         code, member_no = self.traveller(1)
+        now = dl.ts(self.now)
         stale = dl.ts(self.now - xt.MEMBER_CORE_FRESH - timedelta(minutes=1))
         ahead = dl.ts(self.now + timedelta(hours=1))
-        for marker in ((None, None), ("TRAVEL2", dl.ts(self.now)), (XT.lower(), dl.ts(self.now)), (XT, stale), (XT, ahead), (XT, "garbage"),
+        hour_ago, half_hour_ago = dl.ts(self.now - timedelta(hours=1)), dl.ts(self.now - timedelta(minutes=30))
+        for marker in ((None, None, None), ("TRAVEL2", now, now), (XT.lower(), now, now), (XT, stale, stale), (XT, ahead, ahead),
+                       (XT, "garbage", now),
+                       # G2 M1: a later run that did not write the row (the member
+                       # core rolled back to older code), no run, an unreadable run time.
+                       (XT, hour_ago, half_hour_ago), (XT, now, None), (XT, now, "garbage"),
                        dl.DirectLocalError("member_core_ledger_missing")):
             self.core_marker = marker
             result = self.run_trip()
             self.assertIn("member_core_not_ready", result["alerts"], marker)
             self.assertEqual((self.ac2.saves, self.book.members[member_no], result["counts"].get("type_on")), ([], "GUEST", None), marker)
         self.assertNotIn("member_core_not_ready", self.run_trip(apply=False)["alerts"])
+        self.assertIn("member_core_not_ready", self.run_trip(apply=False, ac2_write_enabled=True)["alerts"])
         self.assertNotIn("member_core_not_ready", self.run_trip(ac2_write_enabled=False, shopify_write_enabled=True)["alerts"])
-        self.core_marker = (XT, dl.ts(self.now - xt.MEMBER_CORE_FRESH + timedelta(minutes=1)))
+        nearly_stale = dl.ts(self.now - xt.MEMBER_CORE_FRESH + timedelta(minutes=1))
+        self.core_marker = (XT, nearly_stale, nearly_stale)
         result = self.run_trip()
         self.assertNotIn("member_core_not_ready", result["alerts"])
         self.assertEqual((result["counts"]["type_on"], self.book.members[member_no]), (1, XT))
         # The way back waits too while the run is held, but undo never does.
-        self.core_marker = (None, None)
+        self.core_marker = (None, None, None)
         self.use_up(code)
         self.assertEqual((self.run_trip()["counts"].get("type_off"), self.book.members[member_no]), (None, XT))
         result = self.trip_engine(self.cfg(ac2_write_enabled=True)).undo(limit=5, apply=True)

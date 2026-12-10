@@ -1217,7 +1217,13 @@ class CliTests(Base):
         code, out = self.main("observe", "--config", path, factory=self.factory)
         self.assertEqual((code, out["counts"]["would_lower"], out["alert_status"]), (0, 1, "disabled"))
         self.assert_private(out)
-        self.assertEqual(self.main("status", "--config", path)[1]["runs"], 1)
+        status = self.main("status", "--config", path)[1]
+        # Slice S3 (G2 L1): status shows whether the member core is ready
+        # for AutoCount moves (here no member core ledger: not ready).
+        self.assertEqual((status["runs"], status["member_core_ready"]), (1, False))
+        ready = (json.loads(Path(path).read_text(encoding="utf-8"))["xt_member_type"], dl.ts(self.now), dl.ts(self.now))
+        with mock.patch.object(xt.tags, "read_member_core_traveller_type", lambda config: ready):
+            self.assertIs(self.main("status", "--config", path)[1]["member_core_ready"], True)
         code, digest = self.main("digest", "--config", path)
         self.assertEqual((digest["runs"]["completed"], digest["latest"]["would_lower"]), (1, 1))
 

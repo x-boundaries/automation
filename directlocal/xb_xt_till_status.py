@@ -160,10 +160,30 @@ CREATES_NEED_S4 = True
 # #355 slice S3: the member core records the traveller type it knows on each
 # run (its ledger's traveller_member_type row; it runs every 15 minutes). An
 # AutoCount move needs that row to name this tool's type and to be at most
-# this old; else the move waits (alert member_core_not_ready). Without this, a
-# traveller's S$300 order read by a member core that does not know the type
-# is settled "not in scope" for good and never upgraded.
+# this old, and to be from the member core's latest observe or apply run (a
+# member core rolled back to older code leaves the row behind but records its
+# runs; G2 M1); else the move waits (alert member_core_not_ready). Without
+# this, a traveller's S$300 order read by a member core that does not know the
+# type is settled "not in scope" for good and never upgraded.
 MEMBER_CORE_FRESH = timedelta(hours=24)
+
+
+def member_core_ready(config: "XtConfig", now: datetime,
+                      read: Callable[[], tuple[str | None, str | None, str | None]] | None = None) -> bool:
+    """#355 slice S3: the member core's ledger names this tool's traveller
+    type, in a row written within ``MEMBER_CORE_FRESH`` and no earlier than
+    the start of the member core's latest observe or apply run (read only; a
+    read failure, a missing value or an unreadable time is "not ready",
+    never a guess)."""
+
+    try:
+        value, written, run_started = (read or (lambda: tags.read_member_core_traveller_type(config)))()
+    except dl.DirectLocalError:
+        return False
+    at = dl.parse_created_at(written) if isinstance(written, str) else None
+    run_at = dl.parse_created_at(run_started) if isinstance(run_started, str) else None
+    return (value == config.xt_member_type and at is not None and run_at is not None and at >= run_at
+            and -CLOCK_TOLERANCE <= now - at <= MEMBER_CORE_FRESH)
 
 
 # --------------------------------------------------------------------------
@@ -1786,7 +1806,7 @@ class XtEngine:
     def __init__(self, config: XtConfig, ledger: XtLedger, *, shopify: Any, book: Callable[[list[str], date, date], dict[str, Any]],
                  inputs: Callable[[], tuple[list, list, list]] | None = None, ac2: Any = None,
                  writer_probe: Callable[[int, str | None], str] = dl.probe_writer, move_lock: Callable[[], Any] | None = None,
-                 core_traveller: Callable[[], tuple[str | None, str | None]] | None = None):
+                 core_traveller: Callable[[], tuple[str | None, str | None, str | None]] | None = None):
         self.config = config
         self.ledger = ledger
         self.shopify = shopify
@@ -1798,16 +1818,9 @@ class XtEngine:
         self._core_traveller = core_traveller or (lambda: tags.read_member_core_traveller_type(config))
 
     def member_core_ready(self, now: datetime) -> bool:
-        """#355 slice S3: the member core's ledger names this tool's traveller
-        type, written within ``MEMBER_CORE_FRESH`` (read only; a read failure
-        is "not ready", never a guess)."""
+        """#355 slice S3: see the module function ``member_core_ready``."""
 
-        try:
-            value, written = self._core_traveller()
-        except dl.DirectLocalError:
-            return False
-        at = dl.parse_created_at(written) if isinstance(written, str) else None
-        return value == self.config.xt_member_type and at is not None and -CLOCK_TOLERANCE <= now - at <= MEMBER_CORE_FRESH
+        return member_core_ready(self.config, now, self._core_traveller)
 
     def _alert_once(self, summary: RunSummary, code: str, subject: str, code_name: str, member_no: str | None = None) -> None:
         summary.count(code)
@@ -2742,7 +2755,10 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, X
             _emit({"status": "refused", "code": exc.code})
             return 2
         if args.command == "status":
-            _emit(ledger.status(config))
+            # Slice S3 (G2 L1): whether the member core is ready for AutoCount
+            # moves, shown whatever the switch (the member core step before
+            # the switch checks it here); read only, never a reason to refuse.
+            _emit({**ledger.status(config), "member_core_ready": member_core_ready(config, clock())})
             return 0
         apply = args.command in ("apply", "undo-shopify")
         factory = engine_factory or (lambda cfg, led, write: build_real_engine(cfg, led, environ=environ, apply=write,
