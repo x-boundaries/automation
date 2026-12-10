@@ -46,6 +46,7 @@ Expense bills (utilities, telco, Town Council, courier) are **out of scope**: Au
 | `invoice_date_in_future` | invoice date not after today |
 | `creditor_not_found`, `creditor_inactive` | the mapped creditor exists and is active |
 | `supplier_invoice_no_used` | no live PI or AP invoice of that creditor has this supplier invoice number (AutoCount also refuses duplicates itself) |
+| `supplier_invoice_no_used_by_cancelled` | no cancelled PI or AP invoice of that creditor has it either: AutoCount refuses at `Save` a number that a cancelled document still holds (test-book proof, December 2026), so the row is held before any AutoCount call. Checked only when no live document holds it |
 | `marker_already_used` | no live PI carries this row's marker |
 | `line_item_not_on_pc` | every line's item code is on an open PC of the creditor |
 | `line_unit_cost_not_pc_price` | the PC unit price equals the invoice unit cost, within S$0.01 |
@@ -91,7 +92,8 @@ All files are UTF-8 JSON. `<row_id>` matches `^[a-z0-9][a-z0-9_-]{7,63}$` and eq
 - `payload` is the `pending/<row_id>.json` payload, copied unchanged. `item_code` is **our** AutoCount item code (from our sales report), not the supplier's.
 - `payload_sha256` = sha256 of the canonical form of `payload`: keys sorted at every level, no whitespace (`,` and `:` separators), UTF-8, non-ASCII characters written as is (not `\u` escaped). A mismatch holds the row (`approval_payload_sha256_mismatch`).
 - `approved_at` (with a time zone) identifies the approval. Each approval is posted at most once. After an undo, a **new tick** (new `approved_at`) is needed to post the row again. A row the poster held because AutoCount refused it is not retried until a new tick.
-- A tick the poster first sees while the row is `POSTED` is **used up**: it is answered (`POSTED`, with its `approved_at`) and never posts later, even after an undo. Only a tick made after the undo posts the row again.
+- **Undo, then post again:** cancelling a PI cancels its AP invoice too, but both keep the supplier invoice number, and AutoCount refuses that number again. So a new tick of the same row is held with `supplier_invoice_no_used_by_cancelled` and never reaches AutoCount. To re-enter the invoice, accounts key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), and the automation owner drops the row.
+- A tick the poster first sees while the row is `POSTED` is **used up**: it is answered (`POSTED`, with its `approved_at`) and never posts later, even after an undo. Only a tick made after the undo is taken as a new approval (and held, as below, while a cancelled document keeps its supplier invoice number).
 - Keys are closed: an unknown key holds the row (`approval_payload_keys_invalid`). Currency must be `SGD`.
 
 ### `undo/<row_id>.json` (written by n8n when Undo is ticked on a POSTED row)
@@ -146,8 +148,9 @@ When the last post or undo was tried and not made, the file also carries `detail
   - `check_problem`: `empty`, `unreadable` or `differs`;
   - `check_line`: the plan line, counted from 1.
   For `row_count`, it gives `rows_found` and `rows_expected` instead. The lines are checked before the row count, so an extra row still shows that every planned line arrived.
+- For an AutoCount refusal (`ac2_refused_*`), `refusal_hints` names which fixed topics AutoCount's message mentioned, comma-separated in this order: `supplier_invoice_no`, `duplicate`, `cancelled`, `period_closed`, `access_right`, `credit_limit`, `quantity`, `stock`, `date`; or `none`. The bridge matches the message against a fixed pattern per topic and passes on only these names, never the message.
 
-These fields are step, type, call, check and assembly names, line numbers, row counts and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
+These fields are step, type, call, check, hint and assembly names, line numbers, row counts and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
 
 When the bridge gave no answer at all (reason `bridge_no_answer`), `detail` says how it ended instead:
 - `stage`: `bridge_crashed` (it exited with an error and no answer), `bridge_output_unreadable` or `bridge_timeout`;
@@ -207,6 +210,7 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 - **`audit.jsonl` ends with a partial line** (power cut during a write): the poster stops with `audit_tail_invalid`. Move the file aside, keep it, remove the partial last line in a copy, put the copy back, run again.
 - **An AutoCount update:** the pins no longer match, every write stops with `autocount_build_not_qualified`. Rerun `probe` and the test-book proof, then update the pins.
 - **Stop everything now:** create `STOP` in the state folder. Delete it to resume.
+- **Old claim files in `claims/`** (`fence-<32 hex>.claim`, zero bytes): one is left by every post or cancel that reached `Save` or `CancelDocument`, made or refused. They are harmless: every post or cancel uses a new random fence, and a claim blocks only a second call for its own fence. They may be removed only when no run is going (no `poster.lock`) and the audit has no open `post_intent` or `cancel_intent` (each is followed by its outcome line); keep the audit itself.
 
 ## Bridge
 
@@ -226,7 +230,7 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 
 After an undo, the PI's `DocTransfer` rows stay (AutoCount keeps them), so the read-back checks that each PC line's `TransferedQty` fell by exactly what those rows took (`undo_readback_pc_transfered_qty` otherwise). The live-PI quantity on a PC line (used by `pc_qty_not_enough`) is the sum of `DocTransfer` rows to PIs that are not cancelled.
 
-A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes, the call that failed and the .NET exception type name. When an assembly would not load, the bridge also gives its name and version (or bare file name), the HRESULT, and the type of what stopped it.
+A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes, the call that failed, the .NET exception type name and, for an AutoCount refusal, the fixed hint names its message matched. When an assembly would not load, the bridge also gives its name and version (or bare file name), the HRESULT, and the type of what stopped it.
 
 **Loading AutoCount's assemblies.** `Accounting.exe` has binding redirects in its own config; `powershell.exe` has none. So the bridge registers one resolver, before login, for both `probe` and the session. It serves any version of a name the AutoCount folder holds from that folder.
 - It is compiled C#, never a PowerShell scriptblock. A scriptblock handler needs PowerShell's own resources. Once AutoCount's login has set a UI culture other than PowerShell's neutral one, a load the folder cannot serve runs the scriptblock, its resource lookup fails to bind and runs it again, and the process dies of a stack overflow. The member sync hit the same failure and uses the same cure.

@@ -94,6 +94,9 @@ BRIDGE_DETAIL_RES = {
     "check_line": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
     "rows_found": re.compile(r"\A[0-9]{1,4}\Z"),
     "rows_expected": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
+    # an AutoCount refusal: which fixed hint names its message matched (the message itself never leaves the bridge)
+    "refusal_hints": re.compile(r"\A(?:none|(?:supplier_invoice_no|duplicate|cancelled|period_closed|access_right|credit_limit|quantity|stock|date)"
+                                r"(?:,(?:supplier_invoice_no|duplicate|cancelled|period_closed|access_right|credit_limit|quantity|stock|date)){0,8})\Z"),
 }
 
 MONEY_TOLERANCE = Decimal("0.01")
@@ -645,8 +648,12 @@ SQL = {
                  "WHERE t.ToDocType = 'PI' AND t.FromDocType = 'PG' AND t.FromDocDtlKey = d.DtlKey AND x.Cancelled = 'F') AS pi_qty "
                  "FROM PurchaseConsignment h JOIN PurchaseConsignmentDTL d ON d.DocKey = h.DocKey "
                  "WHERE h.CreditorCode = ? AND h.Cancelled = 'F' ORDER BY h.DocDate, h.DocKey, d.DtlKey"),
-    "duplicates": ("SELECT (SELECT COUNT(*) FROM PI WHERE CreditorCode = ? AND UPPER(SupplierInvoiceNo) = UPPER(?) AND Cancelled = 'F') AS pi_n, "
-                   "(SELECT COUNT(*) FROM APInvoice WHERE CreditorCode = ? AND UPPER(SupplierInvoiceNo) = UPPER(?) AND Cancelled = 'F') AS ap_n"),
+    # live (_n) and cancelled (_c) holders of a supplier invoice number: AutoCount refuses both at Save (VM proof r10).
+    "duplicates": ("SELECT p.n AS pi_n, p.c AS pi_c, a.n AS ap_n, a.c AS ap_c FROM "
+                   "(SELECT ISNULL(SUM(CASE WHEN Cancelled = 'F' THEN 1 ELSE 0 END), 0) AS n, ISNULL(SUM(CASE WHEN Cancelled = 'F' THEN 0 ELSE 1 END), 0) AS c "
+                   "FROM PI WHERE CreditorCode = ? AND UPPER(SupplierInvoiceNo) = UPPER(?)) p CROSS JOIN "
+                   "(SELECT ISNULL(SUM(CASE WHEN Cancelled = 'F' THEN 1 ELSE 0 END), 0) AS n, ISNULL(SUM(CASE WHEN Cancelled = 'F' THEN 0 ELSE 1 END), 0) AS c "
+                   "FROM APInvoice WHERE CreditorCode = ? AND UPPER(SupplierInvoiceNo) = UPPER(?)) a"),
     "marker": "SELECT DocKey AS doc_key, DocNo AS doc_no, Cancelled AS cancelled FROM PI WHERE RefNo2 = ? ORDER BY DocKey",
     "pi_head": ("SELECT DocKey AS doc_key, DocNo AS doc_no, DocDate AS doc_date, CreditorCode AS creditor_code, "
                 "SupplierInvoiceNo AS supplier_invoice_no, RefNo2 AS ref_no2, Cancelled AS cancelled FROM PI WHERE DocKey = ?"),
@@ -759,9 +766,10 @@ class SqlReader:
     def pc_lines(self, creditor_code: str) -> list[dict[str, Any]]:
         return self._rows("pc_lines", creditor_code)
 
-    def duplicates(self, creditor_code: str, invoice_no: str) -> int:
+    def duplicates(self, creditor_code: str, invoice_no: str) -> tuple[int, int]:
+        """(live, cancelled): PIs and AP invoices of the creditor holding this supplier invoice number."""
         row = self._rows("duplicates", creditor_code, invoice_no, creditor_code, invoice_no)[0]
-        return int(row["pi_n"]) + int(row["ap_n"])
+        return int(row["pi_n"]) + int(row["ap_n"]), int(row["pi_c"]) + int(row["ap_c"])
 
     def marker_docs(self, marker: str) -> list[dict[str, Any]]:
         return self._rows("marker", marker)
@@ -1309,8 +1317,13 @@ class Poster:
             reasons.append("creditor_not_found")
         elif not active:
             reasons.append("creditor_inactive")
-        if self.reader.duplicates(supplier.creditor_code, approval.invoice_no) > 0:
+        live, cancelled = self.reader.duplicates(supplier.creditor_code, approval.invoice_no)
+        if live > 0:
             reasons.append("supplier_invoice_no_used")
+        elif cancelled > 0:
+            # AutoCount refuses at Save a supplier invoice number that a cancelled PI or AP invoice still holds
+            # (VM proof r10, C7), so a repost after an undo needs the number re-keyed: hold before any AutoCount call.
+            reasons.append("supplier_invoice_no_used_by_cancelled")
         if any(str(d["cancelled"]).upper() != "T" for d in self.reader.marker_docs(marker_for(approval.row_id))):
             reasons.append("marker_already_used")
         allocations, alloc_reasons = allocate(approval, self.reader.pc_lines(supplier.creditor_code), supplier.tax_code)
@@ -1587,8 +1600,9 @@ class Poster:
     # -- test-book proof -------------------------------------------------
     def proof_native_duplicate(self, row_id: str) -> dict[str, Any]:
         """Test book only: posts an approval whose ONLY failing guard is the
-        duplicate supplier invoice number, to prove AutoCount refuses it too.
-        Any other failing guard, or any other book, refuses the proof."""
+        duplicate supplier invoice number (held by a live document, or only
+        by cancelled ones), to prove AutoCount refuses it too. Any other
+        failing guard, or any other book, refuses the proof."""
 
         if self.settings.book != TEST_BOOK or self.settings.live_ok or self.settings.dry_run:
             raise PosterError("proof_needs_test_book_posting_on")
@@ -1599,7 +1613,7 @@ class Poster:
         if self.ledger.row(row_id).status not in ("NEW", "HELD", "DRY_RUN"):
             raise PosterError("proof_row_not_open")
         allocations, reasons, supplier = self.evaluate(approval)
-        if reasons != ["supplier_invoice_no_used"] or supplier is None or not supplier.enabled:
+        if reasons not in (["supplier_invoice_no_used"], ["supplier_invoice_no_used_by_cancelled"]) or supplier is None or not supplier.enabled:
             raise PosterError("proof_guards_not_only_duplicate")
         before = self.reader.counts()
         self._post(approval, supplier, allocations, proof=True)

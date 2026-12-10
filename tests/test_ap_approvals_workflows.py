@@ -686,6 +686,12 @@ class SyncTests(unittest.TestCase):
             ("HELD", {"reason": "supplier_not_mapped,item_not_found"},
              ("HELD", "", "Held (supplier_not_mapped,item_not_found): the poster tries it again on every run and posts it"
                       " once the cause is fixed. No need to tick again.")),
+            # VM proof r10: AutoCount refuses a number a cancelled PI holds, so the note says what to do instead of "fix it"
+            ("HELD", {"reason": "item_not_found,supplier_invoice_no_used_by_cancelled"},
+             ("HELD", "", "Held (item_not_found,supplier_invoice_no_used_by_cancelled): a cancelled PI in AutoCount still holds this"
+                      " supplier invoice number, so it cannot be posted again under the same number. Ask accounts to key it into"
+                      " AutoCount by hand with a suffix on the supplier invoice number (for example -R1), then ask the automation"
+                      " owner to drop this row.")),
             ("DRY_RUN", {"would": "post"}, ("DRY_RUN", "", "Dry run: would post. Nothing was posted.")),
             ("DRY_RUN", {"would": "hold", "reason": "total_mismatch"},
              ("DRY_RUN", "", "Dry run: would hold (total_mismatch). Nothing was posted.")),
@@ -900,7 +906,9 @@ class SyncTests(unittest.TestCase):
         self.assertEqual([], old.codes())
         done = SyncRound([asked], files, dict(keys, **{files[0]["id"]: result_file(
             self.ROW, "CANCELLED", NOW_MS - 10 * MINUTE, doc="PI-00123", requested_at=sgt(u1))}))
-        self.assertEqual(("CANCELLED", "Cancelled in AutoCount. To post it again, clear both boxes, then tick Approve."),
+        self.assertEqual(("CANCELLED", "Cancelled in AutoCount. AutoCount keeps this supplier invoice number on the cancelled PI and"
+                                       " refuses it again, so a new Approve is held: to re-enter the invoice, ask accounts to key it"
+                                       " in by hand with a suffix on the number."),
                          (done.update(self.ROW)["status"], done.update(self.ROW)["note"]))
         refused = SyncRound([asked], files, dict(keys, **{files[0]["id"]: result_file(
             self.ROW, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-00123", reason="undo_paid", requested_at=sgt(u1))}))

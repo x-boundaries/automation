@@ -367,9 +367,35 @@ function Get-XbApInnerException {
     return $current
 }
 
+# Fixed hint names for an AutoCount refusal, each set when its pattern is in
+# the vendor message. Only these names leave the bridge, never the message:
+# VM proof r10 refused at Save with a bare AutoCount.AppException, and the
+# cause (a supplier invoice number a cancelled PI still holds) was inferred.
+$script:XbApRefusalHints = [ordered]@{
+    supplier_invoice_no = 'supplier\s*inv(oice)?\.?\s*no|supplier\s+invoice'
+    duplicate           = 'duplicat|already\s+(exist|used|been\s+used|in\s+use)|\bexists\b'
+    cancelled           = 'cancel'
+    period_closed       = 'period|closed|locked'
+    access_right        = 'access\s*right|permission|not\s+authori|unauthori'
+    credit_limit        = 'credit\s*limit|overdue'
+    quantity            = '\bqty\b|quantity|transfer'
+    stock               = 'stock|negative'
+    date                = '\bdate\b'
+}
+
+function Get-XbApRefusalHints {
+    # The hint names whose pattern matches, comma-separated in a fixed order, or $null.
+    param([AllowNull()][AllowEmptyString()][string]$Message)
+    if ([string]::IsNullOrWhiteSpace($Message)) { return $null }
+    $found = @($script:XbApRefusalHints.Keys | Where-Object { $Message -match $script:XbApRefusalHints[$_] })
+    if ($found.Count -eq 0) { return "none" }
+    return ($found -join ",")
+}
+
 function New-XbApVendorError {
     # A vendor exception becomes a fixed code, the call that threw and the
-    # type name only (plus the assembly detail when a load failed).
+    # type name only (plus the assembly detail when a load failed, and for an
+    # AutoCount refusal the fixed hint names its message matched).
     param([Parameter(Mandatory)][System.Exception]$Exception, [Parameter(Mandatory)][string]$Stage, [Parameter(Mandatory)][string]$CallName)
     $inner = Get-XbApInnerException -Exception $Exception
     $typeName = $inner.GetType().FullName
@@ -386,6 +412,10 @@ function New-XbApVendorError {
     $err.Data["xb_stage"] = $Stage
     $err.Data["xb_exception_type"] = $typeName
     $err.Data["xb_call"] = $CallName
+    if ($code -like "ac2_refused_*") {
+        $hints = Get-XbApRefusalHints -Message $inner.Message
+        if ($null -ne $hints) { $err.Data["xb_refusal_hints"] = $hints }
+    }
     $load = Get-XbApLoadDetail -Exception $Exception
     if ($null -ne $load) { $err.Data["xb_load"] = $load }
     return $err
@@ -991,6 +1021,7 @@ catch {
         $out.stage = [string]$exception.Data["xb_stage"]
         $out["exception_type"] = [string]$exception.Data["xb_exception_type"]
         $out["call"] = [string]$exception.Data["xb_call"]
+        if ($exception.Data.Contains("xb_refusal_hints")) { $out["refusal_hints"] = [string]$exception.Data["xb_refusal_hints"] }
         if ($exception.Data.Contains("xb_load")) { $load = $exception.Data["xb_load"] }
     }
     else {

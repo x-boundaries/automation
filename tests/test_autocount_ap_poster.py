@@ -96,10 +96,10 @@ class FakeBook:
         return copy.deepcopy(rows) if creditor == CREDITOR else []
 
     def duplicates(self, creditor, invoice_no):
-        n = sum(1 for pi in self.pis.values() if pi["head"]["cancelled"] == "F" and pi["head"]["creditor_code"] == creditor
-                and pi["head"]["supplier_invoice_no"].upper() == invoice_no.upper())
-        n += sum(1 for ap_inv in self.ap_invoices if ap_inv["creditor_code"] == creditor and ap_inv["supplier_invoice_no"].upper() == invoice_no.upper())
-        return n
+        """(live, cancelled) holders, PIs and AP invoices, as the pinned SQL counts them."""
+        docs = [pi["head"] for pi in self.pis.values()] + self.ap_invoices
+        held = [d for d in docs if d["creditor_code"] == creditor and d["supplier_invoice_no"].upper() == invoice_no.upper()]
+        return sum(1 for d in held if d.get("cancelled", "F") == "F"), sum(1 for d in held if d.get("cancelled", "F") != "F")
 
     def marker_docs(self, marker):
         return [{"doc_key": k, "doc_no": pi["head"]["doc_no"], "cancelled": pi["head"]["cancelled"]} for k, pi in sorted(self.pis.items())
@@ -705,14 +705,46 @@ class UndoTests(PosterCase):
         code, _ = self.run_poster(self.posting())
         self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_ATTENTION, "CANCELLED", "undo_readback_pc_transfered_qty"))
 
-    def test_repost_after_cancel_needs_a_new_tick(self):
+    def test_repost_after_cancel_of_the_same_supplier_invoice_no_is_held_before_autocount(self):
+        # VM proof r10, C7: with only the cancelled PI and its cancelled AP invoice holding the number, the
+        # guard let the repost through and AutoCount refused it at Save (ac2_refused_other).
         self.posted()
         self.undo()
         self.run_poster(self.posting())
         self.put(approved(approved_at="2027-01-10T11:00:00+08:00"))
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.posts), 1)
+        result = self.result()
+        self.assertEqual((code, result["status"], result["reason"], result["approved_at"]),
+                         (ap.EXIT_OK, "HELD", "supplier_invoice_no_used_by_cancelled", "2027-01-10T11:00:00+08:00"))
+        self.assertNotIn("requested_at", result)
+        # the same invoice re-keyed with a new supplier invoice number posts
+        self.put(approved(approved_at="2027-01-10T12:00:00+08:00", body=payload(invoice_no="INV-EX-0001-R1")))
         self.run_poster(self.posting())
-        self.assertEqual(len(self.bridge.posts), 2)
+        self.assertEqual((len(self.bridge.posts), self.result()["status"]), (2, "POSTED"))
+
+    def test_supplier_invoice_no_holders_live_first_then_cancelled(self):
+        # only a cancelled AP invoice holds it
+        self.book.ap_invoices.append({"creditor_code": CREDITOR, "supplier_invoice_no": "inv-ex-0001", "cancelled": "T"})
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.assertEqual((self.bridge.posts, self.result()["reason"]), ([], "supplier_invoice_no_used_by_cancelled"))
+        # a live holder as well: the live reason alone
+        self.setUp()
+        self.book.ap_invoices += [{"creditor_code": CREDITOR, "supplier_invoice_no": "inv-ex-0001", "cancelled": "T"},
+                                  {"creditor_code": CREDITOR, "supplier_invoice_no": "INV-EX-0001", "cancelled": "F"}]
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.assertEqual((self.bridge.posts, self.result()["reason"]), ([], "supplier_invoice_no_used"))
+        # another creditor's cancelled document does not count
+        self.setUp()
+        self.book.ap_invoices.append({"creditor_code": "OTHER-EX", "supplier_invoice_no": "INV-EX-0001", "cancelled": "T"})
+        self.put(approved())
+        self.run_poster(self.posting())
         self.assertEqual(self.result()["status"], "POSTED")
+        sql = ap.SQL["duplicates"]
+        self.assertNotIn("Cancelled = 'F')", sql)  # the counts are no longer live only
+        self.assertEqual(sql.count("?"), 4)
 
     def test_cancel_refused_stays_posted_with_reason(self):
         self.posted()
@@ -764,10 +796,10 @@ class UndoTests(PosterCase):
         # K2 was answered (POSTED) while the PI stood; the Undo was answered too
         self.assertEqual((posted_answer["status"], posted_answer["approved_at"]), ("POSTED", "2027-01-10T08:00:00+08:00"))
         self.assertEqual(self.result()["requested_at"], "2027-01-10T09:30:00+08:00")
-        # a tick made after the Undo still posts
+        # a tick made after the Undo is answered as a new tick (the same supplier invoice number is then held, VM proof r10)
         self.put(approved(approved_at="2027-01-10T11:00:00+08:00"))
         self.run_poster(self.posting())
-        self.assertEqual((len(self.bridge.posts), self.result()["status"]), (2, "POSTED"))
+        self.assertEqual((len(self.bridge.posts), self.result()["status"], self.result()["reason"]), (1, "HELD", "supplier_invoice_no_used_by_cancelled"))
         self.assertNotIn("requested_at", self.result())
 
     def test_trace_d_a_retried_undo_refused_again_gets_a_fresh_answer(self):

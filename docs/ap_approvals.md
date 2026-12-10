@@ -67,7 +67,7 @@ automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the
 | `HELD` | the poster did not post it (reason codes in the note); it keeps the approval and tries it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
 | `POSTED` | the PI is in AutoCount (`ac2_doc_no`) | check it in AutoCount; tick **Undo** only to cancel it |
 | `UNDO_REQUESTED` | the undo file is written; the poster cancels the PI on its next run | nothing |
-| `CANCELLED` | the PI was cancelled by an undo | to post it again: clear both boxes, wait until the row shows `WAITING` (the next sync, at most 15 minutes), then tick **Approve** |
+| `CANCELLED` | the PI was cancelled by an undo (its AP invoice is cancelled with it) | AutoCount keeps the supplier invoice number on the cancelled PI and refuses it again, so the poster holds a new **Approve** of this row (`supplier_invoice_no_used_by_cancelled`). To re-enter the invoice, ask accounts to key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), then ask the automation owner to drop the row |
 
 A `POSTED` row whose undo was refused keeps `POSTED` with the note `Undo refused (<reason>)`: clear **Undo**, wait
 until the note is back to `Posted into AutoCount.` (the next sync), then tick it again to retry. A box cleared and

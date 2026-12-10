@@ -93,6 +93,8 @@ namespace XbApFake {
     public void PartialTransfer(TransferFrom transferFrom, string transferFromDocNo, string packageCode, decimal qty, long fromDocDtlKey) { throw new WrongOverloadException(); }
     public void Save() {
       if (Mode == "dup") { throw new FakeDuplicateSupplierDocumentException(); }
+      if (Mode == "refused_used") { throw new AutoCount.AppException("Supplier Invoice No. EX-SECRET-0011 already exists (Cancelled document PI-EX77)."); }
+      if (Mode == "refused_plain") { throw new AutoCount.AppException("Something else entirely."); }
       for (int i = 0; i < links.Count; i++) { DataTableDetail.Rows[i]["FromDocDtlKey"] = links[i]; }
       DocNo = "PI-EX900"; DocKey = 900;
     }
@@ -135,6 +137,10 @@ namespace XbApFake {
     public FakePI Edit(string docNo) { throw new WrongOverloadException(); }
     public FakePI View(long docKey) { throw new WrongOverloadException(); }
   }
+}
+namespace AutoCount {
+  // VM proof r10: AutoCount refused a reposted supplier invoice number at Save with a bare AppException.
+  public class AppException : Exception { public AppException(string message) : base(message) {} }
 }
 """
 
@@ -266,6 +272,24 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((out["error"], out["stage"], out["exception_type"]), ("ac2_call_failed", "save", "XbApFake.FakeDuplicateSupplierDocumentException"))
         self.assertNotIn("example vendor text", json.dumps(out))
         self.assertTrue(self.claim().exists())
+
+    def test_an_autocount_refusal_carries_fixed_hint_names_never_its_message(self):
+        # VM proof r10: C7 was refused at Save with a bare AutoCount.AppException, so the cause had to be inferred.
+        code, out = self.harness("refused_used", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out), (1, {"error": "ac2_refused_other", "stage": "save", "step": "PurchaseInvoice.Save",
+                                           "exception_type": "AutoCount.AppException", "call": "PurchaseInvoice.Save",
+                                           "refusal_hints": "supplier_invoice_no,duplicate,cancelled"}))
+        for text in ("SECRET", "0011", "PI-EX77", "exists"):
+            self.assertNotIn(text, json.dumps(out))
+        # a message that matches no hint says so, still without its text (a new fence: the refusal left its claim)
+        self.fence = "fence-" + "d" * 32
+        code, out = self.harness("refused_plain", "post", request(self.fence, post_payload()))
+        self.assertEqual((out["error"], out["refusal_hints"]), ("ac2_refused_other", "none"))
+        self.assertNotIn("Something", json.dumps(out))
+        # a call failure that is not an AutoCount refusal carries no hints
+        self.fence = "fence-" + "e" * 32
+        _code, out = self.harness("dup", "post", request(self.fence, post_payload()))
+        self.assertNotIn("refusal_hints", out)
 
     def test_assembly_load_failure_names_the_call_and_assembly_only(self):
         # VM proof r4: FileLoadException before Save, and the call and assembly were unknown.
