@@ -121,15 +121,24 @@ operations inbox only.
 
 A private claude.ai artifact (source `dashboards/ap_approvals/approval_page.html`; a copy is kept in the private
 mailbox).
-It reads the Sheet at view time through the viewer's own Google Sheets connector: no invoice data is ever written
-into the page source. It shows waiting rows (supplier, invoice, dates, total, links) with **Approve** per row and
+It finds the Sheet by itself: the viewer's own Google Drive connector (`search_files`) looks for spreadsheets titled
+exactly `AP approvals` that the viewer can see, and the page reads only the fixed tab `Approvals`. Exactly one match
+is read, after its row 1 is checked against the 15 headers; none, or more than one (each listed with a link), stops
+with a plain message and reads nothing, so the page never guesses between copies. Keep one spreadsheet with that
+exact title and share it with each approver (editor). A small **Use a different Sheet** link at the foot (also in
+those messages) lets a viewer pick one Sheet by its link; that choice is kept in that browser only, the band says
+"Sheet chosen by hand" while it is on, and **Find it automatically again** clears it. The page holds no Sheet id
+and no invoice data: it reads the Sheet at view time through the viewer's own Google Sheets connector. It shows
+waiting rows first (supplier, invoice, dates, total, links) with **Approve** per row and
 **Approve all waiting** (a confirm dialog lists the rows), and **Undo** on posted rows (confirm dialog). Before each
 write it reads the row again by `row_id`: a row that is no longer `WAITING` (approve) or `POSTED` (undo), or whose
 total changed, is refused. It writes only the `approve` or `undo` cell, as the viewer, so the Sheet's version
 history shows who approved. After writing it reads the Sheet back: if rows were sorted or moved during the write,
 so that the tick landed on another invoice, it names that Sheet row and says to clear the box there. Without the
 connector, or if a read fails, it says so and links the Sheet, where the same ticks work by hand. The page needs the
-viewer's Google Sheets connector (tools `get_values` and `update_values`) and edit access to the Sheet.
+viewer's Google Drive connector (tool `search_files`), Google Sheets connector (tools `get_values` and
+`update_values`) and edit access to the Sheet. Offline tests: `tests/test_ap_approval_page.py` (the real page in
+headless Chrome behind fake connectors, fake rows only).
 
 ## When it stops
 
@@ -191,12 +200,22 @@ Running the email again files nothing twice, sends no second notice, and adds th
    credential to every HTTP node; set the workflow ids. Update `XB Accounts Notice Email` from the merged export
    (back up first; keep every private value, `test_mode`, `live_kinds` and the published state; the diff is the two
    kinds and their check only). Update the consignment check from the merged export with `approval_rows` still
-   `false`. Read back each workflow (inactive, bound, no placeholder left).
-3. **Same phrase**: publish the approval page privately (it holds no Sheet id: each viewer pastes the Sheet link
-   once and the page remembers it in that browser); open it as digital@, paste the Sheet link and check it lists the
-   empty Sheet. Put its link in Daily Notices `page_url`.
-4. **"OK AP approvals on"**: activate Sync and Daily Notices; set `approval_rows` to `true` in the consignment check;
-   share the Sheet (editor) and the page to accounts@. The poster stays in dry run, so a tick gives `DRY_RUN` rows
+   `false`. Read back each workflow (inactive, bound, no placeholder left). If the consignment check is already
+   published at this point (switched on by the invoice intakes go-live), publish Save Queue File and then Add Row
+   first, as in step 4, before updating it: n8n refuses to publish a workflow whose Execute Workflow target is not
+   published, even while `approval_rows` is `false`.
+3. **Same phrase**: publish the approval page privately (it holds no Sheet id: it finds the `AP approvals` Sheet in
+   each viewer's Google Drive); open it as digital@ and check it finds the Sheet by itself and lists the empty Sheet.
+   Put its link in Daily Notices `page_url`.
+4. **"OK AP approvals on"**, in this order (n8n refuses to publish a workflow whose Execute Workflow target is not
+   published):
+   1. publish AP Approvals - Save Queue File, then AP Approvals - Add Row (skip any already published in step 2;
+      both run only when called);
+   2. activate Sync and Daily Notices;
+   3. set `approval_rows` to `true` in the consignment check (and publish that change if the check is published);
+   4. share the Sheet (editor) and the page to accounts@.
+
+   Read back that all four AP workflows are published. The poster stays in dry run, so a tick gives `DRY_RUN` rows
    only. Read back after the next consignment email: one `WAITING` row, its pending file, no alert.
 5. **"OK AP approvals go-live"** (with the poster's own switch-on): share the Sheet and the page to the director and
    the accounts lead; add `AP_APPROVE,AP_POSTED` to `live_kinds` of `XB Accounts Notice Email` so the notices go to
@@ -206,7 +225,8 @@ Running the email again files nothing twice, sends no second notice, and adds th
 ### Rollback
 
 - Stop: deactivate Sync and Daily Notices, and set `approval_rows` to `false`. Ticks then wait; nothing new is
-  written to `approved/` or `undo/`.
+  written to `approved/` or `undo/`. Leave Save Queue File and Add Row published: they run only when called, and
+  the consignment check cannot be published again while Add Row is not.
 - The Sheet, the queue files and the page hold no secrets and are kept; delete them only on the owner's OK.
 - `XB Accounts Notice Email`: re-apply its backup (the new kinds are unused while the notices are off).
 

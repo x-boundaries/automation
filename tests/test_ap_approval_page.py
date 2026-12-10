@@ -1,0 +1,357 @@
+"""Offline tests for the AP approvals page (dashboards/ap_approvals/approval_page.html, runbook docs/ap_approvals.md).
+
+Two real paths, fake data only:
+
+- Static: the page keeps the Sheet contract of n8n-workflows/shared/xb_ap_approvals.js (the same 15 headers), a
+  fixed tab name, and holds no Sheet id.
+- Headless Chrome loads the real page inside iframes (1400px and 375px wide) behind
+  tests/fixtures/ap_approval_page_stub.js, which stands in for claude.ai: a fake Google Drive search_files and a fake
+  Google Sheets get_values / update_values. It checks that the page finds the Sheet by itself (one, zero and several
+  matches, over two result pages), reads only the fixed Approvals tab, never guesses, keeps the hidden "Use a
+  different Sheet" choice working and visible, escapes every value from the Sheet, ticks exactly one cell per
+  approve or undo, and lays out at phone width without sideways scroll and with 44px targets.
+
+No Google Drive, Google Sheets, Claude or network access (the page's web font link may fail offline; layout uses the
+fallback fonts). A missing Chrome fails the tests (set XB_CHROME to the browser path if it is not in a standard place).
+
+Screenshots for review: python tests/test_ap_approval_page.py --shots <folder>
+"""
+
+import html as htmllib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PAGE = ROOT / "dashboards" / "ap_approvals" / "approval_page.html"
+STUB = ROOT / "tests" / "fixtures" / "ap_approval_page_stub.js"
+SHARED = ROOT / "n8n-workflows" / "shared" / "xb_ap_approvals.js"
+DOC = ROOT / "docs" / "ap_approvals.md"
+
+ONE = "FAKEsheetONE0000000000000000000000000001"
+TWO = "FAKEsheetTWO0000000000000000000000000002"
+PICK = "FAKEsheetPICK000000000000000000000000003"
+FIND_QUERY = "title = 'AP approvals' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false"
+
+FRAMES = [
+    ("one", 1400), ("zero", 1400), ("several", 1400), ("paged", 1400), ("escape", 1400), ("approve", 1400),
+    ("undo", 1400), ("layout", 1400), ("pick", 1400), ("pickbad", 1400), ("pickstored", 1400), ("driveerr", 1400),
+    ("nomcp", 1400), ("empty", 1400), ("demo", 1400), ("demo", 375), ("several", 375),
+]
+
+RUNNER = """<!doctype html><meta charset="utf-8"><body style="margin:0"><pre id="out">pending</pre><script>
+var PAGE = %s, STUB = %s, FRAMES = %s, frames = [];
+FRAMES.forEach(function (f) {
+  var el = document.createElement("iframe");
+  el.style.cssText = "display:block;border:0;width:" + f[1] + "px;height:1600px";
+  el.srcdoc = "<script>window.__AP_SCENARIO = " + JSON.stringify(f[0]) + ";<\\/script><script>" + STUB + "<\\/script>" + PAGE;
+  document.body.appendChild(el);
+  frames.push(el);
+});
+var started = Date.now();
+(function poll() {
+  var all = frames.every(function (el) { try { return el.contentWindow.__ap_done; } catch (e) { return false; } });
+  if (!all && Date.now() - started < 60000) return setTimeout(poll, 50);
+  document.getElementById("out").textContent = JSON.stringify(frames.map(function (el, i) {
+    var r = null; try { r = el.contentWindow.__ap_result || null; } catch (e) { r = { error: String(e) }; }
+    return { scenario: FRAMES[i][0], width: FRAMES[i][1], result: r };
+  }));
+})();
+</script>"""
+
+
+def find_chrome():
+    env = os.environ.get("XB_CHROME")
+    if env and Path(env).is_file():
+        return env
+    for name in ("chrome", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for p in (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+              r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+              "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"):
+        if Path(p).is_file():
+            return p
+    raise AssertionError("Google Chrome or Chromium is required for the page tests; set XB_CHROME to its path")
+
+
+def chrome_cmd(tmp, name, *extra):
+    cmd = [find_chrome(), "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+           "--disable-extensions", "--hide-scrollbars", "--user-data-dir=" + str(Path(tmp) / ("profile-" + name)), *extra]
+    if sys.platform.startswith("linux"):
+        cmd.insert(1, "--no-sandbox")
+    return cmd
+
+
+def js_string(text):
+    # A JSON string literal that is also safe inside an inline <script>.
+    return json.dumps(text).replace("</", "<\\/")
+
+
+def run_chrome(tmp, frames=FRAMES):
+    page, stub = PAGE.read_text(encoding="utf-8"), STUB.read_text(encoding="utf-8")
+    runner = Path(tmp) / "runner.html"
+    runner.write_text(RUNNER % (js_string(page), js_string(stub), json.dumps(frames)), encoding="utf-8")
+    cmd = chrome_cmd(tmp, "runner", "--window-size=1500,1200", "--virtual-time-budget=60000", "--dump-dom", runner.as_uri())
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
+    start = proc.stdout.find('<pre id="out">')
+    end = proc.stdout.find("</pre>", start)
+    if start < 0 or end < 0:
+        raise AssertionError("Chrome returned no result; stderr: " + proc.stderr[-2000:])
+    text = htmllib.unescape(proc.stdout[start + len('<pre id="out">'):end])
+    if text == "pending":
+        raise AssertionError("the page did not finish inside Chrome's time budget")
+    return json.loads(text)
+
+
+# ------------------------------------------------------------------ static contract
+
+
+class PageContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.page = PAGE.read_text(encoding="utf-8")
+        cls.script = cls.page[cls.page.index("<script>"):]
+
+    def test_headers_equal_the_shared_sheet_contract(self):
+        def headers(src, name):
+            m = re.search(r"const " + name + r" = \[(.*?)\];", src, re.S)
+            self.assertIsNotNone(m, name + " not found")
+            return re.findall(r"'([a-z0-9_]+)'", m.group(1))
+        self.assertEqual(headers(self.page, "HEADERS"), headers(SHARED.read_text(encoding="utf-8"), "AP_HEADERS"))
+
+    def test_title_and_tab_are_fixed_in_the_code_and_named_in_the_runbook(self):
+        self.assertIn("const SHEET_TITLE = 'AP approvals';", self.script)
+        self.assertIn("const TAB = 'Approvals';", self.script)
+        self.assertNotIn("tabInput", self.page)
+        doc = DOC.read_text(encoding="utf-8")
+        self.assertIn("`AP approvals`", doc)
+        self.assertIn("`Approvals`", doc)
+
+    def test_page_holds_no_sheet_id_and_no_pasted_link_box_on_first_view(self):
+        # Long id-like tokens (Google file ids are 25 to 60 characters) must not appear in the public source.
+        self.assertEqual(re.findall(r"[A-Za-z0-9_-]{25,}", re.sub(r"https?://\S+", "", self.page)), [])
+        self.assertNotIn("/spreadsheets/d/1", self.page)
+        self.assertNotIn('id="sheetInput"', self.page)
+
+    def test_only_the_two_connectors_and_three_tools_are_called(self):
+        calls = set(re.findall(r"call\((DRIVE|SHEETS), '([a-z_]+)'", self.script))
+        self.assertEqual(calls, {("DRIVE", "search_files"), ("SHEETS", "get_values"), ("SHEETS", "update_values")})
+        self.assertNotIn("innerHTML", self.script)
+
+
+# ------------------------------------------------------------------ Chrome: the real page behind fake connectors
+
+
+class PageInChrome(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as tmp:
+            got = run_chrome(tmp)
+        cls.r = {}
+        for f in got:
+            res = f["result"]
+            if res is None:
+                raise AssertionError(f"{f['scenario']} @ {f['width']}px did not finish")
+            if res.get("error"):
+                raise AssertionError(f"{f['scenario']} @ {f['width']}px failed in the page: {res['error']}")
+            cls.r[(f["scenario"], f["width"])] = res
+
+    def calls(self, scn, width=1400, server=None, tool=None):
+        return [c for c in self.r[(scn, width)]["calls"]
+                if (server is None or c["server"] == server) and (tool is None or c["tool"] == tool)]
+
+    # ---- discovery
+    def test_one_match_is_found_by_exact_title_and_read_on_the_fixed_tab(self):
+        r = self.r[("one", 1400)]
+        search = self.calls("one", server="Google Drive", tool="search_files")
+        self.assertEqual(len(search), 1)
+        self.assertEqual(search[0]["input"]["query"], FIND_QUERY)
+        reads = self.calls("one", server="Google Sheets", tool="get_values")
+        self.assertEqual([c["input"] for c in reads], [{"spreadsheetId": ONE, "range": "'Approvals'"}])
+        self.assertEqual(r["phase"], "ready")
+        self.assertTrue(r["work"])
+        self.assertEqual(r["msg"], "")
+        self.assertIn("found in your Google Drive", r["sheetLine"])
+        self.assertEqual(r["sheetLink"], "https://docs.google.com/spreadsheets/d/" + ONE + "/edit")
+        # No box to paste a link or a tab name into on the page itself: only the hidden fallback dialog's one field.
+        self.assertEqual(r["inputs"], ["pickInput"])
+        self.assertFalse(r["pickOpen"])
+
+    def test_zero_matches_stop_with_a_plain_message_and_read_nothing(self):
+        r = self.r[("zero", 1400)]
+        self.assertEqual(r["phase"], "stopped")
+        self.assertIn('No Sheet called "AP approvals" is shared with you.', r["msg"])
+        self.assertIn("Use a different Sheet", r["msg"])
+        self.assertIn("crit", r["msgKind"])
+        self.assertFalse(r["work"])
+        self.assertEqual(self.calls("zero", server="Google Sheets"), [])
+
+    def test_several_matches_stop_list_each_copy_and_never_guess(self):
+        for scn in ("several", "paged"):
+            with self.subTest(scn):
+                r = self.r[(scn, 1400)]
+                self.assertEqual(r["phase"], "stopped")
+                self.assertIn('2 Sheets are called "AP approvals".', r["msg"])
+                self.assertIn("will not guess", r["msg"])
+                self.assertIn("Last changed 9 Dec 2026, 16:47 SGT", r["msg"])
+                for sid in (ONE, TWO):
+                    self.assertIn("https://docs.google.com/spreadsheets/d/" + sid + "/edit", r["hrefs"])
+                self.assertFalse(r["work"])
+                self.assertIsNone(r["sheetLink"])
+                self.assertEqual(self.calls(scn, server="Google Sheets"), [])
+        paged = self.calls("paged", server="Google Drive")
+        self.assertEqual([c["input"].get("pageToken") for c in paged], [None, "page-1"])
+
+    def test_a_drive_error_says_what_to_do_with_its_code(self):
+        r = self.r[("driveerr", 1400)]
+        self.assertIn("Google Drive needs to be reconnected.", r["msg"])
+        self.assertIn("Code: needs_reauth", r["msg"])
+        self.assertFalse(r["work"])
+
+    def test_without_connectors_the_page_says_so(self):
+        r = self.r[("nomcp", 1400)]
+        self.assertEqual(r["phase"], "stopped")
+        self.assertIn("This view cannot read the Sheet.", r["msg"])
+
+    def test_a_wrong_header_row_stops_and_names_the_column(self):
+        r = self.r[("layout", 1400)]
+        self.assertIn("does not have the expected layout", r["msg"])
+        self.assertIn('Column "note" is missing from row 1 of the Approvals tab.', r["msg"])
+        self.assertEqual(self.calls("layout", tool="update_values"), [])
+
+    def test_an_empty_sheet_reads_as_nothing_waiting(self):
+        r = self.r[("empty", 1400)]
+        self.assertEqual(r["phase"], "ready")
+        self.assertEqual(r["counts"], ["0", "0", "0", "0"])
+        self.assertIn("No invoice is waiting for approval.", r["wait"])
+
+    # ---- the hidden fallback
+    def test_use_a_different_sheet_reads_the_chosen_sheet_and_says_it_was_chosen_by_hand(self):
+        r = self.r[("pick", 1400)]
+        self.assertEqual(r["phase"], "ready")
+        self.assertEqual(self.calls("pick", tool="get_values")[-1]["input"], {"spreadsheetId": PICK, "range": "'Approvals'"})
+        self.assertEqual(r["sheetLine"], "Sheet chosen by hand in this browser")
+        self.assertEqual(json.loads(r["store"]["xb-ap-approvals-pick"]), {"sheetId": PICK})
+        self.assertNotIn("xb-ap-approvals-sheet", r["store"])  # the first version's pasted link is dropped
+
+    def test_a_bad_link_is_refused_in_the_dialog(self):
+        r = self.r[("pickbad", 1400)]
+        self.assertTrue(r["pickOpen"])
+        self.assertIn("That is not a Google Sheets link.", r["pickErr"])
+        self.assertEqual(self.calls("pickbad", server="Google Sheets"), [])
+        self.assertNotIn("xb-ap-approvals-pick", r["store"])
+
+    def test_a_stored_choice_is_shown_and_can_go_back_to_automatic(self):
+        r = self.r[("pickstored", 1400)]
+        self.assertEqual(r["before"]["sheetLine"], "Sheet chosen by hand in this browser")
+        self.assertEqual(r["before"]["calls"][0]["input"], {"spreadsheetId": PICK, "range": "'Approvals'"})
+        self.assertEqual(r["sheetLine"], 'Sheet "AP approvals", found in your Google Drive')
+        self.assertEqual(self.calls("pickstored", tool="get_values")[-1]["input"]["spreadsheetId"], ONE)
+        self.assertNotIn("xb-ap-approvals-pick", r["store"])
+
+    # ---- what the page shows
+    def test_waiting_first_with_counts_and_plain_states(self):
+        r = self.r[("demo", 1400)]
+        self.assertEqual(r["layout"]["firstSection"], "Waiting for approval")
+        self.assertEqual(r["counts"], ["3", "1", "2", "2"])
+        self.assertEqual(r["approveAll"], "Approve all 3")
+        self.assertIn("Example Gear Co", r["wait"])
+        self.assertIn("S$1,234.50", r["wait"])
+        self.assertIn("APPROVED Waiting for the next sync", r["wait"])
+        self.assertIn("AutoCount PI PI-FAKE-0101", r["posted"])
+        self.assertIn("UNDO ASKED Waiting for the next sync.", r["posted"])
+        self.assertIn("HELD", r["other"])
+        self.assertIn("DRY RUN", r["other"])
+        self.assertIn("supplier code is not in AutoCount", r["other"])
+
+    def test_values_from_the_sheet_are_shown_as_text_never_markup(self):
+        r = self.r[("escape", 1400)]
+        self.assertEqual(r["phase"], "ready")
+        self.assertIsNone(r["xss"])
+        self.assertEqual(r["imgs"], 0)
+        self.assertEqual(r["bolds"], 0)
+        self.assertEqual(r["scripts"], 0)
+        self.assertIn('<img src=x onerror="window.__xss=1">', r["wait"])
+        self.assertIn("<b>EX-1</b>", r["wait"])
+        self.assertIn("<script>window.__xss=4</script>Held", r["other"])
+        self.assertFalse(any(h.lower().startswith("javascript:") for h in r["hrefs"]))
+
+    # ---- ticks: one cell per action, then read back
+    def test_approve_ticks_only_the_approve_cell_of_that_row(self):
+        r = self.r[("approve", 1400)]
+        writes = self.calls("approve", tool="update_values")
+        self.assertEqual([w["input"] for w in writes], [{"spreadsheetId": ONE, "range": "'Approvals'!J2", "values": [[True]]}])
+        self.assertIn("Approved 1 invoice.", r["msg"])
+        self.assertIn("good", r["msgKind"])
+        self.assertEqual(r["counts"][:2], ["2", "2"])
+
+    def test_undo_ticks_only_the_undo_cell_of_that_posted_row(self):
+        r = self.r[("undo", 1400)]
+        writes = self.calls("undo", tool="update_values")
+        self.assertEqual([w["input"] for w in writes], [{"spreadsheetId": ONE, "range": "'Approvals'!K6", "values": [[True]]}])
+        self.assertIn("Undo asked for 1 invoice.", r["msg"])
+
+    # ---- layout
+    def test_band_is_a_navy_card_like_the_hub(self):
+        lay = self.r[("demo", 1400)]["layout"]
+        self.assertEqual(lay["bandBg"], "rgb(15, 30, 61)")
+        self.assertEqual(lay["bandRadius"], "10px")
+
+    def test_reload_sits_on_the_right(self):
+        lay = self.r[("demo", 1400)]["layout"]
+        self.assertLessEqual(abs(lay["reloadRight"] - lay["shellRight"]), 1)
+
+    def test_phone_width_has_no_sideways_scroll_and_big_full_width_buttons(self):
+        for scn in ("demo", "several"):
+            with self.subTest(scn):
+                lay = self.r[(scn, 375)]["layout"]
+                self.assertEqual(lay["innerWidth"], 375)
+                self.assertLessEqual(lay["scrollWidth"], 375)
+        lay = self.r[("demo", 375)]["layout"]
+        self.assertTrue(lay["actionHeights"])
+        self.assertTrue(all(h >= 44 for h in lay["actionHeights"]), lay["actionHeights"])
+        self.assertTrue(all(w >= 375 - 2 * 16 - 2 * 16 - 2 for w in lay["actionWidths"]), lay["actionWidths"])
+        self.assertTrue(all(h >= 44 for h in self.r[("demo", 1400)]["layout"]["actionHeights"]))
+
+
+# ------------------------------------------------------------------ screenshots for review (not part of the test run)
+
+
+SHOT_PAGE = """<script>window.__AP_SCENARIO = %s;</script><script>%s</script>%s"""
+
+
+def write_screenshots(out_dir):
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    page, stub = PAGE.read_text(encoding="utf-8"), STUB.read_text(encoding="utf-8")
+    shots = [("demo", 1400, 1500, "desktop"), ("demo", 375, 3300, "phone"), ("several", 375, 900, "phone-several"),
+             ("zero", 1400, 700, "desktop-zero")]
+    with tempfile.TemporaryDirectory() as tmp:
+        for scn, width, height, name in shots:
+            src = Path(tmp) / (name + ".html")
+            inner = SHOT_PAGE % (json.dumps(scn), stub, page)
+            # An iframe of exactly the width, so the page's viewport is that width even where headless Chrome keeps
+            # its window wider than a phone.
+            src.write_text('<!doctype html><meta charset="utf-8"><body style="margin:0"><iframe style="border:0;display:block;'
+                           'width:%dpx;height:%dpx" srcdoc="%s"></iframe>' % (width, height, htmllib.escape(inner, quote=True)),
+                           encoding="utf-8")
+            target = out / (name + ".png")
+            cmd = chrome_cmd(tmp, name, "--window-size=%d,%d" % (width, height), "--virtual-time-budget=10000",
+                             "--screenshot=" + str(target), src.as_uri())
+            subprocess.run(cmd, capture_output=True, timeout=120)
+            print(target, "written" if target.is_file() else "MISSING")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--shots":
+        write_screenshots(sys.argv[2])
+    else:
+        unittest.main()

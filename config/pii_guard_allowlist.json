@@ -20,6 +20,7 @@
     {"pattern": "*@eu-west-1.amazonses.com", "reason": "AWS SES message-id host, not a person"},
     {"pattern": "*@reviewed.gateway.internal", "reason": "Synthetic .internal test host"},
     {"pattern": "noreply@anthropic.com", "reason": "Claude Code co-author trailer in commit messages, vendor no-reply"},
+    {"pattern": "support@github.com", "reason": "Dependabot Signed-off-by trailer in commit messages, GitHub vendor support mailbox, not a person"},
     {"pattern": "a@b.com", "reason": "Single-letter placeholder in the Toolkit personal-data guard help text, not a mailbox"},
     {"pattern": "*@2x.png", "reason": "Retina image asset names (logo@2x.png), not email addresses"},
     {"pattern": "pkg@1.0.0-rc.beta", "reason": "Package version spec in the Toolkit personal-data guard help text (beta is not a top-level domain), not a mailbox"}

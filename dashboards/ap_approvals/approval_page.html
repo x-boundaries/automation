@@ -1,11 +1,15 @@
 <title>AP Approvals</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Abel&family=Open+Sans:wght@400;600&display=swap">
 <style>
-/* AP approvals page (#117 G1-AP1, runbook docs/ap_approvals.md). Reads the `AP approvals` Sheet at view time through
-   the viewer's own Google Sheets connector and writes only the approve or undo cell of one row. No invoice data is
-   kept in this file. Layout: one navy header band, then a status strip and three working tables on sand. */
+/* AP approvals page (#117, runbook docs/ap_approvals.md). Finds the `AP approvals` Sheet by itself through the viewer's
+   own Google Drive connector (exact title, spreadsheets only; zero or several matches stop with a plain message),
+   reads its `Approvals` tab through the viewer's own Google Sheets connector and writes only the approve or undo cell
+   of one row. No Sheet id and no invoice data are kept in this file.
+   Layout follows the XB Performance Hub: a navy band card, controls on the right with Reload last, white cards on
+   sand. Waiting invoices first, each with one big Approve button; posted and held rows plainly labelled. */
 /* Colours and fonts from the private XB brand guide (Drive). Change them there first. */
 :root {
   --xb-font-display: "Abel", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
@@ -29,6 +33,7 @@
   --xb-warn: #8a5300;  --xb-warn-soft: #fbf0dc;
   --xb-crit: #b3261e;  --xb-crit-soft: #fbe4e2;
   --xb-focus: #0f1e3d;
+  --xb-radius-control: 0;
   --xb-radius-card: 10px;
 }
 @media (prefers-color-scheme: dark) {
@@ -58,126 +63,176 @@
   color-scheme: dark;
 }
 [hidden] { display: none !important; }
-body { background: var(--xb-page); color: var(--xb-ink); font: 15px/1.55 var(--xb-font-body); }
-body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--xb-navy); }
-.wrap { max-width: 1100px; margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-header.band { background: var(--xb-navy); color: var(--xb-on-navy); margin-top: calc(-1 * env(safe-area-inset-top, 0px)); padding-top: env(safe-area-inset-top, 0px); }
-header.band .wrap { padding-block: 20px 22px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: end; justify-content: space-between; }
-.eyebrow { font: 600 12px/1.4 var(--xb-font-body); letter-spacing: 0.12em; text-transform: uppercase; color: var(--xb-on-navy-muted); margin: 0 0 4px; }
-h1 { font: 400 32px/1.2 var(--xb-font-display); letter-spacing: 0.02em; margin: 0; text-wrap: balance; }
-h2 { font: 400 20px/1.3 var(--xb-font-display); letter-spacing: 0.02em; margin: 0; text-wrap: balance; }
-.band-meta { color: var(--xb-on-navy-muted); font-size: 13px; display: flex; flex-direction: column; gap: 2px; align-items: flex-end; }
-.band-meta a { color: var(--xb-on-navy); }
-main.wrap { padding-block: 24px 48px; display: flex; flex-direction: column; gap: 24px; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--xb-page); color: var(--xb-ink); font: 15px/1.55 var(--xb-font-body); }
+.shell, .work { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.shell {
+  max-width: 1200px; margin: 0 auto;
+  padding: max(16px, env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px));
+}
 a { color: var(--xb-accent-text); }
-button, input { font: inherit; border-radius: 0; }
-button { min-height: 44px; padding: 10px 18px; border: 1px solid var(--xb-action); background: var(--xb-action); color: var(--xb-on-action); cursor: pointer; font-weight: 600; }
-button.quiet { background: transparent; color: var(--xb-ink); border-color: var(--xb-line-strong); font-weight: 400; }
-button.danger { background: transparent; color: var(--xb-crit); border-color: var(--xb-crit); }
-button:disabled { opacity: 0.45; cursor: not-allowed; }
+h1, h2 { font-family: var(--xb-font-display); font-weight: 400; letter-spacing: 0.02em; margin: 0; text-wrap: balance; }
+h2 { font-size: 20px; line-height: 1.3; }
+p { margin: 0; }
 :focus-visible { outline: 2px solid var(--xb-focus); outline-offset: 2px; }
-input[type="text"] { min-height: 44px; padding: 8px 12px; border: 1px solid var(--xb-line-strong); background: var(--xb-surface); color: var(--xb-ink); width: 100%; min-width: 0; }
+
+/* Navy band card, as on the Hub. It stays navy in dark mode. */
+.band {
+  background: var(--xb-navy); color: var(--xb-on-navy); border-radius: var(--xb-radius-card); padding: 20px 24px;
+  display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: flex-end; justify-content: space-between; min-width: 0;
+}
+.band .eyebrow { font: 600 12px/1.4 var(--xb-font-body); letter-spacing: 0.12em; text-transform: uppercase; color: var(--xb-on-navy-muted); margin-bottom: 4px; }
+.band h1 { font-size: 32px; line-height: 1.2; color: var(--xb-on-navy); }
+.band-meta { font-size: 13px; color: var(--xb-on-navy-muted); text-align: right; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.band-meta a { color: var(--xb-on-navy); }
+.band :focus-visible { outline-color: var(--xb-on-navy); }
+
+/* Controls row: text on the left, controls on the right, Reload last. */
+.controls { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; min-width: 0; }
+.controls .lead { color: var(--xb-muted); font-size: 13px; max-width: 72ch; }
+.controls .right { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: flex-end; margin-left: auto; }
+
+button { font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--xb-radius-control); min-height: 44px; padding: 10px 18px;
+  background: var(--xb-action); color: var(--xb-on-action); border: 1px solid var(--xb-action); }
+button.quiet { background: var(--xb-surface); color: var(--xb-ink); border-color: var(--xb-line-strong); }
+button.quiet:hover { border-color: var(--xb-accent-text); }
+button.danger { background: var(--xb-surface); color: var(--xb-crit); border-color: var(--xb-crit); }
+button.link { background: none; border: 0; padding: 0; min-height: 0; color: var(--xb-accent-text); font-weight: 400; text-decoration: underline; text-underline-offset: 2px; }
+button.big { min-height: 48px; min-width: 148px; font-size: 16px; }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+input[type="text"] { font: inherit; min-height: 44px; padding: 8px 12px; border: 1px solid var(--xb-line-strong); border-radius: var(--xb-radius-control);
+  background: var(--xb-surface); color: var(--xb-ink); width: 100%; min-width: 0; }
 label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 4px; }
-.panel { background: var(--xb-surface); border: 1px solid var(--xb-line); border-radius: var(--xb-radius-card); padding: 20px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
-.panel-head { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
-.hint { color: var(--xb-muted); font-size: 13px; margin: 0; }
-.setup-row { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 1fr) auto; gap: 12px; align-items: end; }
-@media (max-width: 640px) { .setup-row { grid-template-columns: 1fr; } .band-meta { align-items: flex-start; } }
-.strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
-.tile { background: var(--xb-surface); border: 1px solid var(--xb-line); padding: 12px 14px; display: flex; flex-direction: column; gap: 2px; }
-.tile .n { font: 600 24px/1.2 var(--xb-font-num); font-variant-numeric: tabular-nums; }
-.tile .l { font-size: 13px; color: var(--xb-muted); }
-.msg { padding: 12px 14px; border-left: 4px solid var(--xb-line-strong); background: var(--xb-surface-dim); display: flex; flex-direction: column; gap: 4px; }
+
+/* Page messages: the plain sentence first, then what to do next, then a code on a small muted line. */
+.msg { padding: 14px 16px; border-left: 4px solid var(--xb-line-strong); background: var(--xb-surface); border-radius: 0 var(--xb-radius-card) var(--xb-radius-card) 0;
+  display: flex; flex-direction: column; gap: 6px; }
 .msg.crit { border-color: var(--xb-crit); background: var(--xb-crit-soft); }
 .msg.warn { border-color: var(--xb-warn); background: var(--xb-warn-soft); }
 .msg.good { border-color: var(--xb-good); background: var(--xb-good-soft); }
-.msg strong { font-weight: 600; }
+.msg strong { font-weight: 600; font-size: 16px; }
 .msg .code { font: 12px/1.4 ui-monospace, Consolas, monospace; color: var(--xb-muted); }
-.table-scroll { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; min-width: 640px; }
-th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--xb-line); vertical-align: top; }
-th { font-size: 13px; color: var(--xb-muted); font-weight: 600; white-space: nowrap; }
-td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-td.act { text-align: right; white-space: nowrap; }
-.inv { font-weight: 600; }
-.sub { color: var(--xb-muted); font-size: 13px; }
-.links { display: flex; gap: 12px; flex-wrap: wrap; font-size: 13px; }
-.chip { display: inline-block; padding: 2px 8px; font: 600 12px/1.6 var(--xb-font-body); letter-spacing: 0.04em; border: 1px solid currentColor; white-space: nowrap; }
+.msg ul { margin: 4px 0 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+.msg .next { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 4px; }
+
+/* Count tiles */
+.strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.tile { background: var(--xb-surface); border: 1px solid var(--xb-line); border-radius: var(--xb-radius-card); padding: 14px 16px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tile .n { font: 600 28px/1.2 var(--xb-font-num); font-variant-numeric: tabular-nums; }
+.tile .l { font-size: 13px; color: var(--xb-muted); }
+.tile.lead { border-color: var(--xb-line-strong); }
+
+/* Cards with invoice rows */
+.card { background: var(--xb-surface); border: 1px solid var(--xb-line); border-radius: var(--xb-radius-card); padding: 20px 24px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.card-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between; }
+.card-head .title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.count { font: 600 13px/1 var(--xb-font-num); font-variant-numeric: tabular-nums; color: var(--xb-muted); }
+.hint { color: var(--xb-muted); font-size: 13px; }
+.list { display: flex; flex-direction: column; margin-top: 6px; }
+.item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px 28px; align-items: center; padding: 16px 0; border-top: 1px solid var(--xb-line); }
+.item:first-child { border-top: 0; }
+.item.two { grid-template-columns: minmax(0, 1fr) auto; }
+.who { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.who .sup { font-weight: 600; font-size: 16px; overflow-wrap: anywhere; }
+.who .ref { color: var(--xb-muted); font-size: 13px; overflow-wrap: anywhere; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; font-size: 13px; }
+.note { font-size: 13px; overflow-wrap: anywhere; }
+.amt { text-align: right; white-space: nowrap; }
+.amt .v { font: 600 18px/1.3 var(--xb-font-num); font-variant-numeric: tabular-nums; }
+.amt .k { display: block; font-size: 12px; color: var(--xb-muted); }
+.act { justify-self: end; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; text-align: right; max-width: 260px; }
+.act .sub { color: var(--xb-muted); font-size: 13px; }
+.empty { color: var(--xb-muted); padding: 10px 0 4px; }
+.chip { display: inline-block; padding: 2px 8px; font: 600 12px/1.6 var(--xb-font-body); letter-spacing: 0.04em; text-transform: uppercase; border: 1px solid currentColor; white-space: nowrap; }
 .chip.good { color: var(--xb-good); background: var(--xb-good-soft); }
 .chip.warn { color: var(--xb-warn); background: var(--xb-warn-soft); }
 .chip.crit { color: var(--xb-crit); background: var(--xb-crit-soft); }
 .chip.info { color: var(--xb-accent-text); background: var(--xb-surface-dim); }
-.empty { color: var(--xb-muted); padding: 8px 0; margin: 0; }
+
+.foot { color: var(--xb-muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 6px 16px; justify-content: space-between; align-items: center; }
+
+/* Dialogs (the viewer has no window.confirm) */
 .overlay { position: fixed; inset: 0; background: rgba(15, 30, 61, 0.55); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 20; }
-.dialog { background: var(--xb-surface); color: var(--xb-ink); border: 1px solid var(--xb-line-strong); max-width: 560px; width: 100%; max-height: 85vh; overflow: auto; padding: 22px; display: flex; flex-direction: column; gap: 14px; }
+.dialog { background: var(--xb-surface); color: var(--xb-ink); border-radius: var(--xb-radius-card); max-width: 560px; width: 100%; max-height: 85vh; overflow: auto;
+  padding: 24px; display: flex; flex-direction: column; gap: 14px; }
 .dialog ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
-.dialog .btns { display: flex; gap: 12px; justify-content: flex-end; flex-wrap: wrap; }
-@media (prefers-reduced-motion: no-preference) { button { transition: opacity 0.15s; } }
+.dialog .btns { display: flex; flex-wrap: wrap; gap: 12px; justify-content: flex-end; }
+.field-err { color: var(--xb-crit); font-size: 13px; margin-top: 6px; }
+
+@media (max-width: 860px) { .strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) {
+  .band { padding: 18px; }
+  .band-meta { text-align: left; }
+  .card { padding: 16px; }
+  .controls .right { width: 100%; }
+  .controls .right button { flex: 1 1 auto; }
+  .item { grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; }
+  .act { grid-column: 1 / -1; justify-self: stretch; align-items: stretch; text-align: left; max-width: none; }
+  .act button { width: 100%; }
+  .act > .chip { align-self: flex-start; }
+  .card-head > button { width: 100%; }
+  .dialog .btns button { flex: 1 1 auto; }
+}
+@media (prefers-reduced-motion: no-preference) { button { transition: border-color 0.15s, opacity 0.15s; } }
 </style>
 
-<header class="band">
-  <div class="wrap">
+<div class="shell">
+  <header class="band">
     <div>
       <p class="eyebrow">X-BOUNDARIES · ACCOUNTS</p>
       <h1>AP approvals</h1>
     </div>
     <div class="band-meta">
+      <span id="sheetLine">Finding the Sheet…</span>
       <span id="readAt">Not read yet</span>
-      <a id="sheetLink" href="#" target="_blank" rel="noopener" hidden>Open the Sheet</a>
+      <a id="sheetLink" href="#" target="_blank" rel="noopener" hidden>Open the Sheet ↗</a>
+    </div>
+  </header>
+
+  <div class="controls">
+    <p class="lead">Approve consignment invoices that were checked as MATCH. Your tick goes into the AP approvals Sheet under your name; the automation posts it into AutoCount within about 15 minutes.</p>
+    <div class="right">
+      <button id="refreshBtn" type="button">Reload</button>
     </div>
   </div>
-</header>
-
-<main class="wrap">
-  <section class="panel" aria-labelledby="setupTitle">
-    <div class="panel-head">
-      <h2 id="setupTitle">Approval Sheet</h2>
-      <button id="refreshBtn" class="quiet" type="button">Reload</button>
-    </div>
-    <form id="setupForm" class="setup-row">
-      <div>
-        <label for="sheetInput">Sheet link or id</label>
-        <input id="sheetInput" type="text" autocomplete="off" spellcheck="false" placeholder="https://docs.google.com/spreadsheets/d/...">
-      </div>
-      <div>
-        <label for="tabInput">Tab</label>
-        <input id="tabInput" type="text" autocomplete="off" spellcheck="false" value="Approvals">
-      </div>
-      <button type="submit">Read the Sheet</button>
-    </form>
-    <p class="hint">The page reads the Sheet with your own Google Sheets connection and ticks only the Approve or Undo box of one row. The automation turns a tick into a posting request within about 15 minutes. Remembered in this browser only.</p>
-  </section>
 
   <div id="pageMsg" hidden></div>
 
-  <div class="strip" id="strip" aria-label="Counts by status">
-    <div class="tile"><span class="n" id="cWaiting">-</span><span class="l">Waiting for approval</span></div>
-    <div class="tile"><span class="n" id="cTicked">-</span><span class="l">Ticked, not picked up yet</span></div>
-    <div class="tile"><span class="n" id="cPosted">-</span><span class="l">Posted</span></div>
-    <div class="tile"><span class="n" id="cAttention">-</span><span class="l">Held or dry run</span></div>
+  <div id="work" class="work" hidden>
+    <div class="strip" aria-label="Counts by status">
+      <div class="tile lead"><span class="n" id="cWaiting">-</span><span class="l">Waiting for approval</span></div>
+      <div class="tile"><span class="n" id="cTicked">-</span><span class="l">Approved, not picked up yet</span></div>
+      <div class="tile"><span class="n" id="cPosted">-</span><span class="l">Posted into AutoCount</span></div>
+      <div class="tile"><span class="n" id="cAttention">-</span><span class="l">Held or dry run</span></div>
+    </div>
+
+    <section class="card" aria-labelledby="waitTitle">
+      <div class="card-head">
+        <div class="title"><h2 id="waitTitle">Waiting for approval</h2><span class="count" id="waitCount"></span></div>
+        <button id="approveAllBtn" class="quiet" type="button" hidden>Approve all waiting</button>
+      </div>
+      <p class="hint">Each invoice was checked as MATCH against our sales report. Open the invoice and the check note before you approve.</p>
+      <div id="waitBody" class="list"></div>
+    </section>
+
+    <section class="card" aria-labelledby="postedTitle">
+      <div class="card-head"><div class="title"><h2 id="postedTitle">Posted into AutoCount</h2><span class="count" id="postedCount"></span></div></div>
+      <p class="hint">Undo cancels the Purchase Invoice in AutoCount. Use it only for an invoice posted by mistake.</p>
+      <div id="postedBody" class="list"></div>
+    </section>
+
+    <section class="card" aria-labelledby="otherTitle">
+      <div class="card-head"><div class="title"><h2 id="otherTitle">Held and other invoices</h2><span class="count" id="otherCount"></span></div></div>
+      <p class="hint">Approved, held, dry run, undo asked and cancelled rows. Each note says what to do next; act on them in the Sheet.</p>
+      <div id="otherBody" class="list"></div>
+    </section>
   </div>
 
-  <section class="panel" aria-labelledby="waitTitle">
-    <div class="panel-head">
-      <h2 id="waitTitle">Waiting for approval</h2>
-      <button id="approveAllBtn" type="button" disabled>Approve all waiting</button>
-    </div>
-    <p class="hint">Each invoice was checked as MATCH against our sales report. Open the invoice and the check note before you approve.</p>
-    <div id="waitBody"><p class="empty">Read the Sheet to see waiting invoices.</p></div>
-  </section>
-
-  <section class="panel" aria-labelledby="postedTitle">
-    <h2 id="postedTitle">Posted into AutoCount</h2>
-    <p class="hint">Undo cancels the Purchase Invoice in AutoCount. Use it only for an invoice posted by mistake.</p>
-    <div id="postedBody"><p class="empty">Nothing read yet.</p></div>
-  </section>
-
-  <section class="panel" aria-labelledby="otherTitle">
-    <h2 id="otherTitle">Other invoices</h2>
-    <p class="hint">Approved, held, dry run, undo asked and cancelled rows. Each note says what to do next; act on them in the Sheet.</p>
-    <div id="otherBody"><p class="empty">Nothing read yet.</p></div>
-  </section>
-</main>
+  <footer class="foot">
+    <span>Reads the Sheet with your own Google Drive and Google Sheets connections. Nothing is kept in this page.</span>
+    <button id="pickBtn" class="link" type="button">Use a different Sheet</button>
+  </footer>
+</div>
 
 <div id="overlay" class="overlay" hidden>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
@@ -190,22 +245,49 @@ td.act { text-align: right; white-space: nowrap; }
   </div>
 </div>
 
+<div id="pickOverlay" class="overlay" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="pickTitle">
+    <h2 id="pickTitle">Use a different Sheet</h2>
+    <p>Only for when the page cannot find the AP approvals Sheet by itself, or finds more than one. Paste the link from the Sheet's address bar. The page reads its Approvals tab and checks the columns before it shows anything. The choice is kept in this browser only.</p>
+    <form id="pickForm">
+      <label for="pickInput">Sheet link</label>
+      <input id="pickInput" type="text" autocomplete="off" spellcheck="false" placeholder="https://docs.google.com/spreadsheets/d/...">
+      <p id="pickErr" class="field-err" role="alert" hidden></p>
+      <div class="btns" style="margin-top:16px">
+        <button id="pickAuto" class="quiet" type="button" hidden>Find it automatically again</button>
+        <button id="pickCancel" class="quiet" type="button">Cancel</button>
+        <button type="submit">Use this Sheet</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <script>
 (() => {
   'use strict';
-  const SERVER = 'Google Sheets';
+  const DRIVE = 'Google Drive';
+  const SHEETS = 'Google Sheets';
+  // The Sheet's exact title and its tab are fixed here; the runbook (docs/ap_approvals.md) creates them so.
+  const SHEET_TITLE = 'AP approvals';
+  const TAB = 'Approvals';
+  const SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
+  const FIND_QUERY = "title = '" + SHEET_TITLE + "' and mimeType = '" + SHEET_MIME + "' and trashed = false";
+  const FIND_MAX_PAGES = 5;
+  // Same columns as AP_HEADERS in n8n-workflows/shared/xb_ap_approvals.js (a test keeps them equal).
   const HEADERS = ['row_id', 'supplier', 'invoice_no', 'invoice_date', 'due_date', 'total', 'check_result', 'pdf_link',
     'check_note_link', 'approve', 'undo', 'status', 'status_at', 'ac2_doc_no', 'note'];
   const ROW_ID_RE = /^[a-z0-9][a-z0-9_-]{7,63}$/;
   const SHEET_ID_RE = /^[A-Za-z0-9_-]{20,100}$/;
-  const STORE_KEY = 'xb-ap-approvals-sheet';
+  const STORE_KEY = 'xb-ap-approvals-pick';
+  const OLD_STORE_KEY = 'xb-ap-approvals-sheet';   // the pasted link of the first page version; removed, never read
   const $ = (id) => document.getElementById(id);
 
   let mcp = null;            // resolved connector namespace, or null
   let mcpReady = null;       // promise of the above
-  let state = { sheetId: '', tab: 'Approvals', rows: [], col: null, busy: false };
+  // source: 'drive' (found by its exact title) or 'pick' (chosen by hand in this browser).
+  const state = { source: 'drive', sheetId: '', rows: [], col: null, busy: false, stopped: '' };
 
-  // ---------- small helpers (every value from the Sheet is set as text, never markup) ----------
+  // ---------- small helpers (every value from the Sheet or Drive is set as text, never markup) ----------
   function el(tag, attrs, children) {
     const node = document.createElement(tag);
     if (attrs) for (const k of Object.keys(attrs)) {
@@ -213,14 +295,15 @@ td.act { text-align: right; white-space: nowrap; }
       else if (k === 'class') node.className = attrs[k];
       else node.setAttribute(k, attrs[k]);
     }
-    (children || []).forEach((c) => { if (c) node.appendChild(c); });
+    (children || []).forEach((c) => { if (c) node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c); });
     return node;
   }
   function safeLink(url, text) {
     const u = String(url || '').trim();
     if (!/^https:\/\//.test(u)) return null;
-    return el('a', { href: u, target: '_blank', rel: 'noopener', text });
+    return el('a', { href: u, target: '_blank', rel: 'noopener', text: text + ' ↗' });
   }
+  function setPhase(p) { document.documentElement.setAttribute('data-ap-state', p); }
   function ticked(v) { return v === true || String(v).trim().toUpperCase() === 'TRUE'; }
   function money(v) {
     const n = Number(String(v).replace(/[^0-9.\-]/g, ''));
@@ -235,57 +318,79 @@ td.act { text-align: right; white-space: nowrap; }
   }
   function stamp(v) {
     const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(v || '').trim());
-    return m ? Number(m[3]) + ' ' + MONTHS[Number(m[2]) - 1] + ' ' + m[4] + ':' + m[5] : String(v || '');
+    return m ? Number(m[3]) + ' ' + MONTHS[Number(m[2]) - 1] + ' ' + m[1] + ', ' + m[4] + ':' + m[5] : String(v || '');
+  }
+  // Drive times are UTC: show them in Singapore time.
+  function driveTime(v) {
+    const d = new Date(String(v));
+    if (isNaN(d)) return String(v);
+    const sg = new Date(d.getTime() + 8 * 3600000).toISOString();
+    return stamp(sg) + ' SGT';
   }
   function colLetter(index) {
     let n = index + 1, s = '';
     while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); }
     return s;
   }
-  function tabRange(cells) { return "'" + state.tab.replace(/'/g, "''") + "'" + (cells ? '!' + cells : ''); }
+  function tabRange(cells) { return "'" + TAB.replace(/'/g, "''") + "'" + (cells ? '!' + cells : ''); }
+  function sheetUrl(id) { return 'https://docs.google.com/spreadsheets/d/' + id + '/edit'; }
   function sheetIdFrom(text) {
     const t = String(text || '').trim();
     const m = /\/spreadsheets\/d\/([A-Za-z0-9_-]+)/.exec(t);
     const id = m ? m[1] : t;
     return SHEET_ID_RE.test(id) ? id : '';
   }
-  function store(save) {
+  function storeGet() {
     try {
-      if (save) localStorage.setItem(STORE_KEY, JSON.stringify({ sheetId: state.sheetId, tab: state.tab }));
-      else { const v = JSON.parse(localStorage.getItem(STORE_KEY) || 'null'); if (v && typeof v === 'object') return v; }
-    } catch (e) { /* storage blocked: the page still works, the link is just not remembered */ }
-    return null;
+      localStorage.removeItem(OLD_STORE_KEY);
+      const v = JSON.parse(localStorage.getItem(STORE_KEY) || 'null');
+      if (v && typeof v === 'object' && SHEET_ID_RE.test(String(v.sheetId || ''))) return String(v.sheetId);
+    } catch (e) { /* storage blocked: the page finds the Sheet by itself */ }
+    return '';
+  }
+  function storeSet(id) {
+    try { if (id) localStorage.setItem(STORE_KEY, JSON.stringify({ sheetId: id })); else localStorage.removeItem(STORE_KEY); }
+    catch (e) { /* storage blocked: the choice is not kept */ }
   }
 
   // ---------- messages ----------
-  function showMsg(kind, title, detail, code) {
+  // parts: { title, detail, code, list: [nodes or strings], next: [nodes] }
+  function showMsg(kind, parts) {
     const box = $('pageMsg');
-    box.replaceChildren(el('div', { class: 'msg ' + kind, role: kind === 'crit' ? 'alert' : 'status' }, [
-      el('strong', { text: title }),
-      detail ? el('span', { text: detail }) : null,
-      code ? el('span', { class: 'code', text: code }) : null,
+    box.replaceChildren(el('div', { class: 'msg ' + (kind || ''), role: kind === 'crit' ? 'alert' : 'status' }, [
+      el('strong', { text: parts.title }),
+      parts.detail ? el('span', { text: parts.detail }) : null,
+      parts.list && parts.list.length ? el('ul', null, parts.list.map((x) => el('li', null, [x]))) : null,
+      parts.next && parts.next.length ? el('div', { class: 'next' }, parts.next) : null,
+      parts.code ? el('span', { class: 'code', text: parts.code }) : null,
     ]));
     box.hidden = false;
   }
   function clearMsg() { $('pageMsg').hidden = true; $('pageMsg').replaceChildren(); }
-  function errorText(err) {
+  function pickLink(text) {
+    const b = el('button', { type: 'button', class: 'link', text: text || 'Use a different Sheet' });
+    b.addEventListener('click', openPick);
+    return b;
+  }
+  function errorText(err, svc) {
     const code = err && err.code ? String(err.code) : 'upstream_error';
     const map = {
-      needs_reauth: ['Google Sheets needs to be reconnected.', 'Reconnect Google Sheets in claude.ai Settings > Connectors, then select Reload.'],
-      server_not_connected: ['Google Sheets is not connected for you.', 'Add Google Sheets in claude.ai Settings > Connectors, then select Reload. Until then, tick the boxes in the Sheet itself.'],
-      selection_required: ['Choose which Google Sheets connection to use.', 'claude.ai asks which one; then select Reload.'],
-      not_in_manifest: ['This page is not allowed to use Google Sheets for you.', 'Allow Google Sheets in this page\'s Permissions menu, or tick the boxes in the Sheet itself.'],
-      blocked_by_policy: ['Google Sheets is not available to this page for you.', 'Tick the boxes in the Sheet itself.'],
-      approval_required: ['This needs your approval.', 'Select the button again and allow Google Sheets when claude.ai asks.'],
-      tool_error: ['Google Sheets refused the request.', 'Check the Sheet link and the tab name, and that the Sheet is shared with you as an editor.'],
-      server_unavailable: ['Google Sheets did not answer in time.', 'Select Reload in a minute. A tick that was being written may or may not have landed: Reload shows which.'],
+      needs_reauth: [svc + ' needs to be reconnected.', 'Reconnect ' + svc + ' in claude.ai Settings > Connectors, then select Reload.'],
+      server_not_connected: [svc + ' is not connected for you.', 'Add ' + svc + ' in claude.ai Settings > Connectors, then select Reload. Until then, tick the boxes in the Sheet itself.'],
+      selection_required: ['Choose which ' + svc + ' connection to use.', 'claude.ai asks which one; then select Reload.'],
+      not_in_manifest: ['This page is not allowed to use ' + svc + ' for you.', 'Allow ' + svc + ' in this page\'s Permissions menu, or tick the boxes in the Sheet itself.'],
+      blocked_by_policy: [svc + ' is not available to this page for you.', 'Tick the boxes in the Sheet itself.'],
+      approval_required: ['This needs your approval.', 'Select Reload and allow ' + svc + ' when claude.ai asks.'],
+      tool_error: [svc + ' refused the request.', svc === DRIVE ? 'Select Reload. If it keeps failing, tick the boxes in the Sheet itself.'
+        : 'Check that the Sheet is shared with you as an editor and still has its Approvals tab.'],
+      server_unavailable: [svc + ' did not answer in time.', 'Select Reload in a minute. A tick that was being written may or may not have landed: Reload shows which.'],
       held_export: ['Connectors cannot run on this copy of the page.', (err && err.message) || 'Open the page on claude.ai, or tick the boxes in the Sheet itself.'],
       response_too_large: ['The Sheet is too large to read here.', 'Archive old finished rows to another tab, then select Reload.'],
       not_granted: ['This view cannot use connectors.', 'Open the page on claude.ai, or tick the boxes in the Sheet itself.'],
       capability_disabled: ['This view cannot use connectors.', 'Open the page on claude.ai, or tick the boxes in the Sheet itself.'],
     };
-    const [title, detail] = map[code] || ['Google Sheets could not be reached.', 'Select Reload. If it keeps failing, tick the boxes in the Sheet itself.'];
-    return { title, detail, code };
+    const [title, detail] = map[code] || [svc + ' could not be reached.', 'Select Reload. If it keeps failing, tick the boxes in the Sheet itself.'];
+    return { title, detail, code: 'Code: ' + code };
   }
 
   // ---------- connector calls ----------
@@ -298,30 +403,54 @@ td.act { text-align: right; white-space: nowrap; }
   function payloadOf(result) {
     let p = result && result.payload !== undefined ? result.payload : result;
     if (p && typeof p === 'object' && p.content && typeof p.content === 'object' && !Array.isArray(p.content)) p = p.content;
+    if (typeof p === 'string') { try { p = JSON.parse(p); } catch (e) { /* not JSON: the caller refuses it */ } }
     return p;
   }
-  async function readSheet(retry) {
+  // One retry for a retryable read; a write is never repeated blind (Reload shows whether it landed).
+  async function call(server, tool, input, retried) {
     try {
-      const res = await mcp.callTool(SERVER, 'get_values', { spreadsheetId: state.sheetId, range: tabRange('') }, { cache: false });
-      const p = payloadOf(res);
-      if (!p || !Array.isArray(p.values)) throw { code: 'tool_error' };
-      return p.values;
+      return payloadOf(await mcp.callTool(server, tool, input, { cache: false }));
     } catch (err) {
-      if (!retry && err && err.retryable) {
+      if (!retried && err && err.retryable && tool !== 'update_values') {
         await new Promise((r) => setTimeout(r, Math.max(err.retryAfterMs || 0, 1500 + Math.random() * 1500)));
-        return readSheet(true);
+        return call(server, tool, input, true);
       }
-      throw err;
+      throw Object.assign({}, err && typeof err === 'object' ? err : {}, { code: err && err.code, message: err && err.message, svc: server });
     }
   }
+
+  // Every spreadsheet titled exactly SHEET_TITLE that the viewer can see. The page never picks between several.
+  async function findSheets() {
+    const found = [];
+    let token = '';
+    for (let page = 0; page < FIND_MAX_PAGES; page++) {
+      const input = { query: FIND_QUERY, excludeContentSnippets: true, pageSize: 20 };
+      if (token) input.pageToken = token;
+      const p = await call(DRIVE, 'search_files', input);
+      if (!p || !Array.isArray(p.files)) throw { code: 'tool_error', svc: DRIVE };
+      for (const f of p.files) {
+        if (!f || f.title !== SHEET_TITLE || (f.mimeType && f.mimeType !== SHEET_MIME) || f.trashed === true) continue;
+        if (!SHEET_ID_RE.test(String(f.id || '')) || found.some((x) => x.id === f.id)) continue;
+        found.push({ id: String(f.id), modifiedTime: String(f.modifiedTime || '') });
+      }
+      token = typeof p.nextPageToken === 'string' ? p.nextPageToken : '';
+      if (!token || !p.files.length) return { files: found, more: false };
+    }
+    return { files: found, more: true };
+  }
+  async function readSheet() {
+    const p = await call(SHEETS, 'get_values', { spreadsheetId: state.sheetId, range: tabRange('') });
+    if (!p || !Array.isArray(p.values)) throw { code: 'tool_error', svc: SHEETS };
+    return p.values;
+  }
   function parse(values) {
-    if (!values.length) throw { sheet: 'The tab is empty: row 1 must hold the column names.' };
+    if (!values.length) throw { sheet: 'The Approvals tab is empty: row 1 must hold the column names.' };
     const header = values[0].map((h) => String(h == null ? '' : h).trim());
     const col = {};
     for (const name of HEADERS) {
       const at = header.indexOf(name);
-      if (at < 0) throw { sheet: 'Column "' + name + '" is missing from row 1.' };
-      if (header.indexOf(name, at + 1) >= 0) throw { sheet: 'Column "' + name + '" appears twice in row 1.' };
+      if (at < 0) throw { sheet: 'Column "' + name + '" is missing from row 1 of the Approvals tab.' };
+      if (header.indexOf(name, at + 1) >= 0) throw { sheet: 'Column "' + name + '" appears twice in row 1 of the Approvals tab.' };
       col[name] = at;
     }
     const rows = [];
@@ -344,107 +473,165 @@ td.act { text-align: right; white-space: nowrap; }
   }
 
   // ---------- rendering ----------
-  function who(r) {
-    return el('div', null, [
-      el('div', { class: 'inv', text: (r.supplier || 'Unknown supplier') + ' · ' + (r.invoice_no || 'no number') }),
-      el('div', { class: 'sub', text: 'Dated ' + (day(r.invoice_date) || '-') + (r.due_date ? ' · due ' + day(r.due_date) : '') }),
+  const STATUS = {
+    WAITING: ['Waiting', 'info'], APPROVED: ['Approved', 'info'], UNDO_REQUESTED: ['Undo asked', 'warn'],
+    DRY_RUN: ['Dry run', 'warn'], HELD: ['Held', 'crit'], POSTED: ['Posted', 'good'], CANCELLED: ['Cancelled', 'info'],
+  };
+  function chip(text, kind) { return el('span', { class: 'chip ' + kind, text }); }
+  function statusChip(r) { const s = STATUS[r.status]; return s ? chip(s[0], s[1]) : chip(r.status || 'No status', 'crit'); }
+  function who(r, extra) {
+    const ref = ['Invoice ' + (r.invoice_no || '-'), 'dated ' + (day(r.invoice_date) || '-')];
+    if (r.due_date) ref.push('due ' + day(r.due_date));
+    return el('div', { class: 'who' }, [
+      el('div', { class: 'sup', text: r.supplier || 'Unknown supplier' }),
+      el('div', { class: 'ref', text: ref.join(' · ') }),
+      el('div', { class: 'tags' }, (extra || []).concat([safeLink(r.pdf_link, 'Invoice PDF'), safeLink(r.check_note_link, 'Check note')])),
     ]);
   }
-  function links(r) {
-    return el('div', { class: 'links' }, [safeLink(r.pdf_link, 'Invoice PDF'), safeLink(r.check_note_link, 'Check note')]);
+  function amount(r) { return el('div', { class: 'amt' }, [el('span', { class: 'v', text: money(r.total).text || '-' }), el('span', { class: 'k', text: 'Total' })]); }
+  function checkChip(r) {
+    const c = String(r.check_result || '').trim().toUpperCase();
+    return c === 'MATCH' ? chip('Checked: match', 'good') : chip('Check: ' + (c || 'none'), 'crit');
   }
-  function chip(r) {
-    const s = r.status;
-    const kind = s === 'POSTED' ? 'good' : s === 'HELD' ? 'crit' : (s === 'DRY_RUN' || s === 'UNDO_REQUESTED') ? 'warn' : 'info';
-    const label = { WAITING: 'WAITING', APPROVED: 'APPROVED', UNDO_REQUESTED: 'UNDO ASKED', DRY_RUN: 'DRY RUN',
-      HELD: 'HELD', POSTED: 'POSTED', CANCELLED: 'CANCELLED' }[s] || (s || 'NO STATUS');
-    return el('span', { class: 'chip ' + kind, text: label });
-  }
-  function table(head, rows) {
-    const thead = el('thead', null, [el('tr', null, head.map((h) => el('th', { class: h.cls || '', text: h.text, scope: 'col' })))]);
-    return el('div', { class: 'table-scroll' }, [el('table', null, [thead, el('tbody', null, rows)])]);
-  }
+  function item(children, cls) { return el('div', { class: 'item' + (cls ? ' ' + cls : '') }, children); }
   function usable(r) { return r.valid && !r.duplicate; }
-  function render() {
+  function groups() {
     const rows = state.rows;
     const waiting = rows.filter((r) => usable(r) && r.status === 'WAITING' && !r.approve && !r.undo);
     const tickedRows = rows.filter((r) => usable(r) && r.status === 'WAITING' && (r.approve || r.undo));
     const posted = rows.filter((r) => usable(r) && r.status === 'POSTED');
     const other = rows.filter((r) => !waiting.includes(r) && !tickedRows.includes(r) && !posted.includes(r));
+    return { waiting, tickedRows, posted, other };
+  }
+  function render() {
+    const { waiting, tickedRows, posted, other } = groups();
     $('cWaiting').textContent = String(waiting.length);
-    $('cTicked').textContent = String(tickedRows.length);
+    $('cTicked').textContent = String(tickedRows.filter((r) => r.approve && !r.undo).length);
     $('cPosted').textContent = String(posted.length);
-    $('cAttention').textContent = String(rows.filter((r) => r.status === 'HELD' || r.status === 'DRY_RUN').length);
+    $('cAttention').textContent = String(state.rows.filter((r) => r.status === 'HELD' || r.status === 'DRY_RUN').length);
 
-    const waitRows = waiting.concat(tickedRows).map((r) => {
-      const m = money(r.total);
-      const act = r.approve || r.undo
-        ? el('span', { class: 'sub', text: r.approve && r.undo ? 'Both boxes ticked: clear Undo in the Sheet' : r.approve ? 'Approved, waiting for the next sync' : 'Undo ticked: clear it in the Sheet' })
-        : el('button', { type: 'button', 'data-approve': r.row_id, text: 'Approve' });
-      return el('tr', null, [el('td', null, [who(r)]), el('td', { class: 'num', text: m.text }), el('td', null, [links(r)]), el('td', { class: 'act' }, [act])]);
-    });
-    $('waitBody').replaceChildren(waitRows.length
-      ? table([{ text: 'Invoice' }, { text: 'Total', cls: 'num' }, { text: 'Check' }, { text: '', cls: 'act' }], waitRows)
-      : el('p', { class: 'empty', text: 'No invoice is waiting for approval.' }));
-    $('approveAllBtn').disabled = state.busy || waiting.length === 0;
-    $('approveAllBtn').textContent = waiting.length > 1 ? 'Approve all ' + waiting.length + ' waiting' : 'Approve all waiting';
+    const waitItems = waiting.map((r) => item([who(r, [checkChip(r)]), amount(r), el('div', { class: 'act' }, [
+      el('button', { type: 'button', class: 'big', 'data-approve': r.row_id, 'aria-label': 'Approve ' + labelOf(r), text: 'Approve' })])]))
+      .concat(tickedRows.map((r) => {
+        const shown = r.approve && r.undo ? [chip('Both boxes ticked', 'crit'), 'Clear Undo in the Sheet.']
+          : r.approve ? [chip('Approved', 'good'), 'Waiting for the next sync, within about 15 minutes.']
+            : [chip('Undo ticked', 'warn'), 'Undo does nothing on a waiting invoice: clear it in the Sheet.'];
+        return item([who(r, [checkChip(r)]), amount(r), el('div', { class: 'act' }, [shown[0], el('span', { class: 'sub', text: shown[1] })])]);
+      }));
+    $('waitBody').replaceChildren(...(waitItems.length ? waitItems : [el('p', { class: 'empty', text: 'No invoice is waiting for approval. New ones appear here after the consignment check marks them MATCH.' })]));
+    $('waitCount').textContent = waitItems.length ? String(waitItems.length) : '';
+    const all = $('approveAllBtn');
+    all.hidden = waiting.length < 2;
+    all.disabled = state.busy;
+    all.textContent = 'Approve all ' + waiting.length;
 
-    const postRows = posted.map((r) => {
-      const m = money(r.total);
+    const postItems = posted.map((r) => {
+      const meta = el('span', { class: 'note', text: 'AutoCount PI ' + (r.ac2_doc_no || '-') + (r.status_at ? ' · posted ' + stamp(r.status_at) : '') });
       const act = r.undo
-        ? el('span', { class: 'sub', text: 'Undo ticked, waiting for the next sync' })
-        : el('button', { type: 'button', class: 'danger', 'data-undo': r.row_id, text: 'Undo' });
-      return el('tr', null, [el('td', null, [who(r)]), el('td', { class: 'num', text: m.text }),
-        el('td', null, [el('div', { text: r.ac2_doc_no || '-' }), el('div', { class: 'sub', text: stamp(r.status_at) })]),
-        el('td', { class: 'act' }, [act])]);
+        ? el('div', { class: 'act' }, [chip('Undo asked', 'warn'), el('span', { class: 'sub', text: 'Waiting for the next sync.' })])
+        : el('div', { class: 'act' }, [el('button', { type: 'button', class: 'danger big', 'data-undo': r.row_id, 'aria-label': 'Undo ' + labelOf(r), text: 'Undo' })]);
+      return item([who(r, [chip('Posted', 'good'), meta]), amount(r), act]);
     });
-    $('postedBody').replaceChildren(postRows.length
-      ? table([{ text: 'Invoice' }, { text: 'Total', cls: 'num' }, { text: 'AutoCount PI' }, { text: '', cls: 'act' }], postRows)
-      : el('p', { class: 'empty', text: 'No posted invoice in the Sheet.' }));
+    $('postedBody').replaceChildren(...(postItems.length ? postItems : [el('p', { class: 'empty', text: 'No posted invoice in the Sheet.' })]));
+    $('postedCount').textContent = posted.length ? String(posted.length) : '';
 
-    const otherRows = other.map((r) => {
+    const otherItems = other.map((r) => {
       const note = !r.valid ? 'This row id was edited by hand: restore it from the Sheet\'s version history.'
         : r.duplicate ? 'This row id appears twice: delete the extra row in the Sheet.' : (r.note || '');
-      return el('tr', null, [el('td', null, [who(r)]), el('td', null, [chip(r), el('div', { class: 'sub', text: stamp(r.status_at) })]),
-        el('td', { text: note })]);
+      const when = r.status_at ? el('span', { class: 'note', text: 'Since ' + stamp(r.status_at) }) : null;
+      return item([el('div', { class: 'who' }, [who(r, [statusChip(r), when]), note ? el('p', { class: 'note', text: note }) : null]), amount(r)], 'two');
     });
-    $('otherBody').replaceChildren(otherRows.length
-      ? table([{ text: 'Invoice' }, { text: 'Status' }, { text: 'Note' }], otherRows)
-      : el('p', { class: 'empty', text: 'No other invoices.' }));
+    $('otherBody').replaceChildren(...(otherItems.length ? otherItems : [el('p', { class: 'empty', text: 'No other invoices.' })]));
+    $('otherCount').textContent = other.length ? String(other.length) : '';
+
+    document.querySelectorAll('[data-approve],[data-undo]').forEach((b) => { b.disabled = state.busy; });
+    $('refreshBtn').disabled = state.busy;
+  }
+
+  function showSheetMeta() {
+    const link = $('sheetLink');
+    if (state.sheetId) { link.href = sheetUrl(state.sheetId); link.hidden = false; } else link.hidden = true;
+    $('sheetLine').textContent = state.source === 'pick'
+      ? 'Sheet chosen by hand in this browser'
+      : state.sheetId ? 'Sheet "' + SHEET_TITLE + '", found in your Google Drive' : 'Sheet "' + SHEET_TITLE + '"';
+  }
+  function stop(kind, parts) {
+    state.rows = []; state.col = null; state.stopped = parts.title;
+    $('work').hidden = true;
+    $('readAt').textContent = 'Not read';
+    showSheetMeta();
+    showMsg(kind, parts);
+    setPhase('stopped');
+    return false;
   }
 
   async function load(quiet) {
-    if (!state.sheetId) { showMsg('warn', 'Paste the AP approvals Sheet link to start.', 'Ask the automation owner for the link if you do not have it.'); return false; }
-    const link = $('sheetLink');
-    link.href = 'https://docs.google.com/spreadsheets/d/' + state.sheetId + '/edit';
-    link.hidden = false;
+    setPhase('loading');
+    state.stopped = '';
+    const picked = storeGet();
+    state.source = picked ? 'pick' : 'drive';
+    state.sheetId = picked;
+    showSheetMeta();
     if (!(await getMcp())) {
-      showMsg('warn', 'This view cannot read the Sheet.', 'Open the page on claude.ai with Google Sheets connected, or use Open the Sheet above and tick the boxes there.');
-      return false;
+      return stop('warn', { title: 'This view cannot read the Sheet.', detail: 'Open the page on claude.ai with Google Drive and Google Sheets connected, or tick the boxes in the Sheet itself.' });
     }
-    if (!quiet) showMsg('', 'Reading the Sheet...', '');
     try {
-      const parsed = parse(await readSheet(false));
+      if (state.source === 'drive') {
+        if (!quiet) showMsg('', { title: 'Finding the AP approvals Sheet in your Google Drive…' });
+        const found = await findSheets();
+        if (!found.files.length) {
+          return stop('crit', {
+            title: 'No Sheet called "' + SHEET_TITLE + '" is shared with you.',
+            detail: 'Ask the automation owner to share the AP approvals Sheet with you as an editor, then select Reload. Nothing can be approved here until then.',
+            next: [pickLink()],
+          });
+        }
+        if (found.files.length > 1 || found.more) {
+          return stop('crit', {
+            title: (found.more ? 'More than ' + found.files.length : String(found.files.length)) + ' Sheets are called "' + SHEET_TITLE + '".',
+            detail: 'The page will not guess which one is real. Ask the automation owner to rename or remove the extra copies, or choose the right one by hand.',
+            list: found.files.map((f) => el('span', null, [
+              f.modifiedTime ? 'Last changed ' + driveTime(f.modifiedTime) + ' · ' : '',
+              el('a', { href: sheetUrl(f.id), target: '_blank', rel: 'noopener', text: 'Open this copy ↗' }),
+            ])),
+            next: [pickLink()],
+          });
+        }
+        state.sheetId = found.files[0].id;
+        showSheetMeta();
+      }
+      if (!quiet) showMsg('', { title: 'Reading the Sheet…' });
+      const parsed = parse(await readSheet());
       state.rows = parsed.rows; state.col = parsed.col;
-      $('readAt').textContent = 'Read at ' + new Date().toLocaleTimeString('en-SG', { hour: '2-digit', minute: '2-digit', hour12: false }) + ' SGT';
+      $('readAt').textContent = 'Read at ' + new Date().toLocaleTimeString('en-SG', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Singapore' }) + ' SGT';
       if (!quiet) clearMsg();
+      $('work').hidden = false;
       render();
+      setPhase('ready');
       return true;
     } catch (err) {
-      if (err && err.sheet) showMsg('crit', 'The Sheet does not have the expected layout.', err.sheet + ' Restore the header row; nothing was written.');
-      else { const t = errorText(err); showMsg('crit', t.title, t.detail, t.code); }
-      return false;
+      if (err && err.sheet) {
+        const picked = state.source === 'pick';
+        return stop('crit', {
+          title: picked ? 'The Sheet you chose is not the AP approvals Sheet.' : 'The AP approvals Sheet does not have the expected layout.',
+          detail: err.sheet + (picked ? ' Choose another Sheet, or let the page find it again.' : ' Ask the automation owner to restore the header row. Nothing was written.'),
+          next: [pickLink(picked ? 'Choose another Sheet' : 'Use a different Sheet')],
+        });
+      }
+      const t = errorText(err, (err && err.svc) || SHEETS);
+      return stop('crit', { title: t.title, detail: t.detail, code: t.code, next: state.source === 'pick' ? [pickLink('Choose another Sheet')] : [] });
     }
   }
 
   // ---------- writing one box per row: re-read, check, write, read back ----------
-  async function tick(kind, expected) {
-    // expected: [{row_id, total_n}] as shown in the confirm dialog
-    state.busy = true; render();
+  async function tick(kind, expected, btn) {
+    state.busy = true; setPhase('busy'); render();
+    if (btn) btn.textContent = kind === 'approve' ? 'Approving…' : 'Asking for undo…';
     const done = [], refused = [], unsure = [];
+    const colName = kind === 'approve' ? 'approve' : 'undo';
+    let failed = null;
     try {
-      const fresh = parse(await readSheet(false));
-      const colName = kind === 'approve' ? 'approve' : 'undo';
+      const fresh = parse(await readSheet());
       const letter = colLetter(fresh.col[colName]);
       const plan = [];
       for (const want of expected) {
@@ -457,10 +644,10 @@ td.act { text-align: right; white-space: nowrap; }
         plan.push({ want, row_number: r.row_number });
       }
       for (const p of plan) {
-        await mcp.callTool(SERVER, 'update_values', { spreadsheetId: state.sheetId, range: tabRange(letter + p.row_number), values: [[true]] });
+        await call(SHEETS, 'update_values', { spreadsheetId: state.sheetId, range: tabRange(letter + p.row_number), values: [[true]] });
       }
       if (plan.length) {
-        const after = parse(await readSheet(false));
+        const after = parse(await readSheet());
         for (const p of plan) {
           const r = after.rows.find((x) => x.row_number === p.row_number);
           if (r && r.row_id === p.want.row_id && r[colName]) done.push(p.want.label);
@@ -469,39 +656,64 @@ td.act { text-align: right; white-space: nowrap; }
         }
       }
     } catch (err) {
-      state.busy = false;
-      if (err && err.sheet) showMsg('crit', 'The Sheet does not have the expected layout.', err.sheet);
-      else { const t = errorText(err); showMsg('crit', t.title, t.detail + (done.length ? '' : ' Reload shows whether any box was ticked.'), t.code); }
-      await load(true);
-      return;
+      failed = err || {};
     }
     state.busy = false;
+    const reread = await load(true);
+    const again = reread ? [] : ['The Sheet could not be read again afterwards: ' + state.stopped];
+    if (failed) {
+      if (failed.sheet) { showMsg('crit', { title: 'The Sheet does not have the expected layout.', detail: failed.sheet, list: again }); return; }
+      const t = errorText(failed, failed.svc || SHEETS);
+      showMsg('crit', { title: t.title, detail: t.detail + ' Reload shows whether any box was ticked.', code: t.code, list: again });
+      return;
+    }
     const verb = kind === 'approve' ? 'Approved' : 'Undo asked for';
-    const lines = [];
-    if (done.length) lines.push(verb + ': ' + done.join('; ') + '. The automation picks this up within about 15 minutes.');
-    refused.forEach(([label, why]) => lines.push('Not ticked: ' + label + ', because ' + why + '.'));
-    unsure.forEach((line) => lines.push(line));
+    const list = [];
+    if (done.length) list.push(verb + ': ' + done.join('; ') + '. The automation picks this up within about 15 minutes.');
+    refused.forEach(([label, why]) => list.push('Not ticked: ' + label + ', because ' + why + '.'));
+    unsure.forEach((line) => list.push(line));
     const title = unsure.length ? 'Check the Sheet now.' : done.length ? verb + ' ' + done.length + ' invoice' + (done.length === 1 ? '' : 's') + '.' : 'Nothing was ticked.';
-    showMsg(unsure.length ? 'crit' : refused.length ? (done.length ? 'warn' : 'crit') : 'good', title, lines.join(' '));
-    await load(true);
+    showMsg(unsure.length || again.length ? 'crit' : refused.length ? (done.length ? 'warn' : 'crit') : 'good', { title, list: list.concat(again) });
   }
 
-  // ---------- confirm dialog (the viewer has no window.confirm) ----------
+  // ---------- dialogs ----------
   let lastFocus = null;
+  function openDialog(id, focusId) { lastFocus = document.activeElement; $(id).hidden = false; $(focusId).focus(); }
+  function closeDialog(id) { $(id).hidden = true; if (lastFocus && lastFocus.focus && document.contains(lastFocus)) lastFocus.focus(); }
   function ask(title, intro, items, okText, onOk, danger) {
-    lastFocus = document.activeElement;
     $('dlgTitle').textContent = title;
     $('dlgBody').replaceChildren(el('p', { text: intro }), el('ul', null, items.map((t) => el('li', { text: t }))));
     const ok = $('dlgOk');
     ok.textContent = okText;
     ok.className = danger ? 'danger' : '';
-    ok.onclick = () => { closeDlg(); onOk(); };
-    $('overlay').hidden = false;
-    $('dlgCancel').focus();
+    ok.onclick = () => { closeDialog('overlay'); onOk(); };
+    openDialog('overlay', 'dlgCancel');
   }
-  function closeDlg() { $('overlay').hidden = true; if (lastFocus && lastFocus.focus) lastFocus.focus(); }
-  $('dlgCancel').addEventListener('click', closeDlg);
-  $('overlay').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDlg(); });
+  $('dlgCancel').addEventListener('click', () => closeDialog('overlay'));
+  $('overlay').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDialog('overlay'); });
+
+  function openPick() {
+    $('pickInput').value = '';
+    $('pickErr').hidden = true;
+    $('pickAuto').hidden = state.source !== 'pick';
+    openDialog('pickOverlay', 'pickInput');
+  }
+  $('pickBtn').addEventListener('click', openPick);
+  $('pickCancel').addEventListener('click', () => closeDialog('pickOverlay'));
+  $('pickOverlay').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDialog('pickOverlay'); });
+  $('pickAuto').addEventListener('click', () => { storeSet(''); closeDialog('pickOverlay'); load(false); });
+  $('pickForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const id = sheetIdFrom($('pickInput').value);
+    if (!id) {
+      $('pickErr').textContent = 'That is not a Google Sheets link. Copy it from the Sheet\'s address bar (it contains /spreadsheets/d/).';
+      $('pickErr').hidden = false;
+      return;
+    }
+    storeSet(id);
+    closeDialog('pickOverlay');
+    load(false);
+  });
 
   function labelOf(r) { return (r.supplier || 'Unknown supplier') + ' invoice ' + (r.invoice_no || '-') + ', ' + money(r.total).text; }
   function expect(r) { return { row_id: r.row_id, total_n: money(r.total).n, label: labelOf(r) }; }
@@ -512,36 +724,20 @@ td.act { text-align: right; white-space: nowrap; }
     if (state.busy) return;
     if (a) {
       const r = state.rows.find((x) => x.row_id === a.getAttribute('data-approve'));
-      if (r) ask('Approve this invoice?', 'It will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.', [labelOf(r)], 'Approve', () => tick('approve', [expect(r)]));
+      if (r) ask('Approve this invoice?', 'It will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.', [labelOf(r)], 'Approve', () => tick('approve', [expect(r)], a));
     } else if (u) {
       const r = state.rows.find((x) => x.row_id === u.getAttribute('data-undo'));
-      if (r) ask('Cancel this Purchase Invoice?', 'The poster cancels PI ' + (r.ac2_doc_no || '-') + ' in AutoCount on its next run. To post it again later, clear both boxes in the Sheet, then approve.', [labelOf(r)], 'Ask for undo', () => tick('undo', [expect(r)]), true);
+      if (r) ask('Cancel this Purchase Invoice?', 'The poster cancels PI ' + (r.ac2_doc_no || '-') + ' in AutoCount on its next run. To post it again later, clear both boxes in the Sheet, then approve.', [labelOf(r)], 'Ask for undo', () => tick('undo', [expect(r)], u), true);
     }
   });
   $('approveAllBtn').addEventListener('click', () => {
-    const waiting = state.rows.filter((r) => usable(r) && r.status === 'WAITING' && !r.approve && !r.undo);
+    const waiting = groups().waiting;
     if (!waiting.length || state.busy) return;
     ask('Approve ' + waiting.length + ' invoice' + (waiting.length === 1 ? '' : 's') + '?', 'Each one will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.',
-      waiting.map(labelOf), 'Approve all', () => tick('approve', waiting.map(expect)));
-  });
-  $('setupForm').addEventListener('submit', (e) => {
-    e.preventDefault();
-    const id = sheetIdFrom($('sheetInput').value);
-    const tab = $('tabInput').value.trim() || 'Approvals';
-    if (!id) { showMsg('crit', 'That is not a Google Sheets link.', 'Paste the link from the Sheet\'s address bar (it contains /spreadsheets/d/).'); return; }
-    state.sheetId = id; state.tab = tab; store(true);
-    load(false);
+      waiting.map(labelOf), 'Approve all', () => tick('approve', waiting.map(expect), $('approveAllBtn')));
   });
   $('refreshBtn').addEventListener('click', () => { if (!state.busy) load(false); });
 
-  const saved = store(false);
-  if (saved && SHEET_ID_RE.test(String(saved.sheetId || ''))) {
-    state.sheetId = saved.sheetId; state.tab = String(saved.tab || 'Approvals');
-    $('sheetInput').value = 'https://docs.google.com/spreadsheets/d/' + state.sheetId + '/edit';
-    $('tabInput').value = state.tab;
-    load(false);
-  } else {
-    showMsg('warn', 'Paste the AP approvals Sheet link to start.', 'Ask the automation owner for the link if you do not have it.');
-  }
+  load(false);
 })();
 </script>
