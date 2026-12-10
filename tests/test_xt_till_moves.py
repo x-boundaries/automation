@@ -687,6 +687,29 @@ class UnclearWriteTests(TripBase):
         self.assertEqual(result["resolved"], {"create:HELD:resolved_unclear": 1})
         self.assertEqual(self.ledger_rows("periods"), [])
 
+    def test_the_digest_counts_a_held_create_the_owner_released(self):
+        """Sign-up sync slice S4 (G2 L2): a HELD create released as intended
+        opens its period while its move row stays HELD; the digest counts it
+        with the DONE creates. Unreleased, it is not a create yet."""
+
+        self.traveller(1, member_type=None)
+        self.tagshop.customers[customer_gid(1)] = mv.Customer(customer_gid(1), "Fake", "Traveller", "fake1@example.com", "+" + sg(1))
+        self.ac2.answer = mv.SaveOutcome("HELD", "readback_fields_changed", "2026-12-01T12:00:01.007", True, ("Name",))
+        result = self.run_trip(create_enabled=True)
+        ref = next(r["move_ref"] for r in result["refs"] if r["code"] == "move_held")
+        move = self.ledger_rows("type_moves")[0]
+        self.assertEqual((move["kind"], move["state"]), ("create", "HELD"))
+        digest = lambda: xt.ledger_digest(self.root, hours=24, now=self.now, config=self.cfg())["creates"]
+        self.assertEqual(digest(), 0)
+        self.ac2.answer = None
+        self.book.members[move["member_no"]] = XT
+        self.now = NOW + timedelta(minutes=10)
+        engine = self.trip_engine(self.cfg(ac2_write_enabled=True, create_enabled=True))
+        engine.release_held(move_ref=ref, member_last3=move["member_no"][-3:], finding="as_intended", apply=True)
+        self.assertEqual([p["origin"] for p in self.ledger_rows("periods")], ["created"])
+        self.assertEqual(self.ledger_rows("type_moves")[0]["state"], "HELD")
+        self.assertEqual(digest(), 1)
+
     def test_held_latches_until_the_owner_release_proves_the_finding(self):
         code, member_no = self.traveller(1)
         self.traveller(2)

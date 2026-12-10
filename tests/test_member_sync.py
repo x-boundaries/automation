@@ -2728,6 +2728,22 @@ class XtCreatedRecordLinkTests(SyncTestCase):
         self.assertEqual(result["counts"]["xt_ledger_unreadable"], 1)
         self.assertIn("memberno_exists_outside_window", result["alerts"])
 
+    def test_every_run_with_the_setting_reads_the_xt_ledger(self):
+        """G2 L1: the go-live check "no ``xt_ledger_unreadable``" must mean
+        the ledger was read. A run with no sign-up outside the window still
+        reads it once, so an unreadable ledger shows at once (once per run,
+        both directions), and a readable one shows nothing."""
+
+        empty = self.temp / "no-xt-ledger"
+        empty.mkdir()
+        for direction in ("shopify_to_ac2", "ac2_to_shopify", "both"):
+            with self.subTest(direction=direction):
+                result = self.run_sync(direction, xt_state_root=str(empty))
+                self.assertEqual(result["counts"].get("xt_ledger_unreadable"), 1)
+                self.assertEqual(self.links(), {})
+                self.assertNotIn("xt_ledger_unreadable", self.run_sync(direction, xt_state_root=str(self.xt_root))["counts"])
+        self.assertNotIn("xt_ledger_unreadable", self.run_sync("both")["counts"])
+
     def test_an_xt_ledger_of_another_store_or_version_is_refused(self):
         self.xt_made(87)
         with self.assertRaises(dl.DirectLocalError) as caught:

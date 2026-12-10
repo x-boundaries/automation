@@ -2635,8 +2635,11 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
         creates = 0
         if version >= 2:
             # Sign-up sync slice S4: AutoCount records this tool created in the
-            # window (the member daily summary shows them apart from staff's).
-            creates = conn.execute("SELECT COUNT(*) FROM type_moves WHERE kind = 'create' AND state = 'DONE' AND updated_at >= ?",
+            # window (the member daily summary shows them apart from staff's):
+            # DONE creates, and HELD ones the owner released as intended (G2
+            # L2: the release opens the period; the move row stays HELD).
+            creates = conn.execute("SELECT COUNT(*) FROM type_moves m WHERE m.kind = 'create' AND m.updated_at >= ? AND (m.state = 'DONE' "
+                                   "OR (m.state = 'HELD' AND EXISTS (SELECT 1 FROM periods p WHERE p.opened_move_id = m.move_id)))",
                                    (since,)).fetchone()[0]
             open_writes += conn.execute("SELECT COUNT(*) FROM type_moves WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
             open_writes += conn.execute("SELECT COUNT(*) FROM tag_writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]

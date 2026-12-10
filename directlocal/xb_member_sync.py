@@ -2258,12 +2258,20 @@ class SyncEngine:
         if self.config.xt_state_root is None:
             return False
         if self._xt_made is None:
-            try:
-                self._xt_made = load_xt_created(self.config)
-            except dl.DirectLocalError:
-                self.summary.count("xt_ledger_unreadable")
-                self._xt_made = frozenset()
+            self._read_xt_ledger()
         return (gid, member_no_key(member_no)) in self._xt_made
+
+    def _read_xt_ledger(self) -> None:
+        """XT till status slice S4 (G2 L1): read the XT ledger now. ``run``
+        calls this at the start of every run with ``xt_state_root`` set, so
+        an unreadable ledger is counted (``xt_ledger_unreadable``) on every
+        such run, not only when a sign-up already needs the link."""
+
+        try:
+            self._xt_made = load_xt_created(self.config)
+        except dl.DirectLocalError:
+            self.summary.count("xt_ledger_unreadable")
+            self._xt_made = frozenset()
 
     def _today_sgt(self) -> str:
         return self.ledger.now().astimezone(SGT).strftime("%Y-%m-%d")
@@ -2373,6 +2381,9 @@ class SyncEngine:
         started = self.ledger.now()
         with self.ledger.tx() as conn:
             conn.execute("INSERT INTO runs(run_id, started_at) VALUES (?, ?)", (run_id, dl.ts(started)))
+        if self.config.xt_state_root is not None:
+            # XT till status slice S4 (G2 L1): once per run, whatever the run finds.
+            self._read_xt_ledger()
         self._recover_crashed_intents()
         if self.config.immediate_create_enabled:
             self._prune_hold_clocks()
