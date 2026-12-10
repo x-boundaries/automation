@@ -44,7 +44,8 @@ process.stdin.on('end', () => {
       const raw = Object.assign({}, job.raw, c.raw || {});
       const model = raw.item_days ? B.parseItemDays(raw.item_days) : null;
       const index = raw.index ? B.parseItemIndex(raw.index) : null;
-      const state = raw.state ? B.parseStockState(raw.state) : null;
+      let state = raw.state ? B.parseStockState(raw.state) : null;
+      if (state && state.adjustFields) state = B.applyAdjustRule(state, model);   // L8 files (#246 H4)
       const po = raw.purchasing ? B.parsePurchasing(raw.purchasing) : null;
       const ac1 = raw.ac1 ? B.parseAc1(raw.ac1) : null;
       if (c.fn === 'speed') return B.salesClearSpeed(model, index, state, c.noPo ? null : po, c.opts || {});
@@ -390,12 +391,13 @@ class BuyingToolsTests(unittest.TestCase):
     def test_trusted_intervals_are_used_when_the_file_has_them(self):
         raw = copy.deepcopy(self.raw)
         st = raw["state"]
-        st["fields"] = st["fields"] + ["zero_intervals_ex_adjust"]
+        # The L8 writer appends three fields together (no adjustment units here: the 10% rule keeps every ex row).
+        st["fields"] = st["fields"] + ["zero_intervals_ex_adjust", "adjust_days", "adjust_units"]
         day0 = date.fromisoformat(st["day0"])
         for r in st["rows"]:
-            r.append(r[st["fields"].index("zero_intervals")])
+            r.extend([r[st["fields"].index("zero_intervals")], 0, 0])
             if st["items"][r[0]] == "FKD400-ADJ-S":
-                r[-1] = [[(date(2026, 10, 1) - day0).days, (date(2026, 11, 30) - day0).days]]
+                r[-3] = [[(date(2026, 10, 1) - day0).days, (date(2026, 11, 30) - day0).days]]   # zero_intervals_ex_adjust
         out = self.call({"fn": "speed", "opts": dict(MARKET, level="item")}, raw=raw)[0]
         r = by_key(out["rows"])["FKD400-ADJ-S"]
         self.assertEqual((r["inStockDays"], r["outDays"]), (17, 60))   # 15 Sep - 1 Oct in, 2 Oct - 30 Nov out
@@ -406,9 +408,10 @@ class BuyingToolsTests(unittest.TestCase):
     def test_a_row_without_trusted_intervals_falls_back_to_its_raw_intervals(self):
         raw = copy.deepcopy(self.raw)
         st = raw["state"]
-        st["fields"] = st["fields"] + ["zero_intervals_ex_adjust"]
+        # The L8 writer appends three fields together (no adjustment units here: the 10% rule keeps every ex row).
+        st["fields"] = st["fields"] + ["zero_intervals_ex_adjust", "adjust_days", "adjust_units"]
         for r in st["rows"]:
-            r.append(None if st["items"][r[0]] == "FKB200-BLK-M" else r[st["fields"].index("zero_intervals")])
+            r.extend([None if st["items"][r[0]] == "FKB200-BLK-M" else r[st["fields"].index("zero_intervals")], 0, 0])
         out = self.call({"fn": "speed", "opts": dict(MARKET, level="item")}, raw=raw)[0]
         r = by_key(out["rows"])["FKB200-BLK-M"]
         self.assertEqual((r["inStockDays"], r["outDays"], r["lostDemand"]), (2, 120, True))   # not "always in stock"
