@@ -141,8 +141,13 @@ When the last post or undo was tried and not made, the file also carries `detail
 
 - `step` is the last step the bridge reached (from its answer, else the last step it named on its error output).
 - When the error is not one of the bridge's own codes (reason `bridge_failed`), `exception_type` is the .NET type name and `at` is the bridge script line that threw, as file name and line number (`ac2_ap_poster_bridge.ps1:512`).
+- For `transfer_result_mismatch`, the first check that failed:
+  - `check_field`: `FromDocDtlKey`, `ItemCode`, `Qty`, `UnitPrice`, `FromDocType`, or `row_count`;
+  - `check_problem`: `missing`, `several`, `empty`, `unreadable` or `differs`;
+  - `check_line`: the plan line, counted from 1.
+  For `row_count`, it gives `rows_found` and `rows_expected` instead. The lines are checked before the row count, so an extra row still shows that every planned line arrived.
 
-These fields are step, type, call and assembly names, a line number and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
+These fields are step, type, call, check and assembly names, line numbers, row counts and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
 
 When the bridge gave no answer at all (reason `bridge_no_answer`), `detail` says how it ended instead:
 - `stage`: `bridge_crashed` (it exited with an error and no answer), `bridge_output_unreadable` or `bridge_timeout`;
@@ -187,6 +192,7 @@ python autocount-ap-poster\xb_ap_poster.py <command> --settings <path>
 | `check-schema` | proves every table column the SELECTs use exists in the book | nothing |
 | `check-rights --user <id>` | the user's granted AutoCount rights (its own and its groups', `AccessRight.CmdID`) must be exactly `ac2.expected_rights`; it must be in a group and not in `ADMINS` | nothing |
 | `session-smoke` | logs in as the posting user and runs the session a post uses up to `PurchaseInvoiceCommand.Create` (pins, login, book check), then finds the transfer and save calls; no `AddNew`, no `Save`. Prints `steps` reached and, on failure, the same `detail` as a held post. Works with `dry_run` on | nothing in the book (AutoCount may note the login itself) |
+| `transfer-preview --row-id <row_id>` | test book only, with `dry_run` on or off: for one approved row whose guards all pass, the bridge runs a post's own steps (`AddNew`, header and marker, `PartialTransfer` per line) and its pre-save check, then stops. No claim and no `Save`: AutoCount drops the unsaved document. Prints the check's answer (`ok`, `header_ok`, `problem`), the row counts, the detail column names that may hold the source line (`source_columns`) and, per transferred row: the item code's last 3 characters, quantity, unit price, source type and line key, the plan line it matches (`plan_line`), which checked cells are empty and which source columns are filled. A row a post would hold gets `row_would_hold` with its reasons, and the bridge is not started | nothing in the book (AutoCount may note the login itself) |
 | `counts` | PI and AP invoice row counts (to prove a dry run wrote nothing) | nothing |
 | `run` | one poster run | results, audit; AutoCount only when switched on |
 | `status` | the ledger's view of each row | nothing |
@@ -204,11 +210,11 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 
 ## Bridge
 
-[ac2_ap_poster_bridge.ps1](ac2_ap_poster_bridge.ps1) is the only code that calls the AutoCount SDK, one operation per process (`probe`, `post`, `cancel`, `smoke`). It logs in through the reviewed member-gateway adapter (`scripts/ac2_member_gateway_autocount_adapter.ps1`, unchanged). Calls into the SDK are matched by parameter name, and an overload is called only when its parameters take exactly the values the bridge supplies (an unknown or missing parameter, or a supplied value left unused, rules it out). On AutoCount 2.2.29.41 this picks:
+[ac2_ap_poster_bridge.ps1](ac2_ap_poster_bridge.ps1) is the only code that calls the AutoCount SDK, one operation per process (`probe`, `post`, `cancel`, `smoke`, `preview`). It logs in through the reviewed member-gateway adapter (`scripts/ac2_member_gateway_autocount_adapter.ps1`, unchanged). Calls into the SDK are matched by parameter name, and an overload is called only when its parameters take exactly the values the bridge supplies (an unknown or missing parameter, or a supplied value left unused, rules it out). On AutoCount 2.2.29.41 this picks:
 - `PartialTransfer(TransferFrom.PurchaseConsignment, PC document number, item code, PC line UOM, quantity, FOC 0, PC line key)`;
 - `CancelDocument(document key, user)`, or else `Edit(document key)` then the document's own `CancelDocument(user)` and `Save()`.
 
-`probe` reports the exact overload each call resolved to (`resolved`). The PI has no public `RefNo2` property, so the marker is written to and read from the `RefNo2` column of the PI's master row (`DataTableMaster`). Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker; an empty cell in a transferred line is a mismatch. A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes, the call that failed and the .NET exception type name. When an assembly would not load, the bridge also gives its name and version (or bare file name), the HRESULT, and the type of what stopped it.
+`probe` reports the exact overload each call resolved to (`resolved`). The PI has no public `RefNo2` property, so the marker is written to and read from the `RefNo2` column of the PI's master row (`DataTableMaster`). Before `Save`, the bridge checks the transferred lines are exactly the plan (item, quantity, unit price, from PC) and that the header kept the creditor, supplier invoice number and marker; an empty cell in a transferred line is a mismatch, and the answer names the field and plan line (or the row counts). A claim file is created right before `Save` or `CancelDocument`, so a repeated fence can never save twice. Vendor messages never leave the process: only fixed codes, the call that failed and the .NET exception type name. When an assembly would not load, the bridge also gives its name and version (or bare file name), the HRESULT, and the type of what stopped it.
 
 **Loading AutoCount's assemblies.** `Accounting.exe` has binding redirects in its own config; `powershell.exe` has none. So the bridge registers one resolver, before login, for both `probe` and the session. It serves any version of a name the AutoCount folder holds from that folder.
 - It is compiled C#, never a PowerShell scriptblock. A scriptblock handler needs PowerShell's own resources. Once AutoCount's login has set a UI culture other than PowerShell's neutral one, a load the folder cannot serve runs the scriptblock, its resource lookup fails to bind and runs it again, and the process dies of a stack overflow. The member sync hit the same failure and uses the same cure.
@@ -235,5 +241,5 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 ## Tests
 
 - `python -m unittest tests.test_autocount_ap_poster` (any OS): decision matrix, guards, crash recovery, undo, settings, file contract.
-- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes, including the real session path (login through the member adapter, pins, book check, post, and the read-only session smoke) against a stand-in AutoCount folder whose assemblies need a version redirect.
+- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes, including the real session path (login through the member adapter, pins, book check, post, the read-only session smoke and the transfer preview) against a stand-in AutoCount folder whose assemblies need a version redirect.
 - CI: `.github/workflows/autocount-ap-poster-tests.yml`.

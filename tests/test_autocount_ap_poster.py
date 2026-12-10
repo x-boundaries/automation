@@ -140,6 +140,7 @@ class FakeBridge:
         self.tamper = tamper
         self.posts: list[dict] = []
         self.cancels: list[dict] = []
+        self.previews: list[dict] = []
 
     def post(self, fence, deadline, payload, claims):
         assert fence.startswith("fence-") and deadline > NOW
@@ -162,6 +163,9 @@ class FakeBridge:
             # What Bridge._call returns for an error that is not one of the bridge's codes (VM proof r6).
             return {"error": "bridge_failed", "stage": "before_save", "step": "Bridge.CheckTransfer",
                     "exception_type": "System.InvalidCastException", "at": "ac2_ap_poster_bridge.ps1:512"}
+        if self.mode == "mismatch":
+            return {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer",
+                    "check_field": "FromDocDtlKey", "check_problem": "missing", "check_line": "2"}
         if self.mode == "claims_ok_no_save":
             return {"ok": True, "doc_no": "PI-GHOST", "doc_key": 999}
         if self.mode == "error_but_saved":
@@ -174,6 +178,11 @@ class FakeBridge:
             self.book.save_pi(payload)
             raise ap.BridgeOutcomeUnknown("bridge_timeout")
         raise AssertionError(self.mode)
+
+    def transfer_preview(self, payload):
+        self.previews.append(payload)
+        return {"ok": True, "header_ok": True, "problem": None, "rows_expected": len(payload["lines"]), "rows_found": len(payload["lines"]),
+                "source_columns": [], "rows": [], "steps": ["Bridge.PreviewDone"]}
 
     def cancel(self, fence, deadline, payload, claims):
         self.cancels.append(payload)
@@ -474,6 +483,22 @@ class PostTests(PosterCase):
         self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
         result = self.result()
         self.assertEqual((result["status"], result["reason"], result["detail"]), ("HELD", "bridge_failed", want))
+
+    def test_a_transfer_mismatch_keeps_the_field_and_plan_line_it_names(self):
+        # VM proof r7: HELD transfer_result_mismatch at Bridge.CheckTransfer, with no word of which check failed.
+        self.bridge.mode = "mismatch"
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        want = {"stage": "before_save", "step": "Bridge.CheckTransfer", "check_field": "FromDocDtlKey", "check_problem": "missing", "check_line": "2"}
+        self.assertEqual(code, ap.EXIT_ATTENTION)
+        self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
+        self.assertEqual((self.result()["reason"], self.result()["detail"]), ("transfer_result_mismatch", want))
+        # only names and small numbers are kept
+        self.assertEqual(ap.bridge_detail({"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"}),
+                         {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"})
+        for key, bad in (("check_field", "Description"), ("check_problem", "10.00"), ("check_line", "0"), ("check_line", "ITEMA01"),
+                         ("rows_found", "-1"), ("rows_expected", "0")):
+            self.assertNotIn(key, ap.bridge_detail({key: bad}), (key, bad))
 
     def test_sdk_surface_problem_is_held_and_alerts(self):
         self.bridge.mode = "surface"
@@ -903,6 +928,54 @@ class CredentialAndBridgeClientTests(unittest.TestCase):
         self.assertEqual((crashed["ok"], crashed["error"], crashed["detail"]["exit_code"], crashed["detail"]["last_step"]),
                          (False, "bridge_no_answer", "0xC00000FD", "Bridge.SmokeShapes"))
 
+    def test_transfer_preview_saves_nothing_and_keeps_only_masked_row_facts(self):
+        tmp, settings = self.settings()
+        seen = {}
+        answer = {"ok": False, "header_ok": True, "rows_expected": 2, "rows_found": 3,
+                  "problem": {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2", "value": "10.00"},
+                  "source_columns": ["FromDocType", "FromDocDtlKey", "C:\\Users\\x"],
+                  "rows": [{"row": 1, "item_last3": "A01", "qty": "2", "unit_price": "10", "from_doc_type": "PG", "from_doc_dtl_key": "11",
+                            "plan_line": 1, "empty": [], "filled": ["FromDocType", "FromDocDtlKey"]},
+                           {"row": 2, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None, "from_doc_dtl_key": None,
+                            "plan_line": None, "empty": ["Qty", "UnitPrice", "FromDocType", "FromDocDtlKey", "Description"], "filled": ["C:\\Users\\x"]},
+                           {"row": 3, "item_last3": "ITEMB02", "qty": "5 PCS", "unit_price": "4.5", "from_doc_type": "PurchaseConsignment",
+                            "from_doc_dtl_key": "12", "plan_line": 2, "empty": [], "filled": [], "extra": "vendor text"}]}
+
+        class Proc:
+            returncode = 0
+            stdout = (json.dumps(answer) + "\n").encode()
+            stderr = b"XBSTEP PurchaseInvoiceCommand.AddNew\r\nXBSTEP Bridge.CheckTransfer\r\nXBSTEP Bridge.PreviewDone\r\n"
+
+        def runner(args, **kw):
+            seen.update(args=args, **kw)
+            return Proc()
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "example-secret"), runner=runner, environ={})
+        out = bridge.transfer_preview({"lines": []})
+        self.assertEqual(out, {"ok": False, "header_ok": True, "rows_expected": 2, "rows_found": 3,
+                               "problem": {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"},
+                               "source_columns": ["FromDocType", "FromDocDtlKey"],
+                               "rows": [{"row": 1, "plan_line": 1, "item_last3": "A01", "qty": "2", "unit_price": "10", "from_doc_type": "PG",
+                                         "from_doc_dtl_key": "11", "empty": [], "filled": ["FromDocType", "FromDocDtlKey"]},
+                                        {"row": 2, "plan_line": None, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None,
+                                         "from_doc_dtl_key": None, "empty": ["Qty", "UnitPrice", "FromDocType", "FromDocDtlKey"], "filled": []},
+                                        {"row": 3, "plan_line": 2, "item_last3": None, "qty": None, "unit_price": "4.5", "from_doc_type": None,
+                                         "from_doc_dtl_key": "12", "empty": [], "filled": []}],
+                               "steps": ["PurchaseInvoiceCommand.AddNew", "Bridge.CheckTransfer", "Bridge.PreviewDone"]})
+        args = seen["args"]
+        self.assertEqual(args[args.index("-Operation") + 1], "preview")
+        for write_switch in ("-EnableProductionAdapter", "-FenceId", "-ClaimDirectory", "-WriteDeadlineUtc", "-LiveOk"):
+            self.assertNotIn(write_switch, args)
+        self.assertEqual(json.loads(seen["input"]), {"assembly_pins": settings.ac2["assembly_pins"], "payload": {"lines": []}})
+        # an error answer keeps its named check
+        Proc.returncode, Proc.stdout = 1, b'{"error": "post_request_invalid", "stage": "before_save", "step": "Bridge.Pins"}\n'
+        self.assertEqual(bridge.transfer_preview({"lines": []})["error"], "post_request_invalid")
+        # never the live book
+        live = ap.parse_settings(base_settings(tmp, book="AED_XBOUNDARIES", live_ok=True))
+        with self.assertRaises(ap.PosterError) as caught:
+            ap.Bridge(live, ap.Ac2Credential("AUTOPOST", "x"), runner=runner, environ={}).transfer_preview({"lines": []})
+        self.assertEqual(str(caught.exception), "preview_test_book_only")
+
 
 class ContractTests(unittest.TestCase):
     def test_every_pinned_sql_text_is_read_only(self):
@@ -1094,6 +1167,39 @@ class CliTests(unittest.TestCase):
                 code = ap.main(["session-smoke", "--settings", str(path)], reader_factory=lambda s: FakeBook(), bridge_factory=lambda s: SmokeBridge())
             self.assertEqual((code, json.loads(out.getvalue())), (want, answer))
         self.assertFalse((self.tmp / "state" / "audit.jsonl").exists())
+
+    def test_transfer_preview_runs_with_dry_run_on_only_for_a_row_that_would_post(self):
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(base_settings(self.tmp)), encoding="utf-8")
+        book = FakeBook()
+        bridge = FakeBridge(book)
+
+        def main(*args):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = ap.main([*args, "--settings", str(path)], reader_factory=lambda s: book, bridge_factory=lambda s: bridge, clock=lambda: NOW)
+            return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+        (self.tmp / "queue" / "approved" / "consign-ex000001.json").write_text(json.dumps(approved()), encoding="utf-8")
+        code, out = main("transfer-preview", "--row-id", "consign-ex000001")
+        self.assertEqual((code, out["ok"], out["steps"]), (ap.EXIT_OK, True, ["Bridge.PreviewDone"]))
+        self.assertEqual([(l["pc_dtl_key"], l["qty"]) for l in bridge.previews[0]["lines"]], [(11, "2"), (12, "5")])
+        self.assertEqual((bridge.posts, book.counts()["pi_rows"]), ([], 0))
+        audit = self.tmp / "state" / "audit.jsonl"
+        self.assertFalse(audit.exists() and audit.read_text(encoding="utf-8").strip())
+        self.assertFalse(any((self.tmp / "queue" / "results").iterdir()))
+        # a row a post would hold never reaches the bridge
+        (self.tmp / "queue" / "approved" / "consign-ex000002.json").write_text(
+            json.dumps(approved(row_id="consign-ex000002", body=payload(check_result="MISMATCH"))), encoding="utf-8")
+        code, out = main("transfer-preview", "--row-id", "consign-ex000002")
+        self.assertEqual((code, out), (ap.EXIT_ATTENTION, {"ok": False, "error": "row_would_hold", "reasons": ["check_result_not_match"]}))
+        self.assertEqual(len(bridge.previews), 1)
+        self.assertEqual(main("transfer-preview", "--row-id", "consign-ex000009")[1]["error"], "preview_approval_missing")
+        self.assertEqual(main("transfer-preview")[1]["error"], "row_id_invalid")
+        # never the live book
+        path.write_text(json.dumps(base_settings(self.tmp, book="AED_XBOUNDARIES", live_ok=True)), encoding="utf-8")
+        self.assertEqual(main("transfer-preview", "--row-id", "consign-ex000001")[1]["error"], "preview_test_book_only")
+        self.assertEqual(len(bridge.previews), 1)
 
     def test_bad_settings_exit_1(self):
         code, out = self.main("run", settings={"schema": "x"})

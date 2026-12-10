@@ -16,9 +16,16 @@
 #           (pins, login, book check, Create), then the transfer and save
 #           overloads a post would call, found by reflection. No AddNew, no
 #           Save, no claim. Stdin: {"assembly_pins": {...}}.
+#   preview test book only: a post's own steps (AddNew, header, PartialTransfer
+#           per line, the check) with no claim and no Save; the document is
+#           dropped. Reports the transferred rows (item code by its last 3
+#           characters, numbers, source columns filled) and the check's
+#           answer. Stdin: {"assembly_pins": {...}, "payload": {...post payload}}.
 # Every error answer names the last step reached ("step"); one that is not a
 # fixed code also gives the .NET type name and the script line that threw
-# ("at": file name and line number only).
+# ("at": file name and line number only). transfer_result_mismatch names the
+# field and plan line that differ (check_field, check_problem, check_line) or
+# the row counts (rows_found, rows_expected), never values.
 # Session sources, chosen before stdin is read:
 #   synthetic: -SessionFactory returning a binding marked
 #     XbApPosterSyntheticFake whose Command is not an AutoCount type (tests).
@@ -30,7 +37,7 @@
 # created immediately before Save or CancelDocument. An existing claim exits 3.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet("probe", "post", "cancel", "smoke")][string]$Operation,
+    [Parameter(Mandatory)][ValidateSet("probe", "post", "cancel", "smoke", "preview")][string]$Operation,
     [switch]$EnableProductionAdapter,
     [string]$FenceId,
     [string]$ClaimDirectory,
@@ -61,6 +68,8 @@ $script:XbApProbeMethods = @("Create", "AddNew", "Edit", "View", "CancelDocument
 $script:XbApProbeProperties = @("DataTableMaster", "DataTableDetail", "DocNo", "DocKey", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Description")
 # The PI has no public RefNo2 property in 2.2.29.41: the marker lives in this column of the master row.
 $script:XbApMarkerColumn = "RefNo2"
+# The detail columns the pre-save check reads.
+$script:XbApCheckColumns = @("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey")
 # The last step named on stderr; every error answer repeats it.
 $script:XbApLastStep = $null
 
@@ -424,21 +433,132 @@ function Invoke-XbApVendor {
     }
 }
 
-function Get-XbApDetailRows {
+function Test-XbApEmptyCell {
+    param([AllowNull()]$Value)
+    $value = ConvertFrom-XbApCell $Value
+    return ($null -eq $value -or ($value -is [string] -and [string]::IsNullOrWhiteSpace($value)))
+}
+
+function ConvertTo-XbApLong {
+    # A cell as a whole number, or $null when it is empty or not one.
+    param([AllowNull()]$Value)
+    $value = ConvertFrom-XbApCell $Value
+    if ($null -eq $value) { return $null }
+    try { return [long]$value } catch { return $null }
+}
+
+function ConvertTo-XbApDecimal {
+    param([AllowNull()]$Value)
+    $value = ConvertFrom-XbApCell $Value
+    if ($null -eq $value) { return $null }
+    try { return [System.Convert]::ToDecimal($value, [System.Globalization.CultureInfo]::InvariantCulture) } catch { return $null }
+}
+
+function Get-XbApDetailTable {
     param([Parameter(Mandatory)]$Doc)
     $property = $Doc.GetType().GetProperty("DataTableDetail")
     if ($null -eq $property) { throw "sdk_surface_detail_unknown" }
     $table = $property.GetValue($Doc, $null)
     if ($table -isnot [System.Data.DataTable]) { throw "sdk_surface_detail_unknown" }
-    foreach ($column in @("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey")) {
+    foreach ($column in $script:XbApCheckColumns) {
         if (-not $table.Columns.Contains($column)) { throw "sdk_surface_detail_unknown" }
     }
+    return , $table
+}
+
+function Get-XbApDetailRows {
+    param([Parameter(Mandatory)][System.Data.DataTable]$Table)
     $rows = @()
-    foreach ($row in $table.Rows) {
+    foreach ($row in $Table.Rows) {
         if ($row.RowState -eq [System.Data.DataRowState]::Deleted) { continue }
         $rows += , $row
     }
     return , $rows
+}
+
+function Get-XbApTransferProblem {
+    # The first way the transferred rows differ from the plan, or $null:
+    # the field, the problem and the plan line (from 1), or the row counts.
+    # Names and numbers only, never values. Lines are checked before the row
+    # count, so an extra row still shows that every planned line arrived.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [Parameter(Mandatory)]$Request)
+    $lines = @($Request.lines)
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i]
+        $at = [string]($i + 1)
+        $match = @($Rows | Where-Object { $key = ConvertTo-XbApLong $_["FromDocDtlKey"]; $null -ne $key -and $key -eq [long]$line.pc_dtl_key })
+        if ($match.Count -ne 1) {
+            return [ordered]@{ check_field = "FromDocDtlKey"; check_problem = $(if ($match.Count -eq 0) { "missing" } else { "several" }); check_line = $at }
+        }
+        $row = $match[0]
+        foreach ($field in @("ItemCode", "Qty", "UnitPrice", "FromDocType")) {
+            if (Test-XbApEmptyCell $row[$field]) { return [ordered]@{ check_field = $field; check_problem = "empty"; check_line = $at } }
+        }
+        if (-not [string]::Equals(([string]$row["ItemCode"]).Trim(), ([string]$line.item_code).Trim(), [StringComparison]::OrdinalIgnoreCase)) {
+            return [ordered]@{ check_field = "ItemCode"; check_problem = "differs"; check_line = $at }
+        }
+        $qty = ConvertTo-XbApDecimal $row["Qty"]
+        if ($null -eq $qty) { return [ordered]@{ check_field = "Qty"; check_problem = "unreadable"; check_line = $at } }
+        if ($qty -ne [decimal]$line.qty) { return [ordered]@{ check_field = "Qty"; check_problem = "differs"; check_line = $at } }
+        $price = ConvertTo-XbApDecimal $row["UnitPrice"]
+        if ($null -eq $price) { return [ordered]@{ check_field = "UnitPrice"; check_problem = "unreadable"; check_line = $at } }
+        if ([Math]::Abs($price - [decimal]$line.unit_price) -gt [decimal]"0.01") { return [ordered]@{ check_field = "UnitPrice"; check_problem = "differs"; check_line = $at } }
+        if (([string]$row["FromDocType"]).Trim() -cne "PG") { return [ordered]@{ check_field = "FromDocType"; check_problem = "differs"; check_line = $at } }
+    }
+    if ($Rows.Count -ne $lines.Count) {
+        return [ordered]@{ check_field = "row_count"; check_problem = "differs"; rows_found = [string]$Rows.Count; rows_expected = [string]$lines.Count }
+    }
+    return $null
+}
+
+function New-XbApMismatchError {
+    param([Parameter(Mandatory)]$Problem)
+    $err = [System.Exception]::new("transfer_result_mismatch")
+    $err.Data["xb_check"] = $Problem
+    return $err
+}
+
+function Get-XbApNumberText {
+    param([AllowNull()]$Value)
+    $number = ConvertTo-XbApDecimal $Value
+    if ($null -eq $number) { return $null }
+    return $number.ToString("0.############", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-XbApRowSummary {
+    # What the preview may show of each transferred row: the item code's last
+    # 3 characters, numbers, the source type when it is a short code, which
+    # plan line it belongs to, which checked cells are empty and which source
+    # columns (names from Get-XbApSourceColumns) are filled. At most 100 rows.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Rows, [Parameter(Mandatory)]$Request, [AllowEmptyCollection()][string[]]$SourceColumns = @())
+    $lines = @($Request.lines)
+    $out = @()
+    $index = 0
+    foreach ($row in $Rows) {
+        $index++
+        if ($index -gt 100) { break }
+        $item = $(if (Test-XbApEmptyCell $row["ItemCode"]) { "" } else { ([string]$row["ItemCode"]).Trim() })
+        $type = $(if (Test-XbApEmptyCell $row["FromDocType"]) { $null } else { ([string]$row["FromDocType"]).Trim() })
+        if ($null -ne $type -and $type -cnotmatch '^[A-Za-z]{1,8}$') { $type = "other" }
+        $key = ConvertTo-XbApLong $row["FromDocDtlKey"]
+        $line = $null
+        for ($i = 0; $i -lt $lines.Count; $i++) { if ($null -ne $key -and $key -eq [long]$lines[$i].pc_dtl_key) { $line = $i + 1; break } }
+        $out += , [ordered]@{
+            row = $index
+            item_last3 = $(if ($item.Length -gt 3) { $item.Substring($item.Length - 3) } else { $item })
+            qty = (Get-XbApNumberText $row["Qty"]); unit_price = (Get-XbApNumberText $row["UnitPrice"])
+            from_doc_type = $type; from_doc_dtl_key = $(if ($null -eq $key) { $null } else { [string]$key }); plan_line = $line
+            empty = @($script:XbApCheckColumns | Where-Object { Test-XbApEmptyCell $row[$_] })
+            filled = @($SourceColumns | Where-Object { -not (Test-XbApEmptyCell $row[$_]) })
+        }
+    }
+    return , $out
+}
+
+function Get-XbApSourceColumns {
+    # Detail column names that may hold where a row came from (names only).
+    param([Parameter(Mandatory)][System.Data.DataTable]$Table)
+    return , @($Table.Columns | ForEach-Object { $_.ColumnName } | Where-Object { $_ -cmatch '^[A-Za-z0-9_]{1,64}$' -and $_ -match 'from|transfer|dtl' } | Select-Object -First 40)
 }
 
 function Set-XbApHeader {
@@ -483,8 +603,10 @@ function Assert-XbApPostRequest {
     }
 }
 
-function Invoke-XbApPost {
-    param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)][string]$ClaimPath)
+function Invoke-XbApTransferLines {
+    # A post's steps before the check: AddNew, header and marker, then one
+    # PartialTransfer per plan line. Nothing is saved here.
+    param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)]$Request)
     $command = $Session.Command
     $doc = Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoiceCommand.AddNew" -VendorBlock { $command.AddNew() }
     Set-XbApHeader -Doc $doc -Request $Request
@@ -495,23 +617,35 @@ function Invoke-XbApPost {
         if ($null -eq $call) { throw "sdk_surface_transfer_unknown" }
         [void](Invoke-XbApVendor -Stage "before_save" -CallName "PurchaseInvoice.PartialTransfer" -VendorBlock { $call.Method.Invoke($doc, [object[]]$call.Arguments) })
     }
+    return , $doc  # never unrolled, whatever the document type implements
+}
+
+function Invoke-XbApTransferPreview {
+    # Test book only (gated by the caller): a post's own steps and check with
+    # no claim and no Save. The unsaved document is dropped with the process.
+    param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)]$Request)
+    $doc = Invoke-XbApTransferLines -Session $Session -Request $Request
+    Write-XbApStep -Name "Bridge.CheckTransfer"
+    $headerOk = $true
+    try { Assert-XbApHeader -Doc $doc -Request $Request } catch { $headerOk = $false }
+    $table = Get-XbApDetailTable -Doc $doc
+    $rows = Get-XbApDetailRows -Table $table
+    $problem = Get-XbApTransferProblem -Rows $rows -Request $Request
+    $sourceColumns = Get-XbApSourceColumns -Table $table
+    Write-XbApStep -Name "Bridge.PreviewDone"
+    return [ordered]@{ ok = ($headerOk -and $null -eq $problem); header_ok = $headerOk; problem = $problem; rows_expected = @($Request.lines).Count
+        rows_found = $rows.Count; source_columns = $sourceColumns; rows = (Get-XbApRowSummary -Rows $rows -Request $Request -SourceColumns $sourceColumns) }
+}
+
+function Invoke-XbApPost {
+    param([Parameter(Mandatory)]$Session, [Parameter(Mandatory)]$Request, [Parameter(Mandatory)][string]$ClaimPath)
+    $doc = Invoke-XbApTransferLines -Session $Session -Request $Request
+    $docType = $doc.GetType()
     # Nothing is saved unless the transferred lines are exactly the plan.
     Write-XbApStep -Name "Bridge.CheckTransfer"
     Assert-XbApHeader -Doc $doc -Request $Request
-    $rows = Get-XbApDetailRows -Doc $doc
-    if ($rows.Count -ne @($Request.lines).Count) { throw "transfer_result_mismatch" }
-    foreach ($line in @($Request.lines)) {
-        $match = @($rows | Where-Object { $key = ConvertFrom-XbApCell $_["FromDocDtlKey"]; $null -ne $key -and [long]$key -eq [long]$line.pc_dtl_key })
-        if ($match.Count -ne 1) { throw "transfer_result_mismatch" }
-        $row = $match[0]
-        $qty = ConvertFrom-XbApCell $row["Qty"]
-        $price = ConvertFrom-XbApCell $row["UnitPrice"]
-        if ($null -eq $qty -or $null -eq $price) { throw "transfer_result_mismatch" }
-        if (-not [string]::Equals(([string]$row["ItemCode"]).Trim(), ([string]$line.item_code).Trim(), [StringComparison]::OrdinalIgnoreCase)) { throw "transfer_result_mismatch" }
-        if ([decimal]$qty -ne [decimal]$line.qty) { throw "transfer_result_mismatch" }
-        if ([Math]::Abs([decimal]$price - [decimal]$line.unit_price) -gt [decimal]"0.01") { throw "transfer_result_mismatch" }
-        if (([string]$row["FromDocType"]).Trim() -cne "PG") { throw "transfer_result_mismatch" }
-    }
+    $problem = Get-XbApTransferProblem -Rows (Get-XbApDetailRows -Table (Get-XbApDetailTable -Doc $doc)) -Request $Request
+    if ($null -ne $problem) { throw (New-XbApMismatchError -Problem $problem) }
     $save = $docType.GetMethod("Save", [Type[]]@())
     if ($null -eq $save) { throw "sdk_surface_save_unknown" }
     New-XbApClaim -ClaimPath $ClaimPath
@@ -754,6 +888,24 @@ try {
         Write-XbApResult -Value (Invoke-XbApSessionSmoke -Pins $request.assembly_pins)
         exit 0
     }
+    if ($Operation -ceq "preview") {
+        # The test book only (never -LiveOk), or a synthetic session in tests.
+        if ($null -ne $SessionFactory -and -not [string]::IsNullOrEmpty($TargetBook)) { throw "synthetic_session_with_target_book" }
+        if ($null -eq $SessionFactory) {
+            if ([string]::IsNullOrEmpty($TargetBook)) { throw "autocount_real_bridge_disabled" }
+            if ($LiveOk -or -not (Test-XbApOrdinal $TargetBook $script:XbApTestBook)) { throw "preview_test_book_only" }
+        }
+        $line = [Console]::In.ReadLine()
+        if ([string]::IsNullOrWhiteSpace($line)) { throw "bridge_input_missing" }
+        try { $raw = $line | ConvertFrom-Json } catch { throw "bridge_request_invalid" }
+        $request = ConvertTo-XbApRecord -Raw $raw -Names @("assembly_pins", "payload") -Code "bridge_request_invalid"
+        $payload = ConvertTo-XbApRecord -Raw $request.payload -Names $script:XbApPostKeys -Code "post_request_invalid"
+        Assert-XbApPostRequest -Request $payload
+        if (-not (Test-XbApOrdinal ([string]$payload.book) $script:XbApTestBook)) { throw "preview_test_book_only" }
+        $session = New-XbApSession -Pins $request.assembly_pins
+        Write-XbApResult -Value (Invoke-XbApTransferPreview -Session $session -Request $payload)
+        exit 0
+    }
     if (-not $EnableProductionAdapter) { throw "autocount_adapter_disabled" }
     if ($null -eq $SessionFactory -and [string]::IsNullOrEmpty($TargetBook)) { throw "autocount_real_bridge_disabled" }
     if ($null -ne $SessionFactory -and -not [string]::IsNullOrEmpty($TargetBook)) { throw "synthetic_session_with_target_book" }
@@ -827,6 +979,11 @@ catch {
         }
     }
     if ($null -ne $load) { foreach ($key in $load.Keys) { $out[$key] = $load[$key] } }
+    # transfer_result_mismatch: which field and plan line, or the row counts (VM proof r7 could not tell).
+    if ($exception.Data.Contains("xb_check")) {
+        $check = $exception.Data["xb_check"]
+        foreach ($key in $check.Keys) { $out[$key] = [string]$check[$key] }
+    }
     if ($out.error -eq "fence_already_claimed") { $exitCode = 3 }
     Write-XbApResult -Value $out
 }

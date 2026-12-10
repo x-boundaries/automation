@@ -88,6 +88,12 @@ BRIDGE_DETAIL_RES = {
     "assembly": re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.,= -]{0,159}\Z"),
     "hresult": re.compile(r"\A0x[0-9A-F]{8}\Z"),
     "inner_exception_type": _TYPE_NAME_RE,
+    # transfer_result_mismatch: the field and plan line (from 1) that differ, or the row counts. Never values.
+    "check_field": re.compile(r"\A(?:row_count|FromDocDtlKey|ItemCode|Qty|UnitPrice|FromDocType)\Z"),
+    "check_problem": re.compile(r"\A(?:missing|several|empty|unreadable|differs)\Z"),
+    "check_line": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
+    "rows_found": re.compile(r"\A[0-9]{1,4}\Z"),
+    "rows_expected": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
 }
 
 MONEY_TOLERANCE = Decimal("0.01")
@@ -889,6 +895,48 @@ def error_answer(answer: Mapping[str, Any], stderr: Any) -> dict[str, Any]:
     return out
 
 
+CHECK_COLUMNS = ("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey")
+_COLUMN_NAME_RE = re.compile(r"\A[A-Za-z0-9_]{1,64}\Z")
+_NUMBER_TEXT_RE = re.compile(r"\A-?[0-9]{1,15}(?:\.[0-9]{1,12})?\Z")
+PREVIEW_ROW_RES = {
+    "item_last3": re.compile(r"\A[\x21-\x7e]{0,3}\Z"),
+    "qty": _NUMBER_TEXT_RE,
+    "unit_price": _NUMBER_TEXT_RE,
+    "from_doc_type": re.compile(r"\A[A-Za-z]{1,8}\Z"),
+    "from_doc_dtl_key": re.compile(r"\A-?[0-9]{1,19}\Z"),
+}
+
+
+def _small_int(value: Any, high: int) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= high else None
+
+
+def preview_report(answer: Mapping[str, Any]) -> dict[str, Any]:
+    """What a transfer preview may show, each field kept only when it matches
+    its pattern: the check's answer (names and counts), detail column names
+    that may hold the source line, and per row the item code's last 3
+    characters, numbers, the source type code and which plan line it is."""
+
+    columns = [c for c in (answer.get("source_columns") or []) if isinstance(c, str) and _COLUMN_NAME_RE.match(c)][:40]
+    rows = []
+    for raw in (answer.get("rows") or [])[:100]:
+        if not isinstance(raw, dict):
+            continue
+        row: dict[str, Any] = {"row": _small_int(raw.get("row"), 1000), "plan_line": _small_int(raw.get("plan_line"), MAX_LINES)}
+        for key, rule in PREVIEW_ROW_RES.items():
+            value = raw.get(key)
+            row[key] = value if isinstance(value, str) and rule.match(value) else None
+        row["empty"] = [c for c in (raw.get("empty") or []) if c in CHECK_COLUMNS]
+        row["filled"] = [c for c in (raw.get("filled") or []) if c in columns]
+        rows.append(row)
+    problem = answer.get("problem")
+    header_ok = answer.get("header_ok") is True
+    return {"ok": answer.get("ok") is True and header_ok and problem is None, "header_ok": header_ok,
+            "problem": bridge_detail(problem) if isinstance(problem, dict) else None,
+            "rows_expected": _small_int(answer.get("rows_expected"), MAX_LINES), "rows_found": _small_int(answer.get("rows_found"), 9999),
+            "source_columns": columns, "rows": rows}
+
+
 class Bridge:
     """Runs scripts/../ac2_ap_poster_bridge.ps1, one operation per process.
     Protected values go on stdin or into the child's own environment only."""
@@ -948,17 +996,41 @@ class Bridge:
         the transfer and save calls. No AddNew, no Save, no claim. Reports the
         steps reached, so a failing step shows without a write approval."""
 
+        answer, steps, failed = self._no_save("smoke", {"assembly_pins": self.settings.ac2["assembly_pins"]})
+        if failed is not None:
+            return failed
+        found = {key: answer.get(key) is True for key in ("command", "transfer", "save")}
+        return {"ok": answer.get("ok") is True and all(found.values()), **found, "steps": steps}
+
+    def transfer_preview(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Test book only: a post's own steps (AddNew, header, PartialTransfer
+        per line) and its pre-save check, with no claim and no Save; AutoCount
+        drops the unsaved document. Reports what the check found and each
+        transferred row, masked (VM proof r7 held at the check and could not
+        say which field)."""
+
+        if self.settings.book != TEST_BOOK or self.settings.live_ok:
+            raise PosterError("preview_test_book_only")
+        answer, steps, failed = self._no_save("preview", {"assembly_pins": self.settings.ac2["assembly_pins"], "payload": dict(payload)})
+        if failed is not None:
+            return failed
+        return {**preview_report(answer), "steps": steps}
+
+    def _no_save(self, operation: str, request: Mapping[str, Any]) -> tuple[dict[str, Any], list[str], dict[str, Any] | None]:
+        """Runs a bridge operation that never saves (no fence, claim or
+        deadline). Returns (answer, steps, None), or ({}, steps, a failure
+        report naming the steps reached)."""
+
         args = ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.script),
-                "-Operation", "smoke", "-TargetBook", self.settings.book, "-AcRoot", self.settings.ac2["assembly_root"]]
+                "-Operation", operation, "-TargetBook", self.settings.book, "-AcRoot", self.settings.ac2["assembly_root"]]
         if self.settings.live_ok:
             args.append("-LiveOk")
-        request = {"assembly_pins": self.settings.ac2["assembly_pins"]}
         try:
             proc = self.runner(args, input=(json.dumps(request) + "\n").encode("utf-8"), capture_output=True,
                                timeout=self.settings.ac2["bridge_timeout_seconds"], check=False, env=self._child_env())
         except subprocess.TimeoutExpired as exc:
-            return {"ok": False, "error": "bridge_no_answer", "detail": no_answer_detail("bridge_timeout", None, exc.stderr),
-                    "steps": bridge_steps(exc.stderr)}
+            steps = bridge_steps(exc.stderr)
+            return {}, steps, {"ok": False, "error": "bridge_no_answer", "detail": no_answer_detail("bridge_timeout", None, exc.stderr), "steps": steps}
         stderr = getattr(proc, "stderr", None)
         lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines() if ln.strip()]
         try:
@@ -969,12 +1041,11 @@ class Bridge:
         if not isinstance(answer, dict):
             returncode = getattr(proc, "returncode", None)
             stage = "bridge_crashed" if isinstance(returncode, int) and returncode != 0 else "bridge_output_unreadable"
-            return {"ok": False, "error": "bridge_no_answer", "detail": no_answer_detail(stage, returncode, stderr), "steps": steps}
+            return {}, steps, {"ok": False, "error": "bridge_no_answer", "detail": no_answer_detail(stage, returncode, stderr), "steps": steps}
         if "error" in answer:
             failed = error_answer(answer, stderr)
-            return {"ok": False, "error": failed.pop("error"), "detail": failed, "steps": steps}
-        found = {key: answer.get(key) is True for key in ("command", "transfer", "save")}
-        return {"ok": answer.get("ok") is True and all(found.values()), **found, "steps": steps}
+            return {}, steps, {"ok": False, "error": failed.pop("error"), "detail": failed, "steps": steps}
+        return answer, steps, None
 
     def probe(self) -> dict[str, Any]:
         """Read only: no login, no credential, no database."""
@@ -1464,12 +1535,29 @@ class Poster:
         return {"row_status": self.ledger.row(row_id).status, "reasons": self.ledger.row(row_id).reasons, "pi_rows_before": before["pi_rows"],
                 "pi_rows_after": after["pi_rows"]}
 
+    def transfer_preview(self, row_id: str) -> dict[str, Any]:
+        """Test book only, the same with dry_run on or off: for one approved
+        row whose guards all pass, the bridge runs a post's steps and its
+        pre-save check with no claim and no Save. Writes nothing to the
+        ledger, the queue or the book."""
+
+        if self.settings.book != TEST_BOOK or self.settings.live_ok:
+            raise PosterError("preview_test_book_only")
+        approval = dict(self.queue.approvals()).get(row_id)
+        if not isinstance(approval, Approval):
+            raise PosterError("preview_approval_missing")
+        allocations, reasons, supplier = self.evaluate(approval)
+        if reasons or supplier is None:
+            return {"ok": False, "error": "row_would_hold", "reasons": reasons}
+        return self.bridge().transfer_preview(self.post_payload(approval, supplier, allocations))
+
 
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
-COMMANDS = ("check-config", "probe", "check-schema", "check-rights", "session-smoke", "run", "status", "counts", "proof-native-duplicate")
+COMMANDS = ("check-config", "probe", "check-schema", "check-rights", "session-smoke", "transfer-preview", "run", "status", "counts",
+            "proof-native-duplicate")
 
 
 def check_rights(reader: Any, user_id: str, expected: list[str]) -> dict[str, Any]:
@@ -1551,6 +1639,13 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
                 _emit({"ok": True, "rows": {r.row_id: {"status": r.status, "doc_no": r.doc_no, "reasons": r.reasons} for r in ledger.rows.values()}})
                 return EXIT_OK
             poster = Poster(settings, ledger, QueueFolder(settings.queue_root), reader, make_bridge, now)
+            if args.command == "transfer-preview":
+                if not args.row_id or not ROW_ID_RE.match(args.row_id):
+                    _emit({"ok": False, "error": "row_id_invalid"})
+                    return EXIT_USAGE
+                report = poster.transfer_preview(args.row_id)
+                _emit(report)
+                return EXIT_OK if report.get("ok") is True else EXIT_ATTENTION
             if args.command == "proof-native-duplicate":
                 if not args.row_id or not ROW_ID_RE.match(args.row_id):
                     _emit({"ok": False, "error": "row_id_invalid"})

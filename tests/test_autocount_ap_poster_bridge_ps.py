@@ -76,8 +76,9 @@ namespace XbApFake {
       r["Qty"] = Mode == "badqty" ? qty + 1 : qty;
       r["UnitPrice"] = Mode == "empty_price" ? (object)DBNull.Value : (fromDocDtlKey == 11 ? 10.00m : 4.50m);
       r["FromDocType"] = "PG";
-      r["FromDocDtlKey"] = fromDocDtlKey;
+      r["FromDocDtlKey"] = Mode == "no_key" ? (object)DBNull.Value : fromDocDtlKey;
       DataTableDetail.Rows.Add(r);
+      if (Mode == "extra_row" && fromDocDtlKey == 11) { DataTableDetail.Rows.Add(DataTableDetail.NewRow()); }
       if (Mode == "header") { CreditorCode = "OTHER"; }
       if (Mode == "marker_reset") { DataTableMaster.Rows[0]["RefNo2"] = DBNull.Value; }
     }
@@ -223,7 +224,18 @@ class BridgeTests(unittest.TestCase):
 
     def test_wrong_transferred_qty_stops_before_save(self):
         code, out = self.harness("badqty", "post", request(self.fence, post_payload()))
-        self.assertEqual((code, out["error"], out["stage"]), (1, "transfer_result_mismatch", "before_save"))
+        self.assertEqual((code, out), (1, {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer",
+                                           "check_field": "Qty", "check_problem": "differs", "check_line": "1"}))
+        self.assertFalse(self.claim().exists())
+
+    def test_a_transfer_mismatch_names_the_field_and_plan_line_or_the_row_counts(self):
+        # VM proof r7: HELD transfer_result_mismatch at Bridge.CheckTransfer with nothing saying which check failed.
+        mismatch = {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer"}
+        code, out = self.harness("no_key", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out), (1, dict(mismatch, check_field="FromDocDtlKey", check_problem="missing", check_line="1")))
+        # every planned line arrived, plus one more row: the counts, checked after the lines
+        code, out = self.harness("extra_row", "post", request(self.fence, post_payload()))
+        self.assertEqual((code, out), (1, dict(mismatch, check_field="row_count", check_problem="differs", rows_found="3", rows_expected="2")))
         self.assertFalse(self.claim().exists())
 
     def test_transfer_that_changes_the_header_stops_before_save(self):
@@ -269,8 +281,29 @@ class BridgeTests(unittest.TestCase):
 
     def test_an_empty_detail_cell_is_a_mismatch_not_an_unnamed_failure(self):
         code, out = self.harness("empty_price", "post", request(self.fence, post_payload()))
-        self.assertEqual((code, out), (1, {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer"}))
+        self.assertEqual((code, out), (1, {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer",
+                                           "check_field": "UnitPrice", "check_problem": "empty", "check_line": "1"}))
         self.assertFalse(self.claim().exists())
+
+    def test_transfer_preview_shows_the_rows_and_the_check_without_a_claim(self):
+        stdin = {"assembly_pins": {}, "payload": post_payload()}
+        code, out = self.harness("ok", "preview", stdin)
+        row = {"from_doc_type": "PG", "empty": [], "filled": ["FromDocType", "FromDocDtlKey"]}
+        self.assertEqual((code, out), (0, {"ok": True, "header_ok": True, "problem": None, "rows_expected": 2, "rows_found": 2,
+                                           "source_columns": ["FromDocType", "FromDocDtlKey"],
+                                           "rows": [dict(row, row=1, item_last3="A01", qty="2", unit_price="10", from_doc_dtl_key="11", plan_line=1),
+                                                    dict(row, row=2, item_last3="B02", qty="5", unit_price="4.5", from_doc_dtl_key="12", plan_line=2)]}))
+        code, out = self.harness("extra_row", "preview", stdin)
+        self.assertEqual((code, out["ok"], out["problem"], out["rows_found"]),
+                         (0, False, {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"}, 3))
+        self.assertEqual(out["rows"][1], {"row": 2, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None, "from_doc_dtl_key": None,
+                                          "plan_line": None, "empty": ["ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey"], "filled": []})
+        code, out = self.harness("header", "preview", stdin)
+        self.assertEqual((code, out["ok"], out["header_ok"], out["problem"]), (0, False, False, None))
+        self.assertEqual(list(self.claims.iterdir()), [])
+        # the request is a post payload, checked as a post's is
+        self.assertEqual(self.harness("ok", "preview", {"assembly_pins": {}, "payload": post_payload(from_doc_type="PO")})[1]["error"], "post_request_invalid")
+        self.assertEqual(self.harness("ok", "preview", {"assembly_pins": {}})[1]["error"], "bridge_request_invalid")
 
     def test_existing_claim_exits_3_without_save(self):
         self.claim().write_text("", encoding="ascii")
@@ -433,6 +466,26 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.direct("-Operation", "smoke", "-AcRoot", str(root))[1]["error"], "autocount_real_bridge_disabled")
         self.assertEqual(self.direct("-Operation", "smoke", "-TargetBook", "AED_STAGINGAPI", "-AcRoot", str(root))[1]["error"], "target_book_not_allowed")
         self.assertEqual(self.direct(*smoke, stdin=json.dumps({"assembly_pins": pins, "x": 1}) + "\n")[1]["error"], "bridge_request_invalid")
+
+    def test_real_transfer_preview_runs_a_posts_steps_up_to_the_check_and_never_saves(self):
+        root = self.build_real_stand_in()
+        pins = {name: ap.sha256_hex((root / name).read_bytes()) for name in ap.BRIDGE_ASSEMBLIES}
+        stdin = json.dumps({"assembly_pins": pins, "payload": post_payload()}) + "\n"
+        preview = ("-Operation", "preview", "-AcRoot", str(root))
+        code, out = self.direct(*preview, "-TargetBook", "AED_TESTINGAPI", stdin=stdin, env=self.real_env())
+        self.assertEqual((code, out["ok"], out["rows_found"], [r["plan_line"] for r in out["rows"]]), (0, True, 2, [1, 2]))
+        steps = [ln[7:] for ln in self.last_stderr.splitlines() if ln.startswith("XBSTEP ")]
+        self.assertEqual(steps, ["Bridge.Pins", "Bridge.Resolver", "Bridge.Login", "Bridge.BookCheck", "Bridge.CommandType",
+                                 "PurchaseInvoiceCommand.Create", "PurchaseInvoiceCommand.AddNew", "PurchaseInvoice.SetHeader",
+                                 "Bridge.TransferShape", "PurchaseInvoice.PartialTransfer", "Bridge.TransferShape", "PurchaseInvoice.PartialTransfer",
+                                 "Bridge.CheckTransfer", "Bridge.PreviewDone"])
+        self.assertNotIn("example-only", self.last_stderr)
+        # the test book only: never the live book, never -LiveOk, never a payload for another book
+        self.assertEqual(self.direct(*preview, stdin=stdin)[1]["error"], "autocount_real_bridge_disabled")
+        self.assertEqual(self.direct(*preview, "-TargetBook", "AED_XBOUNDARIES", "-LiveOk", stdin=stdin)[1]["error"], "preview_test_book_only")
+        self.assertEqual(self.direct(*preview, "-TargetBook", "AED_TESTINGAPI", "-LiveOk", stdin=stdin)[1]["error"], "preview_test_book_only")
+        other = json.dumps({"assembly_pins": pins, "payload": post_payload(book="AED_STAGINGAPI")}) + "\n"
+        self.assertEqual(self.direct(*preview, "-TargetBook", "AED_TESTINGAPI", stdin=other, env=self.real_env())[1]["error"], "target_book_not_allowed")
 
     def test_probe_reports_dependencies_that_will_not_load(self):
         code, out = self.direct("-Operation", "probe", "-AcRoot", str(self.build_real_stand_in()), )
