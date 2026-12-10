@@ -222,6 +222,8 @@ on:
       # Hub buying tools (#246 L3): Node runs the module over a fake fixture in the `rest` shard.
       - "dashboards/sales_margin_desk/buying_tools.js"
       - "tests/test_sales_margin_desk_buying_tools.py"
+      # Its forecast, stock-by-size and adjustment-rule tests (#246 Hub H4; Node, the real stock writer, fake data).
+      - "tests/test_buying_tools_forecast.py"
       - "tests/fixtures/buying_tools.fake.fixture"
       - "docs/autocount2-automation/sales_margin_runbook.md"
       # Shared dashboard top section, Ask Claude panel shell and preload splash (#246 Hub L1), and the
