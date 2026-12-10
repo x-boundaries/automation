@@ -124,7 +124,9 @@ class FakeBook:
         self.next_key += 1
         key = self.next_key
         lines = [{"dtl_key": key * 10 + i, "item_code": l["item_code"], "qty": Decimal(l["qty"]), "unit_price": Decimal(l["unit_price"]),
-                  "from_doc_type": "PG", "from_dtl_key": l["pc_dtl_key"]} for i, l in enumerate(payload["lines"])]
+                  "from_doc_type": "PG", "from_dtl_key": l["pc_dtl_key"],
+                  # PartialTransfer copies the tax code from the PC line
+                  "tax_code": next(pc["tax_code"] for pc in self.pc if pc["pc_dtl_key"] == l["pc_dtl_key"])} for i, l in enumerate(payload["lines"])]
         head = {"doc_key": key, "doc_no": f"PI-EX{key}", "doc_date": date.fromisoformat(payload["doc_date"]), "creditor_code": payload["creditor_code"],
                 "supplier_invoice_no": payload["supplier_invoice_no"], "ref_no2": payload["ref_no2"], "cancelled": "F"}
         if tamper:
@@ -447,6 +449,7 @@ class PostTests(PosterCase):
         cases = {
             "readback_mismatch_lines": dict(tamper=lambda head, lines: lines[0].update(from_dtl_key=None)),  # the link never written
             "readback_mismatch_pc_transfered_qty": dict(counts_transfers=False),  # AutoCount's counter on the PC line did not move
+            "readback_mismatch_tax_code": dict(tamper=lambda head, lines: lines[1].update(tax_code="TX")),  # PI line tax code is not its PC line's
         }
         for reason, case in cases.items():
             with self.subTest(reason=reason):

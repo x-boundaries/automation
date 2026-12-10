@@ -651,14 +651,14 @@ SQL = {
     "pi_head": ("SELECT DocKey AS doc_key, DocNo AS doc_no, DocDate AS doc_date, CreditorCode AS creditor_code, "
                 "SupplierInvoiceNo AS supplier_invoice_no, RefNo2 AS ref_no2, Cancelled AS cancelled FROM PI WHERE DocKey = ?"),
     "pi_lines": ("SELECT DtlKey AS dtl_key, ItemCode AS item_code, Qty AS qty, UnitPrice AS unit_price, "
-                 "FromDocType AS from_doc_type, FromDocDtlKey AS from_dtl_key FROM PIDTL WHERE DocKey = ? ORDER BY DtlKey"),
+                 "TaxCode AS tax_code, FromDocType AS from_doc_type, FromDocDtlKey AS from_dtl_key FROM PIDTL WHERE DocKey = ? ORDER BY DtlKey"),
     "counts": "SELECT (SELECT COUNT(*) FROM PI) AS pi_rows, (SELECT ISNULL(MAX(DocKey), 0) FROM PI) AS pi_max_key, (SELECT COUNT(*) FROM APInvoice) AS ap_rows",
 }
 
 # Columns the pinned texts rely on; check-schema proves them on the VM.
 REQUIRED_COLUMNS = {
     "PI": ("DocKey", "DocNo", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Cancelled"),
-    "PIDTL": ("DocKey", "DtlKey", "ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocDtlKey"),
+    "PIDTL": ("DocKey", "DtlKey", "ItemCode", "Qty", "UnitPrice", "TaxCode", "FromDocType", "FromDocDtlKey"),
     "PurchaseConsignment": ("DocKey", "DocNo", "DocDate", "CreditorCode", "Cancelled"),
     "PurchaseConsignmentDTL": ("DocKey", "DtlKey", "ItemCode", "UOM", "Qty", "UnitPrice", "TaxCode", "TransferedQty"),
     "APInvoice": ("CreditorCode", "SupplierInvoiceNo", "Cancelled"),
@@ -1416,8 +1416,9 @@ class Poster:
     def _readback_mismatch(self, doc_key: int, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], marker: str,
                            transfered_before: Mapping[int, Decimal] | None = None) -> str | None:
         """By SQL after Save: the head, then each PI line tied to exactly its
-        planned PC line (its FromDocDtlKey, item, qty and price), then each PC
-        line's TransferedQty grown by exactly the planned quantity. AutoCount
+        planned PC line (its FromDocDtlKey, item, qty and price) with that PC
+        line's tax code, then each PC line's TransferedQty grown by exactly
+        the planned quantity. AutoCount
         leaves FromDocDtlKey empty before Save (VM proof r8), so this, not the
         bridge's pre-save check, is what proves the link."""
 
@@ -1441,11 +1442,15 @@ class Poster:
             return "lines"
         if any(abs(g[3] - w[3]) > MONEY_TOLERANCE for g, w in zip(got, want)):
             return "unit_price"
+        pc = {int(r["pc_dtl_key"]): r for r in self.reader.pc_lines(supplier.creditor_code)}
+        # each PI line carries its PC line's tax code (NR for Brimag at go-live)
+        if any(int(line["from_dtl_key"]) not in pc or _norm(line["tax_code"]) != _norm(pc[int(line["from_dtl_key"])]["tax_code"]) for line in lines):
+            return "tax_code"
         if transfered_before is not None:
             planned: dict[int, Decimal] = {}
             for a in allocations:
                 planned[a.pc_dtl_key] = planned.get(a.pc_dtl_key, Decimal(0)) + a.qty
-            after = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(supplier.creditor_code)}
+            after = {key: _d(r["transfered_qty"] or 0) for key, r in pc.items()}
             if any(key not in after or key not in transfered_before or after[key] - transfered_before[key] != qty for key, qty in planned.items()):
                 return "pc_transfered_qty"
         return None
