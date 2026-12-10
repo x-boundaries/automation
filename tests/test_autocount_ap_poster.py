@@ -75,6 +75,7 @@ class FakeBook:
         self.reads = 0
         self.returns_qty_on_cancel = True
         self.counts_transfers = True
+        self.transfers: list[dict] = []  # DocTransfer
 
     # reader interface -------------------------------------------------
     def creditor_active(self, code):
@@ -88,7 +89,8 @@ class FakeBook:
         self.reads += 1
         rows = []
         for line in self.pc:
-            used = sum((l["qty"] for pi in self.pis.values() if pi["head"]["cancelled"] == "F" for l in pi["lines"] if l["from_dtl_key"] == line["pc_dtl_key"]),
+            # DocTransfer rows stay after a cancel, so only links to a live PI count
+            used = sum((t["qty"] for t in self.transfers if t["from_dtl_key"] == line["pc_dtl_key"] and self.pis[t["pi_doc_key"]]["head"]["cancelled"] == "F"),
                        Decimal(0))
             rows.append({**line, "pi_qty": used})
         return copy.deepcopy(rows) if creditor == CREDITOR else []
@@ -121,27 +123,34 @@ class FakeBook:
 
     # what the fake bridge does ---------------------------------------
     def save_pi(self, payload, *, tamper=None):
+        # As AutoCount 2.2 (VM proof r9): PIDTL has no PC line link; one DocTransfer row per line holds it.
         self.next_key += 1
         key = self.next_key
         lines = [{"dtl_key": key * 10 + i, "item_code": l["item_code"], "qty": Decimal(l["qty"]), "unit_price": Decimal(l["unit_price"]),
-                  "from_doc_type": "PG", "from_dtl_key": l["pc_dtl_key"],
+                  "from_doc_type": "PG",
                   # PartialTransfer copies the tax code from the PC line
                   "tax_code": next(pc["tax_code"] for pc in self.pc if pc["pc_dtl_key"] == l["pc_dtl_key"])} for i, l in enumerate(payload["lines"])]
+        links = [{"pi_doc_key": key, "pi_dtl_key": key * 10 + i, "from_doc_type": "PG", "from_doc_key": l["pc_doc_key"], "from_dtl_key": l["pc_dtl_key"],
+                  "qty": Decimal(l["qty"])} for i, l in enumerate(payload["lines"])]
         head = {"doc_key": key, "doc_no": f"PI-EX{key}", "doc_date": date.fromisoformat(payload["doc_date"]), "creditor_code": payload["creditor_code"],
                 "supplier_invoice_no": payload["supplier_invoice_no"], "ref_no2": payload["ref_no2"], "cancelled": "F"}
         if tamper:
-            tamper(head, lines)
+            tamper(head, lines, links)
         self.pis[key] = {"head": head, "lines": lines}
+        self.transfers += links
         # AutoCount's own counter on the source PC line moves at Save.
         if self.counts_transfers:
-            self.move_transfered(lines, +1)
+            self.move_transfered(links, +1)
         return head["doc_no"], key
 
-    def move_transfered(self, lines, sign):
-        for line in lines:
+    def pi_links(self, doc_key):
+        return [{k: v for k, v in t.items() if k != "pi_doc_key"} for t in self.transfers if t["pi_doc_key"] == doc_key]
+
+    def move_transfered(self, links, sign):
+        for link in links:
             for pc in self.pc:
-                if pc["pc_dtl_key"] == line["from_dtl_key"]:
-                    pc["transfered_qty"] += sign * line["qty"]
+                if pc["pc_dtl_key"] == link["from_dtl_key"]:
+                    pc["transfered_qty"] += sign * link["qty"]
 
 
 class FakeBridge:
@@ -200,8 +209,8 @@ class FakeBridge:
         self.cancels.append(payload)
         if self.cancel_mode == "ok":
             self.book.pis[payload["doc_key"]]["head"]["cancelled"] = "T"
-            if self.book.returns_qty_on_cancel:
-                self.book.move_transfered(self.book.pis[payload["doc_key"]]["lines"], -1)
+            if self.book.returns_qty_on_cancel:  # the DocTransfer rows stay (VM proof r9)
+                self.book.move_transfered(self.book.pi_links(payload["doc_key"]), -1)
             return {"ok": True, "route": "command"}
         return {"error": "ac2_refused_cancel", "stage": "save", "exception_type": "AutoCount.Example.TransferedDocNotAllowToCancelException"}
 
@@ -438,40 +447,68 @@ class PostTests(PosterCase):
                 self.assertEqual((self.result()["status"], self.result()["reason"]), ("HELD", reason))
 
     def test_readback_mismatch_is_posted_with_reason_and_attention(self):
-        self.bridge.tamper = lambda head, lines: lines[0].update(qty=Decimal("3"))
+        self.bridge.tamper = lambda head, lines, links: lines[0].update(qty=Decimal("3"))
         self.put(approved())
         code, _ = self.run_poster(self.posting())
         self.assertEqual(code, ap.EXIT_ATTENTION)
-        self.assertEqual((self.result()["status"], self.result()["reason"]), ("POSTED", "readback_mismatch_lines"))
+        # the PI line no longer matches its DocTransfer row, so neither its plan line nor its tax code can be proven
+        self.assertEqual((self.result()["status"], self.result()["reason"]),
+                         ("POSTED", "readback_mismatch_line_link,readback_mismatch_lines,readback_mismatch_tax_code"))
 
-    def test_after_save_sql_ties_each_pi_line_to_exactly_its_planned_pc_line(self):
-        # VM proof r8: FromDocDtlKey is empty before Save, so only SQL after Save proves the PC line link.
+    def test_after_save_docTransfer_ties_each_pi_line_to_exactly_its_planned_pc_line(self):
+        # VM proof r9: PIDTL.FromDocDtlKey stays NULL even after Save; AutoCount keeps the link in DocTransfer.
+        # That shape (the fake's default) is a clean post.
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_OK, "POSTED", None))
+        self.assertEqual([pc["transfered_qty"] for pc in self.book.pc], [Decimal("2"), Decimal("5"), Decimal("0")])
+        self.assertTrue(all("from_dtl_key" not in line for pi in self.book.pis.values() for line in pi["lines"]))
+        # every failing check is named, each once, in a fixed order
         cases = {
-            "readback_mismatch_lines": dict(tamper=lambda head, lines: lines[0].update(from_dtl_key=None)),  # the link never written
-            "readback_mismatch_pc_transfered_qty": dict(counts_transfers=False),  # AutoCount's counter on the PC line did not move
-            "readback_mismatch_tax_code": dict(tamper=lambda head, lines: lines[1].update(tax_code="TX")),  # PI line tax code is not its PC line's
+            # no DocTransfer row for line 1: its link, plan line and tax code are unproven, and its PC line's counter never moved
+            "line_link,lines,tax_code,pc_transfered_qty": dict(tamper=lambda head, lines, links: links.pop(0)),
+            # linked to another PC line (same tax code): the plan line differs and the counters moved on the wrong lines
+            "lines,pc_transfered_qty": dict(tamper=lambda head, lines, links: links[0].update(from_dtl_key=13)),
+            # linked to the planned line number but on another PC document
+            "lines": dict(tamper=lambda head, lines, links: links[0].update(from_doc_key=2)),
+            # a link from a document that is not a PC
+            "line_link,lines,tax_code": dict(tamper=lambda head, lines, links: links[1].update(from_doc_type="PO")),
+            # a link to a PI line that is not on this PI
+            "line_link": dict(tamper=lambda head, lines, links: links.append(dict(links[0], pi_dtl_key=999, from_dtl_key=0))),
+            # the PI line's tax code is not its PC line's
+            "tax_code": dict(tamper=lambda head, lines, links: lines[1].update(tax_code="TX")),
+            # AutoCount's counter on the PC line did not move
+            "pc_transfered_qty": dict(counts_transfers=False),
+            # a head and a line check fail together: both are named
+            "supplier_invoice_no,tax_code": dict(tamper=lambda head, lines, links: (head.update(supplier_invoice_no="OTHER-0001"), lines[0].update(tax_code="TX"))),
         }
-        for reason, case in cases.items():
-            with self.subTest(reason=reason):
+        for reasons, case in cases.items():
+            with self.subTest(reasons=reasons):
                 self.setUp()
                 self.book.counts_transfers = case.get("counts_transfers", True)
                 self.bridge.tamper = case.get("tamper")
                 self.put(approved())
                 code, _ = self.run_poster(self.posting())
-                self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_ATTENTION, "POSTED", reason))
+                want = ",".join("readback_mismatch_" + r for r in reasons.split(","))
+                self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_ATTENTION, "POSTED", want))
         # the counter must grow by exactly the planned quantity, not just move
         self.setUp()
-        self.bridge.tamper = lambda head, lines: self.book.pc[1].update(transfered_qty=self.book.pc[1]["transfered_qty"] + 1)
+        self.bridge.tamper = lambda head, lines, links: self.book.pc[1].update(transfered_qty=self.book.pc[1]["transfered_qty"] + 1)
         self.put(approved())
         self.run_poster(self.posting())
         self.assertEqual(self.result()["reason"], "readback_mismatch_pc_transfered_qty")
-        # a clean post: both proofs pass and the counters moved by the plan
-        self.setUp()
-        self.put(approved())
-        code, _ = self.run_poster(self.posting())
-        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_OK, "POSTED", None))
-        self.assertEqual([pc["transfered_qty"] for pc in self.book.pc], [Decimal("2"), Decimal("5"), Decimal("0")])
 
+    def test_live_pi_qty_on_a_pc_line_comes_from_docTransfer_rows_of_live_pis(self):
+        # VM proof r9: the PIDTL-based sum was always 0. DocTransfer rows stay after a cancel, so only live PIs count.
+        self.put(approved())
+        self.run_poster(self.posting())
+        reader_rows = {r["pc_dtl_key"]: r["pi_qty"] for r in self.book.pc_lines(CREDITOR)}
+        self.assertEqual(reader_rows, {11: Decimal("2"), 12: Decimal("5"), 13: Decimal("0")})
+        sql = ap.SQL["pc_lines"]
+        self.assertIn("FROM DocTransfer t JOIN PI x ON x.DocKey = t.ToDocKey", sql)
+        self.assertIn("t.FromDocDtlKey = d.DtlKey AND x.Cancelled = 'F'", sql)
+        self.assertNotIn("FromDocDtlKey", ap.SQL["pi_lines"])
+        self.assertEqual(ap.REQUIRED_COLUMNS["DocTransfer"], ("FromDocType", "FromDocKey", "FromDocDtlKey", "ToDocType", "ToDocKey", "ToDocDtlKey", "Qty"))
     def test_ac2_refusal_is_held_not_retried_and_not_an_alert(self):
         self.bridge.mode = "refused"
         self.put(approved())
@@ -649,6 +686,24 @@ class UndoTests(PosterCase):
         # processed once; the old approval is not posted again
         self.run_poster(self.posting())
         self.assertEqual((len(self.bridge.cancels), len(self.bridge.posts)), (1, 1))
+
+    def test_undo_read_back_proves_the_pc_quantities_came_back_through_docTransfer(self):
+        # VM proof r9: after the cancel, the DocTransfer rows stay and AutoCount gives TransferedQty back.
+        self.posted()
+        self.assertEqual(len(self.book.pi_links(101)), 2)
+        self.undo()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_OK, "CANCELLED", None))
+        self.assertEqual(len(self.book.pi_links(101)), 2)
+        self.assertEqual([pc["transfered_qty"] for pc in self.book.pc], [Decimal("0"), Decimal("0"), Decimal("0")])
+        self.assertEqual({r["pc_dtl_key"]: r["pi_qty"] for r in self.book.pc_lines(CREDITOR)}, {11: 0, 12: 0, 13: 0})
+        # a cancel that leaves the PC quantities taken is still CANCELLED, but named and flagged for a person
+        self.setUp()
+        self.book.returns_qty_on_cancel = False
+        self.posted()
+        self.undo()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_ATTENTION, "CANCELLED", "undo_readback_pc_transfered_qty"))
 
     def test_repost_after_cancel_needs_a_new_tick(self):
         self.posted()

@@ -583,7 +583,7 @@ class Ledger:
         elif kind == "cancel_intent":
             r.status, r.fence, r.intent_at, r.intent_deadline = "CANCELLING", e["fence"], e["at"], e["deadline"]
         elif kind == "cancelled":
-            r.status, r.reasons = "CANCELLED", []
+            r.status, r.reasons = "CANCELLED", list(e.get("reasons", []))
         elif kind == "cancel_not_made":
             r.status, r.reasons = "POSTED", list(e.get("reasons", []))
 
@@ -631,7 +631,7 @@ def run_lock(state_root: Path) -> Iterator[None]:
 SQL = {
     "db_name": "SELECT DB_NAME() AS db",
     "columns": ("SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM INFORMATION_SCHEMA.COLUMNS "
-                "WHERE TABLE_NAME IN ('PI', 'PIDTL', 'PurchaseConsignment', 'PurchaseConsignmentDTL', 'APInvoice', 'Creditor', 'UsersGroup', 'AccessRight')"),
+                "WHERE TABLE_NAME IN ('PI', 'PIDTL', 'PurchaseConsignment', 'PurchaseConsignmentDTL', 'DocTransfer', 'APInvoice', 'Creditor', 'UsersGroup', 'AccessRight')"),
     "creditor": "SELECT AccNo, IsActive FROM Creditor WHERE AccNo = ?",
     # AutoCount 2.2: UsersGroup(UserID, UserGroupID) holds memberships; AccessRight(CmdID, UserID)
     # holds granted rights, where UserID is a user ID or a group ID.
@@ -641,8 +641,8 @@ SQL = {
                     "OR UPPER(a.UserID) IN (SELECT UPPER(g.UserGroupID) FROM UsersGroup g WHERE UPPER(g.UserID) = UPPER(?)) ORDER BY a.CmdID"),
     "pc_lines": ("SELECT h.DocKey AS pc_doc_key, h.DocNo AS pc_doc_no, d.DtlKey AS pc_dtl_key, d.ItemCode AS item_code, d.UOM AS uom, d.Qty AS qty, "
                  "d.UnitPrice AS unit_price, d.TaxCode AS tax_code, ISNULL(d.TransferedQty, 0) AS transfered_qty, "
-                 "(SELECT ISNULL(SUM(p.Qty), 0) FROM PIDTL p JOIN PI x ON x.DocKey = p.DocKey "
-                 "WHERE x.Cancelled = 'F' AND p.FromDocType = 'PG' AND p.FromDocDtlKey = d.DtlKey) AS pi_qty "
+                 "(SELECT ISNULL(SUM(t.Qty), 0) FROM DocTransfer t JOIN PI x ON x.DocKey = t.ToDocKey "
+                 "WHERE t.ToDocType = 'PI' AND t.FromDocType = 'PG' AND t.FromDocDtlKey = d.DtlKey AND x.Cancelled = 'F') AS pi_qty "
                  "FROM PurchaseConsignment h JOIN PurchaseConsignmentDTL d ON d.DocKey = h.DocKey "
                  "WHERE h.CreditorCode = ? AND h.Cancelled = 'F' ORDER BY h.DocDate, h.DocKey, d.DtlKey"),
     "duplicates": ("SELECT (SELECT COUNT(*) FROM PI WHERE CreditorCode = ? AND UPPER(SupplierInvoiceNo) = UPPER(?) AND Cancelled = 'F') AS pi_n, "
@@ -651,16 +651,21 @@ SQL = {
     "pi_head": ("SELECT DocKey AS doc_key, DocNo AS doc_no, DocDate AS doc_date, CreditorCode AS creditor_code, "
                 "SupplierInvoiceNo AS supplier_invoice_no, RefNo2 AS ref_no2, Cancelled AS cancelled FROM PI WHERE DocKey = ?"),
     "pi_lines": ("SELECT DtlKey AS dtl_key, ItemCode AS item_code, Qty AS qty, UnitPrice AS unit_price, "
-                 "TaxCode AS tax_code, FromDocType AS from_doc_type, FromDocDtlKey AS from_dtl_key FROM PIDTL WHERE DocKey = ? ORDER BY DtlKey"),
+                 "TaxCode AS tax_code, FromDocType AS from_doc_type FROM PIDTL WHERE DocKey = ? ORDER BY DtlKey"),
+    # AutoCount 2.2 keeps the PI line to PC line link here, not in PIDTL.FromDocDtlKey (NULL even after Save, VM proof r9).
+    # The rows stay when the PI is cancelled, so live sums join PI.Cancelled = 'F'.
+    "pi_links": ("SELECT ToDocDtlKey AS pi_dtl_key, FromDocType AS from_doc_type, FromDocKey AS from_doc_key, FromDocDtlKey AS from_dtl_key, "
+                 "Qty AS qty FROM DocTransfer WHERE ToDocType = 'PI' AND ToDocKey = ? ORDER BY ToDocDtlKey"),
     "counts": "SELECT (SELECT COUNT(*) FROM PI) AS pi_rows, (SELECT ISNULL(MAX(DocKey), 0) FROM PI) AS pi_max_key, (SELECT COUNT(*) FROM APInvoice) AS ap_rows",
 }
 
 # Columns the pinned texts rely on; check-schema proves them on the VM.
 REQUIRED_COLUMNS = {
     "PI": ("DocKey", "DocNo", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Cancelled"),
-    "PIDTL": ("DocKey", "DtlKey", "ItemCode", "Qty", "UnitPrice", "TaxCode", "FromDocType", "FromDocDtlKey"),
+    "PIDTL": ("DocKey", "DtlKey", "ItemCode", "Qty", "UnitPrice", "TaxCode", "FromDocType"),
     "PurchaseConsignment": ("DocKey", "DocNo", "DocDate", "CreditorCode", "Cancelled"),
     "PurchaseConsignmentDTL": ("DocKey", "DtlKey", "ItemCode", "UOM", "Qty", "UnitPrice", "TaxCode", "TransferedQty"),
+    "DocTransfer": ("FromDocType", "FromDocKey", "FromDocDtlKey", "ToDocType", "ToDocKey", "ToDocDtlKey", "Qty"),
     "APInvoice": ("CreditorCode", "SupplierInvoiceNo", "Cancelled"),
     "Creditor": ("AccNo", "IsActive"),
     "UsersGroup": ("UserID", "UserGroupID"),
@@ -764,6 +769,10 @@ class SqlReader:
     def pi(self, doc_key: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         head = self._rows("pi_head", doc_key)
         return (head[0] if head else None), self._rows("pi_lines", doc_key)
+
+    def pi_links(self, doc_key: int) -> list[dict[str, Any]]:
+        """The PI's DocTransfer rows: which PC line each PI line came from."""
+        return self._rows("pi_links", doc_key)
 
     def counts(self) -> dict[str, int]:
         return {k: int(v) for k, v in self._rows("counts")[0].items()}
@@ -1395,9 +1404,9 @@ class Poster:
                 reasons.append("posted_after_bridge_error")
                 self._attention("posted_after_bridge_error")
             if allocations is not None and approval is not None and supplier is not None:
-                mismatch = self._readback_mismatch(int(doc["doc_key"]), approval, supplier, allocations, marker, transfered_before)
-                if mismatch:
-                    reasons.append("readback_mismatch_" + mismatch)
+                mismatches = self._readback_mismatches(int(doc["doc_key"]), approval, supplier, allocations, marker, transfered_before)
+                if mismatches:
+                    reasons += ["readback_mismatch_" + m for m in mismatches]
                     self._attention("readback_mismatch")
             self.ledger.append("posted", row_id=row_id, approval_key=approval_key, marker=marker, doc_no=str(doc["doc_no"]), doc_key=int(doc["doc_key"]),
                                reasons=reasons, **detail)
@@ -1413,47 +1422,63 @@ class Poster:
             self._attention(code)
         self.summary.bump("held")
 
-    def _readback_mismatch(self, doc_key: int, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], marker: str,
-                           transfered_before: Mapping[int, Decimal] | None = None) -> str | None:
-        """By SQL after Save: the head, then each PI line tied to exactly its
-        planned PC line (its FromDocDtlKey, item, qty and price) with that PC
-        line's tax code, then each PC line's TransferedQty grown by exactly
-        the planned quantity. AutoCount
-        leaves FromDocDtlKey empty before Save (VM proof r8), so this, not the
-        bridge's pre-save check, is what proves the link."""
+    def _readback_mismatches(self, doc_key: int, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], marker: str,
+                             transfered_before: Mapping[int, Decimal] | None = None) -> list[str]:
+        """By SQL after Save, every check, each failing one named once (a
+        bounded list from a fixed set): the head; each PI line tied by exactly
+        one DocTransfer row to its planned PC line (PC doc and line, item,
+        qty, price) with that PC line's tax code; each PC line's TransferedQty
+        grown by exactly the planned quantity. AutoCount 2.2 never fills
+        PIDTL.FromDocDtlKey on a transfer from a PC (VM proofs r8 and r9):
+        the link lives in DocTransfer, so that is what proves it."""
 
         head, lines = self.reader.pi(doc_key)
         if head is None:
-            return "head_missing"
+            return ["head_missing"]
+        found: list[str] = []
         if _norm(head["creditor_code"]) != _norm(supplier.creditor_code):
-            return "creditor"
+            found.append("creditor")
         if _norm(head["supplier_invoice_no"]) != _norm(approval.invoice_no):
-            return "supplier_invoice_no"
+            found.append("supplier_invoice_no")
         if str(head["ref_no2"]) != marker:
-            return "marker"
+            found.append("marker")
         doc_date = head["doc_date"]
         if (doc_date.date() if isinstance(doc_date, datetime) else doc_date) != approval.invoice_date:
-            return "doc_date"
+            found.append("doc_date")
         if any(_norm(line["from_doc_type"]) != PC_DOC_TYPE for line in lines):
-            return "line_not_from_pc"
-        want = sorted((a.pc_dtl_key, _norm(a.item_code), a.qty.normalize(), a.unit_price) for a in allocations)
-        got = sorted((int(line["from_dtl_key"] or 0), _norm(line["item_code"]), _d(line["qty"]).normalize(), _d(line["unit_price"])) for line in lines)
-        if [w[:3] for w in want] != [g[:3] for g in got]:
-            return "lines"
-        if any(abs(g[3] - w[3]) > MONEY_TOLERANCE for g, w in zip(got, want)):
-            return "unit_price"
+            found.append("line_not_from_pc")
+        # The link: one DocTransfer row per PI line, from a PC line, for the line's own qty, and none for a line not on this PI.
+        links: dict[int, list[dict[str, Any]]] = {}
+        for t in self.reader.pi_links(doc_key):
+            links.setdefault(int(t["pi_dtl_key"] or 0), []).append(t)
+        source: dict[int, tuple[int, int]] = {}
+        for line in lines:
+            mine = links.get(int(line["dtl_key"]), [])
+            if len(mine) == 1 and _norm(mine[0]["from_doc_type"]) == PC_DOC_TYPE and _d(mine[0]["qty"]) == _d(line["qty"]):
+                source[int(line["dtl_key"])] = (int(mine[0]["from_doc_key"] or 0), int(mine[0]["from_dtl_key"] or 0))
+        if len(source) != len(lines) or set(links) - {int(line["dtl_key"]) for line in lines}:
+            found.append("line_link")
+        # Each PI line against its planned PC line. A line with no clean link counts as (0, 0), so it never matches a plan line.
+        want = sorted((a.pc_doc_key, a.pc_dtl_key, _norm(a.item_code), a.qty.normalize(), a.unit_price) for a in allocations)
+        got = sorted((*source.get(int(line["dtl_key"]), (0, 0)), _norm(line["item_code"]), _d(line["qty"]).normalize(), _d(line["unit_price"]))
+                     for line in lines)
+        if [w[:4] for w in want] != [g[:4] for g in got]:
+            found.append("lines")
+        elif any(abs(g[4] - w[4]) > MONEY_TOLERANCE for g, w in zip(got, want)):
+            found.append("unit_price")  # prices pair up only once the lines do
         pc = {int(r["pc_dtl_key"]): r for r in self.reader.pc_lines(supplier.creditor_code)}
         # each PI line carries its PC line's tax code (NR for Brimag at go-live)
-        if any(int(line["from_dtl_key"]) not in pc or _norm(line["tax_code"]) != _norm(pc[int(line["from_dtl_key"])]["tax_code"]) for line in lines):
-            return "tax_code"
+        if any(source.get(int(line["dtl_key"]), (0, 0))[1] not in pc
+               or _norm(line["tax_code"]) != _norm(pc[source[int(line["dtl_key"])][1]]["tax_code"]) for line in lines):
+            found.append("tax_code")
         if transfered_before is not None:
             planned: dict[int, Decimal] = {}
             for a in allocations:
                 planned[a.pc_dtl_key] = planned.get(a.pc_dtl_key, Decimal(0)) + a.qty
             after = {key: _d(r["transfered_qty"] or 0) for key, r in pc.items()}
             if any(key not in after or key not in transfered_before or after[key] - transfered_before[key] != qty for key, qty in planned.items()):
-                return "pc_transfered_qty"
-        return None
+                found.append("pc_transfered_qty")
+        return found
 
     # -- crash recovery --------------------------------------------------
     def _reconcile_open_intents(self) -> None:
@@ -1500,6 +1525,8 @@ class Poster:
         bridge = self.bridge()
         fence = "fence-" + secrets.token_hex(16)
         deadline = self._deadline()
+        # AutoCount's counter on each PC line, just before the undo: the read-back proves the cancel gave the PI's quantities back.
+        transfered_before = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(str(head["creditor_code"]))}
         self.ledger.append("cancel_intent", row_id=undo.row_id, undo_key=undo.key, doc_no=row.doc_no, fence=fence, deadline=deadline.isoformat())
         payload = {"book": self.settings.book, "doc_key": row.doc_key, "doc_no": row.doc_no, "ref_no2": row.marker}
         answer: dict[str, Any] | None
@@ -1509,13 +1536,18 @@ class Poster:
         except BridgeOutcomeUnknown as exc:
             answer, unknown = None, exc.detail
             self._attention(str(exc))
-        self._settle_cancel(undo.row_id, undo.key, answer, unknown)
+        self._settle_cancel(undo.row_id, undo.key, answer, unknown, transfered_before)
 
-    def _settle_cancel(self, row_id: str, undo_key: str | None, answer: dict[str, Any] | None, unknown: dict[str, str] | None = None) -> None:
+    def _settle_cancel(self, row_id: str, undo_key: str | None, answer: dict[str, Any] | None, unknown: dict[str, str] | None = None,
+                       transfered_before: Mapping[int, Decimal] | None = None) -> None:
         row = self.ledger.row(row_id)
         head, _lines = self.reader.pi(int(row.doc_key or 0))
         if head is not None and str(head["cancelled"]).upper() == "T":
-            self.ledger.append("cancelled", row_id=row_id, doc_no=row.doc_no)
+            reasons = []
+            if transfered_before is not None and self._undo_qty_not_returned(int(row.doc_key or 0), str(head["creditor_code"]), transfered_before):
+                reasons.append("undo_readback_pc_transfered_qty")
+                self._attention("undo_readback_mismatch")
+            self.ledger.append("cancelled", row_id=row_id, doc_no=row.doc_no, reasons=reasons)
             self.summary.bump("cancelled")
         else:
             code = (answer or {}).get("error") or ("cancel_unconfirmed" if answer is not None else "bridge_no_answer")
@@ -1523,6 +1555,21 @@ class Poster:
             self._attention("undo_failed")
         if undo_key is not None:
             self.ledger.append("undo_processed", row_id=row_id, undo_key=undo_key, outcome=self.ledger.row(row_id).status)
+
+    def _undo_qty_not_returned(self, doc_key: int, creditor_code: str, transfered_before: Mapping[int, Decimal]) -> bool:
+        """After a confirmed cancel: each PC line's TransferedQty fell by
+        exactly the qty the PI's DocTransfer rows took from it. AutoCount
+        keeps those rows after the cancel (VM proof r9), so they still say
+        what was taken."""
+
+        taken: dict[int, Decimal] = {}
+        for t in self.reader.pi_links(doc_key):
+            if _norm(t["from_doc_type"]) == PC_DOC_TYPE:
+                key = int(t["from_dtl_key"] or 0)
+                taken[key] = taken.get(key, Decimal(0)) + _d(t["qty"])
+        after = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(creditor_code)}
+        return not taken or any(key not in after or key not in transfered_before or transfered_before[key] - after[key] != qty
+                                for key, qty in taken.items())
 
     # -- results ---------------------------------------------------------
     def _write_results(self) -> None:
