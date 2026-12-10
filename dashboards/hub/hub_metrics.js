@@ -410,6 +410,11 @@
     if (from < model.dataFrom) return null;
     return { month: prev, from: from, to: to, sameDays: p.partial || p.startsLate };
   }
+  // A money difference as the tiles show it: "+S$1,234.00", "-S$80.00", "S$0.00".
+  function moneyDeltaText(d) { return (d > 0 ? "+" : d < 0 ? "-" : "") + "S$" + formatCents(Math.abs(d)); }
+  // A difference in fees, which are costs (minus): -90.00 now against -170.00 then is a change of +80.00 in
+  // the figure, and the cost is S$80.00 less.
+  function costDeltaText(d) { return d === 0 ? "same cost" : "costs S$" + formatCents(Math.abs(d)) + (d > 0 ? " less" : " more"); }
   function change(cur, prev) { return prev && prev > 0 ? (cur - prev) / prev : null; }
   // Fees are costs (minus): the change is in the size of the cost, so -90.00 against -200.00 is -55%.
   function costChange(cur, prev) { return prev && prev < 0 ? (cur - prev) / prev : null; }
@@ -459,8 +464,18 @@
     var ch = function (k) { return prev ? (k === "fees" ? costChange : change)(prev.now[k], prev.then[k]) : null; };
     var chSeg = function (k) { return prev ? changeSeg(prev.now[k], prev.then[k], ch(k)) : ""; };
     // Every tile shows the compared period's figure and the S$ difference beside the % change (mock-up r3).
-    var prior = function (k) { return prev ? { label: prev.label, thenCents: prev.then[k], nowCents: prev.now[k], deltaCents: prev.now[k] - prev.then[k] } : null; };
-    var dSeg = function (k) { return prev ? "difference " + tc(prev.now[k]) + " - " + tc(prev.then[k]) + " = " + formatCents(prev.now[k] - prev.then[k]) : ""; };
+    // Fees are costs, so their difference is told as a cost change ("costs S$80.00 less"), in step with the
+    // % change, which is also measured on the size of the cost (#451 review LATER 1).
+    var prior = function (k) {
+      if (!prev) return null;
+      var d = prev.now[k] - prev.then[k];
+      return { label: prev.label, thenCents: prev.then[k], nowCents: prev.now[k], deltaCents: d, deltaText: k === "fees" ? costDeltaText(d) : moneyDeltaText(d) };
+    };
+    var dSeg = function (k) {
+      if (!prev) return "";
+      if (k === "fees") return "cost now - cost then " + tc(-prev.now[k]) + " - " + tc(-prev.then[k]) + " = " + formatCents(prev.then[k] - prev.now[k]);
+      return "difference " + tc(prev.now[k]) + " - " + tc(prev.then[k]) + " = " + formatCents(prev.now[k] - prev.then[k]);
+    };
     var pts = prev && prev.now.marginAfterFees !== null && prev.then.marginAfterFees !== null ? (prev.now.marginAfterFees - prev.then.marginAfterFees) * 100 : null;
     var tiles = [
       { key: "net_sales", label: "Net sales (ex-GST)", cents: cur.sales, change: ch("sales"), prior: prior("sales"),
@@ -471,7 +486,7 @@
           ["margin " + tc(cur.sales) + " - " + tc(cur.cost) + " = " + formatCents(cur.profitBeforeFees), pctSeg("% of net sales", cur.profitBeforeFees, cur.sales, cur.marginBeforeFees), dSeg("profitBeforeFees"), chSeg("profitBeforeFees")]) },
       { key: "fees", label: "Platform fees", cents: cur.fees, pctOfSales: cur.feesPctOfSales, change: ch("fees"), prior: prior("fees"),
         how: how("Platform fees = the marketplace fee lines shared over the items, plus fees on no item; costs are minus, rebates plus. Other channels' fees are not in AutoCount." +
-          (prev ? " The change is in the size of the cost: a plus change means fees cost more." + cmpWords : ""),
+          (prev ? " The change is in the size of the cost (fees as a positive cost): a plus change means fees cost more." + cmpWords : ""),
           [sumSeg("fees", [cur.lineFees, cur.unallocatedFees], cur.fees), pctSeg("% of net sales", -cur.fees, cur.sales, cur.feesPctOfSales), dSeg("fees"), chSeg("fees")]) },
       { key: "margin_after_fees", label: "Margin after fees", cents: cur.profitAfterFees, pctOfSales: cur.marginAfterFees, change: ch("profitAfterFees"), prior: prior("profitAfterFees"), pointsChange: pts,
         how: how("Margin after fees = margin before fees + platform fees; % = margin after fees / net sales." + cmpWords,
@@ -779,6 +794,227 @@
     };
   }
 
+  // ---- Report mode (#246 H3): the report as display tables, the frozen "sent" copy, what changed since,
+  // and the copy for email. The screen, the email copy, the PDF and the frozen copy are all drawn from the
+  // one reportTables() result, so they always show the same figures, formatted once, here.
+  var REPORT_TABLES_SCHEMA = "xb.hub.report_tables", SENT_SCHEMA = "xb.hub.sent_report";
+  // Several metrics that share one rule: "<rule> Here: <label>: <sum>; <label>: <sum>."
+  function joinHow(rule, items) {
+    var segs = [];
+    items.forEach(function (it) {
+      var h = str(it.how), i = h.indexOf(" Here: ");
+      if (i < 0) return;
+      h.slice(i + 7).replace(/\.$/, "").split("; ").forEach(function (s) { segs.push(it.label + ": " + s); });
+    });
+    return how(rule, segs);
+  }
+  function paceCell(p) {
+    if (p.state !== "ahead" && p.state !== "behind") return str(p.text);
+    return "Actual to date " + formatCents(p.actualToDate) + " against " + formatCents(p.expectedToDate) + " expected to date: " +
+      (p.gap >= 0 ? "ahead by " : "behind by ") + formatCents(Math.abs(p.gap)) + " (" + str(p.label) + ")";
+  }
+  /* reportTables(report) -> { schema, version, month, title, unit, status, allFinal, tables, notes } from
+   * monthlyReport(). Every cell is a display string. tables: [{ key, title, note, columns, rows: [{ id, label,
+   * cells, total }], text, how: [strings] }], in the email's order: expenses, sales and margins, marketing,
+   * budget and target pace, top brands, top items. Row ids are unique within a table (they key the diff). */
+  function reportTables(r) {
+    if (!r || !r.expenses || !r.summary) throw fail("report_missing");
+    var fc = formatCents, fp = function (v) { return v === null || v === undefined ? "n/a" : formatPct(v); };
+    var ps = r.platforms, tables = [];
+    tables.push({ key: "expenses", title: "1. Expenses by fee line", note: r.expenses.note, columns: ["Fee line"].concat(r.expenses.columns),
+      rows: r.expenses.rows.map(function (x) { return { id: x.name, label: x.name, cells: x.values.concat([x.total]).map(fc), total: false }; })
+        .concat([{ id: "total", label: r.expenses.total.name, cells: r.expenses.total.values.concat([r.expenses.total.total]).map(fc), total: true }]),
+      how: [joinHow("Each fee line's Total = the platforms added together.", r.expenses.rows.map(function (x) { return { label: x.name, how: x.how }; })), r.expenses.total.how] });
+    tables.push({ key: "summary", title: "2. Sales, profit and margin", note: "S$ ex-GST. Margins and expenses are % of sales.", columns: [""].concat(r.summary.columns),
+      rows: r.summary.rows.map(function (x) {
+        return { id: x.key, label: x.label, cells: x.cents ? x.cents.map(fc) : x.ratio.map(fp), total: x.key === "profit_after_fees" || x.key === "margin_after_fees" };
+      }),
+      how: r.summary.rows.map(function (x) { return x.how; }) });
+    var mk = r.marketing;
+    if (mk.state === "supplied") {
+      tables.push({ key: "marketing", title: "Marketing spend (supplied, not AutoCount data)", note: mk.text, columns: [""].concat(r.summary.columns),
+        rows: [{ id: "spend", label: "Marketing spend", cells: mk.spend.map(fc), total: false },
+          { id: "profit_after_marketing", label: "Profit after marketing", cells: mk.profitAfterMarketing.map(fc), total: true },
+          { id: "margin_after_marketing", label: "Margin after marketing", cells: mk.marginAfterMarketing.map(fp), total: true }],
+        how: [mk.how] });
+    } else {
+      tables.push({ key: "marketing", title: "Marketing spend", text: mk.text + " AutoCount does not hold the ads bought on the platforms, so the margins above are before marketing.", columns: [], rows: [], how: [] });
+    }
+    var bud = r.pace.budget, tgt = r.pace.target;
+    tables.push({ key: "pace", title: "3. Budget and target pace", columns: ["", "Pace"],
+      rows: [{ id: "budget", label: "Budget" + (bud.channels ? " (" + bud.channels + ")" : ""), cells: [paceCell(bud)], total: false },
+        { id: "target", label: "Target" + (tgt.platform ? " (" + tgt.platform + ")" : ""), cells: [paceCell(tgt)], total: false }],
+      how: [bud.how, tgt.how] });
+    var topRows = function (list, units) {
+      return list.map(function (x) {
+        return { id: x.key, label: units ? x.key + (x.description ? " " + x.description : "") : x.key,
+          cells: (units ? [formatUnits(x.units)] : [fc(x.netSale)]).concat([fc(x.profitAfterFees), fp(x.marginAfterFees)]), total: false };
+      });
+    };
+    tables.push({ key: "brands", title: "4. Top brands by margin after fees", note: ps.join(" + ") + ". The " + r.topBrands.length + " brands with the highest profit after fees.",
+      columns: ["Brand", "Sales", "Profit after fees", "Margin after fees"], rows: topRows(r.topBrands, false),
+      how: [joinHow("Each brand's platforms added together; margin = profit after fees / sales.", r.topBrands.map(function (x) { return { label: x.key, how: x.how }; }))] });
+    tables.push({ key: "items", title: "5. Top items by margin after fees", note: ps.join(" + ") + ". The " + r.topItems.length + " items with the highest profit after fees.",
+      columns: ["Item", "Units", "Profit after fees", "Margin after fees"], rows: topRows(r.topItems, true),
+      how: [joinHow("Each item's platforms added together; margin = profit after fees / sales.", r.topItems.map(function (x) { return { label: x.key, how: x.how }; }))] });
+    return {
+      schema: REPORT_TABLES_SCHEMA, version: 1, month: r.month, title: "Esales report: " + monthLabel(r.month), unit: "S$ ex-GST",
+      status: r.status.map(function (s) { return { platform: s.platform, state: s.state, text: s.text }; }), allFinal: r.allFinal,
+      tables: tables, notes: r.notes.slice()
+    };
+  }
+
+  /* reportSnapshot(view, meta) -> the frozen copy kept when a report is saved as sent. meta: { savedAt (ISO
+   * time), dataAsOf, builtAt } from the page (this module has no clock). Strings only, no functions. */
+  function reportSnapshot(view, meta) {
+    if (!view || view.schema !== REPORT_TABLES_SCHEMA) throw fail("snapshot_shape", "not a report view");
+    meta = meta || {};
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(str(meta.savedAt))) throw fail("snapshot_shape", "savedAt");
+    var doc = { schema: SENT_SCHEMA, version: 1, month: view.month, title: view.title, unit: view.unit, savedAt: str(meta.savedAt),
+      dataAsOf: str(meta.dataAsOf), builtAt: str(meta.builtAt), status: view.status, tables: view.tables, notes: view.notes };
+    // A plain JSON copy, checked as a reader would check it, so a copy that saves is a copy that reads back.
+    return parseSnapshot(JSON.parse(JSON.stringify(doc)), view.month);
+  }
+  var SNAP_LIMITS = { tables: 20, rows: 200, cols: 10, text: 4000 };
+  /* parseSnapshot(doc, month) -> the frozen copy, checked field by field (it comes back from shared storage,
+   * so it is treated as untrusted data and shown as text only). Throws snapshot_shape. */
+  function parseSnapshot(doc, ym) {
+    var bad = function (what) { return fail("snapshot_shape", what); };
+    var text = function (v, what, empty) {
+      if (typeof v !== "string" || v.length > SNAP_LIMITS.text || (!empty && !v)) throw bad(what);
+      return v;
+    };
+    var list = function (v, max, what) { if (!Array.isArray(v) || v.length > max) throw bad(what); return v; };
+    if (!doc || typeof doc !== "object" || doc.schema !== SENT_SCHEMA) throw bad("schema");
+    if (doc.version !== 1) throw fail("snapshot_version", str(doc.version));
+    if (doc.month !== checkMonth(ym)) throw bad("month");
+    var seen = {};
+    var out = { schema: SENT_SCHEMA, version: 1, month: doc.month, title: text(doc.title, "title"), unit: text(doc.unit, "unit"),
+      savedAt: text(doc.savedAt, "savedAt"), dataAsOf: text(doc.dataAsOf, "dataAsOf", true), builtAt: text(doc.builtAt, "builtAt", true),
+      status: list(doc.status, 10, "status").map(function (s) {
+        if (!s || (s.state !== "final" && s.state !== "provisional")) throw bad("status");
+        return { platform: text(s.platform, "status platform"), state: s.state, text: text(s.text, "status text") };
+      }),
+      tables: list(doc.tables, SNAP_LIMITS.tables, "tables").map(function (t, ti) {
+        var w = "table " + ti;
+        if (!t || typeof t !== "object") throw bad(w);
+        var key = text(t.key, w + " key");
+        if (seen[key]) throw bad(w + " key repeated");
+        seen[key] = 1;
+        var cols = list(t.columns, SNAP_LIMITS.cols, w + " columns").map(function (c) { return text(c, w + " column", true); });
+        var ids = {};
+        var o = { key: key, title: text(t.title, w + " title"), columns: cols,
+          rows: list(t.rows, SNAP_LIMITS.rows, w + " rows").map(function (r, ri) {
+            if (!r || typeof r !== "object") throw bad(w + " row " + ri);
+            var id = text(r.id, w + " row id");
+            if (ids[id]) throw bad(w + " row id repeated");
+            ids[id] = 1;
+            var cells = list(r.cells, SNAP_LIMITS.cols, w + " cells").map(function (c) { return text(c, w + " cell", true); });
+            if (cells.length !== cols.length - 1) throw bad(w + " row " + ri + " has " + cells.length + " cells for " + cols.length + " columns");
+            return { id: id, label: text(r.label, w + " row label", true), cells: cells, total: r.total === true };
+          }),
+          how: list(t.how || [], SNAP_LIMITS.rows, w + " how").map(function (h) { return text(h, w + " how", true); }) };
+        if (t.note !== undefined) o.note = text(t.note, w + " note", true);
+        if (t.text !== undefined) o.text = text(t.text, w + " text", true);
+        return o;
+      }),
+      notes: list(doc.notes || [], 20, "notes").map(function (n) { return text(n, "note", true); })
+    };
+    return out;
+  }
+
+  /* reportDiff(sent, now) -> what changed since the report was saved: cells by table, row id and column
+   * name; rows in one copy only; tables in one copy only. sent and now: reportTables() or parseSnapshot()
+   * results. same: true when every table, row and cell is unchanged. */
+  function reportDiff(sent, now) {
+    var cells = [], added = [], removed = [], tables = [];
+    var byKey = function (v) { var m = {}; v.tables.forEach(function (t) { m[t.key] = t; }); return m; };
+    var a = byKey(sent), b = byKey(now);
+    sent.tables.forEach(function (t) { if (!b[t.key]) tables.push({ table: t.key, title: t.title, change: "only in the sent copy" }); });
+    now.tables.forEach(function (t) {
+      var s = a[t.key];
+      if (!s) { tables.push({ table: t.key, title: t.title, change: "not in the sent copy" }); return; }
+      if (str(s.text) !== str(t.text)) tables.push({ table: t.key, title: t.title, change: "text changed" });
+      var rowsA = {}, rowsB = {};
+      s.rows.forEach(function (r) { rowsA[r.id] = r; });
+      t.rows.forEach(function (r) { rowsB[r.id] = r; });
+      s.rows.forEach(function (r) { if (!rowsB[r.id]) removed.push({ table: t.key, title: t.title, id: r.id, label: r.label }); });
+      t.rows.forEach(function (r) {
+        var o = rowsA[r.id];
+        if (!o) { added.push({ table: t.key, title: t.title, id: r.id, label: r.label }); return; }
+        t.columns.slice(1).forEach(function (col, j) {
+          var k = s.columns.indexOf(col), was = k > 0 ? o.cells[k - 1] : undefined;
+          if (was !== r.cells[j]) cells.push({ table: t.key, title: t.title, id: r.id, label: r.label, column: col, sent: was === undefined ? "" : was, now: r.cells[j] });
+        });
+      });
+    });
+    return { same: !cells.length && !added.length && !removed.length && !tables.length, cells: cells, addedRows: added, removedRows: removed, tables: tables };
+  }
+  /* diffLines(diff) -> plain lines saying what changed, for the screen, the copy and the PDF. */
+  function diffLines(diff) {
+    var out = [];
+    diff.cells.forEach(function (c) { out.push(c.title + ", " + c.label + ", " + c.column + ": was " + (c.sent || "blank") + ", now " + c.now); });
+    diff.addedRows.forEach(function (r) { out.push(r.title + ": " + r.label + " is new"); });
+    diff.removedRows.forEach(function (r) { out.push(r.title + ": " + r.label + " is no longer in the list"); });
+    diff.tables.forEach(function (t) { out.push(t.title + ": " + t.change); });
+    return out;
+  }
+
+  /* reportEmail(view, opts) -> { html, plain } for "Copy for email": tables kept as tables in Gmail (inline
+   * styles only), and a tab-separated plain text. opts: { heading (e.g. "As sent 11 Dec 2026, 10:15"),
+   * changes: diffLines() result }. Every value is escaped; nothing here is sent anywhere. */
+  function escHtml(v) {
+    return str(v).replace(/[&<>"']/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]; });
+  }
+  function reportEmail(view, opts) {
+    opts = opts || {};
+    var F = "font-family:Arial,Helvetica,sans-serif;", cellB = "border:1px solid #c8c3b8;padding:4px 8px;";
+    var h = ['<div style="' + F + 'font-size:13px;color:#1c1d1d;">', '<p style="margin:0 0 4px;font-size:18px;font-weight:bold;">' + escHtml(view.title) + "</p>"];
+    var p = [view.title];
+    var sub = [view.unit].concat(opts.heading ? [opts.heading] : []).join(" · ");
+    h.push('<p style="margin:0 0 4px;color:#6b6661;">' + escHtml(sub) + "</p>");
+    p.push(sub);
+    var st = view.status.map(function (s) { return s.platform + ": " + s.text; }).join(" | ");
+    h.push('<p style="margin:0 0 12px;color:#6b6661;">' + escHtml(st) + "</p>");
+    p.push(st, "");
+    if (opts.changes && opts.changes.length) {
+      h.push('<p style="margin:0 0 4px;font-weight:bold;">Changed since the report was saved:</p><ul style="margin:0 0 12px;">' +
+        opts.changes.map(function (c) { return "<li>" + escHtml(c) + "</li>"; }).join("") + "</ul>");
+      p.push("Changed since the report was saved:");
+      opts.changes.forEach(function (c) { p.push("- " + c); });
+      p.push("");
+    }
+    view.tables.forEach(function (t) {
+      h.push('<p style="margin:12px 0 4px;font-weight:bold;font-size:14px;">' + escHtml(t.title) + "</p>");
+      p.push(t.title);
+      if (t.note) { h.push('<p style="margin:0 0 4px;color:#6b6661;">' + escHtml(t.note) + "</p>"); p.push(t.note); }
+      if (t.text) { h.push('<p style="margin:0 0 4px;">' + escHtml(t.text) + "</p>"); p.push(t.text); }
+      if (t.rows.length) {
+        h.push('<table style="border-collapse:collapse;' + F + 'font-size:13px;"><thead><tr>' + t.columns.map(function (c, i) {
+          return '<th style="' + cellB + "background:#f2f2f2;text-align:" + (i ? "right" : "left") + ';">' + escHtml(c) + "</th>";
+        }).join("") + "</tr></thead><tbody>" + t.rows.map(function (r) {
+          var b = r.total ? "font-weight:bold;" : "";
+          return "<tr>" + '<td style="' + cellB + b + '">' + escHtml(r.label) + "</td>" + r.cells.map(function (c) {
+            return '<td style="' + cellB + b + 'text-align:right;white-space:nowrap;">' + escHtml(c) + "</td>";
+          }).join("") + "</tr>";
+        }).join("") + "</tbody></table>");
+        p.push(t.columns.join("\t"));
+        t.rows.forEach(function (r) { p.push([r.label].concat(r.cells).join("\t")); });
+      }
+      t.how.forEach(function (x) {
+        h.push('<p style="margin:4px 0 0;font-size:11px;font-weight:bold;">How this is worked out: ' + escHtml(x) + "</p>");
+        p.push("How this is worked out: " + x);
+      });
+      p.push("");
+    });
+    if (view.notes.length) {
+      h.push('<p style="margin:12px 0 0;font-size:11px;color:#6b6661;">' + view.notes.map(escHtml).join("<br>") + "</p>");
+      view.notes.forEach(function (n) { p.push(n); });
+    }
+    h.push("</div>");
+    return { html: h.join(""), plain: p.join("\n").replace(/\n+$/, "") + "\n" };
+  }
+
   // ---- Home alerts (plan r2 section 9, without AR and AP: owner, 9 Dec 2026), in the plan's order. A
   // source the page has not loaded gives a "Not loaded" line instead of disappearing.
   function notLoaded(kind, title, page) {
@@ -934,6 +1170,8 @@
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, homeAlerts: homeAlerts, orderPlan: orderPlan,
-    formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits
+    reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff, diffLines: diffLines,
+    reportEmail: reportEmail,
+    formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
   };
 });

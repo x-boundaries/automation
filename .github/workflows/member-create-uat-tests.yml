@@ -271,6 +271,10 @@ on:
       - "dashboards/hub/hub_metrics.js"
       - "tests/test_hub_metrics.py"
       - "tests/fixtures/hub_metrics.fake.fixture"
+      # Hub Report mode (#246 Hub H3): the report PDF writer; the `rest` shard runs tests/test_hub_report.py
+      # (Node over the same fake fixture). Exact entries.
+      - "dashboards/hub/hub_pdf.js"
+      - "tests/test_hub_report.py"
   workflow_dispatch:
 
 jobs:

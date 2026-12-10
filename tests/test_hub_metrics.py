@@ -100,8 +100,10 @@ def how_parts(text):
         if " = " not in seg:
             continue
         left, right = seg.rsplit(" = ", 1)
-        m = re.search(r"[\d(]", left)
-        words, expr = left[:m.start()].strip(), left[m.start():]
+        # The sum is the tail of the text made only of figures and + - x / ( ): a label before it may hold digits
+        # of its own (an item code such as "ZZA001: net sales 600.00 + 410.00").
+        m = re.search(r"(?:^|\s)([\d(][\d.,\s+\-*/()x%]*)$", left)
+        words, expr = left[:m.start(1)].strip(), m.group(1)
         r = RESULT.match(right)
         out.append((words, expr, r.group(1), (r.group(2) or "").strip()))
     return out
@@ -202,7 +204,8 @@ def figures_of(o, path):
         if o.get("pctOfSales") is not None:
             out.append(fp(o["pctOfSales"]))
         if o.get("prior") is not None:
-            out.append(fc(o["prior"]["deltaCents"]))
+            # Fees are costs: the text works out the change in the size of the cost (#451 review LATER 1).
+            out.append(fc(-o["prior"]["deltaCents"] if o["key"] == "fees" else o["prior"]["deltaCents"]))
         if o.get("change") is not None:
             out.append(fp(o["change"]))
         if o.get("pointsChange") is not None:
@@ -358,7 +361,9 @@ class HomeTileTests(HubCase):
                          " The change compares with 1 Oct 2026 to 10 Oct 2026, on item lines only (vouchers and fees on no item are dated by month, not by day)."
                          " Here: net sales 600.00 + 0.00 = 600.00; difference 600.00 - 1,100.00 = -500.00; change (600.00 - 1,100.00) / 1,100.00 = -45.45%.")
         self.assertEqual(results(tiles["margin_before_fees"]["how"]), ["230.00", "38.33%", "-210.00", "-47.73%"])
-        self.assertEqual(results(tiles["fees"]["how"]), ["-90.00", "15.00%", "80.00", "-47.06%"])
+        # Fees: the cost now - the cost then, so the cost change and the % change read the same way.
+        self.assertEqual(results(tiles["fees"]["how"]), ["-90.00", "15.00%", "-80.00", "-47.06%"])
+        self.assertIn("cost now - cost then 90.00 - 170.00 = -80.00", tiles["fees"]["how"])
         self.assertEqual(results(tiles["margin_after_fees"]["how"]), ["140.00", "23.33%", "-130.00", "-48.15%", "-1.21"])
         self.assertEqual(results(tiles["orders"]["how"]), ["85.71"])
         for t in out["tiles"]:
@@ -374,6 +379,9 @@ class HomeTileTests(HubCase):
             self.assertEqual((p["label"], p["thenCents"], p["nowCents"], p["deltaCents"]), ("1 Oct 2026 to 10 Oct 2026", then, now, now - then), key)
         # Fees are costs: 90.00 against 170.00 is a 47.06% smaller cost, not a rise.
         self.assertAlmostEqual(tiles["fees"]["change"], (-9000 + 17000) / -17000)
+        # #451 review LATER 1: the tile says the cost change in words, never the raw "+S$80.00" beside "-47%".
+        self.assertEqual([tiles[k]["prior"]["deltaText"] for k in TILE_KEYS],
+                         ["-S$500.00", "-S$210.00", "costs S$80.00 less", "-S$130.00"])
         self.assertAlmostEqual(tiles["margin_after_fees"]["change"], (14000 - 27000) / 27000)
         # Orders: per whole month in the feed, so no count for the same days; units from the item days.
         self.assertEqual(tiles["orders"]["prior"]["count"], None)
