@@ -39,6 +39,7 @@ import xb_member_benefits as bm  # noqa: E402
 import xb_member_sync as sync  # noqa: E402
 import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
+import xb_xt_till_moves as mv  # noqa: E402
 
 STORE_GID = "gid://shopify/Shop/1"
 SHOP = "fake-store.synthetic.invalid"
@@ -208,6 +209,7 @@ class FakeBook:
         self.staff_edit_before_save: str | None = None
         self.fail_read: str | None = None
         self.tick = 0
+        self.traveller_type: str | None = None  # #355 slice S3: as BenefitsBridgeClient.traveller_type
 
     @staticmethod
     def digest(m, salt):
@@ -234,7 +236,7 @@ class FakeBook:
         return [{"member_no": m["member_no"], "name": m["name"]} for m in rows[:tm.SCAN_PAGE_SIZE]]
 
     def save(self, payload, *, move_id, deadline=None, on_started=None):
-        bm.check_save_payload(payload)  # as the real client
+        bm.check_save_payload(payload, self.traveller_type)  # as the real client
         self.payloads.append(dict(payload))
         if on_started is not None:
             on_started(4242, "fake-created")
@@ -246,8 +248,8 @@ class FakeBook:
             self.staff_edit_before_save = None
         if m is None:
             return bm.SaveOutcome("SKIPPED", "member_not_found")
-        if m["type"] not in bm.SCOPE_TYPES:
-            return bm.SaveOutcome("SKIPPED", "type_not_in_scope_now")
+        if m["type"] not in bm.SCOPE_TYPES and not (payload["kind"] == "upgrade" and m["type"] == payload["from_type"] and mv.type_name_ok(m["type"])):
+            return bm.SaveOutcome("SKIPPED", "type_not_in_scope_now")  # as Test-XbMbUpgradeSource in the child
         if m["type"] != payload["from_type"]:
             return bm.SaveOutcome("SKIPPED", "type_changed_since_read")
         if m["last_modified"] != payload["expected_last_modified_local"] or m["expiry"] != payload["expected_expiry_local"]:
@@ -344,7 +346,7 @@ class Base(unittest.TestCase):
         "status", "autocount_book", "api_version", "required_scopes", "orders_start_utc", "benefits_write_enabled", "max_upgrades_per_run",
         "max_member_reads_per_run", "qualify_threshold_cents", "amount_before_discounts", "amount_include_tax", "amount_exclude_shipping",
         "amount_exclude_gift_cards", "gift_card_gateways", "amount_count_sale_items", "same_day_signup_counts", "expiry_months", "target_type",
-        "type_move_lock", "ac2_credential", "ac2_login_mode", "rule_fingerprint"})
+        "type_move_lock", "ac2_credential", "ac2_login_mode", "rule_fingerprint", "upgrade_from"})
     RUN_KEYS = frozenset({"status", "command", "run_id", "saves", "counts", "alerts", "refs", "stopped"})
     OUTPUT_KEYS = {
         "status": (frozenset({"status", "command", "receipts", "observed", "writes", "held_writes", "claim_links", "claim_links_voided",
@@ -4995,7 +4997,9 @@ class B2NoReinitGuardTests(unittest.TestCase):
     of the five amount functions) and the example config's rule fingerprint
     are the values at main a6e7142 (slice B1 + C1)."""
 
-    SCHEMA_SHA256 = "d3b426a76493d09d0aefdc3b70a1085a63f4d654d4cc4d5dc0ecb8acef2e3e60"
+    # #355 slice S3 changed one line on purpose: the writes table's upgrade
+    # CHECK (WRITES_CHECK_V2 -> WRITES_CHECK_S3). Was d3b426a7...2e3e60.
+    SCHEMA_SHA256 = "d3b3d82f7f679f10480e3171ab271f0479f5609519f06eb4310e2f439779db96"
     AMOUNT_FUNCTIONS = ("goods_amount", "gift_card_paid", "qualifying_amount", "qualifies", "money_refund_unattributed")
     AMOUNT_SOURCE_SHA256 = "67f7f494a268f8314d908151f4472ffa4e7318eedc5c4e0582786131440a672d"
     EXAMPLE_FINGERPRINT = "sha256:964788c0b03682173413a8cc7e290a5f4126ad1ba70d0ae061e92c6e66c08463"
@@ -5411,6 +5415,211 @@ class StaticTests(unittest.TestCase):
     def test_sources_stay_ascii(self):
         for path in (ROOT / "directlocal" / "xb_member_benefits.py", Path(__file__)):
             path.read_bytes().decode("ascii")
+
+
+# --------------------------------------------------------------------------
+# #355 member tools slice S3: the member core knows the traveller type
+# --------------------------------------------------------------------------
+
+TRAVELLER = "TRIPX"  # a fake traveller type; the real name lives only in the XT tool's private config
+
+
+class TravellerTypeS3Tests(Base):
+    """G0 addendum r1 section 5 and r2 section 2 (plan T22, T31): the member
+    core upgrades the traveller type to MEMBER exactly as a GUEST (never an
+    extend), reads that type only from the XT tool's config, keeps every
+    write guard, and widens a v2 ledger's upgrade CHECK in place."""
+
+    def xt_config(self, **overrides) -> str:
+        path = self.temp / "xt_till_status.json"
+        value = {"schema": mv.CONFIG_SCHEMA, "xt_member_type": TRAVELLER, "xt_member_type_max_length": 10, "state_root": "unused"}
+        value.update(overrides)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return str(path)
+
+    def traveller_engine(self, **overrides) -> bm.BenefitsEngine:
+        self.book.traveller_type = TRAVELLER
+        return self.engine(xt_status_config=self.xt_config(), **overrides)
+
+    def traveller_with_order(self, n: int = 1, *, linked: bool = True) -> str:
+        return self.guest_with_order(n, linked=linked, member=fake_member(sg(n), member_type=TRAVELLER, name=f"Fake Member {n}"))
+
+    def test_a_linked_traveller_with_a_300_order_becomes_member_as_a_guest_would(self):
+        member_no = self.traveller_with_order(1)
+        out = self.traveller_engine().run(apply=True)
+        self.assertEqual(out["saves"], 1)
+        m = self.book.members[member_no]
+        self.assertEqual((m["type"], m["expiry"]), ("MEMBER", NEW_EXPIRY + ".000"))
+        self.assertEqual((self.book.payloads[0]["kind"], self.book.payloads[0]["from_type"]), ("upgrade", TRAVELLER))
+        self.assertEqual(tuple(self.ledger.conn.execute("SELECT kind, from_type, state FROM writes").fetchone()), ("upgrade", TRAVELLER, "DONE"))
+        self.assertEqual((self.receipt(1)["state"], self.receipt(1)["code"]), ("applied", "upgrade"))
+        self.assertEqual(out["counts"]["upgrade_from_traveller"], 1)
+
+    def test_without_the_xt_config_a_traveller_stays_out_of_scope_as_before(self):
+        self.traveller_with_order(1)
+        out = self.engine().run(apply=True)
+        self.assertEqual((out["saves"], self.receipt(1)["state"]), (0, "not_in_scope"))
+        self.assertEqual(self.book.members[sg(1)]["type"], TRAVELLER)
+
+    def test_observe_never_saves_a_traveller(self):
+        self.traveller_with_order(1)
+        out = self.traveller_engine(benefits_write_enabled=False).run(apply=False)
+        self.assertEqual((out["saves"], self.book.saves, self.receipt(1)["state"]), (0, 0, "ready"))
+        self.assertEqual(out["counts"]["would_upgrade"], 1)
+
+    def test_an_unlinked_traveller_with_the_same_mobile_is_claim_linked_then_upgraded(self):
+        self.traveller_with_order(1, linked=False)
+        out = self.traveller_engine().run(apply=True)
+        self.assertEqual(self.ledger.claim_for_gid(customer_gid(1))["member_no"], sg(1))
+        self.assertEqual(out["counts"]["claim_linked"], 1)
+        self.assertEqual(self.book.members[sg(1)]["type"], "MEMBER")
+
+    def test_the_traveller_rule_in_decide(self):
+        day = date(2026, 11, 18)
+        cases = [
+            (dict(member_type=TRAVELLER, expiry_local=None), TRAVELLER, ("upgrade", "would_upgrade")),
+            (dict(member_type=TRAVELLER, expiry_local="2029-01-01T00:00:00.000"), TRAVELLER, ("hold", "guest_expiry_already_later")),
+            (dict(member_type=TRAVELLER, expiry_local=None), None, ("not_in_scope", "member_not_in_scope")),
+            (dict(member_type="OTHERX", expiry_local=None), TRAVELLER, ("not_in_scope", "member_not_in_scope")),
+            (dict(member_type="Default", expiry_local=None), TRAVELLER, ("not_in_scope", "member_not_in_scope")),
+            (dict(member_type="GUEST", expiry_local=None), TRAVELLER, ("upgrade", "would_upgrade")),
+            (dict(member_type="MEMBER", expiry_local="2028-01-31T00:00:00.000"), TRAVELLER, ("extend", "would_extend")),
+        ]
+        for spec, traveller, expected in cases:
+            with self.subTest(spec=spec, traveller=traveller):
+                read = bm.MemberRead(True, **{"is_active": "T", "last_modified_local": LM, **spec})
+                verdict = bm.decide(read, day, traveller)
+                self.assertEqual((verdict.action, verdict.code), expected)
+
+    def test_the_python_write_boundary_allows_only_the_configured_traveller_as_an_upgrade_source(self):
+        good = {"kind": "upgrade", "member_no": sg(1), "from_type": TRAVELLER, "to_type": "MEMBER", "expected_last_modified_local": LM,
+                "expected_expiry_local": None, "new_expiry_local": NEW_EXPIRY, "salt": "a" * 32}
+        bm.check_save_payload(good, TRAVELLER)
+        bm.check_save_payload({**good, "from_type": "GUEST"}, TRAVELLER)
+        refused = [
+            ({}, None),  # no traveller type configured: GUEST only, as before
+            ({"from_type": "OTHERX"}, TRAVELLER),
+            ({"from_type": "MEMBER"}, TRAVELLER),
+            ({"from_type": "Default"}, TRAVELLER),
+            ({"kind": "extend", "from_type": TRAVELLER, "expected_expiry_local": "2028-01-31T00:00:00.000"}, TRAVELLER),
+            ({"to_type": TRAVELLER, "from_type": "GUEST"}, TRAVELLER),
+        ]
+        for change, traveller in refused:
+            with self.subTest(change=change, traveller=traveller):
+                self.assertEqual(self.code(lambda: bm.check_save_payload({**good, **change}, traveller)), "benefit_type_not_allowed")
+
+    def test_the_type_is_read_only_from_the_xt_config_and_checked_by_its_rule(self):
+        self.assertEqual(self.cfg(xt_status_config=self.xt_config()).upgrade_sources(), ("GUEST", TRAVELLER))
+        self.assertEqual(self.cfg().upgrade_sources(), ("GUEST",))
+        self.assertEqual(self.cfg(xt_status_config=self.xt_config()).summary()["upgrade_from"], ["GUEST", TRAVELLER])
+        refusals = {
+            "benefits_config_xt_status_config_unreadable": [str(self.temp / "missing.json")],
+            "benefits_config_xt_status_config_invalid": [
+                "", 7, self.xt_config(schema=bm.CONFIG_SCHEMA), self.xt_config(xt_member_type="MEMBER"),
+                self.xt_config(xt_member_type=" guest"), self.xt_config(xt_member_type="Default"),
+                self.xt_config(xt_member_type="TOOLONGNAME"), self.xt_config(xt_member_type_max_length=True),
+                self.xt_config(xt_member_type=None)],
+        }
+        for code, values in refusals.items():
+            for value in values:
+                with self.subTest(value=value):
+                    self.assertEqual(self.code(lambda: self.cfg(xt_status_config=value)), code)
+        broken = self.temp / "broken.json"
+        broken.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.code(lambda: self.cfg(xt_status_config=str(broken))), "benefits_config_xt_status_config_invalid")
+
+    def test_each_run_records_the_traveller_type_it_knows_for_the_xt_tool(self):
+        self.traveller_engine().run(apply=False)
+        self.assertEqual(self.ledger.watermark(bm.TRAVELLER_WATERMARK), TRAVELLER)
+        self.engine().run(apply=False)
+        self.assertIsNone(self.ledger.watermark(bm.TRAVELLER_WATERMARK))
+
+    def test_the_ledger_check_refuses_an_upgrade_from_member_or_default_in_any_case(self):
+        self.engine()
+        sql = ("INSERT INTO writes(write_id, run_id, order_gid, kind, member_no, from_type, to_type, expected_last_modified_local, expected_expiry_local, "
+               "new_expiry_local, salt, state, created_at, updated_at, deadline_at) VALUES (?, ?, ?, 'upgrade', ?, ?, 'MEMBER', ?, NULL, ?, 's', 'INTENT', 't', 't', 't')")
+        with self.ledger.tx() as conn:
+            conn.execute(sql, ("w-ok", "r", order_gid(1), sg(1), TRAVELLER, LM, NEW_EXPIRY))
+        for index, source in enumerate(("MEMBER", "member", "Default", "DEFAULT", "")):
+            with self.subTest(source=source), self.assertRaises(sqlite3.IntegrityError):
+                with self.ledger.tx() as conn:
+                    conn.execute(sql, (f"w{index}", "r", order_gid(1), sg(1), source, LM, NEW_EXPIRY))
+
+    INSERT_WRITE = ("INSERT INTO writes(write_id, run_id, order_gid, kind, member_no, from_type, to_type, expected_last_modified_local, "
+                    "expected_expiry_local, new_expiry_local, salt, state, created_at, updated_at, deadline_at) "
+                    "VALUES (?, 'r', ?, 'upgrade', ?, ?, 'MEMBER', ?, NULL, ?, 's', 'INTENT', 't', 't', 't')")
+
+    def make_ledger(self, schema: str) -> None:
+        conn = sqlite3.connect(self.root / bm.LEDGER_FILE, isolation_level=None)
+        try:
+            for statement in dl._split_sql(schema):
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version={bm.SCHEMA_VERSION}")
+        finally:
+            conn.close()
+
+    def old_ledger(self) -> None:
+        """A v2 ledger as code before slice S3 made it, with one DONE write."""
+
+        old_schema = bm.LEDGER_SCHEMA.replace(bm.WRITES_CHECK_S3, bm.WRITES_CHECK_V2)
+        self.assertNotEqual(old_schema, bm.LEDGER_SCHEMA)
+        self.make_ledger(old_schema)
+        conn = sqlite3.connect(self.root / bm.LEDGER_FILE, isolation_level=None)
+        try:
+            conn.execute("INSERT INTO writes(write_id, run_id, order_gid, kind, member_no, from_type, to_type, expected_last_modified_local, "
+                         "expected_expiry_local, new_expiry_local, salt, state, post_last_modified_local, created_at, updated_at, deadline_at) "
+                         "VALUES ('w-old', 'r', ?, 'upgrade', ?, 'GUEST', 'MEMBER', ?, NULL, ?, 's', 'DONE', ?, 't', 't', 't')",
+                         (order_gid(9), sg(9), LM, NEW_EXPIRY, LM))
+            with self.assertRaises(sqlite3.IntegrityError):  # the narrow CHECK, as before S3
+                conn.execute(self.INSERT_WRITE, ("w-x", order_gid(8), sg(8), TRAVELLER, LM, NEW_EXPIRY))
+        finally:
+            conn.close()
+
+    def test_a_v2_ledger_made_before_s3_is_widened_in_place_and_keeps_its_rows_and_guards(self):
+        self.old_ledger()
+        ledger = bm.BenefitsLedger(self.root, clock=lambda: self.now)
+        text = ledger.conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'writes'").fetchone()[0]
+        self.assertIn(bm.WRITES_CHECK_S3, text)
+        self.assertNotIn(bm.WRITES_CHECK_V2, text)
+        self.assertEqual(ledger.conn.execute("PRAGMA user_version").fetchone()[0], 2)  # the readers' version is unchanged
+        self.assertEqual(ledger.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual([tuple(r) for r in ledger.conn.execute("SELECT write_id, from_type, state FROM writes")], [("w-old", "GUEST", "DONE")])
+        with ledger.tx() as conn:
+            conn.execute(self.INSERT_WRITE, ("w-new", order_gid(8), sg(8), TRAVELLER, LM, NEW_EXPIRY))
+        with self.assertRaises(sqlite3.IntegrityError), ledger.tx() as conn:
+            conn.execute(self.INSERT_WRITE, ("w-bad", order_gid(7), sg(7), "MEMBER", LM, NEW_EXPIRY))
+        # The triggers on writes are still there (no delete, no rebinding).
+        with self.assertRaises(sqlite3.IntegrityError), ledger.tx() as conn:
+            conn.execute("DELETE FROM writes WHERE write_id = 'w-old'")
+        with self.assertRaises(sqlite3.IntegrityError), ledger.tx() as conn:
+            conn.execute("UPDATE writes SET from_type = 'GUEST' WHERE write_id = 'w-new'")
+        ledger.close()
+        # Opening again changes nothing (the change is made once).
+        again = bm.BenefitsLedger(self.root, clock=lambda: self.now)
+        self.addCleanup(again.close)
+        self.assertEqual(again.conn.execute("SELECT count(*) FROM writes").fetchone()[0], 2)
+
+    def test_the_readers_still_accept_a_widened_ledger(self):
+        import xb_member_removals as mr
+        import xb_member_tags as mt
+        self.old_ledger()
+        bm.BenefitsLedger(self.root, clock=lambda: self.now).close()
+        conn = sqlite3.connect(self.root / bm.LEDGER_FILE)
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertIn(version, mt.MEMBER_CORE_LEDGER_VERSIONS)
+        self.assertIn(version, mr.MEMBER_CORE_LEDGER_VERSIONS)
+        self.assertEqual(version, sync.MEMBER_CORE_LEDGER_VERSION)
+
+    def test_a_writes_table_of_any_other_shape_is_refused_not_guessed(self):
+        self.make_ledger(bm.LEDGER_SCHEMA.replace(bm.WRITES_CHECK_S3, "CHECK (kind IN ('upgrade', 'extend'))"))
+        self.assertEqual(self.code(lambda: bm.BenefitsLedger(self.root, clock=lambda: self.now)), "benefits_ledger_not_recognised")
+
+    def test_no_traveller_type_name_is_written_in_the_member_core_code(self):
+        for path in (ROOT / "directlocal" / "xb_member_benefits.py", ROOT / "scripts" / "ac2_member_benefits.ps1"):
+            self.assertNotIn("TREKKERS", path.read_text(encoding="utf-8"), path.name)
 
 
 if __name__ == "__main__":

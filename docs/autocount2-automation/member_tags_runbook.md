@@ -49,6 +49,7 @@ An `ExpiryDate` before 2020-01-01 (a placeholder such as 2000-01-01) is read as 
 | 11a | in no scan; single read: `MEMBER` | leave alone | `member_scan_missed` |
 | 11b | in no scan; single read: not found | leave alone | `member_not_found` |
 | 11c | in no scan; single read cap reached | leave alone | `member_reads_capped` |
+| 11d | in no scan; single read: the XT traveller type (only with `xt_status_config`; XT till status slice S3) | off | `untag_reason:member_traveller` |
 | 12 | member in two scans (moved while the scans ran) | leave alone | `member_reads_conflict` |
 | 13 | carries the tag, no basis, the member core voided a pair for this customer | off | `untag_reason:link_voided` |
 | 14 | carries the tag, no basis, no voided pair | leave alone; off only with the C2 switch (section 4) | `tag_without_basis` / `untag_reason:tag_without_basis` |
@@ -143,6 +144,8 @@ Privacy: outputs carry codes, counts, keyed refs (`c-` customer, `m-` member, 20
 - `member_sync_state_root` and `member_core_state_root` are the two input roots. The tool's own `state_root` must differ from both and hold no other tool's ledger (`tags_state_root_shared`).
 - Shopify app values: user-scope environment variables `XB_SHOPIFY_TAGS_CLIENT_ID` and `XB_SHOPIFY_TAGS_CLIENT_SECRET` of the task account (never a file or chat). The access token is cached with DPAPI in `tags_token_cache.bin` in the state root.
 - AutoCount: the same credential target and login mode as the member core on the live book.
+- `xt_status_config` (default `null`; XT till status slice S3): the path of the XT till status tool's private config; only its `xt_member_type` is read (read only). The traveller type is not scanned (the type move's pinned scan reads `MEMBER`, `GUEST` and `Default` only), so a linked traveller is found by its single read (row 11d, each one counts against `max_member_reads_per_run`), and each run counts `traveller_members` from the `type-move-counts` read. `check-config` shows `traveller_type_known`. Without the setting a linked traveller is still read and its tag taken off, as `member_not_member`.
+- The tool also gives the XT till status tool its read of the member core's `traveller_member_type` row (the member core readiness that holds XT moves; see the member core runbook, section 4).
 - Slice D settings (defaults in both example configs): `bday_tag_enabled` false, `max_bday_adds_per_run` 10, `max_bday_removes_per_run` 10, `bday_only_customers` empty, `remove_unbased_tags_enabled` false.
 - Ledger `member_tags.sqlite3`, schema v1, append-only: `meta` (immutable binding: book, store, domain, ref key, tag set), `tag_writes` (no delete; binding columns immutable; transitions only `INTENT` -> any other and `UNCERTAIN` -> `DONE`/`NOT_WRITTEN`; a settled row never changes), `runs`, `reviews`. A ledger of another version or tool is refused (`tags_ledger_not_recognised`). Slice D changes no schema: the tag set already held `member-bday-month`, so an existing ledger is kept.
 

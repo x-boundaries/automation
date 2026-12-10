@@ -5,10 +5,14 @@
 # record, digest, request and type helpers are reused as they are).
 #
 # Upgrade only (owner scope 10 Nov 2026, Controller brief):
-#   - The only target type is MEMBER. kind "upgrade" moves GUEST -> MEMBER and
-#     sets ExpiryDate; kind "extend" keeps a MEMBER a MEMBER and moves its
-#     ExpiryDate later. No other move exists: never to GUEST, never Default,
-#     never from any type but GUEST or MEMBER.
+#   - The only target type is MEMBER. kind "upgrade" moves GUEST (or, #355
+#     slice S3, the traveller type) -> MEMBER and sets ExpiryDate; kind
+#     "extend" keeps a MEMBER a MEMBER and moves its ExpiryDate later. No
+#     other move exists: never to GUEST, never Default, never an upgrade from
+#     MEMBER or Default. The traveller type is a setting of the XT till status
+#     tool: here it is any type code of its shape (Test-XbMbUpgradeSource);
+#     the parent allows only the configured one, and the type must exist and
+#     equal what the parent read.
 #   - ExpiryDate only ever moves later: the request must carry a new date
 #     after the expected one, and the member's current date read just before
 #     SaveMember must still be the expected one and earlier than the new one.
@@ -27,6 +31,10 @@ $script:XbMbProfile = "benefit_p1"
 $script:XbMbTargetType = "MEMBER"
 $script:XbMbFromTypes = [ordered]@{ upgrade = "GUEST"; extend = "MEMBER" }
 $script:XbMbScanTypes = @("MEMBER", "GUEST")
+# #355 slice S3: the traveller type's shape (as xb_xt_till_moves.type_name_ok)
+# and the names it may never take, in any case or with spaces around.
+$script:XbMbTravellerTypePattern = '\A[A-Za-z0-9][A-Za-z0-9_-]{0,19}\z'
+$script:XbMbReservedTravellerTypes = @("member", "guest", "default")
 # Columns the save itself may change; every other column must read back equal.
 $script:XbMbUnchangedExclusions = @("MemberType", "ExpiryDate", "LastModified", "LastModifiedUserID")
 $script:XbMbNewExpiryPattern = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T00:00:00\z'
@@ -107,6 +115,16 @@ function ConvertFrom-XbMbStoredTime {
     return $parsed
 }
 
+function Test-XbMbUpgradeSource {
+    # An upgrade starts from GUEST or from a traveller type: a type code of
+    # the traveller shape that is not MEMBER, GUEST or Default in any form.
+    param([AllowNull()][object]$Type)
+    if ($Type -isnot [string]) { return $false }
+    if ([string]::Equals($Type, "GUEST", [StringComparison]::Ordinal)) { return $true }
+    if ($Type -cnotmatch $script:XbMbTravellerTypePattern) { return $false }
+    return -not ($script:XbMbReservedTravellerTypes -contains $Type.Trim().ToLowerInvariant())
+}
+
 function Assert-XbMbSaveRequest {
     # Every value the save uses, checked before any session or claim. The
     # upgrade-only rules are enforced here, at the write boundary.
@@ -118,7 +136,10 @@ function Assert-XbMbSaveRequest {
     if ($Request.salt -cnotmatch $script:XbMbSaltPattern -or $Request.expected_last_modified_local -cnotmatch $script:XbMbLastModifiedPattern) { throw "benefit_request_invalid" }
     if (-not $script:XbMbFromTypes.Contains([string]$Request.kind) -or -not (Test-XbDlOrdinalIn -Value $Request.kind -Set @($script:XbMbFromTypes.Keys))) { throw "benefit_request_invalid" }
     if (-not [string]::Equals($Request.to_type, $script:XbMbTargetType, [StringComparison]::Ordinal)) { throw "benefit_type_not_allowed" }
-    if (-not [string]::Equals($Request.from_type, [string]$script:XbMbFromTypes[[string]$Request.kind], [StringComparison]::Ordinal)) { throw "benefit_type_not_allowed" }
+    if ([string]$Request.kind -ceq "upgrade") {
+        if (-not (Test-XbMbUpgradeSource -Type $Request.from_type)) { throw "benefit_type_not_allowed" }
+    }
+    elseif (-not [string]::Equals($Request.from_type, [string]$script:XbMbFromTypes[[string]$Request.kind], [StringComparison]::Ordinal)) { throw "benefit_type_not_allowed" }
     $new = ConvertFrom-XbMbNewExpiry -Text $Request.new_expiry_local
     if ($null -ne $Request.expected_expiry_local) {
         $old = ConvertFrom-XbMbStoredTime -Text $Request.expected_expiry_local
@@ -189,10 +210,14 @@ function Invoke-XbMbSave {
     $row = Get-XbAutoCountMemberRow -Entity $entity
     if ($null -eq $row) { throw "autocount_member_row_unavailable" }
     $before = Get-XbTmRecord -Entity $entity
-    # Upgrade only: the member must be GUEST or MEMBER now, and exactly the
-    # type the parent read. Default, held and any other type: never written.
+    # Upgrade only: the member must be GUEST, MEMBER or (slice S3) the
+    # traveller type now, and exactly the type the parent read. Default,
+    # held and any other type: never written.
     $typeNow = [string](Get-XbTmFieldValue -Record $before -Field "MemberType")
-    if (-not (Test-XbDlOrdinalIn -Value $typeNow -Set $script:XbMbScanTypes)) { return [ordered]@{ status = "skipped"; code = "type_not_in_scope_now" } }
+    $travellerNow = ($isUpgrade -and [string]::Equals($typeNow, $from, [StringComparison]::Ordinal) -and (Test-XbMbUpgradeSource -Type $typeNow))
+    if (-not (Test-XbDlOrdinalIn -Value $typeNow -Set $script:XbMbScanTypes) -and -not $travellerNow) {
+        return [ordered]@{ status = "skipped"; code = "type_not_in_scope_now" }
+    }
     if (-not [string]::Equals($typeNow, $from, [StringComparison]::Ordinal)) { return [ordered]@{ status = "skipped"; code = "type_changed_since_read" } }
     # Staff win: LastModified and ExpiryDate must still be what the parent read.
     if (-not [string]::Equals([string](Get-XbTmFieldValue -Record $before -Field "LastModified"), [string]$Request.expected_last_modified_local, [StringComparison]::Ordinal)) {

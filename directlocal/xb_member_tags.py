@@ -82,6 +82,7 @@ import xb_directlocal as dl  # noqa: E402
 import xb_member_sync as sync  # noqa: E402
 import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
+import xb_xt_till_moves as mv  # noqa: E402
 
 CONFIG_SCHEMA = "xb.directlocal.member_tags.config.v1"
 LEDGER_FILE = "member_tags.sqlite3"
@@ -117,6 +118,7 @@ MEMBER_CORE_LEDGER_FILE = "member_benefits.sqlite3"
 MEMBER_CORE_TOOL = "xb268_member_benefits"
 MEMBER_CORE_LEDGER_VERSIONS = (2,)
 MEMBER_CORE_CONFIG_SCHEMA = "xb.directlocal.member_benefits.config.v1"
+MEMBER_CORE_TRAVELLER_WATERMARK = "traveller_member_type"  # xb_member_benefits.TRAVELLER_WATERMARK (a test pins both)
 TYPE_MOVE_LEDGER_FILE = tm.LEDGER_FILE
 CORE_LEDGER_FILE = "ledger.sqlite3"
 
@@ -174,6 +176,10 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     # C2 (slice D design 2.6): take off a tag that has no basis (row 14, D13),
     # for both tags, under each tag's cap and volume guard. Off until U6/U7.
     "remove_unbased_tags_enabled": False,
+    # #355 slice S3: the XT till status tool's private config, read only for
+    # its traveller type (xt_member_type). A linked member of that type is a
+    # positive "not a member" fact (tag off, never on), counted on its own.
+    "xt_status_config": None,
 }
 _BOUNDS = {
     "max_tag_adds_per_run": (1, 250),
@@ -209,6 +215,7 @@ class TagsConfig:
     max_bday_removes_per_run: int
     bday_only_customers: tuple[str, ...]
     remove_unbased_tags_enabled: bool
+    traveller_type: str | None = None  # #355 slice S3, from xt_status_config
 
     def __repr__(self) -> str:  # the pilot list holds customer GIDs
         return "TagsConfig()"
@@ -227,6 +234,7 @@ class TagsConfig:
             "bday_tag": BDAY_TAG, "bday_tag_enabled": self.bday_tag_enabled, "max_bday_adds_per_run": self.max_bday_adds_per_run,
             "max_bday_removes_per_run": self.max_bday_removes_per_run, "bday_only_customers": len(self.bday_only_customers),
             "remove_unbased_tags_enabled": self.remove_unbased_tags_enabled,
+            "traveller_type_known": self.traveller_type is not None,  # #355 slice S3 (the name stays in the XT config)
         }
 
 
@@ -284,12 +292,14 @@ def parse_config(value: Any) -> TagsConfig:
     if (not isinstance(pilot, list) or len(pilot) > BDAY_PILOT_MAX or len(set(map(str, pilot))) != len(pilot)
             or any(not isinstance(gid, str) or not _CUSTOMER_GID_RE.fullmatch(gid) for gid in pilot)):
         raise dl.DirectLocalError("tags_config_bday_only_customers_invalid")
+    xt_config = merged["xt_status_config"]
+    traveller = None if xt_config is None else mv.read_traveller_type(xt_config, "tags_config")
     return TagsConfig(
         state_root=merged["state_root"], autocount_book=book, shopify=shopify, member_sync_state_root=merged["member_sync_state_root"],
         member_core_state_root=merged["member_core_state_root"], tags_write_enabled=merged["tags_write_enabled"],
         ac2_credential_target=target, ac2_login_mode=login_mode, ac2_refused_user_ids=tuple(refused),
         bday_tag_enabled=merged["bday_tag_enabled"], bday_only_customers=tuple(pilot),
-        remove_unbased_tags_enabled=merged["remove_unbased_tags_enabled"], **numbers,
+        remove_unbased_tags_enabled=merged["remove_unbased_tags_enabled"], traveller_type=traveller, **numbers,
     )
 
 
@@ -407,6 +417,21 @@ def read_member_core(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tu
         finally:
             conn.execute("ROLLBACK")
         return active, voided
+
+    return _read_input(Path(config.member_core_state_root) / MEMBER_CORE_LEDGER_FILE, "member_core_ledger", MEMBER_CORE_LEDGER_VERSIONS,
+                       config, MEMBER_CORE_TOOL, read)
+
+
+def read_member_core_traveller_type(config: Any) -> tuple[str | None, str | None]:
+    """#355 slice S3: the traveller type the member core says it knows (its
+    ``traveller_member_type`` watermark row, set on each observe or apply
+    run) and when that row was last written; ``(None, None)`` when it knows
+    none. For the XT till status tool, which holds its AutoCount writes
+    until this names its own type and is fresh."""
+
+    def read(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
+        row = conn.execute("SELECT value, updated_at FROM watermarks WHERE name = ?", (MEMBER_CORE_TRAVELLER_WATERMARK,)).fetchone()
+        return (None, None) if row is None else (row[0], row[1])
 
     return _read_input(Path(config.member_core_state_root) / MEMBER_CORE_LEDGER_FILE, "member_core_ledger", MEMBER_CORE_LEDGER_VERSIONS,
                        config, MEMBER_CORE_TOOL, read)
@@ -540,6 +565,13 @@ def type_counts_match(counts: Mapping[str, Any], sizes: Mapping[str, int]) -> bo
     return all(totals[member_type] == sizes.get(member_type) for member_type in SCAN_TYPES)
 
 
+def traveller_count(counts: Mapping[str, Any], traveller_type: str) -> int:
+    """#355 slice S3: members of the traveller type in the ``type-move-counts``
+    read (already checked by ``type_counts_match``)."""
+
+    return sum(row["members"] for row in counts.get("counts") or [] if row.get("member_type") == traveller_type)
+
+
 def clock_matches(server_now_local: Any, now: datetime) -> bool:
     """Design 2.2: the VM clock in Singapore time is within
     ``CLOCK_TOLERANCE`` of the AutoCount server's local time."""
@@ -603,13 +635,18 @@ def member_verdict(entries: list[tuple[str, Mapping[str, Any]]], today: date) ->
     return ON, "member_active"  # valid through the expiry day
 
 
-def single_read_verdict(result: Mapping[str, Any]) -> tuple[str, str]:
-    """A linked member found in no scan, by its one ``type-move-member`` read."""
+def single_read_verdict(result: Mapping[str, Any], traveller_type: str | None = None) -> tuple[str, str]:
+    """A linked member found in no scan, by its one ``type-move-member`` read.
+    #355 slice S3: the traveller type is not scanned (the type move's pinned
+    scan reads only Default, MEMBER and GUEST), so a linked traveller is
+    always read here; it is a positive "not a member" fact with its own code."""
 
     if not result.get("found"):
         return LEAVE, "member_not_found"
     if result.get("member_type") == MEMBER:
         return LEAVE, "member_scan_missed"
+    if traveller_type is not None and result.get("member_type") == traveller_type:
+        return OFF, "member_traveller"
     return OFF, "member_not_member"
 
 
@@ -1286,6 +1323,8 @@ class TagsEngine:
             self.today = today
             self.clock_ok = clock_matches(type_counts.get("server_now_local"), now)
             self.counts_ok = type_counts_match(type_counts, sizes)
+            if self.config.traveller_type is not None:  # #355 slice S3: how many single reads travellers may cost
+                summary.counts["traveller_members"] = traveller_count(type_counts, self.config.traveller_type)
             if not self.counts_ok:
                 summary.alert("scan_count_mismatch")  # no removal of either tag this run
             wanted = set(links.basis) | set(links.conflicts) | links.voided | {row["customer_gid"] for row in open_rows}
@@ -1360,7 +1399,7 @@ class TagsEngine:
         if self.reads >= self.config.max_member_reads_per_run:
             return LEAVE, "member_reads_capped"
         self.reads += 1
-        return single_read_verdict(self.ac2.member(member_no, secrets.token_hex(16)))
+        return single_read_verdict(self.ac2.member(member_no, secrets.token_hex(16)), self.config.traveller_type)
 
     def _decide(self, gid: str, links: LinkSet, state: CustomerState | None, facts: Mapping[str, list[tuple[str, dict[str, Any]]]],
                 today: date, unresolved: set[str], summary: RunSummary) -> list[PlannedWrite]:

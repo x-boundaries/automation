@@ -70,6 +70,7 @@ import xb_directlocal as dl  # noqa: E402
 import xb_member_sync as sync  # noqa: E402
 import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
+import xb_xt_till_moves as mv  # noqa: E402
 
 CONFIG_SCHEMA = "xb.directlocal.member_benefits.config.v1"
 LEDGER_FILE = "member_benefits.sqlite3"
@@ -77,14 +78,29 @@ LOCK_FILE = "member_benefits.lock"
 STOP_FILE = "STOP"
 TOOL = "xb268_member_benefits"
 SCHEMA_VERSION = 2  # slice B1: ledger v2 (claim unlinks, write releases, rule fingerprint); no migration
+# #355 slice S3: the writes table's upgrade CHECK, before and after. A ledger
+# made by older code is widened in place when this code opens it (an upgrade
+# may then start from the traveller type; never a MEMBER or Default source). The
+# version stays 2: the other tools read only the claim tables (sync, tags,
+# removals, XT tool), and older member core code still works on a widened
+# ledger, since every row it writes meets the wider CHECK.
+WRITES_CHECK_V2 = "CHECK ((kind = 'upgrade' AND from_type = 'GUEST') OR (kind = 'extend' AND from_type = 'MEMBER'))"
+WRITES_CHECK_S3 = ("CHECK ((kind = 'upgrade' AND from_type <> '' AND upper(from_type) NOT IN ('MEMBER', 'DEFAULT')) "
+                   "OR (kind = 'extend' AND from_type = 'MEMBER'))")
 PROFILE = "benefit_p1"
 BRIDGE_SCRIPT = dl.REPO_ROOT / "scripts" / "ac2_member_benefits_bridge.ps1"
 
 GUEST = "GUEST"
 MEMBER = "MEMBER"
-SCOPE_TYPES = (MEMBER, GUEST)  # the only types ever read for a write
+SCOPE_TYPES = (MEMBER, GUEST)  # the index scan's types (the traveller type is never scanned)
 TARGET_TYPE = MEMBER  # the only type ever written
 FROM_TYPE_BY_KIND = {"upgrade": GUEST, "extend": MEMBER}
+# #355 member tools slice S3: the traveller type (a setting of the XT till
+# status tool, read from its config, never written here) is a second upgrade
+# source: traveller -> MEMBER as a GUEST upgrade, never an extend. The
+# watermark below tells the XT tool which traveller type this member core
+# knows (it holds its AutoCount writes until it matches).
+TRAVELLER_WATERMARK = "traveller_member_type"
 SGT = sync.SGT
 REGISTRATION_TAG = sync.REGISTRATION_TAG  # the #155 sign-up marker
 REQUIRED_SCOPES = frozenset({"read_customers", "read_orders"})
@@ -239,6 +255,10 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "ac2_credential_target": None,
     "ac2_login_mode": None,
     "ac2_refused_user_ids": [],
+    # #355 slice S3: the XT till status tool's private config, read only for
+    # its traveller type (xt_member_type). None: no traveller type (GUEST
+    # and MEMBER only, as before).
+    "xt_status_config": None,
 }
 _BOUNDS = {
     "max_upgrades_per_run": (1, MAX_UPGRADES_PER_RUN_LIMIT),
@@ -284,6 +304,13 @@ class BenefitsConfig:
     ac2_credential_target: str | None
     ac2_login_mode: str | None
     ac2_refused_user_ids: tuple[str, ...]
+    traveller_type: str | None = None  # #355 slice S3, from xt_status_config
+
+    def upgrade_sources(self) -> tuple[str, ...]:
+        """The types an upgrade may start from: GUEST, plus the traveller
+        type when one is configured."""
+
+        return upgrade_sources(self.traveller_type)
 
     def rule_fingerprint(self) -> str:
         """Slice B1: ``sha256:`` + hex of the canonical JSON of every setting
@@ -317,6 +344,7 @@ class BenefitsConfig:
             "ac2_credential": "credential_manager" if self.ac2_credential_target else "owner_console_environment",
             "ac2_login_mode": self.ac2_login_mode,
             "rule_fingerprint": self.rule_fingerprint(),  # slice B1: as kept in the ledger at init
+            "upgrade_from": list(self.upgrade_sources()),  # #355 slice S3
         }
 
 
@@ -390,11 +418,13 @@ def parse_config(value: Any) -> BenefitsConfig:
         raise dl.DirectLocalError("benefits_config_ac2_refused_user_ids_owner_shared_refused")
     if live and login_mode == "dedicated" and not refused:
         raise dl.DirectLocalError("benefits_config_ac2_refused_user_ids_live_required")
+    xt_config = merged["xt_status_config"]
+    traveller = None if xt_config is None else mv.read_traveller_type(xt_config, "benefits_config")
     return BenefitsConfig(
         state_root=merged["state_root"], autocount_book=book, shopify=shopify, orders_start_utc=start,
         member_sync_state_root=merged["member_sync_state_root"], type_move_state_root=move_root,
         ac2_credential_target=target, ac2_login_mode=login_mode, ac2_refused_user_ids=tuple(refused),
-        gift_card_gateways=tuple(gateways), **flags, **numbers,
+        gift_card_gateways=tuple(gateways), traveller_type=traveller, **flags, **numbers,
     )
 
 
@@ -700,13 +730,21 @@ class Verdict:
     new_expiry_local: str | None = None
 
 
-def decide(member: MemberRead, order_day: date) -> Verdict:
-    """The upgrade-only evaluator. AC2 decides the type: only ``GUEST`` and
-    ``MEMBER`` are ever written; the expiry only ever moves later."""
+def upgrade_sources(traveller_type: str | None) -> tuple[str, ...]:
+    """GUEST, plus the configured traveller type (#355 slice S3)."""
+
+    return (GUEST,) if traveller_type is None else (GUEST, traveller_type)
+
+
+def decide(member: MemberRead, order_day: date, traveller_type: str | None = None) -> Verdict:
+    """The upgrade-only evaluator. AC2 decides the type: only ``GUEST``,
+    ``MEMBER`` and (slice S3) the configured traveller type are ever written;
+    the traveller type exactly as ``GUEST`` (upgrade only, never extended);
+    the expiry only ever moves later."""
 
     if not member.found:
         return Verdict("hold", "member_not_found")
-    if member.member_type not in SCOPE_TYPES:
+    if member.member_type != MEMBER and member.member_type not in upgrade_sources(traveller_type):
         return Verdict("not_in_scope", "member_not_in_scope")
     if member.is_active != "T":
         return Verdict("hold", "member_inactive")
@@ -717,7 +755,7 @@ def decide(member: MemberRead, order_day: date) -> Verdict:
         return Verdict("hold", "expiry_unreadable")
     new = new_expiry_local(order_day)
     later = is_later(new, member.expiry_local)
-    if member.member_type == GUEST:
+    if member.member_type != MEMBER:  # GUEST or the traveller type
         if not later:
             return Verdict("hold", "guest_expiry_already_later")
         return Verdict("upgrade", "would_upgrade", new)
@@ -726,15 +764,17 @@ def decide(member: MemberRead, order_day: date) -> Verdict:
     return Verdict("no_change", "expiry_already_later")
 
 
-def check_save_payload(payload: Mapping[str, Any]) -> None:
+def check_save_payload(payload: Mapping[str, Any], traveller_type: str | None = None) -> None:
     """Python's copy of the child's write-boundary rules, run before the
-    INTENT row: to MEMBER only, from GUEST (upgrade) or MEMBER (extend) only,
-    ExpiryDate strictly later."""
+    INTENT row: to MEMBER only, from GUEST or (slice S3) the configured
+    traveller type (upgrade) or MEMBER (extend) only, ExpiryDate strictly
+    later."""
 
     keys = {"kind", "member_no", "from_type", "to_type", "expected_last_modified_local", "expected_expiry_local", "new_expiry_local", "salt"}
     if set(payload) != keys or payload["kind"] not in FROM_TYPE_BY_KIND:
         raise dl.DirectLocalError("benefit_payload_invalid")
-    if payload["to_type"] != TARGET_TYPE or payload["from_type"] != FROM_TYPE_BY_KIND[payload["kind"]]:
+    allowed = upgrade_sources(traveller_type) if payload["kind"] == "upgrade" else (MEMBER,)
+    if payload["to_type"] != TARGET_TYPE or payload["from_type"] not in allowed:
         raise dl.DirectLocalError("benefit_type_not_allowed")
     if not isinstance(payload["new_expiry_local"], str) or not _NEW_EXPIRY_RE.fullmatch(payload["new_expiry_local"]):
         raise dl.DirectLocalError("benefit_payload_invalid")
@@ -803,7 +843,7 @@ CREATE TABLE writes(
   state TEXT NOT NULL CHECK (state IN ('INTENT', 'DONE', 'SKIPPED', 'NOT_WRITTEN', 'UNCERTAIN', 'HELD')),
   code TEXT, post_last_modified_local TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
   deadline_at TEXT NOT NULL, child_pid INTEGER, child_created TEXT,
-  CHECK ((kind = 'upgrade' AND from_type = 'GUEST') OR (kind = 'extend' AND from_type = 'MEMBER')),
+  CHECK ((kind = 'upgrade' AND from_type <> '' AND upper(from_type) NOT IN ('MEMBER', 'DEFAULT')) OR (kind = 'extend' AND from_type = 'MEMBER')),
   CHECK (new_expiry_local GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T00:00:00'),
   CHECK (expected_expiry_local IS NULL OR substr(new_expiry_local, 1, 10) > substr(expected_expiry_local, 1, 10)),
   CHECK (state <> 'DONE' OR post_last_modified_local IS NOT NULL));
@@ -891,11 +931,42 @@ class BenefitsLedger:
                     for statement in dl._split_sql(LEDGER_SCHEMA):
                         conn.execute(statement)
                     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            else:
+                self._widen_writes_check()
         except BaseException:
             if self.conn is not None:
                 self.conn.close()
             self._lock.release()
             raise
+
+    def _widen_writes_check(self) -> None:
+        """#355 slice S3: a v2 ledger made before S3 gets the wider upgrade
+        CHECK, once. SQLite's documented way to loosen a CHECK
+        (sqlite.org/lang_altertable.html, "otherwise compatible" changes):
+        the stored table text is edited under ``writable_schema`` and the
+        schema version raised, in one transaction. No row is rewritten; every
+        existing row met the narrower CHECK, so it meets the wider one. Any
+        other writes table text is refused, never guessed."""
+
+        row = self.conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'writes'").fetchone()
+        if row is None:
+            raise dl.DirectLocalError("benefits_ledger_not_recognised")
+        text = row[0]
+        if WRITES_CHECK_S3 in text and WRITES_CHECK_V2 not in text:
+            return
+        if text.count(WRITES_CHECK_V2) != 1:
+            raise dl.DirectLocalError("benefits_ledger_not_recognised")
+        with self.tx() as conn:
+            schema_version = conn.execute("PRAGMA schema_version").fetchone()[0]
+            conn.execute("PRAGMA writable_schema=ON")
+            try:
+                conn.execute("UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = 'writes'",
+                             (text.replace(WRITES_CHECK_V2, WRITES_CHECK_S3),))
+                conn.execute(f"PRAGMA schema_version={int(schema_version) + 1}")
+            finally:
+                conn.execute("PRAGMA writable_schema=OFF")
+        if self.conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise dl.DirectLocalError("benefits_ledger_not_recognised")
 
     def now(self) -> datetime:
         value = self.clock()
@@ -1628,9 +1699,11 @@ class BenefitsBridgeClient(tm.TypeMoveBridgeClient):
         text = {k: result.get(k) if isinstance(result.get(k), str) else None for k in ("member_no", "name", "is_active", "expiry_local", "last_modified_local")}
         return MemberRead(True, member_type=result["member_type"], fields_digest=result["fields_digest"], **text)
 
+    traveller_type: str | None = None  # #355 slice S3: set from the config by build_engine
+
     def save(self, payload: Mapping[str, Any], *, move_id: str, deadline: datetime,
              on_started: Callable[[int, str | None], None] = lambda pid, created: None) -> SaveOutcome:
-        check_save_payload(payload)
+        check_save_payload(payload, self.traveller_type)
         fence_id = "fence-" + move_id.removeprefix("write-")
         salt = secrets.token_hex(16)
         text = dl.canonical_payload(payload)
@@ -2041,6 +2114,13 @@ class BenefitsEngine:
         orders = self.read_orders(summary)
         self._load_links()
         run_id = self.ledger.start_run(command)
+        # #355 slice S3: which traveller type this member core knows, for the
+        # XT till status tool (it reads this row and holds its AutoCount
+        # writes unless it names its own type and is fresh).
+        if self.config.traveller_type is None:
+            self.ledger.clear_watermark(TRAVELLER_WATERMARK)
+        else:
+            self.ledger.set_watermark(TRAVELLER_WATERMARK, self.config.traveller_type)
         try:
             for order in orders:
                 self.record(order, summary)
@@ -2155,7 +2235,7 @@ class BenefitsEngine:
                 return None, None, "claim_memberno_conflict"
             member_no, member = found[0]
         key = sync.member_no_key(member_no)
-        if member.member_type not in SCOPE_TYPES:
+        if member.member_type != MEMBER and member.member_type not in self.config.upgrade_sources():
             summary.count("claim_member_not_in_scope", ref, member_no)
             return None, member, "claim_member_not_in_scope"
         if self.ledger.pair_unlinked(customer.gid, member_no):
@@ -2279,7 +2359,7 @@ class BenefitsEngine:
                 read = self._read_member(member_no)
             except _MemberNoUnsupported:  # slice NF2, receipt path: a #155 or claim link to an odd MemberNo
                 return self._hold_member_no_unsupported(order_gid, summary, ref, member_no=member_no, link_source=source)
-        verdict = decide(read, date.fromisoformat(row["order_date_sgt"]))
+        verdict = decide(read, date.fromisoformat(row["order_date_sgt"]), self.config.traveller_type)
         common = dict(member_no=member_no, link_source=source, waiting_since=None)
         if verdict.action == "not_in_scope":
             self.ledger.update_receipt(order_gid, state="not_in_scope", code=verdict.code, **common)
@@ -2302,10 +2382,14 @@ class BenefitsEngine:
             summary.count(verdict.code, ref, member_no)
             return True
         self.ledger.update_receipt(order_gid, state="ready", **common)
-        payload = {"kind": verdict.action, "member_no": member_no, "from_type": FROM_TYPE_BY_KIND[verdict.action], "to_type": TARGET_TYPE,
+        # The upgrade source is the type read (GUEST or, slice S3, the traveller type).
+        source_type = read.member_type if verdict.action == "upgrade" else MEMBER
+        payload = {"kind": verdict.action, "member_no": member_no, "from_type": source_type, "to_type": TARGET_TYPE,
                    "expected_last_modified_local": read.last_modified_local, "expected_expiry_local": read.expiry_local,
                    "new_expiry_local": verdict.new_expiry_local, "salt": secrets.token_hex(16)}
-        check_save_payload(payload)
+        check_save_payload(payload, self.config.traveller_type)
+        if verdict.action == "upgrade" and source_type != GUEST:
+            summary.count("upgrade_from_traveller", ref, member_no)
         deadline = (self.now() + timedelta(seconds=self.config.write_deadline_seconds)).replace(microsecond=0)
         intent = self.ledger.add_intent(run_id=run_id, order_gid=order_gid, payload=payload, deadline=deadline)
         outcome = self._save(intent)
@@ -2934,6 +3018,7 @@ def build_real_engine(config: BenefitsConfig, ledger: BenefitsLedger, *, environ
         raise dl.DirectLocalError("ac2_credential_target_unconfigured")  # parse_config refuses this first
     ac2 = BenefitsBridgeClient(dl.default_bridge_command(BRIDGE_SCRIPT), autocount_book=config.autocount_book, claims=ledger.root / "claims",
                                env=env, deadline_seconds=config.write_deadline_seconds)
+    ac2.traveller_type = config.traveller_type
     return BenefitsEngine(config, ledger, shopify=shopify, ac2=ac2)
 
 
