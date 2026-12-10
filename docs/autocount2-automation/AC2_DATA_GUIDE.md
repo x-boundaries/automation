@@ -303,7 +303,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 | `<YYYY-MM>/Mkp Expenses <Mon YY> - with platform.xlsx` | The finance team's expense workbook: expense summary and every marketplace line with its platform and expense type |
 | `latest_manifest.json` | Per month: rows, documents, SubTotal and cost per document type, `no_item_code_rows`; `month_status` (each month's Final or Provisional reason per platform); file hashes; `warnings`. With the Hub data build also `changed_since_final` and `data_checks` (delivery-order units not yet invoiced per month and location, unmatched customers, placeholder lines). Counts and sums only: no customer or document numbers |
 | `last_run_status.json` | The latest **attempt**, not the published data (see Freshness) |
-| `sales_item_days.json.gz` | Units, sales, cost and fees per day, channel and item, for the finance dashboard's top-sellers view (holds cost). Rebuilt each night with the other folder F files. Layout: [builder runbook](sales_margin_runbook.md#per-item-per-day-file-xbac2sales_item_days-v1) |
+| `sales_item_days.json.gz` | Units, sales, cost and fees per day, channel and item, for the XB Performance Hub (Home, Top sellers and the buying questions; holds cost). Rebuilt each night with the other folder F files. Layout: [builder runbook](sales_margin_runbook.md#per-item-per-day-file-xbac2sales_item_days-v1) |
 | `ac1_sales_monthly_money.json.gz` (+ manifest) | One-off AC1 money history, Feb 2023 to Jul 2026, once copied in: see [AC1 money history](#ac1-money-history) |
 
 **Folder C (no cost):**

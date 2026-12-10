@@ -295,6 +295,9 @@
     var months = (raw.months || []).map(function (m) {
       var ym = checkMonth(str(m.month)), what = "feed " + ym;
       if (!m.platforms || !m.whole || !m.status) throw fail("shape", what + " figures missing");
+      // The writer always lists both (empty when the month sold nothing): a missing list is a broken file,
+      // never an empty Top table (H1 G2 L5).
+      if (!Array.isArray(m.brands) || !Array.isArray(m.items)) throw fail("shape", what + " brands or items missing");
       var fig = {}, whole = { orders: 0 };
       PLATFORM_KEYS.forEach(function (k) { whole[k] = 0; });
       platforms.forEach(function (p) {
@@ -343,11 +346,13 @@
       platforms.forEach(function (p) {
         var st = m.status[p];
         if (!st || (st.state !== "final" && st.state !== "provisional")) throw fail("shape", what + " " + p + " status missing");
-        var reasons = st.state === "final" ? [] : (Array.isArray(st.reasons) && st.reasons.length ? st.reasons : [st.reason]).map(str);
+        var reasons = st.state === "final" ? [] : (Array.isArray(st.reasons) && st.reasons.length ? st.reasons : [st.reason])
+          // The sales builder writes each reason as "Provisional: <reason>"; the state is kept apart, so drop the word.
+          .map(function (x) { return str(x).replace(/^Provisional: /, ""); });
         status[p] = { state: st.state, finalSince: str(st.final_since), reasons: reasons, restated: Array.isArray(st.restated) ? st.restated.length : 0 };
       });
       var rowsOf = function (list, key) {
-        return (list || []).map(function (r) {
+        return list.map(function (r) {
           var w = what + " " + key + " " + str(r[key]);
           if (platforms.indexOf(str(r.platform)) < 0) throw fail("feed_inconsistent", w + " names an unknown platform");
           return { key: str(r[key]), description: str(r.description), brand: str(r.brand), platform: str(r.platform), units: number(r.units, w + " units"),
@@ -406,10 +411,15 @@
     return { month: prev, from: from, to: to, sameDays: p.partial || p.startsLate };
   }
   function change(cur, prev) { return prev && prev > 0 ? (cur - prev) / prev : null; }
+  // Fees are costs (minus): the change is in the size of the cost, so -90.00 against -200.00 is -55%.
+  function costChange(cur, prev) { return prev && prev < 0 ? (cur - prev) / prev : null; }
 
   /* homeTiles(model, feed, sel) -> the Home tiles for a month and the picked channel groups.
    * sel: { month: "YYYY-MM", channels: [picked group keys or "All"] }. feed may be null only when Esales
-   * is not picked (orders and month status come from it). Each tile has `how`. */
+   * is not picked (orders and month status come from it). Each tile has `how`, and `prior` (null with
+   * nothing to compare): { label, thenCents, nowCents, deltaCents } for money tiles, where nowCents is this
+   * period on the compared basis (item lines only for a running month, so it can differ from `cents`);
+   * { label, count, units, countNote } for orders. */
   function homeTiles(model, feed, sel) {
     var pick = selection(sel.channels || [], groupOptions(model)), keys = pick.values;
     var p = monthPeriod(model, sel.month);
@@ -426,37 +436,59 @@
     var esalesOnly = keys.length === 1 && keys[0] === "esales", fm = null;
     if (keys.indexOf("esales") >= 0) {
       if (!feed) throw fail("feed_missing", "Esales is picked");
-      fm = feedMonth(feed, sel.month);
+      fm = feed.months.filter(function (x) { return x.month === sel.month; })[0] || null;
+      // The feed writes a month once the marketplace has sold in it. A month it lacks is a real nothing only when
+      // the item days file has no marketplace line in that period either (reconcile ties the two); else it throws.
+      if (!fm) {
+        var mk = totals(model, p.from, p.to, ["esales"]);
+        if (mk.lineSales || mk.cost || mk.lineFees || mk.units || mk.leftOut || mk.unallocatedDiscounts || mk.unallocatedFees) throw fail("month_not_in_feed", sel.month);
+      }
     }
-    var orders = esalesOnly ? fm.whole.orders : null;
+    var noMarketplaceYet = keys.indexOf("esales") >= 0 && !fm;
+    var orders = esalesOnly ? (fm ? fm.whole.orders : 0) : null;
+    // Orders are counted per whole month in the feed, so a compared count exists only for a whole month
+    // before (not for the same days of a running month). Units come from the item days, so they always do.
+    var priorOrders = null;
+    if (prev) {
+      var pm = esalesOnly && !cp.sameDays ? feed.months.filter(function (x) { return x.month === cp.month; })[0] : null;
+      priorOrders = { label: prev.label, count: pm ? pm.whole.orders : null, units: prev.then.units,
+        countNote: !esalesOnly ? "Orders are counted for Esales only." : cp.sameDays ? "Orders are counted per whole month, so there is no count for the same days." : pm ? "" : "The feed does not hold " + monthLabel(cp.month) + "." };
+    }
     var avg = orders ? Math.round(cur.sales / orders) : null;
     var cmpWords = prev ? " The change compares with " + prev.label + (basis === "item_lines" ? ", on item lines only (vouchers and fees on no item are dated by month, not by day)." : ".") : "";
-    var ch = function (k) { return prev ? change(prev.now[k], prev.then[k]) : null; };
+    var ch = function (k) { return prev ? (k === "fees" ? costChange : change)(prev.now[k], prev.then[k]) : null; };
     var chSeg = function (k) { return prev ? changeSeg(prev.now[k], prev.then[k], ch(k)) : ""; };
+    // Every tile shows the compared period's figure and the S$ difference beside the % change (mock-up r3).
+    var prior = function (k) { return prev ? { label: prev.label, thenCents: prev.then[k], nowCents: prev.now[k], deltaCents: prev.now[k] - prev.then[k] } : null; };
+    var dSeg = function (k) { return prev ? "difference " + tc(prev.now[k]) + " - " + tc(prev.then[k]) + " = " + formatCents(prev.now[k] - prev.then[k]) : ""; };
     var pts = prev && prev.now.marginAfterFees !== null && prev.then.marginAfterFees !== null ? (prev.now.marginAfterFees - prev.then.marginAfterFees) * 100 : null;
     var tiles = [
-      { key: "net_sales", label: "Net sales (ex-GST)", cents: cur.sales, change: ch("sales"),
+      { key: "net_sales", label: "Net sales (ex-GST)", cents: cur.sales, change: ch("sales"), prior: prior("sales"),
         how: how("Net sales = the item lines' sales ex-GST after vouchers and discounts (returns count as minus), plus vouchers on no item." + cmpWords,
-          [sumSeg("net sales", [cur.lineSales, cur.unallocatedDiscounts], cur.sales), chSeg("sales")]) },
-      { key: "margin_before_fees", label: "Margin before fees", cents: cur.profitBeforeFees, pctOfSales: cur.marginBeforeFees, change: ch("profitBeforeFees"),
+          [sumSeg("net sales", [cur.lineSales, cur.unallocatedDiscounts], cur.sales), dSeg("sales"), chSeg("sales")]) },
+      { key: "margin_before_fees", label: "Margin before fees", cents: cur.profitBeforeFees, pctOfSales: cur.marginBeforeFees, change: ch("profitBeforeFees"), prior: prior("profitBeforeFees"),
         how: how("Margin before fees = net sales - AutoCount stock cost of the items sold; % = margin / net sales." + cmpWords,
-          ["margin " + tc(cur.sales) + " - " + tc(cur.cost) + " = " + formatCents(cur.profitBeforeFees), pctSeg("% of net sales", cur.profitBeforeFees, cur.sales, cur.marginBeforeFees), chSeg("profitBeforeFees")]) },
-      { key: "fees", label: "Platform fees", cents: cur.fees, pctOfSales: cur.feesPctOfSales,
-        how: how("Platform fees = the marketplace fee lines shared over the items, plus fees on no item; costs are minus, rebates plus. Other channels' fees are not in AutoCount.",
-          [sumSeg("fees", [cur.lineFees, cur.unallocatedFees], cur.fees), pctSeg("% of net sales", -cur.fees, cur.sales, cur.feesPctOfSales)]) },
-      { key: "margin_after_fees", label: "Margin after fees", cents: cur.profitAfterFees, pctOfSales: cur.marginAfterFees, pointsChange: pts,
+          ["margin " + tc(cur.sales) + " - " + tc(cur.cost) + " = " + formatCents(cur.profitBeforeFees), pctSeg("% of net sales", cur.profitBeforeFees, cur.sales, cur.marginBeforeFees), dSeg("profitBeforeFees"), chSeg("profitBeforeFees")]) },
+      { key: "fees", label: "Platform fees", cents: cur.fees, pctOfSales: cur.feesPctOfSales, change: ch("fees"), prior: prior("fees"),
+        how: how("Platform fees = the marketplace fee lines shared over the items, plus fees on no item; costs are minus, rebates plus. Other channels' fees are not in AutoCount." +
+          (prev ? " The change is in the size of the cost: a plus change means fees cost more." + cmpWords : ""),
+          [sumSeg("fees", [cur.lineFees, cur.unallocatedFees], cur.fees), pctSeg("% of net sales", -cur.fees, cur.sales, cur.feesPctOfSales), dSeg("fees"), chSeg("fees")]) },
+      { key: "margin_after_fees", label: "Margin after fees", cents: cur.profitAfterFees, pctOfSales: cur.marginAfterFees, change: ch("profitAfterFees"), prior: prior("profitAfterFees"), pointsChange: pts,
         how: how("Margin after fees = margin before fees + platform fees; % = margin after fees / net sales." + cmpWords,
           ["margin after fees " + tc(cur.profitBeforeFees) + " + " + tc(cur.fees) + " = " + formatCents(cur.profitAfterFees), pctSeg("% of net sales", cur.profitAfterFees, cur.sales, cur.marginAfterFees),
+            dSeg("profitAfterFees"), chSeg("profitAfterFees"),
             pts === null ? "" : "change " + formatPct(prev.now.marginAfterFees) + " - " + formatPct(prev.then.marginAfterFees) + " = " + pts.toFixed(2) + " points"]) },
-      { key: "orders", label: "Orders", count: orders, units: cur.units, averageCents: avg,
+      { key: "orders", label: "Orders", count: orders, units: cur.units, averageCents: avg, prior: priorOrders,
         how: orders === null
           ? how("Orders are counted for Esales only (from the marketplace documents); units = item units sold, net of returns.", ["units " + tu(cur.units)])
+          : !fm ? how("Orders = Esales orders with at least one item line, from the marketplace documents. There are none in this month yet.")
           : how("Orders = Esales orders with at least one item line, from the marketplace documents; average order = net sales / orders; units = item units sold, net of returns.",
             [avg === null ? "no orders, so no average" : "average order " + tc(cur.sales) + " / " + orders + " = " + formatCents(avg)]) }
     ];
     var notes = [NOTE_SALES, NOTE_FEES];
     if (p.startsLate) notes.push("The file starts on " + dayLabel(model.dataFrom) + ", so " + monthLabel(p.month) + " starts there.");
     if (!cp) notes.push("No earlier period in the file to compare with.");
+    if (noMarketplaceYet) notes.push("No XB05 Marketplace sales in " + monthLabel(p.month) + " yet, so the sales feed has no " + monthLabel(p.month) + " figures and no month status.");
     return {
       month: p.month, label: p.partial ? dayLabel(p.from) + " to " + dayLabel(p.to) : monthLabel(p.month),
       period: { from: dayIso(p.from), to: dayIso(p.to), partial: p.partial },
@@ -783,10 +815,16 @@
   }
 
   /* homeAlerts(input) -> the Needs attention list.
-   * input: { feed, month, targetPace, speed (buying_tools salesClearSpeed result), stock (topSellerStock),
+   * input: { feed, month, marketplaceSold (false: the item days hold no marketplace line in the month, so a month
+ *   missing from the feed is not an error), targetPace, speed (buying_tools salesClearSpeed result), stock (topSellerStock),
    *   files: [{ name, asOf (ISO with offset), staleAfterMinutes }], now (ISO with offset) }. */
   function homeAlerts(input) {
-    var out = [], m = input.feed ? feedMonth(input.feed, input.month) : null;
+    var out = [], m = null;
+    if (input.feed) {
+      m = input.feed.months.filter(function (x) { return x.month === input.month; })[0] || null;
+      // A month the feed has not written yet (no marketplace sale in it so far) has no status and no checks.
+      if (!m && input.marketplaceSold !== false) throw fail("month_not_in_feed", input.month);
+    }
     // 1. Target pace.
     var tp = input.targetPace;
     if (!tp) out.push(notLoaded("target", "Target pace", "sales"));
@@ -794,7 +832,11 @@
     else if (tp.state === "ahead") out.push({ kind: "target", level: "ok", word: "On pace", title: tp.text, detail: tp.label, page: "sales", how: tp.how });
     else out.push({ kind: "target", level: "idle", word: tp.state === "none" ? "No target" : "Not shown", title: tp.text, detail: "", page: "sales", how: tp.how });
     // 2. Month still provisional; 3. data checks.
-    if (!m) {
+    if (!m && input.feed) {
+      var noneHow = "The sales feed writes a month once XB05 Marketplace has sold in it; " + monthLabel(input.month) + " has no marketplace sale yet.";
+      out.push({ kind: "provisional", level: "idle", word: "No sales yet", title: "No XB05 Marketplace sales in " + monthLabel(input.month) + " yet", detail: "", page: "report", how: noneHow });
+      out.push({ kind: "data_checks", level: "idle", word: "Data", title: "No marketplace sales data checks for " + monthLabel(input.month) + " yet", detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: noneHow });
+    } else if (!m) {
       out.push(notLoaded("provisional", "Month status", "report"));
       out.push(notLoaded("data_checks", "Sales data checks", "checks"));
     } else {
