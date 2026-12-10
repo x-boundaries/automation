@@ -203,10 +203,12 @@ class ShapeTests(unittest.TestCase):
                 self.assertEqual([[CHECK_LABELS], [NOTE_LABEL]], self.links(wf, MODIFY))
                 self.assertEqual([[WANTED], [NOTE_LABEL]], self.links(wf, CHECK_LABELS))
                 self.assertEqual([[WANTED]], self.links(wf, NOTE_LABEL))
-                self.assertEqual([[SEND_TRIAL], [LOOP]], self.links(wf, WANTED))
+                # The consignment check adds its AP approval row (#117 G1-AP1) after the trial copy, then loops.
+                after = "Plan Approval Row" if system == "CONSIGN-INV" else LOOP
+                self.assertEqual([[SEND_TRIAL], [after]], self.links(wf, WANTED))
                 self.assertEqual([[CHECK_TRIAL], [NOTE_TRIAL]], self.links(wf, SEND_TRIAL))
-                self.assertEqual([[LOOP], [NOTE_TRIAL]], self.links(wf, CHECK_TRIAL))
-                self.assertEqual([[LOOP]], self.links(wf, NOTE_TRIAL))
+                self.assertEqual([[after], [NOTE_TRIAL]], self.links(wf, CHECK_TRIAL))
+                self.assertEqual([[after]], self.links(wf, NOTE_TRIAL))
                 self.assertEqual([REPORT], self.links(wf, LOOP)[0])
                 nodes = {n["name"]: n for n in wf["nodes"]}
                 self.assertEqual("continueRegularOutput", nodes[CREATE]["onError"])

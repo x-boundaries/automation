@@ -75,6 +75,12 @@
               "name": "trial_copy",
               "value": true,
               "type": "boolean"
+            },
+            {
+              "id": "00000000-0000-4117-8b02-000000000081",
+              "name": "approval_rows",
+              "value": false,
+              "type": "boolean"
             }
           ]
         },
@@ -497,7 +503,7 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Compares the supplier's invoice with our sales report for the same supplier and month.\n// Pure logic: no network. Input is one item carrying the pairing decision, the invoice text (from\n// Extract From File) and the report rows (from the .xlsx report), or only the decision for a note.\n// Rules (G0 design 3.4): per item, quantity equal and unit cost (before GST) within S$0.01; invoice\n// subtotal equals the report total within S$0.05; GST 9% of the subtotal (within S$0.05) only when the\n// supplier is GST-registered, none otherwise; invoice dated on or after the report email; SGD only.\n// Result: MATCH, MISMATCH or CANNOT_CHECK. When the invoice lines cannot be read reliably, totals are\n// compared alone (total_only). Amounts stay in this item and the Drive check note; never in an alert.\n// Supported invoice layout: xero_v1 (an invoice made in Xero: Item, Description, Quantity, Unit Price,\n// Tax, Amount <CCY>; Subtotal and TOTAL lines). Any other layout is CANNOT_CHECK.\nconst MAX_DIFFS = 30;\nconst MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];\nconst NUMBER = '-?\\\\d[\\\\d,]*\\\\.\\\\d+';\nconst MONEY = '-?\\\\d[\\\\d,]*\\\\.\\\\d{2}';\nconst ROW_LAZY = new RegExp('^(.*?)\\\\s*(' + NUMBER + ') (' + NUMBER + ') (\\\\S.*?) (' + MONEY + ')$');\nconst ROW_GREEDY = new RegExp('^(.*) (' + NUMBER + ') (' + NUMBER + ') (\\\\S.*?) (' + MONEY + ')$');\nconst HEADER_RE = /^Item Description Quantity Unit Price Tax Amount ([A-Z]{3})$/;\nconst ITEM_CODE_RE = /^(?=[A-Z0-9./-]*\\d)[A-Z0-9][A-Z0-9./-]{2,40}$/;\nconst INVOICE_NO_RE = /^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,39}$/;\n\nconst cents = (value) => Math.round(Number(String(value).replace(/,/g, '')) * 100);\nconst near = (a, b, tolerance) => Math.abs(a - b) <= tolerance + 1e-9;\nfunction parseDate(value) {\n  const m = String(value).trim().match(/^(\\d{1,2}) ([A-Za-z]{3})[A-Za-z]* (\\d{4})$/);\n  if (!m) return null;\n  const month = MONTHS.indexOf(m[2].toUpperCase());\n  const date = new Date(Date.UTC(Number(m[3]), month, Number(m[1])));\n  if (month < 0 || date.getUTCDate() !== Number(m[1])) return null;\n  return date.toISOString().slice(0, 10);\n}\n\nfunction parseXero(textIn) {\n  const lines = String(textIn).split(/\\r?\\n/).map((line) => line.replace(/\\s+/g, ' ').trim());\n  const out = { number: null, numbers: 0, date: null, due: null, currencies: new Set(), rows: [], header_seen: false,\n    subtotal: null, gst: null, total: null, tax_inclusive: /\\b(tax inclusive|includes gst)\\b/i.test(textIn) };\n  const numbers = new Set();\n  let inTable = false;\n  let pending = [];\n  lines.forEach((line, index) => {\n    let m;\n    if (line === 'Invoice Number' && lines[index + 1]) numbers.add(lines[index + 1]);\n    if ((m = line.match(/^Invoice Number (\\S+)$/))) numbers.add(m[1]);\n    if (line === 'Invoice Date' && lines[index + 1] && !out.date) out.date = parseDate(lines[index + 1]);\n    if ((m = line.match(/^Due Date:? (\\d{1,2} [A-Za-z]{3,9} \\d{4})$/)) && !out.due) out.due = parseDate(m[1]);\n    if ((m = line.match(new RegExp('^Subtotal (' + MONEY + ')$')))) { out.subtotal = cents(m[1]); inTable = false; }\n    if ((m = line.match(new RegExp('^(?:Total )?GST\\\\b.*? (' + MONEY + ')$', 'i')))) out.gst = (out.gst || 0) + cents(m[1]);\n    if ((m = line.match(new RegExp('^TOTAL ([A-Z]{3}) (' + MONEY + ')$')))) {\n      out.currencies.add(m[1]);\n      out.total = cents(m[2]);\n      inTable = false;\n    }\n    if ((m = line.match(HEADER_RE))) {\n      out.header_seen = true;\n      out.currencies.add(m[1]);\n      inTable = true;\n      pending = [];\n      return;\n    }\n    if (!inTable || line === '') return;\n    const row = rowOf(line);\n    if (!row) { pending.push(line); return; }\n    const words = [...pending, row.prefix].join(' ').trim().split(' ').filter(Boolean);\n    pending = [];\n    let code = words[0] || '';\n    let used = 1;\n    while (code.endsWith('-') && used < words.length) { code += words[used]; used += 1; }\n    if (!ITEM_CODE_RE.test(code)) { code = ''; used = 0; }\n    out.rows.push({ code, description: words.slice(used).join(' '), qty: row.qty, unit_price: row.unit_price,\n      tax: row.tax, amount: row.amount, arithmetic_ok: row.ok });\n  });\n  const valid = [...numbers].filter((n) => INVOICE_NO_RE.test(n));\n  out.numbers = numbers.size;\n  out.number = numbers.size === 1 && valid.length === 1 ? valid[0] : null;\n  out.currency = out.currencies.size === 1 ? [...out.currencies][0] : null;\n  return out;\n}\nfunction rowOf(line) {\n  const candidates = [ROW_LAZY, ROW_GREEDY].map((re) => line.match(re)).filter(Boolean).map((m) => {\n    const qty = Number(m[2].replace(/,/g, ''));\n    const unitPrice = Number(m[3].replace(/,/g, ''));\n    const amount = cents(m[5]);\n    return { prefix: m[1], qty, unit_price: unitPrice, tax: m[4], amount, ok: near(Math.round(qty * unitPrice * 100), amount, 1) };\n  });\n  return candidates.find((c) => c.ok) || candidates[0] || null;\n}\n\nconst norm = (value) => String(value == null ? '' : value).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();\nfunction numberOf(value) {\n  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;\n  const t = String(value == null ? '' : value).replace(/S\\$|\\$|,|\\s/g, '');\n  return /^-?\\d+(\\.\\d+)?$/.test(t) ? Number(t) : NaN;\n}\nconst blank = (value) => value === undefined || value === null || String(value).trim() === '';\nfunction readReport(rows, columns) {\n  const headers = [];\n  rows.slice(0, 50).forEach((row) => Object.keys(row).forEach((key) => { if (!headers.includes(key)) headers.push(key); }));\n  const pick = (role) => {\n    for (const wanted of columns[role] || []) {\n      const hit = headers.find((h) => norm(h) === norm(wanted));\n      if (hit !== undefined) return hit;\n    }\n    return null;\n  };\n  const col = { code: pick('code'), description: pick('description'), qty: pick('qty'), unit_cost: pick('unit_cost') };\n  const seen = headers.slice(0, 30).map((h) => String(h).replace(/[^\\x20-\\x7E]/g, '?').slice(0, 40));\n  if (!col.qty || !col.unit_cost || !(col.code || col.description)) return { problem: 'REPORT_COLUMNS_NOT_FOUND', headers: seen };\n  const out = [];\n  for (const row of rows) {\n    const code = col.code ? String(row[col.code] == null ? '' : row[col.code]).trim().toUpperCase().replace(/\\s+/g, '') : '';\n    const description = col.description ? String(row[col.description] == null ? '' : row[col.description]).trim() : '';\n    if (!code && !description) continue;\n    if (/^(grand )?(sub)?total\\b/i.test(code) || /^(grand )?(sub)?total\\b/i.test(description)) continue;\n    if (blank(row[col.qty]) && blank(row[col.unit_cost])) continue;\n    const qty = numberOf(row[col.qty]);\n    const cost = numberOf(row[col.unit_cost]);\n    if (!Number.isFinite(qty) || !Number.isFinite(cost)) return { problem: 'REPORT_UNREADABLE', headers: seen };\n    if (qty === 0) continue;\n    out.push({ code, description, qty, unit_cost: cost });\n  }\n  if (out.length === 0) return { problem: 'REPORT_EMPTY', headers: seen };\n  return { rows: out, has_codes: Boolean(col.code) && out.every((r) => r.code) };\n}\n\nfunction aggregate(list, keyOf, costOf) {\n  const byKey = new Map();\n  for (const line of list) {\n    const key = keyOf(line);\n    const entry = byKey.get(key) || { key, description: line.description, qty: 0, cost: 0 };\n    entry.qty += line.qty;\n    entry.cost += costOf(line);\n    byKey.set(key, entry);\n  }\n  return byKey;\n}\nfunction compareLines(invoiceRows, reportRows, byCode) {\n  const invCost = (r) => r.amount;\n  const repCost = (r) => r.qty * r.unit_cost * 100;\n  const keyByCode = (r) => r.code;\n  const keyByText = (r) => norm(r.description);\n  let keyOf = byCode ? keyByCode : keyByText;\n  let inv = aggregate(invoiceRows, keyOf, invCost);\n  let rep = aggregate(reportRows, keyOf, repCost);\n  let byDescription = !byCode;\n  if (byCode && ![...inv.keys()].some((k) => rep.has(k))) {\n    keyOf = keyByText;\n    inv = aggregate(invoiceRows, keyOf, invCost);\n    rep = aggregate(reportRows, keyOf, repCost);\n    byDescription = true;\n  }\n  const diffs = [];\n  const keys = [...new Set([...rep.keys(), ...inv.keys()])].sort();\n  for (const key of keys) {\n    const a = inv.get(key);\n    const b = rep.get(key);\n    const unit = (e) => (e && e.qty ? Math.round(e.cost / e.qty) : null);\n    let problem = null;\n    if (!a) problem = 'LINE_ONLY_ON_REPORT';\n    else if (!b) problem = 'LINE_ONLY_ON_INVOICE';\n    else if (!near(a.qty, b.qty, 0)) problem = 'QTY_DIFFERS';\n    else if (!near(a.cost / a.qty, b.cost / b.qty, 1)) problem = 'UNIT_COST_DIFFERS';\n    if (problem) {\n      diffs.push({ item: String(byDescription ? (b || a).description : key).slice(0, 60),\n        problem, report_qty: b ? b.qty : 0, report_unit_cents: unit(b), invoice_qty: a ? a.qty : 0, invoice_unit_cents: unit(a) });\n    }\n  }\n  return { diffs, by_description: byDescription, invoice_keys: inv.size, report_keys: rep.size };\n}\n\nconst item = $input.first();\nconst d = item.json;\nconst blocking = [...(d.problems || [])];\nconst notes = [...(d.notes || [])];\nconst reasons = [];\nlet invoice = null;\nif (d.route === 'CHECK' && d.invoice_ok) {\n  if (d.invoice_text_error) blocking.push('INVOICE_UNREADABLE');\n  else if (String(d.invoice_text || '').replace(/\\s+/g, '').length < 20) blocking.push('INVOICE_NO_TEXT');\n  else if (d.invoice_layout !== 'xero_v1') blocking.push('INVOICE_LAYOUT_UNKNOWN');\n  else {\n    invoice = parseXero(d.invoice_text);\n    if (!invoice.header_seen) blocking.push('INVOICE_LAYOUT_UNKNOWN');\n    else {\n      if (!invoice.number) blocking.push('INVOICE_NUMBER_NOT_FOUND');\n      if (invoice.subtotal === null || invoice.total === null) blocking.push('INVOICE_TOTALS_NOT_FOUND');\n      if (invoice.currency !== 'SGD') blocking.push('NOT_SGD');\n      if (invoice.tax_inclusive) blocking.push('INVOICE_TAX_INCLUSIVE');\n    }\n  }\n}\nif (d.report_problem) blocking.push(d.report_problem);\nlet report = null;\nlet reportHeaders = [];\nif (d.route === 'CHECK' && blocking.length === 0) {\n  report = readReport(Array.isArray(d.report_rows) ? d.report_rows : [], d.report_columns || {});\n  if (report.problem) { blocking.push(report.problem); reportHeaders = report.headers; report = null; }\n}\n\nlet totalOnly = false;\nlet lines = null;\nlet reportTotal = null;\nif (blocking.length === 0) {\n  reportTotal = Math.round(report.rows.reduce((sum, r) => sum + r.qty * r.unit_cost * 100, 0));\n  const rowsSum = invoice.rows.reduce((sum, r) => sum + r.amount, 0);\n  const linesReadable = invoice.rows.length > 0 && invoice.rows.every((r) => r.arithmetic_ok && r.qty !== 0)\n    && near(rowsSum, invoice.subtotal, 5);\n  if (linesReadable) {\n    const byCode = report.has_codes && invoice.rows.every((r) => r.code);\n    lines = compareLines(invoice.rows, report.rows, byCode);\n    if (lines.by_description) notes.push('MATCHED_BY_DESCRIPTION');\n    for (const diff of lines.diffs) if (!reasons.includes(diff.problem)) reasons.push(diff.problem);\n  } else {\n    totalOnly = true;\n    notes.push('LINES_NOT_READ');\n  }\n  if (!near(invoice.subtotal, reportTotal, 5)) reasons.push('TOTAL_DIFFERS');\n  const gst = invoice.gst === null ? 0 : invoice.gst;\n  if (d.gst_registered) {\n    if (invoice.gst === null) reasons.push('GST_MISSING');\n    else if (!near(gst, Math.round(invoice.subtotal * Number(d.gst_rate)), 5)) reasons.push('GST_WRONG');\n  } else if (gst !== 0 || invoice.rows.some((r) => !/^no tax$/i.test(r.tax) && /gst|\\d%/i.test(r.tax))) {\n    reasons.push('GST_NOT_EXPECTED');\n  }\n  if (!near(invoice.total, invoice.subtotal + gst, 5)) reasons.push('TOTAL_NOT_SUBTOTAL_PLUS_GST');\n  if (!invoice.date) reasons.push('INVOICE_DATE_NOT_FOUND');\n  else if (d.report && invoice.date < d.report.date_sgt) reasons.push('INVOICE_BEFORE_REPORT');\n}\n\nconst result = blocking.length ? 'CANNOT_CHECK' : (reasons.length ? 'MISMATCH' : 'MATCH');\nconst number = invoice && invoice.number ? invoice.number : null;\nconst filedPdf = d.route === 'CHECK' && d.invoice_ok === true;\nconst key = d.supplier + '-' + (number && filedPdf ? number : 'gmail-' + d.gmail_id);\nconst quote = (value) => String(value).replace(/\\\\/g, '\\\\\\\\').replace(/'/g, \"\\\\'\");\nconst diffs = lines ? lines.diffs : [];\nconst output = { json: {\n  route: d.route,\n  supplier: d.supplier,\n  month: d.month,\n  month_label: d.month_label,\n  gmail_id: d.gmail_id,\n  rfc822_id: d.rfc822_id,\n  from_forward: d.from_forward,\n  sender_proven: d.sender_proven,\n  folder_id: d.folder_id,\n  gst_registered: d.gst_registered,\n  invoice_ok: filedPdf,\n  invoice_size: filedPdf ? d.invoice_size : 0,\n  invoice_sha256: filedPdf ? String(d.invoice_sha256 || '').toLowerCase() : '',\n  report_file: d.report ? { filename: d.report.filename, date_sgt: d.report.date_sgt } : null,\n  result,\n  total_only: totalOnly,\n  reasons: result === 'CANNOT_CHECK' ? [...new Set(blocking)] : reasons,\n  notes: [...new Set(notes)],\n  invoice: invoice ? { number, date: invoice.date, due: invoice.due, subtotal_cents: invoice.subtotal,\n    gst_cents: invoice.gst, total_cents: invoice.total, line_count: invoice.rows.length } : null,\n  report_total_cents: reportTotal,\n  report_line_count: report ? report.rows.length : 0,\n  report_headers: reportHeaders,\n  diffs: diffs.slice(0, MAX_DIFFS),\n  diff_count: diffs.length,\n  consign_key: key,\n  drive_query: \"'\" + quote(d.folder_id) + \"' in parents and properties has { key='consignKey' and value='\" + quote(key)\n    + \"' } and trashed = false\",\n} };\nif (filedPdf && item.binary && item.binary.invoice) output.binary = { invoice: item.binary.invoice };\nreturn [output];\n"
+        "jsCode": "// Compares the supplier's invoice with our sales report for the same supplier and month.\n// Pure logic: no network. Input is one item carrying the pairing decision, the invoice text (from\n// Extract From File) and the report rows (from the .xlsx report), or only the decision for a note.\n// Rules (G0 design 3.4): per item, quantity equal and unit cost (before GST) within S$0.01; invoice\n// subtotal equals the report total within S$0.05; GST 9% of the subtotal (within S$0.05) only when the\n// supplier is GST-registered, none otherwise; invoice dated on or after the report email; SGD only.\n// Result: MATCH, MISMATCH or CANNOT_CHECK. When the invoice lines cannot be read reliably, totals are\n// compared alone (total_only). Amounts stay in this item and the Drive check note; never in an alert.\n// A MATCH also carries posting_lines for the AP approval row (#117 G1-AP1), or posting_problem.\n// Supported invoice layout: xero_v1 (an invoice made in Xero: Item, Description, Quantity, Unit Price,\n// Tax, Amount <CCY>; Subtotal and TOTAL lines). Any other layout is CANNOT_CHECK.\nconst MAX_DIFFS = 30;\nconst MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];\nconst NUMBER = '-?\\\\d[\\\\d,]*\\\\.\\\\d+';\nconst MONEY = '-?\\\\d[\\\\d,]*\\\\.\\\\d{2}';\nconst ROW_LAZY = new RegExp('^(.*?)\\\\s*(' + NUMBER + ') (' + NUMBER + ') (\\\\S.*?) (' + MONEY + ')$');\nconst ROW_GREEDY = new RegExp('^(.*) (' + NUMBER + ') (' + NUMBER + ') (\\\\S.*?) (' + MONEY + ')$');\nconst HEADER_RE = /^Item Description Quantity Unit Price Tax Amount ([A-Z]{3})$/;\nconst ITEM_CODE_RE = /^(?=[A-Z0-9./-]*\\d)[A-Z0-9][A-Z0-9./-]{2,40}$/;\nconst INVOICE_NO_RE = /^[A-Za-z0-9][A-Za-z0-9._\\/-]{0,39}$/;\n\nconst cents = (value) => Math.round(Number(String(value).replace(/,/g, '')) * 100);\nconst near = (a, b, tolerance) => Math.abs(a - b) <= tolerance + 1e-9;\nfunction parseDate(value) {\n  const m = String(value).trim().match(/^(\\d{1,2}) ([A-Za-z]{3})[A-Za-z]* (\\d{4})$/);\n  if (!m) return null;\n  const month = MONTHS.indexOf(m[2].toUpperCase());\n  const date = new Date(Date.UTC(Number(m[3]), month, Number(m[1])));\n  if (month < 0 || date.getUTCDate() !== Number(m[1])) return null;\n  return date.toISOString().slice(0, 10);\n}\n\nfunction parseXero(textIn) {\n  const lines = String(textIn).split(/\\r?\\n/).map((line) => line.replace(/\\s+/g, ' ').trim());\n  const out = { number: null, numbers: 0, date: null, due: null, currencies: new Set(), rows: [], header_seen: false,\n    subtotal: null, gst: null, total: null, tax_inclusive: /\\b(tax inclusive|includes gst)\\b/i.test(textIn) };\n  const numbers = new Set();\n  let inTable = false;\n  let pending = [];\n  lines.forEach((line, index) => {\n    let m;\n    if (line === 'Invoice Number' && lines[index + 1]) numbers.add(lines[index + 1]);\n    if ((m = line.match(/^Invoice Number (\\S+)$/))) numbers.add(m[1]);\n    if (line === 'Invoice Date' && lines[index + 1] && !out.date) out.date = parseDate(lines[index + 1]);\n    if ((m = line.match(/^Due Date:? (\\d{1,2} [A-Za-z]{3,9} \\d{4})$/)) && !out.due) out.due = parseDate(m[1]);\n    if ((m = line.match(new RegExp('^Subtotal (' + MONEY + ')$')))) { out.subtotal = cents(m[1]); inTable = false; }\n    if ((m = line.match(new RegExp('^(?:Total )?GST\\\\b.*? (' + MONEY + ')$', 'i')))) out.gst = (out.gst || 0) + cents(m[1]);\n    if ((m = line.match(new RegExp('^TOTAL ([A-Z]{3}) (' + MONEY + ')$')))) {\n      out.currencies.add(m[1]);\n      out.total = cents(m[2]);\n      inTable = false;\n    }\n    if ((m = line.match(HEADER_RE))) {\n      out.header_seen = true;\n      out.currencies.add(m[1]);\n      inTable = true;\n      pending = [];\n      return;\n    }\n    if (!inTable || line === '') return;\n    const row = rowOf(line);\n    if (!row) { pending.push(line); return; }\n    const words = [...pending, row.prefix].join(' ').trim().split(' ').filter(Boolean);\n    pending = [];\n    let code = words[0] || '';\n    let used = 1;\n    while (code.endsWith('-') && used < words.length) { code += words[used]; used += 1; }\n    if (!ITEM_CODE_RE.test(code)) { code = ''; used = 0; }\n    out.rows.push({ code, description: words.slice(used).join(' '), qty: row.qty, unit_price: row.unit_price,\n      tax: row.tax, amount: row.amount, arithmetic_ok: row.ok });\n  });\n  const valid = [...numbers].filter((n) => INVOICE_NO_RE.test(n));\n  out.numbers = numbers.size;\n  out.number = numbers.size === 1 && valid.length === 1 ? valid[0] : null;\n  out.currency = out.currencies.size === 1 ? [...out.currencies][0] : null;\n  return out;\n}\nfunction rowOf(line) {\n  const candidates = [ROW_LAZY, ROW_GREEDY].map((re) => line.match(re)).filter(Boolean).map((m) => {\n    const qty = Number(m[2].replace(/,/g, ''));\n    const unitPrice = Number(m[3].replace(/,/g, ''));\n    const amount = cents(m[5]);\n    return { prefix: m[1], qty, unit_price: unitPrice, tax: m[4], amount, ok: near(Math.round(qty * unitPrice * 100), amount, 1) };\n  });\n  return candidates.find((c) => c.ok) || candidates[0] || null;\n}\n\nconst norm = (value) => String(value == null ? '' : value).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();\nfunction numberOf(value) {\n  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;\n  const t = String(value == null ? '' : value).replace(/S\\$|\\$|,|\\s/g, '');\n  return /^-?\\d+(\\.\\d+)?$/.test(t) ? Number(t) : NaN;\n}\nconst blank = (value) => value === undefined || value === null || String(value).trim() === '';\nfunction readReport(rows, columns) {\n  const headers = [];\n  rows.slice(0, 50).forEach((row) => Object.keys(row).forEach((key) => { if (!headers.includes(key)) headers.push(key); }));\n  const pick = (role) => {\n    for (const wanted of columns[role] || []) {\n      const hit = headers.find((h) => norm(h) === norm(wanted));\n      if (hit !== undefined) return hit;\n    }\n    return null;\n  };\n  const col = { code: pick('code'), description: pick('description'), qty: pick('qty'), unit_cost: pick('unit_cost') };\n  const seen = headers.slice(0, 30).map((h) => String(h).replace(/[^\\x20-\\x7E]/g, '?').slice(0, 40));\n  if (!col.qty || !col.unit_cost || !(col.code || col.description)) return { problem: 'REPORT_COLUMNS_NOT_FOUND', headers: seen };\n  const out = [];\n  for (const row of rows) {\n    const code = col.code ? String(row[col.code] == null ? '' : row[col.code]).trim().toUpperCase().replace(/\\s+/g, '') : '';\n    const description = col.description ? String(row[col.description] == null ? '' : row[col.description]).trim() : '';\n    if (!code && !description) continue;\n    if (/^(grand )?(sub)?total\\b/i.test(code) || /^(grand )?(sub)?total\\b/i.test(description)) continue;\n    if (blank(row[col.qty]) && blank(row[col.unit_cost])) continue;\n    const qty = numberOf(row[col.qty]);\n    const cost = numberOf(row[col.unit_cost]);\n    if (!Number.isFinite(qty) || !Number.isFinite(cost)) return { problem: 'REPORT_UNREADABLE', headers: seen };\n    if (qty === 0) continue;\n    out.push({ code, description, qty, unit_cost: cost });\n  }\n  if (out.length === 0) return { problem: 'REPORT_EMPTY', headers: seen };\n  return { rows: out, has_codes: Boolean(col.code) && out.every((r) => r.code) };\n}\n\nfunction aggregate(list, keyOf, costOf) {\n  const byKey = new Map();\n  for (const line of list) {\n    const key = keyOf(line);\n    const entry = byKey.get(key) || { key, description: line.description, qty: 0, cost: 0 };\n    entry.qty += line.qty;\n    entry.cost += costOf(line);\n    byKey.set(key, entry);\n  }\n  return byKey;\n}\nfunction compareLines(invoiceRows, reportRows, byCode) {\n  const invCost = (r) => r.amount;\n  const repCost = (r) => r.qty * r.unit_cost * 100;\n  const keyByCode = (r) => r.code;\n  const keyByText = (r) => norm(r.description);\n  let keyOf = byCode ? keyByCode : keyByText;\n  let inv = aggregate(invoiceRows, keyOf, invCost);\n  let rep = aggregate(reportRows, keyOf, repCost);\n  let byDescription = !byCode;\n  if (byCode && ![...inv.keys()].some((k) => rep.has(k))) {\n    keyOf = keyByText;\n    inv = aggregate(invoiceRows, keyOf, invCost);\n    rep = aggregate(reportRows, keyOf, repCost);\n    byDescription = true;\n  }\n  const diffs = [];\n  const keys = [...new Set([...rep.keys(), ...inv.keys()])].sort();\n  for (const key of keys) {\n    const a = inv.get(key);\n    const b = rep.get(key);\n    const unit = (e) => (e && e.qty ? Math.round(e.cost / e.qty) : null);\n    let problem = null;\n    if (!a) problem = 'LINE_ONLY_ON_REPORT';\n    else if (!b) problem = 'LINE_ONLY_ON_INVOICE';\n    else if (!near(a.qty, b.qty, 0)) problem = 'QTY_DIFFERS';\n    else if (!near(a.cost / a.qty, b.cost / b.qty, 1)) problem = 'UNIT_COST_DIFFERS';\n    if (problem) {\n      diffs.push({ item: String(byDescription ? (b || a).description : key).slice(0, 60),\n        problem, report_qty: b ? b.qty : 0, report_unit_cents: unit(b), invoice_qty: a ? a.qty : 0, invoice_unit_cents: unit(a) });\n    }\n  }\n  return { diffs, by_description: byDescription, invoice_keys: inv.size, report_keys: rep.size };\n}\n\nconst item = $input.first();\nconst d = item.json;\nconst blocking = [...(d.problems || [])];\nconst notes = [...(d.notes || [])];\nconst reasons = [];\nlet invoice = null;\nif (d.route === 'CHECK' && d.invoice_ok) {\n  if (d.invoice_text_error) blocking.push('INVOICE_UNREADABLE');\n  else if (String(d.invoice_text || '').replace(/\\s+/g, '').length < 20) blocking.push('INVOICE_NO_TEXT');\n  else if (d.invoice_layout !== 'xero_v1') blocking.push('INVOICE_LAYOUT_UNKNOWN');\n  else {\n    invoice = parseXero(d.invoice_text);\n    if (!invoice.header_seen) blocking.push('INVOICE_LAYOUT_UNKNOWN');\n    else {\n      if (!invoice.number) blocking.push('INVOICE_NUMBER_NOT_FOUND');\n      if (invoice.subtotal === null || invoice.total === null) blocking.push('INVOICE_TOTALS_NOT_FOUND');\n      if (invoice.currency !== 'SGD') blocking.push('NOT_SGD');\n      if (invoice.tax_inclusive) blocking.push('INVOICE_TAX_INCLUSIVE');\n    }\n  }\n}\nif (d.report_problem) blocking.push(d.report_problem);\nlet report = null;\nlet reportHeaders = [];\nif (d.route === 'CHECK' && blocking.length === 0) {\n  report = readReport(Array.isArray(d.report_rows) ? d.report_rows : [], d.report_columns || {});\n  if (report.problem) { blocking.push(report.problem); reportHeaders = report.headers; report = null; }\n}\n\nlet totalOnly = false;\nlet lines = null;\nlet reportTotal = null;\nif (blocking.length === 0) {\n  reportTotal = Math.round(report.rows.reduce((sum, r) => sum + r.qty * r.unit_cost * 100, 0));\n  const rowsSum = invoice.rows.reduce((sum, r) => sum + r.amount, 0);\n  const linesReadable = invoice.rows.length > 0 && invoice.rows.every((r) => r.arithmetic_ok && r.qty !== 0)\n    && near(rowsSum, invoice.subtotal, 5);\n  if (linesReadable) {\n    const byCode = report.has_codes && invoice.rows.every((r) => r.code);\n    lines = compareLines(invoice.rows, report.rows, byCode);\n    if (lines.by_description) notes.push('MATCHED_BY_DESCRIPTION');\n    for (const diff of lines.diffs) if (!reasons.includes(diff.problem)) reasons.push(diff.problem);\n  } else {\n    totalOnly = true;\n    notes.push('LINES_NOT_READ');\n  }\n  if (!near(invoice.subtotal, reportTotal, 5)) reasons.push('TOTAL_DIFFERS');\n  const gst = invoice.gst === null ? 0 : invoice.gst;\n  if (d.gst_registered) {\n    if (invoice.gst === null) reasons.push('GST_MISSING');\n    else if (!near(gst, Math.round(invoice.subtotal * Number(d.gst_rate)), 5)) reasons.push('GST_WRONG');\n  } else if (gst !== 0 || invoice.rows.some((r) => !/^no tax$/i.test(r.tax) && /gst|\\d%/i.test(r.tax))) {\n    reasons.push('GST_NOT_EXPECTED');\n  }\n  if (!near(invoice.total, invoice.subtotal + gst, 5)) reasons.push('TOTAL_NOT_SUBTOTAL_PLUS_GST');\n  if (!invoice.date) reasons.push('INVOICE_DATE_NOT_FOUND');\n  else if (d.report && invoice.date < d.report.date_sgt) reasons.push('INVOICE_BEFORE_REPORT');\n}\n\nconst result = blocking.length ? 'CANNOT_CHECK' : (reasons.length ? 'MISMATCH' : 'MATCH');\n// The posting lines of an AP approval row (#117 G1-AP1): one line per sales report row, with OUR AutoCount item\n// code, the quantity and the unit cost before GST as exact decimal strings (what the AutoCount AP poster keys).\n// Only for a MATCH whose report has an item code on every row; otherwise posting_problem says why no approval\n// row can be made (the filing and the accounts notice are not affected).\nconst POSTING_CODE_RE = /^[\\x21-\\x7e](?:[\\x20-\\x7e]{0,28}[\\x21-\\x7e])?$/;\nconst POSTING_MAX_LINES = 100;\nconst exact = (value) => {\n  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value >= 1e9) return null;\n  const text = value.toFixed(4);\n  if (Math.abs(Number(text) - value) > 1e-9) return null;\n  return text.replace(/0+$/, '').replace(/\\.$/, '');\n};\nlet postingLines = null;\nlet postingProblem = '';\nif (result === 'MATCH') {\n  if (!report.has_codes) postingProblem = 'REPORT_HAS_NO_ITEM_CODES';\n  else if (report.rows.length > POSTING_MAX_LINES) postingProblem = 'TOO_MANY_LINES';\n  else {\n    postingLines = [];\n    for (const r of report.rows) {\n      const qty = exact(r.qty);\n      const unitCost = exact(r.unit_cost);\n      if (!POSTING_CODE_RE.test(r.code)) { postingProblem = 'REPORT_ITEM_CODE_INVALID'; break; }\n      if (qty === null || unitCost === null || qty === '0') { postingProblem = 'REPORT_NUMBER_NOT_EXACT'; break; }\n      const line = { item_code: r.code, qty, unit_cost: unitCost };\n      const description = String(r.description).replace(/[^\\x20-\\x7E]/g, '?').slice(0, 200).trim();\n      if (description) line.description = description;\n      postingLines.push(line);\n    }\n    if (postingProblem) postingLines = null;\n  }\n}\nconst number = invoice && invoice.number ? invoice.number : null;\nconst filedPdf = d.route === 'CHECK' && d.invoice_ok === true;\nconst key = d.supplier + '-' + (number && filedPdf ? number : 'gmail-' + d.gmail_id);\nconst quote = (value) => String(value).replace(/\\\\/g, '\\\\\\\\').replace(/'/g, \"\\\\'\");\nconst diffs = lines ? lines.diffs : [];\nconst output = { json: {\n  route: d.route,\n  supplier: d.supplier,\n  month: d.month,\n  month_label: d.month_label,\n  gmail_id: d.gmail_id,\n  rfc822_id: d.rfc822_id,\n  from_forward: d.from_forward,\n  sender_proven: d.sender_proven,\n  folder_id: d.folder_id,\n  gst_registered: d.gst_registered,\n  invoice_ok: filedPdf,\n  invoice_size: filedPdf ? d.invoice_size : 0,\n  invoice_sha256: filedPdf ? String(d.invoice_sha256 || '').toLowerCase() : '',\n  report_file: d.report ? { filename: d.report.filename, date_sgt: d.report.date_sgt } : null,\n  result,\n  total_only: totalOnly,\n  reasons: result === 'CANNOT_CHECK' ? [...new Set(blocking)] : reasons,\n  notes: [...new Set(notes)],\n  invoice: invoice ? { number, date: invoice.date, due: invoice.due, subtotal_cents: invoice.subtotal,\n    gst_cents: invoice.gst, total_cents: invoice.total, line_count: invoice.rows.length } : null,\n  report_total_cents: reportTotal,\n  report_line_count: report ? report.rows.length : 0,\n  report_headers: reportHeaders,\n  diffs: diffs.slice(0, MAX_DIFFS),\n  diff_count: diffs.length,\n  posting_lines: postingLines,\n  posting_problem: postingProblem,\n  consign_key: key,\n  drive_query: \"'\" + quote(d.folder_id) + \"' in parents and properties has { key='consignKey' and value='\" + quote(key)\n    + \"' } and trashed = false\",\n} };\nif (filedPdf && item.binary && item.binary.invoice) output.binary = { invoice: item.binary.invoice };\nreturn [output];\n"
       }
     },
     {
@@ -1027,11 +1033,11 @@
       "typeVersion": 1,
       "position": [
         -40,
-        -760
+        -880
       ],
       "parameters": {
-        "content": "# Consignment invoices: check against the sales report\n\n- **Starts:** every minute it looks in the intake mailbox for new emails whose subject has `Sales Report` and an attachment, and handles them one at a time.\n- **Input:** our monthly `<Supplier> Sales Report <Mon YYYY>` email (the .xlsx sell-through report) and the supplier's reply-all with its invoice PDF, in the same Gmail thread. A colleague's forward of the invoice is accepted too and marked as a forward.\n- **Check:** per item, quantity and unit cost before GST; invoice subtotal against the report total; GST only for GST-registered suppliers; invoice date on or after the report email. Result MATCH, MISMATCH or CANNOT_CHECK.\n- **Output:** the invoice PDF and a check note in the supplier's Drive folder, then one email to accounts through XB Accounts Notice Email (kind CONSIGN_MATCH, or CONSIGN_REVIEW for MISMATCH and CANNOT_CHECK). A notice held as a duplicate counts as sent.\n- **Run again:** after a stop, put the failed email's id and threadId in Email To Run Again and run the workflow by hand from Run Again For One Email. Files already in Drive are not stored twice; the accounts notice is asked for again with the same ref, so it is sent only if it was not sent before.\n- **After filing:** the supplier's own invoice email gets Gmail labels by name (the row's `gmail_label`, plus `review_label` for MISMATCH or CANNOT_CHECK) and is archived only on MATCH. With `trial_copy` true the owner gets one INTAKE_TRIAL copy (test inbox only, no amounts). A problem here never undoes filing: the run fails after the batch with one alert.\n- **Never:** writes AutoCount, marks email read, deletes or sends email itself, touches our own report email or a colleague's forward, deletes Drive files, or puts amounts in an alert.\n- **Duplicates:** Drive file properties are the record. The same invoice twice gives one file and one email (the second notice request is held as a duplicate); another PDF with a used invoice number is filed as a copy and flagged. An invoice from an unlisted address counts only in a thread with our own report email.\n- **Errors:** any Gmail read or Drive failure stops the run with one XB Ops Alert Email (system CONSIGN-INV). The failed execution is kept: it shows the email's id and threadId for a run again.\n\n## Required manual configuration:\n\n- **Supplier Settings**\n  - `suppliers`: the supplier table (JSON), one row per supplier. Format in docs/consignment_invoice_check.md.\n  - `internal_domain`: our own email domain (the sales report sender).\n  - `forwarder_addresses`: colleagues whose forwards of an invoice are accepted (may be empty).\n  - `review_label`, `trial_copy`: committed `Automation/Needs review` and true; each supplier row also needs its `gmail_label` (for example `Automation/Example Consignor`).\n- **Send Trial Copy**\n  - `Workflow`: the id of XB Accounts Notice Email.\n- **Send Result To Accounts**\n  - `Workflow`: the id of XB Accounts Notice Email.\n- **Send Ops Alert**\n  - `Workflow`: the id of XB Ops Alert Email.",
-        "height": 760,
+        "content": "# Consignment invoices: check against the sales report\n\n- **Starts:** every minute it looks in the intake mailbox for new emails whose subject has `Sales Report` and an attachment, and handles them one at a time.\n- **Input:** our monthly `<Supplier> Sales Report <Mon YYYY>` email (the .xlsx sell-through report) and the supplier's reply-all with its invoice PDF, in the same Gmail thread. A colleague's forward of the invoice is accepted too and marked as a forward.\n- **Check:** per item, quantity and unit cost before GST; invoice subtotal against the report total; GST only for GST-registered suppliers; invoice date on or after the report email. Result MATCH, MISMATCH or CANNOT_CHECK.\n- **Output:** the invoice PDF and a check note in the supplier's Drive folder, then one email to accounts through XB Accounts Notice Email (kind CONSIGN_MATCH, or CONSIGN_REVIEW for MISMATCH and CANNOT_CHECK). A notice held as a duplicate counts as sent.\n- **Run again:** after a stop, put the failed email's id and threadId in Email To Run Again and run the workflow by hand from Run Again For One Email. Files already in Drive are not stored twice; the accounts notice is asked for again with the same ref, so it is sent only if it was not sent before.\n- **After filing:** the supplier's own invoice email gets Gmail labels by name (the row's `gmail_label`, plus `review_label` for MISMATCH or CANNOT_CHECK) and is archived only on MATCH. With `trial_copy` true the owner gets one INTAKE_TRIAL copy (test inbox only, no amounts). A problem here never undoes filing: the run fails after the batch with one alert.\n- **Approval row:** with `approval_rows` true, each invoice filed as MATCH also gets one row in the `AP approvals` Sheet (AP Approvals - Add Row), where a person approves it for posting into AutoCount (docs/ap_approvals.md).\n- **Never:** writes AutoCount, marks email read, deletes or sends email itself, touches our own report email or a colleague's forward, deletes Drive files, or puts amounts in an alert.\n- **Duplicates:** Drive file properties are the record. The same invoice twice gives one file and one email (the second notice request is held as a duplicate); another PDF with a used invoice number is filed as a copy and flagged. An invoice from an unlisted address counts only in a thread with our own report email.\n- **Errors:** any Gmail read or Drive failure stops the run with one XB Ops Alert Email (system CONSIGN-INV). The failed execution is kept: it shows the email's id and threadId for a run again.\n\n## Required manual configuration:\n\n- **Supplier Settings**\n  - `suppliers`: the supplier table (JSON), one row per supplier. Format in docs/consignment_invoice_check.md.\n  - `internal_domain`: our own email domain (the sales report sender).\n  - `forwarder_addresses`: colleagues whose forwards of an invoice are accepted (may be empty).\n  - `approval_rows`: committed false; true only on the owner's go-ahead (docs/ap_approvals.md, Live steps).\n  - `review_label`, `trial_copy`: committed `Automation/Needs review` and true; each supplier row also needs its `gmail_label` (for example `Automation/Example Consignor`).\n- **Send Trial Copy**\n  - `Workflow`: the id of XB Accounts Notice Email.\n- **Add Approval Row**\n  - `Workflow`: the id of AP Approvals - Add Row.\n- **Send Result To Accounts**\n  - `Workflow`: the id of XB Accounts Notice Email.\n- **Send Ops Alert**\n  - `Workflow`: the id of XB Ops Alert Email.",
+        "height": 880,
         "width": 1060
       }
     },
@@ -1466,7 +1472,7 @@
         -220
       ],
       "parameters": {
-        "jsCode": "// Runs once after every email of this check was handled (#117 G1-T). Filing never waits on Gmail labels or\n// the trial copy, but a missing label, archive or trial copy must not pass silently: when any email has one,\n// this builds one CONSIGN-INV alert (Gmail message ids, last 3 characters only) and the run ends as failed.\n// Nothing else reaches the alert: no address, amount, supplier, invoice number or email text.\nconst handled = $input.all().map((item) => item.json || {});\nconst tail = (id) => '...' + String(id || '').replace(/[^A-Za-z0-9]/g, '').slice(-3);\nconst list = (problem) => [...new Set(handled.filter((h) => h[problem] === true).map((h) => tail(h.gmail_message_id)))];\nconst labels = list('label_problem');\nconst trials = list('trial_problem');\nif (labels.length === 0 && trials.length === 0) return [];\nconst shown = (ids) => ids.slice(0, 10).join(', ') + (ids.length > 10 ? ' and ' + (ids.length - 10) + ' more' : '');\nconst key = labels.length ? 'run_failed:gmail_label_failed' : 'run_failed:trial_copy_failed';\nconst lines = ['Consignment invoice check: every invoice in this check was filed and accounts were told, but a step after that did not finish.'];\nif (labels.length) lines.push('Gmail label or archive not done for Gmail message(s) ending ' + shown(labels) + '.');\nif (trials.length) lines.push('Trial copy email not sent for Gmail message(s) ending ' + shown(trials) + '.');\nlines.push('Nothing needs filing again. What to do: label those emails by hand in the intake mailbox (archive only',\n  'the ones filed without review), check the intake mailbox Gmail credential and XB Accounts Notice Email, as',\n  'described in docs/consignment_invoice_check.md (After filing).');\nreturn [{ json: { alert: { severity: 'ERROR', key, short: key, lines } } }];\n"
+        "jsCode": "// Runs once after every email of this check was handled (#117 G1-T, G1-AP1). Filing never waits on Gmail labels,\n// the trial copy or the approval row, but a missing label, archive, trial copy or approval row must not pass\n// silently: when any email has one, this builds one CONSIGN-INV alert (Gmail message ids, last 3 characters only,\n// and fixed codes) and the run ends as failed.\n// Nothing else reaches the alert: no address, amount, supplier, invoice number or email text.\nconst handled = $input.all().map((item) => item.json || {});\nconst tail = (id) => '...' + String(id || '').replace(/[^A-Za-z0-9]/g, '').slice(-3);\nconst list = (problem) => [...new Set(handled.filter((h) => h[problem] === true).map((h) => tail(h.gmail_message_id)))];\nconst labels = list('label_problem');\nconst trials = list('trial_problem');\nconst fixed = (value) => (/^[A-Z0-9_]{1,40}$/.test(String(value || '')) ? value : 'AP_ROW_FAILED');\nconst approvals = [...new Set(handled.filter((h) => h.approval_problem === true)\n  .map((h) => tail(h.gmail_message_id) + ' (' + fixed(h.approval_code) + ')'))];\nif (labels.length === 0 && trials.length === 0 && approvals.length === 0) return [];\nconst shown = (ids) => ids.slice(0, 10).join(', ') + (ids.length > 10 ? ' and ' + (ids.length - 10) + ' more' : '');\nconst key = labels.length ? 'run_failed:gmail_label_failed'\n  : (trials.length ? 'run_failed:trial_copy_failed' : 'run_failed:approval_row_failed');\nconst lines = ['Consignment invoice check: every invoice in this check was filed and accounts were told, but a step after that did not finish.'];\nif (labels.length) lines.push('Gmail label or archive not done for Gmail message(s) ending ' + shown(labels) + '.');\nif (trials.length) lines.push('Trial copy email not sent for Gmail message(s) ending ' + shown(trials) + '.');\nif (approvals.length) lines.push('AP approval row not added for Gmail message(s) ending ' + shown(approvals) + '.');\nif (labels.length || trials.length) {\n  lines.push('Nothing needs filing again. What to do: label those emails by hand in the intake mailbox (archive only',\n    'the ones filed without review), check the intake mailbox Gmail credential and XB Accounts Notice Email, as',\n    'described in docs/consignment_invoice_check.md (After filing).');\n}\nif (approvals.length) {\n  lines.push('Approval rows: fix the cause named by the code (docs/ap_approvals.md, Approval row problems), then run',\n    'that email again from Run Again For One Email. Nothing is filed or emailed twice, and the row is added once.');\n}\nreturn [{ json: { alert: { severity: 'ERROR', key, short: key, lines } } }];\n"
       }
     },
     {
@@ -1482,6 +1488,282 @@
         "content": "# After filing: Gmail labels, archive, trial copy\n\n- Runs once accounts were told. Labels only the supplier's own invoice email (never our report email or a colleague's forward).\n- Lists the intake mailbox's labels once, creates any missing name, then one modify call: add the labels; remove INBOX (archive) only on MATCH.\n- With trial_copy true: one INTAKE_TRIAL email to the operations inbox through XB Accounts Notice Email.\n- A problem here never undoes filing: the email is noted and the run fails after the batch with one CONSIGN-INV alert.\n",
         "height": 260,
         "width": 1700
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8b02-000000000082",
+      "name": "Plan Approval Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        9020,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// After filing (#117 G1-AP1): when approval_rows is on, a MATCH invoice gets a row in the `AP approvals` Sheet\n// through AP Approvals - Add Row, so a person can approve it for posting into AutoCount. Only an invoice whose\n// filed result is MATCH (this check and the filed check note agree) and whose sales report has our item codes.\n// This step never stops the batch: a problem is noted on the email (approval_problem) and Report Problems After\n// Filing fails the run at the end with one alert. Filing and the accounts notice are never undone.\nconst settings = $('Supplier Settings').first().json;\nconst c = $('Check Invoice').first().json;\nconst decided = $('Decide What To File').first().json;\nconst request = decided.store === false ? decided : $('Verify Stored Files').first().json;\nconst carried = Object.assign({}, $input.first().json, { approval_problem: false, approval_code: '' });\nconst skip = () => [{ json: Object.assign(carried, { approval_request: null }) }];\nconst problem = (code) => [{ json: Object.assign(carried, { approval_request: null, approval_problem: true, approval_code: code }) }];\nif (settings.approval_rows !== true) return skip();\nif (c.result !== 'MATCH' || request.trial_result !== 'MATCH' || c.invoice_ok !== true || !c.invoice) return skip();\nif (c.posting_problem) return problem(c.posting_problem);\nconst LINK_RE = /^(Check note|Invoice PDF): https:\\/\\/drive\\.google\\.com\\/file\\/d\\/([A-Za-z0-9_-]{10,100})\\/view$/;\nconst ids = {};\nfor (const line of request.lines || []) {\n  const m = LINK_RE.exec(line);\n  if (m) ids[m[1]] = m[2];\n}\nif (!ids['Check note'] || !ids['Invoice PDF']) return problem('AP_ROW_LINKS');\nconst money = (centsValue) => (Number.isInteger(centsValue) && centsValue >= 0 ? (centsValue / 100).toFixed(2) : '');\nreturn [{ json: Object.assign(carried, { approval_request: {\n  source: 'CONSIGN',\n  intake_key: c.consign_key,\n  supplier_name: c.supplier,\n  invoice_no: c.invoice.number,\n  invoice_date: c.invoice.date || '',\n  due_date: c.invoice.due || '',\n  subtotal: money(c.invoice.subtotal_cents),\n  tax: money(c.invoice.gst_cents === null ? 0 : c.invoice.gst_cents),\n  total: money(c.invoice.total_cents),\n  check_result: 'MATCH',\n  lines: c.posting_lines,\n  pdf_sha256: c.invoice_sha256,\n  pdf_file_id: ids['Invoice PDF'],\n  check_note_file_id: ids['Check note'],\n} }) }];\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8b02-000000000083",
+      "name": "Approval Row Wanted",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        9240,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "00000000-0000-4117-8b02-000000000084",
+              "leftValue": "={{ $json.approval_request !== null }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8b02-000000000085",
+      "name": "Add Approval Row",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        9460,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_AP_APPROVALS_ADD_ROW_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "source": "={{ $json.approval_request.source }}",
+            "intake_key": "={{ $json.approval_request.intake_key }}",
+            "supplier_name": "={{ $json.approval_request.supplier_name }}",
+            "invoice_no": "={{ $json.approval_request.invoice_no }}",
+            "invoice_date": "={{ $json.approval_request.invoice_date }}",
+            "due_date": "={{ $json.approval_request.due_date }}",
+            "subtotal": "={{ $json.approval_request.subtotal }}",
+            "tax": "={{ $json.approval_request.tax }}",
+            "total": "={{ $json.approval_request.total }}",
+            "check_result": "={{ $json.approval_request.check_result }}",
+            "lines": "={{ $json.approval_request.lines }}",
+            "pdf_sha256": "={{ $json.approval_request.pdf_sha256 }}",
+            "pdf_file_id": "={{ $json.approval_request.pdf_file_id }}",
+            "check_note_file_id": "={{ $json.approval_request.check_note_file_id }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "intake_key",
+              "displayName": "intake_key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "supplier_name",
+              "displayName": "supplier_name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "invoice_no",
+              "displayName": "invoice_no",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "invoice_date",
+              "displayName": "invoice_date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "due_date",
+              "displayName": "due_date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "subtotal",
+              "displayName": "subtotal",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "tax",
+              "displayName": "tax",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "total",
+              "displayName": "total",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "check_result",
+              "displayName": "check_result",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            },
+            {
+              "id": "pdf_sha256",
+              "displayName": "pdf_sha256",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "pdf_file_id",
+              "displayName": "pdf_file_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "check_note_file_id",
+              "displayName": "check_note_file_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8b02-000000000086",
+      "name": "Check Approval Row Added",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        9680,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// AP Approvals - Add Row answers { outcome, reason, row_id }. Done means the row was added, or was already there\n// with the same invoice data (the same email run again). Anything else is an approval row problem.\nconst answer = $input.first() ? $input.first().json : null;\nconst outcome = answer && typeof answer.outcome === 'string' ? answer.outcome : '';\nconst reason = answer && typeof answer.reason === 'string' ? answer.reason : '';\nif (outcome === 'added' || outcome === 'exists') {\n  return [{ json: Object.assign({}, $('Plan Approval Row').first().json, { approval_problem: false }) }];\n}\nconst code = (value) => (/^[A-Za-z0-9_]{1,40}$/.test(value) ? value : 'none');\nthrow new Error('AP_ROW_FAILED: ' + code(outcome) + ':' + code(reason));\n"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "00000000-0000-4117-8b02-000000000087",
+      "name": "Note Approval Row Problem",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        9680,
+        240
+      ],
+      "parameters": {
+        "jsCode": "// The invoice is filed and accounts were told, but its approval row was not added. Note it and carry on with\n// the batch: Report Problems After Filing fails the run at the end with one alert. Only a fixed code is kept:\n// the most specific AP_ code of the error (for example AP_ROW_PAYLOAD_CHANGED out of\n// \"AP_ROW_FAILED: held:AP_ROW_PAYLOAD_CHANGED\").\nconst item = $input.first() ? $input.first().json : {};\nconst raw = String((item.error && typeof item.error === 'object' ? item.error.message : item.error) || item.message || '');\nconst codes = raw.match(/AP_[A-Z0-9_]{3,40}/g) || [];\nreturn [{ json: Object.assign({}, $('Plan Approval Row').first().json, { approval_problem: true,\n  approval_code: codes.length ? codes[codes.length - 1] : 'AP_ROW_FAILED' }) }];\n"
+      }
+    },
+    {
+      "id": "00000000-0000-4117-8b02-000000000101",
+      "name": "Approval Row",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        8980,
+        -460
+      ],
+      "parameters": {
+        "content": "# After filing: AP approval row\n\n- Only with `approval_rows` true, and only for an invoice filed as MATCH whose sales report has our item codes.\n- Calls AP Approvals - Add Row: one row in the `AP approvals` Sheet (status WAITING). Nothing is posted until a person ticks Approve.\n- The same invoice again adds no second row. A problem never undoes filing: the email is noted and the run fails after the batch with one CONSIGN-INV alert.",
+        "height": 260,
+        "width": 920
       }
     }
   ],
@@ -2201,7 +2483,7 @@
         ],
         [
           {
-            "node": "One Email At A Time",
+            "node": "Plan Approval Row",
             "type": "main",
             "index": 0
           }
@@ -2230,7 +2512,7 @@
       "main": [
         [
           {
-            "node": "One Email At A Time",
+            "node": "Plan Approval Row",
             "type": "main",
             "index": 0
           }
@@ -2248,7 +2530,7 @@
       "main": [
         [
           {
-            "node": "One Email At A Time",
+            "node": "Plan Approval Row",
             "type": "main",
             "index": 0
           }
@@ -2260,6 +2542,89 @@
         [
           {
             "node": "Send Ops Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Plan Approval Row": {
+      "main": [
+        [
+          {
+            "node": "Approval Row Wanted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Error Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approval Row Wanted": {
+      "main": [
+        [
+          {
+            "node": "Add Approval Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add Approval Row": {
+      "main": [
+        [
+          {
+            "node": "Check Approval Row Added",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Approval Row Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Approval Row Added": {
+      "main": [
+        [
+          {
+            "node": "One Email At A Time",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Note Approval Row Problem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Note Approval Row Problem": {
+      "main": [
+        [
+          {
+            "node": "One Email At A Time",
             "type": "main",
             "index": 0
           }
