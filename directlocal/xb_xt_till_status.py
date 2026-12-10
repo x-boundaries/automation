@@ -150,13 +150,11 @@ MEMBER_BATCH = 50
 
 OTHER_TOOL_SCHEMAS = (sync.CONFIG_SCHEMA, tags.CONFIG_SCHEMA, tags.MEMBER_CORE_CONFIG_SCHEMA)
 
-# Dependency of slice S2 that is not merged yet (G0 addendum r2 section 5):
-# creates wait for S4 (#155 links a sign-up to a record this tool made); until
-# then the switch is refused. (The S3 flag went with the member tools' slice
-# S3: the member core and the tags tool read the traveller type, and each
-# AutoCount move now waits for the member core to say it knows the type,
-# MEMBER_CORE_FRESH below.)
-CREATES_NEED_S4 = True
+# The two dependencies of slice S2 (G0 addendum r2 section 5) are merged: the
+# member tools' slice S3 (each AutoCount move waits for the member core to say
+# it knows the type, MEMBER_CORE_FRESH below) and the sign-up sync's slice S4
+# (it links a later sign-up to a record this tool created, from this ledger;
+# its xt_state_root setting must be live before create_enabled, step S2-L6).
 # #355 slice S3: the member core records the traveller type it knows on each
 # run (its ledger's traveller_member_type row; it runs every 15 minutes). An
 # AutoCount move needs that row to name this tool's type and to be at most
@@ -388,8 +386,6 @@ def parse_config(value: Any) -> XtConfig:
             raise dl.DirectLocalError(f"xt_config_{key}_invalid")
     if merged["create_enabled"] and not merged["ac2_write_enabled"]:
         raise dl.DirectLocalError("xt_config_create_needs_ac2_write")
-    if merged["create_enabled"] and CREATES_NEED_S4:
-        raise dl.DirectLocalError("xt_config_create_needs_s4")
     ac2 = _parse_ac2(merged, live=book == sync.LIVE_BOOK)
     rates = merged["member_rates"]
     if (not isinstance(rates, list) or not 1 <= len(rates) <= 3
@@ -2636,11 +2632,16 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
                     alerts[code] = alerts.get(code, 0) + 1
         counts = latest.get("counts") if isinstance(latest.get("counts"), dict) else {}
         open_writes = conn.execute("SELECT COUNT(*) FROM code_writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
+        creates = 0
         if version >= 2:
+            # Sign-up sync slice S4: AutoCount records this tool created in the
+            # window (the member daily summary shows them apart from staff's).
+            creates = conn.execute("SELECT COUNT(*) FROM type_moves WHERE kind = 'create' AND state = 'DONE' AND updated_at >= ?",
+                                   (since,)).fetchone()[0]
             open_writes += conn.execute("SELECT COUNT(*) FROM type_moves WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
             open_writes += conn.execute("SELECT COUNT(*) FROM tag_writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
         return {"status": "ok", "command": "digest", "hours": hours, "runs": {"completed": completed, "unfinished": unfinished, "failed": failed},
-                "alerts": dict(sorted(alerts.items())), "open_writes": open_writes,
+                "alerts": dict(sorted(alerts.items())), "open_writes": open_writes, "creates": creates,
                 "latest": {key: _count(counts.get(key)) for key in EMAIL_COUNT_KEYS}}
     except sqlite3.Error:
         raise dl.DirectLocalError("xt_ledger_unreadable") from None

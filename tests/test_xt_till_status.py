@@ -261,20 +261,18 @@ class ConfigTests(Base):
                 value = json.loads(path.read_text(encoding="utf-8"))[key]
                 self.assertRegex(value, r"\AC:\\XB\\xb[0-9]{3}-[a-z-]+\Z", (path.name, key))
 
-    def test_s2_switches_wait_for_s4(self):
-        """r2 5: creates wait for S4 and need the moves; the tag switch stands
-        alone. S3 cleared the AutoCount-write flag: the member core readiness
-        row now holds each move instead (tests.test_xt_till_moves)."""
-        self.assertFalse(hasattr(xt, "AC2_WRITES_NEED_S3"))
+    def test_s2_switch_rules(self):
+        """r2 5: creates need the moves; the tag switch stands alone. Both
+        dependency flags are gone: S3's member core readiness row holds each
+        move instead (tests.test_xt_till_moves), and S4's sign-up sync link
+        is a live step before create_enabled (runbook S2-L6)."""
+        self.assertFalse(hasattr(xt, "AC2_WRITES_NEED_S3") or hasattr(xt, "CREATES_NEED_S4"))
         self.assertTrue(self.cfg(ac2_write_enabled=True).ac2_write_enabled)
         self.assertEqual(self.code(lambda: self.cfg(create_enabled=True)), "xt_config_create_needs_ac2_write")
         self.assertTrue(self.cfg(tag_write_enabled=True).tag_write_enabled)
         for key in xt.S2_SWITCHES:
             self.assertEqual(self.code(lambda: self.cfg(**{key: "yes"})), f"xt_config_{key}_invalid")
-        self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, create_enabled=True)), "xt_config_create_needs_s4")
-        with mock.patch.object(xt, "CREATES_NEED_S4", False):
-            self.assertTrue(self.cfg(ac2_write_enabled=True, create_enabled=True).create_enabled)
-        self.assertTrue(xt.CREATES_NEED_S4)  # slice S4's PR clears it
+        self.assertTrue(self.cfg(ac2_write_enabled=True, create_enabled=True).create_enabled)
 
     def test_live_book_ac2_writes_need_lock_credential_and_login_mode(self):
         """As the removals tool: the shared lock root, the live Credential

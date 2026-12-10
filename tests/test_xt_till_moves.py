@@ -8,8 +8,7 @@ and the two tag mutations, over the codes' customer tags). The PowerShell
 child is tested under real PowerShell in ``test_xt_till_moves_ps.py``. Fake
 data only: example.com, built-in-code numbers.
 
-The S4 dependency flag (``CREATES_NEED_S4``) is patched off here, as the S4
-pull request will set it. The member core readiness row (slice S3) is faked
+The member core readiness row (slice S3) is faked
 through the engine's ``core_traveller`` read: by default it names the
 configured type, written now; ``self.core_marker`` overrides it.
 """
@@ -118,9 +117,6 @@ class TripBase(Base):
         self.busy = False
         self.now = NOW
         self.core_marker = None  # None: the member core knows the configured type, row written now
-        patcher = mock.patch.object(xt, "CREATES_NEED_S4", False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     @contextmanager
     def lock(self):
@@ -596,6 +592,11 @@ class CreateTests(TripBase):
                           "name": "Fake Traveller", "mobile_phone": sg(1), "register_date": "2026-12-01"})
         period = self.ledger_rows("periods")[0]
         self.assertEqual((period["origin"], period["original_type"]), ("created", "GUEST"))
+        # Sign-up sync slice S4: the digest counts the creates of its window
+        # (the member daily summary shows them apart from staff's).
+        digest = xt.ledger_digest(self.root, hours=24, now=self.now, config=self.cfg())
+        self.assertEqual(digest["creates"], 1)
+        self.assertEqual(xt.ledger_digest(self.root, hours=1, now=self.now + timedelta(hours=2), config=self.cfg())["creates"], 0)
         row = self.ledger_rows("type_moves")[0]
         self.assertNotIn("name", row.keys())  # the ledger keeps no name or email
 
@@ -813,7 +814,7 @@ class LedgerTests(TripBase):
         status = self.ledgers[0].status(self.cfg())
         self.assertEqual((status["open_moves"], status["type_moves"]), (1, {"on:UNCERTAIN": 1}))
         digest = xt.ledger_digest(self.root, hours=24, now=self.now, config=self.cfg())
-        self.assertEqual(digest["open_writes"], 1)
+        self.assertEqual((digest["open_writes"], digest["creates"]), (1, 0))  # an "on" move is not a create
 
 
 class CliTests(TripBase):

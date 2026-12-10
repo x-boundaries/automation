@@ -13,6 +13,7 @@ import gc
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import sys
@@ -2604,6 +2605,198 @@ class StaffMemberBeforeSignUpLinkTests(SyncTestCase):
         result = self.run_sync("ac2_to_shopify")
         self.assertEqual(result["counts"]["ac2_phone_on_other_customer"], 1)
 
+
+
+
+class XtCreatedRecordLinkTests(SyncTestCase):
+    """XT till status slice S4. The XT till status tool creates an AutoCount
+    record for a traveller with a live trip code and no record (MemberNo =
+    the phone, the sync's create rules), days or weeks before the person may
+    sign up online. Under the round 7 time rule that sign-up would only alert
+    ``memberno_exists_outside_window``. With ``xt_state_root`` set, the sync
+    reads the XT tool's ledger (read only) and links instead, but only for
+    exactly that MemberNo and exactly the Shopify customer the XT tool
+    created it for, and only for a record it created (not one it moved or
+    adopted). The XT ledger here is the XT tool's own (its ledger class and
+    schema), never a hand-made table."""
+
+    def setUp(self):
+        super().setUp()
+        import xb_xt_till_status as xt
+
+        self.xt = xt
+        self.xt_root = self.temp / "xt"
+        self.xt_root.mkdir()
+        raw = json.loads((ROOT / "config" / "xt_till_status.example.json").read_text(encoding="utf-8"))
+        raw.pop("_comment", None)
+        raw.update({"state_root": str(self.xt_root), "member_sync_state_root": str(self.temp / "sync"),
+                    "member_core_state_root": str(self.temp / "core"), "autocount_book": TEST_BOOK})
+        raw["shopify"] = {**raw["shopify"], "store_gid": STORE, "shop_domain": DOMAIN}
+        self.xt_config = xt.parse_config(raw)
+        self.xt_ledger = xt.XtLedger(self.xt_root, clock=lambda: self.now)
+        self.xt_ledger.init_meta(self.xt_config)
+        # A temp folder, not a private root on the VM (as the XT tool's own tests do).
+        for patcher in (mock.patch.object(sync.dl, "verify_private_state", lambda root: None),
+                        mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.xt_ledger.close()  # before the temp folder goes
+        super().tearDown()
+
+    def xt_period(self, n: int, *, member_no: str | None = None, origin: str = "created") -> None:
+        self.xt_ledger.open_period(member_no=member_no or sg(n), xt_type="TRIPX", origin=origin, original_type="GUEST", customer_gid=gid(n),
+                                   code_gid=f"gid://shopify/DiscountCodeNode/{800000 + n}",
+                                   move_id=None if origin == "adopted" else "xm-" + f"{n:032x}")
+
+    def xt_made(self, n: int, *, days_before: int = 10) -> None:
+        """The record the XT tool created for traveller n, days before the sign-up."""
+
+        self.ac2.add(sync.Ac2Member(sg(n), "Alpha Tester", sg(n), None, created_at=T0 - timedelta(days=days_before),
+                                    member_type="GUEST", is_active="T", no_shopify=False))
+        self.xt_period(n)
+
+    def sign_up(self, n: int) -> sync.ShopifyCustomer:
+        return self.shopify.add(replace(customer(n), created_at=T0))
+
+    def shopify_pending(self, n: int):
+        return self.ledger.conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (gid(n),)).fetchone()[:]
+
+    def ac2_pending(self, member_no: str):
+        row = self.ledger.conn.execute("SELECT state, code FROM ac2_pending WHERE member_no = ?", (member_no,)).fetchone()
+        return None if row is None else row[:]
+
+    def link_code(self, n: int) -> str | None:
+        row = self.ledger.conn.execute("SELECT origin, code FROM links WHERE customer_gid = ?", (gid(n),)).fetchone()
+        return None if row is None else f"{row['origin']}:{row['code']}"
+
+    def test_a_sign_up_links_to_the_record_the_xt_tool_created_for_that_customer(self):
+        self.xt_made(80)
+        self.sign_up(80)
+        result = self.run_sync("shopify_to_ac2", xt_state_root=str(self.xt_root))
+        self.assertEqual((self.links(), self.ac2.creates, self.ac2.generator_calls), ({gid(80): sg(80)}, [], 0))
+        self.assertEqual(self.link_code(80), "matched:xt_created_record")
+        self.assertEqual(self.shopify_pending(80), ("DONE", "xt_created_record"))
+        self.assertEqual((result["counts"]["xt_created_record"], result["alerts"]), (1, []))
+        self.assert_no_pii(result)
+
+    def test_without_the_setting_it_alerts_as_before(self):
+        self.xt_made(81)
+        self.sign_up(81)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((self.links(), self.ac2.creates), ({}, []))
+        self.assertIn("memberno_exists_outside_window", result["alerts"])
+        self.assertEqual(self.shopify_pending(81), ("SKIPPED", "memberno_exists_outside_window"))
+        self.assertNotIn("xt_ledger_unreadable", result["counts"])
+
+    def test_only_that_number_that_customer_and_a_created_record(self):
+        """A period for another customer on the same number, the same
+        customer on another number, or a record the XT tool moved or adopted
+        (not created): no link, the alert as before."""
+
+        self.ac2.add(sync.Ac2Member(sg(82), "Alpha Tester", sg(82), None, created_at=T0 - timedelta(days=10), member_type="GUEST", is_active="T",
+                                    no_shopify=False))
+        self.xt_period(99, member_no=sg(82))  # created for another customer
+        self.xt_period(82, member_no=sg(98))  # this customer, another number
+        self.sign_up(82)
+        for n, origin in ((83, "moved"), (84, "adopted")):
+            self.ac2.add(sync.Ac2Member(sg(n), "Alpha Tester", sg(n), None, created_at=T0 - timedelta(days=10), member_type="GUEST", is_active="T",
+                                        no_shopify=False))
+            self.xt_period(n, origin=origin)
+            self.sign_up(n)
+        result = self.run_sync("shopify_to_ac2", xt_state_root=str(self.xt_root))
+        self.assertEqual((self.links(), self.ac2.creates), ({}, []))
+        self.assertEqual(result["counts"]["memberno_exists_outside_window"], 3)
+        self.assertEqual([self.shopify_pending(n) for n in (82, 83, 84)], [("SKIPPED", "memberno_exists_outside_window")] * 3)
+
+    def test_an_eight_digit_member_no_form_is_the_same_record(self):
+        self.ac2.add(sync.Ac2Member(local(85), "Alpha Tester", sg(85), None, created_at=T0 - timedelta(days=10), member_type="GUEST", is_active="T",
+                                    no_shopify=False))
+        self.xt_period(85, member_no=local(85))
+        self.sign_up(85)
+        self.run_sync("shopify_to_ac2", xt_state_root=str(self.xt_root))
+        self.assertEqual(self.links(), {gid(85): local(85)})
+
+    def test_an_unreadable_xt_ledger_is_counted_and_never_a_guess(self):
+        self.xt_made(86)
+        self.sign_up(86)
+        empty = self.temp / "no-xt-ledger"
+        empty.mkdir()
+        result = self.run_sync("shopify_to_ac2", xt_state_root=str(empty))
+        self.assertEqual(self.links(), {})
+        self.assertEqual(result["counts"]["xt_ledger_unreadable"], 1)
+        self.assertIn("memberno_exists_outside_window", result["alerts"])
+
+    def test_an_xt_ledger_of_another_store_or_version_is_refused(self):
+        self.xt_made(87)
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            sync.read_xt_created(self.xt_root, make_config(shopify={**config_value()["shopify"], "store_gid": "gid://shopify/Shop/900000002"}))
+        self.assertEqual(caught.exception.code, "xt_ledger_binding_mismatch")
+        self.assertEqual(sync.read_xt_created(self.xt_root, make_config()), frozenset({(gid(87), sg(87))}))
+        self.xt_ledger.conn.execute("PRAGMA user_version=3")
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            sync.read_xt_created(self.xt_root, make_config())
+        self.assertEqual(caught.exception.code, "xt_ledger_version_unknown")
+
+    def test_the_xt_ledger_is_only_read(self):
+        self.xt_made(88)
+        self.sign_up(88)
+        path = self.xt_root / self.xt.LEDGER_FILE
+        before = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.run_sync("both", xt_state_root=str(self.xt_root))
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
+
+    def test_the_ac2_side_links_an_xt_made_record_to_its_traveller_too(self):
+        """The XT-made record appears in the ChangeLog on the traveller type
+        (out of scope: never sent to Shopify). When the trip ends it is GUEST,
+        and the daily out-of-scope recheck decides it again: the AutoCount ->
+        Shopify side finds the traveller's customer by phone. The customer
+        never signed up, so the time rule alone would hold it with an alert;
+        the XT ledger links it. No Shopify customer is ever created for it."""
+
+        self.now = T0 + timedelta(hours=1)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        self.shopify.add(replace(customer(89, tags=()), created_at=T0 - timedelta(days=30), registration_at=None, registration_value=None))
+        member = sync.Ac2Member(sg(89), "Alpha Tester", sg(89), None, created_at=T0, member_type="TRIPX", is_active="T", no_shopify=False)
+        self.ac2.add(member, log=True)
+        self.xt_period(89)
+        first = self.run_sync("ac2_to_shopify", xt_state_root=str(self.xt_root))
+        self.assertEqual((self.ac2_pending(sg(89)), self.links(), self.shopify.created), (("SKIPPED", "ac2_member_out_of_scope"), {}, []))
+        self.assertNotIn("xt_created_record", first["counts"])
+        self.ac2.members[self.ac2.members.index(member)] = replace(member, member_type="GUEST")  # the trip ended
+        self.now += sync.OUT_OF_SCOPE_RECHECK_AFTER + timedelta(minutes=1)
+        result = self.run_sync("ac2_to_shopify", xt_state_root=str(self.xt_root))
+        self.assertEqual((self.links(), self.shopify.created), ({gid(89): sg(89)}, []))
+        self.assertEqual(self.ac2_pending(sg(89)), ("DONE", "xt_created_record"))
+        self.assertEqual((result["counts"]["xt_created_record"], result["alerts"]), (1, []))
+        self.assert_no_pii(result)
+
+    def test_the_ac2_side_without_the_setting_alerts_as_before(self):
+        self.now = T0 + timedelta(hours=1)
+        self.run_sync("ac2_to_shopify")
+        self.shopify.add(replace(customer(90, tags=()), created_at=T0 - timedelta(days=30), registration_at=None, registration_value=None))
+        self.ac2.add(sync.Ac2Member(sg(90), "Alpha Tester", sg(90), None, created_at=T0, member_type="GUEST", is_active="T", no_shopify=False), log=True)
+        self.xt_period(90)
+        result = self.run_sync("ac2_to_shopify")
+        self.assertEqual((self.links(), self.shopify.created), ({}, []))
+        self.assertIn("memberno_exists_outside_window", result["alerts"])
+        self.assertEqual(self.ac2_pending(sg(90)), ("SKIPPED", "memberno_exists_outside_window"))
+
+    def test_the_setting(self):
+        self.assertIsNone(make_config().xt_state_root)
+        self.assertNotIn("xt_state_root_set", make_config().summary())
+        self.assertTrue(make_config(xt_state_root="C:\\XB\\xb355-xt-till-status").summary()["xt_state_root_set"])
+        for bad in ("", 5, "C:\\XB\\xb155-member-sync"):
+            with self.subTest(bad=bad), self.assertRaises(dl.DirectLocalError) as caught:
+                make_config(xt_state_root=bad)
+            self.assertEqual(caught.exception.code, "sync_config_xt_state_root_invalid")
+        with self.assertRaises(dl.DirectLocalError):
+            make_config(member_core_state_root="C:\\XB\\xb268-core", xt_state_root="C:\\XB\\xb268-core")
+
+    def test_the_xt_names_match_the_xt_tool(self):
+        self.assertEqual((sync.XT_LEDGER_FILE, sync.XT_TOOL, sync.XT_LEDGER_VERSION),
+                         (self.xt.LEDGER_FILE, self.xt.TOOL, self.xt.SCHEMA_VERSION))
 
 
 class Ac2SideMatchesShopifySideTests(SyncTestCase):

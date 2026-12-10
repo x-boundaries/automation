@@ -298,6 +298,9 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     # and ``coverage`` read its claim links read-only (a member is linked if
     # either ledger says so); null: not read, and the output says so.
     "member_core_state_root": None,
+    # XT till status slice S4: the XT till status tool's state root (read
+    # only). None: no XT-made record is ever linked by it (as before).
+    "xt_state_root": None,
     # #155 slice BF2a (owner 11 and 12 Nov 2026): the one-off
     # ``backfill-members`` creates Shopify customers only with ``--apply``
     # AND this AND ``shopify_create_enabled``. Off by default; like the BF1
@@ -407,6 +410,7 @@ class SyncConfig:
     probe_max_wakes_per_day: int = 60
     backfill_registrations_enabled: bool = False
     member_core_state_root: str | None = None
+    xt_state_root: str | None = None
     backfill_members_enabled: bool = False
     shopify_create_member_types: tuple[str, ...] = ("MEMBER", "GUEST")
     backfill_members_lookups_per_call: int = 50
@@ -457,6 +461,7 @@ class SyncConfig:
             # off check-config prints exactly what it printed before.
             **({"backfill_registrations_enabled": True} if self.backfill_registrations_enabled else {}),
             **({"member_core_state_root_set": True} if self.member_core_state_root is not None else {}),
+            **({"xt_state_root_set": True} if self.xt_state_root is not None else {}),
             # #155 BF2a: likewise printed only when not the default.
             **({"backfill_members_enabled": True} if self.backfill_members_enabled else {}),
             **({"shopify_create_member_types": list(self.shopify_create_member_types)}
@@ -587,6 +592,10 @@ def parse_config(value: Any) -> SyncConfig:
     if core_root is not None and (not isinstance(core_root, str) or not core_root or core_root == merged["state_root"]):
         # #155 BF1: another tool's root, never this sync's own.
         raise dl.DirectLocalError("sync_config_member_core_state_root_invalid")
+    xt_root = merged["xt_state_root"]
+    if xt_root is not None and (not isinstance(xt_root, str) or not xt_root or xt_root in (merged["state_root"], core_root)):
+        # XT till status slice S4: another tool's root, never this sync's own.
+        raise dl.DirectLocalError("sync_config_xt_state_root_invalid")
     caps = {}
     for key, high in (("backfill_members_max_per_call", BACKFILL_MEMBERS_MAX_PER_CALL_LIMIT),
                       ("backfill_members_max_per_hour", BACKFILL_MEMBERS_MAX_PER_HOUR_LIMIT)):
@@ -616,7 +625,7 @@ def parse_config(value: Any) -> SyncConfig:
         immediate_create_enabled=_bool(merged["immediate_create_enabled"], "immediate_create_enabled"), immediate_create_window_local=window,
         probe_wake_enabled=_bool(merged["probe_wake_enabled"], "probe_wake_enabled"),
         backfill_registrations_enabled=_bool(merged["backfill_registrations_enabled"], "backfill_registrations_enabled"),
-        member_core_state_root=core_root,
+        member_core_state_root=core_root, xt_state_root=xt_root,
         backfill_members_enabled=_bool(merged["backfill_members_enabled"], "backfill_members_enabled"),
         shopify_create_member_types=tuple(member_types), **numbers, **caps,
         forms_watch_enabled=forms_enabled, forms_watch_since=forms_since, import_refused_email_domains=refused_domains,
@@ -2235,6 +2244,26 @@ class SyncEngine:
         # outcome counted by member type.
         self._bf2_held: dict[str, tuple[str, str]] = {}
         self._bf2_types: dict[str, dict[str, int]] = {}
+        # XT till status slice S4: the records the XT tool created, read once
+        # per run (None: not read yet).
+        self._xt_made: frozenset[tuple[str, str]] | None = None
+
+    def _made_by_xt(self, gid: str, member_no: str) -> bool:
+        """XT till status slice S4: the XT till status tool created this
+        AutoCount record (exactly this MemberNo) for this Shopify customer
+        (its ledger, read only). Off without ``xt_state_root``. A ledger that
+        cannot be read is counted (``xt_ledger_unreadable``) and the sync
+        decides as before: never a link on a guess."""
+
+        if self.config.xt_state_root is None:
+            return False
+        if self._xt_made is None:
+            try:
+                self._xt_made = load_xt_created(self.config)
+            except dl.DirectLocalError:
+                self.summary.count("xt_ledger_unreadable")
+                self._xt_made = frozenset()
+        return (gid, member_no_key(member_no)) in self._xt_made
 
     def _today_sgt(self) -> str:
         return self.ledger.now().astimezone(SGT).strftime("%Y-%m-%d")
@@ -3412,6 +3441,11 @@ class SyncEngine:
             self.summary.count("shopify_phone_invalid_treated_as_absent", ref)
         candidates = self.ac2.lookup(digits, []) if digits is not None else []
         decision = decide_shopify_to_ac2(customer, digits, candidates, timedelta(minutes=self.config.memberno_link_window_minutes), signed_up=instant)
+        if decision.action == "SKIP" and decision.code == "memberno_exists_outside_window" and self._made_by_xt(gid, decision.member_no):
+            # XT till status slice S4: the phone MemberNo is a record the XT
+            # tool created for this very customer (a traveller who signs up
+            # later): linked, not left for an operator.
+            decision = Decision("LINK", XT_CREATED_LINK_CODE, decision.member_no)
         if decision.action == "SKIP":
             self._shopify_pending(gid, "SKIPPED", decision.code)
             if decision.code in ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict"):
@@ -4016,14 +4050,17 @@ class SyncEngine:
             self._ac2_done(key, "SKIPPED", "created_time_missing")
             self.summary.alert("created_time_missing", ref, member_no=member.member_no)
             return
+        code = "memberno_and_created_time_match"
         if abs(member.created_at - signed_up) > timedelta(minutes=self.config.memberno_link_window_minutes):
-            self._ac2_done(key, "SKIPPED", "memberno_exists_outside_window")
-            self.summary.alert("memberno_exists_outside_window", ref, member_no=member.member_no)
-            return
+            if not self._made_by_xt(customer.gid, member.member_no):
+                self._ac2_done(key, "SKIPPED", "memberno_exists_outside_window")
+                self.summary.alert("memberno_exists_outside_window", ref, member_no=member.member_no)
+                return
+            code = XT_CREATED_LINK_CODE  # XT till status slice S4, as in _register
         with self.ledger.tx() as conn:
-            self.ledger.add_link(conn, customer.gid, member.member_no, "matched", "memberno_and_created_time_match")
-        self._ac2_done(key, "DONE", "memberno_and_created_time_match")
-        self.summary.count("memberno_and_created_time_match", ref, "link")
+            self.ledger.add_link(conn, customer.gid, member.member_no, "matched", code)
+        self._ac2_done(key, "DONE", code)
+        self.summary.count(code, ref, "link")
 
     def _pending_sign_ups_with_phone(self, digits: str) -> tuple[list[ShopifyCustomer], bool]:
         """Round 8 (G2 H1): pending Shopify sign-ups (not linked yet) with this
@@ -4686,6 +4723,48 @@ def read_claim_links(root: str | Path, config: SyncConfig) -> ClaimLinks:
         raise dl.DirectLocalError("member_core_ledger_unreadable") from None
     finally:
         conn.close()
+
+
+# XT till status slice S4: the XT till status tool's ledger file, tool name
+# and the ledger version that has its type periods (xb_xt_till_status defines
+# them; not imported: that module imports this one; a test pins all three).
+XT_LEDGER_FILE = "xt_till_status.sqlite3"
+XT_TOOL = "xb355_xt_till_status"
+XT_LEDGER_VERSION = 2
+XT_CREATED_LINK_CODE = "xt_created_record"
+
+
+def read_xt_created(root: str | Path, config: SyncConfig) -> frozenset[tuple[str, str]]:
+    """XT till status slice S4: ``(customer GID, MemberNo key)`` of every
+    AutoCount record the XT till status tool created (a trip period of origin
+    ``created``, opened only once the create landed). Read only (no lock,
+    no migration, no write); the ledger must be the version with periods and
+    bound to the same book, store and domain."""
+
+    conn = _open_read_only(Path(root) / XT_LEDGER_FILE, "xt_ledger_missing", "xt_ledger_unreadable")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] != XT_LEDGER_VERSION:
+            raise dl.DirectLocalError("xt_ledger_version_unknown")
+        meta = conn.execute("SELECT tool, autocount_book, store_gid, shop_domain FROM meta WHERE id = 1").fetchone()
+        if meta is None or meta["tool"] != XT_TOOL or (meta["autocount_book"], meta["store_gid"], meta["shop_domain"]) != (
+                config.autocount_book, config.shopify.store_gid, config.shopify.shop_domain):
+            raise dl.DirectLocalError("xt_ledger_binding_mismatch")
+        return frozenset((row["customer_gid"], member_no_key(row["member_no"]))
+                         for row in conn.execute("SELECT customer_gid, member_no FROM periods WHERE origin = 'created'"))
+    except sqlite3.Error:
+        raise dl.DirectLocalError("xt_ledger_unreadable") from None
+    finally:
+        conn.close()
+
+
+def load_xt_created(config: SyncConfig) -> frozenset[tuple[str, str]]:
+    """The XT-created records when ``xt_state_root`` is set, else none."""
+
+    if config.xt_state_root is None:
+        return frozenset()
+    root = dl.validate_state_root(config.xt_state_root)
+    dl.verify_private_state(root)
+    return read_xt_created(root, config)
 
 
 def load_claim_links(config: SyncConfig) -> ClaimLinks | None:

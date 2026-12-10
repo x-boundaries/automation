@@ -166,7 +166,8 @@ _SETTINGS_KEYS = {"schema", "sync_config_path", "sync_state_root", "output_dir",
 # backfill-members sittings and the caps declared for them; backfill creates are judged against
 # it, and are a stop outside it.
 _SETTINGS_OPTIONAL = {"shopify_creates_expected", "backfill_members_window", "member_tools",  # member_tools: #288 wiring
-                      "forms_watch_expected"}  # #155 FH1
+                      "forms_watch_expected",  # #155 FH1
+                      "xt_till_status"}  # XT till status slice S4
 # #155 slice FH1 (design B12): with ``forms_watch_expected`` (default false: nothing changes) the
 # sync's forms watch is on, and the summary shows its counts and one WARN. The n8n event is closed
 # (no new key, no WARN word for the sync): the figures are shown in the email's alert line, added
@@ -257,6 +258,16 @@ TOOL_RULES = {
     "tags": (TAGS_STOP_REASONS, TAGS_WARN_REASONS, TAGS_FIELDS),
 }
 TOOL_SECTION_HEAD = ("status", "reasons", "available", "refusal")
+# XT till status slice S4 (sign-up sync slice S4 of the XT in-store plan). With the optional
+# settings key ``xt_till_status`` (the same four keys as a member tool; absent or off: nothing
+# changes) the summary runs the XT till status tool's ``digest --hours 24`` (its sibling script,
+# read only) for the AutoCount records that tool created in the 24 hours. They are taken out of
+# "by staff" and shown in the email's alert line (the n8n event is closed: no new key, as
+# BACKFILL_SHOWN). When the digest cannot be read, "by staff" is unknown (null) and the alert
+# line says so. Never a STOP or WARN.
+XT_SCRIPT = Path(__file__).resolve().parent / "xb_xt_till_status.py"
+XT_CREATES_SHOWN = "xt_till_creates"
+XT_CREATES_UNKNOWN = "xt_till_creates_unknown"
 _SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 
 
@@ -327,6 +338,7 @@ def parse_settings(value: Any) -> dict[str, Any]:
         "backfill_members_window": _window(value.get("backfill_members_window")),
         "member_tools": _member_tools(value["member_tools"]) if "member_tools" in value else None,
         "forms_watch_expected": _bool(value.get("forms_watch_expected", False), "settings_forms_watch_expected_invalid"),
+        "xt_till_status": _tool_settings(value["xt_till_status"], "settings_xt_till_status_invalid") if "xt_till_status" in value else None,
     }
     # The summary never writes into the sync's private state: the record folder is checked
     # against the state root named here, not against the live sync config (a broken live config
@@ -400,23 +412,27 @@ def _member_tools(value: Any) -> dict[str, dict[str, Any]]:
     (absolute), ``state_root`` (absolute folder, no ``..``) and ``timeout_seconds`` (10-60)."""
 
     _require(isinstance(value, dict) and set(value) == set(TOOL_NAMES), "settings_member_tools_invalid")
-    tools = {}
-    for name in TOOL_NAMES:
-        code = "settings_member_tools_%s_invalid" % name
-        tool = value[name]
-        _require(isinstance(tool, dict) and set(tool) == _TOOL_KEYS, code)
-        tools[name] = {
-            "enabled": _bool(tool["enabled"], code),
-            "config_path": _absolute(tool["config_path"], code),
-            "state_root": _folder(tool["state_root"], code),
-            "timeout_seconds": _int(tool["timeout_seconds"], TOOL_TIMEOUT_MIN, TOOL_TIMEOUT_MAX, code),
-        }
-    return tools
+    return {name: _tool_settings(value[name], "settings_member_tools_%s_invalid" % name) for name in TOOL_NAMES}
+
+
+def _tool_settings(tool: Any, code: str) -> dict[str, Any]:
+    """One tool's settings (a member tool, or the XT till status tool): exactly ``enabled``,
+    ``config_path`` (absolute), ``state_root`` (absolute folder, no ``..``), ``timeout_seconds``."""
+
+    _require(isinstance(tool, dict) and set(tool) == _TOOL_KEYS, code)
+    return {
+        "enabled": _bool(tool["enabled"], code),
+        "config_path": _absolute(tool["config_path"], code),
+        "state_root": _folder(tool["state_root"], code),
+        "timeout_seconds": _int(tool["timeout_seconds"], TOOL_TIMEOUT_MIN, TOOL_TIMEOUT_MAX, code),
+    }
 
 
 def tool_state_roots(settings: Mapping[str, Any]) -> list[str]:
     tools = settings.get("member_tools")
-    return [] if tools is None else [tools[name]["state_root"] for name in TOOL_NAMES]
+    roots = [] if tools is None else [tools[name]["state_root"] for name in TOOL_NAMES]
+    xt = settings.get("xt_till_status")
+    return roots + ([] if xt is None else [xt["state_root"]])
 
 
 def enabled_tools(settings: Mapping[str, Any]) -> tuple[str, ...]:
@@ -440,6 +456,8 @@ def worst_case_seconds(settings: Mapping[str, Any]) -> int:
 
     sql = settings["sql"]["timeout_seconds"] * SQL_WAITS if settings["sql"]["enabled"] else 0
     tools = sum(settings["member_tools"][name]["timeout_seconds"] for name in enabled_tools(settings))
+    xt = settings.get("xt_till_status")
+    tools += xt["timeout_seconds"] if xt is not None and xt["enabled"] else 0
     return settings["child_timeout_seconds"] * CHILD_COUNT + tools + sql + settings["send"]["timeout_seconds"]
 
 
@@ -652,6 +670,24 @@ def read_sql_counts(sql: Mapping[str, Any], book: str, connect: Callable[[str, i
             connection.close()
         except Exception:  # noqa: BLE001 - closing a broken connection must not mask the result
             pass
+
+
+def xt_creates(settings: Mapping[str, Any], runner: Callable[[list[str], int], tuple[int, str]]) -> dict[str, Any] | None:
+    """XT till status slice S4: None when ``xt_till_status`` is absent or off (nothing changes);
+    else ``{"creates": n}`` from the XT tool's ``digest --hours 24`` (a pinned argv, its sibling
+    script, its own timeout), or ``{"creates": None}`` when that digest cannot be read."""
+
+    xt = settings.get("xt_till_status")
+    if xt is None or not xt["enabled"]:
+        return None
+    argv = [sys.executable, str(XT_SCRIPT), "digest", "--config", xt["config_path"], "--hours", str(DIGEST_HOURS)]
+    try:
+        code, out = runner(argv, xt["timeout_seconds"])
+    except (OSError, subprocess.SubprocessError):
+        return {"creates": None}
+    answer = _last_json_line(out)
+    creates = answer.get("creates") if isinstance(answer, dict) and answer.get("status") == "ok" and code == 0 else None
+    return {"creates": _count(creates)}
 
 
 def members_section(rows: Any, reason: str | None) -> dict[str, Any]:
@@ -1153,11 +1189,13 @@ def build_event(*, now: datetime, task: Mapping[str, Any], config: Mapping[str, 
                 members: Mapping[str, Any], new_members: Mapping[str, Any], first_create: bool,
                 expected_member_type: str, creates: Mapping[str, Any] | None = None, unfinished_backfill: int = 0,
                 member_tools: Mapping[str, Any] | None = None, forms: Mapping[str, Any] | None = None,
-                consent_unexpected: int = 0) -> dict[str, Any]:
+                consent_unexpected: int = 0, xt: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """``member_tools`` (#288 wiring, ``tools_part``): None gives the v1 event exactly; otherwise
     the v2 event, the same 15 keys plus ``member_tools`` last. The sync's decision never reads it.
     ``forms`` (#155 FH1, ``forms_section``): None changes nothing; otherwise its counts (and the
-    WARN code, with 1) are shown in the email's alert line, added after the decision."""
+    WARN code, with 1) are shown in the email's alert line, added after the decision.
+    ``xt`` (XT till status slice S4, ``xt_creates``): None changes nothing; otherwise the XT
+    tool's creates are taken out of ``by_staff`` and shown in the alert line."""
 
     stops, auto_off = decide(task, config, digest, expected_member_type, creates, unfinished_backfill, consent_unexpected)
     local = now.astimezone(SGT)
@@ -1165,7 +1203,13 @@ def build_event(*, now: datetime, task: Mapping[str, Any], config: Mapping[str, 
     if new_members["available"] and digest["available"]:
         new_members["by_sync"] = digest["ac2_creates"]
         new_members["by_staff"] = max(new_members["total"] - digest["ac2_creates"], 0)
+        if xt is not None:
+            # XT till status slice S4: a record that tool created is an AutoCount insert too.
+            new_members["by_staff"] = None if xt["creates"] is None else max(new_members["by_staff"] - xt["creates"], 0)
     alerts = digest["alerts"]
+    if xt is not None and alerts is not None:
+        # Shown, never decided on (added after the decision, as BACKFILL_SHOWN).
+        alerts = {**alerts, **({XT_CREATES_UNKNOWN: 1} if xt["creates"] is None else {XT_CREATES_SHOWN: xt["creates"]})}
     if creates is not None and creates["backfill"] is not None and alerts is not None:
         # BF2b: the backfill's creates shown apart in the email (its alert line; the event's
         # shape and the n8n validator are unchanged). Added after the decision: not an alert.
@@ -1444,6 +1488,7 @@ def daily(settings: Mapping[str, Any], *, now: datetime, no_send: bool = False,
     # #288 wiring: the member core, then tags (each only when switched on), before the SQL part.
     member_tools = tools_part(settings, runner)
     forms = forms_section(raw_digest, expected=settings["forms_watch_expected"], now=now)  # #155 FH1: None when not expected
+    xt = xt_creates(settings, runner)  # XT till status slice S4: None when not set up
     if config["available"] and config["autocount_book"] is not None:
         members, new_members = sql_reader(settings["sql"], config["autocount_book"])
     else:
@@ -1452,7 +1497,7 @@ def daily(settings: Mapping[str, Any], *, now: datetime, no_send: bool = False,
     event = build_event(now=now, task=task, config=config, digest=digest, members=members, new_members=new_members,
                         first_create=first_create, expected_member_type=settings["expected_member_type"], creates=creates,
                         unfinished_backfill=backfill_unfinished(raw_digest), member_tools=member_tools, forms=forms,
-                        consent_unexpected=backfill_consent_unexpected(raw_digest))
+                        consent_unexpected=backfill_consent_unexpected(raw_digest), xt=xt)
     check_event(event)
 
     write_record(out_dir, event, "pending", None, None, creates, forms)
