@@ -164,10 +164,23 @@ class PortalSyntheticTests(unittest.TestCase):
         return {"base_url": portal.base_url if portal else "", "login_path": "/login",
                 "statements_path": "/settings/statements", "login_result": rule or self.RESULT_RULE}
 
-    def assert_login_block(self, result, reason: str, answer) -> None:
+    def assert_login_block(self, result, reason: str, answer, *, shown=()) -> None:
+        """shown: the markers that must have a first-seen time; the others stay null."""
+
         login = result["login"]
         self.assertEqual((login["reason"], login["answer"]), (reason, answer), result)
         self.assertEqual(sorted(login["selectors"]), ["logged_in", "login_error", "otp_marker"])
+        for counts in login["selectors"].values():
+            self.assertEqual(sorted(counts), ["matched", "visible"])
+        first = login["first_seen_ms"]
+        self.assertEqual(sorted(first), ["logged_in", "login_error"])
+        for key, ms in first.items():
+            if key in shown:
+                self.assertTrue(isinstance(ms, int) and 0 <= ms <= 60000, first)
+            else:
+                self.assertIsNone(ms, first)
+        if result["code"] != "LL_LAYOUT_DRIFT":
+            self.assertNotIn("drift", result)  # the login block only, never a drift block
         self.assertNotIn("Wrong login", json.dumps(result))  # never page text
         self.assertNotIn("No account", json.dumps(result))   # never the answer's message
 
@@ -177,8 +190,13 @@ class PortalSyntheticTests(unittest.TestCase):
         portal, result = self.run_case(Scenario(toast_then_login=True), command="list",
                                        selectors={"login_error": "role=alert"})
         self.assertEqual(result["code"], "LL_OK", result)
-        self.assert_login_block(result, "logged_in_shown", {"status": 200, "fields": {"result": "ok"}})
+        self.assert_login_block(result, "logged_in_shown", {"status": 200, "fields": {"result": "ok"}},
+                                shown=("login_error", "logged_in"))
         self.assertTrue(result["login"]["login_error_shown"])
+        first = result["login"]["first_seen_ms"]
+        # The toast shows at once; the landing page about 1 s later.
+        self.assertLess(first["login_error"], first["logged_in"], first)
+        self.assertGreaterEqual(first["logged_in"] - first["login_error"], 500, first)
         self.assertEqual(portal.count("POST", "/api/session"), 1)
 
     def test_refusing_answer_is_login_failed_without_an_error_on_the_page(self) -> None:
@@ -202,7 +220,8 @@ class PortalSyntheticTests(unittest.TestCase):
                                        portal_section=self.result_portal(rule=rule))
         self.assertEqual(result["code"], "LL_LOGIN_FAILED", result)
         # "code" carries the username in this answer: masked; "msg" is never read.
-        self.assert_login_block(result, "answer_refused", {"status": 200, "fields": {"ret": 10012, "code": "{v}"}})
+        self.assert_login_block(result, "answer_refused", {"status": 200, "fields": {"ret": 10012, "code": "{v}"}},
+                                shown=("login_error",))
         self.assertTrue(result["login"]["login_error_shown"])
 
     def test_numeric_result_field_success_lists_statements(self) -> None:
@@ -210,7 +229,7 @@ class PortalSyntheticTests(unittest.TestCase):
         portal, result = self.run_case(Scenario(numeric_answer=True), command="list",
                                        portal_section=self.result_portal(rule=rule))
         self.assertEqual(result["code"], "LL_OK", result)
-        self.assert_login_block(result, "logged_in_shown", {"status": 200, "fields": {"ret": 0}})
+        self.assert_login_block(result, "logged_in_shown", {"status": 200, "fields": {"ret": 0}}, shown=("logged_in",))
 
     def test_error_shown_without_a_clear_answer_is_unclear_and_stops_the_day(self) -> None:
         # No result rule and HTTP 200: the page's error alone cannot tell a real
@@ -218,7 +237,8 @@ class PortalSyntheticTests(unittest.TestCase):
         portal, result = self.run_case(Scenario(), command="list", login_password="wrong-" + uuid.uuid4().hex,
                                        timeouts={"step_ms": 1500, "download_ms": 1500})
         self.assertEqual((result["code"], result["exit_status"]), ("LL_LOGIN_UNCLEAR", 20), result)
-        self.assert_login_block(result, "error_shown_answer_unclear", {"status": 200, "fields": {"result": "fail"}})
+        self.assert_login_block(result, "error_shown_answer_unclear", {"status": 200, "fields": {"result": "fail"}},
+                                shown=("login_error",))
         self.assertEqual(result["login"]["selectors"]["login_error"], {"matched": 1, "visible": 1})
         self.assertNotIn("drift", result)
         again_portal, again = self.run_case(Scenario(), command="list")

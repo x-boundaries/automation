@@ -363,6 +363,16 @@ class PlaywrightPortal:
 
         error_seen = False
         refused_at: float | None = None
+        submitted_at = 0.0
+        # Milliseconds after the submit click when each marker first showed.
+        first_seen: dict[str, int | None] = {"login_error": None, "logged_in": None}
+
+        def seen(key: str) -> bool:
+            if not self._visible(key):
+                return False
+            if first_seen[key] is None:
+                first_seen[key] = int((time.monotonic() - submitted_at) * 1000)
+            return True
 
         def outcome() -> str | None:
             # Success only on the logged-in marker; a refusal only from the
@@ -374,9 +384,9 @@ class PlaywrightPortal:
                 return "guard"
             if self._visible("otp_marker"):
                 return "otp"
-            if self._visible("logged_in"):
+            if seen("logged_in"):
                 return "ok"
-            if self._visible("login_error"):
+            if seen("login_error"):
                 error_seen = True
             if self._answer_verdict() == "refused":
                 refused_at = time.monotonic() if refused_at is None else refused_at
@@ -392,6 +402,7 @@ class PlaywrightPortal:
             self.before_submit()
         self._guard.open_write("login", uses=1, markers=body_markers(self._credentials.username))
         try:
+            submitted_at = time.monotonic()
             try:
                 submit.click()
             except Exception as exc:
@@ -407,7 +418,7 @@ class PlaywrightPortal:
             "ok": "logged_in_shown", "otp": "code_page_shown", "captcha": "bot_check",
             "guard": "guard_refused", "failed": "answer_refused",
         }.get(result) or self._unclear_reason(verdict, error_seen)
-        self.login_report = self._login_report(reason, error_seen)
+        self.login_report = self._login_report(reason, error_seen, first_seen)
         self._check_guard(during_login=True)
         if result == "ok":
             self._logged_in = True
@@ -443,16 +454,17 @@ class PlaywrightPortal:
             return "error_shown_answer_unclear"
         return "answer_unclear_nothing_shown"
 
-    def _login_report(self, reason: str, error_seen: bool) -> dict[str, Any]:
+    def _login_report(self, reason: str, error_seen: bool, first_seen: dict[str, int | None]) -> dict[str, Any]:
         """The login block: fixed reason, answer status and masked result
-        fields, whether the error marker showed, outcome marker counts."""
+        fields, whether the error marker showed, when each marker first showed
+        (ms after the submit click, null if never), outcome marker counts."""
 
         answer = None
         if self._login_answer is not None:
             status, fields = self._login_answer
             answer = {"status": status, "fields": {k: self._shown_value(v) for k, v in fields.items()}}
         return {"reason": reason, "answer": answer, "login_error_shown": error_seen,
-                "selectors": self._selector_counts(OUTCOME_SELECTORS)}
+                "first_seen_ms": dict(first_seen), "selectors": self._selector_counts(OUTCOME_SELECTORS)}
 
     def _shown_value(self, value: Any) -> Any:
         if isinstance(value, bool) or (isinstance(value, int) and abs(value) < 10**6):

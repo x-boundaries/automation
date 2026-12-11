@@ -95,6 +95,10 @@ Once the login was submitted, the line holds a `login` block:
   when it holds the username). Message texts, tokens and the rest of the
   body are never read or printed;
 - `login_error_shown`: whether the error marker showed during the wait;
+- `first_seen_ms`: for `login_error` and `logged_in`, how many milliseconds
+  after the submit click each marker first showed (`null` if it never did),
+  so a toast that came and went before the landing page can be told apart
+  from an error that stayed;
 - `selectors`: matched and visible counts for `logged_in`, `login_error` and
   `otp_marker` at the end of the wait (numbers only).
 
