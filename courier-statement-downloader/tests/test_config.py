@@ -180,6 +180,33 @@ class ConfigReaderTests(unittest.TestCase):
                                         "host": "api.example.com", "path": "/api/statements/export"})
         self.assertEqual(parse_config(data).writes[1].operations, ())
 
+    def test_login_result_rule_is_optional_and_strict(self) -> None:
+        self.assertIsNone(parse_config(filled_example()).login_result)
+        data = filled_example()
+        data["portal"]["login_result"] = {"field": "ret", "success": [0]}
+        rule = parse_config(data).login_result
+        self.assertEqual((rule.field, rule.success), ("ret", (0,)))
+        self.assertTrue(rule.accepts(0))
+        self.assertFalse(rule.accepts(False))  # false is not 0
+        self.assertFalse(rule.accepts("0"))
+        self.assertFalse(rule.accepts(10012))
+        for name, value in {
+            "field outside the fixed list": {"field": "msg", "success": [0]},
+            "no success values": {"field": "ret", "success": []},
+            "success not a list": {"field": "ret", "success": 0},
+            "success object": {"field": "ret", "success": [{"a": 1}]},
+            "success decimal": {"field": "ret", "success": [0.5]},
+            "success too large": {"field": "ret", "success": [1234567]},
+            "success text with a space": {"field": "result", "success": ["signed in"]},
+            "success placeholder": {"field": "result", "success": ["REPLACE_WITH_LOGIN_SUCCESS"]},
+            "unknown key": {"field": "ret", "success": [0], "message": "ok"},
+            "missing field": {"success": [0]},
+        }.items():
+            with self.subTest(name=name):
+                data = filled_example()
+                data["portal"]["login_result"] = value
+                self.assert_refused(data)
+
     def test_loopback_http_allowed_for_tests(self) -> None:
         data = filled_example()
         data["portal"]["base_url"] = "http://127.0.0.1:8123"
@@ -217,6 +244,24 @@ class ConfigReaderTests(unittest.TestCase):
             self.assertEqual(result["quiet_writes"], [])
             self.assertEqual(result["read_operations"], [{"method": "GET", "host": "{region}-gw.example.com",
                                                           "path": "/index.php/", "operations": ["_m=country_list"]}])
+            self.assertIsNone(result["login_result"])
+
+            # The captured gateway login shape (fake host), pinned with a result rule.
+            data = filled_example()
+            data["guard"]["writes"] = [{"purpose": "login", "method": "POST", "host": "sg-api.example.com",
+                                        "path": "/index.php/", "operations": ["_m=login_by_email_pwd"]}]
+            data["portal"]["login_result"] = {"field": "ret", "success": [0]}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                status = main(["--config", str(path), "check-config"])
+            self.assertEqual(status, 0)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["login_operations"], ["_m=login_by_email_pwd"])
+            self.assertEqual(result["writes"], [{"purpose": "login", "method": "POST", "host": "sg-api.example.com",
+                                                 "path": "/index.php/", "operations": ["_m=login_by_email_pwd"]}])
+            self.assertEqual(result["login_result"], {"field": "ret", "success": [0]})
+            path.write_text(json.dumps(filled_example()), encoding="utf-8")
 
             out = io.StringIO()
             with contextlib.redirect_stdout(out):

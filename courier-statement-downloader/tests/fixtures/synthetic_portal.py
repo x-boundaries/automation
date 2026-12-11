@@ -58,6 +58,11 @@ class Scenario:
     stray_dated_row: str = ""                   # a "Mon YYYY" row for this month in the newest year's list
     login_never_shows: bool = False             # the login page stays on a loader; its form never shows
     two_username_fields: bool = False           # the password form holds two username fields
+    toast_then_login: bool = False              # submit shows a role=alert "signing in" toast; a good login lands 1 s later
+    silent_refusal: bool = False                # a refused login shows nothing on the page
+    refusal_status: int = 200                   # HTTP status of a refusing login answer
+    echo_in_answer: bool = False                # a refusing answer also carries the username and a message
+    numeric_answer: bool = False                # answers are {"ret": 0} / {"ret": 10012, "msg": ...}
     files: dict[str, bytes] = field(default_factory=dict)
 
     def file_for(self, name: str) -> bytes:
@@ -182,10 +187,16 @@ class SyntheticPortal:
                         return self._send(200, b'{"result": "order accepted"}', "application/json")
                     if portal.scenario.otp:
                         return self._send(200, b'{"result": "otp"}', "application/json")
-                    if sent.get("u") == portal.scenario.username and sent.get("p") == portal.scenario.password:
-                        return self._send(200, b'{"result": "ok"}', "application/json",
+                    scenario = portal.scenario
+                    if sent.get("u") == scenario.username and sent.get("p") == scenario.password:
+                        ok = b'{"ret": 0, "msg": "ok"}' if scenario.numeric_answer else b'{"result": "ok"}'
+                        return self._send(200, ok, "application/json",
                                           {"Set-Cookie": SESSION_COOKIE + "; Path=/"})
-                    return self._send(200, b'{"result": "fail"}', "application/json")
+                    refusal = {"ret": 10012, "msg": "Wrong login"} if scenario.numeric_answer else {"result": "fail"}
+                    if scenario.echo_in_answer:
+                        refusal.update(code=scenario.username, msg="No account for " + scenario.username)
+                    return self._send(scenario.refusal_status, json.dumps(refusal).encode("utf-8"),
+                                      "application/json")
                 return self._send(200, b'{"result": "accepted"}', "application/json")
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -236,6 +247,10 @@ class SyntheticPortal:
         probe = ("document.getElementById('username').oninput = e =>"
                  " fetch('/api/accounts/' + encodeURIComponent(e.target.value) + '/status').catch(() => {});"
                  if self.scenario.username_probe else "")
+        toast = ("document.getElementById('toast').style.display = 'block';"
+                 if self.scenario.toast_then_login else "")
+        land_ms = 1000 if self.scenario.toast_then_login else 0
+        show_error = "" if self.scenario.silent_refusal else "document.getElementById('login-error').style.display = 'block';"
         return f"""<!doctype html><html><body>
 <div id="code-first"><p>We will send a code to your phone.</p>
 <button id="use-password" type="button">Log in with password</button></div>
@@ -243,6 +258,7 @@ class SyntheticPortal:
 <input id="username" autocomplete="off">{second_username}<input id="password" type="password">
 <button id="submit" type="button">Log in</button></form>
 <div id="login-error" style="display:none">Wrong login</div>
+<div id="toast" role="alert" style="display:none">Signing in</div>
 <input id="otp-input" style="display:none" placeholder="code">
 {captcha}
 <script>
@@ -254,12 +270,13 @@ document.getElementById('use-password').onclick = () => {{
 }};
 document.getElementById('submit').onclick = async () => {{
   {decoy}
+  {toast}
   const r = await fetch('{login_url}', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
     body: JSON.stringify({{u: document.getElementById('username').value, p: document.getElementById('password').value}})}});
   const j = await r.json();
-  if (j.result === 'ok') location.href = '{landing}';
+  if (j.result === 'ok' || j.ret === 0) setTimeout(() => {{ location.href = '{landing}'; }}, {land_ms});
   else if (j.result === 'otp') document.getElementById('otp-input').style.display = 'block';
-  else document.getElementById('login-error').style.display = 'block';
+  else {{ {show_error} }}
 }};
 </script></body></html>""".encode("utf-8")
 

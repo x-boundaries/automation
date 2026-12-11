@@ -22,6 +22,7 @@ CODES: dict[str, tuple[int, str]] = {
     "LL_CREDENTIALS_MISSING": (EXIT_CONFIG, "The portal login is not set for this run."),
     "LL_BROWSER_UNAVAILABLE": (EXIT_CONFIG, "The bot's browser could not start on this PC."),
     "LL_LOGIN_FAILED": (EXIT_ACTION_REQUIRED, "The portal refused the login. Check the stored login; the bot does not retry today."),
+    "LL_LOGIN_UNCLEAR": (EXIT_ACTION_REQUIRED, "The portal did not clearly accept or refuse the login. The login block says why; the bot does not retry today."),
     "LL_OTP_REQUIRED": (EXIT_ACTION_REQUIRED, "The portal asked for a one-time code. The bot never enters codes; a person must log in."),
     "LL_CAPTCHA": (EXIT_ACTION_REQUIRED, "The portal showed a bot check. The bot stopped and does not retry today."),
     "LL_LAYOUT_DRIFT": (EXIT_FAILED, "The portal page did not look as expected. The bot stopped without filing anything."),
