@@ -166,6 +166,7 @@ instead; after it, every create also raises `created_after_wait`.
 | Round 7: an AC2 MemberNo is exactly the phone (round 7c: `65` + 8 digits or the 8 digits), and its `CreatedTime` is within `memberno_link_window_minutes` of the sign-up time (`registration_at`, either way) | Link, no create; name not used | `memberno_and_created_time_match` |
 | Round 7c: both forms of the number are MemberNos in AC2 | No link, no create (pending `SKIPPED`); alert with the masked MemberNo. Round 9 (G2 M2): AC2 -> Shopify applies the same rule | `memberno_conflict` |
 | Round 7: that MemberNo exists, outside the window | No link, no create (pending `SKIPPED`); alert with the MemberNo masked to its last 3 characters | `memberno_exists_outside_window` |
+| XT till status slice S4 (only with `xt_state_root`): that MemberNo exists outside the window, and the XT till status tool created exactly that record for exactly this Shopify customer (its ledger, read only) | Link, no create, no alert. AutoCount -> Shopify applies the same rule when it finds the traveller's customer by phone (the record is out of scope while it is on the traveller type; the daily out-of-scope recheck decides it once it is `GUEST`) | `xt_created_record` |
 | Round 7: that MemberNo exists, but a time is missing or unreadable | No link, no create (pending `SKIPPED`); alert | `created_time_missing` |
 | No MemberNo is the phone, but the phone is in AC2 otherwise (MobilePhone normalises to it, or the 8 digits are embedded in a longer MemberNo) and the name rule below matches | Link, no create | `phone_and_name_match` |
 | Several such records match the name | Skip (never guessed, never merged) | `phone_on_multiple_records` |
@@ -530,6 +531,7 @@ Unknown keys, at the top level or nested, are refused.
 | `backfill_members_max_per_call` | `null` | #155 BF2b (design 2.7): 1-25 customers a `backfill-members` call may create (`--max` 1 to this). `null`: `max_writes_per_run`, the BF2a cap. Used only by the backfill (S6 keeps `max_writes_per_run`). Not more than `backfill_members_max_per_hour` |
 | `backfill_members_max_per_hour` | `null` | #155 BF2b: 1-60 writes (all kinds, from the ledger) in any 60 minutes that a backfill call may reach before it stops (`backfill_hour_cap_reached`). `null`: 4 x `max_writes_per_run` (20), the BF2a cap. Set both in the backfill's own config copy for a sitting, with the daily summary's `backfill_members_window` declaring the same caps and dates (a backfill create outside a declared window, or over its caps, stops the next summary) |
 | `member_core_state_root` | `null` | #155 slice BF1: the member core's (#268) state root. When set, the backfill and `coverage` read its active claim links read-only (its ledger version must be 2, the one this module knows, else `member_core_ledger_version_unknown` before any decision; its meta must be the member core's, bound to the same book and store); a member is then linked if either ledger says so. A pair staff unlinked there is never linked by the backfill. `null`: not read, and the output says `"member_core_ledger": "not_configured"`. Must not be this sync's own `state_root` |
+| `xt_state_root` | `null` | XT till status slice S4: the XT till status tool's state root. When set, every sync run reads that tool's ledger once at its start, read-only (version 2, bound to the same book, store and domain), for the records it created, and links a traveller's sign-up to one (matching rules, `xt_created_record`). A ledger that cannot be read is counted (`xt_ledger_unreadable`) and the sync decides as before (the alert, an operator links by hand). Must differ from `state_root` and `member_core_state_root`. `check-config` adds `xt_state_root_set: true` only when set |
 | `forms_watch_enabled` | `false` | #155 slice FH1: the forms watch (section "Forms watch" below): each run, after both directions, reads the copy records of customers tagged `xb-form-signup` and counts them. Reads only: no Shopify, AutoCount or n8n write, no new scope |
 | `forms_watch_since` | `null` | #155 FH1: a Singapore date `YYYY-MM-DD`, required when the watch is on (`sync_config_forms_watch_since_required`); records of customers updated before it are never read |
 | `forms_watch_max_pages` | `4` | #155 FH1: 1-20 pages of 50 customers per run; also bounds the K6 email reads (pages x 50 a run) |
@@ -2273,6 +2275,34 @@ does any of them):
 
 Off switch: `Disable-ScheduledTask -TaskPath '\XB\' -TaskName
 'XB-MemberSync-DailySummary'` (by hand; it touches only the summary task).
+
+#### XT till status creates in the email (XT till status slice S4)
+
+The XT till status tool creates AutoCount records for travellers (step
+S2-L6 of its runbook). Each is an AutoCount insert, so the line "New AC2
+members 24h" would count it as "by staff". With the optional settings key
+`xt_till_status` (absent or `enabled` false: nothing changes), the summary
+runs that tool's `digest --hours 24` (its sibling script
+`xb_xt_till_status.py`, read only, pinned argv, its own timeout) and:
+
+- takes its `creates` (creates that landed, and held creates the owner
+  released as intended) out of "by staff" (never below zero), and shows them
+  in the email's alert line as `xt_till_creates` (the n8n event is closed:
+  no new key, as `backfill_members_creates`);
+- when that digest cannot be read (refused, timed out, no answer, a bad
+  count), shows `xt_till_creates_unknown` and leaves "by staff" unknown
+  (`null`, shown as "n/a"), never a guess. Never a STOP or WARN.
+
+```json
+"xt_till_status": {"enabled": true, "config_path": "C:\\XB\\example\\xt_till_status_live.json",
+                   "state_root": "C:\\XB\\example\\xt-state", "timeout_seconds": 20}
+```
+
+The same four keys and rules as a member tool (refusal
+`settings_xt_till_status_invalid`); the record folder is never inside its
+state root (`output_dir_inside_tool_state`), and its timeout counts towards
+the task's limit. The summary's task account must be able to read the XT
+tool's config and ledger (a live check when it is switched on).
 
 #### Member tools in the email (#288 member email wiring)
 

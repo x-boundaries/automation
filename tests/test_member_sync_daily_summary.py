@@ -2603,5 +2603,124 @@ class FormsSummaryTests(SummaryTestCase):
         self.assertNotIn("forms_", text.replace(summary.FORMS_FLOW_SILENT, ""))
 
 
+
+
+# ------------------------------------------------------------------------------------------------
+# XT till status slice S4: the XT tool's creates, apart from staff's
+# ------------------------------------------------------------------------------------------------
+
+def xt_digest(creates=1, **overrides):
+    """The XT till status tool's digest answer (its own shape; creates from sign-up sync slice S4)."""
+
+    value = {"status": "ok", "command": "digest", "hours": 24, "runs": {"completed": 13, "unfinished": 0, "failed": 0}, "alerts": {},
+             "open_writes": 0, "creates": creates, "latest": {}}
+    value.update(overrides)
+    return value
+
+
+class XtRunner(FakeRunner):
+    """FakeRunner plus the XT till status tool's digest, answered by its script name."""
+
+    def __init__(self, xt=None, xt_code=0, **kwargs):
+        super().__init__(**kwargs)
+        self.xt = xt_digest() if xt is None else xt
+        self.xt_code = xt_code
+        self.timeouts: list[int] = []
+
+    def __call__(self, argv, timeout):
+        self.timeouts.append(timeout)
+        if len(argv) > 1 and Path(argv[1]).name == "xb_xt_till_status.py":
+            self.calls.append(list(argv))
+            if isinstance(self.xt, BaseException):
+                raise self.xt
+            text = self.xt if isinstance(self.xt, str) else json.dumps(self.xt)
+            return self.xt_code, "tool noise line\n" + text + "\n"
+        return super().__call__(argv, timeout)
+
+
+class XtTillCreatesTests(SummaryTestCase):
+    """XT till status slice S4. The XT till status tool creates AutoCount records for travellers;
+    today the morning summary counts each as "by staff". With the optional ``xt_till_status``
+    setting the summary runs that tool's read-only digest and takes its creates out of "by staff",
+    shown apart in the email's alert line; the event's shape and the n8n check are unchanged."""
+
+    def setUp(self):
+        super().setUp()
+        self.xt_root = self.temp / "xt-state"
+        self.xt_root.mkdir()
+        self.xt_config = self.temp / "xt_till_status_live.json"
+
+    def xt_value(self, **changes):
+        value = {"enabled": True, "config_path": str(self.xt_config), "state_root": str(self.xt_root), "timeout_seconds": 20}
+        value.update(changes)
+        return value
+
+    def xt_settings(self, **changes):
+        value = self.settings_value()
+        value["xt_till_status"] = self.xt_value(**changes)
+        return summary.parse_settings(value)
+
+    def refused(self, value):
+        with self.assertRaises(summary.SummaryError) as caught:
+            summary.parse_settings(value)
+        return caught.exception.code
+
+    def test_absent_or_off_changes_nothing(self):
+        before = self.run_daily(runner=XtRunner())
+        self.assertEqual(self.runner.calls[-1][2], "digest")  # the sync's digest; no XT child
+        off = self.run_daily(runner=XtRunner(), settings=self.xt_settings(enabled=False))
+        self.assertEqual(off, before)
+        self.assertNotIn(str(summary.XT_SCRIPT), [part for call in self.runner.calls for part in call])
+        self.assertEqual((before["new_members_24h"]["by_sync"], before["new_members_24h"]["by_staff"]), (1, 2))
+
+    def test_xt_creates_come_out_of_by_staff_and_show_in_the_alert_line(self):
+        event = self.run_daily(runner=XtRunner(xt=xt_digest(creates=1)), settings=self.xt_settings())
+        self.assertEqual({k: event["new_members_24h"][k] for k in ("total", "by_sync", "by_staff")}, {"total": 3, "by_sync": 1, "by_staff": 1})
+        self.assertEqual(event["digest"]["alerts"][summary.XT_CREATES_SHOWN], 1)
+        self.assertEqual((event["result"], event["stop_reasons"], event["schema"]), ("CLEAN", [], summary.EVENT_SCHEMA))
+        self.assertEqual(self.runner.calls[-1], [sys.executable, str(summary.XT_SCRIPT), "digest", "--config", str(self.xt_config), "--hours", "24"])
+        self.assertEqual(self.runner.timeouts[-1], 20)
+        many = self.run_daily(runner=XtRunner(xt=xt_digest(creates=9)), settings=self.xt_settings())
+        self.assertEqual(many["new_members_24h"]["by_staff"], 0)  # never below zero
+
+    def test_an_unreadable_xt_digest_makes_by_staff_unknown_never_a_stop(self):
+        cases = {
+            "refused": XtRunner(xt={"status": "refused", "code": "xt_ledger_missing"}, xt_code=2),
+            "exit_code": XtRunner(xt=xt_digest(), xt_code=1),
+            "timed_out": XtRunner(xt=subprocess.TimeoutExpired(["x"], 20)),
+            "no_start": XtRunner(xt=OSError("not found")),
+            "garbage": XtRunner(xt="not json"),
+            "negative": XtRunner(xt=xt_digest(creates=-1)),
+            "no_key": XtRunner(xt={"status": "ok", "command": "digest"}),
+        }
+        for name, runner in cases.items():
+            with self.subTest(name=name):
+                event = self.run_daily(runner=runner, settings=self.xt_settings())
+                self.assertEqual((event["new_members_24h"]["by_sync"], event["new_members_24h"]["by_staff"]), (1, None))
+                self.assertEqual(event["digest"]["alerts"][summary.XT_CREATES_UNKNOWN], 1)
+                self.assertNotIn(summary.XT_CREATES_SHOWN, event["digest"]["alerts"])
+                self.assertEqual(event["result"], "CLEAN")
+
+    def test_settings(self):
+        self.assertIsNone(self.settings()["xt_till_status"])
+        self.assertEqual(self.xt_settings()["xt_till_status"], self.xt_value())
+        for bad in ({"enabled": True}, self.xt_value(enabled="yes"), self.xt_value(timeout_seconds=5), self.xt_value(config_path="relative.json"),
+                    {**self.xt_value(), "extra": 1}, None):
+            with self.subTest(bad=bad):
+                value = self.settings_value()
+                value["xt_till_status"] = bad
+                self.assertEqual(self.refused(value), "settings_xt_till_status_invalid")
+        value = self.settings_value()
+        value["xt_till_status"] = self.xt_value(state_root=str(self.out))
+        self.assertEqual(self.refused(value), "output_dir_inside_tool_state")
+        base = summary.worst_case_seconds(self.settings())
+        self.assertEqual(summary.worst_case_seconds(self.xt_settings()), base + 20)
+        self.assertEqual(summary.worst_case_seconds(self.xt_settings(enabled=False)), base)
+
+    def test_the_xt_script_is_the_sibling_file(self):
+        self.assertEqual(summary.XT_SCRIPT, ROOT / "directlocal" / "xb_xt_till_status.py")
+        self.assertTrue(summary.XT_SCRIPT.is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

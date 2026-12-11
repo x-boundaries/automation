@@ -261,35 +261,32 @@ class ConfigTests(Base):
                 value = json.loads(path.read_text(encoding="utf-8"))[key]
                 self.assertRegex(value, r"\AC:\\XB\\xb[0-9]{3}-[a-z-]+\Z", (path.name, key))
 
-    def test_s2_switches_wait_for_s3_and_s4(self):
-        """r2 5: AutoCount writes need S3 merged, creates also S4; creates
-        need the moves; the tag switch stands alone."""
-        self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True)), "xt_config_ac2_write_needs_s3")
+    def test_s2_switch_rules(self):
+        """r2 5: creates need the moves; the tag switch stands alone. Both
+        dependency flags are gone: S3's member core readiness row holds each
+        move instead (tests.test_xt_till_moves), and S4's sign-up sync link
+        is a live step before create_enabled (runbook S2-L6)."""
+        self.assertFalse(hasattr(xt, "AC2_WRITES_NEED_S3") or hasattr(xt, "CREATES_NEED_S4"))
+        self.assertTrue(self.cfg(ac2_write_enabled=True).ac2_write_enabled)
         self.assertEqual(self.code(lambda: self.cfg(create_enabled=True)), "xt_config_create_needs_ac2_write")
         self.assertTrue(self.cfg(tag_write_enabled=True).tag_write_enabled)
         for key in xt.S2_SWITCHES:
             self.assertEqual(self.code(lambda: self.cfg(**{key: "yes"})), f"xt_config_{key}_invalid")
-        with mock.patch.object(xt, "AC2_WRITES_NEED_S3", False):
-            self.assertTrue(self.cfg(ac2_write_enabled=True).ac2_write_enabled)
-            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, create_enabled=True)), "xt_config_create_needs_s4")
-            with mock.patch.object(xt, "CREATES_NEED_S4", False):
-                self.assertTrue(self.cfg(ac2_write_enabled=True, create_enabled=True).create_enabled)
-        self.assertEqual((xt.AC2_WRITES_NEED_S3, xt.CREATES_NEED_S4), (True, True))  # each dependency's PR clears its flag
+        self.assertTrue(self.cfg(ac2_write_enabled=True, create_enabled=True).create_enabled)
 
     def test_live_book_ac2_writes_need_lock_credential_and_login_mode(self):
         """As the removals tool: the shared lock root, the live Credential
         Manager target and a login mode, before any AutoCount write."""
         live = {"autocount_book": "AED_XBOUNDARIES"}
-        with mock.patch.object(xt, "AC2_WRITES_NEED_S3", False):
-            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live)), "xt_config_type_move_state_root_required")
-            move = {"type_move_state_root": str(self.temp / "move")}
-            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live, **move)), "xt_config_ac2_credential_target_live_required")
-            cred = {"ac2_credential_target": "XB-AC2-MemberSync"}
-            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live, **move, **cred)), "xt_config_ac2_login_mode_live_required")
-            self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, ac2_login_mode="dedicated", **live, **move, **cred)),
-                             "xt_config_ac2_refused_user_ids_live_required")
-            config = self.cfg(ac2_write_enabled=True, ac2_login_mode="owner_shared", **live, **move, **cred)
-            self.assertEqual(config.summary()["s2_switches"], {"ac2_write_enabled": True, "create_enabled": False, "tag_write_enabled": False})
+        self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live)), "xt_config_type_move_state_root_required")
+        move = {"type_move_state_root": str(self.temp / "move")}
+        self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live, **move)), "xt_config_ac2_credential_target_live_required")
+        cred = {"ac2_credential_target": "XB-AC2-MemberSync"}
+        self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, **live, **move, **cred)), "xt_config_ac2_login_mode_live_required")
+        self.assertEqual(self.code(lambda: self.cfg(ac2_write_enabled=True, ac2_login_mode="dedicated", **live, **move, **cred)),
+                         "xt_config_ac2_refused_user_ids_live_required")
+        config = self.cfg(ac2_write_enabled=True, ac2_login_mode="owner_shared", **live, **move, **cred)
+        self.assertEqual(config.summary()["s2_switches"], {"ac2_write_enabled": True, "create_enabled": False, "tag_write_enabled": False})
         self.assertEqual(self.code(lambda: self.cfg(ac2_credential_target="XB-AC2-MemberSync")), "xt_config_ac2_credential_target_live_only")
         self.assertEqual(self.code(lambda: self.cfg(ac2_login_mode="shared")), "xt_config_ac2_login_mode_invalid")
         self.assertEqual(self.code(lambda: self.cfg(ac2_login_mode="owner_shared", ac2_refused_user_ids=["OWNER1"])),
@@ -1218,7 +1215,13 @@ class CliTests(Base):
         code, out = self.main("observe", "--config", path, factory=self.factory)
         self.assertEqual((code, out["counts"]["would_lower"], out["alert_status"]), (0, 1, "disabled"))
         self.assert_private(out)
-        self.assertEqual(self.main("status", "--config", path)[1]["runs"], 1)
+        status = self.main("status", "--config", path)[1]
+        # Slice S3 (G2 L1): status shows whether the member core is ready
+        # for AutoCount moves (here no member core ledger: not ready).
+        self.assertEqual((status["runs"], status["member_core_ready"]), (1, False))
+        ready = (json.loads(Path(path).read_text(encoding="utf-8"))["xt_member_type"], dl.ts(self.now), dl.ts(self.now))
+        with mock.patch.object(xt.tags, "read_member_core_traveller_type", lambda config: ready):
+            self.assertIs(self.main("status", "--config", path)[1]["member_core_ready"], True)
         code, digest = self.main("digest", "--config", path)
         self.assertEqual((digest["runs"]["completed"], digest["latest"]["would_lower"]), (1, 1))
 

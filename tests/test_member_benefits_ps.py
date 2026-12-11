@@ -396,6 +396,43 @@ class BenefitsBridgeTests(unittest.TestCase):
         for m in state["members"]:
             self.assertEqual((m["MemberType"], m["ExpiryDate"], m["RegisterDate"]), ("MEMBER", NEW_EXPIRY + ".000", "2024-07-01T00:00:00.000"))
 
+    def test_s3_a_traveller_type_upgrades_to_member_like_a_guest(self):
+        """#355 slice S3: the traveller type (a fake name here) is an upgrade
+        source in the child; the same claim, single save and read-back."""
+        self.set_state(members=[member(1, member_type="TRIPX")], member_types=["Default", "MEMBER", "GUEST", "TRIPX"])
+        code, out, _, fence = self.save(1, payload(1, from_type="TRIPX"))
+        self.assertEqual((code, out["status"], out["readback_type_match"], out["fields_unchanged"]), (0, "saved", True, True), out)
+        self.assertTrue((self.claims / f"{fence}.claim").exists())
+        state = self.fake()
+        self.assertEqual([sorted(w) for w in state["written"]], [["ExpiryDate", "MemberType"]])
+        self.assertEqual(state["members"][0]["MemberType"], "MEMBER")
+
+    def test_s3_traveller_skips_and_refusals_write_nothing(self):
+        self.set_state(members=[member(1, member_type="TRIPX"), member(2, member_type="OTHERX"), member(3)],
+                       member_types=["Default", "MEMBER", "GUEST", "TRIPX", "OTHERX"])
+        refused = [
+            (payload(1, from_type="member"), 1, {"error": "benefit_type_not_allowed"}),
+            (payload(1, from_type=" Guest"), 1, {"error": "benefit_type_not_allowed"}),
+            (payload(1, from_type="DEFAULT"), 1, {"error": "benefit_type_not_allowed"}),
+            (payload(1, from_type="TRIP X"), 1, {"error": "benefit_type_not_allowed"}),
+            (payload(1, kind="extend", from_type="TRIPX"), 1, {"error": "benefit_type_not_allowed"}),
+            # The type read now must be exactly the source the parent read.
+            (payload(2, from_type="TRIPX"), 0, {"status": "skipped", "code": "type_not_in_scope_now"}),
+            (payload(3, from_type="TRIPX"), 0, {"status": "skipped", "code": "type_changed_since_read"}),
+        ]
+        for index, (value, exit_code, expected) in enumerate(refused):
+            with self.subTest(value=value):
+                code, out, _, fence = self.save(index + 1, value)
+                self.assertEqual((code, out), (exit_code, expected))
+                self.assertFalse((self.claims / f"{fence}.claim").exists())
+        self.assertEqual(self.fake()["saves"], 0)
+
+    def test_s3_the_traveller_type_must_exist_in_the_book(self):
+        self.set_state(members=[member(1, member_type="TRIPX")])  # TRIPX is not a MemberType here
+        code, out, _, fence = self.save(1, payload(1, from_type="TRIPX"))
+        self.assertEqual((code, out), (1, {"error": "member_type_unknown"}))
+        self.assertFalse((self.claims / f"{fence}.claim").exists())
+
     def test_extend_moves_only_the_expiry_later(self):
         self.set_state(members=[member(1, member_type="MEMBER", expiry="2028-01-31T00:00:00.000")])
         code, out, _, _ = self.save(1, payload(1, kind="extend", expected_expiry="2028-01-31T00:00:00.000"))

@@ -273,6 +273,10 @@ on:
       - "dashboards/hub/hub_metrics.js"
       - "tests/test_hub_metrics.py"
       - "tests/fixtures/hub_metrics.fake.fixture"
+      # Hub Report mode (#246 Hub H3): the report PDF writer; the `rest` shard runs tests/test_hub_report.py
+      # (Node over the same fake fixture). Exact entries.
+      - "dashboards/hub/hub_pdf.js"
+      - "tests/test_hub_report.py"
       # AP approvals page (#117). The `rest` shard runs tests/test_ap_approval_page.py (the real page in headless
       # Chrome on the runner image behind fake Google Drive and Sheets connectors, fake rows). Exact entries.
       - "dashboards/ap_approvals/approval_page.html"

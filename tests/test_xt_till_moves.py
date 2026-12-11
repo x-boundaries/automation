@@ -8,8 +8,9 @@ and the two tag mutations, over the codes' customer tags). The PowerShell
 child is tested under real PowerShell in ``test_xt_till_moves_ps.py``. Fake
 data only: example.com, built-in-code numbers.
 
-The two dependency flags (``AC2_WRITES_NEED_S3``, ``CREATES_NEED_S4``) are
-patched off here, as the S3 and S4 pull requests will set them.
+The member core readiness row (slice S3) is faked
+through the engine's ``core_traveller`` read: by default it names the
+configured type, written now; ``self.core_marker`` overrides it.
 """
 
 from __future__ import annotations
@@ -115,12 +116,7 @@ class TripBase(Base):
         self.tagshop = TagShopify(self.shopify)
         self.busy = False
         self.now = NOW
-        patcher = mock.patch.object(xt, "AC2_WRITES_NEED_S3", False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        patcher = mock.patch.object(xt, "CREATES_NEED_S4", False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.core_marker = None  # None: the member core knows the configured type, row written now, by its latest run
 
     @contextmanager
     def lock(self):
@@ -128,10 +124,18 @@ class TripBase(Base):
             raise dl.DirectLocalError("type_move_running")
         yield
 
+    def core_traveller(self, config):
+        def read():
+            marker = self.core_marker
+            if isinstance(marker, Exception):
+                raise marker
+            return marker if marker is not None else (config.xt_member_type, dl.ts(self.now), dl.ts(self.now))
+        return read
+
     def trip_engine(self, config) -> xt.XtEngine:
         ledger = self.ledgers[0] if self.ledgers else self.ledger(config)
         return xt.XtEngine(config, ledger, shopify=self.tagshop, book=self.book, ac2=self.ac2, move_lock=self.lock,
-                           writer_probe=lambda pid, created: "exited",
+                           writer_probe=lambda pid, created: "exited", core_traveller=self.core_traveller(config),
                            inputs=lambda: (list(self.sync_links), list(self.claims), list(self.voided)))
 
     def run_trip(self, *, apply=True, **overrides) -> dict:
@@ -494,6 +498,43 @@ class MoveTests(TripBase):
         self.assertEqual(self.run_trip(apply=True, ac2_write_enabled=False, shopify_write_enabled=True)["counts"]["would_type_on"], 1)
         self.assertEqual(self.ac2.saves, [])
 
+    def test_moves_wait_until_the_member_core_knows_the_type(self):
+        """Slice S3: no AutoCount move unless the member core's ledger row
+        names this tool's type and was written within a day; else alert
+        member_core_not_ready and write nothing (a traveller's S$300 order
+        read by a member core without the type would be settled out of scope
+        for good). Observe asks only while the AutoCount switch is on (it
+        alerts the same way and moves nobody anyway); undo is never held."""
+        code, member_no = self.traveller(1)
+        now = dl.ts(self.now)
+        stale = dl.ts(self.now - xt.MEMBER_CORE_FRESH - timedelta(minutes=1))
+        ahead = dl.ts(self.now + timedelta(hours=1))
+        hour_ago, half_hour_ago = dl.ts(self.now - timedelta(hours=1)), dl.ts(self.now - timedelta(minutes=30))
+        for marker in ((None, None, None), ("TRAVEL2", now, now), (XT.lower(), now, now), (XT, stale, stale), (XT, ahead, ahead),
+                       (XT, "garbage", now),
+                       # G2 M1: a later run that did not write the row (the member
+                       # core rolled back to older code), no run, an unreadable run time.
+                       (XT, hour_ago, half_hour_ago), (XT, now, None), (XT, now, "garbage"),
+                       dl.DirectLocalError("member_core_ledger_missing")):
+            self.core_marker = marker
+            result = self.run_trip()
+            self.assertIn("member_core_not_ready", result["alerts"], marker)
+            self.assertEqual((self.ac2.saves, self.book.members[member_no], result["counts"].get("type_on")), ([], "GUEST", None), marker)
+        self.assertNotIn("member_core_not_ready", self.run_trip(apply=False)["alerts"])
+        self.assertIn("member_core_not_ready", self.run_trip(apply=False, ac2_write_enabled=True)["alerts"])
+        self.assertNotIn("member_core_not_ready", self.run_trip(ac2_write_enabled=False, shopify_write_enabled=True)["alerts"])
+        nearly_stale = dl.ts(self.now - xt.MEMBER_CORE_FRESH + timedelta(minutes=1))
+        self.core_marker = (XT, nearly_stale, nearly_stale)
+        result = self.run_trip()
+        self.assertNotIn("member_core_not_ready", result["alerts"])
+        self.assertEqual((result["counts"]["type_on"], self.book.members[member_no]), (1, XT))
+        # The way back waits too while the run is held, but undo never does.
+        self.core_marker = (None, None, None)
+        self.use_up(code)
+        self.assertEqual((self.run_trip()["counts"].get("type_off"), self.book.members[member_no]), (None, XT))
+        result = self.trip_engine(self.cfg(ac2_write_enabled=True)).undo(limit=5, apply=True)
+        self.assertEqual((result["counts"]["type_off"], self.book.members[member_no]), (1, "GUEST"))
+
     def test_type_name_change_with_open_records_refuses_writes(self):
         code, _ = self.traveller(1)
         self.run_trip()
@@ -560,6 +601,11 @@ class CreateTests(TripBase):
                           "name": "Fake Traveller", "mobile_phone": sg(1), "register_date": "2026-12-01"})
         period = self.ledger_rows("periods")[0]
         self.assertEqual((period["origin"], period["original_type"]), ("created", "GUEST"))
+        # Sign-up sync slice S4: the digest counts the creates of its window
+        # (the member daily summary shows them apart from staff's).
+        digest = xt.ledger_digest(self.root, hours=24, now=self.now, config=self.cfg())
+        self.assertEqual(digest["creates"], 1)
+        self.assertEqual(xt.ledger_digest(self.root, hours=1, now=self.now + timedelta(hours=2), config=self.cfg())["creates"], 0)
         row = self.ledger_rows("type_moves")[0]
         self.assertNotIn("name", row.keys())  # the ledger keeps no name or email
 
@@ -649,6 +695,29 @@ class UnclearWriteTests(TripBase):
         result = self.trip_engine(self.cfg(ac2_write_enabled=True, create_enabled=True)).resolve()
         self.assertEqual(result["resolved"], {"create:HELD:resolved_unclear": 1})
         self.assertEqual(self.ledger_rows("periods"), [])
+
+    def test_the_digest_counts_a_held_create_the_owner_released(self):
+        """Sign-up sync slice S4 (G2 L2): a HELD create released as intended
+        opens its period while its move row stays HELD; the digest counts it
+        with the DONE creates. Unreleased, it is not a create yet."""
+
+        self.traveller(1, member_type=None)
+        self.tagshop.customers[customer_gid(1)] = mv.Customer(customer_gid(1), "Fake", "Traveller", "fake1@example.com", "+" + sg(1))
+        self.ac2.answer = mv.SaveOutcome("HELD", "readback_fields_changed", "2026-12-01T12:00:01.007", True, ("Name",))
+        result = self.run_trip(create_enabled=True)
+        ref = next(r["move_ref"] for r in result["refs"] if r["code"] == "move_held")
+        move = self.ledger_rows("type_moves")[0]
+        self.assertEqual((move["kind"], move["state"]), ("create", "HELD"))
+        digest = lambda: xt.ledger_digest(self.root, hours=24, now=self.now, config=self.cfg())["creates"]
+        self.assertEqual(digest(), 0)
+        self.ac2.answer = None
+        self.book.members[move["member_no"]] = XT
+        self.now = NOW + timedelta(minutes=10)
+        engine = self.trip_engine(self.cfg(ac2_write_enabled=True, create_enabled=True))
+        engine.release_held(move_ref=ref, member_last3=move["member_no"][-3:], finding="as_intended", apply=True)
+        self.assertEqual([p["origin"] for p in self.ledger_rows("periods")], ["created"])
+        self.assertEqual(self.ledger_rows("type_moves")[0]["state"], "HELD")
+        self.assertEqual(digest(), 1)
 
     def test_held_latches_until_the_owner_release_proves_the_finding(self):
         code, member_no = self.traveller(1)
@@ -777,7 +846,7 @@ class LedgerTests(TripBase):
         status = self.ledgers[0].status(self.cfg())
         self.assertEqual((status["open_moves"], status["type_moves"]), (1, {"on:UNCERTAIN": 1}))
         digest = xt.ledger_digest(self.root, hours=24, now=self.now, config=self.cfg())
-        self.assertEqual(digest["open_writes"], 1)
+        self.assertEqual((digest["open_writes"], digest["creates"]), (1, 0))  # an "on" move is not a create
 
 
 class CliTests(TripBase):
@@ -793,7 +862,7 @@ class CliTests(TripBase):
 
         out = StringIO()
         factory = lambda config, ledger, apply: xt.XtEngine(config, ledger, shopify=self.tagshop, book=self.book, ac2=self.ac2, move_lock=self.lock,  # noqa: E731
-                                                            writer_probe=lambda pid, created: "exited",
+                                                            writer_probe=lambda pid, created: "exited", core_traveller=self.core_traveller(config),
                                                             inputs=lambda: (self.sync_links, self.claims, self.voided))
         with mock.patch.object(sys, "stdout", out), mock.patch.object(xt.dl, "verify_private_state", lambda root: None), \
                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.temp / "elsewhere")}):
