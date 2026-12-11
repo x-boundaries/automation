@@ -877,9 +877,8 @@
       var why = str(s.text).replace(/^(Provisional(: )?)+/, "");
       return str(s.platform) + (why ? " (" + why + ")" : "");
     });
-    return "Save as the sent report is off for " + monthLabel(view.month) + " until " + (st.length === 2 ? "both platforms are" : "every platform is") +
-      " final, because the figures can still change. Not final yet: " + each.join("; ") + ". " + FINAL_RULE +
-      " A month can be saved once its status shows Final for " + (st.length === 2 ? "both" : "every platform") + ".";
+    return monthLabel(view.month) + " can be saved as the sent report once " + (st.length === 2 ? "both platforms are" : "every platform is") +
+      " final; until then its figures can still change. Not final yet: " + each.join("; ") + ". " + FINAL_RULE;
   }
 
   /* reportSnapshot(view, meta) -> the frozen copy kept when a report is saved as sent. meta: { savedAt (ISO

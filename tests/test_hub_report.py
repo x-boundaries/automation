@@ -233,10 +233,9 @@ class SaveHoldTests(ReportCase):
     def test_a_provisional_month_names_the_platform_its_reason_and_the_final_rule(self):
         out = self.call(fn="hold", itemDays=self.main["item_days"], feed=self.main["feed"], month="2026-10")
         self.assertEqual(out["text"],
-                         "Save as the sent report is off for Oct 2026 until both platforms are final, because the figures can still change. "
+                         "Oct 2026 can be saved as the sent report once both platforms are final; until then its figures can still change. "
                          "Not final yet: Lazada (Final from 5 Dec 2026 (re-save window)). "
-                         "Shopee is final from the 10th of the next month; Lazada after its re-save window (the 5th of the month after next). "
-                         "A month can be saved once its status shows Final for both.")
+                         "Shopee is final from the 10th of the next month; Lazada after its re-save window (the 5th of the month after next).")
 
     def test_every_reason_the_sales_builder_writes_is_listed_for_each_platform(self):
         feed = copy.deepcopy(self.main["feed"])
