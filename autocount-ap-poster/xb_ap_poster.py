@@ -1,0 +1,1779 @@
+"""AutoCount AP poster (#117 lane G1-AP2).
+
+Turns approved consignment supplier invoices (Brimag, Hermes) into AutoCount
+Purchase Invoices transferred from the supplier's open Purchase Consignment
+lines (PC -> PI). Runs on the AutoCount VM as a scheduled job.
+
+Inputs and outputs are files in a Drive-synced queue folder (the contract is
+in README.md next to this file):
+  approved/<row_id>.json  an approved invoice (written by n8n, never edited here)
+  undo/<row_id>.json      a request to cancel the row's posted PI
+  results/<row_id>.json   the outcome for the approval Sheet (written here)
+
+Safety, in order:
+  - dry run is the default: no AutoCount session is opened at all, only
+    read-only SELECTs run, and each row gets a DRY_RUN result saying what a
+    real run would do;
+  - a STOP file in the state folder stops every run (kill switch);
+  - the book must be AED_TESTINGAPI, or the live book only with live_ok;
+  - per-supplier switch (default off) and from_date (enforced only when the
+    supplier is switched on);
+  - structural guards: MATCH only, totals add up, every line comes from an
+    open PC line of the mapped creditor with enough remaining quantity at the
+    same unit cost, supplier invoice number not used, marker not used;
+  - every write goes through the PowerShell bridge (one operation per
+    process, logged in as the poster's own AutoCount user, never sa or an
+    ADMINS member) and is read back by SELECT; SQL is the source of truth;
+  - every step is appended to audit.jsonl, which is also the ledger that
+    makes runs idempotent and recovers from a crash mid-write.
+
+Never prints, logs or stores passwords, amounts or supplier invoice numbers
+in full; audit lines hold row ids, AutoCount document numbers and codes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Mapping
+
+SETTINGS_SCHEMA = "xb.ap_poster.settings.v1"
+APPROVED_SCHEMA = "xb.ap_posting.approved.v1"
+UNDO_SCHEMA = "xb.ap_posting.undo.v1"
+RESULT_SCHEMA = "xb.ap_posting.result.v1"
+AUDIT_SCHEMA = "xb.ap_poster.audit.v1"
+
+# A HELD result says whether the poster tries the same approval again by itself (the one source of truth the
+# approval workflow reads): "auto" for a guard hold (checked again on every run, posted once the cause is fixed),
+# "new_tick" when this approval is never tried again (AutoCount or the bridge refused it, or its file changed
+# after the tick): only a new Approve tick, with a new approved_at, tries again.
+RETRY_AUTO = "auto"
+RETRY_NEW_TICK = "new_tick"
+
+TEST_BOOK = "AED_TESTINGAPI"
+LIVE_BOOK = "AED_XBOUNDARIES"
+ALLOWED_BOOKS = (TEST_BOOK, LIVE_BOOK)
+DEFAULT_FROM_DATE = "2027-01-01"
+PC_DOC_TYPE = "PG"  # Purchase Consignment in this AutoCount build (VM r3 report)
+
+ROW_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{7,63}\Z")
+SUPPLIER_KEY_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
+PRINTABLE_RE = re.compile(r"\A[\x20-\x7e]*\Z")
+INVOICE_NO_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]{0,38}[\x21-\x7e])?\Z")
+ITEM_CODE_RE = re.compile(r"\A[\x21-\x7e](?:[\x20-\x7e]{0,28}[\x21-\x7e])?\Z")
+CODE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9 ._/-]{0,29}\Z")
+QTY_RE = re.compile(r"\A[0-9]{1,9}(?:\.[0-9]{1,4})?\Z")
+MONEY_RE = re.compile(r"\A[0-9]{1,9}(?:\.[0-9]{1,2})?\Z")
+SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+CRED_TARGET_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,127}\Z")
+AC2_USER_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+DOC_NO_RE = re.compile(r"\A[\x21-\x7e]{1,30}\Z")
+BRIDGE_CODE_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z")
+# What the bridge may say about a failed call, each kept only when it matches:
+# type and call names, an assembly name or bare file name, an HRESULT.
+_TYPE_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_.+`]{0,119}\Z")
+_STEP_NAME_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_.]{0,79}\Z")
+BRIDGE_DETAIL_RES = {
+    "step": _STEP_NAME_RE,
+    # The bridge script line that threw an error that is not one of its codes: file name and line number.
+    "at": re.compile(r"\A[A-Za-z0-9_.-]{1,64}:[0-9]{1,6}\Z"),
+    "exception_type": _TYPE_NAME_RE,
+    "call": _STEP_NAME_RE,
+    "load_exception_type": _TYPE_NAME_RE,
+    "assembly": re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.,= -]{0,159}\Z"),
+    "hresult": re.compile(r"\A0x[0-9A-F]{8}\Z"),
+    "inner_exception_type": _TYPE_NAME_RE,
+    # transfer_result_mismatch: the field and plan line (from 1) that differ, or the row counts. Never values.
+    "check_field": re.compile(r"\A(?:row_count|FromDocType|FromDocNo|FromDocDtlKey|ItemCode|Qty|UnitPrice)\Z"),
+    "check_problem": re.compile(r"\A(?:empty|unreadable|differs)\Z"),
+    "check_line": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
+    "rows_found": re.compile(r"\A[0-9]{1,4}\Z"),
+    "rows_expected": re.compile(r"\A[1-9][0-9]{0,2}\Z"),
+    # an AutoCount refusal: which fixed hint names its message matched (the message itself never leaves the bridge)
+    "refusal_hints": re.compile(r"\A(?:none|(?:supplier_invoice_no|duplicate|cancelled|period_closed|access_right|credit_limit|quantity|stock|date)"
+                                r"(?:,(?:supplier_invoice_no|duplicate|cancelled|period_closed|access_right|credit_limit|quantity|stock|date)){0,8})\Z"),
+}
+
+MONEY_TOLERANCE = Decimal("0.01")
+TOTAL_TOLERANCE = Decimal("0.05")
+MAX_LINES = 100
+BRIDGE_ASSEMBLIES = ("AutoCount.dll", "AutoCount.Invoicing.dll", "AutoCount.Purchase.dll")
+
+EXIT_OK = 0
+EXIT_USAGE = 1
+EXIT_ATTENTION = 2
+EXIT_STOPPED = 3
+EXIT_LOCKED = 4
+
+
+class PosterError(Exception):
+    """A closed failure code; the message is the code and nothing else."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+# --------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------
+
+_SETTINGS_KEYS = {"schema", "book", "live_ok", "dry_run", "from_date", "max_posts_per_run", "queue_root", "state_root", "ac2", "sql", "suppliers"}
+_AC2_KEYS = {"assembly_root", "server", "credential_target", "assembly_pins", "bridge_timeout_seconds", "expected_rights"}
+CMD_ID_RE = re.compile(r"\A[A-Za-z0-9_.\-]{1,100}\Z")
+USER_ID_RE = re.compile(r"\A[A-Za-z0-9_.\-]{1,50}\Z")
+_SQL_KEYS = {"server", "odbc_driver", "encrypt", "trust_server_certificate", "query_timeout_seconds"}
+_SUPPLIER_KEYS = {"enabled", "creditor_code", "tax_code", "description"}
+
+
+@dataclass(frozen=True)
+class SupplierSettings:
+    key: str
+    enabled: bool
+    creditor_code: str
+    tax_code: str | None
+    description: str
+
+
+@dataclass(frozen=True)
+class Settings:
+    book: str
+    live_ok: bool
+    dry_run: bool
+    from_date: date
+    max_posts_per_run: int
+    queue_root: Path
+    state_root: Path
+    ac2: Mapping[str, Any]
+    sql: Mapping[str, Any]
+    suppliers: Mapping[str, SupplierSettings]
+
+    @property
+    def writes_possible(self) -> bool:
+        return not self.dry_run and any(s.enabled for s in self.suppliers.values())
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "book": self.book, "live_ok": self.live_ok, "dry_run": self.dry_run, "from_date": self.from_date.isoformat(),
+            "max_posts_per_run": self.max_posts_per_run,
+            "suppliers": {k: {"enabled": s.enabled, "creditor_code": mask(s.creditor_code), "tax_code": s.tax_code} for k, s in sorted(self.suppliers.items())},
+            "assembly_pins": sorted(self.ac2.get("assembly_pins") or {}),
+        }
+
+
+def _bool(value: Any, code: str) -> bool:
+    if not isinstance(value, bool):
+        raise PosterError(code)
+    return value
+
+
+def _int(value: Any, code: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise PosterError(code)
+    return value
+
+
+def _text(value: Any, code: str, max_len: int = 260) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > max_len or not PRINTABLE_RE.match(value):
+        raise PosterError(code)
+    return value
+
+
+def _iso_date(value: Any, code: str) -> date:
+    if not isinstance(value, str) or not DATE_RE.match(value):
+        raise PosterError(code)
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise PosterError(code) from None
+
+
+def parse_settings(value: Any) -> Settings:
+    """Default-deny reader: unknown keys, wrong types and unsafe combinations
+    are refused with a fixed code."""
+
+    if not isinstance(value, dict) or set(value) - _SETTINGS_KEYS:
+        raise PosterError("settings_keys_invalid")
+    if value.get("schema") != SETTINGS_SCHEMA:
+        raise PosterError("settings_schema_invalid")
+    book = value.get("book")
+    if book not in ALLOWED_BOOKS:
+        raise PosterError("settings_book_not_allowed")
+    live_ok = _bool(value.get("live_ok", False), "settings_live_ok_invalid")
+    if book == LIVE_BOOK and not live_ok:
+        raise PosterError("settings_live_book_needs_live_ok")
+    if book != LIVE_BOOK and live_ok:
+        raise PosterError("settings_live_ok_only_for_live_book")
+    dry_run = _bool(value.get("dry_run", True), "settings_dry_run_invalid")
+    from_date = _iso_date(value.get("from_date", DEFAULT_FROM_DATE), "settings_from_date_invalid")
+    max_posts = _int(value.get("max_posts_per_run", 10), "settings_max_posts_per_run_invalid", 1, 50)
+    queue_root = Path(_text(value.get("queue_root"), "settings_queue_root_invalid"))
+    state_root = Path(_text(value.get("state_root"), "settings_state_root_invalid"))
+
+    ac2 = value.get("ac2")
+    if not isinstance(ac2, dict) or set(ac2) - _AC2_KEYS:
+        raise PosterError("settings_ac2_keys_invalid")
+    ac2 = dict(ac2)
+    _text(ac2.get("assembly_root"), "settings_ac2_assembly_root_invalid")
+    _text(ac2.get("server"), "settings_ac2_server_invalid", 128)
+    target = ac2.get("credential_target")
+    if not isinstance(target, str) or not CRED_TARGET_RE.match(target):
+        raise PosterError("settings_ac2_credential_target_invalid")
+    pins = ac2.get("assembly_pins", {})
+    if not isinstance(pins, dict) or set(pins) - set(BRIDGE_ASSEMBLIES) or not all(isinstance(v, str) and SHA_RE.match(v) for v in pins.values()):
+        raise PosterError("settings_ac2_assembly_pins_invalid")
+    ac2["assembly_pins"] = dict(pins)
+    ac2["bridge_timeout_seconds"] = _int(ac2.get("bridge_timeout_seconds", 300), "settings_ac2_bridge_timeout_invalid", 30, 1800)
+    # The AutoCount rights (CmdIDs) the posting user must hold exactly; read by check-rights.
+    rights = ac2.get("expected_rights", [])
+    if (not isinstance(rights, list) or not all(isinstance(r, str) and CMD_ID_RE.match(r) for r in rights)
+            or len({r.upper() for r in rights}) != len(rights)):
+        raise PosterError("settings_ac2_expected_rights_invalid")
+    ac2["expected_rights"] = list(rights)
+
+    sql = value.get("sql")
+    if not isinstance(sql, dict) or set(sql) - _SQL_KEYS:
+        raise PosterError("settings_sql_keys_invalid")
+    sql = {"encrypt": False, "trust_server_certificate": True, "query_timeout_seconds": 60, **sql}
+    _text(sql.get("server"), "settings_sql_server_invalid", 128)
+    _text(sql.get("odbc_driver"), "settings_sql_odbc_driver_invalid", 128)
+    _bool(sql["encrypt"], "settings_sql_encrypt_invalid")
+    _bool(sql["trust_server_certificate"], "settings_sql_trust_server_certificate_invalid")
+    _int(sql["query_timeout_seconds"], "settings_sql_query_timeout_invalid", 1, 600)
+
+    raw_suppliers = value.get("suppliers")
+    if not isinstance(raw_suppliers, dict) or not raw_suppliers:
+        raise PosterError("settings_suppliers_invalid")
+    suppliers: dict[str, SupplierSettings] = {}
+    creditors: set[str] = set()
+    for key, raw in raw_suppliers.items():
+        if not isinstance(key, str) or not SUPPLIER_KEY_RE.match(key) or not isinstance(raw, dict) or set(raw) - _SUPPLIER_KEYS:
+            raise PosterError("settings_supplier_invalid")
+        enabled = _bool(raw.get("enabled", False), "settings_supplier_enabled_invalid")
+        creditor = raw.get("creditor_code")
+        if not isinstance(creditor, str) or not CODE_RE.match(creditor):
+            raise PosterError("settings_supplier_creditor_code_invalid")
+        if creditor.casefold() in creditors:
+            raise PosterError("settings_supplier_creditor_code_duplicate")
+        creditors.add(creditor.casefold())
+        tax_code = raw.get("tax_code")
+        if tax_code is not None and (not isinstance(tax_code, str) or not CODE_RE.match(tax_code)):
+            raise PosterError("settings_supplier_tax_code_invalid")
+        description = _text(raw.get("description", "Consignment invoice"), "settings_supplier_description_invalid", 80)
+        suppliers[key] = SupplierSettings(key, enabled, creditor, tax_code, description)
+
+    settings = Settings(book, live_ok, dry_run, from_date, max_posts, queue_root, state_root, ac2, sql, suppliers)
+    if settings.writes_possible and set(ac2["assembly_pins"]) != set(BRIDGE_ASSEMBLIES):
+        raise PosterError("settings_ac2_assembly_pins_required")
+    return settings
+
+
+def load_settings(path: str | Path) -> Settings:
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise PosterError("settings_unreadable") from None
+    return parse_settings(raw)
+
+
+def mask(value: str | None) -> str:
+    """Only the last three characters are ever shown."""
+
+    if not value:
+        return ""
+    return "*" * max(len(value) - 3, 3) + value[-3:]
+
+
+# --------------------------------------------------------------------------
+# Queue files (the contract with the approval workflow)
+# --------------------------------------------------------------------------
+
+
+def canonical_bytes(value: Any) -> bytes:
+    """Keys sorted at every level, no whitespace, UTF-8, non-ASCII kept."""
+
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _dec(value: Any, pattern: re.Pattern[str], code: str) -> Decimal:
+    if not isinstance(value, str) or not pattern.match(value):
+        raise PosterError(code)
+    try:
+        return Decimal(value)
+    except InvalidOperation:
+        raise PosterError(code) from None
+
+
+@dataclass(frozen=True)
+class InvoiceLine:
+    item_code: str
+    qty: Decimal
+    unit_cost: Decimal
+
+
+@dataclass(frozen=True)
+class Approval:
+    row_id: str
+    approved_at: str
+    payload_sha256: str
+    supplier: str
+    invoice_no: str
+    invoice_date: date
+    check_result: str
+    currency: str
+    lines: tuple[InvoiceLine, ...]
+    subtotal: Decimal
+    tax: Decimal
+    total: Decimal
+
+    @property
+    def key(self) -> str:
+        return f"{self.row_id}@{self.approved_at}"
+
+
+_APPROVED_KEYS = {"schema", "row_id", "approved_at", "payload", "payload_sha256"}
+_PAYLOAD_KEYS = {"supplier", "creditor_name", "invoice_no", "invoice_date", "due_date", "currency", "check_result", "lines", "subtotal", "tax", "total",
+                 "pdf_sha256", "drive_link"}
+_LINE_KEYS = {"item_code", "description", "qty", "unit_cost"}
+_UNDO_KEYS = {"schema", "row_id", "requested_at"}
+
+
+def _timestamp(value: Any, code: str) -> str:
+    if not isinstance(value, str) or len(value) > 40:
+        raise PosterError(code)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise PosterError(code) from None
+    if parsed.tzinfo is None:
+        raise PosterError(code)
+    return value
+
+
+def parse_approved(raw: Any, file_row_id: str) -> Approval:
+    """Validates an approved file. Every failure is one fixed code."""
+
+    if not isinstance(raw, dict) or set(raw) != _APPROVED_KEYS or raw["schema"] != APPROVED_SCHEMA:
+        raise PosterError("approval_shape_invalid")
+    if raw["row_id"] != file_row_id:
+        raise PosterError("approval_row_id_mismatch")
+    approved_at = _timestamp(raw["approved_at"], "approval_approved_at_invalid")
+    payload = raw["payload"]
+    if not isinstance(raw["payload_sha256"], str) or not SHA_RE.match(raw["payload_sha256"]):
+        raise PosterError("approval_payload_sha256_invalid")
+    if not isinstance(payload, dict) or sha256_hex(canonical_bytes(payload)) != raw["payload_sha256"]:
+        raise PosterError("approval_payload_sha256_mismatch")
+    if set(payload) - _PAYLOAD_KEYS or not {"supplier", "invoice_no", "invoice_date", "currency", "check_result", "lines", "subtotal", "tax", "total"} <= set(payload):
+        raise PosterError("approval_payload_keys_invalid")
+    supplier = payload["supplier"]
+    if not isinstance(supplier, str) or not SUPPLIER_KEY_RE.match(supplier):
+        raise PosterError("approval_supplier_invalid")
+    invoice_no = payload["invoice_no"]
+    if not isinstance(invoice_no, str) or not INVOICE_NO_RE.match(invoice_no):
+        raise PosterError("approval_invoice_no_invalid")
+    invoice_date = _iso_date(payload["invoice_date"], "approval_invoice_date_invalid")
+    if payload.get("due_date") is not None:
+        _iso_date(payload["due_date"], "approval_due_date_invalid")
+    if payload["currency"] not in ("SGD",):
+        raise PosterError("approval_currency_not_sgd")
+    if not isinstance(payload["check_result"], str):
+        raise PosterError("approval_check_result_invalid")
+    for optional in ("creditor_name", "drive_link"):
+        if optional in payload and payload[optional] is not None and (not isinstance(payload[optional], str) or len(payload[optional]) > 300):
+            raise PosterError(f"approval_{optional}_invalid")
+    if "pdf_sha256" in payload and (not isinstance(payload["pdf_sha256"], str) or not SHA_RE.match(payload["pdf_sha256"])):
+        raise PosterError("approval_pdf_sha256_invalid")
+    raw_lines = payload["lines"]
+    if not isinstance(raw_lines, list) or not 1 <= len(raw_lines) <= MAX_LINES:
+        raise PosterError("approval_lines_invalid")
+    lines = []
+    for raw_line in raw_lines:
+        if not isinstance(raw_line, dict) or set(raw_line) - _LINE_KEYS or not {"item_code", "qty", "unit_cost"} <= set(raw_line):
+            raise PosterError("approval_line_invalid")
+        code = raw_line["item_code"]
+        if not isinstance(code, str) or not ITEM_CODE_RE.match(code):
+            raise PosterError("approval_line_item_code_invalid")
+        if "description" in raw_line and (not isinstance(raw_line["description"], str) or len(raw_line["description"]) > 200):
+            raise PosterError("approval_line_description_invalid")
+        qty = _dec(raw_line["qty"], QTY_RE, "approval_line_qty_invalid")
+        if qty <= 0:
+            raise PosterError("approval_line_qty_invalid")
+        unit_cost = _dec(raw_line["unit_cost"], QTY_RE, "approval_line_unit_cost_invalid")
+        lines.append(InvoiceLine(code, qty, unit_cost))
+    subtotal = _dec(payload["subtotal"], MONEY_RE, "approval_subtotal_invalid")
+    tax = _dec(payload["tax"], MONEY_RE, "approval_tax_invalid")
+    total = _dec(payload["total"], MONEY_RE, "approval_total_invalid")
+    return Approval(file_row_id, approved_at, raw["payload_sha256"], supplier, invoice_no, invoice_date, payload["check_result"], payload["currency"],
+                    tuple(lines), subtotal, tax, total)
+
+
+@dataclass(frozen=True)
+class UndoRequest:
+    row_id: str
+    requested_at: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.row_id}@{self.requested_at}"
+
+
+def parse_undo(raw: Any, file_row_id: str) -> UndoRequest:
+    if not isinstance(raw, dict) or set(raw) != _UNDO_KEYS or raw["schema"] != UNDO_SCHEMA:
+        raise PosterError("undo_shape_invalid")
+    if raw["row_id"] != file_row_id:
+        raise PosterError("undo_row_id_mismatch")
+    return UndoRequest(file_row_id, _timestamp(raw["requested_at"], "undo_requested_at_invalid"))
+
+
+class QueueFolder:
+    """Reads approved/ and undo/, writes results/. Never edits or deletes an
+    approved or undo file."""
+
+    def __init__(self, root: Path):
+        self.root = root
+
+    def _list(self, sub: str) -> Iterator[tuple[str, Path]]:
+        folder = self.root / sub
+        if not folder.is_dir():
+            raise PosterError(f"queue_{sub}_folder_missing")
+        for path in sorted(folder.iterdir()):
+            if path.is_file() and path.suffix == ".json" and ROW_ID_RE.match(path.stem):
+                yield path.stem, path
+
+    def _read(self, path: Path) -> Any:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def approvals(self) -> Iterator[tuple[str, Approval | PosterError]]:
+        for row_id, path in self._list("approved"):
+            try:
+                yield row_id, parse_approved(self._read(path), row_id)
+            except PosterError as exc:
+                yield row_id, exc
+
+    def undos(self) -> Iterator[tuple[str, UndoRequest | PosterError]]:
+        for row_id, path in self._list("undo"):
+            try:
+                yield row_id, parse_undo(self._read(path), row_id)
+            except PosterError as exc:
+                yield row_id, exc
+
+    def read_result(self, row_id: str) -> Any:
+        path = self.root / "results" / f"{row_id}.json"
+        return self._read(path) if path.is_file() else None
+
+    def write_result(self, row_id: str, result: Mapping[str, Any]) -> None:
+        folder = self.root / "results"
+        if not folder.is_dir():
+            raise PosterError("queue_results_folder_missing")
+        target = folder / f"{row_id}.json"
+        temp = folder / f".{row_id}.{secrets.token_hex(4)}.tmp"
+        temp.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        os.replace(temp, target)
+
+
+# --------------------------------------------------------------------------
+# Ledger: the append-only JSONL audit, folded into per-row state
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class RowState:
+    row_id: str
+    status: str = "NEW"  # NEW, DRY_RUN, HELD, POSTING, POSTED, CANCELLING, CANCELLED
+    approval_key: str | None = None
+    payload_sha256: str | None = None
+    reasons: list[str] = field(default_factory=list)
+    would: str | None = None
+    doc_no: str | None = None
+    doc_key: int | None = None
+    marker: str | None = None
+    intent_at: str | None = None
+    intent_deadline: str | None = None
+    fence: str | None = None
+    posted_keys: set[str] = field(default_factory=set)
+    refused_keys: set[str] = field(default_factory=set)
+    detail: dict[str, Any] | None = None  # why the last post or cancel was not made
+    new_tick: bool = False  # HELD and never tried again for this approval (RETRY_NEW_TICK)
+    approved_at: str | None = None  # the approval the latest post or hold answer answers
+    requested_at: str | None = None  # the undo the latest undo answer answers (None after a new approval answer)
+
+
+def _key_time(key: Any, row_id: str) -> str | None:
+    """`approved_at` or `requested_at` back from a "<row_id>@<time>" key."""
+    if isinstance(key, str) and key.startswith(row_id + "@"):
+        return key[len(row_id) + 1:]
+    return None
+
+
+class Ledger:
+    """Owns audit.jsonl. Each line is one event; the fold of all events is the
+    poster's state. Lines are written whole with fsync; a damaged last line
+    stops the poster (fail loudly, never guess)."""
+
+    def __init__(self, path: Path, clock: Callable[[], datetime]):
+        self.path = path
+        self.clock = clock
+        self.rows: dict[str, RowState] = {}
+        self.undo_done: set[str] = set()
+        self.run_id = "run-" + secrets.token_hex(6)
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        data = self.path.read_bytes()
+        if data and not data.endswith(b"\n"):
+            raise PosterError("audit_tail_invalid")
+        for raw in data.splitlines():
+            if not raw.strip():
+                continue
+            try:
+                event = json.loads(raw)
+            except ValueError:
+                raise PosterError("audit_line_invalid") from None
+            if not isinstance(event, dict) or event.get("schema") != AUDIT_SCHEMA:
+                raise PosterError("audit_line_invalid")
+            self._apply(event)
+
+    def row(self, row_id: str) -> RowState:
+        return self.rows.setdefault(row_id, RowState(row_id))
+
+    def _apply(self, e: Mapping[str, Any]) -> None:
+        kind = e.get("event")
+        row_id = e.get("row_id")
+        if kind == "undo_processed":
+            self.undo_done.add(e["undo_key"])
+        if not isinstance(row_id, str):
+            return
+        r = self.row(row_id)
+        if kind in ("evaluated", "post_intent", "posted", "post_released", "cancel_intent", "cancelled", "post_not_made", "cancel_not_made"):
+            r.detail = e.get("detail")
+            r.new_tick = kind == "post_not_made" or bool(e.get("new_tick"))
+        if kind in ("evaluated", "post_intent", "posted", "post_not_made", "approval_used_up"):
+            # A post or hold answer: it answers this approval, not an earlier undo.
+            r.approved_at, r.requested_at = _key_time(e.get("approval_key"), row_id), None
+        elif kind in ("cancel_intent", "undo_processed"):
+            r.requested_at = _key_time(e.get("undo_key"), row_id)
+        if kind == "evaluated":
+            r.status, r.approval_key, r.payload_sha256 = e["status"], e["approval_key"], e["payload_sha256"]
+            r.reasons, r.would = list(e.get("reasons", [])), e.get("would")
+        elif kind == "post_intent":
+            r.status, r.approval_key, r.payload_sha256 = "POSTING", e["approval_key"], e["payload_sha256"]
+            r.marker, r.fence, r.intent_at, r.intent_deadline = e["marker"], e["fence"], e["at"], e["deadline"]
+            r.reasons, r.would = [], None
+        elif kind == "posted":
+            r.status, r.doc_no, r.doc_key, r.marker = "POSTED", e["doc_no"], e["doc_key"], e["marker"]
+            r.reasons = list(e.get("reasons", []))
+            r.posted_keys.add(e["approval_key"])
+        elif kind == "post_not_made":
+            r.status, r.reasons = "HELD", list(e.get("reasons", []))
+            if e.get("approval_key"):
+                r.refused_keys.add(e["approval_key"])
+        elif kind == "approval_used_up":
+            r.refused_keys.add(e["approval_key"])
+        elif kind == "post_released":
+            r.status, r.reasons = "NEW", []
+        elif kind == "cancel_intent":
+            r.status, r.fence, r.intent_at, r.intent_deadline = "CANCELLING", e["fence"], e["at"], e["deadline"]
+        elif kind == "cancelled":
+            r.status, r.reasons = "CANCELLED", list(e.get("reasons", []))
+        elif kind == "cancel_not_made":
+            r.status, r.reasons = "POSTED", list(e.get("reasons", []))
+
+    def append(self, event: str, **fields: Any) -> None:
+        record = {"schema": AUDIT_SCHEMA, "at": self.clock().isoformat(), "run_id": self.run_id, "event": event, **fields}
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        line = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._apply(record)
+
+
+@contextlib.contextmanager
+def run_lock(state_root: Path) -> Iterator[None]:
+    """One run at a time. The OS releases the lock if the process dies."""
+
+    state_root.mkdir(parents=True, exist_ok=True)
+    handle = open(state_root / "poster.lock", "a+b")
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise PosterError("poster_already_running") from None
+        yield
+    finally:
+        handle.close()
+
+
+# --------------------------------------------------------------------------
+# AutoCount reads (read-only SQL; pinned SELECT texts only)
+# --------------------------------------------------------------------------
+
+SQL = {
+    "db_name": "SELECT DB_NAME() AS db",
+    "columns": ("SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM INFORMATION_SCHEMA.COLUMNS "
+                "WHERE TABLE_NAME IN ('PI', 'PIDTL', 'PurchaseConsignment', 'PurchaseConsignmentDTL', 'DocTransfer', 'APInvoice', 'Creditor', 'UsersGroup', 'AccessRight')"),
+    "creditor": "SELECT AccNo, IsActive FROM Creditor WHERE AccNo = ?",
+    # AutoCount 2.2: UsersGroup(UserID, UserGroupID) holds memberships; AccessRight(CmdID, UserID)
+    # holds granted rights, where UserID is a user ID or a group ID.
+    "user_admin": "SELECT COUNT(*) AS n FROM UsersGroup WHERE UPPER(UserID) = UPPER(?) AND UPPER(UserGroupID) = 'ADMINS'",
+    "user_groups": "SELECT UserGroupID AS group_id FROM UsersGroup WHERE UPPER(UserID) = UPPER(?) ORDER BY UserGroupID",
+    "user_rights": ("SELECT DISTINCT a.CmdID AS cmd_id FROM AccessRight a WHERE UPPER(a.UserID) = UPPER(?) "
+                    "OR UPPER(a.UserID) IN (SELECT UPPER(g.UserGroupID) FROM UsersGroup g WHERE UPPER(g.UserID) = UPPER(?)) ORDER BY a.CmdID"),
+    "pc_lines": ("SELECT h.DocKey AS pc_doc_key, h.DocNo AS pc_doc_no, d.DtlKey AS pc_dtl_key, d.ItemCode AS item_code, d.UOM AS uom, d.Qty AS qty, "
+                 "d.UnitPrice AS unit_price, d.TaxCode AS tax_code, ISNULL(d.TransferedQty, 0) AS transfered_qty, "
+                 "(SELECT ISNULL(SUM(t.Qty), 0) FROM DocTransfer t JOIN PI x ON x.DocKey = t.ToDocKey "
+                 "WHERE t.ToDocType = 'PI' AND t.FromDocType = 'PG' AND t.FromDocDtlKey = d.DtlKey AND x.Cancelled = 'F') AS pi_qty "
+                 "FROM PurchaseConsignment h JOIN PurchaseConsignmentDTL d ON d.DocKey = h.DocKey "
+                 "WHERE h.CreditorCode = ? AND h.Cancelled = 'F' ORDER BY h.DocDate, h.DocKey, d.DtlKey"),
+    # live (_n) and cancelled (_c) holders of a supplier invoice number: AutoCount refuses both at Save (VM proof r10).
+    "duplicates": ("SELECT p.n AS pi_n, p.c AS pi_c, a.n AS ap_n, a.c AS ap_c FROM "
+                   "(SELECT ISNULL(SUM(CASE WHEN Cancelled = 'F' THEN 1 ELSE 0 END), 0) AS n, ISNULL(SUM(CASE WHEN Cancelled = 'F' THEN 0 ELSE 1 END), 0) AS c "
+                   "FROM PI WHERE CreditorCode = ? AND UPPER(SupplierInvoiceNo) = UPPER(?)) p CROSS JOIN "
+                   "(SELECT ISNULL(SUM(CASE WHEN Cancelled = 'F' THEN 1 ELSE 0 END), 0) AS n, ISNULL(SUM(CASE WHEN Cancelled = 'F' THEN 0 ELSE 1 END), 0) AS c "
+                   "FROM APInvoice WHERE CreditorCode = ? AND UPPER(SupplierInvoiceNo) = UPPER(?)) a"),
+    "marker": "SELECT DocKey AS doc_key, DocNo AS doc_no, Cancelled AS cancelled FROM PI WHERE RefNo2 = ? ORDER BY DocKey",
+    "pi_head": ("SELECT DocKey AS doc_key, DocNo AS doc_no, DocDate AS doc_date, CreditorCode AS creditor_code, "
+                "SupplierInvoiceNo AS supplier_invoice_no, RefNo2 AS ref_no2, Cancelled AS cancelled FROM PI WHERE DocKey = ?"),
+    "pi_lines": ("SELECT DtlKey AS dtl_key, ItemCode AS item_code, Qty AS qty, UnitPrice AS unit_price, "
+                 "TaxCode AS tax_code, FromDocType AS from_doc_type FROM PIDTL WHERE DocKey = ? ORDER BY DtlKey"),
+    # AutoCount 2.2 keeps the PI line to PC line link here, not in PIDTL.FromDocDtlKey (NULL even after Save, VM proof r9).
+    # The rows stay when the PI is cancelled, so live sums join PI.Cancelled = 'F'.
+    "pi_links": ("SELECT ToDocDtlKey AS pi_dtl_key, FromDocType AS from_doc_type, FromDocKey AS from_doc_key, FromDocDtlKey AS from_dtl_key, "
+                 "Qty AS qty FROM DocTransfer WHERE ToDocType = 'PI' AND ToDocKey = ? ORDER BY ToDocDtlKey"),
+    "counts": "SELECT (SELECT COUNT(*) FROM PI) AS pi_rows, (SELECT ISNULL(MAX(DocKey), 0) FROM PI) AS pi_max_key, (SELECT COUNT(*) FROM APInvoice) AS ap_rows",
+}
+
+# Columns the pinned texts rely on; check-schema proves them on the VM.
+REQUIRED_COLUMNS = {
+    "PI": ("DocKey", "DocNo", "DocDate", "CreditorCode", "SupplierInvoiceNo", "RefNo2", "Cancelled"),
+    "PIDTL": ("DocKey", "DtlKey", "ItemCode", "Qty", "UnitPrice", "TaxCode", "FromDocType"),
+    "PurchaseConsignment": ("DocKey", "DocNo", "DocDate", "CreditorCode", "Cancelled"),
+    "PurchaseConsignmentDTL": ("DocKey", "DtlKey", "ItemCode", "UOM", "Qty", "UnitPrice", "TaxCode", "TransferedQty"),
+    "DocTransfer": ("FromDocType", "FromDocKey", "FromDocDtlKey", "ToDocType", "ToDocKey", "ToDocDtlKey", "Qty"),
+    "APInvoice": ("CreditorCode", "SupplierInvoiceNo", "Cancelled"),
+    "Creditor": ("AccNo", "IsActive"),
+    "UsersGroup": ("UserID", "UserGroupID"),
+    "AccessRight": ("CmdID", "UserID"),
+}
+
+DENIED_SQL_RE = re.compile(
+    r"(?i);|--|/\*|\b(?:INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|CREATE|EXEC|EXECUTE|TRUNCATE|GRANT|REVOKE|DENY|INTO|DBCC|BACKUP|RESTORE|USE|SET|DECLARE|WAITFOR|OPENROWSET|OPENQUERY)\b")
+
+
+def assert_read_only(sql: str) -> None:
+    if not sql.startswith("SELECT ") or DENIED_SQL_RE.search(sql):
+        raise PosterError("sql_text_refused")
+
+
+class SqlReader:
+    """Read-only AutoCount reads through the VM's read-only extract login
+    (Windows integrated, ApplicationIntent=ReadOnly). Never sa."""
+
+    def __init__(self, settings: Settings, connect: Callable[[str], Any] | None = None):
+        self.settings = settings
+        self._connect = connect
+        self._conn: Any = None
+
+    def _connection(self) -> Any:
+        if self._conn is None:
+            s = self.settings.sql
+            conn_str = ";".join([
+                "DRIVER={%s}" % s["odbc_driver"], "SERVER=%s" % s["server"], "DATABASE=%s" % self.settings.book, "APP=xb_ap_poster",
+                "ApplicationIntent=ReadOnly", "Trusted_Connection=yes", "Encrypt=%s" % ("yes" if s["encrypt"] else "no"),
+                "TrustServerCertificate=%s" % ("yes" if s["trust_server_certificate"] else "no"),
+            ]) + ";"
+            try:
+                if self._connect is not None:
+                    self._conn = self._connect(conn_str)
+                else:
+                    import pyodbc  # type: ignore
+
+                    self._conn = pyodbc.connect(conn_str, autocommit=True, timeout=15)
+                    self._conn.timeout = int(s["query_timeout_seconds"])
+            except Exception:  # noqa: BLE001 - driver text may hold connection details
+                raise PosterError("sql_connect_failed") from None
+            if self.db_name() != self.settings.book:
+                raise PosterError("sql_book_identity_mismatch")
+        return self._conn
+
+    def _rows(self, name: str, *params: Any) -> list[dict[str, Any]]:
+        sql = SQL[name]
+        assert_read_only(sql)
+        conn = self._connection() if name != "db_name" else self._conn
+        try:
+            cursor = conn.cursor()
+            cursor.execute(sql, *params)
+            columns = [c[0] for c in cursor.description or []]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        except PosterError:
+            raise
+        except Exception:  # noqa: BLE001 - vendor text never surfaces
+            raise PosterError("sql_read_failed") from None
+
+    def close(self) -> None:
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                self._conn.close()
+            self._conn = None
+
+    def db_name(self) -> str:
+        return str(self._rows("db_name")[0]["db"])
+
+    def missing_columns(self) -> list[str]:
+        self._connection()
+        have = {(r["t"], r["c"]) for r in self._rows("columns")}
+        return [f"{t}.{c}" for t, cols in REQUIRED_COLUMNS.items() for c in cols if (t, c) not in have]
+
+    def creditor_active(self, creditor_code: str) -> bool | None:
+        rows = self._rows("creditor", creditor_code)
+        if not rows:
+            return None
+        return str(rows[0]["IsActive"]).upper() in ("T", "TRUE", "1", "Y")
+
+    def user_is_admin(self, user_id: str) -> bool:
+        return int(self._rows("user_admin", user_id)[0]["n"]) > 0
+
+    def user_groups(self, user_id: str) -> list[str]:
+        return [str(r["group_id"]).strip() for r in self._rows("user_groups", user_id)]
+
+    def user_rights(self, user_id: str) -> list[str]:
+        """CmdIDs granted to the user directly or through any of its groups."""
+        return [str(r["cmd_id"]).strip() for r in self._rows("user_rights", user_id, user_id)]
+
+    def pc_lines(self, creditor_code: str) -> list[dict[str, Any]]:
+        return self._rows("pc_lines", creditor_code)
+
+    def duplicates(self, creditor_code: str, invoice_no: str) -> tuple[int, int]:
+        """(live, cancelled): PIs and AP invoices of the creditor holding this supplier invoice number."""
+        row = self._rows("duplicates", creditor_code, invoice_no, creditor_code, invoice_no)[0]
+        return int(row["pi_n"]) + int(row["ap_n"]), int(row["pi_c"]) + int(row["ap_c"])
+
+    def marker_docs(self, marker: str) -> list[dict[str, Any]]:
+        return self._rows("marker", marker)
+
+    def pi(self, doc_key: int) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        head = self._rows("pi_head", doc_key)
+        return (head[0] if head else None), self._rows("pi_lines", doc_key)
+
+    def pi_links(self, doc_key: int) -> list[dict[str, Any]]:
+        """The PI's DocTransfer rows: which PC line each PI line came from."""
+        return self._rows("pi_links", doc_key)
+
+    def counts(self) -> dict[str, int]:
+        return {k: int(v) for k, v in self._rows("counts")[0].items()}
+
+
+# --------------------------------------------------------------------------
+# The PowerShell bridge (the only path that writes to AutoCount)
+# --------------------------------------------------------------------------
+
+AC2_PASSWORD_ENV = "XB_AP_POSTER_AC2_PASSWORD"
+_CHILD_ENV_DROP = ("AC2_PROBE_USER_ID", "AC2_PROBE_PASSWORD", "AC2_PROBE_SERVER_NAME", "AC2_PROBE_DATABASE_NAME", "XB_AC2_USER_ID", "XB_AC2_PASSWORD_ENV_VAR",
+                   "XB_AC2_SERVER_NAME", "XB_AC2_DATABASE_NAME", "XB_AC2_SESSION_FACTORY", "XB_AC2_ASSEMBLY_PATH", AC2_PASSWORD_ENV)
+
+
+@dataclass(frozen=True)
+class Ac2Credential:
+    user_id: str
+    password: str = field(repr=False)
+
+    def __repr__(self) -> str:
+        return f"Ac2Credential(user_id={mask(self.user_id)!r})"
+
+
+def _win_cred_read(target: str) -> tuple[str, str] | None:
+    """(user, secret) of a generic Windows Credential Manager entry of the
+    current Windows user, read in memory only; None when absent."""
+
+    import ctypes
+    from ctypes import wintypes
+
+    class CREDENTIAL(ctypes.Structure):
+        _fields_ = [
+            ("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+            ("LastWritten", wintypes.FILETIME), ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+            ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p),
+            ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.CredReadW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(CREDENTIAL)))
+    advapi32.CredFree.argtypes = (ctypes.c_void_p,)
+    pointer = ctypes.POINTER(CREDENTIAL)()
+    if not advapi32.CredReadW(target, 1, 0, ctypes.byref(pointer)):  # CRED_TYPE_GENERIC
+        return None
+    try:
+        credential = pointer.contents
+        blob = ctypes.string_at(credential.CredentialBlob, credential.CredentialBlobSize)
+        return credential.UserName or "", blob.decode("utf-16-le")
+    finally:
+        advapi32.CredFree(pointer)
+
+
+def load_credential(target: str, cred_read: Callable[[str], tuple[str, str] | None] | None = None) -> Ac2Credential:
+    try:
+        value = (cred_read or _win_cred_read)(target)
+    except Exception:  # noqa: BLE001 - OS text never surfaces
+        raise PosterError("ac2_credential_unreadable") from None
+    if value is None:
+        raise PosterError("ac2_credential_missing")
+    user_id, password = value
+    if not isinstance(user_id, str) or not AC2_USER_RE.match(user_id):
+        raise PosterError("ac2_credential_user_invalid")
+    if user_id.casefold() == "sa":
+        raise PosterError("ac2_credential_sa_refused")
+    if not isinstance(password, str) or not password or len(password) > 256:
+        raise PosterError("ac2_credential_secret_invalid")
+    return Ac2Credential(user_id, password)
+
+
+def bridge_detail(answer: Mapping[str, Any] | None) -> dict[str, str]:
+    """The bridge's diagnostic fields that match their patterns; others are dropped."""
+    return {key: value for key, rule in BRIDGE_DETAIL_RES.items()
+            if isinstance(value := (answer or {}).get(key), str) and rule.match(value)}
+
+
+def failure_detail(answer: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The audit's `detail` for a post or cancel that was not made: where it
+    stopped and what the bridge could name (call, assembly, HRESULT, types)."""
+    if not answer or "error" not in answer:
+        return {}
+    return {"detail": {"stage": answer.get("stage"), **bridge_detail(answer)}}
+
+
+class BridgeOutcomeUnknown(Exception):
+    """The bridge did not return a readable answer; SQL decides what happened.
+    `detail` says what is known: how it ended, the exit code, the last step."""
+
+    def __init__(self, code: str, detail: dict[str, str] | None = None):
+        super().__init__(code)
+        self.detail = detail
+
+
+BRIDGE_STEP_RE = re.compile(r"\AXBSTEP ([A-Za-z][A-Za-z0-9_.]{0,79})\Z")
+
+
+def bridge_steps(stderr: Any) -> list[str]:
+    """The fixed step names the bridge wrote on stderr, in order. Nothing else
+    is read from stderr."""
+
+    text = stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else ""
+    return [m.group(1) for ln in text.splitlines() if (m := BRIDGE_STEP_RE.match(ln.strip()))]
+
+
+def no_answer_detail(stage: str, returncode: Any, stderr: Any) -> dict[str, str]:
+    """For a bridge that left no answer (VM proof r5: a stack overflow killed
+    it, exit 0xC00000FD): its exit code as hex and the last step it named on
+    stderr."""
+
+    detail = {"stage": stage}
+    if isinstance(returncode, int) and not isinstance(returncode, bool):
+        detail["exit_code"] = "0x{:08X}".format(returncode & 0xFFFFFFFF)
+    steps = bridge_steps(stderr)
+    if steps:
+        detail["last_step"] = steps[-1]
+    return detail
+
+
+def error_answer(answer: Mapping[str, Any], stderr: Any) -> dict[str, Any]:
+    """A bridge error answer as the poster keeps it: a fixed code (anything
+    else is bridge_failed), the stage, and the detail fields that match their
+    patterns. The step comes from the answer, else from the last step on
+    stderr (VM proof r6 held only {"stage": "before_save"})."""
+
+    code = answer["error"] if isinstance(answer["error"], str) and BRIDGE_CODE_RE.match(answer["error"]) else "bridge_failed"
+    out = {"error": code, "stage": answer.get("stage") if answer.get("stage") in ("before_save", "save") else "save", **bridge_detail(answer)}
+    steps = bridge_steps(stderr)
+    if "step" not in out and steps:
+        out["step"] = steps[-1]
+    return out
+
+
+CHECK_COLUMNS = ("ItemCode", "Qty", "UnitPrice", "FromDocType", "FromDocNo", "FromDocDtlKey")
+_COLUMN_NAME_RE = re.compile(r"\A[A-Za-z0-9_]{1,64}\Z")
+_NUMBER_TEXT_RE = re.compile(r"\A-?[0-9]{1,15}(?:\.[0-9]{1,12})?\Z")
+PREVIEW_ROW_RES = {
+    "item_last3": re.compile(r"\A[\x21-\x7e]{0,3}\Z"),
+    "qty": _NUMBER_TEXT_RE,
+    "unit_price": _NUMBER_TEXT_RE,
+    "from_doc_type": re.compile(r"\A[A-Za-z]{1,8}\Z"),
+    "from_doc_dtl_key": re.compile(r"\A-?[0-9]{1,19}\Z"),
+}
+
+
+def _small_int(value: Any, high: int) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= high else None
+
+
+def preview_report(answer: Mapping[str, Any]) -> dict[str, Any]:
+    """What a transfer preview may show, each field kept only when it matches
+    its pattern: the check's answer (names and counts), detail column names
+    that may hold the source line, and per row the item code's last 3
+    characters, numbers, the source type code, which plan line its source
+    key names, and the numbers held in its source columns."""
+
+    columns = [c for c in (answer.get("source_columns") or []) if isinstance(c, str) and _COLUMN_NAME_RE.match(c)][:40]
+    rows = []
+    for raw in (answer.get("rows") or [])[:100]:
+        if not isinstance(raw, dict):
+            continue
+        row: dict[str, Any] = {"row": _small_int(raw.get("row"), 1000), "plan_line": _small_int(raw.get("plan_line"), MAX_LINES)}
+        for key, rule in PREVIEW_ROW_RES.items():
+            value = raw.get(key)
+            row[key] = value if isinstance(value, str) and rule.match(value) else None
+        row["empty"] = [c for c in (raw.get("empty") or []) if c in CHECK_COLUMNS]
+        row["filled"] = [c for c in (raw.get("filled") or []) if c in columns]
+        numbers = raw.get("numbers")
+        row["numbers"] = {c: v for c, v in numbers.items() if c in columns and isinstance(v, str) and _NUMBER_TEXT_RE.match(v)} \
+            if isinstance(numbers, dict) else {}
+        rows.append(row)
+    problem = answer.get("problem")
+    header_ok = answer.get("header_ok") is True
+    return {"ok": answer.get("ok") is True and header_ok and problem is None, "header_ok": header_ok,
+            "problem": bridge_detail(problem) if isinstance(problem, dict) else None,
+            "rows_expected": _small_int(answer.get("rows_expected"), MAX_LINES), "rows_found": _small_int(answer.get("rows_found"), 9999),
+            "source_columns": columns, "rows": rows}
+
+
+class Bridge:
+    """Runs scripts/../ac2_ap_poster_bridge.ps1, one operation per process.
+    Protected values go on stdin or into the child's own environment only."""
+
+    def __init__(self, settings: Settings, credential: Ac2Credential | None, *, runner: Callable[..., Any] = subprocess.run,
+                 script: Path | None = None, environ: Mapping[str, str] | None = None):
+        self.settings = settings
+        self.credential = credential
+        self.runner = runner
+        self.script = script or Path(__file__).resolve().parent / "ac2_ap_poster_bridge.ps1"
+        self.environ = dict(os.environ if environ is None else environ)
+
+    def _child_env(self) -> dict[str, str]:
+        if self.credential is None:
+            raise PosterError("ac2_credential_missing")
+        env = {k: v for k, v in self.environ.items() if k not in _CHILD_ENV_DROP}
+        env.update({
+            "XB_AC2_SERVER_NAME": self.settings.ac2["server"], "XB_AC2_DATABASE_NAME": self.settings.book,
+            "XB_AC2_USER_ID": self.credential.user_id, "XB_AC2_PASSWORD_ENV_VAR": AC2_PASSWORD_ENV, AC2_PASSWORD_ENV: self.credential.password,
+        })
+        return env
+
+    def _call(self, operation: str, fence: str, deadline: datetime, payload: Mapping[str, Any], claims: Path) -> dict[str, Any]:
+        claims.mkdir(parents=True, exist_ok=True)
+        canonical = canonical_bytes(payload).decode("utf-8")
+        salt = secrets.token_hex(16)
+        request = {"fence_id": fence, "payload_canonical": canonical, "digest_salt": salt,
+                   "payload_digest": "sha256:" + sha256_hex((salt + ":" + canonical).encode("utf-8")),
+                   "assembly_pins": self.settings.ac2["assembly_pins"]}
+        args = ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.script),
+                "-Operation", operation, "-EnableProductionAdapter", "-TargetBook", self.settings.book, "-FenceId", fence,
+                "-ClaimDirectory", str(claims), "-WriteDeadlineUtc", deadline.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "-AcRoot", self.settings.ac2["assembly_root"]]
+        if self.settings.live_ok:
+            args.append("-LiveOk")
+        try:
+            proc = self.runner(args, input=(json.dumps(request) + "\n").encode("utf-8"), capture_output=True,
+                               timeout=self.settings.ac2["bridge_timeout_seconds"], check=False, env=self._child_env())
+        except subprocess.TimeoutExpired as exc:
+            raise BridgeOutcomeUnknown("bridge_timeout", no_answer_detail("bridge_timeout", None, exc.stderr)) from None
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines() if ln.strip()]
+        try:
+            answer = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            answer = None
+        if not isinstance(answer, dict):
+            returncode = getattr(proc, "returncode", None)
+            stage = "bridge_crashed" if isinstance(returncode, int) and returncode != 0 else "bridge_output_unreadable"
+            raise BridgeOutcomeUnknown("bridge_output_unreadable", no_answer_detail(stage, returncode, getattr(proc, "stderr", None)))
+        if "error" in answer:
+            return error_answer(answer, getattr(proc, "stderr", None))
+        return answer
+
+    def session_smoke(self) -> dict[str, Any]:
+        """Read only: logs in as the poster's AutoCount user and runs the
+        session a post uses up to PurchaseInvoiceCommand.Create, then finds
+        the transfer and save calls. No AddNew, no Save, no claim. Reports the
+        steps reached, so a failing step shows without a write approval."""
+
+        answer, steps, failed = self._no_save("smoke", {"assembly_pins": self.settings.ac2["assembly_pins"]})
+        if failed is not None:
+            return failed
+        found = {key: answer.get(key) is True for key in ("command", "transfer", "save")}
+        return {"ok": answer.get("ok") is True and all(found.values()), **found, "steps": steps}
+
+    def transfer_preview(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Test book only: a post's own steps (AddNew, header, PartialTransfer
+        per line) and its pre-save check, with no claim and no Save; AutoCount
+        drops the unsaved document. Reports what the check found and each
+        transferred row, masked (VM proof r7 held at the check and could not
+        say which field)."""
+
+        if self.settings.book != TEST_BOOK or self.settings.live_ok:
+            raise PosterError("preview_test_book_only")
+        answer, steps, failed = self._no_save("preview", {"assembly_pins": self.settings.ac2["assembly_pins"], "payload": dict(payload)})
+        if failed is not None:
+            return failed
+        return {**preview_report(answer), "steps": steps}
+
+    def _no_save(self, operation: str, request: Mapping[str, Any]) -> tuple[dict[str, Any], list[str], dict[str, Any] | None]:
+        """Runs a bridge operation that never saves (no fence, claim or
+        deadline). Returns (answer, steps, None), or ({}, steps, a failure
+        report naming the steps reached)."""
+
+        args = ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.script),
+                "-Operation", operation, "-TargetBook", self.settings.book, "-AcRoot", self.settings.ac2["assembly_root"]]
+        if self.settings.live_ok:
+            args.append("-LiveOk")
+        try:
+            proc = self.runner(args, input=(json.dumps(request) + "\n").encode("utf-8"), capture_output=True,
+                               timeout=self.settings.ac2["bridge_timeout_seconds"], check=False, env=self._child_env())
+        except subprocess.TimeoutExpired as exc:
+            steps = bridge_steps(exc.stderr)
+            return {}, steps, {"ok": False, "error": "bridge_no_answer", "detail": no_answer_detail("bridge_timeout", None, exc.stderr), "steps": steps}
+        stderr = getattr(proc, "stderr", None)
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines() if ln.strip()]
+        try:
+            answer = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            answer = None
+        steps = bridge_steps(stderr)
+        if not isinstance(answer, dict):
+            returncode = getattr(proc, "returncode", None)
+            stage = "bridge_crashed" if isinstance(returncode, int) and returncode != 0 else "bridge_output_unreadable"
+            return {}, steps, {"ok": False, "error": "bridge_no_answer", "detail": no_answer_detail(stage, returncode, stderr), "steps": steps}
+        if "error" in answer:
+            failed = error_answer(answer, stderr)
+            return {}, steps, {"ok": False, "error": failed.pop("error"), "detail": failed, "steps": steps}
+        return answer, steps, None
+
+    def probe(self) -> dict[str, Any]:
+        """Read only: no login, no credential, no database."""
+
+        args = ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(self.script),
+                "-Operation", "probe", "-AcRoot", self.settings.ac2["assembly_root"]]
+        proc = self.runner(args, capture_output=True, timeout=180, check=False, env={k: v for k, v in self.environ.items() if k not in _CHILD_ENV_DROP})
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines() if ln.strip()]
+        try:
+            return json.loads(lines[-1])
+        except (IndexError, ValueError):
+            return {"error": "probe_output_unreadable"}
+
+    def post(self, fence: str, deadline: datetime, payload: Mapping[str, Any], claims: Path) -> dict[str, Any]:
+        return self._call("post", fence, deadline, payload, claims)
+
+    def cancel(self, fence: str, deadline: datetime, payload: Mapping[str, Any], claims: Path) -> dict[str, Any]:
+        return self._call("cancel", fence, deadline, payload, claims)
+
+
+# --------------------------------------------------------------------------
+# Decisions (pure)
+# --------------------------------------------------------------------------
+
+
+def marker_for(row_id: str) -> str:
+    """RefNo2 value of every PI this poster makes: AUTO- plus 12 hex."""
+
+    return "AUTO-" + sha256_hex(row_id.encode("utf-8"))[:12].upper()
+
+
+def _norm(code: Any) -> str:
+    return str(code or "").strip().upper()
+
+
+def _d(value: Any) -> Decimal:
+    return Decimal(str(value))
+
+
+# The bridge accepts at most this many decimals (ac2_ap_poster_bridge.ps1,
+# Assert-XbApPostRequest). AutoCount's SQL columns carry 8, e.g. 10.00000000.
+QTY_PLACES = 4
+PRICE_PLACES = 6
+
+
+def plain(value: Decimal) -> str:
+    """Decimal as plain text without trailing zeros: 10.00000000 -> "10"."""
+    return format(value.normalize(), "f")
+
+
+def fits_places(value: Decimal, places: int) -> bool:
+    """True when the value needs at most `places` decimals. Nothing is rounded:
+    a value that does not fit holds the row instead."""
+    return value.is_finite() and value.normalize().as_tuple().exponent >= -places
+
+
+@dataclass(frozen=True)
+class Allocation:
+    pc_doc_key: int
+    pc_doc_no: str
+    pc_dtl_key: int
+    item_code: str
+    uom: str
+    qty: Decimal
+    unit_price: Decimal
+
+
+def allocate(approval: Approval, pc_rows: list[dict[str, Any]], tax_code: str | None) -> tuple[list[Allocation], list[str]]:
+    """Maps invoice lines onto open PC lines (oldest first). Remaining PC
+    quantity is the smaller of AutoCount's own counter and the sum of live
+    PI transfers, so a cancel that does not give quantity back is safe."""
+
+    remaining: dict[int, Decimal] = {}
+    for row in pc_rows:
+        used = max(_d(row["transfered_qty"] or 0), _d(row["pi_qty"] or 0))
+        remaining[int(row["pc_dtl_key"])] = _d(row["qty"]) - used
+    allocations: list[Allocation] = []
+    reasons: list[str] = []
+    for line in approval.lines:
+        candidates = [r for r in pc_rows if _norm(r["item_code"]) == _norm(line.item_code)]
+        if not candidates:
+            reasons.append("line_item_not_on_pc")
+            continue
+        priced = [r for r in candidates if abs(_d(r["unit_price"]) - line.unit_cost) <= MONEY_TOLERANCE]
+        if not priced:
+            reasons.append("line_unit_cost_not_pc_price")
+            continue
+        if tax_code is not None and any(_norm(r["tax_code"]) != _norm(tax_code) for r in priced):
+            reasons.append("pc_tax_code_mismatch")
+            continue
+        if any(not str(r["uom"] or "").strip() for r in priced):
+            # AutoCount's transfer call needs the PC line's unit of measure.
+            reasons.append("pc_uom_missing")
+            continue
+        if any(not fits_places(_d(r["unit_price"]), PRICE_PLACES) for r in priced):
+            reasons.append("pc_price_too_precise")
+            continue
+        need = line.qty
+        for r in priced:
+            key = int(r["pc_dtl_key"])
+            take = min(need, remaining[key])
+            if take <= 0:
+                continue
+            if not fits_places(take, QTY_PLACES):
+                reasons.append("pc_qty_too_precise")
+            allocations.append(Allocation(int(r["pc_doc_key"]), str(r["pc_doc_no"]), key, str(r["item_code"]), str(r["uom"]).strip(), take, _d(r["unit_price"])))
+            remaining[key] -= take
+            need -= take
+            if need == 0:
+                break
+        if need > 0:
+            reasons.append("pc_qty_not_enough")
+    return allocations, sorted(set(reasons))
+
+
+def money_reasons(approval: Approval, tax_code: str | None) -> list[str]:
+    reasons = []
+    lines_sum = sum((line.qty * line.unit_cost for line in approval.lines), Decimal(0))
+    if abs(lines_sum - approval.subtotal) > TOTAL_TOLERANCE:
+        reasons.append("lines_do_not_add_to_subtotal")
+    if abs(approval.subtotal + approval.tax - approval.total) > MONEY_TOLERANCE:
+        reasons.append("subtotal_plus_tax_not_total")
+    if tax_code is not None and _norm(tax_code) == "NR" and approval.tax != 0:
+        reasons.append("tax_on_non_gst_supplier")
+    return reasons
+
+
+def result_record(row: RowState, settings: Settings, at: str) -> dict[str, Any] | None:
+    if row.status not in ("DRY_RUN", "HELD", "POSTED", "CANCELLED"):
+        return None
+    record = {"schema": RESULT_SCHEMA, "row_id": row.row_id, "status": row.status, "book": settings.book, "dry_run": settings.dry_run,
+              "ac2_doc_no": row.doc_no if row.status in ("POSTED", "CANCELLED") else None,
+              "reason": ",".join(row.reasons) if row.reasons else None, "payload_sha256": row.payload_sha256, "at": at}
+    if row.status == "DRY_RUN":
+        record["would"] = row.would
+    if row.status == "HELD":
+        record["retry"] = RETRY_NEW_TICK if row.new_tick else RETRY_AUTO
+    if row.detail:
+        record["detail"] = row.detail
+    # The key this result answers, so the approval workflow can tell a fresh
+    # answer from an old one: approved_at for a post or hold answer (null only
+    # when the approved file could not be read), requested_at for an undo answer.
+    record["approved_at"] = row.approved_at
+    if row.requested_at:
+        record["requested_at"] = row.requested_at
+    return record
+
+
+# --------------------------------------------------------------------------
+# The poster
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class RunSummary:
+    counts: dict[str, int] = field(default_factory=dict)
+    attention: list[str] = field(default_factory=list)
+
+    def bump(self, key: str) -> None:
+        self.counts[key] = self.counts.get(key, 0) + 1
+
+
+class Poster:
+    """Owns one run: reads the queue, decides each row, writes through the
+    bridge, reads back by SQL and records every step in the ledger."""
+
+    def __init__(self, settings: Settings, ledger: Ledger, queue: QueueFolder, reader: Any, bridge_factory: Callable[[], Any],
+                 clock: Callable[[], datetime]):
+        self.settings = settings
+        self.ledger = ledger
+        self.queue = queue
+        self.reader = reader
+        self.bridge_factory = bridge_factory
+        self.clock = clock
+        self._bridge: Any = None
+        self.summary = RunSummary()
+
+    # -- helpers ---------------------------------------------------------
+    def bridge(self) -> Any:
+        if self._bridge is None:
+            self._bridge = self.bridge_factory()
+        return self._bridge
+
+    def _deadline(self) -> datetime:
+        return self.clock() + timedelta(seconds=self.settings.ac2["bridge_timeout_seconds"] + 60)
+
+    def _attention(self, code: str) -> None:
+        self.summary.attention.append(code)
+
+    def _claims(self) -> Path:
+        return self.settings.state_root / "claims"
+
+    # -- run -------------------------------------------------------------
+    def run(self) -> int:
+        self.ledger.append("run_start", book=self.settings.book, dry_run=self.settings.dry_run, live_ok=self.settings.live_ok)
+        if (self.settings.state_root / "STOP").exists():
+            self.ledger.append("run_stopped", reason="kill_switch")
+            return EXIT_STOPPED
+        try:
+            self._reconcile_open_intents()
+            approvals = list(self.queue.approvals())
+            undos = list(self.queue.undos())
+            posts = 0
+            for row_id, item in approvals:
+                if isinstance(item, PosterError):
+                    self._hold_invalid(row_id, item.code)
+                    continue
+                posts += self._handle_approval(item, posts)
+            for row_id, item in undos:
+                if isinstance(item, PosterError):
+                    self.ledger.append("undo_invalid", row_id=row_id, reason=item.code)
+                    self._attention(item.code)
+                    continue
+                self._handle_undo(item)
+            self._write_results()
+        except PosterError as exc:
+            self.ledger.append("run_failed", reason=exc.code)
+            self._attention(exc.code)
+        self.ledger.append("run_end", counts=self.summary.counts, attention=sorted(set(self.summary.attention)))
+        return EXIT_ATTENTION if self.summary.attention else EXIT_OK
+
+    # -- approvals -------------------------------------------------------
+    def _hold_invalid(self, row_id: str, code: str) -> None:
+        row = self.ledger.row(row_id)
+        if row.status in ("POSTING", "POSTED", "CANCELLING"):
+            self.ledger.append("approval_ignored", row_id=row_id, reason=code)
+            self._attention(code)
+            return
+        if row.status != "HELD" or row.reasons != [code]:
+            self.ledger.append("evaluated", row_id=row_id, status="HELD", approval_key=None, payload_sha256=None, reasons=[code])
+        self.summary.bump("held")
+
+    def evaluate(self, approval: Approval) -> tuple[list[Allocation], list[str], SupplierSettings | None]:
+        """All guards, read-only. Returns the allocation plan and the reasons
+        it would be held (empty = would post)."""
+
+        supplier = self.settings.suppliers.get(approval.supplier)
+        if supplier is None:
+            return [], ["supplier_not_configured"], None
+        reasons: list[str] = []
+        if approval.check_result != "MATCH":
+            reasons.append("check_result_not_match")
+        reasons += money_reasons(approval, supplier.tax_code)
+        if approval.invoice_date < self.settings.from_date:
+            reasons.append("before_from_date")
+        if approval.invoice_date > self.clock().date():
+            reasons.append("invoice_date_in_future")
+        active = self.reader.creditor_active(supplier.creditor_code)
+        if active is None:
+            reasons.append("creditor_not_found")
+        elif not active:
+            reasons.append("creditor_inactive")
+        live, cancelled = self.reader.duplicates(supplier.creditor_code, approval.invoice_no)
+        if live > 0:
+            reasons.append("supplier_invoice_no_used")
+        elif cancelled > 0:
+            # AutoCount refuses at Save a supplier invoice number that a cancelled PI or AP invoice still holds
+            # (VM proof r10, C7), so a repost after an undo needs the number re-keyed: hold before any AutoCount call.
+            reasons.append("supplier_invoice_no_used_by_cancelled")
+        if any(str(d["cancelled"]).upper() != "T" for d in self.reader.marker_docs(marker_for(approval.row_id))):
+            reasons.append("marker_already_used")
+        allocations, alloc_reasons = allocate(approval, self.reader.pc_lines(supplier.creditor_code), supplier.tax_code)
+        reasons += alloc_reasons
+        return allocations, sorted(set(reasons)), supplier
+
+    def _handle_approval(self, approval: Approval, posts_so_far: int) -> int:
+        row = self.ledger.row(approval.row_id)
+        if row.status in ("POSTING", "CANCELLING"):
+            return 0  # reconciled at start or waiting for the bridge deadline
+        if row.status == "POSTED":
+            if approval.key != row.approval_key and approval.key not in row.posted_keys and approval.key not in row.refused_keys:
+                # A tick seen while the PI stands is used up: it must never post
+                # later, after an Undo (only a tick made after that may).
+                self.ledger.append("approval_used_up", row_id=approval.row_id, approval_key=approval.key, reason="row_already_posted")
+            return 0
+        if approval.key in row.posted_keys or approval.key in row.refused_keys:
+            return 0  # posted (maybe undone since) or refused once: only a new tick makes a new approval
+        if row.approval_key == approval.key and row.payload_sha256 != approval.payload_sha256 and row.payload_sha256 is not None:
+            # The first payload_sha256 seen for this tick stays on record, so the changed file is held on every run,
+            # never posted under the old tick: only a new tick (a new approved_at) tries again.
+            if (row.status, row.reasons) != ("HELD", ["approval_changed_after_tick"]):
+                self.ledger.append("evaluated", row_id=approval.row_id, status="HELD", approval_key=approval.key, payload_sha256=row.payload_sha256,
+                                   reasons=["approval_changed_after_tick"], would=None, new_tick=True,
+                                   invoice_no_last3=mask(approval.invoice_no)[-3:])
+            self.summary.bump("held")
+            return 0
+        allocations, reasons, supplier = self.evaluate(approval)
+        # An unknown supplier is held, not previewed, once posting is on.
+        posting_on = not self.settings.dry_run and (supplier is None or supplier.enabled)
+        if not posting_on:
+            self._evaluated(approval, "DRY_RUN", reasons, "hold" if reasons else "post")
+            self.summary.bump("dry_run")
+            return 0
+        if reasons:
+            self._evaluated(approval, "HELD", reasons, None)
+            self.summary.bump("held")
+            return 0
+        if posts_so_far >= self.settings.max_posts_per_run:
+            self.ledger.append("post_deferred", row_id=approval.row_id, reason="max_posts_per_run")
+            return 0
+        self._post(approval, supplier, allocations)
+        return 1
+
+    def _evaluated(self, approval: Approval, status: str, reasons: list[str], would: str | None) -> None:
+        row = self.ledger.row(approval.row_id)
+        if (row.status, row.approval_key, row.payload_sha256, row.reasons, row.would) == (status, approval.key, approval.payload_sha256, reasons, would):
+            return  # unchanged since the last run: no new audit line
+        self.ledger.append("evaluated", row_id=approval.row_id, status=status, approval_key=approval.key, payload_sha256=approval.payload_sha256,
+                           reasons=reasons, would=would, invoice_no_last3=mask(approval.invoice_no)[-3:])
+
+    def post_payload(self, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation]) -> dict[str, Any]:
+        return {
+            "book": self.settings.book, "creditor_code": supplier.creditor_code, "doc_date": approval.invoice_date.isoformat(),
+            "supplier_invoice_no": approval.invoice_no, "ref_no2": marker_for(approval.row_id), "description": supplier.description,
+            "from_doc_type": PC_DOC_TYPE,
+            "lines": [{"pc_doc_key": a.pc_doc_key, "pc_doc_no": a.pc_doc_no, "pc_dtl_key": a.pc_dtl_key, "item_code": a.item_code, "uom": a.uom,
+                       "qty": plain(a.qty), "unit_price": plain(a.unit_price)} for a in allocations],
+        }
+
+    def _post(self, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], *, proof: bool = False) -> None:
+        bridge = self.bridge()  # credential and ADMINS checks happen before any intent is logged
+        fence = "fence-" + secrets.token_hex(16)
+        deadline = self._deadline()
+        marker = marker_for(approval.row_id)
+        payload = self.post_payload(approval, supplier, allocations)
+        # AutoCount's own counter on each PC line, just before the post: the read-back proves it grew by the planned quantity.
+        transfered_before = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(supplier.creditor_code)}
+        self.ledger.append("post_intent", row_id=approval.row_id, approval_key=approval.key, payload_sha256=approval.payload_sha256, marker=marker,
+                           fence=fence, deadline=deadline.isoformat(), lines=len(allocations), proof=proof)
+        answer: dict[str, Any] | None
+        unknown: dict[str, str] | None = None
+        try:
+            answer = bridge.post(fence, deadline, payload, self._claims())
+        except BridgeOutcomeUnknown as exc:
+            answer, unknown = None, exc.detail
+            self._attention(str(exc))
+        self._settle_post(approval.row_id, approval.key, marker, answer, allocations, approval, supplier, unknown, transfered_before)
+
+    def _settle_post(self, row_id: str, approval_key: str, marker: str, answer: dict[str, Any] | None, allocations: list[Allocation] | None,
+                     approval: Approval | None, supplier: SupplierSettings | None, unknown: dict[str, str] | None = None,
+                     transfered_before: Mapping[int, Decimal] | None = None) -> None:
+        """SQL decides: a live PI with our marker means posted, none means not."""
+
+        detail = failure_detail(answer) or ({"detail": unknown} if unknown else {})
+
+        live = [d for d in self.reader.marker_docs(marker) if str(d["cancelled"]).upper() != "T"]
+        if len(live) > 1:
+            self.ledger.append("posted", row_id=row_id, approval_key=approval_key, marker=marker, doc_no=str(live[-1]["doc_no"]),
+                               doc_key=int(live[-1]["doc_key"]), reasons=["more_than_one_pi_with_marker"])
+            self._attention("more_than_one_pi_with_marker")
+            return
+        if live:
+            doc = live[0]
+            reasons = []
+            if answer is None or "error" in answer:
+                reasons.append("posted_after_bridge_error")
+                self._attention("posted_after_bridge_error")
+            if allocations is not None and approval is not None and supplier is not None:
+                mismatches = self._readback_mismatches(int(doc["doc_key"]), approval, supplier, allocations, marker, transfered_before)
+                if mismatches:
+                    reasons += ["readback_mismatch_" + m for m in mismatches]
+                    self._attention("readback_mismatch")
+            self.ledger.append("posted", row_id=row_id, approval_key=approval_key, marker=marker, doc_no=str(doc["doc_no"]), doc_key=int(doc["doc_key"]),
+                               reasons=reasons, **detail)
+            self.summary.bump("posted")
+            return
+        if answer is not None and "error" not in answer:
+            code = "post_unconfirmed"
+        else:
+            code = answer["error"] if answer else "bridge_no_answer"
+        # Not retried for this approval: its result says retry "new_tick", and only a new tick (new approval) tries again.
+        self.ledger.append("post_not_made", row_id=row_id, approval_key=approval_key, reasons=[code], **detail)
+        if not code.startswith("ac2_refused_"):
+            self._attention(code)
+        self.summary.bump("held")
+
+    def _readback_mismatches(self, doc_key: int, approval: Approval, supplier: SupplierSettings, allocations: list[Allocation], marker: str,
+                             transfered_before: Mapping[int, Decimal] | None = None) -> list[str]:
+        """By SQL after Save, every check, each failing one named once (a
+        bounded list from a fixed set): the head; each PI line tied by exactly
+        one DocTransfer row to its planned PC line (PC doc and line, item,
+        qty, price) with that PC line's tax code; each PC line's TransferedQty
+        grown by exactly the planned quantity. AutoCount 2.2 never fills
+        PIDTL.FromDocDtlKey on a transfer from a PC (VM proofs r8 and r9):
+        the link lives in DocTransfer, so that is what proves it."""
+
+        head, lines = self.reader.pi(doc_key)
+        if head is None:
+            return ["head_missing"]
+        found: list[str] = []
+        if _norm(head["creditor_code"]) != _norm(supplier.creditor_code):
+            found.append("creditor")
+        if _norm(head["supplier_invoice_no"]) != _norm(approval.invoice_no):
+            found.append("supplier_invoice_no")
+        if str(head["ref_no2"]) != marker:
+            found.append("marker")
+        doc_date = head["doc_date"]
+        if (doc_date.date() if isinstance(doc_date, datetime) else doc_date) != approval.invoice_date:
+            found.append("doc_date")
+        if any(_norm(line["from_doc_type"]) != PC_DOC_TYPE for line in lines):
+            found.append("line_not_from_pc")
+        # The link: one DocTransfer row per PI line, from a PC line, for the line's own qty, and none for a line not on this PI.
+        links: dict[int, list[dict[str, Any]]] = {}
+        for t in self.reader.pi_links(doc_key):
+            links.setdefault(int(t["pi_dtl_key"] or 0), []).append(t)
+        source: dict[int, tuple[int, int]] = {}
+        for line in lines:
+            mine = links.get(int(line["dtl_key"]), [])
+            if len(mine) == 1 and _norm(mine[0]["from_doc_type"]) == PC_DOC_TYPE and _d(mine[0]["qty"]) == _d(line["qty"]):
+                source[int(line["dtl_key"])] = (int(mine[0]["from_doc_key"] or 0), int(mine[0]["from_dtl_key"] or 0))
+        if len(source) != len(lines) or set(links) - {int(line["dtl_key"]) for line in lines}:
+            found.append("line_link")
+        # Each PI line against its planned PC line. A line with no clean link counts as (0, 0), so it never matches a plan line.
+        want = sorted((a.pc_doc_key, a.pc_dtl_key, _norm(a.item_code), a.qty.normalize(), a.unit_price) for a in allocations)
+        got = sorted((*source.get(int(line["dtl_key"]), (0, 0)), _norm(line["item_code"]), _d(line["qty"]).normalize(), _d(line["unit_price"]))
+                     for line in lines)
+        if [w[:4] for w in want] != [g[:4] for g in got]:
+            found.append("lines")
+        elif any(abs(g[4] - w[4]) > MONEY_TOLERANCE for g, w in zip(got, want)):
+            found.append("unit_price")  # prices pair up only once the lines do
+        pc = {int(r["pc_dtl_key"]): r for r in self.reader.pc_lines(supplier.creditor_code)}
+        # each PI line carries its PC line's tax code (NR for Brimag at go-live)
+        if any(source.get(int(line["dtl_key"]), (0, 0))[1] not in pc
+               or _norm(line["tax_code"]) != _norm(pc[source[int(line["dtl_key"])][1]]["tax_code"]) for line in lines):
+            found.append("tax_code")
+        if transfered_before is not None:
+            planned: dict[int, Decimal] = {}
+            for a in allocations:
+                planned[a.pc_dtl_key] = planned.get(a.pc_dtl_key, Decimal(0)) + a.qty
+            after = {key: _d(r["transfered_qty"] or 0) for key, r in pc.items()}
+            if any(key not in after or key not in transfered_before or after[key] - transfered_before[key] != qty for key, qty in planned.items()):
+                found.append("pc_transfered_qty")
+        return found
+
+    # -- crash recovery --------------------------------------------------
+    def _reconcile_open_intents(self) -> None:
+        now = self.clock()
+        for row in list(self.ledger.rows.values()):
+            if row.status not in ("POSTING", "CANCELLING"):
+                continue
+            if row.intent_deadline and datetime.fromisoformat(row.intent_deadline) > now:
+                self.ledger.append("intent_waiting", row_id=row.row_id, status=row.status)
+                continue
+            if row.status == "POSTING":
+                live = [d for d in self.reader.marker_docs(row.marker or "") if str(d["cancelled"]).upper() != "T"]
+                if live:
+                    self._settle_post(row.row_id, row.approval_key or "", row.marker or "", None, None, None, None)
+                    self._attention("post_recovered_after_crash")
+                else:
+                    self.ledger.append("post_released", row_id=row.row_id, reason="no_pi_with_marker_after_deadline")
+            else:
+                self._settle_cancel(row.row_id, None, None)
+                self._attention("cancel_recovered_after_crash")
+
+    # -- undo ------------------------------------------------------------
+    def _handle_undo(self, undo: UndoRequest) -> None:
+        if undo.key in self.ledger.undo_done:
+            return
+        row = self.ledger.rows.get(undo.row_id)
+        if row is None or row.status != "POSTED":
+            state = row.status if row else "NEW"
+            if state in ("POSTING", "CANCELLING"):
+                return  # try again after the open intent settles
+            self.ledger.append("undo_processed", row_id=undo.row_id, undo_key=undo.key, outcome="ignored_row_not_posted", row_status=state)
+            return
+        if self.settings.dry_run:
+            self.ledger.append("undo_waiting", row_id=undo.row_id, reason="dry_run")
+            self._attention("undo_waiting_dry_run")
+            return
+        head, _lines = self.reader.pi(int(row.doc_key or 0))
+        if head is None or str(head["ref_no2"]) != row.marker or str(head["doc_no"]) != row.doc_no:
+            # Only a PI this poster made, still carrying its marker, is ever cancelled.
+            self.ledger.append("cancel_not_made", row_id=undo.row_id, reasons=["undo_pi_not_ours"])
+            self.ledger.append("undo_processed", row_id=undo.row_id, undo_key=undo.key, outcome="POSTED")
+            self._attention("undo_pi_not_ours")
+            return
+        bridge = self.bridge()
+        fence = "fence-" + secrets.token_hex(16)
+        deadline = self._deadline()
+        # AutoCount's counter on each PC line, just before the undo: the read-back proves the cancel gave the PI's quantities back.
+        transfered_before = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(str(head["creditor_code"]))}
+        self.ledger.append("cancel_intent", row_id=undo.row_id, undo_key=undo.key, doc_no=row.doc_no, fence=fence, deadline=deadline.isoformat())
+        payload = {"book": self.settings.book, "doc_key": row.doc_key, "doc_no": row.doc_no, "ref_no2": row.marker}
+        answer: dict[str, Any] | None
+        unknown: dict[str, str] | None = None
+        try:
+            answer = bridge.cancel(fence, deadline, payload, self._claims())
+        except BridgeOutcomeUnknown as exc:
+            answer, unknown = None, exc.detail
+            self._attention(str(exc))
+        self._settle_cancel(undo.row_id, undo.key, answer, unknown, transfered_before)
+
+    def _settle_cancel(self, row_id: str, undo_key: str | None, answer: dict[str, Any] | None, unknown: dict[str, str] | None = None,
+                       transfered_before: Mapping[int, Decimal] | None = None) -> None:
+        row = self.ledger.row(row_id)
+        head, _lines = self.reader.pi(int(row.doc_key or 0))
+        if head is not None and str(head["cancelled"]).upper() == "T":
+            reasons = []
+            if transfered_before is not None and self._undo_qty_not_returned(int(row.doc_key or 0), str(head["creditor_code"]), transfered_before):
+                reasons.append("undo_readback_pc_transfered_qty")
+                self._attention("undo_readback_mismatch")
+            self.ledger.append("cancelled", row_id=row_id, doc_no=row.doc_no, reasons=reasons)
+            self.summary.bump("cancelled")
+        else:
+            code = (answer or {}).get("error") or ("cancel_unconfirmed" if answer is not None else "bridge_no_answer")
+            self.ledger.append("cancel_not_made", row_id=row_id, reasons=["undo_" + code], **(failure_detail(answer) or ({"detail": unknown} if unknown else {})))
+            self._attention("undo_failed")
+        if undo_key is not None:
+            self.ledger.append("undo_processed", row_id=row_id, undo_key=undo_key, outcome=self.ledger.row(row_id).status)
+
+    def _undo_qty_not_returned(self, doc_key: int, creditor_code: str, transfered_before: Mapping[int, Decimal]) -> bool:
+        """After a confirmed cancel: each PC line's TransferedQty fell by
+        exactly the qty the PI's DocTransfer rows took from it. AutoCount
+        keeps those rows after the cancel (VM proof r9), so they still say
+        what was taken."""
+
+        taken: dict[int, Decimal] = {}
+        for t in self.reader.pi_links(doc_key):
+            if _norm(t["from_doc_type"]) == PC_DOC_TYPE:
+                key = int(t["from_dtl_key"] or 0)
+                taken[key] = taken.get(key, Decimal(0)) + _d(t["qty"])
+        after = {int(r["pc_dtl_key"]): _d(r["transfered_qty"] or 0) for r in self.reader.pc_lines(creditor_code)}
+        return not taken or any(key not in after or key not in transfered_before or transfered_before[key] - after[key] != qty
+                                for key, qty in taken.items())
+
+    # -- results ---------------------------------------------------------
+    def _write_results(self) -> None:
+        for row in self.ledger.rows.values():
+            record = result_record(row, self.settings, self.clock().isoformat())
+            if record is None:
+                continue
+            current = self.queue.read_result(row.row_id)
+            stable = {k: v for k, v in record.items() if k != "at"}
+            if isinstance(current, dict) and {k: v for k, v in current.items() if k != "at"} == stable:
+                continue
+            self.queue.write_result(row.row_id, record)
+            self.ledger.append("result_written", row_id=row.row_id, status=row.status)
+
+    # -- test-book proof -------------------------------------------------
+    def proof_native_duplicate(self, row_id: str) -> dict[str, Any]:
+        """Test book only: posts an approval whose ONLY failing guard is the
+        duplicate supplier invoice number (held by a live document, or only
+        by cancelled ones), to prove AutoCount refuses it too. Any other
+        failing guard, or any other book, refuses the proof."""
+
+        if self.settings.book != TEST_BOOK or self.settings.live_ok or self.settings.dry_run:
+            raise PosterError("proof_needs_test_book_posting_on")
+        found = {rid: item for rid, item in self.queue.approvals()}
+        approval = found.get(row_id)
+        if not isinstance(approval, Approval):
+            raise PosterError("proof_approval_missing")
+        if self.ledger.row(row_id).status not in ("NEW", "HELD", "DRY_RUN"):
+            raise PosterError("proof_row_not_open")
+        allocations, reasons, supplier = self.evaluate(approval)
+        if reasons not in (["supplier_invoice_no_used"], ["supplier_invoice_no_used_by_cancelled"]) or supplier is None or not supplier.enabled:
+            raise PosterError("proof_guards_not_only_duplicate")
+        before = self.reader.counts()
+        self._post(approval, supplier, allocations, proof=True)
+        after = self.reader.counts()
+        self._write_results()
+        return {"row_status": self.ledger.row(row_id).status, "reasons": self.ledger.row(row_id).reasons, "pi_rows_before": before["pi_rows"],
+                "pi_rows_after": after["pi_rows"]}
+
+    def transfer_preview(self, row_id: str) -> dict[str, Any]:
+        """Test book only, the same with dry_run on or off: for one approved
+        row whose guards all pass, the bridge runs a post's steps and its
+        pre-save check with no claim and no Save. Writes nothing to the
+        ledger, the queue or the book."""
+
+        if self.settings.book != TEST_BOOK or self.settings.live_ok:
+            raise PosterError("preview_test_book_only")
+        approval = dict(self.queue.approvals()).get(row_id)
+        if not isinstance(approval, Approval):
+            raise PosterError("preview_approval_missing")
+        allocations, reasons, supplier = self.evaluate(approval)
+        if reasons or supplier is None:
+            return {"ok": False, "error": "row_would_hold", "reasons": reasons}
+        return self.bridge().transfer_preview(self.post_payload(approval, supplier, allocations))
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+COMMANDS = ("check-config", "probe", "check-schema", "check-rights", "session-smoke", "transfer-preview", "run", "status", "counts",
+            "proof-native-duplicate")
+
+
+def check_rights(reader: Any, user_id: str, expected: list[str]) -> dict[str, Any]:
+    """Read only: the posting user's granted AutoCount rights (its own and its
+    groups') must be exactly the expected list, and it must not be in ADMINS."""
+
+    groups = reader.user_groups(user_id)
+    granted = sorted(set(reader.user_rights(user_id)), key=str.upper)
+    want = {r.upper(): r for r in expected}
+    have = {r.upper(): r for r in granted}
+    admin = reader.user_is_admin(user_id)
+    missing = sorted((want[k] for k in want.keys() - have.keys()), key=str.upper)
+    extra = sorted((have[k] for k in have.keys() - want.keys()), key=str.upper)
+    return {"ok": bool(groups) and not admin and not missing and not extra, "user": user_id, "groups": groups, "in_admins": admin,
+            "granted": granted, "missing": missing, "extra": extra}
+
+
+def _emit(value: Mapping[str, Any]) -> None:
+    print(json.dumps(value, sort_keys=True, default=str))
+
+
+def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], Any] | None = None,
+         bridge_factory: Callable[[Settings], Any] | None = None, clock: Callable[[], datetime] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="xb_ap_poster", description="AutoCount AP poster (PC -> PI). Dry run unless the settings say otherwise.")
+    parser.add_argument("command", choices=COMMANDS)
+    parser.add_argument("--settings", required=True)
+    parser.add_argument("--row-id")
+    parser.add_argument("--user")
+    args = parser.parse_args(argv)
+    now = clock or (lambda: datetime.now(timezone(timedelta(hours=8))))
+    try:
+        settings = load_settings(args.settings)
+    except PosterError as exc:
+        _emit({"ok": False, "error": exc.code})
+        return EXIT_USAGE
+    if args.command == "check-config":
+        # A queue_root the server cannot see (for example a Drive folder moved, or not shared with the server's
+        # Drive account) would otherwise fail only at the first run.
+        if not settings.queue_root.is_dir():
+            _emit({"ok": False, "error": "queue_root_missing", "settings": settings.summary()})
+            return EXIT_USAGE
+        for sub in ("approved", "undo", "results"):
+            if not (settings.queue_root / sub).is_dir():
+                _emit({"ok": False, "error": f"queue_{sub}_folder_missing", "settings": settings.summary()})
+                return EXIT_USAGE
+        _emit({"ok": True, "settings": settings.summary()})
+        return EXIT_OK
+    if args.command == "probe":
+        report = (bridge_factory(settings) if bridge_factory else Bridge(settings, None)).probe()
+        _emit(report)
+        return EXIT_OK if report.get("supported") is True else EXIT_ATTENTION
+    reader = (reader_factory or SqlReader)(settings)
+
+    def make_bridge() -> Any:
+        if bridge_factory is not None:
+            return bridge_factory(settings)
+        credential = load_credential(settings.ac2["credential_target"])
+        if reader.user_is_admin(credential.user_id):
+            raise PosterError("ac2_user_is_admins_member")
+        return Bridge(settings, credential)
+
+    try:
+        if args.command == "session-smoke":
+            # Read only, and the same with dry_run on or off.
+            report = make_bridge().session_smoke()
+            _emit(report)
+            return EXIT_OK if report.get("ok") is True else EXIT_ATTENTION
+        if args.command == "check-schema":
+            missing = reader.missing_columns()
+            _emit({"ok": not missing, "book": reader.db_name(), "missing_columns": missing})
+            return EXIT_OK if not missing else EXIT_ATTENTION
+        if args.command == "counts":
+            _emit({"ok": True, "book": settings.book, "counts": reader.counts()})
+            return EXIT_OK
+        if args.command == "check-rights":
+            if not args.user or not USER_ID_RE.match(args.user) or args.user.lower() == "sa":
+                _emit({"ok": False, "error": "user_invalid"})
+                return EXIT_USAGE
+            if not settings.ac2["expected_rights"]:
+                _emit({"ok": False, "error": "expected_rights_not_set"})
+                return EXIT_USAGE
+            report = check_rights(reader, args.user, settings.ac2["expected_rights"])
+            _emit(report)
+            return EXIT_OK if report["ok"] else EXIT_ATTENTION
+        with run_lock(settings.state_root):
+            ledger = Ledger(settings.state_root / "audit.jsonl", now)
+            if args.command == "status":
+                _emit({"ok": True, "rows": {r.row_id: {"status": r.status, "doc_no": r.doc_no, "reasons": r.reasons} for r in ledger.rows.values()}})
+                return EXIT_OK
+            poster = Poster(settings, ledger, QueueFolder(settings.queue_root), reader, make_bridge, now)
+            if args.command == "transfer-preview":
+                if not args.row_id or not ROW_ID_RE.match(args.row_id):
+                    _emit({"ok": False, "error": "row_id_invalid"})
+                    return EXIT_USAGE
+                report = poster.transfer_preview(args.row_id)
+                _emit(report)
+                return EXIT_OK if report.get("ok") is True else EXIT_ATTENTION
+            if args.command == "proof-native-duplicate":
+                if not args.row_id or not ROW_ID_RE.match(args.row_id):
+                    _emit({"ok": False, "error": "row_id_invalid"})
+                    return EXIT_USAGE
+                _emit({"ok": True, "proof": poster.proof_native_duplicate(args.row_id)})
+                return EXIT_OK
+            code = poster.run()
+            _emit({"ok": code == EXIT_OK, "exit": code, "counts": poster.summary.counts, "attention": sorted(set(poster.summary.attention))})
+            return code
+    except PosterError as exc:
+        _emit({"ok": False, "error": exc.code})
+        return EXIT_LOCKED if exc.code == "poster_already_running" else EXIT_ATTENTION
+    finally:
+        reader.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

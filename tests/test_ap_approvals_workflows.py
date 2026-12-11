@@ -563,13 +563,16 @@ def pending_for(row_id: str) -> dict:
 
 
 def result_file(row_id: str, status: str, at_ms: int, reason: str = "", doc: str = "", would: str | None = None,
-                approved_at: str | None = None, requested_at: str | None = None) -> dict:
+                approved_at: str | None = None, requested_at: str | None = None, retry: str | None = "auto") -> dict:
     """A result file as the AutoCount poster writes it: an approval's answer echoes that approval's approved_at, an
     undo's answer (CANCELLED, or POSTED with an undo_* reason) the undo's requested_at. None: an older poster that
-    echoes nothing."""
+    echoes nothing. A HELD answer says retry "auto" (a guard hold, tried again on every run) or "new_tick" (AutoCount
+    or the bridge refused it: only a new tick tries again); retry=None leaves the field out."""
     result = {"schema": "xb.ap_posting.result.v1", "row_id": row_id, "status": status, "ac2_doc_no": doc or None,
               "reason": reason or None, "book": "TEST BOOK", "dry_run": status == "DRY_RUN", "payload_sha256": "0" * 64,
               "at": sgt(at_ms)}
+    if status == "HELD" and retry is not None:
+        result["retry"] = retry
     if would:
         result["would"] = would
     if approved_at is not None:
@@ -686,6 +689,17 @@ class SyncTests(unittest.TestCase):
             ("HELD", {"reason": "supplier_not_mapped,item_not_found"},
              ("HELD", "", "Held (supplier_not_mapped,item_not_found): the poster tries it again on every run and posts it"
                       " once the cause is fixed. No need to tick again.")),
+            # VM proof r10: AutoCount refuses a number a cancelled PI holds, so the note says what to do instead of "fix it"
+            ("HELD", {"reason": "item_not_found,supplier_invoice_no_used_by_cancelled"},
+             ("HELD", "", "Held (item_not_found,supplier_invoice_no_used_by_cancelled): a cancelled PI in AutoCount still holds this"
+                      " supplier invoice number, so it cannot be posted again under the same number. Ask accounts to key it into"
+                      " AutoCount by hand with a suffix on the supplier invoice number (for example -R1), then ask the automation"
+                      " owner to drop this row.")),
+            # G2 #444 F1: AutoCount or the bridge refused it, so the poster never tries this approval again
+            ("HELD", {"reason": "ac2_refused_other", "retry": "new_tick"},
+             ("HELD", "", "Not posted (ac2_refused_other): the poster does not try this approval again by itself. Fix the cause"
+                      " (ask accounts if unsure), then clear Approve in the Sheet: the row goes back to WAITING and can be"
+                      " approved again.")),
             ("DRY_RUN", {"would": "post"}, ("DRY_RUN", "", "Dry run: would post. Nothing was posted.")),
             ("DRY_RUN", {"would": "hold", "reason": "total_mismatch"},
              ("DRY_RUN", "", "Dry run: would hold (total_mismatch). Nothing was posted.")),
@@ -714,14 +728,64 @@ class SyncTests(unittest.TestCase):
         self.assertEqual([], sync.plan["downloads"])
         self.assertIsNone(sync.update(self.ROW))
 
-    def test_a_cancelled_row_with_both_boxes_clear_is_ready_again(self) -> None:
-        sync = SyncRound([sheet_row(self.ROW, status="CANCELLED", note="x", ac2_doc_no="PI-1")], [], {})
+    def test_a_cancelled_row_stays_cancelled(self) -> None:
+        # G2 #444 L2: AutoCount keeps the supplier invoice number on the cancelled PI, so a new Approve would only be
+        # held (supplier_invoice_no_used_by_cancelled): the row is never offered as "ready to approve again".
+        for approve in (False, True):
+            with self.subTest(approve=approve):
+                sync = SyncRound([sheet_row(self.ROW, status="CANCELLED", approve=approve, note="x", ac2_doc_no="PI-1")], [], {})
+                self.assertIsNone(sync.update(self.ROW))
+                self.assertEqual([], sync.writes)
+
+    def test_a_held_result_must_say_whether_the_poster_retries(self) -> None:
+        files = [queue_file("approved", self.ROW, NOW_MS - 40 * MINUTE), queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)]
+        for retry in (None, "later"):
+            with self.subTest(retry=retry):
+                contents = {files[0]["id"]: approved_file(self.ROW, NOW_MS - 40 * MINUTE),
+                            files[1]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="ac2_refused_other",
+                                                        approved_at=sgt(NOW_MS - 40 * MINUTE), retry=retry)}
+                sync = SyncRound([sheet_row(self.ROW, status="APPROVED", approve=True, status_at=sgt(NOW_MS - 40 * MINUTE))],
+                                 files, contents)
+                self.assertIsNone(sync.update(self.ROW))
+                self.assertEqual(["AP_RESULT_FILE_INVALID"], sync.codes())
+
+    def test_a_refused_approval_can_be_ticked_again(self) -> None:
+        # G2 #444 F1: a HELD row the poster never tries again (retry "new_tick") goes back to WAITING once Approve is
+        # cleared, and the next Approve writes a new approved file with a new approved_at.
+        t1 = NOW_MS - 30 * MINUTE
+        pending = pending_for(self.ROW)
+        files = [queue_file("pending", self.ROW, NOW_MS - 90 * MINUTE), queue_file("approved", self.ROW, t1),
+                 queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)]
+        contents = {files[0]["id"]: pending, files[1]["id"]: approved_file(self.ROW, t1),
+                    files[2]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="ac2_refused_other",
+                                                approved_at=sgt(t1), retry="new_tick")}
+        held = SyncRound([sheet_row(self.ROW, status="APPROVED", status_at=sgt(t1), approve=True)], files, contents)
+        note = held.update(self.ROW)["note"]
+        self.assertTrue(note.startswith("Not posted (ac2_refused_other): "), note)
+        self.assertNotIn("No need to tick again", note)
+        # Approve still ticked: the row stays HELD and nothing is written.
+        later = sgt(NOW_MS - 5 * MINUTE)
+        ticked = SyncRound([sheet_row(self.ROW, status="HELD", status_at=later, approve=True, note=note)], files, contents)
+        self.assertEqual(([], None), (ticked.writes, ticked.update(self.ROW)))
+        # Approve cleared: back to WAITING.
+        cleared = SyncRound([sheet_row(self.ROW, status="HELD", status_at=later, note=note)], files, contents)
         self.assertEqual({"status": "WAITING", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
-                          "note": "Ready to approve again."}, sync.update(self.ROW))
+                          "note": "Ready to approve again: tick Approve once the cause is fixed."}, cleared.update(self.ROW))
+        self.assertEqual([], cleared.writes)
+        # Approve ticked again on the WAITING row: a new approved file with a new approved_at.
+        again = SyncRound([sheet_row(self.ROW, status="WAITING", status_at=sgt(NOW_MS - 2 * MINUTE), approve=True,
+                                     note="Ready to approve again: tick Approve once the cause is fixed.")], files, contents)
+        (write,) = again.writes
+        approved = json.loads(write["content"])
+        self.assertEqual(sgt(NOW_MS), approved["approved_at"])
+        self.assertNotEqual(sgt(t1), approved["approved_at"])
+        assert_poster_accepts_approved(self, approved)
+        self.assertEqual("APPROVED", again.update(self.ROW)["status"])
+        self.assertEqual([], again.codes())
 
     def test_a_held_row_stays_held_and_a_new_tick_writes_nothing(self) -> None:
-        # The poster keeps a held approval and tries it again on every run, so a held row is never offered for a
-        # second approval (G2 #449 finding 3: a second approved file could post after an Undo).
+        # A guard hold (retry "auto"): the poster keeps the approval and tries it again on every run, so the row is
+        # never offered for a second approval (G2 #449 finding 3: a second approved file could post after an Undo).
         files = [queue_file("pending", self.ROW, NOW_MS - 90 * MINUTE), queue_file("approved", self.ROW, NOW_MS - 60 * MINUTE)]
         contents = {files[0]["id"]: pending_for(self.ROW)}
         for approve in (False, True):
@@ -733,13 +797,14 @@ class SyncTests(unittest.TestCase):
                 self.assertIsNone(sync.update(self.ROW))
                 self.assertEqual([], sync.codes())
 
-    def test_a_retick_after_a_cancel_writes_a_new_approved_file(self) -> None:
-        # G2 #449 finding 2 (mutant M06): the approved file left from the cancelled approval is older than the row's
-        # WAITING status, so it is not reused: a new file with a new approved_at is written.
+    def test_a_retick_on_a_row_back_to_waiting_writes_a_new_approved_file(self) -> None:
+        # G2 #449 finding 2 (mutant M06): the approved file left from the earlier (refused) approval is older than the
+        # row's WAITING status, so it is not reused: a new file with a new approved_at is written.
         old = NOW_MS - 120 * MINUTE
         pending = pending_for(self.ROW)
         files = [queue_file("pending", self.ROW, NOW_MS - 200 * MINUTE), queue_file("approved", self.ROW, old)]
-        sync = SyncRound([sheet_row(self.ROW, approve=True, status_at=sgt(NOW_MS - 30 * MINUTE), note="Ready to approve again.")],
+        sync = SyncRound([sheet_row(self.ROW, approve=True, status_at=sgt(NOW_MS - 30 * MINUTE),
+                                    note="Ready to approve again: tick Approve once the cause is fixed.")],
                          files, {files[0]["id"]: pending, files[1]["id"]: approved_file(self.ROW, old)})
         self.assertEqual([{"purpose": "pending", "row_id": self.ROW, "file_id": files[0]["id"]}], sync.plan["downloads"])
         self.assertEqual({}, sync.plan["approved_since"])
@@ -900,7 +965,9 @@ class SyncTests(unittest.TestCase):
         self.assertEqual([], old.codes())
         done = SyncRound([asked], files, dict(keys, **{files[0]["id"]: result_file(
             self.ROW, "CANCELLED", NOW_MS - 10 * MINUTE, doc="PI-00123", requested_at=sgt(u1))}))
-        self.assertEqual(("CANCELLED", "Cancelled in AutoCount. To post it again, clear both boxes, then tick Approve."),
+        self.assertEqual(("CANCELLED", "Cancelled in AutoCount. AutoCount keeps this supplier invoice number on the cancelled PI and"
+                                       " refuses it again, so a new Approve is held: to re-enter the invoice, ask accounts to key it"
+                                       " in by hand with a suffix on the number."),
                          (done.update(self.ROW)["status"], done.update(self.ROW)["note"]))
         refused = SyncRound([asked], files, dict(keys, **{files[0]["id"]: result_file(
             self.ROW, "POSTED", NOW_MS - 10 * MINUTE, doc="PI-00123", reason="undo_paid", requested_at=sgt(u1))}))
@@ -936,7 +1003,8 @@ class SyncTests(unittest.TestCase):
     def test_only_automation_cells_are_written_wherever_the_columns_are(self) -> None:
         moved = ["approve", "undo", "note", "row_id", "supplier", "invoice_no", "invoice_date", "due_date", "total",
                  "check_result", "pdf_link", "check_note_link", "ac2_doc_no", "status", "status_at"]
-        rows = [sheet_row("consign-0123456789ab0001"), sheet_row(self.ROW.replace("0001", "0002"), status="CANCELLED")]
+        rows = [sheet_row("consign-0123456789ab0001"),
+                sheet_row(self.ROW.replace("0001", "0002"), status="HELD", note="Not posted (ac2_refused_other): x")]
         sync = SyncRound(rows, [], {}, headers=moved)
         ranges = [d["range"] for d in sync.built["body"]["data"]]
         self.assertEqual(["'Approvals'!N3", "'Approvals'!O3", "'Approvals'!M3", "'Approvals'!C3"], ranges)
@@ -947,7 +1015,7 @@ class SyncTests(unittest.TestCase):
         after = json.loads(json.dumps(sync.answer))
         after["body"]["values"][2][moved.index("status")] = "WAITING"
         after["body"]["values"][2][moved.index("status_at")] = sgt(NOW_MS)
-        after["body"]["values"][2][moved.index("note")] = "Ready to approve again."
+        after["body"]["values"][2][moved.index("note")] = "Ready to approve again: tick Approve once the cause is fixed."
         self.assertEqual([{"problems": []}], out(SYNC, "Check Sheet Updated", [after], refs))
         swapped = json.loads(json.dumps(after))
         swapped["body"]["values"][1], swapped["body"]["values"][2] = swapped["body"]["values"][2], swapped["body"]["values"][1]

@@ -1,0 +1,1409 @@
+"""AutoCount AP poster (#117 G1-AP2): offline tests with a fake book and a
+fake bridge. Fake data only: example creditor codes, items and numbers.
+
+Covers the decision matrix (dry run, switch, guards, post, read-back,
+refusals, crash recovery, undo) and the settings and file-contract readers.
+"""
+
+from __future__ import annotations
+
+import copy
+import io
+import json
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "autocount-ap-poster"))
+
+import xb_ap_poster as ap  # noqa: E402
+
+SGT = timezone(timedelta(hours=8))
+NOW = datetime(2027, 1, 10, 10, 0, tzinfo=SGT)
+CREDITOR = "400-X001"
+PINS = {name: "a" * 64 for name in ap.BRIDGE_ASSEMBLIES}
+
+
+def base_settings(tmp: Path, **over) -> dict:
+    value = json.loads((ROOT / "autocount-ap-poster" / "settings.example.json").read_text(encoding="utf-8"))
+    value["queue_root"] = str(tmp / "queue")
+    value["state_root"] = str(tmp / "state")
+    value["ac2"]["assembly_pins"] = dict(PINS)
+    supplier = over.pop("supplier", {})
+    value["suppliers"]["brimag"].update(supplier)
+    value.update(over)
+    return value
+
+
+BRIDGE_SOURCE = (ROOT / "autocount-ap-poster" / "ac2_ap_poster_bridge.ps1").read_text(encoding="utf-8")
+# The bridge's own line checks, read from its source, so the fake bridge
+# refuses exactly what the real one refuses (post_request_invalid).
+BRIDGE_LINE_RULES = {key: re.compile(rule) for key, rule in re.findall(r"\$line\.(qty|unit_price) -cnotmatch '([^']+)'", BRIDGE_SOURCE)}
+
+
+def sql8(value: str) -> Decimal:
+    """A value as pyodbc returns AutoCount's decimal(18,8) columns."""
+    return Decimal(value).quantize(Decimal("0.00000001"))
+
+
+class FakeBook:
+    """In-memory AutoCount book: open PC lines, PIs, AP invoices."""
+
+    def __init__(self):
+        self.creditors = {CREDITOR: True}
+        self.admins = {"ADMIN-USER"}
+        # AutoCount's detail columns carry 8 decimals, so SQL returns 5.00000000.
+        self.pc = [
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 11, "item_code": "ITEMA01", "uom": "UNIT", "qty": sql8("5"), "unit_price": sql8("10"),
+             "tax_code": "NR", "transfered_qty": sql8("0")},
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 12, "item_code": "ITEMB02", "uom": "UNIT", "qty": sql8("5"), "unit_price": sql8("4.5"),
+             "tax_code": "NR", "transfered_qty": sql8("0")},
+            {"pc_doc_key": 1, "pc_doc_no": "PC-EX01", "pc_dtl_key": 13, "item_code": "ITEMC03", "uom": "UNIT", "qty": sql8("5"), "unit_price": sql8("7.25"),
+             "tax_code": "NR", "transfered_qty": sql8("0")},
+        ]
+        self.pis: dict[int, dict] = {}
+        self.ap_invoices: list[dict] = []
+        self.next_key = 100
+        self.reads = 0
+        self.returns_qty_on_cancel = True
+        self.counts_transfers = True
+        self.transfers: list[dict] = []  # DocTransfer
+
+    # reader interface -------------------------------------------------
+    def creditor_active(self, code):
+        self.reads += 1
+        return self.creditors.get(code)
+
+    def user_is_admin(self, user):
+        return user in self.admins
+
+    def pc_lines(self, creditor):
+        self.reads += 1
+        rows = []
+        for line in self.pc:
+            # DocTransfer rows stay after a cancel, so only links to a live PI count
+            used = sum((t["qty"] for t in self.transfers if t["from_dtl_key"] == line["pc_dtl_key"] and self.pis[t["pi_doc_key"]]["head"]["cancelled"] == "F"),
+                       Decimal(0))
+            rows.append({**line, "pi_qty": used})
+        return copy.deepcopy(rows) if creditor == CREDITOR else []
+
+    def duplicates(self, creditor, invoice_no):
+        """(live, cancelled) holders, PIs and AP invoices, as the pinned SQL counts them."""
+        docs = [pi["head"] for pi in self.pis.values()] + self.ap_invoices
+        held = [d for d in docs if d["creditor_code"] == creditor and d["supplier_invoice_no"].upper() == invoice_no.upper()]
+        return sum(1 for d in held if d.get("cancelled", "F") == "F"), sum(1 for d in held if d.get("cancelled", "F") != "F")
+
+    def marker_docs(self, marker):
+        return [{"doc_key": k, "doc_no": pi["head"]["doc_no"], "cancelled": pi["head"]["cancelled"]} for k, pi in sorted(self.pis.items())
+                if pi["head"]["ref_no2"] == marker]
+
+    def pi(self, doc_key):
+        pi = self.pis.get(doc_key)
+        return (dict(pi["head"]), [dict(l) for l in pi["lines"]]) if pi else (None, [])
+
+    def counts(self):
+        return {"pi_rows": len(self.pis), "pi_max_key": max(self.pis, default=0), "ap_rows": len(self.ap_invoices)}
+
+    def missing_columns(self):
+        return []
+
+    def db_name(self):
+        return "AED_TESTINGAPI"
+
+    def close(self):
+        pass
+
+    # what the fake bridge does ---------------------------------------
+    def save_pi(self, payload, *, tamper=None):
+        # As AutoCount 2.2 (VM proof r9): PIDTL has no PC line link; one DocTransfer row per line holds it.
+        self.next_key += 1
+        key = self.next_key
+        lines = [{"dtl_key": key * 10 + i, "item_code": l["item_code"], "qty": Decimal(l["qty"]), "unit_price": Decimal(l["unit_price"]),
+                  "from_doc_type": "PG",
+                  # PartialTransfer copies the tax code from the PC line
+                  "tax_code": next(pc["tax_code"] for pc in self.pc if pc["pc_dtl_key"] == l["pc_dtl_key"])} for i, l in enumerate(payload["lines"])]
+        links = [{"pi_doc_key": key, "pi_dtl_key": key * 10 + i, "from_doc_type": "PG", "from_doc_key": l["pc_doc_key"], "from_dtl_key": l["pc_dtl_key"],
+                  "qty": Decimal(l["qty"])} for i, l in enumerate(payload["lines"])]
+        head = {"doc_key": key, "doc_no": f"PI-EX{key}", "doc_date": date.fromisoformat(payload["doc_date"]), "creditor_code": payload["creditor_code"],
+                "supplier_invoice_no": payload["supplier_invoice_no"], "ref_no2": payload["ref_no2"], "cancelled": "F"}
+        if tamper:
+            tamper(head, lines, links)
+        self.pis[key] = {"head": head, "lines": lines}
+        self.transfers += links
+        # AutoCount's own counter on the source PC line moves at Save.
+        if self.counts_transfers:
+            self.move_transfered(links, +1)
+        return head["doc_no"], key
+
+    def pi_links(self, doc_key):
+        return [{k: v for k, v in t.items() if k != "pi_doc_key"} for t in self.transfers if t["pi_doc_key"] == doc_key]
+
+    def move_transfered(self, links, sign):
+        for link in links:
+            for pc in self.pc:
+                if pc["pc_dtl_key"] == link["from_dtl_key"]:
+                    pc["transfered_qty"] += sign * link["qty"]
+
+
+class FakeBridge:
+    def __init__(self, book: FakeBook, mode="ok", cancel_mode="ok", tamper=None):
+        self.book = book
+        self.mode = mode
+        self.cancel_mode = cancel_mode
+        self.tamper = tamper
+        self.posts: list[dict] = []
+        self.cancels: list[dict] = []
+        self.previews: list[dict] = []
+
+    def post(self, fence, deadline, payload, claims):
+        assert fence.startswith("fence-") and deadline > NOW
+        self.posts.append(payload)
+        if any(not rule.match(str(line[key])) for line in payload["lines"] for key, rule in BRIDGE_LINE_RULES.items()):
+            return {"error": "post_request_invalid", "stage": "request", "exception_type": ""}
+        if self.mode == "ok":
+            doc_no, key = self.book.save_pi(payload, tamper=self.tamper)
+            return {"ok": True, "doc_no": doc_no, "doc_key": key}
+        if self.mode == "refused":
+            return {"error": "ac2_refused_duplicate", "stage": "save", "exception_type": "AutoCount.Example.DuplicateException"}
+        if self.mode == "surface":
+            return {"error": "sdk_surface_transfer_unknown", "stage": "before_save", "exception_type": ""}
+        if self.mode == "load_failed":
+            return {"error": "ac2_call_failed", "stage": "before_save", "exception_type": "System.IO.FileLoadException",
+                    "call": "PurchaseInvoice.PartialTransfer", "load_exception_type": "System.IO.FileLoadException",
+                    "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040",
+                    "inner_exception_type": "not a type name!"}
+        if self.mode == "unnamed":
+            # What Bridge._call returns for an error that is not one of the bridge's codes (VM proof r6).
+            return {"error": "bridge_failed", "stage": "before_save", "step": "Bridge.CheckTransfer",
+                    "exception_type": "System.InvalidCastException", "at": "ac2_ap_poster_bridge.ps1:512"}
+        if self.mode == "mismatch":
+            return {"error": "transfer_result_mismatch", "stage": "before_save", "step": "Bridge.CheckTransfer",
+                    "check_field": "FromDocDtlKey", "check_problem": "differs", "check_line": "2"}
+        if self.mode == "claims_ok_no_save":
+            return {"ok": True, "doc_no": "PI-GHOST", "doc_key": 999}
+        if self.mode == "error_but_saved":
+            self.book.save_pi(payload)
+            return {"error": "ac2_call_failed", "stage": "save", "exception_type": "System.TimeoutException"}
+        if self.mode == "crashed":
+            raise ap.BridgeOutcomeUnknown("bridge_output_unreadable", {"stage": "bridge_crashed", "exit_code": "0xC00000FD",
+                                                                      "last_step": "PurchaseInvoice.PartialTransfer"})
+        if self.mode == "unknown_saved":
+            self.book.save_pi(payload)
+            raise ap.BridgeOutcomeUnknown("bridge_timeout")
+        raise AssertionError(self.mode)
+
+    def transfer_preview(self, payload):
+        self.previews.append(payload)
+        return {"ok": True, "header_ok": True, "problem": None, "rows_expected": len(payload["lines"]), "rows_found": len(payload["lines"]),
+                "source_columns": [], "rows": [], "steps": ["Bridge.PreviewDone"]}
+
+    def cancel(self, fence, deadline, payload, claims):
+        self.cancels.append(payload)
+        if self.cancel_mode == "ok":
+            self.book.pis[payload["doc_key"]]["head"]["cancelled"] = "T"
+            if self.book.returns_qty_on_cancel:  # the DocTransfer rows stay (VM proof r9)
+                self.book.move_transfered(self.book.pi_links(payload["doc_key"]), -1)
+            return {"ok": True, "route": "command"}
+        return {"error": "ac2_refused_cancel", "stage": "save", "exception_type": "AutoCount.Example.TransferedDocNotAllowToCancelException"}
+
+
+def payload(**over) -> dict:
+    value = {
+        "supplier": "brimag", "creditor_name": "Example Supplier Pte Ltd", "invoice_no": "INV-EX-0001", "invoice_date": "2027-01-05",
+        "due_date": "2027-01-12", "currency": "SGD", "check_result": "MATCH",
+        "lines": [{"item_code": "ITEMA01", "description": "Example tent", "qty": "2", "unit_cost": "10.00"},
+                  {"item_code": "ITEMB02", "description": "Example pegs", "qty": "5", "unit_cost": "4.50"}],
+        "subtotal": "42.50", "tax": "0.00", "total": "42.50", "pdf_sha256": "b" * 64, "drive_link": "https://example.com/file/1",
+    }
+    value.update(over)
+    return value
+
+
+def approved(row_id="consign-ex000001", approved_at="2027-01-09T09:00:00+08:00", body=None, sha=None) -> dict:
+    body = payload() if body is None else body
+    return {"schema": ap.APPROVED_SCHEMA, "row_id": row_id, "approved_at": approved_at, "payload": body,
+            "payload_sha256": sha or ap.sha256_hex(ap.canonical_bytes(body))}
+
+
+class PosterCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="xb-ap-poster-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for sub in ("approved", "undo", "results"):
+            (self.tmp / "queue" / sub).mkdir(parents=True)
+        self.book = FakeBook()
+        self.bridge = FakeBridge(self.book)
+        self.bridge_made = 0
+        self.now = NOW
+
+    def settings(self, **over) -> ap.Settings:
+        return ap.parse_settings(base_settings(self.tmp, **over))
+
+    def posting(self, **over) -> ap.Settings:
+        return self.settings(dry_run=False, supplier={"enabled": True}, **over)
+
+    def put(self, record: dict, sub="approved"):
+        (self.tmp / "queue" / sub / f"{record['row_id']}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def undo(self, row_id="consign-ex000001", at="2027-01-10T09:30:00+08:00"):
+        self.put({"schema": ap.UNDO_SCHEMA, "row_id": row_id, "requested_at": at}, "undo")
+
+    def make_bridge(self):
+        self.bridge_made += 1
+        return self.bridge
+
+    def run_poster(self, settings: ap.Settings) -> tuple[int, ap.Poster]:
+        ledger = ap.Ledger(settings.state_root / "audit.jsonl", lambda: self.now)
+        poster = ap.Poster(settings, ledger, ap.QueueFolder(settings.queue_root), self.book, self.make_bridge, lambda: self.now)
+        return poster.run(), poster
+
+    def result(self, row_id="consign-ex000001") -> dict:
+        return json.loads((self.tmp / "queue" / "results" / f"{row_id}.json").read_text(encoding="utf-8"))
+
+    def audit(self) -> list[dict]:
+        return [json.loads(l) for l in (self.tmp / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+class DryRunTests(PosterCase):
+    def test_dry_run_default_opens_no_bridge_and_writes_nothing_to_the_book(self):
+        self.put(approved())
+        before = self.book.counts()
+        code, _ = self.run_poster(self.settings())
+        self.assertEqual(code, ap.EXIT_OK)
+        self.assertEqual(self.bridge_made, 0)
+        self.assertEqual(self.book.counts(), before)
+        result = self.result()
+        self.assertEqual((result["status"], result["would"], result["dry_run"], result["ac2_doc_no"]), ("DRY_RUN", "post", True, None))
+
+    def test_switch_off_is_dry_run_even_when_dry_run_false(self):
+        self.put(approved())
+        code, _ = self.run_poster(self.settings(dry_run=False))
+        self.assertEqual((code, self.bridge_made, self.result()["status"]), (ap.EXIT_OK, 0, "DRY_RUN"))
+
+    def test_dry_run_reports_what_would_be_held(self):
+        self.put(approved(body=payload(invoice_date="2026-12-20")))
+        self.run_poster(self.settings())
+        result = self.result()
+        self.assertEqual((result["status"], result["would"], result["reason"]), ("DRY_RUN", "hold", "before_from_date"))
+
+    def test_unchanged_rerun_adds_no_evaluation_line_and_keeps_result(self):
+        self.put(approved())
+        self.run_poster(self.settings())
+        first = len([e for e in self.audit() if e["event"] in ("evaluated", "result_written")])
+        self.run_poster(self.settings())
+        self.assertEqual(len([e for e in self.audit() if e["event"] in ("evaluated", "result_written")]), first)
+
+
+class GuardTests(PosterCase):
+    """Each guard holds the row in posting mode without calling the bridge."""
+
+    CASES = [
+        ("check_result_not_match", lambda: approved(body=payload(check_result="MISMATCH"))),
+        ("before_from_date", lambda: approved(body=payload(invoice_date="2026-12-31"))),
+        ("invoice_date_in_future", lambda: approved(body=payload(invoice_date="2027-02-01"))),
+        ("lines_do_not_add_to_subtotal", lambda: approved(body=payload(subtotal="50.00", total="50.00"))),
+        ("subtotal_plus_tax_not_total", lambda: approved(body=payload(total="43.50"))),
+        ("tax_on_non_gst_supplier", lambda: approved(body=payload(tax="1.00", total="43.50"))),
+        ("supplier_not_configured", lambda: approved(body=payload(supplier="other"))),
+        ("line_item_not_on_pc", lambda: approved(body=payload(lines=[{"item_code": "ITEMZ99", "qty": "1", "unit_cost": "10.00"}], subtotal="10.00",
+                                                                     total="10.00"))),
+        ("line_unit_cost_not_pc_price", lambda: approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "1", "unit_cost": "11.00"}],
+                                                                             subtotal="11.00", total="11.00"))),
+        ("pc_qty_not_enough", lambda: approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "6", "unit_cost": "10.00"}], subtotal="60.00",
+                                                                   total="60.00"))),
+    ]
+
+    def test_each_guard_holds(self):
+        for reason, make in self.CASES:
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.put(make())
+                code, _ = self.run_poster(self.posting())
+                self.assertEqual(code, ap.EXIT_OK)
+                self.assertEqual(self.bridge.posts, [])
+                result = self.result()
+                self.assertEqual(result["status"], "HELD")
+                self.assertIn(reason, result["reason"].split(","))
+
+    def test_creditor_missing_inactive_duplicate_marker_and_tax_code(self):
+        def missing():
+            self.book.creditors.clear()
+
+        def inactive():
+            self.book.creditors[CREDITOR] = False
+
+        def duplicate():
+            self.book.ap_invoices.append({"creditor_code": CREDITOR, "supplier_invoice_no": "inv-ex-0001"})
+
+        def marker():
+            self.book.save_pi({"lines": [], "doc_date": "2027-01-05", "creditor_code": CREDITOR, "supplier_invoice_no": "OTHER",
+                               "ref_no2": ap.marker_for("consign-ex000001")})
+
+        def tax():
+            self.book.pc[0]["tax_code"] = "TX"
+
+        def no_uom():
+            self.book.pc[0]["uom"] = "  "
+
+        for reason, mutate in (("creditor_not_found", missing), ("creditor_inactive", inactive), ("supplier_invoice_no_used", duplicate),
+                               ("marker_already_used", marker), ("pc_tax_code_mismatch", tax), ("pc_uom_missing", no_uom)):
+            with self.subTest(reason=reason):
+                self.setUp()
+                mutate()
+                self.put(approved())
+                self.run_poster(self.posting())
+                self.assertEqual(self.bridge.posts, [])
+                self.assertIn(reason, self.result()["reason"].split(","))
+
+    def test_remaining_qty_uses_the_smaller_of_counter_and_live_pis(self):
+        self.book.pc[0]["transfered_qty"] = Decimal("4")  # AutoCount's own counter says only 1 left
+        self.put(approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "2", "unit_cost": "10.00"}], subtotal="20.00", total="20.00")))
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["reason"], "pc_qty_not_enough")
+
+    def test_invalid_files_are_held_with_one_code(self):
+        bad = {
+            "approval_payload_sha256_mismatch": approved(sha="c" * 64),
+            "approval_row_id_mismatch": {**approved(), "row_id": "consign-ex000999"},
+            "approval_currency_not_sgd": approved(body=payload(currency="USD")),
+            "approval_payload_keys_invalid": approved(body={**payload(), "unit_price_total": "1"}),
+            "approval_line_qty_invalid": approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "0", "unit_cost": "10.00"}])),
+            "approval_shape_invalid": {"schema": "other"},
+        }
+        for code, record in bad.items():
+            with self.subTest(code=code):
+                self.setUp()
+                (self.tmp / "queue" / "approved" / "consign-ex000001.json").write_text(json.dumps(record), encoding="utf-8")
+                self.run_poster(self.posting())
+                self.assertEqual(self.bridge.posts, [])
+                self.assertEqual((self.result()["status"], self.result()["reason"]), ("HELD", code))
+
+
+class PostTests(PosterCase):
+    def test_post_transfers_from_pc_and_reads_back(self):
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        self.assertEqual(code, ap.EXIT_OK, poster.summary.attention)
+        sent = self.bridge.posts[0]
+        self.assertEqual((sent["book"], sent["creditor_code"], sent["from_doc_type"], sent["ref_no2"]),
+                         ("AED_TESTINGAPI", CREDITOR, "PG", ap.marker_for("consign-ex000001")))
+        # The real PartialTransfer takes the PC document number, item code, UOM, quantity and PC line key.
+        self.assertEqual([(l["pc_doc_no"], l["pc_dtl_key"], l["item_code"], l["uom"], l["qty"]) for l in sent["lines"]],
+                         [("PC-EX01", 11, "ITEMA01", "UNIT", "2"), ("PC-EX01", 12, "ITEMB02", "UNIT", "5")])
+        result = self.result()
+        self.assertEqual((result["status"], result["ac2_doc_no"], result["reason"], result["dry_run"]), ("POSTED", "PI-EX101", None, False))
+        # second run: nothing new is posted
+        self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.posts), 1)
+
+    def test_one_line_split_across_two_pc_lines(self):
+        self.book.pc.append({"pc_doc_key": 2, "pc_doc_no": "PC-EX02", "pc_dtl_key": 21, "item_code": "itema01", "uom": "UNIT", "qty": sql8("3"),
+                             "unit_price": sql8("10"), "tax_code": "NR", "transfered_qty": sql8("0")})
+        self.put(approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "7", "unit_cost": "10.00"}], subtotal="70.00", total="70.00")))
+        self.run_poster(self.posting())
+        # The first quantity is the PC line's remaining 5.00000000 from SQL, sent as "5".
+        self.assertEqual([(l["pc_dtl_key"], l["qty"]) for l in self.bridge.posts[0]["lines"]], [(11, "5"), (21, "2")])
+        self.assertEqual(self.result()["status"], "POSTED")
+
+    def test_sql_scale_prices_are_sent_as_plain_decimals(self):
+        # VM proof r3: SQL's 10.00000000 was sent as is and the bridge refused it (post_request_invalid).
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        self.assertEqual(code, ap.EXIT_OK, poster.summary.attention)
+        self.assertEqual([(l["qty"], l["unit_price"]) for l in self.bridge.posts[0]["lines"]], [("2", "10"), ("5", "4.5")])
+        self.assertEqual(self.result()["status"], "POSTED")
+
+    def test_plain_and_fits_places(self):
+        self.assertEqual([ap.plain(sql8(v)) for v in ("10", "4.5", "0.0001", "120", "0")], ["10", "4.5", "0.0001", "120", "0"])
+        self.assertTrue(ap.fits_places(sql8("7.123456"), ap.PRICE_PLACES))
+        self.assertFalse(ap.fits_places(sql8("7.1234567"), ap.PRICE_PLACES))
+        self.assertTrue(ap.fits_places(sql8("2.5"), ap.QTY_PLACES))
+        self.assertFalse(ap.fits_places(sql8("2.33333333"), ap.QTY_PLACES))
+
+    def test_values_finer_than_the_bridge_allows_hold_without_rounding(self):
+        def price():
+            self.book.pc[0]["unit_price"] = Decimal("10.00000049")  # within the 0.01 price match, but 8 decimals
+
+        def qty():
+            self.book.pc[0]["qty"] = Decimal("1.33333333")  # the rest of the 2 comes from a second line
+            self.book.pc.append({"pc_doc_key": 2, "pc_doc_no": "PC-EX02", "pc_dtl_key": 21, "item_code": "ITEMA01", "uom": "UNIT", "qty": sql8("5"),
+                                 "unit_price": sql8("10"), "tax_code": "NR", "transfered_qty": sql8("0")})
+
+        for reason, mutate in (("pc_price_too_precise", price), ("pc_qty_too_precise", qty)):
+            with self.subTest(reason=reason):
+                self.setUp()
+                mutate()
+                self.put(approved())
+                self.run_poster(self.posting())
+                self.assertEqual(self.bridge.posts, [])
+                self.assertEqual((self.result()["status"], self.result()["reason"]), ("HELD", reason))
+
+    def test_readback_mismatch_is_posted_with_reason_and_attention(self):
+        self.bridge.tamper = lambda head, lines, links: lines[0].update(qty=Decimal("3"))
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual(code, ap.EXIT_ATTENTION)
+        # the PI line no longer matches its DocTransfer row, so neither its plan line nor its tax code can be proven
+        self.assertEqual((self.result()["status"], self.result()["reason"]),
+                         ("POSTED", "readback_mismatch_line_link,readback_mismatch_lines,readback_mismatch_tax_code"))
+
+    def test_after_save_docTransfer_ties_each_pi_line_to_exactly_its_planned_pc_line(self):
+        # VM proof r9: PIDTL.FromDocDtlKey stays NULL even after Save; AutoCount keeps the link in DocTransfer.
+        # That shape (the fake's default) is a clean post.
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_OK, "POSTED", None))
+        self.assertEqual([pc["transfered_qty"] for pc in self.book.pc], [Decimal("2"), Decimal("5"), Decimal("0")])
+        self.assertTrue(all("from_dtl_key" not in line for pi in self.book.pis.values() for line in pi["lines"]))
+        # every failing check is named, each once, in a fixed order
+        cases = {
+            # no DocTransfer row for line 1: its link, plan line and tax code are unproven, and its PC line's counter never moved
+            "line_link,lines,tax_code,pc_transfered_qty": dict(tamper=lambda head, lines, links: links.pop(0)),
+            # linked to another PC line (same tax code): the plan line differs and the counters moved on the wrong lines
+            "lines,pc_transfered_qty": dict(tamper=lambda head, lines, links: links[0].update(from_dtl_key=13)),
+            # linked to the planned line number but on another PC document
+            "lines": dict(tamper=lambda head, lines, links: links[0].update(from_doc_key=2)),
+            # a link from a document that is not a PC
+            "line_link,lines,tax_code": dict(tamper=lambda head, lines, links: links[1].update(from_doc_type="PO")),
+            # a link to a PI line that is not on this PI
+            "line_link": dict(tamper=lambda head, lines, links: links.append(dict(links[0], pi_dtl_key=999, from_dtl_key=0))),
+            # the PI line's tax code is not its PC line's
+            "tax_code": dict(tamper=lambda head, lines, links: lines[1].update(tax_code="TX")),
+            # AutoCount's counter on the PC line did not move
+            "pc_transfered_qty": dict(counts_transfers=False),
+            # a head and a line check fail together: both are named
+            "supplier_invoice_no,tax_code": dict(tamper=lambda head, lines, links: (head.update(supplier_invoice_no="OTHER-0001"), lines[0].update(tax_code="TX"))),
+        }
+        for reasons, case in cases.items():
+            with self.subTest(reasons=reasons):
+                self.setUp()
+                self.book.counts_transfers = case.get("counts_transfers", True)
+                self.bridge.tamper = case.get("tamper")
+                self.put(approved())
+                code, _ = self.run_poster(self.posting())
+                want = ",".join("readback_mismatch_" + r for r in reasons.split(","))
+                self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_ATTENTION, "POSTED", want))
+        # the counter must grow by exactly the planned quantity, not just move
+        self.setUp()
+        self.bridge.tamper = lambda head, lines, links: self.book.pc[1].update(transfered_qty=self.book.pc[1]["transfered_qty"] + 1)
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["reason"], "readback_mismatch_pc_transfered_qty")
+
+    def test_live_pi_qty_on_a_pc_line_comes_from_docTransfer_rows_of_live_pis(self):
+        # VM proof r9: the PIDTL-based sum was always 0. DocTransfer rows stay after a cancel, so only live PIs count.
+        self.put(approved())
+        self.run_poster(self.posting())
+        reader_rows = {r["pc_dtl_key"]: r["pi_qty"] for r in self.book.pc_lines(CREDITOR)}
+        self.assertEqual(reader_rows, {11: Decimal("2"), 12: Decimal("5"), 13: Decimal("0")})
+        sql = ap.SQL["pc_lines"]
+        self.assertIn("FROM DocTransfer t JOIN PI x ON x.DocKey = t.ToDocKey", sql)
+        self.assertIn("t.FromDocDtlKey = d.DtlKey AND x.Cancelled = 'F'", sql)
+        self.assertNotIn("FromDocDtlKey", ap.SQL["pi_lines"])
+        self.assertEqual(ap.REQUIRED_COLUMNS["DocTransfer"], ("FromDocType", "FromDocKey", "FromDocDtlKey", "ToDocType", "ToDocKey", "ToDocDtlKey", "Qty"))
+    def test_ac2_refusal_is_held_not_retried_and_not_an_alert(self):
+        self.bridge.mode = "refused"
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_OK, "HELD", "ac2_refused_duplicate"))
+        self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.posts), 1)
+        # a new tick (new approved_at) tries again
+        self.bridge.mode = "ok"
+        self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "POSTED")
+
+    def test_a_post_not_made_hold_says_only_a_new_tick_tries_again(self):
+        # G2 #444 F1: a refused approval was never retried while the Sheet promised a retry. Every post_not_made
+        # hold now says retry "new_tick" (the sync offers the row for a new tick); the cause fixed alone posts nothing.
+        answers = {
+            "ac2_refused_other": {"error": "ac2_refused_other", "stage": "save", "exception_type": "AutoCount.AppException",
+                                  "refusal_hints": "period_closed"},
+            "autocount_build_not_qualified": {"error": "autocount_build_not_qualified", "stage": "before_save"},
+            "ac2_call_failed": {"error": "ac2_call_failed", "stage": "before_save"},
+            "transfer_result_mismatch": {"error": "transfer_result_mismatch", "stage": "before_save"},
+            "post_unconfirmed": {"doc_no": "PI-EX-9999"},  # an answer with no live PI behind it
+            "bridge_no_answer": None,
+        }
+        for code, answer in answers.items():
+            with self.subTest(code=code):
+                self.setUp()
+                self.put(approved())
+                self.bridge.post = lambda fence, deadline, payload, claims, answer=answer: None if answer is None else dict(answer)
+                self.run_poster(self.posting())
+                first = self.result()
+                self.assertEqual(("HELD", code, "new_tick"), (first["status"], first["reason"], first["retry"]))
+                del self.bridge.post  # the cause is fixed: a post now saves
+                self.run_poster(self.posting())
+                self.assertEqual((0, "HELD", "new_tick"), (len(self.book.pis), self.result()["status"], self.result()["retry"]))
+                self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))  # a new tick
+                self.run_poster(self.posting())
+                self.assertEqual((1, "POSTED"), (len(self.book.pis), self.result()["status"]))
+                self.assertNotIn("retry", self.result())
+
+    def test_a_guard_hold_says_auto_and_posts_by_itself_once_the_cause_is_fixed(self):
+        self.put(approved(body=payload(invoice_date="2027-01-20")))
+        self.run_poster(self.posting())
+        self.assertEqual(("HELD", "invoice_date_in_future", "auto"), (self.result()["status"], self.result()["reason"], self.result()["retry"]))
+        self.now = self.now + timedelta(days=15)  # the same approval, no new tick
+        self.run_poster(self.posting())
+        self.assertEqual("POSTED", self.result()["status"])
+
+    def test_a_payload_changed_under_the_same_tick_is_held_until_a_new_tick(self):
+        # G2 #444 L4: the hold lasted one run, then the changed payload posted under the first tick.
+        self.put(approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "9", "unit_cost": "10.00"}], subtotal="90.00", total="90.00")))
+        self.run_poster(self.posting())
+        first = self.result()
+        self.assertEqual(("HELD", "pc_qty_not_enough", "auto"), (first["status"], first["reason"], first["retry"]))
+        self.put(approved())  # the same approved_at, another payload
+        for _ in range(2):
+            self.run_poster(self.posting())
+            changed = self.result()
+            self.assertEqual(("HELD", "approval_changed_after_tick", "new_tick", first["payload_sha256"]),
+                             (changed["status"], changed["reason"], changed["retry"], changed["payload_sha256"]))
+        self.assertEqual(([], 1), (self.bridge.posts, len([e for e in self.audit() if e.get("reasons") == ["approval_changed_after_tick"]])))
+        self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))  # a new tick posts it
+        self.run_poster(self.posting())
+        self.assertEqual("POSTED", self.result()["status"])
+
+    def test_failed_call_detail_goes_to_the_audit_and_the_result(self):
+        # VM proof r4: only the exception type was kept, so the failing call and assembly were unknown.
+        self.bridge.mode = "load_failed"
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        want = {"stage": "before_save", "exception_type": "System.IO.FileLoadException", "call": "PurchaseInvoice.PartialTransfer",
+                "load_exception_type": "System.IO.FileLoadException", "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040"}
+        self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["ac2_call_failed"]))
+        self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["detail"]), ("HELD", "ac2_call_failed", want))
+        # a new tick that posts clears the detail
+        self.bridge.mode = "ok"
+        self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "POSTED")
+        self.assertNotIn("detail", self.result())
+
+    def test_bridge_crash_leaves_its_exit_code_and_last_step(self):
+        # VM proof r5: a stack overflow killed the bridge; the row was HELD with no detail at all.
+        self.bridge.mode = "crashed"
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        want = {"stage": "bridge_crashed", "exit_code": "0xC00000FD", "last_step": "PurchaseInvoice.PartialTransfer"}
+        self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["bridge_output_unreadable", "bridge_no_answer"]))
+        self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["detail"]), ("HELD", "bridge_no_answer", want))
+
+    def test_unnamed_bridge_failure_keeps_its_step_type_and_line(self):
+        # VM proof r6: HELD bridge_failed with only {"stage": "before_save"}, so the failing step was unknown.
+        self.bridge.mode = "unnamed"
+        self.put(approved())
+        code, poster = self.run_poster(self.posting())
+        want = {"stage": "before_save", "step": "Bridge.CheckTransfer", "exception_type": "System.InvalidCastException",
+                "at": "ac2_ap_poster_bridge.ps1:512"}
+        self.assertEqual((code, poster.summary.attention), (ap.EXIT_ATTENTION, ["bridge_failed"]))
+        self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["detail"]), ("HELD", "bridge_failed", want))
+
+    def test_a_transfer_mismatch_keeps_the_field_and_plan_line_it_names(self):
+        # VM proof r7: HELD transfer_result_mismatch at Bridge.CheckTransfer, with no word of which check failed.
+        self.bridge.mode = "mismatch"
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        want = {"stage": "before_save", "step": "Bridge.CheckTransfer", "check_field": "FromDocDtlKey", "check_problem": "differs", "check_line": "2"}
+        self.assertEqual(code, ap.EXIT_ATTENTION)
+        self.assertEqual([e["detail"] for e in self.audit() if e["event"] == "post_not_made"], [want])
+        self.assertEqual((self.result()["reason"], self.result()["detail"]), ("transfer_result_mismatch", want))
+        # only names and small numbers are kept
+        self.assertEqual(ap.bridge_detail({"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"}),
+                         {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"})
+        for key, bad in (("check_field", "Description"), ("check_problem", "10.00"), ("check_problem", "missing"), ("check_line", "0"), ("check_line", "ITEMA01"),
+                         ("rows_found", "-1"), ("rows_expected", "0")):
+            self.assertNotIn(key, ap.bridge_detail({key: bad}), (key, bad))
+
+    def test_sdk_surface_problem_is_held_and_alerts(self):
+        self.bridge.mode = "surface"
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["reason"]), (ap.EXIT_ATTENTION, "sdk_surface_transfer_unknown"))
+
+    def test_bridge_says_saved_but_sql_finds_nothing(self):
+        self.bridge.mode = "claims_ok_no_save"
+        self.put(approved())
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_ATTENTION, "HELD", "post_unconfirmed"))
+
+    def test_bridge_error_but_sql_finds_the_pi(self):
+        for mode in ("error_but_saved", "unknown_saved"):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.bridge.mode = mode
+                self.put(approved())
+                code, _ = self.run_poster(self.posting())
+                self.assertEqual(code, ap.EXIT_ATTENTION)
+                self.assertEqual((self.result()["status"], self.result()["reason"]), ("POSTED", "posted_after_bridge_error"))
+
+    def test_max_posts_per_run(self):
+        self.book.pc[0]["qty"] = Decimal("100")
+        for i in range(3):
+            body = payload(invoice_no=f"INV-EX-{i}", lines=[{"item_code": "ITEMA01", "qty": "1", "unit_cost": "10.00"}], subtotal="10.00", total="10.00")
+            self.put(approved(row_id=f"consign-ex00000{i}", body=body))
+        self.run_poster(self.posting(max_posts_per_run=2))
+        self.assertEqual(len(self.bridge.posts), 2)
+        self.run_poster(self.posting(max_posts_per_run=2))
+        self.assertEqual(len(self.bridge.posts), 3)
+
+    def test_new_approval_while_posted_is_ignored(self):
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))
+        self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.posts), 1)
+        self.assertEqual([e["event"] for e in self.audit()].count("approval_used_up"), 1)
+        # seen again on the next run: already used up, no new line
+        self.run_poster(self.posting())
+        self.assertEqual([e["event"] for e in self.audit()].count("approval_used_up"), 1)
+
+    def test_stop_file_stops_everything(self):
+        self.put(approved())
+        (self.tmp / "state").mkdir()
+        (self.tmp / "state" / "STOP").write_text("", encoding="utf-8")
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.book.reads, self.bridge_made), (ap.EXIT_STOPPED, 0, 0))
+        self.assertFalse((self.tmp / "queue" / "results" / "consign-ex000001.json").exists())
+
+
+class CrashRecoveryTests(PosterCase):
+    def _intent(self, deadline: datetime):
+        settings = self.posting()
+        ledger = ap.Ledger(settings.state_root / "audit.jsonl", lambda: self.now)
+        ledger.append("post_intent", row_id="consign-ex000001", approval_key="consign-ex000001@2027-01-09T09:00:00+08:00",
+                      payload_sha256=ap.sha256_hex(ap.canonical_bytes(payload())),
+                      marker=ap.marker_for("consign-ex000001"), fence="fence-" + "0" * 32, deadline=deadline.isoformat(), lines=2, proof=False)
+        self.put(approved())
+        return settings
+
+    def test_open_intent_waits_until_deadline(self):
+        settings = self._intent(NOW + timedelta(minutes=5))
+        self.run_poster(settings)
+        self.assertEqual(self.bridge.posts, [])
+        self.assertIn("intent_waiting", [e["event"] for e in self.audit()])
+
+    def test_after_deadline_without_pi_is_released_and_posted(self):
+        settings = self._intent(NOW - timedelta(minutes=1))
+        self.run_poster(settings)
+        self.assertEqual(len(self.bridge.posts), 1)
+        self.assertEqual(self.result()["status"], "POSTED")
+
+    def test_after_deadline_with_pi_is_recorded_posted_without_a_second_post(self):
+        settings = self._intent(NOW - timedelta(minutes=1))
+        self.book.save_pi({"lines": [], "doc_date": "2027-01-05", "creditor_code": CREDITOR, "supplier_invoice_no": "INV-EX-0001",
+                           "ref_no2": ap.marker_for("consign-ex000001")})
+        code, _ = self.run_poster(settings)
+        self.assertEqual((code, self.bridge.posts, self.result()["status"]), (ap.EXIT_ATTENTION, [], "POSTED"))
+
+    def test_damaged_audit_tail_stops_the_poster(self):
+        (self.tmp / "state").mkdir()
+        (self.tmp / "state" / "audit.jsonl").write_bytes(b'{"schema": "xb.ap_poster.audit.v1"')
+        with self.assertRaises(ap.PosterError) as caught:
+            ap.Ledger(self.tmp / "state" / "audit.jsonl", lambda: NOW)
+        self.assertEqual(caught.exception.code, "audit_tail_invalid")
+
+
+class UndoTests(PosterCase):
+    def posted(self):
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "POSTED")
+
+    def test_undo_cancels_reads_back_and_frees_pc_qty(self):
+        self.posted()
+        self.undo()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual(code, ap.EXIT_OK)
+        self.assertEqual(self.bridge.cancels[0]["doc_no"], "PI-EX101")
+        self.assertEqual((self.result()["status"], self.result()["ac2_doc_no"]), ("CANCELLED", "PI-EX101"))
+        remaining = {r["pc_dtl_key"]: r["qty"] - r["pi_qty"] for r in self.book.pc_lines(CREDITOR)}
+        self.assertEqual(remaining[11], Decimal("5"))
+        # processed once; the old approval is not posted again
+        self.run_poster(self.posting())
+        self.assertEqual((len(self.bridge.cancels), len(self.bridge.posts)), (1, 1))
+
+    def test_undo_read_back_proves_the_pc_quantities_came_back_through_docTransfer(self):
+        # VM proof r9: after the cancel, the DocTransfer rows stay and AutoCount gives TransferedQty back.
+        self.posted()
+        self.assertEqual(len(self.book.pi_links(101)), 2)
+        self.undo()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_OK, "CANCELLED", None))
+        self.assertEqual(len(self.book.pi_links(101)), 2)
+        self.assertEqual([pc["transfered_qty"] for pc in self.book.pc], [Decimal("0"), Decimal("0"), Decimal("0")])
+        self.assertEqual({r["pc_dtl_key"]: r["pi_qty"] for r in self.book.pc_lines(CREDITOR)}, {11: 0, 12: 0, 13: 0})
+        # a cancel that leaves the PC quantities taken is still CANCELLED, but named and flagged for a person
+        self.setUp()
+        self.book.returns_qty_on_cancel = False
+        self.posted()
+        self.undo()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.result()["status"], self.result()["reason"]), (ap.EXIT_ATTENTION, "CANCELLED", "undo_readback_pc_transfered_qty"))
+
+    def test_repost_after_cancel_of_the_same_supplier_invoice_no_is_held_before_autocount(self):
+        # VM proof r10, C7: with only the cancelled PI and its cancelled AP invoice holding the number, the
+        # guard let the repost through and AutoCount refused it at Save (ac2_refused_other).
+        self.posted()
+        self.undo()
+        self.run_poster(self.posting())
+        self.put(approved(approved_at="2027-01-10T11:00:00+08:00"))
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.posts), 1)
+        result = self.result()
+        self.assertEqual((code, result["status"], result["reason"], result["approved_at"]),
+                         (ap.EXIT_OK, "HELD", "supplier_invoice_no_used_by_cancelled", "2027-01-10T11:00:00+08:00"))
+        self.assertNotIn("requested_at", result)
+        # the same invoice re-keyed with a new supplier invoice number posts
+        self.put(approved(approved_at="2027-01-10T12:00:00+08:00", body=payload(invoice_no="INV-EX-0001-R1")))
+        self.run_poster(self.posting())
+        self.assertEqual((len(self.bridge.posts), self.result()["status"]), (2, "POSTED"))
+
+    def test_supplier_invoice_no_holders_live_first_then_cancelled(self):
+        # only a cancelled AP invoice holds it
+        self.book.ap_invoices.append({"creditor_code": CREDITOR, "supplier_invoice_no": "inv-ex-0001", "cancelled": "T"})
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.assertEqual((self.bridge.posts, self.result()["reason"]), ([], "supplier_invoice_no_used_by_cancelled"))
+        # a live holder as well: the live reason alone
+        self.setUp()
+        self.book.ap_invoices += [{"creditor_code": CREDITOR, "supplier_invoice_no": "inv-ex-0001", "cancelled": "T"},
+                                  {"creditor_code": CREDITOR, "supplier_invoice_no": "INV-EX-0001", "cancelled": "F"}]
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.assertEqual((self.bridge.posts, self.result()["reason"]), ([], "supplier_invoice_no_used"))
+        # another creditor's cancelled document does not count
+        self.setUp()
+        self.book.ap_invoices.append({"creditor_code": "OTHER-EX", "supplier_invoice_no": "INV-EX-0001", "cancelled": "T"})
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "POSTED")
+        sql = ap.SQL["duplicates"]
+        self.assertNotIn("Cancelled = 'F')", sql)  # the counts are no longer live only
+        self.assertEqual(sql.count("?"), 4)
+
+    def test_cancel_refused_stays_posted_with_reason(self):
+        self.posted()
+        self.bridge.cancel_mode = "refused"
+        self.undo()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual(code, ap.EXIT_ATTENTION)
+        self.assertEqual((self.result()["status"], self.result()["reason"]), ("POSTED", "undo_ac2_refused_cancel"))
+        # the same undo file is not retried; a new tick is
+        self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.cancels), 1)
+        self.bridge.cancel_mode = "ok"
+        self.undo(at="2027-01-10T12:00:00+08:00")
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "CANCELLED")
+
+    def results_written(self) -> int:
+        return [e["event"] for e in self.audit()].count("result_written")
+
+    def test_trace_a_a_new_tick_held_again_for_the_same_reason_gets_a_fresh_answer(self):
+        # G2 of the approval workflow, trace A: the second tick left the result as it
+        # was, so the Sheet could not tell it had been answered and the row stayed APPROVED.
+        self.put(approved(body=payload(invoice_date="2026-12-31")))
+        self.run_poster(self.posting())
+        self.assertEqual((self.result()["status"], self.result()["reason"]), ("HELD", "before_from_date"))
+        first_answer = self.result()
+        written = self.results_written()
+        self.put(approved(approved_at="2027-01-10T10:00:00+08:00", body=payload(invoice_date="2026-12-31")))
+        self.run_poster(self.posting())
+        self.assertEqual(self.results_written(), written + 1)
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["approved_at"]), ("HELD", "before_from_date", "2027-01-10T10:00:00+08:00"))
+        self.assertNotIn("requested_at", result)
+        self.assertEqual(first_answer["approved_at"], "2027-01-09T09:00:00+08:00")
+
+    def test_trace_c_a_tick_seen_while_posted_never_posts_after_the_undo(self):
+        # Trace C: K2 written while the poster had the row POSTED was ignored but not
+        # used up; after the Undo cancelled the PI, the next run posted K2 as a second PI.
+        self.posted()
+        self.put(approved(approved_at="2027-01-10T08:00:00+08:00"))
+        self.run_poster(self.posting())
+        posted_answer = self.result()
+        self.undo()
+        self.run_poster(self.posting())
+        self.run_poster(self.posting())
+        self.run_poster(self.posting())
+        self.assertEqual((len(self.bridge.posts), self.result()["status"]), (1, "CANCELLED"))
+        self.assertEqual([pi["head"]["cancelled"] for pi in self.book.pis.values()], ["T"])
+        # K2 was answered (POSTED) while the PI stood; the Undo was answered too
+        self.assertEqual((posted_answer["status"], posted_answer["approved_at"]), ("POSTED", "2027-01-10T08:00:00+08:00"))
+        self.assertEqual(self.result()["requested_at"], "2027-01-10T09:30:00+08:00")
+        # a tick made after the Undo is answered as a new tick (the same supplier invoice number is then held, VM proof r10)
+        self.put(approved(approved_at="2027-01-10T11:00:00+08:00"))
+        self.run_poster(self.posting())
+        self.assertEqual((len(self.bridge.posts), self.result()["status"], self.result()["reason"]), (1, "HELD", "supplier_invoice_no_used_by_cancelled"))
+        self.assertNotIn("requested_at", self.result())
+
+    def test_trace_d_a_retried_undo_refused_again_gets_a_fresh_answer(self):
+        # Trace D: the second Undo was tried and refused for the same reason, and the
+        # result was not rewritten, so the row stayed UNDO_REQUESTED with no alert.
+        self.posted()
+        self.bridge.cancel_mode = "refused"
+        self.undo()
+        self.run_poster(self.posting())
+        first_answer = self.result()
+        written = self.results_written()
+        self.undo(at="2027-01-10T12:00:00+08:00")
+        self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.cancels), 2)
+        self.assertEqual(self.results_written(), written + 1)
+        result = self.result()
+        self.assertEqual((result["status"], result["reason"], result["requested_at"], result["approved_at"]),
+                         ("POSTED", "undo_ac2_refused_cancel", "2027-01-10T12:00:00+08:00", "2027-01-09T09:00:00+08:00"))
+        self.assertEqual(first_answer["requested_at"], "2027-01-10T09:30:00+08:00")
+
+    def test_undo_for_a_row_not_posted_is_ignored(self):
+        self.undo()
+        self.run_poster(self.posting())
+        self.assertEqual(self.bridge.cancels, [])
+        self.assertIn("ignored_row_not_posted", [e.get("outcome") for e in self.audit()])
+
+    def test_undo_waits_in_dry_run(self):
+        self.posted()
+        self.undo()
+        code, _ = self.run_poster(self.settings(supplier={"enabled": True}))
+        self.assertEqual((code, self.bridge.cancels), (ap.EXIT_ATTENTION, []))
+
+    def test_undo_refuses_a_pi_that_lost_its_marker(self):
+        self.posted()
+        self.book.pis[101]["head"]["ref_no2"] = "CHANGED"
+        self.undo()
+        code, _ = self.run_poster(self.posting())
+        self.assertEqual((code, self.bridge.cancels, self.result()["reason"]), (ap.EXIT_ATTENTION, [], "undo_pi_not_ours"))
+
+
+class ProofTests(PosterCase):
+    def test_native_duplicate_proof_only_on_the_test_book_and_only_dup_guard(self):
+        self.put(approved())
+        self.run_poster(self.posting())
+        self.bridge.mode = "refused"
+        body = payload(lines=[{"item_code": "ITEMC03", "qty": "1", "unit_cost": "7.25"}], subtotal="7.25", total="7.25")
+        self.put(approved(row_id="consign-ex000002", body=body))
+        settings = self.posting()
+        ledger = ap.Ledger(settings.state_root / "audit.jsonl", lambda: self.now)
+        poster = ap.Poster(settings, ledger, ap.QueueFolder(settings.queue_root), self.book, self.make_bridge, lambda: self.now)
+        out = poster.proof_native_duplicate("consign-ex000002")
+        self.assertEqual((out["row_status"], out["reasons"], out["pi_rows_before"], out["pi_rows_after"]), ("HELD", ["ac2_refused_duplicate"], 1, 1))
+        with self.assertRaises(ap.PosterError) as caught:
+            poster.proof_native_duplicate("consign-ex000001")
+        self.assertEqual(caught.exception.code, "proof_row_not_open")
+
+    def test_proof_refuses_other_failing_guards_and_dry_run(self):
+        self.put(approved(body=payload(invoice_date="2026-12-01")))
+        settings = self.posting()
+        poster = ap.Poster(settings, ap.Ledger(settings.state_root / "audit.jsonl", lambda: NOW), ap.QueueFolder(settings.queue_root), self.book,
+                           self.make_bridge, lambda: NOW)
+        with self.assertRaises(ap.PosterError) as caught:
+            poster.proof_native_duplicate("consign-ex000001")
+        self.assertEqual(caught.exception.code, "proof_guards_not_only_duplicate")
+        dry = self.settings(supplier={"enabled": True})
+        poster = ap.Poster(dry, ap.Ledger(dry.state_root / "audit.jsonl", lambda: NOW), ap.QueueFolder(dry.queue_root), self.book, self.make_bridge,
+                           lambda: NOW)
+        with self.assertRaises(ap.PosterError) as caught:
+            poster.proof_native_duplicate("consign-ex000001")
+        self.assertEqual(caught.exception.code, "proof_needs_test_book_posting_on")
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="xb-ap-settings-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def code(self, **over) -> str | None:
+        try:
+            ap.parse_settings(base_settings(self.tmp, **over))
+            return None
+        except ap.PosterError as exc:
+            return exc.code
+
+    def test_example_is_valid_and_safe_by_default(self):
+        s = ap.parse_settings(json.loads((ROOT / "autocount-ap-poster" / "settings.example.json").read_text(encoding="utf-8")))
+        self.assertEqual((s.book, s.dry_run, s.live_ok, s.from_date, s.suppliers["brimag"].enabled), ("AED_TESTINGAPI", True, False, date(2027, 1, 1), False))
+
+    def test_book_rules(self):
+        self.assertEqual(self.code(book="AED_XBOUNDARIES"), "settings_live_book_needs_live_ok")
+        self.assertIsNone(self.code(book="AED_XBOUNDARIES", live_ok=True))
+        self.assertEqual(self.code(live_ok=True), "settings_live_ok_only_for_live_book")
+        for book in ("AED_STAGINGAPI", "aed_testingapi", "AED_TESTINGAPI ", "AED_XBOUNDARIES­"):
+            self.assertEqual(self.code(book=book), "settings_book_not_allowed", book)
+
+    def test_defaults_and_refusals(self):
+        raw = base_settings(self.tmp)
+        for key in ("dry_run", "from_date", "live_ok"):
+            raw.pop(key)
+        s = ap.parse_settings(raw)
+        self.assertEqual((s.dry_run, s.from_date, s.live_ok), (True, date(2027, 1, 1), False))
+        self.assertEqual(self.code(extra=1), "settings_keys_invalid")
+        self.assertEqual(self.code(dry_run="false"), "settings_dry_run_invalid")
+        self.assertEqual(self.code(from_date="2027-13-01"), "settings_from_date_invalid")
+
+    def test_writes_need_assembly_pins(self):
+        raw = base_settings(self.tmp, dry_run=False, supplier={"enabled": True})
+        raw["ac2"]["assembly_pins"] = {}
+        with self.assertRaises(ap.PosterError) as caught:
+            ap.parse_settings(raw)
+        self.assertEqual(caught.exception.code, "settings_ac2_assembly_pins_required")
+
+
+class CredentialAndBridgeClientTests(unittest.TestCase):
+    def test_credential_refuses_sa_and_bad_values(self):
+        self.assertEqual(ap.load_credential("t", lambda _t: ("AUTOPOST", "example-secret")).user_id, "AUTOPOST")
+        for value, code in ((None, "ac2_credential_missing"), (("SA", "x"), "ac2_credential_sa_refused"), (("AUTO POST", "x"), "ac2_credential_user_invalid"),
+                            (("AUTOPOST", ""), "ac2_credential_secret_invalid")):
+            with self.assertRaises(ap.PosterError) as caught:
+                ap.load_credential("t", lambda _t, v=value: v)
+            self.assertEqual(caught.exception.code, code)
+        self.assertNotIn("example-secret", repr(ap.Ac2Credential("AUTOPOST", "example-secret")))
+
+    def test_bridge_client_keeps_secrets_off_the_command_line_and_drops_inherited_ac2_env(self):
+        tmp = Path(tempfile.mkdtemp(prefix="xb-ap-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        settings = ap.parse_settings(base_settings(tmp, dry_run=False, supplier={"enabled": True}))
+        seen = {}
+
+        class Proc:
+            stdout = b'{"ok": true, "doc_no": "PI-EX1", "doc_key": 1}\n'
+
+        def runner(args, **kw):
+            seen.update(args=args, **kw)
+            return Proc()
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "example-secret"), runner=runner, environ={"AC2_PROBE_PASSWORD": "old", "PATH": "x"})
+        out = bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {"lines": []}, tmp / "claims")
+        self.assertEqual(out["doc_no"], "PI-EX1")
+        self.assertNotIn("example-secret", " ".join(seen["args"]))
+        self.assertNotIn("-LiveOk", seen["args"])
+        self.assertEqual(seen["env"][ap.AC2_PASSWORD_ENV], "example-secret")
+        self.assertNotIn("AC2_PROBE_PASSWORD", seen["env"])
+        self.assertEqual(seen["env"]["XB_AC2_DATABASE_NAME"], "AED_TESTINGAPI")
+        request = json.loads(seen["input"])
+        self.assertEqual(request["payload_digest"], "sha256:" + ap.sha256_hex((request["digest_salt"] + ":" + request["payload_canonical"]).encode()))
+
+    def test_unreadable_bridge_output_is_outcome_unknown(self):
+        tmp = Path(tempfile.mkdtemp(prefix="xb-ap-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        settings = ap.parse_settings(base_settings(tmp, dry_run=False, supplier={"enabled": True}))
+
+        class Proc:
+            stdout = b"not json\n"
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
+        with self.assertRaises(ap.BridgeOutcomeUnknown) as caught:
+            bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+        self.assertEqual(caught.exception.detail, {"stage": "bridge_output_unreadable"})
+
+    def test_crashed_bridge_gives_its_exit_code_and_last_named_step(self):
+        # VM proof r5: Windows logged 0xC00000FD and the poster kept nothing.
+        tmp = Path(tempfile.mkdtemp(prefix="xb-ap-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        settings = ap.parse_settings(base_settings(tmp))
+
+        class Proc:
+            returncode = 3221225725
+            stdout = b""
+            stderr = (b"XBSTEP Bridge.Login\r\nXBSTEP PurchaseInvoice.PartialTransfer\r\n"
+                      b"Process is terminated due to StackOverflowException.\r\nXBSTEP C:\\Users\\someone\\x\r\n")
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
+        with self.assertRaises(ap.BridgeOutcomeUnknown) as caught:
+            bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+        self.assertEqual(str(caught.exception), "bridge_output_unreadable")
+        self.assertEqual(caught.exception.detail, {"stage": "bridge_crashed", "exit_code": "0xC00000FD", "last_step": "PurchaseInvoice.PartialTransfer"})
+        self.assertEqual(ap.no_answer_detail("bridge_timeout", None, None), {"stage": "bridge_timeout"})
+
+    def test_bridge_error_detail_keeps_only_names_and_numbers(self):
+        # VM proof r4: a FileLoadException before Save, with no way to tell which call or assembly.
+        tmp = Path(tempfile.mkdtemp(prefix="xb-ap-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        settings = ap.parse_settings(base_settings(tmp))
+        answer = {"error": "ac2_call_failed", "stage": "before_save", "exception_type": "System.IO.FileLoadException",
+                  "call": "PurchaseInvoice.PartialTransfer", "load_exception_type": "System.IO.FileLoadException",
+                  "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040",
+                  "inner_exception_type": "C:\\Users\\someone\\private", "message": "vendor text"}
+
+        class Proc:
+            stdout = (json.dumps(answer) + "\n").encode()
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
+        out = bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+        self.assertEqual(out, {"error": "ac2_call_failed", "stage": "before_save", "exception_type": "System.IO.FileLoadException",
+                               "call": "PurchaseInvoice.PartialTransfer", "load_exception_type": "System.IO.FileLoadException",
+                               "assembly": "Example.Dependency, Version=1.2.3.4", "hresult": "0x80131040"})
+        for bad in ("C:\\Program Files\\x.dll", "../x.dll", "x;y", ""):
+            self.assertNotIn("assembly", ap.bridge_detail({"assembly": bad}), bad)
+        self.assertEqual(ap.bridge_detail({"step": "Bridge.CheckTransfer", "at": "ac2_ap_poster_bridge.ps1:512"}),
+                         {"step": "Bridge.CheckTransfer", "at": "ac2_ap_poster_bridge.ps1:512"})
+        for bad in ("C:\\x\\bridge.ps1:5", "bridge.ps1", "bridge.ps1:12a", "a b:1"):
+            self.assertNotIn("at", ap.bridge_detail({"at": bad}), bad)
+
+    def settings(self):
+        tmp = Path(tempfile.mkdtemp(prefix="xb-ap-bridge-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        return tmp, ap.parse_settings(base_settings(tmp))
+
+    def test_an_answer_that_is_not_a_code_takes_the_last_step_from_stderr(self):
+        # VM proof r6: the bridge answered with a message that is not a code and named no step.
+        tmp, settings = self.settings()
+
+        class Proc:
+            returncode = 1
+            stdout = b'{"error": "Exception calling \\"x\\" with vendor text", "stage": "before_save"}\n'
+            stderr = b"XBSTEP Bridge.Login\r\nXBSTEP Bridge.CommandType\r\nother text\r\n"
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "x"), runner=lambda *a, **k: Proc(), environ={})
+        out = bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")
+        self.assertEqual(out, {"error": "bridge_failed", "stage": "before_save", "step": "Bridge.CommandType"})
+        # the bridge's own step wins over stderr
+        Proc.stdout = b'{"error": "bridge_failed", "stage": "before_save", "step": "Bridge.BookCheck"}\n'
+        self.assertEqual(bridge.post("fence-" + "1" * 32, NOW + timedelta(minutes=5), {}, tmp / "claims")["step"], "Bridge.BookCheck")
+
+    def test_session_smoke_is_read_only_and_reports_the_steps_reached(self):
+        tmp, settings = self.settings()
+        seen = {}
+
+        class Proc:
+            returncode = 0
+            stdout = b'{"ok": true, "command": true, "transfer": true, "save": true}\n'
+            stderr = b"XBSTEP Bridge.Pins\r\nXBSTEP Bridge.Login\r\nXBSTEP PurchaseInvoiceCommand.Create\r\nXBSTEP Bridge.SmokeShapes\r\n"
+
+        def runner(args, **kw):
+            seen.update(args=args, **kw)
+            return Proc()
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "example-secret"), runner=runner, environ={})
+        out = bridge.session_smoke()
+        self.assertEqual(out, {"ok": True, "command": True, "transfer": True, "save": True,
+                               "steps": ["Bridge.Pins", "Bridge.Login", "PurchaseInvoiceCommand.Create", "Bridge.SmokeShapes"]})
+        args = seen["args"]
+        self.assertEqual(args[args.index("-Operation") + 1], "smoke")
+        for write_switch in ("-EnableProductionAdapter", "-FenceId", "-ClaimDirectory", "-WriteDeadlineUtc"):
+            self.assertNotIn(write_switch, args)
+        self.assertNotIn("example-secret", " ".join(args))
+        self.assertEqual(json.loads(seen["input"]), {"assembly_pins": settings.ac2["assembly_pins"]})
+        # a refusal names its step; a crash keeps its exit code
+        Proc.returncode, Proc.stdout = 1, b'{"error": "bridge_failed", "stage": "before_save", "step": "Bridge.BookCheck", "exception_type": "System.InvalidCastException", "at": "ac2_ap_poster_bridge.ps1:600"}\n'
+        self.assertEqual(bridge.session_smoke(), {"ok": False, "error": "bridge_failed", "steps": out["steps"], "detail": {
+            "stage": "before_save", "step": "Bridge.BookCheck", "exception_type": "System.InvalidCastException", "at": "ac2_ap_poster_bridge.ps1:600"}})
+        Proc.returncode, Proc.stdout = 3221225725, b""
+        crashed = bridge.session_smoke()
+        self.assertEqual((crashed["ok"], crashed["error"], crashed["detail"]["exit_code"], crashed["detail"]["last_step"]),
+                         (False, "bridge_no_answer", "0xC00000FD", "Bridge.SmokeShapes"))
+
+    def test_transfer_preview_saves_nothing_and_keeps_only_masked_row_facts(self):
+        tmp, settings = self.settings()
+        seen = {}
+        answer = {"ok": False, "header_ok": True, "rows_expected": 2, "rows_found": 3,
+                  "problem": {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2", "value": "10.00"},
+                  "source_columns": ["FromDocType", "FromDocDtlKey", "C:\\Users\\x"],
+                  "rows": [{"row": 1, "item_last3": "A01", "qty": "2", "unit_price": "10", "from_doc_type": "PG", "from_doc_dtl_key": "11",
+                            "plan_line": 1, "empty": [], "filled": ["FromDocType", "FromDocDtlKey"],
+                            "numbers": {"FromDocDtlKey": "11", "FromDocType": "PG", "Other": "5"}},
+                           {"row": 2, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None, "from_doc_dtl_key": None,
+                            "plan_line": None, "empty": ["Qty", "UnitPrice", "FromDocType", "FromDocDtlKey", "Description"], "filled": ["C:\\Users\\x"]},
+                           {"row": 3, "item_last3": "ITEMB02", "qty": "5 PCS", "unit_price": "4.5", "from_doc_type": "PurchaseConsignment",
+                            "from_doc_dtl_key": "12", "plan_line": 2, "empty": [], "filled": [], "extra": "vendor text"}]}
+
+        class Proc:
+            returncode = 0
+            stdout = (json.dumps(answer) + "\n").encode()
+            stderr = b"XBSTEP PurchaseInvoiceCommand.AddNew\r\nXBSTEP Bridge.CheckTransfer\r\nXBSTEP Bridge.PreviewDone\r\n"
+
+        def runner(args, **kw):
+            seen.update(args=args, **kw)
+            return Proc()
+
+        bridge = ap.Bridge(settings, ap.Ac2Credential("AUTOPOST", "example-secret"), runner=runner, environ={})
+        out = bridge.transfer_preview({"lines": []})
+        self.assertEqual(out, {"ok": False, "header_ok": True, "rows_expected": 2, "rows_found": 3,
+                               "problem": {"check_field": "row_count", "check_problem": "differs", "rows_found": "3", "rows_expected": "2"},
+                               "source_columns": ["FromDocType", "FromDocDtlKey"],
+                               "rows": [{"row": 1, "plan_line": 1, "item_last3": "A01", "qty": "2", "unit_price": "10", "from_doc_type": "PG",
+                                         "from_doc_dtl_key": "11", "empty": [], "filled": ["FromDocType", "FromDocDtlKey"],
+                                         "numbers": {"FromDocDtlKey": "11"}},
+                                        {"row": 2, "plan_line": None, "item_last3": "", "qty": None, "unit_price": None, "from_doc_type": None,
+                                         "from_doc_dtl_key": None, "empty": ["Qty", "UnitPrice", "FromDocType", "FromDocDtlKey"], "filled": [], "numbers": {}},
+                                        {"row": 3, "plan_line": 2, "item_last3": None, "qty": None, "unit_price": "4.5", "from_doc_type": None,
+                                         "from_doc_dtl_key": "12", "empty": [], "filled": [], "numbers": {}}],
+                               "steps": ["PurchaseInvoiceCommand.AddNew", "Bridge.CheckTransfer", "Bridge.PreviewDone"]})
+        args = seen["args"]
+        self.assertEqual(args[args.index("-Operation") + 1], "preview")
+        for write_switch in ("-EnableProductionAdapter", "-FenceId", "-ClaimDirectory", "-WriteDeadlineUtc", "-LiveOk"):
+            self.assertNotIn(write_switch, args)
+        self.assertEqual(json.loads(seen["input"]), {"assembly_pins": settings.ac2["assembly_pins"], "payload": {"lines": []}})
+        # an error answer keeps its named check
+        Proc.returncode, Proc.stdout = 1, b'{"error": "post_request_invalid", "stage": "before_save", "step": "Bridge.Pins"}\n'
+        self.assertEqual(bridge.transfer_preview({"lines": []})["error"], "post_request_invalid")
+        # never the live book
+        live = ap.parse_settings(base_settings(tmp, book="AED_XBOUNDARIES", live_ok=True))
+        with self.assertRaises(ap.PosterError) as caught:
+            ap.Bridge(live, ap.Ac2Credential("AUTOPOST", "x"), runner=runner, environ={}).transfer_preview({"lines": []})
+        self.assertEqual(str(caught.exception), "preview_test_book_only")
+
+
+class ContractTests(unittest.TestCase):
+    def test_every_pinned_sql_text_is_read_only(self):
+        for name, sql in ap.SQL.items():
+            with self.subTest(name=name):
+                ap.assert_read_only(sql)
+        for bad in ("UPDATE PI SET RefNo2 = 'x'", "SELECT 1; DROP TABLE PI", "SELECT * INTO x FROM PI", "EXEC sp_who"):
+            with self.assertRaises(ap.PosterError):
+                ap.assert_read_only(bad)
+
+    def test_canonical_form_is_stable(self):
+        self.assertEqual(ap.canonical_bytes({"b": "1", "a": {"d": "é", "c": [1, 2]}}), '{"a":{"c":[1,2],"d":"é"},"b":"1"}'.encode("utf-8"))
+
+    def test_marker_shape_matches_the_bridge(self):
+        self.assertRegex(ap.marker_for("consign-ex000001"), r"\AAUTO-[0-9A-F]{12}\Z")
+
+    def test_bridge_payload_keys_match(self):
+        source = (ROOT / "autocount-ap-poster" / "ac2_ap_poster_bridge.ps1").read_text(encoding="utf-8")
+        poster = ap.Poster.__new__(ap.Poster)
+        poster.settings = ap.parse_settings(base_settings(Path(tempfile.gettempdir())))
+        body = payload()
+        approval = ap.parse_approved(approved(body=body), "consign-ex000001")
+        sent = poster.post_payload(approval, poster.settings.suppliers["brimag"], [ap.Allocation(1, "PC", 11, "ITEMA01", "UNIT", Decimal(1), Decimal(1))])
+        post_line = source.split("$script:XbApPostKeys", 1)[1].split("\n", 1)[0]
+        line_line = source.split("$script:XbApLineKeys", 1)[1].split("\n", 1)[0]
+        self.assertEqual(sorted(sent), sorted(re.findall(r'"([a-z0-9_]+)"', post_line)))
+        self.assertEqual(sorted(sent["lines"][0]), sorted(re.findall(r'"([a-z0-9_]+)"', line_line)))
+        # The fake bridge's line checks are the real bridge's, and they match the poster's limits.
+        self.assertEqual(set(BRIDGE_LINE_RULES), {"qty", "unit_price"})
+        self.assertTrue(BRIDGE_LINE_RULES["qty"].match("1.2345") and not BRIDGE_LINE_RULES["qty"].match("1.23456"))
+        self.assertTrue(BRIDGE_LINE_RULES["unit_price"].match("1.234567") and not BRIDGE_LINE_RULES["unit_price"].match("1.2345678"))
+        self.assertEqual((ap.QTY_PLACES, ap.PRICE_PLACES), (4, 6))
+
+
+class SqliteAsOdbc:
+    """Lets SqlReader's pyodbc-style calls run its pinned SQL texts against an
+    in-memory SQLite copy of AutoCount 2.2 tables (the transport, not the unit
+    under test: the SQL texts and column names are)."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def cursor(self):
+        outer = self
+
+        class Cursor:
+            description = None
+
+            def execute(self, sql, *params):
+                self._cur = outer.conn.execute(sql, params)
+                self.description = self._cur.description
+
+            def fetchall(self):
+                return self._cur.fetchall()
+
+        return Cursor()
+
+    def close(self):
+        self.conn.close()
+
+
+# Columns of the AutoCount 2.2 user tables, as INFORMATION_SCHEMA showed them
+# on the test book (VM report, 9 Dec 2026). There is no UsersGroup.GroupID.
+AC22_USER_TABLES = {"UsersGroup": ("UserID", "UserGroupID", "AutoKey"), "UserGroup": ("UserGroupID", "Description"),
+                    "AccessRight": ("CmdID", "UserID")}
+
+
+def ac22_book(*, memberships=(), rights=()) -> SqliteAsOdbc:
+    conn = sqlite3.connect(":memory:")
+    conn.create_function("DB_NAME", 0, lambda: "AED_TESTINGAPI")
+    for table, cols in AC22_USER_TABLES.items():
+        conn.execute(f"CREATE TABLE {table} ({', '.join(cols)})")
+    conn.executemany("INSERT INTO UsersGroup (UserID, UserGroupID) VALUES (?, ?)", memberships)
+    conn.executemany("INSERT INTO AccessRight (CmdID, UserID) VALUES (?, ?)", rights)
+    # INFORMATION_SCHEMA.COLUMNS: the real user-table columns above; the document tables'
+    # columns are the ones the r2 VM check-schema found present (only GroupID was missing).
+    conn.execute("ATTACH DATABASE ':memory:' AS INFORMATION_SCHEMA")
+    conn.execute("CREATE TABLE INFORMATION_SCHEMA.COLUMNS (TABLE_NAME, COLUMN_NAME)")
+    columns = {t: c for t, c in ap.REQUIRED_COLUMNS.items() if t not in AC22_USER_TABLES}
+    columns.update(AC22_USER_TABLES)
+    conn.executemany("INSERT INTO INFORMATION_SCHEMA.COLUMNS VALUES (?, ?)", [(t, c) for t, cols in columns.items() for c in cols])
+    return SqliteAsOdbc(conn)
+
+
+H1_RIGHTS = ["INV_PURCHASE_PI_NEW", "INV_PURCHASE_PI_EDIT", "INV_PURCHASE_PI_CANCEL", "INV_PURCHASE_PI_VIEW"]
+
+
+class AutoCountUserTableTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="xb-ap-sql-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def reader(self, book: SqliteAsOdbc, **over) -> ap.SqlReader:
+        settings = ap.parse_settings(base_settings(self.tmp, **over))
+        reader = ap.SqlReader(settings, connect=lambda _conn_str: book)
+        self.addCleanup(reader.close)
+        return reader
+
+    def test_schema_check_passes_on_the_autocount_22_user_tables(self):
+        self.assertEqual(self.reader(ac22_book()).missing_columns(), [])
+
+    def test_admins_check_reads_usersgroup_usergroupid(self):
+        reader = self.reader(ac22_book(memberships=[("ADMIN1", "ADMINS"), ("AUTOPOST", "AUTOPOST-GROUP")]))
+        self.assertTrue(reader.user_is_admin("admin1"))
+        self.assertFalse(reader.user_is_admin("AUTOPOST"))
+
+    def test_rights_are_the_users_own_and_its_groups(self):
+        reader = self.reader(ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")],
+                                       rights=[("INV_PURCHASE_PI_NEW", "AUTOPOST-GROUP"), ("INV_PURCHASE_PI_VIEW", "autopost"),
+                                               ("INV_SALES_IV_NEW", "SALES")]))
+        self.assertEqual(reader.user_groups("AUTOPOST"), ["AUTOPOST-GROUP"])
+        self.assertEqual(reader.user_rights("AUTOPOST"), ["INV_PURCHASE_PI_NEW", "INV_PURCHASE_PI_VIEW"])
+
+    def run_check_rights(self, book: SqliteAsOdbc, expected: list[str], *args: str) -> tuple[int, dict]:
+        settings = base_settings(self.tmp)
+        settings["ac2"]["expected_rights"] = expected
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(settings), encoding="utf-8")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = ap.main(["check-rights", "--settings", str(path), *args], reader_factory=lambda s: ap.SqlReader(s, connect=lambda _c: book))
+        return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def test_check_rights_exact_list_passes(self):
+        book = ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")], rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS])
+        code, out = self.run_check_rights(book, H1_RIGHTS, "--user", "AUTOPOST")
+        self.assertEqual((code, out["ok"], out["missing"], out["extra"], out["in_admins"]), (ap.EXIT_OK, True, [], [], False))
+
+    def test_check_rights_flags_missing_extra_and_admins(self):
+        cases = {
+            "missing": (ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")], rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS[:3]]),
+                        lambda o: o["missing"] == ["INV_PURCHASE_PI_VIEW"]),
+            "extra": (ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")],
+                                rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS] + [("INV_STOCK_ITEM_EDIT", "AUTOPOST")]),
+                      lambda o: o["extra"] == ["INV_STOCK_ITEM_EDIT"]),
+            "admins": (ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP"), ("AUTOPOST", "ADMINS")], rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS]),
+                       lambda o: o["in_admins"] is True),
+            "no group": (ac22_book(rights=[(r, "AUTOPOST") for r in H1_RIGHTS]), lambda o: o["groups"] == []),
+        }
+        for name, (book, check) in cases.items():
+            with self.subTest(name=name):
+                code, out = self.run_check_rights(book, H1_RIGHTS, "--user", "AUTOPOST")
+                self.assertEqual((code, out["ok"]), (ap.EXIT_ATTENTION, False), out)
+                self.assertTrue(check(out), out)
+
+    def test_check_rights_refuses_bad_input(self):
+        self.assertEqual(self.run_check_rights(ac22_book(), H1_RIGHTS, "--user", "sa")[1]["error"], "user_invalid")
+        self.assertEqual(self.run_check_rights(ac22_book(), H1_RIGHTS)[1]["error"], "user_invalid")
+        self.assertEqual(self.run_check_rights(ac22_book(), [], "--user", "AUTOPOST")[1]["error"], "expected_rights_not_set")
+        with self.assertRaises(ap.PosterError):
+            ap.parse_settings({**base_settings(self.tmp), "ac2": {**base_settings(self.tmp)["ac2"], "expected_rights": ["A", "a"]}})
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="xb-ap-cli-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for sub in ("approved", "undo", "results"):
+            (self.tmp / "queue" / sub).mkdir(parents=True)
+
+    def main(self, *args, settings=None):
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(settings or base_settings(self.tmp)), encoding="utf-8")
+        out = io.StringIO()
+        book = FakeBook()
+        with redirect_stdout(out):
+            code = ap.main([*args, "--settings", str(path)], reader_factory=lambda s: book, bridge_factory=lambda s: FakeBridge(book), clock=lambda: NOW)
+        return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def test_check_config_and_run(self):
+        code, out = self.main("check-config")
+        self.assertEqual((code, out["settings"]["dry_run"], out["settings"]["suppliers"]["brimag"]["creditor_code"]), (0, True, "*****001"))
+        code, out = self.main("run")
+        self.assertEqual((code, out["ok"]), (0, True))
+
+    def test_check_config_fails_when_the_queue_folder_cannot_be_seen(self):
+        # The approvals queue moved in Drive (Dec 2026): a stale queue_root must fail at check-config, not at the first run.
+        shutil.rmtree(self.tmp / "queue" / "undo")
+        code, out = self.main("check-config")
+        self.assertEqual((code, out["ok"], out["error"]), (ap.EXIT_USAGE, False, "queue_undo_folder_missing"))
+        shutil.rmtree(self.tmp / "queue")
+        code, out = self.main("check-config")
+        self.assertEqual((code, out["ok"], out["error"]), (ap.EXIT_USAGE, False, "queue_root_missing"))
+
+    def test_session_smoke_runs_with_dry_run_on_and_exits_2_when_not_ok(self):
+        smoke = {"ok": True, "command": True, "transfer": True, "save": True, "steps": ["Bridge.SmokeShapes"]}
+
+        class SmokeBridge:
+            def session_smoke(self):
+                return dict(smoke)
+
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(base_settings(self.tmp)), encoding="utf-8")
+        for answer, want in ((smoke, ap.EXIT_OK), ({"ok": False, "error": "bridge_failed", "steps": []}, ap.EXIT_ATTENTION)):
+            smoke = answer
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = ap.main(["session-smoke", "--settings", str(path)], reader_factory=lambda s: FakeBook(), bridge_factory=lambda s: SmokeBridge())
+            self.assertEqual((code, json.loads(out.getvalue())), (want, answer))
+        self.assertFalse((self.tmp / "state" / "audit.jsonl").exists())
+
+    def test_transfer_preview_runs_with_dry_run_on_only_for_a_row_that_would_post(self):
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(base_settings(self.tmp)), encoding="utf-8")
+        book = FakeBook()
+        bridge = FakeBridge(book)
+
+        def main(*args):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = ap.main([*args, "--settings", str(path)], reader_factory=lambda s: book, bridge_factory=lambda s: bridge, clock=lambda: NOW)
+            return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+        (self.tmp / "queue" / "approved" / "consign-ex000001.json").write_text(json.dumps(approved()), encoding="utf-8")
+        code, out = main("transfer-preview", "--row-id", "consign-ex000001")
+        self.assertEqual((code, out["ok"], out["steps"]), (ap.EXIT_OK, True, ["Bridge.PreviewDone"]))
+        self.assertEqual([(l["pc_dtl_key"], l["qty"]) for l in bridge.previews[0]["lines"]], [(11, "2"), (12, "5")])
+        self.assertEqual((bridge.posts, book.counts()["pi_rows"]), ([], 0))
+        audit = self.tmp / "state" / "audit.jsonl"
+        self.assertFalse(audit.exists() and audit.read_text(encoding="utf-8").strip())
+        self.assertFalse(any((self.tmp / "queue" / "results").iterdir()))
+        # a row a post would hold never reaches the bridge
+        (self.tmp / "queue" / "approved" / "consign-ex000002.json").write_text(
+            json.dumps(approved(row_id="consign-ex000002", body=payload(check_result="MISMATCH"))), encoding="utf-8")
+        code, out = main("transfer-preview", "--row-id", "consign-ex000002")
+        self.assertEqual((code, out), (ap.EXIT_ATTENTION, {"ok": False, "error": "row_would_hold", "reasons": ["check_result_not_match"]}))
+        self.assertEqual(len(bridge.previews), 1)
+        self.assertEqual(main("transfer-preview", "--row-id", "consign-ex000009")[1]["error"], "preview_approval_missing")
+        self.assertEqual(main("transfer-preview")[1]["error"], "row_id_invalid")
+        # never the live book
+        path.write_text(json.dumps(base_settings(self.tmp, book="AED_XBOUNDARIES", live_ok=True)), encoding="utf-8")
+        self.assertEqual(main("transfer-preview", "--row-id", "consign-ex000001")[1]["error"], "preview_test_book_only")
+        self.assertEqual(len(bridge.previews), 1)
+
+    def test_bad_settings_exit_1(self):
+        code, out = self.main("run", settings={"schema": "x"})
+        self.assertEqual((code, out["error"]), (ap.EXIT_USAGE, "settings_schema_invalid"))
+
+    def test_second_run_is_locked_out(self):
+        settings = ap.parse_settings(base_settings(self.tmp))
+        with ap.run_lock(settings.state_root):
+            code, out = self.main("run")
+        self.assertEqual((code, out["error"]), (ap.EXIT_LOCKED, "poster_already_running"))
+
+
+if __name__ == "__main__":
+    unittest.main()

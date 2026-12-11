@@ -727,7 +727,7 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
       if (r) ask('Approve this invoice?', 'It will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.', [labelOf(r)], 'Approve', () => tick('approve', [expect(r)], a));
     } else if (u) {
       const r = state.rows.find((x) => x.row_id === u.getAttribute('data-undo'));
-      if (r) ask('Cancel this Purchase Invoice?', 'The poster cancels PI ' + (r.ac2_doc_no || '-') + ' in AutoCount on its next run. To post it again later, clear both boxes in the Sheet, then approve.', [labelOf(r)], 'Ask for undo', () => tick('undo', [expect(r)], u), true);
+      if (r) ask('Cancel this Purchase Invoice?', 'The poster cancels PI ' + (r.ac2_doc_no || '-') + ' in AutoCount on its next run. AutoCount keeps the supplier invoice number on the cancelled PI, so it cannot be posted again under the same number: accounts then key it in by hand.', [labelOf(r)], 'Ask for undo', () => tick('undo', [expect(r)], u), true);
     }
   });
   $('approveAllBtn').addEventListener('click', () => {

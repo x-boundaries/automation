@@ -274,6 +274,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **Foreign currency.** SGD figures for foreign-currency documents use the rate stored on the document (`currency_rate`), not today's rate. For a foreign-currency supplier, quote `outstanding_doc` with its currency. On payment rows `currency_rate` is blank (that rate source is switched off as a guess source); their SGD figure comes from AutoCount's own SGD amount.
 - **Debit notes and deposits** are not exported until proven against AutoCount (they are switched off as "guess sources"). If any open ones exist, the manifest counts them under `guess_rows_skipped` and warns. None existed at the 18 Nov 2026 check.
 - `days_past_due` counts from the due date, or the document date when there is no due date.
+- **Purchase Invoices with `RefNo2` starting `AUTO-`** are made by the AutoCount AP poster from an approved consignment supplier invoice (built, off; nothing posts until the owner switches it on, and then only invoices dated from 1 Jan 2027). They are ordinary AP invoices for ageing. One that was undone is cancelled in AutoCount, not deleted, and is not in these files. See the [AP poster runbook](../../autocount-ap-poster/README.md).
 
 ## 7. Sales and margin
 
@@ -380,7 +381,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 - [ ] AC1 history (units and money) kept as its own series; gaps are not zero; AC1 money only from folder F.
 - [ ] Buying analysis used only if `analysis_status` is not `disabled` and `analysis_manifest.json` exists; purchasing only if that manifest lists it.
 - [ ] An unmatched customer's sales count as `wholesale` (the default channel), not `other`.
-- [ ] AP figures: `ap_payments_recorded` false = every supplier invoice reads unpaid.
+- [ ] AP figures: `ap_payments_recorded` false = every supplier invoice reads unpaid. Purchase Invoices with `RefNo2` `AUTO-...` come from the AP poster, not a person.
 - [ ] AR/AP buckets are 30-day steps, not AutoCount's calendar months; credits kept apart. For AutoCount-style ageing, use the by-month rule (credits netted, per currency) with `as_at_local` as today.
 - [ ] Online-shop customer flag and foreign-currency amounts stated.
 - [ ] No cost, price, margin or sales-value answers from the stock and buying files (they hold none). Sales value from the sales folders; cost and margin only from folder F.

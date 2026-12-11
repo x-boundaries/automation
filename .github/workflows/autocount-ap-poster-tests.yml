@@ -1,0 +1,67 @@
+name: autocount-ap-poster-tests
+
+on:
+  pull_request:
+    paths:
+      # AutoCount AP poster: the engine, its bridge, its runbook and settings template, both focused
+      # test files, the reviewed login adapter the bridge dot-sources, and this workflow.
+      - "autocount-ap-poster/**"
+      - "tests/test_autocount_ap_poster.py"
+      - "tests/test_autocount_ap_poster_bridge_ps.py"
+      - "scripts/ac2_member_gateway_autocount_adapter.ps1"
+      - ".github/workflows/autocount-ap-poster-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Poster engine tests (fake book and fake bridge)
+        shell: bash
+        run: python -m unittest tests.test_autocount_ap_poster -v
+      - name: Whitespace check
+        shell: bash
+        run: git diff --check "$(git merge-base HEAD origin/main)" HEAD
+
+  bridge:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Bridge tests on Windows PowerShell 5.1 (compiled stand-in SDK classes)
+        shell: pwsh
+        env:
+          XB_AP_BRIDGE_TESTS_REQUIRED: "1"
+        run: python -m unittest tests.test_autocount_ap_poster_bridge_ps -v
