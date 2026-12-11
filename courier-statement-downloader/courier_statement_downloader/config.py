@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,6 +35,24 @@ REQUIRED_SELECTORS = (
 OPTIONAL_SELECTORS = ("password_mode", "captcha_marker", "year_picker", "year_option")
 PLACEHOLDER = "REPLACE_WITH_"
 MAX_FILE_BYTES = 64 * 1024
+# Top-level fields of the login request's JSON answer the bot reads (and prints,
+# masked unless a short number, true/false or a plain word). Nothing else in
+# the answer is read.
+LOGIN_RESULT_FIELDS = ("ret", "code", "status", "result", "errno", "error_code", "success")
+_RESULT_WORD = re.compile(r"[A-Za-z0-9_.-]{1,32}\Z")
+
+
+@dataclass(frozen=True)
+class LoginResult:
+    """How the login request's answer says yes: one field and its success values.
+    Any other value of that field is a refusal (LL_LOGIN_FAILED)."""
+
+    field: str
+    success: tuple[object, ...]
+
+    def accepts(self, value: object) -> bool:
+        # type() keeps true from matching 1 and 0 from matching "0".
+        return any(type(want) is type(value) and want == value for want in self.success)
 
 
 @dataclass(frozen=True)
@@ -44,6 +63,7 @@ class Config:
     login_path: str
     statements_path: str
     landing_paths: tuple[str, ...]
+    login_result: LoginResult | None
     read_hosts: tuple[str, ...]
     writes: tuple[WriteRule, ...]
     quiet_writes: tuple[WriteRule, ...]
@@ -182,6 +202,19 @@ class _Reader:
             rules.append(ReadRule(host, self.template(entry["path"], where), tuple(operations)))
         return tuple(rules)
 
+    def login_result(self, value: Any, where: str) -> LoginResult | None:
+        if value is None:
+            return None
+        entry = self.obj(value, {"field", "success"}, {"field", "success"}, where)
+        if entry["field"] not in LOGIN_RESULT_FIELDS:
+            raise self.fail(where + ".field must be one of " + ", ".join(LOGIN_RESULT_FIELDS))
+        success = entry["success"]
+        if not isinstance(success, list) or not 1 <= len(success) <= 5 or not all(
+                isinstance(v, bool) or (isinstance(v, int) and abs(v) < 10**6)
+                or (isinstance(v, str) and _RESULT_WORD.match(v) and PLACEHOLDER not in v) for v in success):
+            raise self.fail(where + ".success must be 1-5 short numbers, true/false or plain words")
+        return LoginResult(entry["field"], tuple(success))
+
     def number(self, value: Any, where: str, low: int, high: int) -> int:
         if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
             raise self.fail(where + " is out of range")
@@ -215,7 +248,7 @@ def parse_config(data: Any) -> Config:
     if top["schema"] != SCHEMA:
         raise r.fail("config schema is not " + SCHEMA)
 
-    portal = r.obj(top["portal"], {"base_url", "login_path", "statements_path", "landing_paths"},
+    portal = r.obj(top["portal"], {"base_url", "login_path", "statements_path", "landing_paths", "login_result"},
                    {"base_url", "login_path", "statements_path"}, "portal")
     base_url = r.text(portal["base_url"], "portal.base_url")
     parts = urlsplit(base_url)
@@ -263,6 +296,7 @@ def parse_config(data: Any) -> Config:
         login_path=login_path,
         statements_path=statements_path,
         landing_paths=landing,
+        login_result=r.login_result(portal.get("login_result"), "portal.login_result"),
         read_hosts=r.hosts(guard.get("read_hosts", []), "guard.read_hosts"),
         writes=writes,
         quiet_writes=r.writes(guard.get("quiet_writes", []), "guard.quiet_writes", QUIET_PURPOSES, quiet=True),
