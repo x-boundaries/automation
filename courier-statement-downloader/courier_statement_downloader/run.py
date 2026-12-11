@@ -120,7 +120,14 @@ class StatementRun:
                 self._login_attempt = store.begin_login(self._today, command, month)
 
             portal.before_submit = before_submit
-            portal.login()
+            try:
+                portal.login()
+            finally:
+                # After a submit: how the login was decided (a fixed reason, the
+                # answer's status and masked result fields, marker counts).
+                report = getattr(portal, "login_report", None)
+                if report is not None:
+                    result["login"] = report
             if command == CAPTURE_COMMAND:
                 portal.wait_for_landing()
                 return "LL_OK"
