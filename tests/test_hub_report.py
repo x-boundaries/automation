@@ -46,6 +46,7 @@ process.stdin.on('end', () => {
         case 'parse': return H.parseSnapshot(c.doc, c.month);
         case 'diff': { const d = H.reportDiff(c.sent, c.now); return { diff: d, lines: H.diffLines(d) }; }
         case 'email': return H.reportEmail(c.view, c.opts);
+        case 'hold': return { text: H.saveHoldText(c.view || view()) };
         case 'delta': return { money: c.cents.map(H.moneyDeltaText), cost: c.cents.map(H.costDeltaText) };
         case 'tiles': {
           const model = H.parseItemDays(c.itemDays), feed = H.parseMarginFeed(c.feed);
@@ -218,6 +219,43 @@ class ReportTablesTests(ReportCase):
             self.assertEqual(len(ids), len(set(ids)), t["key"])
             for r in t["rows"]:
                 self.assertEqual(len(r["cells"]), len(t["columns"]) - 1, t["key"])
+
+
+class SaveHoldTests(ReportCase):
+    """Owner, 11 Dec 2026: "nov cant save. the previous months i saved." Save as the sent report is off by design
+    until both platforms are final; the page now says which platform holds the month, why, and when months turn
+    final, instead of only "becomes available when both platforms are final"."""
+
+    def month_status(self, feed, ym, platform, **status):
+        m = [x for x in feed["months"] if x["month"] == ym][0]
+        m["status"][platform] = dict(m["status"][platform], **status)
+
+    def test_a_provisional_month_names_the_platform_its_reason_and_the_final_rule(self):
+        out = self.call(fn="hold", itemDays=self.main["item_days"], feed=self.main["feed"], month="2026-10")
+        self.assertEqual(out["text"],
+                         "Save as the sent report is off for Oct 2026 until both platforms are final, because the figures can still change. "
+                         "Not final yet: Lazada (Final from 5 Dec 2026 (re-save window)). "
+                         "Shopee is final from the 10th of the next month; Lazada after its re-save window (the 5th of the month after next). "
+                         "A month can be saved once its status shows Final for both.")
+
+    def test_every_reason_the_sales_builder_writes_is_listed_for_each_platform(self):
+        feed = copy.deepcopy(self.main["feed"])
+        # The builder's own wording (scripts/sales_margin_model.py): each reason starts "Provisional: ".
+        self.month_status(feed, "2026-10", "Shopee", state="provisional", final_since=None, reason="Provisional: 20 Shopee documents changed in the last 3 days",
+                          reasons=["Provisional: 20 Shopee documents changed in the last 3 days"])
+        self.month_status(feed, "2026-10", "Lazada", state="provisional", reason="Provisional: Lazada re-save window until 5 Jan",
+                          reasons=["Provisional: Lazada re-save window until 5 Jan", "Provisional: 2 Lazada orders (S$40.00) have no fees yet"])
+        text = self.call(fn="hold", itemDays=self.main["item_days"], feed=feed, month="2026-10")["text"]
+        self.assertIn("Not final yet: Shopee (20 Shopee documents changed in the last 3 days); "
+                      "Lazada (Lazada re-save window until 5 Jan; 2 Lazada orders (S$40.00) have no fees yet). ", text)
+        self.assertNotIn("Provisional", text)
+
+    def test_nothing_to_say_once_every_platform_is_final(self):
+        feed = copy.deepcopy(self.main["feed"])
+        self.month_status(feed, "2026-10", "Lazada", state="final", final_since="2026-12-08", reason="Final", reasons=[])
+        v = self.view(feed=feed)
+        self.assertTrue(v["allFinal"])
+        self.assertEqual(self.call(fn="hold", view=v)["text"], "")
 
 
 class SnapshotTests(ReportCase):
