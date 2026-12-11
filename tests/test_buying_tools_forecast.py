@@ -12,11 +12,13 @@ No Google Drive, Claude, AutoCount or network access. A missing Node runtime fai
 
 import copy
 import json
+import math
 import subprocess
 import sys
 import unittest
 from datetime import date
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +29,7 @@ from scripts import autocount_stock_analysis as writer  # noqa: E402
 import test_sales_margin_desk_buying_tools as l3  # noqa: E402
 
 MODULE = l3.MODULE
+AC1_MAY_READ_LOW = "AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Seasons and sizes."
 
 # Node driver: {raw, calls}; each call parses the files, applies the L8 rule unless told not to, and runs one tool.
 DRIVER = r"""
@@ -345,9 +348,23 @@ class StockAndOrderTests(unittest.TestCase):
                         {"fn": "order", "opts": {"target": "27SS", "growthPct": -101}, "expectError": True})
         self.assertEqual([o["error"] for o in out], ["target_past", "season", "growth", "growth"])
 
-    def test_ac1_base_with_one_channel_warns_it_covers_every_channel(self):
+    def test_ac1_base_says_it_may_read_low_at_every_channel_pick(self):
+        # Owner UAT 11 Dec 2026 (#246): AC1 may not cover every channel or location, so an AC1 base may read
+        # low. The note shows at every channel pick; the old "the need may read high" claim is gone.
+        for channels in (None, ["marketplace"], ["mg_pos", "jbm_pos"], ["other"]):
+            out = self.order({"target": "27SS", "channels": channels})
+            self.assertEqual(out["base"]["source"], "AC1", channels)
+            self.assertIn(AC1_MAY_READ_LOW, out["notes"], channels)
+            self.assertFalse(any("may read high" in n for n in out["notes"]), channels)
+        # An AC2 base carries no AC1 note.
+        ac2 = self.order({"target": "27FW"})
+        self.assertEqual(ac2["base"]["source"], "AC2")
+        self.assertNotIn(AC1_MAY_READ_LOW, ac2["notes"])
+
+    def test_ac1_base_with_one_channel_says_it_cannot_be_split(self):
         out = self.order({"target": "27SS", "channels": ["marketplace"]})
-        self.assertTrue(any("AC1 cannot be split by channel" in n for n in out["notes"]))
+        self.assertIn("AC1 cannot be split by channel, so the base is AC1's whole total although marketplace is picked.", out["notes"])
+        self.assertFalse(any("AC1 cannot be split by channel" in n for n in self.order({"target": "27SS"})["notes"]))
         # G2 r1 L3: company-wide open POs against one channel's demand may read low; said so.
         self.assertIn("Open PO units are company-wide (a PO has no channel), so with marketplace picked they may cover other channels too and the need may read low.", out["notes"])
         self.assertFalse(any("may cover other channels" in n for n in self.order({"target": "27SS"})["notes"]))
@@ -405,6 +422,64 @@ class StockAndOrderTests(unittest.TestCase):
         # With growth the one row carries the whole demand too.
         grown = self.order({"target": "27SS", "growthPct": 50}, raw=raw)
         self.assertAlmostEqual(grown["rows"][0]["demand"], 90, places=9)
+
+    def why_zero(self, out):
+        return [n for n in out["notes"] if n.startswith("Stock now (")]
+
+    def first_growth(self, out):
+        """The smallest whole growth % at which a size orders, summed independently: a size orders once
+        base x (1 + g) x split - stock - open PO >= 0.5 (it then rounds to at least 1 unit)."""
+        best = None
+        for r in out["rows"]:
+            if r["pct"] <= 0:
+                continue
+            g = ((r["stock"] + r["open"] + Fraction(1, 2)) / (Fraction(str(out["base"]["units"])) * Fraction(str(r["pct"])) / 100) - 1) * 100
+            best = g if best is None else min(best, g)
+        return None if best is None else math.ceil(best)
+
+    def test_a_zero_order_says_why_and_the_growth_that_makes_an_order(self):
+        # Owner UAT 11 Dec 2026 (#246): growth 10 left the order at 0 with no reason given. FAKEBRAND 27SS:
+        # target demand 60 (66 at +10%) against stock 136 and open PO 40; every size is covered.
+        stock, po = self.sizes_now()
+        for growth in (0, 10):
+            out = self.order({"target": "27SS", "growthPct": growth})
+            self.assertEqual(out["totals"]["need"], 0)
+            x = self.first_growth(out)
+            self.assertEqual(x, 30)     # size S: (19 + 0 + 0.5) / (60 x 25%) - 1 = 30%
+            self.assertEqual(self.why_zero(out), [
+                "Stock now (%d units) and open PO units (%d) already cover the target demand (%d units) in every size, so the suggestion is 0. "
+                "Growth raises the target demand; an order first appears at a growth of %d%% or more." % (sum(stock.values()), sum(po.values()), round(60 * (1 + growth / 100)), x)])
+        # The threshold is exact: at 30% a size orders, at 29% none does.
+        self.assertEqual(self.order({"target": "27SS", "growthPct": 29})["totals"]["need"], 0)
+        at = self.order({"target": "27SS", "growthPct": 30})
+        self.assertGreater(at["totals"]["need"], 0)
+        self.assertEqual(self.why_zero(at), [])
+        # One channel: the same note with that channel's stock.
+        es = self.order({"target": "27SS", "channels": ["marketplace"]})
+        self.assertEqual(es["totals"]["need"], 0)
+        self.assertTrue(self.why_zero(es)[0].startswith("Stock now (%d units) and open PO units (%d)" % (sum(self.sizes_now(["esales"])[0].values()), sum(po.values()))))
+
+    def test_a_zero_order_omits_the_growth_when_no_typed_growth_reaches_one(self):
+        # Every size holds far more than 11 x its demand (the most growth the page takes is +1000%).
+        raw = copy.deepcopy(self.raw)
+        f = raw["index"]["item_fields"]
+        codes = [it[f.index("code")] for it in raw["index"]["items"] if it[f.index("brand")] == "FAKEBRAND"]
+        raw["stock_ledger"] = dict(raw["stock_ledger"], moves=raw["stock_ledger"]["moves"] + [["2026-11-01", c, "ES1", 100000, "GR"] for c in codes])
+        raw["state"] = l3.build_state(raw["item_days"], raw["stock_ledger"])
+        out = self.order({"target": "27SS"}, raw=raw)
+        self.assertEqual(out["totals"]["need"], 0)
+        self.assertGreater(self.first_growth(out), 1000)
+        why = self.why_zero(out)
+        self.assertEqual(len(why), 1)
+        self.assertTrue(why[0].endswith("in every size, so the suggestion is 0."), why[0])
+
+    def test_no_why_zero_note_without_demand_or_without_a_worked_out_need(self):
+        self.assertEqual(self.why_zero(self.order({"target": "27SS", "growthPct": -100})), [])   # demand 0
+        self.assertEqual(self.why_zero(self.order({"target": "27SS"}, noPo=True)), [])           # need n/a
+        self.assertEqual(self.why_zero(self.order({"target": "27SS", "channels": ["other"]})), [])  # stock n/a
+        grown = self.order({"target": "27SS", "growthPct": 200})
+        self.assertGreater(grown["totals"]["need"], 0)
+        self.assertEqual(self.why_zero(grown), [])
 
     def test_order_draft_text_carries_the_label_table_and_inputs(self):
         text = self.call({"fn": "draft", "opts": {"target": "27SS", "filter": {"brand": "FAKEBRAND"}}, "title": "FAKEBRAND"})[0]["text"]

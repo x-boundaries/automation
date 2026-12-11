@@ -42,6 +42,7 @@
   var EXCLUDE_CODES = ["DEFAULT ITEM"];
   var NOT_IN_INDEX = "(not in item list)";
   var BLANK = "(blank)";
+  var GROWTH_MAX = 1000;       // order suggestion: the most growth % a viewer may type
   var NO_SIZE = "(no size)";   // order suggestion: the one row when no size split can be worked out
   var NO_BRAND = "(No brand)";
   // Defaults from the G0 plan (r2 sections 2 and 11); the page may pass other values.
@@ -864,7 +865,7 @@
     var cur = targetSeasons(model);
     if (ti < seasonIdx(cur.current)) throw fail("target_past", target);
     var growth = opts.growthPct === undefined || opts.growthPct === null || opts.growthPct === "" ? 0 : Number(opts.growthPct);
-    if (!isFinite(growth) || growth < -100 || growth > 1000) throw fail("growth", str(opts.growthPct));
+    if (!isFinite(growth) || growth < -100 || growth > GROWTH_MAX) throw fail("growth", str(opts.growthPct));
     var minDays = opts.baseMinDays === undefined ? DEFAULTS.baseMinDays : opts.baseMinDays;
     var minShare = opts.baseMinShare === undefined ? DEFAULTS.baseMinShare : opts.baseMinShare;
     var sp = stockPools(model, state, opts.channels), channels = sp.channels;
@@ -1045,7 +1046,10 @@
     ];
     if (base.source === "AC1") {
       result.notes.push("The base is AC1 history: no stock-out correction is possible and the channel mix is unknown.");
-      if (!sp.all) result.notes.push("AC1 cannot be split by channel, so the base covers every channel although " + channels.join(", ") + " is picked; the need may read high.");
+      // Owner UAT 11 Dec 2026: AC1 is meant for size mix and seasonality and may not cover every channel or
+      // location, so its units can sit well below what AC2 records; never claim it reads high.
+      result.notes.push("AC1 may not cover every channel or location, so an AC1 base may read low: compare it with the AC2 seasons on Seasons and sizes.");
+      if (!sp.all) result.notes.push("AC1 cannot be split by channel, so the base is AC1's whole total although " + channels.join(", ") + " is picked.");
       if (base.partialMonths.length) result.notes.push("AC1 marks " + base.partialMonths.join(", ") + " as a partial month, so the base may read low.");
     }
     if (base.running) result.notes.push(base.season + " is still running: its days so far are scaled up to the whole season.");
@@ -1059,7 +1063,30 @@
     if (counted && stock.totals.negative < 0) result.notes.push("Stock now includes negative balances (" + stock.totals.negative + " units): check stock before ordering.");
     if (state.heavyRows) result.notes.push(adjustNote(state));
     if (baseTotal <= 0) result.notes.push("Nothing sold in the base season for these items, so the suggestion is 0.");
+    if (needOk && tot.need === 0 && demand > 0) result.notes.push(whyZeroNote(rows, baseTotal, stock.totals, demand));
     return result;
+  }
+
+  // Owner UAT 11 Dec 2026: a 0 order says why (stock now and open POs cover every size) and, when the page's
+  // growth range can reach one, the smallest whole growth % at which a size orders. Each size orders once
+  // round(base x (1 + g/100) x split/100 - stock - open) >= 1; the estimate is checked with that same sum.
+  function whyZeroNote(rows, baseTotal, totals, demand) {
+    function orders(g) {
+      var d = baseTotal * (1 + g / 100);
+      return rows.some(function (r) { return r.pct > 0 && Math.round(d * r.pct / 100 - r.stock - r.open) > 0; });
+    }
+    var est = null;
+    rows.forEach(function (r) {
+      if (r.pct <= 0) return;
+      var g = ((r.stock + r.open + 0.5) / (baseTotal * r.pct / 100) - 1) * 100;
+      if (est === null || g < est) est = g;
+    });
+    var first = null;
+    if (est !== null && est <= GROWTH_MAX) {
+      for (var g = Math.max(Math.floor(est) - 1, -100); g <= GROWTH_MAX; g++) if (orders(g)) { first = g; break; }
+    }
+    return "Stock now (" + totals.stock + " units) and open PO units (" + totals.open + ") already cover the target demand (" + Math.round(demand) + " units) in every size, so the suggestion is 0." +
+      (first === null ? "" : " Growth raises the target demand; an order first appears at a growth of " + first + "% or more.");
   }
 
   // Plain-text order draft from an orderSuggestion result (the page's "Copy as order draft").
