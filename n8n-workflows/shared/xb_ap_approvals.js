@@ -14,6 +14,16 @@ const AP_AUTOMATION_COLUMNS = ['status', 'status_at', 'ac2_doc_no', 'note'];
 const AP_STATUSES = ['WAITING', 'APPROVED', 'UNDO_REQUESTED', 'DRY_RUN', 'HELD', 'POSTED', 'CANCELLED'];
 const AP_ROW_ID_RE = /^[a-z0-9][a-z0-9_-]{7,63}$/;
 const AP_MAX_ROWS = 2000;
+// A HELD row's note starts 'Held (<codes>)' when the poster tries the approval again on every run (its result says
+// retry "auto"), or 'Not posted (<codes>)' when AutoCount or the bridge refused it and only a new tick tries again
+// (retry "new_tick"). Sync writes these notes; Sync (to offer a row for a new tick) and Daily Notices read them.
+const AP_NOTE_HELD = 'Held (';
+const AP_NOTE_NOT_POSTED = 'Not posted (';
+// { retry: 'auto' or 'new_tick', codes } of a HELD row's note, or null when it starts with neither (edited by hand).
+function apHeldNote(note) {
+  const m = /^(Held|Not posted) \(([a-z0-9_]{1,64}(?:,[a-z0-9_]{1,64}){0,19})\)/.exec(String(note));
+  return m ? { retry: m[1] === 'Held' ? 'auto' : 'new_tick', codes: m[2] } : null;
+}
 // A1 column letter of a 0-based column index (0 -> A, 25 -> Z, 26 -> AA).
 function apColumnLetter(index) {
   let n = index + 1;

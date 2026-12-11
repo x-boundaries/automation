@@ -27,6 +27,7 @@ import sys
 import tempfile
 import unittest
 
+from tests import test_autocount_ap_poster as poster_tests
 from tests import test_consignment_invoice_check_workflow as consign
 
 
@@ -235,7 +236,8 @@ class GeneratedCodeTests(unittest.TestCase):
         ci = (ROOT / ".github" / "workflows" / "ap-approvals-tests.yml").read_text(encoding="utf-8")
         for path in (*NEW_EXPORTS, CONSIGN, ACCOUNTS, OPS, GENERATOR, WF / "shared" / "xb_ap_approvals.js",
                      ROOT / "tests" / "test_ap_approvals_workflows.py", ROOT / "tests" / "test_consignment_invoice_check_workflow.py",
-                     ROOT / "docs" / "ap_approvals.md"):
+                     ROOT / "docs" / "ap_approvals.md", ROOT / "autocount-ap-poster" / "xb_ap_poster.py",
+                     ROOT / "tests" / "test_autocount_ap_poster.py"):
             self.assertIn('- "' + path.relative_to(ROOT).as_posix() + '"', ci)
         self.assertIn("python n8n-workflows/scripts/generate_ap_approvals_code.py --check", ci)
         self.assertIn("python -m unittest tests.test_ap_approvals_workflows", ci)
@@ -563,11 +565,15 @@ def pending_for(row_id: str) -> dict:
 
 
 def result_file(row_id: str, status: str, at_ms: int, reason: str = "", doc: str = "", would: str | None = None,
-                approved_at: str | None = None, requested_at: str | None = None, retry: str | None = "auto") -> dict:
+                approved_at: str | None = None, requested_at: str | None = None, retry: str | None = "") -> dict:
     """A result file as the AutoCount poster writes it: an approval's answer echoes that approval's approved_at, an
     undo's answer (CANCELLED, or POSTED with an undo_* reason) the undo's requested_at. None: an older poster that
     echoes nothing. A HELD answer says retry "auto" (a guard hold, tried again on every run) or "new_tick" (AutoCount
-    or the bridge refused it: only a new tick tries again); retry=None leaves the field out."""
+    or the bridge refused it: only a new tick tries again): a HELD result must name it, because which one depends on
+    the poster's reason (G2 #444 R2-6: a default let tests build results the poster never writes). retry=None leaves
+    the field out (an invalid file)."""
+    if status == "HELD" and retry == "":
+        raise ValueError("a HELD result needs retry='auto', retry='new_tick' or retry=None")
     result = {"schema": "xb.ap_posting.result.v1", "row_id": row_id, "status": status, "ac2_doc_no": doc or None,
               "reason": reason or None, "book": "TEST BOOK", "dry_run": status == "DRY_RUN", "payload_sha256": "0" * 64,
               "at": sgt(at_ms)}
@@ -597,22 +603,22 @@ class SyncRound:
     unless told otherwise), Build Sheet Update."""
 
     def __init__(self, rows: list[dict], files: list[dict], contents: dict, headers: list[str] = HEADERS,
-                 saved: bool = True) -> None:
+                 saved: bool = True, now_ms: int = NOW_MS) -> None:
         self.answer = sheet(rows, headers)
         listing = {"statusCode": 200, "body": {"files": files}}
         refs = {"Approval Settings": [SYNC_SETTINGS], "Read Approval Sheet": [self.answer]}
-        (self.plan,) = out(SYNC, "Plan Sync", [listing], refs)
-        downloads = out(SYNC, "One Item Per Download", [self.plan])
+        (self.plan,) = out(SYNC, "Plan Sync", [listing], refs, now_ms)
+        downloads = out(SYNC, "One Item Per Download", [self.plan], now_ms=now_ms)
         answers = [{"statusCode": 200, "body": json.dumps(contents[d["file_id"]])} if d.get("file_id") in contents
                    else {"statusCode": 404, "body": ""} for d in downloads] if not downloads[0].get("none") else downloads
         refs.update({"Plan Sync": [self.plan], "One Item Per Download": downloads})
-        (self.decided,) = out(SYNC, "Decide Changes", answers, refs)
-        writes = out(SYNC, "One Item Per File Write", [self.decided])
+        (self.decided,) = out(SYNC, "Decide Changes", answers, refs, now_ms)
+        writes = out(SYNC, "One Item Per File Write", [self.decided], now_ms=now_ms)
         saves = writes if writes[0].get("none") else [
             {"outcome": "saved" if saved else "failed", "reason": "" if saved else "AP_DRIVE_VERIFY_FAILED", "file_id": "X"}
             for _ in writes]
         (self.built,) = out(SYNC, "Build Sheet Update", saves, {"Decide Changes": [self.decided],
-                                                                "One Item Per File Write": writes})
+                                                                "One Item Per File Write": writes}, now_ms)
         self.writes = [] if writes[0].get("none") else writes
 
     def update(self, row_id: str) -> dict | None:
@@ -686,11 +692,11 @@ class SyncTests(unittest.TestCase):
         rows, files, contents, expected = [], [], {}, {}
         cases = [
             ("POSTED", {"doc": "PI-00123"}, ("POSTED", "PI-00123", "Posted into AutoCount.")),
-            ("HELD", {"reason": "supplier_not_mapped,item_not_found"},
+            ("HELD", {"reason": "supplier_not_mapped,item_not_found", "retry": "auto"},
              ("HELD", "", "Held (supplier_not_mapped,item_not_found): the poster tries it again on every run and posts it"
                       " once the cause is fixed. No need to tick again.")),
             # VM proof r10: AutoCount refuses a number a cancelled PI holds, so the note says what to do instead of "fix it"
-            ("HELD", {"reason": "item_not_found,supplier_invoice_no_used_by_cancelled"},
+            ("HELD", {"reason": "item_not_found,supplier_invoice_no_used_by_cancelled", "retry": "auto"},
              ("HELD", "", "Held (item_not_found,supplier_invoice_no_used_by_cancelled): a cancelled PI in AutoCount still holds this"
                       " supplier invoice number, so it cannot be posted again under the same number. Ask accounts to key it into"
                       " AutoCount by hand with a suffix on the supplier invoice number (for example -R1), then ask the automation"
@@ -770,11 +776,11 @@ class SyncTests(unittest.TestCase):
         # Approve cleared: back to WAITING.
         cleared = SyncRound([sheet_row(self.ROW, status="HELD", status_at=later, note=note)], files, contents)
         self.assertEqual({"status": "WAITING", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
-                          "note": "Ready to approve again: tick Approve once the cause is fixed."}, cleared.update(self.ROW))
+                          "note": "Ready to approve again (last try not posted: ac2_refused_other): tick Approve once the cause is fixed."}, cleared.update(self.ROW))
         self.assertEqual([], cleared.writes)
         # Approve ticked again on the WAITING row: a new approved file with a new approved_at.
         again = SyncRound([sheet_row(self.ROW, status="WAITING", status_at=sgt(NOW_MS - 2 * MINUTE), approve=True,
-                                     note="Ready to approve again: tick Approve once the cause is fixed.")], files, contents)
+                                     note="Ready to approve again (last try not posted: ac2_refused_other): tick Approve once the cause is fixed.")], files, contents)
         (write,) = again.writes
         approved = json.loads(write["content"])
         self.assertEqual(sgt(NOW_MS), approved["approved_at"])
@@ -782,6 +788,24 @@ class SyncTests(unittest.TestCase):
         assert_poster_accepts_approved(self, approved)
         self.assertEqual("APPROVED", again.update(self.ROW)["status"])
         self.assertEqual([], again.codes())
+
+    def test_a_refusal_on_a_row_already_cleared_keeps_its_reason(self) -> None:
+        # G2 #444 R2-4: Approve cleared on an APPROVED row, then the refusal arrives: the same run copies the HELD note
+        # and moves the row to WAITING. The reason codes must stay in the note (no alert is raised for a refusal).
+        t1 = NOW_MS - 30 * MINUTE
+        files = [queue_file("approved", self.ROW, t1), queue_file("results", self.ROW, NOW_MS - 10 * MINUTE)]
+        contents = {files[0]["id"]: approved_file(self.ROW, t1),
+                    files[1]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="ac2_refused_other,period_closed",
+                                                approved_at=sgt(t1), retry="new_tick")}
+        sync = SyncRound([sheet_row(self.ROW, status="APPROVED", status_at=sgt(t1))], files, contents)
+        self.assertEqual({"status": "WAITING", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
+                          "note": "Ready to approve again (last try not posted: ac2_refused_other,period_closed): tick"
+                                  " Approve once the cause is fixed."}, sync.update(self.ROW))
+        self.assertEqual(([], []), (sync.writes, sync.codes()))
+        # A note edited by hand that still starts "Not posted (" is offered again, with the plain note.
+        edited = SyncRound([sheet_row(self.ROW, status="HELD", status_at=sgt(NOW_MS - 5 * MINUTE),
+                                      note="Not posted (see accounts)")], [], {})
+        self.assertEqual("Ready to approve again: tick Approve once the cause is fixed.", edited.update(self.ROW)["note"])
 
     def test_a_held_row_stays_held_and_a_new_tick_writes_nothing(self) -> None:
         # A guard hold (retry "auto"): the poster keeps the approval and tries it again on every run, so the row is
@@ -804,7 +828,7 @@ class SyncTests(unittest.TestCase):
         pending = pending_for(self.ROW)
         files = [queue_file("pending", self.ROW, NOW_MS - 200 * MINUTE), queue_file("approved", self.ROW, old)]
         sync = SyncRound([sheet_row(self.ROW, approve=True, status_at=sgt(NOW_MS - 30 * MINUTE),
-                                    note="Ready to approve again: tick Approve once the cause is fixed.")],
+                                    note="Ready to approve again (last try not posted: ac2_refused_other): tick Approve once the cause is fixed.")],
                          files, {files[0]["id"]: pending, files[1]["id"]: approved_file(self.ROW, old)})
         self.assertEqual([{"purpose": "pending", "row_id": self.ROW, "file_id": files[0]["id"]}], sync.plan["downloads"])
         self.assertEqual({}, sync.plan["approved_since"])
@@ -821,7 +845,7 @@ class SyncTests(unittest.TestCase):
         approval = sgt(NOW_MS - 120 * MINUTE)
         contents = {files[0]["id"]: approved_file(self.ROW, NOW_MS - 120 * MINUTE)}
         held = SyncRound([row], files, dict(contents, **{files[1]["id"]: result_file(
-            self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="x_y", approved_at=approval)}))
+            self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="x_y", approved_at=approval, retry="auto")}))
         self.assertIsNone(held.update(self.ROW))
         self.assertEqual([], held.codes())
         posted = SyncRound([row], files, dict(contents, **{files[1]["id"]: result_file(
@@ -838,7 +862,7 @@ class SyncTests(unittest.TestCase):
         contents = {files[0]["id"]: approved_file(self.ROW, k2)}
 
         def answered(**echo) -> SyncRound:
-            result = result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="supplier_not_mapped", **echo)
+            result = result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="supplier_not_mapped", retry="auto", **echo)
             return SyncRound([row], files, dict(contents, **{files[1]["id"]: result}))
 
         own = answered(approved_at=sgt(k2))
@@ -856,10 +880,10 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(["AP_RESULT_FILE_INVALID"], bad.codes())
         # The approved file gone or unreadable: no current approval, so nothing is copied.
         gone = SyncRound([row], [files[1]], {files[1]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE,
-                                                                          reason="x", approved_at=sgt(k2))})
+                                                                          reason="x", approved_at=sgt(k2), retry="auto")})
         self.assertIsNone(gone.update(self.ROW))
         self.assertEqual(["AP_RESULT_KEY_MISMATCH"], gone.codes())
-        keyless = SyncRound([row], [files[1]], {files[1]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="x")})
+        keyless = SyncRound([row], [files[1]], {files[1]["id"]: result_file(self.ROW, "HELD", NOW_MS - 10 * MINUTE, reason="x", retry="auto")})
         self.assertIsNone(keyless.update(self.ROW))
         self.assertEqual(["AP_RESULT_KEY_MISMATCH"], keyless.codes())
 
@@ -1015,7 +1039,7 @@ class SyncTests(unittest.TestCase):
         after = json.loads(json.dumps(sync.answer))
         after["body"]["values"][2][moved.index("status")] = "WAITING"
         after["body"]["values"][2][moved.index("status_at")] = sgt(NOW_MS)
-        after["body"]["values"][2][moved.index("note")] = "Ready to approve again: tick Approve once the cause is fixed."
+        after["body"]["values"][2][moved.index("note")] = "Ready to approve again (last try not posted: ac2_refused_other): tick Approve once the cause is fixed."
         self.assertEqual([{"problems": []}], out(SYNC, "Check Sheet Updated", [after], refs))
         swapped = json.loads(json.dumps(after))
         swapped["body"]["values"][1], swapped["body"]["values"][2] = swapped["body"]["values"][2], swapped["body"]["values"][1]
@@ -1064,8 +1088,8 @@ class DailyNoticeTests(unittest.TestCase):
             'Approval Sheet: "AP approvals" in Google Drive, Shared with me.',
             "Nothing is posted into AutoCount until someone ticks Approve. Totals and the invoice PDF are on the page and in the Sheet."]},
             approve)
-        self.assertEqual("1 posted, 1 held, 0 cancelled, 0 dry run", posted["short"])
-        self.assertEqual(["In the last 24 hours: 1 posted, 1 held, 0 cancelled, 0 dry run.",
+        self.assertEqual("1 posted, 1 held, 0 not posted, 0 cancelled, 0 dry run", posted["short"])
+        self.assertEqual(["In the last 24 hours: 1 posted, 1 held, 0 not posted, 0 cancelled, 0 dry run.",
                           "Posted: Example Consignor invoice ...002, AutoCount PI-00123",
                           "Held: Example Consignor invoice ...003 (item_not_found)"], posted["lines"][:3])
         for request in (approve, posted):
@@ -1075,6 +1099,42 @@ class DailyNoticeTests(unittest.TestCase):
                 self.assertTrue(accepted["valid"], accepted)
                 self.assertEqual(("accounts@example.com", "director@example.com, accounts-lead@example.com"),
                                  (accepted["to"], accepted["cc"]))
+
+    def test_a_refused_approval_is_listed_as_not_posted_with_how_to_retry(self) -> None:
+        # G2 #444 R2-1: the email said every held invoice posts by itself once its cause is fixed, but an approval
+        # AutoCount refused (result retry "new_tick", Sheet note "Not posted (...)") is never tried again by itself.
+        # The notes come from the real Sync, as the Sheet holds them.
+        t1 = NOW_MS - 40 * MINUTE
+        rows, files, contents = [], [], {}
+        for index, (reason, retry) in enumerate((("item_not_found", "auto"), ("ac2_refused_other", "new_tick"))):
+            row_id = "consign-0123456789ab%04d" % (index + 1)
+            rows.append(sheet_row(row_id, status="APPROVED", approve=True, status_at=sgt(t1)))
+            files += [queue_file("approved", row_id, t1), queue_file("results", row_id, NOW_MS - 10 * MINUTE)]
+            contents[files[-2]["id"]] = approved_file(row_id, t1)
+            contents[files[-1]["id"]] = result_file(row_id, "HELD", NOW_MS - 10 * MINUTE, reason=reason, approved_at=sgt(t1),
+                                                    retry=retry)
+        sync = SyncRound(rows, files, contents)
+        held = [sheet_row(r["row_id"], status="HELD", approve=True, status_at=sgt(NOW_MS - MINUTE),
+                          note=sync.update(r["row_id"])["note"]) for r in rows]
+        held.append(sheet_row("consign-0123456789ab0003", status="HELD", status_at=sgt(NOW_MS - MINUTE), note="Checked by accounts"))
+        (posted,) = self.build(held)
+        self.assertEqual("0 posted, 2 held, 1 not posted, 0 cancelled, 0 dry run", posted["short"])
+        self.assertEqual(["In the last 24 hours: 0 posted, 2 held, 1 not posted, 0 cancelled, 0 dry run.",
+                          "Held: Example Consignor invoice ...001 (item_not_found)",
+                          "Not posted: Example Consignor invoice ...002 (ac2_refused_other)",
+                          "Held: Example Consignor invoice ...003 (see the note in the Sheet)"], posted["lines"][:4])
+        last = posted["lines"][-1]
+        self.assertNotIn("posts by itself", last)
+        self.assertIn("never tried again by itself: fix the cause, then clear Approve in the Sheet and approve it again", last)
+        self.assertTrue(notice_accepted(posted)["valid"], posted)
+        # The shared sender's closed lines: the old count and the old promise are refused.
+        old_short = dict(posted, short="0 posted, 3 held, 0 cancelled, 0 dry run",
+                         lines=["In the last 24 hours: 0 posted, 3 held, 0 cancelled, 0 dry run.", *posted["lines"][1:]])
+        old_last = dict(posted, lines=[*posted["lines"][:-1], "Please check each posted invoice in AutoCount. A held invoice"
+                                       " posts by itself once its cause is fixed."])
+        for name, request in (("old short", old_short), ("old last line", old_last)):
+            with self.subTest(name):
+                self.assertFalse(notice_accepted(request)["valid"])
 
     def test_more_than_twenty_and_no_page_link(self) -> None:
         rows = [sheet_row("consign-0123456789ab%04d" % i) for i in range(23)]
@@ -1109,6 +1169,76 @@ class DailyNoticeTests(unittest.TestCase):
             {"outcome": "sent", "reason": "RENDER_OK"}, {"outcome": "held", "reason": "NOTICE_DUPLICATE"}], asked))
         self.assertEqual("AP_NOTICE_FAILED: send_failed:GMAIL_500", error(NOTICES, "Check Notices Sent", [
             {"outcome": "sent", "reason": ""}, {"outcome": "send_failed", "reason": "GMAIL_500"}], asked))
+
+
+# ------------------------------------------------------------------------------------------------ Poster to Sync
+class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
+    """G2 #444 R2-6: the real AutoCount AP poster (fake book and bridge, tests/test_autocount_ap_poster.py) writes
+    results/<row_id>.json; the real Decide Changes reads it and the real Build Daily Notices reports the row. No
+    hand-built result file."""
+
+    ROW = "consign-ex000001"
+    APPROVED_AT = "2027-01-09T09:00:00+08:00"
+    SYNC_NOW_MS = int(dt.datetime(2027, 1, 10, 10, 5, tzinfo=SGT).timestamp() * 1000)
+
+    def sync(self, row: dict, result: dict) -> SyncRound:
+        approved_ms = int(dt.datetime.fromisoformat(self.APPROVED_AT).timestamp() * 1000)
+        files = [queue_file("approved", self.ROW, approved_ms), queue_file("results", self.ROW, self.SYNC_NOW_MS - 5 * MINUTE)]
+        contents = {files[0]["id"]: poster_tests.approved(), files[1]["id"]: result}
+        return SyncRound([row], files, contents, now_ms=self.SYNC_NOW_MS)
+
+    def approved_row(self, approve: bool = True) -> dict:
+        return sheet_row(self.ROW, status="APPROVED", approve=approve, status_at=self.APPROVED_AT,
+                         note="Approved: the poster picks it up on its next run.")
+
+    def notice(self, note: str) -> dict:
+        row = sheet_row(self.ROW, status="HELD", status_at=sgt(self.SYNC_NOW_MS), note=note)
+        (posted,) = out(NOTICES, "Build Daily Notices", [sheet([row])], {"Approval Settings": [NOTICE_SETTINGS]},
+                        self.SYNC_NOW_MS + MINUTE)
+        self.assertTrue(notice_accepted(posted)["valid"], posted)
+        return posted
+
+    def test_a_refusal_is_not_posted_and_can_be_ticked_again(self) -> None:
+        self.put(poster_tests.approved())
+        self.bridge.post = lambda fence, deadline, payload, claims: {
+            "error": "ac2_refused_other", "stage": "save", "exception_type": "AutoCount.AppException"}
+        self.run_poster(self.posting())
+        result = self.result()
+        self.assertEqual(("HELD", "new_tick"), (result["status"], result["retry"]))
+        held = self.sync(self.approved_row(), result)
+        note = held.update(self.ROW)["note"]
+        self.assertEqual("HELD", held.update(self.ROW)["status"])
+        self.assertTrue(note.startswith("Not posted (ac2_refused_other): "), note)
+        self.assertEqual([], held.codes())
+        posted = self.notice(note)
+        self.assertEqual("0 posted, 0 held, 1 not posted, 0 cancelled, 0 dry run", posted["short"])
+        self.assertTrue(posted["lines"][1].startswith("Not posted: ") and posted["lines"][1].endswith(" (ac2_refused_other)"),
+                        posted["lines"][1])
+        cleared = self.sync(self.approved_row(approve=False), result)
+        self.assertEqual(("WAITING", "Ready to approve again (last try not posted: ac2_refused_other): tick Approve once"
+                                     " the cause is fixed."),
+                         (cleared.update(self.ROW)["status"], cleared.update(self.ROW)["note"]))
+
+    def test_a_guard_hold_is_held_and_tried_again(self) -> None:
+        self.put(poster_tests.approved(body=poster_tests.payload(invoice_date="2027-01-20")))
+        self.run_poster(self.posting())
+        result = self.result()
+        self.assertEqual(("HELD", "auto"), (result["status"], result["retry"]))
+        held = self.sync(self.approved_row(approve=False), result)
+        self.assertEqual("HELD", held.update(self.ROW)["status"])  # a cleared Approve does not offer it again
+        note = held.update(self.ROW)["note"]
+        self.assertTrue(note.startswith("Held (invoice_date_in_future): the poster tries it again on every run"), note)
+        self.assertEqual("0 posted, 1 held, 0 not posted, 0 cancelled, 0 dry run", self.notice(note)["short"])
+
+    def test_a_post_is_copied_with_its_pi_number(self) -> None:
+        self.put(poster_tests.approved())
+        self.run_poster(self.posting())
+        result = self.result()
+        self.assertEqual("POSTED", result["status"])
+        posted = self.sync(self.approved_row(), result)
+        self.assertEqual(("POSTED", result["ac2_doc_no"], "Posted into AutoCount."),
+                         tuple(posted.update(self.ROW)[k] for k in ("status", "ac2_doc_no", "note")))
+        self.assertEqual([], posted.codes())
 
 
 # ------------------------------------------------------------------------------------------------ Consignment
