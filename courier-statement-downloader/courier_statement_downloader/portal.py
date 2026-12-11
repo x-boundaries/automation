@@ -15,17 +15,25 @@ It logs in once, reads the statement rows (switching the page's year picker
 where rows show the month name only) and clicks only the two download buttons
 of one row. Any refused page or write ends the run with LL_GUARD_BLOCKED; a
 bot check ends it with LL_CAPTCHA.
+
+The login's result comes from the logged-in marker (success) or from the
+login request's own answer (a refusal: HTTP 401/403, or the configured result
+field holding another value than its success values). The login-error marker
+alone decides nothing, because a portal may show other alerts (a banner, a
+"signing in" toast) while it logs in. Anything else at the end of the wait is
+LL_LOGIN_UNCLEAR with a fixed reason, never LL_LOGIN_FAILED.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import re
 import time
 from typing import Any, Callable
 from urllib.parse import urljoin
 
-from .config import Config
+from .config import LOGIN_RESULT_FIELDS, Config
 from .errors import CourierError
 from .files import parse_month_text, server_name_months
 from .guard import Decision, ReadOnlyGuard, body_markers
@@ -42,6 +50,11 @@ LOGIN_SELECTORS = ("username", "password", "password_mode", "submit", "otp_marke
                    "logged_in", "captcha_marker")
 STATEMENT_SELECTORS = ("statement_row", "row_month", "year_picker", "summary_download", "breakdown_download")
 MAX_COUNTED = 50
+# The login outcome markers counted in the login block.
+OUTCOME_SELECTORS = ("logged_in", "login_error", "otp_marker")
+REFUSED_STATUSES = (401, 403)   # a login answer with one of these is a refusal
+REFUSAL_SETTLE_MS = 2000        # after a refusing answer, time for a code page or the landing page
+MAX_ANSWER_BYTES = 256 * 1024   # a larger login answer is not read
 
 
 @dataclass(frozen=True)
@@ -69,6 +82,11 @@ class PlaywrightPortal:
         self._page = None
         self._logged_in = False
         self._passed: set[Any] = set()
+        # The login request's answer: HTTP status and the raw values of the
+        # LOGIN_RESULT_FIELDS it holds (in memory only; printed masked).
+        self._login_answer: tuple[int, dict[str, Any]] | None = None
+        # Set once the login was submitted: how its result was decided.
+        self.login_report: dict[str, Any] | None = None
         # Called just before the submit click; StatementRun uses it to write the
         # day's login record to disk first. If it raises, nothing is submitted.
         self.before_submit: Callable[[], None] | None = None
@@ -178,8 +196,25 @@ class PlaywrightPortal:
                                             follow.host, follow.path_shape, follow.captcha))
                 route.abort("blockedbyclient")
                 return
+        if decision.purpose == "login":
+            self._note_login_answer(response)
         self._passed.add(request)
         route.fulfill(response=response)
+
+    def _note_login_answer(self, response: Any) -> None:
+        """Keep the login answer's status and its result fields (top-level JSON
+        only, at most MAX_ANSWER_BYTES). The body itself is not kept."""
+
+        fields: dict[str, Any] = {}
+        try:
+            body = response.body()
+            if len(body) <= MAX_ANSWER_BYTES:
+                data = json.loads(body.decode("utf-8-sig"))
+                if isinstance(data, dict):
+                    fields = {k: data[k] for k in LOGIN_RESULT_FIELDS if k in data}
+        except Exception:
+            fields = {}  # not JSON, or unreadable: the status still counts
+        self._login_answer = (int(response.status), fields)
 
     def _on_websocket(self, ws: Any) -> None:
         # Not calling connect_to_server() keeps the socket away from any server.
@@ -259,6 +294,11 @@ class PlaywrightPortal:
 
         if error.code != "LL_LAYOUT_DRIFT" or error.drift is not None:
             return
+        error.drift = {"key": error.detail, "selectors": self._selector_counts(keys)}
+
+    def _selector_counts(self, keys: tuple[str, ...]) -> dict[str, dict[str, int | None]]:
+        """Per configured selector key: elements matched and visible. Numbers only."""
+
         counts: dict[str, dict[str, int | None]] = {}
         for key in keys:
             selector = self._config.selectors.get(key)
@@ -271,7 +311,7 @@ class PlaywrightPortal:
             except Exception:
                 matched = visible = None
             counts[key] = {"matched": matched, "visible": visible}
-        error.drift = {"key": error.detail, "selectors": counts}
+        return counts
 
     def login(self) -> None:
         try:
@@ -321,17 +361,29 @@ class PlaywrightPortal:
             self._check_guard(during_login=True)
             raise CourierError("LL_LAYOUT_DRIFT", "login form") from exc
 
+        error_seen = False
+        refused_at: float | None = None
+
         def outcome() -> str | None:
+            # Success only on the logged-in marker; a refusal only from the
+            # login answer. The error marker alone never ends the wait.
+            nonlocal error_seen, refused_at
             if self._guard.captcha_seen or self._captcha_on_page():
                 return "captcha"
             if self._guard.violations:
                 return "guard"
             if self._visible("otp_marker"):
                 return "otp"
-            if self._visible("login_error"):
-                return "failed"
             if self._visible("logged_in"):
                 return "ok"
+            if self._visible("login_error"):
+                error_seen = True
+            if self._answer_verdict() == "refused":
+                refused_at = time.monotonic() if refused_at is None else refused_at
+                # The error shown agrees with the answer; otherwise give a code
+                # page or the landing page a moment before calling it refused.
+                if error_seen or time.monotonic() - refused_at >= REFUSAL_SETTLE_MS / 1000:
+                    return "failed"
             return None
 
         # The login write is open only from the submit click to the outcome,
@@ -348,6 +400,14 @@ class PlaywrightPortal:
             result = self._wait_for(outcome, self._config.step_ms)
         finally:
             self._guard.close_write("login")
+        verdict = self._answer_verdict()
+        if result is None and verdict == "refused":
+            result = "failed"  # the answer came too near the end of the wait to settle
+        reason = {
+            "ok": "logged_in_shown", "otp": "code_page_shown", "captcha": "bot_check",
+            "guard": "guard_refused", "failed": "answer_refused",
+        }.get(result) or self._unclear_reason(verdict, error_seen)
+        self.login_report = self._login_report(reason, error_seen)
         self._check_guard(during_login=True)
         if result == "ok":
             self._logged_in = True
@@ -356,7 +416,50 @@ class PlaywrightPortal:
             raise CourierError("LL_OTP_REQUIRED")
         if result == "failed":
             raise CourierError("LL_LOGIN_FAILED")
-        raise CourierError("LL_LAYOUT_DRIFT", "after login")
+        raise CourierError("LL_LOGIN_UNCLEAR", reason)
+
+    def _answer_verdict(self) -> str | None:
+        """'refused', 'accepted' or None (no answer yet, or it does not say)."""
+
+        if self._login_answer is None:
+            return None
+        status, fields = self._login_answer
+        if status in REFUSED_STATUSES:
+            return "refused"
+        rule = self._config.login_result
+        if rule is None or not 200 <= status < 300 or rule.field not in fields:
+            return None
+        value = fields[rule.field]
+        if not isinstance(value, (str, int, bool)):
+            return None  # an object, list, null or decimal: the answer does not say
+        return "accepted" if rule.accepts(value) else "refused"
+
+    def _unclear_reason(self, verdict: str | None, error_seen: bool) -> str:
+        if self._login_answer is None:
+            return "no_login_answer"
+        if verdict == "accepted":
+            return "answer_accepted_no_logged_in"
+        if error_seen:
+            return "error_shown_answer_unclear"
+        return "answer_unclear_nothing_shown"
+
+    def _login_report(self, reason: str, error_seen: bool) -> dict[str, Any]:
+        """The login block: fixed reason, answer status and masked result
+        fields, whether the error marker showed, outcome marker counts."""
+
+        answer = None
+        if self._login_answer is not None:
+            status, fields = self._login_answer
+            answer = {"status": status, "fields": {k: self._shown_value(v) for k, v in fields.items()}}
+        return {"reason": reason, "answer": answer, "login_error_shown": error_seen,
+                "selectors": self._selector_counts(OUTCOME_SELECTORS)}
+
+    def _shown_value(self, value: Any) -> Any:
+        if isinstance(value, bool) or (isinstance(value, int) and abs(value) < 10**6):
+            return value
+        if isinstance(value, str) and self._guard.shows(value):
+            return value
+        return "{v}"
 
     def wait_for_landing(self) -> None:
         """Shape capture ends here: let the page after the login finish loading

@@ -62,8 +62,44 @@ runs show as `{n}`. Anything holding an `@`, `%40` or the bot's username (in
 any case or encoding) is masked in paths and queries alike. No body or other
 value is ever printed.
 
+### How the login result is decided
+
+After the submit click the bot waits (at most `step_ms`) for one clear result:
+
+| Seen | Result |
+|---|---|
+| The logged-in marker (`logged_in`) | Logged in. This wins over any alert on the page. |
+| The code field (`otp_marker`) or a bot check | `LL_OTP_REQUIRED` or `LL_CAPTCHA`, as before. |
+| The login request's answer is a refusal: HTTP 401 or 403, or the `login_result` field (see Config) holds another value than its success values | `LL_LOGIN_FAILED`. When the error marker is not showing, the bot first waits up to 2 more seconds for a code page or the landing page. |
+| None of these by the end of the wait | `LL_LOGIN_UNCLEAR`. |
+
+The wrong-login marker (`login_error`) alone never decides the result: a
+portal may show other alerts (a banner, a "signing in" toast) while it logs in,
+and on 11 Dec a `role=alert` marker matched one before the landing page showed.
+`LL_LOGIN_UNCLEAR` stops the day's logins like any other result after a
+submit.
+
+Once the login was submitted, the line holds a `login` block:
+
+- `reason`: `logged_in_shown`, `code_page_shown`, `bot_check`,
+  `guard_refused`, `answer_refused`, or one of the unclear reasons:
+  `no_login_answer` (the login request got no answer), `answer_accepted_no_logged_in`
+  (the answer said yes but the logged-in marker never showed: check that
+  selector), `error_shown_answer_unclear` (the error marker showed but the
+  answer did not say no: set `login_result`, or check the login by hand) and
+  `answer_unclear_nothing_shown`;
+- `answer`: the login answer's HTTP `status` and its `fields`: only the
+  top-level JSON fields `ret`, `code`, `status`, `result`, `errno`,
+  `error_code` and `success`. A field value shows when it is a number of at
+  most 6 digits, true/false or a short plain word, and as `{v}` otherwise (or
+  when it holds the username). Message texts, tokens and the rest of the
+  body are never read or printed;
+- `login_error_shown`: whether the error marker showed during the wait;
+- `selectors`: matched and visible counts for `logged_in`, `login_error` and
+  `otp_marker` at the end of the wait (numbers only).
+
 When a run ends with `LL_LAYOUT_DRIFT`, the line also holds a `drift` block:
-`key` names the step that did not match (`login form`, `after login`,
+`key` names the step that did not match (`login form`, `submit`,
 `no statement rows`, or a selector's config key such as `username` when it
 matched more or fewer than one element), and `selectors` gives, for each login
 selector (or, on the statement page, each statement selector) in the config,
@@ -125,6 +161,20 @@ are required. `year_picker` (optional) names the statement page's year control;
 for a picker that is not a `<select>`, `year_option` names one year's option and
 holds `{year}` (for example `role=option[name="{year}"]`).
 
+`portal.login_result` (optional) says how the login request's JSON answer
+says yes: `{"field": "ret", "success": [0]}`. The `field` is one of `ret`,
+`code`, `status`, `result`, `errno`, `error_code` or `success`; `success`
+holds 1-5 numbers (at most 6 digits), true/false or plain words, matched
+by type (`0` is not `"0"` or `false`). Any other value of that field is a
+refusal (`LL_LOGIN_FAILED`). Without it, only HTTP 401/403 counts as a
+refusal and a page error with no logged-in page ends `LL_LOGIN_UNCLEAR`.
+To fill it, read the `login` block of a run: its `answer.fields` shows the
+field and its value. `check-config` prints it as `login_result`.
+
+A gateway login found by `capture-shapes` is pinned like this (fake host):
+`{"purpose": "login", "method": "POST", "host": "sg-api.example.com", "path": "/index.php/", "operations": ["_m=login_by_email_pwd"]}`;
+`check-config` then shows `"login_operations": ["_m=login_by_email_pwd"]`.
+
 `read_operations` (optional) lists GETs the portal's pages make to a host
 that is not a read host, such as a regional gateway's country list. Each
 entry has a `host`, an exact `path` and one or more `operations` pins written
@@ -155,6 +205,7 @@ its query cannot be allowed either, because the login entry must pin one.
 | `LL_OK` / `LL_ALREADY_FILED` | 0 | Done, or nothing to do | Nobody |
 | `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody until the 12th, then the owner |
 | `LL_LOGIN_FAILED`, `LL_OTP_REQUIRED`, `LL_CAPTCHA` | 20 | The login needs a person | The owner checks the login in a browser |
+| `LL_LOGIN_UNCLEAR` | 20 | The login was sent but the portal neither showed the logged-in page nor refused it clearly; the `login` block says why | The owner or a builder reads the `login` block (and checks the login by hand if needed) before the next day's run |
 | `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block (see above) | The owner or a builder looks before the next run. After a drift in a supervised live run, the next login waits for the next Singapore day and the owner's go-ahead again, even when the code would allow a same-day retry (a drift before the submit does not use up the day's login) |
 | `LL_RUN_INTERRUPTED` | 30 | An earlier run today was killed or crashed after the login was sent | The owner checks the portal; the bot tries again the next day |
 | `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review`; the month's other file may already be filed | The owner or a builder compares the copies |
@@ -201,6 +252,14 @@ They show that a login form that never shows, a doubled username field, a
 statement page with no rows and a missing download button each print the drift
 key and the selector counts (numbers only), that a run stopped by the day's
 record, a refused login and a bot check print no drift block,
+that a `role=alert` toast shown before the logged-in page is a login and not a
+refusal, that a refusing login answer (HTTP 401, or a `login_result` field
+such as `"result": "fail"` or `"ret": 10012`) is `LL_LOGIN_FAILED` even with no
+error on the page, that an error with no clear answer, an answer that said yes
+with no logged-in page, and an unknown code page are `LL_LOGIN_UNCLEAR` and stop
+the day's logins, that a code page after a refusing answer is still
+`LL_OTP_REQUIRED`, and that the `login` block masks an answer field holding the
+username and never prints the answer's message,
 and that the browser reports `en-SG` and `Asia/Singapore` and sends `en-SG` as
 its language.
 

@@ -172,6 +172,10 @@ class SameDayTests(unittest.TestCase):
         self.assertEqual(self.two_runs(Script(list_error="LL_LAYOUT_DRIFT")),
                          ("LL_LAYOUT_DRIFT", "LL_LAYOUT_DRIFT", 1))
 
+    def test_unclear_login_stops_the_day(self) -> None:
+        self.assertEqual(self.two_runs(Script(login_error="LL_LOGIN_UNCLEAR")),
+                         ("LL_LOGIN_UNCLEAR", "LL_LOGIN_UNCLEAR", 1))
+
     def test_unexpected_error_after_submit_stops_the_day(self) -> None:
         # G2 probe D: a crash after submit used to leave no record.
         self.assertEqual(self.two_runs(Script(crash_after_submit=True)),

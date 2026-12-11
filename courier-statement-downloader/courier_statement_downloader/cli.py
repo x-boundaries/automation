@@ -67,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
                                  "operations": list(r.operations)} for r in config.read_operations],
             "login_write": config.has_login_write,
             "login_operations": [o for w in config.writes if w.purpose == "login" for o in w.operations],
+            "login_result": ({"field": config.login_result.field, "success": list(config.login_result.success)}
+                             if config.login_result else None),
             "download_paths": [t.text for t in config.download_paths],
         })
 

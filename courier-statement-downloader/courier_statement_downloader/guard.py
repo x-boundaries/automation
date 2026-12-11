@@ -96,6 +96,7 @@ OPERATION_KEY = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}(=[A-Za-z0-9_.-]{1,64})?\Z"
 # A name may start with "_" ("_m").
 _PLAIN_WORD = re.compile(r"_?(?:[A-Za-z]|[A-Za-z][a-z]{1,11}(?:(?:[._-][A-Z]?|[A-Z])[a-z]{2,11}){0,3})\Z")
 MAX_SHOWN = 32
+_SHORT_NUMBER = re.compile(r"-?\d{1,6}\Z")
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
@@ -415,6 +416,13 @@ class ReadOnlyGuard:
 
     def close_write(self, purpose: str) -> None:
         self._open.pop(purpose, None)
+
+    def shows(self, text: str) -> bool:
+        """True when a short value may be printed: a plain word (as in a query
+        shape) or a number of at most 6 digits, holding nothing of the login."""
+
+        return (_shown(text, self._hidden)
+                or (bool(_SHORT_NUMBER.match(text)) and not _holds_hidden(text, self._hidden)))
 
     # --- decisions -------------------------------------------------------
 

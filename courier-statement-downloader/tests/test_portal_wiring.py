@@ -47,10 +47,15 @@ class FakeRequest:
 
 
 class FakeResponse:
-    def __init__(self, request: FakeRequest, status: int = 200, location: str | None = None) -> None:
+    def __init__(self, request: FakeRequest, status: int = 200, location: str | None = None,
+                 body: bytes = b"") -> None:
         self.request = request
         self.status = status
         self.headers = {"location": location} if location else {}
+        self._body = body
+
+    def body(self) -> bytes:
+        return self._body
 
 
 class FakeRoute:
@@ -198,6 +203,29 @@ class PortalWiringTests(unittest.TestCase):
                          FakeResponse(None, 303, "https://elsewhere.example.net/next"))
         self.assertEqual(bad.actions, ["fetch", "abort:blockedbyclient"])
         self.assertEqual(self.reasons(), ["redirect_refused"])
+
+    # --- the login answer ----------------------------------------------------
+
+    def login_answer(self, status: int, body: bytes):
+        self.guard.open_write("login", uses=1, markers=body_markers("bot@example.com"))
+        route = self.route(FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY),
+                           FakeResponse(None, status, body=body))
+        self.assertEqual(route.actions, ["fetch", "fulfill"])
+        return self.portal._login_answer
+
+    def test_login_answer_keeps_the_status_and_result_fields_only(self) -> None:
+        body = b'{"ret": 10012, "msg": "Fake message", "data": {"token": "fake-token"}, "success": false}'
+        self.assertEqual(self.login_answer(200, body), (200, {"ret": 10012, "success": False}))
+
+    def test_login_answer_that_is_not_json_or_too_large_keeps_the_status(self) -> None:
+        self.assertEqual(self.login_answer(401, b"<html>Fake</html>"), (401, {}))
+        self.assertEqual(self.login_answer(200, b'{"ret": 0, "pad": "' + b"x" * 300_000 + b'"}'), (200, {}))
+        self.assertEqual(self.login_answer(200, b'[{"ret": 0}]'), (200, {}))
+
+    def test_other_answers_are_not_read_as_the_login(self) -> None:
+        self.route(FakeRequest("GET", PORTAL + "/login", navigation=True),
+                   FakeResponse(None, 200, body=b'{"ret": 0}'))
+        self.assertIsNone(self.portal._login_answer)
 
     def test_refused_write_is_never_fetched(self) -> None:
         route = self.route(FakeRequest("POST", API + "/api/login?_m=login", body=LOGIN_BODY))
