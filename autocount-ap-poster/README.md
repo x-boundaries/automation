@@ -1,6 +1,6 @@
 # AutoCount AP poster (consignment invoices)
 
-Status: **built, off.** Not installed anywhere. Proven offline with fake data; the end-to-end proof on the test book `AED_TESTINGAPI` is the next step. Nothing posts into the live book until the switch-on holds at the end of this page are cleared, each with its own owner OK.
+Status: **built, off.** Not installed anywhere. Proven offline with fake data, and end to end on the test book `AED_TESTINGAPI` in December 2026 (a post, its read-back, an undo, the refusals). Nothing posts into the live book until the switch-on holds at the end of this page are cleared, each with its own owner OK.
 
 ## What it does
 
@@ -91,9 +91,10 @@ All files are UTF-8 JSON. `<row_id>` matches `^[a-z0-9][a-z0-9_-]{7,63}$` and eq
 
 - `payload` is the `pending/<row_id>.json` payload, copied unchanged. `item_code` is **our** AutoCount item code (from our sales report), not the supplier's.
 - `payload_sha256` = sha256 of the canonical form of `payload`: keys sorted at every level, no whitespace (`,` and `:` separators), UTF-8, non-ASCII characters written as is (not `\u` escaped). A mismatch holds the row (`approval_payload_sha256_mismatch`).
-- `approved_at` (with a time zone) identifies the approval. Each approval is posted at most once. After an undo, a **new tick** (new `approved_at`) is needed to post the row again. A row the poster held because AutoCount refused it is not retried until a new tick.
-- **Undo, then post again:** cancelling a PI cancels its AP invoice too, but both keep the supplier invoice number, and AutoCount refuses that number again. So a new tick of the same row is held with `supplier_invoice_no_used_by_cancelled` and never reaches AutoCount. To re-enter the invoice, accounts key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), and the automation owner drops the row.
-- A tick the poster first sees while the row is `POSTED` is **used up**: it is answered (`POSTED`, with its `approved_at`) and never posts later, even after an undo. Only a tick made after the undo is taken as a new approval (and held, as below, while a cancelled document keeps its supplier invoice number).
+- `approved_at` (with a time zone) identifies the approval. Each approval is posted at most once. After an undo, a **new tick** (new `approved_at`) is needed to post the row again.
+- **Which holds are retried:** a guard hold (the table above) is checked again on every run, and the approval posts by itself once the cause is fixed (result `retry: "auto"`). A post that was tried and not made (AutoCount or the bridge refused it, the bridge gave no answer, or the post could not be confirmed) is never tried again for that approval, nor is an approval whose file changed after the tick (`approval_changed_after_tick`): the result says `retry: "new_tick"`, and only a new tick tries again. The approval workflow then tells staff to clear Approve, which puts the row back to WAITING for a new Approve.
+- **Undo, then post again:** cancelling a PI cancels its AP invoice too, but both keep the supplier invoice number, and AutoCount refuses that number again. So the approval workflow keeps the row `CANCELLED` (it offers no new Approve), and any new approval of the same invoice is held with `supplier_invoice_no_used_by_cancelled` and never reaches AutoCount. To re-enter the invoice, accounts key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), and the automation owner drops the row (Failure and recovery, "Drop a row for good").
+- A tick the poster first sees while the row is `POSTED` is **used up**: it is answered (`POSTED`, with its `approved_at`) and never posts later, even after an undo. Only a tick made after the undo is taken as a new approval (and held, as above, while a cancelled document keeps its supplier invoice number).
 - Keys are closed: an unknown key holds the row (`approval_payload_keys_invalid`). Currency must be `SGD`.
 
 ### `undo/<row_id>.json` (written by n8n when Undo is ticked on a POSTED row)
@@ -124,12 +125,13 @@ Each `requested_at` is acted on once. An undo for a row that is not posted is ig
 Each result names the tick it answers, so the approval workflow can tell a fresh answer from an old one:
 - `approved_at`: the approval the latest post or hold answer answers. It is null only when the approved file could not be read (`approval_*` hold reasons).
 - `requested_at`: present only when the latest answer is to an undo (`CANCELLED`, an `undo_*` reason on `POSTED`, or an undo for a row that was not posted). A later approval answer drops it.
+- `retry` (on `HELD` only): `auto` or `new_tick`, as in "Which holds are retried" above.
 - A reader takes a result only when the key matches the row's current approval or undo, and ignores keys it does not know.
 
 | `status` | Meaning | `reason` |
 | --- | --- | --- |
 | `DRY_RUN` | Nothing written. `would` is `post` or `hold`. | why it would be held, comma-separated |
-| `HELD` | Not posted. Fix the cause, then tick Approve again. | guard codes above, or an AutoCount refusal (`ac2_refused_*`, `ac2_call_failed`, `sdk_surface_*`, `post_unconfirmed`) |
+| `HELD` | Not posted. `retry: "auto"`: fix the cause and the poster posts it by itself on a later run. `retry: "new_tick"`: fix the cause, then clear Approve and tick it again. | `auto`: the guard codes above. `new_tick`: a post tried and not made (`ac2_refused_*`, `ac2_call_failed`, `autocount_build_not_qualified`, `sdk_surface_*`, `transfer_result_mismatch`, `bridge_failed`, `bridge_no_answer`, `post_unconfirmed`, and the bridge's other codes), or `approval_changed_after_tick` |
 | `POSTED` | The PI exists; `ac2_doc_no` is its number. | normally null; `readback_mismatch_*` or `posted_after_bridge_error` need a person to check the PI; `undo_*` means an undo was refused and the PI is still live |
 | `CANCELLED` | The PI was cancelled by an undo. | normally null; `undo_readback_pc_transfered_qty` means the cancel did not give the PC lines back exactly what the PI took, and needs a person |
 
@@ -208,7 +210,8 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 - **A run fails** (SQL down, credential missing, AutoCount login refused): exit 2, `run_failed` in the audit, nothing half-done. Fix the cause; the next run carries on.
 - **The server dies mid-post:** the audit holds a `post_intent`. The next run after the intent's deadline (bridge timeout + 60 s) looks for the marker by SQL: found = recorded as posted (and flagged for a check), not found = released and posted again normally.
 - **`audit.jsonl` ends with a partial line** (power cut during a write): the poster stops with `audit_tail_invalid`. Move the file aside, keep it, remove the partial last line in a copy, put the copy back, run again.
-- **An AutoCount update:** the pins no longer match, every write stops with `autocount_build_not_qualified`. Rerun `probe` and the test-book proof, then update the pins.
+- **An AutoCount update:** the pins no longer match, every write stops with `autocount_build_not_qualified` (exit 2). Rerun `probe` and the test-book proof, then update the pins. The rows held meanwhile carry `retry: "new_tick"` and are not retried by themselves: once the pins are updated, ask accounts to clear Approve on each of them and tick it again (the Sheet note says the same).
+- **Drop a row for good** (for example an invoice re-keyed by hand after an undo): with no run going (no `poster.lock`), delete `approved/<row_id>.json` and any `undo/<row_id>.json` from the queue folder, then delete the row from the `AP approvals` Sheet. The `pending/` and `results/` files may stay: the sync reads them only for rows in the Sheet. The ledger keeps the row's history, and the poster rewrites its last `results/<row_id>.json` if that file is missing, which is harmless.
 - **Stop everything now:** create `STOP` in the state folder. Delete it to resume.
 - **Old claim files in `claims/`** (`fence-<32 hex>.claim`, zero bytes): one is left by every post or cancel that reached `Save` or `CancelDocument`, made or refused. They are harmless: every post or cancel uses a new random fence, and a claim blocks only a second call for its own fence. They may be removed only when no run is going (no `poster.lock`) and the audit has no open `post_intent` or `cancel_intent` (each is followed by its outcome line); keep the audit itself.
 

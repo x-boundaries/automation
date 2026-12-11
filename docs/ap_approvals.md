@@ -64,10 +64,11 @@ automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the
 | `WAITING` | checked as MATCH, not approved yet | open the PDF and check note, then tick **Approve** |
 | `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
 | `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
-| `HELD` | the poster did not post it (reason codes in the note); it keeps the approval and tries it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
+| `HELD`, note `Held (...)` | a check failed before AutoCount was called (reason codes in the note); the poster keeps the approval and checks it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
+| `HELD`, note `Not posted (...)` | AutoCount or the poster's link to it refused this approval (for example a closed period, a credit limit, or an AutoCount update); the poster never tries this approval again | fix the cause (ask accounts if unsure), then clear **Approve**: at the next sync the row goes back to `WAITING`, and a new **Approve** sends it again |
 | `POSTED` | the PI is in AutoCount (`ac2_doc_no`) | check it in AutoCount; tick **Undo** only to cancel it |
 | `UNDO_REQUESTED` | the undo file is written; the poster cancels the PI on its next run | nothing |
-| `CANCELLED` | the PI was cancelled by an undo (its AP invoice is cancelled with it) | AutoCount keeps the supplier invoice number on the cancelled PI and refuses it again, so the poster holds a new **Approve** of this row (`supplier_invoice_no_used_by_cancelled`). To re-enter the invoice, ask accounts to key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), then ask the automation owner to drop the row |
+| `CANCELLED` | the PI was cancelled by an undo (its AP invoice is cancelled with it); the row stays `CANCELLED` | AutoCount keeps the supplier invoice number on the cancelled PI and refuses it again, so the poster holds a new **Approve** of this row (`supplier_invoice_no_used_by_cancelled`). To re-enter the invoice, ask accounts to key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), then ask the automation owner to drop the row |
 
 A `POSTED` row whose undo was refused keeps `POSTED` with the note `Undo refused (<reason>)`: clear **Undo**, wait
 until the note is back to `Posted into AutoCount.` (the next sync), then tick it again to retry. A box cleared and
@@ -87,12 +88,14 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   before GST), `subtotal`, `tax`, `total`, `pdf_sha256`, `drive_link`. Every amount and quantity is an exact decimal
   string. `payload_sha256` is SHA-256 of the canonical JSON (keys sorted, no whitespace).
 - `approved/<row_id>.json` (Sync, on Approve): `{ schema: "xb.ap_posting.approved.v1", row_id, approved_at, payload,
-  payload_sha256 }`, the stored payload unchanged. A new tick after a cancel writes a new
-  `approved_at` (the poster posts each approval at most once).
+  payload_sha256 }`, the stored payload unchanged. A new tick on a row back at `WAITING` (after a `Not posted` hold)
+  writes a new `approved_at` (the poster posts each approval at most once).
 - `undo/<row_id>.json` (Sync, on Undo of a `POSTED` row): `{ schema: "xb.ap_posting.undo.v1", row_id, requested_at }`.
 - `results/<row_id>.json` (the poster): `status`, `ac2_doc_no`, `reason`, `at` and so on, plus the key of what it
   answers: `approved_at` (copied from the approved file) for a post, hold or dry-run answer, `requested_at` (copied
-  from the undo file) for an undo answer (`CANCELLED`, or `POSTED` with an `undo_*` reason). Sync reads a result
+  from the undo file) for an undo answer (`CANCELLED`, or `POSTED` with an `undo_*` reason). A `HELD` answer also
+  says `retry`: `auto` (note `Held (...)`) or `new_tick` (note `Not posted (...)`); a `HELD` answer without one of
+  these is not copied (alert `AP_RESULT_FILE_INVALID`). Sync reads a result
   only when its file changed after the row's `status_at` (5 minutes of clock slack), together with the row's approved
   and undo files, and copies it only when its key is the one in those files now. A result with another key, or none
   (an older poster), is never copied: alert `AP_RESULT_KEY_MISMATCH`. An answer the row has already moved past waits

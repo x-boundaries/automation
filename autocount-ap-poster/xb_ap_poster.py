@@ -54,6 +54,13 @@ UNDO_SCHEMA = "xb.ap_posting.undo.v1"
 RESULT_SCHEMA = "xb.ap_posting.result.v1"
 AUDIT_SCHEMA = "xb.ap_poster.audit.v1"
 
+# A HELD result says whether the poster tries the same approval again by itself (the one source of truth the
+# approval workflow reads): "auto" for a guard hold (checked again on every run, posted once the cause is fixed),
+# "new_tick" when this approval is never tried again (AutoCount or the bridge refused it, or its file changed
+# after the tick): only a new Approve tick, with a new approved_at, tries again.
+RETRY_AUTO = "auto"
+RETRY_NEW_TICK = "new_tick"
+
 TEST_BOOK = "AED_TESTINGAPI"
 LIVE_BOOK = "AED_XBOUNDARIES"
 ALLOWED_BOOKS = (TEST_BOOK, LIVE_BOOK)
@@ -505,6 +512,7 @@ class RowState:
     posted_keys: set[str] = field(default_factory=set)
     refused_keys: set[str] = field(default_factory=set)
     detail: dict[str, Any] | None = None  # why the last post or cancel was not made
+    new_tick: bool = False  # HELD and never tried again for this approval (RETRY_NEW_TICK)
     approved_at: str | None = None  # the approval the latest post or hold answer answers
     requested_at: str | None = None  # the undo the latest undo answer answers (None after a new approval answer)
 
@@ -559,6 +567,7 @@ class Ledger:
         r = self.row(row_id)
         if kind in ("evaluated", "post_intent", "posted", "post_released", "cancel_intent", "cancelled", "post_not_made", "cancel_not_made"):
             r.detail = e.get("detail")
+            r.new_tick = kind == "post_not_made" or bool(e.get("new_tick"))
         if kind in ("evaluated", "post_intent", "posted", "post_not_made", "approval_used_up"):
             # A post or hold answer: it answers this approval, not an earlier undo.
             r.approved_at, r.requested_at = _key_time(e.get("approval_key"), row_id), None
@@ -1202,6 +1211,8 @@ def result_record(row: RowState, settings: Settings, at: str) -> dict[str, Any] 
               "reason": ",".join(row.reasons) if row.reasons else None, "payload_sha256": row.payload_sha256, "at": at}
     if row.status == "DRY_RUN":
         record["would"] = row.would
+    if row.status == "HELD":
+        record["retry"] = RETRY_NEW_TICK if row.new_tick else RETRY_AUTO
     if row.detail:
         record["detail"] = row.detail
     # The key this result answers, so the approval workflow can tell a fresh
@@ -1343,7 +1354,13 @@ class Poster:
         if approval.key in row.posted_keys or approval.key in row.refused_keys:
             return 0  # posted (maybe undone since) or refused once: only a new tick makes a new approval
         if row.approval_key == approval.key and row.payload_sha256 != approval.payload_sha256 and row.payload_sha256 is not None:
-            self._evaluated(approval, "HELD", ["approval_changed_after_tick"], None)
+            # The first payload_sha256 seen for this tick stays on record, so the changed file is held on every run,
+            # never posted under the old tick: only a new tick (a new approved_at) tries again.
+            if (row.status, row.reasons) != ("HELD", ["approval_changed_after_tick"]):
+                self.ledger.append("evaluated", row_id=approval.row_id, status="HELD", approval_key=approval.key, payload_sha256=row.payload_sha256,
+                                   reasons=["approval_changed_after_tick"], would=None, new_tick=True,
+                                   invoice_no_last3=mask(approval.invoice_no)[-3:])
+            self.summary.bump("held")
             return 0
         allocations, reasons, supplier = self.evaluate(approval)
         # An unknown supplier is held, not previewed, once posting is on.
@@ -1429,7 +1446,7 @@ class Poster:
             code = "post_unconfirmed"
         else:
             code = answer["error"] if answer else "bridge_no_answer"
-        # Not retried for this approval: a new tick (new approval) tries again.
+        # Not retried for this approval: its result says retry "new_tick", and only a new tick (new approval) tries again.
         self.ledger.append("post_not_made", row_id=row_id, approval_key=approval_key, reasons=[code], **detail)
         if not code.startswith("ac2_refused_"):
             self._attention(code)

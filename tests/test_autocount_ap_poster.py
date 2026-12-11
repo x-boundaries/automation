@@ -522,6 +522,59 @@ class PostTests(PosterCase):
         self.run_poster(self.posting())
         self.assertEqual(self.result()["status"], "POSTED")
 
+    def test_a_post_not_made_hold_says_only_a_new_tick_tries_again(self):
+        # G2 #444 F1: a refused approval was never retried while the Sheet promised a retry. Every post_not_made
+        # hold now says retry "new_tick" (the sync offers the row for a new tick); the cause fixed alone posts nothing.
+        answers = {
+            "ac2_refused_other": {"error": "ac2_refused_other", "stage": "save", "exception_type": "AutoCount.AppException",
+                                  "refusal_hints": "period_closed"},
+            "autocount_build_not_qualified": {"error": "autocount_build_not_qualified", "stage": "before_save"},
+            "ac2_call_failed": {"error": "ac2_call_failed", "stage": "before_save"},
+            "transfer_result_mismatch": {"error": "transfer_result_mismatch", "stage": "before_save"},
+            "post_unconfirmed": {"doc_no": "PI-EX-9999"},  # an answer with no live PI behind it
+            "bridge_no_answer": None,
+        }
+        for code, answer in answers.items():
+            with self.subTest(code=code):
+                self.setUp()
+                self.put(approved())
+                self.bridge.post = lambda fence, deadline, payload, claims, answer=answer: None if answer is None else dict(answer)
+                self.run_poster(self.posting())
+                first = self.result()
+                self.assertEqual(("HELD", code, "new_tick"), (first["status"], first["reason"], first["retry"]))
+                del self.bridge.post  # the cause is fixed: a post now saves
+                self.run_poster(self.posting())
+                self.assertEqual((0, "HELD", "new_tick"), (len(self.book.pis), self.result()["status"], self.result()["retry"]))
+                self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))  # a new tick
+                self.run_poster(self.posting())
+                self.assertEqual((1, "POSTED"), (len(self.book.pis), self.result()["status"]))
+                self.assertNotIn("retry", self.result())
+
+    def test_a_guard_hold_says_auto_and_posts_by_itself_once_the_cause_is_fixed(self):
+        self.put(approved(body=payload(invoice_date="2027-01-20")))
+        self.run_poster(self.posting())
+        self.assertEqual(("HELD", "invoice_date_in_future", "auto"), (self.result()["status"], self.result()["reason"], self.result()["retry"]))
+        self.now = self.now + timedelta(days=15)  # the same approval, no new tick
+        self.run_poster(self.posting())
+        self.assertEqual("POSTED", self.result()["status"])
+
+    def test_a_payload_changed_under_the_same_tick_is_held_until_a_new_tick(self):
+        # G2 #444 L4: the hold lasted one run, then the changed payload posted under the first tick.
+        self.put(approved(body=payload(lines=[{"item_code": "ITEMA01", "qty": "9", "unit_cost": "10.00"}], subtotal="90.00", total="90.00")))
+        self.run_poster(self.posting())
+        first = self.result()
+        self.assertEqual(("HELD", "pc_qty_not_enough", "auto"), (first["status"], first["reason"], first["retry"]))
+        self.put(approved())  # the same approved_at, another payload
+        for _ in range(2):
+            self.run_poster(self.posting())
+            changed = self.result()
+            self.assertEqual(("HELD", "approval_changed_after_tick", "new_tick", first["payload_sha256"]),
+                             (changed["status"], changed["reason"], changed["retry"], changed["payload_sha256"]))
+        self.assertEqual(([], 1), (self.bridge.posts, len([e for e in self.audit() if e.get("reasons") == ["approval_changed_after_tick"]])))
+        self.put(approved(approved_at="2027-01-10T09:00:00+08:00"))  # a new tick posts it
+        self.run_poster(self.posting())
+        self.assertEqual("POSTED", self.result()["status"])
+
     def test_failed_call_detail_goes_to_the_audit_and_the_result(self):
         # VM proof r4: only the exception type was kept, so the failing call and assembly were unknown.
         self.bridge.mode = "load_failed"
