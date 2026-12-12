@@ -200,10 +200,9 @@ function xbBrief(opts) {
 // Every caller string passes through xbEsc and lands in element text only. Over XB_MAX_HTML characters the
 // sender drops to the text-only message (Gmail clips messages over about 102 KB).
 const XB_MAX_HTML = 80000;
-// Design tokens: every colour, font, size and spacing value the builders below use, in this one place.
-// Colours are the XB Brand Voice and Visual Guide section 6 values (site navy header band, warm greys, sand
-// tiles, square corners); a brand guide changes values here only. The builders hold no colour, font or px
-// value of their own (tests/test_xb_email_render.py checks this).
+// Design tokens: every colour, font, size and spacing value the builders below use, in this one place. The
+// builders hold no colour, font or px value of their own (tests/test_xb_email_render.py checks this).
+// Colours and fonts from the private XB brand guide (Drive). Change them there first.
 const XB_TOKENS = {
   colour: {
     navy: '#0f1e3d', ink: '#1c1d1d', body: '#1c1d1d', soft: '#343230', grey: '#6b6661', muted: '#6b6661',
