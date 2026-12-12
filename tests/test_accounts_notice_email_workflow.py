@@ -210,6 +210,31 @@ def small_report(**overrides):
     return value
 
 
+def brief_report(**overrides):
+    """A valid table-first report (email tables E1): a status, a Next line, badge column, fake values only."""
+    value = {
+        "title": "3 invoices to approve", "status": "TO DO", "period": "Fri 11 Dec 2026",
+        "headline": "3 supplier invoices wait for approval.",
+        "kpis": [],
+        "sections": [{"heading": "", "kind": "table",
+                      "columns": [{"label": "Supplier", "align": "left"}, {"label": "Invoice", "align": "left"},
+                                  {"label": "Dated", "align": "right"}, {"label": "Status", "align": "left", "badge": True}],
+                      "rows": [{"cells": ["Example Supplies Pte Ltd", "...042", "2026-12-01", "WAITING"]},
+                               {"cells": ["Sample Trading", "...317", "2026-12-03", "CHECK"], "tones": ["none", "none",
+                                                                                                       "warn", "none"]},
+                               {"cells": ["Test Outdoor Co", "...905", "2026-12-04", ""]}]}],
+        "next": "Approve or reject each invoice on the approval page.",
+        "notes": ["Totals and the invoice PDF are on the page and in the Sheet."],
+    }
+    value.update(overrides)
+    return value
+
+
+HOSTILE = ["Export <script>alert(1)</script>", '"><img src=x onerror=alert(1)>', "Hour: <b>14</b> & 'more'",
+           "<!-- x --><style>*{display:none}</style>", '<a href="https://example.com/x">click</a>',
+           "{{ $json.secret }} ${x} </td></tr></table>", "=cmd|calc & <iframe>", "&amp; &lt; literal"]
+
+
 def decode_raw(raw):
     return email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
 
@@ -464,7 +489,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
             cases_path = Path(tmp) / "cases.json"
             cases_path.write_text(json.dumps(cases), encoding="utf-8")
             done = subprocess.run([shutil.which("node"), str(harness), str(WORKFLOW), str(cases_path)],
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         results = json.loads(done.stdout)
         for result in results:
@@ -533,7 +558,10 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertIn(">TEST: would go to DIRECTOR, cc ACCOUNTS_LEAD</td>", page)
         self.assertIn("300-T002 &lt;script&gt;alert(1)&lt;/script&gt; &amp; Co: S$1.00", page)
         self.assertNotIn("<script>", page)
-        self.assertIn("Kind: AR_OVERDUE_WEEKLY | Ref: week:2026-12-07<br>Test mode: sent to the operations inbox only.", page)
+        self.assertIn(">AR_OVERDUE_WEEKLY | week:2026-12-07 | Test mode: sent to the operations inbox only.</div>", page)
+        self.assertTrue(text_of(text).endswith(
+            "\n--\nAR_OVERDUE_WEEKLY | week:2026-12-07 | Test mode: sent to the operations inbox only."), text_of(text))
+        self.assertNotIn("Automatic notice", page)
 
     def test_a_report_notice_in_real_mode_goes_only_to_the_fixed_roles(self):
         body = {**request(), "report": small_report(notes=["Ask spy@example.com <x@example.com> first."])}
@@ -546,8 +574,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertEqual(msg["Subject"], "[XB accounts] Overdue customers 2026-12-07")
         text, html = (text_of(p) for p in msg.iter_parts())
         self.assertTrue(text.startswith("WEEKLY AR/AP SUMMARY\nWeek of Mon 7 Dec 2026\n\nCustomers owe " + AMOUNT), text)
-        self.assertTrue(text.endswith("--\nAutomatic notice from XB automation. Kind: AR_OVERDUE_WEEKLY | Ref: week:2026-12-07"
-                                      "\nReplies go to the accounts inbox."), text)
+        self.assertTrue(text.endswith("--\nAR_OVERDUE_WEEKLY | week:2026-12-07 | Replies go to the accounts inbox."), text)
         self.assertNotIn("TEST", text)
         self.assertIn("X-BOUNDARIES - ACCOUNTS</div>", html)
         self.assertIn("Ask spy@example.com &lt;x@example.com&gt; first.", html)
@@ -579,6 +606,110 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                 self.assertEqual(text_of(msg), broken["mail"]["text"])
                 self.assertEqual(msg["To"], TEST_INBOX)
 
+    # ---- the table-first report (email tables E1): status, next, one-line small print ---- #
+    def test_a_table_first_report_is_accepted_and_a_bad_status_or_next_is_refused(self):
+        bare = {k: v for k, v in brief_report().items() if k != "next"}
+        good = [brief_report(), bare, brief_report(status="FAIL"), brief_report(status="OK", notes=["a", "b"]),
+                brief_report(next="x" * 200)]
+        for report, out in zip(good, self.validate(*({**request(), "report": r} for r in good))):
+            with self.subTest(report=str(report)[:60]):
+                self.assertIs(out["valid"], True, out)
+                self.assertEqual(out["report"], report)
+        column = brief_report()["sections"][0]["columns"]
+        rows = brief_report()["sections"][0]["rows"]
+        section = lambda **change: [{**brief_report()["sections"][0], **change}]  # noqa: E731
+        bad = {
+            "NOTICE_REPORT_TYPE": [brief_report(status=5), brief_report(next=["x"]),
+                                   brief_report(sections=section(columns=[{**column[0], "badge": "yes"}] + column[1:]))],
+            "NOTICE_REPORT_VALUE": [brief_report(status="PASS"), brief_report(status="fail"), brief_report(status="CHECK"),
+                                    brief_report(sections=section(rows=[{"cells": ["a", "b", "c", "Approve now"]}])),
+                                    brief_report(sections=section(rows=[{**rows[0], "tones": ["red"] * 4}]))],
+            "NOTICE_REPORT_TEXT": [brief_report(next=""), brief_report(next="x" * 201), brief_report(next="a\nb"),
+                                   brief_report(next=HOSTILE[0] + "é")],
+            "NOTICE_REPORT_LIMIT": [brief_report(notes=["a", "b", "c"])],
+            "NOTICE_REPORT_KEYS": [brief_report(status_note="x"),
+                                   brief_report(sections=section(columns=[{**column[0], "wrap": True}] + column[1:]))],
+        }
+        for reason, reports in bad.items():
+            for report, out in zip(reports, self.validate(*({**request(), "report": r} for r in reports))):
+                with self.subTest(reason=reason, report=str(report)[:80]):
+                    self.assertEqual(out, {"valid": False, "reason": reason})
+        # The test-only and closed AP kinds still take no report at all.
+        for body in (trial(), {**trial(), "report": brief_report()}):
+            (out,) = self.validate(body)
+            self.assertEqual(out["valid"], "report" not in body, out)
+
+    def test_a_table_first_report_keeps_the_kind_subject_and_roles_and_ends_in_one_small_print_line(self):
+        body = {**request(), "report": brief_report()}
+        (validated,) = self.validate(body, config=settings(test_mode=False))
+        msg, code = self.render(validated)
+        self.assertEqual(code, "")
+        self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]),
+                         (ROLE_ADDRESS["DIRECTOR"], ROLE_ADDRESS["ACCOUNTS_LEAD"], ROLE_ADDRESS["ACCOUNTS_INBOX"]))
+        self.assertEqual(msg["Subject"], "[XB accounts] Overdue customers 2026-12-07", "the subject is the kind's")
+        text, html = (text_of(p) for p in msg.iter_parts())
+        self.assertEqual(text, "\n".join([
+            "3 INVOICES TO APPROVE", "TO DO | Fri 11 Dec 2026", "", "3 supplier invoices wait for approval.", "",
+            "Supplier | Invoice | Dated | Status",
+            "- Example Supplies Pte Ltd | ...042 | 2026-12-01 | WAITING",
+            "- Sample Trading | ...317 | 2026-12-03 | CHECK",
+            "- Test Outdoor Co | ...905 | 2026-12-04 | ",
+            "", "Next: Approve or reject each invoice on the approval page.",
+            "", "--", "Totals and the invoice PDF are on the page and in the Sheet.",
+            "AR_OVERDUE_WEEKLY | week:2026-12-07 | Replies go to the accounts inbox."]))
+        self.assertIn("<strong>Next:</strong> Approve or reject each invoice on the approval page.</div>", html)
+        self.assertIn(">TO DO</span>", html)
+        self.assertIn(">WAITING</span>", html)
+        self.assertIn(">AR_OVERDUE_WEEKLY | week:2026-12-07 | Replies go to the accounts inbox.</div>", html)
+        self.assertNotIn("Automatic notice", html)
+        self.assertNotIn("TEST", text)
+
+    def test_a_table_first_report_in_test_mode_keeps_the_banner_and_the_test_note(self):
+        (validated,) = self.validate({**request(kind="AP_DUE"), "report": brief_report(status="WARN")})
+        msg, code = self.render(validated)
+        self.assertEqual(code, "")
+        self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]), (TEST_INBOX, None, TEST_INBOX))
+        self.assertEqual(msg["Subject"], "[XB accounts TEST] Supplier payment due 2026-12-07")
+        text, html = (text_of(p) for p in msg.iter_parts())
+        self.assertTrue(text.startswith("TEST: would go to DIRECTOR, cc ACCOUNTS_LEAD\n\n3 INVOICES TO APPROVE\nWARN | "),
+                        text)
+        self.assertTrue(text.endswith("\nAP_DUE | week:2026-12-07 | Test mode: sent to the operations inbox only."), text)
+        self.assertIn(">TEST: would go to DIRECTOR, cc ACCOUNTS_LEAD</td>", html)
+        self.assertEqual(EMAIL_RE.findall(text), [], "roles only, never addresses")
+
+    def test_table_first_report_strings_land_in_the_email_as_text_only(self):
+        hostile = brief_report(title=HOSTILE[0], headline=HOSTILE[1], period=HOSTILE[2], next=HOSTILE[3],
+                               notes=[HOSTILE[4]])
+        section = hostile["sections"][0]
+        section["heading"] = HOSTILE[5]
+        section["columns"][0]["label"] = HOSTILE[6]
+        section["rows"][0]["cells"] = [HOSTILE[7], HOSTILE[0], HOSTILE[1], "FAIL"]
+        section["rows"][1]["sub"] = HOSTILE[2]
+        section["rows"][1]["tag"] = HOSTILE[6]
+        (validated,) = self.validate({**request(), "report": hostile})
+        self.assertIs(validated["valid"], True, validated)
+        msg, code = self.render(validated)
+        self.assertEqual(code, "")
+        text, html = (text_of(p) for p in msg.iter_parts())
+        body = html[html.index("<body"):]
+        for bad in ("<script", "<img", "<b>", "<!--", "<style", "<a ", "<iframe"):
+            self.assertNotIn(bad, body.lower())
+        for value in HOSTILE:
+            escaped = (value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+                       .replace("'", "&#39;"))
+            self.assertIn(escaped, html, value)
+            self.assertTrue(value in text or value.upper() in text, value)
+        self.assertEqual(msg["Subject"], "[XB accounts TEST] Overdue customers 2026-12-07", "never from the report")
+
+    def test_a_table_first_report_that_cannot_render_sends_the_lines_text_alone(self):
+        (validated,) = self.validate(request())
+        msg, code = self.render({**validated, "report": {"status": "FAIL", "sections": "x"}})
+        self.assertEqual(code, "render_failed")
+        self.assertEqual(msg.get_content_type(), "text/plain")
+        self.assertEqual(text_of(msg), validated["mail"]["text"])
+        self.assertTrue(text_of(msg).endswith(
+            "\n--\nAR_OVERDUE_WEEKLY | week:2026-12-07 | Test mode: sent to the operations inbox only."))
+
     # ---- closed input and fixed recipients ---- #
     def test_test_mode_sends_every_kind_only_to_the_test_recipient(self):
         bodies = [request(kind=kind) for kind in KINDS]
@@ -596,8 +727,8 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                                  + (", cc " + ", ".join(cc_roles) if cc_roles else ""))
                 self.assertEqual(EMAIL_RE.findall(text), [], "roles only, never addresses")
                 self.assertIn("\n".join(body["lines"]), text)
-                self.assertIn("Kind: %s | Ref: week:2026-12-07" % body["kind"], text)
-                self.assertIn("Test mode: sent to the operations inbox only.", text)
+                self.assertTrue(text.endswith("\n--\n%s | week:2026-12-07 | Test mode: sent to the operations inbox only."
+                                              % body["kind"]), text)
                 self.assertNotIn("TEST", out["mail"]["subject"].replace("[%s TEST]" % tag, ""))
 
     def test_real_mode_sends_each_kind_to_its_fixed_roles(self):
@@ -659,7 +790,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         self.assertIsNone(msg["Bcc"])
         self.assertEqual(msg["Subject"], "[XB sales] Weekly sales All channels: week to Sun 6 Dec 2026")
         text, html = (text_of(p) for p in msg.iter_parts())
-        self.assertTrue(text.endswith("Kind: SALES_WEEKLY_ALL | Ref: week:2026-12-06\nReplies go to the owner."), text)
+        self.assertTrue(text.endswith("--\nSALES_WEEKLY_ALL | week:2026-12-06 | Replies go to the owner."), text)
         self.assertIn("X-BOUNDARIES - SALES</div>", html)
         self.assertNotIn("ACCOUNTS", html)
         (test,) = self.validate(body, config=settings(test_mode=False, live_kinds="SALES_WEEKLY_MG"))

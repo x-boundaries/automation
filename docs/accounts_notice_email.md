@@ -38,11 +38,13 @@ A `report` is plain data: the sender decides every colour, size and layout from 
 | `title`, `headline` | Text, 1-200 characters. |
 | `period` | Text, 0-200 characters (for example `Week of Mon 7 Dec 2026`). |
 | `kpis` | 0-4 figure tiles: `label` and `value` (1-60 characters), `tone` (`none`, `pos` good news in green, `neg` bad news in red), optional `delta` (starts with `+`, `-` or `=`, at most 40 characters; shown as a coloured pill) and `note` (at most 120). |
-| `sections` | 1-6 numbered sections: `heading` (1-120), optional `intro` (at most 200), `kind`, `columns`, `rows`. |
-| `kind` `table` | 1-4 `columns` (`label` 1-60 characters, `align` `left` or `right`); 1-25 `rows`, each with one cell per column. |
+| `sections` | 1-6 numbered sections: `heading` (1-120; may be blank in a table-first report, then no heading is shown), optional `intro` (at most 200), `kind`, `columns`, `rows`. |
+| `kind` `table` | 1-4 `columns` (`label` 1-60 characters, `align` `left` or `right`, optional `badge` true: each cell of that column is blank or a status word `FAIL`, `WARN`, `OK`, `TO DO`, `INFO`, `CHECK` or `WAITING`, shown as a square badge); 1-25 `rows`, each with one cell per column. Number (right-aligned) and badge columns stay on one line; text columns wrap, so a table fits a phone. |
 | `kind` `bullets` | No columns; 1-25 rows of one cell each. |
-| a row | `cells` (each at most 120 characters, the first not blank), optional `tag` (a small grey code after the first cell, at most 40), `sub` (a grey second line, at most 200), `bar` (a share bar, a whole number 0-100, tables only), `style` (`none`, `item` indented, `muted` grey, `total` bold with a rule above, `band_red`, `band_amber`, `band_navy` coloured band headings) and `tones` (one per cell: `none`, `pos`, `neg`, `muted`). |
-| `notes` | 0-4 lines, 1-200 characters, shown in a notes box. |
+| a row | `cells` (each at most 120 characters, the first not blank), optional `tag` (a small grey code after the first cell, at most 40), `sub` (a grey second line, at most 200), `bar` (a share bar, a whole number 0-100, tables only), `style` (`none`, `item` indented, `muted` grey, `total` bold with a rule above, `band_red`, `band_amber`, `band_navy` coloured band headings) and `tones` (one per cell: `none`, `pos`, `neg`, `muted`, `warn` amber). |
+| `notes` | 0-4 lines, 1-200 characters, shown in a notes box (0-2 lines in a table-first report, shown as small print). |
+| `status` | Optional: `FAIL`, `WARN`, `OK`, `TO DO` or `INFO`. A report with a `status` is **table-first** (see Email format). Anything else is `NOTICE_REPORT_VALUE`. |
+| `next` | Optional: one line, 1-200 characters, shown as the Next box and the text part's `Next:` line. |
 
 All text is printable ASCII, and the whole report is at most 60,000 characters of JSON. Anything else is `rejected` with a `NOTICE_REPORT_*` code and no email.
 
@@ -50,7 +52,8 @@ All text is printable ASCII, and the whole report is at most 60,000 characters o
 
 Every notice is one message with a plain-text part and an HTML part, sent through the Gmail API `messages.send` call with the Gmail OAuth2 credential (the Gmail node cannot send a plain-text part alongside HTML).
 
-- **With a `report`:** the HTML is the staff report layout (navy header band, headline, figure tiles, numbered tables with share bars and totals, notes, footer). The text part is rendered from the same report: headline, figures, numbered sections, notes and the fixed footer.
+- **With a table-first `report`** (it has a `status`): a navy band with the brand line, the title, the status badge and the period; the headline; figure tiles if any; the tables (a blank heading shows none); the Next box; then the notes and the footer as small print. The text part is built from the same report: `TITLE`, `STATUS | period`, headline, figures, the column labels and one `- a | b | c` line per row, `Next: ...`, `--`, the notes, the footer line. The subject and the recipients still come only from the kind, never from the report.
+- **With any other `report`:** the HTML is the staff report layout (navy header band, headline, figure tiles, numbered tables with share bars and totals, notes, footer). The text part is rendered from the same report: headline, figures, numbered sections, notes and the fixed footer.
 - **Without one:** the HTML lays the `lines` out with a headline, headings, lists and a footer; the text part is exactly the text the notice had before (head, lines, footer).
 - **Test mode** puts the `TEST: would go to ...` line in a yellow banner at the top of both layouts, so the operations inbox previews the real look.
 - **Fallback:** if the HTML cannot be built, or is over 80,000 characters (Gmail clips messages over about 102 KB), the notice is still sent, text-only, with the lines text. The log row and the answer then carry `render_failed`.
@@ -73,7 +76,7 @@ Recipients are roles, fixed per kind. Each role has one address, set only in the
 | `INTAKE_TRIAL` | Intake trial copy | `test_recipient` only, always | - |
 | `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL` | Weekly sales | DIRECTOR, SALES_LEAD | OWNER |
 
-| Family | Subject tag | Reply-To | Footer in real mode | Header band |
+| Family | Subject tag | Reply-To | Small print in real mode (after `<kind> | <ref> | `) | Header band |
 | --- | --- | --- | --- | --- |
 | accounts | `[XB accounts]` | ACCOUNTS_INBOX | Replies go to the accounts inbox. | X-BOUNDARIES - ACCOUNTS |
 | sales | `[XB sales]` | OWNER | Replies go to the owner. | X-BOUNDARIES - SALES |
@@ -88,7 +91,7 @@ A kind is sent for real only when `test_mode` is false **and** the kind is liste
 - **Real mode** (`test_mode` false and the kind in `live_kinds`): subject `[XB accounts] <label> <short>` or `[XB sales] <label> <short>`. Every role the kind sends to, copies or replies to must hold exactly one address; otherwise the notice is `rejected` `NOTICE_SETTINGS` and nothing is sent.
 - `live_kinds` is empty or a comma-separated list of kind names with no spaces (for example `AR_OVERDUE_WEEKLY,AP_DUE`). Any other value, or a name that is not a kind, is `rejected` `NOTICE_SETTINGS` for every call.
 - `INTAKE_TRIAL` is test-only: it goes to `test_recipient` whatever `test_mode` and `live_kinds` say, and listing it in `live_kinds` is `rejected` `NOTICE_SETTINGS` for every call.
-- Every body ends with a fixed footer: the kind and ref, and either "Replies go to the accounts inbox." or "Test mode: sent to the operations inbox only."
+- Every body ends with one fixed small-print line: `<kind> | <ref> | ` and either "Replies go to the accounts inbox." ("Replies go to the owner." for sales) or "Test mode: sent to the operations inbox only.", for example `AR_OVERDUE_WEEKLY | week:2026-12-07 | Replies go to the accounts inbox.`
 
 ### Intake trial copy (`INTAKE_TRIAL`)
 
@@ -178,6 +181,7 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
 6. **Intake trial copies** (executor step S0b of the intakes go-live, "OK invoice intakes setup"): back up the live copy, update it from the merged export so it accepts `INTAKE_TRIAL`, keeping every private value, `test_mode`, `live_kinds` and the published state; read back: the diff is the kind list, its checks and the two notes only. Rollback: re-apply the backup. Nothing else changes for the other kinds.
 7. **AP approval notices** (step 2 of [ap_approvals.md](ap_approvals.md#live-steps-each-needs-its-own-owner-ok-through-the-controller-not-run-by-the-builder), "OK AP approvals setup"): back up the live copy, update it from the merged export so it accepts `AP_APPROVE` and `AP_POSTED`, keeping every private value, `test_mode`, `live_kinds` and the published state; read back: the diff is the two kinds, their check and the notes only. They go live only at "OK AP approvals go-live" (added to `live_kinds`). Rollback: re-apply the backup.
 8. **AP approval notices, not posted** (step 4.1 of [ap_approvals.md](ap_approvals.md#live-steps-each-needs-its-own-owner-ok-through-the-controller-not-run-by-the-builder), "OK AP approvals on", before Daily Notices is updated): back up the live copy, update it from the merged export so `AP_POSTED` takes the `not posted` count, the `Not posted:` lines and the new last line (an approval AutoCount refused is never tried again by itself); keep every private value, `test_mode`, `live_kinds` and the published state; read back: the diff is the `AP_POSTED` check and its notes only. Rollback: re-apply the backup while Daily Notices is off.
+9. **Table-first email (email tables E1)**: back up the live copy, update only the generated **Validate Notice Request** and **Render Email** code from the merged export (it accepts `status` and `next`, renders the table-first layout and cuts the footer to one small-print line); keep every private value, `test_mode`, `live_kinds`, the credential and the published state; read back by sha256 of the two Code nodes. One `INTAKE_TRIAL` test call: one TEST email to the operations inbox in the new colours, ending in one small-print line. Rollback: re-apply the backup; callers are unchanged.
 
 ## Rollback
 
@@ -188,4 +192,4 @@ The four Data Table nodes carry `REPLACE_WITH_ALERT_LOG_TABLE_ID`: the ID of the
 
 ## Tests
 
-[tests/test_accounts_notice_email_workflow.py](../tests/test_accounts_notice_email_workflow.py) runs the committed Code nodes offline with fake data: every kind in test and real mode, `INTAKE_TRIAL` (always to the test recipient, its closed lines and short), `AP_APPROVE` and `AP_POSTED` (their closed lines, in [tests/test_ap_approvals_workflows.py](../tests/test_ap_approvals_workflows.py)), `live_kinds` (one family live while the other stays in test), each refusal (the `report` rules included), the settings rules, duplicates, the flood caps, an unreadable log, the error code, both email layouts and the text-only fallback. [tests/test_xb_email_render.py](../tests/test_xb_email_render.py) covers the shared renderer: HTML escaping, the line layout, the report check, the MIME message and that every copy matches the source. `tests/test_ops_alert_email_workflow.py` proves `ACCOUNTS` rows never change an ops alert's fold or flood decision.
+[tests/test_accounts_notice_email_workflow.py](../tests/test_accounts_notice_email_workflow.py) runs the committed Code nodes offline with fake data: every kind in test and real mode, `INTAKE_TRIAL` (always to the test recipient, its closed lines and short), `AP_APPROVE` and `AP_POSTED` (their closed lines, in [tests/test_ap_approvals_workflows.py](../tests/test_ap_approvals_workflows.py)), `live_kinds` (one family live while the other stays in test), each refusal (the `report` rules included), the table-first report (`status`, `next`, badge columns, hostile strings shown as text only, the kind's subject and roles kept, the test banner, the one-line small print), the settings rules, duplicates, the flood caps, an unreadable log, the error code, both email layouts and the text-only fallback. [tests/test_xb_email_render.py](../tests/test_xb_email_render.py) covers the shared renderer: HTML escaping, the line layout, the report check, the MIME message and that every copy matches the source. `tests/test_ops_alert_email_workflow.py` proves `ACCOUNTS` rows never change an ops alert's fold or flood decision.
