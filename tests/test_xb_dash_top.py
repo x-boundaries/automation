@@ -10,7 +10,9 @@ Two real paths, fake data only:
   last, text on the left, stacking and 44px targets at phone width, no sideways scroll, focus order
   equal to visual order, the Ask Claude bubble and its full-screen panel (and, from a second build with
   the shell's one layout word set to "side", the side panel), every waiting state of the chat, the
-  multi-select filter, and the splash's success, slow-load and failure behaviour.
+  multi-select filter, and the splash's success, slow-load and failure behaviour. A second run walks the
+  calmer page shell (#246): the slim band with its page tabs, no controls row on Home, the phone chip and
+  its sheet, the footer line's Reload, focus order and the phone's first screen.
 
 No Google Drive, Claude or network access. A missing Node or Chrome fails the tests (set XB_CHROME
 to the browser path if it is not in a standard place).
@@ -137,6 +139,7 @@ function tryCall(fn) { try { return { value: fn() }; } catch (e) { return { erro
                                           layout: T.DOCK_LAYOUT, dock: T.DOCK_FULL_QUERY, slowAnswer: T.SLOW_ANSWER_MS, find: T.MULTI_FIND_AT });
     else if (c.fn === 'multiSummary') out.push(T.multiSummary(c.f, c.values));
     else if (c.fn === 'multiNext') out.push(T.multiNext(c.options, c.values, c.value, c.checked));
+    else if (c.fn === 'chip') out.push(tryCall(() => T.chipText(c.filters, c.values)));
   }
   process.stdout.write(JSON.stringify(out));
 })().catch((e) => { process.stderr.write(String(e.stack || e)); process.exit(1); });
@@ -224,6 +227,51 @@ class PureParts(unittest.TestCase):
         self.assertIn('data-xbt="meta">Data as of 1 Jan 2030<', a["value"])
         self.assertIn('data-xbt="meta" hidden>', b["value"])
         self.assertEqual(c["error"], "XBT_CONFIG")
+
+    # ---- the calmer page shell (#246, owner 12 Dec 2026)
+    PAGES = [{"id": "home", "label": "Home"}, {"id": "sales", "label": "Sales & margin", "short": "Sales"},
+             {"id": "buying", "label": "Buying"}, {"id": "report", "label": "Monthly report", "short": "Report"}]
+
+    def test_slim_band_holds_the_tabs_and_marks_the_current_page(self):
+        slim, first, eyebrow, unknown, dup, empty = run_node([
+            {"fn": "band", "cfg": {"title": "Example Co · Hub", "meta": "Figures to 1 Jan", "tabs": self.PAGES, "current": "sales"}},
+            {"fn": "band", "cfg": {"title": "Example Co · Hub", "tabs": self.PAGES}},
+            {"fn": "band", "cfg": {"eyebrow": "Example", "title": "Example Co · Hub", "tabs": self.PAGES}},
+            {"fn": "band", "cfg": {"title": "T", "tabs": self.PAGES, "current": "nope"}},
+            {"fn": "band", "cfg": {"title": "T", "tabs": [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}]}},
+            {"fn": "band", "cfg": {"title": "T", "tabs": []}},
+        ])
+        html = slim["value"]
+        self.assertIn('class="xbt-band xbt-band-slim"', html)
+        self.assertIn('<p class="xbt-wordmark">Example Co · Hub</p>', html, "the title is the wordmark line")
+        self.assertNotIn("<h1", html, "the page's own heading is in its main part, not the band")
+        # The tabs sit inside the band, in page order, Monthly report a tab like the others.
+        self.assertLess(html.index('<nav class="xbt-tabs" aria-label="Pages">'), html.index("</header>"))
+        order = [html.index('data-xbt-tab="' + p["id"] + '"') for p in self.PAGES]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(html.count('aria-current="page"'), 1)
+        self.assertIn('data-xbt-tab="sales" aria-current="page" aria-label="Sales &amp; margin">', html)
+        self.assertIn('<span class="xbt-tab-short" aria-hidden="true">Report</span>', html)
+        self.assertIn('class="xbt-tab" data-xbt-tab="buying">', html, "a tab without a short label has no extra name")
+        self.assertIn('data-xbt-tab="home" aria-current="page"', first["value"], "the first tab is current by default")
+        for r in (eyebrow, unknown, dup, empty):
+            self.assertEqual(r.get("error"), "XBT_CONFIG")
+
+    def test_chip_text_reads_every_filter_value_in_row_order(self):
+        filters = [
+            {"id": "channel", "label": "Channel", "kind": "multi", "plural": "channels", "allLabel": "All channels",
+             "options": [{"value": "c1", "label": "Channel one"}, {"value": "c2", "label": "Channel two"}, {"value": "c3", "label": "Channel three"}]},
+            {"id": "month", "label": "Month", "options": [{"value": 1, "label": "Jan 2030"}, {"value": 2, "label": "Feb 2030"}]},
+            {"id": "cmp", "label": "Compare", "kind": "segment", "options": [{"value": "d", "label": "Same days"}, {"value": "f", "label": "Full month"}]},
+        ]
+        a, b, c = run_node([
+            {"fn": "chip", "filters": filters, "values": {"channel": [], "month": "2", "cmp": "d"}},
+            {"fn": "chip", "filters": filters, "values": {"channel": ["c3", "c1"], "month": 1, "cmp": "f"}},
+            {"fn": "chip", "filters": filters, "values": {"channel": ["c2"], "month": "9", "cmp": "f"}},
+        ])
+        self.assertEqual(a.get("value"), "All channels · Feb 2030 · Same days")
+        self.assertEqual(b.get("value"), "2 channels · Jan 2030 · Full month")
+        self.assertEqual(c.get("value"), "Channel two · Full month", "a value with no option is left out, never shown as blank")
 
     def test_controls_put_the_primary_action_last_and_allow_only_one(self):
         ok, two, dup, noopt = run_node([
@@ -439,7 +487,23 @@ def run_chrome(page_html, tmp, frames=FRAMES, name="runner"):
     return json.loads(text)
 
 
-class BrowserLayout(unittest.TestCase):
+class LayoutAsserts:
+    def near(self, a, b, msg):
+        self.assertLessEqual(abs(a - b), TOL, f"{msg}: {a} vs {b}")
+
+    def assert_focus_follows_screen(self, tabbables, where):
+        self.assertGreater(len(tabbables), 5)
+        for a, b in zip(tabbables, tabbables[1:]):
+            ra, rb = a["rect"], b["rect"]
+            below = rb["top"] >= ra["bottom"] - TOL
+            same_row_right = rb["top"] < ra["bottom"] and ra["top"] < rb["bottom"] and rb["left"] >= ra["right"] - TOL
+            self.assertTrue(below or same_row_right,
+                            f"{where}: focus goes from {a['name']!r} to {b['name']!r}, which is not next on screen ({ra} -> {rb})")
+        for t in tabbables:
+            self.assertLessEqual(t["tabIndex"], 0, f"{where}: positive tabindex on {t['name']}")
+
+
+class BrowserLayout(LayoutAsserts, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         with tempfile.TemporaryDirectory() as tmp:
@@ -455,21 +519,6 @@ class BrowserLayout(unittest.TestCase):
                 if res.get("error"):
                     raise AssertionError(f"{f['scenario']} @ {f['width']}px failed in the page: {res['error']}")
                 into[(f["scenario"], f["width"])] = res
-
-    # ---- helpers
-    def near(self, a, b, msg):
-        self.assertLessEqual(abs(a - b), TOL, f"{msg}: {a} vs {b}")
-
-    def assert_focus_follows_screen(self, tabbables, where):
-        self.assertGreater(len(tabbables), 5)
-        for a, b in zip(tabbables, tabbables[1:]):
-            ra, rb = a["rect"], b["rect"]
-            below = rb["top"] >= ra["bottom"] - TOL
-            same_row_right = rb["top"] < ra["bottom"] and ra["top"] < rb["bottom"] and rb["left"] >= ra["right"] - TOL
-            self.assertTrue(below or same_row_right,
-                            f"{where}: focus goes from {a['name']!r} to {b['name']!r}, which is not next on screen ({ra} -> {rb})")
-        for t in tabbables:
-            self.assertLessEqual(t["tabIndex"], 0, f"{where}: positive tabindex on {t['name']}")
 
     # ---- band
     def test_band_is_navy_with_the_title_and_date_line(self):
@@ -950,6 +999,180 @@ class BrowserLayout(unittest.TestCase):
         self.near(t["controls"]["kids"][-1]["rect"]["right"], t["controls"]["box"]["right"], "Reload at the right at 680px")
         self.assertLessEqual(t["viewport"]["scrollWidth"], t["viewport"]["clientWidth"])
         self.assert_focus_follows_screen(t["tabbables"], "top at 680px")
+
+
+# ------------------------------------------------------------------ Chrome: the calmer page shell (#246)
+
+# The harness's "shell" scenario mounts the slim band with the four page tabs, the controls row per page
+# (hidden on Home, the phone chip elsewhere), the footer line and the bubble, around a stand-in main part,
+# then walks Home, Sales & margin (changing filters, opening the sheet), Monthly report and Buying.
+SHELL_FRAMES = [("shell", 1280), ("shell", 680), ("shell", 375), ("shell", 360),
+                ("shell-dark", 1280), ("shell-dark", 375), ("remount", 1280)]
+PHONES = [("shell", 375), ("shell", 360), ("shell-dark", 375)]
+WIDE = [("shell", 1280), ("shell", 680), ("shell-dark", 1280)]
+SHELLS = PHONES + WIDE
+SNAPS = ("home", "sales", "changed", "setByPage", "afterRowReload", "report", "buying", "backHome")
+NAVY, WHITE, ON_NAVY_MUTED = "rgb(15, 30, 61)", "rgb(255, 255, 255)", "rgb(201, 210, 227)"
+SALES_START = ["All channels", "Jan 2030 (to 21 Jan)", "Same days in Dec"]
+
+
+class ShellLayout(LayoutAsserts, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as tmp:
+            got = run_chrome(build_harness(tmp), tmp, SHELL_FRAMES, "shell")
+        cls.r = {(f["scenario"], f["width"]): f["result"] for f in got}
+
+    def s(self, key):
+        # A frame that broke in the page fails each test that reads it, with the page's own error.
+        res = self.r.get(key)
+        if res is None:
+            self.fail(f"{key[0]} @ {key[1]}px did not finish")
+        if res.get("error"):
+            self.fail(f"{key[0]} @ {key[1]}px failed in the page: {res['error'][:400]}")
+        return res
+
+    def test_tabs_render_in_the_band_with_aria_current(self):
+        for key in SHELLS:
+            r = self.s(key)
+            home = r["home"]
+            self.assertTrue(home["band"]["slim"], f"{key}: the slim band")
+            self.assertEqual(home["band"]["wordmark"], "Example Co · Performance Hub")
+            self.assertFalse(home["band"]["h1InBand"], "the page's heading is in its main part")
+            self.assertEqual([t["id"] for t in home["tabs"]], ["home", "sales", "buying", "report"],
+                             "Home, Sales & margin, Buying and Monthly report, the report a tab like the others")
+            for t in home["tabs"]:
+                self.assertTrue(t["inBand"] and t["tag"] == "BUTTON", f"{key}: tab {t['id']} is a button inside the band")
+                self.assertGreaterEqual(t["rect"]["height"], 44 - 0.01, f"{key}: tab {t['id']} is a 44px target")
+                self.assertLessEqual(t["rect"]["bottom"], home["band"]["rect"]["bottom"] + TOL)
+            self.assertEqual(len({round(t["rect"]["top"]) for t in home["tabs"]}), 1, f"{key}: the tabs share one row")
+            for snap, want in (("home", "home"), ("sales", "sales"), ("report", "report"), ("buying", "buying"), ("backHome", "home")):
+                cur = [t["id"] for t in r[snap]["tabs"] if t["current"] == "page"]
+                self.assertEqual(cur, [want], f"{key} {snap}: exactly one tab carries aria-current=page")
+            colours = {t["id"]: t["color"] for t in home["tabs"]}
+            self.assertEqual(colours["home"], WHITE, "the current tab is white on navy")
+            self.assertEqual({colours[i] for i in ("sales", "buying", "report")}, {ON_NAVY_MUTED})
+            self.assertEqual(r["log"]["tabs"], ["sales", "report", "buying"], "a pressed tab reaches the page's onTab")
+            self.assertEqual(r["current"], "home")
+            self.assertEqual(r["badCurrent"], "XBT_CONFIG", "an unknown tab is refused")
+
+    def test_tabs_show_short_labels_at_phone_width(self):
+        for key in SHELLS:
+            home = self.s(key)["home"]
+            shown = [t["shown"] for t in home["tabs"]]
+            if key in PHONES:
+                self.assertEqual(shown, ["Home", "Sales", "Buying", "Report"], f"{key}: short labels")
+            else:
+                self.assertEqual(shown, ["Home", "Sales & margin", "Buying", "Monthly report"], f"{key}: full labels")
+            self.assertEqual([t["name"] for t in home["tabs"]], ["Home", "Sales & margin", "Buying", "Monthly report"],
+                             f"{key}: every tab keeps its full name for screen readers")
+            for t in home["tabs"]:
+                self.assertLessEqual(t["rect"]["right"], home["viewport"]["clientWidth"] + TOL, f"{key}: {t['id']} fits the screen")
+
+    def test_home_has_no_controls_row(self):
+        for key in SHELLS:
+            r = self.s(key)
+            for snap in ("home", "backHome"):
+                h = r[snap]
+                self.assertFalse(h["ctlShown"] or h["rowShown"] or h["chipShown"], f"{key} {snap}: no controls row and no chip")
+                self.assertNotIn("controls", [t["region"] for t in h["tabbables"]], f"{key} {snap}: nothing to tab to in it")
+            self.assertTrue(r["sales"]["ctlShown"], f"{key}: Sales & margin keeps its controls")
+
+    def test_phone_chip_lists_the_same_values_as_the_controls(self):
+        for key in PHONES:
+            r = self.s(key)
+            self.assertEqual(r["sales"]["rowValues"], SALES_START)
+            for snap in ("sales", "changed", "setByPage", "report", "buying"):
+                v = r[snap]
+                self.assertTrue(v["chipShown"] and not v["rowShown"], f"{key} {snap}: one chip in place of the row")
+                self.assertEqual(v["chipName"], "Filters: " + " · ".join(v["rowValues"]), f"{key} {snap}: the chip reads the row's values")
+                self.near(v["chipRect"]["left"], 16, "the chip spans the page column")
+                self.near(v["chipRect"]["right"], key[1] - 16, "the chip spans the page column")
+                self.assertGreaterEqual(v["chipRect"]["height"], 44 - 0.01)
+            self.assertEqual(r["changed"]["rowValues"], ["Example channel two", "Dec 2029", "All of Dec"], "a change in the row")
+            self.assertEqual(r["setByPage"]["rowValues"], ["Example channel two", "Jan 2030 (to 21 Jan)", "All of Dec"], "a value set by the page")
+            opened, esc, done = r["sheetOpen"], r["sheetEsc"], r["sheetDone"]
+            self.assertTrue(opened["sheetShown"] and opened["rowShown"], f"{key}: the chip opens the same controls in a sheet")
+            self.assertEqual(opened["chipExpanded"], "true")
+            self.assertTrue(opened["focusInSheet"], "focus moves into the sheet")
+            self.near(opened["sheetRect"]["bottom"], opened["viewport"]["innerHeight"], "the sheet sits at the bottom of the screen")
+            self.near(opened["sheetRect"]["left"], 0, "full width")
+            self.near(opened["sheetRect"]["right"], key[1], "full width")
+            for t in r["sheetTargets"]:
+                self.assertGreaterEqual(t["height"], 44 - 0.01, f"{key}: sheet target {t['name']!r}")
+            for closed, how in ((esc, "Esc"), (done, "Done")):
+                self.assertFalse(closed["sheetShown"], f"{key}: {how} closes the sheet")
+                self.assertEqual(closed["chipExpanded"], "false")
+                self.assertTrue(closed["focused"].startswith("Filters: "), f"{key}: {how} puts focus back on the chip")
+        for key in WIDE:
+            r = self.s(key)
+            for snap in ("sales", "changed"):
+                self.assertTrue(r[snap]["rowShown"] and not r[snap]["chipShown"], f"{key} {snap}: the row as usual over 640px")
+            self.assertEqual(r["sales"]["rowValues"], SALES_START)
+            self.assertNotIn("sheetOpen", r)
+            kids = r["sales"]["rowKids"]
+            self.assertEqual(kids[-1]["name"], "Reload")
+            self.assertTrue(kids[-1]["primary"], "Reload stays last in the row on detail pages")
+
+    def test_reload_reaches_the_same_handler(self):
+        for key in SHELLS:
+            r = self.s(key)
+            self.assertEqual(r["home"]["foot"]["text"], "Read from your Google Drive on 21 Jan, 03:00. Reload")
+            # Footer Reload on Home, then Reload in the row (in the open sheet on a phone): one handler, twice.
+            self.assertEqual(r["log"]["reloads"], [0, 0], f"{key}: both Reloads reach the page's one handler")
+            self.assertFalse(r["afterRowReload"]["sheetShown"], f"{key}: Reload in the sheet closes it, so the reload shows")
+            if key in PHONES:
+                self.assertGreaterEqual(r["home"]["foot"]["reload"]["height"], 44 - 0.01, "the footer Reload is a 44px target")
+
+    def test_focus_order_is_band_then_main_then_ask(self):
+        rank = {"band": 0, "controls": 1, "main": 2, "ask": 3}
+        for key in SHELLS:
+            r = self.s(key)
+            for snap in ("home", "sales", "report"):
+                tabs = r[snap]["tabbables"]
+                regions = [t["region"] for t in tabs]
+                self.assertNotIn("other", regions, f"{key} {snap}")
+                order = [rank[x] for x in regions]
+                self.assertEqual(order, sorted(order), f"{key} {snap}: band, then controls, then main, then Ask ({regions})")
+                self.assertEqual(regions[0], "band")
+                self.assertIn("main", regions)
+                self.assertEqual((regions[-1], tabs[-1]["name"]), ("ask", "Ask Claude"), f"{key} {snap}: the bubble is last")
+                self.assert_focus_follows_screen(tabs, f"{key} {snap}")
+                self.assertEqual(r[snap]["breakers"], [], f"{key} {snap}: no reversed flex, CSS order or positive tabindex")
+
+    def test_phone_first_screen_leaves_room_for_the_headline_and_two_numbers(self):
+        # On a 375 x 667 phone the band, tabs and footer must leave the Home headline and at least two
+        # numbers on the first screen. The main part is a stand-in sized like the Option A mock-up.
+        for key in PHONES:
+            home = self.s(key)["home"]
+            self.assertLessEqual(home["band"]["rect"]["height"], 110, f"{key}: the slim band with its tabs stays short")
+            self.assertLessEqual(home["main"]["h1"]["bottom"], 667, f"{key}: the headline is on the first screen")
+            self.assertLessEqual(home["main"]["kpis"][1]["bottom"], 667, f"{key}: two numbers are on the first screen")
+            self.assertGreater(home["foot"]["rect"]["top"], home["main"]["kpis"][-1]["bottom"], "the footer line comes after the figures")
+
+    def test_slim_band_stays_navy_in_dark_mode(self):
+        for key in SHELLS:
+            home = self.s(key)["home"]
+            self.assertEqual(home["band"]["bg"], NAVY, f"{key}: the band is navy in light and dark")
+            self.assertEqual([t["color"] for t in home["tabs"] if t["current"]], [WHITE])
+
+    def test_no_sideways_scroll_and_44px_targets_at_phone_width(self):
+        for key in PHONES:
+            r = self.s(key)
+            for snap in SNAPS + ("sheetOpen",):
+                v = r[snap]
+                self.assertLessEqual(v["viewport"]["scrollWidth"], v["viewport"]["clientWidth"], f"{key} {snap}: no sideways scroll")
+                self.assertEqual(v["overflow"], [], f"{key} {snap}: nothing past the right edge")
+                for t in v["targets"]:
+                    self.assertGreaterEqual(t["height"], 44 - 0.01, f"{key} {snap}: touch target {t['name']!r}")
+
+    def test_remounting_controls_sends_each_change_once(self):
+        # Pages redraw their controls row on each page change; a change must reach only the newest mount.
+        r = self.s(("remount", 1280))
+        self.assertEqual(r["calls"], [["third", "month", "b"], ["third", "brand", ["b2"]], ["third", "period", "q"]])
+        self.assertEqual((r["brand"], r["summary"]), (["b2"], "Example brand two"))
+        for key in SHELLS:
+            self.assertEqual(self.s(key)["log"]["changes"], [["month", "2029-12"], ["cmp", "full"], ["channel", ["c2"]]], f"{key}")
 
 
 if __name__ == "__main__":
