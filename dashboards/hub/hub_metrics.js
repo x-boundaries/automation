@@ -1235,7 +1235,11 @@
     alerts.forEach(function (a) {
       if (!a || !has(LEVEL_ORDER, a.level)) throw fail("alerts", "unknown level " + str(a && a.level));
       if (a.kind === "provisional" && a.level === "warn") {
-        provisional = [sentence(a.title)].concat((a.notFinal || []).map(function (p) { return sentence(p.platform + ": " + p.reasons.join("; ")); })).join(" ");
+        // The builder's reasons usually name their platform already ("Shopee final from 10 Dec"): no "Shopee: " then.
+        provisional = [sentence(a.title)].concat((a.notFinal || []).map(function (p) {
+          var said = p.reasons.join("; ");
+          return sentence(!said ? p.platform + " is not final yet" : said.indexOf(p.platform) === 0 ? said : p.platform + ": " + said);
+        })).join(" ");
       } else if (a.level === "warn" || a.level === "crit") {
         var item = Object.assign({}, a, { open: OPEN_WORDS[a.page] || "Open", ask: ASK_WHY[a.kind] || "Why does this need attention?" });
         if (a.kind === "data_checks") {

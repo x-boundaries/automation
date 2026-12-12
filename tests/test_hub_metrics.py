@@ -1121,6 +1121,12 @@ class HomeAttentionTests(HubCase):
                                        " Nothing sold out fast and stayed out. Top sellers all have 2 weeks of cover or more. All data files are on schedule.")
         for text in [out["quiet"]] + [a["title"] + " " + a["detail"] for a in out["items"]]:
             self.assertNotRegex(text, r"XB05|unallocated|undefined|null")
+        # The real builder's reasons name their platform: no "Shopee: Shopee ..."; a platform with no reason still shows.
+        prov = {"kind": "provisional", "level": "warn", "word": "Provisional", "title": "Nov 2026 figures are still provisional", "detail": "",
+                "page": "report", "how": "x", "notFinal": [{"platform": "Shopee", "reasons": ["Shopee final from 10 Dec", "1 Shopee documents changed in the last 3 days"]},
+                                                           {"platform": "Lazada", "reasons": [""]}]}
+        self.assertEqual(self.call(fn="attention", alerts=[prov])["quiet"],
+                         "Nov 2026 figures are still provisional. Shopee final from 10 Dec; 1 Shopee documents changed in the last 3 days. Lazada is not final yet.")
         self.assertEqual(self.error(fn="attention", alerts=[dict(alerts[0], level="loud")]), "alerts")
         self.assertEqual(self.error(fn="attention", alerts=None), "alerts")
 
