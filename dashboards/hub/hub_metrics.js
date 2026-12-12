@@ -1197,14 +1197,12 @@
         : "Nothing to compare with: net sales were " + moneyText(ns.prior.thenCents) + " " + periodWords(ns.prior.label) + ".";
       return { headline: plain, line: withTail(why), tone: "none" };
     }
+    // A running month is compared with the same days of the month before ("so far"); a finished month with the
+    // whole month before (comparePeriod gives no comparison when a month starts late in the data).
     var r = ns.change, level = Math.abs(r) <= LEVEL_WITHIN, tone = level ? "level" : r > 0 ? "ahead" : "behind";
-    // A finished month compared on the same days only (the data starts mid-month) says so; a running month's
-    // "so far" already means the same days.
-    var sameDays = !running && cmp.label !== monthLabel(prevYm);
-    var other = (sameDays ? "the same days of " : "") + prev;
     var headline = level
-      ? cur + (running ? " is level with " : " was level with ") + other + soFar + "."
-      : cur + (running ? " is " : " was ") + formatPct(Math.abs(r), 1) + (r > 0 ? " ahead of " : " behind ") + other + soFar + ".";
+      ? cur + (running ? " is level with " : " was level with ") + prev + soFar + "."
+      : cur + (running ? " is " : " was ") + formatPct(Math.abs(r), 1) + (r > 0 ? " ahead of " : " behind ") + prev + soFar + ".";
     var line = moneyText(ns.prior.nowCents) + " net sales " + periodWords(view.label) + ", against " + moneyText(ns.prior.thenCents) + " " + periodWords(ns.prior.label) + ".";
     // A running month compares item lines on both sides (vouchers on no item are dated by month, not by day).
     if (ns.prior.nowCents !== ns.cents) line += " Both leave out vouchers not tied to an item; with them, net sales are " + moneyText(ns.cents) + ".";
