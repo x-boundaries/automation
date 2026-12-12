@@ -397,6 +397,8 @@
   }
 
   // ---- Home: this month's tiles, and the channel group table.
+  // When a platform's month turns Final, in plain words (the sales builder's rules; see the sales margin runbook).
+  var FINAL_RULE = "Shopee is final from the 10th of the next month; Lazada after its re-save window (the 5th of the month after next).";
   function statusText(st) {
     if (st.state === "final") return "Final" + (st.finalSince ? " since " + dayLabel(dayNum(st.finalSince)) : "");
     return "Provisional" + (st.reasons.length ? ": " + st.reasons.join("; ") : "");
@@ -864,6 +866,21 @@
     };
   }
 
+  /* saveHoldText(view) -> why "Save as the sent report" is off for a month that is not yet final on every
+   * platform, naming each provisional platform with its reason and when months turn final; "" when every
+   * platform is final. view: reportTables() (status: [{ platform, state, text }]). By design (owner rule, H3):
+   * a report is kept as sent only once its figures can no longer change. */
+  function saveHoldText(view) {
+    var st = (view && view.status) || [], open = st.filter(function (s) { return s.state !== "final"; });
+    if (!open.length) return "";
+    var each = open.map(function (s) {
+      var why = str(s.text).replace(/^(Provisional(: )?)+/, "");
+      return str(s.platform) + (why ? " (" + why + ")" : "");
+    });
+    return monthLabel(view.month) + " can be saved as the sent report once " + (st.length === 2 ? "both platforms are" : "every platform is") +
+      " final; until then its figures can still change. Not final yet: " + each.join("; ") + ". " + FINAL_RULE;
+  }
+
   /* reportSnapshot(view, meta) -> the frozen copy kept when a report is saved as sent. meta: { savedAt (ISO
    * time), dataAsOf, builtAt } from the page (this module has no clock). Strings only, no functions. */
   function reportSnapshot(view, meta) {
@@ -1080,7 +1097,7 @@
       out.push(notLoaded("data_checks", "Sales data checks", "checks"));
     } else {
       var prov = input.feed.platforms.filter(function (p) { return m.status[p].state !== "final"; });
-      var provHow = "Shopee is final from the 10th of the next month; Lazada after its re-save window (the 5th of the month after next). From the sales feed's month status.";
+      var provHow = FINAL_RULE + " From the sales feed's month status.";
       out.push(prov.length
         ? { kind: "provisional", level: "warn", word: "Provisional", title: m.label + " figures are still provisional",
             detail: prov.map(function (p) { return p + ": " + statusText(m.status[p]); }).join(" "), page: "report", how: provHow }
@@ -1174,7 +1191,7 @@
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, homeAlerts: homeAlerts, orderPlan: orderPlan,
     reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff, diffLines: diffLines,
-    reportEmail: reportEmail,
+    reportEmail: reportEmail, saveHoldText: saveHoldText,
     formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
   };
 });
