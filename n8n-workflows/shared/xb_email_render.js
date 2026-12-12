@@ -11,30 +11,42 @@
 // ==== BEGIN xb_email_render.js block "report-check" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
 // Closed `report` input of a tier 2 (staff report) email. xbReportProblem(report) returns '' when the
 // report is valid, otherwise one fixed code:
-//   NOTICE_REPORT_TYPE  a value has the wrong type (not an object, array, string or integer)
+//   NOTICE_REPORT_TYPE  a value has the wrong type (not an object, array, string, integer or boolean)
 //   NOTICE_REPORT_KEYS  an unknown key, or a required key missing
 //   NOTICE_REPORT_TEXT  a string is not printable ASCII, too long, or blank where text is required
 //   NOTICE_REPORT_LIMIT too many kpis, sections, columns, rows or notes, or over 60,000 characters of JSON
-//   NOTICE_REPORT_VALUE an enum, `bar` or `delta` value outside its set, or cells that do not fit the columns
+//   NOTICE_REPORT_VALUE an enum, `bar`, `delta` or status word outside its set, or cells that do not fit the columns
+// Table-first shape (email tables E1), all optional so older reports stay valid:
+//   `status`  one of STATUSES: the header band shows it as a square badge. A report with a status is the
+//             table-first shape: at most MAX_NOTES_STATUS notes (shown as small print) and section headings
+//             may be blank (no heading row).
+//   `next`    one line: the "Next:" box and the text part's "Next:" line.
+//   column `badge: true`  every cell of that column is '' or one of BADGES, shown as a square badge.
+//   cell tone `warn` (amber).
 const XB_REPORT = {
-  KEYS: ['headline', 'kpis', 'notes', 'period', 'sections', 'title'],
+  KEYS: ['headline', 'kpis', 'next', 'notes', 'period', 'sections', 'status', 'title'],
+  REQUIRED: ['headline', 'kpis', 'notes', 'period', 'sections', 'title'],
   KPI_KEYS: ['delta', 'label', 'note', 'tone', 'value'],
   KPI_REQUIRED: ['label', 'tone', 'value'],
   SECTION_KEYS: ['columns', 'heading', 'intro', 'kind', 'rows'],
   SECTION_REQUIRED: ['columns', 'heading', 'kind', 'rows'],
-  COLUMN_KEYS: ['align', 'label'],
+  COLUMN_KEYS: ['align', 'badge', 'label'],
+  COLUMN_REQUIRED: ['align', 'label'],
   ROW_KEYS: ['bar', 'cells', 'style', 'sub', 'tag', 'tones'],
   ROW_REQUIRED: ['cells'],
   KINDS: ['table', 'bullets'],
   TONES: ['none', 'pos', 'neg'],
-  CELL_TONES: ['none', 'pos', 'neg', 'muted'],
+  CELL_TONES: ['none', 'pos', 'neg', 'muted', 'warn'],
   STYLES: ['none', 'item', 'muted', 'total', 'band_red', 'band_amber', 'band_navy'],
   ALIGNS: ['left', 'right'],
+  STATUSES: ['FAIL', 'WARN', 'OK', 'TO DO', 'INFO'],
+  BADGES: ['FAIL', 'WARN', 'OK', 'TO DO', 'INFO', 'CHECK', 'WAITING'],
   MAX_KPIS: 4,
   MAX_SECTIONS: 6,
   MAX_COLUMNS: 4,
   MAX_ROWS: 25,
   MAX_NOTES: 4,
+  MAX_NOTES_STATUS: 2,
   MAX_TEXT: 200,
   MAX_CELL: 120,
   MAX_LABEL: 60,
@@ -61,17 +73,23 @@ function xbReportProblem(report) {
   }
   if (!isObject(report)) return 'NOTICE_REPORT_TYPE';
   if (size > XB_REPORT.MAX_JSON) return 'NOTICE_REPORT_LIMIT';
-  if (!keysOk(report, XB_REPORT.KEYS, XB_REPORT.KEYS)) return 'NOTICE_REPORT_KEYS';
-  if (typeof report.title !== 'string' || typeof report.period !== 'string' || typeof report.headline !== 'string') {
+  if (!keysOk(report, XB_REPORT.KEYS, XB_REPORT.REQUIRED)) return 'NOTICE_REPORT_KEYS';
+  if (typeof report.title !== 'string' || typeof report.period !== 'string' || typeof report.headline !== 'string'
+    || (has(report, 'status') && typeof report.status !== 'string')
+    || (has(report, 'next') && typeof report.next !== 'string')) {
     return 'NOTICE_REPORT_TYPE';
   }
   if (!text(report.title, XB_REPORT.MAX_TEXT, true) || !text(report.period, XB_REPORT.MAX_TEXT, false)
-    || !text(report.headline, XB_REPORT.MAX_TEXT, true)) return 'NOTICE_REPORT_TEXT';
+    || !text(report.headline, XB_REPORT.MAX_TEXT, true)
+    || (has(report, 'next') && !text(report.next, XB_REPORT.MAX_TEXT, true))) return 'NOTICE_REPORT_TEXT';
+  const tableFirst = has(report, 'status');
+  if (tableFirst && !XB_REPORT.STATUSES.includes(report.status)) return 'NOTICE_REPORT_VALUE';
   if (!Array.isArray(report.kpis) || !Array.isArray(report.sections) || !Array.isArray(report.notes)) {
     return 'NOTICE_REPORT_TYPE';
   }
   if (report.kpis.length > XB_REPORT.MAX_KPIS || report.sections.length < 1
-    || report.sections.length > XB_REPORT.MAX_SECTIONS || report.notes.length > XB_REPORT.MAX_NOTES) {
+    || report.sections.length > XB_REPORT.MAX_SECTIONS
+    || report.notes.length > (tableFirst ? XB_REPORT.MAX_NOTES_STATUS : XB_REPORT.MAX_NOTES)) {
     return 'NOTICE_REPORT_LIMIT';
   }
   for (const kpi of report.kpis) {
@@ -94,7 +112,7 @@ function xbReportProblem(report) {
     if (!keysOk(section, XB_REPORT.SECTION_KEYS, XB_REPORT.SECTION_REQUIRED)) return 'NOTICE_REPORT_KEYS';
     if (typeof section.heading !== 'string' || typeof section.kind !== 'string'
       || (has(section, 'intro') && typeof section.intro !== 'string')) return 'NOTICE_REPORT_TYPE';
-    if (!text(section.heading, XB_REPORT.MAX_CELL, true)) return 'NOTICE_REPORT_TEXT';
+    if (!text(section.heading, XB_REPORT.MAX_CELL, !tableFirst)) return 'NOTICE_REPORT_TEXT';
     if (has(section, 'intro') && !text(section.intro, XB_REPORT.MAX_TEXT, true)) return 'NOTICE_REPORT_TEXT';
     if (!XB_REPORT.KINDS.includes(section.kind)) return 'NOTICE_REPORT_VALUE';
     if (!Array.isArray(section.columns) || !Array.isArray(section.rows)) return 'NOTICE_REPORT_TYPE';
@@ -105,8 +123,9 @@ function xbReportProblem(report) {
     if (section.kind === 'table' ? width < 1 : section.columns.length !== 0) return 'NOTICE_REPORT_VALUE';
     for (const column of section.columns) {
       if (!isObject(column)) return 'NOTICE_REPORT_TYPE';
-      if (!keysOk(column, XB_REPORT.COLUMN_KEYS, XB_REPORT.COLUMN_KEYS)) return 'NOTICE_REPORT_KEYS';
-      if (typeof column.label !== 'string' || typeof column.align !== 'string') return 'NOTICE_REPORT_TYPE';
+      if (!keysOk(column, XB_REPORT.COLUMN_KEYS, XB_REPORT.COLUMN_REQUIRED)) return 'NOTICE_REPORT_KEYS';
+      if (typeof column.label !== 'string' || typeof column.align !== 'string'
+        || (has(column, 'badge') && typeof column.badge !== 'boolean')) return 'NOTICE_REPORT_TYPE';
       if (!text(column.label, XB_REPORT.MAX_LABEL, true)) return 'NOTICE_REPORT_TEXT';
       if (!XB_REPORT.ALIGNS.includes(column.align)) return 'NOTICE_REPORT_VALUE';
     }
@@ -132,11 +151,48 @@ function xbReportProblem(report) {
           return 'NOTICE_REPORT_VALUE';
         }
       }
+      // A badge column holds status words only (or nothing), so a badge can never show free text.
+      if (!section.columns.every((column, i) => column.badge !== true || row.cells[i] === ''
+        || XB_REPORT.BADGES.includes(row.cells[i]))) return 'NOTICE_REPORT_VALUE';
     }
   }
   return '';
 }
 // ==== END xb_email_render.js block "report-check" ====
+
+// ==== BEGIN xb_email_render.js block "brief" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
+// Caller helper for the common table-first alert: xbBrief(opts) returns a `report` with one What / Status /
+// Count / Action table (or the four `columns` labels given). The sender still checks it (xbReportProblem), so
+// a bad value is refused there with a fixed code, never sent. Pure: no I/O, no clock.
+// opts: { title, status, when, topline, rows: [{ what, status, count, action }], next, small, heading, columns }
+//   status  FAIL, WARN, OK, TO DO or INFO (header badge); each row's status is a badge word too (or '')
+//   when    the period line ('' lets the ops alert sender show its sent time)
+//   count   a string or a number; blank or missing shows '-'
+//   small   one small-print line, or a list of at most two
+function xbBrief(opts) {
+  const labels = Array.isArray(opts.columns) ? opts.columns : ['What', 'Status', 'Count', 'Action'];
+  const count = (value) => (value === undefined || value === null || value === '' ? '-'
+    : (typeof value === 'number' ? String(value) : value));
+  const report = {
+    title: opts.title,
+    status: opts.status,
+    period: opts.when === undefined ? '' : opts.when,
+    headline: opts.topline,
+    kpis: [],
+    sections: [{
+      heading: opts.heading === undefined ? '' : opts.heading,
+      kind: 'table',
+      columns: [{ label: labels[0], align: 'left' }, { label: labels[1], align: 'left', badge: true },
+        { label: labels[2], align: 'right' }, { label: labels[3], align: 'left' }],
+      rows: opts.rows.map((row) => ({ cells: [row.what, row.status, count(row.count),
+        row.action === undefined ? '' : row.action] })),
+    }],
+    notes: opts.small === undefined || opts.small === '' ? [] : [].concat(opts.small),
+  };
+  if (opts.next !== undefined && opts.next !== '') report.next = opts.next;
+  return report;
+}
+// ==== END xb_email_render.js block "brief" ====
 
 // ==== BEGIN xb_email_render.js block "render" (generated: edit n8n-workflows/shared/xb_email_render.js, then run n8n-workflows/scripts/generate_email_render.py) ====
 // Email rendering for the XB automation senders: a tier 1 alert or notice built from plain lines, a tier 2
@@ -145,30 +201,31 @@ function xbReportProblem(report) {
 // sender drops to the text-only message (Gmail clips messages over about 102 KB).
 const XB_MAX_HTML = 80000;
 // Design tokens: every colour, font, size and spacing value the builders below use, in this one place.
-// The values are the approved mock values; a brand guide changes values here only. The builders hold no
-// colour, font or px value of their own (tests/test_xb_email_render.py checks this).
+// Colours are the XB Brand Voice and Visual Guide section 6 values (site navy header band, warm greys, sand
+// tiles, square corners); a brand guide changes values here only. The builders hold no colour, font or px
+// value of their own (tests/test_xb_email_render.py checks this).
 const XB_TOKENS = {
   colour: {
-    navy: '#1f3864', ink: '#101828', body: '#222222', soft: '#344054', grey: '#475467', muted: '#667085',
-    faint: '#8a94a6', tag: '#98a2b3', rule: '#e4e7ec', hair: '#f0f2f5', tile: '#f2f5fa', zebra: '#f7f9fc',
-    page: '#e9ecf1', frame: '#d9dee7', card: '#ffffff', onNavy: '#ffffff', green: '#067647', greenBg: '#e7f6ec',
-    red: '#b42318', redBg: '#fde8e6', amber: '#93370d', amberBg: '#fef0c7', note: '#f9fafb', next: '#f4f6fa',
-    bandText: '#d6deee', brand: '#b9c6e0',
+    navy: '#0f1e3d', ink: '#1c1d1d', body: '#1c1d1d', soft: '#343230', grey: '#6b6661', muted: '#6b6661',
+    faint: '#6b6661', tag: '#8c867d', rule: '#e3dfd2', hair: '#e3dfd2', strong: '#8c867d', head: '#f2f2f2',
+    tile: '#f6f4ee', zebra: '#f6f4ee', page: '#f6f4ee', frame: '#e3dfd2', card: '#ffffff', onNavy: '#ffffff',
+    green: '#1f513f', greenBg: '#e4efe9', red: '#b3261e', redBg: '#fbe4e2', amber: '#8a5300', amberBg: '#fbf0dc',
+    note: '#f6f4ee', next: '#f6f4ee', bandText: '#c9d2e3', brand: '#c9d2e3',
   },
   font: {
     family: 'Arial,Helvetica,sans-serif',
-    tiny: '11px', small: '12px', base: '13px', body: '14px', lead: '15px', headline: '19px', title: '22px',
-    lineTitle: '1.25', lineHead: '1.3', lineTable: '1.35', lineList: '1.45', lineBody: '1.5',
-    trackLabel: '0.4px', track: '0.5px', trackHeading: '0.6px', trackBrand: '2px',
+    tiny: '11px', small: '12px', base: '13px', body: '14px', lead: '15px', headline: '19px', band: '20px',
+    title: '22px', lineTitle: '1.25', lineHead: '1.3', lineTable: '1.35', lineList: '1.45', lineBody: '1.5',
+    trackLabel: '0.4px', track: '0.5px', trackHeading: '0.6px', trackBrand: '1.5px',
   },
   size: {
     card: '640px', toneBar: '6px', shareBar: '4px', statusColumn: '56px', hairline: '1px', accent: '2px',
-    nextBar: '3px', radius: '3px', tileRadius: '6px', pillRadius: '10px', tileGap: '6px',
+    nextBar: '3px', tileGap: '6px',
   },
   space: {
     // tier 1 and shared
     page: '16px 8px', banner: '10px 20px', header: '18px 20px 6px 20px', section: '10px 20px 0 20px',
-    footer: '16px 20px 18px 20px', footerRule: '10px', meta: '6px', headline: '10px', subline: '2px', badge: '3px 8px',
+    footer: '16px 20px 18px 20px', footerRule: '10px', meta: '6px', headline: '10px', subline: '2px', badge: '2px 6px',
     block: '4px', listIndent: '18px', listItem: '3px', labelCell: '2px 14px 2px 0', valueCell: '2px 0',
     statusCell: '4px 0', nextBox: '9px 12px', nextMargin: '6px 0',
     // tier 2 report
@@ -177,14 +234,22 @@ const XB_TOKENS = {
     sectionHead: '20px 22px 6px 22px', sectionRule: '5px', sectionBody: '4px 22px 0 22px', headCell: '6px 8px',
     cell: '8px', itemCell: '6px 8px', itemIndent: '20px', barGap: '5px', bulletItem: '4px',
     notesRow: '18px 22px 0 22px', notesBox: '10px 12px',
+    // tier 2, table-first shape (a report with a `status`)
+    bandHeader: '16px 20px 14px 20px', bandStatus: '8px', bandWhen: '8px', topLine: '16px 20px 4px 20px',
+    briefHead: '14px 20px 0 20px', briefHeading: '0 0 6px 0', nextRow: '16px 20px 0 20px',
   },
-  // Tone -> colour names: [bar, badge background, badge text].
+  // Tone -> colour names: [bar, badge background, badge text and border].
   tone: {
     error: ['red', 'redBg', 'red'], warn: ['amber', 'amberBg', 'amber'], ok: ['green', 'greenBg', 'green'],
-    info: ['navy', 'tile', 'navy'], test: ['amber', 'amberBg', 'amber'],
+    info: ['navy', 'head', 'navy'], test: ['amber', 'amberBg', 'amber'],
   },
   // Ops alert severity -> tone: ERROR red, WARN amber, INFO green.
   severity: { ERROR: 'error', WARN: 'warn', INFO: 'ok' },
+  // Status word -> tone: the tier 1 status rows, the table-first header badge and report badge columns.
+  status: {
+    FAIL: 'error', ERROR: 'error', STOP: 'error', WARN: 'warn', CHECK: 'warn', WAITING: 'warn', OK: 'ok', CLEAN: 'ok',
+    'TO DO': 'info', INFO: 'info',
+  },
 };
 const XB_C = XB_TOKENS.colour;
 const XB_F = XB_TOKENS.font;
@@ -193,9 +258,8 @@ const XB_S = XB_TOKENS.space;
 const XB_FONT = 'font-family:' + XB_F.family + ';';
 // Tone -> [bar colour, badge background, badge text colour].
 const XB_TONE = Object.fromEntries(Object.entries(XB_TOKENS.tone).map(([tone, names]) => [tone, names.map((n) => XB_C[n])]));
-// Status words that start a status row -> tone.
-const XB_STATUS = { FAIL: 'error', ERROR: 'error', STOP: 'error', WARN: 'warn', OK: 'ok', CLEAN: 'ok' };
-const XB_CELL_TONE = { none: '', pos: XB_C.green, neg: XB_C.red, muted: XB_C.muted };
+const XB_STATUS = XB_TOKENS.status;
+const XB_CELL_TONE = { none: '', pos: XB_C.green, neg: XB_C.red, muted: XB_C.muted, warn: XB_C.amber };
 // Row style -> [row background, cell style shared by every cell, first-cell extra style].
 const XB_ROW = {
   none: ['', 'padding:' + XB_S.cell + ';border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.rule + ';vertical-align:top;',
@@ -249,10 +313,12 @@ function xbSmallHeading(text) {
     + ';padding-bottom:' + XB_S.block + '">' + xbEsc(text) + '</div>';
 }
 
+// A square status badge: tier 1 (header and status rows) and the table-first report (header band, badge columns).
 function xbBadge(word, tone) {
   const t = xbPick(XB_TONE, tone, 'info');
   return '<span style="display:inline-block;background:' + t[1] + ';color:' + t[2] + ';font-size:' + XB_F.tiny + ';font-weight:bold;'
-    + 'letter-spacing:' + XB_F.track + ';padding:' + XB_S.badge + ';border-radius:' + XB_Z.radius + '">' + xbEsc(word) + '</span>';
+    + 'letter-spacing:' + XB_F.track + ';padding:' + XB_S.badge + ';border:' + XB_Z.hairline + ' solid ' + t[2] + '">'
+    + xbEsc(word) + '</span>';
 }
 
 // The highlighted "Next:" box of tier 1.
@@ -406,22 +472,25 @@ function xbKpiTile(kpi) {
     + ';padding-top:' + XB_S.tileLine + '">' + xbEsc(kpi.value) + '</div>';
   if (hasDelta) {
     html += '<div style="padding-top:' + XB_S.tileLine + '"><span style="display:inline-block;background:' + p[0] + ';color:' + p[1]
-      + ';font-size:' + XB_F.small + ';font-weight:bold;padding:' + XB_S.pill + ';border-radius:' + XB_Z.pillRadius + '">'
-      + xbEsc(kpi.delta) + '</span></div>';
+      + ';font-size:' + XB_F.small + ';font-weight:bold;padding:' + XB_S.pill + '">' + xbEsc(kpi.delta) + '</span></div>';
   }
   if (typeof kpi.note === 'string' && kpi.note !== '') {
     html += '<div style="font-size:' + XB_F.small + ';color:' + XB_C.grey + ';padding-top:' + XB_S.tileNote + '">'
       + xbEsc(kpi.note) + '</div>';
   }
-  return '<td width="50%" style="background:' + XB_C.tile + ';border-radius:' + XB_Z.tileRadius + ';padding:' + XB_S.tile
-    + ';vertical-align:top">' + html + '</td>';
+  return '<td width="50%" style="background:' + XB_C.tile + ';border:' + XB_Z.hairline + ' solid ' + XB_C.frame + ';padding:'
+    + XB_S.tile + ';vertical-align:top">' + html + '</td>';
 }
 
+// Wrap rule: only number columns (right-aligned) and badge columns stay on one line; text columns wrap, so a
+// table fits a phone screen.
 function xbTableSection(section) {
   const columns = section.columns;
+  const oneLine = (c) => !!c && (c.align === 'right' || c.badge === true);
   const head = '<tr>' + columns.map((c) => '<td' + (c.align === 'right' ? ' align="right"' : '') + ' style="background:'
-    + XB_C.navy + ';color:' + XB_C.onNavy + ';padding:' + XB_S.headCell + ';font-size:' + XB_F.small
-    + ';font-weight:bold;white-space:nowrap">' + xbEsc(c.label) + '</td>').join('') + '</tr>';
+    + XB_C.head + ';color:' + XB_C.soft + ';padding:' + XB_S.headCell + ';font-size:' + XB_F.small + ';font-weight:bold;'
+    + 'border-bottom:' + XB_Z.hairline + ' solid ' + XB_C.strong + (oneLine(c) ? ';white-space:nowrap' : '') + '">'
+    + xbEsc(c.label) + '</td>').join('') + '</tr>';
   let plain = 0;
   const body = section.rows.map((row) => {
     const styleName = typeof row.style === 'string' ? row.style : 'none';
@@ -435,7 +504,8 @@ function xbTableSection(section) {
     const cells = row.cells.map((cell, i) => {
       const colour = xbPick(XB_CELL_TONE, tones[i], 'none');
       const right = columns[i] && columns[i].align === 'right';
-      let inner = xbEsc(cell);
+      const badge = columns[i] && columns[i].badge === true;
+      let inner = badge && cell !== '' ? xbBadge(cell, xbPick(XB_STATUS, cell, 'INFO')) : xbEsc(cell);
       if (i === 0) {
         if (typeof row.tag === 'string' && row.tag !== '') {
           inner += ' <span style="color:' + XB_C.tag + ';font-size:' + XB_F.tiny + ';font-weight:normal">' + xbEsc(row.tag) + '</span>';
@@ -449,8 +519,9 @@ function xbTableSection(section) {
             + ';width:100%"><div style="background:' + XB_C.navy + ';height:' + XB_Z.shareBar + ';width:' + row.bar + '%"></div></div>';
         }
       }
-      return '<td' + (right ? ' align="right"' : '') + ' style="' + style[1] + (i === 0 ? style[2] : 'white-space:nowrap;')
-        + (colour ? 'color:' + colour + ';' : '') + '">' + inner + '</td>';
+      return '<td' + (right ? ' align="right"' : '') + ' style="' + style[1] + (i === 0 ? style[2] : '')
+        + (i > 0 && oneLine(columns[i]) ? 'white-space:nowrap;' : '') + (colour ? 'color:' + colour + ';' : '') + '">' + inner
+        + '</td>';
     }).join('');
     return '<tr' + (background ? ' style="background:' + background + '"' : '') + '>' + cells + '</tr>';
   }).join('');
@@ -470,8 +541,10 @@ function xbBulletSection(section) {
     }).join('') + '</ul>';
 }
 
-// The text part of a report: headline, figures, numbered sections, notes, footer.
+// The text part of a report: headline, figures, numbered sections, notes, footer. A table-first report (with a
+// `status`) has its own text shape, built from the same model: xbBriefText.
 function xbReportText(report, ctx) {
+  if (typeof report.status === 'string') return xbBriefText(report, ctx);
   const out = [];
   if (ctx.banner) out.push(ctx.banner, '');
   out.push(String(report.title).toUpperCase());
@@ -508,12 +581,93 @@ function xbReportText(report, ctx) {
     out.push('', 'Notes');
     for (const note of report.notes) out.push('- ' + note);
   }
+  if (report.next) out.push('', 'Next: ' + report.next);
   out.push('', '--', ...ctx.footer);
   return out.join('\n');
 }
 
-// ctx: { brand, banner, footer: [lines] }. Returns { html, text }.
+// The text part of a table-first report: title, status and period, top line, figures, one "a | b | c" line per
+// table row under its column labels, Next, then the notes and the footer as small print.
+function xbBriefText(report, ctx) {
+  const out = [];
+  if (ctx.banner) out.push(ctx.banner, '');
+  out.push(String(report.title).toUpperCase(), report.status + (report.period ? ' | ' + report.period : ''), '',
+    report.headline);
+  if (report.kpis.length) {
+    out.push('');
+    for (const kpi of report.kpis) {
+      const extra = [kpi.delta, kpi.note].filter((v) => typeof v === 'string' && v !== '');
+      out.push('  ' + kpi.label + ': ' + kpi.value + (extra.length ? ' (' + extra.join('; ') + ')' : ''));
+    }
+  }
+  for (const section of report.sections) {
+    out.push('');
+    if (section.heading.trim() !== '') out.push(String(section.heading).toUpperCase());
+    if (section.intro) out.push(section.intro);
+    if (section.kind === 'table') out.push(section.columns.map((c) => c.label).join(' | '));
+    for (const row of section.rows) {
+      out.push('- ' + row.cells[0] + (row.tag ? ' [' + row.tag + ']' : '')
+        + (row.cells.length > 1 ? ' | ' + row.cells.slice(1).join(' | ') : ''));
+      if (row.sub) out.push('    ' + row.sub);
+    }
+  }
+  if (report.next) out.push('', 'Next: ' + report.next);
+  out.push('', '--', ...report.notes, ...ctx.footer);
+  return out.join('\n');
+}
+
+// The "Next:" box, shared by both report shapes.
+function xbNextRow(text) {
+  return xbRow('padding:' + XB_S.nextRow, '<div style="background:' + XB_C.next + ';border-left:' + XB_Z.nextBar + ' solid '
+    + XB_C.navy + ';padding:' + XB_S.nextBox + ';font-size:' + XB_F.body + ';color:' + XB_C.body + '"><strong>Next:</strong> '
+    + xbEsc(text) + '</div>');
+}
+
+// A table-first report (with a `status`): navy band with the wordmark line, title, status badge and period; the
+// top line; figure tiles; tables under plain headings (a blank heading shows none); the Next box; the notes as
+// small print above the footer lines. Returns { html, text }.
+function xbRenderBrief(report, ctx) {
+  const rows = [];
+  if (ctx.banner) rows.push(xbBanner(ctx.banner));
+  rows.push(xbRow('background:' + XB_C.navy + ';padding:' + XB_S.bandHeader,
+    '<div style="font-size:' + XB_F.tiny + ';letter-spacing:' + XB_F.trackBrand + ';color:' + XB_C.brand + ';font-weight:bold">'
+    + xbEsc(ctx.brand) + '</div>'
+    + '<div style="font-size:' + XB_F.band + ';font-weight:bold;color:' + XB_C.onNavy + ';padding-top:' + XB_S.reportTitle
+    + ';line-height:' + XB_F.lineTitle + '">' + xbEsc(report.title) + '</div>'
+    + '<div style="padding-top:' + XB_S.bandStatus + '">' + xbBadge(report.status, xbPick(XB_STATUS, report.status, 'INFO'))
+    + (report.period ? '<span style="font-size:' + XB_F.small + ';color:' + XB_C.bandText + ';padding-left:' + XB_S.bandWhen
+      + '">' + xbEsc(report.period) + '</span>' : '') + '</div>'));
+  rows.push(xbRow('padding:' + XB_S.topLine + ';font-size:' + XB_F.lead + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.ink,
+    '<strong>' + xbEsc(report.headline) + '</strong>'));
+  if (report.kpis.length) rows.push(xbKpiRow(report.kpis));
+  for (const section of report.sections) {
+    const heading = section.heading.trim() === '' ? '' : '<div style="font-size:' + XB_F.base + ';font-weight:bold;color:'
+      + XB_C.soft + ';padding:' + XB_S.briefHeading + '">' + xbEsc(section.heading) + '</div>';
+    const intro = section.intro ? '<div style="font-size:' + XB_F.small + ';color:' + XB_C.muted + ';padding:'
+      + XB_S.briefHeading + '">' + xbEsc(section.intro) + '</div>' : '';
+    rows.push(xbRow('padding:' + XB_S.briefHead, heading + intro
+      + (section.kind === 'bullets' ? xbBulletSection(section) : xbTableSection(section))));
+  }
+  if (report.next) rows.push(xbNextRow(report.next));
+  rows.push(xbFooter([...report.notes, ...ctx.footer]));
+  return { html: xbFrame(report.title, rows), text: xbBriefText(report, ctx) };
+}
+
+function xbKpiRow(kpis) {
+  const pairs = [];
+  for (let i = 0; i < kpis.length; i += 2) {
+    const pair = kpis.slice(i, i + 2).map(xbKpiTile);
+    if (pair.length === 1) pair.push('<td width="50%"></td>');
+    pairs.push('<tr>' + pair.join('') + '</tr>');
+  }
+  return xbRow('padding:' + XB_S.kpiRow, '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+    + 'border="0" style="border-collapse:separate;border-spacing:' + XB_Z.tileGap + '">' + pairs.join('') + '</table>');
+}
+
+// ctx: { brand, banner, footer: [lines] }. Returns { html, text }. A report with a `status` takes the
+// table-first layout (xbRenderBrief); one without keeps the numbered report layout below.
 function xbRenderReport(report, ctx) {
+  if (typeof report.status === 'string') return xbRenderBrief(report, ctx);
   const rows = [];
   if (ctx.banner) rows.push(xbBanner(ctx.banner));
   rows.push(xbRow('background:' + XB_C.navy + ';padding:' + XB_S.reportHeader,
@@ -525,16 +679,7 @@ function xbRenderReport(report, ctx) {
       + xbEsc(report.period) + '</div>' : '')));
   rows.push(xbRow('padding:' + XB_S.reportHeadline + ';font-size:' + XB_F.lead + ';line-height:' + XB_F.lineBody + ';color:' + XB_C.ink,
     '<strong>' + xbEsc(report.headline) + '</strong>'));
-  if (report.kpis.length) {
-    const pairs = [];
-    for (let i = 0; i < report.kpis.length; i += 2) {
-      const pair = report.kpis.slice(i, i + 2).map(xbKpiTile);
-      if (pair.length === 1) pair.push('<td width="50%"></td>');
-      pairs.push('<tr>' + pair.join('') + '</tr>');
-    }
-    rows.push(xbRow('padding:' + XB_S.kpiRow, '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
-      + 'border="0" style="border-collapse:separate;border-spacing:' + XB_Z.tileGap + '">' + pairs.join('') + '</table>'));
-  }
+  if (report.kpis.length) rows.push(xbKpiRow(report.kpis));
   report.sections.forEach((section, n) => {
     rows.push(xbRow('padding:' + XB_S.sectionHead, '<div style="font-size:' + XB_F.lead + ';font-weight:bold;color:' + XB_C.navy
       + ';border-bottom:' + XB_Z.accent + ' solid ' + XB_C.navy + ';padding-bottom:' + XB_S.sectionRule + '">' + (n + 1) + '. '
@@ -545,11 +690,12 @@ function xbRenderReport(report, ctx) {
   });
   if (report.notes.length) {
     rows.push(xbRow('padding:' + XB_S.notesRow, '<div style="background:' + XB_C.note + ';border:' + XB_Z.hairline + ' solid '
-      + XB_C.rule + ';border-radius:' + XB_Z.tileRadius + ';padding:' + XB_S.notesBox + ';font-size:' + XB_F.small + ';line-height:'
-      + XB_F.lineBody + ';color:' + XB_C.grey + '">'
+      + XB_C.rule + ';padding:' + XB_S.notesBox + ';font-size:' + XB_F.small + ';line-height:' + XB_F.lineBody + ';color:'
+      + XB_C.grey + '">'
       + '<strong style="color:' + XB_C.soft + '">Notes</strong><br>'
       + report.notes.map((note) => '&bull; ' + xbEsc(note)).join('<br>') + '</div>'));
   }
+  if (report.next) rows.push(xbNextRow(report.next));
   rows.push(xbFooter(ctx.footer));
   return { html: xbFrame(report.title, rows), text: xbReportText(report, ctx) };
 }
@@ -633,8 +779,8 @@ function xbBuildMime(m) {
 // Exports for the offline tests only; the generator copies the blocks above, never this line.
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    XB_REPORT, XB_MAX_HTML, XB_TOKENS, xbReportProblem, xbEsc, xbLineShape, xbRenderLines, xbRenderReport, xbReportText,
-    xbSgtStamp,
+    XB_REPORT, XB_MAX_HTML, XB_TOKENS, xbReportProblem, xbBrief, xbEsc, xbLineShape, xbRenderLines, xbRenderReport,
+    xbReportText, xbSgtStamp,
     xbUtf8, xbBase64, xbMailDate, xbBuildMime,
   };
 }

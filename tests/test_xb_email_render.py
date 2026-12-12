@@ -102,6 +102,38 @@ def report(**overrides):
     return value
 
 
+def brief_report(**overrides):
+    """A table-first report (#117 email tables E1): status, Next, a badge column, a warn tone, a blank heading."""
+    value = {
+        "title": "Stock export: Drive copy not updated",
+        "status": "FAIL",
+        "period": "Fri 11 Dec 2026, 14:02 SGT",
+        "headline": "The 14:00 stock run finished, but 2 steps failed. Drive still shows the 13:00 stock.",
+        "kpis": [],
+        "sections": [
+            {"heading": "", "kind": "table",
+             "columns": [{"label": "What", "align": "left"}, {"label": "Status", "align": "left", "badge": True},
+                         {"label": "Count", "align": "right"}, {"label": "Action", "align": "left"}],
+             "rows": [
+                 {"cells": ["Drive delivery", "FAIL", "-", "Forward to Claude"]},
+                 {"cells": ["Daily close file", "FAIL", "-", "None: the next run retries"]},
+                 {"cells": ["Large balances", "WARN", "3 rows", "Check the items in AutoCount"],
+                  "tones": ["none", "none", "warn", "none"], "sub": "Above the fake threshold", "tag": "AC2"},
+             ]},
+            {"heading": "Still fine", "intro": "Nothing to do.", "kind": "bullets", "columns": [],
+             "rows": [{"cells": ["The hourly export itself ran."]}]},
+        ],
+        "next": "Forward this email to Claude.",
+        "notes": ["AC2-STOCK | run 3f9a2c1b | runbook: stock_balance_hourly_runbook.md"],
+    }
+    value.update(overrides)
+    return value
+
+
+BRIEF_CTX = {"brand": "X-BOUNDARIES - OPS ALERT", "banner": "",
+             "footer": ["AC2-STOCK | ERROR | daily_close_failed | XB automation: repeats within 60 minutes are folded"]}
+
+
 CTX = {"brand": "X-BOUNDARIES - ACCOUNTS", "banner": "",
        "footer": ["Automatic notice from XB automation. Kind: AR_OVERDUE_WEEKLY | Ref: week:2026-11-30",
                   "Replies go to the accounts inbox."]}
@@ -477,6 +509,217 @@ class EmailRenderTests(unittest.TestCase):
         for (expected, value), out in zip(cases, outs):
             self.assertEqual(out, expected, json.dumps(value)[:160])
 
+    # ---- table-first shape (#117 email tables E1) ---- #
+    def test_table_first_fields_are_valid_and_older_reports_stay_valid(self):
+        at_limit = brief_report(next="n" * 200, notes=["n" * 200] * 2,
+                                sections=[{"heading": "", "kind": "table",
+                                           "columns": [{"label": "c", "align": "left", "badge": True},
+                                                       {"label": "d", "align": "left", "badge": False}],
+                                           "rows": [{"cells": [w, "x"]} for w in ("FAIL", "WARN", "OK", "TO DO", "INFO",
+                                                                                   "CHECK", "WAITING")]
+                                           + [{"cells": ["OK", ""], "tones": ["warn", "warn"]}]}])
+        statuses = [brief_report(status=s) for s in ("FAIL", "WARN", "OK", "TO DO", "INFO")]
+        no_next = {k: v for k, v in brief_report().items() if k != "next"}
+        old_with_next = report(next="Chase the two oldest customers.")
+        outs = self.call(*[("xbReportProblem", r) for r in [brief_report(), at_limit, no_next, old_with_next, report()]
+                           + statuses])
+        self.assertEqual(outs, [""] * (5 + len(statuses)))
+
+    def test_each_broken_table_first_rule_gives_its_fixed_code(self):
+        def badge_cell(word):
+            value = brief_report()
+            value["sections"][0]["rows"][0]["cells"][1] = word
+            return value
+
+        def column(**extra):
+            value = brief_report()
+            value["sections"][0]["columns"][1].update(extra)
+            return value
+
+        cases = [
+            ("NOTICE_REPORT_TYPE", brief_report(status=1)), ("NOTICE_REPORT_TYPE", brief_report(status=None)),
+            ("NOTICE_REPORT_TYPE", brief_report(next=["x"])), ("NOTICE_REPORT_TYPE", column(badge="yes")),
+            ("NOTICE_REPORT_TYPE", column(badge=1)),
+            ("NOTICE_REPORT_VALUE", brief_report(status="DONE")), ("NOTICE_REPORT_VALUE", brief_report(status="fail")),
+            ("NOTICE_REPORT_VALUE", brief_report(status="CHECK")), ("NOTICE_REPORT_VALUE", brief_report(status="TODO")),
+            ("NOTICE_REPORT_VALUE", badge_cell("SHIPPED")), ("NOTICE_REPORT_VALUE", badge_cell("fail")),
+            ("NOTICE_REPORT_VALUE", badge_cell(HOSTILE[0][:60])), ("NOTICE_REPORT_VALUE", badge_cell("FAIL ")),
+            ("NOTICE_REPORT_VALUE", change_rows(brief_report(), 0, tones=["none", "none", "amber", "none"])),
+            ("NOTICE_REPORT_TEXT", brief_report(next="")), ("NOTICE_REPORT_TEXT", brief_report(next="   ")),
+            ("NOTICE_REPORT_TEXT", brief_report(next="n" * 201)), ("NOTICE_REPORT_TEXT", brief_report(next="café")),
+            ("NOTICE_REPORT_TEXT", brief_report(next="line\nbreak")),
+            # Only the table-first shape may leave a heading blank, and it keeps at most two notes (small print).
+            ("NOTICE_REPORT_TEXT", report(sections=[dict(report()["sections"][0], heading="")])),
+            ("NOTICE_REPORT_LIMIT", brief_report(notes=["one", "two", "three"])),
+            ("NOTICE_REPORT_KEYS", column(width="90%")), ("NOTICE_REPORT_KEYS", brief_report(colour="#ff0000")),
+            ("NOTICE_REPORT_KEYS", {k: v for k, v in brief_report().items() if k != "headline"}),
+        ]
+        outs = self.call(*[("xbReportProblem", value) for _, value in cases])
+        for (expected, value), out in zip(cases, outs):
+            self.assertEqual(out, expected, json.dumps(value)[:200])
+        # An older report keeps its own limit of four notes.
+        (four,) = self.call(("xbReportProblem", report(notes=["n"] * 4)))
+        self.assertEqual(four, "")
+
+    def test_no_element_or_attribute_comes_from_a_table_first_report(self):
+        (base,) = self.call(("xbRenderReport", brief_report(), BRIEF_CTX))
+        base_page = parse(base["html"])
+
+        def hostile(n):
+            def swap(path, text):
+                # Enums and the closed status and badge words keep their value; every other string becomes hostile.
+                if path[-1] in ENUM_KEYS | {"status"} or (len(path) >= 2 and path[-2] == "tones"):
+                    return text
+                if len(path) >= 2 and path[-2] == "cells" and path[-1] == 1 and path[1] == 0:
+                    return text
+                return HOSTILE[(n + len(path) + len(text)) % len(HOSTILE)][:60]
+            value = map_strings(brief_report(), swap)
+            value["sections"][0]["heading"] = HOSTILE[n]  # a non-blank heading adds one fixed div
+            return value
+
+        reports = [hostile(n) for n in range(3)]
+        (with_heading,) = self.call(("xbRenderReport", dict(brief_report(), sections=[
+            dict(brief_report()["sections"][0], heading="Problems"), brief_report()["sections"][1]]), BRIEF_CTX))
+        ctx = {"brand": HOSTILE[2], "banner": "", "footer": [HOSTILE[1]]}
+        outs = self.call(*[("xbRenderReport", r, ctx) for r in reports])
+        for r, out in zip(reports, outs):
+            page = parse(out["html"])
+            self.assertEqual(page.tags, parse(with_heading["html"]).tags)
+            self.assertEqual(page.comments, [])
+            seen = "".join(page.text)
+            for text in {s for s in _strings(r) if s in {h[:60] for h in HOSTILE}} | {HOSTILE[1], HOSTILE[2]}:
+                self.assertIn(text, seen)
+            for bad in ("<script", "<img", "<a ", "<style", "<!--"):
+                self.assertNotIn(bad, out["html"].lower())
+            # The text part carries the same strings as plain text.
+            for text in (r["title"].upper(), r["headline"], r["next"], r["notes"][0]):
+                self.assertIn(text, out["text"])
+        self.assertEqual(len(parse(with_heading["html"]).tags) - len(base_page.tags), 1, "a blank heading adds nothing")
+
+    def test_table_first_html_layout(self):
+        (out,) = self.call(("xbRenderReport", brief_report(), BRIEF_CTX))
+        html = out["html"]
+        tokens = self.tokens()
+        colour = tokens["colour"]
+        # Navy band: wordmark line, title, a square status badge and the period.
+        band = html.index("background:" + colour["navy"] + ";padding:")
+        badge = ('<span style="display:inline-block;background:' + colour["redBg"] + ";color:" + colour["red"]
+                 + ";font-size:11px;font-weight:bold;letter-spacing:0.5px;padding:2px 6px;border:1px solid "
+                 + colour["red"] + '">FAIL</span>')
+        order = [band, html.index(">X-BOUNDARIES - OPS ALERT</div>"), html.index(">Stock export: Drive copy not updated</div>"),
+                 html.index(badge), html.index(">Fri 11 Dec 2026, 14:02 SGT</span>"),
+                 html.index("<strong>The 14:00 stock run finished"), html.index(">What</td>"),
+                 html.index(">Still fine</div>"), html.index("<strong>Next:</strong> Forward this email to Claude.</div>"),
+                 html.index(">AC2-STOCK | run 3f9a2c1b | runbook: stock_balance_hourly_runbook.md<br>AC2-STOCK | ERROR")]
+        self.assertEqual(order, sorted(order))
+        # Row status cells are square badges from the closed words; WARN is amber.
+        self.assertEqual(html.count(badge), 3, "header plus two FAIL rows")
+        self.assertIn('border:1px solid ' + colour["amber"] + '">WARN</span>', html)
+        # Plain headings (no numbers), no Notes box (notes are small print), no rounded corners anywhere.
+        self.assertNotIn(">1. ", html)
+        self.assertNotIn(">Notes</strong>", html)
+        self.assertNotIn("border-radius", html)
+        self.assertIn("color:" + colour["amber"] + ';">3 rows</td>', html, "cell tone warn is amber")
+        self.assertLess(len(html), 80000)
+
+    def test_text_columns_wrap_and_numbers_and_badges_stay_on_one_line(self):
+        # G0 section 2 item 5: every non-first cell was white-space:nowrap, so a text column ran off a phone screen.
+        (brief, old) = self.call(("xbRenderReport", brief_report(), BRIEF_CTX), ("xbRenderReport", report(), CTX))
+
+        def cells(html, text):
+            return [m.group(1) for m in re.finditer(r'<td(?: align="right")? style="([^"]*)">' + re.escape(text), html)]
+
+        for style in cells(brief["html"], "Forward to Claude") + cells(brief["html"], "Action<") \
+                + cells(brief["html"], "Drive delivery"):
+            self.assertNotIn("white-space:nowrap", style)
+        for style in cells(brief["html"], "3 rows") + cells(brief["html"], "Count<") + cells(brief["html"], "Status<") \
+                + cells(brief["html"], "<span"):
+            self.assertIn("white-space:nowrap", style)
+        self.assertTrue(cells(brief["html"], "<span"))
+        # An older report: its right-aligned figures stay on one line, its text stays wrapping.
+        for style in cells(old["html"], "15,020.00") + cells(old["html"], "-1,500.00"):
+            self.assertIn("white-space:nowrap", style)
+        for style in cells(old["html"], "Example Outdoor Club"):
+            self.assertNotIn("white-space:nowrap", style)
+
+    def test_table_first_text_part_comes_from_the_same_model(self):
+        (out,) = self.call(("xbRenderReport", brief_report(), BRIEF_CTX),)
+        self.assertEqual(out["text"].split("\n"), [
+            "STOCK EXPORT: DRIVE COPY NOT UPDATED",
+            "FAIL | Fri 11 Dec 2026, 14:02 SGT",
+            "",
+            "The 14:00 stock run finished, but 2 steps failed. Drive still shows the 13:00 stock.",
+            "",
+            "What | Status | Count | Action",
+            "- Drive delivery | FAIL | - | Forward to Claude",
+            "- Daily close file | FAIL | - | None: the next run retries",
+            "- Large balances [AC2] | WARN | 3 rows | Check the items in AutoCount",
+            "    Above the fake threshold",
+            "",
+            "STILL FINE",
+            "Nothing to do.",
+            "- The hourly export itself ran.",
+            "",
+            "Next: Forward this email to Claude.",
+            "",
+            "--",
+            "AC2-STOCK | run 3f9a2c1b | runbook: stock_balance_hourly_runbook.md",
+            BRIEF_CTX["footer"][0],
+        ])
+        # The banner, figures and an empty period follow the same model; the same call through xbReportText agrees.
+        kpis = [{"label": "Net sales", "value": "SGD 12,341", "delta": "+8.1%", "tone": "pos"}]
+        (banner, direct) = self.call(
+            ("xbRenderReport", brief_report(period="", kpis=kpis, status="INFO"), {**BRIEF_CTX, "banner": "TEST: x"}),
+            ("xbReportText", brief_report(), BRIEF_CTX))
+        self.assertEqual(banner["text"].split("\n")[:8], ["TEST: x", "", "STOCK EXPORT: DRIVE COPY NOT UPDATED", "INFO",
+                                                          "", brief_report()["headline"], "", "  Net sales: SGD 12,341 (+8.1%)"])
+        self.assertEqual(direct, out["text"])
+
+    def test_a_report_without_status_keeps_its_layout(self):
+        # Unchanged callers (the weekly AR/AP summary, the weekly sales reports) keep numbered sections, the Notes box
+        # and their text part; `next` alone adds the Next box and line.
+        plain, with_next = self.call(("xbRenderReport", report(), CTX),
+                                     ("xbRenderReport", report(next="Chase the two oldest customers."), CTX))
+        self.assertIn(">1. Customers overdue SGD 2,000 or more</div>", plain["html"])
+        self.assertIn(">Notes</strong>", plain["html"])
+        self.assertNotIn("<strong>Next:</strong>", plain["html"])
+        self.assertNotIn("Next:", plain["text"])
+        self.assertIn("<strong>Next:</strong> Chase the two oldest customers.</div>", with_next["html"])
+        self.assertEqual(with_next["text"].split("\n")[-6:-2], ["", "Next: Chase the two oldest customers.", "", "--"])
+        self.assertEqual(with_next["text"].replace("\n\nNext: Chase the two oldest customers.", ""), plain["text"])
+
+    def test_brief_helper_builds_a_valid_report(self):
+        opts = {"title": "Stock export: Drive copy not updated", "status": "FAIL", "when": "Fri 11 Dec 2026, 14:02 SGT",
+                "topline": "2 steps failed.", "next": "Forward this email to Claude.", "small": "AC2-STOCK | run 3f9a2c1b",
+                "rows": [{"what": "Drive delivery", "status": "FAIL", "action": "Forward to Claude"},
+                         {"what": "Large balances", "status": "WARN", "count": 3, "action": "Check AutoCount"},
+                         {"what": "Daily close file", "status": "", "count": ""}]}
+        built, bare, health = self.call(
+            ("xbBrief", opts),
+            ("xbBrief", {k: v for k, v in opts.items() if k not in ("when", "next", "small")}),
+            ("xbBrief", {**opts, "columns": ["Job", "Status", "Since", "What is wrong"], "heading": "Jobs",
+                         "small": ["Paused: none.", "HEALTH | record health_2026-12-11.json"], "next": ""}))
+        self.assertEqual(built, {
+            "title": opts["title"], "status": "FAIL", "period": opts["when"], "headline": "2 steps failed.", "kpis": [],
+            "sections": [{"heading": "", "kind": "table",
+                          "columns": [{"label": "What", "align": "left"}, {"label": "Status", "align": "left", "badge": True},
+                                      {"label": "Count", "align": "right"}, {"label": "Action", "align": "left"}],
+                          "rows": [{"cells": ["Drive delivery", "FAIL", "-", "Forward to Claude"]},
+                                   {"cells": ["Large balances", "WARN", "3", "Check AutoCount"]},
+                                   {"cells": ["Daily close file", "", "-", ""]}]}],
+            "notes": ["AC2-STOCK | run 3f9a2c1b"], "next": "Forward this email to Claude."})
+        self.assertEqual((bare["period"], bare["notes"]), ("", []))
+        self.assertNotIn("next", bare)
+        self.assertEqual([c["label"] for c in health["sections"][0]["columns"]], ["Job", "Status", "Since", "What is wrong"])
+        self.assertEqual((health["sections"][0]["heading"], health["notes"]),
+                         ("Jobs", ["Paused: none.", "HEALTH | record health_2026-12-11.json"]))
+        self.assertNotIn("next", health)
+        self.assertEqual(self.call(*[("xbReportProblem", r) for r in (built, bare, health)]), ["", "", ""])
+        # A bad value from a caller is not fixed up here: the sender's check refuses it.
+        (bad,) = self.call(("xbBrief", {**opts, "rows": [{"what": "x", "status": "SHIPPED"}]}))
+        (code,) = self.call(("xbReportProblem", bad))
+        self.assertEqual(code, "NOTICE_REPORT_VALUE")
+
     # ---- MIME ---- #
     def mime(self, **overrides):
         value = {"to": "director@example.com", "cc": "accounts-lead@example.com", "replyTo": "accounts@example.com",
@@ -569,12 +812,14 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(re.findall(style_number, outside), [])
         self.assertIn("const XB_FONT = 'font-family:' + XB_F.family + ';';", outside)
         tokens = self.tokens()
-        self.assertEqual(set(tokens), {"colour", "font", "size", "space", "tone", "severity"})
+        self.assertEqual(set(tokens), {"colour", "font", "size", "space", "tone", "severity", "status"})
         for name, value in tokens["colour"].items():
             self.assertRegex(value, r"^#[0-9a-f]{6}$", name)
         for names in tokens["tone"].values():
             for name in names:
                 self.assertIn(name, tokens["colour"])
+        for word, tone in tokens["status"].items():
+            self.assertIn(tone, tokens["tone"], word)
 
     def test_every_code_node_copy_matches_the_source(self):
         done = subprocess.run([sys.executable, str(GENERATOR), "--check"], capture_output=True, text=True, timeout=60,
@@ -582,9 +827,13 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         generator = load_generator()
         blocks = generator.source_blocks()
-        self.assertEqual(set(blocks), {"report-check", "render"})
+        self.assertEqual(set(blocks), {"report-check", "render", "brief"})
         used = {name for nodes in generator.TARGETS.values() for names in nodes.values() for name in names}
-        self.assertEqual(used, set(blocks), "every block is used by some sender")
+        # "brief" (xbBrief) is the caller helper: its first callers adopt it after #117 email tables E1, and the
+        # generator copies it into each one listed in TARGETS then. The senders use the other two.
+        self.assertEqual(used, {"report-check", "render"}, "every sender block is used by some sender")
+        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"],
+                         {"Validate Alert Request": ["report-check"], "Render Email": ["render"]})
         for block in blocks.values():
             self.assertTrue(block.isascii())
             self.assertNotIn("module.exports", block)
@@ -598,6 +847,12 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(generator.apply_blocks("a\n" + edited + "\nb", ["render"], blocks), "a\n" + blocks["render"] + "\nb")
         with self.assertRaises(ValueError):
             generator.apply_blocks("no markers here", ["render"], blocks)
+
+
+def change_rows(value, index, **extra):
+    value = copy.deepcopy(value)
+    value["sections"][0]["rows"][index].update(extra)
+    return value
 
 
 def _strings(value):

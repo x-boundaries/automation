@@ -229,7 +229,8 @@ class WorkflowShapeTests(unittest.TestCase):
         self.assertIs(inputs["convertFieldsToString"], False, "lines must stay an array")
         sub = json.loads(SUB_WORKFLOW.read_text(encoding="utf-8"))
         trigger = next(n for n in sub["nodes"] if n["type"] == "n8n-nodes-base.executeWorkflowTrigger")
-        declared = [(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]]
+        declared = [(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]
+                    if v["name"] != "report"]  # the sender's optional table-first input (#117 E1)
         self.assertEqual(declared, [(f["id"], f["type"]) for f in inputs["schema"]])
         # No automatic retry: a retried sub-workflow call could send a second email.
         for key in ("retryOnFail", "maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):

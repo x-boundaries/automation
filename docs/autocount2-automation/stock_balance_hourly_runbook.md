@@ -632,9 +632,7 @@ Run: 0123abcd
 Details: last_run_status.json in the Drive folder; runbook docs/autocount2-automation/stock_balance_hourly_runbook.md, section "Failure classes".
 
 --
-System: AC2-STOCK | Severity: ERROR | Key: run_failed:ledger_mismatch
-Times are SGT (UTC+08:00). Repeats of one system:key within 60 minutes are folded; at most 10 alert emails per system per 60 minutes.
-Log: n8n Data Table xb_alert_email_log. Contract: n8n-workflows/README.md, ops_alert_email.workflow.json.
+AC2-STOCK | ERROR | run_failed:ledger_mismatch | XB automation: repeats within 60 minutes are folded
 ```
 
 ### alert_status values
