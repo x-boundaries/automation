@@ -32,7 +32,9 @@ NEXT_BOX = "<strong>Next:</strong> forward this email to Claude.</div>"
 RECIPIENT_PLACEHOLDER = "REPLACE_WITH_OPERATIONS_INBOX"
 TABLE_PLACEHOLDER = "REPLACE_WITH_ALERT_LOG_TABLE_ID"
 INPUT_FIELDS = [("system", "string"), ("severity", "string"), ("key", "string"), ("short", "string"),
-                ("lines", "array")]
+                ("lines", "array"), ("report", "object")]
+# The one small-print line of an ordinary alert (#117 email tables E1): system, severity, key, the fold rule.
+FOLD_RULE = "XB automation: repeats within 60 minutes are folded"
 LOG_COLUMNS = ["system", "key", "severity", "outcome", "code", "folded_count", "sent_at"]
 LOG_NODES = ("Log Held Back Alert", "Log Email Sent", "Log Send Failed")
 RETURN_NODES = ("Return Sent", "Return Send Failed", "Return Held Back", "Return Rejected", "Return Internal Error")
@@ -73,6 +75,10 @@ SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "M
 SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL|TC-NOTICE|CONSIGN-INV|SIMBA-INV) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 CANARY = "CANARY-NOTE-0001-XYZ"
+# Markup, template and quote strings a caller's report could carry; each must reach the email as plain text.
+HOSTILE = ["Export <script>alert(1)</script>", '"><img src=x onerror=alert(1)>', "Hour: <b>14</b> & 'more'",
+           "<!-- x --><style>*{display:none}</style>", '<a href="https://example.com/x">click</a>',
+           "{{ $json.secret }} ${x} </td></tr></table>", "=cmd|calc & <iframe>", "&amp; &lt; literal"]
 # 6 Nov 2026 14:30:00 SGT, a fixed clock for every Decide run.
 NOW = datetime(2026, 11, 6, 6, 30, 0, tzinfo=timezone.utc)
 
@@ -116,6 +122,25 @@ def request(**overrides):
 
 def validated(**overrides):
     return {"valid": True, **request(**overrides)}
+
+
+def brief(**overrides):
+    """A table-first report an alert caller sends (email tables E1), fake values only."""
+    value = {
+        "title": "Stock export: ledger check failed",
+        "status": "FAIL",
+        "period": "",
+        "headline": "The 14:00 stock run stopped. Drive still shows the 13:00 stock.",
+        "kpis": [],
+        "sections": [{"heading": "", "kind": "table",
+                      "columns": [{"label": "What", "align": "left"}, {"label": "Status", "align": "left", "badge": True},
+                                  {"label": "Count", "align": "right"}, {"label": "Action", "align": "left"}],
+                      "rows": [{"cells": ["Ledger check", "FAIL", "-", "Forward to Claude"]},
+                               {"cells": ["Large balances", "WARN", "3 rows", "Check the items"]}]}],
+        "notes": ["run 01234567 | runbook: stock_balance_hourly_runbook.md"],
+    }
+    value.update(overrides)
+    return value
 
 
 def row(minutes_ago, outcome="sent", system="AC2-STOCK", key="run_failed:ledger_mismatch", row_id=None, **extra):
@@ -253,7 +278,7 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("generate_email_render", GENERATOR)
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
-        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {RENDER: ["render"]})
+        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {VALIDATE: ["report-check"], RENDER: ["render"]})
 
     def test_render_failed_reaches_the_log_row_and_never_the_answer(self):
         code = self.nodes["Log Email Sent"]["parameters"]["columns"]["value"]["code"]
@@ -374,8 +399,9 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
             harness.write_text(HARNESS, encoding="utf-8")
             cases_path = Path(tmp) / "cases.json"
             cases_path.write_text(json.dumps(cases), encoding="utf-8")
+            # UTF-8 explicitly: a plan carries the brand's middle dot, and Windows would read it as cp1252.
             done = subprocess.run([shutil.which("node"), str(harness), str(WORKFLOW), str(cases_path)],
-                                  capture_output=True, text=True, timeout=60)
+                                  capture_output=True, text=True, encoding="utf-8", timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
         results = json.loads(done.stdout)
         if not expect_ok:
@@ -706,8 +732,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertEqual(plan["mail_row"]["folded_count"], 0)
         text = plan["mail"]["text"]
         self.assertTrue(text.startswith("MEMBER-SYNC daily summary 2026-11-07: CLEAN\nNo stop condition found.\n\n--\n"), text)
-        self.assertIn("System: MEMBER-SYNC | Daily summary", text)
-        self.assertIn("Daily summaries are never folded", text)
+        self.assertTrue(text.endswith("\n--\nMEMBER-SYNC | Daily summary | XB automation: never folded"), text)
         self.assertNotIn("folded since", text)
         plan = self.decide([], self.daily(severity="WARN", short="STOP 2026-11-07"))
         self.assertEqual(plan["mail"]["subject"], "[XB daily] MEMBER-SYNC STOP 2026-11-07")
@@ -767,7 +792,8 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         plan = self.decide([], {"valid": True, **self.arap()})
         self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-ARAP ERROR run_failed:outstanding_mismatch")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
-        self.assertIn("System: AC2-ARAP | Severity: ERROR | Key: run_failed:outstanding_mismatch", plan["mail"]["text"])
+        self.assertTrue(plan["mail"]["text"].endswith(
+            "\n--\nAC2-ARAP | ERROR | run_failed:outstanding_mismatch | " + FOLD_RULE), plan["mail"]["text"])
         self.assertEqual(plan["mail_row"]["system"], "AC2-ARAP")
         # The reserved keys stay reserved for it too.
         bad = {"OPS_ALERT_KEY": [self.arap(key="alert_flood"), self.arap(key="daily_health", short="FAIL 1 jobs 2026-11-19")]}
@@ -1025,15 +1051,19 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                 self.assertIsNone(message["Reply-To"])
                 self.assertTrue(html.startswith("<!doctype html>"))
                 self.assertIn("<title>" + plan["mail"]["subject"] + "</title>", html)
-                self.assertIn("Log: n8n Data Table xb_alert_email_log.", html)
+                # One small-print line, no log table or contract paths (#117 email tables E1).
+                small = plan["mail"]["text"].split("\n--\n")[-1]
+                self.assertEqual(small.count("\n"), 0)
+                self.assertIn(">" + small + "</div>", html)
+                self.assertNotIn("xb_alert_email_log", small)
 
     def test_html_tone_badge_meta_and_next_box_follow_the_severity(self):
         expected = {  # email: (badge, bar colour, Next box, system)
-            "alert": ("ERROR", "#b42318", True, "AC2-STOCK"),
-            "fold": ("ERROR", "#b42318", True, "AC2-STOCK"),
-            "flood": ("WARN", "#93370d", True, "AC2-STOCK"),
-            "daily": ("INFO", "#067647", False, "MEMBER-SYNC"),
-            "health": ("ERROR", "#b42318", True, "HEALTH"),
+            "alert": ("ERROR", "#b3261e", True, "AC2-STOCK"),
+            "fold": ("ERROR", "#b3261e", True, "AC2-STOCK"),
+            "flood": ("WARN", "#8a5300", True, "AC2-STOCK"),
+            "daily": ("INFO", "#1f513f", False, "MEMBER-SYNC"),
+            "health": ("ERROR", "#b3261e", True, "HEALTH"),
         }
         for name, plan in self.fixtures().items():
             badge, bar, next_box, system = expected[name]
@@ -1046,15 +1076,15 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                 # The fixed box is HTML only.
                 self.assertNotIn("forward this email to Claude", text)
                 if next_box:
-                    self.assertLess(html.index(NEXT_BOX), html.index("Log: n8n Data Table"))
+                    self.assertLess(html.index(NEXT_BOX), html.index("XB automation: "))
         # WARN and INFO alerts of an ordinary system follow the same map.
         warn = self.decide([], validated(severity="WARN"))
         info = self.decide([], validated(severity="INFO"))
         _, _, warn_html = self.parts(self.render(warn))
         _, _, info_html = self.parts(self.render(info))
-        self.assertIn("background:#93370d;height:6px;", warn_html)
+        self.assertIn("background:#8a5300;height:6px;", warn_html)
         self.assertEqual(warn_html.count(NEXT_BOX), 1)
-        self.assertIn("background:#067647;height:6px;", info_html)
+        self.assertIn("background:#1f513f;height:6px;", info_html)
         self.assertEqual(info_html.count(NEXT_BOX), 0)
 
     def test_health_headline_shows_the_count_with_the_check_line_under_it(self):
@@ -1144,8 +1174,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                                             "folded_count": 0, "code": "", "sent_at": "2026-11-06T06:30:00.000Z"})
         text = plan["mail"]["text"]
         self.assertTrue(text.startswith("\n".join(self.health()["lines"]) + "\n\n--\n"), text)
-        self.assertIn("System: HEALTH | Daily health check", text)
-        self.assertIn("Daily health emails are never folded", text)
+        self.assertTrue(text.endswith("\n--\nHEALTH | Daily health check | XB automation: never folded"), text)
         plan = self.decide([], {"valid": True, **self.health(severity="INFO", short="OK 10 jobs 2026-11-23")})
         self.assertEqual(plan["mail"]["subject"], "[XB health] OK 10 jobs 2026-11-23")
 
@@ -1162,6 +1191,174 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         plan = self.decide(health_rows)
         self.assertIsNone(plan["held_outcome"])
         self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+
+    # ---- table-first report input (email tables E1) ---- #
+    def test_a_report_request_is_accepted_and_its_lines_may_be_empty(self):
+        for body in (request(report=brief()), request(report=brief(), lines=[]),
+                     request(severity="WARN", report=brief(status="TO DO")),
+                     request(severity="INFO", report=brief(status="OK", next="Nothing to do.")),
+                     self.health(report=brief(title="2 of 12 jobs need a look"))):
+            (out,) = self.validate(body)
+            self.assertEqual(out, {"valid": True, **body}, body["report"]["status"])
+        # A null report is no report: the request leaves exactly as a lines request does.
+        (out,) = self.validate(request(report=None))
+        self.assertEqual(out, validated())
+        self.assertNotIn("report", out)
+
+    def test_a_bad_report_is_refused_with_a_fixed_code_and_no_email(self):
+        def with_cells(cells):
+            value = brief()
+            value["sections"][0]["rows"][0]["cells"] = cells
+            return value
+
+        no_status = {k: v for k, v in brief().items() if k != "status"}
+        no_status["sections"] = [{**brief()["sections"][0], "heading": "Checks"}]
+        cases = {
+            "OPS_ALERT_REPORT_TYPE": [request(report="a report"), request(report=[brief()]), request(report=brief(title=5))],
+            "OPS_ALERT_REPORT_KEYS": [request(report=brief(html="<b>x</b>")),
+                                      request(report=brief(to="someone@example.com"))],
+            "OPS_ALERT_REPORT_TEXT": [request(report=brief(title="x" * 201)), request(report=brief(next="")),
+                                      request(report=brief(headline="tab\there"))],
+            "OPS_ALERT_REPORT_LIMIT": [request(report=brief(notes=["a", "b", "c"]))],
+            "OPS_ALERT_REPORT_VALUE": [request(report=brief(status="DONE")),
+                                       request(report=with_cells(["x", "SHIPPED", "-", "y"]))],
+            # The header word must fit the severity, so the colour and the log row never disagree.
+            "OPS_ALERT_REPORT_STATUS": [request(report=no_status), request(report=brief(status="OK")),
+                                        request(report=brief(status="WARN")),
+                                        request(severity="WARN", report=brief(status="FAIL")),
+                                        request(severity="INFO", report=brief(status="WARN")),
+                                        self.health(severity="INFO", short="OK 9 jobs 2026-11-23", report=brief())],
+            # A report belongs to one system too: no string in it may name another.
+            "OPS_ALERT_OTHER_SYSTEM": [request(report=brief(title="ENERGYGRID late")),
+                                       request(report=with_cells(["see MEMBER-SYNC", "FAIL", "-", "y"])),
+                                       request(report=brief(notes=["AC2-ARAP too"]))],
+            # Without a report the lines stay required.
+            "OPS_ALERT_LINES": [request(lines=[]), request(lines=[], report=None)],
+            "OPS_ALERT_KEYS": [{**request(report=brief()), "note": CANARY}],
+        }
+        for reason, bodies in cases.items():
+            for body, out in zip(bodies, self.validate(*bodies)):
+                with self.subTest(reason=reason, body=json.dumps(body)[:90]):
+                    self.assertEqual(out, {"valid": False, "reason": reason})
+
+    def test_a_report_subject_is_the_outcome_after_the_same_tag(self):
+        plan = self.decide([], validated(report=brief()))
+        self.assertEqual(plan["mail"]["subject"], "[XB alert] Stock export: ledger check failed")
+        self.assertEqual(plan["mail"]["report"], brief())
+        # The system code goes to the one small-print line.
+        self.assertEqual(plan["mail"]["small"], "AC2-STOCK | ERROR | run_failed:ledger_mismatch | " + FOLD_RULE)
+        # The text-only fallback: title, top line, the caller's lines, the small print.
+        self.assertEqual(plan["mail"]["text"], "\n".join([brief()["title"], brief()["headline"], *request()["lines"], "",
+                                                          "--", plan["mail"]["small"]]))
+        daily = self.decide([], self.daily(report=brief(status="OK", title="Member sync: clean")))
+        self.assertEqual(daily["mail"]["subject"], "[XB daily] Member sync: clean")
+        self.assertEqual(daily["mail"]["small"], "MEMBER-SYNC | Daily summary | XB automation: never folded")
+        health = self.decide([], {"valid": True, **self.health(report=brief(title="2 of 12 jobs need a look"))})
+        self.assertEqual(health["mail"]["subject"], "[XB health] 2 of 12 jobs need a look")
+        self.assertEqual(health["mail"]["small"], "HEALTH | Daily health check | XB automation: never folded")
+        # A lines request keeps its subject and carries no report.
+        lines_plan = self.decide([])
+        self.assertEqual(lines_plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+        self.assertIsNone(lines_plan["mail"]["report"])
+
+    def test_fold_flood_daily_and_health_rules_are_unchanged_for_a_report(self):
+        req = validated(report=brief())
+        self.assertEqual(self.decide([row(30)], req)["held_outcome"], "folded")
+        # The fold note moves into the one small-print line.
+        plan = self.decide([row(90, row_id=1), row(70, outcome="folded", row_id=2), row(40, outcome="folded", row_id=3)], req)
+        self.assertEqual(plan["mail"]["small"],
+                         "AC2-STOCK | ERROR | run_failed:ledger_mismatch | +2 folded since 13:00 | " + FOLD_RULE)
+        self.assertEqual(plan["mail_row"]["folded_count"], 2)
+        # A flood holds it back like any alert; the flood notice is the sender's own lines email.
+        busy = [row(5 * i + 1, key="k%d" % i, row_id=100 + i) for i in range(10)]
+        plan = self.decide(busy, req)
+        self.assertEqual(plan["held_outcome"], "folded_flood")
+        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK WARN alert_flood")
+        self.assertIsNone(plan["mail"]["report"])
+        # Daily and health reports are never folded or held, and never counted.
+        for rows, body in (([row(1, system="MEMBER-SYNC", key="daily_summary")] * 3,
+                            self.daily(report=brief(status="OK", title="Member sync: clean"))),
+                           ([row(m, system="HEALTH", key="k%d" % m) for m in range(1, 12)],
+                            {"valid": True, **self.health(report=brief())})):
+            plan = self.decide(rows, body)
+            self.assertIsNone(plan["held_outcome"])
+            self.assertEqual(plan["mail_row"]["folded_count"], 0)
+        # A report never changes a decision or a log row.
+        for name, rows in {"fresh": [], "fold": [row(30)], "flood": busy,
+                           "fold note": [row(90, row_id=1), row(70, outcome="folded", row_id=2)]}.items():
+            with self.subTest(scenario=name):
+                with_report, without = self.decide(rows, req), self.decide(rows)
+                self.assertEqual((with_report["held_outcome"], with_report["held_row"], with_report["mail_row"]),
+                                 (without["held_outcome"], without["held_row"], without["mail_row"]))
+
+    def test_a_report_email_is_built_from_the_report(self):
+        out = self.render(self.decide([], validated(report=brief())))
+        self.assertEqual(out["render_code"], "")
+        message, text, html = self.parts(out)
+        self.assertEqual(message["Subject"], "[XB alert] Stock export: ledger check failed")
+        lines = text.replace("\r\n", "\n").split("\n")
+        # A blank period shows the sent time in SGT; ERROR without its own Next gets the fixed one.
+        self.assertEqual(lines[:7], ["STOCK EXPORT: LEDGER CHECK FAILED", "FAIL | 6 Nov 2026 14:30 SGT", "",
+                                     brief()["headline"], "", "What | Status | Count | Action",
+                                     "- Ledger check | FAIL | - | Forward to Claude"])
+        self.assertEqual(lines[-5:], ["Next: Forward this email to Claude.", "", "--", brief()["notes"][0],
+                                      "AC2-STOCK | ERROR | run_failed:ledger_mismatch | " + FOLD_RULE])
+        for fragment in (">X-BOUNDARIES · OPS ALERT</div>", ">Stock export: ledger check failed</div>",
+                         'solid #b3261e">FAIL</span>', ">6 Nov 2026 14:30 SGT</span>",
+                         "<strong>Next:</strong> Forward this email to Claude.</div>", ">Forward to Claude</td>",
+                         ">AC2-STOCK | ERROR | run_failed:ledger_mismatch | " + FOLD_RULE + "</div>"):
+            self.assertIn(fragment, html)
+        self.assertNotIn(NEXT_BOX, html, "the lines email's box is not added to a report")
+        # The caller's own period and Next are kept; an INFO report gets no Next; WARN gets the fixed one.
+        own = self.render(self.decide([], validated(report=brief(period="Hour 14:00", next="Call the shop."))))
+        _, own_text, own_html = self.parts(own)
+        self.assertIn("\nFAIL | Hour 14:00\n", own_text.replace("\r\n", "\n"))
+        self.assertIn("<strong>Next:</strong> Call the shop.</div>", own_html)
+        self.assertNotIn("Forward this email to Claude", own_html)
+        _, info_text, info_html = self.parts(self.render(self.decide([], validated(severity="INFO", report=brief(status="OK")))))
+        self.assertNotIn("Next:", info_text)
+        self.assertNotIn("<strong>Next:</strong>", info_html)
+        _, _, warn_html = self.parts(self.render(self.decide([], validated(severity="WARN", report=brief(status="WARN")))))
+        self.assertIn("<strong>Next:</strong> Forward this email to Claude.</div>", warn_html)
+
+    def test_report_strings_land_in_the_email_as_text_only(self):
+        hostile = brief(title=HOSTILE[0], headline=HOSTILE[1], period=HOSTILE[2], next=HOSTILE[3], notes=[HOSTILE[4]])
+        section = hostile["sections"][0]
+        section["heading"] = HOSTILE[5]
+        section["columns"][3]["label"] = HOSTILE[6]
+        section["rows"][0]["cells"] = [HOSTILE[7], "FAIL", HOSTILE[0], HOSTILE[1]]
+        section["rows"][1]["sub"] = HOSTILE[2]
+        section["rows"][1]["tag"] = HOSTILE[6]
+        (checked,) = self.validate(request(report=hostile))
+        self.assertIs(checked["valid"], True, checked)
+        out = self.render(self.decide([], checked))
+        self.assertEqual(out["render_code"], "")
+        message, text, html = self.parts(out)
+        text = text.replace("\r\n", "\n")
+        body = html[html.index("<body"):]
+        for bad in ("<script", "<img", "<b>", "<!--", "<style", "<a ", "<iframe"):
+            self.assertNotIn(bad, body.lower())
+        for value in HOSTILE:
+            escaped = (value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+                       .replace("'", "&#39;"))
+            self.assertIn(escaped, html, value)
+            self.assertTrue(value in text or value.upper() in text, value)
+        self.assertEqual(message["Subject"], "[XB alert] " + HOSTILE[0])
+
+    def test_a_report_render_failure_sends_the_fallback_text_alone(self):
+        plan = self.decide([], validated(report=brief()))
+        broken = {**plan, "mail_row": {**plan["mail_row"], "sent_at": "not a time"}}
+        big_section = {"heading": "", "kind": "table", "columns": [{"label": "c", "align": "left"}] * 4,
+                       "rows": [{"cells": ["<&>" * 40] * 4}] * 25}
+        too_big = {**plan, "mail": {**plan["mail"], "report": brief(sections=[big_section] * 6)}}
+        for name, case in (("render throws", broken), ("html over 80,000 characters", too_big)):
+            with self.subTest(case=name):
+                out = self.render(case)
+                self.assertEqual(out["render_code"], "render_failed")
+                message = decode_raw(out["raw"])
+                self.assertEqual(message.get_content_type(), "text/plain")
+                self.assertEqual(message.get_payload(decode=True).decode("utf-8").replace("\r\n", "\n"), plan["mail"]["text"])
+                self.assertEqual(message["Subject"], plan["mail"]["subject"])
 
     def test_accounts_notice_rows_never_change_a_fold_or_flood_decision(self):
         # XB Accounts Notice Email (#321 B1) writes ACCOUNTS / ACCOUNTS-TEST rows into the same table, with

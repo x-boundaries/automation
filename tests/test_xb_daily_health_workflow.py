@@ -392,7 +392,8 @@ class ShapeTests(unittest.TestCase):
         self.assertEqual((value["system"], value["key"]), ("HEALTH", "daily_health"))
         sender = load(SENDER)
         trigger = next(n for n in sender["nodes"] if n["type"] == "n8n-nodes-base.executeWorkflowTrigger")
-        self.assertEqual([(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]],
+        self.assertEqual([(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]
+                          if v["name"] != "report"],  # the sender's optional table-first input (#117 E1)
                          [(f["id"], f["type"]) for f in params["workflowInputs"]["schema"]])
         for key in ("retryOnFail", "maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
             self.assertNotIn(key, node)
@@ -1480,9 +1481,7 @@ GOLDEN_TEXT = "\n".join([
     "No [XB health] email on a Monday by 09:00 means the checker is down: tell Claude.",
     "",
     "--",
-    "System: HEALTH | Daily health check",
-    "Times are SGT (UTC+08:00). Daily health emails are never folded and do not count toward the alert flood cap.",
-    "Log: n8n Data Table xb_alert_email_log. Contract: n8n-workflows/README.md, ops_alert_email.workflow.json.",
+    "HEALTH | Daily health check | XB automation: never folded",
 ])
 
 
