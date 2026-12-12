@@ -94,7 +94,8 @@ assert.equal(inputs.convertFieldsToString,false,'lines must stay an array');
 const opsPath=path.join(__dirname,'..','ops_alert_email.workflow.json');
 const ops=JSON.parse(fs.readFileSync(opsPath,'utf8'));
 const opsTrigger=ops.nodes.find(n=>n.type==='n8n-nodes-base.executeWorkflowTrigger');
-assert.deepEqual(inputs.schema.map(f=>[f.id,f.type]),opsTrigger.parameters.workflowInputs.values.map(v=>[v.name,v.type]));
+// The optional `report` input (table-first email) is not sent by this caller.
+assert.deepEqual(inputs.schema.map(f=>[f.id,f.type]),opsTrigger.parameters.workflowInputs.values.filter(v=>v.name!=='report').map(v=>[v.name,v.type]));
 assert.ok(!workflow.nodes.some(n=>n.credentials),'no credentials in the source export');
 // #333 LATER L1: Remove Duplicates keys on the per-incident dedupe_key, never on `key`, which is constant
 // per alert kind (a slip to $json.key would silently drop every later alert of that kind). Workflow scope
