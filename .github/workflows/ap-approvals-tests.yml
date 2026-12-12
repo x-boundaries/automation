@@ -6,7 +6,8 @@ on:
       # AP approvals (#117 G1-AP1): the four inactive exports, their shared code and its generator, the focused
       # offline test, the runbook, and the exports and test whose real Code nodes that test also runs (the
       # consignment invoice check that adds the rows, XB Accounts Notice Email that checks the notices, XB Ops
-      # Alert Email that checks the alerts), plus the n8n README, the offline validator and its policy file.
+      # Alert Email that checks the alerts), the AutoCount AP poster and its offline harness (the real poster's result
+      # files go into the real Sync), plus the n8n README, the offline validator and its policy file.
       # Exact entries keep the trigger surface owned.
       - "n8n-workflows/ap_approvals_add_row.workflow.json"
       - "n8n-workflows/ap_approvals_save_queue_file.workflow.json"
@@ -20,6 +21,8 @@ on:
       - "tests/test_consignment_invoice_check_workflow.py"
       - "n8n-workflows/accounts_notice_email.workflow.json"
       - "n8n-workflows/ops_alert_email.workflow.json"
+      - "autocount-ap-poster/xb_ap_poster.py"
+      - "tests/test_autocount_ap_poster.py"
       - "n8n-workflows/README.md"
       - "n8n-workflows/scripts/validate-n8n-workflows.cjs"
       - "n8n-workflow-policy.json"

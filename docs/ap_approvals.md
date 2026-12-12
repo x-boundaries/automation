@@ -65,7 +65,7 @@ automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the
 | `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
 | `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
 | `HELD`, note `Held (...)` | a check failed before AutoCount was called (reason codes in the note); the poster keeps the approval and checks it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
-| `HELD`, note `Not posted (...)` | AutoCount or the poster's link to it refused this approval (for example a closed period, a credit limit, or an AutoCount update); the poster never tries this approval again | fix the cause (ask accounts if unsure), then clear **Approve**: at the next sync the row goes back to `WAITING`, and a new **Approve** sends it again |
+| `HELD`, note `Not posted (...)` | AutoCount or the poster's link to it refused this approval (for example a closed period, a credit limit, or an AutoCount update); the poster never tries this approval again | fix the cause (ask accounts if unsure), then clear **Approve**: at the next sync the row goes back to `WAITING` with the note `Ready to approve again (last try not posted: <reason codes>)`, and a new **Approve** sends it again |
 | `POSTED` | the PI is in AutoCount (`ac2_doc_no`) | check it in AutoCount; tick **Undo** only to cancel it |
 | `UNDO_REQUESTED` | the undo file is written; the poster cancels the PI on its next run | nothing |
 | `CANCELLED` | the PI was cancelled by an undo (its AP invoice is cancelled with it); the row stays `CANCELLED` | AutoCount keeps the supplier invoice number on the cancelled PI and refuses it again, so the poster holds a new **Approve** of this row (`supplier_invoice_no_used_by_cancelled`). To re-enter the invoice, ask accounts to key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), then ask the automation owner to drop the row |
@@ -114,7 +114,9 @@ Through `XB Accounts Notice Email` (kinds and their closed lines: docs/accounts_
 - `AP_APPROVE`, every day at 09:00 when rows are `WAITING`: how many, up to 20 named (supplier, invoice number last 3
   characters, invoice date), the approval page link and where to find the Sheet. Ref `apapprove:<date>`, so one per day.
 - `AP_POSTED`, every day at 09:00 when the poster answered in the last 24 hours: posted (with the AutoCount number),
-  held (with reason codes), cancelled, dry run. Ref `apposted:<date>`.
+  held (`Held:`, with reason codes: the poster tries it again on every run), not posted (`Not posted:`, with reason
+  codes: AutoCount or its link refused it, so Approve must be cleared and ticked again), cancelled, dry run. The
+  last line says which is which. Ref `apposted:<date>`.
 
 No amounts in either: they are on the page and in the Sheet. Roles: to ACCOUNTS_INBOX, cc DIRECTOR and
 ACCOUNTS_LEAD. Until the go-live step both kinds stay out of `live_kinds`, so they go as TEST emails to the
@@ -212,15 +214,24 @@ Running the email again files nothing twice, sends no second notice, and adds th
    Put its link in Daily Notices `page_url`.
 4. **"OK AP approvals on"**, in this order (n8n refuses to publish a workflow whose Execute Workflow target is not
    published):
-   1. publish AP Approvals - Save Queue File, then AP Approvals - Add Row (skip any already published in step 2;
+   1. update the live copies from the merged exports: `XB Accounts Notice Email` first (it checks the lines Daily
+      Notices sends), then `AP Approvals - Sync Ticks And Results` and `AP Approvals - Daily Notices`. The copies
+      imported in step 2 (10 Dec 2026) run older code: without this, a refused approval gets a note saying the
+      poster tries it again, a `CANCELLED` row goes back to `WAITING`, and the daily email promises a retry that
+      never comes. For each: back up first; keep every private value (settings, workflow ids), the credential
+      bindings and the state (Sync and Daily Notices inactive; the notice email published, with its `test_mode`
+      and `live_kinds`); read back that the Code nodes and notes match the export and nothing else changed;
+   2. publish AP Approvals - Save Queue File, then AP Approvals - Add Row (skip any already published in step 2;
       both run only when called);
-   2. activate Sync and Daily Notices;
-   3. set `approval_rows` to `true` in the consignment check (and publish that change if the check is published);
-   4. share the Sheet (editor) and the page to accounts@.
+   3. activate Sync and Daily Notices;
+   4. set `approval_rows` to `true` in the consignment check (and publish that change if the check is published);
+   5. share the Sheet (editor) and the page to accounts@.
 
    Read back that all four AP workflows are published. The poster stays in dry run, so a tick gives `DRY_RUN` rows
    only. Read back after the next consignment email: one `WAITING` row, its pending file, no alert.
-5. **"OK AP approvals go-live"** (with the poster's own switch-on): share the Sheet and the page to the director and
+5. **"OK AP approvals go-live"** (with the poster's own switch-on): first read back that the live Sync, Daily
+   Notices and `XB Accounts Notice Email` still match the merged exports (step 4.1); if an export changed since,
+   update that copy again the same way. Then share the Sheet and the page to the director and
    the accounts lead; add `AP_APPROVE,AP_POSTED` to `live_kinds` of `XB Accounts Notice Email` so the notices go to
    accounts@ with the director and the accounts lead in cc. accounts@ files them under `Automation/Notices` (its
    Gmail filter).
@@ -231,7 +242,8 @@ Running the email again files nothing twice, sends no second notice, and adds th
   written to `approved/` or `undo/`. Leave Save Queue File and Add Row published: they run only when called, and
   the consignment check cannot be published again while Add Row is not.
 - The Sheet, the queue files and the page hold no secrets and are kept; delete them only on the owner's OK.
-- `XB Accounts Notice Email`: re-apply its backup (the new kinds are unused while the notices are off).
+- `XB Accounts Notice Email`: re-apply its backup (the new kinds are unused while the notices are off). Sync and
+  Daily Notices: re-apply the step 4.1 backups, inactive.
 
 ## Tests
 
@@ -241,5 +253,5 @@ Python's), duplicate `row_id`, a stale tick, undo on a row that is not posted, a
 invalid row, moved columns, a row moved during the write, every result status, results matched to the approval or
 undo they answer (a re-held approval, a retried undo, a posting after an undo), re-arming, the undo flow, the daily
 notices through the real `XB Accounts Notice Email` validator and the alerts through the real `XB Ops Alert Email`
-validator, and the consignment check's posting lines and approval row. `.github/workflows/ap-approvals-tests.yml`
+validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. `.github/workflows/ap-approvals-tests.yml`
 runs it with the validator and the shared-code drift check.
