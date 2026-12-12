@@ -1038,7 +1038,7 @@
   // ---- Home alerts (plan r2 section 9, without AR and AP: owner, 9 Dec 2026), in the plan's order. A
   // source the page has not loaded gives a "Not loaded" line instead of disappearing.
   function notLoaded(kind, title, page) {
-    return { kind: kind, level: "idle", word: "Not loaded", title: title + " not loaded on this page", detail: "", page: page, how: "The page has not read this file yet." };
+    return { kind: kind, level: "idle", word: "Not loaded", name: title, title: title + " not loaded on this page", detail: "", page: page, how: "The page has not read this file yet." };
   }
 
   /* topSellerStock(model, index, sel, opts) -> the period's top sellers by units with their stock now.
@@ -1100,7 +1100,8 @@
       var provHow = FINAL_RULE + " From the sales feed's month status.";
       out.push(prov.length
         ? { kind: "provisional", level: "warn", word: "Provisional", title: m.label + " figures are still provisional",
-            detail: prov.map(function (p) { return p + ": " + statusText(m.status[p]); }).join(" "), page: "report", how: provHow }
+            detail: prov.map(function (p) { return p + ": " + statusText(m.status[p]); }).join(" "), page: "report", how: provHow,
+            notFinal: prov.map(function (p) { return { platform: p, reasons: m.status[p].reasons.slice() }; }) }
         : { kind: "provisional", level: "ok", word: "Final", title: m.label + " figures are final on every platform", detail: "", page: "report", how: provHow });
       var nf = m.issues.noFee.length, un = m.issues.unallocated.length, held = m.held.reduce(function (n, h) { return n + h.orders; }, 0);
       var dcHow = "Counted from the sales feed for " + m.label + ": marketplace invoices with items but no fee line, vouchers or fees not shared to any item, and orders held for payment reconciliation.";
@@ -1152,6 +1153,121 @@
     return out;
   }
 
+  // ---- Home summary (#246 calm Home, owner's pick 12 Dec 2026: the answer first). The headline and the line
+  // under it are fixed templates over the Home tiles' own figures: Claude never writes them, and every figure
+  // they quote is a tile figure (or the target pace's gap), so the sentence cannot disagree with the numbers.
+  var MONTH_WORDS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  // Within 1% either way (inclusive) the headline says "level", so a tiny move never reads as a trend.
+  var LEVEL_WITHIN = 0.01;
+  function monthWord(ym, withYear) { return MONTH_WORDS[+ym.slice(5, 7) - 1] + (withYear ? " " + ym.slice(0, 4) : ""); }
+  // Money in sentences: "S$1,234.56", "-S$10.00".
+  function moneyText(c) { return (c < 0 ? "-" : "") + "S$" + formatCents(Math.abs(c)); }
+  // A tile period label in a sentence: "from 1 Nov 2026 to 10 Nov 2026" or "in Oct 2026".
+  function periodWords(label) { return / to /.test(label) ? "from " + label : "in " + label; }
+  function sentence(s) { s = str(s).trim(); return s && !/[.!?]$/.test(s) ? s + "." : s; }
+
+  /* homeSummary(model, feed, sel, opts) -> { headline, line, tone } for Home, from homeTiles(model, feed, sel).
+   * sel: as homeTiles ({ month, channels }; the page decides the default scope). opts: { targetPace } (optional:
+   * the same targetPace result the page gives homeAlerts; its ahead or behind state adds one sentence).
+   * tone: "ahead", "behind" or "level" against the compared period; "none" with nothing to compare;
+   * "no_sales" when nothing has sold (net sales, cost and units all zero) in the period. */
+  function homeSummary(model, feed, sel, opts) {
+    opts = opts || {};
+    var view = homeTiles(model, feed, sel);
+    var tile = function (k) { return view.tiles.filter(function (t) { return t.key === k; })[0]; };
+    var ns = tile("net_sales"), mb = tile("margin_before_fees"), tot = view.totals;
+    var running = view.period.partial, cmp = view.compare;
+    var prevYm = cmp ? cmp.from.slice(0, 7) : null;
+    var years = !cmp || prevYm.slice(0, 4) !== view.month.slice(0, 4);
+    var cur = monthWord(view.month, years), prev = cmp ? monthWord(prevYm, years) : "";
+    var tail = [];
+    if (mb.pctOfSales !== null) tail.push("Margin before fees is " + formatPct(mb.pctOfSales, 1) + " of net sales.");
+    var tp = opts.targetPace;
+    if (tp && tp.state === "behind") tail.push(tp.platform + " is " + moneyText(-tp.gap) + " behind its target pace so far this year.");
+    else if (tp && tp.state === "ahead") tail.push(tp.platform + (tp.gap === 0 ? " is on its target pace so far this year." : " is " + moneyText(tp.gap) + " ahead of its target pace so far this year."));
+    var withTail = function (s) { return [s].concat(tail).join(" "); };
+
+    if (ns.cents === 0 && tot.cost === 0 && tot.units === 0) {
+      return { headline: "No sales in " + monthWord(view.month, true) + (running ? " yet." : "."), line: "Figures to " + dayLabel(dayNum(view.period.to)) + ".", tone: "no_sales" };
+    }
+    var soFar = running ? " so far" : "";
+    if (!ns.prior || ns.change === null) {
+      var plain = cur + soFar + ": " + moneyText(ns.cents) + " net sales.";
+      var why = !ns.prior ? "No earlier period in the data to compare with."
+        : "Nothing to compare with: net sales were " + moneyText(ns.prior.thenCents) + " " + periodWords(ns.prior.label) + ".";
+      return { headline: plain, line: withTail(why), tone: "none" };
+    }
+    // A running month is compared with the same days of the month before ("so far"); a finished month with the
+    // whole month before (comparePeriod gives no comparison when a month starts late in the data).
+    var r = ns.change, level = Math.abs(r) <= LEVEL_WITHIN, tone = level ? "level" : r > 0 ? "ahead" : "behind";
+    var headline = level
+      ? cur + (running ? " is level with " : " was level with ") + prev + soFar + "."
+      : cur + (running ? " is " : " was ") + formatPct(Math.abs(r), 1) + (r > 0 ? " ahead of " : " behind ") + prev + soFar + ".";
+    var line = moneyText(ns.prior.nowCents) + " net sales " + periodWords(view.label) + ", against " + moneyText(ns.prior.thenCents) + " " + periodWords(ns.prior.label) + ".";
+    // A running month compares item lines on both sides (vouchers on no item are dated by month, not by day).
+    if (ns.prior.nowCents !== ns.cents) line += " Both leave out vouchers not tied to an item; with them, net sales are " + moneyText(ns.cents) + ".";
+    return { headline: headline, line: withTail(line), tone: tone };
+  }
+
+  // "Open ..." link words for an attention item's page, and the question "Ask Claude why" puts in the box
+  // (prefill only: the page never sends it without a press).
+  // The words name the page or view as its tab does ("Data issues", "Top sellers").
+  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Monthly report", checks: "Open Data issues", buying: "Open Buying", stock: "Open Top sellers" };
+  var ASK_WHY = {
+    target: "Why are we behind target pace, and what would it take to catch up?",
+    data_checks: "Which sales data checks are open this month, and what needs fixing?",
+    lost_demand: "Which items sold out fast and are still out, and what is on order?",
+    stock: "Which top sellers are low, out or below zero, and what is on order?",
+    files: "Which data files are late, and what does that mean for today's figures?",
+    provisional: "Why are this month's figures still provisional, and when do they turn final?"
+  };
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  var LEVEL_ORDER = { crit: 0, warn: 1, ok: 2, idle: 2 };
+
+  /* homeAttention(alerts) -> { items, quiet } from homeAlerts(...).
+   * items: the warn and crit alerts (crit first, then warn, each in homeAlerts' order), each with `open` (the
+   * link words) and `ask` (the "Ask Claude why" question). Month still provisional is a note, not an alarm, so
+   * it goes to the quiet line with the ok and idle alerts. quiet: one plain line, "" when there is nothing. */
+  function homeAttention(alerts) {
+    if (!Array.isArray(alerts)) throw fail("alerts", "a list is needed");
+    var items = [], ok = [], idle = [], notLoadedNames = [], provisional = "";
+    alerts.forEach(function (a) {
+      if (!a || !has(LEVEL_ORDER, a.level)) throw fail("alerts", "unknown level " + str(a && a.level));
+      if (a.kind === "provisional" && a.level === "warn") {
+        // The builder's reasons usually name their platform already ("Shopee final from 10 Dec"): no "Shopee: " then.
+        provisional = [sentence(a.title)].concat((a.notFinal || []).map(function (p) {
+          var said = p.reasons.join("; ");
+          return sentence(!said ? p.platform + " is not final yet" : said.indexOf(p.platform) === 0 ? said : p.platform + ": " + said);
+        })).join(" ");
+      } else if (a.level === "warn" || a.level === "crit") {
+        var item = Object.assign({}, a, { open: OPEN_WORDS[a.page] || "Open", ask: ASK_WHY[a.kind] || "Why does this need attention?" });
+        if (a.kind === "data_checks") {
+          // Plain words, and only the checks that found something.
+          var c = a.counts, parts = [];
+          if (c.noFee) parts.push(plural(c.noFee, "marketplace order has", "marketplace orders have") + " no fees yet");
+          if (c.unallocated) parts.push(plural(c.unallocated, "voucher or fee is", "vouchers or fees are") + " not shared to any item");
+          if (c.held) parts.push(plural(c.held, "order is", "orders are") + " held until its payment is matched");
+          item.title = parts.join(", ");
+          item.detail = c.noFee ? "Margin after fees reads high until those fees arrive." : "";
+        }
+        items.push(item);
+      } else if (a.word === "Not loaded") {
+        var n = str(a.name || a.title);
+        notLoadedNames.push(n.charAt(0).toLowerCase() + n.slice(1));
+      } else if (a.level === "ok") {
+        ok.push(sentence(a.title));
+      } else if (a.kind === "provisional" || a.kind === "data_checks") {
+        // No marketplace sale in the month yet: one sentence covers the month status and the data checks.
+        if (a.kind === "provisional") idle.push("No marketplace sales this month yet, so there is no month status or data check.");
+      } else {
+        idle.push(sentence(a.title));
+      }
+    });
+    items.sort(function (x, y) { return LEVEL_ORDER[x.level] - LEVEL_ORDER[y.level]; });  // stable: ties keep homeAlerts' order
+    var quiet = ok.concat(provisional ? [provisional] : [], idle, notLoadedNames.length ? ["Not loaded on this page: " + notLoadedNames.join(", ") + "."] : []);
+    return { items: items, quiet: quiet.join(" ") };
+  }
+
   // ---- Order planner (owner ruling, 9 Dec 2026; the Buying page wires it in lane H4).
   // Left at season start = stock today + open PO units arriving before the season - expected sales before
   // the season, not below 0. Order = season forecast - left at season start, rounded to whole units, not
@@ -1189,7 +1305,7 @@
     groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
-    topSellerStock: topSellerStock, homeAlerts: homeAlerts, orderPlan: orderPlan,
+    topSellerStock: topSellerStock, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
     reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff, diffLines: diffLines,
     reportEmail: reportEmail, saveHoldText: saveHoldText,
     formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
