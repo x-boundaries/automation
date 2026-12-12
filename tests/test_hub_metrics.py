@@ -62,6 +62,8 @@ process.stdin.on('end', () => {
           if (c.index) input.stock = H.topSellerStock(model, T.parseStockIndex(c.index, null), c.stockSel);
           return H.homeAlerts(input);
         }
+        case 'summary': return { summary: H.homeSummary(model, feed, c.sel, c.opts), tiles: H.homeTiles(model, feed, c.sel) };
+        case 'attention': return H.homeAttention(c.alerts);
         case 'selection': return H.selection(c.picked, c.options);
         case 'options': return H.filterOptions(c.values);
         case 'format': return { money: c.cents.map(H.formatCents), pct: c.ratios.map((r) => H.formatPct(r)) };
@@ -236,6 +238,51 @@ def check_ties(case, out, where):
             case.assertEqual(final_results(o["how"]), want, path + ": " + o["how"])
             n += len(want)
     return n
+
+
+def money_text(cents):
+    """Money as the Home summary writes it: "S$1,234.56", "-S$10.00"."""
+    return ("-" if cents < 0 else "") + "S$" + fc(abs(cents))
+
+
+def pct1(r):
+    """A ratio as the Home summary writes it: one decimal, "45.5%"."""
+    return "%.1f%%" % (r * 100)
+
+
+SUMMARY_FIGURE = re.compile(r"-?S\$[\d,]+\.\d{2}|\d+\.\d%")
+
+
+def summary_figures(summary):
+    return SUMMARY_FIGURE.findall(summary["headline"] + " " + summary["line"])
+
+
+def check_summary_ties(case, summary, view, target=None, where=""):
+    """Every figure the Home headline and line quote is one of the tiles' own figures (or the target pace gap),
+    and the headline's % is the net sales tile's change. Returns the number of figures checked."""
+    tiles = {t["key"]: t for t in view["tiles"]}
+    ns, mb = tiles["net_sales"], tiles["margin_before_fees"]
+    allowed = {money_text(ns["cents"])}
+    if ns["prior"] is not None:
+        allowed |= {money_text(ns["prior"]["nowCents"]), money_text(ns["prior"]["thenCents"])}
+    if ns["change"] is not None:
+        allowed.add(pct1(abs(ns["change"])))
+    if mb["pctOfSales"] is not None:
+        allowed.add(pct1(mb["pctOfSales"]))
+    if target and target.get("state") in ("ahead", "behind"):
+        allowed.add(money_text(abs(target["gap"])))
+    found = summary_figures(summary)
+    for f in found:
+        case.assertIn(f, allowed, "%s: %r is not a tile figure (%s)" % (where, f, summary))
+    if summary["tone"] in ("ahead", "behind"):
+        case.assertIn(" " + pct1(abs(ns["change"])) + " ", summary["headline"], where)
+        case.assertEqual(summary["tone"], "ahead" if ns["change"] > 0 else "behind", where)
+    if summary["tone"] in ("ahead", "behind", "level"):
+        case.assertTrue(summary["line"].startswith(money_text(ns["prior"]["nowCents"]) + " net sales "), where)
+        case.assertIn("against " + money_text(ns["prior"]["thenCents"]) + " ", summary["line"], where)
+    if summary["tone"] == "level":
+        case.assertLessEqual(abs(ns["change"]), 0.01, where)
+    return len(found)
 
 
 class HubCase(unittest.TestCase):
@@ -879,6 +926,205 @@ class AlertTests(HubCase):
             ("stock", "Not loaded"), ("files", "Not loaded")])
 
 
+def days_with(item_days, rows=(), **fields):
+    """A copy of an item days file with extra rows ([day, channel, item, units, net_sale, cost]) and fields."""
+    d = copy.deepcopy(item_days)
+    d.update(fields)
+    for day, ch, item, units, sale, cost in rows:
+        d["rows"].append([day, ch, item, units, sale, 0, sale, cost, 0, 0, 0, 0, None])
+    return d
+
+
+class HomeSummaryTests(HubCase):
+    """Calm Home (#246): the headline and the line under it are fixed templates over the tiles' own figures."""
+
+    # Fixture channels: 1 Shopify, 2 MG store, 3 JBM store. Day 0 = 1 Oct 2026, day 31 = 1 Nov 2026.
+    SHOPIFY, JBM = 1, 3
+
+    def summary(self, item_days, sel, feed=None, opts=None, ties=True):
+        out = self.call(fn="summary", itemDays=item_days, feed=feed, sel=sel, opts=opts)
+        if ties:
+            check_summary_ties(self, out["summary"], out["tiles"], (opts or {}).get("targetPace"), json.dumps(sel))
+        return out["summary"]
+
+    def test_running_month_behind(self):
+        s = self.summary(self.main["item_days"], {"month": "2026-11", "channels": ["esales"]}, self.main["feed"])
+        self.assertEqual(s, {
+            "headline": "November is 45.5% behind October so far.",
+            "line": "S$600.00 net sales from 1 Nov 2026 to 10 Nov 2026, against S$1,100.00 from 1 Oct 2026 to 10 Oct 2026."
+                    " Margin before fees is 38.3% of net sales.",
+            "tone": "behind"})
+
+    def test_running_month_ahead(self):
+        # Shopify + MG store: 1-10 Oct 300.00; 1-10 Nov 250.00 + 100.00 more = 350.00, 16.7% ahead.
+        d = days_with(self.main["item_days"], [(36, self.SHOPIFY, 3, 1, 10000, 6000)])
+        s = self.summary(d, {"month": "2026-11", "channels": ["shopify_mg"]})
+        self.assertEqual(s["headline"], "November is 16.7% ahead of October so far.")
+        self.assertEqual(s["tone"], "ahead")
+        self.assertTrue(s["line"].startswith("S$350.00 net sales from 1 Nov 2026 to 10 Nov 2026, against S$300.00 from 1 Oct 2026 to 10 Oct 2026."))
+
+    def test_level_within_one_percent(self):
+        cases = [(4800, "level", "November is level with October so far."),          # 298.00 against 300.00: -0.67%
+                 (4700, "level", "November is level with October so far."),          # exactly -1.0%: still level
+                 (4690, "behind", "November is 1.0% behind October so far."),        # -1.03%: rounds to 1.0%, but behind
+                 (5300, "level", "November is level with October so far.")]          # +1.0%
+        for extra, tone, headline in cases:
+            d = days_with(self.main["item_days"], [(36, self.SHOPIFY, 3, 1, extra, 0)])
+            s = self.summary(d, {"month": "2026-11", "channels": ["shopify_mg"]})
+            self.assertEqual((s["tone"], s["headline"]), (tone, headline), extra)
+
+    def test_finished_month_compares_with_the_whole_month_before(self):
+        d = days_with(self.main["item_days"], data_to="2026-11-30")
+        s = self.summary(d, {"month": "2026-11", "channels": ["esales"]}, self.main["feed"])
+        # Esales Nov 250.00 + 350.00 = 600.00; Oct 1,510.00 on item lines - 10.00 voucher on no item = 1,500.00.
+        self.assertEqual(s, {
+            "headline": "November was 60.0% behind October.",
+            "line": "S$600.00 net sales in Nov 2026, against S$1,500.00 in Oct 2026. Margin before fees is 38.3% of net sales.",
+            "tone": "behind"})
+
+    def test_all_channels_running_month_says_what_the_comparison_leaves_out(self):
+        s = self.summary(self.main["item_days"], {"month": "2026-11", "channels": ["All"]}, self.main["feed"])
+        # Like for like on item lines: 1,050.00 against 1,900.00; the tile's 1,047.00 has the -3.00 wholesale voucher.
+        self.assertEqual(s["headline"], "November is 44.7% behind October so far.")
+        self.assertEqual(s["line"], "S$1,050.00 net sales from 1 Nov 2026 to 10 Nov 2026, against S$1,900.00 from 1 Oct 2026 to 10 Oct 2026."
+                                    " Both leave out vouchers not tied to an item; with them, net sales are S$1,047.00."
+                                    " Margin before fees is 35.5% of net sales.")
+
+    def test_no_earlier_period_to_compare_with(self):
+        s = self.summary(self.main["item_days"], {"month": "2026-10", "channels": ["All"]}, self.main["feed"])
+        self.assertEqual(s, {"headline": "October 2026: S$2,665.00 net sales.",
+                             "line": "No earlier period in the data to compare with. Margin before fees is 33.9% of net sales.",
+                             "tone": "none"})
+
+    def test_nothing_sold_in_the_compared_days(self):
+        # JBM store sold nothing 1-10 Oct; 50.00 on 6 Nov. A change from zero is not a %: say there is nothing to compare.
+        d = days_with(self.main["item_days"], [(36, self.JBM, 0, 1, 5000, 3000)])
+        s = self.summary(d, {"month": "2026-11", "channels": ["jbm"]})
+        self.assertEqual(s, {"headline": "November so far: S$50.00 net sales.",
+                             "line": "Nothing to compare with: net sales were S$0.00 from 1 Oct 2026 to 10 Oct 2026. Margin before fees is 40.0% of net sales.",
+                             "tone": "none"})
+        # A return on 5 Oct makes those days negative: minus money reads "-S$10.00".
+        d = days_with(d, [(4, self.JBM, 0, -1, -1000, -600)])
+        s = self.summary(d, {"month": "2026-11", "channels": ["jbm"]})
+        self.assertIn("net sales were -S$10.00 from 1 Oct 2026 to 10 Oct 2026.", s["line"])
+
+    def test_no_sales_yet(self):
+        s = self.summary(self.main["item_days"], {"month": "2026-11", "channels": ["jbm"]})
+        self.assertEqual(s, {"headline": "No sales in November 2026 yet.", "line": "Figures to 10 Nov 2026.", "tone": "no_sales"})
+        d = days_with(self.main["item_days"], data_to="2026-11-30")
+        s = self.summary(d, {"month": "2026-11", "channels": ["key_account"]})
+        self.assertEqual(s, {"headline": "No sales in November 2026.", "line": "Figures to 30 Nov 2026.", "tone": "no_sales"})
+
+    def test_months_in_different_years_carry_the_year(self):
+        # The same rows a year-end later: December 2026 and January 2027.
+        d = days_with(self.main["item_days"], data_from="2026-12-01", data_to="2027-01-10")
+        d["unallocated"] = [[{"2026-10": "2026-12", "2026-11": "2027-01"}[u[0]]] + u[1:] for u in d["unallocated"]]
+        s = self.summary(d, {"month": "2027-01", "channels": ["shopify_mg"]})
+        self.assertEqual(s["headline"], "January 2027 is 16.7% behind December 2026 so far.")
+
+    def test_target_pace_behind_ahead_and_none(self):
+        sel = {"month": "2027-03", "channels": ["esales"]}
+        target = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-03"})
+        s = self.summary(self.pace["item_days"], sel, self.pace["feed"], {"targetPace": target})
+        self.assertTrue(s["line"].endswith(" Shopee is S$420.00 behind its target pace so far this year."), s["line"])
+        ahead = copy.deepcopy(self.fx["supplied_2027"])
+        ahead["targets"]["platforms"]["Shopee"]["annual_cents"] = 365000  # 74 of 365 days = 740.00 expected; actual 1,800.00
+        target = self.pace_call("target", supplied=ahead, sel={"platform": "Shopee", "asOfMonth": "2027-03"})
+        s = self.summary(self.pace["item_days"], sel, self.pace["feed"], {"targetPace": target})
+        self.assertTrue(s["line"].endswith(" Shopee is S$1,060.00 ahead of its target pace so far this year."), s["line"])
+        target = self.pace_call("target", supplied=None, sel={"platform": "Shopee", "asOfMonth": "2027-03"})
+        s = self.summary(self.pace["item_days"], sel, self.pace["feed"], {"targetPace": target})
+        self.assertNotIn("target", s["line"])
+
+    def test_every_fixture_month_and_channel_ties_to_the_tiles(self):
+        groups = self.main_call("parse")["groups"]
+        n = 0
+        for month in ("2026-10", "2026-11"):
+            for channels in [["All"]] + [[g["key"]] for g in groups] + [["esales", "jbm"], ["shopify_mg", "wholesale"]]:
+                out = self.main_call("summary", sel={"month": month, "channels": channels})
+                n += check_summary_ties(self, out["summary"], out["tiles"], where=month + " " + ",".join(channels))
+                for text in (out["summary"]["headline"], out["summary"]["line"]):
+                    self.assertNotRegex(text, r"XB05|item_lines|n/a|undefined|null|NaN")
+        self.assertGreater(n, 30)
+
+    def test_a_summary_figure_that_is_not_a_tile_figure_is_caught(self):
+        out = self.main_call("summary", sel={"month": "2026-11", "channels": ["esales"]})
+        bad = dict(out["summary"], headline="November is 45.4% behind October so far.")
+        with self.assertRaises(AssertionError):
+            check_summary_ties(self, bad, out["tiles"])
+        bad = dict(out["summary"], line=out["summary"]["line"].replace("S$1,100.00", "S$1,000.00"))
+        with self.assertRaises(AssertionError):
+            check_summary_ties(self, bad, out["tiles"])
+
+
+class HomeAttentionTests(HubCase):
+    """Calm Home (#246): only warn and crit alerts are listed; good news, idle lines and the provisional note fold
+    into one quiet line. Wording changes only: no check is added or dropped."""
+
+    def full_alerts(self, files=None):
+        target = self.pace_call("target", supplied=self.fx["supplied_2027"], sel={"platform": "Shopee", "asOfMonth": "2027-03"})
+        return self.main_call("alerts", month="2026-11", targetPace=target, speed=self.speed_result(),
+                              index=self.fx["index"], stockSel={"from": "2026-10-01", "to": "2026-10-31", "channels": ["All"]},
+                              now="2026-11-10T19:30:00+08:00",
+                              files=files if files is not None else [
+                                  {"name": "Sales and margin figures", "asOf": "2026-11-10T19:00:00+08:00", "staleAfterMinutes": 90},
+                                  {"name": "Item list", "asOf": "2026-11-10T07:00:00+08:00", "staleAfterMinutes": 70}])
+
+    def test_warn_and_crit_are_listed_crit_first_with_open_and_ask(self):
+        alerts = self.full_alerts()
+        out = self.call(fn="attention", alerts=alerts)
+        self.assertEqual([(a["kind"], a["level"]) for a in out["items"]], [
+            ("lost_demand", "crit"), ("stock", "crit"), ("target", "warn"), ("data_checks", "warn"), ("files", "warn")])
+        self.assertEqual([a["open"] for a in out["items"]],
+                         ["Open Buying", "Open top sellers", "Open Sales & margin", "Open data checks", "Open data checks"])
+        for a in out["items"]:
+            self.assertTrue(a["ask"].endswith("?") and a["how"], a["kind"])
+        by = {a["kind"]: a for a in out["items"]}
+        # Wording only: the data checks say only what they found, in plain words; the counts are unchanged.
+        self.assertEqual(by["data_checks"]["title"], "1 marketplace order has no fees yet, 1 order is held until its payment is matched")
+        self.assertEqual(by["data_checks"]["detail"], "Margin after fees reads high until those fees arrive.")
+        self.assertEqual(by["data_checks"]["counts"], {"noFee": 1, "unallocated": 0, "held": 1})
+        src = {a["kind"]: a for a in alerts}
+        for k in ("target", "lost_demand", "stock", "files"):
+            self.assertEqual((by[k]["title"], by[k]["detail"], by[k]["how"]), (src[k]["title"], src[k]["detail"], src[k]["how"]), k)
+        # Still provisional is a note, not an alarm: it is in the quiet line with the platforms' own reasons.
+        self.assertNotIn("provisional", by)
+        self.assertEqual(out["quiet"], "Nov 2026 figures are still provisional. Shopee: Final from 10 Dec 2026. Lazada: Final from 5 Jan 2027 (re-save window).")
+
+    def test_good_news_and_not_loaded_fold_into_the_quiet_line(self):
+        out = self.call(fn="attention", alerts=self.full_alerts(files=[
+            {"name": "Item list", "asOf": "2026-11-10T19:00:00+08:00", "staleAfterMinutes": 70}]))
+        self.assertNotIn("files", [a["kind"] for a in out["items"]])
+        self.assertTrue(out["quiet"].startswith("All data files are on schedule. Nov 2026 figures are still provisional."), out["quiet"])
+        out = self.call(fn="attention", alerts=self.main_call("alerts", month="2026-11"))
+        self.assertEqual([a["kind"] for a in out["items"]], ["data_checks"])
+        # A source the page has not loaded is named, never dropped.
+        self.assertTrue(out["quiet"].endswith("Not loaded on this page: target pace, lost demand, top seller stock, data file times."), out["quiet"])
+
+    def test_a_month_with_no_marketplace_sale_yet_is_one_quiet_sentence(self):
+        out = self.call(fn="attention", alerts=self.main_call("alerts", month="2026-12", marketplaceSold=False))
+        self.assertEqual(out, {"items": [], "quiet": "No marketplace sales this month yet, so there is no month status or data check."
+                                                     " Not loaded on this page: target pace, lost demand, top seller stock, data file times."})
+
+    def test_every_alert_lands_in_the_list_or_the_quiet_line(self):
+        alerts = [
+            {"kind": "target", "level": "ok", "word": "On pace", "title": "Shopee on or ahead of target pace by S$10.00.", "detail": "", "page": "sales", "how": "x"},
+            {"kind": "provisional", "level": "ok", "word": "Final", "title": "Oct 2026 figures are final on every platform", "detail": "", "page": "report", "how": "x"},
+            {"kind": "data_checks", "level": "warn", "word": "Data", "title": "t", "detail": "d", "page": "checks", "counts": {"noFee": 0, "unallocated": 2, "held": 0}, "how": "x"},
+            {"kind": "lost_demand", "level": "ok", "word": "Lost demand", "title": "Nothing sold out fast and stayed out", "detail": "", "page": "buying", "count": 0, "how": "x"},
+            {"kind": "stock", "level": "ok", "word": "Stock", "title": "Top sellers all have 2 weeks of cover or more", "detail": "", "page": "stock", "how": "x"},
+            {"kind": "files", "level": "ok", "word": "On time", "title": "All data files are on schedule", "detail": "", "page": "checks", "how": "x"},
+        ]
+        out = self.call(fn="attention", alerts=alerts)
+        self.assertEqual([(a["title"], a["detail"]) for a in out["items"]], [("2 vouchers or fees are not shared to any item", "")])
+        self.assertEqual(out["quiet"], "Shopee on or ahead of target pace by S$10.00. Oct 2026 figures are final on every platform."
+                                       " Nothing sold out fast and stayed out. Top sellers all have 2 weeks of cover or more. All data files are on schedule.")
+        for text in [out["quiet"]] + [a["title"] + " " + a["detail"] for a in out["items"]]:
+            self.assertNotRegex(text, r"XB05|unallocated|undefined|null")
+        self.assertEqual(self.error(fn="attention", alerts=[dict(alerts[0], level="loud")]), "alerts")
+        self.assertEqual(self.error(fn="attention", alerts=None), "alerts")
+
+
 class RealBuilderTests(unittest.TestCase):
     """The module's checks hold on what the real sales builder writes (fake lines, fake settings)."""
 
@@ -924,6 +1170,19 @@ class RealBuilderTests(unittest.TestCase):
             self.assertEqual(esales["totals"]["sales"], round(whole["sales"] * 100), ym)
             self.assertEqual(tiles["tiles"][0]["cents"], round(whole["sales"] * 100), ym)
             self.assertEqual(tiles["tiles"][4]["count"], whole["orders"], ym)
+
+    def test_home_summary_ties_to_the_tiles_on_real_files(self):
+        """Calm Home (#246): on what the real builder writes, every figure in the headline and line is a tile figure."""
+        months = [m["month"] for m in self.feed["months"]]
+        groups = run_node([{"fn": "parse", "itemDays": self.item_days}])[0]["groups"]
+        sels = [{"month": ym, "channels": ch} for ym in months for ch in [["All"]] + [[g["key"]] for g in groups]]
+        out = run_node([{"fn": "summary", "itemDays": self.item_days, "feed": self.feed, "sel": s} for s in sels])
+        tones = set()
+        for s, o in zip(sels, out):
+            self.assertNotIn("error", o, s)
+            check_summary_ties(self, o["summary"], o["tiles"], where=json.dumps(s))
+            tones.add(o["summary"]["tone"])
+        self.assertTrue(tones & {"ahead", "behind", "level"}, tones)
 
 
 if __name__ == "__main__":
