@@ -1213,7 +1213,8 @@
 
   // "Open ..." link words for an attention item's page, and the question "Ask Claude why" puts in the box
   // (prefill only: the page never sends it without a press).
-  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Monthly report", checks: "Open data checks", buying: "Open Buying", stock: "Open top sellers" };
+  // The words name the page or view as its tab does ("Data issues", "Top sellers").
+  var OPEN_WORDS = { sales: "Open Sales & margin", report: "Open Monthly report", checks: "Open Data issues", buying: "Open Buying", stock: "Open Top sellers" };
   var ASK_WHY = {
     target: "Why are we behind target pace, and what would it take to catch up?",
     data_checks: "Which sales data checks are open this month, and what needs fixing?",

@@ -1076,7 +1076,7 @@ class HomeAttentionTests(HubCase):
         self.assertEqual([(a["kind"], a["level"]) for a in out["items"]], [
             ("lost_demand", "crit"), ("stock", "crit"), ("target", "warn"), ("data_checks", "warn"), ("files", "warn")])
         self.assertEqual([a["open"] for a in out["items"]],
-                         ["Open Buying", "Open top sellers", "Open Sales & margin", "Open data checks", "Open data checks"])
+                         ["Open Buying", "Open Top sellers", "Open Sales & margin", "Open Data issues", "Open Data issues"])
         for a in out["items"]:
             self.assertTrue(a["ask"].endswith("?") and a["how"], a["kind"])
         by = {a["kind"]: a for a in out["items"]}
