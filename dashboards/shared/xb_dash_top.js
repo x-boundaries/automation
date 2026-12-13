@@ -36,6 +36,12 @@
  *                     Close button close it, and focus goes back to the bubble. The panel is
  *                     mounted once at the end of the page and is never redrawn, so the
  *                     conversation stays across the page's own page and tab changes. mountTop uses it.
+ *                     Inline placement (#246, owner 12 Dec 2026): on a page that asks for it (Home), the
+ *                     same panel sits in the page's own column over 640px, and at 640px and under a
+ *                     sticky Ask bar at the bottom of the screen opens it full screen. The page switches
+ *                     placement per page with setPlacement; there is only ever one conversation.
+ *                     open({question}) puts a question in the box and never sends it: the viewer presses
+ *                     Send, so no question reaches Claude without that press.
  *   4. mountSplash    the full-page Google Drive splash: loads every listed file (at most 4 at a
  *                     time), ticks each one off, says which file is still loading after 15
  *                     seconds, and unlocks the page only when every file has loaded. A failed file
@@ -71,6 +77,8 @@
   // under (as in #448). Change this one word to switch; the CSS follows the classes set from it.
   var DOCK_LAYOUT = "full";
   var DOCK_FULL_QUERY = DOCK_LAYOUT === "side" ? "(max-width: 800px)" : "all";
+  // Phone width, the same 640px as the CSS: the filter chip and sheet, and the inline Ask bar.
+  var PHONE_QUERY = "(max-width: 640px)";
   var SLOW_ANSWER_MS = 10000;                 // an answer with no text yet after this long says what may be holding it
   var MULTI_FIND_AT = 11;                     // a multi-select with this many options or more gets a Find box
 
@@ -107,6 +115,8 @@
     reloading: "Reloading…",
     close: "Close",
     closeLabel: "Close Ask Claude",
+    barText: "Ask Claude about this page",
+    barGo: "Ask",
     pages: "Pages",
     filters: "Filters",
     done: "Done",
@@ -723,19 +733,40 @@
       return v;
     }
     function paintChip() { if (chipVal) chipVal.textContent = chipText(cfg.filters, values()); }
-    function openSheet(on) {
+    // widened: the screen grew past phone width while the sheet was open. The row is then drawn in
+    // place again, so focus stays where it is (the chip is not shown over 640px).
+    function openSheet(on, widened) {
       if (!chipBtn || on === sheetOpen) return;
       sheetOpen = on;
       ctlEl.classList.toggle("xbt-open", on);
       back.hidden = !on;
       chipBtn.setAttribute("aria-expanded", on ? "true" : "false");
+      // While open, the sheet is a modal dialog for screen readers, so the page behind it is not read;
+      // closed (and over 640px, where it is the row itself) it is a plain group.
+      sheet.setAttribute("role", on ? "dialog" : "group");
+      if (on) sheet.setAttribute("aria-modal", "true"); else sheet.removeAttribute("aria-modal");
       if (on) { var first = focusables(sheet)[0]; if (first) first.focus(); }
-      else chipBtn.focus();
+      else if (!widened) chipBtn.focus();
+      else {
+        // Focus was on Done, which is not shown with the row in place (the browser may already have
+        // dropped it to the page): the row's first control takes it, as focus was in the open sheet.
+        var ae = document.activeElement;
+        if (!ae || ae === document.body || (sheet.contains(ae) && !ae.getClientRects().length)) {
+          var firstShown = focusables(sheet)[0];
+          if (firstShown) firstShown.focus();
+        }
+      }
     }
     if (chipBtn) {
       chipBtn.addEventListener("click", function () { openSheet(!sheetOpen); });
       q(root, "done").addEventListener("click", function () { openSheet(false); });
       back.addEventListener("click", function () { openSheet(false); });
+      // The screen widened past phone width (a turned tablet, a wider window): the sheet closes, so it
+      // never holds Esc and Tab for a row that is now drawn in place.
+      var phoneMq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia(PHONE_QUERY) : null;
+      if (phoneMq && phoneMq.addEventListener) {
+        phoneMq.addEventListener("change", function () { if (!phoneMq.matches && sheetOpen) openSheet(false, true); }, lsn);
+      }
       root.addEventListener("keydown", function (ev) {
         if (!sheetOpen) return;
         if (ev.key === "Escape" && !ev.defaultPrevented && !ev.isComposing) { ev.preventDefault(); openSheet(false); return; }
@@ -994,7 +1025,14 @@
       setStarters: function (list) { el.starters.innerHTML = startersHtml(list); paint(); },
       setStatus: function (text) { statusOverride = text || null; paint(); },
       getPick: function () { return { model: pick.model, effort: pick.effort }; },
-      focusInput: function () { el.input.focus(); }
+      focusInput: function () { el.input.focus(); },
+      // Puts a question in the box (in place of what is there), with the cursor at its end. It never
+      // sends: onSend runs only when the viewer presses Send or Enter.
+      prefill: function (text) {
+        el.input.value = String(text == null ? "" : text).slice(0, Q_MAX);
+        var end = el.input.value.length;
+        el.input.setSelectionRange(end, end);
+      }
     };
     paint();
     return api;
@@ -1005,6 +1043,15 @@
       '<svg class="xbt-fab-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false">' +
       '<path d="M4 4.5h16v11.5H10l-5 4v-4H4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>' +
       "<span>" + esc(cfg.heading || TEXT.askHeading) + "</span></button>";
+  }
+
+  // The inline placement's opener at phone width: a bar at the bottom of the screen that looks like the
+  // question box with an Ask button. It is one button; its name is the box text.
+  function barHtml(cfg, idp) {
+    return '<div class="xbt-askbar" data-xbt="bar" hidden><button type="button" class="xbt-askbar-btn" data-xbt="barbtn" ' +
+      'aria-haspopup="dialog" aria-expanded="false" aria-controls="' + idp + '-dock">' +
+      '<span class="xbt-askbar-box" data-xbt="bartext">' + esc(cfg.barText || TEXT.barText) + "</span>" +
+      '<span class="xbt-askbar-go" aria-hidden="true">' + esc(TEXT.barGo) + "</span></button></div>";
   }
 
   function focusables(el) {
@@ -1020,8 +1067,16 @@
   // cfg: every mountAsk setting, plus
   //   shrink    the element that makes room for an open side panel (DOCK_LAYOUT "side" only; default
   //             document.body);
+  //   placement "bubble" (default) or "inline";
+  //   inline    the element the panel sits in for inline placement over 640px (the page's Ask column).
+  //             The panel is moved into it, so the page must not draw over it; a page that redraws
+  //             that part calls setPlacement("inline", newElement) and gets the same conversation back.
+  //             It belongs inside the element the splash keeps hidden (cfg.app of mountSplash);
+  //   barText   the inline Ask bar's text at phone width (default "Ask Claude about this page");
   //   onOpen(), onClose().
-  // Returns the mountAsk controller plus open(), close(), toggle(), isOpen(), panel and bubble.
+  // Returns the mountAsk controller plus open({question}), close(), toggle(), isOpen() (the full-screen
+  // panel is open), setPlacement(placement, inline), placement(), setBarText(text), panel and bubble.
+  // open({question}) fills the question box and never sends (see mountAsk prefill).
   // Mount it once per page: the conversation lives in this panel, which page and tab changes never
   // redraw. A second mount on the same page is refused, whatever its idPrefix.
   function mountAskDock(host, cfg) {
@@ -1030,20 +1085,57 @@
     if (!idOk(idp)) fail("idPrefix must be a plain name");
     var docEl = document.documentElement;
     if (docEl.hasAttribute("data-xbt-ask")) fail("Ask Claude is already on this page; mount it once");
+    var placement = checkPlacement(cfg.placement || "bubble", cfg.inline);
+    var inlineEl = cfg.inline || null;
     host = host || document.body;
     var shrink = cfg.shrink || document.body;
     var wrap = document.createElement("div");
     wrap.className = "xbt-dock-root";
-    wrap.innerHTML = fabHtml(cfg, idp) +
+    wrap.innerHTML = fabHtml(cfg, idp) + barHtml(cfg, idp) +
       '<div class="xbt-dock" id="' + idp + '-dock" role="dialog" aria-modal="false" aria-labelledby="' + idp + '-askHead" hidden></div>';
     var fab = wrap.querySelector('[data-xbt="fab"]'), panel = wrap.querySelector(".xbt-dock");
+    var bar = wrap.querySelector('[data-xbt="bar"]'), barBtn = wrap.querySelector('[data-xbt="barbtn"]');
     var ask = mountAsk(panel, Object.assign({}, cfg, { idPrefix: idp, closeButton: true }));
+    var section = panel.querySelector(".xbt-ask");
     var closeBtn = panel.querySelector('[data-xbt="close"]');
     var mq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia(DOCK_FULL_QUERY) : null;
+    var phoneMq = typeof window !== "undefined" && window.matchMedia ? window.matchMedia(PHONE_QUERY) : null;
     var open = false, returnTo = null;
     docEl.setAttribute("data-xbt-ask", idp);
     shrink.classList.add("xbt-dock-shrink");
     host.appendChild(wrap);
+
+    function checkPlacement(p, el) {
+      if (p !== "bubble" && p !== "inline") fail("placement must be \"bubble\" or \"inline\"");
+      if (p === "inline" && !(el && el.nodeType === 1)) fail("inline placement needs the element the panel sits in");
+      return p;
+    }
+    // Where the panel is now: in the page's column (inline over 640px), or in the full-screen dock.
+    function inColumn() { return placement === "inline" && !(phoneMq && phoneMq.matches); }
+    function opener() { return placement === "inline" ? barBtn : fab; }
+    // Puts the panel where the placement and width say, and shows the one opener that applies: the
+    // bubble (bubble placement), the bar (inline at phone width) or none (inline in the column).
+    function place() {
+      var active = document.activeElement;
+      var hadFocus = !!active && section.contains(active);
+      if (inColumn()) {
+        // The full-screen panel was open when the screen widened: it closes, and the conversation
+        // (and any text in the box) moves into the column with focus.
+        if (open) closeDock(true);
+        if (section.parentNode !== inlineEl) inlineEl.appendChild(section);
+        section.classList.add("xbt-ask-inline");
+      } else {
+        if (section.parentNode !== panel) panel.appendChild(section);
+        section.classList.remove("xbt-ask-inline");
+      }
+      fab.hidden = open || placement !== "bubble";
+      bar.hidden = open || inColumn() || placement !== "inline";
+      if (hadFocus && !section.contains(document.activeElement)) {
+        if (active.getClientRects().length) active.focus();
+        else if (!open) opener().focus();
+      }
+    }
+    if (phoneMq && phoneMq.addEventListener) phoneMq.addEventListener("change", place);
 
     function full() { return open && !!(mq && mq.matches); }
     // Full screen (every width while DOCK_LAYOUT is "full"): a modal dialog, so the page behind does
@@ -1055,39 +1147,53 @@
     if (mq && mq.addEventListener) mq.addEventListener("change", syncMode);
 
     function focusIn() {
-      var input = panel.querySelector('[data-xbt="input"]');
+      var input = section.querySelector('[data-xbt="input"]');
       if (input && input.getClientRects().length && !input.disabled) input.focus();
       else closeBtn.focus();
     }
-    function doOpen() {
+    // opts: {question}: the question goes into the box, unsent (an "Ask Claude why" button). Anything
+    // else (a click event from the bubble or the bar) opens the panel as it is.
+    function doOpen(opts) {
+      var question = opts && typeof opts.question === "string" ? opts.question : null;
+      if (question !== null) ask.prefill(question);
+      if (inColumn()) {
+        // The panel is already on screen in the page's column: bring it into view and focus the box.
+        section.scrollIntoView({ block: "nearest" });
+        focusIn();
+        return;
+      }
       if (open) { focusIn(); return; }
       var active = document.activeElement;
-      returnTo = active && active !== document.body && active !== fab ? active : null;
+      returnTo = active && active !== document.body && active !== fab && active !== barBtn ? active : null;
       open = true;
       panel.hidden = false;
-      // The bubble is hidden while the panel is open, so it keeps aria-expanded="false" (a hidden
-      // control announces nothing); the panel's Close button is the way back.
-      fab.hidden = true;
+      // The opener (bubble or bar) is hidden while the panel is open, so it keeps aria-expanded="false"
+      // (a hidden control announces nothing); the panel's Close button is the way back.
+      place();
       docEl.classList.add("xbt-dock-open");
       syncMode();
       document.addEventListener("keydown", onDocKey);
       focusIn();
       if (cfg.onOpen) cfg.onOpen();
     }
-    function doClose() {
+    // moving: the panel is closing because it moves into the page's column (place() handles focus).
+    function closeDock(moving) {
       if (!open) return;
       open = false;
       panel.hidden = true;
-      fab.hidden = false;
       docEl.classList.remove("xbt-dock-open");
       document.removeEventListener("keydown", onDocKey);
       syncMode();
-      // Focus goes back to what opened the panel: the bubble, or a page control that called open().
-      var back = returnTo && returnTo.isConnected && !returnTo.disabled && returnTo.getClientRects().length ? returnTo : fab;
+      var back = returnTo;
       returnTo = null;
-      back.focus();
+      if (!moving) {
+        place();
+        // Focus goes back to what opened the panel: the bubble or bar, or a page control that called open().
+        (back && back.isConnected && !back.disabled && back.getClientRects().length ? back : opener()).focus();
+      }
       if (cfg.onClose) cfg.onClose();
     }
+    function doClose() { closeDock(false); }
 
     // Esc closes the open panel wherever focus is (also on the page beside a side panel), unless
     // something inside handled it first (an open multi-select list stops its own Esc).
@@ -1095,7 +1201,8 @@
       if (ev.key === "Escape" && open && !ev.isComposing && !ev.defaultPrevented) { ev.preventDefault(); doClose(); }
     }
 
-    fab.addEventListener("click", doOpen);
+    fab.addEventListener("click", function () { doOpen(); });
+    barBtn.addEventListener("click", function () { doOpen(); });
     closeBtn.addEventListener("click", doClose);
     panel.addEventListener("keydown", function (ev) {
       if (ev.key !== "Tab" || !full()) return;
@@ -1106,18 +1213,31 @@
       else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
     });
 
+    place();
+
     return Object.assign({}, ask, {
       open: doOpen,
       close: doClose,
       toggle: function () { if (open) doClose(); else doOpen(); },
       isOpen: function () { return open; },
+      // Per page: "inline" (Home: the page's column, or the bar on a phone) or "bubble". The panel,
+      // its conversation and the text in its box move with it; nothing is redrawn.
+      setPlacement: function (p, el) {
+        checkPlacement(p, el || inlineEl);
+        if (el) inlineEl = el;
+        placement = p;
+        place();
+      },
+      placement: function () { return placement; },
+      setBarText: function (text) { wrap.querySelector('[data-xbt="bartext"]').textContent = text || TEXT.barText; },
       panel: panel,
       bubble: fab
     });
   }
 
   // cfg: {band, controls, ask, idPrefix}. The band and controls go into root; Ask Claude goes behind
-  // the chat bubble (mountAskDock), added at the end of cfg.ask.host (default document.body).
+  // the chat bubble (mountAskDock), added at the end of cfg.ask.host (default document.body), or in
+  // the page's column with cfg.ask.placement "inline" and cfg.ask.inline.
   // Focus order: the band's tabs, the controls, then the page's main part, then the bubble last.
   function mountTop(root, cfg) {
     cfg = cfg || {};
@@ -1276,7 +1396,7 @@
 
   return {
     Q_MAX: Q_MAX, MAX_STARTERS: MAX_STARTERS, SLOW_AFTER_MS: SLOW_AFTER_MS, CONCURRENCY: CONCURRENCY, FILE_TIMEOUT_MS: FILE_TIMEOUT_MS,
-    DOCK_LAYOUT: DOCK_LAYOUT, DOCK_FULL_QUERY: DOCK_FULL_QUERY, SLOW_ANSWER_MS: SLOW_ANSWER_MS, MULTI_FIND_AT: MULTI_FIND_AT,
+    DOCK_LAYOUT: DOCK_LAYOUT, DOCK_FULL_QUERY: DOCK_FULL_QUERY, PHONE_QUERY: PHONE_QUERY, SLOW_ANSWER_MS: SLOW_ANSWER_MS, MULTI_FIND_AT: MULTI_FIND_AT,
     TEXT: TEXT, DEFAULT_MODELS: DEFAULT_MODELS, DEFAULT_EFFORTS: DEFAULT_EFFORTS,
     esc: esc, bandHtml: bandHtml, controlsHtml: controlsHtml, orderedActions: orderedActions,
     multiSummary: multiSummary, multiNext: multiNext, chipText: chipText,
