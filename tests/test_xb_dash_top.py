@@ -21,6 +21,7 @@ to the browser path if it is not in a standard place).
 import html as htmllib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -421,7 +422,7 @@ var PAGE = %s, FRAMES = %s, frames = [];
 FRAMES.forEach(function (f) {
   var el = document.createElement("iframe");
   el.name = f[0];
-  el.style.cssText = "display:block;border:0;width:" + f[1] + "px;height:2400px";
+  el.style.cssText = "display:block;border:0;width:" + f[1] + "px;height:" + (f[2] || 2400) + "px";
   el.srcdoc = PAGE;
   document.body.appendChild(el);
   frames.push(el);
@@ -1173,6 +1174,218 @@ class ShellLayout(LayoutAsserts, unittest.TestCase):
         self.assertEqual((r["brand"], r["summary"]), (["b2"], "Example brand two"))
         for key in SHELLS:
             self.assertEqual(self.s(key)["log"]["changes"], [["month", "2029-12"], ["cmp", "full"], ["channel", ["c2"]]], f"{key}")
+
+
+# Ask Claude inline (#246 slice 3): Home holds the panel in its own column over 640px and a bar at the
+# bottom of a phone screen; the other pages keep the bubble; one conversation throughout. Frames are
+# 667px tall, a real phone screen.
+INLINE_FRAMES = [("inline", 1280, 667), ("inline", 375, 667), ("inline", 360, 667),
+                 ("inline-dark", 1280, 667), ("inline-dark", 375, 667)]
+# Scenarios that change their frame's width once (headless Chrome sends a frame only its first width
+# change). Each runs alone, so no other frame moves the page's focus before it is read.
+RESIZE_FRAMES = [("inline-sheet-widen", 375, 667), ("inline-ask-widen", 375, 667), ("inline-ask-narrow", 1280, 667)]
+INLINE_PHONES = [("inline", 375), ("inline", 360), ("inline-dark", 375)]
+INLINE_WIDE = [("inline", 1280), ("inline-dark", 1280)]
+WHY_Q = "Why is example item one low on stock, and what is on order?"
+
+
+class InlineAsk(LayoutAsserts, unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as tmp:
+            page = build_harness(tmp)
+            got = run_chrome(page, tmp, INLINE_FRAMES, "inline")
+            for i, frame in enumerate(RESIZE_FRAMES):
+                got += run_chrome(page, tmp, [frame], "resize%d" % i)
+        cls.r = {(f["scenario"], f["width"]): f["result"] for f in got}
+
+    def s(self, key):
+        res = self.r.get(key)
+        if res is None:
+            self.fail(f"{key[0]} @ {key[1]}px did not finish")
+        if res.get("error"):
+            self.fail(f"{key[0]} @ {key[1]}px failed in the page: {res['error'][:400]}")
+        self.assertEqual(res["pageErrors"], [], f"{key}: no errors in the page's event handlers")
+        return res
+
+    def test_home_puts_ask_in_its_column_on_a_wide_screen(self):
+        for key in INLINE_WIDE:
+            h = self.s(key)["home"]
+            self.assertEqual((h["placement"], h["where"]), ("inline", "column"), f"{key}: the panel sits in the page's column")
+            self.assertTrue(h["askShown"] and h["inlineClass"], key)
+            self.assertFalse(h["fabShown"] or h["barShown"] or h["dockOpen"], f"{key}: no bubble, no bar, no full-screen panel")
+            self.assertFalse(h["closeShown"], f"{key}: nothing to close in the column")
+            self.assertEqual(h["headBg"], "rgba(0, 0, 0, 0)", f"{key}: the column card has no navy heading row (one navy band)")
+            self.near(h["askRect"]["left"], h["colRect"]["left"], "the panel fills the column")
+            self.near(h["askRect"]["right"], h["colRect"]["right"], "the panel fills the column")
+            self.assertGreater(h["askRect"]["left"], h["mainRect"]["right"], f"{key}: the column is right of the figures")
+            self.assertEqual(h["overflow"], [], key)
+
+    def test_phone_shows_a_bar_that_leaves_the_headline_and_two_numbers_clear(self):
+        for key in INLINE_PHONES:
+            h = self.s(key)["home"]
+            self.assertEqual((h["placement"], h["where"]), ("inline", "dock"), key)
+            self.assertTrue(h["barShown"] and not h["fabShown"], f"{key}: the sticky bar in place of the bubble")
+            self.assertFalse(h["askShown"] or h["dockOpen"], f"{key}: the panel waits behind the bar")
+            self.assertEqual(h["viewport"]["innerHeight"], 667)
+            bar = h["barRect"]
+            self.near(bar["bottom"], 667, "the bar sits at the bottom of the screen")
+            self.near(bar["left"], 0, "full width")
+            self.near(bar["right"], key[1], "full width")
+            self.assertGreaterEqual(h["barBtnHeight"], 44 - 0.01, "the bar is a 44px target")
+            self.assertLessEqual(h["h1"]["bottom"], bar["top"], f"{key}: the headline is above the bar")
+            for k in h["kpis"][:2]:
+                self.assertLessEqual(k["bottom"], bar["top"], f"{key}: the first two numbers are above the bar")
+            self.assertTrue(h["barName"].startswith("Ask Claude about this month"), h["barName"])
+            self.assertEqual(h["overflow"], [], f"{key}: nothing past the right edge")
+            for t in h["targets"]:
+                self.assertGreaterEqual(t["height"], 44 - 0.01, f"{key}: touch target {t['name']!r}")
+
+    def test_ask_why_fills_the_box_and_never_sends(self):
+        for key in INLINE_PHONES + INLINE_WIDE:
+            r = self.s(key)
+            why = r["why"]
+            self.assertEqual(why["input"], WHY_Q, f"{key}: the question is in the box")
+            self.assertEqual(why["sentCount"], 0, f"{key}: nothing reached the engine")
+            self.assertEqual(why["messages"], [], f"{key}: nothing in the conversation")
+            self.assertTrue(why["focusOnInput"], f"{key}: focus is in the box, ready to press Send")
+            if key in INLINE_PHONES:
+                self.assertTrue(why["isOpen"] and why["dockOpen"], f"{key}: the panel opens full screen")
+            else:
+                self.assertFalse(why["isOpen"] or why["dockOpen"], f"{key}: the panel is already in the column")
+            self.assertEqual(r["why2"], {"input": "Second example question", "sentCount": 0}, f"{key}: a second Ask why replaces it")
+            self.assertEqual(r["salesWhy"], {"input": "Example question from Sales", "sentCount": 1}, f"{key}: with the bubble too")
+            self.assertEqual(r["sent"]["log"], [WHY_Q], f"{key}: Send is the one way it reaches the engine")
+            self.assertEqual(r["sent"]["input"], "")
+
+    def test_inline_and_bubble_share_one_conversation(self):
+        convo = [WHY_Q, "Example answer 1"]
+        for key in INLINE_PHONES + INLINE_WIDE:
+            r = self.s(key)
+            self.assertEqual(r["sent"]["messages"], convo, key)
+            sales = r["sales"]
+            self.assertEqual((sales["placement"], sales["where"]), ("bubble", "dock"), f"{key}: other pages use the bubble")
+            self.assertTrue(sales["fabShown"] and not sales["barShown"], key)
+            opened = r["salesOpen"]
+            self.assertTrue(opened["dockOpen"], key)
+            self.assertEqual(opened["messages"], convo, f"{key}: the bubble's panel holds the same conversation")
+            self.assertEqual(r["salesClosed"]["focused"], "Ask Claude", f"{key}: closing goes back to the bubble")
+            back = r["back"]
+            self.assertEqual(back["messages"], convo, f"{key}: and Home holds it again")
+            self.assertEqual(back["input"], "Example question from Sales", f"{key}: with the text left in the box")
+            self.assertEqual(back["where"], "dock" if key in INLINE_PHONES else "column", key)
+            self.assertEqual(r["log"]["sent"], [WHY_Q], f"{key}: one question sent in the whole walk")
+
+    def test_closing_the_full_screen_panel_returns_to_the_ask_why_button(self):
+        for key in INLINE_PHONES:
+            closed = self.s(key)["closed"]
+            self.assertFalse(closed["dockOpen"], key)
+            self.assertTrue(closed["barShown"], f"{key}: the bar is back")
+            self.assertEqual(closed["focused"], "Ask Claude why", f"{key}: focus goes back to what opened it")
+
+    def test_focus_order_ends_with_ask(self):
+        for key in INLINE_PHONES + INLINE_WIDE:
+            tabs = self.s(key)["home"]["tabbables"]
+            regions = [t["region"] for t in tabs]
+            self.assertNotIn("other", regions, key)
+            first_ask = regions.index("ask")
+            self.assertEqual(set(regions[first_ask:]), {"ask"}, f"{key}: Ask Claude comes last ({regions})")
+            if key in INLINE_PHONES:
+                self.assertEqual(tabs[-1]["name"], "Ask Claude about this monthAsk", f"{key}: the bar is last")
+            self.assertEqual(self.s(key)["homeBreakers"], [], key)
+
+    def test_a_bad_placement_is_refused(self):
+        for key in INLINE_PHONES + INLINE_WIDE:
+            self.assertEqual(self.s(key)["badPlacement"], "XBT_CONFIG", key)
+
+    def test_splash_hides_ask_until_every_file_has_loaded(self):
+        for key in INLINE_PHONES + INLINE_WIDE:
+            r = self.s(key)
+            self.assertEqual(r["locked"], {"askShown": False, "barShown": False}, f"{key}: no panel and no bar while locked")
+            self.assertEqual(r["unlocked"], {"askShown": True}, key)
+
+    def test_widening_moves_the_open_panel_into_the_column(self):
+        r = self.s(("inline-ask-widen", 375))
+        b, a = r["before"], r["after"]
+        self.assertIsNotNone(a, "the frame's width change reached the page")
+        self.assertTrue(b["isOpen"] and b["dockOpen"] and b["where"] == "dock", "open full screen at phone width")
+        self.assertEqual(a["viewport"]["innerWidth"], 1280, "the frame widened")
+        self.assertFalse(a["isOpen"] or a["dockOpen"], "the full-screen panel closed")
+        self.assertEqual(a["where"], "column")
+        self.assertNotIn("xbt-dock-open", a["htmlClass"])
+        self.assertNotIn("xbt-dock-full", a["htmlClass"], "the page scrolls again")
+        self.assertEqual(a["messages"], [WHY_Q, "Example answer 1"], "the conversation came along")
+        self.assertEqual(a["input"], "Example draft", "the draft came along")
+        self.assertTrue(a["focusOnInput"], "focus stayed in the box")
+        self.assertFalse(a["barShown"] or a["fabShown"])
+
+    def test_narrowing_moves_the_panel_behind_the_bar(self):
+        r = self.s(("inline-ask-narrow", 1280))
+        b, a = r["before"], r["after"]
+        self.assertIsNotNone(a, "the frame's width change reached the page")
+        self.assertEqual((b["where"], b["focusOnInput"]), ("column", True))
+        self.assertEqual(a["viewport"]["innerWidth"], 375, "the frame narrowed")
+        self.assertEqual(a["where"], "dock")
+        self.assertFalse(a["isOpen"] or a["dockOpen"], "it does not jump open full screen")
+        self.assertTrue(a["barShown"])
+        self.assertEqual(a["focused"], "Ask Claude about this monthAsk", "focus goes to the bar, not into a hidden panel")
+        self.assertEqual(a["input"], "Example draft")
+        self.assertEqual(a["messages"], [WHY_Q, "Example answer 1"])
+
+    # ---- The phone filter sheet from slice 1, with the #467 review's LATER items L1 and L2.
+    def test_open_sheet_is_a_modal_dialog_for_screen_readers(self):
+        for key in INLINE_PHONES:
+            r = self.s(key)
+            opened, closed = r["sheet"]["state"], r["sheetClosed"]
+            self.assertEqual((opened["role"], opened["modal"]), ("dialog", "true"), f"{key}: open, it is a modal dialog")
+            self.assertEqual(opened["labelledBy"], "i-sheetHead", "named by its Filters heading")
+            self.assertEqual((closed["role"], closed["modal"]), ("group", None), f"{key}: closed, a plain group again")
+            self.assertTrue(closed["focusOnChip"])
+
+    def test_tab_and_shift_tab_wrap_inside_the_open_sheet(self):
+        for key in INLINE_PHONES:
+            sh = self.s(key)["sheet"]
+            self.assertTrue(sh["tabFromLast"]["isFirst"], f"{key}: Tab on the last control goes to the first ({sh['tabFromLast']})")
+            self.assertTrue(sh["shiftTabFromFirst"]["isLast"], f"{key}: Shift+Tab on the first goes to the last ({sh['shiftTabFromFirst']})")
+
+    def test_sheet_covers_the_bubble_and_the_ask_panel_covers_the_sheet(self):
+        for key in INLINE_PHONES:
+            sh = self.s(key)["sheet"]
+            self.assertIn(sh["overBubble"], ("sheet", "sheet backdrop"), f"{key}: the open sheet is above the bubble")
+            self.assertEqual(sh["overPage"], "sheet backdrop", f"{key}: the backdrop covers the page")
+            self.assertEqual(sh["askOverSheet"], "ask panel", f"{key}: Ask Claude opened over the sheet is on top")
+            self.assertTrue(sh["afterAskClose"]["open"], f"{key}: closing Ask Claude leaves the sheet open")
+
+    def test_widening_past_640px_closes_the_sheet_without_holding_esc(self):
+        r = self.s(("inline-sheet-widen", 375))
+        self.assertTrue(r["before"]["open"] and r["before"]["focused"] == "Done", r["before"])
+        w = r["widened"]
+        self.assertIsNotNone(w, "the frame's width change reached the page")
+        self.assertEqual(w["width"], 1280, "the frame widened")
+        self.assertFalse(w["open"], "the sheet closed")
+        self.assertEqual((w["role"], w["modal"], w["chipExpanded"]), ("group", None, "false"))
+        self.assertFalse(w["focusOnChip"], "focus does not go to the chip, which is not shown over 640px")
+        self.assertTrue(w["focusVisible"] and w["focusInRow"], f"focus is on a control in the row: {w['focused']!r}")
+        self.assertFalse(w["escHeld"], "Esc is no longer taken by a closed sheet")
+
+
+class CssFallbacks(unittest.TestCase):
+    def test_hidden_row_rule_does_not_depend_on_has(self):
+        # A browser without :has() drops a whole selector list it cannot read (#467 review L4), so
+        # .xbt-ctl[hidden] must stand in a rule of its own, and every :has() rule must hold one selector.
+        css = re.sub(r"/\*.*?\*/", "", CSS.read_text(encoding="utf-8"), flags=re.S)
+        rules = [(sel.strip(), body) for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)]
+        alone = [b for sel, b in rules if sel == ".xbt-ctl[hidden]"]
+        self.assertEqual(len(alone), 1, "one rule with only .xbt-ctl[hidden]")
+        self.assertIn("display: none", alone[0])
+        for sel, _ in rules:
+            if ":has(" in sel:
+                # Only commas outside brackets split a selector list (":has(p, table)" is one selector).
+                depth, top_level = 0, 0
+                for ch in sel:
+                    depth += {"(": 1, ")": -1}.get(ch, 0)
+                    top_level += ch == "," and depth == 0
+                self.assertEqual(top_level, 0, f"a :has() rule shares its selector list: {sel}")
 
 
 if __name__ == "__main__":

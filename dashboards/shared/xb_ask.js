@@ -298,6 +298,7 @@
   // ---- Figure ledger: every number (and every string holding a digit) Claude was given in this chat.
   function newLedger() { return { nums: [], strs: {} }; }
   var NUM_IN_TEXT = /-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?/g;
+  var MONEY_WORD = /^[-−+]?(?:S\$|US\$|\$|SGD|USD|MYR|RM)\d/i;   // S$1,100.00, -S$10.00, SGD1200
   function ledgerAdd(led, v) {
     if (typeof v === "number") { if (isFinite(v)) led.nums.push(v); return; }
     if (typeof v === "string") {
@@ -305,10 +306,15 @@
       if (v.length <= 120) led.strs[v] = 1;
       // Dates and seasons inside a string are not figures ("2026-08-01 to 2026-12-07" must not add 1, 8 or 12).
       var t = stripDates(v), m;
+      // "-S$10.00" is minus ten: move the sign past the currency so the number keeps it.
+      t = t.replace(/[-−]\s?(S\$|US\$|\$|SGD\s?|USD\s?|MYR\s?|RM\s?)(?=\d)/gi, "$1-");
       NUM_IN_TEXT.lastIndex = 0;
       while ((m = NUM_IN_TEXT.exec(t))) led.nums.push(parseFloat(m[0].replace(/,/g, "")));
-      // Words that hold a digit (item codes, sizes, labels) are known strings too.
-      v.split(/[\s,;:()[\]{}"|]+/).forEach(function (w) { if (/\d/.test(w) && /[A-Za-z]/.test(w) && w.length <= 60) led.strs[w] = 1; });
+      // Words that hold a digit (item codes, sizes, labels) are known strings too. Money is a figure, not a
+      // word: "S$1,100.00" splits at its comma, and a known "S$1" would cut an answer's S$1,100.00 to "100.00".
+      v.split(/[\s,;:()[\]{}"|]+/).forEach(function (w) {
+        if (/\d/.test(w) && /[A-Za-z]/.test(w) && w.length <= 60 && !MONEY_WORD.test(w)) led.strs[w] = 1;
+      });
       return;
     }
     if (Array.isArray(v)) { v.forEach(function (x) { ledgerAdd(led, x); }); return; }

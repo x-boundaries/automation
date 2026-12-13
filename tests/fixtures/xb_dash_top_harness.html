@@ -36,10 +36,17 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
 .demo-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: var(--surface);
   border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
 #main { display: grid; gap: 16px; min-width: 0; }
+/* The "inline" scenarios: Home with Ask Claude in its own column, as in the Option A mock-up. */
+.demo-grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 28px; align-items: start; min-width: 0; }
+.demo-grid > * { min-width: 0; }
+#askcol:empty { display: none; }
 @media (max-width: 640px) {
   .demo-h1 { font-size: 1.6rem; }
   .demo-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .demo-kpi b { font-size: 1.3rem; }
+  .demo-grid { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  /* The page keeps room at its bottom for the Ask bar. */
+  body.demo-inline { padding-bottom: 96px; }
 }
 </style>
 <!-- EMBED dashboards/shared/xb_dash_top.css -->
@@ -56,7 +63,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   "use strict";
   var T = window.XBDashTop;
   var scenario = window.name || "top";
-  var out = { scenario: scenario, steps: [] };
+  var out = { scenario: scenario, steps: [], pageErrors: [] };
+  // Errors thrown in event handlers (a width change, a click) do not stop a scenario; they are kept here.
+  window.addEventListener("error", function (e) { out.pageErrors.push(String(e.message)); });
   function done() { window.__xbt_result = out; window.__xbt_done = true; }
   function rect(el) {
     if (!el) return null;
@@ -446,6 +455,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   function regionOf(el) {
     if (el.closest(".xbt-band")) return "band";
     if (el.closest("#ctrls")) return "controls";
+    if (el.closest(".xbt-ask")) return "ask";
     if (el.closest("#figures")) return "main";
     if (el.closest(".xbt-dock-root")) return "ask";
     return "other";
@@ -538,7 +548,223 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     try { m.top.band.setCurrent("nope"); out.badCurrent = "accepted"; } catch (e) { out.badCurrent = e.code; }
   }
 
+  // ---- Ask Claude inline (#246 slice 3): Home holds the panel in its own column (a bar at phone
+  // width), the other pages use the bubble, and there is one conversation throughout.
+  var WHY_Q = "Why is example item one low on stock, and what is on order?";
+  function mountInline(theme) {
+    if (theme) document.documentElement.setAttribute("data-theme", theme);
+    document.body.classList.add("demo-inline");
+    var log = { sent: [], tabs: [] };
+    var main = document.getElementById("figures");
+    // As in the mock-up: the figures and the footer line on the left, Ask Claude's column on the right.
+    main.innerHTML = '<div class="demo-grid"><div><main id="main" tabindex="-1"></main><div id="foot"></div></div><aside id="askcol"></aside></div>';
+    var askcol = document.getElementById("askcol");
+    var top = T.mountTop(document.getElementById("top"), {
+      idPrefix: "i",
+      band: { title: "Example Co · Performance Hub", meta: "Figures to 21 Jan, 03:00", tabs: PAGES, current: "home",
+              onTab: function (id) { log.tabs.push(id); show(id); } },
+      ask: {
+        placement: "inline", inline: askcol, barText: "Ask Claude about this month",
+        starters: ["Why is January behind December?", "Which example brands sold slower?"],
+        // A stand-in engine: on Send it adds the question and an answer, as the pages' engines do.
+        onSend: function (t) {
+          log.sent.push(t);
+          top.ask.addMessage({ role: "user", text: t });
+          top.ask.addMessage({ role: "assistant", text: "Example answer " + log.sent.length });
+        }
+      }
+    });
+    top.ask.setState({ ready: true });
+    var ctrlsEl = document.createElement("div");
+    ctrlsEl.id = "ctrls";
+    main.parentNode.insertBefore(ctrlsEl, main);
+    T.mountFoot(document.getElementById("foot"), { readAt: "21 Jan, 03:00", onReload: function () {} });
+    var m = { top: top, log: log, controls: null };
+    function show(id) {
+      m.controls = T.mountControls(ctrlsEl, { idPrefix: "i", label: "Filters and page actions", hidden: id === "home", chip: true,
+        filters: shellFilters(id), actions: [{ id: "reload", label: "Reload", primary: true, onClick: function () {} }] });
+      document.getElementById("main").innerHTML = MAIN[id] + (id === "home"
+        ? '<button type="button" class="xbt-btn" data-why>Ask Claude why</button>' : "");
+      var why = q("#main [data-why]");
+      if (why) why.addEventListener("click", function () { top.ask.open({ question: WHY_Q }); });
+      top.ask.setPlacement(id === "home" ? "inline" : "bubble");
+    }
+    show("home");
+    m.show = show;
+    return m;
+  }
+  // Changes the frame's width and resolves with snap() once the width-change event has come and gone,
+  // or null if none came. The test runs these scenarios each in a Chrome of its own: other frames
+  // would take the page's focus in the meantime. Headless Chrome draws a frame (and sends media query
+  // changes) only when something asks for one, so a running animation keeps frames coming meanwhile.
+  function resizeFrame(w, snap) {
+    var pump = document.createElement("div");
+    pump.style.cssText = "position:fixed;left:0;top:0;width:2px;height:2px;pointer-events:none;animation:xbt-spin 1s linear infinite";
+    document.body.appendChild(pump);
+    var mql = window.matchMedia("(max-width: 640px)");   // the shell's phone width
+    var got = new Promise(function (r) { mql.addEventListener("change", function () { r(true); }, { once: true }); });
+    window.frameElement.style.width = w + "px";
+    return Promise.race([got, sleep(3000).then(function () { return false; })]).then(function (changed) {
+      return changed ? sleep(50).then(snap) : null;
+    }).then(function (res) { pump.remove(); return res; });
+  }
+  function askWhere() {
+    var sec = q(".xbt-ask");
+    return sec.closest("#askcol") ? "column" : sec.closest(".xbt-dock") ? "dock" : "other";
+  }
+  function inlineSnap(label) {
+    var sec = q(".xbt-ask"), input = q('.xbt-ask [data-xbt="input"]'), bar = q(".xbt-askbar"), fab = q(".xbt-fab");
+    var active = document.activeElement;
+    return {
+      label: label, viewport: viewport(), where: askWhere(), placement: null, phone: window.matchMedia(T.PHONE_QUERY).matches,
+      askShown: visible(sec), inlineClass: sec.classList.contains("xbt-ask-inline"),
+      dockOpen: visible(q(".xbt-dock")), dockModal: q(".xbt-dock").getAttribute("aria-modal"),
+      barShown: visible(bar), barRect: visible(bar) ? rect(bar) : null, barName: name(q('[data-xbt="barbtn"]')),
+      barBtnHeight: rect(q('[data-xbt="barbtn"]')).height,
+      fabShown: visible(fab), closeShown: visible(q('.xbt-ask [data-xbt="close"]')),
+      askRect: visible(sec) ? rect(sec) : null, colRect: rect(q("#askcol")), mainRect: rect(q("#main")),
+      headBg: getComputedStyle(q(".xbt-ask-headrow")).backgroundColor,
+      input: input.value, focused: active ? name(active) : "", focusOnInput: active === input,
+      messages: Array.prototype.map.call(document.querySelectorAll(".xbt-ask .xbt-msg .xbt-body"), function (b) { return b.textContent; }),
+      h1: rect(q("#main .demo-h1")), kpis: Array.prototype.map.call(document.querySelectorAll("#main .demo-kpi"), rect),
+      overflow: Array.prototype.filter.call(document.querySelectorAll("#app *, .xbt-dock-root *"), function (el) {
+        return visible(el) && rect(el).right > document.documentElement.clientWidth + 0.5;
+      }).map(function (el) { return el.className || el.tagName; }),
+      targets: targets(document.querySelector(".xbt-dock-root")).concat(visible(sec) ? targets(sec) : []),
+      tabbables: shellTabbables().map(function (t) { return { name: t.name, region: t.region }; })
+    };
+  }
+  function sheetState() {
+    var sheet = q("#ctrls .xbt-sheet"), chip = q("#ctrls .xbt-chip"), active = document.activeElement;
+    return { open: !!sheet && q("#ctrls .xbt-ctl").classList.contains("xbt-open"), shown: !!sheet && visible(sheet) && getComputedStyle(sheet).position === "fixed",
+             role: sheet.getAttribute("role"), modal: sheet.getAttribute("aria-modal"), labelledBy: sheet.getAttribute("aria-labelledby"),
+             chipExpanded: chip.getAttribute("aria-expanded"), focused: active ? name(active) : "",
+             focusOnChip: active === chip, focusVisible: !!active && active !== document.body && active.getClientRects().length > 0,
+             focusInRow: !!active && !!active.closest("#ctrls .xbt-controls") };
+  }
+  // What is drawn at a point: the topmost element's part of the page.
+  function topAt(x, y) {
+    var el = document.elementFromPoint(x, y);
+    if (!el) return "nothing";
+    if (el.closest(".xbt-dock")) return "ask panel";
+    if (el.closest(".xbt-sheet")) return "sheet";
+    if (el.closest(".xbt-sheet-back")) return "sheet backdrop";
+    if (el.closest(".xbt-fab")) return "bubble";
+    if (el.closest(".xbt-askbar")) return "ask bar";
+    return "page";
+  }
+  // The frame is 667px tall (a real phone screen), set by the test, so the first screen is measured as is.
+  async function inlineFlow(theme) {
+    var startW = window.innerWidth;
+    var m = mountInline(theme), ask = m.top.ask;
+    out.home = inlineSnap("home");
+    out.home.placement = ask.placement();
+    out.homeBreakers = layoutBreakers(document.getElementById("app"));
+    // "Ask Claude why": the question goes into the box, and nothing is sent.
+    q("#main [data-why]").focus();
+    q("#main [data-why]").click();
+    out.why = inlineSnap("ask why");
+    out.why.sentCount = m.log.sent.length;
+    out.why.isOpen = ask.isOpen();
+    // A second "Ask why" replaces the text in the box, still unsent.
+    ask.open({ question: "Second example question" });
+    out.why2 = { input: q('.xbt-ask [data-xbt="input"]').value, sentCount: m.log.sent.length };
+    ask.open({ question: WHY_Q });
+    // The viewer presses Send: the one way a question reaches the engine.
+    q('.xbt-ask [data-xbt="send"]').click();
+    out.sent = inlineSnap("sent");
+    out.sent.log = m.log.sent.slice();
+    if (ask.isOpen()) ask.close();
+    out.closed = inlineSnap("closed");
+    // Another page: the bubble, with the same conversation in its panel.
+    q('[data-xbt-tab="sales"]').click();
+    out.sales = inlineSnap("sales");
+    out.sales.placement = ask.placement();
+    q(".xbt-fab").click();
+    out.salesOpen = inlineSnap("sales, bubble opened");
+    ask.open({ question: "Example question from Sales" });
+    out.salesWhy = { input: q('.xbt-ask [data-xbt="input"]').value, sentCount: m.log.sent.length };
+    ask.close();
+    out.salesClosed = inlineSnap("sales, closed");
+    // The filter sheet against Ask Claude (phone width shows the chip).
+    var chip = q("#ctrls .xbt-chip");
+    if (visible(chip)) {
+      chip.focus(); chip.click();
+      out.sheet = { state: sheetState() };
+      out.sheet.overBubble = topAt(startW - 40, window.innerHeight - 30);
+      out.sheet.overPage = topAt(startW / 2, 20);
+      // Tab and Shift+Tab stay inside the open sheet.
+      var list = Array.prototype.filter.call(q("#ctrls .xbt-sheet").querySelectorAll("button, select, textarea, input"), function (el) {
+        return visible(el) && !el.disabled && el.tabIndex >= 0;
+      });
+      var first = list[0], last = list[list.length - 1];
+      last.focus(); key(last, "Tab");
+      out.sheet.tabFromLast = { focused: name(document.activeElement), isFirst: document.activeElement === first };
+      first.focus(); key(first, "Tab", true);
+      out.sheet.shiftTabFromFirst = { focused: name(document.activeElement), isLast: document.activeElement === last };
+      // Ask Claude opened from the page over the open sheet goes on top of it.
+      ask.open();
+      out.sheet.askOverSheet = topAt(startW / 2, window.innerHeight / 2);
+      ask.close();
+      out.sheet.afterAskClose = sheetState();
+      key(document.activeElement, "Escape");
+      out.sheetClosed = sheetState();
+    }
+    // Back to Home: the conversation is in the column (or behind the bar) again.
+    q('[data-xbt-tab="home"]').click();
+    out.back = inlineSnap("back home");
+    // A bad placement is refused.
+    try { ask.setPlacement("side"); out.badPlacement = "accepted"; } catch (e) { out.badPlacement = e.code; }
+    // The splash hides the panel in the column too, until every file has loaded.
+    var s = splash(fakeFiles(EIGHT.slice(0, 2), {}), { onReady: function () {} });
+    out.locked = { askShown: visible(q(".xbt-ask")), barShown: visible(q(".xbt-askbar")) };
+    await s.ctl.start();
+    out.unlocked = { askShown: visible(q(".xbt-ask")) || visible(q(".xbt-askbar")) };
+    out.log = m.log;
+  }
+
+  // One width change per frame: headless Chrome sends a frame only its first width change event.
+  // The window widens past 640px with the filter sheet open and focus on Done: the sheet closes, Esc is
+  // not held by it, and focus goes to a control that is shown, not to the hidden chip.
+  async function sheetWiden() {
+    mountInline();
+    q('[data-xbt-tab="sales"]').click();
+    q("#ctrls .xbt-chip").click();
+    q('#ctrls [data-xbt="done"]').focus();
+    out.before = sheetState();
+    out.widened = await resizeFrame(1280, function () {
+      var st = sheetState();
+      var esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(esc);
+      st.escHeld = esc.defaultPrevented;
+      st.width = window.innerWidth;
+      return st;
+    });
+  }
+  // The width changes with the panel in use: the conversation, a draft in the box and focus move along.
+  async function askResize(toW) {
+    var m = mountInline(), ask = m.top.ask;
+    ask.open({ question: WHY_Q });
+    q('.xbt-ask [data-xbt="send"]').click();
+    if (window.innerWidth <= 640) q(".xbt-askbar button").click(); else q('.xbt-ask [data-xbt="input"]').focus();
+    q('.xbt-ask [data-xbt="input"]').value = "Example draft";
+    out.before = inlineSnap("before");
+    out.before.isOpen = ask.isOpen();
+    out.after = await resizeFrame(toW, function () {
+      var a = inlineSnap("after");
+      a.isOpen = ask.isOpen();
+      a.htmlClass = document.documentElement.className;
+      return a;
+    });
+    out.log = m.log;
+  }
+
   var scenarios = {
+    inline: function () { return inlineFlow(); },
+    "inline-dark": function () { return inlineFlow("dark"); },
+    "inline-sheet-widen": sheetWiden,
+    "inline-ask-widen": function () { return askResize(1280); },
+    "inline-ask-narrow": function () { return askResize(375); },
     shell: function () { shellFlow(); },
     "shell-dark": function () { shellFlow("dark"); },
     // A page redraws its controls row on every page change: only the newest mount may answer a change.
@@ -837,6 +1063,11 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   // Only the scenarios defined above may run; any other frame name is an error.
   function pick(n) {
     switch (n) {
+      case "inline": return scenarios.inline;
+      case "inline-dark": return scenarios["inline-dark"];
+      case "inline-sheet-widen": return scenarios["inline-sheet-widen"];
+      case "inline-ask-widen": return scenarios["inline-ask-widen"];
+      case "inline-ask-narrow": return scenarios["inline-ask-narrow"];
       case "shell": return scenarios.shell;
       case "shell-dark": return scenarios["shell-dark"];
       case "remount": return scenarios.remount;
