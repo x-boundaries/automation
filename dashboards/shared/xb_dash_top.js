@@ -8,11 +8,17 @@
  * What it draws (classes start with "xbt-"; colours, fonts and radii come only from the page's
  * CSS variables, so each page keeps its own tokens):
  *   1. mountBand      the navy band: eyebrow line and page title on the left, an optional
- *                     "Data as of ..." line on the right.
+ *                     "Data as of ..." line on the right. With `tabs` it is the slim band (#246,
+ *                     owner 12 Dec 2026): the title as a small wordmark line with the date line on
+ *                     its right, then the page tabs inside the band (the current one marked
+ *                     aria-current="page"); at phone width each tab shows its short label.
  *   2. mountControls  the page's filters and its actions, all right-aligned, with the primary action
  *                     (Reload) last. A filter is a dropdown, segmented buttons (single choice, for
  *                     periods) or a multi-select ("All" first and ticked by default; the button
- *                     reads "All brands", one item's name, or "3 brands").
+ *                     reads "All brands", one item's name, or "3 brands"). `hidden: true` draws no
+ *                     row on that page (Home). `chip: true`: at phone width the row folds into one
+ *                     chip that reads every filter's value and opens the same controls in a sheet.
+ *      mountFoot      the footer line: "Read from your Google Drive on <time>." and Reload.
  *   3. mountAsk       the Ask Claude panel shell: heading and one muted line on the left; the
  *                     conversation log; up to 3 starter questions; the question box; the chat bar
  *                     (Model, Reasoning, New chat, Send or Stop) on the right with a status line on
@@ -100,7 +106,13 @@
     tryAgain: "Try again",
     reloading: "Reloading…",
     close: "Close",
-    closeLabel: "Close Ask Claude"
+    closeLabel: "Close Ask Claude",
+    pages: "Pages",
+    filters: "Filters",
+    done: "Done",
+    readFrom: "Read from your Google Drive on",
+    reload: "Reload",
+    reloadTitle: "Read every file again from Google Drive"
   };
 
   // ---------------------------------------------------------------- small helpers (pure)
@@ -123,9 +135,38 @@
 
   // ---------------------------------------------------------------- 1. band
 
+  // tabs: [{id, label, short}]; short is the label at phone width (default: the label). The tab whose
+  // id is `current` (default: the first) carries aria-current="page". A tab with a short label keeps
+  // its full label as its accessible name.
+  function tabsHtml(tabs, current) {
+    if (!Array.isArray(tabs) || !tabs.length) fail("tabs need at least one page");
+    var seen = {};
+    tabs.forEach(function (t) {
+      if (!t || !idOk(t.id) || seen[t.id] || !t.label) fail("tab ids must be unique plain names, each with a label");
+      seen[t.id] = true;
+    });
+    if (current == null) current = tabs[0].id;
+    if (!seen[current]) fail("the current tab must be one of the tabs");
+    return '<nav class="xbt-tabs" aria-label="' + esc(TEXT.pages) + '">' + tabs.map(function (t) {
+      var short = t.short && t.short !== t.label ? t.short : "";
+      return '<button type="button" class="xbt-tab' + (short ? " xbt-has-short" : "") + '" data-xbt-tab="' + t.id + '"' +
+        (t.id === current ? ' aria-current="page"' : "") + (short ? ' aria-label="' + esc(t.label) + '"' : "") + ">" +
+        '<span class="xbt-tab-long">' + esc(t.label) + "</span>" +
+        (short ? '<span class="xbt-tab-short" aria-hidden="true">' + esc(short) + "</span>" : "") + "</button>";
+    }).join("") + "</nav>";
+  }
+
   function bandHtml(cfg) {
     cfg = cfg || {};
     if (!cfg.title) fail("band needs a title");
+    if (cfg.tabs) {
+      // The slim band: the page's own heading is in its main part, so the title is a wordmark line.
+      if (cfg.eyebrow) fail("a band with tabs shows its title as the wordmark line; leave eyebrow out");
+      return '<header class="xbt-band xbt-band-slim"><div class="xbt-band-row">' +
+        '<p class="xbt-wordmark">' + esc(cfg.title) + "</p>" +
+        '<div class="xbt-band-meta" data-xbt="meta"' + (cfg.meta ? "" : " hidden") + ">" + esc(cfg.meta || "") + "</div>" +
+        "</div>" + tabsHtml(cfg.tabs, cfg.current) + "</header>";
+    }
     return '<header class="xbt-band">' +
       '<div class="xbt-band-text">' +
       (cfg.eyebrow ? '<div class="xbt-eyebrow">' + esc(cfg.eyebrow) + "</div>" : "") +
@@ -244,6 +285,39 @@
         (a.title ? ' title="' + esc(a.title) + '"' : "") + ">" + esc(a.label) + "</button>");
     });
     return '<div class="xbt-controls" role="group" aria-label="' + esc(cfg.label || "Page filters") + '">' + parts.join("") + "</div>";
+  }
+
+  // What one filter shows for a value: the picked option's label (a multi-select: its button text).
+  function filterSummary(f, value) {
+    if (f.kind === "multi") return multiSummary(f, multiOrder(f.options, value));
+    var hit = (f.options || []).filter(function (o) { return String(o.value) === String(value); })[0];
+    return hit ? hit.label : "";
+  }
+
+  // The phone chip's text: every filter's value in row order, joined with " · ". values: {id: value}.
+  function chipText(filters, values) {
+    return (filters || []).map(function (f) { return filterSummary(f, values[f.id]); })
+      .filter(function (s) { return s; }).join(" · ");
+  }
+
+  // The row on a page (cfg.hidden: no row; cfg.chip: the phone chip and sheet around the same row).
+  function controlsBlockHtml(cfg, idp) {
+    var row = controlsHtml(cfg, idp);
+    var chip = !!cfg.chip && (cfg.filters || []).length > 0;
+    var vals = {};
+    (cfg.filters || []).forEach(function (f) { vals[f.id] = f.value; });
+    if (!chip) return '<div class="xbt-ctl" data-xbt="ctl"' + (cfg.hidden ? " hidden" : "") + ">" + row + "</div>";
+    var title = TEXT.filters;
+    return '<div class="xbt-ctl xbt-ctl-chip" data-xbt="ctl"' + (cfg.hidden ? " hidden" : "") + ">" +
+      '<button type="button" class="xbt-chip" data-xbt="chip" aria-expanded="false" aria-controls="' + idp + '-sheet">' +
+      '<span class="xbt-vh">' + esc(title) + ": </span>" +
+      '<span class="xbt-chip-val" data-xbt="chipval">' + esc(chipText(cfg.filters, vals)) + "</span>" +
+      '<span class="xbt-caret" aria-hidden="true">▾</span></button>' +
+      '<div class="xbt-sheet-back" data-xbt="back" hidden></div>' +
+      '<div class="xbt-sheet" id="' + idp + '-sheet" data-xbt="sheet" role="group" aria-labelledby="' + idp + '-sheetHead">' +
+      '<div class="xbt-sheet-head"><h2 class="xbt-sheet-title" id="' + idp + '-sheetHead">' + esc(title) + "</h2>" +
+      '<button type="button" class="xbt-btn" data-xbt="done">' + esc(TEXT.done) + "</button></div>" +
+      row + "</div></div>";
   }
 
   // ---------------------------------------------------------------- 3. Ask Claude shell
@@ -492,19 +566,73 @@
     if (typeof document !== "undefined") document.documentElement.classList.toggle("xbt-locked", !!on);
   }
 
+  // A part mounted again on the same element replaces the earlier mount: the earlier mount's listeners
+  // on that element are removed. Pages redraw their controls row on every page change; without this,
+  // each redraw added another listener, so one change reached every earlier copy (an onChange per copy,
+  // each painting its own old values).
+  function freshListeners(root, key) {
+    var prop = "__xbt_" + key;
+    if (root[prop]) root[prop].abort();
+    var ac = new AbortController();
+    root[prop] = ac;
+    return { signal: ac.signal };
+  }
+
+  // cfg: every bandHtml setting, plus onTab(id) when a tab is pressed (the band marks it current first).
   function mountBand(root, cfg) {
+    cfg = cfg || {};
+    var lsn = freshListeners(root, "band");
     root.innerHTML = bandHtml(cfg);
-    var meta = q(root, "meta"), title = root.querySelector(".xbt-title");
+    var meta = q(root, "meta"), title = root.querySelector(".xbt-title, .xbt-wordmark");
+    function tabEls() { return Array.prototype.slice.call(root.querySelectorAll("[data-xbt-tab]")); }
+    function setCurrent(id) {
+      var els = tabEls();
+      if (!els.some(function (b) { return b.getAttribute("data-xbt-tab") === id; })) fail("no tab " + id);
+      els.forEach(function (b) {
+        if (b.getAttribute("data-xbt-tab") === id) b.setAttribute("aria-current", "page");
+        else b.removeAttribute("aria-current");
+      });
+    }
+    root.addEventListener("click", function (ev) {
+      var b = ev.target.closest ? ev.target.closest("[data-xbt-tab]") : null;
+      if (!b || !root.contains(b)) return;
+      var id = b.getAttribute("data-xbt-tab");
+      setCurrent(id);
+      if (cfg.onTab) cfg.onTab(id);
+    }, lsn);
     return {
       setMeta: function (text) { meta.textContent = text || ""; meta.hidden = !text; },
-      setTitle: function (text) { title.textContent = text; }
+      setTitle: function (text) { title.textContent = text; },
+      setCurrent: setCurrent,
+      current: function () {
+        var on = root.querySelector('[data-xbt-tab][aria-current="page"]');
+        return on ? on.getAttribute("data-xbt-tab") : null;
+      }
     };
+  }
+
+  // cfg: {readAt (text, e.g. "21 Nov, 03:00"), onReload()}. The page's one Reload handler: the
+  // footer's Reload calls the same function the page gives its controls row.
+  function mountFoot(root, cfg) {
+    cfg = cfg || {};
+    if (typeof cfg.onReload !== "function") fail("the footer needs an onReload handler");
+    root.innerHTML = '<p class="xbt-foot"><span data-xbt="read"></span> ' +
+      '<button type="button" class="xbt-btn xbt-link" data-xbt="reload" title="' + esc(TEXT.reloadTitle) + '">' + esc(TEXT.reload) + "</button></p>";
+    var read = q(root, "read"), btn = q(root, "reload");
+    function setReadAt(text) {
+      read.textContent = text ? TEXT.readFrom + " " + text + "." : "";
+      read.hidden = !text;
+    }
+    btn.addEventListener("click", function () { cfg.onReload(); });
+    setReadAt(cfg.readAt);
+    return { setReadAt: setReadAt };
   }
 
   function mountControls(root, cfg) {
     cfg = cfg || {};
     var idp = cfg.idPrefix || "xbt";
-    root.innerHTML = controlsHtml(cfg, idp);
+    var lsn = freshListeners(root, "controls");
+    root.innerHTML = controlsBlockHtml(cfg, idp);
     var byId = {};
     (cfg.filters || []).forEach(function (f) { byId[f.id] = f; });
     var acts = {};
@@ -553,20 +681,20 @@
         var j = Math.max(0, Math.min(boxes.length - 1, i + (ev.key === "ArrowDown" ? 1 : -1)));
         boxes[j].focus();
       }
-    });
+    }, lsn);
     // Focus leaving the field (Tab away, a click elsewhere) closes the list.
     root.addEventListener("focusout", function (ev) {
       var el = multiField(ev.target);
       if (!el || el.querySelector(".xbt-multi-pop").hidden) return;
       if (!ev.relatedTarget || !el.contains(ev.relatedTarget)) openMulti(el, false, false);
-    });
+    }, lsn);
     root.addEventListener("input", function (ev) {
       if (!ev.target.matches || !ev.target.matches(".xbt-multi-find")) return;
       var needle = ev.target.value.trim().toLowerCase();
       Array.prototype.forEach.call(multiField(ev.target).querySelectorAll(".xbt-check:not(.xbt-check-all)"), function (row) {
         row.hidden = !!needle && row.textContent.toLowerCase().indexOf(needle) < 0;
       });
-    });
+    }, lsn);
 
     root.addEventListener("change", function (ev) {
       var mf = multiField(ev.target);
@@ -575,12 +703,53 @@
         var mid = mf.getAttribute("data-xbt-filter");
         multi[mid] = multiNext(byId[mid].options, multi[mid], ev.target.hasAttribute("data-all") ? null : ev.target.value, ev.target.checked);
         paintMulti(mid);
+        paintChip();
         if (byId[mid].onChange) byId[mid].onChange(multi[mid].slice());
         return;
       }
       var id = ev.target.getAttribute && ev.target.getAttribute("data-xbt-filter");
+      if (id && byId[id]) paintChip();
       if (id && byId[id] && byId[id].onChange) byId[id].onChange(ev.target.value);
-    });
+    }, lsn);
+
+    // ---- the phone chip and its sheet (cfg.chip): the sheet holds the same row, so the chip, the
+    // sheet and a wide screen always show one set of controls and one set of values.
+    var chipBtn = q(root, "chip"), chipVal = q(root, "chipval"), sheet = q(root, "sheet"), back = q(root, "back");
+    var ctlEl = q(root, "ctl");
+    var sheetOpen = false;
+    function values() {
+      var v = {};
+      (cfg.filters || []).forEach(function (f) { v[f.id] = api.value(f.id); });
+      return v;
+    }
+    function paintChip() { if (chipVal) chipVal.textContent = chipText(cfg.filters, values()); }
+    function openSheet(on) {
+      if (!chipBtn || on === sheetOpen) return;
+      sheetOpen = on;
+      ctlEl.classList.toggle("xbt-open", on);
+      back.hidden = !on;
+      chipBtn.setAttribute("aria-expanded", on ? "true" : "false");
+      if (on) { var first = focusables(sheet)[0]; if (first) first.focus(); }
+      else chipBtn.focus();
+    }
+    if (chipBtn) {
+      chipBtn.addEventListener("click", function () { openSheet(!sheetOpen); });
+      q(root, "done").addEventListener("click", function () { openSheet(false); });
+      back.addEventListener("click", function () { openSheet(false); });
+      root.addEventListener("keydown", function (ev) {
+        if (!sheetOpen) return;
+        if (ev.key === "Escape" && !ev.defaultPrevented && !ev.isComposing) { ev.preventDefault(); openSheet(false); return; }
+        // While open (phone width, where the chip shows) the sheet keeps Tab inside it, like the
+        // full-screen Ask panel.
+        if (ev.key !== "Tab" || !chipBtn.getClientRects().length) return;
+        var list = focusables(sheet);
+        if (!list.length) return;
+        var first = list[0], last = list[list.length - 1];
+        if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); }
+        else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
+      }, lsn);
+    }
+
     root.addEventListener("click", function (ev) {
       var btn = ev.target.closest ? ev.target.closest("button") : null;
       if (!btn || !root.contains(btn) || btn.disabled) return;
@@ -590,13 +759,14 @@
         return;
       }
       var aid = btn.getAttribute("data-xbt-action");
-      if (aid && acts[aid] && acts[aid].onClick) { acts[aid].onClick(); return; }
+      // An action pressed in the open sheet (Reload) closes it first, so its result is in view.
+      if (aid && acts[aid] && acts[aid].onClick) { openSheet(false); acts[aid].onClick(); return; }
       var seg = btn.parentNode && btn.parentNode.getAttribute("data-xbt-filter");
       if (seg && byId[seg]) {
         api.setValue(seg, btn.getAttribute("data-value"));
         if (byId[seg].onChange) byId[seg].onChange(btn.getAttribute("data-value"));
       }
-    });
+    }, lsn);
     var api = {
       // A multi-select returns an array of the picked values ([] = All); the others return one value.
       value: function (id) {
@@ -614,12 +784,13 @@
           multiCheck({ id: id, plural: byId[id].plural, options: byId[id].options, value: v });
           multi[id] = multiOrder(byId[id].options, v);
           paintMulti(id);
-          return;
+        } else if (el.tagName === "SELECT") el.value = v;
+        else {
+          Array.prototype.forEach.call(el.querySelectorAll("button"), function (b) {
+            b.setAttribute("aria-pressed", b.getAttribute("data-value") === String(v) ? "true" : "false");
+          });
         }
-        if (el.tagName === "SELECT") { el.value = v; return; }
-        Array.prototype.forEach.call(el.querySelectorAll("button"), function (b) {
-          b.setAttribute("aria-pressed", b.getAttribute("data-value") === String(v) ? "true" : "false");
-        });
+        paintChip();
       },
       setDisabled: function (id, on) {
         var el = root.querySelector('[data-xbt-action="' + id + '"]') || filterEl(id);
@@ -947,6 +1118,7 @@
 
   // cfg: {band, controls, ask, idPrefix}. The band and controls go into root; Ask Claude goes behind
   // the chat bubble (mountAskDock), added at the end of cfg.ask.host (default document.body).
+  // Focus order: the band's tabs, the controls, then the page's main part, then the bubble last.
   function mountTop(root, cfg) {
     cfg = cfg || {};
     root.innerHTML = '<div class="xbt-top"><div data-xbt-slot="band"></div>' +
@@ -1107,10 +1279,10 @@
     DOCK_LAYOUT: DOCK_LAYOUT, DOCK_FULL_QUERY: DOCK_FULL_QUERY, SLOW_ANSWER_MS: SLOW_ANSWER_MS, MULTI_FIND_AT: MULTI_FIND_AT,
     TEXT: TEXT, DEFAULT_MODELS: DEFAULT_MODELS, DEFAULT_EFFORTS: DEFAULT_EFFORTS,
     esc: esc, bandHtml: bandHtml, controlsHtml: controlsHtml, orderedActions: orderedActions,
-    multiSummary: multiSummary, multiNext: multiNext,
+    multiSummary: multiSummary, multiNext: multiNext, chipText: chipText,
     askHtml: askHtml, askControlState: askControlState, statusLine: statusLine, limitStarters: limitStarters,
     runPreload: runPreload, makeRef: makeRef,
-    mountBand: mountBand, mountControls: mountControls, mountAsk: mountAsk, mountAskDock: mountAskDock,
+    mountBand: mountBand, mountControls: mountControls, mountFoot: mountFoot, mountAsk: mountAsk, mountAskDock: mountAskDock,
     mountTop: mountTop, mountSplash: mountSplash
   };
 });
