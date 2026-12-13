@@ -513,6 +513,86 @@ class TestHallucination(T):
         self.assertIn("Taken from your message, not found in the data: 6%.", r["res"]["meta"])
 
 
+HUB_METRICS = ROOT / "dashboards" / "hub" / "hub_metrics.js"
+HUB_FIXTURE = ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture"
+
+# The Hub's Home view as the private page builds it (#246 slice 3): the figures plus `summary`, the
+# headline and line Home shows, from hub_metrics.homeSummary on the same month and channels. Runs the
+# real summary on the fake fixture and the real engine, in tools mode and in snapshot mode.
+HOME_DRIVER = r"""
+const A = require(process.argv[1]);
+const H = require(process.argv[2]);
+let input = '';
+process.stdin.on('data', (c) => { input += c; });
+process.stdin.on('end', async () => {
+  const job = JSON.parse(input);
+  const model = H.parseItemDays(job.itemDays), feed = H.parseMarginFeed(job.feed);
+  const blocks = A.parseRulesDoc(job.rulesDoc);
+  const sel = { month: '2026-11', channels: ['esales'] };
+  const s = H.homeSummary(model, feed, sel);
+  const shown = s.headline + ' ' + s.line;          // what Home shows above its numbers
+  const t = H.homeTiles(model, feed, sel);
+  const home = { key: 'home', label: 'Home', source: 'fake item days; fake margin feed', snapshot: (p, level) => {
+    const out = { period: t.period.from + ' to ' + t.period.to, summary: shown };
+    if (level <= 1) out.tiles = t.tiles.map((x) => ({ figure: x.label, sgd: x.cents == null ? null : x.cents / 100 }));
+    return out;
+  } };
+  const views = [home];
+  const out = { shown, levels: [] };
+  for (let lvl = 0; lvl < 4; lvl++) out.levels.push(A.snapshotAll(views, lvl).views.home.data.summary);
+  for (const mode of ['tools', 'snapshot']) {
+    out[mode] = [];
+    for (const answer of job.answers) {
+      let got = null;
+      const sample = async (turns, opts) => {
+        if (opts.tools) got = await opts.tools.find((x) => x.name === 'get_view').execute({ view: 'home' });
+        else { const lead = turns[0].content, at = lead.indexOf('DATA SNAPSHOT ('); got = JSON.parse(lead.slice(lead.indexOf('{', at))).views.home.data; }
+        return { text: answer.split('{{shown}}').join(shown), modelApplied: opts.model };
+      };
+      sample.limits = async () => (mode === 'tools' ? { tools: { maxCount: 0 }, maxPromptBytes: 200000 } : null);
+      if (mode === 'snapshot') sample.limits = async () => { const e = new Error('no tools'); e.code = 'tools_unavailable'; throw e; };
+      const ask = A.createAsk({ sample, views, today: () => '10 Nov 2026', allowEstimates: true,
+        rules: { skeleton: blocks.skeleton, page: blocks.page_hub, pageName: 'Fake hub' } });
+      const res = await ask.send('How is November going?', { pick: { model: 'opus', effort: 'high' } });
+      out[mode].push({ summary: got && got.summary, ok: res.check.ok, unverified: res.check.figures.unverified, snapshotMode: res.snapshotMode });
+    }
+  }
+  process.stdout.write(JSON.stringify(out));
+});
+"""
+
+
+class TestHomeSummaryInTheView(T):
+    """Home's get_view result carries the page's own headline and line, so Claude and the page say the same thing."""
+
+    @classmethod
+    def setUpClass(cls):
+        fx = json.loads(HUB_FIXTURE.read_text(encoding="utf-8"))["main"]
+        job = {"itemDays": fx["item_days"], "feed": fx["feed"], "rulesDoc": FAKE_RULES.read_text(encoding="utf-8"),
+               "answers": ["{{shown}}", "November is 45.6% behind October so far."]}
+        p = subprocess.run([node(), "-e", HOME_DRIVER, str(MODULE), str(HUB_METRICS)], input=json.dumps(job),
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+        if p.returncode != 0:
+            raise AssertionError("node failed: " + p.stderr[-2000:])
+        cls.r = json.loads(p.stdout)
+
+    def test_the_view_carries_the_sentence_home_shows(self):
+        shown = self.r["shown"]
+        self.assertTrue(shown.startswith("November is 45.5% behind October so far. S$600.00 net sales"), shown)
+        for mode in ("tools", "snapshot"):
+            self.assertEqual(self.r[mode][0]["summary"], shown, f"{mode}: Claude reads the same sentence")
+        self.assertTrue(self.r["snapshot"][0]["snapshotMode"])
+        self.assertEqual(self.r["levels"], [shown] * 4, "kept at every snapshot detail level")
+
+    def test_repeating_the_page_sentence_passes_the_figure_check(self):
+        for mode in ("tools", "snapshot"):
+            self.assertEqual((self.r[mode][0]["ok"], self.r[mode][0]["unverified"]), (True, []), f"{mode}: every figure in it is read")
+
+    def test_a_changed_figure_is_still_flagged(self):
+        for mode in ("tools", "snapshot"):
+            self.assertEqual((self.r[mode][1]["ok"], self.r[mode][1]["unverified"]), (False, ["45.6%"]), mode)
+
+
 class TestProvenance(T):
     """Every number in an answer must match the data Claude read, the viewer's words, or arithmetic on shown figures."""
 
@@ -521,6 +601,15 @@ class TestProvenance(T):
 
     def check(self, text, **kw):
         return unit(dict({"fn": "check", "data": self.DATA, "text": text}, **kw))[0]
+
+    def test_p15_money_inside_a_data_sentence_is_a_figure_not_a_word(self):
+        # A sentence in the data (Home's summary line) holds money with a thousands comma. Its pieces must
+        # not become known words: a known "S$1" cut the answer's S$1,100.00 down to an unverified "100.00".
+        data = [{"period": "2026-11-01 to 2026-11-10", "summary": "S$600.00 net sales, against S$1,100.00 and -S$10.00 in fees."}]
+        ok = unit({"fn": "check", "data": data, "text": "Net sales were S$600.00, against S$1,100.00; fees were -S$10.00."})[0]
+        self.assertEqual((ok["ok"], ok["figures"]["unverified"]), (True, []), json.dumps(ok["figures"]))
+        bad = unit({"fn": "check", "data": data, "text": "Net sales were S$1,200.00."})[0]
+        self.assertEqual(bad["figures"]["unverified"], ["S$1,200.00"])
 
     def test_p1_figures_from_the_data_pass(self):
         c = self.check("L sold 71 and M 52 (1 Aug to 7 Dec 2026). Fees S$120.50. Margin 32.9%. 5 of 40 shown. FK-1001.")

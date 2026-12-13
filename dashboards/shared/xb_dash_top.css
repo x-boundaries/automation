@@ -25,6 +25,10 @@
  * Slim band, chip and footer (#246, owner 12 Dec 2026): the band with tabs is one slim navy block with
  * the page tabs inside it; at phone width the tabs show short labels, and a controls row in chip mode
  * folds into one chip that opens the same row in a sheet from the bottom of the screen.
+ *
+ * Ask Claude inline (#246, owner 12 Dec 2026): on a page that asks for it, the same panel sits in the
+ * page's own column over 640px, and a bar at the bottom of the screen opens it at 640px and under.
+ * Stacking: bubble and bar 40, filter sheet backdrop 42 and sheet 43, the open Ask panel 45.
  */
 
 :root { --xbt-dock-w: clamp(360px, 40vw, 880px); }
@@ -136,8 +140,10 @@
 .xbt-check-all { border-bottom: 1px solid var(--line); font-weight: 600; }
 .xbt-multi-pop[hidden], .xbt-check[hidden] { display: none; }
 
-/* A hidden row (mountControls hidden: true, Home) leaves no gap in the top section. */
-.xbt-ctl[hidden], .xbt-top > [data-xbt-slot]:has(> .xbt-ctl[hidden]) { display: none; }
+/* A hidden row (mountControls hidden: true, Home) leaves no gap in the top section. Two rules, not one
+   list: a browser without :has() drops a whole selector list it cannot read, and the row must still hide. */
+.xbt-ctl[hidden] { display: none; }
+.xbt-top > [data-xbt-slot]:has(> .xbt-ctl[hidden]) { display: none; }
 
 /* Phone chip and sheet (mountControls chip: true). Over 640px the chip and the sheet's heading are not
    shown and the row is drawn in place as usual; at 640px and under see the phone rules below. */
@@ -233,8 +239,38 @@ html.xbt-dock-open:not(.xbt-locked):not(.xbt-dock-full) .xbt-dock-shrink { margi
 /* Full screen: the panel covers the page, and the page behind it does not scroll. */
 html.xbt-dock-full .xbt-dock { left: 0; width: 100%; border-left: 0; }
 html.xbt-dock-full:not(.xbt-locked), html.xbt-dock-full:not(.xbt-locked) body { overflow: hidden; }
-/* While the splash holds the page, no bubble and no panel. */
-html.xbt-locked .xbt-dock-root { display: none !important; }
+/* While the splash holds the page, no bubble, no bar and no panel (also not in the page's column). */
+html.xbt-locked .xbt-dock-root, html.xbt-locked .xbt-ask.xbt-ask-inline { display: none !important; }
+
+/* 3c. Inline placement (#246): over 640px the panel is a card in the page's own column (heading, the
+   conversation, starters stacked, the question box and chat bar), with New chat at the heading's
+   right and no Close; at 640px and under a bar at the bottom of the screen opens it full screen.
+   The page keeps about 88px free at its bottom at phone width, so the bar never sits on its last row. */
+.xbt-ask.xbt-ask-inline .xbt-ask-headrow { background: none; color: inherit; padding: 0; }
+.xbt-ask.xbt-ask-inline .xbt-ask-headrow .xbt-ask-head h2 { color: var(--ink); }
+.xbt-ask.xbt-ask-inline .xbt-ask-headrow .xbt-ask-head p { color: var(--muted); }
+.xbt-ask.xbt-ask-inline .xbt-ask-headrow .xbt-btn { background: var(--surface); color: var(--ink); border-color: var(--line-strong); }
+.xbt-ask.xbt-ask-inline .xbt-ask-headrow .xbt-btn:hover { border-color: var(--accent); }
+.xbt-ask.xbt-ask-inline .xbt-ask-headrow .xbt-btn:focus-visible { outline-color: var(--focus, var(--accent)); }
+.xbt-ask.xbt-ask-inline .xbt-dock-close { display: none; }
+.xbt-ask.xbt-ask-inline .xbt-log { max-height: 420px; }
+.xbt-ask.xbt-ask-inline .xbt-starters { flex-direction: column; align-items: stretch; }
+.xbt-ask.xbt-ask-inline .xbt-starter { width: 100%; }
+.xbt-askbar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; background: var(--surface); border-top: 1px solid var(--line-strong);
+  padding: 10px calc(12px + env(safe-area-inset-right, 0px)) calc(12px + env(safe-area-inset-bottom, 0px)) calc(12px + env(safe-area-inset-left, 0px));
+}
+.xbt-askbar-btn {
+  display: flex; align-items: stretch; width: 100%; min-height: 48px; padding: 0; font: inherit; cursor: pointer; text-align: left;
+  color: var(--ink); background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius-control);
+}
+.xbt-askbar-btn:hover { border-color: var(--accent); }
+.xbt-askbar-btn:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 2px; }
+.xbt-askbar-box {
+  flex: 1 1 auto; min-width: 0; display: block; align-self: center; padding: 0 12px; font-size: .875rem; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.xbt-askbar-go { flex: none; display: flex; align-items: center; padding: 0 18px; font-weight: 600; color: var(--on-action); background: var(--action); }
 
 /* Waiting states: the chat is never blank while something is on its way. */
 .xbt-wait, .xbt-pending { display: flex; align-items: baseline; gap: 8px; color: var(--muted); margin: 0; font-size: .92rem; }
