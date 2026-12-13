@@ -25,6 +25,22 @@
 html, body { margin: 0; }
 body { background: var(--bg); color: var(--ink); font-family: var(--font-body); font-size: 15px; line-height: 1.55; padding: 20px 16px 48px; }
 .wrap { max-width: 1200px; margin: 0 auto; display: grid; gap: 20px; min-width: 0; }
+/* A stand-in for a page's main part in the "shell" scenarios (the real Home is drawn by the private page). */
+.demo-h1 { font-family: var(--font-display); font-weight: 400; font-size: 1.9rem; line-height: 1.2; margin: 0 0 6px; }
+.demo-sub { margin: 0 0 14px; color: var(--muted); }
+.demo-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.demo-kpi { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; }
+.demo-kpi b { display: block; font-size: 1.5rem; font-variant-numeric: tabular-nums; }
+.demo-kpi span { font-size: .8125rem; color: var(--muted); }
+.demo-list { list-style: none; margin: 16px 0; padding: 0; display: grid; gap: 8px; }
+.demo-list li { display: flex; justify-content: space-between; align-items: center; gap: 12px; background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; }
+#main { display: grid; gap: 16px; min-width: 0; }
+@media (max-width: 640px) {
+  .demo-h1 { font-size: 1.6rem; }
+  .demo-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .demo-kpi b { font-size: 1.3rem; }
+}
 </style>
 <!-- EMBED dashboards/shared/xb_dash_top.css -->
 </head>
@@ -361,7 +377,190 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     return { ctl: ctl, ready: ready };
   }
 
+  // ---- The calmer page shell (#246): slim band with tabs, controls hidden on Home, the phone chip
+  // and its sheet, and the footer line with Reload. The page's own main part is a stand-in.
+  var PAGES = [{ id: "home", label: "Home" }, { id: "sales", label: "Sales & margin", short: "Sales" },
+               { id: "buying", label: "Buying" }, { id: "report", label: "Monthly report", short: "Report" }];
+  var CHANNELS = [{ value: "c1", label: "Example channel one" }, { value: "c2", label: "Example channel two" },
+                  { value: "c3", label: "Example channel three" }];
+  function shellFilters(page) {
+    if (page === "buying") {
+      return [{ id: "brand", label: "Brand", value: "b1", options: BRANDS },
+              { id: "size", label: "Size", kind: "segment", value: "all", options: [{ value: "all", label: "All sizes" }, { value: "m", label: "M" }, { value: "l", label: "L" }] }];
+    }
+    if (page === "report") return [{ id: "month", label: "Month", value: "2029-12", options: [{ value: "2029-12", label: "Dec 2029" }, { value: "2029-11", label: "Nov 2029" }] }];
+    return [
+      { id: "channel", label: "Channel", kind: "multi", plural: "channels", allLabel: "All channels", options: CHANNELS },
+      { id: "month", label: "Month", value: "2030-01", options: [{ value: "2030-01", label: "Jan 2030 (to 21 Jan)" }, { value: "2029-12", label: "Dec 2029" }] },
+      { id: "cmp", label: "Compare to", kind: "segment", value: "days", options: [{ value: "days", label: "Same days in Dec" }, { value: "full", label: "All of Dec" }] }
+    ];
+  }
+  var MAIN = {
+    home: '<h1 class="demo-h1">January is 8% behind December so far.</h1>' +
+      '<p class="demo-sub">S$1,234 net sales by the 21st, against S$1,345 for the same days in December. Margin is steady at 41.0%.</p>' +
+      '<div class="demo-kpis"><div class="demo-kpi"><span>Net sales</span><b>S$1,234</b><span>8.2% below</span></div>' +
+      '<div class="demo-kpi"><span>Margin before fees</span><b>41.0%</b><span>Steady</span></div>' +
+      '<div class="demo-kpi"><span>Margin after fees</span><b>S$456</b><span>0.3 pts up</span></div>' +
+      '<div class="demo-kpi"><span>Example orders</span><b>78</b><span>5.0% below</span></div></div>' +
+      '<ul class="demo-list"><li><span>Example item one is low on stock</span><button type="button" class="xbt-btn">Open buying</button></li>' +
+      '<li><span>One example order has no fees yet</span><button type="button" class="xbt-btn">Open data issues</button></li></ul>',
+    sales: '<h1 class="demo-h1">Sales &amp; margin</h1><p class="demo-sub">Example channel one is most of the gap.</p>' +
+      '<ul class="demo-list"><li><span>Trend and fees</span><button type="button" class="xbt-btn">Open</button></li></ul>',
+    buying: '<h1 class="demo-h1">Buying</h1><p class="demo-sub">Order 12 units of example item one.</p>',
+    report: '<h1 class="demo-h1">Monthly report</h1><p class="demo-sub">December 2029, example figures.</p>' +
+      '<button type="button" class="xbt-btn">Copy for email</button>'
+  };
+
+  function mountShell(theme) {
+    if (theme) document.documentElement.setAttribute("data-theme", theme);
+    var log = { reloads: [], tabs: [], changes: [] };
+    var top = T.mountTop(document.getElementById("top"), {
+      idPrefix: "s",
+      band: { title: "Example Co · Performance Hub", meta: "Figures to 21 Jan, 03:00", tabs: PAGES, current: "home",
+              onTab: function (id) { log.tabs.push(id); show(id); } },
+      ask: { starters: ["Why is January behind December?"], onSend: function () {} }
+    });
+    top.ask.setState({ ready: true });
+    // The page's layout: band, controls row, main part (with the footer line at its end), bubble last.
+    var ctrlsEl = document.createElement("div"), main = document.getElementById("figures");
+    ctrlsEl.id = "ctrls";
+    main.parentNode.insertBefore(ctrlsEl, main);
+    main.innerHTML = '<main id="main" tabindex="-1"></main><div id="foot"></div>';
+    // The page's one Reload handler, given to the footer and to the controls row.
+    function doReload() { log.reloads.push(arguments.length); }
+    var foot = T.mountFoot(document.getElementById("foot"), { readAt: "21 Jan, 03:00", onReload: doReload });
+    var m = { top: top, log: log, foot: foot, controls: null };
+    function show(id) {
+      m.controls = T.mountControls(ctrlsEl, {
+        idPrefix: "s", label: "Filters and page actions", hidden: id === "home", chip: true,
+        filters: shellFilters(id).map(function (f) { return Object.assign({ onChange: function (v) { log.changes.push([f.id, v]); } }, f); }),
+        actions: [{ id: "reload", label: "Reload", primary: true, onClick: doReload }]
+      });
+      document.getElementById("main").innerHTML = MAIN[id];
+    }
+    show("home");
+    m.show = show;
+    return m;
+  }
+
+  function regionOf(el) {
+    if (el.closest(".xbt-band")) return "band";
+    if (el.closest("#ctrls")) return "controls";
+    if (el.closest("#figures")) return "main";
+    if (el.closest(".xbt-dock-root")) return "ask";
+    return "other";
+  }
+  function shellTabbables() {
+    var sel = "a[href], button, select, textarea, input, [tabindex]";
+    return Array.prototype.filter.call(document.querySelectorAll(sel), function (el) {
+      return visible(el) && !el.disabled && el.tabIndex >= 0 && !el.closest("[inert]");
+    }).map(function (el) { return { name: name(el), region: regionOf(el), tag: el.tagName, tabIndex: el.tabIndex, rect: rect(el) }; });
+  }
+  // What the controls row itself shows for each filter, read from its own elements.
+  function rowValues() {
+    var row = q("#ctrls .xbt-controls");
+    return Array.prototype.map.call(row.querySelectorAll("[data-xbt-filter]"), function (el) {
+      if (el.tagName === "SELECT") return el.selectedOptions[0].textContent;
+      if (el.getAttribute("data-kind") === "multi") return el.querySelector(".xbt-multi-val").textContent;
+      var on = el.querySelector('[aria-pressed="true"]');
+      return on ? on.textContent : "";
+    });
+  }
+  function shellSnap(label) {
+    var band = q(".xbt-band"), chip = q("#ctrls .xbt-chip"), row = q("#ctrls .xbt-controls"), sheet = q("#ctrls .xbt-sheet");
+    var active = document.activeElement;
+    return {
+      label: label, viewport: viewport(),
+      band: { rect: rect(band), bg: getComputedStyle(band).backgroundColor, slim: band.classList.contains("xbt-band-slim"),
+              wordmark: q(".xbt-wordmark") ? q(".xbt-wordmark").textContent : "", h1InBand: !!band.querySelector("h1"),
+              meta: rect(q(".xbt-band-meta")), metaText: q(".xbt-band-meta").textContent },
+      tabs: Array.prototype.map.call(document.querySelectorAll("[data-xbt-tab]"), function (b) {
+        return { id: b.getAttribute("data-xbt-tab"), current: b.getAttribute("aria-current"), name: name(b), shown: b.innerText.trim(),
+                 rect: rect(b), color: getComputedStyle(b).color, inBand: !!b.closest(".xbt-band"), tag: b.tagName };
+      }),
+      ctlShown: visible(q("#ctrls .xbt-ctl")), rowShown: !!row && visible(row), chipShown: !!chip && visible(chip),
+      chipText: chip ? q("#ctrls .xbt-chip-val").textContent : null, chipName: chip ? chip.textContent.replace("▾", "").trim() : null,
+      chipExpanded: chip ? chip.getAttribute("aria-expanded") : null, chipRect: chip && visible(chip) ? rect(chip) : null,
+      sheetShown: !!sheet && visible(sheet) && getComputedStyle(sheet).position === "fixed", sheetRect: sheet && visible(sheet) ? rect(sheet) : null,
+      rowValues: row ? rowValues() : [], rowKids: row && visible(row) ? kids(row) : [],
+      focused: active ? name(active) : "", focusInSheet: !!sheet && sheet.contains(active),
+      // Anything drawn past the right edge of the screen (a cause of sideways scroll).
+      overflow: Array.prototype.filter.call(document.querySelectorAll("#app *, .xbt-dock-root *"), function (el) {
+        return visible(el) && rect(el).right > document.documentElement.clientWidth + 0.5;
+      }).map(function (el) { return el.className || el.tagName; }),
+      foot: { text: q(".xbt-foot").textContent, rect: rect(q(".xbt-foot")), reload: rect(q('#foot [data-xbt="reload"]')) },
+      main: { h1: rect(q("#main .demo-h1")), kpis: Array.prototype.map.call(document.querySelectorAll("#main .demo-kpi"), rect) },
+      tabbables: shellTabbables(), breakers: layoutBreakers(document.getElementById("app")),
+      targets: targets(document.getElementById("top")).concat(targets(document.getElementById("ctrls")))
+    };
+  }
+
+  function shellFlow(theme) {
+    var m = mountShell(theme), log = m.log;
+    out.home = shellSnap("home");
+    // Footer Reload on Home.
+    q('#foot [data-xbt="reload"]').click();
+    q('[data-xbt-tab="sales"]').click();
+    out.sales = shellSnap("sales");
+    // Change the month in the row (the same control a wide screen shows), then read the chip again.
+    var month = q('#ctrls select[data-xbt-filter="month"]');
+    month.value = "2029-12"; month.dispatchEvent(new Event("change", { bubbles: true }));
+    q('#ctrls .xbt-seg [data-value="full"]').click();
+    q('#ctrls [data-xbt-filter="channel"] input[value="c2"]').click();
+    out.changed = shellSnap("changed");
+    m.controls.setValue("month", "2030-01");
+    out.setByPage = shellSnap("set by page");
+    // The chip opens the sheet (phone width only shows the chip).
+    var chip = q("#ctrls .xbt-chip");
+    if (visible(chip)) {
+      chip.focus(); chip.click();
+      out.sheetOpen = shellSnap("sheet open");
+      out.sheetTargets = targets(q("#ctrls .xbt-sheet"));
+      key(document.activeElement, "Escape");
+      out.sheetEsc = shellSnap("sheet closed by Esc");
+      chip.click();
+      q('#ctrls [data-xbt="done"]').click();
+      out.sheetDone = shellSnap("sheet closed by Done");
+      chip.click();
+    }
+    // Reload in the controls row (in the open sheet at phone width).
+    q('#ctrls [data-xbt-action="reload"]').click();
+    out.afterRowReload = shellSnap("after row reload");
+    q('[data-xbt-tab="report"]').click();
+    out.report = shellSnap("report");
+    q('[data-xbt-tab="buying"]').click();
+    out.buying = shellSnap("buying");
+    m.top.band.setCurrent("home");
+    m.show("home");
+    out.backHome = shellSnap("back home");
+    out.current = m.top.band.current();
+    out.log = log;
+    try { m.top.band.setCurrent("nope"); out.badCurrent = "accepted"; } catch (e) { out.badCurrent = e.code; }
+  }
+
   var scenarios = {
+    shell: function () { shellFlow(); },
+    "shell-dark": function () { shellFlow("dark"); },
+    // A page redraws its controls row on every page change: only the newest mount may answer a change.
+    remount: function () {
+      var calls = [], el = document.getElementById("top"), ctl = null;
+      ["first", "second", "third"].forEach(function (tag) {
+        ctl = T.mountControls(el, { idPrefix: "r", filters: [
+          { id: "month", label: "Month", value: "a", options: [{ value: "a", label: "Jan 2030" }, { value: "b", label: "Feb 2030" }],
+            onChange: function (v) { calls.push([tag, "month", v]); } },
+          { id: "brand", label: "Brand", kind: "multi", plural: "brands", options: BRANDS,
+            onChange: function (v) { calls.push([tag, "brand", v]); } },
+          { id: "period", label: "Period", kind: "segment", value: "m", options: [{ value: "m", label: "Month" }, { value: "q", label: "Quarter" }],
+            onChange: function (v) { calls.push([tag, "period", v]); } }
+        ] });
+      });
+      var sel = q('select[data-xbt-filter="month"]');
+      sel.value = "b"; sel.dispatchEvent(new Event("change", { bubbles: true }));
+      q('[data-xbt-filter="brand"] input[value="b2"]').click();
+      q('[data-xbt-filter="period"] [data-value="q"]').click();
+      out.calls = calls; out.brand = ctl.value("brand");
+      out.summary = q('[data-xbt-filter="brand"] .xbt-multi-val').textContent;
+    },
     top: function () { var m = mountFull(); out.top = measureTop(); out.dock = dockFlow(m); },
     "top-dark": function () { var m = mountFull("dark"); out.top = measureTop(); out.dock = dockFlow(m); },
     // Every waiting state of the open chat, wired the way the AR/AP tracker wires its engine: on Send
@@ -638,6 +837,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   // Only the scenarios defined above may run; any other frame name is an error.
   function pick(n) {
     switch (n) {
+      case "shell": return scenarios.shell;
+      case "shell-dark": return scenarios["shell-dark"];
+      case "remount": return scenarios.remount;
       case "top": return scenarios.top;
       case "top-dark": return scenarios["top-dark"];
       case "ask-waits": return scenarios["ask-waits"];

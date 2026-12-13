@@ -21,6 +21,10 @@
  * element marked .xbt-dock-shrink (the body by default) gets the same right margin. The page should
  * keep about 80px of space at its bottom so the closed bubble does not sit on its last row.
  * Optional page variable: --radius-bubble.
+ *
+ * Slim band, chip and footer (#246, owner 12 Dec 2026): the band with tabs is one slim navy block with
+ * the page tabs inside it; at phone width the tabs show short labels, and a controls row in chip mode
+ * folds into one chip that opens the same row in a sheet from the bottom of the screen.
  */
 
 :root { --xbt-dock-w: clamp(360px, 40vw, 880px); }
@@ -70,6 +74,36 @@
 }
 .xbt-band-meta { font-size: .8125rem; color: var(--on-navy-muted); text-align: right; }
 
+/* 1b. Slim band (mountBand with tabs, #246): a wordmark line with the date line at its right, then the
+   page tabs inside the band, underline style. The page's own heading sits in its main part. */
+.xbt-band.xbt-band-slim { display: block; padding: 12px 24px 0; }
+.xbt-band-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 16px; min-width: 0; }
+.xbt-wordmark {
+  margin: 0; font-family: var(--font-body); font-weight: 600; font-size: .75rem; line-height: 1.4; letter-spacing: .12em;
+  text-transform: uppercase; color: var(--on-navy-muted); min-width: 0;
+}
+.xbt-tabs { display: flex; gap: 4px; margin-top: 4px; overflow-x: auto; scrollbar-width: none; min-width: 0; }
+.xbt-tabs::-webkit-scrollbar { display: none; }
+.xbt-tab {
+  font: inherit; font-size: .95rem; color: var(--on-navy-muted); background: none; border: 0; border-bottom: 3px solid transparent;
+  border-radius: 0; padding: 8px 12px 9px; min-height: 44px; white-space: nowrap; cursor: pointer; flex: none;
+}
+.xbt-tab:first-child { margin-left: -12px; }
+.xbt-tab:hover { color: var(--on-navy); }
+.xbt-tab[aria-current="page"] { color: var(--on-navy); border-bottom-color: var(--on-navy); font-weight: 600; }
+.xbt-tab:focus-visible { outline: 2px solid var(--on-navy); outline-offset: -4px; }
+.xbt-tab-short { display: none; }
+
+/* Footer line (mountFoot): when the figures were read, and Reload. */
+.xbt-foot { margin: 0; font-size: .8125rem; color: var(--muted); text-align: left; }
+.xbt-foot .xbt-btn.xbt-link { font-size: inherit; text-decoration: underline; }
+
+/* Visually hidden text that screen readers still read. */
+.xbt-vh {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+
 /* 2. Page controls row: everything right-aligned, primary action last */
 .xbt-controls {
   display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end; gap: 8px 12px; min-width: 0;
@@ -101,6 +135,22 @@
 .xbt-check input { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; flex: none; }
 .xbt-check-all { border-bottom: 1px solid var(--line); font-weight: 600; }
 .xbt-multi-pop[hidden], .xbt-check[hidden] { display: none; }
+
+/* A hidden row (mountControls hidden: true, Home) leaves no gap in the top section. */
+.xbt-ctl[hidden], .xbt-top > [data-xbt-slot]:has(> .xbt-ctl[hidden]) { display: none; }
+
+/* Phone chip and sheet (mountControls chip: true). Over 640px the chip and the sheet's heading are not
+   shown and the row is drawn in place as usual; at 640px and under see the phone rules below. */
+.xbt-chip, .xbt-sheet-head, .xbt-sheet-back { display: none; }
+.xbt-chip {
+  font: inherit; font-weight: 600; font-size: .875rem; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line-strong); border-radius: var(--radius-control); padding: 6px 12px; min-height: 44px;
+  align-items: center; justify-content: space-between; gap: 8px; width: 100%; cursor: pointer; text-align: left; min-width: 0;
+}
+.xbt-chip:hover { border-color: var(--accent); }
+.xbt-chip:focus-visible { outline: 2px solid var(--focus, var(--accent)); outline-offset: 2px; }
+.xbt-chip-val { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.xbt-sheet-title { font-family: var(--font-display); font-weight: 400; font-size: 1.25rem; line-height: 1.3; margin: 0; }
 
 /* 3. Ask Claude panel */
 .xbt-ask {
@@ -252,6 +302,25 @@ html.xbt-locked .xbt-dock-root { display: none !important; }
   /* Docked chat bar: Model and Reasoning side by side, then Send (or Stop) full width. */
   .xbt-dock .xbt-bar-controls .xbt-pick { grid-column: auto; }
   .xbt-dock .xbt-bar-controls .xbt-btn { grid-column: 1 / -1; }
+  /* Slim band: tighter, short tab labels. */
+  .xbt-band.xbt-band-slim { padding: 10px 16px 0; }
+  .xbt-band-slim .xbt-band-meta { font-size: .75rem; }
+  .xbt-tab { padding: 8px 10px 9px; font-size: .875rem; }
+  .xbt-tab:first-child { margin-left: -10px; }
+  .xbt-tab.xbt-has-short .xbt-tab-long { display: none; }
+  .xbt-tab.xbt-has-short .xbt-tab-short { display: inline; }
+  /* Chip mode: one chip in place of the row; the row opens in a sheet from the bottom of the screen. */
+  /* One shrinkable column, so a long chip text is cut with "…" and never widens the page. */
+  .xbt-ctl-chip { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .xbt-ctl-chip .xbt-chip { display: flex; }
+  .xbt-ctl-chip .xbt-sheet { display: none; }
+  .xbt-ctl-chip.xbt-open .xbt-sheet {
+    display: grid; gap: 12px; position: fixed; left: 0; right: 0; bottom: 0; z-index: 43; max-height: 85vh; max-height: 85dvh;
+    overflow-y: auto; background: var(--surface); color: var(--ink); border-top: 1px solid var(--line-strong);
+    padding: 14px 16px calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+  .xbt-ctl-chip.xbt-open .xbt-sheet-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .xbt-ctl-chip.xbt-open .xbt-sheet-back { display: block; position: fixed; inset: 0; z-index: 42; background: var(--navy); opacity: .45; }
 }
 @media (max-width: 640px), (pointer: coarse) {
   .xbt-btn, .xbt-ask select, .xbt-controls select, .xbt-multi-btn, .xbt-multi-find, .xbt-check { min-height: 44px; }
