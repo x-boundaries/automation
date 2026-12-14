@@ -24,7 +24,7 @@ The Gmail filter is `[XB health]`. The subject carries the date, so a FAIL never
 - `[XB health] All 12 jobs OK, Mon 23 Nov`: Monday heartbeat, all 12 watched jobs OK.
 - `[XB health] FAIL 1 jobs 2026-11-19`: the 08:15 dead-man, the 08:15 retry and the broken-check email keep this older line-only form.
 
-## Email layout (#117 email tables)
+## Email layout (table-first email)
 
 The 07:30 email is table-first: the outcome first, one row per problem, the detail last. It is a `report` for `XB Ops Alert Email` (built with the shared `xbBrief` helper), so the sender lays it out and checks it.
 
@@ -339,11 +339,11 @@ Prerequisite for HS1: Google Drive for desktop on the server PC shows the financ
 
 What the owner sees afterwards: nothing on a good night. A missed or failed night gives one row in the 07:30 health email, for example `AC2 nightly sales export | WARN | 19 Nov | The sales figures are 29 h old (read 18 Nov 02:40)` (with `; the last run failed (...)` added when the run failed), repeated each morning until a good night, and FAIL after two nights.
 
-### Table-first email (#117 email tables)
+### Table-first email
 
 `Judge And Build Email` now builds the `report` described in "Email layout", and `Send Health Email` passes it to the sender as a sixth field. A new read node, **Read Text-Only Emails**, reads the `render_failed` rows of `xb_alert_email_log` (newest 250, read only; the same table ID as `Read Failed Alert Emails`) for the `email_text_only` WARN. The checker event, the settings, the verdict rules, the Monday heartbeat and the `xb_health_runs` rows do not change, so the server checker stays as it is. The dead-man, retry and broken-check emails stay line-only.
 
-**Order: only after the table-first update of `XB Ops Alert Email` (#117 email tables, step E1) is live.** The older live sender refuses a sixth field (`OPS_ALERT_KEYS`), so every health email would be rejected.
+**Order: only after the table-first update of `XB Ops Alert Email` (table-first email, step E1) is live.** The older live sender refuses a sixth field (`OPS_ALERT_KEYS`), so every health email would be rejected.
 
 | # | Step | OK words | Rollback |
 | --- | --- | --- | --- |
