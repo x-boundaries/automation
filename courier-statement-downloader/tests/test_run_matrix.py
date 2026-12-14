@@ -18,7 +18,7 @@ import unittest
 from courier_statement_downloader.config import parse_config
 from courier_statement_downloader.errors import CourierError
 from courier_statement_downloader.guard import Decision
-from courier_statement_downloader.run import due_action, run_command
+from courier_statement_downloader.run import CATCH_UP_LIMIT, catch_up_months, due_action, run_command
 from courier_statement_downloader.store import RunLock, StatementStore
 from tests.fixtures.fake_files import fake_html, fake_pdf, fake_xlsx
 from tests.fixtures.session_fakes import RecordingSender, private_acl, private_profile
@@ -49,6 +49,7 @@ class ScriptedPortal:
     sessions = 0
     keep_alives = 0
     downloads: list[str] = []
+    fetched: list[tuple[str, str]] = []   # (month, kind), in download order
 
     def __init__(self, script: Script) -> None:
         self.script = script
@@ -57,6 +58,7 @@ class ScriptedPortal:
     def reset(cls) -> None:
         cls.opened = cls.sessions = cls.keep_alives = 0
         cls.downloads = []
+        cls.fetched = []
 
     def factory(self, config, guard):
         ScriptedPortal.opened += 1
@@ -91,6 +93,7 @@ class ScriptedPortal:
 
     def download(self, month: str, kind: str):
         ScriptedPortal.downloads.append(kind)
+        ScriptedPortal.fetched.append((month, kind))
         if self.script.download_error:
             raise CourierError(self.script.download_error)
         if self.script.silent_violation:
@@ -176,6 +179,8 @@ ROWS = {
                                          "latched", 0, [], set(), 1),
     "run latched, send cut off": ("run", (), "latched-pending", Script(), TODAY, "LL_SIGN_IN_NEEDED", "latched", 0,
                                   [], set(), 1),
+    "run latched, shown on screen only": ("run", (), "latched-shown", Script(), TODAY, "LL_SIGN_IN_NEEDED",
+                                          "latched", 0, [], set(), 1),
     "run latched, alert switched off": ("run", (), "latched-disabled", Script(), TODAY, "LL_SIGN_IN_NEEDED",
                                         "latched", 0, [], set(), 0),
     "run signed in again after a latch": ("run", (), "latched+signed-in", Script(), TODAY, "LL_OK", "download", 1,
@@ -248,6 +253,8 @@ class RunMatrixTests(unittest.TestCase):
                 latch(store, *STOP, "send_failed")
             if pre_state == "latched-pending":
                 latch(store, *STOP, "pending")
+            if pre_state == "latched-shown":
+                latch(store, *STOP, "shown")
             if pre_state == "latched-disabled":
                 latch(store, *STOP, "disabled")
             if pre_state == "latched+signed-in":
@@ -316,6 +323,100 @@ class RunMatrixTests(unittest.TestCase):
                 self.assertNotIn("months", result)
             if ScriptedPortal.sessions and code in ("LL_OK", "LL_NOT_YET_AVAILABLE"):
                 self.assertEqual(result["account"], {"match": True, "masked": "***ltd"})
+
+
+def file_month(store: StatementStore, month: str, kinds=("summary", "breakdown")) -> None:
+    for kind in kinds:
+        name = f"{month} Courier statement" + (".pdf" if kind == "summary" else " breakdown.xlsx")
+        store.stage(month, kind, name, fake_pdf() if kind == "summary" else fake_xlsx())
+
+
+class CatchUpTests(unittest.TestCase):
+    """A stop that spans whole statement windows loses no statement: the next
+    download fetches every listed, unfiled month, oldest first, with a cap."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config = config_for(self.root)
+        self.store = StatementStore(self.config.state_dir, self.config.staging_dir)
+        self.profile = signed_in_profile(self.root)
+        ScriptedPortal.reset()
+
+    def run_on(self, day: date, script: Script, **kwargs):
+        return run_command(self.config, "run", today=day, portal_factory=ScriptedPortal(script).factory,
+                           alert_sender=RecordingSender(), profile=self.profile, **kwargs)
+
+    def test_a_stop_from_1_dec_to_5_feb_files_november_december_and_january(self) -> None:
+        file_month(self.store, "2026-10")
+        listed = Script(months=("2027-01", "2026-12", "2026-11", "2026-10", "2026-09"))
+        stop = self.run_on(date(2026, 12, 1), Script(session_error=STOP))
+        self.assertEqual(stop["code"], "LL_SIGN_IN_NEEDED")
+        self.store.record_sign_in(date(2027, 2, 5))
+        ScriptedPortal.reset()
+        result = self.run_on(date(2027, 2, 5), listed, visit=True)
+        self.assertEqual((result["code"], result["action"], result["month"]), ("LL_OK", "download", "2027-01"))
+        self.assertEqual(ScriptedPortal.fetched, [(m, k) for m in ("2026-11", "2026-12", "2027-01")
+                                                  for k in ("summary", "breakdown")])
+        self.assertEqual(ScriptedPortal.opened, 1)
+        for month in ("2026-11", "2026-12", "2027-01"):
+            self.assertEqual(set(self.store.filed(month)), {"summary", "breakdown"}, month)
+        self.assertEqual([(f["month"], f["kind"], f["status"]) for f in result["files"]],
+                         [(m, k, "filed") for m in ("2026-11", "2026-12", "2027-01") for k in ("summary", "breakdown")])
+        self.assertNotIn("missed", result)
+        ScriptedPortal.reset()
+        self.assertEqual(self.run_on(date(2027, 2, 5), listed)["code"], "LL_NOTHING_DUE")
+
+    def test_the_months_chosen(self) -> None:
+        self.assertEqual(catch_up_months(self.store, date(2027, 2, 5)), (["2027-01"], []))  # nothing filed yet
+        file_month(self.store, "2026-11")
+        file_month(self.store, "2026-12", kinds=("summary",))  # half filed: fetched again for the rest
+        self.assertEqual(catch_up_months(self.store, date(2027, 2, 5)), (["2026-12", "2027-01"], []))
+        self.assertEqual(catch_up_months(self.store, date(2026, 12, 6)), (["2026-11"], []))  # filed last month
+        file_month(self.store, "2026-12")
+        self.assertEqual(catch_up_months(self.store, date(2027, 2, 5)), (["2027-01"], []))
+
+    def test_the_catch_up_is_capped_and_names_the_months_it_leaves_out(self) -> None:
+        file_month(self.store, "2025-10")
+        months, missed = catch_up_months(self.store, date(2027, 2, 5))
+        self.assertEqual(len(months), CATCH_UP_LIMIT)
+        self.assertEqual((months[0], months[-1]), ("2026-02", "2027-01"))
+        self.assertEqual(missed, ["2025-11", "2025-12", "2026-01"])
+        result = self.run_on(date(2027, 2, 5), Script(months=tuple(reversed(months))))
+        self.assertEqual(result["code"], "LL_OK")
+        self.assertEqual(result["missed"], missed)
+        self.assertEqual(len(ScriptedPortal.fetched), 2 * CATCH_UP_LIMIT)
+
+    def test_an_older_month_no_longer_listed_is_reported_and_the_rest_are_filed(self) -> None:
+        file_month(self.store, "2026-10")
+        result = self.run_on(date(2027, 2, 5), Script(months=("2027-01", "2026-12")))
+        self.assertEqual((result["code"], result["missed"]), ("LL_OK", ["2026-11"]))
+        self.assertEqual(sorted({m for m, _ in ScriptedPortal.fetched}), ["2026-12", "2027-01"])
+
+    def test_last_month_not_out_yet_still_files_the_older_months(self) -> None:
+        file_month(self.store, "2026-10")
+        result = self.run_on(date(2027, 1, 3), Script(months=("2026-11", "2026-10")))
+        self.assertEqual((result["code"], result["month"]), ("LL_NOT_YET_AVAILABLE", "2026-12"))
+        self.assertEqual(set(self.store.filed("2026-11")), {"summary", "breakdown"})
+        self.assertEqual(self.store.filed("2026-12"), {})
+        self.assertEqual({f["month"] for f in result["files"]}, {"2026-11"})
+        self.assertNotIn("missed", result)
+
+    def test_a_bad_file_in_any_month_files_nothing(self) -> None:
+        file_month(self.store, "2026-10")
+        result = self.run_on(date(2027, 1, 3), Script(months=("2026-12", "2026-11"),
+                                                      files={"summary": fake_pdf(), "breakdown": fake_html()}))
+        self.assertEqual(result["code"], "LL_FILE_INVALID")
+        self.assertEqual((self.store.filed("2026-11"), self.store.filed("2026-12")), ({}, {}))
+
+    def test_download_by_hand_takes_one_month_only(self) -> None:
+        file_month(self.store, "2026-10")
+        result = run_command(self.config, "download", today=date(2027, 2, 5),
+                             portal_factory=ScriptedPortal(Script(months=("2027-01", "2026-12"))).factory,
+                             alert_sender=RecordingSender(), profile=self.profile)
+        self.assertEqual((result["code"], result["month"]), ("LL_OK", "2027-01"))
+        self.assertEqual({m for m, _ in ScriptedPortal.fetched}, {"2027-01"})
 
 
 class LatchJourneyTests(unittest.TestCase):

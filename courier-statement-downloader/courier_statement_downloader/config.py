@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -288,6 +289,19 @@ def load_config(path: Path) -> Config:
     return parse_config(data)
 
 
+# The repository clone this package runs from: the private sign-in folder never sits in it.
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def folder_within(inner: Path, outer: Path) -> bool:
+    """True when folder ``inner`` is ``outer`` or inside it. Compares the
+    written paths (case-insensitive on Windows); reads nothing from disk."""
+
+    a = os.path.normcase(os.path.normpath(str(inner)))
+    b = os.path.normcase(os.path.normpath(str(outer)))
+    return a == b or a.startswith(b.rstrip("\\/") + os.sep)
+
+
 def parse_config(data: Any) -> Config:
     r = _Reader()
     top = r.obj(data, {"schema", "portal", "guard", "session", "account", "alert", "selectors", "files", "paths",
@@ -383,6 +397,12 @@ def parse_config(data: Any) -> Config:
         step_ms=r.number(timeouts.get("step_ms", 30000), "timeouts.step_ms", 1000, 120000),
         download_ms=r.number(timeouts.get("download_ms", 60000), "timeouts.download_ms", 1000, 300000),
     )
+    # The private sign-in folder stands alone: the staging folder is copied on
+    # to shared storage, the state and repository folders have wider access.
+    for where, other in (("paths.state_dir", config.state_dir), ("paths.staging_dir", config.staging_dir),
+                         ("the repository clone", REPO_ROOT)):
+        if folder_within(config.profile_dir, other) or folder_within(other, config.profile_dir):
+            raise r.fail("session.profile_dir must be apart from " + where)
     try:
         config.build_guard()
     except ValueError as exc:

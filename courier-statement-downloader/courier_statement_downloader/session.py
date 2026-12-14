@@ -12,7 +12,8 @@ session's numbers (SessionMeter: numbers and dates only, the portal is not
 contacted) and, unless told not to, runs the bot once with the new sign-in: a
 download when one is due, otherwise one keep-alive visit, to check the session
 and the account. A stop during that check is shown on screen and latches as
-usual, without an email.
+usual; the console sends no email itself, and the next daily run sends the
+latch's one email (``shown`` does not count as delivered).
 
 ``session-info`` reads the local state (days, codes, a fixed reason word) and
 the session's numbers: no portal visit, no cookie name or value, no token.
@@ -26,7 +27,7 @@ import subprocess
 import time
 from typing import Callable, Protocol
 
-from .config import Config
+from .config import Config, folder_within
 from .errors import CODES, CourierError
 from .measure import SessionMeter
 from .portal import PlaywrightPortal
@@ -69,6 +70,9 @@ class DirectChromeLauncher:
 
     def open(self, url: str, profile: Path) -> None:
         executable = self._executable or find_chromium()
+        if folder_within(executable.parent, profile):
+            # a browser kept inside the private sign-in folder: refused, nothing started
+            raise CourierError("LL_BROWSER_UNAVAILABLE", "browser_in_profile")
         arguments = [str(executable), f"--user-data-dir={profile}", "--no-first-run",
                      "--no-default-browser-check", *self._extra_args, url]
         try:
@@ -79,8 +83,10 @@ class DirectChromeLauncher:
 
 
 class ShownOnScreen:
-    """The alert sender of the check after a sign-in: the person is at the
-    screen, so a stop is shown there and no email is sent."""
+    """The alert sender of the check after a sign-in: the stop is shown on
+    screen and no email is sent now. ``shown`` is not a delivered outcome, so
+    the next daily run sends the latch's one email (the console closes by
+    itself, and the person may have walked away)."""
 
     def send(self, payload: dict[str, str]) -> str:
         return "shown"

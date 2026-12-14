@@ -25,7 +25,11 @@ only a person may answer, so:
    itself after 15 seconds.
 3. **Every day after that** the scheduled `run` reuses the saved sign-in,
    headless:
-   - from the 2nd of the month, if last month is not filed yet: the download;
+   - from the 2nd of the month, if last month is not filed yet: the download.
+     It catches up: every month the portal lists from the one after the
+     newest filed month up to last month, oldest first, at most 12 in a run
+     (with nothing filed yet, last month only). Older months of the gap that
+     are past the cap or no longer listed are named in `missed`;
    - otherwise, if no visit was made in the last `session.check_days` days
      (default 1): a **keep-alive visit**. It opens the statement page, lets the
      page renew its own sign-in token if it wants to (one pinned request, at
@@ -40,7 +44,8 @@ only a person may answer, so:
    to n8n, which sends the email "<portal> needs you to sign in again", and
    every later run opens no browser and sends nothing (it resends only if the
    first send failed). The owner double-clicks the shortcut and signs in; the
-   console catches up at once.
+   console catches up at once. If the console's own check stops, the stop is
+   shown on screen and the next daily run sends the one email.
 
 The account check compares the SHA-256 of the account name shown on the page
 (trimmed, single-spaced, lower case) with `account.expected_sha256`. A
@@ -260,7 +265,7 @@ file, a staged file or an alert event. They show:
 - that a keep-alive visit makes the renewal and no other write and downloads
   nothing, that the daily `run` keeps alive on the 1st and downloads from the
   2nd, that a wrong account stops without showing the account, and that a new
-  sign-in ends the latch and catches up;
+  sign-in ends the latch and catches up every missed month, oldest first;
 - every guard case, each checked against the fake server's own request count:
   an order POST fired by the page, the bot clicking an order button, a top-up
   link and popup, an unknown write, an order body posted to the renewal path,
@@ -279,8 +284,10 @@ file, a staged file or an alert event. They show:
 
 The run matrix (`tests/test_run_matrix.py`) drives the run logic with a
 scripted portal: every code and reason, the latch journey (one email, two
-silent days, a failed send resent until it goes out), `check_days` spacing and
-keep-alive-only mode. Chromium blocks some loopback traffic from a page the bot
+silent days, a failed send resent until it goes out, a stop shown only on the
+console's screen emailed by the next run), the catch-up after a long stop (the
+months chosen, the cap, a month no longer listed, last month not out yet),
+`check_days` spacing and keep-alive-only mode. Chromium blocks some loopback traffic from a page the bot
 served itself, so redirects, websockets and answer reading are also tested by
 driving the portal's handlers directly with stand-in objects
 (`tests/test_portal_wiring.py`).

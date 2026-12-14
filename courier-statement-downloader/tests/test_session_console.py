@@ -121,19 +121,28 @@ class ConsoleTests(unittest.TestCase):
         self.assertIsNone(self.store().latch())
         self.assertEqual(sorted(ScriptedPortal.downloads), ["breakdown", "summary"])
 
-    def test_a_failed_check_is_shown_on_screen_and_sends_no_email(self) -> None:
+    def test_a_failed_check_is_shown_on_screen_then_the_next_daily_run_emails_once(self) -> None:
         result = self.console(Script(session_error=STOP))
         self.assertEqual(result["code"], "LL_SIGN_IN_NEEDED")
         self.assertEqual(self.lines[-2],
                          "The sign-in did not work. Double-click the shortcut and sign in to Courier again.")
         latch = self.store().latch()
         self.assertEqual(self.store().alert_outcome(int(latch["id"])), "shown")
-        # the daily run does not send the email later either: shown counts as done
+        # The console closes by itself, so the screen line may go unread: the
+        # next daily run sends the latch's one email (alert path only, no
+        # portal), and the twelve after it send nothing.
         ScriptedPortal.reset()
-        sender = RecordingSender()
-        again = StatementRun(self.config, today=TODAY, portal_factory=ScriptedPortal(Script()).factory,
+        sender = RecordingSender("sent")
+        runs = [StatementRun(self.config, today=date(2026, 12, day), portal_factory=ScriptedPortal(Script()).factory,
                              alert_sender=sender, profile=private_profile(self.root / "profile")).execute("run")
-        self.assertEqual((again["action"], sender.payloads, ScriptedPortal.opened), ("latched", [], 0))
+                for day in range(7, 20)]
+        self.assertEqual({r["action"] for r in runs}, {"latched"})
+        self.assertEqual(len(sender.payloads), 1)
+        self.assertEqual((runs[0]["alert"], sender.payloads[0]["code"], sender.payloads[0]["since"]),
+                         ("sent", "LL_SIGN_IN_NEEDED", TODAY.isoformat()))
+        self.assertTrue(all("alert" not in r for r in runs[1:]))
+        self.assertEqual(ScriptedPortal.opened, 0)
+        self.assertEqual(self.store().alert_outcome(int(latch["id"])), "sent")
 
     def test_wrong_account_line(self) -> None:
         result = self.console(Script(session_error=("LL_WRONG_ACCOUNT", "")))
@@ -255,7 +264,7 @@ class RealWindowRoundTrip(unittest.TestCase):
             # now and then ("Sandbox cannot access executable ... chrome.exe ... Access is denied", then the
             # network service crashes and the page never loads), although Users can read and run chrome.exe;
             # granting that access did not stop it. The sandboxed window is checked on the server PC instead
-            # (runbook step P0).
+            # (runbook step L1a).
             launcher = DirectChromeLauncher(
                 extra_args=("--headless=new", "--dump-dom", "--enable-logging=stderr", "--no-sandbox"),
                 timeout_seconds=120)
@@ -332,6 +341,25 @@ class CliSessionInfoTests(unittest.TestCase):
                                             "next_action", "numbers", "code", "message", "exit_status"})
             self.assertIsNone(printed["numbers"])
             self.assertNotIn(str(root), out.getvalue())
+
+
+class LauncherPlacementTests(unittest.TestCase):
+    def test_a_browser_inside_the_profile_folder_is_refused_and_never_started(self) -> None:
+        url = "https://portal.example.com/login"
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "profile"
+            inside = profile / "browsers" / "chrome-win" / "chrome.exe"
+            with mock.patch("courier_statement_downloader.session.subprocess.run") as started:
+                with self.assertRaises(CourierError) as caught:
+                    DirectChromeLauncher(executable=inside).open(url, profile)
+                started.assert_not_called()
+            self.assertEqual((caught.exception.code, caught.exception.detail),
+                             ("LL_BROWSER_UNAVAILABLE", "browser_in_profile"))
+            # beside it, even with a name that starts the same: started as usual
+            beside = Path(tmp) / "profile-browsers" / "chrome-win" / "chrome.exe"
+            with mock.patch("courier_statement_downloader.session.subprocess.run") as started:
+                DirectChromeLauncher(executable=beside).open(url, profile)
+                started.assert_called_once()
 
 
 if __name__ == "__main__":

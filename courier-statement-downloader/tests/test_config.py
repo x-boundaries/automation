@@ -12,7 +12,7 @@ import tempfile
 import unittest
 
 from courier_statement_downloader.cli import main
-from courier_statement_downloader.config import load_config, parse_config
+from courier_statement_downloader.config import REPO_ROOT, load_config, parse_config
 from courier_statement_downloader.errors import CourierError
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config" / "courier.example.json"
@@ -172,6 +172,16 @@ class ConfigReaderTests(unittest.TestCase):
             "missing session": lambda d: d.pop("session"),
             "unknown session key": lambda d: d["session"].update(cookies="x"),
             "relative profile": lambda d: d["session"].update(profile_dir="profile"),
+            "profile is the state folder": lambda d: d["session"].update(profile_dir=d["paths"]["state_dir"]),
+            "profile inside the staging folder": lambda d: d["session"].update(
+                profile_dir=d["paths"]["staging_dir"] + "\\profile"),
+            "staging inside the profile": lambda d: d["paths"].update(
+                staging_dir=d["session"]["profile_dir"] + "\\staging"),
+            "state inside the profile, other case": lambda d: d["paths"].update(
+                state_dir=d["session"]["profile_dir"].upper() + "\\state"),
+            "profile inside the repository clone": lambda d: d["session"].update(
+                profile_dir=str(REPO_ROOT / ".tmp" / "profile")),
+            "profile holding the repository clone": lambda d: d["session"].update(profile_dir=str(REPO_ROOT.parent)),
             "check days zero": lambda d: d["session"].update(check_days=0),
             "check days eight": lambda d: d["session"].update(check_days=8),
             "check days bool": lambda d: d["session"].update(check_days=True),

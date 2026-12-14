@@ -7,7 +7,7 @@ The courier statement downloader (`courier-statement-downloader/`) files the cou
 ## For the owner
 
 - You sign in once, with the desktop shortcut: a normal browser window opens on the courier's sign-in page. Sign in as usual (including the "I am human" check), and close the window when you see your account. A small window then says, for example, "Signed in as ***ltd. Courier is connected again." and closes by itself.
-- After that the PC visits the statement page once a day so the sign-in stays fresh, and downloads last month's statement from the 2nd of the month. You get no emails while all is well.
+- After that the PC visits the statement page once a day so the sign-in stays fresh, and downloads last month's statement from the 2nd of the month. After a stop it also fetches any earlier month it missed that the portal still lists. You get no emails while all is well.
 - When the courier ends the sign-in (it may do so every few days or weeks: the real number is measured in step L3), you get **one** email: "Courier needs you to sign in again". The PC stops visiting until you sign in. Double-click the shortcut and sign in; any statement that is due is fetched straight away.
 - To stop it: ask Claude to disable the scheduled task. Nothing else depends on it.
 
@@ -18,7 +18,7 @@ The courier statement downloader (`courier-statement-downloader/`) files the cou
 | Code | a pinned clone `C:\XB\golive\automation-courier-<sha7>` | The task and the shortcut run from it, never from a shared checkout. |
 | Python and its browser | a runtime folder outside the repository | `python -m pip install -r requirements.txt`, then `python -m playwright install chromium` as the task's Windows user (or set `PLAYWRIGHT_BROWSERS_PATH` for that user). Keep Windows' usual access on the browser folder (Users may read and run): the sign-in window runs Chrome's sandbox, which cannot start from a folder only one user may read. Never put the browser inside the private sign-in folder. |
 | Config | a private `courier.local.json` beside the runtime | From `config/courier.example.json`. Holds no secret. `account.expected_sha256` is computed on the PC from the account name as the page shows it. |
-| Sign-in folder | `session.profile_dir` | Made private by `scripts/setup_courier_session.ps1` (only the task's Windows user and SYSTEM). Holds the session: never copied, printed or backed up. |
+| Sign-in folder | `session.profile_dir` | Made private by `scripts/setup_courier_session.ps1` (only the task's Windows user and SYSTEM). Holds the session: never copied, printed or backed up. `check-config` refuses it inside, around or equal to the state folder, the staging folder or the repository clone, and the sign-in window refuses a browser kept inside it. |
 | State and staging | `paths.state_dir`, `paths.staging_dir` | The run record (sign-ins, visits, the latch and its alert) and the staged files. |
 | Shortcut | the owner's desktop on the server PC | Made by the set-up script; runs `sign-in`. |
 | Daily task | `\XB\Courier Statements`, 09:30 | Made disabled by `scripts/install_courier_statement_task.ps1`; Password logon as the same Windows user. |
@@ -48,7 +48,7 @@ Until L5, a stop still latches (no further visits) but sends no email: check `se
 python -m courier_statement_downloader --config <courier.local.json> session-info
 ```
 
-- `latch` not null: the session ended on `since` for `reason`; `alert` says whether the email went out (`sent`, `send_failed`, `pending`, `disabled` or `shown`). The fix is always the owner's sign-in.
+- `latch` not null: the session ended on `since` for `reason`; `alert` says whether the email went out (`sent`, `send_failed`, `pending`, `disabled` or `shown`; `shown` means the stop was on the sign-in console's screen only, and the next daily run sends the email). The fix is always the owner's sign-in.
 - `next_action`: `download`, `keep_alive`, `none` or `latched`.
 - `numbers`: how long the session may last (see the package README). `"busy"` means a run or the sign-in window holds the profile.
 

@@ -8,8 +8,10 @@ download -> validate (all) -> guard check -> stage -> record.
 Actions:
 
 * ``run`` (the daily task): on the 2nd of the month or later, while last
-  month is not filed and ``session.keep_alive_only`` is off, download it;
-  otherwise visit the statement page once (keep-alive) when the last good
+  month is not filed and ``session.keep_alive_only`` is off, download (the
+  catch-up: every listed, unfiled month from the one after the newest filed
+  month up to last month, oldest first, at most ``CATCH_UP_LIMIT``; with
+  nothing filed yet, last month only); otherwise visit the statement page once (keep-alive) when the last good
   visit is ``session.check_days`` or more days ago; otherwise do nothing
   (LL_NOTHING_DUE, no browser).
 * ``keep-alive``, ``list``, ``download``: by hand.
@@ -26,7 +28,8 @@ from typing import Callable, Mapping
 from .alert import WRONG_ACCOUNT_REASON, AlertSender, WebhookAlertSender, build_payload
 from .config import Config
 from .errors import CODES, LATCH_CODES, CourierError
-from .files import KINDS, FileInvalid, alert_due, previous_month, statement_filename, validate_statement
+from .files import (KINDS, FileInvalid, alert_due, month_key, previous_month, statement_filename,
+                    validate_statement)
 from .guard import ReadOnlyGuard
 from .portal import PlaywrightPortal
 from .profile import SessionProfile
@@ -35,6 +38,29 @@ from .store import ALERT_DONE, RunLock, StatementStore, sha256_hex
 PortalFactory = Callable[[Config, ReadOnlyGuard], object]
 COMMANDS = ("run", "keep-alive", "list", "download")
 FIRST_DOWNLOAD_DAY = 2   # last month's statement is looked for from the 2nd
+CATCH_UP_LIMIT = 12      # at most this many months in one daily run (the portal lists about a year)
+
+
+def _month_after(month: str) -> str:
+    year, number = int(month[:4]), int(month[5:7])
+    return month_key(year + number // 12, number % 12 + 1)
+
+
+def catch_up_months(store: StatementStore, today: date) -> tuple[list[str], list[str]]:
+    """The months the daily download fetches, oldest first, and the older
+    months of the gap it leaves out (``missed``, beyond ``CATCH_UP_LIMIT``).
+
+    From the month after the newest fully filed month up to last month, so a
+    long stop loses no statement. With nothing filed yet: last month only."""
+
+    last = previous_month(today)
+    complete = [m for m, kinds in store.filed_months().items() if all(k in kinds for k in KINDS) and m < last]
+    if not complete:
+        return [last], []
+    months = [_month_after(max(complete))]
+    while months[-1] < last:
+        months.append(_month_after(months[-1]))
+    return months[-CATCH_UP_LIMIT:], months[:-CATCH_UP_LIMIT]
 
 
 def due_action(config: Config, store: StatementStore, today: date, *, visit: bool = False) -> str:
@@ -162,11 +188,17 @@ class StatementRun:
                 return "LL_NOTHING_DUE"
         else:
             self._action = command.replace("-", "_")
+        wanted: list[str] = []
+        missed: list[str] = []
         if self._action == "download":
-            month = month or previous_month(self._today)
+            if command == "run":
+                wanted, missed = catch_up_months(store, self._today)
+            else:
+                wanted = [month or previous_month(self._today)]
+            month = wanted[-1]
             result["month"] = month
             filed = store.filed(month)
-            if all(kind in filed for kind in KINDS):
+            if len(wanted) == 1 and all(kind in filed for kind in KINDS):
                 result["files"] = [dict(kind=k, status="already_filed", **filed[k]) for k in KINDS]
                 return "LL_ALREADY_FILED"
 
@@ -184,36 +216,51 @@ class StatementRun:
                 filed_months = store.filed_months()
                 result["months"] = [{"month": m, "filed": sorted(filed_months.get(m, []))} for m in months]
                 return "LL_OK"
-            if month not in months:
+            # Oldest first. An older month of the gap that is no longer listed
+            # is reported as missed; last month not listed yet is
+            # LL_NOT_YET_AVAILABLE, after any older listed months are filed.
+            fetch = [m for m in wanted if m in months]
+            missed += [m for m in wanted[:-1] if m not in months]
+            if missed:
+                result["missed"] = missed
+            if not fetch:
                 self._final_check()
                 raise CourierError("LL_NOT_YET_AVAILABLE")
-            filed = store.filed(month)
-            downloaded: dict[str, tuple[str, bytes, bool]] = {}
-            for kind in KINDS:
-                if kind in filed:
-                    continue
-                data, server_month_checked = portal.download(month, kind)
-                try:
-                    extension = validate_statement(kind, data)
-                except FileInvalid as exc:
-                    raise CourierError("LL_FILE_INVALID", kind) from exc
-                downloaded[kind] = (statement_filename(month, kind, self._config.label, extension), data,
-                                    server_month_checked)
+            filed_kinds = {m: store.filed(m) for m in fetch}
+            downloaded: dict[tuple[str, str], tuple[str, bytes, bool]] = {}
+            for fetch_month in fetch:
+                for kind in KINDS:
+                    if kind in filed_kinds[fetch_month]:
+                        continue
+                    data, server_month_checked = portal.download(fetch_month, kind)
+                    try:
+                        extension = validate_statement(kind, data)
+                    except FileInvalid as exc:
+                        raise CourierError("LL_FILE_INVALID", kind) from exc
+                    downloaded[(fetch_month, kind)] = (
+                        statement_filename(fetch_month, kind, self._config.label, extension), data,
+                        server_month_checked)
 
         # Last check before anything is filed: no sign of an ended session and
         # no refusal may have happened at all.
         self._final_check()
         files = []
-        for kind in KINDS:
-            if kind in downloaded:
-                filename, data, server_month_checked = downloaded[kind]
-                status = store.stage(month, kind, filename, data)
-                files.append({"kind": kind, "filename": filename, "size": len(data),
-                              "sha256": sha256_hex(data), "status": status,
-                              "server_month_checked": server_month_checked})
-            else:
-                files.append(dict(kind=kind, status="already_filed", **filed[kind]))
+        for fetch_month in fetch:
+            for kind in KINDS:
+                # one month: the result shape as before; a catch-up names each file's month
+                entry: dict[str, object] = {"month": fetch_month} if len(wanted) > 1 else {}
+                entry["kind"] = kind
+                if (fetch_month, kind) in downloaded:
+                    filename, data, server_month_checked = downloaded[(fetch_month, kind)]
+                    status = store.stage(fetch_month, kind, filename, data)
+                    entry.update(filename=filename, size=len(data), sha256=sha256_hex(data), status=status,
+                                 server_month_checked=server_month_checked)
+                else:
+                    entry.update(status="already_filed", **filed_kinds[fetch_month][kind])
+                files.append(entry)
         result["files"] = files
+        if month not in fetch:
+            raise CourierError("LL_NOT_YET_AVAILABLE")
         return "LL_OK"
 
     def _check_profile(self, result: dict[str, object]) -> None:

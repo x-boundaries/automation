@@ -12,7 +12,8 @@ Session state (times, codes and counts only, never a token):
   while the newest event is a latch: every run then exits at once with that
   code, with no browser, until a new sign-in is recorded.
 * ``alerts``: the one email of a latch (outcome sent, send_failed, disabled or shown;
-  ``pending`` is written just before a send, so a crash mid-send is retried).
+  ``pending`` is written just before a send, so a crash mid-send is retried,
+  and ``shown`` by the sign-in console, so the next daily run still emails).
 * ``runs``: each run's day, action, code and whether the portal was opened and
   answered with a live session (``alive``), for the keep-alive spacing.
 
@@ -36,10 +37,11 @@ LOCK_FILENAME = "courier.run.lock"
 STATE_FILENAME = "courier_state.sqlite3"
 REVIEW_FOLDER = "_review"
 # Alert outcomes. A latch's email counts as delivered once "sent"; "disabled"
-# (the alert is switched off in the config) and "shown" (the stop happened in
-# the sign-in console, in front of the person) are final too. Anything else is
-# sent again by the next run, never the portal.
-ALERT_DONE = ("sent", "disabled", "shown")
+# (the alert is switched off in the config) is final too. Anything else is sent
+# again by the next run, never the portal. That includes "shown": a stop in the
+# sign-in console's check is only on screen, and the console closes itself, so
+# the person may never read it; the next daily run sends the one email.
+ALERT_DONE = ("sent", "disabled")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS filed (
