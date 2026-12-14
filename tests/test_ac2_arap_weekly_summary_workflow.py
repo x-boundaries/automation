@@ -381,7 +381,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             ({**good, "week_start": 20261123}, "ARAP_SUMMARY_WEEK"),
             ({**good, "lines": []}, "ARAP_SUMMARY_LINES"),
             ({**good, "lines": "one line"}, "ARAP_SUMMARY_LINES"),
-            ({**good, "lines": good["lines"] + ["x"] * 30}, "ARAP_SUMMARY_LINES"),
+            ({**good, "lines": good["lines"] + ["x"] * (41 - len(good["lines"]))}, "ARAP_SUMMARY_LINES"),  # 41 lines
             ({**good, "lines": good["lines"][:1] + ["x" * 301]}, "ARAP_SUMMARY_LINES"),
             ({**good, "lines": good["lines"][:1] + ["Café"]}, "ARAP_SUMMARY_LINES"),
             ({**good, "lines": good["lines"][:1] + ["tab\there"]}, "ARAP_SUMMARY_LINES"),
