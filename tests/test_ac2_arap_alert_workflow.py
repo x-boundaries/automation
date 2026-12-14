@@ -23,6 +23,10 @@ if str(ROOT / "scripts") not in sys.path:
 
 import autocount_arap_aging as arap  # noqa: E402
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests import ops_alert_chain as chain  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "ac2_arap_alert.workflow.json"
 STOCK_WORKFLOW = ROOT / "n8n-workflows" / "ac2_stock_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -31,7 +35,7 @@ RUNBOOK = ROOT / "docs" / "autocount2-automation" / "arap_aging_runbook.md"
 WEBHOOK_NODE = "AC2 ARAP Alert Webhook"
 CODE_NODE = "Validate Alert Event"
 CALL_NODE = "Send Alert Email"
-CALL_FIELDS = ["system", "severity", "key", "short", "lines"]
+CALL_FIELDS = ["system", "severity", "key", "short", "lines", "report"]
 ALLOWED_TYPES = {
     "n8n-nodes-base.webhook",
     "n8n-nodes-base.code",
@@ -83,7 +87,8 @@ const results = cases.map((body) => {
     let sub = null;
     if (out.length === 1 && out[0].json.valid === true) {
       const j = out[0].json;
-      const call = { system: 'AC2-ARAP', severity: j.severity, key: j.key, short: j.short, lines: j.lines };
+      const call = { system: 'AC2-ARAP', severity: j.severity, key: j.key, short: j.short, lines: j.lines,
+        report: j.report };
       sub = new Function('$input', subCode)({ all: () => [{ json: call }] });
     }
     return { ok: true, out, sub };
@@ -224,13 +229,13 @@ class WorkflowShapeTests(unittest.TestCase):
             "key": "={{ $json.key }}",
             "short": "={{ $json.short }}",
             "lines": "={{ $json.lines }}",
+            "report": "={{ $json.report }}",
         })
         self.assertEqual([f["id"] for f in inputs["schema"]], CALL_FIELDS)
         self.assertIs(inputs["convertFieldsToString"], False, "lines must stay an array")
         sub = json.loads(SUB_WORKFLOW.read_text(encoding="utf-8"))
         trigger = next(n for n in sub["nodes"] if n["type"] == "n8n-nodes-base.executeWorkflowTrigger")
-        declared = [(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]
-                    if v["name"] != "report"]  # the sender's optional table-first input (#117 E1)
+        declared = [(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]]
         self.assertEqual(declared, [(f["id"], f["type"]) for f in inputs["schema"]])
         # No automatic retry: a retried sub-workflow call could send a second email.
         for key in ("retryOnFail", "maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
@@ -296,24 +301,26 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
     def test_real_exporter_events_render_a_closed_email_request(self):
         cases = [
             (failed_event(), "ERROR", "run_failed:outstanding_mismatch",
-             ["AC2 AR/AP export: ERROR", "- Hourly AR/AP export FAILED: outstanding_mismatch", "Run: 01234567",
-              "Hour: 2026-11-19 14:00 (UTC+08:00)", "arap_aging_runbook.md"]),
+             ["- Hourly AR/AP export | FAIL | - | Nothing new published; Drive keeps the last good set",
+              "Run 01234567 | hour 2026-11-19 14:00 UTC+08:00 | failure outstanding_mismatch", "arap_aging_runbook.md"]),
             (event(delivery_status="copy_failed"), "ERROR", "delivery_failed",
-             ["- Drive delivery failed: copy_failed"]),
+             ["- Drive copy | FAIL | - | Not updated; Drive keeps the previous set and the next run retries",
+              "delivery copy_failed"]),
             (event(ap_payments_recorded=True), "WARN", "ap_payments_recorded",
-             ["AC2 AR/AP export: WARN", "- AP payments are now recorded in AutoCount", "knockoff_target_types.ap"]),
+             ["- AP payments in AutoCount | WARN | - | Now recorded: check the AP knockoff setting",
+              "AP check: knockoff_target_types.ap, V3 creditor compare"]),
             (event(delivery_status="verify_failed", ap_payments_recorded=True), "ERROR",
              "delivery_failed+ap_payments_recorded",
-             ["- Drive delivery failed: verify_failed", "- AP payments are now recorded"]),
+             ["- Drive copy | FAIL |", "- AP payments in AutoCount | WARN |", "delivery verify_failed"]),
             (event("repeat", delivery_status="copy_failed"), "ERROR", "delivery_failed",
-             ["AC2 AR/AP export: still not resolved (daily reminder)"]),
+             ["- Drive copy | FAIL |"]),
         ]
         results = self.run_cases([body for body, *_ in cases])
         for (body, severity, short, expected), result in zip(cases, results):
             with self.subTest(conditions=body["conditions"]):
                 self.assertTrue(result["ok"], result)
                 (item,) = result["out"]
-                self.assertEqual(set(item["json"]), {"valid", "severity", "key", "short", "lines"})
+                self.assertEqual(set(item["json"]), {"valid", "severity", "key", "short", "lines", "report"})
                 self.assertIs(item["json"]["valid"], True)
                 self.assertEqual(item["json"]["severity"], severity)
                 self.assertEqual(item["json"]["short"], short)
@@ -394,6 +401,103 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
                 self.assertRegex(item["json"]["reason"], r"^ARAP_ALERT_[A-Z_]+$")
                 self.assertEqual(set(item["json"]), {"valid", "reason"})
                 self.assertIsNone(result["sub"], "a rejected event never reaches the email sub-workflow")
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class TableFirstEmailTests(unittest.TestCase):
+    """#117 email tables E3a: the email the sender really builds from this caller's request (decisions 1A, 3A)."""
+
+    def test_subject_is_the_outcome_and_stable_per_problem(self):
+        # No time, run id or reminder word in the subject, so repeats of one problem share a Gmail thread.
+        cases = [
+            ("AR/AP export failed", [failed_event(), failed_event("source_error")]),
+            ("AR/AP export: Drive copy not updated",
+             [event(delivery_status="copy_failed"), event("repeat", delivery_status="verify_failed", run_id="f" * 32)]),
+            ("AR/AP export: AP payments now recorded", [event(ap_payments_recorded=True)]),
+            ("AR/AP export: Drive copy not updated and AP payments now recorded",
+             [event(delivery_status="copy_failed", ap_payments_recorded=True),
+              event("repeat", delivery_status="verify_failed", ap_payments_recorded=True)]),
+        ]
+        bodies = [body for _, group in cases for body in group]
+        results = iter(chain.send(WORKFLOW, "AC2-ARAP", bodies))
+        for title, group in cases:
+            for body in group:
+                with self.subTest(title=title, kind=body["alert_kind"]):
+                    result = next(results)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["mail"]["subject"], "[XB alert] " + title)
+                    self.assertEqual(result["out"][0]["json"]["report"]["title"], title)
+
+    def test_email_is_one_table_row_per_problem_with_next_and_one_note(self):
+        (result,) = chain.send(WORKFLOW, "AC2-ARAP", [event(delivery_status="copy_failed", ap_payments_recorded=True)])
+        report = result["out"][0]["json"]["report"]
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["headline"],
+                         "The 14:00 AR/AP run on 19 Nov 2026 finished: 1 step failed and 1 thing to check.")
+        (section,) = report["sections"]
+        self.assertEqual([c["label"] for c in section["columns"]], ["What", "Status", "Count", "Action"])
+        self.assertEqual([row["cells"] for row in section["rows"]], [
+            ["Drive copy", "FAIL", "-", "Not updated; Drive keeps the previous set and the next run retries"],
+            ["AP payments in AutoCount", "WARN", "-",
+             "Now recorded: check the AP knockoff setting and rerun the creditor compare before using AP figures"],
+        ])
+        self.assertEqual(report["next"], "Forward this email to Claude.")
+        self.assertEqual(report["notes"], ["Run 01234567 | hour 2026-11-19 14:00 UTC+08:00 | delivery copy_failed"
+                                           " | AP check: knockoff_target_types.ap, V3 creditor compare"
+                                           " | runbook arap_aging_runbook.md, Failure classes"])
+        mail = result["mail"]
+        self.assertEqual(result["render_code"], "")
+        self.assertIn("What | Status | Count | Action\n- Drive copy | FAIL | - | Not updated;", mail["text"])
+        self.assertIn("\nNext: Forward this email to Claude.\n", mail["text"])
+        self.assertEqual(mail["text"].split("\n--\n")[1].strip().split("\n"), [
+            report["notes"][0],
+            "AC2-ARAP | ERROR | delivery_failed+ap_payments_recorded | XB automation: repeats within 60 minutes are folded"])
+        for other in OTHER_SYSTEMS:
+            self.assertNotIn(other, mail["text"] + mail["html"])
+
+    def test_warn_only_notice_is_a_warn_email(self):
+        (result,) = chain.send(WORKFLOW, "AC2-ARAP", [event(ap_payments_recorded=True)])
+        self.assertEqual(result["out"][0]["json"]["severity"], "WARN")
+        self.assertEqual(result["out"][0]["json"]["report"]["status"], "WARN")
+        self.assertEqual(result["out"][0]["json"]["report"]["headline"],
+                         "The 14:00 AR/AP run on 19 Nov 2026 finished: 1 thing to check.")
+        self.assertIn("\nWARN | 14 Dec 2026 10:05 SGT\n", result["mail"]["text"])
+
+    def test_text_only_fallback_keeps_every_row(self):
+        # G2 L3: if the HTML cannot be built, the sender mails Decide's text alone; it must still carry the rows.
+        (result,) = chain.send(WORKFLOW, "AC2-ARAP", [event("repeat", delivery_status="verify_failed",
+                                                            ap_payments_recorded=True)])
+        rows = result["out"][0]["json"]["report"]["sections"][0]["rows"]
+        self.assertEqual(result["out"][0]["json"]["lines"][:2], ["- " + " | ".join(row["cells"]) for row in rows])
+        fallback = result["decide"]["mail"]["text"]
+        self.assertTrue(fallback.startswith("AR/AP export: Drive copy not updated and AP payments now recorded\n"
+                                            "Daily reminder, still not fixed. The 14:00 AR/AP run"))
+        for row in rows:
+            self.assertIn("- " + " | ".join(row["cells"]), fallback)
+
+    def test_every_closed_value_sends_a_table_email(self):
+        cases = [failed_event(failure_class) for failure_class in arap.ALERT_FAILURE_CLASSES + ("unknown",)]
+        cases += [event(kind, delivery_status=value, ap_payments_recorded=True)
+                  for kind in arap.ALERT_KINDS for value in arap.ALERT_DELIVERY_FAILURES]
+        for body, result in zip(cases, chain.send(WORKFLOW, "AC2-ARAP", cases)):
+            with self.subTest(failure_class=body["failure_class"], delivery=body["delivery_status"]):
+                self.assertTrue(result["ok"], result)
+                self.assertIsNotNone(result.get("mail"), result.get("sub"))
+                self.assertEqual(result["render_code"], "")
+                self.assertIn("\nWhat | Status | Count | Action\n- ", result["mail"]["text"])
+
+    def test_a_refused_report_or_failed_send_never_answers_200(self):
+        (refused,) = chain.run_chain(WORKFLOW, "AC2-ARAP", [{"body": failed_event(), "report_patch": {"status": "OK"}}])
+        self.assertEqual(refused["sub"][0]["json"], {"valid": False, "reason": "OPS_ALERT_REPORT_STATUS"})
+        self.assertIsNone(refused.get("mail"))
+        expected = {"sent": 200, "folded": 200, "folded_flood": 200, "send_failed": 502, "rejected": 500, "error": 500}
+        edges = {(source, index): target for source, index, target in EXPECTED_EDGES}
+        for outcome, (handled, failed) in chain.routes(WORKFLOW, "AC2-ARAP", list(expected)).items():
+            with self.subTest(outcome=outcome):
+                node = edges[("Email Was Handled", 0 if handled else 1)]
+                if node == "Email Send Failed":
+                    node = edges[(node, 0 if failed else 1)]
+                self.assertEqual(RESPONSE_CODES[node], expected[outcome])
 
 
 if __name__ == "__main__":

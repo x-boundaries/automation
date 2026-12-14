@@ -37,6 +37,15 @@ TARGETS = {
     "sales_weekly_send.workflow.json": {
         "Validate Sales Event": ["report-check"],
     },
+    "ac2_stock_alert.workflow.json": {
+        "Validate Alert Event": ["brief"],
+    },
+    "ac2_arap_alert.workflow.json": {
+        "Validate Alert Event": ["brief"],
+    },
+    "ac2_sales_alert.workflow.json": {
+        "Validate Alert Event": ["brief"],
+    },
 }
 BLOCK_RE = re.compile(
     r'^// ==== BEGIN xb_email_render\.js block "(?P<name>[a-z-]+)".*?^// ==== END xb_email_render\.js block "(?P=name)" ====$',

@@ -405,20 +405,31 @@ Exactly these keys: `schema`, `event` (`ac2_arap_alert`), `run_id`, `run_hour_lo
 for example `2026-11-19T14:00:00+08:00`), `alert_kind` (`new` or `repeat`), `status`, `failure_class`
 (`null` on success, `unknown` for a class outside the list), `conditions`, `delivery_status`,
 `ap_payments_recorded` (`true`/`false` on success, `null` on a failed run). **No party name or code,
-document number, amount, count, path, message, host or login.** Example email (fake values):
+document number, amount, count, path, message, host or login.**
+
+The email (table-first, #117 email tables E3a; live once the owner OKs the update after the E1 sender
+update) has the outcome as its subject: `[XB alert] AR/AP export failed`, `[XB alert] AR/AP export:
+Drive copy not updated`, `... AP payments now recorded`, or `... Drive copy not updated and AP payments
+now recorded`. No time, run id or reminder word, so repeats of one problem share one Gmail thread. The
+body is one table row per problem, a Next line and one small-print line with the codes. Before E3a goes
+live the subject is `[XB alert] AC2-ARAP ERROR run_failed:<failure_class>` or the conditions joined by `+`.
+Example plain-text part (fake values; the HTML part shows the same rows as a table):
 
 ```text
-Subject: [XB alert] AC2-ARAP ERROR run_failed:outstanding_mismatch
+Subject: [XB alert] AR/AP export failed
 
-AC2 AR/AP export: ERROR
+AR/AP EXPORT FAILED
+FAIL | 19 Nov 2026 14:30 SGT
 
-- Hourly AR/AP export FAILED: outstanding_mismatch (nothing new published; Drive keeps the last good set)
+The 14:00 AR/AP run on 19 Nov 2026 failed. Nothing new was published.
 
-Hour: 2026-11-19 14:00 (UTC+08:00)
-Run: 0123abcd
-Details: last_run_status.json in the Drive folder; runbook docs/autocount2-automation/arap_aging_runbook.md, section "Failure classes".
+What | Status | Count | Action
+- Hourly AR/AP export | FAIL | - | Nothing new published; Drive keeps the last good set
+
+Next: Forward this email to Claude.
 
 --
+Run 0123abcd | hour 2026-11-19 14:00 UTC+08:00 | failure outstanding_mismatch | runbook arap_aging_runbook.md, Failure classes
 AC2-ARAP | ERROR | run_failed:outstanding_mismatch | XB automation: repeats within 60 minutes are folded
 ```
 
@@ -447,7 +458,7 @@ Prerequisite: `XB Ops Alert Email` and `xb_alert_email_log` are live (#288).
 | E1 | **Re-import the sender** `XB Ops Alert Email` (system `AC2-ARAP`) from the merged export, keeping its private values (local `.tmp` copy, read back). Before the update, back up the live workflow and diff it node by node against the export it was last imported from (the #325 H1 version): any drift beyond the known private values (recipient, table ID, Gmail credential binding) stops the step. Read back: `'AC2-ARAP'` is in `Validate Alert Request`, and the workflow is still published. | "ARAP SENDER UPDATE" | Re-apply the backup taken from the live read; read back. |
 | E2 | **Secret and credential.** The owner generates a new random secret and keeps it (never in chat, the repo or a mailbox file). On the server PC: create a new Header Auth credential, header name `X-XB-Alert-Token`, value = that secret. On the VM, signed in as the task's account, store it without echoing it (paste with a **right-click**; Ctrl+V at `Read-Host` stores a control character): `$s = Read-Host -AsSecureString "Alert secret"` then `[Environment]::SetEnvironmentVariable("XB_AC2_ARAP_ALERT_SECRET", [System.Net.NetworkCredential]::new("", $s).Password, "User")`. | "ARAP ALERT SECRET" | Delete the new Header Auth credential; `[Environment]::SetEnvironmentVariable("XB_AC2_ARAP_ALERT_SECRET", $null, "User")` on the VM. |
 | E3 | **Import inactive** `ac2_arap_alert.workflow.json` as a new workflow. In the local import copy only: replace `REPLACE_WITH_ARAP_ALERT_WEBHOOK_PATH` with a new private, unguessable path (not the stock alert's) and `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID` with the sender's ID; bind the E2 Header Auth credential on the webhook. Read back: inactive, MCP off, no saved executions, the path and IDs set, the credential bound. | "ARAP N8N IMPORT" | Archive or delete the inactive `AC2 ARAP Export - Error Alert` (never active; nothing calls it). |
-| E4 | **Test event** (sends one email). In the editor, listen for a test event; from the server PC POST the fake event below to `http://127.0.0.1:5678/webhook-test/<private path>` with the secret header. Pass: one email `[XB alert] AC2-ARAP ERROR run_failed:internal_error` reading "AC2 AR/AP export: ERROR ... Run: 00000000", one `sent` row with system `AC2-ARAP` in `xb_alert_email_log`; the same event with an extra key answers 400 and sends nothing; without the header 403. | "ARAP TEST EMAIL" | None needed (nothing is active). The one test email cannot be recalled. |
+| E4 | **Test event** (sends one email). In the editor, listen for a test event; from the server PC POST the fake event below to `http://127.0.0.1:5678/webhook-test/<private path>` with the secret header. Pass: one email `[XB alert] AR/AP export failed` (before #117 E3a: `[XB alert] AC2-ARAP ERROR run_failed:internal_error`) with the row "Hourly AR/AP export \| FAIL" and "Run 00000000" in the small print, one `sent` row with system `AC2-ARAP` in `xb_alert_email_log`; the same event with an extra key answers 400 and sends nothing; without the header 403. | "ARAP TEST EMAIL" | None needed (nothing is active). The one test email cannot be recalled. |
 | E5 | **Activate** `AC2 ARAP Export - Error Alert`; read back `active: true` through the local API. | "ARAP ALERT ACTIVATE" | Deactivate it. The VM then gets 404 and records `send_failed` for any problem hour; runs and exit codes are unchanged. |
 | E6 | **VM: update the clone and switch alerts on.** At a minute clear of :30, `git pull` the merged `main` in the VM clone the task runs from (the task action is unchanged). Add `"alert": {"webhook_enabled": true, "webhook_url": "https://<n8n host>/webhook/<private path>", "secret_env_var": "XB_AC2_ARAP_ALERT_SECRET"}` to `config\autocount_arap_aging.local.json` (other keys default), open a **new** PowerShell window and run `--dry-run-config` with the task's `python.exe` (pass: `"status": "valid"`). Then wait for the next scheduled :30 run. Pass: `last_run_status.json` shows `status: success` and `alert_status: no_alert` with `alert_http_status: null`. Because the secret is checked on every run, `no_alert` proves the S4U task sees the variable; `secret_unavailable` means it does not. | "ARAP ALERTS ON" | Set `alert.webhook_enabled` back to `false` (the next run shows `disabled`); optionally delete `alert_state.json` in the archive root. To roll the code back as well, first remove the `alert` block from the local settings (the older version refuses it as an unknown key), then check out the previous commit in the VM clone. |
 
@@ -462,7 +473,8 @@ window as the task's account, at a minute clear of :30, set only that window's
 `$env:AUTOCOUNT_EXPECTED_SQL_DATABASE = "ALERT_TEST_WRONG_BOOK"` and run the normal command. It stops
 at the identity check before any business query (`identity_refused`), keeps the published set, and
 writes a failed `last_run_status.json` (Drive shows `failed` until the next hourly run). Pass: one
-email `[XB alert] AC2-ARAP ERROR run_failed:identity_refused` and `alert_status: sent`,
+email `[XB alert] AR/AP export failed` with "failure identity_refused" in the small print (before #117
+E3a: `[XB alert] AC2-ARAP ERROR run_failed:identity_refused`) and `alert_status: sent`,
 `alert_http_status: 200`. The next scheduled run must read `success` and `no_alert`.
 
 If a send fails: a 403 from Cloudflare (not n8n) means its bot protection blocked the request; n8n's
