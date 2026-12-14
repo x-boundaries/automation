@@ -29,7 +29,7 @@ Gets every new EnergyGrid EB Bill and Tenant Bill into Google Drive, checked aga
 
 - **Where it runs:** one Windows PC with Task Scheduler (the user must be signed in), Google Drive for desktop, and a local n8n.
 - **Daily bills (11:30 SGT):** downloads the newest bills, saves each PDF to Drive, checks Google's copy, and emails the owner. Runbook: [Claude-free daily run](energygrid-bill-downloader/docs/native_daily_claude_free.md).
-- **Run monitor:** an email alert (through the shared XB Ops Alert Email workflow) if the daily run has not reported by 14:00 SGT or a bill is still pending. If the monitor itself fails, the failure is written to a small n8n error log (no failed runs are saved) and the daily health check reports it (#288, live 21 Nov 2026). Runbook: [run monitor](n8n-workflows/energygrid_local_failure_monitor/README.md).
+- **Run monitor:** a short table-first email alert (through the shared XB Ops Alert Email workflow) if the daily run has not reported by 14:00 SGT or a bill is still pending. If the monitor itself fails, or the alert sender refuses an alert, the failure is written to a small n8n error log (no failed runs are saved) and the daily health check reports it (#288, live 21 Nov 2026). Runbook: [run monitor](n8n-workflows/energygrid_local_failure_monitor/README.md).
 - **Log cleanup (19:30 SGT):** keeps 90 days of clean run logs and archives every run that had a problem. Runbook: [run-log retention](energygrid-bill-downloader/docs/run_log_retention.md).
 
 <details>
