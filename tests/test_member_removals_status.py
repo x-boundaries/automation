@@ -38,7 +38,7 @@ import xb_member_removals as mr  # noqa: E402
 import xb_member_removals_status as ws  # noqa: E402
 import test_member_removals as tmr  # noqa: E402
 
-FIXTURE = ROOT / "tests" / "fixtures" / "member_removals_status.example.json"
+FIXTURE = ROOT / "tests" / "fixtures" / "member_removals_status.fake.fixture"
 WRAPPER = ROOT / "directlocal" / "xb_member_removals_status.py"
 ENGINE = ROOT / "directlocal" / "xb_member_removals.py"
 FINISHED = datetime(2026, 12, 21, 1, 40, 31, tzinfo=timezone.utc)  # 09:40:31 Singapore

@@ -16,6 +16,7 @@ assigned, and a changed ExpiryDate reads back as a mismatch.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -698,6 +699,13 @@ class InstallerTests(unittest.TestCase):
         text = output.split("Task XML:", 1)[1].split("Nothing was registered.", 1)[0].strip()
         return ElementTree.fromstring(text.replace('encoding="UTF-16"', ""))
 
+    def action_paths(self, arguments: str) -> tuple[str, str, str]:
+        """The wrapper, config and status folder of an observe action. Compared by file identity:
+        PS 5.1 may print a temp path in its 8.3 short form (CI runners: RUNNER~1)."""
+        match = re.fullmatch(r'"([^"]+)" scheduled --config "([^"]+)" --status-dir "([^"]+)"', arguments)
+        self.assertIsNotNone(match, arguments)
+        return match.group(1), match.group(2), match.group(3)
+
     def test_default_is_an_hourly_observe_dry_run(self):
         code, out = self.run_installer()
         self.assertEqual(code, 0, out)
@@ -713,9 +721,10 @@ class InstallerTests(unittest.TestCase):
                          ("IgnoreNew", "PT10M", "true"))
         principal = task.find(f"{ns}Principals/{ns}Principal")
         self.assertEqual((principal.findtext(f"{ns}LogonType"), principal.findtext(f"{ns}RunLevel")), ("Password", "LeastPrivilege"))
-        arguments = task.findtext(f"{ns}Actions/{ns}Exec/{ns}Arguments")
-        self.assertEqual(arguments, f'"{ROOT / "directlocal" / "xb_member_removals_status.py"}" scheduled --config "{self.config.resolve()}" '
-                                    f'--status-dir "{self.status_dir.resolve()}"')
+        wrapper, config, status_dir = self.action_paths(task.findtext(f"{ns}Actions/{ns}Exec/{ns}Arguments"))
+        self.assertTrue(os.path.samefile(wrapper, ROOT / "directlocal" / "xb_member_removals_status.py"))
+        self.assertTrue(os.path.samefile(config, self.config))
+        self.assertTrue(os.path.samefile(status_dir, self.status_dir))
         self.assertEqual(task.findtext(f"{ns}Actions/{ns}Exec/{ns}Command"), sys.executable)
         self.assertIn("Status file: last_run_status.json in the status folder", out)
         source = INSTALLER.read_text(encoding="utf-8")
@@ -744,8 +753,10 @@ class InstallerTests(unittest.TestCase):
                 code, out = self.run_installer(status_dir=given)
                 self.assertEqual(code, 0, out)
                 arguments = self.task_xml(out).findtext(f"{TASK_NS}Actions/{TASK_NS}Exec/{TASK_NS}Arguments")
-                self.assertTrue(arguments.endswith(f' --status-dir "{expected.resolve()}"'), arguments)
                 self.assertNotIn('\\"', arguments)
+                status_dir = self.action_paths(arguments)[2]
+                self.assertFalse(status_dir.endswith("\\"), status_dir)
+                self.assertTrue(os.path.samefile(status_dir, expected), arguments)
 
     def test_status_folder_refusals(self):
         self.state_root.mkdir()

@@ -24,7 +24,7 @@ line this file writes to stderr. The folder must exist and must not be inside th
 root (the private ledger folder).
 
 The status file (schema ``xb.directlocal.member_removals.status.v1``; the shared example is
-``tests/fixtures/member_removals_status.example.json``) holds, in this order:
+``tests/fixtures/member_removals_status.fake.fixture``) holds, in this order:
 
 - ``schema``, ``finished_at`` (Singapore time, ISO 8601 with offset), ``mode`` (observe or apply);
 - ``expire_write_enabled``, ``revoke_write_enabled``: the switches from ``check-config``, or null
