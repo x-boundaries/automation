@@ -85,7 +85,7 @@ This repository now runs Toolkit's import design unchanged. The earlier local de
 - Every import uses `n8n import:workflow --activeState=false` (`:1610`), and each is followed by a postcondition read that the workflow is unpublished (`:1630-1636`). The helpers never publish, execute, test-run or restart.
 - Preparation refuses a live target whose nodes carry a credential that the repository export does not declare (`n8n-portable-workflow.cjs:897-914`); this repository's exports are credential-free and it has no `n8n-workflows/toolkit/portable-credentials.json`, so a live workflow with bound credentials is refused rather than stripped; a node that exists only in live n8n has no export counterpart, so it and its credential are dropped by the import (`n8n-portable-workflow.cjs:904`).
 - 16 of the 17 exports carry a template top-level `id`. The declaration built from the export carries that id (`prepare-n8n-live-import.cjs:259-263`, `n8n-portable-workflow.cjs:31-36`), so preparation refuses a target whose id differs, including every brand-new workflow, which gets a fresh id (`n8n-portable-workflow.cjs:496-520`; import `:1152`). One refusal ends the whole run.
-- Agents still never run a live import, export or sync without explicit current-turn owner approval naming the target and the operation (root `AGENTS.md`).
+- Agents still never run a live import, export or sync without explicit current-turn owner approval naming the target and the operation (the installed Toolkit's n8n safety rules: the `n8n-safety-router` skill and the global rules' Safety Gates).
 
 ## What an import can change
 
