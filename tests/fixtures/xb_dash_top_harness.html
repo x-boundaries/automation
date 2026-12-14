@@ -669,6 +669,17 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     // A second "Ask why" replaces the text in the box, still unsent.
     ask.open({ question: "Second example question" });
     out.why2 = { input: q('.xbt-ask [data-xbt="input"]').value, sentCount: m.log.sent.length };
+    // A draft the viewer typed stays: the question goes on the line after it, and the next "Ask why"
+    // swaps only the question.
+    var box = q('.xbt-ask [data-xbt="input"]');
+    box.value = "Example draft of my own";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    ask.open({ question: "Third example question" });
+    out.why3 = { input: box.value, sentCount: m.log.sent.length };
+    ask.open({ question: "Fourth example question" });
+    out.why4 = { input: box.value, sentCount: m.log.sent.length };
+    box.value = "";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
     ask.open({ question: WHY_Q });
     // The viewer presses Send: the one way a question reaches the engine.
     q('.xbt-ask [data-xbt="send"]').click();

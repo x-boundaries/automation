@@ -133,3 +133,176 @@ function apCanonical(value) {
 // Now in Singapore time, whole seconds, as ISO 8601 with +08:00 (the file contract wants a time zone).
 const apNowSgt = (ms) => new Date((ms === undefined ? Date.now() : ms) + 8 * 3600 * 1000).toISOString().slice(0, 19) + '+08:00';
 // ==== END xb_ap_approvals.js block "hash" ====
+
+// ==== BEGIN xb_ap_approvals.js block "notice" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====
+// The two daily AP approval notices (#117 email tables E4) as table-first reports for XB Accounts Notice Email.
+// AP Approvals - Daily Notices builds each request with apNoticeRequest. The sender reads a request back into its
+// facts (apNoticeFacts), rebuilds it with the same function and accepts it only when the rebuild is identical
+// (apNoticeProblem). So the columns, status words and wording are fixed, an invoice number shows its last 3
+// characters only, and no amount or free text can pass: the amounts are on the approval page and in the Sheet.
+// facts: { kind: 'AP_APPROVE' or 'AP_POSTED', day: 'YYYY-MM-DD' (Singapore), time: 'HH:MM', page: '' or the
+//   approval page link, counts: { WAITING } or { POSTED, HELD, NOT_POSTED, CANCELLED, DRY_RUN },
+//   entries: up to 20 of { supplier, invoice, dated, state, detail } }
+//   supplier  a name matching AP_NOTICE_NAME_RE, or 'Unknown supplier'
+//   invoice   '...' and the last 1-3 letters or digits of the invoice number, or 'no number'
+//   dated     the invoice date day-first ('5 Nov 2026', apDayFirst), or 'unknown'
+//   detail    POSTED: the AutoCount document number or ''; HELD and NOT_POSTED: the poster's reason codes, or '' when
+//             the row's note was edited by hand; DRY_RUN: 'post' or 'hold'; otherwise ''
+const AP_NOTICE_MAX_ENTRIES = 20;
+const AP_NOTICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 &.'-]{0,39}$/;
+// A claude.ai page with a path of at most 80 characters, so the Next line (at most 200) always has room for it.
+const AP_NOTICE_PAGE_RE = /^https:\/\/claude\.ai\/[A-Za-z0-9\/._-]{1,80}$/;
+const AP_NOTICE_CODES_RE = /^[a-z0-9_]{1,64}(?:,[a-z0-9_]{1,64}){0,19}$/;
+const AP_NOTICE_MAX_CODES = 120;
+const AP_NOTICE_DOC_NO_RE = /^[A-Za-z0-9._\/-]{1,30}$/;
+const AP_NOTICE_SEE_NOTE = 'see the note in the Sheet';
+// Each state's word in the Status column and its tone. AP_APPROVE shows WAITING as a badge; AP_POSTED shows a
+// plain word (green posted, amber held, red not posted, grey cancelled and dry run).
+const AP_NOTICE_STATES = {
+  WAITING: { word: 'WAITING', tone: 'none' },
+  POSTED: { word: 'Posted', tone: 'pos' },
+  HELD: { word: 'Held', tone: 'warn' },
+  NOT_POSTED: { word: 'Not posted', tone: 'neg' },
+  CANCELLED: { word: 'Cancelled', tone: 'muted' },
+  DRY_RUN: { word: 'Dry run', tone: 'muted' },
+};
+const AP_NOTICE_POSTED_STATES = ['POSTED', 'HELD', 'NOT_POSTED', 'CANCELLED', 'DRY_RUN'];
+const AP_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const AP_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+// 'YYYY-MM-DD' (a real calendar date) -> '5 Nov 2026'; anything else -> 'unknown'.
+function apDayFirst(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso));
+  if (!m) return 'unknown';
+  const date = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== m[0]) return 'unknown';
+  return Number(m[3]) + ' ' + AP_MONTHS[date.getUTCMonth()] + ' ' + m[1];
+}
+// One table row: the Status word, its tone, and a grey line under the supplier that says what happens next.
+function apNoticeRow(entry) {
+  const state = AP_NOTICE_STATES[entry.state];
+  const row = { cells: [entry.supplier, entry.invoice, entry.dated, state.word] };
+  const reason = entry.detail === '' ? AP_NOTICE_SEE_NOTE : entry.detail;
+  let sub = '';
+  if (entry.state === 'POSTED' && entry.detail !== '') sub = 'AutoCount ' + entry.detail;
+  if (entry.state === 'HELD') sub = 'Tried again on every run (' + reason + ')';
+  if (entry.state === 'NOT_POSTED') sub = 'Fix the cause, clear Approve and tick it again (' + reason + ')';
+  if (entry.state === 'DRY_RUN') sub = 'Would ' + entry.detail;
+  if (sub !== '') row.sub = sub;
+  if (entry.state !== 'WAITING') row.tones = ['none', 'none', 'none', state.tone];
+  return row;
+}
+// One request for XB Accounts Notice Email: { kind, ref, short, lines, report }. `lines` is the text-only
+// fallback the sender uses if the HTML cannot be built: one line per table row, so it still lists every invoice.
+function apNoticeRequest(facts) {
+  const approve = facts.kind === 'AP_APPROVE';
+  const c = facts.counts;
+  const total = approve ? c.WAITING : AP_NOTICE_POSTED_STATES.reduce((sum, state) => sum + c[state], 0);
+  const short = approve ? c.WAITING + ' waiting' : c.POSTED + ' posted, ' + c.HELD + ' held, ' + c.NOT_POSTED
+    + ' not posted, ' + c.CANCELLED + ' cancelled, ' + c.DRY_RUN + ' dry run';
+  const rows = facts.entries.map(apNoticeRow);
+  const more = total > AP_NOTICE_MAX_ENTRIES ? 'And ' + (total - AP_NOTICE_MAX_ENTRIES) + ' more' : '';
+  const where = facts.page !== '' ? 'on the approval page or in the "AP approvals" Sheet: ' + facts.page
+    : 'in the "AP approvals" Sheet (Google Drive, Shared with me).';
+  const weekday = AP_WEEKDAYS[new Date(facts.day + 'T00:00:00Z').getUTCDay()];
+  const report = {
+    title: approve ? total + (total === 1 ? ' invoice' : ' invoices') + ' to approve' : 'Invoice posting, last 24 hours',
+    status: approve || c.POSTED + c.HELD + c.NOT_POSTED > 0 ? 'TO DO' : 'INFO',
+    period: weekday + ' ' + apDayFirst(facts.day) + ', ' + facts.time + ' SGT',
+    headline: approve ? 'Nothing posts into AutoCount until someone ticks Approve. Totals and PDFs are in the Sheet.'
+      : 'In the last 24 hours: ' + short + '.',
+    kpis: [],
+    sections: [{
+      heading: '',
+      kind: 'table',
+      columns: [{ label: 'Supplier', align: 'left' }, { label: 'Invoice', align: 'left' }, { label: 'Dated', align: 'left' },
+        approve ? { label: 'Status', align: 'left', badge: true } : { label: 'Status', align: 'left' }],
+      rows: more === '' ? rows : [...rows, { cells: [more, '', '', ''], style: 'muted' }],
+    }],
+    notes: [],
+    next: approve ? 'Tick Approve ' + where : 'Check posted invoices in AutoCount. Notes are ' + where,
+  };
+  const lines = [report.title + ' (' + report.status + ', ' + report.period + ')', report.headline,
+    'Supplier | Invoice | Dated | Status',
+    ...rows.map((row) => '- ' + row.cells.join(' | ') + (row.sub ? ': ' + row.sub : '')),
+    ...(more === '' ? [] : [more + '.']),
+    'Next: ' + report.next];
+  return { kind: facts.kind, ref: (approve ? 'apapprove:' : 'apposted:') + facts.day, short, lines, report };
+}
+// The facts of a request (the inverse of apNoticeRequest): { facts } or { problem: a fixed NOTICE_* code }. Every
+// value is checked against its closed pattern here; apNoticeProblem then rebuilds the request from the facts.
+function apNoticeFacts(request) {
+  const approve = request.kind === 'AP_APPROVE';
+  const ref = new RegExp('^' + (approve ? 'apapprove' : 'apposted') + ':(20\\d{2}-\\d{2}-\\d{2})$').exec(request.ref);
+  if (!ref || apDayFirst(ref[1]) === 'unknown') return { problem: 'NOTICE_REF' };
+  let counts;
+  if (approve) {
+    const m = /^(\d{1,4}) waiting$/.exec(request.short);
+    if (!m) return { problem: 'NOTICE_SHORT' };
+    counts = { WAITING: Number(m[1]) };
+  } else {
+    const m = /^(\d{1,4}) posted, (\d{1,4}) held, (\d{1,4}) not posted, (\d{1,4}) cancelled, (\d{1,4}) dry run$/
+      .exec(request.short);
+    if (!m) return { problem: 'NOTICE_SHORT' };
+    counts = {};
+    AP_NOTICE_POSTED_STATES.forEach((state, i) => { counts[state] = Number(m[i + 1]); });
+  }
+  const total = Object.keys(counts).reduce((sum, state) => sum + counts[state], 0);
+  if (total < 1) return { problem: 'NOTICE_SHORT' };
+  const report = request.report;
+  const time = /, ([01]\d|2[0-3]):([0-5]\d) SGT$/.exec(report.period);
+  if (!time) return { problem: 'NOTICE_REPORT_VALUE' };
+  const page = /: (https:\/\/claude\.ai\/[A-Za-z0-9\/._-]{1,80})$/.exec(typeof report.next === 'string' ? report.next : '');
+  const entries = [];
+  for (const row of report.sections[0].rows.slice(0, AP_NOTICE_MAX_ENTRIES)) {
+    const [supplier, invoice, dated, word] = row.cells;
+    const state = Object.keys(AP_NOTICE_STATES).find((name) => AP_NOTICE_STATES[name].word === word);
+    // The muted "And <n> more" row has no status word: it is not an entry, and the rebuild checks it.
+    if (!state && row.style === 'muted') break;
+    if (!state || (state === 'WAITING') !== approve) return { problem: 'NOTICE_REPORT_VALUE' };
+    const date = /^(\d{1,2}) ([A-Z][a-z]{2}) (20\d{2})$/.exec(dated);
+    const iso = date && AP_MONTHS.includes(date[2]) ? date[3] + '-' + String(AP_MONTHS.indexOf(date[2]) + 1).padStart(2, '0')
+      + '-' + date[1].padStart(2, '0') : '';
+    if (!(supplier === 'Unknown supplier' || AP_NOTICE_NAME_RE.test(supplier))
+      || !(invoice === 'no number' || /^\.\.\.[A-Za-z0-9]{1,3}$/.test(invoice))
+      || !(dated === 'unknown' || apDayFirst(iso) === dated)) return { problem: 'NOTICE_REPORT_VALUE' };
+    const sub = typeof row.sub === 'string' ? row.sub : '';
+    const inner = (/\(([^()]*)\)$/.exec(sub) || [])[1];
+    let detail = '';
+    if (state === 'POSTED' && sub !== '') detail = sub.slice('AutoCount '.length);
+    if (state === 'HELD' || state === 'NOT_POSTED') detail = inner === AP_NOTICE_SEE_NOTE ? '' : String(inner);
+    if (state === 'DRY_RUN') detail = sub.slice('Would '.length);
+    const codesOk = detail === '' || (AP_NOTICE_CODES_RE.test(detail) && detail.length <= AP_NOTICE_MAX_CODES);
+    const detailOk = {
+      WAITING: detail === '',
+      POSTED: detail === '' || AP_NOTICE_DOC_NO_RE.test(detail),
+      HELD: codesOk,
+      NOT_POSTED: codesOk,
+      CANCELLED: detail === '',
+      DRY_RUN: detail === 'post' || detail === 'hold',
+    };
+    if (!detailOk[state]) return { problem: 'NOTICE_REPORT_VALUE' };
+    entries.push({ supplier, invoice, dated, state, detail });
+  }
+  // As many entries as the counts say (at most 20), and no state more often than its count (exactly as often
+  // when all are listed).
+  if (entries.length !== Math.min(total, AP_NOTICE_MAX_ENTRIES)) return { problem: 'NOTICE_REPORT_VALUE' };
+  const listed = (state) => entries.filter((entry) => entry.state === state).length;
+  if (Object.keys(counts).some((state) => listed(state) > counts[state]
+    || (total <= AP_NOTICE_MAX_ENTRIES && listed(state) !== counts[state]))) return { problem: 'NOTICE_REPORT_VALUE' };
+  return { facts: { kind: request.kind, day: ref[1], time: time[1] + ':' + time[2], page: page ? page[1] : '', counts,
+    entries } };
+}
+// '' when the request is exactly what apNoticeRequest builds from its own facts, else a fixed code. Run it after
+// the shared report check (xbReportProblem), so the report it reads has a valid shape.
+function apNoticeProblem(request) {
+  if (request.report === null || typeof request.report !== 'object') return 'NOTICE_KEYS';
+  const read = apNoticeFacts(request);
+  if (read.problem) return read.problem;
+  const want = apNoticeRequest(read.facts);
+  const canon = (value) => JSON.stringify(value, (key, v) => (v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]])) : v));
+  if (canon(want.report) !== canon(request.report)) return 'NOTICE_REPORT_VALUE';
+  if (canon(want.lines) !== canon(request.lines)) return 'NOTICE_LINES';
+  return '';
+}
+// ==== END xb_ap_approvals.js block "notice" ====
