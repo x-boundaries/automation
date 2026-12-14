@@ -298,7 +298,12 @@
   // ---- Figure ledger: every number (and every string holding a digit) Claude was given in this chat.
   function newLedger() { return { nums: [], strs: {} }; }
   var NUM_IN_TEXT = /-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?/g;
-  var MONEY_WORD = /^[-−+]?(?:S\$|US\$|\$|SGD|USD|MYR|RM)\d/i;   // S$1,100.00, -S$10.00, SGD1200
+  // A currency in front of a figure: S$, US$, HK$, A$, $, €, £, ¥ or a code (SGD 1200, RM50).
+  var CURRENCY = "(?:[A-Z]{1,3}\\$|\\$|€|£|¥|(?:SGD|USD|MYR|RM|HKD|AUD|EUR|GBP|JPY|CNY)\\s?)";
+  var MONEY_WORD = new RegExp("^[~≈]?[-−+]?" + CURRENCY + "\\d", "i");   // S$1,100.00, -S$10.00, ~HK$1,100, SGD1200
+  // "-S$10.00" is minus ten only when the dash is attached: a dash after a digit or letter is a range or a
+  // join ("S$100-S$200"), and a dash with a space after it is a separator ("Sales - S$500").
+  var SIGNED_MONEY = new RegExp("(^|[^A-Za-z0-9_.])[-−](" + CURRENCY + ")(?=\\d)", "gi");
   function ledgerAdd(led, v) {
     if (typeof v === "number") { if (isFinite(v)) led.nums.push(v); return; }
     if (typeof v === "string") {
@@ -307,7 +312,7 @@
       // Dates and seasons inside a string are not figures ("2026-08-01 to 2026-12-07" must not add 1, 8 or 12).
       var t = stripDates(v), m;
       // "-S$10.00" is minus ten: move the sign past the currency so the number keeps it.
-      t = t.replace(/[-−]\s?(S\$|US\$|\$|SGD\s?|USD\s?|MYR\s?|RM\s?)(?=\d)/gi, "$1-");
+      t = t.replace(SIGNED_MONEY, "$1$2-");
       NUM_IN_TEXT.lastIndex = 0;
       while ((m = NUM_IN_TEXT.exec(t))) led.nums.push(parseFloat(m[0].replace(/,/g, "")));
       // Words that hold a digit (item codes, sizes, labels) are known strings too. Money is a figure, not a

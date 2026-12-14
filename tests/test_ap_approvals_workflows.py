@@ -16,7 +16,10 @@ Google, Gmail or AutoCount.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import email
+import email.policy
 import hashlib
 import json
 from pathlib import Path
@@ -1071,34 +1074,104 @@ def notice_accepted(request: dict) -> dict:
 
 
 class DailyNoticeTests(unittest.TestCase):
+    """Email tables E4: each notice is one table-first report (Supplier / Invoice / Dated / Status), and XB Accounts
+    Notice Email accepts only what Build Daily Notices builds (it rebuilds the request from its own facts)."""
+
+    PAGE = NOTICE_SETTINGS["page_url"]
+    COLUMNS = [{"label": "Supplier", "align": "left"}, {"label": "Invoice", "align": "left"},
+               {"label": "Dated", "align": "left"}]
+
     def build(self, rows: list[dict], settings: dict = NOTICE_SETTINGS) -> list[dict]:
         return out(NOTICES, "Build Daily Notices", [sheet(rows)], {"Approval Settings": [settings]})
 
-    def test_waiting_and_answered_rows_become_two_notices_without_amounts(self) -> None:
+    def refused(self, request: dict) -> str:
+        answer = notice_accepted(request)
+        self.assertFalse(answer["valid"], request)
+        return answer["reason"]
+
+    def test_waiting_and_answered_rows_become_two_table_first_notices_without_amounts(self) -> None:
         rows = [sheet_row("consign-0123456789ab0001"),
                 sheet_row("consign-0123456789ab0002", status="POSTED", ac2_doc_no="PI-00123", status_at=sgt(NOW_MS - 3600000)),
                 sheet_row("consign-0123456789ab0003", status="HELD", note="Held (item_not_found): fix it.",
                           status_at=sgt(NOW_MS - 7200000)),
+                sheet_row("consign-0123456789ab0005", status="DRY_RUN", note="Dry run: would hold (no_creditor).",
+                          status_at=sgt(NOW_MS - 7200000)),
+                sheet_row("consign-0123456789ab0006", status="CANCELLED", status_at=sgt(NOW_MS - 7200000)),
                 sheet_row("consign-0123456789ab0004", status="POSTED", ac2_doc_no="PI-00099", status_at=sgt(NOW_MS - 3 * 24 * 60 * MINUTE))]
         approve, posted = self.build(rows)
+        page_next = 'Tick Approve on the approval page or in the "AP approvals" Sheet: ' + self.PAGE
         self.assertEqual({"kind": "AP_APPROVE", "ref": "apapprove:2026-12-01", "short": "1 waiting", "lines": [
-            "Invoices waiting for approval: 1.",
-            "Waiting: Example Consignor invoice ...001, dated 2026-11-05",
-            "Approval page: https://claude.ai/artifact/example-page",
-            'Approval Sheet: "AP approvals" in Google Drive, Shared with me.',
-            "Nothing is posted into AutoCount until someone ticks Approve. Totals and the invoice PDF are on the page and in the Sheet."]},
+            "1 invoice to approve (TO DO, Tue 1 Dec 2026, 12:00 SGT)",
+            "Nothing posts into AutoCount until someone ticks Approve. Totals and PDFs are in the Sheet.",
+            "Supplier | Invoice | Dated | Status",
+            "- Example Consignor | ...001 | 5 Nov 2026 | WAITING",
+            "Next: " + page_next],
+            "report": {"title": "1 invoice to approve", "status": "TO DO", "period": "Tue 1 Dec 2026, 12:00 SGT",
+                       "headline": "Nothing posts into AutoCount until someone ticks Approve. Totals and PDFs are in the Sheet.",
+                       "kpis": [], "notes": [], "next": page_next,
+                       "sections": [{"heading": "", "kind": "table",
+                                     "columns": [*self.COLUMNS, {"label": "Status", "align": "left", "badge": True}],
+                                     "rows": [{"cells": ["Example Consignor", "...001", "5 Nov 2026", "WAITING"]}]}]}},
             approve)
-        self.assertEqual("1 posted, 1 held, 0 not posted, 0 cancelled, 0 dry run", posted["short"])
-        self.assertEqual(["In the last 24 hours: 1 posted, 1 held, 0 not posted, 0 cancelled, 0 dry run.",
-                          "Posted: Example Consignor invoice ...002, AutoCount PI-00123",
-                          "Held: Example Consignor invoice ...003 (item_not_found)"], posted["lines"][:3])
+        self.assertEqual("1 posted, 1 held, 0 not posted, 1 cancelled, 1 dry run", posted["short"])
+        report = posted["report"]
+        self.assertEqual(("Invoice posting, last 24 hours", "TO DO", "Tue 1 Dec 2026, 12:00 SGT",
+                          "In the last 24 hours: 1 posted, 1 held, 0 not posted, 1 cancelled, 1 dry run.", [], []),
+                         (report["title"], report["status"], report["period"], report["headline"], report["kpis"],
+                          report["notes"]))
+        self.assertEqual("Check posted invoices in AutoCount. Notes are on the approval page or in the"
+                         ' "AP approvals" Sheet: ' + self.PAGE, report["next"])
+        (section,) = report["sections"]
+        self.assertEqual([*self.COLUMNS, {"label": "Status", "align": "left"}], section["columns"])
+        self.assertEqual([
+            {"cells": ["Example Consignor", "...002", "5 Nov 2026", "Posted"], "sub": "AutoCount PI-00123",
+             "tones": ["none", "none", "none", "pos"]},
+            {"cells": ["Example Consignor", "...003", "5 Nov 2026", "Held"], "sub": "Tried again on every run (item_not_found)",
+             "tones": ["none", "none", "none", "warn"]},
+            {"cells": ["Example Consignor", "...005", "5 Nov 2026", "Dry run"], "sub": "Would hold",
+             "tones": ["none", "none", "none", "muted"]},
+            {"cells": ["Example Consignor", "...006", "5 Nov 2026", "Cancelled"], "tones": ["none", "none", "none", "muted"]}],
+            section["rows"])
+        self.assertEqual(["- Example Consignor | ...002 | 5 Nov 2026 | Posted: AutoCount PI-00123",
+                          "- Example Consignor | ...003 | 5 Nov 2026 | Held: Tried again on every run (item_not_found)"],
+                         posted["lines"][3:5])
         for request in (approve, posted):
             with self.subTest(request["kind"]):
                 self.assertNotIn("318", json.dumps(request))
+                self.assertNotIn("INV-", json.dumps(request))
                 accepted = notice_accepted(request)
                 self.assertTrue(accepted["valid"], accepted)
+                self.assertEqual(request["report"], accepted["report"])
                 self.assertEqual(("accounts@example.com", "director@example.com, accounts-lead@example.com"),
                                  (accepted["to"], accepted["cc"]))
+
+    def test_only_cancelled_and_dry_run_rows_are_information(self) -> None:
+        rows = [sheet_row("consign-0123456789ab0001", status="CANCELLED", status_at=sgt(NOW_MS - MINUTE)),
+                sheet_row("consign-0123456789ab0002", status="DRY_RUN", note="Dry run: would post.", status_at=sgt(NOW_MS - MINUTE))]
+        (posted,) = self.build(rows)
+        self.assertEqual("INFO", posted["report"]["status"])
+        self.assertEqual("Would post", posted["report"]["sections"][0]["rows"][1]["sub"])
+        self.assertTrue(notice_accepted(posted)["valid"])
+
+    def test_the_notice_is_one_table_in_both_parts_of_the_email(self) -> None:
+        # The accepted notice through the real Render Email: the table-first layout, the WAITING badge, the Next box
+        # and a text part with one line per row. No amount anywhere.
+        (approve,) = self.build([sheet_row("consign-0123456789ab0001"), sheet_row("consign-0123456789ab0002")])
+        (rendered,) = out(ACCOUNTS, "Render Email", [], {"Validate Notice Request": [notice_accepted(approve)]})
+        self.assertEqual("", rendered["render_code"])
+        message = email.message_from_bytes(base64.urlsafe_b64decode(rendered["raw"] + "=" * (-len(rendered["raw"]) % 4)),
+                                           policy=email.policy.default)
+        text = message.get_body(("plain",)).get_content().replace("\r\n", "\n")
+        html = message.get_body(("html",)).get_content()
+        self.assertIn("2 INVOICES TO APPROVE\nTO DO | Tue 1 Dec 2026, 12:00 SGT\n", text)
+        self.assertIn("Supplier | Invoice | Dated | Status\n- Example Consignor | ...001 | 5 Nov 2026 | WAITING\n"
+                      "- Example Consignor | ...002 | 5 Nov 2026 | WAITING\n", text)
+        self.assertIn("\nNext: Tick Approve on the approval page", text)
+        self.assertTrue(text.endswith("--\nAP_APPROVE | apapprove:2026-12-01 | Replies go to the accounts inbox."), text)
+        self.assertEqual(2, html.count(">WAITING<"))
+        self.assertIn("<strong>Next:</strong> Tick Approve", html)
+        for part in (text, html):
+            self.assertNotIn("318", part)
 
     def test_a_refused_approval_is_listed_as_not_posted_with_how_to_retry(self) -> None:
         # G2 #444 R2-1: the email said every held invoice posts by itself once its cause is fixed, but an approval
@@ -1119,49 +1192,114 @@ class DailyNoticeTests(unittest.TestCase):
         held.append(sheet_row("consign-0123456789ab0003", status="HELD", status_at=sgt(NOW_MS - MINUTE), note="Checked by accounts"))
         (posted,) = self.build(held)
         self.assertEqual("0 posted, 2 held, 1 not posted, 0 cancelled, 0 dry run", posted["short"])
-        self.assertEqual(["In the last 24 hours: 0 posted, 2 held, 1 not posted, 0 cancelled, 0 dry run.",
-                          "Held: Example Consignor invoice ...001 (item_not_found)",
-                          "Not posted: Example Consignor invoice ...002 (ac2_refused_other)",
-                          "Held: Example Consignor invoice ...003 (see the note in the Sheet)"], posted["lines"][:4])
-        last = posted["lines"][-1]
-        self.assertNotIn("posts by itself", last)
-        self.assertIn("never tried again by itself: fix the cause, then clear Approve in the Sheet and approve it again", last)
+        self.assertEqual([("Held", "Tried again on every run (item_not_found)"),
+                          ("Not posted", "Fix the cause, clear Approve and tick it again (ac2_refused_other)"),
+                          ("Held", "Tried again on every run (see the note in the Sheet)")],
+                         [(r["cells"][3], r["sub"]) for r in posted["report"]["sections"][0]["rows"]])
+        self.assertNotIn("posts by itself", json.dumps(posted))
         self.assertTrue(notice_accepted(posted)["valid"], posted)
-        # The shared sender's closed lines: the old count and the old promise are refused.
-        old_short = dict(posted, short="0 posted, 3 held, 0 cancelled, 0 dry run",
-                         lines=["In the last 24 hours: 0 posted, 3 held, 0 cancelled, 0 dry run.", *posted["lines"][1:]])
-        old_last = dict(posted, lines=[*posted["lines"][:-1], "Please check each posted invoice in AutoCount. A held invoice"
-                                       " posts by itself once its cause is fixed."])
-        for name, request in (("old short", old_short), ("old last line", old_last)):
-            with self.subTest(name):
-                self.assertFalse(notice_accepted(request)["valid"])
+        # The shared sender's closed check: the old count, the old lines-only shape and a promise of a retry are
+        # refused.
+        old_short = dict(posted, short="0 posted, 3 held, 0 cancelled, 0 dry run")
+        lines_only = {k: v for k, v in posted.items() if k != "report"}
+        rows_out = posted["report"]["sections"][0]["rows"]
+        promise = dict(posted, report=dict(posted["report"], sections=[dict(posted["report"]["sections"][0], rows=[
+            rows_out[0], dict(rows_out[1], sub="Posts by itself once its cause is fixed (ac2_refused_other)"), rows_out[2]])]))
+        self.assertEqual("NOTICE_SHORT", self.refused(old_short))
+        self.assertEqual("NOTICE_KEYS", self.refused(lines_only))
+        self.assertEqual("NOTICE_REPORT_VALUE", self.refused(promise))
 
     def test_more_than_twenty_and_no_page_link(self) -> None:
         rows = [sheet_row("consign-0123456789ab%04d" % i) for i in range(23)]
         (approve,) = self.build(rows, dict(NOTICE_SETTINGS, page_url=""))
-        self.assertEqual("And 3 more.", approve["lines"][21])
-        self.assertTrue(approve["lines"][22].startswith("Approval Sheet: "))
+        table = approve["report"]["sections"][0]["rows"]
+        self.assertEqual(21, len(table))
+        self.assertEqual({"cells": ["And 3 more", "", "", ""], "style": "muted"}, table[20])
+        self.assertEqual('Tick Approve in the "AP approvals" Sheet (Google Drive, Shared with me).', approve["report"]["next"])
+        self.assertEqual(["And 3 more.", "Next: " + approve["report"]["next"]], approve["lines"][-2:])
         self.assertTrue(notice_accepted(approve)["valid"])
+        # The rows past the 20th are not listed, so the sender cannot check their states; it still refuses a 21st.
+        extra = dict(approve, report=dict(approve["report"], sections=[dict(approve["report"]["sections"][0],
+                                                                             rows=[*table[:20], table[0], table[20]])]))
+        self.assertEqual("NOTICE_REPORT_VALUE", self.refused(extra))
 
     def test_nothing_to_tell_sends_nothing(self) -> None:
         self.assertEqual([], self.build([sheet_row("consign-0123456789ab0001", status="APPROVED")]))
 
+    def test_the_longest_names_codes_and_page_link_still_fit(self) -> None:
+        # 20 rows at every length cap (supplier 40, codes 120, AutoCount number 30, page path 80) pass the shared report
+        # check and the lines caps; a page link one character longer stops the run (AP_SETTINGS_INVALID).
+        page = "https://claude.ai/" + "p" * 80
+        codes = ",".join(["c" * 23] * 5)
+        self.assertEqual(119, len(codes))
+        name = "Example Consignor With A Long Name Ltd X"
+        self.assertEqual(40, len(name))
+        rows = [sheet_row("consign-0123456789ab%04d" % i, supplier=name, status="HELD", status_at=sgt(NOW_MS - MINUTE),
+                          note="Not posted (" + codes + "): fix it.") for i in range(25)]
+        rows += [sheet_row("consign-0123456789ac%04d" % i, supplier=name) for i in range(25)]
+        approve, posted = self.build(rows, dict(NOTICE_SETTINGS, page_url=page))
+        for request in (approve, posted):
+            with self.subTest(request["kind"]):
+                self.assertTrue(notice_accepted(request)["valid"], request["kind"])
+                self.assertLessEqual(len("\n".join(request["lines"])), 6000)
+                self.assertTrue(request["report"]["next"].endswith(page))
+        self.assertIn("Approval Settings", error(NOTICES, "Build Daily Notices", [sheet(rows)],
+                                                 {"Approval Settings": [dict(NOTICE_SETTINGS, page_url=page + "p")]}))
+
     def test_the_notice_validator_refuses_anything_else(self) -> None:
-        (approve,) = self.build([sheet_row("consign-0123456789ab0001")])
+        (approve,) = self.build([sheet_row("consign-0123456789ab0001"), sheet_row("consign-0123456789ab0002")])
+        (posted,) = self.build([sheet_row("consign-0123456789ab0003", status="POSTED", ac2_doc_no="PI-00123",
+                                          status_at=sgt(NOW_MS - MINUTE))])
+        self.assertTrue(notice_accepted(approve)["valid"] and notice_accepted(posted)["valid"])
+
+        def with_rows(request: dict, rows: list[dict], **section) -> dict:
+            first = dict(request["report"]["sections"][0], rows=rows, **section)
+            return dict(request, report=dict(request["report"], sections=[first]))
+
+        def cell(request: dict, index: int, value: str) -> dict:
+            row = request["report"]["sections"][0]["rows"][0]
+            cells = list(row["cells"])
+            cells[index] = value
+            return with_rows(request, [dict(row, cells=cells), *request["report"]["sections"][0]["rows"][1:]])
+
+        report = approve["report"]
         bad = {
-            "NOTICE_REF": dict(approve, ref="apapprove:today"),
-            "NOTICE_SHORT": dict(approve, short="1 waiting, total 318.50"),
-            "NOTICE_LINES": dict(approve, lines=[approve["lines"][0], "Waiting: Example Consignor invoice ...001, S$318.50",
-                                                 *approve["lines"][2:]]),
-            "NOTICE_KEYS": dict(approve, report={"title": "t", "period": "p", "headline": "h", "kpis": [], "notes": [],
-                                                 "sections": [{"heading": "x", "kind": "bullets", "columns": [],
-                                                               "rows": [{"cells": ["a"]}]}]}),
+            "NOTICE_REF": [dict(approve, ref="apapprove:today"), dict(approve, ref="apposted:2026-12-01"),
+                           dict(approve, ref="apapprove:2026-02-30")],
+            "NOTICE_SHORT": [dict(approve, short="2 waiting, total 318.50"), dict(approve, short="0 waiting")],
+            "NOTICE_KEYS": [{k: v for k, v in approve.items() if k != "report"}, dict(approve, report=None)],
+            "NOTICE_LINES": [dict(approve, lines=[*approve["lines"][:3], "- Example Consignor | ...001 | S$318.50 | WAITING",
+                                                  *approve["lines"][4:]]),
+                             dict(approve, lines=approve["lines"][:-1])],
+            "NOTICE_REPORT_VALUE": [
+                cell(approve, 2, "S$318.50"),                      # an amount instead of the date
+                cell(approve, 1, "...0001"),                       # more than the last 3 characters
+                cell(approve, 1, "INV-0001"),                      # the whole invoice number
+                cell(approve, 0, "Click here now!"),               # free text as a supplier
+                cell(approve, 2, "2026-11-05"),                    # not day-first
+                cell(approve, 2, "31 Nov 2026"),                   # not a real date
+                cell(approve, 3, "OK"),                            # another status word
+                cell(posted, 3, "WAITING"),                        # a waiting row in the posting notice
+                with_rows(approve, report["sections"][0]["rows"][:1]),  # fewer rows than the count
+                with_rows(approve, [dict(r, sub="Total S$318.50") for r in report["sections"][0]["rows"]]),
+                with_rows(approve, report["sections"][0]["rows"], heading="Invoices"),
+                with_rows(approve, report["sections"][0]["rows"], columns=[*self.COLUMNS, {"label": "Total", "align": "right"}]),
+                with_rows(posted, [dict(posted["report"]["sections"][0]["rows"][0], sub="AutoCount PI-00123 S$318.50")]),
+                dict(approve, report=dict(report, notes=["Total S$318.50"])),
+                dict(approve, report=dict(report, headline="2 invoices, S$637.00 in all.")),
+                dict(approve, report=dict(report, title="2 invoices to approve today")),
+                dict(approve, report=dict(report, status="INFO")),
+                dict(approve, report=dict(report, period="Tue 1 Dec 2026, 25:00 SGT")),
+                dict(approve, report=dict(report, period="Mon 1 Dec 2026, 12:00 SGT")),
+                dict(approve, report=dict(report, next=report["next"].replace("example-page", "other-page") + "!")),
+                dict(approve, report=dict(report, next="Tick Approve on https://example.com/phish")),
+                dict(approve, report=dict(report, kpis=[{"label": "Total", "value": "S$637.00", "tone": "none"}])),
+            ],
         }
-        for reason, request in bad.items():
-            with self.subTest(reason):
-                self.assertEqual({"valid": False, "reason": reason}, notice_accepted(request))
-        miscount = dict(approve, short="2 waiting", lines=["Invoices waiting for approval: 2.", *approve["lines"][1:]])
-        self.assertEqual({"valid": False, "reason": "NOTICE_LINES"}, notice_accepted(miscount))
+        for reason, requests in bad.items():
+            for n, request in enumerate(requests):
+                with self.subTest(reason=reason, case=n):
+                    self.assertEqual(reason, self.refused(request))
 
     def test_sent_or_held_as_duplicate_counts_as_done(self) -> None:
         asked = {"Build Daily Notices": [{"kind": "AP_APPROVE"}, {"kind": "AP_POSTED"}]}
@@ -1169,6 +1307,15 @@ class DailyNoticeTests(unittest.TestCase):
             {"outcome": "sent", "reason": "RENDER_OK"}, {"outcome": "held", "reason": "NOTICE_DUPLICATE"}], asked))
         self.assertEqual("AP_NOTICE_FAILED: send_failed:GMAIL_500", error(NOTICES, "Check Notices Sent", [
             {"outcome": "sent", "reason": ""}, {"outcome": "send_failed", "reason": "GMAIL_500"}], asked))
+
+    def test_the_report_reaches_the_sender(self) -> None:
+        # Send Accounts Notice passes the report next to kind, ref, short and lines (the sender's trigger declares it).
+        workflow = json.loads(NOTICES.read_text(encoding="utf-8"))
+        send = next(n for n in workflow["nodes"] if n["name"] == "Send Accounts Notice")["parameters"]["workflowInputs"]
+        self.assertEqual({"kind": "={{ $json.kind }}", "ref": "={{ $json.ref }}", "short": "={{ $json.short }}",
+                          "lines": "={{ $json.lines }}", "report": "={{ $json.report }}"}, send["value"])
+        self.assertEqual([("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"), ("report", "object")],
+                         [(s["id"], s["type"]) for s in send["schema"]])
 
 
 # ------------------------------------------------------------------------------------------------ Poster to Sync
@@ -1212,8 +1359,9 @@ class PosterResultIntoRealSyncTests(poster_tests.PosterCase):
         self.assertEqual([], held.codes())
         posted = self.notice(note)
         self.assertEqual("0 posted, 0 held, 1 not posted, 0 cancelled, 0 dry run", posted["short"])
-        self.assertTrue(posted["lines"][1].startswith("Not posted: ") and posted["lines"][1].endswith(" (ac2_refused_other)"),
-                        posted["lines"][1])
+        (row,) = posted["report"]["sections"][0]["rows"]
+        self.assertEqual(("Not posted", "Fix the cause, clear Approve and tick it again (ac2_refused_other)"),
+                         (row["cells"][3], row["sub"]))
         cleared = self.sync(self.approved_row(approve=False), result)
         self.assertEqual(("WAITING", "Ready to approve again (last try not posted: ac2_refused_other): tick Approve once"
                                      " the cause is fixed."),

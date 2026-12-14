@@ -55,7 +55,7 @@ TEST_INBOX = "ops-inbox@example.com"
 
 def accounts_settings(test_mode: bool = True) -> dict:
     """XB Accounts Notice Email settings with every role filled and the accounts kinds live (fake addresses)."""
-    return {"test_mode": test_mode, "live_kinds": "AR_OVERDUE_WEEKLY,AP_DUE,AP_NOT_KEYED,CONSIGN_MATCH,CONSIGN_REVIEW",
+    return {"test_mode": test_mode, "live_kinds": "AR_OVERDUE_WEEKLY,AP_DUE,CONSIGN_MATCH,CONSIGN_REVIEW",
             "test_recipient": TEST_INBOX, "director": "director@example.com",
             "accounts_lead": "accounts-lead@example.com", "accounts_inbox": "accounts@example.com",
             "sales_lead": "sales-lead@example.com", "owner": "owner@example.com"}

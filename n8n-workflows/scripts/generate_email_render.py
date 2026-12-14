@@ -37,6 +37,9 @@ TARGETS = {
     "sales_weekly_send.workflow.json": {
         "Validate Sales Event": ["report-check"],
     },
+    "xb_daily_health.workflow.json": {
+        "Judge And Build Email": ["brief"],
+    },
     "ac2_stock_alert.workflow.json": {
         "Validate Alert Event": ["brief"],
     },
