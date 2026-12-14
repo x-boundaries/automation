@@ -829,11 +829,21 @@ class EmailRenderTests(unittest.TestCase):
         blocks = generator.source_blocks()
         self.assertEqual(set(blocks), {"report-check", "render", "brief"})
         used = {name for nodes in generator.TARGETS.values() for names in nodes.values() for name in names}
-        # "brief" (xbBrief) is the caller helper: its first callers adopt it after #117 email tables E1, and the
-        # generator copies it into each one listed in TARGETS then. The senders use the other two.
-        self.assertEqual(used, {"report-check", "render"}, "every sender block is used by some sender")
+        self.assertEqual(used, set(blocks), "every block is copied somewhere")
         self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"],
                          {"Validate Alert Request": ["report-check"], "Render Email": ["render"]})
+        # "brief" (xbBrief) is the caller helper (#117 email tables E3b): only alert callers carry it, never a
+        # sender, and every node that carries it calls it.
+        for file_name, nodes in generator.TARGETS.items():
+            workflow = json.loads((ROOT / "n8n-workflows" / file_name).read_text(encoding="utf-8"))
+            for node_name, names in nodes.items():
+                if "brief" not in names:
+                    continue
+                with self.subTest(workflow=file_name, node=node_name):
+                    self.assertEqual(names, ["brief"])
+                    node = next(n for n in workflow["nodes"] if n["name"] == node_name)
+                    code = node["parameters"]["jsCode"]
+                    self.assertGreater(code.count("xbBrief("), 1, "the node copies xbBrief and calls it")
         for block in blocks.values():
             self.assertTrue(block.isascii())
             self.assertNotIn("module.exports", block)

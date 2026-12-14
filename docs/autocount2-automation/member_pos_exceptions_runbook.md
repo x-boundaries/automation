@@ -82,9 +82,9 @@ python scripts\xb_member_pos_exceptions.py run --scheduled --config C:\path\to\m
 | Outcome | Email | Next |
 | --- | --- | --- |
 | `report`, no exceptions | none | nothing |
-| `report` with exceptions | `[XB alert] MEMBER-POS WARN exceptions_<YYYY-MM>` | The shop manager checks each receipt in AutoCount and coaches the outlet |
-| `pos_sync_stale` | `[XB alert] MEMBER-POS WARN pos_sync_stale_<YYYY-MM>`, once a month | Check the till PC of each outlet named is on and its POS sync runs; still waiting after 3 days: forward to Claude |
-| `failed` (`identity_refused`, `credential_unavailable`, `lock_timeout`, `source_error`, `write_failed`, `internal_error`) | `[XB alert] MEMBER-POS ERROR run_failed:<class>`, once per month and class. A `lock_timeout` is emailed only when the month's previous run also ended in one on an earlier day (alert status `held_until_repeat` until then): one busy morning usually clears by the next run | Forward to Claude |
+| `report` with exceptions | `[XB alert] Member discounts: receipts to check, <Mon YYYY>` (tables: summary, receipts, by outlet) | The shop manager checks each receipt in AutoCount and coaches the outlet |
+| `pos_sync_stale` | `[XB alert] Member discount check waiting for the till sync, <Mon YYYY>`, once a month | Check the till PC of each outlet named is on and its POS sync runs; still waiting after 3 days: forward to Claude |
+| `failed` (`identity_refused`, `credential_unavailable`, `lock_timeout`, `source_error`, `write_failed`, `internal_error`) | `[XB alert] Member discount check failed: <the class in words>` (for example `SQL login refused`), once per month and class. A `lock_timeout` is emailed only when the month's previous run also ended in one on an earlier day (alert status `held_until_repeat` until then): one busy morning usually clears by the next run | Forward to Claude |
 | `failed` `write_failed` with alert status `not_sent_record_unwritable` | none: the record folder cannot be written, so the check could not remember an email and would repeat it every day | Exit code 1 in the task's Last Run Result; fix the folder's permissions (see Known limits) |
 
 ## Login

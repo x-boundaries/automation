@@ -17,7 +17,7 @@ The member tools' slice S3 is in: the member core and the tags tool read the tra
 - Each hour in shop hours the tool looks at every XT code, counts the traveller's in-store uses from the till receipts, and sets the code's online use limit to 3 minus those uses. At 3 uses in total (online plus in store) it closes the code.
 - It never raises a code above 3 uses and never reopens a closed code. Slice S1 never changes AutoCount or a Shopify customer.
 - Slice S2 (each part off until its own OK): while a traveller's code is live, their AutoCount record shows `TREKKERS`; when the code is used up or ends, the record goes back to `GUEST`. A `MEMBER` is never changed. A traveller with no AutoCount record gets one (the sign-up sync's rules). The Shopify customer gets the tag `trekkers-trip` while the code is live.
-- You get an email only when something needs a look (system `XT-TILL`), at most once a day per problem. It ends "Ask Claude to check."
+- You get an email only when something needs a look (system `XT-TILL`), at most once a day per problem. Its subject names the problem (for example "XT till status: A shop till has not synced to AutoCount in time"), a short table lists each problem and what the tool did, and it ends "Next: Forward this email to Claude."
 - To stop it: ask Claude to switch it off (the task is disabled, or a `STOP` file is put in its folder). Codes keep the limits they have; nothing else depends on it.
 
 ## At the till (till look T1, owner, 2 Dec 2026)
