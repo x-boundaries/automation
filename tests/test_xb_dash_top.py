@@ -1254,6 +1254,10 @@ class InlineAsk(LayoutAsserts, unittest.TestCase):
             else:
                 self.assertFalse(why["isOpen"] or why["dockOpen"], f"{key}: the panel is already in the column")
             self.assertEqual(r["why2"], {"input": "Second example question", "sentCount": 0}, f"{key}: a second Ask why replaces it")
+            self.assertEqual(r["why3"], {"input": "Example draft of my own\nThird example question", "sentCount": 0},
+                             f"{key}: a draft the viewer typed stays, with the question after it")
+            self.assertEqual(r["why4"], {"input": "Example draft of my own\nFourth example question", "sentCount": 0},
+                             f"{key}: the next Ask why swaps only the question")
             self.assertEqual(r["salesWhy"], {"input": "Example question from Sales", "sentCount": 1}, f"{key}: with the bubble too")
             self.assertEqual(r["sent"]["log"], [WHY_Q], f"{key}: Send is the one way it reaches the engine")
             self.assertEqual(r["sent"]["input"], "")

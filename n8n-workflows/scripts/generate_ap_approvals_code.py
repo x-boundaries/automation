@@ -35,7 +35,11 @@ TARGETS = {
         "Check Sheet Updated": ["sheet"],
     },
     "ap_approvals_daily_notices.workflow.json": {
-        "Build Daily Notices": ["sheet"],
+        "Build Daily Notices": ["sheet", "notice"],
+    },
+    # The sender checks each daily notice by rebuilding it with the same "notice" block (email tables E4).
+    "accounts_notice_email.workflow.json": {
+        "Validate Notice Request": ["notice"],
     },
 }
 BLOCK_RE = re.compile(

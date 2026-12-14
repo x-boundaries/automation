@@ -80,10 +80,8 @@ SALES = ("XB sales", "OWNER", "Replies go to the owner.")
 KINDS = {
     "AR_OVERDUE_WEEKLY": ("Overdue customers", ["DIRECTOR"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
     "AP_DUE": ("Supplier payment due", ["DIRECTOR"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
-    "AP_NOT_KEYED": ("Not in AutoCount yet", ["ACCOUNTS_INBOX"], ["ACCOUNTS_LEAD"]) + ACCOUNTS,
     "CONSIGN_MATCH": ("Invoice check", ["ACCOUNTS_INBOX"], []) + ACCOUNTS,
     "CONSIGN_REVIEW": ("Invoice check - please review", ["ACCOUNTS_INBOX"], ["DIRECTOR"]) + ACCOUNTS,
-    "TC_MISSING": ("Town Council notice missing", ["ACCOUNTS_INBOX"], []) + ACCOUNTS,
     # The weekly sales reports (#246 SW2): to the director and the sales lead, cc and replies to the owner.
     "SALES_WEEKLY_SHOPIFY": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
     "SALES_WEEKLY_MG": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
@@ -834,6 +832,17 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
         (two,) = self.validate(request(), raw_items=[request(), request()])
         self.assertEqual(two, {"valid": False, "reason": "NOTICE_ITEM_COUNT"})
 
+    def test_the_two_kinds_without_a_caller_are_gone(self):
+        # Email tables E4: AP_NOT_KEYED and TC_MISSING were declared but no workflow ever sent them (the Town Council
+        # intake reports a missing notice through XB Ops Alert Email). Both are now unknown kinds, and a live_kinds
+        # that still lists one is refused for every call, so a stale setting is seen at once.
+        for kind in ("AP_NOT_KEYED", "TC_MISSING"):
+            with self.subTest(kind=kind):
+                (out,) = self.validate(request(kind=kind))
+                self.assertEqual({"valid": False, "reason": "NOTICE_KIND"}, out)
+                (out,) = self.validate(request(), config=settings(test_mode=False, live_kinds="AP_DUE," + kind))
+                self.assertEqual({"valid": False, "reason": "NOTICE_SETTINGS"}, out)
+
     def test_settings_problems_are_refused(self):
         bad = [
             settings(test_recipient="REPLACE_WITH_OPERATIONS_INBOX_EMAIL"),
@@ -1003,7 +1012,7 @@ class AccountsNoticeEmailCodeTests(unittest.TestCase):
                          (False, "held", "NOTICE_FLOOD"))
         # Older than 24 hours does not count.
         self.assertTrue(self.decide(other_refs + [row(DAY + 1, key="AR_OVERDUE_WEEKLY:week:old")])["send"])
-        other_kinds = [row(m, key="%s:r%d" % (("AP_DUE", "CONSIGN_MATCH", "TC_MISSING")[m % 3], m))
+        other_kinds = [row(m, key="%s:r%d" % (("AP_DUE", "CONSIGN_MATCH", "CONSIGN_REVIEW")[m % 3], m))
                        for m in range(1, 25)]
         self.assertTrue(self.decide(other_kinds)["send"], "24 in all: the 25th is sent")
         plan = self.decide(other_kinds + [row(200, key="CONSIGN_REVIEW:r200")])
