@@ -253,7 +253,7 @@ The reporter is byte-unchanged and the monitor's rules are unchanged: the monito
 report by 14:00 SGT and on a bill still PENDING, and stays silent on FAILURE streams because the Core emails
 them. Since #288 T1 (20 Nov 2026) the monitor sends its alerts by email through the shared `XB Ops Alert
 Email` workflow (system `ENERGYGRID`), not Telegram: `[XB alert] EnergyGrid daily run report missing` and
-`[XB alert] EnergyGrid EB Bill still pending` (or `Tenant Bill`), short table-first emails since #117 E3c.
+`[XB alert] EnergyGrid EB Bill still pending` (or `Tenant Bill`), short table-first emails since December 2026.
 The daily runner keeps that contract true:
 
 - It **submits** the run report (the PowerShell script runs `egmonitor.cmd` once) only when every FAILURE
