@@ -1049,6 +1049,24 @@ class StaticTests(unittest.TestCase):
         for job in health.JOBS:
             self.assertIn("`%s`" % job, text)
 
+    def test_runbook_describes_the_table_first_email_and_its_order(self):
+        # #117 email tables E2: the owner reads the runbook for what the email looks like and when its live step may
+        # run; a sender without report support would refuse every health email (OPS_ALERT_KEYS).
+        text = RUNBOOK.read_text(encoding="utf-8")
+        for phrase in ("## Email layout (#117 email tables)",
+                       "`[XB health] 2 of 12 jobs need a look, Thu 19 Nov`",
+                       "`[XB health] All 12 jobs OK, Mon 23 Nov`",
+                       "**Table** `Job | Status | Since | What is wrong`",
+                       "`Forward this email to Claude.` once",
+                       "**Small print**: one note with the paused jobs, the jobs not watched and the Monday rule.",
+                       "(`email_text_only`, with a count",
+                       "**Read Text-Only Emails**",
+                       "**Order: only after the table-first update of `XB Ops Alert Email` (#117 email tables, step E1) "
+                       "is live.**",
+                       "\"HEALTH EMAIL TABLES\""):
+            self.assertIn(phrase, text)
+        self.assertNotIn("`[XB health] WARN 1 jobs 2026-11-19`", text)
+
 
 class InstallerStaticTests(unittest.TestCase):
     def setUp(self):

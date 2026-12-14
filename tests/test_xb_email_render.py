@@ -829,9 +829,10 @@ class EmailRenderTests(unittest.TestCase):
         blocks = generator.source_blocks()
         self.assertEqual(set(blocks), {"report-check", "render", "brief"})
         used = {name for nodes in generator.TARGETS.values() for names in nodes.values() for name in names}
-        # "brief" (xbBrief) is the caller helper: its first callers adopt it after #117 email tables E1, and the
-        # generator copies it into each one listed in TARGETS then. The senders use the other two.
-        self.assertEqual(used, {"report-check", "render"}, "every sender block is used by some sender")
+        # "brief" (xbBrief) is the caller helper: the generator copies it into each caller listed in TARGETS
+        # (the daily health check first, #117 email tables E2). The senders use the other two.
+        self.assertEqual(used, {"report-check", "render", "brief"}, "every block is used by some workflow")
+        self.assertEqual(generator.TARGETS["xb_daily_health.workflow.json"], {"Judge And Build Email": ["brief"]})
         self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"],
                          {"Validate Alert Request": ["report-check"], "Render Email": ["render"]})
         for block in blocks.values():
