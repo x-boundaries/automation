@@ -419,9 +419,7 @@ Run: 0123abcd
 Details: last_run_status.json in the Drive folder; runbook docs/autocount2-automation/arap_aging_runbook.md, section "Failure classes".
 
 --
-System: AC2-ARAP | Severity: ERROR | Key: run_failed:outstanding_mismatch
-Times are SGT (UTC+08:00). Repeats of one system:key within 60 minutes are folded; at most 10 alert emails per system per 60 minutes.
-Log: n8n Data Table xb_alert_email_log. Contract: n8n-workflows/README.md, ops_alert_email.workflow.json.
+AC2-ARAP | ERROR | run_failed:outstanding_mismatch | XB automation: repeats within 60 minutes are folded
 ```
 
 `alert_status` values are the stock export's: `disabled`, `no_alert`, `suppressed`, `sent`,
@@ -714,7 +712,7 @@ rollback window is closed.
 | --- | --- | --- | --- |
 | L1 | **n8n (server PC):** import `XB Accounts Notice Email` in test mode (its own runbook); back up and re-import the weekly summary workflow; import `AC2 AP Due Reminder` with a new private path and the AR/AP alert's Header Auth credential; activate both; one test POST to each (two `[XB accounts TEST]` emails to the operations inbox). | "ACCOUNTS NOTICES SERVER" | Re-apply the summary backup; deactivate the two new workflows. |
 | L2 | **VM:** new pinned clone at the merge commit and re-point ("Step T1" pattern), one green run, then add `ap_scope` (the selected creditor codes or `"all"`, `from_doc_date`) and `reminder` (enabled, the new path, `XB_AC2_ARAP_ALERT_SECRET`, the public holidays); `--dry-run-config` (`reminder_enabled: true`, `ap_scope_creditors` > 0 or `"all"`); next runs show `reminder_status` `sent` or `not_due`. | "ACCOUNTS NOTICES VM" | Remove the `ap_scope` and `reminder` blocks first, then re-point back. |
-| L3 | **n8n:** after the owner has seen at least two TEST weeklies and one TEST reminder: `XB Accounts Notice Email` to real mode: `test_mode` false, the director, accounts lead and accounts inbox addresses, and the accounts kinds going live listed in `live_kinds` (for example `AR_OVERDUE_WEEKLY,AP_DUE,AP_NOT_KEYED`; a kind not listed stays a TEST email to the operations inbox). | "ACCOUNTS NOTICES LIVE" | Set `test_mode` back to `true`, or take the kinds out of `live_kinds`. |
+| L3 | **n8n:** after the owner has seen at least two TEST weeklies and one TEST reminder: `XB Accounts Notice Email` to real mode: `test_mode` false, the director, accounts lead and accounts inbox addresses, and the accounts kinds going live listed in `live_kinds` (for example `AR_OVERDUE_WEEKLY,AP_DUE`; a kind not listed stays a TEST email to the operations inbox). | "ACCOUNTS NOTICES LIVE" | Set `test_mode` back to `true`, or take the kinds out of `live_kinds`. |
 
 ## What happens next
 

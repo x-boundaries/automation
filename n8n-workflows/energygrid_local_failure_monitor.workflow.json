@@ -30,7 +30,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Validated reports only. Never trust caller-supplied message text, recipient, or filename.\n// Alert lines are built only from fixed text and the validated closed fields below.\nconst raw = $input.first()?.json?.body;\nconst own = (v) => v && typeof v === 'object' && !Array.isArray(v);\nconst sameKeys = (obj, keys) => own(obj) && Object.keys(obj).sort().join('|') === keys.slice().sort().join('|');\nif (!sameKeys(raw, ['schema','run_id','observed_at_utc','streams'])) throw new Error('EG_MONITOR_REPORT_SHAPE');\nif (raw.schema !== 'xb.energygrid.monitor.v1') throw new Error('EG_MONITOR_SCHEMA');\nif (typeof raw.run_id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(raw.run_id)) throw new Error('EG_MONITOR_RUN_ID');\nif (typeof raw.observed_at_utc !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$/.test(raw.observed_at_utc)) throw new Error('EG_MONITOR_TIMESTAMP');\nconst observedMs = Date.parse(raw.observed_at_utc);\nconst nowMs = Date.now();\nif (!Number.isFinite(observedMs) || Math.abs(nowMs - observedMs) > 30 * 60 * 1000) throw new Error('EG_MONITOR_OLD_REPORT');\nif (!sameKeys(raw.streams, ['EB_BILL','TENANT_BILL'])) throw new Error('EG_MONITOR_STREAMS');\nfunction sgDay(ms) {\n  const parts = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Singapore', year:'numeric', month:'2-digit', day:'2-digit'}).formatToParts(new Date(ms));\n  const p = Object.fromEntries(parts.filter(x => x.type !== 'literal').map(x=>[x.type,x.value]));\n  return `${p.year}-${p.month}-${p.day}`;\n}\nconst day = sgDay(nowMs);\nconst valid = {};\nfor (const stream of ['EB_BILL','TENANT_BILL']) {\n  const row=raw.streams[stream];\n  if (!sameKeys(row, ['result','support_ref','incident_ref'])) throw new Error('EG_MONITOR_STREAM_SHAPE');\n  if (!['OK','FAILURE','PENDING'].includes(row.result)) throw new Error('EG_MONITOR_RESULT');\n  if (row.result === 'OK') {\n    if (row.support_ref !== null || row.incident_ref !== null) throw new Error('EG_MONITOR_OK_FIELDS');\n  } else {\n    if (typeof row.support_ref !== 'string' || !/^EG_[A-Z0-9_]{4,72}$/.test(row.support_ref)) throw new Error('EG_MONITOR_REF');\n    if (row.incident_ref !== null && (typeof row.incident_ref !== 'string' || !/^bill-[0-9a-f]{24}$/.test(row.incident_ref))) throw new Error('EG_MONITOR_INCIDENT');\n  }\n  valid[stream] = row;\n}\nconst state = $getWorkflowStaticData('global');\nstate.last_report_day_sgt = day;\nstate.last_report_utc = raw.observed_at_utc;\nstate.alert_series = state.alert_series || {};\nstate.open_incidents = state.open_incidents || {};\nconst alerts=[];\nfor (const stream of ['EB_BILL','TENANT_BILL']) {\n  const row=valid[stream];\n  if (row.result === 'OK') { state.open_incidents[stream] = null; continue; }\n  const signature = `${row.result}|${row.support_ref}|${row.incident_ref || ''}`;\n  if (!state.open_incidents[stream] || state.open_incidents[stream].signature !== signature) {\n    const next = Number(state.alert_series[stream] || 0) + 1;\n    state.alert_series[stream] = next;\n    state.open_incidents[stream] = { signature, episode: next };\n  }\n  // FAILURE is recorded only: the EnergyGrid Core already emails the owner for it (single sender).\n  // n8n alerts only for what the Core cannot report: a bill still PENDING after a finished run.\n  if (row.result !== 'PENDING') continue;\n  const episode=state.open_incidents[stream].episode;\n  const label=stream === 'EB_BILL' ? 'EB Bill' : 'Tenant Bill';\n  // One request for the shared XB Ops Alert Email sender (system ENERGYGRID, pinned in the call node).\n  // `key` folds a repeat of the same stream within 60 minutes in the sender; dedupe_key stays the\n  // per-incident key for Remove Duplicates and is not passed to the sender.\n  alerts.push({json:{\n    dedupe_key:`eg-monitor:${stream}:${episode}`,\n    severity:'WARN',\n    key:`bill_pending:${stream}`,\n    short:`bill_pending:${stream}`,\n    lines:[\n      `EnergyGrid needs attention: ${label} is still PENDING after a finished run.`,\n      `Reference: ${row.support_ref}`,\n      `Run: ${raw.run_id}`,\n      `Observed (UTC): ${raw.observed_at_utc}`,\n      'Review EnergyGrid\\'s local status. Do not retry uncertain uploads or emails.',\n    ],\n  }});\n}\nreturn alerts;"
+        "jsCode": "// Validated reports only. Never trust caller-supplied message text, recipient, or filename.\n// Alert lines are built only from fixed text and the validated closed fields below.\nconst raw = $input.first()?.json?.body;\nconst own = (v) => v && typeof v === 'object' && !Array.isArray(v);\nconst sameKeys = (obj, keys) => own(obj) && Object.keys(obj).sort().join('|') === keys.slice().sort().join('|');\nif (!sameKeys(raw, ['schema','run_id','observed_at_utc','streams'])) throw new Error('EG_MONITOR_REPORT_SHAPE');\nif (raw.schema !== 'xb.energygrid.monitor.v1') throw new Error('EG_MONITOR_SCHEMA');\nif (typeof raw.run_id !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(raw.run_id)) throw new Error('EG_MONITOR_RUN_ID');\nif (typeof raw.observed_at_utc !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$/.test(raw.observed_at_utc)) throw new Error('EG_MONITOR_TIMESTAMP');\nconst observedMs = Date.parse(raw.observed_at_utc);\nconst nowMs = Date.now();\nif (!Number.isFinite(observedMs) || Math.abs(nowMs - observedMs) > 30 * 60 * 1000) throw new Error('EG_MONITOR_OLD_REPORT');\nif (!sameKeys(raw.streams, ['EB_BILL','TENANT_BILL'])) throw new Error('EG_MONITOR_STREAMS');\nfunction sgDay(ms) {\n  const parts = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Singapore', year:'numeric', month:'2-digit', day:'2-digit'}).formatToParts(new Date(ms));\n  const p = Object.fromEntries(parts.filter(x => x.type !== 'literal').map(x=>[x.type,x.value]));\n  return `${p.year}-${p.month}-${p.day}`;\n}\nconst day = sgDay(nowMs);\nconst valid = {};\nfor (const stream of ['EB_BILL','TENANT_BILL']) {\n  const row=raw.streams[stream];\n  if (!sameKeys(row, ['result','support_ref','incident_ref'])) throw new Error('EG_MONITOR_STREAM_SHAPE');\n  if (!['OK','FAILURE','PENDING'].includes(row.result)) throw new Error('EG_MONITOR_RESULT');\n  if (row.result === 'OK') {\n    if (row.support_ref !== null || row.incident_ref !== null) throw new Error('EG_MONITOR_OK_FIELDS');\n  } else {\n    if (typeof row.support_ref !== 'string' || !/^EG_[A-Z0-9_]{4,72}$/.test(row.support_ref)) throw new Error('EG_MONITOR_REF');\n    if (row.incident_ref !== null && (typeof row.incident_ref !== 'string' || !/^bill-[0-9a-f]{24}$/.test(row.incident_ref))) throw new Error('EG_MONITOR_INCIDENT');\n  }\n  valid[stream] = row;\n}\nconst state = $getWorkflowStaticData('global');\nstate.last_report_day_sgt = day;\nstate.last_report_utc = raw.observed_at_utc;\nstate.alert_series = state.alert_series || {};\nstate.open_incidents = state.open_incidents || {};\nconst alerts=[];\nfor (const stream of ['EB_BILL','TENANT_BILL']) {\n  const row=valid[stream];\n  if (row.result === 'OK') { state.open_incidents[stream] = null; continue; }\n  const signature = `${row.result}|${row.support_ref}|${row.incident_ref || ''}`;\n  if (!state.open_incidents[stream] || state.open_incidents[stream].signature !== signature) {\n    const next = Number(state.alert_series[stream] || 0) + 1;\n    state.alert_series[stream] = next;\n    state.open_incidents[stream] = { signature, episode: next };\n  }\n  // FAILURE is recorded only: the EnergyGrid Core already emails the owner for it (single sender).\n  // n8n alerts only for what the Core cannot report: a bill still PENDING after a finished run.\n  if (row.result !== 'PENDING') continue;\n  const episode=state.open_incidents[stream].episode;\n  const label=stream === 'EB_BILL' ? 'EB Bill' : 'Tenant Bill';\n  // One request for the shared XB Ops Alert Email sender (system ENERGYGRID, pinned in the call node).\n  // `key` folds a repeat of the same stream within 60 minutes in the sender; dedupe_key stays the\n  // per-incident key for Remove Duplicates and is not passed to the sender.\n  // Table-first email (#117 E3c): the sender's subject is `[XB alert] <report.title>`, so the title names\n  // the problem only (no run, date or reference) and stays the same for every alert of that problem.\n  // The sender adds its fixed Next line on WARN and ERROR. `lines` is the text-only fallback: one line\n  // per table row. One small-print note: the run and the reference.\n  const cells=[label,'WAITING','Check EnergyGrid\\'s local status. Do not retry uncertain uploads or emails.'];\n  alerts.push({json:{\n    dedupe_key:`eg-monitor:${stream}:${episode}`,\n    severity:'WARN',\n    key:`bill_pending:${stream}`,\n    short:`bill_pending:${stream}`,\n    lines:['- '+cells.join(' | ')],\n    report:{\n      title:`EnergyGrid ${label} still pending`,\n      status:'WARN',\n      period:'',\n      headline:`${label} is still pending after the daily run finished.`,\n      kpis:[],\n      sections:[{heading:'',kind:'table',columns:[{label:'What',align:'left'},{label:'Status',align:'left',badge:true},\n        {label:'Action',align:'left'}],rows:[{cells}]}],\n      notes:[`Run ${raw.run_id} | ref ${row.support_ref}`],\n    },\n  }});\n}\nreturn alerts;"
       }
     },
     {
@@ -64,7 +64,7 @@
       ],
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "// Local-PC-only missing-run check. No alert unless this n8n instance was ticking before the run.\nconst state=$getWorkflowStaticData('global');\nstate.heartbeat=state.heartbeat || {};\nconst h=state.heartbeat;\nconst now=Date.now();\nconst gap=Number(h.last_tick_ms || 0) ? now - Number(h.last_tick_ms) : Infinity;\nif (gap > 11*60*1000 || gap < 0) h.armed_day_sgt=null; // restart, sleep or long gap: do not complain.\nh.last_tick_ms=now;\nconst parts=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Singapore',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).formatToParts(new Date(now));\nconst p=Object.fromEntries(parts.filter(x=>x.type!=='literal').map(x=>[x.type,x.value]));\nconst day=`${p.year}-${p.month}-${p.day}`;\nconst minutes=(Number(p.hour)%24)*60 + Number(p.minute);\n// The daily native task runs at 11:30 SGT. Arm only while the PC/n8n was already alive.\nif (minutes >= 11*60+10 && minutes < 11*60+30) h.armed_day_sgt=day;\nif (minutes < 14*60 || minutes >= 23*60 || h.armed_day_sgt !== day || state.last_report_day_sgt === day) return [];\n// One request for the shared XB Ops Alert Email sender (system ENERGYGRID, pinned in the call node).\nreturn [{json:{\n  dedupe_key:`eg-monitor:missed:${day}`,\n  severity:'ERROR',\n  key:'run_report_missing',\n  short:'run_report_missing',\n  lines:[\n    `EnergyGrid did not submit a completed EB + Tenant run report by 14:00 SGT on ${day}.`,\n    'The daily native task (11:30) did not run, stopped early, withheld its report, or the report was refused.',\n    'n8n was running before the usual check, so this is not a PC-off case.',\n    'Next: check Task Scheduler and the run logs (runbook: energygrid-bill-downloader/docs/native_daily_claude_free.md, section 5).',\n    'If the PC was shut down briefly, this may be a false alarm. Do not replay bill effects.',\n  ],\n}}];"
+        "jsCode": "// Local-PC-only missing-run check. No alert unless this n8n instance was ticking before the run.\nconst state=$getWorkflowStaticData('global');\nstate.heartbeat=state.heartbeat || {};\nconst h=state.heartbeat;\nconst now=Date.now();\nconst gap=Number(h.last_tick_ms || 0) ? now - Number(h.last_tick_ms) : Infinity;\nif (gap > 11*60*1000 || gap < 0) h.armed_day_sgt=null; // restart, sleep or long gap: do not complain.\nh.last_tick_ms=now;\nconst parts=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Singapore',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).formatToParts(new Date(now));\nconst p=Object.fromEntries(parts.filter(x=>x.type!=='literal').map(x=>[x.type,x.value]));\nconst day=`${p.year}-${p.month}-${p.day}`;\nconst minutes=(Number(p.hour)%24)*60 + Number(p.minute);\n// The daily native task runs at 11:30 SGT. Arm only while the PC/n8n was already alive.\nif (minutes >= 11*60+10 && minutes < 11*60+30) h.armed_day_sgt=day;\nif (minutes < 14*60 || minutes >= 23*60 || h.armed_day_sgt !== day || state.last_report_day_sgt === day) return [];\n// One request for the shared XB Ops Alert Email sender (system ENERGYGRID, pinned in the call node).\n// Table-first email (#117 E3c): a fixed title (the subject, the same every day), the date in the top line,\n// one table row, the sender's fixed Next line, one small-print note; `lines` is the text-only fallback.\nconst cells=['Daily run (11:30 task)','FAIL','Check Task Scheduler and the run logs: did the task run, stop early or withhold its report?'];\nreturn [{json:{\n  dedupe_key:`eg-monitor:missed:${day}`,\n  severity:'ERROR',\n  key:'run_report_missing',\n  short:'run_report_missing',\n  lines:['- '+cells.join(' | ')],\n  report:{\n    title:'EnergyGrid daily run report missing',\n    status:'FAIL',\n    period:'',\n    headline:`No completed EB + Tenant run report by 14:00 SGT on ${day}.`,\n    kpis:[],\n    sections:[{heading:'',kind:'table',columns:[{label:'What',align:'left'},{label:'Status',align:'left',badge:true},\n      {label:'Action',align:'left'}],rows:[{cells}]}],\n    notes:['n8n was on before 11:30, but a brief PC shutdown can still cause this. Do not replay bill effects. Runbook: native_daily_claude_free.md section 5.'],\n  },\n}}];"
       }
     },
     {
@@ -114,7 +114,8 @@
             "severity": "={{ $json.severity }}",
             "key": "={{ $json.key }}",
             "short": "={{ $json.short }}",
-            "lines": "={{ $json.lines }}"
+            "lines": "={{ $json.lines }}",
+            "report": "={{ $json.report }}"
           },
           "matchingColumns": [],
           "schema": [
@@ -167,6 +168,16 @@
               "canBeUsedToMatch": true,
               "type": "array",
               "removed": false
+            },
+            {
+              "id": "report",
+              "displayName": "report",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "object",
+              "removed": false
             }
           ],
           "attemptToConvertTypes": false,
@@ -189,6 +200,53 @@
       "onError": "continueRegularOutput"
     },
     {
+      "id": "aa2c9efc-b631-55b7-9812-17e7095fc2c1",
+      "name": "Alert Accepted By Sender",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1290,
+        310
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "fa325fae-819c-5d98-b1c2-86ccbec296bd",
+              "leftValue": "={{ ['sent', 'folded', 'folded_flood', 'send_failed'].includes($json.outcome) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9a04520d-34d5-5a2f-a93a-6246d3ac629a",
+      "name": "Fail Run When Alert Not Sent",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1530,
+        400
+      ],
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "EG_MONITOR_ALERT_NOT_SENT"
+      }
+    },
+    {
       "id": "2ab9cc30-abf4-5e59-8c6e-9b3217d89b3f",
       "name": "Important: inactive safe template",
       "type": "n8n-nodes-base.stickyNote",
@@ -198,9 +256,9 @@
         -10
       ],
       "parameters": {
-        "content": "# EnergyGrid local run monitor\n- Alerts only for what the EnergyGrid daily native task (11:30 SGT) cannot report itself: no completed run report by 14:00 SGT (task missed, crashed, report withheld or refused), or a bill still PENDING after a finished run.\n- Bill success and failure emails stay with the EnergyGrid Core (single sender). Reported FAILURE streams are recorded here, never re-sent.\n- Reports come only from egmonitor.cmd after the daily run, with the X-EnergyGrid-Monitor-Key header.\n- Alerts are emailed through the shared XB Ops Alert Email workflow (system ENERGYGRID), one call per alert, no retry. Remove Duplicates allows one attempt per incident.\n- PC shut down / n8n stopped: intentionally no alert.\n- Failed runs are never saved (a rejected report would keep the header token). n8n calls the error workflow EnergyGrid - Monitor Error Log instead, which writes one closed-code row that XB Daily Health counts (#288 option (c)).\n- ENABLE_OWNER_ALERTS stays false in this source export; it is set true only on the qualified live copy.\n\n## Required manual configuration:\n\n- **Send Owner Alert Email**\n  - `Workflow ID`: the live XB Ops Alert Email workflow.\n- **Workflow settings**\n  - `Error workflow`: the live EnergyGrid - Monitor Error Log (export placeholder REPLACE_WITH_ENERGYGRID_MONITOR_ERROR_LOG_WORKFLOW_ID).",
+        "content": "# EnergyGrid local run monitor\n- Alerts only for what the EnergyGrid daily native task (11:30 SGT) cannot report itself: no completed run report by 14:00 SGT (task missed, crashed, report withheld or refused), or a bill still PENDING after a finished run.\n- Bill success and failure emails stay with the EnergyGrid Core (single sender). Reported FAILURE streams are recorded here, never re-sent.\n- Reports come only from egmonitor.cmd after the daily run, with the X-EnergyGrid-Monitor-Key header.\n- Alerts are emailed through the shared XB Ops Alert Email workflow (system ENERGYGRID), one call per alert, no retry. Remove Duplicates allows one attempt per incident.\n- The sender's answer is checked: `sent`, `folded`, `folded_flood` or `send_failed` (the sender logs that one) end the run; a `rejected` or `error` answer, or a failed call, ends the run as failed with code EG_MONITOR_ALERT_NOT_SENT, so the error log writes one row.\n- Each alert is a table-first email: subject `[XB alert] <outcome>` (the same for every alert of one problem), one row per problem, the sender's Next line, one small-print note.\n- PC shut down / n8n stopped: intentionally no alert.\n- Failed runs are never saved (a rejected report would keep the header token). n8n calls the error workflow EnergyGrid - Monitor Error Log instead, which writes one closed-code row that XB Daily Health counts (#288 option (c)).\n- ENABLE_OWNER_ALERTS stays false in this source export; it is set true only on the qualified live copy.\n\n## Required manual configuration:\n\n- **Send Owner Alert Email**\n  - `Workflow ID`: the live XB Ops Alert Email workflow.\n- **Workflow settings**\n  - `Error workflow`: the live EnergyGrid - Monitor Error Log (export placeholder REPLACE_WITH_ENERGYGRID_MONITOR_ERROR_LOG_WORKFLOW_ID).",
         "width": 660,
-        "height": 345
+        "height": 445
       }
     }
   ],
@@ -265,6 +323,29 @@
         [
           {
             "node": "Send Owner Alert Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Owner Alert Email": {
+      "main": [
+        [
+          {
+            "node": "Alert Accepted By Sender",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Accepted By Sender": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Fail Run When Alert Not Sent",
             "type": "main",
             "index": 0
           }

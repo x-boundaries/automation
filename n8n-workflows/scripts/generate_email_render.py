@@ -3,7 +3,9 @@
 Source of truth: n8n-workflows/shared/xb_email_render.js. It holds named blocks between
 `// ==== BEGIN xb_email_render.js block "<name>" ...` and `// ==== END xb_email_render.js block "<name>" ====`
 lines. Each target Code node below carries the same marker lines; this script replaces what sits between
-them with the source block, so every sender runs exactly the reviewed code.
+them with the source block, so every sender runs exactly the reviewed code. The "brief" block (xbBrief, the
+caller helper for a table-first alert) goes into each caller Code node that builds its report with it: add
+the caller's node here when it adopts it.
 
 Usage (from the repository root):
     python n8n-workflows/scripts/generate_email_render.py           rewrite the workflow files
@@ -26,6 +28,7 @@ TARGETS = {
         "Render Email": ["render"],
     },
     "ops_alert_email.workflow.json": {
+        "Validate Alert Request": ["report-check"],
         "Render Email": ["render"],
     },
     "ac2_arap_weekly_summary.workflow.json": {
