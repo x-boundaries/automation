@@ -269,7 +269,10 @@ file, a staged file or an alert event. They show:
   service worker and a websocket;
 - the year picker, server-named downloads, invalid files and drift counts;
 - the sign-in console end to end: a plain Chromium window (headless in the
-  test) saves the sign-in, and the bot's own browser then uses it;
+  test, and without Chrome's sandbox, which fails now and then on the hosted
+  CI runner) saves the sign-in, and the bot's own browser then uses it. The
+  owner's window keeps the sandbox on; the runbook checks it on the server PC
+  (step L1a);
 - that `session-info` reads its numbers with no request reaching the portal;
 - the set-up script on a real temporary folder (the access list it writes is
   one the downloader accepts) and the task installer's dry run.

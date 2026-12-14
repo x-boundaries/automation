@@ -250,8 +250,15 @@ class RealWindowRoundTrip(unittest.TestCase):
             lines: list[str] = []
             # --dump-dom prints the loaded page and exits: the "person" signs in and closes the window.
             # Chrome's own log goes to stderr, which this test keeps (fake data only) to explain a failure.
-            launcher = DirectChromeLauncher(extra_args=("--headless=new", "--dump-dom", "--enable-logging=stderr"),
-                                            timeout_seconds=120)
+            # --no-sandbox is for this test's stand-in window only; the owner's window keeps the sandbox on
+            # (DirectChromeLauncher adds no such flag). On the hosted Windows runner, Chrome's sandbox fails
+            # now and then ("Sandbox cannot access executable ... chrome.exe ... Access is denied", then the
+            # network service crashes and the page never loads), although Users can read and run chrome.exe;
+            # granting that access did not stop it. The sandboxed window is checked on the server PC instead
+            # (runbook step P0).
+            launcher = DirectChromeLauncher(
+                extra_args=("--headless=new", "--dump-dom", "--enable-logging=stderr", "--no-sandbox"),
+                timeout_seconds=120)
             windows: list[subprocess.CompletedProcess] = []
             real_run = subprocess.run
 
