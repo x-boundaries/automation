@@ -1,19 +1,21 @@
 """ReadOnlyGuard: default-deny request and navigation policy for the portal.
 
-The bot logs in with an Admin login that could spend money. Every request the
-browser starts is decided here before it is sent (the portal module wires it
-in; redirects are covered there, see PlaywrightPortal):
+The bot reuses a session a person signed in to with an Admin login that could
+spend money. Every request the browser starts is decided here before it is
+sent (the portal module wires it in; redirects are covered there, see
+PlaywrightPortal):
 
 * writes (any method except GET/HEAD/OPTIONS) are refused unless they match an
   exact allowlist entry (method, host, path and, where the entry pins them,
-  the operation query keys of a gateway path) whose step is open: the login
-  entry only from the bot's
-  submit click until the login outcome, once, and only with a body carrying the
-  bot's own username; the statement export entry only inside one download,
-  once. They are refused even then if their path or query names an order,
-  wallet, payment, team or similar action;
+  the operation query keys of a gateway path) whose step is open: the page's
+  own sign-in renewal (pinned to the one operation ``_m=refresh_token``) once
+  per run; the statement export entry only inside one download, once. They are
+  refused even then if their path or query names an order, wallet, payment,
+  team or similar action;
 * main-frame navigations (popups included) and in-page route changes must stay
-  on the login, landing, statement or statement-download paths;
+  on the landing, statement or statement-download paths. A load of or route
+  change to a sign-in page (``login_paths``) is refused with its own reason,
+  ``login_page``, because it means the session has ended;
 * reads go only to the portal host and the configured read hosts. A read to
   the portal host is allowed whatever its path: this assumes the portal never
   changes anything on a GET request. A GET to another host is allowed only as a
@@ -22,13 +24,10 @@ in; redirects are covered there, see PlaywrightPortal):
   exact rest ("{region}-gw.example.com");
 * websockets never reach a server.
 
-In shape-capture mode (a first run against a portal whose login request is
-not known yet) the login step also admits one write to a configured host
-whose body carries the bot's username and that names no refused action.
 Every decision is kept as a shape (method, host, path shape and query keys,
 never bodies). A shape shows a query name or value only when it is a short
-plain word (see _PLAIN_WORD), and never any text holding an @, %40 or the
-bot's username: everything else is masked.
+plain word (see _PLAIN_WORD), and never any text holding an @ or %40:
+everything else is masked.
 
 Path templates are a small default-deny language: literal segments, ``{id}``
 and ``{month}`` as whole segments, and an optional trailing slash (a
@@ -41,13 +40,15 @@ exact, so ``/a/`` matches only ``/a/``). Quiet-write templates may also hold
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import json
 import re
 from typing import Iterable
-from urllib.parse import parse_qsl, quote, quote_plus, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
-WRITE_CAPTURE_METHODS = frozenset({"POST"})
+# The page's own sign-in renewal: the one write that keeps a session alive. Its
+# entry must pin exactly this operation, and it is open once per run.
+REFRESH_PURPOSE = "refresh"
+REFRESH_OPERATION = "_m=refresh_token"
 MAX_SHAPES = 300
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
@@ -67,8 +68,9 @@ FORBIDDEN_TOKENS = frozenset({"pay", "top", "user", "users", "admin", "role", "r
 FORBIDDEN_INSIDE = ("order", "wallet", "topup", "payment", "checkout", "recharge", "withdraw",
                     "refund", "purchase")
 
-# Hosts that serve bot checks. A request to one is refused and ends the login
-# with LL_CAPTCHA: the bot never solves or bypasses a bot check.
+# Hosts that serve bot checks. A request to one is refused and ends the run
+# (LL_SIGN_IN_NEEDED, reason human_check): the bot never loads, solves, skips
+# or works around a bot check.
 CAPTCHA_HOSTS = frozenset({
     "www.google.com", "www.gstatic.com", "www.recaptcha.net", "recaptcha.net",
     "hcaptcha.com", "js.hcaptcha.com", "api.hcaptcha.com", "newassets.hcaptcha.com",
@@ -96,7 +98,6 @@ OPERATION_KEY = re.compile(r"[A-Za-z0-9_.\[\]-]{1,64}(=[A-Za-z0-9_.-]{1,64})?\Z"
 # A name may start with "_" ("_m").
 _PLAIN_WORD = re.compile(r"_?(?:[A-Za-z]|[A-Za-z][a-z]{1,11}(?:(?:[._-][A-Z]?|[A-Z])[a-z]{2,11}){0,3})\Z")
 MAX_SHOWN = 32
-_SHORT_NUMBER = re.compile(r"-?\d{1,6}\Z")
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
@@ -221,7 +222,7 @@ class WriteRule:
     def matches(self, method: str, host: str, path: str, query: str) -> bool:
         if self.method != method or not host_matches(self.host, host) or not self.path.matches(path):
             return False
-        return not self.operations or _operation_pinned(self.operations, query)
+        return not self.operations or operation_pinned(self.operations, query)
 
 
 @dataclass(frozen=True)
@@ -235,10 +236,10 @@ class ReadRule:
 
     def matches(self, method: str, host: str, path: str, query: str) -> bool:
         return (method == "GET" and host_matches(self.host, host) and self.path.matches(path)
-                and _operation_pinned(self.operations, query))
+                and operation_pinned(self.operations, query))
 
 
-def _operation_pinned(operations: tuple[str, ...], query: str) -> bool:
+def operation_pinned(operations: tuple[str, ...], query: str) -> bool:
     """True when the query carries one pinned key, and that key appears once."""
 
     pairs = parse_qsl(query, keep_blank_values=True)
@@ -266,57 +267,46 @@ class Decision:
 @dataclass
 class _WriteWindow:
     uses: int
-    markers: tuple[bytes, ...]
 
 
-def body_markers(text: str) -> tuple[bytes, ...]:
-    """The forms a value takes in a request body: raw, form-encoded, JSON-escaped."""
-
-    forms = {text, quote(text, safe=""), quote_plus(text), json.dumps(text)[1:-1]}
-    return tuple(sorted(f.encode("utf-8") for f in forms if f))
-
-
-def _holds_hidden(text: str, hidden: tuple[str, ...]) -> bool:
-    """True when the text may carry the login: an @ (raw or %40) or one of the
-    username's forms, in any case."""
+def _holds_email(text: str) -> bool:
+    """True when the text may carry an email: an @, raw or %40."""
 
     lowered = text.lower()
-    return "@" in lowered or "%40" in lowered or any(h in lowered for h in hidden)
+    return "@" in lowered or "%40" in lowered
 
 
-def path_shape(path: str, hidden: Iterable[str] = ()) -> str:
+def path_shape(path: str) -> str:
     """The path with digit runs, opaque segments and anything that may carry
-    the login masked. Never the query."""
+    an email masked. Never the query."""
 
     if not path.startswith("/"):
         return "/?"
-    hidden = tuple(hidden)
     shaped = []
     for part in path[1:].split("/")[:12]:
-        if len(part) > 24 or re.search(r"[0-9a-f]{12,}", part, re.I) or _holds_hidden(part, hidden):
+        if len(part) > 24 or re.search(r"[0-9a-f]{12,}", part, re.I) or _holds_email(part):
             shaped.append("{x}")
         else:
             shaped.append(re.sub(r"\d+", "{n}", part))
     return "/" + "/".join(shaped)
 
 
-def _shown(text: str, hidden: tuple[str, ...]) -> bool:
-    return len(text) <= MAX_SHOWN and bool(_PLAIN_WORD.match(text)) and not _holds_hidden(text, hidden)
+def _shown(text: str) -> bool:
+    return len(text) <= MAX_SHOWN and bool(_PLAIN_WORD.match(text)) and not _holds_email(text)
 
 
-def query_shape(query: str, hidden: Iterable[str] = ()) -> str:
+def query_shape(query: str) -> str:
     """Query keys for a shape log. A name or value shows only when it is a
-    short plain word (an operation name) and holds nothing of the login; other
-    names show as {k} and other values as {v}."""
+    short plain word (an operation name) and holds no email; other names show
+    as {k} and other values as {v}."""
 
-    hidden = tuple(hidden)
     shaped = []
     for name, value in parse_qsl(query, keep_blank_values=True)[:20]:
-        name = name if _shown(name, hidden) else "{k}"
+        name = name if _shown(name) else "{k}"
         if value == "":
             shaped.append(name)
         else:
-            shaped.append(name + "=" + (value if _shown(value, hidden) else "{v}"))
+            shaped.append(name + "=" + (value if _shown(value) else "{v}"))
     return "&".join(shaped)
 
 
@@ -357,8 +347,8 @@ class ReadOnlyGuard:
         download_hosts: Iterable[str],
         download_paths: Iterable[PathTemplate],
         quiet_writes: Iterable[WriteRule] = (),
-        capture_login: bool = False,
         read_operations: Iterable[ReadRule] = (),
+        login_paths: Iterable[PathTemplate] = (),
     ) -> None:
         if portal_scheme not in ("https", "http"):
             raise ValueError("portal scheme must be https")
@@ -375,11 +365,13 @@ class ReadOnlyGuard:
         for rule in self._writes:
             if has_forbidden_token(rule.path.text, *rule.operations) or "{n}" in rule.host + rule.path.text:
                 raise ValueError("an allowed write names a forbidden action or a digit pattern")
+            if rule.purpose == REFRESH_PURPOSE and (rule.method != "POST" or rule.operations != (REFRESH_OPERATION,)):
+                raise ValueError("the renewal write must be a POST pinned to " + REFRESH_OPERATION + " alone")
+        if sum(1 for rule in self._writes if rule.purpose == REFRESH_PURPOSE) > 1:
+            raise ValueError("at most one renewal write")
         if any("{n}" in t.text for t in self._download_paths):
             raise ValueError("a download path cannot hold a digit pattern")
-        self._capture_login = capture_login
-        # Hosts a shape-capture login write may go to: the ones the config names.
-        self._capture_hosts = frozenset({portal_host, *read_hosts, *(r.host for r in self._writes)})
+        self._login_paths = tuple(login_paths)
         for host in self._read_hosts | self._download_hosts:
             if host in CAPTCHA_HOSTS:
                 raise ValueError("a bot-check host cannot be allowed")
@@ -394,39 +386,22 @@ class ReadOnlyGuard:
         self.violations: list[Decision] = []
         self._open: dict[str, _WriteWindow] = {}
         self._shapes: dict[tuple, int] = {}
-        # The username's forms (lower case), masked in every shape for the whole run.
-        self._hidden: tuple[str, ...] = ()
 
     # --- write steps -----------------------------------------------------
 
-    def open_write(self, purpose: str, *, uses: int = 1, markers: tuple[bytes, ...] = ()) -> None:
-        """Open one step's write entry for a number of uses (and, if given, only
-        for bodies carrying one of the markers)."""
+    def open_write(self, purpose: str, *, uses: int = 1) -> None:
+        """Open one step's write entry for a number of uses."""
 
-        if uses < 1 or (purpose == "login" and not markers):
-            raise ValueError("a write step needs uses, and the login step needs a body marker")
-        self._open[purpose] = _WriteWindow(uses, tuple(markers))
-        self.hide(markers)
-
-    def hide(self, markers: Iterable[bytes]) -> None:
-        """Mask these forms of the login (see body_markers) in every later shape."""
-
-        forms = {m.decode("utf-8", "replace").lower() for m in markers}
-        self._hidden = tuple(sorted(set(self._hidden) | {f for f in forms if len(f) >= 3}))
+        if uses < 1:
+            raise ValueError("a write step needs uses")
+        self._open[purpose] = _WriteWindow(uses)
 
     def close_write(self, purpose: str) -> None:
         self._open.pop(purpose, None)
 
-    def shows(self, text: str) -> bool:
-        """True when a short value may be printed: a plain word (as in a query
-        shape) or a number of at most 6 digits, holding nothing of the login."""
-
-        return (_shown(text, self._hidden)
-                or (bool(_SHORT_NUMBER.match(text)) and not _holds_hidden(text, self._hidden)))
-
     # --- decisions -------------------------------------------------------
 
-    def decide(self, method: str, url: str, *, navigation: bool, body: bytes | None = None) -> Decision:
+    def decide(self, method: str, url: str, *, navigation: bool) -> Decision:
         method = (method or "").upper()
         try:
             parts = urlsplit(url)
@@ -436,11 +411,11 @@ class ReadOnlyGuard:
             query = parts.query
         except ValueError:
             return Decision(False, "navigation" if navigation else "read", "unparsable_url", method, "", "/?")
-        decision = self._decide(method, scheme, host, path, query, navigation, body)
-        return replace(decision, query_shape=query_shape(query, self._hidden))
+        decision = self._decide(method, scheme, host, path, query, navigation)
+        return replace(decision, query_shape=query_shape(query))
 
-    def _decide(self, method, scheme, host, path, query, navigation, body) -> Decision:
-        shape = path_shape(path, self._hidden)
+    def _decide(self, method, scheme, host, path, query, navigation) -> Decision:
+        shape = path_shape(path)
         captcha = host in CAPTCHA_HOSTS
         is_write = method not in READ_METHODS
         category = "write" if is_write else ("navigation" if navigation else "read")
@@ -450,7 +425,7 @@ class ReadOnlyGuard:
         if scheme != self._scheme or (scheme == "http" and host not in LOOPBACK_HOSTS):
             return Decision(False, category, "scheme_refused", method, host, shape, captcha)
         if is_write:
-            return self._decide_write(method, host, path, query, shape, captcha, body or b"")
+            return self._decide_write(method, host, path, query, shape, captcha)
         if navigation:
             return self._decide_navigation(method, host, path, query, shape, captcha)
         if captcha:
@@ -461,30 +436,30 @@ class ReadOnlyGuard:
             return Decision(True, "read", "read_operation", method, host, shape)
         return Decision(False, "read", "host_not_allowed", method, host, shape)
 
-    def _decide_write(self, method, host, path, query, shape, captcha, body: bytes) -> Decision:
+    def _decide_write(self, method, host, path, query, shape, captcha) -> Decision:
         if has_forbidden_token(path, _query_text(query)):
             return Decision(False, "write", "forbidden_action", method, host, shape, captcha)
         for rule in self._writes:
             if rule.matches(method, host, path, query):
-                return self._open_step(rule.purpose, "allowed_" + rule.purpose, method, host, shape, body)
+                return self._open_step(rule.purpose, "allowed_" + rule.purpose, method, host, shape)
         for rule in self._quiet_writes:
             if rule.matches(method, host, path, query):
                 return Decision(False, "write", "quiet_refused", method, host, shape)
-        if self._capture_login and method in WRITE_CAPTURE_METHODS and host in self._capture_hosts:
-            return self._open_step("login", "allowed_login_capture", method, host, shape, body)
         return Decision(False, "write", "write_not_allowed", method, host, shape, captcha)
 
-    def _open_step(self, purpose, reason, method, host, shape, body: bytes) -> Decision:
+    def _open_step(self, purpose, reason, method, host, shape) -> Decision:
         window = self._open.get(purpose)
         if window is None or window.uses < 1:
-            return Decision(False, "write", "write_step_closed", method, host, shape)
-        if window.markers and not any(m in body for m in window.markers):
-            return Decision(False, "write", "write_body_mismatch", method, host, shape)
+            # The purpose stays on the refusal: a second renewal in one run is
+            # told apart from any other refused write.
+            return Decision(False, "write", "write_step_closed", method, host, shape, purpose=purpose)
         return Decision(True, "write", reason, method, host, shape, purpose=purpose)
 
     def _decide_navigation(self, method, host, path, query, shape, captcha) -> Decision:
         if has_forbidden_token(path, _query_text(query)):
             return Decision(False, "navigation", "forbidden_action", method, host, shape, captcha)
+        if host == self._portal_host and any(t.matches(path) for t in self._login_paths):
+            return Decision(False, "navigation", "login_page", method, host, shape, captcha)
         if host == self._portal_host and any(t.matches(path) for t in self._navigation_paths):
             return Decision(True, "navigation", "statement_page", method, host, shape)
         if host in self._download_hosts and any(t.matches(path) for t in self._download_paths):
@@ -546,6 +521,15 @@ class ReadOnlyGuard:
     @property
     def captcha_seen(self) -> bool:
         return any(d.captcha for d in self.refused)
+
+    @property
+    def login_page_seen(self) -> bool:
+        return any(d.reason == "login_page" for d in self.refused)
+
+    @property
+    def refresh_refused(self) -> bool:
+        """A renewal write the guard refused (a second one in a run)."""
+        return any(d.category == "write" and d.purpose == REFRESH_PURPOSE for d in self.refused)
 
     def summary(self) -> dict[str, object]:
         counts: dict[tuple, int] = {}

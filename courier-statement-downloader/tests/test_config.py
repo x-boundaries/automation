@@ -2,30 +2,38 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
 from courier_statement_downloader.cli import main
-from courier_statement_downloader.config import load_config, parse_config
+from courier_statement_downloader.config import REPO_ROOT, load_config, parse_config
 from courier_statement_downloader.errors import CourierError
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "config" / "courier.example.json"
 ROOT = "C:\\fake" if Path("C:\\").exists() else "/tmp/fake"
+FAKE_ACCOUNT_SHA256 = hashlib.sha256(b"example trading pte ltd").hexdigest()
 
 FAKE_VALUES = {
+    "REPLACE_WITH_PORTAL_NAME": "Courier",
     "https://REPLACE_WITH_PORTAL_HOST": "https://portal.example.com",
-    "/REPLACE_WITH_LOGIN_PATH": "/login",
-    "REPLACE_WITH_LOGIN_API_HOST": "api.example.com",
-    "/REPLACE_WITH_LOGIN_API_PATH": "/api/login",
-    "REPLACE_WITH_LOGIN_OPERATION_KEY": "_m=login",
-    "/REPLACE_WITH_DOWNLOAD_PATH/{id}": "/statements/files/{id}",
-    "REPLACE_WITH_FILE_LABEL": "Courier",
-    "REPLACE_WITH_REGIONAL_GATEWAY_HOST": "{region}-gw.example.com",
+    "/REPLACE_WITH_SIGN_IN_PATH": "/login",
+    "REPLACE_WITH_REGIONAL_GATEWAY_HOST": "sg-gw.example.com",
     "/REPLACE_WITH_GATEWAY_PATH": "/index.php/",
-    "REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY": "_m=country_list",
+    "/REPLACE_WITH_DOWNLOAD_PATH/{id}": "/statements/files/{id}",
+    "C:\\REPLACE_WITH_PRIVATE_SESSION_FOLDER\\profile": ROOT + "-session",
+    "REPLACE_WITH_STATEMENT_LIST_OPERATION": "_m=statement_list",
+    "REPLACE_WITH_SHA256_OF_THE_ACCOUNT_NAME": FAKE_ACCOUNT_SHA256,
+    "***REPLACE_WITH_LAST_3": "***ltd",
+    "http://127.0.0.1:5678/webhook/REPLACE_WITH_WEBHOOK_PATH": "http://127.0.0.1:5678/webhook/courier-sign-in",
+    "REPLACE_WITH_HEADER_NAME": "X-Courier-Alert",
+    "REPLACE_WITH_CREDENTIAL_MANAGER_TARGET": "xb-courier-alert-test",
+    "REPLACE_WITH_FILE_LABEL": "Courier",
     "C:\\REPLACE_WITH_PRIVATE_STATE_FOLDER": ROOT + "-state",
     "C:\\REPLACE_WITH_STAGING_FOLDER": ROOT + "-staging",
 }
@@ -48,6 +56,12 @@ def filled_example() -> dict:
     return fill(data)
 
 
+def with_read_operation(data: dict) -> dict:
+    data["guard"]["read_operations"] = [{"host": "{region}-gw.example.com", "path": "/index.php/",
+                                         "operations": ["_m=country_list"]}]
+    return data
+
+
 class ConfigReaderTests(unittest.TestCase):
     def assert_refused(self, data) -> None:
         with self.assertRaises(CourierError) as caught:
@@ -58,18 +72,50 @@ class ConfigReaderTests(unittest.TestCase):
         with self.assertRaises(CourierError):
             load_config(EXAMPLE)
         config = parse_config(filled_example())
+        self.assertEqual(config.name, "Courier")
         self.assertEqual(config.host, "portal.example.com")
+        self.assertEqual(config.sign_in_url, "https://portal.example.com/login")
         self.assertEqual(config.statements_path, "/settings/statements")
         self.assertEqual(config.label, "Courier")
+        self.assertTrue(config.has_refresh_write)
+        self.assertEqual((config.check_days, config.keep_alive_only, config.headed), (1, False, False))
+        self.assertEqual(config.needed_operations, ("_m=statement_list",))
+        self.assertEqual(config.masked_account, "***ltd")
+        self.assertTrue(config.alert.enabled)
+        self.assertEqual(config.alert.timeout_seconds, 20)
+
+    def test_password_login_config_is_refused(self) -> None:
+        """A v1 (bot password login) config can never run in session mode."""
+
+        old = filled_example()
+        old["schema"] = "courier-statement-config/v1"
+        self.assert_refused(old)
+        for name, mutate in {
+            "login write purpose": lambda d: d["guard"]["writes"].append(
+                {"purpose": "login", "method": "POST", "host": "sg-gw.example.com", "path": "/index.php/",
+                 "operations": ["_m=login"]}),
+            "login_path key": lambda d: d["portal"].update(login_path="/login"),
+            "login_result key": lambda d: d["portal"].update(login_result={"field": "ret", "success": [0]}),
+            "username selector": lambda d: d["selectors"].update(username="#user"),
+            "password selector": lambda d: d["selectors"].update(password="#pass"),
+            "password_mode selector": lambda d: d["selectors"].update(password_mode="#pw"),
+            "submit selector": lambda d: d["selectors"].update(submit="#go"),
+            "otp selector": lambda d: d["selectors"].update(otp_marker="#otp"),
+        }.items():
+            with self.subTest(name=name):
+                data = filled_example()
+                mutate(data)
+                self.assert_refused(data)
 
     def test_refusals(self) -> None:
-        base = filled_example()
+        base = with_read_operation(filled_example())
 
         def variant(mutate):
             data = copy.deepcopy(base)
             mutate(data)
             return data
 
+        refresh = lambda d: d["guard"]["writes"][0]  # noqa: E731 - the renewal entry
         cases = {
             "unknown top key": lambda d: d.update(extra=1),
             "unknown portal key": lambda d: d["portal"].update(cookie="x"),
@@ -79,40 +125,101 @@ class ConfigReaderTests(unittest.TestCase):
             "portal with user": lambda d: d["portal"].update(base_url="https://u:p@portal.example.com"),
             "page template": lambda d: d["portal"].update(statements_path="/settings/{id}"),
             "regex page": lambda d: d["portal"].update(landing_paths=["/.*"]),
+            "landing names orders": lambda d: d["portal"].update(landing_paths=["/orders"]),
+            # portal name: shown in the email and the console
+            "lower-case name": lambda d: d["portal"].update(name="courier"),
+            "name with digits": lambda d: d["portal"].update(name="Courier2"),
+            "name with space": lambda d: d["portal"].update(name="Big Courier"),
+            "name too long": lambda d: d["portal"].update(name="C" + "o" * 20),
+            "missing name": lambda d: d["portal"].pop("name"),
+            # sign-in pages
+            "no sign-in path": lambda d: d["portal"].update(login_paths=[]),
+            "missing sign-in paths": lambda d: d["portal"].pop("login_paths"),
+            "sign-in path template": lambda d: d["portal"].update(login_paths=["/login/{id}"]),
+            "sign-in path is the statements page": lambda d: d["portal"].update(login_paths=["/settings/statements"]),
+            "sign-in path is a landing page": lambda d: d["portal"].update(landing_paths=["/home"],
+                                                                           login_paths=["/home"]),
+            # the renewal entry
+            "no renewal entry": lambda d: d["guard"].update(writes=[]),
+            "renewal without operations": lambda d: refresh(d).pop("operations"),
+            "renewal other operation": lambda d: refresh(d).update(operations=["_m=login"]),
+            "renewal two operations": lambda d: refresh(d).update(operations=["_m=refresh_token", "_m=banner"]),
+            "two renewal entries": lambda d: d["guard"]["writes"].append(dict(refresh(d))),
+            "renewal host not read for answers": lambda d: d["guard"].update(answer_hosts=["portal.example.com"]),
+            "answer host outside the portal": lambda d: d["guard"].update(answer_hosts=["other.example.com"]),
+            "no answer hosts": lambda d: d["guard"].update(answer_hosts=[]),
             "write purpose": lambda d: d["guard"]["writes"].append(
                 {"purpose": "order", "method": "POST", "host": "api.example.com", "path": "/api/x"}),
-            "write method GET": lambda d: d["guard"]["writes"][0].update(method="GET"),
-            "write method PUT": lambda d: d["guard"]["writes"][0].update(method="PUT"),
-            "write method DELETE": lambda d: d["guard"]["writes"][0].update(method="DELETE"),
-            "write method PATCH": lambda d: d["guard"]["writes"][0].update(method="PATCH"),
-            "landing names orders": lambda d: d["portal"].update(landing_paths=["/orders"]),
-            "login path names wallet": lambda d: d["portal"].update(login_path="/wallet/login"),
-            "missing code marker": lambda d: d["selectors"].pop("otp_marker"),
-            "missing login error": lambda d: d["selectors"].pop("login_error"),
-            "write names order": lambda d: d["guard"]["writes"][0].update(path="/api/orders"),
-            "operations not a list": lambda d: d["guard"]["writes"][0].update(operations="_m=login"),
-            "operation with space": lambda d: d["guard"]["writes"][0].update(operations=["_m=log in"]),
-            "operation with regex": lambda d: d["guard"]["writes"][0].update(operations=["_m=.*"]),
-            "operation naming wallet": lambda d: d["guard"]["writes"][0].update(operations=["_m=wallet_balance"]),
-            "operation naming user": lambda d: d["guard"]["writes"][0].update(operations=["_m=user_login"]),
-            "host pattern on an allowed write": lambda d: d["guard"]["writes"][0].update(host="api{n}.example.com"),
+            "write method GET": lambda d: refresh(d).update(method="GET"),
+            "write method PUT": lambda d: refresh(d).update(method="PUT"),
+            "write method DELETE": lambda d: refresh(d).update(method="DELETE"),
+            "write method PATCH": lambda d: refresh(d).update(method="PATCH"),
+            "write names order": lambda d: refresh(d).update(path="/api/orders"),
+            "operations not a list": lambda d: refresh(d).update(operations="_m=refresh_token"),
+            "host pattern on an allowed write": lambda d: refresh(d).update(host="api{n}.example.com"),
             "host pattern on a read host": lambda d: d["guard"].update(read_hosts=["cdn{n}.example.com"]),
             "quiet host pattern not in first label": lambda d: d["guard"].update(quiet_writes=[
                 {"purpose": "ignored", "method": "POST", "host": "ingest.o{n}.example.net", "path": "/t"}]),
             "quiet host star": lambda d: d["guard"].update(quiet_writes=[
                 {"purpose": "ignored", "method": "POST", "host": "*.example.net", "path": "/t"}]),
-            "year option without picker": lambda d: d["selectors"].update(year_option="text={year}"),
-            "year option without year": lambda d: d["selectors"].update(year_picker="#year", year_option="#y"),
             "quiet purpose": lambda d: d["guard"].update(quiet_writes=[
-                {"purpose": "login", "method": "POST", "host": "api.example.com", "path": "/t"}]),
+                {"purpose": "refresh", "method": "POST", "host": "api.example.com", "path": "/t"}]),
             "host with path": lambda d: d["guard"].update(read_hosts=["cdn.example.com/x"]),
             "host wildcard": lambda d: d["guard"].update(read_hosts=["*.example.com"]),
             "captcha host": lambda d: d["guard"].update(read_hosts=["www.google.com"]),
             "download template regex": lambda d: d["guard"].update(download_paths=["/files/.*"]),
+            # session
+            "missing session": lambda d: d.pop("session"),
+            "unknown session key": lambda d: d["session"].update(cookies="x"),
+            "relative profile": lambda d: d["session"].update(profile_dir="profile"),
+            "profile is the state folder": lambda d: d["session"].update(profile_dir=d["paths"]["state_dir"]),
+            "profile inside the staging folder": lambda d: d["session"].update(
+                profile_dir=d["paths"]["staging_dir"] + "\\profile"),
+            "staging inside the profile": lambda d: d["paths"].update(
+                staging_dir=d["session"]["profile_dir"] + "\\staging"),
+            "state inside the profile, other case": lambda d: d["paths"].update(
+                state_dir=d["session"]["profile_dir"].upper() + "\\state"),
+            "profile inside the repository clone": lambda d: d["session"].update(
+                profile_dir=str(REPO_ROOT / ".tmp" / "profile")),
+            "profile holding the repository clone": lambda d: d["session"].update(profile_dir=str(REPO_ROOT.parent)),
+            "check days zero": lambda d: d["session"].update(check_days=0),
+            "check days eight": lambda d: d["session"].update(check_days=8),
+            "check days bool": lambda d: d["session"].update(check_days=True),
+            "keep-alive-only text": lambda d: d["session"].update(keep_alive_only="yes"),
+            "headed number": lambda d: d["session"].update(headed=1),
+            "needed operation bare name": lambda d: d["session"].update(needed_operations=["_m"]),
+            "needed operation names wallet": lambda d: d["session"].update(needed_operations=["_m=wallet_list"]),
+            # account check
+            "missing account": lambda d: d.pop("account"),
+            "account hash upper case": lambda d: d["account"].update(expected_sha256=FAKE_ACCOUNT_SHA256.upper()),
+            "account hash short": lambda d: d["account"].update(expected_sha256="ab" * 10),
+            "account name in clear": lambda d: d["account"].update(name="Example Trading Pte Ltd"),
+            "masked without stars": lambda d: d["account"].update(masked="ltd"),
+            "masked too long": lambda d: d["account"].update(masked="***tdltd"),
+            "masked upper case": lambda d: d["account"].update(masked="***LTD"),
+            # alert
+            "missing alert": lambda d: d.pop("alert"),
+            "alert https": lambda d: d["alert"].update(webhook_url="https://127.0.0.1:5678/webhook/x"),
+            "alert public host": lambda d: d["alert"].update(webhook_url="http://n8n.example.com:5678/webhook/x"),
+            "alert localhost name": lambda d: d["alert"].update(webhook_url="http://localhost:5678/webhook/x"),
+            "alert no port": lambda d: d["alert"].update(webhook_url="http://127.0.0.1/webhook/x"),
+            "alert not a webhook path": lambda d: d["alert"].update(webhook_url="http://127.0.0.1:5678/api/v1/x"),
+            "alert with query": lambda d: d["alert"].update(webhook_url="http://127.0.0.1:5678/webhook/x?k=1"),
+            "alert secret in config": lambda d: d["alert"].update(secret="fake-secret"),
+            "alert header name with space": lambda d: d["alert"].update(auth_header_name="X Key"),
+            "alert target with space": lambda d: d["alert"].update(credential_target="xb courier"),
+            "alert missing target": lambda d: d["alert"].pop("credential_target"),
+            "switched-off alert with a url": lambda d: d["alert"].update(enabled=False),
+            "alert timeout too long": lambda d: d["alert"].update(timeout_seconds=600),
+            # selectors and the rest
+            "year option without picker": lambda d: d["selectors"].update(year_option="text={year}"),
+            "year option without year": lambda d: d["selectors"].update(year_picker="#year", year_option="#y"),
             "missing selector": lambda d: d["selectors"].pop("summary_download"),
+            "missing account marker": lambda d: d["selectors"].pop("account_marker"),
+            "missing signed-in marker": lambda d: d["selectors"].pop("logged_in"),
             "unknown selector": lambda d: d["selectors"].update(order_button="#x"),
-            "placeholder selector": lambda d: d["selectors"].update(submit="REPLACE_WITH_SUBMIT"),
-            "empty selector": lambda d: d["selectors"].update(submit=" "),
+            "placeholder selector": lambda d: d["selectors"].update(logged_in="REPLACE_WITH_SIGNED_IN"),
+            "empty selector": lambda d: d["selectors"].update(logged_in=" "),
             "label with slash": lambda d: d["files"].update(label="a/b"),
             "relative folder": lambda d: d["paths"].update(state_dir="state"),
             "timeout too long": lambda d: d["timeouts"].update(step_ms=999999),
@@ -128,26 +235,25 @@ class ConfigReaderTests(unittest.TestCase):
             "region twice": lambda d: d["guard"]["read_operations"][0].update(host="{region}{region}.example.com"),
             "region over a whole top domain": lambda d: d["guard"]["read_operations"][0].update(host="{region}-gw.org"),
             "bare region label": lambda d: d["guard"]["read_operations"][0].update(host="{region}.example.com"),
-            "bare region over a public suffix": lambda d: d["guard"]["read_operations"][0].update(host="{region}.co.uk"),
             "region star": lambda d: d["guard"]["read_operations"][0].update(host="*-gw.example.com"),
             "region on a read host": lambda d: d["guard"].update(read_hosts=["{region}-gw.example.com"]),
-            "region on a quiet write": lambda d: d["guard"].update(quiet_writes=[
-                {"purpose": "ignored", "method": "POST", "host": "{region}.example.net", "path": "/t"}]),
             "region over a bot-check host": lambda d: d["guard"]["read_operations"][0].update(
                 host="{region}-api.arkoselabs.com"),
-            "read operation placeholder": lambda d: d["guard"]["read_operations"][0].update(
-                operations=["REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY"]),
         }
+        self.assertEqual(parse_config(copy.deepcopy(base)).name, "Courier")
         for name, mutate in cases.items():
             with self.subTest(name=name):
                 self.assert_refused(variant(mutate))
         self.assert_refused([])
         self.assert_refused(None)
 
+    def test_switched_off_alert_holds_nothing_else(self) -> None:
+        data = filled_example()
+        data["alert"] = {"enabled": False}
+        self.assertFalse(parse_config(data).alert.enabled)
+
     def test_l1c_shapes_are_accepted(self) -> None:
         data = filled_example()
-        data["guard"]["writes"] = [{"purpose": "login", "method": "POST", "host": "api.example.com",
-                                    "path": "/index.php/", "operations": ["_m=login", "auth.login"]}]
         data["guard"]["quiet_writes"] = [
             {"purpose": "ignored", "method": "POST", "host": "watch.example.net", "path": "/api/v{n}/collect"},
             {"purpose": "ignored", "method": "POST", "host": "portal.example.com", "path": "/cdn-cgi/rum"},
@@ -156,56 +262,14 @@ class ConfigReaderTests(unittest.TestCase):
         ]
         data["selectors"].update(year_picker="#year", year_option="role=option[name=\"{year}\"]")
         config = parse_config(data)
-        self.assertEqual(config.writes[0].operations, ("_m=login", "auth.login"))
+        self.assertEqual(config.writes[0].operations, ("_m=refresh_token",))
         self.assertEqual(config.quiet_writes[2].host, "o{n}.ingest.example.net")
-        self.assertTrue(config.has_login_write)
 
-    def test_login_entry_may_wait_for_the_shape_capture(self) -> None:
-        data = filled_example()
-        data["guard"]["writes"] = []
-        self.assertFalse(parse_config(data).has_login_write)
-
-    def test_login_entry_must_pin_its_operation_key(self) -> None:
-        for operations in ([], None, ["REPLACE_WITH_LOGIN_OPERATION_KEY"]):
-            with self.subTest(operations=operations):
-                data = filled_example()
-                if operations is None:
-                    data["guard"]["writes"][0].pop("operations")
-                else:
-                    data["guard"]["writes"][0]["operations"] = operations
-                self.assert_refused(data)
-        # An export entry needs no pin.
+    def test_export_entry_needs_no_pin(self) -> None:
         data = filled_example()
         data["guard"]["writes"].append({"purpose": "statement_export", "method": "POST",
                                         "host": "api.example.com", "path": "/api/statements/export"})
         self.assertEqual(parse_config(data).writes[1].operations, ())
-
-    def test_login_result_rule_is_optional_and_strict(self) -> None:
-        self.assertIsNone(parse_config(filled_example()).login_result)
-        data = filled_example()
-        data["portal"]["login_result"] = {"field": "ret", "success": [0]}
-        rule = parse_config(data).login_result
-        self.assertEqual((rule.field, rule.success), ("ret", (0,)))
-        self.assertTrue(rule.accepts(0))
-        self.assertFalse(rule.accepts(False))  # false is not 0
-        self.assertFalse(rule.accepts("0"))
-        self.assertFalse(rule.accepts(10012))
-        for name, value in {
-            "field outside the fixed list": {"field": "msg", "success": [0]},
-            "no success values": {"field": "ret", "success": []},
-            "success not a list": {"field": "ret", "success": 0},
-            "success object": {"field": "ret", "success": [{"a": 1}]},
-            "success decimal": {"field": "ret", "success": [0.5]},
-            "success too large": {"field": "ret", "success": [1234567]},
-            "success text with a space": {"field": "result", "success": ["signed in"]},
-            "success placeholder": {"field": "result", "success": ["REPLACE_WITH_LOGIN_SUCCESS"]},
-            "unknown key": {"field": "ret", "success": [0], "message": "ok"},
-            "missing field": {"success": [0]},
-        }.items():
-            with self.subTest(name=name):
-                data = filled_example()
-                data["portal"]["login_result"] = value
-                self.assert_refused(data)
 
     def test_loopback_http_allowed_for_tests(self) -> None:
         data = filled_example()
@@ -224,58 +288,44 @@ class ConfigReaderTests(unittest.TestCase):
             with self.assertRaises(CourierError):
                 load_config(Path(tmp) / "missing.json")
 
-    def test_check_config_command_is_offline(self) -> None:
-        import contextlib
-        import io
+    def run_cli(self, *argv: str) -> tuple[int, dict]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = main(list(argv))
+        return status, json.loads(out.getvalue())
 
+    def test_check_config_command_is_offline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "c.json"
             path.write_text(json.dumps(filled_example()), encoding="utf-8")
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                status = main(["--config", str(path), "check-config"])
+            status, result = self.run_cli("--config", str(path), "check-config")
             self.assertEqual(status, 0)
-            result = json.loads(out.getvalue())
             self.assertEqual(result["code"], "LL_OK")
-            self.assertEqual(result["writes"][0]["purpose"], "login")
-            self.assertIs(result["login_write"], True)
-            self.assertEqual(result["login_operations"], ["_m=login"])
-            self.assertEqual(result["writes"][0]["operations"], ["_m=login"])
-            self.assertEqual(result["quiet_writes"], [])
-            self.assertEqual(result["read_operations"], [{"method": "GET", "host": "{region}-gw.example.com",
-                                                          "path": "/index.php/", "operations": ["_m=country_list"]}])
-            self.assertIsNone(result["login_result"])
+            self.assertEqual(result["portal"], "Courier")
+            self.assertEqual(result["sign_in_pages"], ["/login"])
+            self.assertEqual(result["writes"], [{"purpose": "refresh", "method": "POST", "host": "sg-gw.example.com",
+                                                 "path": "/index.php/", "operations": ["_m=refresh_token"]}])
+            self.assertEqual(result["answer_hosts"], ["sg-gw.example.com"])
+            self.assertEqual(result["needed_operations"], ["_m=statement_list"])
+            self.assertEqual(result["session"], {"check_days": 1, "keep_alive_only": False, "headed": False})
+            self.assertEqual(result["account"], "***ltd")
+            self.assertIs(result["alert"], True)
+            # Nothing of the account hash or the alert's secret entry is printed.
+            text = json.dumps(result)
+            for secret_ish in (FAKE_ACCOUNT_SHA256, "xb-courier-alert-test", "X-Courier-Alert"):
+                self.assertNotIn(secret_ish, text)
 
-            # The captured gateway login shape (fake host), pinned with a result rule.
-            data = filled_example()
-            data["guard"]["writes"] = [{"purpose": "login", "method": "POST", "host": "sg-api.example.com",
-                                        "path": "/index.php/", "operations": ["_m=login_by_email_pwd"]}]
-            data["portal"]["login_result"] = {"field": "ret", "success": [0]}
-            path.write_text(json.dumps(data), encoding="utf-8")
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                status = main(["--config", str(path), "check-config"])
-            self.assertEqual(status, 0)
-            result = json.loads(out.getvalue())
-            self.assertEqual(result["login_operations"], ["_m=login_by_email_pwd"])
-            self.assertEqual(result["writes"], [{"purpose": "login", "method": "POST", "host": "sg-api.example.com",
-                                                 "path": "/index.php/", "operations": ["_m=login_by_email_pwd"]}])
-            self.assertEqual(result["login_result"], {"field": "ret", "success": [0]})
+            status, result = self.run_cli("--config", str(EXAMPLE), "check-config")
+            self.assertEqual((status, result["code"]), (2, "LL_CONFIG_INVALID"))
+            status, result = self.run_cli("--config", str(path), "download", "--month", "2026-13")
+            self.assertEqual(status, 2)
+
+    def test_password_login_commands_are_gone(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
             path.write_text(json.dumps(filled_example()), encoding="utf-8")
-
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                status = main(["--config", str(EXAMPLE), "check-config"])
-            self.assertEqual(status, 2)
-            self.assertEqual(json.loads(out.getvalue())["code"], "LL_CONFIG_INVALID")
-
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                status = main(["--config", str(path), "download", "--month", "2026-13"])
-            self.assertEqual(status, 2)
-
-            # capture-shapes takes no month and no --shapes (it always prints shapes).
-            for argv in (["capture-shapes", "--month", "2026-11"], ["capture-shapes", "--shapes"]):
+            for argv in (["capture-shapes"], ["list", "--headed"], ["download", "--headed"], ["run", "--month", "x"],
+                         ["keep-alive", "--shapes"]):
                 with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), \
                         self.assertRaises(SystemExit):
                     main(["--config", str(path), *argv])
@@ -291,7 +341,7 @@ class DigitPatternsOnlyWhereRuled(unittest.TestCase):
             parse_config(data)
 
     def test_allowed_write_path_takes_no_digit_pattern(self) -> None:
-        self.refused(lambda c: c["guard"]["writes"][0].update(path="/api/v{n}/login"))
+        self.refused(lambda c: c["guard"]["writes"][0].update(path="/api/v{n}/index.php"))
 
     def test_download_path_takes_no_digit_pattern(self) -> None:
         self.refused(lambda c: c["guard"].update(download_paths=["/files/{n}"]))

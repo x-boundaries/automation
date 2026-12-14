@@ -5,14 +5,13 @@ from __future__ import annotations
 import unittest
 
 from courier_statement_downloader.guard import (
-    Decision,
     PathTemplate,
-    body_markers,
     ReadOnlyGuard,
     ReadRule,
     TemplateError,
     WriteRule,
     has_forbidden_token,
+    operation_pinned,
     parse_host_pattern,
     path_shape,
     query_shape,
@@ -25,8 +24,11 @@ def Q(text: str) -> PathTemplate:
     """A quiet write's template, which may hold {n} once."""
 
     return PathTemplate.parse(text, digits=True)
-USERNAME = "bot@example.com"
-LOGIN_BODY = b'{"u": "bot@example.com", "p": "x"}'
+
+
+GATEWAY = "https://api.example.com/index.php/"
+RENEW = GATEWAY + "?_m=refresh_token"
+REFRESH = WriteRule("refresh", "POST", "api.example.com", P("/index.php/"), ("_m=refresh_token",))
 
 
 def make_guard(**overrides) -> ReadOnlyGuard:
@@ -34,14 +36,13 @@ def make_guard(**overrides) -> ReadOnlyGuard:
         portal_scheme="https",
         portal_host="portal.example.com",
         read_hosts=["cdn.example.com", "api.example.com"],
-        navigation_paths=[P("/login"), P("/settings/statements"), P("/")],
-        writes=[
-            WriteRule("login", "POST", "api.example.com", P("/api/login")),
-            WriteRule("statement_export", "POST", "api.example.com", P("/api/statements/export/{month}")),
-        ],
+        navigation_paths=[P("/settings/statements"), P("/")],
+        writes=[REFRESH, WriteRule("statement_export", "POST", "api.example.com",
+                                   P("/api/statements/export/{month}"))],
         download_hosts=["files.example.com"],
         download_paths=[P("/statements/files/{id}")],
         quiet_writes=[WriteRule("ignored", "POST", "api.example.com", P("/api/telemetry"))],
+        login_paths=[P("/login"), P("/sign-in")],
     )
     settings.update(overrides)
     return ReadOnlyGuard(**settings)
@@ -51,8 +52,12 @@ def make_guard(**overrides) -> ReadOnlyGuard:
 DECISIONS = [
     # pages
     ("GET", "https://portal.example.com/settings/statements", True, True, "statement_page"),
-    ("GET", "https://portal.example.com/login", True, True, "statement_page"),
     ("GET", "https://portal.example.com/", True, True, "statement_page"),
+    # the sign-in pages: never a page the bot may load
+    ("GET", "https://portal.example.com/login", True, False, "login_page"),
+    ("GET", "https://portal.example.com/sign-in", True, False, "login_page"),
+    ("GET", "https://portal.example.com/login?next=/settings/statements", True, False, "login_page"),
+    ("GET", "https://other.example.com/login", True, False, "page_not_allowed"),
     ("GET", "https://portal.example.com/orders", True, False, "forbidden_action"),
     ("GET", "https://portal.example.com/wallet/topup", True, False, "forbidden_action"),
     ("GET", "https://portal.example.com/settings/team", True, False, "forbidden_action"),
@@ -68,19 +73,22 @@ DECISIONS = [
     ("GET", "https://files.example.com/statements/files/..", True, False, "page_not_allowed"),
     ("GET", "https://files.example.com/other/abc", True, False, "page_not_allowed"),
     ("GET", "https://files.example.com/statements/files/order-1", True, False, "forbidden_action"),
-    # writes
-    ("POST", "https://api.example.com/api/login", False, True, "allowed_login"),
-    ("post", "https://api.example.com/api/login", False, True, "allowed_login"),
-    ("POST", "https://api.example.com/api/login", True, True, "allowed_login"),
-    ("POST", "https://api.example.com/api/login?next=order", False, False, "forbidden_action"),
-    ("POST", "https://api.example.com/api/login/extra", False, False, "write_not_allowed"),
-    ("PUT", "https://api.example.com/api/login", False, False, "write_not_allowed"),
-    ("DELETE", "https://api.example.com/api/login", False, False, "write_not_allowed"),
+    # writes: the page's own renewal, pinned to its one operation
+    ("POST", RENEW, False, True, "allowed_refresh"),
+    ("post", RENEW, False, True, "allowed_refresh"),
+    ("POST", RENEW + "&lang=en", False, True, "allowed_refresh"),
+    ("POST", GATEWAY, False, False, "write_not_allowed"),
+    ("POST", GATEWAY + "?_m=login", False, False, "write_not_allowed"),
+    ("POST", GATEWAY + "?_m=refresh_token&_m=sync_state", False, False, "write_not_allowed"),
+    ("POST", GATEWAY + "?_m=refresh_token&next=order", False, False, "forbidden_action"),
+    ("POST", "https://api.example.com/index.php/x?_m=refresh_token", False, False, "write_not_allowed"),
+    ("POST", "https://other.example.com/index.php/?_m=refresh_token", False, False, "write_not_allowed"),
+    ("PUT", RENEW, False, False, "write_not_allowed"),
+    ("DELETE", RENEW, False, False, "write_not_allowed"),
+    ("POST", "https://api.example.com/api/login", False, False, "write_not_allowed"),
     ("POST", "https://api.example.com/api/v3/placeOrder", False, False, "forbidden_action"),
     ("POST", "https://api.example.com/api/v3/create_payment_intent", False, False, "forbidden_action"),
-    ("POST", "https://api.example.com/api/login?rememberMe=1", False, True, "allowed_login"),
     ("PATCH", "https://api.example.com/api/statements/export/2026-11", False, False, "write_not_allowed"),
-    ("POST", "https://other.example.com/api/login", False, False, "write_not_allowed"),
     ("POST", "https://api.example.com/api/orders", False, False, "forbidden_action"),
     ("POST", "https://api.example.com/api/v3/wallet/top-up", False, False, "forbidden_action"),
     ("POST", "https://api.example.com/api/payments", False, False, "forbidden_action"),
@@ -89,13 +97,15 @@ DECISIONS = [
     ("POST", "https://api.example.com/api/statements/export/202611", False, True, "allowed_statement_export"),
     ("POST", "https://api.example.com/api/statements/export/26-11", False, False, "write_not_allowed"),
     ("POST", "https://api.example.com/api/statements/export/2026-11/x", False, False, "write_not_allowed"),
-    ("POST", "http://api.example.com/api/login", False, False, "scheme_refused"),
+    ("POST", "http://api.example.com/index.php/?_m=refresh_token", False, False, "scheme_refused"),
     ("POST", "https://api.example.com/api/telemetry", False, False, "quiet_refused"),
     # reads
     ("GET", "https://cdn.example.com/app.js", False, True, "read_host"),
     ("GET", "https://api.example.com/api/orders?page=1", False, True, "read_host"),
+    ("GET", GATEWAY + "?_m=statement_list", False, True, "read_host"),
     ("GET", "https://tracker.example.net/t.js", False, False, "host_not_allowed"),
     ("GET", "https://www.google.com/recaptcha/api.js", False, False, "captcha_host"),
+    ("GET", "https://hcaptcha.com/1/api.js", False, False, "captcha_host"),
     ("GET", "https://challenges.cloudflare.com/turnstile/v0/api.js", False, False, "captcha_host"),
     # websockets
     ("GET", "wss://portal.example.com/socket", False, False, "websocket_refused"),
@@ -108,11 +118,11 @@ class GuardDecisionTable(unittest.TestCase):
         guard = make_guard()
         # The table checks paths and hosts with both write steps open; the step
         # rules themselves are covered by WriteStepTests below.
-        guard.open_write("login", uses=99, markers=body_markers(USERNAME))
+        guard.open_write("refresh", uses=99)
         guard.open_write("statement_export", uses=99)
         for method, url, navigation, allowed, reason in DECISIONS:
             with self.subTest(method=method, url=url, navigation=navigation):
-                decision = guard.decide(method, url, navigation=navigation, body=LOGIN_BODY)
+                decision = guard.decide(method, url, navigation=navigation)
                 self.assertEqual((decision.allowed, decision.reason), (allowed, reason))
 
     def test_captcha_flag_only_for_bot_check_hosts(self) -> None:
@@ -134,6 +144,21 @@ class GuardDecisionTable(unittest.TestCase):
         self.assertEqual(len(guard.refused), 5)
         self.assertEqual([d.reason for d in guard.violations], ["forbidden_action", "write_not_allowed"])
         self.assertFalse(guard.captcha_seen)
+        self.assertFalse(guard.login_page_seen)
+        self.assertFalse(guard.refresh_refused)
+
+    def test_sign_in_page_is_seen_from_a_load_or_an_in_page_route(self) -> None:
+        guard = make_guard()
+        guard.record(guard.decide("GET", "https://portal.example.com/login", navigation=True))
+        self.assertTrue(guard.login_page_seen)
+        guard = make_guard()
+        self.assertFalse(guard.check_page_url("https://portal.example.com/sign-in").allowed)
+        self.assertTrue(guard.login_page_seen)
+        # Without sign-in paths in the guard, the same page is just not allowed.
+        guard = make_guard(login_paths=[])
+        guard.record(guard.decide("GET", "https://portal.example.com/login", navigation=True))
+        self.assertFalse(guard.login_page_seen)
+        self.assertEqual(guard.violations[0].reason, "page_not_allowed")
 
     def test_response_after_refusal_is_always_a_violation(self) -> None:
         guard = make_guard()
@@ -164,49 +189,64 @@ class GuardDecisionTable(unittest.TestCase):
         with self.assertRaises(ValueError):
             make_guard(portal_scheme="ftp")
         with self.assertRaises(ValueError):
-            make_guard(writes=[WriteRule("login", "POST", "api.example.com", P("/api/orders/create"))])
+            make_guard(writes=[WriteRule("statement_export", "POST", "api.example.com", P("/api/orders/create"))])
         with self.assertRaises(ValueError):
             make_guard(read_hosts=["www.google.com"])
         with self.assertRaises(ValueError):
             make_guard(download_hosts=["challenges.cloudflare.com"])
         # loopback http is allowed for the test portal only
         guard = make_guard(portal_scheme="http", portal_host="127.0.0.1")
-        self.assertTrue(guard.decide("GET", "http://127.0.0.1:5555/login", navigation=True).allowed)
-        self.assertFalse(guard.decide("GET", "https://127.0.0.1:5555/login", navigation=True).allowed)
+        self.assertTrue(guard.decide("GET", "http://127.0.0.1:5555/settings/statements", navigation=True).allowed)
+        self.assertFalse(guard.decide("GET", "https://127.0.0.1:5555/settings/statements", navigation=True).allowed)
+
+    def test_renewal_write_is_pinned_to_its_one_operation(self) -> None:
+        bad = {
+            "no pin": WriteRule("refresh", "POST", "api.example.com", P("/index.php/"), ()),
+            "another operation": WriteRule("refresh", "POST", "api.example.com", P("/index.php/"), ("_m=login",)),
+            "two operations": WriteRule("refresh", "POST", "api.example.com", P("/index.php/"),
+                                        ("_m=refresh_token", "_m=sync_state")),
+            "not a post": WriteRule("refresh", "PUT", "api.example.com", P("/index.php/"), ("_m=refresh_token",)),
+        }
+        for name, rule in bad.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                make_guard(writes=[rule])
+        with self.assertRaises(ValueError):
+            make_guard(writes=[REFRESH, REFRESH])
 
 
 class WriteStepTests(unittest.TestCase):
-    LOGIN = "https://api.example.com/api/login"
     EXPORT = "https://api.example.com/api/statements/export/2026-11"
 
-    def test_login_write_refused_outside_its_step(self) -> None:
+    def test_renewal_refused_outside_its_step(self) -> None:
         guard = make_guard()
-        decision = guard.decide("POST", self.LOGIN, navigation=False, body=LOGIN_BODY)
-        self.assertEqual((decision.allowed, decision.reason), (False, "write_step_closed"))
+        decision = guard.decide("POST", RENEW, navigation=False)
+        self.assertEqual((decision.allowed, decision.reason, decision.purpose), (False, "write_step_closed", "refresh"))
         guard.record(decision)
         self.assertEqual(len(guard.violations), 1)
+        self.assertTrue(guard.refresh_refused)
 
-    def test_login_write_needs_the_username_in_its_body(self) -> None:
+    def test_the_page_may_renew_once_per_run(self) -> None:
         guard = make_guard()
-        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
-        order = b'{"op": "placeOrder", "amount": 999}'
-        self.assertEqual(guard.decide("POST", self.LOGIN, navigation=False, body=order).reason,
-                         "write_body_mismatch")
-        self.assertEqual(guard.decide("POST", self.LOGIN, navigation=False, body=None).reason,
-                         "write_body_mismatch")
-        for body in (LOGIN_BODY, b"u=bot%40example.com&p=x", b"user=bot@example.com"):
-            with self.subTest(body=body):
-                self.assertTrue(guard.decide("POST", self.LOGIN, navigation=False, body=body).allowed)
+        guard.open_write("refresh", uses=1)
+        first = guard.decide("POST", RENEW, navigation=False)
+        guard.record(first)
+        second = guard.decide("POST", RENEW, navigation=False)
+        guard.record(second)
+        self.assertEqual((first.allowed, first.purpose), (True, "refresh"))
+        self.assertEqual((second.allowed, second.reason), (False, "write_step_closed"))
+        self.assertTrue(guard.refresh_refused)
+        self.assertEqual([d.reason for d in guard.violations], ["write_step_closed"])
+
+    def test_other_refused_writes_are_not_a_refused_renewal(self) -> None:
+        guard = make_guard()
+        guard.open_write("refresh", uses=1)
+        guard.record(guard.decide("POST", GATEWAY + "?_m=login", navigation=False))
+        guard.record(guard.decide("POST", self.EXPORT, navigation=False))
+        self.assertFalse(guard.refresh_refused)
+        self.assertEqual(len(guard.violations), 2)
 
     def test_each_step_is_used_once(self) -> None:
         guard = make_guard()
-        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
-        first = guard.decide("POST", self.LOGIN, navigation=False, body=LOGIN_BODY)
-        guard.record(first)
-        second = guard.decide("POST", self.LOGIN, navigation=False, body=LOGIN_BODY)
-        self.assertTrue(first.allowed)
-        self.assertEqual((second.allowed, second.reason), (False, "write_step_closed"))
-
         guard.open_write("statement_export", uses=1)
         guard.record(guard.decide("POST", self.EXPORT, navigation=False))
         self.assertFalse(guard.decide("POST", self.EXPORT, navigation=False).allowed)
@@ -217,12 +257,12 @@ class WriteStepTests(unittest.TestCase):
     def test_steps_do_not_open_each_other(self) -> None:
         guard = make_guard()
         guard.open_write("statement_export", uses=5)
-        self.assertEqual(guard.decide("POST", self.LOGIN, navigation=False, body=LOGIN_BODY).reason,
-                         "write_step_closed")
+        self.assertEqual(guard.decide("POST", RENEW, navigation=False).reason, "write_step_closed")
+        guard = make_guard()
+        guard.open_write("refresh", uses=5)
+        self.assertEqual(guard.decide("POST", self.EXPORT, navigation=False).reason, "write_step_closed")
 
-    def test_login_step_must_have_a_marker(self) -> None:
-        with self.assertRaises(ValueError):
-            make_guard().open_write("login", uses=1)
+    def test_a_step_needs_uses(self) -> None:
         with self.assertRaises(ValueError):
             make_guard().open_write("statement_export", uses=0)
 
@@ -231,11 +271,6 @@ class WriteStepTests(unittest.TestCase):
         guard.open_write("statement_export", uses=1)
         guard.record_leak("POST", self.EXPORT, False)
         self.assertEqual([d.reason for d in guard.violations], ["response_after_refusal"])
-
-    def test_body_markers(self) -> None:
-        self.assertIn(b"bot%40example.com", body_markers(USERNAME))
-        self.assertIn(b"bot@example.com", body_markers(USERNAME))
-        self.assertIn(b'a\\"b', body_markers('a"b'))  # JSON-escaped form
 
 
 class PathTemplateReader(unittest.TestCase):
@@ -318,136 +353,56 @@ class HostPatterns(unittest.TestCase):
 
     def test_allowed_writes_never_take_a_host_pattern(self) -> None:
         with self.assertRaises(ValueError):
-            make_guard(writes=[WriteRule("login", "POST", "o{n}.example.com", P("/api/login"))])
+            make_guard(writes=[WriteRule("statement_export", "POST", "o{n}.example.com", P("/api/export"))])
 
     def test_allowed_writes_and_download_paths_never_take_a_digit_pattern(self) -> None:
         with self.assertRaises(ValueError):
-            make_guard(writes=[WriteRule("login", "POST", "api.example.com", Q("/api/v{n}/login"))])
+            make_guard(writes=[WriteRule("statement_export", "POST", "api.example.com", Q("/api/v{n}/export"))])
         with self.assertRaises(ValueError):
             make_guard(download_paths=[Q("/statements/files/{n}")])
 
 
-GATEWAY = "https://api.example.com/index.php/"
-
-
 class OperationPins(unittest.TestCase):
-    """A gateway path takes many operations; the login rule pins one by its query key."""
+    """A gateway path takes many operations; a rule pins one by its query key."""
 
-    def guard(self, operations=("_m=login",), **kwargs) -> ReadOnlyGuard:
-        guard = make_guard(writes=[WriteRule("login", "POST", "api.example.com", P("/index.php/"),
-                                             tuple(operations))], **kwargs)
-        guard.open_write("login", uses=2, markers=body_markers(USERNAME))
-        return guard
-
-    def test_only_the_pinned_operation_is_allowed(self) -> None:
-        guard = self.guard()
-        self.assertEqual(guard.decide("POST", GATEWAY + "?_m=login", navigation=False, body=LOGIN_BODY).reason,
-                         "allowed_login")
-        for query in ("", "?_m=sync_state", "?_m=login&_m=sync_state", "?_m=Login", "?m=login", "?_m=login2",
-                      "?_m="):
+    def test_operation_pinned(self) -> None:
+        self.assertTrue(operation_pinned(("_m=statement_list",), "_m=statement_list&lang=en"))
+        self.assertTrue(operation_pinned(("auth.login",), "auth.login"))
+        for query in ("", "_m=sync_state", "_m=statement_list&_m=sync_state", "_m=Statement_list", "m=statement_list",
+                      "_m=statement_list2", "_m="):
             with self.subTest(query=query):
-                decision = guard.decide("POST", GATEWAY + query, navigation=False, body=LOGIN_BODY)
-                self.assertEqual(decision.reason, "write_not_allowed")
-
-    def test_pinned_operation_still_needs_the_step_body_and_clean_words(self) -> None:
-        guard = self.guard()
-        self.assertEqual(guard.decide("POST", GATEWAY + "?_m=login", navigation=False, body=b"{}").reason,
-                         "write_body_mismatch")
-        self.assertEqual(guard.decide("POST", GATEWAY + "?_m=login&next=wallet", navigation=False,
-                                      body=LOGIN_BODY).reason, "forbidden_action")
-        guard.close_write("login")
-        self.assertEqual(guard.decide("POST", GATEWAY + "?_m=login", navigation=False, body=LOGIN_BODY).reason,
-                         "write_step_closed")
-
-    def test_bare_key_pin(self) -> None:
-        guard = self.guard(operations=("auth.login",))
-        self.assertTrue(guard.decide("POST", GATEWAY + "?auth.login", navigation=False, body=LOGIN_BODY).allowed)
-        self.assertFalse(guard.decide("POST", GATEWAY + "?auth.login=x", navigation=False, body=LOGIN_BODY).allowed)
+                self.assertFalse(operation_pinned(("_m=statement_list",), query))
+        self.assertFalse(operation_pinned(("auth.login",), "auth.login=x"))
 
     def test_pin_naming_a_refused_action_is_refused(self) -> None:
         with self.assertRaises(ValueError):
-            self.guard(operations=("_m=wallet_balance",))
+            make_guard(writes=[WriteRule("statement_export", "POST", "api.example.com", P("/index.php/"),
+                                         ("_m=wallet_balance",))])
 
 
-class ShapeCapture(unittest.TestCase):
-    def guard(self, **kwargs) -> ReadOnlyGuard:
-        guard = make_guard(writes=[], capture_login=True, **kwargs)
-        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
-        return guard
-
-    def test_capture_admits_one_login_write_carrying_the_username(self) -> None:
-        guard = self.guard()
-        first = guard.decide("POST", GATEWAY + "?_m=anything", navigation=False, body=LOGIN_BODY)
-        self.assertEqual((first.allowed, first.reason), (True, "allowed_login_capture"))
-        guard.record(first)
-        second = guard.decide("POST", GATEWAY + "?_m=anything", navigation=False, body=LOGIN_BODY)
-        self.assertEqual(second.reason, "write_step_closed")
-
-    def test_capture_refuses_everything_else(self) -> None:
-        guard = self.guard()
-        cases = [
-            (GATEWAY + "?_m=sync", b"{}", "write_body_mismatch"),
-            ("https://elsewhere.example.net/login", LOGIN_BODY, "write_not_allowed"),
-            (GATEWAY + "?_m=placeOrder", LOGIN_BODY, "forbidden_action"),
-            ("https://api.example.com/api/telemetry", LOGIN_BODY, "quiet_refused"),
-        ]
-        for url, body, reason in cases:
-            with self.subTest(url=url):
-                self.assertEqual(guard.decide("POST", url, navigation=False, body=body).reason, reason)
-        guard.close_write("login")
-        self.assertEqual(guard.decide("POST", GATEWAY, navigation=False, body=LOGIN_BODY).reason, "write_step_closed")
-
-    def test_capture_lets_only_a_post_through(self) -> None:
-        for method in ("PUT", "PATCH", "DELETE"):
-            with self.subTest(method=method):
-                decision = self.guard().decide(method, GATEWAY + "?_m=login", navigation=False, body=LOGIN_BODY)
-                self.assertEqual((decision.allowed, decision.reason), (False, "write_not_allowed"))
-
-    def test_without_capture_mode_an_unlisted_write_is_refused(self) -> None:
-        guard = make_guard(writes=[])
-        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
-        self.assertEqual(guard.decide("POST", GATEWAY, navigation=False, body=LOGIN_BODY).reason,
-                         "write_not_allowed")
-
+class ShapeLog(unittest.TestCase):
     def test_shape_log_holds_keys_and_operation_names_only(self) -> None:
-        guard = self.guard()
-        url = GATEWAY + "?_m=login&phone=0001112223&mail=bot%40example.com&token=abcDEF123&lang=en"
-        guard.record(guard.decide("POST", url, navigation=False, body=LOGIN_BODY))
+        guard = make_guard()
+        guard.open_write("refresh", uses=1)
+        url = RENEW + "&phone=0001112223&mail=bot%40example.com&token=abcDEF123&lang=en"
+        guard.record(guard.decide("POST", url, navigation=False))
         guard.record(guard.decide("GET", "https://portal.example.com/", navigation=True))
         log = guard.shape_log()
-        self.assertIn({"category": "write", "allowed": True, "reason": "allowed_login_capture", "method": "POST",
+        self.assertIn({"category": "write", "allowed": True, "reason": "allowed_refresh", "method": "POST",
                        "host": "api.example.com", "path": "/index.php/",
-                       "query": "_m=login&phone={v}&mail={v}&token={v}&lang=en", "count": 1}, log)
+                       "query": "_m=refresh_token&phone={v}&mail={v}&token={v}&lang=en", "count": 1}, log)
         text = repr(log)
-        for secret in ("0001112223", "bot@example.com", "bot%40", "abcDEF123", "\"p\""):
+        for secret in ("0001112223", "bot@example.com", "bot%40", "abcDEF123"):
             self.assertNotIn(secret, text)
         self.assertEqual(query_shape("a=Bob%20Tan"), "a={v}")
 
-    def test_username_in_a_path_is_masked(self) -> None:
-        guard = self.guard()
-        for url in ("https://portal.example.com/api/accounts/bot@example.com/status",
-                    "https://portal.example.com/api/accounts/bot%40example.com/status",
-                    "https://portal.example.com/api/accounts/BOT%40EXAMPLE.COM/status"):
-            guard.record(guard.decide("GET", url, navigation=False))
-        text = repr(guard.shape_log())
-        for leak in ("bot@", "bot%40", "BOT", "example.com/status"):
-            self.assertNotIn(leak, text)
-        self.assertIn("/api/accounts/{x}/status", text)
-
     def test_any_email_in_a_path_is_masked(self) -> None:
-        # Not the bot's username: any @ or %40 is masked on its own.
-        guard = make_guard(writes=[])
+        guard = make_guard()
         for url in ("https://portal.example.com/api/someone@example.com/x",
-                    "https://portal.example.com/api/someone%40example.com/x"):
+                    "https://portal.example.com/api/someone%40example.com/x",
+                    "https://portal.example.com/api/SOMEONE%40EXAMPLE.COM/x"):
             guard.record(guard.decide("GET", url, navigation=False))
         self.assertEqual({s["path"] for s in guard.shape_log()}, {"/api/{x}/x"})
-
-    def test_the_login_step_hides_its_username(self) -> None:
-        guard = make_guard(writes=[], capture_login=True)
-        guard.open_write("login", uses=1, markers=body_markers("fakebotname"))
-        guard.close_write("login")
-        guard.record(guard.decide("GET", "https://portal.example.com/api/fakebotname/x", navigation=False))
-        self.assertEqual(guard.shape_log()[0]["path"], "/api/{x}/x")
 
     def test_letter_only_token_in_a_query_is_masked(self) -> None:
         guard = make_guard(writes=[])
@@ -464,17 +419,6 @@ class ShapeCapture(unittest.TestCase):
         for leak in ("AbCdEfGhIjKl", "eyJhbGciOiJ", "bot", "CdEf"):
             self.assertNotIn(leak, text)
         self.assertEqual(query_shape("AbCdEfGhIjKl"), "{k}")
-
-    def test_a_plain_word_username_is_masked_wherever_it_appears(self) -> None:
-        # A username with no @ and no digits is still never shown, in any case or
-        # encoding, from the moment the portal hands it to the guard.
-        guard = make_guard(writes=[])
-        guard.hide(body_markers("fakebotname"))
-        guard.record(guard.decide("GET", "https://portal.example.com/api/fakebotname/exists?u=FakeBotName"
-                                  "&FAKEBOTNAME&_m=check", navigation=False))
-        log = guard.shape_log()
-        self.assertNotIn("fakebot", repr(log).lower())
-        self.assertEqual((log[0]["path"], log[0]["query"]), ("/api/{x}/exists", "u={v}&{k}&_m=check"))
 
     def test_operation_names_still_show(self) -> None:
         self.assertEqual(query_shape("_m=login&lang=en&op=sync_state&a=getTrialRecords&v=wallet-balance"),
@@ -513,8 +457,8 @@ class RegionalReadOperations(unittest.TestCase):
         return make_guard(read_operations=[COUNTRY_LIST], **overrides)
 
     def test_decisions(self) -> None:
-        guard = self.guard(capture_login=True)
-        guard.open_write("login", uses=99, markers=body_markers(USERNAME))
+        guard = self.guard()
+        guard.open_write("refresh", uses=99)
         cases = [
             # (method, url, navigation, allowed, reason)
             ("GET", GW + "?_m=country_list&hlang=es_mx&args=x", False, True, "read_operation"),
@@ -522,7 +466,7 @@ class RegionalReadOperations(unittest.TestCase):
             ("GET", GW + "?hlang=es_mx&_m=country_list", False, True, "read_operation"),
             # any other operation, a second pin, no pin, another path: refused reads
             ("GET", GW + "?_m=get_geo_ip_location", False, False, "host_not_allowed"),
-            ("GET", GW + "?_m=country_list&_m=login", False, False, "host_not_allowed"),
+            ("GET", GW + "?_m=country_list&_m=refresh_token", False, False, "host_not_allowed"),
             ("GET", GW, False, False, "host_not_allowed"),
             ("GET", GW + "?m=country_list", False, False, "host_not_allowed"),
             ("GET", "https://br-gw.example.com/index.php?_m=country_list", False, False, "host_not_allowed"),
@@ -560,22 +504,13 @@ class RegionalReadOperations(unittest.TestCase):
         ]
         for method, url, navigation, allowed, reason in cases:
             with self.subTest(method=method, url=url, navigation=navigation):
-                decision = guard.decide(method, url, navigation=navigation, body=LOGIN_BODY)
+                decision = guard.decide(method, url, navigation=navigation)
                 self.assertEqual((decision.allowed, decision.reason), (allowed, reason))
 
     def test_a_post_to_a_regional_host_is_a_violation(self) -> None:
-        guard = self.guard(capture_login=True)
-        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
-        guard.record(guard.decide("POST", GW + "?_m=country_list", navigation=False, body=LOGIN_BODY))
-        self.assertEqual([d.reason for d in guard.violations], ["write_not_allowed"])
-
-    def test_a_post_to_an_exact_read_operation_host_during_capture_is_a_violation(self) -> None:
-        # The capture login may go to the portal, read hosts or allowed-write hosts:
-        # never to a read operation's host, even when that host is exact.
-        rule = ReadRule("br-gw.example.com", P("/index.php/"), ("_m=country_list",))
-        guard = make_guard(read_operations=[rule], capture_login=True)
-        guard.open_write("login", uses=1, markers=body_markers(USERNAME))
-        guard.record(guard.decide("POST", GW + "?_m=login", navigation=False, body=LOGIN_BODY))
+        guard = self.guard()
+        guard.open_write("refresh", uses=1)
+        guard.record(guard.decide("POST", GW + "?_m=refresh_token", navigation=False))
         self.assertEqual([d.reason for d in guard.violations], ["write_not_allowed"])
 
     def test_without_the_rule_the_regional_read_is_refused(self) -> None:

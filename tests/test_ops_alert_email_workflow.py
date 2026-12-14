@@ -71,8 +71,8 @@ EXPECTED_EDGES = {
 }
 HEALTH_WORKFLOW = Path(__file__).resolve().parents[1] / "n8n-workflows" / "xb_daily_health.workflow.json"
 SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL",
-           "TC-NOTICE", "CONSIGN-INV", "SIMBA-INV")
-SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL|TC-NOTICE|CONSIGN-INV|SIMBA-INV) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
+           "TC-NOTICE", "CONSIGN-INV", "SIMBA-INV", "COURIER")
+SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL|TC-NOTICE|CONSIGN-INV|SIMBA-INV|COURIER) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 CANARY = "CANARY-NOTE-0001-XYZ"
 # Markup, template and quote strings a caller's report could carry; each must reach the email as plain text.
@@ -384,10 +384,12 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         self.assertIn("`TC-NOTICE`", readme)
         self.assertIn("SIMBA-INV", notes)
         self.assertIn("`SIMBA-INV`", readme)
+        self.assertIn("COURIER", notes)
+        self.assertIn("`COURIER`", readme)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for column in LOG_COLUMNS + ["xb_alert_email_log", "folded_flood", "send_failed", "daily_health", "HEALTH",
                                      "AC2-ARAP", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL", "TC-NOTICE",
-                                     "CONSIGN-INV", "SIMBA-INV"]:
+                                     "CONSIGN-INV", "SIMBA-INV", "COURIER"]:
             self.assertIn(column, doc)
 
 
@@ -826,7 +828,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         code = self.nodes_code()
         self.assertIn("const SYSTEMS = ['AC2-STOCK', 'AC2-ARAP', 'ENERGYGRID', 'MEMBER-SYNC', 'HEALTH', 'KIT-RETAG', "
                       "'MEMBER-POS', 'XT-CODES', 'AC2-SALES', 'XT-TILL', 'TC-NOTICE', "
-                      "'CONSIGN-INV', 'SIMBA-INV'];", code)
+                      "'CONSIGN-INV', 'SIMBA-INV', 'COURIER'];", code)
         for system in ("KIT-RETAG ", "kit-retag", "KIT_RETAG", "KIT-RETAGGER", "SHOPIFY"):
             (out,) = self.validate(request(system=system))
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
@@ -983,6 +985,23 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
             self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="SIMBA-INV", key="x", short="x", lines=["see TC-NOTICE"]),
                   request(system="TC-NOTICE", key="x", short="x", lines=["see SIMBA-INV"])]
+        for body, out in zip(bodies, self.validate(*bodies)):
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
+
+    # ---- COURIER (#342): the courier statement downloader's sign-in alert, an ordinary system ---- #
+    def test_courier_alerts_pass_and_stay_separate(self):
+        for system in ("COURIER ", "courier", "COURIERS", "COURIER-STATEMENTS"):
+            (out,) = self.validate(request(system=system))
+            self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SYSTEM"}, system)
+        alert = request(system="COURIER", severity="WARN", key="sign_in:login_page:2026-12-06",
+                        short="sign_in:login_page:2026-12-06",
+                        lines=["- Courier sign-in | TO DO | Courier sent the bot to its sign-in page."])
+        (out,) = self.validate(alert)
+        self.assertEqual(out, {"valid": True, **alert})
+        plan = self.decide([], {"valid": True, **alert})
+        self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
+        bodies = [request(system="COURIER", key="x", short="x", lines=["see SIMBA-INV"]),
+                  request(system="SIMBA-INV", key="x", short="x", lines=["see COURIER"])]
         for body, out in zip(bodies, self.validate(*bodies)):
             self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_OTHER_SYSTEM"}, body)
 
