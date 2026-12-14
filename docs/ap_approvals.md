@@ -109,18 +109,23 @@ to the subtotal within S$0.05, or a subtotal plus tax that is not the total with
 
 ## Notices to accounts
 
-Through `XB Accounts Notice Email` (kinds and their closed lines: docs/accounts_notice_email.md):
+Through `XB Accounts Notice Email` (the closed contract: docs/accounts_notice_email.md, AP approval notices). Each
+notice is one table-first email: a status word, one top line, one table **Supplier / Invoice / Dated / Status** (up to
+20 rows, then "And <n> more"), and a Next line that names the approval page (with its link) and the Sheet.
 
-- `AP_APPROVE`, every day at 09:00 when rows are `WAITING`: how many, up to 20 named (supplier, invoice number last 3
-  characters, invoice date), the approval page link and where to find the Sheet. Ref `apapprove:<date>`, so one per day.
-- `AP_POSTED`, every day at 09:00 when the poster answered in the last 24 hours: posted (with the AutoCount number),
-  held (`Held:`, with reason codes: the poster tries it again on every run), not posted (`Not posted:`, with reason
-  codes: AutoCount or its link refused it, so Approve must be cleared and ticked again), cancelled, dry run. The
-  last line says which is which. Ref `apposted:<date>`.
+- `AP_APPROVE`, every day at 09:00 when rows are `WAITING`: title "<n> invoices to approve", status TO DO, one row per
+  waiting invoice with a `WAITING` badge. Ref `apapprove:<date>`, so one per day.
+- `AP_POSTED`, every day at 09:00 when the poster answered in the last 24 hours: title "Invoice posting, last 24
+  hours", the counts as the top line, one row per answer: Posted (green, with the AutoCount number under the
+  supplier), Held (amber: "Tried again on every run (<reason codes>)"), Not posted (red: "Fix the cause, clear Approve
+  and tick it again (<reason codes>)": AutoCount or its link refused it), Cancelled, Dry run ("Would post" or "Would
+  hold"). Status TO DO when anything was posted, held or not posted, else INFO. Ref `apposted:<date>`.
 
-No amounts in either: they are on the page and in the Sheet. Roles: to ACCOUNTS_INBOX, cc DIRECTOR and
-ACCOUNTS_LEAD. Until the go-live step both kinds stay out of `live_kinds`, so they go as TEST emails to the
-operations inbox only.
+No amounts in either: they are on the page and in the Sheet. The invoice shows its last 3 characters only, and dates
+are day-first (`5 Nov 2026`). Roles: to ACCOUNTS_INBOX, cc DIRECTOR and ACCOUNTS_LEAD. Until the go-live step both
+kinds stay out of `live_kinds`, so they go as TEST emails to the operations inbox only. Both sides share one builder
+(`n8n-workflows/shared/xb_ap_approvals.js`, block `notice`): the sender rebuilds each notice from its own facts and
+refuses anything that is not identical, so the notice email and Daily Notices must run the same version of it.
 
 ## The approval page
 
@@ -153,7 +158,7 @@ the next run that works acts on them.
 
 | Code | Cause | What to do |
 | --- | --- | --- |
-| `AP_SETTINGS_INVALID` | an id in Approval Settings is missing or still a placeholder | fill in Approval Settings |
+| `AP_SETTINGS_INVALID` | an id in Approval Settings is missing or still a placeholder, or (Daily Notices) `page_url` is not a claude.ai link with a path of at most 80 characters | fill in Approval Settings |
 | `AP_SHEET_COLUMNS` | a header in row 1 is missing, renamed or doubled | restore the header text |
 | `AP_SHEET_READ_FAILED`, `AP_SHEET_WRITE_FAILED` | the Sheets API refused (sharing, credential) | check the Sheet is owned by or shared to digital@ and the credential works |
 | `AP_SHEET_DUPLICATE_ROW` | two rows have the same `row_id` | delete the extra row (keep the one with the ticks) |
@@ -188,7 +193,8 @@ Running the email again files nothing twice, sends no second notice, and adds th
 
 - **Approval Settings** in each workflow: `spreadsheet_id`, `sheet_tab` (`Approvals`), the folder ids
   (`pending_folder_id`; Sync also `approved_folder_id`, `undo_folder_id`, `results_folder_id`), and for Daily Notices
-  `page_url` (the approval page link, or empty).
+  `page_url` (the approval page link, `https://claude.ai/` and a path of at most 80 characters, so it fits the
+  notices' Next line; or empty).
 - **Consignment check `Supplier Settings`**: `approval_rows` (committed `false`). `Add Approval Row` gets the id of
   AP Approvals - Add Row.
 - **Workflow ids**: Add Row and Sync call AP Approvals - Save Queue File; Sync and Daily Notices call `XB Ops Alert
@@ -214,13 +220,20 @@ Running the email again files nothing twice, sends no second notice, and adds th
    Put its link in Daily Notices `page_url`.
 4. **"OK AP approvals on"**, in this order (n8n refuses to publish a workflow whose Execute Workflow target is not
    published):
-   1. update the live copies from the merged exports: `XB Accounts Notice Email` first (it checks the lines Daily
-      Notices sends), then `AP Approvals - Sync Ticks And Results` and `AP Approvals - Daily Notices`. The copies
-      imported in step 2 (10 Dec 2026) run older code: without this, a refused approval gets a note saying the
-      poster tries it again, a `CANCELLED` row goes back to `WAITING`, and the daily email promises a retry that
-      never comes. For each: back up first; keep every private value (settings, workflow ids), the credential
-      bindings and the state (Sync and Daily Notices inactive; the notice email published, with its `test_mode`
-      and `live_kinds`); read back that the Code nodes and notes match the export and nothing else changed;
+   1. update the live copies from the merged exports: `XB Accounts Notice Email` first (it rebuilds and checks the
+      notices Daily Notices sends), then `AP Approvals - Sync Ticks And Results` and `AP Approvals - Daily Notices`.
+      The copies imported in step 2 (10 Dec 2026) run older code: without this, a refused approval gets a note
+      saying the poster tries it again, a `CANCELLED` row goes back to `WAITING`, the daily email promises a retry
+      that never comes, and the notice email refuses the table-first notices (or the old notices, once it is
+      updated alone). For each: back up first; keep every private value (settings, workflow ids), the credential
+      bindings and the state (Sync and Daily Notices inactive; the notice email with its `test_mode` and
+      `live_kinds`); read back that the Code nodes and notes match the export and nothing else changed. The notice
+      email is published, so `PUT` it and then `POST /workflows/<id>/activate`, and read back `active` true and
+      `activeVersionId` equal to the new `versionId`: after a `PUT` alone, callers keep running the old version and
+      the first Daily Notices run fails with `AP_NOTICE_FAILED`. AP Approvals - Add Row and AP Approvals - Save Queue
+      File need no update: Save Queue File's export has not changed since step 2, and Add Row's differs only in the
+      shared `sheet` block's held-note helpers (`AP_NOTE_HELD`, `AP_NOTE_NOT_POSTED`, `apHeldNote`), which Add Row
+      never calls;
    2. publish AP Approvals - Save Queue File, then AP Approvals - Add Row (skip any already published in step 2;
       both run only when called);
    3. activate Sync and Daily Notices;
@@ -231,8 +244,9 @@ Running the email again files nothing twice, sends no second notice, and adds th
    only. Read back after the next consignment email: one `WAITING` row, its pending file, no alert.
 5. **"OK AP approvals go-live"** (with the poster's own switch-on): first read back that the live Sync, Daily
    Notices and `XB Accounts Notice Email` still match the merged exports (step 4.1); if an export changed since,
-   update that copy again the same way. Then share the Sheet and the page to the director and
-   the accounts lead; add `AP_APPROVE,AP_POSTED` to `live_kinds` of `XB Accounts Notice Email` so the notices go to
+   update that copy again the same way. When the notice code changed, update the notice email and Daily Notices
+   together, back to back and not around 09:00: a sender on one version refuses notices built by the other. Then
+   share the Sheet and the page to the director and the accounts lead; add `AP_APPROVE,AP_POSTED` to `live_kinds` of `XB Accounts Notice Email` so the notices go to
    accounts@ with the director and the accounts lead in cc. accounts@ files them under `Automation/Notices` (its
    Gmail filter).
 
@@ -252,6 +266,7 @@ with fake rows: the pending and approved files against the poster's file contrac
 Python's), duplicate `row_id`, a stale tick, undo on a row that is not posted, a result file for an unknown or
 invalid row, moved columns, a row moved during the write, every result status, results matched to the approval or
 undo they answer (a re-held approval, a retried undo, a posting after an undo), re-arming, the undo flow, the daily
-notices through the real `XB Accounts Notice Email` validator and the alerts through the real `XB Ops Alert Email`
+notices (one table each, rebuilt and compared by the real `XB Accounts Notice Email` validator, bad shapes refused,
+both parts rendered by the real Render Email) and the alerts through the real `XB Ops Alert Email`
 validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. `.github/workflows/ap-approvals-tests.yml`
 runs it with the validator and the shared-code drift check.
