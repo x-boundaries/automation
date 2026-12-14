@@ -238,7 +238,15 @@ def money(value):
 
 
 def money_whole(value):
-    return "SGD {:,.0f}".format(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    """A tile or title amount: S$ and whole dollars, the sign in front ("-S$420", brand guide)."""
+    whole = value.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return "{}S${:,.0f}".format("-" if whole < 0 else "", abs(whole))
+
+
+def money_sgd(value):
+    """A sentence amount: S$ and cents, the sign in front ("-S$12.50")."""
+    value = cents(value)
+    return "{}S${:,.2f}".format("-" if value < 0 else "", abs(value))
 
 
 def qty_text(value):
@@ -690,11 +698,11 @@ class ReportContext:
         shown = self.shown.get(kind)
         if shown is None or abs(prior_net - shown) < RESTATED_MIN:
             return None
-        return "Last week's figure was revised from SGD %s to SGD %s after later documents reached AutoCount." % (
-            money(shown), money(prior_net))
+        return "Last week's figure was revised from %s to %s after later documents reached AutoCount." % (
+            money_sgd(shown), money_sgd(prior_net))
 
     def period(self):
-        return "Week to %s - SGD ex-GST - AutoCount - compared with the week to %s" % (
+        return "Week to %s - S$ ex-GST - AutoCount - compared with the week to %s" % (
             day_label(self.end), short_day(self.prior_end))
 
     def read_at(self):
@@ -702,8 +710,18 @@ class ReportContext:
         a = self.snap.as_of
         return "as read at %s on %s %d %s" % (a.strftime("%H:%M"), a.strftime("%a"), a.day, a.strftime("%b"))
 
-    def short(self, label):
-        return "%s: week to %s" % (label, day_label(self.end))
+    def title(self, name, this, prior):
+        """The outcome in plain words with the week's date (G2 L1): the report title and the subject tail.
+        "Shopify week to 6 Dec: S$12,341 net sales, +8.1%"; "JBM store week to 6 Dec: no sales"."""
+        when = "%s week to %s" % (name, short_day(self.end))
+        if this["net"] == 0 and not this["documents"]:
+            return when + ": no sales"
+        change = change_cell(this["net"], prior["net"])
+        return "%s: %s net sales%s" % (when, money_whole(this["net"]), "" if change == "-" else ", " + change)
+
+    def note(self, basis):
+        """The report's one small-print line (G2 L2): the basis, the real read time and the definitions doc."""
+        return "%s, %s. Definitions: %s" % (basis, self.read_at(), DEFINITIONS)
 
 
 def _trend_section(ctx, channels, heading="Last 8 weeks"):
@@ -755,7 +773,7 @@ def _top_section(ctx, view, key, heading, label_key, empty):
         rows.append({"cells": [name, qty_text(Decimal(repr(units))), money(sales)], "style": "item"})
     if not rows:
         rows = [{"cells": [empty, "", ""], "style": "muted"}]
-    return _table(heading, [_col("Item" if key == "top_items" else "Brand", "left"), _col("Qty"), _col("Net (SGD)")], rows)
+    return _table(heading, [_col("Item" if key == "top_items" else "Brand", "left"), _col("Qty"), _col("Net (S$)")], rows)
 
 
 def _kpi(label, value, this=None, prior=None, tone=None, note=None):
@@ -768,24 +786,16 @@ def _kpi(label, value, this=None, prior=None, tone=None, note=None):
     return k
 
 
-def _move_sentence(name, this, prior, doc_word, average=None):
-    """`average`: (this, prior) when the channel's average is not the feed's (Shopify)."""
-    if this["net"] == 0 and this["documents"] == 0:
-        return "No %s sales this week (prior week SGD %s)." % (name, money(prior["net"]))
-    a, pa = average or (this["average"], prior["average"])
-    avg = money(a) if a is not None else "n/a"
-    pavg = money(pa) if pa is not None else "n/a"
-    return "%s: SGD %s (%s), %d %s (prior %d), average SGD %s (prior %s)." % (
-        name, money(this["net"]), change_cell(this["net"], prior["net"]), this["documents"], doc_word,
-        prior["documents"], avg, pavg)
+# Table-first reports (email tables E5, decision 2A): an INFO status, one small-print note naming the
+# definitions doc, and an "Also this week" list only for facts the tiles and tables do not already show.
+STATUS = "INFO"
+DEFINITIONS = "sales_weekly.md"
+ALSO = "Also this week"
 
 
-STORE_NOTES = [
-    "Net sales are ex-GST, after till discounts and returns. A return counts on the day it is processed; an "
-    "exchange shows the returned item under Returns and the new item under Sales.",
-    "Average sale = the value of sale receipts / the number of sale receipts (return-only receipts are left out).",
-    "Year-on-year comparisons start in Aug 2027 (AutoCount 2 store data begins Aug 2026).",
-]
+def _also(facts):
+    """The "Also this week" bullets, or no section when the tables already show everything."""
+    return [_bullets(ALSO, facts)] if facts else []
 
 
 def build_store(ctx, kind, view, name):
@@ -817,23 +827,15 @@ def build_store(ctx, kind, view, name):
              this["average"] or ZERO, prior["average"] or ZERO),
         kpi4,
     ]
-    happened = [_move_sentence(name, this, prior, "receipts")]
-    if this["qty_neg"] != 0:
-        happened.append("Returns this week: SGD %s on %d line(s)." % (money(-this["qty_neg"]), this["neg_lines"]))
-    if no_sale_days:
-        happened.append("%d day(s) this week with no sale." % no_sale_days)
-    restated = ctx.restated(kind, prior["net"])
-    if restated:
-        happened.append(restated)
-    if kind == KIND_JBM:
-        happened.append("JBM has only a few receipts a week, so one receipt more or less moves these figures a lot.")
+    also = [x for x in (ctx.restated(kind, prior["net"]),) if x]
     if this["documents"] == 0 and this["net"] == 0:
         headline = "No %s sales in the week to %s." % (name, day_label(ctx.end))
     else:
-        headline = "%s net sales SGD %s, %s on the prior week, on %d receipts." % (
-            name, money(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
+        headline = "%s net sales %s, %s on the prior week, on %d receipts." % (
+            name, money_sgd(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
     report = {
-        "title": "%s weekly sales" % name,
+        "title": ctx.title(name, this, prior),
+        "status": STATUS,
         "period": ctx.period(),
         "headline": headline,
         "kpis": kpis,
@@ -845,22 +847,10 @@ def build_store(ctx, kind, view, name):
             _top_section(ctx, view, "top_items", "Top items this week", "description",
                          "No %s sales this week" % name),
             _top_section(ctx, view, "top_brands", "Top brands this week", "brand", "No %s sales this week" % name),
-            _bullets("What happened", happened),
-        ],
-        "notes": STORE_NOTES[:2] + ["Data: AutoCount till receipts %s. No cost or margin in this email." % ctx.read_at()]
-                 + STORE_NOTES[2:],
+        ] + _also(also),
+        "notes": [ctx.note("Ex-GST, AutoCount till receipts")],
     }
     return report, this["net"]
-
-
-SHOPIFY_NOTES = [
-    "AutoCount basis: invoices on the order day, refunds on the credit-note day, ex-GST. It differs from the "
-    "live Shopify report by refund timing and shipping GST.",
-    "Net sales leave out shipping; Net receipts = net sales + shipping. Average order = net receipts / orders.",
-    "Rows marked 'also adjusted on invoice' have an invoice adjustment and a credit note for the same amount: "
-    "a possible double count, being checked with finance.",
-    "Year-on-year comparisons start in Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin here.",
-]
 
 
 def shopify_refund_rows(ctx):
@@ -942,19 +932,16 @@ def build_shopify(ctx):
         _kpi("Refunds", money_whole(-this["cn"]), tone="none",
              note="%d credit note(s) this week" % this["cn_documents"]),
     ]
-    happened = [_move_sentence("Shopify", this, prior, "orders", (aov(this), aov(prior)))]
-    if this["cn"] != 0:
-        happened.append("Refunds this week: SGD %s on %d credit note(s)." % (money(-this["cn"]), this["cn_documents"]))
+    also = []
     if flagged:
-        happened.append("%d order(s) have an invoice adjustment and a credit note for the same amount "
-                        "(possible double count, with finance)." % len(flagged))
-    restated = ctx.restated(KIND_SHOPIFY, prior["net"])
-    if restated:
-        happened.append(restated)
-    headline = "Shopify net sales SGD %s, %s on the prior week, on %d orders." % (
-        money(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
+        also.append("%d order(s) have an invoice adjustment and a credit note for the same amount "
+                    "(possible double count, with finance)." % len(flagged))
+    also += [x for x in (ctx.restated(KIND_SHOPIFY, prior["net"]),) if x]
+    headline = "Shopify net sales %s, %s on the prior week, on %d orders." % (
+        money_sgd(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
     report = {
-        "title": "Shopify weekly sales",
+        "title": ctx.title("Shopify", this, prior),
+        "status": STATUS,
         "period": ctx.period(),
         "headline": headline,
         "kpis": kpis,
@@ -965,22 +952,11 @@ def build_shopify(ctx):
             _month_section(ctx, ["shopify"]),
             _top_section(ctx, "shopify", "top_items", "Top items this week", "description", "No Shopify sales this week"),
             _table("Refunds and adjustments this week",
-                   [_col("Order", "left"), _col("Date", "left"), _col("Type", "left"), _col("SGD")], refund_rows),
-            _bullets("What happened", happened),
-        ],
-        "notes": list(SHOPIFY_NOTES),
+                   [_col("Order", "left"), _col("Date", "left"), _col("Type", "left"), _col("S$")], refund_rows),
+        ] + _also(also),
+        "notes": [ctx.note("Ex-GST, AutoCount basis (refunds on the credit-note day)")],
     }
     return report, this["net"]
-
-
-MARKETPLACE_NOTES = [
-    "Net sales are ex-GST, after vouchers and discounts and after returns (credit notes on their own day). "
-    "Platform fees are deductions, not sales.",
-    "Average order = the value of orders above 0 / their number.",
-    "Months marked provisional can still change: Shopee is final from the 10th of the next month, Lazada after "
-    "its re-save window.",
-    "Year-on-year comparisons start in Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin here.",
-]
 
 
 def build_marketplace(ctx):
@@ -1012,23 +988,15 @@ def build_marketplace(ctx):
              this["average"] or ZERO, prior["average"] or ZERO),
         _kpi("Platform fees", money_whole(-this["fees"]), tone="none", note="Deductions, not in net sales"),
     ]
-    happened = [_move_sentence("Marketplace", this, prior, "orders"),
-                "Shopee SGD %s on %d orders; Lazada SGD %s on %d orders." % (
-                    money(per["Shopee"]["net"]), per["Shopee"]["documents"],
-                    money(per["Lazada"]["net"]), per["Lazada"]["documents"])]
-    if this["cn"] != 0:
-        happened.append("Returns (credit notes) this week: SGD %s on %d document(s)." % (
-            money(-this["cn"]), this["cn_documents"]))
-    restated = ctx.restated(KIND_MARKETPLACE, prior["net"])
-    if restated:
-        happened.append(restated)
+    also = [x for x in (ctx.restated(KIND_MARKETPLACE, prior["net"]),) if x]
     provisional = ctx.provisional(ctx.week_months())
     if provisional:
-        happened.append("Still provisional and may change: %s." % ", ".join(provisional))
-    headline = "Shopee and Lazada net sales SGD %s, %s on the prior week, on %d orders." % (
-        money(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
+        also.append("Still provisional and may change: %s." % ", ".join(provisional))
+    headline = "Shopee and Lazada net sales %s, %s on the prior week, on %d orders." % (
+        money_sgd(this["net"]), change_cell(this["net"], prior["net"]), this["documents"])
     report = {
-        "title": "Marketplace weekly sales",
+        "title": ctx.title("Shopee and Lazada", this, prior),
+        "status": STATUS,
         "period": ctx.period(),
         "headline": headline,
         "kpis": kpis,
@@ -1041,9 +1009,8 @@ def build_marketplace(ctx):
                          "No marketplace sales this week"),
             _table("By platform this week", [_col("Figure", "left")] + [_col(p) for p in PLATFORMS] + [_col("Total")],
                    by_platform),
-            _bullets("What happened", happened),
-        ],
-        "notes": list(MARKETPLACE_NOTES),
+        ] + _also(also),
+        "notes": [ctx.note("Ex-GST, AutoCount basis; provisional months can still change")],
     }
     return report, this["net"]
 
@@ -1104,17 +1071,13 @@ def build_all(ctx):
         _kpi("Online (Shopify + marketplace)", money_whole(online), online, prior_online),
         _kpi("Online share", "%s%%" % online_share if online_share is not None else "-", tone="none"),
     ]
-    headline = "All channels net sales SGD %s, %s on the prior week." % (money(total), change_cell(total, prior_total))
-    restated = ctx.restated(KIND_ALL, prior_total)
-    notes = [
-        "Net sales are ex-GST, after discounts, vouchers and returns; fees and shipping are not sales. "
-        "Each channel has its own weekly email with the detail.",
-        "Stores = MG and JBM tills. Online = Shopify and Shopee + Lazada. All also includes Other / wholesale.",
-        " ".join(x for x in ("Data: AutoCount %s." % ctx.read_at(), restated) if x),
-        "Year-on-year starts Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin in these emails.",
-    ]
+    headline = "All channels net sales %s, %s on the prior week." % (money_sgd(total), change_cell(total, prior_total))
+    also = [x for x in (ctx.restated(KIND_ALL, prior_total),) if x]
+    # All channels has no document count of its own: a week with net 0 but sales on both sides is not "no sales".
+    documents = sum(ctx.week(c)["documents"] for c in CHANNELS)
     report = {
-        "title": "All channels weekly sales",
+        "title": ctx.title("All channels", {"net": total, "documents": documents}, {"net": prior_total}),
+        "status": STATUS,
         "period": ctx.period(),
         "headline": headline,
         "kpis": kpis,
@@ -1124,9 +1087,9 @@ def build_all(ctx):
                    intro="Newest first; the bar shows All against the largest week."),
             _table("Month by month since %s" % month_bounds(ctx.months()[0][0])[0].strftime("%b %Y"),
                    [_col("Month", "left"), _col("Stores"), _col("Online"), _col("All")], month_rows),
-            _table("Share of sales this week", [_col("Channel", "left"), _col("Share"), _col("Net (SGD)")], share_rows),
-        ],
-        "notes": notes,
+            _table("Share of sales this week", [_col("Channel", "left"), _col("Share"), _col("Net (S$)")], share_rows),
+        ] + _also(also),
+        "notes": [ctx.note("Ex-GST, AutoCount, all channels; each channel has its own email")],
     }
     return report, total
 
@@ -1150,12 +1113,6 @@ def report_lines(report):
     return [ascii_text(line, 300) for line in out][:40]
 
 
-CHANNEL_SHORTS = {
-    KIND_SHOPIFY: "Shopify (AutoCount)", KIND_MG: "MG store", KIND_JBM: "JBM store",
-    KIND_MARKETPLACE: "Shopee and Lazada", KIND_ALL: "All channels",
-}
-
-
 def build_notices(snap, adjustment_codes, shown):
     """[(kind, notice, net shown)] in sending order. Pure: no clock, no I/O."""
     ctx = ReportContext(snap, adjustment_codes, shown)
@@ -1169,27 +1126,35 @@ def build_notices(snap, adjustment_codes, shown):
     out = []
     for kind in KINDS:
         report, net = built[kind]
-        notice = {"kind": kind, "ref": "week:%s" % snap.week_end.isoformat(), "short": ctx.short(CHANNEL_SHORTS[kind]),
+        # The subject tail is the report's title (decision 1A: the subject states the outcome), so the
+        # sender's subject reads "[XB sales] Weekly sales <title>".
+        notice = {"kind": kind, "ref": "week:%s" % snap.week_end.isoformat(), "short": report["title"],
                   "lines": report_lines(report), "report": report}
         out.append((kind, notice, net))
     return out
 
 
 # --------------------------------------------------------------------------------------------- #
-# Renderer contract check: a Python copy of xbReportProblem (PR #406, xb_email_render.js
-# "report-check") and the sender's kind/ref/short/lines rules (docs/accounts_notice_email.md).
-# Replace with a node run of the merged renderer once #406 is on main.
+# Renderer contract check: a Python copy of xbReportProblem (n8n-workflows/shared/xb_email_render.js,
+# block "report-check", with the table-first fields of email tables E1) and the sender's kind/ref/short/lines
+# rules (docs/accounts_notice_email.md). The server PC task has no Node runtime; RendererParityTests in
+# tests/test_sales_weekly.py pins this copy to the shared renderer.
 # --------------------------------------------------------------------------------------------- #
 
 R = {
-    "KEYS": {"headline", "kpis", "notes", "period", "sections", "title"},
+    "KEYS": {"headline", "kpis", "next", "notes", "period", "sections", "status", "title"},
+    "REQUIRED": {"headline", "kpis", "notes", "period", "sections", "title"},
     "KPI_KEYS": {"delta", "label", "note", "tone", "value"}, "KPI_REQUIRED": {"label", "tone", "value"},
     "SECTION_KEYS": {"columns", "heading", "intro", "kind", "rows"}, "SECTION_REQUIRED": {"columns", "heading", "kind", "rows"},
-    "COLUMN_KEYS": {"align", "label"}, "ROW_KEYS": {"bar", "cells", "style", "sub", "tag", "tones"},
-    "KINDS": ("table", "bullets"), "TONES": ("none", "pos", "neg"), "CELL_TONES": ("none", "pos", "neg", "muted"),
+    "COLUMN_KEYS": {"align", "badge", "label"}, "COLUMN_REQUIRED": {"align", "label"},
+    "ROW_KEYS": {"bar", "cells", "style", "sub", "tag", "tones"},
+    "KINDS": ("table", "bullets"), "TONES": ("none", "pos", "neg"),
+    "CELL_TONES": ("none", "pos", "neg", "muted", "warn"),
     "STYLES": ("none", "item", "muted", "total", "band_red", "band_amber", "band_navy"), "ALIGNS": ("left", "right"),
-    "MAX_KPIS": 4, "MAX_SECTIONS": 6, "MAX_COLUMNS": 4, "MAX_ROWS": 25, "MAX_NOTES": 4, "MAX_TEXT": 200,
-    "MAX_CELL": 120, "MAX_LABEL": 60, "MAX_TAG": 40, "MAX_JSON": 60000,
+    "STATUSES": ("FAIL", "WARN", "OK", "TO DO", "INFO"),
+    "BADGES": ("FAIL", "WARN", "OK", "TO DO", "INFO", "CHECK", "WAITING"),
+    "MAX_KPIS": 4, "MAX_SECTIONS": 6, "MAX_COLUMNS": 4, "MAX_ROWS": 25, "MAX_NOTES": 4, "MAX_NOTES_STATUS": 2,
+    "MAX_TEXT": 200, "MAX_CELL": 120, "MAX_LABEL": 60, "MAX_TAG": 40, "MAX_JSON": 60000,
 }
 DELTA_RE = re.compile(r"^[+=-][\x20-\x7E]{0,39}$")
 ASCII_RE = re.compile(r"^[\x20-\x7E]*$")
@@ -1210,17 +1175,22 @@ def report_problem(report):
         return "NOTICE_REPORT_TYPE"
     if size > R["MAX_JSON"]:
         return "NOTICE_REPORT_LIMIT"
-    if set(report) != R["KEYS"]:
+    if not set(report) <= R["KEYS"] or not R["REQUIRED"] <= set(report):
         return "NOTICE_REPORT_KEYS"
-    if not all(isinstance(report[k], str) for k in ("title", "period", "headline")):
+    if not all(isinstance(report[k], str) for k in ("title", "period", "headline", "status", "next") if k in report):
         return "NOTICE_REPORT_TYPE"
     if not (_text_ok(report["title"], R["MAX_TEXT"], True) and _text_ok(report["period"], R["MAX_TEXT"], False)
-            and _text_ok(report["headline"], R["MAX_TEXT"], True)):
+            and _text_ok(report["headline"], R["MAX_TEXT"], True)
+            and ("next" not in report or _text_ok(report["next"], R["MAX_TEXT"], True))):
         return "NOTICE_REPORT_TEXT"
+    # A report with a status is table-first: at most 2 notes (small print) and headings may be blank.
+    table_first = "status" in report
+    if table_first and report["status"] not in R["STATUSES"]:
+        return "NOTICE_REPORT_VALUE"
     if not all(isinstance(report[k], list) for k in ("kpis", "sections", "notes")):
         return "NOTICE_REPORT_TYPE"
     if (len(report["kpis"]) > R["MAX_KPIS"] or not 1 <= len(report["sections"]) <= R["MAX_SECTIONS"]
-            or len(report["notes"]) > R["MAX_NOTES"]):
+            or len(report["notes"]) > R["MAX_NOTES_STATUS" if table_first else "MAX_NOTES"]):
         return "NOTICE_REPORT_LIMIT"
     for kpi in report["kpis"]:
         if not isinstance(kpi, dict):
@@ -1248,7 +1218,7 @@ def report_problem(report):
         if not isinstance(section["heading"], str) or not isinstance(section["kind"], str) or (
                 "intro" in section and not isinstance(section["intro"], str)):
             return "NOTICE_REPORT_TYPE"
-        if not _text_ok(section["heading"], R["MAX_CELL"], True):
+        if not _text_ok(section["heading"], R["MAX_CELL"], not table_first):
             return "NOTICE_REPORT_TEXT"
         if "intro" in section and not _text_ok(section["intro"], R["MAX_TEXT"], True):
             return "NOTICE_REPORT_TEXT"
@@ -1264,9 +1234,10 @@ def report_problem(report):
         for column in section["columns"]:
             if not isinstance(column, dict):
                 return "NOTICE_REPORT_TYPE"
-            if set(column) != R["COLUMN_KEYS"]:
+            if not set(column) <= R["COLUMN_KEYS"] or not R["COLUMN_REQUIRED"] <= set(column):
                 return "NOTICE_REPORT_KEYS"
-            if not isinstance(column["label"], str) or not isinstance(column["align"], str):
+            if (not isinstance(column["label"], str) or not isinstance(column["align"], str)
+                    or ("badge" in column and not isinstance(column["badge"], bool))):
                 return "NOTICE_REPORT_TYPE"
             if not _text_ok(column["label"], R["MAX_LABEL"], True):
                 return "NOTICE_REPORT_TEXT"
@@ -1298,6 +1269,10 @@ def report_problem(report):
             if "bar" in row and (not isinstance(row["bar"], int) or not 0 <= row["bar"] <= 100 or section["kind"] != "table"):
                 return "NOTICE_REPORT_VALUE"
             if "tones" in row and (len(row["tones"]) != width or not all(t in R["CELL_TONES"] for t in row["tones"])):
+                return "NOTICE_REPORT_VALUE"
+            # A badge column holds status words only (or nothing).
+            if any(c.get("badge") is True and row["cells"][i] not in ("",) + R["BADGES"]
+                   for i, c in enumerate(section["columns"])):
                 return "NOTICE_REPORT_VALUE"
     return ""
 

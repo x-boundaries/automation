@@ -138,7 +138,11 @@ class WorkflowShapeTests(unittest.TestCase):
             "ref": "={{ 'apdue:' + $('Validate Reminder Event').first().json.day }}",
             "short": "={{ $('Validate Reminder Event').first().json.day }}",
             "lines": "={{ $('Validate Reminder Event').first().json.lines }}",
+            "report": "={{ $('Validate Reminder Event').first().json.report }}",
         })
+        self.assertEqual([(f["id"], f["type"]) for f in params["workflowInputs"]["schema"]],
+                         [("kind", "string"), ("ref", "string"), ("short", "string"), ("lines", "array"),
+                          ("report", "object")])
         self.assertIs(params["workflowInputs"]["convertFieldsToString"], False, "lines must stay an array")
         self.assertIs(params["options"]["waitForSubWorkflow"], True)
 
@@ -177,23 +181,37 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
 
     def test_the_real_exporter_event_becomes_one_accounts_notice(self):
         body = exporter_event(TUE)
-        self.assertEqual(len(body["lines"]), 4)
+        self.assertEqual((body["schema"], len(body["lines"])), ("xb.ac2.ap_due_reminder.v2", 4))
+        self.assertEqual(body["report"]["status"], "TO DO")
         (result,) = self.run_cases([body])
         self.assertTrue(result["ok"], result)
         (item,) = result["out"]
-        self.assertEqual(item["json"], {"valid": True, "day": "2026-11-17", "lines": body["lines"], "keyed_count": 2})
+        self.assertEqual(item["json"], {"valid": True, "day": "2026-11-17", "lines": body["lines"], "keyed_count": 2,
+                                        "report": body["report"]})
         self.assertEqual(result["call"], {"kind": "AP_DUE", "ref": "apdue:2026-11-17", "short": "2026-11-17",
-                                          "lines": body["lines"]})
+                                          "lines": body["lines"], "report": body["report"]})
         notice = result["sub"][0]["json"]
         self.assertIs(notice["valid"], True, notice)
+        self.assertEqual(notice["report"], body["report"], "the sender gets the report unchanged")
         self.assertEqual((notice["system"], notice["key"], notice["to"]),
                          ("ACCOUNTS-TEST", "AP_DUE:apdue:2026-11-17", "ops@example.com"))
         self.assertEqual(notice["mail"]["subject"], "[XB accounts TEST] Supplier payment due 2026-11-17")
         self.assertNotIn("FAKE-SECRET", json.dumps(result))
 
+    def test_a_v1_event_from_the_older_exporter_is_still_one_lines_notice(self):
+        good = exporter_event(TUE)
+        v1 = {**{k: v for k, v in good.items() if k != "report"}, "schema": "xb.ac2.ap_due_reminder.v1"}
+        (result,) = self.run_cases([v1])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["out"][0]["json"]["report"], None)
+        self.assertIsNone(result["call"]["report"])
+        notice = result["sub"][0]["json"]
+        self.assertIs(notice["valid"], True, notice)
+        self.assertIsNone(notice["report"])
+
     def test_a_day_with_nothing_due_answers_without_an_email(self):
         body = exporter_event(MON)
-        self.assertEqual(body["lines"], [])
+        self.assertEqual((body["lines"], body["report"]), ([], None))
         (result,) = self.run_cases([body])
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["out"][0]["json"]["valid"], True)
@@ -210,6 +228,14 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             ({**good, "amount": 1200}, "AP_REMINDER_KEYS"),
             ({k: v for k, v in good.items() if k != "keyed"}, "AP_REMINDER_KEYS"),
             ({**good, "schema": "xb.ac2.arap_weekly_summary.v1"}, "AP_REMINDER_SCHEMA"),
+            ({k: v for k, v in good.items() if k != "report"}, "AP_REMINDER_KEYS"),  # v2 needs the report
+            ({**good, "schema": "xb.ac2.ap_due_reminder.v1"}, "AP_REMINDER_KEYS"),  # v1 has none
+            ({**good, "report": None}, "AP_REMINDER_REPORT"),  # lines without a report
+            ({**good, "lines": [], "report": good["report"]}, "AP_REMINDER_REPORT"),  # a report with nothing to send
+            ({**good, "report": {**good["report"], "to": "spy@example.com"}}, "AP_REMINDER_REPORT"),
+            ({**good, "report": {**good["report"], "headline": "<b>Caf\u00e9</b>"}}, "AP_REMINDER_REPORT"),
+            ({**good, "report": {**good["report"], "status": "PAY NOW"}}, "AP_REMINDER_REPORT"),
+            ({**good, "report": {**good["report"], "notes": ["a", "b", "c"]}}, "AP_REMINDER_REPORT"),
             ({**good, "event": "ac2_arap_weekly_summary"}, "AP_REMINDER_EVENT"),
             ({**good, "run_id": "NOT-HEX"}, "AP_REMINDER_RUN_ID"),
             ({**good, "day": "2026-02-30"}, "AP_REMINDER_DAY"),

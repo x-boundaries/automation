@@ -528,27 +528,33 @@ After the latest set is published, from the run's own feed (no extra AutoCount r
 - **Email body** (fixed English lines, printable ASCII, cut to the accounts notice's 40 lines /
   6,000 characters with "+K more: see <file>"):
   - customers: total overdue, number of customers and the change since the compared week; then
-    each customer overdue at least `summary.ar_overdue_min_amount` (500 SGD), largest first, with
+    each customer overdue at least `summary.ar_overdue_min_amount` (S$500), largest first, with
     days overdue, last payment and change (at most `summary.max_parties`, 8). A customer that was
     not overdue in the compared week is marked `(new)`. Online-shop customers are left out of the
     list and the totals.
   - suppliers: only the selected suppliers ("Supplier scope" below), per invoice: overdue, due this
     week and due next week, each band with its total, then supplier code and name, document number,
-    amount in SGD (and in the invoice currency when it is not SGD) and due date. With no supplier
+    amount in S$ (and in the invoice currency when it is not SGD) and due date. With no supplier
     selected (the default) the email says "Supplier payments: none selected yet." and names no
     supplier. A selected supplier with no open invoice in the scope gets "no invoice keyed in
     AutoCount, so the amount due is unknown" (supplier payments are not keyed, so no open invoice
     means none keyed); when no selected supplier has one, that replaces the three bands, so the email
     never reads as "nothing due". With `ap_scope.creditors` `"all"` the heading says "all suppliers"
     and one line replaces that per-supplier list ("Supplier scope" below).
-  - notes while `ap_payments_recorded` is false (only when suppliers are selected) or
-    `reconciled_on` is null.
+  - at the end, while `ap_payments_recorded` is false and suppliers are selected: "No supplier
+    payments are keyed in AutoCount yet, so every invoice reads unpaid."; then one note: "Not yet
+    checked against the AutoCount aging menus." (only while `reconciled_on` is null), then where the
+    detail lives (the two tracker CSVs on Drive and this runbook).
 - **Report** (`report`, the same figures in the staff report layout; the email shows it as HTML and
   keeps the lines as its plain-text part): figure tiles (customers overdue and the change, customers
   with overdue, and with suppliers selected: suppliers overdue and due this week), the customers table
   (name, code, overdue, change, a bar for each customer's share of all overdue, then "+K more", the
   customers under the threshold and the total), the selected suppliers' invoices by due-date band, the
-  selected suppliers with no invoice keyed, and the notes. Both come from one set of figures
+  selected suppliers with no invoice keyed, and one note in the small print (the same note as the
+  lines). The report carries the `INFO` status, so the email is table-first: the "unpaid" sentence
+  sits in the suppliers' section intro, money is written `S$1,234.00` (sign in front) under
+  `Overdue (S$)` and `Amount (S$)` columns, and the title keeps the week's date ("Weekly AR/AP
+  summary, week of 23 Nov 2026"). Both come from one set of figures
   (`summary_facts`), so totals, counts and changes always match. Lists are cut to the sender's report
   limits (25 rows a section) with "+K more" rows. The n8n workflow checks it with the sender's own
   closed report check and still accepts the older `v1` event (no `report`). Remove that `v1` path
@@ -637,10 +643,10 @@ With `"all"`, most suppliers have no invoice in the scope, so the weekly does no
 as "amount due unknown": one line says "All suppliers are included; suppliers with no invoice ...
 keyed in AutoCount are not listed." (or, when no supplier has one, "All suppliers are included, but
 no invoice ... is keyed in AutoCount, so no amount due is known."). The AP due reminder works the
-same with a list or `"all"`: each invoice in the scope once, at most 30 per email.
+same with a list or `"all"`: each invoice in the scope once, at most 24 per email.
 
 Move `ap_scope.from_doc_date` only forward. Moving it back (or to `null`) brings older invoices,
-which all read unpaid, into both emails at once: the reminder lists each of them as "was due" (30 a
+which all read unpaid, into both emails at once: the reminder lists each of them as "was due" (24 a
 day until done), and its `keyed` list carries every one; above 1000 selected open invoices
 (`KEYED_MAX`) the reminder sends nothing and reports `reminder_status: error` until the scope is
 narrowed.
@@ -657,17 +663,29 @@ default** (`reminder.enabled: false`).
 - **When:** every day from `reminder.send_hour` (9), on the first successful hourly run; if the send
   fails, the next hourly run tries again that day. The POST goes every day, even with nothing to
   list (the daily heartbeat).
-- **What:** one POST of `xb.ac2.ap_due_reminder.v1` (`schema`, `event`, `run_id`, `day`, `lines`,
-  `keyed`) to its own n8n workflow `AC2 AP Due Reminder`
+- **What:** one POST of `xb.ac2.ap_due_reminder.v2` (`schema`, `event`, `run_id`, `day`, `lines`,
+  `keyed`, `report`) to its own n8n workflow `AC2 AP Due Reminder`
   ([`n8n-workflows/accounts_reminder.workflow.json`](../../n8n-workflows/accounts_reminder.workflow.json)),
-  which sends the lines through `XB Accounts Notice Email` (kind `AP_DUE`, ref `apdue:<day>`):
-  subject `[XB accounts] Supplier payment due <day>`, to the director cc the accounts lead. Empty
-  lines: no email.
+  which sends the lines and the report through `XB Accounts Notice Email` (kind `AP_DUE`, ref
+  `apdue:<day>`): subject `[XB accounts] Supplier payment due <day>`, to the director cc the
+  accounts lead. Empty lines: no email (and `report` is `null`).
+- **Report** (`report`, the email's HTML; the lines stay its plain-text part): a table-first `TO DO`
+  report titled "N supplier invoice(s) to pay, <day>" (for example "3 supplier invoices to pay,
+  Sat 21 Nov 2026"), the total in the headline ("S$1,440.00 in all; 1 already past its due date."),
+  one table with one row per invoice (Supplier with its code as a tag, Invoice, Due, Amount (S$); a
+  due date already past is amber and reads "..., past due"; a foreign-currency invoice shows its own
+  amount under the row), a "+K more in the next email" row when the list is cut, the next step "Pay
+  or schedule each invoice. If one is already paid, ignore its row." and one note: when an invoice is
+  listed and this runbook. The n8n workflow checks it with the sender's own closed report check
+  (`AP_REMINDER_REPORT` otherwise) and still accepts the older `v1` event (no `report`, sent as lines
+  only). Remove that `v1` path only once the VM has sent a `v2` reminder and the rollback window to
+  pre-v2 exporter code is closed (owner: the automation programme Controller; tracked as a follow-up
+  in the automation programme issue).
 - **Which invoices:** each open invoice of the selected suppliers ("Supplier scope") on the day it is
   `reminder.lead_working_days` (3) working days before its due date. Weekends and the dates in
   `reminder.public_holidays` are not working days. An invoice keyed later than that (or already
   overdue) is listed on the next run, as "due" or "was due". Each invoice is listed **once, ever**
-  (AutoCount cannot tell us it was paid). At most 30 per email; the rest follow the next day.
+  (AutoCount cannot tell us it was paid). At most 24 per email; the rest follow the next day.
 - **`keyed`:** every selected open invoice as `creditor`, `doc_no` and `ref` (the supplier's own
   reference, AutoCount `RefNo2`), for the later not-keyed check. Not emailed.
 - **State:** `arap_reminder_state.json` in `archive_root` (local only): each reminded invoice
@@ -713,6 +731,11 @@ rollback window is closed.
 | L1 | **n8n (server PC):** import `XB Accounts Notice Email` in test mode (its own runbook); back up and re-import the weekly summary workflow; import `AC2 AP Due Reminder` with a new private path and the AR/AP alert's Header Auth credential; activate both; one test POST to each (two `[XB accounts TEST]` emails to the operations inbox). | "ACCOUNTS NOTICES SERVER" | Re-apply the summary backup; deactivate the two new workflows. |
 | L2 | **VM:** new pinned clone at the merge commit and re-point ("Step T1" pattern), one green run, then add `ap_scope` (the selected creditor codes or `"all"`, `from_doc_date`) and `reminder` (enabled, the new path, `XB_AC2_ARAP_ALERT_SECRET`, the public holidays); `--dry-run-config` (`reminder_enabled: true`, `ap_scope_creditors` > 0 or `"all"`); next runs show `reminder_status` `sent` or `not_due`. | "ACCOUNTS NOTICES VM" | Remove the `ap_scope` and `reminder` blocks first, then re-point back. |
 | L3 | **n8n:** after the owner has seen at least two TEST weeklies and one TEST reminder: `XB Accounts Notice Email` to real mode: `test_mode` false, the director, accounts lead and accounts inbox addresses, and the accounts kinds going live listed in `live_kinds` (for example `AR_OVERDUE_WEEKLY,AP_DUE`; a kind not listed stays a TEST email to the operations inbox). | "ACCOUNTS NOTICES LIVE" | Set `test_mode` back to `true`, or take the kinds out of `live_kinds`. |
+
+**The reminder report (`v2`) goes in the same order:** first back up, update and publish `AC2 AP
+Due Reminder` on the server PC (it then accepts `v1` and `v2`), then move the VM's pinned clone to
+the code that sends `v2`. Both stay in test mode. Rollback: re-point the VM first, then re-apply the
+workflow backup. The step prompts are private (mailbox).
 
 ## What happens next
 
