@@ -208,7 +208,8 @@ class WorkflowShapeTests(unittest.TestCase):
         self.assertIs(inputs["convertFieldsToString"], False)
         sub = json.loads(SUB_WORKFLOW.read_text(encoding="utf-8"))
         trigger = next(n for n in sub["nodes"] if n["type"] == "n8n-nodes-base.executeWorkflowTrigger")
-        self.assertEqual([(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]],
+        self.assertEqual([(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]
+                          if v["name"] != "report"],  # the sender's optional table-first input (#117 E1)
                          [(f["id"], f["type"]) for f in inputs["schema"]])
         # No automatic retry: a retried call could send a second email.
         for key in ("retryOnFail", "maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
@@ -275,7 +276,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
                      "Writes 24h: AC2 creates=1", "Shopify writes=0", "Alert refs: memberno_conflict ***042",
                      "Open: links=1234 (yesterday 1230)", "Members per type: -=1, GUEST=12, MEMBER=2000",
                      "New AC2 members 24h: total=3 by sync=1 by staff (till/HQ)=2",
-                     "Owner AutoCount session: not checked", "Daily summary email (#288 slice 3)", "System: MEMBER-SYNC | Daily summary"):
+                     "Owner AutoCount session: not checked", "Daily summary email (#288 slice 3)", "MEMBER-SYNC | Daily summary | XB automation: never folded"):
             self.assertIn(line, text)
         self.assertEqual(result["out"][0]["json"]["severity"], "INFO")
 
