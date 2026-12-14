@@ -16,7 +16,7 @@ The courier statement downloader (`courier-statement-downloader/`) files the cou
 | Part | Where | Notes |
 |---|---|---|
 | Code | a pinned clone `C:\XB\golive\automation-courier-<sha7>` | The task and the shortcut run from it, never from a shared checkout. |
-| Python and its browser | a private runtime folder outside the repository | `python -m pip install -r requirements.txt`, then `python -m playwright install chromium` as the task's Windows user (or set `PLAYWRIGHT_BROWSERS_PATH` for that user). |
+| Python and its browser | a runtime folder outside the repository | `python -m pip install -r requirements.txt`, then `python -m playwright install chromium` as the task's Windows user (or set `PLAYWRIGHT_BROWSERS_PATH` for that user). Keep Windows' usual access on the browser folder (Users may read and run): the sign-in window runs Chrome's sandbox, which cannot start from a folder only one user may read. Never put the browser inside the private sign-in folder. |
 | Config | a private `courier.local.json` beside the runtime | From `config/courier.example.json`. Holds no secret. `account.expected_sha256` is computed on the PC from the account name as the page shows it. |
 | Sign-in folder | `session.profile_dir` | Made private by `scripts/setup_courier_session.ps1` (only the task's Windows user and SYSTEM). Holds the session: never copied, printed or backed up. |
 | State and staging | `paths.state_dir`, `paths.staging_dir` | The run record (sign-ins, visits, the latch and its alert) and the staged files. |
