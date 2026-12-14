@@ -9,7 +9,7 @@ It is hands-off (owner, 21 Nov 2026): set up once, and the owner hears from it o
 ## For the owner
 
 - Every night at 3 am the kit tags on the website are brought up to date with the trip kit rules. You get no email when it works.
-- You get an email only when something needs fixing. Each email says in plain words what happened and ends with "Ask Claude to check." Forward it to Claude or open a chat and paste it.
+- You get an email only when something needs fixing. Each email's subject says what happened (for example "Kit tags: product updates failed"), a short table shows the problem, and it ends "Next: Forward this email to Claude." Forward it to Claude or open a chat and paste it.
 - If a person on the team adds or removes a kit tag by hand after the workflow changed it, the workflow leaves that product's tag as the person set it.
 - If one night it plans to take products out of kits far more than usual, it changes nothing that night and emails you. Nothing on the website changes until Claude has looked.
 - If many kit tags it set were changed back by someone or something else since the night before (for example a bulk import or another app), it also changes nothing that night and emails you, so this never goes unnoticed.
@@ -53,19 +53,19 @@ Both use the same internal threshold (not an owner setting, never in owner text)
 
 ## Emails (through `XB Ops Alert Email`, system `KIT-RETAG`)
 
-Only errors are emailed. A good run, a quiet run and a dry run send nothing. Every email is one `ERROR`, subject `[XB alert] KIT-RETAG ERROR <short>`, first line in plain English ending "Ask Claude to check.", second line `Detail for Claude: ...` with closed codes. After the email the run ends as failed (`End Run As Failed`).
+Only errors are emailed. A good run, a quiet run and a dry run send nothing. Every email is one `ERROR` with a table-first report (step E3b): subject `[XB alert] <title>` with the title below (one fixed outcome per problem, so repeats thread in Gmail), one top line, a What / Status / Count / Detail table (one row per problem; a failed write's closed code is the row's small tag), "Next: Forward this email to Claude." and the runbook plus `KIT-RETAG ERROR <short>` in the small print. The plain-text part carries one line per table row. After the email the run ends as failed (`End Run As Failed`), also when the sender refuses or cannot send it.
 
-| `short` | When | First line (plain English) |
+| `short` | When | Subject title, then the top line |
 | --- | --- | --- |
-| `could_not_sign_in` | Token request failed (`http_4xx`, `request_error`, `no_token`) | ...could not sign in to Shopify. Nothing was changed. |
-| `could_not_read_products` | A product page failed: HTTP error, `throttled` (THROTTLED), `graphql_errors`, `no_data`, `no_page` | ...could not read the product list from Shopify. Nothing was changed. |
-| `product_list_incomplete` | Pages missing, count not exact, scanned count different from Shopify's exact count, duplicate ids, bad rows | ...got an incomplete product list from Shopify. Nothing was changed. |
-| `stopped_unusual_removals` | Removal brake | "Kit tags on the website: tonight's run stopped itself because it planned to remove more tags than normal. Nothing was changed. Ask Claude to check." |
-| `stopped_outside_changes` | Outside-changes stop | "Kit tags on the website: many kit tags were changed outside the re-tagger since last night, so nothing was changed tonight. Ask Claude to check." |
-| `some_updates_failed` | Any write: HTTP error, GraphQL error (THROTTLED included), missing data, wrong product, `userErrors` | ...could not update some products. The other products were updated. (or: could not update the products on its list.) |
-| `unexpected_error` | A Code node failed | Before `Write Tag Changes` ran: ...stopped on an unexpected error before it changed anything. Nothing was changed. After it ran (or if n8n cannot tell): ...stopped on an unexpected error. Some products may already have been updated. |
+| `could_not_sign_in` | Token request failed (`http_4xx`, `request_error`, `no_token`) | Kit tags: Shopify sign-in failed. Tonight's run could not sign in to Shopify. Nothing was changed. |
+| `could_not_read_products` | A product page failed: HTTP error, `throttled` (THROTTLED), `graphql_errors`, `no_data`, `no_page` | Kit tags: product list not read. Tonight's run could not read the product list from Shopify. Nothing was changed. |
+| `product_list_incomplete` | Pages missing, count not exact, scanned count different from Shopify's exact count, duplicate ids, bad rows (one row each) | Kit tags: product list incomplete. Tonight's run got an incomplete product list from Shopify. Nothing was changed. |
+| `stopped_unusual_removals` | Removal brake | Kit tags: run stopped, too many removals. Tonight's run stopped itself because it planned to remove more kit tags than normal. Nothing was changed. |
+| `stopped_outside_changes` | Outside-changes stop | Kit tags: run stopped, many outside changes. Many kit tags were changed outside the re-tagger since last night, so nothing was changed tonight. |
+| `some_updates_failed` | Any write: HTTP error, GraphQL error (THROTTLED included), missing data, wrong product, `userErrors` (one row per failure kind) | Kit tags: product updates failed. Tonight's run updated N of M products; the others failed. (or: could not update the M products on its list.) |
+| `unexpected_error` | A Code node failed | Kit tags: run stopped on an unexpected error. Before `Write Tag Changes` ran: ...stopped on an unexpected error before it changed anything. Nothing was changed. After it ran (or if n8n cannot tell): ...stopped on an unexpected error. Some products may already have been updated. |
 
-Lines carry counts, product handles (lower case) and closed codes; never titles, tag lists, customer data or tokens. A failed write is not added to the record and is tried again the next night (tag writes are safe to repeat).
+Rows carry counts, product handles (lower case, as many as fit, then "and N more") and closed codes; never titles, tag lists, customer data, tokens or the stops' internal threshold. A failed write is not added to the record and is tried again the next night (tag writes are safe to repeat).
 
 Executions are not saved (success and error both `none`, manual runs not saved), because items after the token step carry the 24-hour access token.
 

@@ -4,9 +4,14 @@ No n8n instance, Gmail account or VM is contacted. The committed Code node is ex
 local Node runtime against events built by the real wrapper (xb_member_sync_alert.build_event),
 and its output is checked against the committed Code node of the shared XB Ops Alert Email
 sub-workflow. The workflow is a copy of the AC2 sales alert's shape (ac2_sales_alert.workflow.json);
-the tests pin that the graph, settings and responses stay the same. Every value here is synthetic.
+the tests pin that the graph, settings and responses stay the same. Each accepted request also goes
+through the sender's fold decision and renderer, so the subject and the table-first email (#117 email
+tables E3b) are checked as the sender builds them. Every value here is synthetic.
 """
 
+import base64
+import email
+import email.policy
 import json
 import re
 import shutil
@@ -42,17 +47,28 @@ const fs = require('fs');
 const [workflowPath, subPath, casesPath] = process.argv.slice(2);
 const codeOf = (path, name) => JSON.parse(fs.readFileSync(path, 'utf8')).nodes.find((n) => n.name === name).parameters.jsCode;
 const code = codeOf(workflowPath, 'Validate Alert Event');
-const subCode = codeOf(subPath, 'Validate Alert Request');
 const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
-const results = cases.map((body) => {
+// The shared sender's own nodes, in order: check the request, decide on an empty log, render the email.
+const runNode = (name, items, refs) => new Function('$input', '$', codeOf(subPath, name))(
+  { all: () => items.map((json) => ({ json })) }, (ref) => ({ first: () => ({ json: refs[ref] }) }));
+const sendThrough = (call) => {
+  const [checked] = runNode('Validate Alert Request', [call], {});
+  if (checked.json.valid !== true) return { checked: checked.json };
+  const [plan] = runNode('Decide Fold Or Send', [{}], { 'Validate Alert Request': checked.json });
+  const [mail] = runNode('Render Email', [], { 'Decide Fold Or Send': plan.json });
+  return { checked: checked.json, subject: plan.json.mail.subject, raw: mail.json.raw, render_code: mail.json.render_code };
+};
+const results = cases.map((c) => {
+  const body = c.body;
   const $input = { all: () => [{ json: { body, headers: { 'x-xb-alert-token': 'FAKE-SECRET-NOT-READ' } } }] };
   try {
     const out = new Function('$input', code)($input);
     let sub = null;
     if (out.length === 1 && out[0].json.valid === true) {
       const j = out[0].json;
-      const call = { system: 'MEMBER-SYNC', severity: j.severity, key: j.key, short: j.short, lines: j.lines };
-      sub = new Function('$input', subCode)({ all: () => [{ json: call }] });
+      const call = { system: 'MEMBER-SYNC', severity: j.severity, key: j.key, short: j.short, lines: j.lines, report: j.report };
+      if (c.mutate === 'status_ok') call.report = { ...call.report, status: 'OK' };
+      sub = sendThrough(call);
     }
     return { ok: true, out, sub };
   } catch (error) {
@@ -73,6 +89,12 @@ LONGEST = "bridge_read_failed:" + "a" * 61  # 80 characters, the sync's longest 
 def event(*codes, **details):
     problems = {code: details.get(code, DETAILS.get(code)) for code in codes}
     return alert.build_event(problems, NOW)
+
+
+def mail_parts(raw):
+    """(html, text) of the base64url MIME message the sender's Render Email node builds."""
+    message = email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
+    return message.get_body(("html",)).get_content(), message.get_body(("plain",)).get_content()
 
 
 def nodes_of(workflow):
@@ -168,6 +190,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             harness = Path(tmp) / "harness.js"
             harness.write_text(HARNESS, encoding="utf-8")
             cases_path = Path(tmp) / "cases.json"
+            cases = [case if isinstance(case, dict) and "body" in case else {"body": case} for case in cases]
             cases_path.write_text(json.dumps(cases), encoding="utf-8")
             done = subprocess.run([shutil.which("node"), str(harness), str(WORKFLOW), str(SUB_WORKFLOW), str(cases_path)],
                                   capture_output=True, text=True, timeout=60)
@@ -175,39 +198,52 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         return json.loads(done.stdout)
 
     def test_real_wrapper_events_render_a_closed_email_request(self):
+        # (event, key, short, title, table rows as "what [code] | status | count | detail")
         cases = [
             (event("sync_refused"), "sync_refused:sync_config_unreadable", "sync_refused:sync_config_unreadable",
-             ["Member sync: ERROR", "- The sync refused to run: sync_config_unreadable.", "Time: 2026-12-07 09:05 SGT",
-              'section "Error alerts"', "Next: forward this email to Claude."]),
-            (event("sync_crashed", sync_crashed=-1073741510), "sync_crashed", "sync_crashed", ["(exit code -1073741510)"]),
+             "Member sync refused to run",
+             ["- Sync refused to run [sync_refused] | FAIL | - | Reason: sync_config_unreadable. Tries again in 15 minutes"]),
+            (event("sync_crashed", sync_crashed=-1073741510), "sync_crashed", "sync_crashed", "Member sync ended on an error",
+             ["- Run ended on an unexpected error [sync_crashed] | FAIL | - | Exit code -1073741510"]),
             (event("runs_unfinished", "uncertain_writes"), "runs_unfinished", "runs_unfinished+1",
-             ["- 2 sync run(s) in the last hour did not finish.", "- 3 write(s) are uncertain"]),
+             "Member sync runs did not finish",
+             ["- Runs in the last hour that did not finish [runs_unfinished] | FAIL | 2 | ",
+              "- Uncertain writes [uncertain_writes] | FAIL | 3 | Each holds its customer until checked"]),
             (event("sync_refused", sync_refused=LOGIN_REJECTED), "sync_refused:bridge_read_failed:autocount_login_rejected",
-             "sync_refused:bridge_read_failed:autocount_login_rejected",
-             ["- The sync refused to run: bridge_read_failed:autocount_login_rejected."]),
+             "sync_refused:bridge_read_failed:autocount_login_rejected", "Member sync refused to run",
+             ["- Sync refused to run [sync_refused] | FAIL | - | Reason: bridge_read_failed:autocount_login_rejected. "
+              "Tries again in 15 minutes"]),
             (event("possible_duplicate_member", "shopify_write", "alert_unexpected",
                    alert_unexpected=["created_time_missing", "member_linked_to_other_customer"]),
-             "possible_duplicate_member", "possible_duplicate_member+2",
-             ["possible duplicate member", "Shopify customer create",
-              "- A sync run raised an alert that is not a staff matter: created_time_missing.\n"
-              "- A sync run raised an alert that is not a staff matter: member_linked_to_other_customer."]),
+             "possible_duplicate_member", "possible_duplicate_member+2", "Member sync found a possible duplicate member",
+             ["- Possible duplicate member [possible_duplicate_member] | FAIL | - | ",
+              "- Shopify customer create while creates are off [shopify_write] | FAIL | - | Or a create is uncertain",
+              "- Run alert that is not a staff matter [alert_unexpected] | FAIL | - | created_time_missing",
+              "- Run alert that is not a staff matter [alert_unexpected] | FAIL | - | member_linked_to_other_customer"]),
             (event("alert_unexpected"), "alert_unexpected:changelog_id_reset_detected",
-             "alert_unexpected:changelog_id_reset_detected", ["not a staff matter: changelog_id_reset_detected."]),
+             "alert_unexpected:changelog_id_reset_detected", "Member sync raised an unexpected alert",
+             ["- Run alert that is not a staff matter [alert_unexpected] | FAIL | - | changelog_id_reset_detected"]),
         ]
         results = self.run_cases([body for body, *_ in cases])
-        for (body, key, short, expected), result in zip(cases, results):
+        for (body, key, short, title, rows), result in zip(cases, results):
             with self.subTest(short=short):
                 self.assertTrue(result["ok"], result)
                 (item,) = result["out"]
-                self.assertEqual(set(item["json"]), {"valid", "severity", "key", "short", "lines"})
+                self.assertEqual(set(item["json"]), {"valid", "severity", "key", "short", "lines", "report"})
                 self.assertEqual((item["json"]["severity"], item["json"]["key"], item["json"]["short"]), ("ERROR", key, short))
-                text = "\n".join(item["json"]["lines"])
-                for line in expected:
-                    self.assertIn(line, text)
+                report = item["json"]["report"]
+                self.assertEqual((report["title"], report["status"], report["period"]), (title, "FAIL", "7 Dec 2026, 09:05 SGT"))
+                self.assertEqual(report["next"], "Forward this email to Claude.")
+                # At most one small-print note (G2 L2): the sender adds its own line.
+                self.assertEqual(report["notes"], ['Runbook: docs/autocount2-automation/member_sync_phase1.md, section "Error alerts"'])
+                # One `lines` entry per table row, then the Next line: the text-only fallback (G2 L3).
+                self.assertEqual(item["json"]["lines"], rows + ["Next: Forward this email to Claude."])
+                self.assertEqual(report["headline"], "A member sync run had a problem to fix." if len(rows) == 1
+                                 else "A member sync run had %d problems to fix." % len(rows))
                 for leak in ("FAKE-SECRET",) + OTHER_SYSTEMS:
                     self.assertNotIn(leak, json.dumps(item))
-                (sub,) = result["sub"]
-                self.assertIs(sub["json"]["valid"], True, sub)
+                self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+                self.assertEqual(result["sub"]["subject"], "[XB alert] " + title)
 
     def test_every_code_and_the_full_set_are_accepted_by_the_shared_email_sub_workflow(self):
         cases = [event(code) for code in alert.ALERT_CODES]
@@ -222,13 +258,79 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
                 (item,) = result["out"]
                 self.assertIs(item["json"]["valid"], True, item)
                 extra = len(body["unexpected_alerts"]) - 1 if body["unexpected_alerts"] else 0
-                self.assertEqual(len(item["json"]["lines"]), len(body["codes"]) + extra + 6)
+                rows = item["json"]["report"]["sections"][0]["rows"]
+                self.assertEqual(len(rows), len(body["codes"]) + extra)
+                self.assertEqual(len(item["json"]["lines"]), len(rows) + 1)
                 for line in item["json"]["lines"]:
                     self.assertRegex(line, LINE_RE)
                 self.assertRegex(item["json"]["key"], r"^[A-Za-z0-9_:+.-]{1,120}$")
                 self.assertRegex(item["json"]["short"], r"^[A-Za-z0-9_:+.-]{1,120}$")
-                (sub,) = result["sub"]
-                self.assertIs(sub["json"]["valid"], True, sub)
+                sub = result["sub"]
+                self.assertIs(sub["checked"]["valid"], True, sub)
+                self.assertEqual(sub["render_code"], "", sub)
+
+    def test_each_first_code_has_its_own_stable_subject(self):
+        # #117 email tables: the subject is the outcome of the first problem (decision 1A), never a time or a count,
+        # so a repeat of the same problem threads in Gmail. Pinned word for word.
+        subjects = {
+            "sync_refused": "Member sync refused to run",
+            "sync_timed_out": "Member sync run took too long",
+            "sync_crashed": "Member sync ended on an error",
+            "sync_no_answer": "Member sync run gave no result",
+            "runs_unfinished": "Member sync runs did not finish",
+            "uncertain_writes": "Member sync has uncertain writes",
+            "possible_duplicate_member": "Member sync found a possible duplicate member",
+            "member_type_unknown": "Member sync: member type missing in AutoCount",
+            "shopify_write": "Member sync: unexpected Shopify customer create",
+            "alert_unexpected": "Member sync raised an unexpected alert",
+            "digest_failed": "Member sync run log not readable",
+        }
+        self.assertEqual(set(subjects), set(alert.ALERT_CODES))
+        cases = [event(code) for code in subjects] + [event("uncertain_writes", uncertain_writes=7),
+                                                       event("runs_unfinished", "digest_failed", runs_unfinished=9)]
+        expected = list(subjects.values()) + [subjects["uncertain_writes"], subjects["runs_unfinished"]]
+        for body, title, result in zip(cases, expected, self.run_cases(cases)):
+            with self.subTest(codes=body["codes"]):
+                self.assertEqual(result["sub"]["subject"], "[XB alert] " + title)
+
+    def test_the_email_renders_the_table_and_its_text_part(self):
+        body = event("sync_refused", "uncertain_writes", sync_refused=LOGIN_REJECTED, uncertain_writes=4)
+        (result,) = self.run_cases([body])
+        sub = result["sub"]
+        self.assertEqual(sub["render_code"], "")
+        html, text = mail_parts(sub["raw"])
+        self.assertIn(">Member sync refused to run<", html)
+        self.assertTrue(text.startswith("MEMBER SYNC REFUSED TO RUN\r\nFAIL | 7 Dec 2026, 09:05 SGT"), text)
+        for part in ("Reason: bridge_read_failed:autocount_login_rejected", "Uncertain writes",
+                     "7 Dec 2026, 09:05 SGT", "Forward this email to Claude.", "member_sync_phase1.md"):
+            self.assertIn(part, html)
+            self.assertIn(part, text)
+        self.assertIn("What | Status | Count | Detail", text)
+        self.assertIn("MEMBER-SYNC | ERROR | sync_refused:bridge_read_failed:autocount_login_rejected", text)
+        self.assertLessEqual(len(html), 80000)
+
+    def test_a_refused_report_still_answers_an_error_to_the_vm(self):
+        # The "email failed" path: when the sender refuses this caller's report it answers `rejected`, and the
+        # workflow answers 500 (never 200), so the VM records the failure and tries again.
+        (result,) = self.run_cases([{"body": event("digest_failed"), "mutate": "status_ok"}])
+        self.assertEqual(result["sub"]["checked"], {"valid": False, "reason": "OPS_ALERT_REPORT_STATUS"})
+        workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+        nodes = nodes_of(workflow)
+        edges = edges_of(workflow)
+        handled = nodes["Email Was Handled"]["parameters"]["conditions"]["conditions"][0]["leftValue"]
+        failed = nodes["Email Send Failed"]["parameters"]["conditions"]["conditions"][0]["leftValue"]
+        self.assertEqual(handled, "={{ ['sent', 'folded', 'folded_flood'].includes($json.outcome) }}")
+        self.assertEqual(failed, "={{ $json.outcome === 'send_failed' }}")
+        self.assertIn(("Email Was Handled", 1, "Email Send Failed"), edges)
+        self.assertIn(("Email Send Failed", 1, "Respond Internal Error"), edges)
+        self.assertIn((CALL_NODE, 1, "Respond Internal Error"), edges)
+        self.assertEqual(nodes["Respond Internal Error"]["parameters"]["options"]["responseCode"], 500)
+        call = nodes[CALL_NODE]
+        self.assertEqual(call["onError"], "continueErrorOutput")
+        self.assertEqual(call["parameters"]["workflowInputs"]["value"]["report"], "={{ $json.report }}")
+        self.assertEqual([(f["id"], f["type"]) for f in call["parameters"]["workflowInputs"]["schema"]],
+                         [("system", "string"), ("severity", "string"), ("key", "string"), ("short", "string"),
+                          ("lines", "array"), ("report", "object")])
 
     def test_every_departure_from_the_contract_is_rejected(self):
         base = event("runs_unfinished")

@@ -1,15 +1,18 @@
 """Offline contract of the inactive "XB Kit Re-tagger" n8n workflow (#269 Part A, hands-off fix 1).
 
 No n8n instance, Shopify store or email account is contacted. The committed Code nodes, the
-pagination and IF expressions and the shared sender's own `Validate Alert Request` node are executed
-with the local Node runtime against synthetic Shopify pages and a synthetic workflow static data
-record. Every product, handle and id here is fake.
+pagination and IF expressions and the shared sender's own `Validate Alert Request`, `Decide Fold Or Send`
+and `Render Email` nodes are executed with the local Node runtime against synthetic Shopify pages and a
+synthetic workflow static data record. Every product, handle and id here is fake.
 The rules fixture `tests/fixtures/xb_kit_rules_v1.fixture` is the logic subset (slots[*].any,
 profiles[*].slots, exclude.title_words, exclude.types) of the XT partner pack `XB_kit_rules.json`
 v1 (22 Oct 2026, sha256 55bec65ee29fe1bdc4425920d85358cfa321f2c050a01f04d2c121bde4b6e1f5).
 """
 
+import base64
 import copy
+import email
+import email.policy
 import json
 import re
 import shutil
@@ -46,10 +49,19 @@ RECORD = "kitTagRecord"
 NOW_MS = int(datetime(2026, 11, 20, 19, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
 TODAY = "2026-11-21"
 FAKE_TOKEN = "fake-access-token-0000000000"
-OUTSIDE_LINE = ("Kit tags on the website: many kit tags were changed outside the re-tagger since last night, so "
-                "nothing was changed tonight. Ask Claude to check.")
-BRAKE_LINE = ("Kit tags on the website: tonight's run stopped itself because it planned to remove more tags than "
-              "normal. Nothing was changed. Ask Claude to check.")
+# #117 email tables: each problem has its own outcome title (decision 1A), so its subject is stable and repeats thread.
+TITLES = {
+    "could_not_sign_in": "Kit tags: Shopify sign-in failed",
+    "could_not_read_products": "Kit tags: product list not read",
+    "product_list_incomplete": "Kit tags: product list incomplete",
+    "stopped_unusual_removals": "Kit tags: run stopped, too many removals",
+    "stopped_outside_changes": "Kit tags: run stopped, many outside changes",
+    "some_updates_failed": "Kit tags: product updates failed",
+    "unexpected_error": "Kit tags: run stopped on an unexpected error",
+}
+OUTSIDE_HEADLINE = "Many kit tags were changed outside the re-tagger since last night, so nothing was changed tonight."
+BRAKE_HEADLINE = ("Tonight's run stopped itself because it planned to remove more kit tags than normal. "
+                  "Nothing was changed.")
 # Words the owner never sees in an email (owner, 21 Nov 2026).
 JARGON = re.compile(r"\b(pin|pins|pinned|cap|caps|override)\b|ks-|kit-pin|CHANGE_CAP|REMOVE_CAP|CAP_OVERRIDE", re.I)
 
@@ -236,15 +248,38 @@ class KitRetaggerBase(unittest.TestCase):
                                for body in bodies])
         return [out[0]["json"] for out in outs]
 
+    def send(self, alert):
+        """The shared sender's own nodes on one request: check it, decide on an empty log, render the email."""
+        (checked,) = self.validate_alerts([alert])
+        if checked.get("valid") is not True:
+            return {"checked": checked}
+        (plan,) = self.run_cases([{"workflow": "sender", "node": "Decide Fold Or Send", "items": [{}],
+                                   "nodes": {"Validate Alert Request": checked}}])
+        (mail,) = self.run_cases([{"workflow": "sender", "node": "Render Email", "items": [],
+                                   "nodes": {"Decide Fold Or Send": plan[0]["json"]}}])
+        return {"checked": checked, "subject": plan[0]["json"]["mail"]["subject"], **mail[0]["json"]}
+
     def assert_owner_alert(self, alert):
-        """Every email is one plain-English ERROR the shared sender accepts."""
+        """Every email is one table-first ERROR (#117 email tables E3b) the shared sender accepts and renders."""
+        self.assertEqual(set(alert), {"severity", "key", "short", "lines", "report"})
         self.assertEqual(alert["severity"], "ERROR")
         self.assertEqual(alert["key"], alert["short"])
-        self.assertTrue(alert["lines"][0].startswith("Kit tags on the website: "), alert["lines"][0])
-        self.assertTrue(alert["lines"][0].endswith("Ask Claude to check."), alert["lines"][0])
-        self.assertIsNone(JARGON.search("\n".join([alert["short"]] + alert["lines"])), alert)
-        (out,) = self.validate_alerts([alert])
-        self.assertIs(out.get("valid"), True, (out, alert))
+        report = alert["report"]
+        self.assertEqual(report["title"], TITLES[alert["key"]])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["next"], "Forward this email to Claude.")
+        self.assertEqual(report["notes"], ["Runbook: docs/xb_kit_retagger.md"])  # G2 L2: one note
+        (section,) = report["sections"]
+        rows = section["rows"]
+        # One `lines` entry per table row, then the Next line: the text-only fallback (G2 L3).
+        self.assertEqual(alert["lines"], ["- " + r["cells"][0] + (" [" + r["tag"] + "]" if r.get("tag") else "") + " | "
+                                          + " | ".join(r["cells"][1:]) for r in rows] + ["Next: Forward this email to Claude."])
+        self.assertIsNone(JARGON.search(json.dumps(alert)), alert)
+        sent = self.send(alert)
+        self.assertIs(sent["checked"].get("valid"), True, (sent["checked"], alert))
+        self.assertEqual(sent["subject"], "[XB alert] " + TITLES[alert["key"]])
+        self.assertEqual(sent["render_code"], "", sent)
+        return report, rows
 
     def route(self, item):
         """The two IF nodes on a plan or check item: (goes to the writes, goes to the error email)."""
@@ -386,8 +421,10 @@ class KitRetaggerShapeTests(KitRetaggerBase):
         self.assertEqual(p["workflowId"]["value"], "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID")
         self.assertEqual(p["workflowInputs"]["value"], {
             "system": SYSTEM, "severity": "={{ $json.alert.severity }}", "key": "={{ $json.alert.key }}",
-            "short": "={{ $json.alert.short }}", "lines": "={{ $json.alert.lines }}"})
-        self.assertEqual([s["id"] for s in p["workflowInputs"]["schema"]], ["system", "severity", "key", "short", "lines"])
+            "short": "={{ $json.alert.short }}", "lines": "={{ $json.alert.lines }}", "report": "={{ $json.alert.report }}"})
+        self.assertEqual([(s["id"], s["type"]) for s in p["workflowInputs"]["schema"]],
+                         [("system", "string"), ("severity", "string"), ("key", "string"), ("short", "string"),
+                          ("lines", "array"), ("report", "object")])
         self.assertEqual((p["mode"], node["onError"]), ("each", "continueRegularOutput"))
         self.assertNotIn("retryOnFail", node)
         stop = self.nodes[STOP]
@@ -810,11 +847,12 @@ class KitRetaggerBrakeTests(KitRetaggerBase):
         self.assertEqual((plan["mode"], plan["writes"]), ("braked", []))
         self.assertEqual(after, before)  # the record is not pruned or touched either
         alert = plan["alert"]
-        self.assertEqual((alert["key"], alert["lines"][0]), ("stopped_unusual_removals", BRAKE_LINE))
-        self.assertEqual(alert["lines"][1], "Detail for Claude: 30 of 30 tagged products would lose kit tags; run it by "
-                                            "hand with DRY_RUN on and read the plan.")
-        self.assertNotIn("10", " ".join(alert["lines"]))  # the internal limit is never shown
-        self.assert_owner_alert(alert)
+        self.assertEqual(alert["key"], "stopped_unusual_removals")
+        report, rows = self.assert_owner_alert(alert)
+        self.assertEqual(report["headline"], BRAKE_HEADLINE)
+        self.assertEqual(rows, [{"cells": ["Products that would lose kit tags", "FAIL", "30",
+                                           "Of 30 tagged products: run it by hand with DRY_RUN on and read the plan"]}])
+        self.assertNotIn("10", json.dumps(report))  # the internal limit is never shown
         # No writes, to the error email, which leads only to End Run As Failed.
         self.assertEqual(self.route(plan), (False, True))
         self.assertEqual(self.workflow["connections"][SEND]["main"], [[{"node": STOP, "type": "main", "index": 0}]])
@@ -861,9 +899,16 @@ class KitRetaggerOutsideChangesTests(KitRetaggerBase):
                 self.assertEqual(over["summary"]["new_person_" + kind], 24)
                 self.assertEqual(after, before)  # record untouched
                 alert = over["alert"]
-                self.assertEqual((alert["key"], alert["lines"][0]), ("stopped_outside_changes", OUTSIDE_LINE))
-                self.assertNotIn("10", " ".join(alert["lines"]))
-                self.assert_owner_alert(alert)
+                self.assertEqual(alert["key"], "stopped_outside_changes")
+                report, rows = self.assert_owner_alert(alert)
+                self.assertEqual(report["headline"], OUTSIDE_HEADLINE)
+                tagged = "Of %d tagged products" % over["summary"]["tagged"]
+                self.assertEqual(rows, [
+                    {"cells": ["Products that lost kit tags this workflow added", "FAIL" if kind == "removed" else "OK",
+                               "24" if kind == "removed" else "0", tagged]},
+                    {"cells": ["Products that got back kit tags this workflow removed", "FAIL" if kind == "added" else "OK",
+                               "24" if kind == "added" else "0", tagged]}])
+                self.assertNotIn("23", json.dumps(report))  # the internal limit is never shown
                 self.assertEqual(self.route(over), (False, True))
 
     def test_never_below_ten_products_and_counts_products(self):
@@ -1062,54 +1107,57 @@ class KitRetaggerRecordTests(KitRetaggerBase):
 
 
 class KitRetaggerReadFailureTests(KitRetaggerBase):
-    def assert_failed(self, pages, key, detail, token=None):
+    def assert_failed(self, pages, key, rows, token=None):
+        """`rows` are the table rows as (what, count, detail); every one is a FAIL row."""
         before = record({num(1): {"d": "2026-11-20", "t": {"kit-hut": "a"}}})
         plan, after = self.plan_full(pages, token=token, static=copy.deepcopy(before), DRY_RUN=False)
         self.assertEqual((plan["mode"], plan["writes"]), ("failed", []))
         self.assertEqual(after, before)
         alert = plan["alert"]
         self.assertEqual(alert["key"], key)
-        self.assertIn("Nothing was changed.", alert["lines"][0])
-        self.assertEqual(alert["lines"][1], "Detail for Claude: " + detail)
-        self.assert_owner_alert(alert)
+        report, got = self.assert_owner_alert(alert)
+        self.assertTrue(report["headline"].endswith(" Nothing was changed."), report["headline"])
+        self.assertEqual(got, [{"cells": [what, "FAIL", count, detail]} for what, count, detail in rows])
         self.assertNotIn(FAKE_TOKEN, json.dumps(plan))
         self.assertEqual(self.route(plan), (False, True))
 
     def test_token_failures(self):
         pages = pages_of([socks(1)])
-        self.assert_failed(pages, "could_not_sign_in", "access token request http_401.",
+        sign_in = lambda code: [("Shopify sign-in", "-", "Access token request: " + code)]
+        self.assert_failed(pages, "could_not_sign_in", sign_in("http_401"),
                            token={"error": "401 - {\"error\":\"invalid_client\"}"})
-        self.assert_failed(pages, "could_not_sign_in", "access token request request_error.",
+        self.assert_failed(pages, "could_not_sign_in", sign_in("request_error"),
                            token={"error": {"message": "connect ETIMEDOUT"}})
-        self.assert_failed(pages, "could_not_sign_in", "access token request no_token.", token={"scope": "read_products"})
-        self.assert_failed(pages, "could_not_sign_in", "access token request no_token.", token={"access_token": "fake-shrt"})
+        self.assert_failed(pages, "could_not_sign_in", sign_in("no_token"), token={"scope": "read_products"})
+        self.assert_failed(pages, "could_not_sign_in", sign_in("no_token"), token={"access_token": "fake-shrt"})
 
     def test_page_failures(self):
         good = pages_of([socks(i) for i in range(150)])
         throttled = {"errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}]}
         cases = {
-            "product read http_500 on page 1 of 1.": [{"error": "500 - Internal Server Error"}],
-            "product read throttled on page 2 of 2.": [good[0], throttled],
-            "product read graphql_errors on page 1 of 1.": [{"errors": [{"message": "Field doesn't exist"}]}],
-            "product read no_data on page 2 of 2.": [good[0], {"extensions": {}}],
-            "product read no_page.": [],
+            "http_500 on page 1 of 1": [{"error": "500 - Internal Server Error"}],
+            "throttled on page 2 of 2": [good[0], throttled],
+            "graphql_errors on page 1 of 1": [{"errors": [{"message": "Field doesn't exist"}]}],
+            "no_data on page 2 of 2": [good[0], {"extensions": {}}],
+            "no_page": [],
         }
         for detail, pages in cases.items():
             with self.subTest(detail=detail):
-                self.assert_failed(pages, "could_not_read_products", detail)
+                self.assert_failed(pages, "could_not_read_products", [("Product read", "-", detail)])
 
     def test_incomplete_reads(self):
         products = [socks(i) for i in range(150)]
         good = pages_of(products)
-        self.assert_failed(good[:1], "product_list_incomplete",
-                           "read stopped at the page limit (1 pages); scanned 100 of 150 active products.")
-        self.assert_failed(pages_of(products, count=151), "product_list_incomplete", "scanned 150 of 151 active products.")
+        self.assert_failed(good[:1], "product_list_incomplete", [("Read stopped at the page limit", "1", "Pages read"),
+                                                                 ("Products scanned", "100", "Of 150 active products")])
+        self.assert_failed(pages_of(products, count=151), "product_list_incomplete",
+                           [("Products scanned", "150", "Of 151 active products")])
         self.assert_failed(pages_of(products, precision="AT_LEAST"), "product_list_incomplete",
-                           "no exact active product count.")
+                           [("No exact active product count", "-", "")])
         self.assert_failed(pages_of(products[:100] + products[:50], count=150), "product_list_incomplete",
-                           "duplicate or missing product ids.")
+                           [("Duplicate or missing product ids", "-", "")])
         bad = pages_of([socks(1), product(2, status="DRAFT"), {**socks(3), "id": "gid://shopify/Order/1"}])
-        self.assert_failed(bad, "product_list_incomplete", "2 product rows with a bad id, tag list or status.")
+        self.assert_failed(bad, "product_list_incomplete", [("Product rows with a bad id, tag list or status", "2", "")])
 
 
 class KitRetaggerWriteTests(KitRetaggerBase):
@@ -1152,31 +1200,30 @@ class KitRetaggerWriteTests(KitRetaggerBase):
         wrong_node = self.ok(w)
         wrong_node["data"]["add"]["node"] = {"id": "gid://shopify/Product/1"}
         cases = {
-            "user_errors": user_error,
-            "http_502": {"error": "502 - Bad Gateway"},
-            "throttled": {"errors": [{"extensions": {"code": "THROTTLED"}}]},
-            "graphql_errors": {"errors": [{"message": "x"}]},
-            "no_data": missing_part,
+            "user_errors": (user_error, "Shopify refused the change"),
+            "http_502": ({"error": "502 - Bad Gateway"}, "Shopify answered with an error"),
+            "throttled": ({"errors": [{"extensions": {"code": "THROTTLED"}}]}, "Shopify was busy (throttled)"),
+            "graphql_errors": ({"errors": [{"message": "x"}]}, "Shopify query error"),
+            "no_data": (missing_part, "No clear answer from Shopify"),
         }
-        for code, result in cases.items():
+        for code, (result, label) in cases.items():
             with self.subTest(code=code):
                 out = self.check(writes, [result] + [self.ok(x) for x in writes[1:]])
                 alert = out["alert"]
                 self.assertEqual((out["mode"], alert["key"]), ("write_failed", "some_updates_failed"))
-                self.assertEqual(alert["lines"][0], "Kit tags on the website: tonight's run could not update some "
-                                                    "products. The other products were updated. Ask Claude to check.")
-                self.assertIn("Detail for Claude: updated 2 of 3 products; failed:", alert["lines"])
-                self.assertIn("- fake-product-000 " + code, alert["lines"])
+                report, rows = self.assert_owner_alert(alert)
+                self.assertEqual(report["headline"], "Tonight's run updated 2 of 3 products; the others failed.")
+                self.assertEqual(rows, [{"cells": [label, "FAIL", "1", "fake-product-000"], "tag": code}])
                 self.assertNotIn("fake problem", json.dumps(alert))
-                self.assert_owner_alert(alert)
                 self.assertEqual(self.route(out), (False, True))
         out = self.check(writes, [wrong_node] + [self.ok(x) for x in writes[1:]])
-        self.assertIn("- fake-product-000 no_data", out["alert"]["lines"])
+        self.assertEqual(out["alert"]["report"]["sections"][0]["rows"],
+                         [{"cells": ["No clear answer from Shopify", "FAIL", "1", "fake-product-000"], "tag": "no_data"}])
         out = self.check(writes, [self.ok(x) for x in writes[1:]])
-        self.assertIn("- all result_count_2_of_3", out["alert"]["lines"])
-        self.assertEqual(out["alert"]["lines"][0], "Kit tags on the website: tonight's run could not update the "
-                                                   "products on its list. Ask Claude to check.")
-        self.assertIn("Detail for Claude: updated 0 of 3 products; failed:", out["alert"]["lines"])
+        report, rows = self.assert_owner_alert(out["alert"])
+        self.assertEqual(report["headline"], "Tonight's run could not update the 3 products on its list.")
+        self.assertEqual(rows, [{"cells": ["Results did not match the list", "FAIL", "-", "All products on the list"],
+                                 "tag": "result_count_2_of_3"}])
 
 
 class KitRetaggerAlertShapeTests(KitRetaggerBase):
@@ -1192,8 +1239,10 @@ class KitRetaggerAlertShapeTests(KitRetaggerBase):
         alert = self.check(plan["writes"], [{"error": "500"} for _ in plan["writes"]])["alert"]
         self.assertLessEqual(len(alert["lines"]), 30)
         self.assertLessEqual(len("\n".join(alert["lines"])), 4000)
-        self.assertTrue(any(line.startswith("... and ") for line in alert["lines"]), alert["lines"][:3])
-        self.assert_owner_alert(alert)
+        _, (row,) = self.assert_owner_alert(alert)
+        self.assertEqual(row["cells"][:3] + [row["tag"]], ["Shopify answered with an error", "FAIL", "120", "http_500"])
+        self.assertTrue(row["cells"][3].endswith(" more"), row)
+        self.assertLessEqual(len(row["cells"][3]), 120)
 
     def test_unexpected_alert_expression_passes(self):
         value = self.nodes[UNEXPECTED]["parameters"]["assignments"]["assignments"][0]
@@ -1202,18 +1251,54 @@ class KitRetaggerAlertShapeTests(KitRetaggerBase):
                                         {"kind": "expr", "expr": value["value"], "executed": [PLAN, WRITE, CHECK]}])
         for alert in (before, after):
             self.assertEqual(alert["key"], "unexpected_error")
-            self.assert_owner_alert(alert)
+            _, rows = self.assert_owner_alert(alert)
+            self.assertEqual(rows, [{"cells": ["Unexpected error in a Code node", "FAIL", "-",
+                                               "Executions are not saved: run it by hand with DRY_RUN on"]}])
         # Before any write it says so; once Write Tag Changes has run it keeps the safe wording.
-        self.assertIn("before it changed anything. Nothing was changed.", before["lines"][0])
-        self.assertIn("Some products may already have been updated.", after["lines"][0])
-        self.assertNotIn("Nothing was changed", after["lines"][0])
+        self.assertIn("before it changed anything. Nothing was changed.", before["report"]["headline"])
+        self.assertIn("Some products may already have been updated.", after["report"]["headline"])
+        self.assertNotIn("Nothing was changed", after["report"]["headline"])
+
+    def test_each_problem_has_its_own_stable_subject(self):
+        # Every title the workflow can send is a fixed outcome per problem key, pinned word for word above.
+        code = "\n".join([self.nodes[PLAN]["parameters"]["jsCode"], self.nodes[CHECK]["parameters"]["jsCode"],
+                          self.nodes[UNEXPECTED]["parameters"]["assignments"]["assignments"][0]["value"]])
+        self.assertEqual(set(re.findall(r"'(Kit tags: [^']+)'", code)), set(TITLES.values()))
+        self.assertEqual(len(set(TITLES.values())), len(TITLES))
+
+    def test_the_email_renders_the_table_and_its_text_part(self):
+        writes, _ = KitRetaggerWriteTests.writes(self)
+        alert = self.check(writes, [{"error": "502 - Bad Gateway"}] + [self.ok(x) for x in writes[1:]])["alert"]
+        sent = self.send(alert)
+        message = email.message_from_bytes(base64.urlsafe_b64decode(sent["raw"] + "=" * (-len(sent["raw"]) % 4)),
+                                           policy=email.policy.default)
+        html = message.get_body(("html",)).get_content()
+        text = message.get_body(("plain",)).get_content()
+        self.assertIn(">Kit tags: product updates failed<", html)
+        self.assertTrue(text.startswith("KIT TAGS: PRODUCT UPDATES FAILED\r\nFAIL"), text[:80])
+        for part in ("Shopify answered with an error", "http_502", "fake-product-000", "Forward this email to Claude.",
+                     "Runbook: docs/xb_kit_retagger.md"):
+            self.assertIn(part, html)
+            self.assertIn(part, text)
+        self.assertIn("What | Status | Products | Detail", text)
+        self.assertIn("KIT-RETAG | ERROR | some_updates_failed", text)
+
+    def test_a_refused_report_still_ends_the_run_as_failed(self):
+        # The "email failed" path: a report the sender refuses (here a FAIL report changed to OK) is not sent, and the
+        # Send node's regular output still leads only to End Run As Failed, so the run is marked failed either way.
+        writes, _ = KitRetaggerWriteTests.writes(self)
+        alert = self.check(writes, [{"error": "502 - Bad Gateway"}] + [self.ok(x) for x in writes[1:]])["alert"]
+        refused = self.send({**alert, "report": {**alert["report"], "status": "OK"}})
+        self.assertEqual(refused["checked"], {"valid": False, "reason": "OPS_ALERT_REPORT_STATUS"})
+        self.assertEqual(self.nodes[SEND]["onError"], "continueRegularOutput")
+        self.assertEqual(self.workflow["connections"][SEND]["main"], [[{"node": STOP, "type": "main", "index": 0}]])
 
     def test_no_alert_names_another_system(self):
         # Handles are lower-cased, so an odd handle can never put another system's name in a line.
         products = [socks(1, tags=["kit-ride"], handle="Fake-AC2-STOCK-Handle")]
         writes = self.plan_products(products, DRY_RUN=False)["writes"]
         alert = self.check(writes, [{"error": "500"}])["alert"]
-        text = "\n".join(alert["lines"])
+        text = json.dumps(alert)
         for other in OTHER_SYSTEMS:
             self.assertNotIn(other, text)
         self.assert_owner_alert(alert)
