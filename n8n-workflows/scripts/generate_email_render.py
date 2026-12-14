@@ -37,12 +37,15 @@ TARGETS = {
     "sales_weekly_send.workflow.json": {
         "Validate Sales Event": ["report-check"],
     },
-    # Callers that build a table-first alert with xbBrief (#117 email tables E3b), in file-name order.
+    # Callers that build a table-first alert with xbBrief (#117 email tables E2 and E3b), in file-name order.
     "member_pos_exceptions_alert.workflow.json": {
         "Validate Alert Event": ["brief"],
     },
     "member_sync_error_alert.workflow.json": {
         "Validate Alert Event": ["brief"],
+    },
+    "xb_daily_health.workflow.json": {
+        "Judge And Build Email": ["brief"],
     },
     "xb_kit_retagger.workflow.json": {
         "Work Out Kit Tag Changes": ["brief"],
