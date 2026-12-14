@@ -40,6 +40,9 @@ TARGETS = {
     "sales_weekly_send.workflow.json": {
         "Validate Sales Event": ["report-check"],
     },
+    "xb_daily_health.workflow.json": {
+        "Judge And Build Email": ["brief"],
+    },
 }
 BLOCK_RE = re.compile(
     r'^// ==== BEGIN xb_email_render\.js block "(?P<name>[a-z-]+)".*?^// ==== END xb_email_render\.js block "(?P=name)" ====$',
