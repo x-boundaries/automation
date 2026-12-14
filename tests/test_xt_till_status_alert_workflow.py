@@ -8,7 +8,10 @@ of the reviewed member POS alert's shape (itself a copy of the AR/AP alert); the
 graph, settings and responses stay the same. Every value here is synthetic.
 """
 
+import base64
 import copy
+import email
+import email.policy
 import json
 import re
 import shutil
@@ -65,17 +68,28 @@ const fs = require('fs');
 const [workflowPath, subPath, casesPath, system] = process.argv.slice(2);
 const codeOf = (path, name) => JSON.parse(fs.readFileSync(path, 'utf8')).nodes.find((n) => n.name === name).parameters.jsCode;
 const code = codeOf(workflowPath, 'Validate Alert Event');
-const subCode = codeOf(subPath, 'Validate Alert Request');
 const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
-const results = cases.map((body) => {
+// The shared sender's own nodes, in order: check the request, decide on an empty log, render the email.
+const runNode = (name, items, refs) => new Function('$input', '$', codeOf(subPath, name))(
+  { all: () => items.map((json) => ({ json })) }, (ref) => ({ first: () => ({ json: refs[ref] }) }));
+const sendThrough = (call) => {
+  const [checked] = runNode('Validate Alert Request', [call], {});
+  if (checked.json.valid !== true) return { checked: checked.json };
+  const [plan] = runNode('Decide Fold Or Send', [{}], { 'Validate Alert Request': checked.json });
+  const [mail] = runNode('Render Email', [], { 'Decide Fold Or Send': plan.json });
+  return { checked: checked.json, subject: plan.json.mail.subject, raw: mail.json.raw, render_code: mail.json.render_code };
+};
+const results = cases.map((c) => {
+  const body = c.body;
   const $input = { all: () => [{ json: { body, headers: { 'x-xb-alert-token': 'FAKE-SECRET-NOT-READ' } } }] };
   try {
     const out = new Function('$input', code)($input);
     let sub = null;
     if (out.length === 1 && out[0].json.valid === true) {
       const j = out[0].json;
-      const call = { system, severity: j.severity, key: j.key, short: j.short, lines: j.lines };
-      sub = new Function('$input', subCode)({ all: () => [{ json: call }] });
+      const call = { system, severity: j.severity, key: j.key, short: j.short, lines: j.lines, report: j.report };
+      if (c.mutate === 'status_ok') call.report = { ...call.report, status: 'OK' };
+      sub = sendThrough(call);
     }
     return { ok: true, out, sub };
   } catch (error) {
@@ -84,6 +98,12 @@ const results = cases.map((body) => {
 });
 process.stdout.write(JSON.stringify(results));
 """
+
+
+def mail_parts(raw):
+    """(html, text) of the base64url MIME message the sender's Render Email node builds."""
+    message = email.message_from_bytes(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)), policy=email.policy.default)
+    return message.get_body(("html",)).get_content(), message.get_body(("plain",)).get_content()
 
 
 def counts(**values):
@@ -207,6 +227,8 @@ class WorkflowShapeTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code node")
 class WorkflowCodeExecutionTests(unittest.TestCase):
     def run_cases(self, cases):
+        # A case is an event body, or {"body": ..., "mutate": ...} to change the call before the sender sees it.
+        cases = [case if isinstance(case, dict) and "mutate" in case else {"body": case} for case in cases]
         with tempfile.TemporaryDirectory() as tmp:
             harness = Path(tmp) / "harness.js"
             harness.write_text(HARNESS, encoding="utf-8")
@@ -232,97 +254,173 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             self.assertTrue(result["ok"], result)
             self.assertIs(result["out"][0]["json"]["valid"], True, result)
 
-    def assert_email(self, result, severity, key, expected=()):
+    def assert_email(self, result, severity, key):
+        """Every accepted event is one table-first email (#117 email tables E3b) the shared sender accepts and renders."""
         self.assertTrue(result["ok"], result)
         (item,) = result["out"]
         self.assertIs(item["json"]["valid"], True, item)
-        self.assertEqual(set(item["json"]), {"valid", "severity", "key", "short", "lines"})
+        self.assertEqual(set(item["json"]), {"valid", "severity", "key", "short", "lines", "report"})
         self.assertEqual((item["json"]["severity"], item["json"]["key"], item["json"]["short"]), (severity, key, key))
         self.assertRegex(key, r"^[A-Za-z0-9_:+.-]{1,120}$")
+        report = item["json"]["report"]
+        self.assertEqual(report["status"], "FAIL" if severity == "ERROR" else "WARN")
+        self.assertEqual(report["next"], "Forward this email to Claude.")
+        self.assertEqual(len(report["notes"]), 1)  # G2 L2: one note, the sender adds its own line
+        self.assertTrue(report["notes"][0].endswith(". Runbook: docs/xt_till_status.md"), report["notes"])
+        self.assertEqual([c["label"] for c in report["sections"][0]["columns"]], ["Problem", "Status", "What happens"])
+        rows = report["sections"][0]["rows"]
+        self.assertLessEqual(len(rows), 25)
         lines = item["json"]["lines"]
+        # One `lines` entry per table row, then the Next line: the text-only fallback (G2 L3).
+        self.assertEqual(lines, ["- " + r["cells"][0] + (" [" + r["tag"] + "]" if r.get("tag") else "") + " | "
+                                 + " | ".join(r["cells"][1:]) for r in rows] + ["Next: Forward this email to Claude."])
         self.assertLessEqual(len(lines), 30)
         self.assertLessEqual(len("\n".join(lines)), 4000)
         for line in lines:
             self.assertRegex(line, LINE_RE)
-        self.assertEqual(lines[-1], "Ask Claude to check.")
-        text = "\n".join(lines)
-        for needle in expected:
-            self.assertIn(needle, text)
         for leak in ("FAKE-SECRET", RUN_ID):
             self.assertNotIn(leak, json.dumps(item))
         for other in OTHER_SYSTEMS:
-            self.assertNotIn(other, text)
-        (sub,) = result["sub"]
-        self.assertIs(sub["json"]["valid"], True, sub)
-        self.assertEqual(sub["json"]["system"], SYSTEM)
-        return lines
+            self.assertNotIn(other, json.dumps(item))
+        sub = result["sub"]
+        self.assertIs(sub["checked"]["valid"], True, sub)
+        self.assertEqual(sub["checked"]["system"], SYSTEM)
+        self.assertEqual(sub["subject"], "[XB alert] " + report["title"])
+        self.assertEqual(sub["render_code"], "", sub)
+        return report, rows
 
-    def test_one_alert_each_is_a_warning_or_an_error_with_its_own_plain_line(self):
+    def test_one_alert_each_is_a_warning_or_an_error_with_its_own_plain_row(self):
         results = self.run_cases([event(alerts=[code]) for code in ALERT_CODES])
+        labels = set()
         for code, res in zip(ALERT_CODES, results):
             with self.subTest(alert=code):
-                lines = self.assert_email(res, "ERROR" if code in ERROR_ALERTS else "WARN", "alerts:" + code)
-                matching = [line for line in lines if line.startswith(code + ": ")]
-                self.assertEqual(len(matching), 1, lines)
-                self.assertGreater(len(matching[0]), len(code) + 40)
-                self.assertEqual(lines[0], "XT till status: the hourly run found 1 problem(s).")
+                report, rows = self.assert_email(res, "ERROR" if code in ERROR_ALERTS else "WARN", "alerts:" + code)
+                (row,) = rows
+                self.assertEqual(row["tag"], code)
+                self.assertEqual(row["cells"][1], "FAIL" if code in ERROR_ALERTS else "WARN")
+                self.assertGreater(len(row["cells"][0]), 15)
+                self.assertGreater(len(row["cells"][2]), 10)
+                self.assertEqual(report["title"], "XT till status: " + row["cells"][0])
+                self.assertEqual(report["headline"], "The hourly run found a problem.")
+                labels.add(row["cells"][0])
+        self.assertEqual(len(labels), len(ALERT_CODES))  # every code has its own words
 
-    def test_stale_till_line_says_what_happened_and_what_the_tool_did(self):
+    def test_stale_till_row_says_what_happened_and_what_the_tool_did(self):
         (res,) = self.run_cases([event(alerts=["pos_sync_stale"])])
-        self.assert_email(res, "WARN", "alerts:pos_sync_stale", [
-            "pos_sync_stale: a shop till has not synced to AutoCount within the set time; in-store uses may be low, "
-        "so no Shopify use limit was changed and no code was closed this run.",
-            "Counts for this run:", "codes_read: 40", "codes_open: 12", "in_store_uses: 9", "would_lower: 2",
-            "would_raise: 1", "would_close: 1", "lowered: 0", "raised: 0", "closed: 0"])
+        report, rows = self.assert_email(res, "WARN", "alerts:pos_sync_stale")
+        self.assertEqual(rows, [{"cells": ["A shop till has not synced to AutoCount in time", "WARN",
+                                           "No use limit changed and no code closed this run"], "tag": "pos_sync_stale"}])
+        self.assertEqual(report["notes"], ["Run 01234567: codes read 40, open 12, in-store uses 9; would lower/raise/close "
+                                           "2/1/1; lowered 0, raised 0, closed 0. Runbook: docs/xt_till_status.md"])
 
     def test_mixed_alerts_take_the_highest_severity_and_join_in_order(self):
         (res,) = self.run_cases([event(alerts=["over_three_uses", "write_rejected", "pos_sync_stale"])])
-        lines = self.assert_email(res, "ERROR", "alerts:over_three_uses+pos_sync_stale+write_rejected")
-        listed = [line.split(":")[0] for line in lines if line.split(":")[0] in ALERT_CODES]
-        self.assertEqual(listed, ["over_three_uses", "pos_sync_stale", "write_rejected"])
+        report, rows = self.assert_email(res, "ERROR", "alerts:over_three_uses+pos_sync_stale+write_rejected")
+        self.assertEqual([r["tag"] for r in rows], ["over_three_uses", "pos_sync_stale", "write_rejected"])
+        self.assertEqual([r["cells"][1] for r in rows], ["WARN", "WARN", "FAIL"])
+        # The title names the first problem to fix, so the same set always gets the same subject.
+        self.assertEqual(report["title"], "XT till status: Shopify refused a change to a code (+2 more)")
+        self.assertEqual(report["headline"], "The hourly run found 3 problems.")
         (res,) = self.run_cases([event(alerts=["over_three_uses", "pos_sync_stale", "stop_file_present", "writes_capped"])])
-        self.assert_email(res, "WARN", "alerts:over_three_uses+pos_sync_stale+stop_file_present+writes_capped")
+        report, _ = self.assert_email(res, "WARN", "alerts:over_three_uses+pos_sync_stale+stop_file_present+writes_capped")
+        self.assertEqual(report["title"], "XT till status: A code was used more than 3 times (+3 more)")
 
     def test_every_alert_at_once_fits_the_sender_with_an_exact_short_key(self):
-        """30 codes do not fit the sender's 30 lines and 4000 characters as plain lines: as many as fit are
-        described in order and the rest are still named, by code, in packed lines of at most 300 characters."""
+        """30 codes do not fit the table's 25 rows and the sender's 4000 characters as plain rows: as many as fit are
+        described in order and the rest are still named, by code, in packed rows of at most 120 characters."""
         everything = sorted(ALERT_CODES)
         almost = everything[:-1]
         first, second, failed = self.run_cases([event(alerts=everything), event(alerts=almost),
                                                 failed_event("sql_read_failed", alerts=everything)])
         for res, key in ((first, "alerts:many-3fffffff"), (second, "alerts:many-1fffffff"), (failed, "failed:sql_read_failed")):
-            lines = self.assert_email(res, "ERROR", key)
-            described = [line.split(":")[0] for line in lines if line.split(":")[0] in ALERT_CODES]
-            packed = [code for line in lines if line.startswith("More problems (codes only): ")
-                      for code in line.removeprefix("More problems (codes only): ").split(" ")]
+            _, rows = self.assert_email(res, "ERROR", key)
+            described = [r["tag"] for r in rows if r.get("tag") in ALERT_CODES]
+            more = [r for r in rows if r["cells"][0] == "More problems (codes only)"]
+            packed = [code for r in more for code in r["cells"][2].split(" ")]
             listed = everything if res is not second else almost
             self.assertEqual(described + packed, listed)
             self.assertGreater(len(described), 3)
             self.assertTrue(packed)
-            self.assertEqual(lines[-11], "Counts for this run:")
-        # A set whose plain lines fit keeps them all.
+            for r in more:
+                self.assertLessEqual(len(r["cells"][2]), 120)
+                self.assertEqual(r["cells"][1], "FAIL" if set(r["cells"][2].split(" ")) & ERROR_ALERTS else "WARN")
+        # A set whose rows fit keeps them all.
         (few,) = self.run_cases([event(alerts=everything[:5])])
-        self.assertNotIn("More problems", "\n".join(self.assert_email(few, "ERROR", few["out"][0]["json"]["key"])))
+        _, rows = self.assert_email(few, "ERROR", few["out"][0]["json"]["key"])
+        self.assertNotIn("More problems (codes only)", [r["cells"][0] for r in rows])
         # A different set never shares a key with this one, and a set that fits keeps its own readable key.
         self.assertNotEqual(first["out"][0]["json"]["key"], second["out"][0]["json"]["key"])
 
-    def test_failed_emails_for_every_failure_code(self):
+    def test_failed_emails_for_every_failure_code_have_their_own_subject(self):
+        # #117 email tables: the subject is the outcome (decision 1A), stable per failure code. Pinned word for word.
+        subjects = {
+            "shopify_read_failed": "XT till status: run failed, Shopify not read",
+            "sql_read_failed": "XT till status: run failed, till sales not read",
+            "identity_refused": "XT till status: run failed, SQL login refused",
+            "credential_unavailable": "XT till status: run failed, password not readable",
+            "sql_lock_timeout": "XT till status: run failed, till database busy",
+            "links_unreadable": "XT till status: run failed, member links not readable",
+            "ledger_refused": "XT till status: run failed, record file refused",
+            "internal_error": "XT till status: run failed, unexpected error",
+        }
+        self.assertEqual(list(subjects), FAILURE_CODES)
         cases = [failed_event(code) for code in FAILURE_CODES]
         for body, res in zip(cases, self.run_cases(cases)):
             with self.subTest(failure_code=body["failure_code"]):
-                lines = self.assert_email(res, "ERROR", "failed:" + body["failure_code"], [
-                    "XT till status: the hourly run FAILED (" + body["failure_code"] + ").",
-                    "The run stopped before finishing."])
-                self.assertNotIn("Also flagged", "\n".join(lines))
-                self.assertGreater(len(lines[1]), 20)
+                report, rows = self.assert_email(res, "ERROR", "failed:" + body["failure_code"])
+                self.assertEqual(res["sub"]["subject"], "[XB alert] " + subjects[body["failure_code"]])
+                self.assertTrue(report["headline"].startswith("The hourly run failed. "), report["headline"])
+                self.assertGreater(len(report["headline"]), 50)
+                self.assertEqual(rows, [{"cells": ["The hourly run stopped before finishing", "FAIL",
+                                                   "Nothing more was done this run"], "tag": body["failure_code"]}])
 
     def test_failed_run_may_still_list_alerts(self):
         (res,) = self.run_cases([failed_event("sql_read_failed", alerts=["pos_sync_stale", "writes_capped"])])
-        self.assert_email(res, "ERROR", "failed:sql_read_failed", ["Also flagged before it stopped:", "pos_sync_stale: ", "writes_capped: "])
+        report, rows = self.assert_email(res, "ERROR", "failed:sql_read_failed")
+        self.assertEqual([r["tag"] for r in rows], ["sql_read_failed", "pos_sync_stale", "writes_capped"])
+        self.assertEqual(report["title"], "XT till status: run failed, till sales not read")
 
     def test_counts_are_whole_numbers_up_to_the_limit(self):
-        (res,) = self.run_cases([event(counts=counts(codes_read=1000000, closed=0))])
-        self.assert_email(res, "WARN", "alerts:pos_sync_stale", ["codes_read: 1000000"])
+        (res,) = self.run_cases([event(counts=counts(**{key: 1000000 for key in COUNT_KEYS}))])
+        report, _ = self.assert_email(res, "WARN", "alerts:pos_sync_stale")
+        self.assertIn("codes read 1000000, open 1000000", report["notes"][0])
+        self.assertLessEqual(len(report["notes"][0]), 200)
+
+    def test_the_email_renders_the_table_and_its_text_part(self):
+        (res,) = self.run_cases([event(alerts=["over_three_uses", "write_rejected"])])
+        html, text = mail_parts(res["sub"]["raw"])
+        self.assertIn(">XT till status: Shopify refused a change to a code (+1 more)<", html)
+        self.assertTrue(text.startswith("XT TILL STATUS: SHOPIFY REFUSED A CHANGE TO A CODE (+1 MORE)\r\nFAIL | "), text)
+        for part in ("A code was used more than 3 times", "over_three_uses", "The code was left as it was: check it in Shopify",
+                     "Forward this email to Claude.", "Runbook: docs/xt_till_status.md"):
+            self.assertIn(part, html)
+            self.assertIn(part, text)
+        self.assertIn("Problem | Status | What happens", text)
+        self.assertIn("XT-TILL | ERROR | alerts:over_three_uses+write_rejected", text)
+        self.assertLessEqual(len(html), 80000)
+
+    def test_a_refused_report_still_answers_an_error_to_the_vm(self):
+        # The "email failed" path: when the sender refuses this caller's report it answers `rejected`, and the
+        # workflow answers 500 (never 200), so the tool records the failure and tries again.
+        (res,) = self.run_cases([{"body": failed_event("internal_error"), "mutate": "status_ok"}])
+        self.assertEqual(res["sub"]["checked"], {"valid": False, "reason": "OPS_ALERT_REPORT_STATUS"})
+        workflow = json.loads(WORKFLOW.read_text(encoding="utf-8"))
+        nodes = nodes_of(workflow)
+        edges = edges_of(workflow)
+        self.assertEqual(nodes["Email Was Handled"]["parameters"]["conditions"]["conditions"][0]["leftValue"],
+                         "={{ ['sent', 'folded', 'folded_flood'].includes($json.outcome) }}")
+        self.assertEqual(nodes["Email Send Failed"]["parameters"]["conditions"]["conditions"][0]["leftValue"],
+                         "={{ $json.outcome === 'send_failed' }}")
+        for edge in (("Email Was Handled", 1, "Email Send Failed"), ("Email Send Failed", 1, "Respond Internal Error"),
+                     (CALL_NODE, 1, "Respond Internal Error")):
+            self.assertIn(edge, edges)
+        self.assertEqual(nodes["Respond Internal Error"]["parameters"]["options"]["responseCode"], 500)
+        call = nodes[CALL_NODE]
+        self.assertEqual(call["onError"], "continueErrorOutput")
+        self.assertEqual(call["parameters"]["workflowInputs"]["value"]["report"], "={{ $json.report }}")
+        self.assertEqual([(f["id"], f["type"]) for f in call["parameters"]["workflowInputs"]["schema"]],
+                         [("system", "string"), ("severity", "string"), ("key", "string"), ("short", "string"),
+                          ("lines", "array"), ("report", "object")])
 
     def test_every_departure_from_the_contract_is_rejected(self):
         base = event()

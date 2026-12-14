@@ -6,7 +6,10 @@ node are executed with the local Node runtime against fake sheet values and fake
 Every name, email (example.com), invoice number and id here is fake.
 """
 
+import base64
 import copy
+import email
+import email.policy
 import hashlib
 import json
 import re
@@ -347,10 +350,40 @@ class XtBase(unittest.TestCase):
         return out["json"]["alert"]
 
     def through_sender(self, alert):
+        """The request the Send Alert Email node passes, checked by the shared sender's own first node."""
+        self.assertEqual(set(alert), {"severity", "key", "short", "lines", "report"})
         request = {"system": SYSTEM, "severity": alert["severity"], "key": alert["key"], "short": alert["short"],
-                   "lines": alert["lines"]}
+                   "lines": alert["lines"], "report": alert["report"]}
         (out,) = self.run_node("Validate Alert Request", [request], {}, workflow="sender")
         return out["json"]
+
+    def send(self, alert):
+        """The shared sender's own nodes on one request: check it, decide on an empty log, render the email."""
+        checked = self.through_sender(alert)
+        if checked.get("valid") is not True:
+            return {"checked": checked}
+        (plan,) = self.run_node("Decide Fold Or Send", [{}], {"Validate Alert Request": checked}, workflow="sender")
+        (mail,) = self.run_node("Render Email", [], {"Decide Fold Or Send": plan["json"]}, workflow="sender")
+        return {"checked": checked, "subject": plan["json"]["mail"]["subject"], **mail["json"]}
+
+    def assert_table_alert(self, alert, title):
+        """One table-first ERROR (#117 email tables E3b): the title is the outcome, one row per problem, one note."""
+        report = alert["report"]
+        self.assertEqual((alert["severity"], report["title"], report["status"]), ("ERROR", title, "FAIL"))
+        self.assertEqual(report["next"], "Forward this email to Claude.")
+        self.assertEqual(len(report["notes"]), 1)  # G2 L2
+        self.assertTrue(report["notes"][0].startswith("Runbook: docs/xt_trip_discount_codes.md"), report["notes"])
+        (section,) = report["sections"]
+        self.assertEqual([c["label"] for c in section["columns"]], ["Problem", "Status", "Count", "What happens"])
+        # One `lines` entry per table row, then the Next line: the text-only fallback (G2 L3).
+        self.assertEqual(alert["lines"], ["- " + r["cells"][0] + (" [" + r["tag"] + "]" if r.get("tag") else "") + " | "
+                                          + " | ".join(r["cells"][1:]) for r in section["rows"]]
+                         + ["Next: Forward this email to Claude."])
+        sent = self.send(alert)
+        self.assertIs(sent["checked"].get("valid"), True, sent["checked"])
+        self.assertEqual(sent["subject"], "[XB alert] " + title)
+        self.assertEqual(sent["render_code"], "", sent)
+        return report, section["rows"]
 
     def status_of(self, rows, number):
         return next(r for r in rows if r["row"] == number)
@@ -502,7 +535,10 @@ class XtShapeTests(XtBase):
                                                 "mode": "id"})
         self.assertEqual(params["workflowInputs"]["value"], {
             "system": SYSTEM, "severity": "={{ $json.alert.severity }}", "key": "={{ $json.alert.key }}",
-            "short": "={{ $json.alert.short }}", "lines": "={{ $json.alert.lines }}"})
+            "short": "={{ $json.alert.short }}", "lines": "={{ $json.alert.lines }}", "report": "={{ $json.alert.report }}"})
+        self.assertEqual([(s["id"], s["type"]) for s in params["workflowInputs"]["schema"]],
+                         [("system", "string"), ("severity", "string"), ("key", "string"), ("short", "string"),
+                          ("lines", "array"), ("report", "object")])
         self.assertEqual(self.workflow["connections"][SEND]["main"], [[{"node": STOP, "type": "main", "index": 0}]])
         self.assertEqual(self.nodes[STOP]["parameters"]["errorType"], "errorMessage")
 
@@ -1660,21 +1696,73 @@ class XtAlertTests(XtBase):
              "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed", "rows_moved",
              "sheet_reread_failed", "sheet_write_failed", "day_record_unreadable")
 
-    def test_every_problem_code_passes_the_sender(self):
+    # #117 email tables: the subject is the outcome (decision 1A), one fixed title per problem code. Pinned word for word.
+    TITLES = {
+        "settings_invalid": "XT trip codes: run settings not valid",
+        "sheet_read_failed": "XT trip codes: intake sheet not read",
+        "sheet_layout_changed": "XT trip codes: intake sheet columns changed",
+        "sheet_too_long": "XT trip codes: intake sheet too long",
+        "token_failed": "XT trip codes: Shopify sign-in failed",
+        "too_many_rows": "XT trip codes: too many rows waiting",
+        "too_many_codes": "XT trip codes: codes over the limit of 30 a run",
+        "queue_stuck": "XT trip codes: rows still HELD after two days",
+        "lookup_failed": "XT trip codes: rows not checked in Shopify",
+        "account_failed": "XT trip codes: new Shopify accounts not made or confirmed",
+        "write_failed": "XT trip codes: codes not made or updated",
+        "rows_moved": "XT trip codes: rows moved in the sheet during the run",
+        "sheet_reread_failed": "XT trip codes: sheet not read again before writing",
+        "sheet_write_failed": "XT trip codes: row results not written back to the sheet",
+        "day_record_unreadable": "XT trip codes: day's count of travellers not readable",
+    }
+    COUNTED = {"too_many_rows", "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed",
+               "rows_moved", "sheet_reread_failed", "sheet_write_failed"}
+
+    def test_every_problem_code_has_its_own_subject_and_passes_the_sender(self):
+        self.assertEqual(set(self.TITLES), set(self.CODES))
+        self.assertEqual(len(set(self.TITLES.values())), len(self.TITLES))
         for code in self.CODES:
-            alert = self.alert([{"code": code, "count": 3}])
-            self.assertEqual((alert["severity"], alert["key"], alert["short"]), ("ERROR", code, code))
-            self.assertEqual(alert["lines"][0], "XT trip discount codes: a run had a problem. Ask Claude to check.")
-            checked = self.through_sender(alert)
-            self.assertIs(checked["valid"], True, (code, checked))
+            with self.subTest(code=code):
+                alert = self.alert([{"code": code, "count": 3}])
+                self.assertEqual((alert["severity"], alert["key"], alert["short"]), ("ERROR", code, code))
+                report, (row,) = self.assert_table_alert(alert, self.TITLES[code])
+                self.assertEqual(report["headline"], "A run had a problem. Each problem is emailed at most once a day.")
+                self.assertEqual((row["cells"][1], row["cells"][2], row["tag"]), ("FAIL", "3" if code in self.COUNTED else "-", code))
+                self.assertGreater(len(row["cells"][3]), 10)
         self.static = {}  # a new day: every key may be emailed again
         alert = self.alert([{"code": c, "count": 99999} for c in self.CODES])
         self.assertEqual(alert["key"], "several_problems")
-        self.assertIs(self.through_sender(alert)["valid"], True)
+        report, rows = self.assert_table_alert(alert, "XT trip codes: several run problems")
+        self.assertEqual(report["headline"], "A run had 15 problems. Each problem is emailed at most once a day.")
+        self.assertEqual([r["tag"] for r in rows], list(self.CODES))
         for line in alert["lines"]:
             self.assertLessEqual(len(line), 300)
-            for system in OTHER_SYSTEMS:
-                self.assertNotIn(system, line)
+        for system in OTHER_SYSTEMS:
+            self.assertNotIn(system, json.dumps(alert))
+
+    def test_the_email_renders_the_table_and_its_text_part(self):
+        alert = self.alert([{"code": "lookup_failed", "count": 2}])
+        sent = self.send(alert)
+        message = email.message_from_bytes(base64.urlsafe_b64decode(sent["raw"] + "=" * (-len(sent["raw"]) % 4)),
+                                           policy=email.policy.default)
+        html = message.get_body(("html",)).get_content()
+        text = message.get_body(("plain",)).get_content()
+        self.assertIn(">XT trip codes: rows not checked in Shopify<", html)
+        self.assertTrue(text.startswith("XT TRIP CODES: ROWS NOT CHECKED IN SHOPIFY\r\nFAIL"), text[:80])
+        for part in ("Rows not checked in Shopify", "lookup_failed", "They show ERROR and are tried again at the next run",
+                     "Forward this email to Claude.", "Runbook: docs/xt_trip_discount_codes.md"):
+            self.assertIn(part, html)
+            self.assertIn(part, text)
+        self.assertIn("Problem | Status | Count | What happens", text)
+        self.assertIn("XT-CODES | ERROR | lookup_failed", text)
+
+    def test_a_refused_report_still_ends_the_run_as_failed(self):
+        # The "email failed" path: a report the sender refuses (here a FAIL report changed to OK) is not sent, and the
+        # Send node's regular output still leads only to End Run As Failed, so the run is marked failed either way.
+        alert = self.alert([{"code": "write_failed", "count": 1}])
+        refused = self.send({**alert, "report": {**alert["report"], "status": "OK"}})
+        self.assertEqual(refused["checked"], {"valid": False, "reason": "OPS_ALERT_REPORT_STATUS"})
+        self.assertEqual(self.nodes[SEND]["onError"], "continueRegularOutput")
+        self.assertEqual(self.workflow["connections"][SEND]["main"], [[{"node": STOP, "type": "main", "index": 0}]])
 
     def test_no_sheet_text_reaches_the_email_and_unknown_codes_are_dropped(self):
         alert = self.alert([{"code": "lookup_failed", "count": "traveller1@example.com"}, {"code": "<script>", "count": 1},
@@ -1689,8 +1777,11 @@ class XtAlertTests(XtBase):
         for executed, word in (((), "before it made any account or code"), ((WRITE,), "may already have been made"),
                                ((CREATE_ACCOUNTS,), "may already have been made")):
             alert = self.expr(expr, {}, executed)
-            self.assertIn(word, alert["lines"][0])
-            self.assertIs(self.through_sender(alert)["valid"], True)
+            self.assertEqual(alert["key"], "unexpected_error")
+            report, rows = self.assert_table_alert(alert, "XT trip codes: run stopped on an unexpected error")
+            self.assertIn(word, report["headline"])
+            self.assertEqual(rows, [{"cells": ["Unexpected error in a Code node", "FAIL", "-",
+                                               "Executions are not saved: run it by hand with DRY_RUN on"]}])
 
     def test_every_route_with_a_problem_reaches_the_alert(self):
         to_email = self.nodes[TO_EMAIL]["parameters"]["conditions"]["conditions"][0]["leftValue"]
@@ -1778,13 +1869,14 @@ def fingerprint(value):
 
 # Fingerprints of the export before 8 Dec 2026 (main 45ef326): every request node and every Code node this change
 # leaves alone, and the account and code logic of the Code nodes whose words changed.
+# #117 email tables E3b: Send XT Alert gains only the `report` input (pinned in the alert call test).
 UNCHANGED_NODES = {
     "Manual Run": "430526c7147d938d", SETTINGS: "c1e883f0bb43e7b3", READ: "01a86957ec7e441e", TOKEN: "8c16a64dc6eed143",
     TO_LOOK: "748cad3950b3d70a", LIST_LOOKUPS: "4cecf816c8cf4fb9", LOOKUP: "66954a5cc124e17c",
     TO_WRITE: "3019b47815d2ca84", LIST_WRITES: "4a7d110050ca6520", WRITE: "05caf662c1d2c2f2",
     TO_UPDATE: "920e46484da6df95", REREAD: "c1384ca4600d11da", BUILD_SHEET: "a4027b5e746d2e82",
     SHEET_NEEDED: "4834d171f541d725", WRITE_SHEET: "b8ed8aaecd79ab4d", CHECK_SHEET: "4f410e092f7e6dd5",
-    TO_EMAIL: "be46c3a7ea9a6c20", SEND: "29ed4db749ce6dfe", STOP: "216f4a718dbf409f", ACCOUNTS_TO: "acfb29361ce3cb7f",
+    TO_EMAIL: "be46c3a7ea9a6c20", SEND: "48f636b4a1b33f12", STOP: "216f4a718dbf409f", ACCOUNTS_TO: "acfb29361ce3cb7f",
     LIST_ACCOUNTS: "34490165f91bd6aa", CREATE_ACCOUNTS: "ed64a2ff477c69dd", PLAN_READ_BACK: "e669cc705a713bb4",
     READ_BACK: "3eaca594bd8ce34e",
 }
@@ -1993,7 +2085,8 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual(len(out["writes"]), 30)
         (sent,) = self.error_alert(out["problems"])
         self.assertEqual(sent["json"]["alert"]["key"], "queue_stuck")
-        self.assertIn("still HELD", sent["json"]["alert"]["lines"][1])
+        self.assertEqual(sent["json"]["alert"]["lines"][0], "- Rows still HELD after two days [queue_stuck] | FAIL | 40 | "
+                         "More rows wait than 30 a day can clear: untick rows not needed now")
         self.assertIs(self.through_sender(sent["json"]["alert"])["valid"], True)
         # Later the same day the 10 left are still stuck: no second email that day.
         out = run(90, 2026, 11, 26, 9, 15)
@@ -2098,8 +2191,8 @@ class XtFrequentRunTests(XtBase):
     def test_each_problem_key_is_emailed_at_most_once_a_day(self):
         (first,) = self.error_alert([{"code": "lookup_failed", "count": 2}])
         self.assertEqual(first["json"]["alert"]["key"], "lookup_failed")
-        self.assertIn("Each problem is emailed at most once a day: later runs today with the same problem send no email.",
-                      first["json"]["alert"]["lines"])
+        self.assertEqual(first["json"]["alert"]["report"]["headline"],
+                         "A run had a problem. Each problem is emailed at most once a day.")
         # The other 51 runs today with the same problem: no email.
         for k in range(1, 52):
             self.now_ms = at_sgt(2026, 11, 24, 9, 0) + k * 15 * 60 * 1000
@@ -2121,7 +2214,7 @@ class XtFrequentRunTests(XtBase):
 
     def test_the_unexpected_alert_goes_once_a_day(self):
         alert = self.expr(self.nodes[UNEXPECTED]["parameters"]["assignments"]["assignments"][0]["value"], {})
-        self.assertIn("Sent at most once a day: later runs today that stop the same way send no email.", alert["lines"])
+        self.assertTrue(alert["report"]["headline"].endswith(" Sent once a day."), alert["report"]["headline"])
         self.assertIs(self.through_sender(alert)["valid"], True)
         self.assertEqual(self.run_node(ONCE, [{"alert": alert}], {}), [{"json": {"alert": alert}}])
         self.assertEqual(self.run_node(ONCE, [{"alert": alert}], {}), [])

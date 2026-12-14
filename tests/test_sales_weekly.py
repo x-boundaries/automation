@@ -471,7 +471,7 @@ class FiguresTests(Base):
         average = (receipts / orders).quantize(Decimal("0.01"))
         self.assertEqual(row(table, "Average order")["cells"][1], m(average))
         kpi = next(k for k in report["kpis"] if k["label"] == "Average order")
-        self.assertEqual(kpi["value"], "SGD %s" % "{:,.0f}".format(average.quantize(Decimal("1"))))
+        self.assertEqual(kpi["value"], "S$%s" % "{:,.0f}".format(average.quantize(Decimal("1"))))
         refunds = section(report, "Refunds and adjustments")
         flagged = [r for r in refunds["rows"] if r.get("style") == "band_amber"]
         # Same amount (#9101) is flagged; different amounts (#9103: adjustment 15.00, credit note 9.00) are not.
@@ -483,8 +483,9 @@ class FiguresTests(Base):
             self.assertIn(expected, plain)
         self.assertEqual(len(refunds["rows"]), 25)
         self.assertEqual(refunds["rows"][-1]["cells"][0], "and 11 more")  # 35 rows: 30 + #9101 x2 + #9102 + #9103 x2
-        bullets = [r["cells"][0] for r in section(report, "What happened")["rows"]]
-        self.assertTrue(any("possible double count" in b for b in bullets))
+        bullets = [r["cells"][0] for r in section(report, sw.ALSO)["rows"]]
+        self.assertEqual(bullets, ["1 order(s) have an invoice adjustment and a credit note for the same amount "
+                                   "(possible double count, with finance)."])
 
     def test_unnamed_refund_lines_are_never_flagged_as_a_double_count(self):
         # G2 round 1 L7: an adjustment and a credit note with no order name used to share one key.
@@ -512,7 +513,7 @@ class FiguresTests(Base):
     def test_provisional_month_bullet(self):
         # C6: as of 7 Dec, December is still provisional for both platforms.
         report = self.notices()[sw.KIND_MARKETPLACE]["report"]
-        bullets = [r["cells"][0] for r in section(report, "What happened")["rows"]]
+        bullets = [r["cells"][0] for r in section(report, sw.ALSO)["rows"]]
         self.assertTrue(any(b.startswith("Still provisional") and "Dec 2026" in b for b in bullets), bullets)
 
     def test_all_channels_total_is_the_sum_of_channels(self):
@@ -541,6 +542,15 @@ class FiguresTests(Base):
         self.assertEqual(trend["rows"][0]["style"], "band_navy")
         self.assertTrue(all(0 <= r["bar"] <= 100 for r in trend["rows"]))
         self.assertIn(100, [r["bar"] for r in trend["rows"]])
+
+    def test_amounts_are_written_with_s_dollar_and_the_sign_in_front(self):
+        # Brand guide: "S$123.45", never "SGD" (email tables E5).
+        D = Decimal
+        self.assertEqual(sw.money_whole(D("12340.50")), "S$12,341")
+        self.assertEqual(sw.money_whole(D("-419.50")), "-S$420")
+        self.assertEqual(sw.money_whole(D("-0.40")), "S$0")
+        self.assertEqual(sw.money_sgd(D("-12.5")), "-S$12.50")
+        self.assertEqual(sw.money_sgd(D("1234")), "S$1,234.00")
 
     def test_change_and_delta_texts(self):
         D = Decimal
@@ -774,6 +784,45 @@ class RendererContractTests(Base):
         for n in names:
             self.assertRegex(n, r"^[\x20-\x7E]{1,60}$")
 
+    def test_titles_and_subject_tails_state_the_outcome_with_the_date(self):
+        # Decision 1A and G2 L1: the subject ("[XB sales] Weekly sales <short>") states the outcome and the week.
+        notices = self.notices()
+        for kind, notice in notices.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(notice["short"], notice["report"]["title"])
+                self.assertLessEqual(len(notice["short"]), 100)
+        mg = notices[sw.KIND_MG]["report"]
+        net = row(section(mg, "This week against last week"), "Net sales")["cells"]
+        whole = "{:,.0f}".format(Decimal(net[1].replace(",", "")).quantize(Decimal("1")))
+        self.assertEqual(mg["title"], "MG store week to 6 Dec: S$%s net sales, %s" % (whole, net[3]))
+        self.assertEqual(notices[sw.KIND_JBM]["report"]["title"], "JBM store week to 6 Dec: no sales")
+        for kind, name in ((sw.KIND_SHOPIFY, "Shopify"), (sw.KIND_MARKETPLACE, "Shopee and Lazada"),
+                           (sw.KIND_ALL, "All channels")):
+            self.assertRegex(notices[kind]["report"]["title"],
+                             r"^%s week to 6 Dec: S\$[0-9,]+ net sales(, ([+-][0-9.]+%%|new))?$" % name)
+
+    def test_reports_are_table_first_with_one_note_and_no_repeated_figures(self):
+        # Decision 2A: no "What happened" list repeating the tiles, one note naming the definitions doc,
+        # amounts in S$ (brand guide), an INFO status (G2 L2: at most one note).
+        for kind, notice in self.notices().items():
+            report = notice["report"]
+            with self.subTest(kind=kind):
+                self.assertEqual(report["status"], "INFO")
+                (note,) = report["notes"]
+                self.assertTrue(note.endswith(". Definitions: sales_weekly.md"), note)
+                self.assertIn(", as read at 02:40 on Mon 7 Dec.", note)
+                headings = [s["heading"] for s in report["sections"]]
+                self.assertNotIn("What happened", headings)
+                text = json.dumps(report) + json.dumps(notice["lines"])
+                self.assertNotIn("SGD", text)
+                self.assertTrue(report["kpis"][0]["value"].startswith(("S$", "-S$")), report["kpis"][0])
+                self.assertIn("S$ ex-GST", report["period"])
+        mg = json.dumps(self.notices()[sw.KIND_MG]["report"])
+        for repeated in ("Returns this week", "day(s) this week with no sale", "average S"):
+            self.assertNotIn(repeated, mg)
+        self.assertNotIn("few receipts a week", json.dumps(self.notices()[sw.KIND_JBM]["report"]))
+        self.assertNotIn("Shopee S$", json.dumps(self.notices()[sw.KIND_MARKETPLACE]["report"]))
+
     def test_lines_fallback_fits(self):
         for notice in self.notices().values():
             self.assertLessEqual(len(notice["lines"]), 40)
@@ -789,11 +838,21 @@ class RendererContractTests(Base):
             (lambda r: r["sections"][0]["rows"][0].update(bar=101), "NOTICE_REPORT_VALUE"),
             (lambda r: r["sections"][0]["rows"][0]["cells"].append("x"), "NOTICE_REPORT_VALUE"),
             (lambda r: r["sections"][0]["rows"][0]["cells"].__setitem__(0, "x" * 121), "NOTICE_REPORT_TEXT"),
-            (lambda r: r["sections"].append(r["sections"][0]), "NOTICE_REPORT_LIMIT"),
+            (lambda r: r["sections"].extend([r["sections"][0]] * 2), "NOTICE_REPORT_LIMIT"),
             (lambda r: r["sections"][0].update(rows=r["sections"][0]["rows"] * 4), "NOTICE_REPORT_LIMIT"),
-            (lambda r: r["sections"][5].update(columns=[{"label": "x", "align": "left"}]), "NOTICE_REPORT_VALUE"),
+            (lambda r: r["sections"].append({"heading": "x", "kind": "bullets", "rows": [{"cells": ["x"]}],
+                                             "columns": [{"label": "x", "align": "left"}]}), "NOTICE_REPORT_VALUE"),
             (lambda r: r["sections"][0]["rows"][0].update(style="bold"), "NOTICE_REPORT_VALUE"),
-            (lambda r: r["notes"].append("x" * 201), "NOTICE_REPORT_LIMIT"),
+            (lambda r: r["notes"].append("x" * 201), "NOTICE_REPORT_TEXT"),
+            # Table-first fields (email tables E1): a status allows two notes, words come from closed sets.
+            (lambda r: r["notes"].extend(["x", "y"]), "NOTICE_REPORT_LIMIT"),
+            (lambda r: r.update(status="DONE"), "NOTICE_REPORT_VALUE"),
+            (lambda r: r.update(status=1), "NOTICE_REPORT_TYPE"),
+            (lambda r: r.update(next=" "), "NOTICE_REPORT_TEXT"),
+            (lambda r: r["sections"][0]["columns"][3].update(badge=True), "NOTICE_REPORT_VALUE"),
+            (lambda r: r["sections"][0]["columns"][3].update(badge="yes"), "NOTICE_REPORT_TYPE"),
+            (lambda r: r["sections"][0]["rows"][0].update(tones=["none", "none", "none", "amber"]),
+             "NOTICE_REPORT_VALUE"),
         ]
         for mutate, code in cases:
             with self.subTest(code=code):
@@ -1008,8 +1067,8 @@ class RunTests(Base):
         poster = FakePoster()
         self.job(poster=poster).run()
         mg = next(c["event"]["notices"][0] for c in poster.calls if c["event"]["notices"][0]["kind"] == sw.KIND_MG)
-        bullets = [r["cells"][0] for r in section(mg["report"], "What happened")["rows"]]
-        expected = "Last week's figure was revised from SGD %s to SGD %s" % (m(prior - Decimal("12.50")), m(prior))
+        bullets = [r["cells"][0] for r in section(mg["report"], sw.ALSO)["rows"]]
+        expected = "Last week's figure was revised from S$%s to S$%s" % (m(prior - Decimal("12.50")), m(prior))
         self.assertTrue(any(b.startswith(expected) for b in bullets), bullets)
 
     def test_all_channels_keeps_the_read_time_when_restated(self):
@@ -1022,9 +1081,10 @@ class RunTests(Base):
         self.job(poster=poster).run()
         everything = next(c["event"]["notices"][0] for c in poster.calls
                           if c["event"]["notices"][0]["kind"] == sw.KIND_ALL)
-        notes = everything["report"]["notes"]
-        data = next(n for n in notes if n.startswith("Data: AutoCount as read at 02:40 on Mon 7 Dec."))
-        self.assertIn("Last week's figure was revised from SGD 1.00", data)
+        (note,) = everything["report"]["notes"]
+        self.assertIn("as read at 02:40 on Mon 7 Dec", note)
+        (bullet,) = [r["cells"][0] for r in section(everything["report"], sw.ALSO)["rows"]]
+        self.assertTrue(bullet.startswith("Last week's figure was revised from S$1.00 to S$"), bullet)
         self.assertEqual(sw.report_problem(everything["report"]), "")
 
     def test_no_restated_bullet_under_one_dollar(self):
@@ -1032,7 +1092,8 @@ class RunTests(Base):
         poster = FakePoster()
         self.job(poster=poster).run()
         mg = next(c["event"]["notices"][0] for c in poster.calls if c["event"]["notices"][0]["kind"] == sw.KIND_MG)
-        self.assertFalse(any("revised" in r["cells"][0] for r in section(mg["report"], "What happened")["rows"]))
+        self.assertNotIn(sw.ALSO, [s["heading"] for s in mg["report"]["sections"]])
+        self.assertNotIn("revised", json.dumps(mg["report"]))
 
     def test_state_records_the_shown_net(self):
         self.job().run()
@@ -1468,12 +1529,29 @@ class RendererParityTests(Base):
         variant(lambda r: r.update(extra="x"))  # unknown key
         variant(lambda r: r["notes"].append("x" * 201))  # note over 200
         variant(lambda r: r["sections"][0].update(rows=[]))  # a section with no rows
+        variant(lambda r: r.update(status="DONE"))  # status outside the closed set
+        variant(lambda r: r["notes"].extend(["x", "y"]))  # 3 notes in a table-first report
+        variant(lambda r: r["sections"][0]["columns"][3].update(badge=True))  # free text in a badge column
         js = self.js_problems(broken)
         py = [sw.report_problem(r) for r in broken]
         for i, (a, b) in enumerate(zip(js, py)):
             with self.subTest(case=i):
                 self.assertNotEqual(a, "")
                 self.assertNotEqual(b, "")
+
+
+    def test_table_first_fields_are_accepted_by_both(self):
+        # The Python copy follows the renderer's table-first fields (email tables E1): next, badge, warn,
+        # a blank heading. Before E5 the copy refused any key beyond the six it knew.
+        report = copy.deepcopy(self.notices()[sw.KIND_SHOPIFY]["report"])
+        report["next"] = "Check order #9101 with finance."
+        report["sections"][0]["heading"] = ""
+        report["sections"][0]["columns"][3]["badge"] = True
+        for r in report["sections"][0]["rows"]:
+            r["cells"][3] = "CHECK"
+            r["tones"] = ["none", "warn", "none", "none"]
+        self.assertEqual(self.js_problems([report]), [""])
+        self.assertEqual(sw.report_problem(report), "")
 
 
 class GuardTests(Base):

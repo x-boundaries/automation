@@ -1999,8 +1999,11 @@ wrapper:
 4. when something needs fixing, POSTs one codes-only
    `xb.member_sync.error_alert.v1` event to the n8n workflow
    `Member Sync - Error Alert` (`n8n-workflows/member_sync_error_alert.workflow.json`),
-   which emails it through `XB Ops Alert Email`: subject
-   `[XB alert] MEMBER-SYNC ERROR <first code>` (`+N` when there are more);
+   which emails it through `XB Ops Alert Email` as a table-first report
+   (step E3b): subject `[XB alert] <outcome of the first code>`
+   (for example `[XB alert] Member sync refused to run`), one table row per
+   code (the code as the row's small tag) and "Next: Forward this email to
+   Claude."; the fold key stays `<first code>` (`+N` when there are more);
 5. exits with the sync's own exit code, so the task's last result means what
    it meant before.
 

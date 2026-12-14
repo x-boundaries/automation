@@ -19,13 +19,25 @@ Building this changes nothing live. Every live step (section "Live steps") needs
 
 The Gmail filter is `[XB health]`. The subject carries the date, so a FAIL never hides in an old OK thread:
 
-- `[XB health] FAIL 3 jobs 2026-11-19`: 3 jobs need a look.
-- `[XB health] WARN 1 jobs 2026-11-19`: 1 job needs a look, nothing has stopped.
-- `[XB health] OK 10 jobs 2026-11-23`: Monday heartbeat, all 10 watched jobs OK.
+- `[XB health] 2 of 12 jobs need a look, Thu 19 Nov`: one or more jobs are WARN or FAIL (the status badge inside says which is worst).
+- `[XB health] 1 of 12 jobs needs a look, Thu 19 Nov`: the same for one job.
+- `[XB health] All 12 jobs OK, Mon 23 Nov`: Monday heartbeat, all 12 watched jobs OK.
+- `[XB health] FAIL 1 jobs 2026-11-19`: the 08:15 dead-man, the 08:15 retry and the broken-check email keep this older line-only form.
+
+## Email layout (table-first email)
+
+The 07:30 email is table-first: the outcome first, one row per problem, the detail last. It is a `report` for `XB Ops Alert Email` (built with the shared `xbBrief` helper), so the sender lays it out and checks it.
+
+- **Title** (also the subject after `[XB health] `): `<n> of <m> jobs need a look, <Day d Mon>` or `All <m> jobs OK, <Day d Mon>`. Status badge: the worst verdict (`FAIL`, `WARN` or `OK`), with the check time (`Thu 19 Nov 2026, 07:30 SGT`).
+- **Headline**: which jobs failed and which need a look; the VM or Drive note first when both AC2 exports stopped.
+- **Table** `Job | Status | Since | What is wrong`: one row per FAIL job (first), then per WARN job, each with its reasons as one sentence; then one OK row, `<n> other jobs`, naming the OK jobs (cut to `and N more` past 120 characters); then `Yesterday's email` (`INFO`) when yesterday's email could not be sent, and on Mondays `Checks this week` (`INFO`, how many of the last 7 daily checks ran).
+- **Next** (WARN and FAIL only): `Forward this email to Claude.` once, in the Next box.
+- **Small print**: one note with the paused jobs, the jobs not watched and the Monday rule. Over 200 characters the names drop their detail, then become counts; the rule is always whole.
+- **Text-only fallback**: the `lines` keep the same rows, one per line (`- AC2 hourly stock export | FAIL | 19 Nov | No new run for 8 h (last 18 Nov 23:30)`), the Next line, and the paused, not-watched and Monday-rule lines in full. The sender sends them alone when the layout cannot be built, and logs `render_failed`; the next morning's check counts those emails (WARN `email_text_only` under `n8n_workflows`).
 
 ## When the owner forwards a health email
 
-Owner rule (21 Nov 2026): the owner is emailed only about errors to fix, and the owner's only action is to tell Claude. So every WARN and FAIL line ends with the same fixed `Next: forward this email to Claude.` (#288, 22 Nov 2026). The line keeps its job label, reason text, codes and counts. No line sends the owner to n8n, the server PC, the VM or a runbook. The 08:15 dead-man FAIL and the `Build Broken-Check Email` FAIL end the same way.
+Owner rule (21 Nov 2026): the owner is emailed only about errors to fix, and the owner's only action is to tell Claude (#288, 22 Nov 2026). The 07:30 email carries that once, as its Next line `Forward this email to Claude.`; each row keeps its job label, reason text, codes and counts. The 08:15 dead-man FAIL, the 08:15 retry and the `Build Broken-Check Email` FAIL are line-only and end each problem line with `Next: forward this email to Claude.` Nothing sends the owner to n8n, the server PC, the VM or a runbook.
 
 Claude's first look per job (these were the email's old `Next:` texts):
 
@@ -55,7 +67,7 @@ Claude's first look per job (these were the email's old `Next:` texts):
    - the Drive mirror's `last_run_status.json` in its log folder;
    - its own records of the last 14 days.
 2. It judges each job (section "Rules"), writes `health_<date>.json` (codes, counts and dates only) into `record_dir`, and POSTs one `xb.daily_health.v1` event to `http://127.0.0.1:5678/webhook/<private path>` with the Header Auth secret from Windows Credential Manager. One POST, 10 s timeout, no retry, no proxy, no redirect. It always exits 0; only broken settings exit 2.
-3. **n8n, `XB Daily Health`.** Header Auth on the webhook; a request carrying Cloudflare or proxy headers gets 404; the Code node checks the closed schema (anything else: 400 with a `HEALTH_*` code) and answers 200 `accepted`. Then it reads, with the n8n API credential, the workflow list and the error runs of the last 24 h; reads the `send_failed` rows of every system from the last 24 h in `xb_alert_email_log`; reads the run monitor's failure rows in `energygrid_monitor_error_log`; reads the `KIT-RETAG` and `XT-CODES` `ERROR` rows from the last 24 h in `xb_alert_email_log`; reads recent `xb_health_runs` rows; judges the n8n-side jobs; writes every line from fixed English templates; calls `XB Ops Alert Email` when the result is not OK, on a Monday, or when yesterday's health email could not be sent; and writes one `xb_health_runs` row.
+3. **n8n, `XB Daily Health`.** Header Auth on the webhook; a request carrying Cloudflare or proxy headers gets 404; the Code node checks the closed schema (anything else: 400 with a `HEALTH_*` code) and answers 200 `accepted`. Then it reads, with the n8n API credential, the workflow list and the error runs of the last 24 h; reads the `send_failed` rows of every system from the last 24 h in `xb_alert_email_log`; reads the run monitor's failure rows in `energygrid_monitor_error_log`; reads the `KIT-RETAG` and `XT-CODES` `ERROR` rows from the last 24 h in `xb_alert_email_log`; reads the `render_failed` rows (emails that went out text-only) in `xb_alert_email_log`; reads recent `xb_health_runs` rows; judges the n8n-side jobs; builds the table-first email and its text-only lines from fixed English templates (section "Email layout"); calls `XB Ops Alert Email` when the result is not OK, on a Monday, or when yesterday's health email could not be sent; and writes one `xb_health_runs` row.
 4. **Email not sent** (`send_failed` when Gmail is down or the credential expired; also `rejected`, `error`, `call_failed` or an unknown answer from the sender): the `xb_health_runs` row records the outcome and the sender's code (for example `gmail_error` or `OPS_ALERT_SHORT`). Nothing else happens at 07:30.
 5. **08:15, n8n dead-man and retry.**
    - No `check` row for today in `xb_health_runs`: n8n mails `[XB health] FAIL 1 jobs <date>`: "the health checker did not report today".
@@ -110,12 +122,12 @@ The check runs at 07:30 SGT; ages are measured at check time. Thresholds are in 
 | Health checker | yesterday's own record says its POST failed (`previous_send_failed`) | the 08:15 dead-man found no report today (`checker_missing`) |
 | Drive folder | none | the Drive report folder is not reachable on the server PC (`folder_missing`) |
 | n8n workflows, SIMBA intake | failed runs in the last 24 h (`error_runs`, with a count): saved error runs for workflows that keep them (SIMBA), and for the EnergyGrid run monitor, which keeps none, every row of `energygrid_monitor_error_log` (at most 250 are read, so `250` means 250 or more); that table could not be read (`error_log_read_failed`); the n8n API could not be read (`n8n_api_failed`); a workflow ID still a placeholder (`not_configured`; not for the kit re-tagger or the XT trip codes before their live steps) | an expected workflow inactive (`workflow_inactive`) or not found (`workflow_missing`), including `EnergyGrid - Monitor Error Log` and, once bound, the kit re-tagger and the XT trip codes; the run monitor no longer linked to its error log (`error_log_unlinked`: its `errorWorkflow` is not the error log or `saveDataErrorExecution` is not `none`; checked only once the error log's `WATCH` ID is set) |
-| n8n workflows only | `send_failed` rows of any system in `xb_alert_email_log` in the 24 h before the check (`alert_email_failed`, with a count): a real-time alert (stock, AR/AP, EnergyGrid) or a health email that could not be sent shows the next morning; `KIT-RETAG` `ERROR` rows in the same window (`kit_retag_errors`, with a count; each kit re-tagger error path sends exactly one); `XT-CODES` `ERROR` rows in the same window (`xt_code_errors`, with a count; the XT trip discount codes workflow emails each problem key at most once a Singapore day); the log could not be read (`alert_log_read_failed`) | none |
+| n8n workflows only | `send_failed` rows of any system in `xb_alert_email_log` in the 24 h before the check (`alert_email_failed`, with a count): a real-time alert (stock, AR/AP, EnergyGrid) or a health email that could not be sent shows the next morning; `KIT-RETAG` `ERROR` rows in the same window (`kit_retag_errors`, with a count; each kit re-tagger error path sends exactly one); `XT-CODES` `ERROR` rows in the same window (`xt_code_errors`, with a count; the XT trip discount codes workflow emails each problem key at most once a Singapore day); sent `render_failed` rows in the same window (`email_text_only`, with a count: alert or health emails whose layout could not be built went out as plain text, read by `Read Text-Only Emails`); the log could not be read (`alert_log_read_failed`) | none |
 
 - Task Scheduler results 0x41300-0x41303 (ready, running, disabled, not run yet) are states, not failed runs. A task that has never run counts as "last run too old".
 - If Task Scheduler cannot be read at all, the task jobs and the server task list get WARN `task_query_failed`.
-- **VM or Drive down:** when the stock and AR/AP exports are both stale by more than 3 h with ages within 90 min of each other, the email adds one line: "Together: the AC2 VM or its Google Drive sync looks down". It is a note, not an extra job.
-- **Repeats:** a problem that lasts is mailed every morning until it clears. Each line says "since <date>": the checker works it out from its own last 14 records, n8n from `xb_health_runs` for the n8n-side jobs.
+- **VM or Drive down:** when the stock and AR/AP exports are both stale by more than 3 h with ages within 90 min of each other, the email's headline starts with "The AC2 VM or its Google Drive sync looks down (stock and AR/AP exports both stopped)." It is a note, not an extra job.
+- **Repeats:** a problem that lasts is mailed every morning until it clears. Each row's Since column gives the date it started: the checker works it out from its own last 14 records, n8n from `xb_health_runs` for the n8n-side jobs.
 - The existing real-time alerts (the stock alert, the AR/AP alert, the EnergyGrid monitor) are not replaced and still fire as before, by email.
 
 ## Pauses
@@ -137,7 +149,7 @@ A planned stop that lasts past 07:30 goes into `pauses` in the settings file:
 
 ## Who watches the watcher
 
-1. **Monday heartbeat.** Every Monday the 07:30 run sends an email even when all is well. It lists the jobs watched, the jobs not watched, and how many of the last 7 daily checks ran (from `xb_health_runs`). If Monday already has a WARN or FAIL, that email is the heartbeat and carries the same week line.
+1. **Monday heartbeat.** Every Monday the 07:30 run sends an email even when all is well. Its OK row names the jobs watched, its small print the jobs not watched, and its `Checks this week` row how many of the last 7 daily checks ran (from `xb_health_runs`). If Monday already has a WARN or FAIL, that email is the heartbeat and carries the same week row.
 2. **Dead-man, 08:15.** No `check` row for today in `xb_health_runs`: `[XB health] FAIL 1 jobs <date>`. It covers a dead checker task, a sleeping PC or a broken webhook while n8n is up.
 3. **Gmail or the sender down for a short while:** the 08:15 retry, then the next-morning line ("How it works", items 5 and 6). A failed real-time alert shows the next morning as `alert_email_failed`.
 4. **Blind spot (email only, accepted):** every email leaves through one n8n workflow (`XB Ops Alert Email`), one Gmail credential, n8n and the server PC. If any of these **stays** broken (OAuth consent revoked, token expired, the sender broken, a Google outage longer than a day, n8n down, the PC off), **nothing arrives at all**: no health email, no stock, AR/AP, EnergyGrid or member alert, and no retry. The only signal is the **missing Monday `[XB health]` email**: up to 7 days (about 8 if the failure starts just after a Monday email). The owner kept the Monday-only heartbeat (#288 Q3 = (i), 20 Nov 2026; first set 18 Nov 2026, #325 Q4): the OK email is not sent daily. Before #288, Telegram covered the Gmail-only case; that cover is gone by the owner's choice.
@@ -325,12 +337,22 @@ Prerequisite for HS1: Google Drive for desktop on the server PC shows the financ
 | HS2 | After the sales extract runbook's step E5 has passed (the alert is active; in the planned order, after E6): set `REPLACE_WITH_SALES_ALERT_WORKFLOW_ID` in the live `Judge And Build Email` `WATCH` to the live `AC2 Sales Extract - Error Alert` ID (backup, diff, update in place, publish, read back as in HS1), and `"sales_alert_route": "on"` in `config\daily_health.local.json`; `check-settings` and `run --no-send`. | "HEALTH SALES ALERT ROUTE" | Re-apply the n8n backup; set `sales_alert_route` back to `not_installed`. |
 | HS3 | Observe the next two mornings (records only): `ac2_sales_export` `OK` in `health_<date>.json`, no `HEALTH_*` rejection, no dead-man FAIL. Then, in a LIGHT PR, change the README's "AC2 sales and margin" errors line and the AC2 data guide's rule 3 sales note from "built, not live yet" to live (and update the guide's Drive copy). | none (records) | None. |
 
-What the owner sees afterwards: nothing on a good night. A missed or failed night gives one line in the 07:30 health email, for example `WARN  AC2 nightly sales export: the sales figures are 29 h old (read 18 Nov 02:40), since 19 Nov. Next: forward this email to Claude.` (with `; the last run failed (...)` added when the run failed), repeated each morning until a good night, and FAIL after two nights.
+What the owner sees afterwards: nothing on a good night. A missed or failed night gives one row in the 07:30 health email, for example `AC2 nightly sales export | WARN | 19 Nov | The sales figures are 29 h old (read 18 Nov 02:40)` (with `; the last run failed (...)` added when the run failed), repeated each morning until a good night, and FAIL after two nights.
+
+### Table-first email
+
+`Judge And Build Email` now builds the `report` described in "Email layout", and `Send Health Email` passes it to the sender as a sixth field. A new read node, **Read Text-Only Emails**, reads the `render_failed` rows of `xb_alert_email_log` (newest 250, read only; the same table ID as `Read Failed Alert Emails`) for the `email_text_only` WARN. The checker event, the settings, the verdict rules, the Monday heartbeat and the `xb_health_runs` rows do not change, so the server checker stays as it is. The dead-man, retry and broken-check emails stay line-only.
+
+**Order: only after the table-first update of `XB Ops Alert Email` (table-first email, step E1) is live.** The older live sender refuses a sixth field (`OPS_ALERT_KEYS`), so every health email would be rejected.
+
+| # | Step | OK words | Rollback |
+| --- | --- | --- | --- |
+| HE1 | Back up the live `XB Daily Health` (full GET through the local API into a git-ignored `.n8n-workflow-backups/` copy, with its sha256) and diff it node by node against the pre-PR export: drift beyond the known private values stops the step. Update it in place from the merged export through the local API (PUT of name, nodes, connections and settings), keeping every private value (webhook path, table IDs, sender workflow ID, `WATCH` IDs), and set `Read Text-Only Emails` -> the `xb_alert_email_log` table ID (the same as `Read Failed Alert Emails`). Then POST `/activate` and read back: `active` true, `activeVersionId` equals `versionId`, `Read Text-Only Emails` present, and `Judge And Build Email` equal to the merged export's apart from the private values. | "HEALTH EMAIL TABLES" | Re-apply the backup (PUT, then POST `/activate`); read back. |
 
 ## Privacy
 
 - Event and records: job ids, closed codes, whole numbers and dates only. No names, phones, emails, member numbers, customer ids, paths, host names, item codes or amounts.
-- Email lines are written in n8n from fixed templates; the only other text is the fixed workflow labels in the `WATCH` settings of `Judge And Build Email`.
+- Email rows and lines are written in n8n from fixed templates; the only other text is the fixed workflow labels in the `WATCH` settings of `Judge And Build Email`.
 - Credentials: Gmail stays in `XB Ops Alert Email` (reused, never copied; the health workflow has no Gmail node). No Telegram node or credential. The n8n API key lives only in an n8n `n8nApi` credential. The webhook secret is a Header Auth credential in n8n and a Credential Manager entry on the server PC.
 - `XB Daily Health` saves no executions (the webhook item holds the Header Auth secret).
 - The recipient is set only in `XB Ops Alert Email`, privately, at #288 slice 1.

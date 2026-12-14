@@ -28,11 +28,12 @@ payments, so every older supplier invoice reads unpaid). The export, the feed an
 files still carry everything.
 
 AP due reminder (``reminder.enabled``, needs ``ap_scope.creditors``): every day from
-``reminder.send_hour``, one POST of an ``xb.ac2.ap_due_reminder.v1`` event to its own n8n webhook
-(kind AP_DUE). Its lines list each selected invoice that has reached ``lead_working_days`` working
-days before its due date (Singapore public holidays from ``public_holidays`` excluded), or was
-keyed later than that; each invoice once, ever (``arap_reminder_state.json``, archive root only).
-An unreadable reminder state sends nothing. ``keyed`` lists every selected open invoice.
+``reminder.send_hour``, one POST of an ``xb.ac2.ap_due_reminder.v2`` event to its own n8n webhook
+(kind AP_DUE). Its lines (and the same invoices as a table-first ``report``) list each selected
+invoice that has reached ``lead_working_days`` working days before its due date (Singapore public
+holidays from ``public_holidays`` excluded), or was keyed later than that; each invoice once, ever
+(``arap_reminder_state.json``, archive root only). An unreadable reminder state sends nothing.
+``keyed`` lists every selected open invoice.
 
 The emails carry customer and supplier codes, names and amounts, which is why each part stays off
 until the owner switches it on (runbook "Weekly summary email" and "AP due reminder").
@@ -77,12 +78,14 @@ SUMMARY_PAYLOAD_KEYS = ("schema", "event", "run_id", "week_start", "lines", "rep
 
 REMINDER_STATE_NAME = "arap_reminder_state.json"
 REMINDER_STATE_SCHEMA = "xb.ac2.arap_reminder_state.v1"
-REMINDER_SCHEMA = "xb.ac2.ap_due_reminder.v1"
+# v2 adds "report", the same invoices as a table-first staff report (the n8n webhook accepts v1 and v2).
+REMINDER_SCHEMA = "xb.ac2.ap_due_reminder.v2"
 REMINDER_EVENT = "ac2_ap_due_reminder"
 REMINDER_USER_AGENT = "xb-ac2-ap-reminder/1"
-REMINDER_PAYLOAD_KEYS = ("schema", "event", "run_id", "day", "lines", "keyed")
-# Invoices per reminder email; the rest follow in the next day's email.
-REMINDER_MAX_ITEMS = 30
+REMINDER_PAYLOAD_KEYS = ("schema", "event", "run_id", "day", "lines", "keyed", "report")
+# Invoices per reminder email (one table row each, plus one "+K more" row within the report's 25 rows);
+# the rest follow in the next day's email.
+REMINDER_MAX_ITEMS = 24
 # Most selected open invoices carried in "keyed" (the n8n check refuses more).
 KEYED_MAX = 1000
 # Reminded invoices are remembered this long (an invoice is listed once, ever, in practice).
@@ -102,6 +105,8 @@ OTHER_SYSTEMS = (
 )
 NAME_MAX = 40
 # Limits of the sender's closed `report` input (n8n-workflows/shared/xb_email_render.js, XB_REPORT).
+# A table-first report (with a `status`) shows its notes as small print: one note here (G2 L2).
+REPORT_MAX_NOTES = 1
 REPORT_MAX_ROWS = 25
 REPORT_MAX_TEXT = 200
 REPORT_MAX_CELL = 120
@@ -137,7 +142,7 @@ DEFAULT_SUMMARY = {
     # ISO weekday (1 = Monday) and local hour from which the week's summary is due.
     "send_weekday": 1,
     "send_hour": 9,
-    # Customers whose overdue amount (SGD) is at least this are listed by name.
+    # Customers whose overdue amount (local currency, S$) is at least this are listed by name.
     "ar_overdue_min_amount": 500,
     # Most parties listed per list; the rest are counted ("+K more").
     "max_parties": 8,
@@ -392,7 +397,9 @@ def plain(text, limit=NAME_MAX):
 
 
 def money(value):
-    return "SGD {:,.2f}".format(dec(value))
+    """S$ with cents, the sign in front ("-S$12.50"): the brand guide's money format."""
+    value = dec(value)
+    return "{}S${:,.2f}".format("-" if value < 0 else "", abs(value))
 
 
 def signed(value):
@@ -400,8 +407,14 @@ def signed(value):
     return ("+" if value >= 0 else "-") + money(abs(value))
 
 
+def day_text(day, weekday=True):
+    """A day, day-first ("Tue 17 Nov 2026", or "17 Nov 2026"), as the brand guide writes dates."""
+    text = "%d %s" % (day.day, day.strftime("%b %Y"))
+    return day.strftime("%a ") + text if weekday else text
+
+
 def doc_amount(doc):
-    """SGD amount of an open invoice, with the invoice currency amount when it is not SGD."""
+    """Local amount (S$) of an open invoice, with the invoice currency amount when it is not SGD."""
     text = money(doc["outstanding"])
     if doc.get("currency") and doc["currency"] != "SGD":
         text += " (%s %s)" % (plain(doc["currency"], 3), "{:,.2f}".format(dec(doc["outstanding_doc"])))
@@ -462,11 +475,10 @@ def summary_facts(feed, ar_rows, ap_rows, summary, scope=None):
             bands["this_week"].append(doc)
         elif due < week_day + timedelta(days=14):
             bands["next_week"].append(doc)
-    notes = []
-    if scope["creditors"] and not feed.get("ap_payments_recorded"):
-        notes.append("no supplier payments are keyed in AutoCount yet, so every supplier invoice reads unpaid.")
+    # One small-print note (decision 2A, G2 L2): the open check and where the detail lives.
+    note = "Details: %s and %s on Drive; runbook: arap_aging_runbook.md." % (AR_TRACKER_NAME, AP_TRACKER_NAME)
     if not feed.get("reconciled_on"):
-        notes.append("these figures are not yet checked against the AutoCount aging menus.")
+        note = "Not yet checked against the AutoCount aging menus. " + note
     return {
         "scope": scope,
         "then_as_at": then_as_at,
@@ -486,7 +498,9 @@ def summary_facts(feed, ar_rows, ap_rows, summary, scope=None):
         # With "all" nobody is named (most creditors have no invoice): one line says so instead.
         "not_keyed": [] if all_suppliers(scope) else [
             c for c in scope["creditors"] if c not in {d["party"] for d in scoped}],
-        "notes": notes,
+        # Shown with the supplier list (lines and report), not as a note.
+        "unpaid": bool(scope["creditors"]) and not feed.get("ap_payments_recorded"),
+        "note": note,
     }
 
 
@@ -578,10 +592,7 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
             if len(not_keyed) > n:
                 lines.append("- +%d more selected suppliers with no invoice%s keyed in AutoCount." % (
                     len(not_keyed) - n, dated))
-        notes = ["Note: " + note for note in f["notes"]]
-        return lines + [""] + notes + [
-            "Details: %s and %s in the AC2 ARAP Aging Drive folder." % (AR_TRACKER_NAME, AP_TRACKER_NAME),
-        ]
+        return lines + [""] + ([UNPAID] if f["unpaid"] else []) + [f["note"]]
 
     for n in range(summary["max_parties"], -1, -1):
         lines = build(n)
@@ -590,12 +601,17 @@ def summary_lines(feed, ar_rows, ap_rows, summary, week, scope=None):
     raise ValueError("summary does not fit the email limits")
 
 
+# The supplier-payment caveat, with the supplier list (AutoCount records no supplier payments yet). The
+# longest supplier intro it ends ("All suppliers, invoices dated from <date>. ...") stays under 200 characters.
+UNPAID = "No supplier payments are keyed in AutoCount yet, so every invoice reads unpaid."
+
+
 def invoice_name(doc, names):
     return "%s %s, %s" % (plain(doc["party"], 24), plain(names.get(doc["party"], "")), plain(doc["doc_no"], 40))
 
 
 def amount(value):
-    """A table amount without the currency (the column heading says SGD)."""
+    """A table amount without the currency (the column heading says S$)."""
     return "{:,.2f}".format(dec(value))
 
 
@@ -616,18 +632,23 @@ def report_fits(report):
     sender would reject (the sender still checks every field)."""
     if len(json.dumps(report, separators=(",", ":"))) > REPORT_MAX_JSON:
         return False
+    if len(report["notes"]) > REPORT_MAX_NOTES or any(len(note) > REPORT_MAX_TEXT for note in report["notes"]):
+        return False
     for section in report["sections"]:
         if not 1 <= len(section["rows"]) <= REPORT_MAX_ROWS:
             return False
         for row in section["rows"]:
             if any(len(cell) > REPORT_MAX_CELL for cell in row["cells"]) or len(row.get("sub", "")) > REPORT_MAX_TEXT:
                 return False
-    return all(len(report[key]) <= REPORT_MAX_TEXT for key in ("title", "period", "headline"))
+        if len(section.get("intro", "")) > REPORT_MAX_TEXT:
+            return False
+    return all(len(report.get(key, "")) <= REPORT_MAX_TEXT for key in ("title", "period", "headline", "next"))
 
 
 def summary_report(feed, ar_rows, ap_rows, summary, week, scope=None):
-    """The same weekly summary as a staff report for the sender's `report` input: figure tiles, the
-    customers table with share bars and changes, the suppliers' invoices by due-date band, and notes.
+    """The same weekly summary as a table-first staff report (INFO) for the sender's `report` input: figure
+    tiles, the customers table with share bars and changes, the suppliers' invoices by due-date band, and one
+    small-print note.
     Every figure comes from summary_facts, as in summary_lines. Lists end in "+K more" rows and are
     shortened until the report fits the sender's limits. Pure."""
     f = summary_facts(feed, ar_rows, ap_rows, summary, scope)
@@ -705,7 +726,7 @@ def summary_report(feed, ar_rows, ap_rows, summary, week, scope=None):
             "kind": "table",
             "intro": "Largest first; online-shop customers left out. The bar shows each customer's share of all overdue."
                      + ("" if since else " No earlier week to compare yet."),
-            "columns": [{"label": "Customer", "align": "left"}, {"label": "Overdue (SGD)", "align": "right"},
+            "columns": [{"label": "Customer", "align": "left"}, {"label": "Overdue (S$)", "align": "right"},
                         {"label": "Change", "align": "right"}],
             "rows": rows,
         }]
@@ -737,9 +758,9 @@ def summary_report(feed, ar_rows, ap_rows, summary, week, scope=None):
                 "kind": "table",
                 "intro": ("All suppliers%s. Suppliers with no invoice keyed in AutoCount are not listed."
                           if all_suppliers(scope) else "Selected suppliers%s.")
-                         % (", invoices" + dated if dated else ""),
+                         % (", invoices" + dated if dated else "") + (" " + UNPAID if f["unpaid"] else ""),
                 "columns": [{"label": "Supplier", "align": "left"}, {"label": "Due", "align": "left"},
-                            {"label": "Amount (SGD)", "align": "right"}],
+                            {"label": "Amount (S$)", "align": "right"}],
                 "rows": ap_out,
             })
         if not_keyed:
@@ -750,13 +771,14 @@ def summary_report(feed, ar_rows, ap_rows, summary, week, scope=None):
             sections.append({"heading": "Selected suppliers with no invoice%s keyed in AutoCount" % dated,
                              "kind": "bullets", "columns": [], "rows": nk})
         return {
-            "title": "Weekly AR/AP summary",
+            # The week stays in the title (G2 L1).
+            "title": "Weekly AR/AP summary, week of %s" % day_text(date.fromisoformat(week), weekday=False),
+            "status": "INFO",
             "period": "Week of %s (AutoCount data as at %s SGT)" % (week, f["as_at_local"].strftime("%Y-%m-%d %H:%M")),
             "headline": headline,
             "kpis": kpis,
             "sections": sections,
-            "notes": [note[0].upper() + note[1:] for note in f["notes"]] + [
-                "Details: %s and %s in the AC2 ARAP Aging Drive folder." % (AR_TRACKER_NAME, AP_TRACKER_NAME)],
+            "notes": [f["note"]],
         }
 
     for n in range(summary["max_parties"], -1, -1):
@@ -942,8 +964,9 @@ def reminder_due_docs(docs, reminded, day, reminder):
 
 
 def reminder_lines(feed, due_docs, reminder):
-    """The email body for the invoices to list (empty when none: the POST still goes). The first
-    REMINDER_MAX_ITEMS are listed; the rest follow in the next day's email."""
+    """The email's text lines for the invoices to list, one line per invoice (empty when none: the POST
+    still goes). The first REMINDER_MAX_ITEMS are listed; the rest follow in the next day's email. The
+    lines are the sender's text-only fallback for reminder_report."""
     if not due_docs:
         return [], []
     names = {p["code"]: p["name"] for p in feed["ap"]["parties"]}
@@ -963,12 +986,70 @@ def reminder_lines(feed, due_docs, reminder):
     lines += [line(d) for d in listed]
     if len(due_docs) > len(listed):
         lines.append("- +%d more in the next email." % (len(due_docs) - len(listed)))
-    lines += ["", "Each invoice is listed once, %d working day%s before it falls due (or on the first day it is "
-              "keyed after that). If an invoice is already paid, ignore its line."
-              % (reminder["lead_working_days"], "" if reminder["lead_working_days"] == 1 else "s")]
+    lines += ["", reminder_note(reminder)]
     if not fits(lines):
         raise ValueError("reminder does not fit the email limits")
     return lines, listed
+
+
+def reminder_note(reminder):
+    """The reminder's one small-print line: when an invoice is listed, and the runbook."""
+    lead = reminder["lead_working_days"]
+    return ("Each invoice is listed once, %d working day%s before it falls due (or on the first day it is keyed "
+            "after that). Runbook: arap_aging_runbook.md." % (lead, "" if lead == 1 else "s"))
+
+
+def reminder_report(feed, due_docs, listed, reminder):
+    """The same invoices as a table-first staff report (TO DO) for the sender's `report` input: one row
+    per listed invoice (supplier, invoice, due day, amount), a "+K more" row, the total in the headline
+    and one small-print note. None when nothing is listed. Pure."""
+    if not listed:
+        return None
+    names = {p["code"]: p["name"] for p in feed["ap"]["parties"]}
+    day = as_at_day(feed)
+    past = [d for d in listed if doc_due(d) is not None and doc_due(d) < day]
+
+    def row(doc):
+        due = doc_due(doc)
+        late = due is not None and due < day
+        out = {
+            "cells": [plain(names.get(doc["party"], "")) or plain(doc["party"], 24), plain(doc["doc_no"], 40),
+                      "no due date in AutoCount" if due is None else day_text(due) + (", past due" if late else ""),
+                      amount(doc["outstanding"])],
+            "tones": ["none", "none", "warn" if late else "none", "none"],
+            "tag": plain(doc["party"], 24),
+        }
+        if doc.get("currency") and doc["currency"] != "SGD":
+            out["sub"] = "%s %s" % (plain(doc["currency"], 3), amount(doc["outstanding_doc"]))
+        return out
+
+    rows = [row(d) for d in listed]
+    if len(due_docs) > len(listed):
+        rows.append({"cells": ["+%d more in the next email" % (len(due_docs) - len(listed)), "", "", ""],
+                     "style": "muted"})
+    count = len(listed)
+    report = {
+        # The day stays in the title (G2 L1).
+        "title": "%d supplier invoice%s to pay, %s" % (count, "" if count == 1 else "s", day_text(day)),
+        "status": "TO DO",
+        "period": "AutoCount data as at %s SGT" % datetime.fromisoformat(feed["as_at_local"]).strftime("%Y-%m-%d %H:%M"),
+        "headline": "%s in all; %s." % (money(band_total(listed)), (
+            "%d already past %s due date" % (len(past), "its" if len(past) == 1 else "their") if past
+            else "none past its due date yet")),
+        "kpis": [],
+        "sections": [{
+            "heading": "",
+            "kind": "table",
+            "columns": [{"label": "Supplier", "align": "left"}, {"label": "Invoice", "align": "left"},
+                        {"label": "Due", "align": "left"}, {"label": "Amount (S$)", "align": "right"}],
+            "rows": rows,
+        }],
+        "next": "Pay or schedule each invoice. If one is already paid, ignore its row.",
+        "notes": [reminder_note(reminder)],
+    }
+    if not report_fits(report):
+        raise ValueError("reminder report does not fit the sender's limits")
+    return report
 
 
 def keyed_entries(docs, refs):
@@ -982,7 +1063,7 @@ def keyed_entries(docs, refs):
     ]
 
 
-def reminder_payload(run_id, day, lines, keyed):
+def reminder_payload(run_id, day, lines, keyed, report):
     return {
         "schema": REMINDER_SCHEMA,
         "event": REMINDER_EVENT,
@@ -990,6 +1071,7 @@ def reminder_payload(run_id, day, lines, keyed):
         "day": day,
         "lines": list(lines),
         "keyed": list(keyed),
+        "report": report,
     }
 
 
@@ -1044,9 +1126,10 @@ class ApDueReminder:
             if state["last_sent_day"] == day.isoformat() or started.hour < self.reminder["send_hour"]:
                 return REMINDER_NOT_DUE, None
             docs = scoped_ap_docs(feed, self.scope)
-            lines, listed = reminder_lines(feed, reminder_due_docs(docs, state["reminded"], day, self.reminder),
-                                           self.reminder)
-            payload = reminder_payload(run_id, day.isoformat(), lines, keyed_entries(docs, refs))
+            due_docs = reminder_due_docs(docs, state["reminded"], day, self.reminder)
+            lines, listed = reminder_lines(feed, due_docs, self.reminder)
+            report = reminder_report(feed, due_docs, listed, self.reminder)
+            payload = reminder_payload(run_id, day.isoformat(), lines, keyed_entries(docs, refs), report)
             body = json.dumps(payload, ensure_ascii=True).encode("ascii")
             headers = {
                 "Content-Type": "application/json",
