@@ -3,12 +3,6 @@
   "description": "Existing findings, allowed up to each count until rewritten. This list only shrinks: rewrite an entry, then run with --prune-baseline. Never add entries. Fingerprints replace matched text.",
   "allowed": [
     {
-      "file": "AGENTS.md",
-      "rule": "number-reference",
-      "fingerprint": "baaa5ebceed60fec9a0df2ef925406c0168238a7e73f81eacdfc790b3723f24e",
-      "count": 3
-    },
-    {
       "file": "docs/autocount_stock_extraction.md",
       "rule": "number-reference",
       "fingerprint": "2136413222540129eee4e42cf2953bb58bccaa57602f71f4fb1560c377bf581e",
