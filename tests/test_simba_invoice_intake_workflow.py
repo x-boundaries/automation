@@ -1242,9 +1242,8 @@ class LabelAndAlertTests(unittest.TestCase):
             self.assertNotIn("@", json.dumps(value))
 
     def test_trial_copy_fits_xb_accounts_notice_email(self) -> None:
-        # The INTAKE_TRIAL kind is added to XB Accounts Notice Email by the Town Council lane (G1-T). Until then the
-        # fields are checked by the notice's own closed validator under an existing kind, so ref, short and lines
-        # follow its rules; once the kind exists, the real request must pass unchanged.
+        # The real trial request passes XB Accounts Notice Email's closed INTAKE_TRIAL check unchanged. (It was also
+        # run under TC_MISSING before INTAKE_TRIAL existed; email tables E4 removed that kind, which had no caller.)
         chosen = self.choose({"stored": True, "route": "FILE", "review_reasons": [], "drive_file_id": "DRIVEFILE1"})
         request = self.trial(chosen, {"label_failed": False, "archive_failed": False, "archived": True, "mailbox_code": ""})
         notice_code = next(n for n in json.loads(NOTICE_WORKFLOW.read_text(encoding="utf-8"))["nodes"]
@@ -1252,8 +1251,8 @@ class LabelAndAlertTests(unittest.TestCase):
         settings = {"accounts_inbox": "accounts@example.com", "accounts_lead": "lead@example.com",
                     "director": "director@example.com", "live_kinds": "", "owner": "owner@example.com",
                     "sales_lead": "sales@example.com", "test_mode": True, "test_recipient": "ops@example.com"}
-        kinds = ["TC_MISSING"] + (["INTAKE_TRIAL"] if "INTAKE_TRIAL:" in notice_code else [])
-        for kind in kinds:
+        self.assertIn("INTAKE_TRIAL:", notice_code)
+        for kind in ["INTAKE_TRIAL"]:
             with self.subTest(kind=kind):
                 out = run_one("Validate Notice Request", [], {"When Called By Another Workflow": {"json": dict(request, kind=kind)},
                                                              "Notice Settings": {"json": settings}}, workflow=NOTICE_WORKFLOW)
