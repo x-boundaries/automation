@@ -1,4 +1,4 @@
-"""StatementStore: no-replace staging, review copies, login stop, run lock."""
+"""StatementStore: no-replace staging, review copies, session latch and alert records, run lock."""
 
 from __future__ import annotations
 
@@ -67,37 +67,51 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "LL_DUPLICATE_CONFLICT")
         self.assertEqual(final.read_bytes(), fake_pdf("first"))
 
-    def test_login_submitted_makes_any_other_result_a_stop(self) -> None:
-        day = date(2026, 12, 6)
-        self.store.record_attempt(day, "download", "2026-11", "LL_LAYOUT_DRIFT")
-        self.store.finish_login(self.store.begin_login(day, "list", None), "LL_OK")
-        self.assertIsNone(self.store.login_stopped_today(day))
-        self.store.finish_login(self.store.begin_login(day, "download", "2026-11"), "LL_LAYOUT_DRIFT")
-        self.assertEqual(self.store.login_stopped_today(day), "LL_LAYOUT_DRIFT")
-        self.assertIsNone(self.store.login_stopped_today(date(2026, 12, 7)))
-
-    def test_login_record_on_disk_before_submit_stops_the_day_until_finished(self) -> None:
-        # A run killed after begin_login never finishes its row.
-        day = date(2026, 12, 6)
-        self.store.begin_login(day, "download", "2026-11")
+    def test_latch_holds_until_a_new_sign_in(self) -> None:
+        self.assertIsNone(self.store.latch())
+        self.store.record_sign_in(date(2026, 12, 1))
+        self.assertIsNone(self.store.latch())
+        event = self.store.set_latch("LL_SIGN_IN_NEEDED", "session_refused", date(2026, 12, 6))
         fresh = StatementStore(self.root / "state", self.root / "staging")  # a new process
-        self.assertEqual(fresh.login_stopped_today(day), "LL_RUN_INTERRUPTED")
-        self.assertIsNone(fresh.login_stopped_today(date(2026, 12, 7)))
+        self.assertEqual(fresh.latch(), {"id": event, "code": "LL_SIGN_IN_NEEDED", "reason": "session_refused",
+                                         "since": "2026-12-06"})
+        self.assertEqual(fresh.last_sign_in(), "2026-12-01")
+        fresh.record_sign_in(date(2026, 12, 8))
+        self.assertIsNone(fresh.latch())
+        self.assertEqual(fresh.last_sign_in(), "2026-12-08")
+
+    def test_alert_outcome_is_the_newest_record(self) -> None:
+        event = self.store.set_latch("LL_WRONG_ACCOUNT", "wrong_account", date(2026, 12, 6))
+        self.assertIsNone(self.store.alert_outcome(event))
+        self.store.record_alert(event, "pending")  # written before the send: a crash leaves it
+        self.assertEqual(self.store.alert_outcome(event), "pending")
+        self.store.record_alert(event, "send_failed")
+        self.store.record_alert(event, "sent")
+        self.assertEqual(self.store.alert_outcome(event), "sent")
+        self.assertIsNone(self.store.alert_outcome(event + 1))
+
+    def test_last_alive_day_counts_only_live_sessions(self) -> None:
+        self.assertIsNone(self.store.last_alive_day())
+        self.store.record_run(date(2026, 12, 3), "run", "keep_alive", None, "LL_OK", None, True)
+        self.store.record_run(date(2026, 12, 4), "run", "keep_alive", None, "LL_SIGN_IN_NEEDED", "login_page", False)
+        self.store.record_run(date(2026, 12, 5), "run", "latched", None, "LL_SIGN_IN_NEEDED", "login_page", False)
+        self.assertEqual(self.store.last_alive_day(), date(2026, 12, 3))
+
+    def test_old_attempts_table_is_left_alone(self) -> None:
+        import contextlib
+        import sqlite3
+
+        path = self.root / "state" / "courier_state.sqlite3"
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE attempts (id INTEGER PRIMARY KEY, day TEXT, code TEXT)")
+            db.execute("INSERT INTO attempts (day, code) VALUES ('2026-12-01', 'LL_LOGIN_FAILED')")
+        self.assertIsNone(self.store.latch())
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0], 1)
 
     def test_no_temporary_files_left(self) -> None:
         self.store.stage("2026-11", "summary", NAME, fake_pdf())
         self.assertFalse([f for f in self.files() if f.endswith(".part")])
-
-    def test_login_stop_is_per_day(self) -> None:
-        day = date(2026, 12, 6)
-        self.store.record_attempt(day, "download", "2026-11", "LL_LAYOUT_DRIFT")
-        self.assertIsNone(self.store.login_stopped_today(day))
-        for code in ("LL_LOGIN_FAILED", "LL_OTP_REQUIRED", "LL_CAPTCHA"):
-            with self.subTest(code=code):
-                other_day = date(2026, 12, {"LL_LOGIN_FAILED": 7, "LL_OTP_REQUIRED": 8, "LL_CAPTCHA": 9}[code])
-                self.store.record_attempt(other_day, "list", None, code)
-                self.assertEqual(self.store.login_stopped_today(other_day), code)
-                self.assertIsNone(self.store.login_stopped_today(date(2026, 12, 10)))
 
     def test_run_lock_refuses_a_second_holder(self) -> None:
         folder = self.root / "state"

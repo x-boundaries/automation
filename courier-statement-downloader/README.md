@@ -3,152 +3,181 @@
 Downloads the courier's monthly statement (a PDF summary and an Excel
 breakdown) from the courier's business portal and files it in a local staging
 folder on the server PC. A later step copies the staged files to the accounts
-Drive folder; a scheduled task runs it each month. Neither is part of this
-package yet, and nothing here runs on its own.
+Drive folder. The daily run is a Windows scheduled task, installed disabled
+(see the [runbook](../docs/courier_statement_runbook.md)); nothing here runs
+on its own.
+
+## How the sign-in works
+
+The bot never signs in. The portal's sign-in page shows a human check, which
+only a person may answer, so:
+
+1. **The owner signs in once**, with the desktop shortcut (`sign-in`). It opens
+   the bot's own Chromium build as a plain browser window on the portal's
+   sign-in page, using the bot's private profile folder. The bot does not
+   control that window: no automation connection, no DevTools port, nothing
+   typed, clicked or read. The owner signs in as usual, including any human
+   check, and closes the window. The browser saves the sign-in in the profile.
+2. **The console then** records the sign-in (this ends any stop, see below),
+   reads the session's numbers (see `session-info`) and runs the bot once: a
+   download if one is due, otherwise one keep-alive visit. It shows one line,
+   for example `Signed in as ***ltd. Courier is connected again.`, and closes
+   itself after 15 seconds.
+3. **Every day after that** the scheduled `run` reuses the saved sign-in,
+   headless:
+   - from the 2nd of the month, if last month is not filed yet: the download.
+     It catches up: every month the portal lists from the one after the
+     newest filed month up to last month, oldest first, at most 12 in a run
+     (with nothing filed yet, last month only). Older months of the gap that
+     are past the cap or no longer listed are named in `missed`;
+   - otherwise, if no visit was made in the last `session.check_days` days
+     (default 1): a **keep-alive visit**. It opens the statement page, lets the
+     page renew its own sign-in token if it wants to (one pinned request, at
+     most once a run), checks the account, waits for the page to settle, and
+     closes, so the browser saves the renewed token. It reads nothing else and
+     downloads nothing;
+   - otherwise nothing (`LL_NOTHING_DUE`, no browser).
+4. **When the sign-in stops working** the run stops at once, with no retry and
+   no second page: on a sign-in page (a redirect, a page load or an in-page
+   route), a human check, a refused or failed answer, a failed renewal, a
+   signed-out page or an unexpected page. It **latches**: one alert event goes
+   to n8n, which sends the email "<portal> needs you to sign in again", and
+   every later run opens no browser and sends nothing (it resends only if the
+   first send failed). The owner double-clicks the shortcut and signs in; the
+   console catches up at once. If the console's own check stops, the stop is
+   shown on screen and the next daily run sends the one email.
+
+The account check compares the SHA-256 of the account name shown on the page
+(trimmed, single-spaced, lower case) with `account.expected_sha256`. A
+different account stops with `LL_WRONG_ACCOUNT` and latches the same way. The
+name itself is never printed or stored: output shows only the masked form from
+the config (`***` and the last 3 characters).
+
+The profile folder holds the session, so its access list is the protection:
+inheritance off, and only the Windows user that runs the bot and SYSTEM may
+have entries. Every run and the sign-in console check that first and refuse to
+start otherwise (`LL_STATE_ERROR`, `acl` names the reason). The folder's
+contents are never printed or copied. The daily task must run as the same
+Windows user that signed in, with a password logon: Chromium protects the
+saved cookies with a key that only that user's logon can open.
 
 ## Why it needs a guard
 
-The courier portal has no read-only role, so the bot logs in with an Admin
-login that could place orders or top up the prepaid wallet. Every request the
-browser starts is decided by a read-only guard before it is sent:
+The courier portal has no read-only role, so the saved sign-in belongs to an
+Admin login that could place orders or top up the prepaid wallet. Every request
+the bot's browser starts is decided by a read-only guard before it is sent:
 
 | Request | Rule |
 |---|---|
-| Writes (anything but GET, HEAD, OPTIONS) | Refused unless they match an exact entry in the config **and** that entry's step is open. An entry may also pin the request's operation query key (for example `_m=login` on a shared API gateway path); the write must then carry exactly that key and value. The login entry must pin one. The login entry is open only from the bot's submit click until the login outcome, for one request whose body carries the bot's own username. The statement export entry, if the portal needs one, is open only inside one file download, for one request. Refused even then if the path or query names an order, wallet, top-up, payment, team, user or similar action. |
-| Page loads (main page and popups) and in-page route changes | Only the login page, the statement page, any listed landing page and the statement download paths. |
-| Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. A GET to any other host is allowed only as a listed read operation (see Config): exact path, a pinned `name=value` operation key, and an exact host or one whose first label starts with `{region}`. HEAD, OPTIONS, writes and page loads to those hosts follow the rules above. |
-| Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops with `LL_CAPTCHA`. |
+| Writes (anything but GET, HEAD, OPTIONS) | Refused unless they match an exact entry in the config **and** that entry's step is open. Each entry may pin the request's operation query key (for example `_m=refresh_token` on a shared API gateway path); the write must then carry exactly that key and value. The renewal entry (`purpose: refresh`) is open for one request per run; a second renewal is refused and stops the run (`refresh_refused`). The statement export entry, if the portal needs one, is open only inside one file download, for one request. Refused even then if the path or query names an order, wallet, top-up, payment, team, user or similar action. There is no sign-in write. |
+| Page loads (main page and popups) and in-page route changes | Only the statement page, any listed landing page and the statement download paths. A sign-in path (`login_paths`) is never opened: reaching one stops the run as `login_page`. |
+| Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. A GET to any other host is allowed only as a listed read operation (see Config). |
+| Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops as `human_check`. The bot never loads, answers, skips or fakes a human check. |
 | Websockets | Taken by the guard and never connected onward. |
+| Service workers | Blocked, so no request can leave the guard's sight. |
+
+Answers: for requests to an `answer_hosts` host, the bot reads only the
+top-level JSON number `ret` (bodies over 256 KiB are not read). `ret` 10001,
+10004, 42401 or 42402, or HTTP 401 or 403, means the portal no longer accepts
+the sign-in (`session_refused`). A renewal answered with anything but 2xx and
+`ret` 0 is `refresh_refused`. A nonzero `ret` on a `session.needed_operations`
+request (for example the statement list) is `unexpected_response`; on any other
+request (a banner, a widget) it is only counted. Message texts, tokens and the
+rest of the body are never read.
 
 Redirects:
 
-- Writes and page loads are sent by the bot itself with redirects turned off.
-  A redirect is handed back to the browser only when the guard allows its
-  target. A write redirected with its method kept (307 or 308) is always
+- Writes, page loads and answer-host requests are sent by the bot itself with
+  redirects turned off. A redirect is handed back to the browser only when the
+  guard allows its target; a redirect to a sign-in path stops the run as
+  `login_page`. A write redirected with its method kept (307 or 308) is always
   refused, so a write is never sent to a second address.
 - Other reads go out through the browser, which follows their redirects on its
   own. If a response then arrives for a target the guard refuses, the run
   stops afterwards. That read (a GET) will already have reached its target.
 
-A refused page load or write stops the run with `LL_GUARD_BLOCKED`, so a
-portal change is noticed instead of worked around. Writes the portal fires by
-itself (for example usage tracking) can be listed under `quiet_writes`: they
-stay refused, but no longer stop the run. A quiet entry may use `{n}` once
-for a run of 1-12 digits: in one path segment (`/api/v{n}/collect`,
-`/api/{n}/envelope/`), or once in the first label of its host
-(`o{n}.ingest.example.net`). Nothing broader is accepted: allowed writes,
-download paths, page paths and read hosts take no `{n}`.
+A refused page load or write stops the run with `LL_GUARD_BLOCKED` (it does
+not latch: a builder looks first). Writes the portal fires by itself (for
+example usage tracking) can be listed under `quiet_writes`: they stay refused,
+but no longer stop the run. A quiet entry may use `{n}` once for a run of 1-12
+digits: in one path segment (`/api/v{n}/collect`, `/api/{n}/envelope/`), or
+once in the first label of its host (`o{n}.ingest.example.net`). Nothing
+broader is accepted.
+
+When the session ends in several ways at once, the reason is chosen in this
+order: `human_check`, `login_page`, `session_refused`, `refresh_refused`,
+`unexpected_response`, then a guard refusal.
 
 ## What a run does
 
-1. Takes the single-run lock (a second run exits with `LL_RUN_IN_PROGRESS`).
-2. For `download`: if both files for the month are already filed, stops with `LL_ALREADY_FILED` without opening the portal.
-3. If an earlier run the same day (Singapore time) was refused at login, met a one-time code or a bot check, or ended with any result other than `LL_OK` after the login was submitted, stops with that result without opening the portal. An unclear result may have sent a one-time code, so the bot never retries a submitted login the same day. Just before it clicks the login button, the bot writes a login record to disk; if the run is killed or crashes after that, the record stays as `LL_RUN_INTERRUPTED` and still counts.
-4. Opens a fresh headless browser (no saved session) set to Singapore English (`en-SG`) and Singapore time, as the owner's Chrome is, and logs in once with the username and password. The courier's login uses username and password only, so no one-time code step is expected; if a code page ever shows, the run still stops with `LL_OTP_REQUIRED`. It then reads the statement rows. Where a row shows the month name only, the year comes from the page's year picker; `list` reads the year picker's year and, while fewer than 12 months are listed, the year before; `download` switches the picker to the month's year first. An error the code does not expect ends the run with `LL_UNEXPECTED_ERROR` and its JSON line (the error's type name only, never its text). A run stopped by hand (Ctrl+C) or killed can still end with a traceback and no JSON line; the day's login stop holds either way, because the login record was written before the click.
-5. `list` reports the months shown and which are filed. `download` takes each file as a browser download (a link, a navigation or a file the page builds itself), files it under its own name, and deletes the browser's copy. If the portal's own file name carries the statement's dates, both the from-date and the to-date must be in the month asked for, or the run ends with `LL_FILE_INVALID` and files nothing; that name is never printed, and each filed file's `server_month_checked` says whether the check ran. It then checks they are a real PDF and a real Excel workbook (no macros), checks the guard refused nothing during the run, and only then stages both.
-6. Staged files are never overwritten. A second copy of a month with different contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
+1. Takes the single-run lock (a second run, or a run while the sign-in window
+   is open, exits with `LL_RUN_IN_PROGRESS`).
+2. If the run is latched, stops with that code (`action: latched`) without
+   opening the browser; it resends the alert only if its last send did not go
+   out.
+3. Checks the profile folder (missing or never signed in: `LL_SIGN_IN_NEEDED`
+   `no_session`, which latches; a wider access list: `LL_STATE_ERROR`).
+4. For a download: if both files for the month are already filed, stops with
+   `LL_ALREADY_FILED` without opening the portal.
+5. Opens the saved profile headless, set to Singapore English (`en-SG`) and
+   Singapore time, on the statement page, waits for the signed-in marker and
+   checks the account.
+6. Keep-alive: waits for the page to settle and closes. Download: reads the
+   statement rows (where a row shows the month name only, the year comes from
+   the page's year picker), takes each file as a browser download, files it
+   under its own name and deletes the browser's copy. If the portal's own file
+   name carries the statement's dates, both must be in the month asked for, or
+   the run ends with `LL_FILE_INVALID`. It checks the files are a real PDF and
+   a real Excel workbook (no macros), checks the guard refused nothing, and only
+   then stages both.
+7. Staged files are never overwritten. A second copy of a month with different
+   contents goes to `_review` and the run ends with `LL_DUPLICATE_CONFLICT`.
 
-Every run prints one JSON line: the result code, a plain message, the files
-(name, size, SHA-256) and a summary of what the guard refused (host and path
-shape, never queries). It never prints the login, portal text or file contents.
-With `--shapes` (and always for `capture-shapes`) it also prints a `shapes`
-list: every request the guard decided, as method, host, path shape and query
-shape. A query name or value shows only when it is a short plain word, such as
-an operation name (`login`, `sync_state`, `getTrialRecords`): one letter, or up
-to four words of lower-case letters joined by `_`, `.`, `-` or a capital, at
-most 32 characters. Other names show as `{k}` and other values as `{v}`. A path
-segment shows as `{x}` when it is long or looks like an id or token, and digit
-runs show as `{n}`. Anything holding an `@`, `%40` or the bot's username (in
-any case or encoding) is masked in paths and queries alike. No body or other
-value is ever printed.
+Every run prints one JSON line: the result code, a plain message, the action
+(`download`, `keep_alive`, `latched` or `none`), the reason for a stop, the
+alert outcome, the masked account, the files (name, size, SHA-256) and a
+summary of what the guard refused (host and path shape, never queries). It
+never prints a cookie, token, portal text or file contents. With `--shapes`
+(on `list` or `download`) it also prints every request the guard decided, as
+method, host, path shape and query shape (short plain operation words only;
+other names `{k}`, values `{v}`, ids `{x}`, digits `{n}`, anything holding an
+`@` masked).
 
-### How the login result is decided
-
-After the submit click the bot waits (at most `step_ms`) for one clear result:
-
-| Seen | Result |
-|---|---|
-| The logged-in marker (`logged_in`) | Logged in. This wins over any alert on the page. |
-| The code field (`otp_marker`) or a bot check | `LL_OTP_REQUIRED` or `LL_CAPTCHA`, as before. |
-| The login request's answer is a refusal: HTTP 401 or 403, or the `login_result` field (see Config) holds another value than its success values | `LL_LOGIN_FAILED`. When the error marker is not showing, the bot first waits up to 2 more seconds for a code page or the landing page. |
-| None of these by the end of the wait | `LL_LOGIN_UNCLEAR`. |
-
-The wrong-login marker (`login_error`) alone never decides the result: a
-portal may show other alerts (a banner, a "signing in" toast) while it logs in,
-and on 11 Dec a `role=alert` marker matched one before the landing page showed.
-`LL_LOGIN_UNCLEAR` stops the day's logins like any other result after a
-submit.
-
-Once the login was submitted, the line holds a `login` block:
-
-- `reason`: `logged_in_shown`, `code_page_shown`, `bot_check`,
-  `guard_refused`, `answer_refused`, or one of the unclear reasons:
-  `no_login_answer` (the login request got no answer), `answer_accepted_no_logged_in`
-  (the answer said yes but the logged-in marker never showed: check that
-  selector), `error_shown_answer_unclear` (the error marker showed but the
-  answer did not say no: set `login_result`, or check the login by hand) and
-  `answer_unclear_nothing_shown`;
-- `answer`: the login answer's HTTP `status` and its `fields`: only the
-  top-level JSON fields `ret`, `code`, `status`, `result`, `errno`,
-  `error_code` and `success`. A field value shows when it is a number of at
-  most 6 digits, true/false or a short plain word, and as `{v}` otherwise (or
-  when it holds the username). Message texts, tokens and the rest of the
-  body are never read or printed;
-- `login_error_shown`: whether the error marker showed during the wait;
-- `first_seen_ms`: for `login_error` and `logged_in`, how many milliseconds
-  after the submit click each marker first showed (`null` if it never did),
-  so a toast that came and went before the landing page can be told apart
-  from an error that stayed;
-- `selectors`: matched and visible counts for `logged_in`, `login_error` and
-  `otp_marker` at the end of the wait (numbers only).
-
-When a run ends with `LL_LAYOUT_DRIFT`, the line also holds a `drift` block:
-`key` names the step that did not match (`login form`, `submit`,
-`no statement rows`, or a selector's config key such as `username` when it
-matched more or fewer than one element), and `selectors` gives, for each login
-selector (or, on the statement page, each statement selector) in the config,
-how many elements `matched` and how many were `visible` (at most 50 checked).
-For example, `"username": {"matched": 1, "visible": 0}` with `password` at 0
-means the login form was on the page but never shown. Only config key names and
-numbers are printed: never the selector text, page text, values or a
-screenshot.
+A `LL_LAYOUT_DRIFT` line holds a `drift` block: `key` names the step that did
+not match, and `selectors` gives, for each selector in the config, how many
+elements `matched` and how many were `visible`. Only config key names and
+numbers are printed: never the selector text, page text or a screenshot.
 
 ## Commands
 
 ```powershell
 python -m courier_statement_downloader --config <config.json> check-config
-python -m courier_statement_downloader --config <config.json> capture-shapes
+python -m courier_statement_downloader --config <config.json> sign-in
+python -m courier_statement_downloader --config <config.json> session-info
+python -m courier_statement_downloader --config <config.json> run
+python -m courier_statement_downloader --config <config.json> keep-alive
 python -m courier_statement_downloader --config <config.json> list
-python -m courier_statement_downloader --config <config.json> download
 python -m courier_statement_downloader --config <config.json> download --month 2026-11
 ```
 
-`check-config` reads the config only (no browser). `--headed` on
-`capture-shapes`, `list` or `download` shows the browser window, and `--shapes`
-on `list` or `download` adds the shape list. `download` without `--month` takes
-last month in Singapore time.
-
-`capture-shapes` is for setting up a new portal or a changed login. It follows
-the same one-login-a-day rules, logs in once and stops on the first page after
-the login once its requests settle, without opening the statement page. A write that matches no config
-entry may still go out once, inside the login step, when it is a POST to the
-portal host, a listed read host or an allowed write's host, its body carries
-the bot's username, and its path and query name no money or account action.
-Every other write is refused as usual, and a refused write on the landing page
-ends the capture with `LL_GUARD_BLOCKED` (the day's login is then used). The
-shape list then shows the login's host, path and operation key, which a person
-copies into the login entry; `check-config` shows the pinned key as
-`login_operations`. `list` and `download` refuse to start (`LL_CONFIG_INVALID`)
-until the config has a login entry. Known limit: if the portal sends another request carrying
-the username before the login itself, capture takes that one as the login and
-the run stops when the real login is refused; the shape list still shows both.
-
-The login comes from two environment variables, `COURIER_PORTAL_USERNAME` and
-`COURIER_PORTAL_PASSWORD`, which the run removes from its own environment as
-soon as it starts, so the browser never inherits them. On the server PC they
-are kept in Windows Credential Manager through the Toolkit's `toolkit env` and
-passed only to this command; they are never typed into a chat, a file or this
-repository.
+- `check-config` reads the config only (no browser) and prints what the guard
+  allows, without the account hash or any secret name.
+- `sign-in` is the owner's console (the shortcut). `--no-run` saves the sign-in
+  only (no check visit); `--close-after N` sets the auto-close (default 15).
+  It prints plain lines, not JSON.
+- `session-info` opens no portal page. It prints the profile state, the access
+  list check, the last sign-in and last visit days, the latch (with its alert
+  outcome), the next action, and `numbers`: the portal's cookies (how many,
+  how many end with the browser session, the earliest and latest expiry date,
+  read from the cookie database's host and expiry columns only) and, from the
+  page's own storage record, `client_expires_in` (seconds) and how many hours
+  ago the sign-in was (`signed_in_hours_ago`). The storage numbers are read by
+  a script on the portal's origin in a headless browser whose every request is
+  answered locally or refused, so the portal is never contacted. A number the
+  profile does not hold is `null`; `"busy"` means a run holds the profile.
+- `run` is the daily task. `keep-alive`, `list` and `download` do one thing
+  each, for supervised runs. `download` without `--month` takes last month in
+  Singapore time.
 
 ## Config
 
@@ -156,125 +185,109 @@ Copy `config/courier.example.json` to a private folder outside the repository
 and fill every `REPLACE_WITH_` value. The reader refuses unknown keys, leftover
 placeholders, plain http (except a loopback test portal), and path patterns
 other than these: literal segments, `{id}` or `{month}` as a whole segment, an
-optional trailing slash and, for quiet writes only, `{n}` once (see above).
-Page paths are literal. It also refuses page paths and allowed writes that name
-a money or account action, a login entry without an `operations` pin, and write
-methods other than POST. The
-one-time-code field (`otp_marker`) and the wrong-login message (`login_error`)
-are required. `year_picker` (optional) names the statement page's year control;
-for a picker that is not a `<select>`, `year_option` names one year's option and
-holds `{year}` (for example `role=option[name="{year}"]`).
+optional trailing slash and, for quiet writes only, `{n}` once. Page paths are
+literal. It also refuses page paths and allowed writes that name a money or
+account action, write methods other than POST, a sign-in path among the page
+paths, and a config with a password login (schema v1).
 
-`portal.login_result` (optional) says how the login request's JSON answer
-says yes: `{"field": "ret", "success": [0]}`. The `field` is one of `ret`,
-`code`, `status`, `result`, `errno`, `error_code` or `success`; `success`
-holds 1-5 numbers (at most 6 digits), true/false or plain words, matched
-by type (`0` is not `"0"` or `false`). Any other value of that field is a
-refusal (`LL_LOGIN_FAILED`). Without it, only HTTP 401/403 counts as a
-refusal and a page error with no logged-in page ends `LL_LOGIN_UNCLEAR`.
-To fill it, read the `login` block of a run: its `answer.fields` shows the
-field and its value. `check-config` prints it as `login_result`.
+- `portal.login_paths`: the portal's sign-in page paths. The console opens the
+  first; the bot treats reaching any of them as the end of the session.
+- `guard.writes`: the renewal entry (`purpose: refresh`, pinned to its
+  operation key) and, only if the portal needs one, a `statement_export` entry.
+- `guard.answer_hosts`: the hosts whose JSON answers the bot reads `ret` from.
+- `session.profile_dir`: the private profile folder (made by the set-up
+  script). `session.check_days`: days between keep-alive visits (1-7).
+  `session.keep_alive_only`: true makes `run` visit but never download (the
+  measuring step). `session.needed_operations`: the operation keys whose failure
+  stops the run (for example the statement list). `session.headed` (default
+  false): true shows the bot's browser window, a fallback if the portal turns
+  out to refuse a headless browser with the saved sign-in (checked in live
+  step L2).
+- `account.expected_sha256` and `account.masked`: see "How the sign-in works".
+  Compute the hash on the server PC from the account name as the page shows it;
+  never put the name itself in a file.
+- `alert`: the loopback n8n webhook, the Header Auth header name and the
+  Windows Credential Manager entry that holds its secret (read at send time,
+  never printed). `enabled: false` switches the email off (the latch still
+  holds).
+- `selectors`: `logged_in`, `signed_out`, `account_marker`, `captcha_marker`,
+  the statement row and its parts. `year_picker` (optional) names the statement
+  page's year control; for a picker that is not a `<select>`, `year_option`
+  names one year's option and holds `{year}`.
 
-A gateway login found by `capture-shapes` is pinned like this (fake host):
-`{"purpose": "login", "method": "POST", "host": "sg-api.example.com", "path": "/index.php/", "operations": ["_m=login_by_email_pwd"]}`;
-`check-config` then shows `"login_operations": ["_m=login_by_email_pwd"]`.
-
-`read_operations` (optional) lists GETs the portal's pages make to a host
-that is not a read host, such as a regional gateway's country list. Each
-entry has a `host`, an exact `path` and one or more `operations` pins written
-as `name=value`; the GET must carry exactly one of them, once. The host is
-exact, or starts with `{region}` (2-12 lower-case letters) followed by the
-exact rest of the host, for example
+`read_operations` (optional) lists GETs the portal's pages make to a host that
+is not a read host, such as a regional gateway's country list. Each entry has
+a `host`, an exact `path` and one or more `operations` pins written as
+`name=value`; the GET must carry exactly one of them, once. The host is exact,
+or starts with `{region}` (2-12 lower-case letters) followed by the exact rest
+of the host, for example
 `{"host": "{region}-gw.example.com", "path": "/index.php/", "operations": ["_m=country_list"]}`.
-That entry allows `br-gw.example.com` and `sg-gw.example.com`, never
-`evil-gw.example.com.example.net`, `br-gw.evilexample.com`, `br-gw.x.example.com`, `x.br-gw.example.com` or any other
-operation on the same path. The reader refuses a bare-name pin, `{region}`
-anywhere but the start of the host, a first label that is only `{region}`
-(such as `{region}.example.com` or `{region}.co.uk`, which would match any name
-one level under the rest), a `{region}` label over a top-level domain alone, an entry
-that could match a bot-check host, and an operation or path naming a money or
-account action. `check-config` prints the entries as `read_operations`.
-
-Known limits, both failing closed (such a portal needs a code change, not a
-config change): a login or export path that holds the word `user` or
-`password` (for example `/api/user/login`) cannot be allowed, because those
-words are refused in every write path, and the same holds for an operation key
-(for example `_m=user_login`). A login sent to a path with no operation key in
-its query cannot be allowed either, because the login entry must pin one.
 
 ## Result codes
 
 | Code | Exit | Meaning | Who acts |
 |---|---|---|---|
-| `LL_OK` / `LL_ALREADY_FILED` | 0 | Done, or nothing to do | Nobody |
-| `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody until the 12th, then the owner |
-| `LL_LOGIN_FAILED`, `LL_OTP_REQUIRED`, `LL_CAPTCHA` | 20 | The login needs a person | The owner checks the login in a browser |
-| `LL_LOGIN_UNCLEAR` | 20 | The login was sent but the portal neither showed the logged-in page nor refused it clearly; the `login` block says why | The owner or a builder reads the `login` block (and checks the login by hand if needed) before the next day's run |
-| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block (see above) | The owner or a builder looks before the next run. After a drift in a supervised live run, the next login waits for the next Singapore day and the owner's go-ahead again, even when the code would allow a same-day retry (a drift before the submit does not use up the day's login) |
-| `LL_RUN_INTERRUPTED` | 30 | An earlier run today was killed or crashed after the login was sent | The owner checks the portal; the bot tries again the next day |
-| `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review`; the month's other file may already be filed | The owner or a builder compares the copies |
-| `LL_CONFIG_INVALID`, `LL_CREDENTIALS_MISSING`, `LL_BROWSER_UNAVAILABLE` | 2 | Local set-up problem | The owner fixes the config, login or browser |
-| `LL_RUN_IN_PROGRESS` | 40 | Another run holds the lock | Nobody |
+| `LL_OK` / `LL_ALREADY_FILED` / `LL_NOTHING_DUE` | 0 | Done, or nothing to do | Nobody |
+| `LL_NOT_YET_AVAILABLE` | 10 | The month is not listed yet; `alert_due` turns true after the 12th | Nobody; the daily run tries again |
+| `LL_SIGN_IN_NEEDED` (with a `reason`) / `LL_WRONG_ACCOUNT` | 20 | The session ended or is for another account. Latched: one email, then no portal visit until a new sign-in | The owner double-clicks the shortcut and signs in |
+| `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_GUARD_BLOCKED`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR` | 30 | Stopped without filing anything new. A drift prints its `drift` block | A builder looks before the next run |
+| `LL_DUPLICATE_CONFLICT` | 30 | A different copy is kept in `_review` | A builder compares the copies |
+| `LL_CONFIG_INVALID`, `LL_BROWSER_UNAVAILABLE` | 2 | Local set-up problem | A builder fixes the config or browser |
+| `LL_RUN_IN_PROGRESS` | 40 | Another run or the sign-in window holds the lock | Nobody |
+
+`reason` is one of `no_session`, `login_page`, `human_check`,
+`session_refused`, `refresh_refused` or `unexpected_response`.
 
 ## Tests
 
 ```powershell
 cd courier-statement-downloader
 python -m pip install --requirement requirements.txt
-python -m playwright install chromium-headless-shell
+python -m playwright install chromium
 python -m unittest discover -s tests -t . -v
 ```
 
 The browser tests run real Chromium against a fake portal on 127.0.0.1 with
-synthetic files only. Each guard case checks the fake server's own request
-count, and shows that none of these reached it:
+synthetic data only. A test harness plays the person: it opens the fake
+sign-in page once in the profile; the bot's code never does. Every token the
+fake portal issues holds a canary that must never show in a result, the state
+file, a staged file or an alert event. They show:
 
-- an order POST fired by the page;
-- the bot clicking an order button;
-- a top-up link, and a top-up popup;
-- an unknown write;
-- an order body posted to the login path after login;
-- the login answered with a 307 to an order path;
-- a download answered with a 302 to an order page;
-- an export write sent outside a download, or twice in one download;
-- a service worker script.
+- each way a session ends (redirect, page load or in-page route to the sign-in
+  page, a human check, `ret` 42401, HTTP 401, a signed-out page, a page server
+  error, no signed-in page, a failing needed answer, a renewal answered 10001,
+  10004, a refusal or a server error) stops with its reason, downloads nothing,
+  latches, sends one alert event, and that the next runs contact the portal
+  not at all and send nothing;
+- that the page's renewal is allowed once and the renewed token reaches the
+  profile (the fake portal accepts only its newest token, so a second visit
+  passes only if the first saved it), and a second renewal stops the run;
+- that a keep-alive visit makes the renewal and no other write and downloads
+  nothing, that the daily `run` keeps alive on the 1st and downloads from the
+  2nd, that a wrong account stops without showing the account, and that a new
+  sign-in ends the latch and catches up every missed month, oldest first;
+- every guard case, each checked against the fake server's own request count:
+  an order POST fired by the page, the bot clicking an order button, a top-up
+  link and popup, an unknown write, an order body posted to the renewal path,
+  a renewal answered with a 307 to an order path, a download answered with a
+  302 to an order page, an export write outside a download or twice in one, a
+  service worker and a websocket;
+- the year picker, server-named downloads, invalid files and drift counts;
+- the sign-in console end to end: a plain Chromium window (headless in the
+  test, and without Chrome's sandbox, which fails now and then on the hosted
+  CI runner) saves the sign-in, and the bot's own browser then uses it. The
+  owner's window keeps the sandbox on; the runbook checks it on the server PC
+  (step L1a);
+- that `session-info` reads its numbers with no request reaching the portal;
+- the set-up script on a real temporary folder (the access list it writes is
+  one the downloader accepts) and the task installer's dry run.
 
-They also show that a pinned gateway login refuses another operation on the
-same path, that shape capture logs in once and stops on the landing page, that
-a refused landing-page write after the login ends the capture and uses up the
-day's login, that the username never shows in the shapes (even sent before the
-login step), that quiet telemetry patterns do not stop the run, that month-name
-rows take the year from a `<select>` or a list-box picker and switch years, and
-that a dated row from another year is drift. They show that a server-named
-download is filed under the bot's own name with the browser's copy deleted, and
-that a server name whose from- or to-date is in another month files nothing. They also show that one-time-code and bot-check pages stop the run, that a
-submitted login with an unclear result is not retried the same day, that a run
-killed (as a real process kill) between the login and its result still stops
-a second login that day, that a websocket the page opens is taken by the
-guard, and that the login never appears in the output, state or staged files.
-They show that a login form that never shows, a doubled username field, a
-statement page with no rows and a missing download button each print the drift
-key and the selector counts (numbers only), that a run stopped by the day's
-record, a refused login and a bot check print no drift block,
-that a `role=alert` toast shown before the logged-in page is a login and not a
-refusal, that a refusing login answer (HTTP 401, or a `login_result` field
-such as `"result": "fail"` or `"ret": 10012`) is `LL_LOGIN_FAILED` even with no
-error on the page, that an error with no clear answer, an answer that said yes
-with no logged-in page, and an unknown code page are `LL_LOGIN_UNCLEAR` and stop
-the day's logins, that a code page after a refusing answer is still
-`LL_OTP_REQUIRED`, and that the `login` block masks an answer field holding the
-username and never prints the answer's message,
-and that the browser reports `en-SG` and `Asia/Singapore` and sends `en-SG` as
-its language.
-
-Chromium blocks some loopback traffic from a page the bot served itself: a
-cross-host redirect to another loopback address, and a websocket to the fake
-portal. A server count of zero is therefore no proof for those, so these are
-tested by driving the portal's handlers directly with stand-in objects
-(`tests/test_portal_wiring.py`): the follow-on check for redirected reads, the
-exact redirect handling for writes and page loads, that a websocket is never
-connected onward, and that the request, websocket, response and new-page
-handlers are all registered on the browser context. A regional read operation
-is tested the same way, because its `{region}` host cannot be served on
-127.0.0.1: the country-list GET goes through, while another operation and a
-POST to the same host are aborted, and the POST stops the run.
+The run matrix (`tests/test_run_matrix.py`) drives the run logic with a
+scripted portal: every code and reason, the latch journey (one email, two
+silent days, a failed send resent until it goes out, a stop shown only on the
+console's screen emailed by the next run), the catch-up after a long stop (the
+months chosen, the cap, a month no longer listed, last month not out yet),
+`check_days` spacing and keep-alive-only mode. Chromium blocks some loopback traffic from a page the bot
+served itself, so redirects, websockets and answer reading are also tested by
+driving the portal's handlers directly with stand-in objects
+(`tests/test_portal_wiring.py`).

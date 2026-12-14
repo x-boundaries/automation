@@ -5,6 +5,20 @@ to a temporary name and then hard-linked to their final name, which fails if
 the name exists, so a filed statement is never overwritten. A second copy of a
 month with different bytes is kept under ``_review`` and reported as
 LL_DUPLICATE_CONFLICT.
+
+Session state (times, codes and counts only, never a token):
+
+* ``session_events``: each person's sign-in and each latch. The bot is latched
+  while the newest event is a latch: every run then exits at once with that
+  code, with no browser, until a new sign-in is recorded.
+* ``alerts``: the one email of a latch (outcome sent, send_failed, disabled or shown;
+  ``pending`` is written just before a send, so a crash mid-send is retried,
+  and ``shown`` by the sign-in console, so the next daily run still emails).
+* ``runs``: each run's day, action, code and whether the portal was opened and
+  answered with a live session (``alive``), for the keep-alive spacing.
+
+The ``attempts`` table of the old password-login version is left untouched in
+an existing state file and no longer written.
 """
 
 from __future__ import annotations
@@ -22,15 +36,12 @@ from .errors import CourierError
 LOCK_FILENAME = "courier.run.lock"
 STATE_FILENAME = "courier_state.sqlite3"
 REVIEW_FOLDER = "_review"
-# Results that mean a person must look before the bot logs in again. After one
-# of these the bot does not try the login again on the same Singapore day. The
-# same holds for ANY result other than LL_OK once the login was submitted: an
-# unclear outcome may have sent a one-time code, so it is never retried at once.
-LOGIN_STOP_CODES = ("LL_LOGIN_FAILED", "LL_OTP_REQUIRED", "LL_CAPTCHA")
-# Written, and synced to disk, just before the bot clicks submit; replaced by
-# the run's real result when the run ends. A run that is killed or crashes
-# leaves this code behind, so the day's login stays used.
-LOGIN_PENDING_CODE = "LL_RUN_INTERRUPTED"
+# Alert outcomes. A latch's email counts as delivered once "sent"; "disabled"
+# (the alert is switched off in the config) is final too. Anything else is sent
+# again by the next run, never the portal. That includes "shown": a stop in the
+# sign-in console's check is only on screen, and the console closes itself, so
+# the person may never read it; the next daily run sends the one email.
+ALERT_DONE = ("sent", "disabled")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS filed (
@@ -42,13 +53,29 @@ CREATE TABLE IF NOT EXISTS filed (
     filed_at TEXT NOT NULL,
     PRIMARY KEY (month, kind)
 );
-CREATE TABLE IF NOT EXISTS attempts (
+CREATE TABLE IF NOT EXISTS session_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('sign_in', 'latch')),
+    code TEXT,
+    reason TEXT,
+    day TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     day TEXT NOT NULL,
     command TEXT NOT NULL,
+    action TEXT NOT NULL,
     month TEXT,
     code TEXT NOT NULL,
-    login_submitted INTEGER NOT NULL DEFAULT 0,
+    reason TEXT,
+    alive INTEGER NOT NULL DEFAULT 0,
     at TEXT NOT NULL
 );
 """
@@ -140,8 +167,8 @@ class StatementStore:
         except sqlite3.Error as exc:
             raise CourierError("LL_STATE_ERROR", "database") from exc
         try:
-            # Every commit is flushed to disk before it returns (the login
-            # record must survive a kill or power cut straight after it).
+            # Every commit is flushed to disk before it returns (a latch or a
+            # pending alert must survive a kill or power cut straight after it).
             connection.execute("PRAGMA synchronous = FULL")
             connection.executescript(_SCHEMA)
             with connection:
@@ -168,38 +195,61 @@ class StatementStore:
             result.setdefault(month, []).append(kind)
         return result
 
-    def login_stopped_today(self, day: date) -> str | None:
+    def latch(self) -> dict[str, object] | None:
+        """The open latch ({id, code, reason, since}), or None when the newest
+        session event is a sign-in (or there is none)."""
         with self._connect() as db:
             row = db.execute(
-                "SELECT code FROM attempts WHERE day = ? AND (code IN (?, ?, ?)"
-                " OR (login_submitted = 1 AND code != 'LL_OK')) ORDER BY id DESC LIMIT 1",
-                (day.isoformat(), *LOGIN_STOP_CODES),
-            ).fetchone()
+                "SELECT id, kind, code, reason, day FROM session_events ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None or row[1] != "latch":
+            return None
+        return {"id": row[0], "code": row[2], "reason": row[3], "since": row[4]}
+
+    def last_sign_in(self) -> str | None:
+        """The day (Singapore) of the newest sign-in, or None."""
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT day FROM session_events WHERE kind = 'sign_in' ORDER BY id DESC LIMIT 1").fetchone()
         return row[0] if row else None
+
+    def alert_outcome(self, event_id: int) -> str | None:
+        with self._connect() as db:
+            row = db.execute("SELECT outcome FROM alerts WHERE event_id = ? ORDER BY id DESC LIMIT 1",
+                             (event_id,)).fetchone()
+        return row[0] if row else None
+
+    def last_alive_day(self) -> date | None:
+        """The newest day a run found the session alive."""
+        with self._connect() as db:
+            row = db.execute("SELECT MAX(day) FROM runs WHERE alive = 1").fetchone()
+        return date.fromisoformat(row[0]) if row and row[0] else None
 
     # --- writes ----------------------------------------------------------
 
-    def record_attempt(self, day: date, command: str, month: str | None, code: str) -> None:
-        """The result of a run that never submitted the login."""
-        with self._connect() as db:
-            db.execute(
-                "INSERT INTO attempts (day, command, month, code, login_submitted, at) VALUES (?, ?, ?, ?, 0, ?)",
-                (day.isoformat(), command, month, code, _now()),
-            )
+    def record_sign_in(self, day: date) -> int:
+        """A person signed in: this ends any latch."""
+        return self._event("sign_in", None, None, day)
 
-    def begin_login(self, day: date, command: str, month: str | None) -> int:
-        """Record, on disk, that the login is about to be submitted. Returns the
-        row to finish; until it is finished the day's login counts as used."""
+    def set_latch(self, code: str, reason: str, day: date) -> int:
+        return self._event("latch", code, reason, day)
+
+    def _event(self, kind: str, code: str | None, reason: str | None, day: date) -> int:
         with self._connect() as db:
-            cursor = db.execute(
-                "INSERT INTO attempts (day, command, month, code, login_submitted, at) VALUES (?, ?, ?, ?, 1, ?)",
-                (day.isoformat(), command, month, LOGIN_PENDING_CODE, _now()),
-            )
+            cursor = db.execute("INSERT INTO session_events (kind, code, reason, day, at) VALUES (?, ?, ?, ?, ?)",
+                                (kind, code, reason, day.isoformat(), _now()))
             return int(cursor.lastrowid)
 
-    def finish_login(self, attempt_id: int, code: str) -> None:
+    def record_alert(self, event_id: int, outcome: str) -> None:
         with self._connect() as db:
-            db.execute("UPDATE attempts SET code = ?, at = ? WHERE id = ?", (code, _now(), attempt_id))
+            db.execute("INSERT INTO alerts (event_id, outcome, at) VALUES (?, ?, ?)", (event_id, outcome, _now()))
+
+    def record_run(self, day: date, command: str, action: str, month: str | None, code: str,
+                   reason: str | None, alive: bool) -> None:
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO runs (day, command, action, month, code, reason, alive, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (day.isoformat(), command, action, month, code, reason, 1 if alive else 0, _now()),
+            )
 
     def stage(self, month: str, kind: str, filename: str, data: bytes) -> str:
         """File one statement. Returns 'filed' or 'already_filed'; never replaces."""

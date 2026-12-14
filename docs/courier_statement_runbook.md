@@ -1,0 +1,67 @@
+# Courier statement downloader: runbook
+
+The courier statement downloader (`courier-statement-downloader/`) files the courier's monthly statement (a PDF summary and an Excel breakdown) in a staging folder on the server PC. It reuses a sign-in the owner made by hand: the bot never signs in and never answers a human check. How it works, its guard and its result codes are in the [package README](../courier-statement-downloader/README.md).
+
+**Status:** built and tested offline (fake portal only), not live. Nothing below has been done. Every live step needs the owner's OK through the Controller at the time, and every step where the bot opens the portal gets an external-operation preflight first. Merging changes nothing live.
+
+## For the owner
+
+- You sign in once, with the desktop shortcut: a normal browser window opens on the courier's sign-in page. Sign in as usual (including the "I am human" check), and close the window when you see your account. A small window then says, for example, "Signed in as ***ltd. Courier is connected again." and closes by itself.
+- After that the PC visits the statement page once a day so the sign-in stays fresh, and downloads last month's statement from the 2nd of the month. After a stop it also fetches any earlier month it missed that the portal still lists. You get no emails while all is well.
+- When the courier ends the sign-in (it may do so every few days or weeks: the real number is measured in step L3), you get **one** email: "Courier needs you to sign in again". The PC stops visiting until you sign in. Double-click the shortcut and sign in; any statement that is due is fetched straight away.
+- To stop it: ask Claude to disable the scheduled task. Nothing else depends on it.
+
+## Parts and where they live
+
+| Part | Where | Notes |
+|---|---|---|
+| Code | a pinned clone `C:\XB\golive\automation-courier-<sha7>` | The task and the shortcut run from it, never from a shared checkout. |
+| Python and its browser | a runtime folder outside the repository | `python -m pip install -r requirements.txt`, then `python -m playwright install chromium` as the task's Windows user (or set `PLAYWRIGHT_BROWSERS_PATH` for that user). Keep Windows' usual access on the browser folder (Users may read and run): the sign-in window runs Chrome's sandbox, which cannot start from a folder only one user may read. Never put the browser inside the private sign-in folder. |
+| Config | a private `courier.local.json` beside the runtime | From `config/courier.example.json`. Holds no secret. `account.expected_sha256` is computed on the PC from the account name as the page shows it. |
+| Sign-in folder | `session.profile_dir` | Made private by `scripts/setup_courier_session.ps1` (only the task's Windows user and SYSTEM). Holds the session: never copied, printed or backed up. `check-config` refuses it inside, around or equal to the state folder, the staging folder or the repository clone, and the sign-in window refuses a browser kept inside it. |
+| State and staging | `paths.state_dir`, `paths.staging_dir` | The run record (sign-ins, visits, the latch and its alert) and the staged files. |
+| Shortcut | the owner's desktop on the server PC | Made by the set-up script; runs `sign-in`. |
+| Daily task | `\XB\Courier Statements`, 09:30 | Made disabled by `scripts/install_courier_statement_task.ps1`; Password logon as the same Windows user. |
+| Alert email | n8n `Courier Statements - Sign-in Alert Email` -> `XB Ops Alert Email` (system `COURIER`) | Webhook on 127.0.0.1 with its own Header Auth credential; the secret is also in the Windows Credential Manager entry `alert.credential_target`. |
+
+## Live steps
+
+Do them in order. Each needs its own OK; the step says what reaches the courier portal.
+
+| Step | What | Reaches the portal |
+|---|---|---|
+| P0 (local prep) | Make the pinned clone at the merge commit, the runtime (Python, `chromium`), and the private config with `alert.enabled: false` and `session.keep_alive_only: true`; run `check-config`. Check the browser folder: it sits outside the private sign-in folder, and `icacls` on its `chrome.exe` lists `BUILTIN\Users` with read and execute (`RX`); if not, grant it on the browser folder only (`icacls <browser folder> /grant *S-1-5-32-545:(OI)(CI)(RX) /T`) and check again. Without it the sign-in window cannot load the page. Run `scripts\setup_courier_session.ps1` dry, then with `-Apply -NoCheckRun` (private folder, and a shortcut that saves the sign-in with no check visit). Back up the config and record its SHA-256. | nothing |
+| L1a (agent, just before L1) | Check that the sign-in window works on this PC with Chrome's sandbox on, as the owner will use it (CI tests the window without the sandbox, because the hosted runner's sandbox fails now and then). As the task's Windows user, start the bot's `chrome.exe` the way the shortcut does (`--user-data-dir=<a new empty temporary folder> --no-first-run --no-default-browser-check <the sign-in page URL>`), with no other flag. Confirm the sign-in page shows, close the window without signing in, then delete the temporary folder. If the page does not load, stop: check the browser folder (P0) before the owner tries. | the sign-in page only, no sign-in |
+| **L1** | **The owner signs in** with the shortcut. The shortcut's check visit is off for L1 (`-NoCheckRun`); after L2, run the set-up script again with `-Apply -ReplaceShortcut` so later sign-ins check and catch up at once. Then `session-info`: the numbers (cookie count and expiry dates, `client_expires_in`, hours since the sign-in), nothing else. | the owner's own sign-in only |
+| L2 | Same day: one supervised `keep-alive` (headless). It must end `LL_OK` with `account.match` true. If it stops at once with a sign-in reason, decide with the Controller whether to try `session.headed: true`. | one visit |
+| L3 | Measuring: install the daily task (`scripts\install_courier_statement_task.ps1`, dry run first), run it once by hand, then enable it with `keep_alive_only: true`. It visits once a day and never downloads. Report `session-info` at day 14 and at the session's first natural end (the latch). If the courier ends sessions within hours even with daily visits, stop and take it back to the owner. | one visit a day |
+| L4 | One supervised `download --month 2026-11`; check the two staged files. | one visit |
+| L5 | Alert path, under the n8n safety router: re-import `XB Ops Alert Email` with system `COURIER` (it keeps its published state and credentials), import `Courier Statements - Sign-in Alert Email` inactive, set its webhook path, create its own Header Auth credential, save the same secret in the Credential Manager entry, send one test event to the owner, then activate. Set `alert.enabled: true`. | none (n8n and Gmail) |
+| L6 | Switch the task to full mode: `keep_alive_only: false` (download from the 2nd plus the daily visit). | daily |
+| L7 | The owner removes the courier password from the PC's secret store (no longer used by anything). | none |
+
+Until L5, a stop still latches (no further visits) but sends no email: check `session-info` during L3.
+
+## Day-to-day checks
+
+```powershell
+python -m courier_statement_downloader --config <courier.local.json> session-info
+```
+
+- `latch` not null: the session ended on `since` for `reason`; `alert` says whether the email went out (`sent`, `send_failed`, `pending`, `disabled` or `shown`; `shown` means the stop was on the sign-in console's screen only, and the next daily run sends the email). The fix is always the owner's sign-in.
+- `next_action`: `download`, `keep_alive`, `none` or `latched`.
+- `numbers`: how long the session may last (see the package README). `"busy"` means a run or the sign-in window holds the profile.
+
+| Daily run ends | Means | Who acts |
+|---|---|---|
+| `LL_OK`, `LL_ALREADY_FILED`, `LL_NOTHING_DUE` | Fine | Nobody |
+| `LL_NOT_YET_AVAILABLE` | Last month is not listed yet; the next day tries again | A builder, if it lasts past the 12th |
+| `LL_SIGN_IN_NEEDED`, `LL_WRONG_ACCOUNT` | Latched; one email sent | The owner signs in with the shortcut |
+| `LL_GUARD_BLOCKED`, `LL_LAYOUT_DRIFT`, `LL_FILE_INVALID`, `LL_STATE_ERROR`, `LL_UNEXPECTED_ERROR`, `LL_DUPLICATE_CONFLICT` | Stopped without filing; the portal or the PC changed | A builder looks before the next run (disable the task if it repeats) |
+| `LL_BROWSER_UNAVAILABLE`, `LL_CONFIG_INVALID` | Set-up problem | A builder |
+
+## Safety rules
+
+- The bot never signs in, never opens a sign-in page and never loads, answers, skips or fakes a human check. A sign-in page, a human check or a refused answer stops the run at once, with no retry.
+- Only the page's own token renewal may write, once a run, pinned to its operation key. Orders, top-ups and every other write are refused before they are sent.
+- The session stays in the private folder. It is never copied, printed, logged or sent anywhere, and no cookie or token appears in any output, state file or email.
