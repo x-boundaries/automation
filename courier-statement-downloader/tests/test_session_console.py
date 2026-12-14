@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from courier_statement_downloader.cli import main
 from courier_statement_downloader.errors import CourierError
@@ -248,11 +249,30 @@ class RealWindowRoundTrip(unittest.TestCase):
             config.profile_dir.mkdir(parents=True)
             lines: list[str] = []
             # --dump-dom prints the loaded page and exits: the "person" signs in and closes the window.
-            launcher = DirectChromeLauncher(extra_args=("--headless=new", "--dump-dom"), timeout_seconds=120)
-            result = SignInConsole(config, today=lambda: TODAY, launcher=launcher,
-                                   profile=private_profile(config.profile_dir), close_after=0,
-                                   out=lines.append).run()
-            self.assertEqual(result["code"], "LL_OK", (result, lines))
+            # Chrome's own log goes to stderr, which this test keeps (fake data only) to explain a failure.
+            launcher = DirectChromeLauncher(extra_args=("--headless=new", "--dump-dom", "--enable-logging=stderr"),
+                                            timeout_seconds=120)
+            windows: list[subprocess.CompletedProcess] = []
+            real_run = subprocess.run
+
+            def keep_log(arguments, **kwargs):
+                if not any(str(a).startswith("--user-data-dir=") for a in arguments):
+                    return real_run(arguments, **kwargs)  # only the sign-in window's run is changed
+                kwargs.update(stderr=subprocess.PIPE, text=True, errors="replace")
+                windows.append(real_run(arguments, **kwargs))
+                return windows[-1]
+
+            with mock.patch("courier_statement_downloader.session.subprocess.run", keep_log):
+                result = SignInConsole(config, today=lambda: TODAY, launcher=launcher,
+                                       profile=private_profile(config.profile_dir), close_after=0,
+                                       out=lines.append).run()
+            if result["code"] != "LL_OK":
+                saved = sorted(str(p.relative_to(config.profile_dir)) for p in config.profile_dir.rglob("*")
+                               if p.is_file() and ("Cookies" in p.name or p.name == "Local State"))
+                self.fail(json.dumps({"result": result, "lines": lines, "portal_sign_ins": portal.sign_ins,
+                                      "portal_requests": portal.requests[:20], "saved": saved,
+                                      "window_exit": [w.returncode for w in windows],
+                                      "window_log": [w.stderr[-3000:] for w in windows]}, default=str, indent=1))
             self.assertEqual(portal.sign_ins, 1)
             self.assertIn("Last month's statement is filed.", lines[-1])
             self.assertEqual(result["session"]["cookies"]["count"], 2)  # the sign-in page's two cookies

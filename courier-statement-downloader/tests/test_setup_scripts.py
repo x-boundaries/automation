@@ -8,6 +8,7 @@ access list it writes is one the downloader accepts. Nothing here opens a browse
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -16,7 +17,7 @@ import sys
 import tempfile
 import unittest
 
-from courier_statement_downloader.profile import SessionProfile
+from courier_statement_downloader.profile import SessionProfile, windows_powershell_environment
 from tests.test_config import filled_example
 
 REPO = Path(__file__).resolve().parents[2]
@@ -92,7 +93,8 @@ class ScriptRunTests(unittest.TestCase):
     def powershell(self, script: Path, *args: str) -> tuple[int, str]:
         done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                                "-File", str(script), "-ConfigPath", str(self.config), "-PythonExe", sys.executable,
-                               *args], capture_output=True, text=True, timeout=180, cwd=str(self.tmp))
+                               *args], capture_output=True, text=True, timeout=180, cwd=str(self.tmp),
+                              env=windows_powershell_environment())  # as the owner starts it, not via pwsh 7
         return done.returncode, done.stdout + done.stderr
 
     def test_installer_dry_run_registers_nothing(self) -> None:
@@ -126,6 +128,21 @@ class ScriptRunTests(unittest.TestCase):
         self.assertEqual(list(shortcuts.iterdir()), [])
         code, out = self.powershell(SETUP, "-ShortcutFolder", str(shortcuts), "-NoCheckRun")
         self.assertIn("(opens the sign-in console: sign-in --no-run).", out)
+
+    def test_acl_reader_works_when_started_from_powershell_7(self) -> None:
+        # pwsh 7 hands its module path to a child powershell.exe; a PS7-only copy of the module that
+        # holds Get-Acl must not make the downloader read a plain folder as "unreadable".
+        from unittest import mock
+
+        modules = self.tmp / "ps7-modules"
+        manifest = modules / "Microsoft.PowerShell.Security" / "7.0.0.0"
+        manifest.mkdir(parents=True)
+        (manifest / "Microsoft.PowerShell.Security.psd1").write_text(
+            "@{ ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core');"
+            " CmdletsToExport = @('Get-Acl', 'Set-Acl') }", encoding="ascii")
+        self.profile.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"PSModulePath": f"{modules};{os.environ.get('PSModulePath', '')}"}):
+            self.assertEqual(SessionProfile(self.profile).acl_problem(), "inherited")
 
     def test_setup_apply_makes_a_folder_the_downloader_accepts(self) -> None:
         self.profile.mkdir(parents=True)

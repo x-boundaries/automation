@@ -42,11 +42,23 @@ class AclReader(Protocol):
         """{protected, user_sid, rules: [{sid, allow, rights, inherited}]}; raises OSError if unreadable."""
 
 
+def windows_powershell_environment(**extra: str) -> dict[str, str]:
+    """This process's environment for a Windows PowerShell 5.1 child, without PSModulePath.
+
+    Started from PowerShell 7 (pwsh), a child powershell.exe inherits pwsh's module path, finds
+    the PowerShell 7 copy of Microsoft.PowerShell.Security first and cannot load Get-Acl. Without
+    the variable, Windows PowerShell builds its own default module path."""
+
+    environ = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+    environ.update(extra)
+    return environ
+
+
 class PowerShellAclReader:
     """Windows PowerShell's Get-Acl, by security ID."""
 
     def read(self, path: Path) -> dict[str, Any]:
-        environ = dict(os.environ, COURIER_PROFILE_ACL_PATH=str(path))
+        environ = windows_powershell_environment(COURIER_PROFILE_ACL_PATH=str(path))
         try:
             done = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
