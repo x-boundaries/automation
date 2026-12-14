@@ -839,6 +839,18 @@ class EmailRenderTests(unittest.TestCase):
             self.assertEqual(generator.TARGETS[name], {"Validate Alert Event": ["brief"]}, name)
         self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"],
                          {"Validate Alert Request": ["report-check"], "Render Email": ["render"]})
+        # "brief" (xbBrief) is the caller helper (#117 email tables E3b): only alert callers carry it, never a
+        # sender, and every node that carries it calls it.
+        for file_name, nodes in generator.TARGETS.items():
+            workflow = json.loads((ROOT / "n8n-workflows" / file_name).read_text(encoding="utf-8"))
+            for node_name, names in nodes.items():
+                if "brief" not in names:
+                    continue
+                with self.subTest(workflow=file_name, node=node_name):
+                    self.assertEqual(names, ["brief"])
+                    node = next(n for n in workflow["nodes"] if n["name"] == node_name)
+                    code = node["parameters"]["jsCode"]
+                    self.assertGreater(code.count("xbBrief("), 1, "the node copies xbBrief and calls it")
         for block in blocks.values():
             self.assertTrue(block.isascii())
             self.assertNotIn("module.exports", block)

@@ -50,7 +50,7 @@ Kinds, in sending order (the summary last, so it sits on top in the inbox): `SAL
 - **What starts it:** the task's POST to `http://127.0.0.1:5678/webhook/<path>` with the Header Auth header. A request that came through the public proxy (any of the headers `cf-ray`, `cf-connecting-ip`, `cf-ipcountry`, `cf-visitor`, `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto` or `x-real-ip`) gets 404: only a caller on this PC is served.
 - **Check:** the event must match the table above exactly (one notice per `send` event, a Sunday `week_end` 1-8 days ago in Singapore time, the notice's `ref` = `week:<week end>`, a report that passes the sender's own report check). Anything else is a 400 with a fixed `SALES_*` reason and nothing is sent. The event has no recipient field, so a caller can never choose who gets an email.
 - **Send:** one call to `XB Accounts Notice Email` with the notice's kind, ref, short, lines and report. That sender holds the recipients by role (DIRECTOR and SALES_LEAD, cc OWNER, Reply-To OWNER), test mode, the `<kind>:<ref>` duplicate rule, the Gmail API send and its own log rows (`ACCOUNTS-TEST` or `ACCOUNTS`).
-- **Test mode:** a sales kind goes for real only when the sender's `test_mode` is false **and** the kind is in its `live_kinds`. Until then each report is a `[XB sales TEST] Weekly sales <short>` email to the operations inbox only (the owner's), whose first line names the roles it would go to. Owner rule (6 Dec 2026): every report goes to the owner only until the owner OKs a switch.
+- **Test mode:** a sales kind goes for real only when the sender's `test_mode` is false **and** the kind is in its `live_kinds`. Until then each report is a `[XB sales TEST] Weekly sales <short>` email (`short` is the report title, for example `Shopify week to 6 Dec: S$12,341 net sales, +8.1%`) to the operations inbox only (the owner's), whose first line names the roles it would go to. Owner rule (6 Dec 2026): every report goes to the owner only until the owner OKs a switch.
 - **Held:** one call to `XB Ops Alert Email` (system `AC2-SALES`, severity `ERROR`, key `sales_weekly_held:<hold code>`) with fixed lines naming the week, the reason, the part and the run id. No staff email.
 
 | Answer | When | The task |
@@ -68,17 +68,24 @@ Placeholders, set only in the local import copy or the n8n editor: `REPLACE_WITH
 
 ## The reports
 
-All money is ex-GST SGD; item names are folded to printable ASCII and cut to 60 characters. No cost or margin is read into any output; no document number, customer, outlet or location code appears. Shopify order names appear only in the Shopify email's refund table.
+All money is ex-GST Singapore dollars, written `S$12,341` (tiles and the subject) or `S$12,341.50`, the sign in front (`-S$420.00`); table columns are headed `S$` or `Net (S$)`. Item names are folded to printable ASCII and cut to 60 characters. No cost or margin is read into any output; no document number, customer, outlet or location code appears. Shopify order names appear only in the Shopify email's refund table.
 
 | Email | This week against last week | KPI tiles | Channel section |
 |---|---|---|---|
-| Shopify | Gross sales; Discounts; Adjustments on invoices (when not 0); Other invoice lines (when not 0); Refunds (credit notes); **Net sales**; Shipping; **Net receipts**; Orders; Average order | Net sales, Orders, Average order, Refunds | Refunds and adjustments this week (Order, Date, Type, SGD), up to 24 rows plus "and N more". A row is flagged "also adjusted on invoice" when the order has an invoice adjustment and a credit note for the same amount |
+| Shopify | Gross sales; Discounts; Adjustments on invoices (when not 0); Other invoice lines (when not 0); Refunds (credit notes); **Net sales**; Shipping; **Net receipts**; Orders; Average order | Net sales, Orders, Average order, Refunds | Refunds and adjustments this week (Order, Date, Type, S$), up to 24 rows plus "and N more". A row is flagged "also adjusted on invoice" when the order has an invoice adjustment and a credit note for the same amount |
 | MG POS | Sales before returns; Returns; Other adjustments (when not 0); **Net sales**; Receipts; Average sale; Units; Days with no sale | Net sales, Receipts, Average sale, Units | Top brands |
 | JBM POS | as MG | Net sales, Receipts, Average sale, Days with a sale | Top brands, or "No JBM store sales this week" |
 | Marketplace | Sales before vouchers; Vouchers and discounts; Returns (credit notes); **Net sales**; Platform fees; After fees; Orders; Average order | Net sales, Orders, Average order, Platform fees | By platform (Shopee, Lazada, Total) |
 | All channels | By channel: MG POS, JBM POS, Shopify, Shopee, Lazada, Other / wholesale, **Total** | All channels, Stores, Online, Online share | Last 8 weeks and months as Stores / Online / All; share of sales |
 
-Every channel email also has: the last 8 weeks (newest first, bar against the largest week), month by month since the data starts (the current month as "Dec (to 6th)"), the top 8 items (from the feed), "What happened" (at most 5 bullets from fixed templates: the move and why, returns, days with no sale, a restated prior week, provisional marketplace months, the double-count flag) and 4 fixed notes.
+Every channel email also has: the last 8 weeks (newest first, bar against the largest week), month by month since the data starts (the current month as "Dec (to 6th)") and the top 8 items (from the feed).
+
+Every email is table-first (the shared sender's E1 layout):
+
+- **Title and subject:** the outcome with the week's date, for example `Shopify week to 6 Dec: S$12,341 net sales, +8.1%`, or `JBM store week to 6 Dec: no sales`. The change is left out when there is no base. The same text is the notice's `short`, so the subject is `[XB sales] Weekly sales <title>`.
+- **Status badge:** `INFO` (a weekly report needs no action).
+- **Also this week:** a short list shown only when one of these applies: last week's figure was restated (below), Shopify rows flagged "also adjusted on invoice", or marketplace months still provisional. Figures already in the tiles and tables are not repeated in words.
+- **One note** in the small print: the basis, when S2 read AutoCount and `Definitions: sales_weekly.md` (this page), for example `Ex-GST, AutoCount till receipts, as read at 02:41 on Mon 7 Dec. Definitions: sales_weekly.md`.
 
 ### Definitions
 
@@ -92,7 +99,14 @@ Every channel email also has: the last 8 weeks (newest first, bar against the la
 | Shipping (Shopify), Platform fees (marketplace) | The channel's fee lines; never sales |
 | Change | (this - prior) / prior, 1 decimal. Prior 0 and this above 0: "new"; otherwise no base: "-". Two negative figures compare by size. KPI pills: `+ new`, `= flat` (within 1%) |
 | Prior week | From the same (today's) files, so late documents count in both weeks |
-| Restated | When last week's figure for that email differs by SGD 1.00 or more from what was sent last week (state file), one bullet says so (All channels: in the notes) |
+| Restated | When last week's figure for that email differs by S$1.00 or more from what was sent last week (state file), one line under "Also this week" says so |
+| Stores: returns and exchanges | Net sales are after till discounts and returns. A return counts on the day it is processed; an exchange shows the returned item under Returns and the new item under Sales |
+| Shopify basis | AutoCount: invoices on the order day, refunds on the credit-note day, ex-GST. It differs from the live Shopify report by refund timing and shipping GST. Net sales leave out shipping; Net receipts = net sales + shipping |
+| "Also adjusted on invoice" (Shopify) | The order has an invoice adjustment and a credit note for the same amount: a possible double count, being checked with finance |
+| Provisional months (marketplace) | Can still change: Shopee is final from the 10th of the next month, Lazada after its re-save window |
+| Stores / Online (All channels) | Stores = MG and JBM tills. Online = Shopify, Shopee and Lazada. All also includes Other / wholesale |
+| JBM POS | JBM has only a few receipts a week, so one receipt more or less moves its figures a lot |
+| Year on year | Starts Aug 2027 (AutoCount 2 data begins Aug 2026). No cost or margin is in these emails |
 
 ## Owner questions: decisions and defaults
 
@@ -149,7 +163,7 @@ Preconditions: this slice and SW2 merged; the tier 2 email renderer merged; `XB 
    - Set the task's `send.webhook_url` to `http://127.0.0.1:5678/webhook/<path>` in the settings file; `check-settings` passes. `send.enabled` stays false.
 3. **W3 "OK sales weekly W3":** switch `send.enabled` on and do one `run` by hand: five `[XB sales TEST] Weekly sales ...` emails to the operations inbox (the owner's address) only, no Cc, in the staff report layout (Show original: a `text/plain` and a `text/html` part); five `ACCOUNTS-TEST` `sent` rows and no `SALES-WEEKLY` row; the run's summary lists the five kinds as sent, and a second `run` says `already_sent`. Then the reconciliation for the same week, run from a clone at or after the SW2 merge commit (the W1 pin `d65e7b2` has the old R6 rule; repin the task to the SW2 merge at W2, or use a second pinned clone).
 4. **W4 "OK sales weekly W4":** enable the task; two Mondays in test mode, reconciliation after each (from the same SW2-or-later clone as W3).
-5. **W5 "OK sales weekly live <channel>":** one channel at a time: add its kind to the sender's `live_kinds` (with `test_mode` false and `director`, `sales_lead`, `owner` filled). Each real email goes to DIRECTOR and SALES_LEAD, cc OWNER, subject `[XB sales] Weekly sales <short>`.
+5. **W5 "OK sales weekly live <channel>":** one channel at a time: add its kind to the sender's `live_kinds` (with `test_mode` false and `director`, `sales_lead`, `owner` filled). Each real email goes to DIRECTOR and SALES_LEAD, cc OWNER, subject `[XB sales] Weekly sales <title>`, for example `[XB sales] Weekly sales MG store week to 6 Dec: S$12,341 net sales, +8.1%`.
 
 Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-SalesWeekly'`); nothing else depends on it. A sales kind back to test: take it out of `live_kinds`. Stop the n8n side: unpublish `Sales Weekly - Send Report` (the task's POSTs then fail and retry; nothing reaches anyone).
 

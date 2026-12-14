@@ -34,20 +34,37 @@ TARGETS = {
     "ac2_arap_weekly_summary.workflow.json": {
         "Validate Summary Event": ["report-check"],
     },
+    "accounts_reminder.workflow.json": {
+        "Validate Reminder Event": ["report-check"],
+    },
     "sales_weekly_send.workflow.json": {
         "Validate Sales Event": ["report-check"],
     },
-    "xb_daily_health.workflow.json": {
-        "Judge And Build Email": ["brief"],
-    },
-    "ac2_stock_alert.workflow.json": {
-        "Validate Alert Event": ["brief"],
-    },
+    # Callers that build a table-first alert with xbBrief (#117 email tables E2, E3a and E3b), in file-name order.
     "ac2_arap_alert.workflow.json": {
         "Validate Alert Event": ["brief"],
     },
     "ac2_sales_alert.workflow.json": {
         "Validate Alert Event": ["brief"],
+    },
+    "ac2_stock_alert.workflow.json": {
+        "Validate Alert Event": ["brief"],
+    },
+    "member_pos_exceptions_alert.workflow.json": {
+        "Validate Alert Event": ["brief"],
+    },
+    "member_sync_error_alert.workflow.json": {
+        "Validate Alert Event": ["brief"],
+    },
+    "xb_daily_health.workflow.json": {
+        "Judge And Build Email": ["brief"],
+    },
+    "xb_kit_retagger.workflow.json": {
+        "Work Out Kit Tag Changes": ["brief"],
+        "Check Write Results": ["brief"],
+    },
+    "xt_trip_discount_codes.workflow.json": {
+        "Build Error Alert": ["brief"],
     },
 }
 BLOCK_RE = re.compile(
