@@ -226,8 +226,12 @@ def failure(message=REAL_SCHEMA_MESSAGE, node="Validate Both Streams and Classif
 
 
 def monitor_codes():
-    text = "\n".join(n["parameters"].get("jsCode", "") for n in load(MONITOR)["nodes"])
-    return sorted(set(re.findall(r"throw new Error\('(EG_MONITOR_[A-Z_]+)'\)", text)))
+    nodes = load(MONITOR)["nodes"]
+    text = "\n".join(n["parameters"].get("jsCode", "") for n in nodes)
+    codes = set(re.findall(r"throw new Error\('(EG_MONITOR_[A-Z_]+)'\)", text))
+    # #117 E3c: the Stop and Error node ends a run whose alert the sender did not take.
+    codes.update(n["parameters"]["errorMessage"] for n in nodes if n["type"] == "n8n-nodes-base.stopAndError")
+    return sorted(codes)
 
 
 def reducer_list(name):
@@ -310,7 +314,7 @@ class MonitorLinkTests(unittest.TestCase):
     def test_closed_lists_follow_the_monitor(self):
         # Drift guard: a new EG_MONITOR_* code or a renamed node in the monitor must reach the reducer.
         self.assertEqual(sorted(reducer_list("CODES")), monitor_codes())
-        self.assertEqual(len(monitor_codes()), 11)
+        self.assertEqual(len(monitor_codes()), 12)
         monitor_nodes = sorted(n["name"] for n in load(MONITOR)["nodes"] if n["type"] != "n8n-nodes-base.stickyNote")
         self.assertEqual(sorted(reducer_list("NODES")), monitor_nodes)
 
@@ -556,6 +560,17 @@ class ReduceTests(unittest.TestCase):
             self.assertEqual(row["code"], "EG_MONITOR_UNCLASSIFIED", message)
         (row,) = reduce([failure(message="  EG_MONITOR_REF [line 28, for item 0]\n")])
         self.assertEqual(row["code"], "EG_MONITOR_REF")
+
+    def test_an_alert_the_sender_did_not_take_writes_its_own_row(self):
+        # #117 E3c: n8n 2.48.5 Stop and Error (errorType errorMessage) throws NodeOperationError with the
+        # message exactly as set (nodes-base StopAndError/utils.ts), with no Code-node ' [line N]' suffix.
+        stop = next(n for n in load(MONITOR)["nodes"] if n["type"] == "n8n-nodes-base.stopAndError")
+        self.assertEqual(stop["parameters"], {"errorType": "errorMessage", "errorMessage": "EG_MONITOR_ALERT_NOT_SENT"})
+        (row,) = reduce([failure(message="EG_MONITOR_ALERT_NOT_SENT", node="Fail Run When Alert Not Sent",
+                                 mode="trigger")])
+        self.assertClosed(row)
+        self.assertEqual((row["failed_node"], row["code"], row["mode"]),
+                         ("Fail Run When Alert Not Sent", "EG_MONITOR_ALERT_NOT_SENT", "trigger"))
 
     def test_unknown_node_mode_and_ids_become_fixed_values(self):
         rows = reduce(
