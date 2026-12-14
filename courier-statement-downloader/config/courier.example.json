@@ -1,33 +1,45 @@
 {
-  "schema": "courier-statement-config/v1",
+  "schema": "courier-statement-config/v2",
   "portal": {
+    "name": "REPLACE_WITH_PORTAL_NAME",
     "base_url": "https://REPLACE_WITH_PORTAL_HOST",
-    "login_path": "/REPLACE_WITH_LOGIN_PATH",
     "statements_path": "/settings/statements",
-    "landing_paths": []
+    "landing_paths": [],
+    "login_paths": ["/REPLACE_WITH_SIGN_IN_PATH"]
   },
   "guard": {
-    "read_hosts": [],
-    "read_operations": [
-      {"host": "REPLACE_WITH_REGIONAL_GATEWAY_HOST", "path": "/REPLACE_WITH_GATEWAY_PATH",
-       "operations": ["REPLACE_WITH_COUNTRY_LIST_OPERATION_KEY"]}
-    ],
+    "read_hosts": ["REPLACE_WITH_REGIONAL_GATEWAY_HOST"],
+    "read_operations": [],
     "writes": [
-      {"purpose": "login", "method": "POST", "host": "REPLACE_WITH_LOGIN_API_HOST", "path": "/REPLACE_WITH_LOGIN_API_PATH",
-       "operations": ["REPLACE_WITH_LOGIN_OPERATION_KEY"]}
+      {"purpose": "refresh", "method": "POST", "host": "REPLACE_WITH_REGIONAL_GATEWAY_HOST",
+       "path": "/REPLACE_WITH_GATEWAY_PATH", "operations": ["_m=refresh_token"]}
     ],
     "quiet_writes": [],
+    "answer_hosts": ["REPLACE_WITH_REGIONAL_GATEWAY_HOST"],
     "download_hosts": [],
     "download_paths": ["/REPLACE_WITH_DOWNLOAD_PATH/{id}"]
   },
+  "session": {
+    "profile_dir": "C:\\REPLACE_WITH_PRIVATE_SESSION_FOLDER\\profile",
+    "check_days": 1,
+    "keep_alive_only": false,
+    "needed_operations": ["REPLACE_WITH_STATEMENT_LIST_OPERATION"]
+  },
+  "account": {
+    "expected_sha256": "REPLACE_WITH_SHA256_OF_THE_ACCOUNT_NAME",
+    "masked": "***REPLACE_WITH_LAST_3"
+  },
+  "alert": {
+    "enabled": true,
+    "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE_WITH_WEBHOOK_PATH",
+    "auth_header_name": "REPLACE_WITH_HEADER_NAME",
+    "credential_target": "REPLACE_WITH_CREDENTIAL_MANAGER_TARGET"
+  },
   "selectors": {
-    "password_mode": "REPLACE_WITH_PASSWORD_LOGIN_OPTION",
-    "username": "REPLACE_WITH_USERNAME_FIELD",
-    "password": "REPLACE_WITH_PASSWORD_FIELD",
-    "submit": "REPLACE_WITH_SUBMIT_BUTTON",
-    "logged_in": "REPLACE_WITH_LOGGED_IN_MARKER",
-    "login_error": "REPLACE_WITH_LOGIN_ERROR",
-    "otp_marker": "REPLACE_WITH_CODE_FIELD",
+    "logged_in": "REPLACE_WITH_SIGNED_IN_MARKER",
+    "signed_out": "REPLACE_WITH_SIGNED_OUT_MARKER",
+    "account_marker": "REPLACE_WITH_ACCOUNT_NAME_ELEMENT",
+    "captcha_marker": "REPLACE_WITH_HUMAN_CHECK_ELEMENT",
     "statement_row": "REPLACE_WITH_STATEMENT_ROW",
     "row_month": "REPLACE_WITH_ROW_MONTH_CELL",
     "summary_download": "REPLACE_WITH_SUMMARY_PDF_BUTTON",

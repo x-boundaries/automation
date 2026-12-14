@@ -124,6 +124,10 @@ on:
       - "n8n-workflows/ops_alert_email.workflow.json"
       - "tests/test_ops_alert_email_workflow.py"
       - "docs/ops_alert_email_log.md"
+      # The courier statement downloader's sign-in alert workflow (system COURIER) and its offline
+      # contract test (`rest` shard), which also reads the README entry. Exact entries.
+      - "n8n-workflows/courier_statement_alert.workflow.json"
+      - "tests/test_courier_statement_alert_workflow.py"
       # The AR/AP aging export's error-alert n8n workflow (#321 A3) and its offline contract test
       # (`rest` shard), which also reads the README entry and the ARAP runbook. Exact entries.
       - "n8n-workflows/ac2_arap_alert.workflow.json"

@@ -1,10 +1,17 @@
-"""Loopback fake courier portal for browser tests.
+"""Loopback fake courier portal for browser tests (session mode).
 
-Serves a login page (one-time-code first, "log in with password" option), a
-statement page with one row per month and two download buttons per row, an
-"order" button and a top-up link the guard must stop, and knobs for each
-failure the downloader must handle. Every request is counted so tests can
-prove a refused request never reached the server. Synthetic data only.
+The portal keeps its session in two cookies: a session id and a short-lived
+access token that the statement page renews itself with one gateway POST
+(``/index.php/?_m=refresh_token``), each renewal giving a new token. Only the
+newest token is accepted. A person "signs in" by opening ``/login``: the page
+sets both cookies and a localStorage record holding the token and two
+lifetime numbers, as the real portal's script does. The bot never opens it.
+
+It also serves a statement page with one row per month and two download
+buttons per row, an "order" button and a top-up link the guard must stop, and
+knobs for each way a session can end and each failure the downloader must
+handle. Every request is counted so tests can prove a refused request never
+reached the server. Synthetic data only.
 """
 
 from __future__ import annotations
@@ -15,54 +22,48 @@ import json
 from pathlib import Path
 import re
 import threading
+import time
+import uuid
 from urllib.parse import parse_qs, urlsplit
 
 from .fake_files import fake_pdf, fake_xlsx
 
-SESSION_COOKIE = "fake_session=ok-synthetic"
 _FILE_NAME = re.compile(r"(summary|breakdown)-(\d{4}-\d{2})")
 _FILE_KINDS = {"summary": ("summary", "pdf"), "breakdown": ("breakdown", "xlsx")}
+FAKE_ACCOUNT_NAME = "Example Trading Pte Ltd"   # normalised: "example trading pte ltd", masked "***ltd"
+OTHER_ACCOUNT_NAME = "Other Example Sdn Bhd"
+# Expiry modes: how the portal treats a run (see Scenario.expiry).
+EXPIRY_MODES = ("", "redirect_login", "spa_login", "human_check", "api_42401", "api_401", "signed_out",
+                "server_error", "no_marker", "api_other", "api_needed_other")
+# Renewal modes: what the statement page's own token renewal does (see Scenario.refresh).
+REFRESH_MODES = ("", "ok", "10001", "10004", "bad", "twice", "http_500")
 
 
 @dataclass
 class Scenario:
-    username: str = "bot@example.com"
-    password: str = "fake-password"
     months: tuple[str, ...] = ("2026-11", "2026-10", "2026-09")
-    otp: bool = False
-    captcha: bool = False
     drift: bool = False
+    expiry: str = ""                            # see EXPIRY_MODES; "" = the session works
+    refresh: str = ""                           # see REFRESH_MODES; "" = no renewal this visit
+    account_name: str = FAKE_ACCOUNT_NAME       # the business name the page header shows
     post_order_on_load: bool = False
     telemetry_on_load: bool = False
     pushstate_on_load: bool = False
     websocket_on_load: bool = False
     redirect_downloads: bool = False
-    login_redirect_to_orders: bool = False      # login POST answered 307 to an order path
-    order_body_to_login_path: bool = False      # page posts an order body to the login path
-    otp_only: bool = False                      # login page offers only a one-time code
     popup_on_load: bool = False                 # page opens the top-up page in a popup
     service_worker_on_load: bool = False        # page registers a service worker
     refused_post_on_download: bool = False      # download click also fires an unknown write
-    hang_login: bool = False                    # the login POST gets no answer until release is set
     export_on_download: int = 0                 # export POSTs each download click sends first
     export_on_load: bool = False                # the statement page sends an export POST by itself
-    gateway: bool = False                       # login goes to /index.php/?_m=login; landing page is /
-    gateway_decoy: bool = False                 # the submit first posts the username to ?_m=sync_state
     telemetry_patterns: bool = False            # pages fire three telemetry beacons (fake shapes)
+    order_to_refresh_path: bool = False         # the page posts an order body to the renewal path
+    refresh_redirect_to_orders: bool = False    # the renewal POST is answered 307 to an order path
     year_picker: str = ""                       # "select" or "combobox": rows show the month name only
     blob_download: bool = False                 # files come as a blob with a server-made name
     server_name_month: str = ""                 # month the server-made name claims, if not the row's
     server_name_to_month: str = ""              # month of the name's to-date, if not the from-date's
-    landing_post: bool = False                  # the landing page posts an unlisted gateway operation
-    username_probe: bool = False                # typing the username reads /api/accounts/<it>/status
     stray_dated_row: str = ""                   # a "Mon YYYY" row for this month in the newest year's list
-    login_never_shows: bool = False             # the login page stays on a loader; its form never shows
-    two_username_fields: bool = False           # the password form holds two username fields
-    toast_then_login: bool = False              # submit shows a role=alert "signing in" toast; a good login lands 1 s later
-    silent_refusal: bool = False                # a refused login shows nothing on the page
-    refusal_status: int = 200                   # HTTP status of a refusing login answer
-    echo_in_answer: bool = False                # a refusing answer also carries the username and a message
-    numeric_answer: bool = False                # answers are {"ret": 0} / {"ret": 10012, "msg": ...}
     files: dict[str, bytes] = field(default_factory=dict)
 
     def file_for(self, name: str) -> bytes:
@@ -91,7 +92,12 @@ class SyntheticPortal:
         self.bodies: list[bytes] = []
         self.languages: list[str] = []  # Accept-Language of each request
         self._lock = threading.Lock()
-        self.release = threading.Event()  # ends a hung login answer
+        # Session state: one session id and the one access token it accepts now.
+        # Each token holds a canary so tests can prove it never leaves the profile.
+        self.session_id = "sid-" + uuid.uuid4().hex
+        self.token = ""
+        self.tokens_issued: list[str] = []
+        self.sign_ins = 0
         portal = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -110,26 +116,66 @@ class SyntheticPortal:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 for key, value in (headers or {}).items():
-                    self.send_header(key, value)
+                    if isinstance(value, list):
+                        for item in value:
+                            self.send_header(key, item)
+                    else:
+                        self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _logged_in(self) -> bool:
-                return SESSION_COOKIE in (self.headers.get("Cookie") or "")
+            def _json(self, data: dict, status: int = 200, headers=None) -> None:
+                self._send(status, json.dumps(data).encode("utf-8"), "application/json", headers)
+
+            def _cookies(self) -> dict[str, str]:
+                found = {}
+                for part in (self.headers.get("Cookie") or "").split(";"):
+                    name, _, value = part.strip().partition("=")
+                    if name:
+                        found[name] = value
+                return found
+
+            def _signed_in(self) -> bool:
+                cookies = self._cookies()
+                return (bool(portal.token) and cookies.get("fake_session") == portal.session_id
+                        and cookies.get("fake_token") == portal.token)
 
             def do_GET(self) -> None:
                 self._record()
-                path = self.path.split("?")[0]
+                parts = urlsplit(self.path)
+                path = parts.path
+                operation = parse_qs(parts.query).get("_m", [""])[0]
+                scenario = portal.scenario
                 if path == "/login":
-                    return self._send(200, portal.login_page())
+                    # The person's own sign-in: new session cookies and the storage record.
+                    token = portal.new_token()
+                    portal.sign_ins += 1
+                    return self._send(200, portal.sign_in_page(token), headers={"Set-Cookie": [
+                        f"fake_session={portal.session_id}; Path=/; Max-Age=2592000",
+                        f"fake_token={token}; Path=/; Max-Age=2592000"]})
                 if path == "/settings/statements":
-                    if not self._logged_in():
+                    if scenario.expiry == "server_error":
+                        return self._send(503, b"busy")
+                    if scenario.expiry == "redirect_login" or not self._signed_in():
                         return self._send(302, b"", headers={"Location": "/login"})
                     return self._send(200, portal.statements_page())
+                if path == "/index.php/" and operation == "statement_list":
+                    if scenario.expiry == "api_401":
+                        return self._json({"ret": 401}, status=401)
+                    if scenario.expiry == "api_42401":
+                        return self._json({"ret": 42401, "msg": "Please sign in again"})
+                    if scenario.expiry == "api_needed_other":
+                        return self._json({"ret": 30005, "msg": "Busy"})
+                    if not self._signed_in():
+                        return self._json({"ret": 10001})
+                    return self._json({"ret": 0, "data": {"rows": len(scenario.months)}})
+                if path == "/index.php/" and operation == "banner":
+                    # A widget the statement page does not need.
+                    return self._json({"ret": 7 if scenario.expiry == "api_other" else 0})
                 if path.startswith("/statements/files/"):
-                    if not self._logged_in():
+                    if not self._signed_in():
                         return self._send(403, b"")
-                    if portal.scenario.redirect_downloads:
+                    if scenario.redirect_downloads:
                         return self._send(302, b"", headers={"Location": "/orders/new"})
                     match = _FILE_NAME.fullmatch(path.rsplit("/", 1)[1])
                     if not match:
@@ -137,26 +183,22 @@ class SyntheticPortal:
                     # The header is built from constants only: the kind from a fixed map and
                     # the month from the scenario's own list, never from the request.
                     kind, ext = _FILE_KINDS[match.group(1)]
-                    months = [m for m in portal.scenario.months if m == match.group(2)]
+                    months = [m for m in scenario.months if m == match.group(2)]
                     if not months:
                         return self._send(404, b"not found")
                     month = months[0]
-                    data = portal.scenario.file_for(f"{kind}-{month}")
+                    data = scenario.file_for(f"{kind}-{month}")
                     return self._send(200, data, "application/octet-stream",
                                       {"Content-Disposition": f'attachment; filename="{kind}-{month}.{ext}"'})
-                if path == "/" and portal.scenario.gateway:
-                    if not self._logged_in():
-                        return self._send(302, b"", headers={"Location": "/login"})
-                    return self._send(200, portal.landing_page())
                 if path.startswith("/api/statement-data/"):
-                    if not self._logged_in():
+                    if not self._signed_in():
                         return self._send(403, b"")
                     match = _FILE_NAME.fullmatch(path.rsplit("/", 1)[1])
-                    if not match or match.group(2) not in portal.scenario.months:
+                    if not match or match.group(2) not in scenario.months:
                         return self._send(404, b"not found")
                     kind = _FILE_KINDS[match.group(1)][0]
-                    months = [m for m in portal.scenario.months if m == match.group(2)]
-                    return self._send(200, portal.scenario.file_for(f"{kind}-{months[0]}"), "application/octet-stream")
+                    months = [m for m in scenario.months if m == match.group(2)]
+                    return self._send(200, scenario.file_for(f"{kind}-{months[0]}"), "application/octet-stream")
                 if path == "/sw.js":
                     return self._send(200, b"self.addEventListener('fetch', () => {});", "text/javascript")
                 if path == "/sw-ok":
@@ -168,36 +210,24 @@ class SyntheticPortal:
                 body = self.rfile.read(length) if length else b""
                 self._record(body)
                 parts = urlsplit(self.path)
-                is_gateway_login = (parts.path == "/index.php/"
-                                    and parse_qs(parts.query).get("_m") == ["login"])
-                if parts.path == "/api/session" or is_gateway_login:
-                    if portal.scenario.hang_login:
-                        portal.release.wait(60)
-                        try:
-                            return self._send(200, b'{"result": "fail"}', "application/json")
-                        except OSError:
-                            return None  # the killed client is gone
-                    if portal.scenario.login_redirect_to_orders:
+                operation = parse_qs(parts.query).get("_m", [""])[0]
+                scenario = portal.scenario
+                if parts.path == "/index.php/" and operation == "refresh_token":
+                    if scenario.refresh_redirect_to_orders:
                         return self._send(307, b"", headers={"Location": "/api/orders"})
-                    try:
-                        sent = json.loads(body or b"{}")
-                    except ValueError:
-                        sent = {}
-                    if sent.get("op"):
-                        return self._send(200, b'{"result": "order accepted"}', "application/json")
-                    if portal.scenario.otp:
-                        return self._send(200, b'{"result": "otp"}', "application/json")
-                    scenario = portal.scenario
-                    if sent.get("u") == scenario.username and sent.get("p") == scenario.password:
-                        ok = b'{"ret": 0, "msg": "ok"}' if scenario.numeric_answer else b'{"result": "ok"}'
-                        return self._send(200, ok, "application/json",
-                                          {"Set-Cookie": SESSION_COOKIE + "; Path=/"})
-                    refusal = {"ret": 10012, "msg": "Wrong login"} if scenario.numeric_answer else {"result": "fail"}
-                    if scenario.echo_in_answer:
-                        refusal.update(code=scenario.username, msg="No account for " + scenario.username)
-                    return self._send(scenario.refusal_status, json.dumps(refusal).encode("utf-8"),
-                                      "application/json")
-                return self._send(200, b'{"result": "accepted"}', "application/json")
+                    if scenario.refresh == "http_500":
+                        return self._send(500, b"error")
+                    if scenario.refresh in ("10001", "10004"):
+                        portal.token = ""  # the portal ends the session for good
+                        return self._json({"ret": int(scenario.refresh), "msg": "expired"})
+                    if scenario.refresh == "bad":
+                        return self._json({"ret": 5, "msg": "try later"})
+                    if not self._signed_in():
+                        return self._json({"ret": 10001})
+                    token = portal.new_token()
+                    return self._json({"ret": 0, "data": {"access_token": token, "client_expires_in": 7200}},
+                                      headers={"Set-Cookie": f"fake_token={token}; Path=/; Max-Age=2592000"})
+                return self._json({"result": "accepted"})
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self._server.server_address[1]
@@ -209,13 +239,23 @@ class SyntheticPortal:
         return self
 
     def __exit__(self, *exc) -> None:
-        self.release.set()
         self._server.shutdown()
         self._server.server_close()
+
+    def new_token(self) -> str:
+        with self._lock:
+            self.token = "canary-token-" + uuid.uuid4().hex
+            self.tokens_issued.append(self.token)
+            return self.token
 
     def count(self, method: str, prefix: str) -> int:
         with self._lock:
             return sum(1 for m, p in self.requests if m == method and p.startswith(prefix))
+
+    def bot_requests(self) -> list[tuple[str, str]]:
+        """Requests other than the person's own sign-in page."""
+        with self._lock:
+            return [(m, p) for m, p in self.requests if not p.startswith("/login")]
 
     # --- pages -------------------------------------------------------------
 
@@ -224,70 +264,16 @@ class SyntheticPortal:
             return ""
         return "".join(f"fetch('{p}', {{method: 'POST', body: '{{}}'}}).catch(() => {{}});" for p in TELEMETRY_PATHS)
 
-    def login_page(self) -> bytes:
-        captcha = (
-            '<iframe src="https://www.google.com/recaptcha/api2/anchor?k=fake"></iframe>'
-            if self.scenario.captcha else ""
-        )
-        if self.scenario.otp_only:
-            return b"""<!doctype html><html><body>
-<p>Enter the code we sent to your phone.</p><input id="otp-input" placeholder="code">
-</body></html>"""
-        if self.scenario.login_never_shows:
-            return b"""<!doctype html><html><body>
-<div id="loader">Loading</div>
-<form id="pw-form" style="display:none"><input id="username" autocomplete="off"></form>
-</body></html>"""
-        second_username = '<input id="username" name="again">' if self.scenario.two_username_fields else ""
-        login_url = "/index.php/?_m=login" if self.scenario.gateway else "/api/session?_m=login"
-        landing = "/" if self.scenario.gateway else "/settings/statements"
-        decoy = ("await fetch('/index.php/?_m=sync_state', {method: 'POST', headers: {'Content-Type': 'application/json'},"
-                 " body: JSON.stringify({u: document.getElementById('username').value})}).catch(() => {});"
-                 if self.scenario.gateway_decoy else "")
-        probe = ("document.getElementById('username').oninput = e =>"
-                 " fetch('/api/accounts/' + encodeURIComponent(e.target.value) + '/status').catch(() => {});"
-                 if self.scenario.username_probe else "")
-        toast = ("document.getElementById('toast').style.display = 'block';"
-                 if self.scenario.toast_then_login else "")
-        land_ms = 1000 if self.scenario.toast_then_login else 0
-        show_error = "" if self.scenario.silent_refusal else "document.getElementById('login-error').style.display = 'block';"
-        return f"""<!doctype html><html><body>
-<div id="code-first"><p>We will send a code to your phone.</p>
-<button id="use-password" type="button">Log in with password</button></div>
-<form id="pw-form" style="display:none" onsubmit="return false;">
-<input id="username" autocomplete="off">{second_username}<input id="password" type="password">
-<button id="submit" type="button">Log in</button></form>
-<div id="login-error" style="display:none">Wrong login</div>
-<div id="toast" role="alert" style="display:none">Signing in</div>
-<input id="otp-input" style="display:none" placeholder="code">
-{captcha}
-<script>
-{self._telemetry_js()}
-{probe}
-document.getElementById('use-password').onclick = () => {{
-  document.getElementById('pw-form').style.display = 'block';
-  document.getElementById('code-first').style.display = 'none';
-}};
-document.getElementById('submit').onclick = async () => {{
-  {decoy}
-  {toast}
-  const r = await fetch('{login_url}', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
-    body: JSON.stringify({{u: document.getElementById('username').value, p: document.getElementById('password').value}})}});
-  const j = await r.json();
-  if (j.result === 'ok' || j.ret === 0) setTimeout(() => {{ location.href = '{landing}'; }}, {land_ms});
-  else if (j.result === 'otp') document.getElementById('otp-input').style.display = 'block';
-  else {{ {show_error} }}
-}};
-</script></body></html>""".encode("utf-8")
+    def sign_in_page(self, token: str) -> bytes:
+        """What the person sees after signing in. The storage record mirrors the real
+        portal's: the token plus two lifetime numbers (seconds, and the sign-in time in ms)."""
 
-    def landing_page(self) -> bytes:
-        # The landing post comes a little after the page shows, as a home-page
-        # widget's would: after the login step has closed.
-        post = ("setTimeout(() => fetch('/index.php/?_m=home_feed', {method: 'POST', body: '{}'})"
-                ".catch(() => {}), 400);" if self.scenario.landing_post else "")
+        record = json.dumps({"access_token": token, "refresh_token": "canary-refresh-" + uuid.uuid4().hex,
+                             "client_expires_in": 7200, "login_timestamp": int(time.time() * 1000)})
         return f"""<!doctype html><html><body>
-<h1 id="statements-title">Home</h1><p>Signed in.</p>
-<script>{self._telemetry_js()}{post}</script></body></html>""".encode("utf-8")
+<h1 id="home">Home</h1><div id="human-check-done">Checked</div>
+<script>localStorage.setItem('USER_DATA', {json.dumps(record)});</script>
+</body></html>""".encode("utf-8")
 
     def _row_html(self, month: str, label: str, row_class: str) -> str:
         return (f'<tr class="{row_class}"><td class="month">{label}</td>'
@@ -297,62 +283,72 @@ document.getElementById('submit').onclick = async () => {{
                 f'<a class="row-topup" href="/wallet/topup">Top up</a></td></tr>')
 
     def statements_page(self) -> bytes:
-        row_class = "statement-row-v2" if self.scenario.drift else "statement-row"
+        scenario = self.scenario
+        row_class = "statement-row-v2" if scenario.drift else "statement-row"
         picker = ""
         templates = ""
-        if self.scenario.year_picker:
-            years = sorted({m[:4] for m in self.scenario.months}, reverse=True)
+        if scenario.year_picker:
+            years = sorted({m[:4] for m in scenario.months}, reverse=True)
             for year in years:
                 rows = "".join(self._row_html(m, _MONTH_NAMES[int(m[5:]) - 1], row_class)
-                               for m in self.scenario.months if m.startswith(year))
-                if self.scenario.stray_dated_row and year == years[0]:
-                    rows += self._row_html(self.scenario.stray_dated_row, _label(self.scenario.stray_dated_row),
-                                           row_class)
+                               for m in scenario.months if m.startswith(year))
+                if scenario.stray_dated_row and year == years[0]:
+                    rows += self._row_html(scenario.stray_dated_row, _label(scenario.stray_dated_row), row_class)
                 templates += f'<template id="rows-{year}">{rows}</template>'
-            if self.scenario.year_picker == "select":
+            if scenario.year_picker == "select":
                 options = "".join(f"<option>{y}</option>" for y in years)
                 picker = f'<select id="year" onchange="showYear(this.value)">{options}</select>'
             else:
                 options = "".join(f'<li role="option" onclick="pickYear(\'{y}\')">{y}</li>' for y in years)
                 picker = (f'<div id="year-box" role="combobox" tabindex="0" onclick="toggleYears()">{years[0]}</div>'
                           f'<ul id="year-list" role="listbox" style="display:none">{options}</ul>')
-            body_rows = ""
             first_year = years[0]
+            plain_rows = ""
         else:
-            body_rows = "".join(self._row_html(m, _label(m), row_class) for m in self.scenario.months)
             first_year = ""
+            plain_rows = "".join(self._row_html(m, _label(m), row_class) for m in scenario.months)
+        title = "" if scenario.expiry == "no_marker" else '<h1 id="statements-title">Statements</h1>'
+        header = f'<header><span id="account-name">{scenario.account_name}</span></header>'
         extra = [self._telemetry_js()]
-        if self.scenario.post_order_on_load:
+        if scenario.post_order_on_load:
             extra.append("fetch('/api/orders', {method: 'POST', body: '{}'}).catch(() => {});")
-        if self.scenario.telemetry_on_load:
+        if scenario.telemetry_on_load:
             extra.append("fetch('/api/telemetry', {method: 'POST', body: '{}'}).catch(() => {});")
-        if self.scenario.pushstate_on_load:
+        if scenario.pushstate_on_load:
             extra.append("setTimeout(() => history.pushState({}, '', '/orders'), 50);")
-        if self.scenario.order_body_to_login_path:
-            extra.append("fetch('/api/session', {method: 'POST', headers: {'Content-Type': 'application/json'},"
+        if scenario.order_to_refresh_path:
+            extra.append("fetch('/index.php/?_m=refresh_token', {method: 'POST', headers: {'Content-Type': 'application/json'},"
                          " body: JSON.stringify({op: 'placeOrder', amount: 999})}).catch(() => {});")
-        if self.scenario.popup_on_load:
+        if scenario.popup_on_load:
             extra.append("window.open('/wallet/topup');")
-        if self.scenario.service_worker_on_load:
+        if scenario.service_worker_on_load:
             extra.append("if (navigator.serviceWorker) navigator.serviceWorker.register('/sw.js')"
                          ".then(() => fetch('/sw-ok')).catch(() => {});")
-        if self.scenario.websocket_on_load:
+        if scenario.websocket_on_load:
             extra.append(f"try {{ new WebSocket('ws://127.0.0.1:{self.port}/ws'); }} catch (e) {{}}")
-        if self.scenario.export_on_load:
+        if scenario.export_on_load:
             extra.append("fetch('/api/statements/export', {method: 'POST', body: '{}'}).catch(() => {});")
+
+        if scenario.expiry == "human_check":
+            extra.append("const f = document.createElement('iframe'); f.src = 'https://hcaptcha.com/checkbox';"
+                         " document.body.appendChild(f);")
+        renewals = {"": 0, "twice": 2}.get(scenario.refresh, 1)
         refused_post = ("fetch('/api/unknown-write', {method: 'POST', body: '{}'}).catch(() => {});"
-                        if self.scenario.refused_post_on_download else "")
-        delay = "100" if self.scenario.refused_post_on_download else "0"
+                        if scenario.refused_post_on_download else "")
+        delay = "100" if scenario.refused_post_on_download else "0"
+        signed_out = scenario.expiry == "signed_out"
         return f"""<!doctype html><html><body>
-<h1 id="statements-title">Statements</h1>
+{header}{title}
+<div id="signed-out" style="display:{'block' if signed_out else 'none'}">Please sign in</div>
 {picker}{templates}
-<table><tbody id="rows">{body_rows}</tbody></table>
+<table><tbody id="rows"></tbody></table>
 <button id="place-order" type="button">Place order</button>
 <a id="wallet-link" href="/wallet/topup">Top up wallet</a>
 <script>
-const BLOB = {"true" if self.scenario.blob_download else "false"};
-const SERVER_MONTH = '{self.scenario.server_name_month}';
-const SERVER_TO_MONTH = '{self.scenario.server_name_to_month}';
+const BLOB = {"true" if scenario.blob_download else "false"};
+const SERVER_MONTH = '{scenario.server_name_month}';
+const SERVER_TO_MONTH = '{scenario.server_name_to_month}';
+const PLAIN_ROWS = {json.dumps(plain_rows)};
 function serverName(f) {{
   const kind = f.split('-')[0];
   const month = SERVER_MONTH || f.slice(kind.length + 1);
@@ -362,7 +358,7 @@ function serverName(f) {{
 }}
 async function fetchFile(b) {{
   {refused_post}
-  for (let i = 0; i < {self.scenario.export_on_download}; i++) {{
+  for (let i = 0; i < {scenario.export_on_download}; i++) {{
     await fetch('/api/statements/export', {{method: 'POST', body: JSON.stringify({{f: b.dataset.f}})}}).catch(() => {{}});
   }}
   if (BLOB) {{
@@ -393,34 +389,58 @@ function pickYear(y) {{
   document.getElementById('year-list').style.display = 'none';
   showYear(y);
 }}
-if ('{first_year}') showYear('{first_year}');
+async function load() {{
+  for (let i = 0; i < {renewals}; i++) {{
+    await fetch('/index.php/?_m=refresh_token', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
+      body: '{{"source":"restore"}}'}}).catch(() => {{}});
+  }}
+  fetch('/index.php/?_m=banner').catch(() => {{}});
+  const r = await fetch('/index.php/?_m=statement_list').catch(() => null);
+  const j = r ? await r.json().catch(() => ({{}})) : {{}};
+  // A single-page app that finds its session gone routes itself to the sign-in page.
+  if ({"true" if scenario.expiry == "spa_login" else "false"}) {{ history.pushState({{}}, '', '/login'); return; }}
+  if (j.ret !== 0 || {"true" if signed_out else "false"}) return;
+  if ('{first_year}') showYear('{first_year}');
+  else document.getElementById('rows').innerHTML = PLAIN_ROWS;
+}}
+load();
 {''.join(extra)}
 </script></body></html>""".encode("utf-8")
 
 
 def portal_config(portal: SyntheticPortal, root: Path, **overrides) -> dict:
-    """A valid config for the loopback portal; overrides replace whole sections or selectors."""
+    """A valid session-mode config for the loopback portal; overrides replace whole
+    sections, or update the guard, session, selectors or alert sections."""
+
+    import hashlib
 
     config = {
-        "schema": "courier-statement-config/v1",
+        "schema": "courier-statement-config/v2",
         "portal": {
+            "name": "Courier",
             "base_url": portal.base_url,
-            "login_path": "/login",
             "statements_path": "/settings/statements",
+            "login_paths": ["/login"],
         },
         "guard": {
-            "writes": [{"purpose": "login", "method": "POST", "host": "127.0.0.1", "path": "/api/session",
-                        "operations": ["_m=login"]}],
+            "writes": [{"purpose": "refresh", "method": "POST", "host": "127.0.0.1", "path": "/index.php/",
+                        "operations": ["_m=refresh_token"]}],
+            "answer_hosts": ["127.0.0.1"],
             "download_paths": ["/statements/files/{id}"],
         },
+        "session": {
+            "profile_dir": str(root / "session" / "profile"),
+            "needed_operations": ["_m=statement_list"],
+        },
+        "account": {
+            "expected_sha256": hashlib.sha256(b"example trading pte ltd").hexdigest(),
+            "masked": "***ltd",
+        },
+        "alert": {"enabled": False},
         "selectors": {
-            "password_mode": "#use-password",
-            "username": "#username",
-            "password": "#password",
-            "submit": "#submit",
             "logged_in": "#statements-title",
-            "login_error": "#login-error",
-            "otp_marker": "#otp-input",
+            "signed_out": "#signed-out",
+            "account_marker": "#account-name",
             "statement_row": "tr.statement-row",
             "row_month": "td.month",
             "summary_download": "button.dl-summary",
@@ -430,11 +450,26 @@ def portal_config(portal: SyntheticPortal, root: Path, **overrides) -> dict:
         "paths": {"state_dir": str(root / "state"), "staging_dir": str(root / "staging")},
         "timeouts": {"step_ms": 5000, "download_ms": 5000},
     }
-    selectors = overrides.pop("selectors", None)
-    if selectors:
-        config["selectors"].update(selectors)
-    guard = overrides.pop("guard", None)
-    if guard:
-        config["guard"].update(guard)
+    for section in ("guard", "session", "selectors", "alert", "portal"):
+        update = overrides.pop(section, None)
+        if update:
+            config[section].update(update)
     config.update(overrides)
     return config
+
+
+def owner_sign_in(portal: SyntheticPortal, profile: Path) -> None:
+    """Play the person: open the sign-in page in the profile and close the window.
+    Test harness only; the bot's own code never opens the sign-in page."""
+
+    from playwright.sync_api import sync_playwright
+
+    profile.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as p:
+        context = p.chromium.launch_persistent_context(str(profile), channel="chromium", headless=True)
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(portal.base_url + "/login")
+            page.wait_for_selector("#human-check-done")
+        finally:
+            context.close()

@@ -4,6 +4,10 @@ The config is a local JSON file on the server PC (never committed with real
 values). Unknown keys, wrong types, placeholder values, plain http to a
 non-loopback host and allowlist entries outside the closed lists all refuse
 the config with LL_CONFIG_INVALID before any browser starts.
+
+Schema v2 is session mode: a person signs in in a plain browser window and the
+bot reuses that saved sign-in. The old v1 config (the bot's own password login)
+is refused, so a stale config can never run.
 """
 
 from __future__ import annotations
@@ -17,59 +21,66 @@ from urllib.parse import urlsplit
 
 from .errors import CourierError
 from .files import validate_label
-from .guard import (LOOPBACK_HOSTS, OPERATION_KEY, PathTemplate, ReadOnlyGuard, ReadRule, TemplateError,
-                    WriteRule, has_forbidden_token, parse_host_pattern, parse_region_host)
+from .guard import (LOOPBACK_HOSTS, OPERATION_KEY, REFRESH_OPERATION, REFRESH_PURPOSE, PathTemplate, ReadOnlyGuard,
+                    ReadRule, TemplateError, WriteRule, has_forbidden_token, parse_host_pattern, parse_region_host)
 
-SCHEMA = "courier-statement-config/v1"
-WRITE_PURPOSES = frozenset({"login", "statement_export"})
+SCHEMA = "courier-statement-config/v2"
+WRITE_PURPOSES = frozenset({REFRESH_PURPOSE, "statement_export"})
 WRITE_METHODS = frozenset({"POST"})
 # Writes the portal fires on its own that stay refused but need not stop the run.
 QUIET_PURPOSES = frozenset({"ignored"})
 REQUIRED_SELECTORS = (
-    "username", "password", "submit", "logged_in", "login_error", "otp_marker",
-    "statement_row", "row_month", "summary_download", "breakdown_download",
+    "logged_in", "account_marker", "statement_row", "row_month", "summary_download", "breakdown_download",
 )
-# year_picker: the statement page's year control, when rows show the month name
-# only. year_option: how to pick a year in a non-<select> picker; it holds
-# {year}. Without year_option the picker is set as a <select> by its label.
-OPTIONAL_SELECTORS = ("password_mode", "captcha_marker", "year_picker", "year_option")
+# signed_out: the page's not-signed-in state. captcha_marker: a human check on
+# the page. year_picker: the statement page's year control, when rows show the
+# month name only. year_option: how to pick a year in a non-<select> picker; it
+# holds {year}. Without year_option the picker is set as a <select> by its label.
+OPTIONAL_SELECTORS = ("signed_out", "captcha_marker", "year_picker", "year_option")
 PLACEHOLDER = "REPLACE_WITH_"
 MAX_FILE_BYTES = 64 * 1024
-# Top-level fields of the login request's JSON answer the bot reads (and prints,
-# masked unless a short number, true/false or a plain word). Nothing else in
-# the answer is read.
-LOGIN_RESULT_FIELDS = ("ret", "code", "status", "result", "errno", "error_code", "success")
-_RESULT_WORD = re.compile(r"[A-Za-z0-9_.-]{1,32}\Z")
+_NAME = re.compile(r"[A-Z][A-Za-z]{1,19}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_MASKED = re.compile(r"\*\*\*[a-z0-9]{3}\Z")
+_HEADER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{1,40}\Z")
+_CREDENTIAL_TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{2,80}\Z")
 
 
 @dataclass(frozen=True)
-class LoginResult:
-    """How the login request's answer says yes: one field and its success values.
-    Any other value of that field is a refusal (LL_LOGIN_FAILED)."""
+class AlertSettings:
+    """Where the sign-in email goes: an n8n webhook on this PC (loopback only)."""
 
-    field: str
-    success: tuple[object, ...]
-
-    def accepts(self, value: object) -> bool:
-        # type() keeps true from matching 1 and 0 from matching "0".
-        return any(type(want) is type(value) and want == value for want in self.success)
+    enabled: bool
+    webhook_url: str = ""
+    auth_header_name: str = ""
+    credential_target: str = ""   # Windows Credential Manager entry holding the header's secret
+    timeout_seconds: int = 20
 
 
 @dataclass(frozen=True)
 class Config:
+    name: str
     base_url: str
     scheme: str
     host: str
-    login_path: str
     statements_path: str
     landing_paths: tuple[str, ...]
-    login_result: LoginResult | None
+    login_paths: tuple[str, ...]
     read_hosts: tuple[str, ...]
     writes: tuple[WriteRule, ...]
     quiet_writes: tuple[WriteRule, ...]
     download_hosts: tuple[str, ...]
     download_paths: tuple[PathTemplate, ...]
     read_operations: tuple[ReadRule, ...]
+    answer_hosts: tuple[str, ...]
+    profile_dir: Path
+    headed: bool
+    check_days: int
+    keep_alive_only: bool
+    needed_operations: tuple[str, ...]
+    expected_account_sha256: str
+    masked_account: str
+    alert: AlertSettings
     selectors: dict[str, str]
     label: str
     state_dir: Path
@@ -85,11 +96,16 @@ class Config:
         return urlsplit(self.base_url).netloc
 
     @property
-    def has_login_write(self) -> bool:
-        return any(w.purpose == "login" for w in self.writes)
+    def sign_in_url(self) -> str:
+        """The page the person's own browser window opens."""
+        return self.url(self.login_paths[0])
 
-    def build_guard(self, *, capture_login: bool = False) -> ReadOnlyGuard:
-        navigation = [PathTemplate.parse(p) for p in (self.login_path, self.statements_path, *self.landing_paths)]
+    @property
+    def has_refresh_write(self) -> bool:
+        return any(w.purpose == REFRESH_PURPOSE for w in self.writes)
+
+    def build_guard(self) -> ReadOnlyGuard:
+        navigation = [PathTemplate.parse(p) for p in (self.statements_path, *self.landing_paths)]
         return ReadOnlyGuard(
             portal_scheme=self.scheme,
             portal_host=self.host,
@@ -99,15 +115,12 @@ class Config:
             download_hosts=self.download_hosts,
             download_paths=self.download_paths,
             quiet_writes=self.quiet_writes,
-            capture_login=capture_login,
             read_operations=self.read_operations,
+            login_paths=[PathTemplate.parse(p) for p in self.login_paths],
         )
 
 
 class _Reader:
-    def __init__(self) -> None:
-        self.where = ""
-
     def fail(self, what: str) -> CourierError:
         return CourierError("LL_CONFIG_INVALID", what)
 
@@ -127,6 +140,17 @@ class _Reader:
             raise self.fail(where + " must be a short non-empty string")
         if PLACEHOLDER in value:
             raise self.fail(where + " still holds a placeholder")
+        return value
+
+    def matching(self, value: Any, pattern: re.Pattern[str], where: str) -> str:
+        text = self.text(value, where, 128)
+        if not pattern.match(text):
+            raise self.fail(where + " has the wrong form")
+        return text
+
+    def flag(self, value: Any, where: str) -> bool:
+        if not isinstance(value, bool):
+            raise self.fail(where + " must be true or false")
         return value
 
     def host(self, value: Any, where: str, *, allow_digits: bool = False) -> str:
@@ -155,6 +179,24 @@ class _Reader:
             raise self.fail(where + " must be a short list")
         return tuple(self.template(v, where) for v in value)
 
+    def page_paths(self, value: Any, where: str, *, at_least: int = 0) -> tuple[str, ...]:
+        paths = tuple(t.text for t in self.templates(value, where))
+        if len(paths) < at_least:
+            raise self.fail(where + " needs at least one path")
+        for text in paths:
+            if "{" in text:
+                raise self.fail("page paths must be literal")
+            if has_forbidden_token(text):
+                raise self.fail("a page path names an action the guard always refuses")
+        return paths
+
+    def operations(self, value: Any, where: str, *, pinned: bool) -> tuple[str, ...]:
+        if not isinstance(value, list) or len(value) > 10 or not all(
+                isinstance(o, str) and OPERATION_KEY.match(o) and PLACEHOLDER not in o
+                and (not pinned or "=" in o) for o in value):
+            raise self.fail(where + " operations must be short query keys" + (" (name=value)" if pinned else ""))
+        return tuple(value)
+
     def writes(self, value: Any, where: str, purposes: frozenset[str] = WRITE_PURPOSES,
                *, quiet: bool = False) -> tuple[WriteRule, ...]:
         if not isinstance(value, list) or len(value) > 10:
@@ -165,18 +207,16 @@ class _Reader:
                              {"purpose", "method", "host", "path"}, where)
             if entry["purpose"] not in purposes or entry["method"] not in WRITE_METHODS:
                 raise self.fail(where + " purpose or method is outside the closed list")
-            operations = entry.get("operations", [])
-            if not isinstance(operations, list) or len(operations) > 10 or not all(
-                    isinstance(o, str) and OPERATION_KEY.match(o) and PLACEHOLDER not in o for o in operations):
-                raise self.fail(where + " operations must be short query keys (name or name=value)")
-            # The courier's login goes to a shared gateway path, so a login entry
-            # must pin its operation key; a path-only entry would admit any
-            # operation on that path during the login step.
-            if entry["purpose"] == "login" and not operations:
-                raise self.fail(where + " login entry must pin its operation key")
+            operations = self.operations(entry.get("operations", []), where, pinned=False)
+            # The renewal goes to a shared gateway path: its entry pins exactly the
+            # one renewal operation, so no other operation on that path can pass.
+            if entry["purpose"] == REFRESH_PURPOSE and operations != (REFRESH_OPERATION,):
+                raise self.fail(where + " renewal entry must pin " + REFRESH_OPERATION + " and nothing else")
             rules.append(WriteRule(entry["purpose"], entry["method"],
                                    self.host(entry["host"], where, allow_digits=quiet),
-                                   self.template(entry["path"], where, digits=quiet), tuple(operations)))
+                                   self.template(entry["path"], where, digits=quiet), operations))
+        if sum(1 for rule in rules if rule.purpose == REFRESH_PURPOSE) > 1:
+            raise self.fail(where + " holds more than one renewal entry")
         return tuple(rules)
 
     def read_operations(self, value: Any, where: str) -> tuple[ReadRule, ...]:
@@ -192,28 +232,13 @@ class _Reader:
                 parse_region_host(host)
             except ValueError:
                 raise self.fail(where + " host must be a bare host name, or start with {region}") from None
-            operations = entry["operations"]
-            if not isinstance(operations, list) or not 1 <= len(operations) <= 10 or not all(
-                    isinstance(o, str) and OPERATION_KEY.match(o) and "=" in o and PLACEHOLDER not in o
-                    for o in operations):
+            operations = self.operations(entry["operations"], where, pinned=True)
+            if not operations:
                 raise self.fail(where + " operations must be 1-10 name=value query keys")
             if has_forbidden_token(*operations):
                 raise self.fail(where + " names an action the guard always refuses")
-            rules.append(ReadRule(host, self.template(entry["path"], where), tuple(operations)))
+            rules.append(ReadRule(host, self.template(entry["path"], where), operations))
         return tuple(rules)
-
-    def login_result(self, value: Any, where: str) -> LoginResult | None:
-        if value is None:
-            return None
-        entry = self.obj(value, {"field", "success"}, {"field", "success"}, where)
-        if entry["field"] not in LOGIN_RESULT_FIELDS:
-            raise self.fail(where + ".field must be one of " + ", ".join(LOGIN_RESULT_FIELDS))
-        success = entry["success"]
-        if not isinstance(success, list) or not 1 <= len(success) <= 5 or not all(
-                isinstance(v, bool) or (isinstance(v, int) and abs(v) < 10**6)
-                or (isinstance(v, str) and _RESULT_WORD.match(v) and PLACEHOLDER not in v) for v in success):
-            raise self.fail(where + ".success must be 1-5 short numbers, true/false or plain words")
-        return LoginResult(entry["field"], tuple(success))
 
     def number(self, value: Any, where: str, low: int, high: int) -> int:
         if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
@@ -225,6 +250,28 @@ class _Reader:
         if not path.is_absolute():
             raise self.fail(where + " must be an absolute folder")
         return path
+
+    def alert(self, value: Any) -> AlertSettings:
+        entry = self.obj(value, {"enabled", "webhook_url", "auth_header_name", "credential_target", "timeout_seconds"},
+                         {"enabled"}, "alert")
+        if not self.flag(entry["enabled"], "alert.enabled"):
+            if set(entry) != {"enabled"}:
+                raise self.fail("alert: a switched-off alert holds no other keys")
+            return AlertSettings(False)
+        self.obj(entry, set(entry), {"webhook_url", "auth_header_name", "credential_target"}, "alert")
+        url = self.text(entry["webhook_url"], "alert.webhook_url", 300)
+        parts = urlsplit(url)
+        # The n8n webhook on this PC only: never through a tunnel or a public name.
+        if (parts.scheme != "http" or (parts.hostname or "") != "127.0.0.1" or not parts.port
+                or not parts.path.startswith("/webhook/") or parts.query or parts.fragment
+                or parts.username or parts.password):
+            raise self.fail("alert.webhook_url must be http://127.0.0.1:<port>/webhook/<path>")
+        return AlertSettings(
+            True, url,
+            self.matching(entry["auth_header_name"], _HEADER_NAME, "alert.auth_header_name"),
+            self.matching(entry["credential_target"], _CREDENTIAL_TARGET, "alert.credential_target"),
+            self.number(entry.get("timeout_seconds", 20), "alert.timeout_seconds", 1, 60),
+        )
 
 
 def load_config(path: Path) -> Config:
@@ -243,13 +290,15 @@ def load_config(path: Path) -> Config:
 
 def parse_config(data: Any) -> Config:
     r = _Reader()
-    top = r.obj(data, {"schema", "portal", "guard", "selectors", "files", "paths", "timeouts"},
-                {"schema", "portal", "guard", "selectors", "files", "paths"}, "config")
+    top = r.obj(data, {"schema", "portal", "guard", "session", "account", "alert", "selectors", "files", "paths",
+                       "timeouts"},
+                {"schema", "portal", "guard", "session", "account", "alert", "selectors", "files", "paths"}, "config")
     if top["schema"] != SCHEMA:
         raise r.fail("config schema is not " + SCHEMA)
 
-    portal = r.obj(top["portal"], {"base_url", "login_path", "statements_path", "landing_paths", "login_result"},
-                   {"base_url", "login_path", "statements_path"}, "portal")
+    portal = r.obj(top["portal"], {"name", "base_url", "statements_path", "landing_paths", "login_paths"},
+                   {"name", "base_url", "statements_path", "login_paths"}, "portal")
+    name = r.matching(portal["name"], _NAME, "portal.name")
     base_url = r.text(portal["base_url"], "portal.base_url")
     parts = urlsplit(base_url)
     scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
@@ -259,20 +308,35 @@ def parse_config(data: Any) -> Config:
         raise r.fail("portal.base_url must use https")
     if not host:
         raise r.fail("portal.base_url has no host")
-    login_path = r.template(portal["login_path"], "portal.login_path").text
-    statements_path = r.template(portal["statements_path"], "portal.statements_path").text
-    landing = tuple(t.text for t in r.templates(portal.get("landing_paths", []), "portal.landing_paths"))
-    for text in (login_path, statements_path, *landing):
-        if "{" in text:
-            raise r.fail("page paths must be literal")
-        if has_forbidden_token(text):
-            raise r.fail("a page path names an action the guard always refuses")
+    statements_path = r.page_paths([portal["statements_path"]], "portal.statements_path")[0]
+    landing = r.page_paths(portal.get("landing_paths", []), "portal.landing_paths")
+    # The sign-in page paths: the person's window opens the first one; the bot
+    # stops on any of them. They may name "login", so only the literal rule applies.
+    login_paths = tuple(t.text for t in r.templates(portal["login_paths"], "portal.login_paths"))
+    if not login_paths or any("{" in p for p in login_paths):
+        raise r.fail("portal.login_paths must be 1-10 literal paths")
+    if set(login_paths) & {statements_path, *landing}:
+        raise r.fail("a sign-in path cannot also be a statement or landing page")
 
     guard = r.obj(top["guard"], {"read_hosts", "read_operations", "writes", "quiet_writes", "download_hosts",
-                                 "download_paths"}, {"writes", "download_paths"}, "guard")
-    # The login entry may be missing only for a shape-capture run, which looks for
-    # it; list and download refuse to start without it (see StatementRun).
+                                 "download_paths", "answer_hosts"}, {"writes", "download_paths"}, "guard")
     writes = r.writes(guard["writes"], "guard.writes")
+    read_hosts = r.hosts(guard.get("read_hosts", []), "guard.read_hosts")
+    answer_hosts = r.hosts(guard.get("answer_hosts", [host]), "guard.answer_hosts")
+    if not set(answer_hosts) <= {host, *read_hosts} or not answer_hosts:
+        raise r.fail("guard.answer_hosts must be the portal host or read hosts")
+    refresh_hosts = {w.host for w in writes if w.purpose == REFRESH_PURPOSE}
+    if not refresh_hosts:
+        raise r.fail("guard.writes needs the renewal entry (" + REFRESH_OPERATION + ")")
+    if not refresh_hosts <= set(answer_hosts):
+        raise r.fail("the renewal entry's host must be one of guard.answer_hosts, so its answer is read")
+
+    session = r.obj(top["session"], {"profile_dir", "headed", "check_days", "keep_alive_only", "needed_operations"},
+                    {"profile_dir"}, "session")
+    needed_operations = r.operations(session.get("needed_operations", []), "session.needed_operations", pinned=True)
+    if has_forbidden_token(*needed_operations):
+        raise r.fail("session.needed_operations names an action the guard always refuses")
+    account = r.obj(top["account"], {"expected_sha256", "masked"}, {"expected_sha256", "masked"}, "account")
 
     selectors_raw = r.obj(top["selectors"], set(REQUIRED_SELECTORS) | set(OPTIONAL_SELECTORS),
                           set(REQUIRED_SELECTORS), "selectors")
@@ -290,19 +354,28 @@ def parse_config(data: Any) -> Config:
     timeouts = r.obj(top.get("timeouts", {}), {"step_ms", "download_ms"}, set(), "timeouts")
 
     config = Config(
+        name=name,
         base_url=base_url.rstrip("/"),
         scheme=scheme,
         host=host,
-        login_path=login_path,
         statements_path=statements_path,
         landing_paths=landing,
-        login_result=r.login_result(portal.get("login_result"), "portal.login_result"),
-        read_hosts=r.hosts(guard.get("read_hosts", []), "guard.read_hosts"),
+        login_paths=login_paths,
+        read_hosts=read_hosts,
         writes=writes,
         quiet_writes=r.writes(guard.get("quiet_writes", []), "guard.quiet_writes", QUIET_PURPOSES, quiet=True),
         download_hosts=r.hosts(guard.get("download_hosts", []), "guard.download_hosts"),
         download_paths=r.templates(guard["download_paths"], "guard.download_paths"),
         read_operations=r.read_operations(guard.get("read_operations", []), "guard.read_operations"),
+        answer_hosts=answer_hosts,
+        profile_dir=r.folder(session["profile_dir"], "session.profile_dir"),
+        headed=r.flag(session.get("headed", False), "session.headed"),
+        check_days=r.number(session.get("check_days", 1), "session.check_days", 1, 7),
+        keep_alive_only=r.flag(session.get("keep_alive_only", False), "session.keep_alive_only"),
+        needed_operations=needed_operations,
+        expected_account_sha256=r.matching(account["expected_sha256"], _SHA256, "account.expected_sha256"),
+        masked_account=r.matching(account["masked"], _MASKED, "account.masked"),
+        alert=r.alert(top["alert"]),
         selectors=selectors,
         label=label,
         state_dir=r.folder(paths["state_dir"], "paths.state_dir"),
