@@ -16,6 +16,7 @@ assigned, and a changed ExpiryDate reads back as a mismatch.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -671,17 +672,23 @@ class InstallerTests(unittest.TestCase):
         self.core = self.temp / "member_benefits.json"
         self.core.write_text((ROOT / "config" / "member_benefits.example.json").read_text(encoding="utf-8"), encoding="utf-8")
         self.config = self.temp / "member_removals.json"
+        self.state_root = self.temp / "state"
+        self.status_dir = self.temp / "drive" / "member_removals_status"
+        self.status_dir.mkdir(parents=True)
         self.write_config()
 
     def write_config(self, **switches) -> None:
         value = json.loads((ROOT / "config" / "member_removals.example.json").read_text(encoding="utf-8"))
         value["member_core_config"] = str(self.core)
+        value["state_root"] = str(self.state_root)
         value.update(switches)
         self.config.write_text(json.dumps(value), encoding="utf-8")
 
-    def run_installer(self, *extra: str, task_name: str = "XB-MemberRemovals-installer-test-never-registered"):
+    def run_installer(self, *extra: str, task_name: str = "XB-MemberRemovals-installer-test-never-registered", status_dir: str | None = None):
+        status = str(self.status_dir) if status_dir is None else status_dir
         command = [shutil.which("powershell"), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(INSTALLER),
-                   "-UserId", "EXAMPLE-PC\\example-user", "-ConfigPath", str(self.config), "-PythonExe", sys.executable, "-TaskName", task_name, *extra]
+                   "-UserId", "EXAMPLE-PC\\example-user", "-ConfigPath", str(self.config), "-PythonExe", sys.executable, "-TaskName", task_name,
+                   "-StatusDir", status, *extra]
         proc = subprocess.run(command, capture_output=True, timeout=180, check=False)
         return proc.returncode, proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
 
@@ -691,6 +698,13 @@ class InstallerTests(unittest.TestCase):
 
         text = output.split("Task XML:", 1)[1].split("Nothing was registered.", 1)[0].strip()
         return ElementTree.fromstring(text.replace('encoding="UTF-16"', ""))
+
+    def action_paths(self, arguments: str) -> tuple[str, str, str]:
+        """The wrapper, config and status folder of an observe action. Compared by file identity:
+        PS 5.1 may print a temp path in its 8.3 short form (CI runners: RUNNER~1)."""
+        match = re.fullmatch(r'"([^"]+)" scheduled --config "([^"]+)" --status-dir "([^"]+)"', arguments)
+        self.assertIsNotNone(match, arguments)
+        return match.group(1), match.group(2), match.group(3)
 
     def test_default_is_an_hourly_observe_dry_run(self):
         code, out = self.run_installer()
@@ -707,8 +721,12 @@ class InstallerTests(unittest.TestCase):
                          ("IgnoreNew", "PT10M", "true"))
         principal = task.find(f"{ns}Principals/{ns}Principal")
         self.assertEqual((principal.findtext(f"{ns}LogonType"), principal.findtext(f"{ns}RunLevel")), ("Password", "LeastPrivilege"))
-        self.assertRegex(task.findtext(f"{ns}Actions/{ns}Exec/{ns}Arguments"),
-                         r'^"[^"]+\\directlocal\\xb_member_removals\.py" scheduled --config "[^"]+\\member_removals\.json"$')
+        wrapper, config, status_dir = self.action_paths(task.findtext(f"{ns}Actions/{ns}Exec/{ns}Arguments"))
+        self.assertTrue(os.path.samefile(wrapper, ROOT / "directlocal" / "xb_member_removals_status.py"))
+        self.assertTrue(os.path.samefile(config, self.config))
+        self.assertTrue(os.path.samefile(status_dir, self.status_dir))
+        self.assertEqual(task.findtext(f"{ns}Actions/{ns}Exec/{ns}Command"), sys.executable)
+        self.assertIn("Status file: last_run_status.json in the status folder", out)
         source = INSTALLER.read_text(encoding="utf-8")
         dry = source.index("if (-not $Register) {")
         self.assertLess(dry, source.index("$credential = Get-Credential"))
@@ -722,7 +740,61 @@ class InstallerTests(unittest.TestCase):
         self.write_config(expire_write_enabled=True)
         code, out = self.run_installer("-Mode", "apply")
         self.assertEqual(code, 0, out)
-        self.assertRegex(self.task_xml(out).findtext(f"{TASK_NS}Actions/{TASK_NS}Exec/{TASK_NS}Arguments"), r'" scheduled --config "[^"]+" --apply$')
+        self.assertRegex(self.task_xml(out).findtext(f"{TASK_NS}Actions/{TASK_NS}Exec/{TASK_NS}Arguments"),
+                         r'^"[^"]+\\xb_member_removals_status\.py" scheduled --config "[^"]+" --status-dir "[^"]+" --apply$')
+
+    def test_status_folder_is_passed_to_the_wrapper(self):
+        """The trailing \\ of a folder never reaches the task argument (it would escape the
+        closing quote), and a folder path with spaces stays one argument."""
+        spaced = self.temp / "My Drive" / "removals status"
+        spaced.mkdir(parents=True)
+        for given, expected in ((str(self.status_dir) + "\\", self.status_dir), (str(spaced), spaced), (str(spaced) + "\\", spaced)):
+            with self.subTest(given=given):
+                code, out = self.run_installer(status_dir=given)
+                self.assertEqual(code, 0, out)
+                arguments = self.task_xml(out).findtext(f"{TASK_NS}Actions/{TASK_NS}Exec/{TASK_NS}Arguments")
+                self.assertNotIn('\\"', arguments)
+                status_dir = self.action_paths(arguments)[2]
+                self.assertFalse(status_dir.endswith("\\"), status_dir)
+                self.assertTrue(os.path.samefile(status_dir, expected), arguments)
+
+    def test_status_folder_refusals(self):
+        self.state_root.mkdir()
+        inside = self.state_root / "health"
+        inside.mkdir()
+        drive_root = str(Path(sys.executable).anchor)
+        cases = [
+            (str(self.temp / "missing"), "StatusDir must be the full path to an existing folder"),
+            ("relative-status-folder", "StatusDir must be the full path to an existing folder"),
+            (str(self.config), "StatusDir must be the full path to an existing folder"),
+            (drive_root, "StatusDir may not be a drive root"),
+            (str(self.state_root), "may not be the removals state root or a folder inside it"),
+            (str(self.state_root) + "\\", "may not be the removals state root or a folder inside it"),
+            (str(inside), "may not be the removals state root or a folder inside it"),
+            (str(inside).upper(), "may not be the removals state root or a folder inside it"),
+            # What powershell -File passes for -StatusDir "C:\folder\" (the \" became a literal quote).
+            (str(self.status_dir) + '"', "StatusDir has a character a folder path cannot have"),
+        ]
+        for given, message in cases:
+            with self.subTest(given=given):
+                code, out = self.run_installer(status_dir=given)
+                self.assertNotEqual(code, 0)
+                self.assertIn(message, out)
+                self.assertNotIn("Task XML:", out)
+        # A sibling whose name starts with the state root's name is not inside it.
+        sibling = self.temp / "state-health"
+        sibling.mkdir()
+        code, out = self.run_installer(status_dir=str(sibling))
+        self.assertEqual(code, 0, out)
+
+    def test_config_without_a_state_root_is_refused(self):
+        value = json.loads(self.config.read_text(encoding="utf-8"))
+        value.pop("state_root")
+        self.config.write_text(json.dumps(value), encoding="utf-8")
+        code, out = self.run_installer()
+        self.assertNotEqual(code, 0)
+        self.assertIn("no readable state_root", out)
+        self.assertNotIn("Task XML:", out)
 
     def test_refusals(self):
         cases = [

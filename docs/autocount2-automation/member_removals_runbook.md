@@ -1,8 +1,8 @@
 # #268 slice E: member removals in AutoCount (expire -> `GUEST`, refund revoke) and undo
 
-Tool: `directlocal/xb_member_removals.py`, its AutoCount child `scripts/ac2_member_removals_bridge.ps1` + `scripts/ac2_member_removals.ps1` (profiles `benefit_x1` and `benefit_x1r`), the task installer `scripts/install_member_removals_task.ps1`, configs `config/member_removals.example.json` (test book) and `config/member_removals.live.example.json`. Tests: `tests/test_member_removals.py`, `tests/test_member_removals_ps.py`.
+Tool: `directlocal/xb_member_removals.py`, its AutoCount child `scripts/ac2_member_removals_bridge.ps1` + `scripts/ac2_member_removals.ps1` (profiles `benefit_x1` and `benefit_x1r`), the status wrapper `directlocal/xb_member_removals_status.py` (what the task runs, section 5), the task installer `scripts/install_member_removals_task.ps1`, configs `config/member_removals.example.json` (test book) and `config/member_removals.live.example.json`. Tests: `tests/test_member_removals.py`, `tests/test_member_removals_ps.py`, `tests/test_member_removals_status.py`; the status file example `tests/fixtures/member_removals_status.fake.fixture`.
 
-**Status: built, off.** Nothing runs on merge. Every write switch defaults to `false` and observe is the default. External effects: none until the VM steps in section 6, each with its own owner OK.
+**Status: built, off.** Nothing runs on merge. Every write switch defaults to `false` and observe is the default. The test-book rehearsal (X1) passed on 24 Nov 2026. External effects: none until the VM steps in section 6, each with its own owner OK.
 
 ## 1. What it does, in plain words
 
@@ -86,6 +86,8 @@ python directlocal\xb_member_removals.py undo-list    --config <config> [--since
 python directlocal\xb_member_removals.py restore      --config <config> (--removal-ref r-<20 hex> --member-last3 <3> | --run <run_id> --max N) [--apply]
 python directlocal\xb_member_removals.py status       --config <config>
 python directlocal\xb_member_removals.py digest       --config <config> --hours 24   # read only
+
+python directlocal\xb_member_removals_status.py scheduled --config <config> --status-dir <Drive status folder> [--apply]   # what the task runs (section 5)
 ```
 
 - Without `--apply` every command is observe or a dry run. `--apply` on `expire`, `revoke` or `scheduled` is refused before any login (`removals_write_disabled`) unless the kind's switch is on; in `scheduled --apply` each kind writes only when its own switch is on (the other observes).
@@ -94,7 +96,35 @@ python directlocal\xb_member_removals.py digest       --config <config> --hours 
 
 ## 5. Alerts and who acts (hands-off rule)
 
-Every alert is "no write, logged". It reaches people only through the daily summary as a WARN line ("forward to Claude"), never as a decision email to the owner (owner, 21 Nov 2026). The summary block for this tool is **slice E3** (not built yet: summary script, n8n workflow render, a live re-import with its own OK). **E3 must be on before any write switch** (step X3 before X4).
+Every alert is "no write, logged". It reaches people only through the 07:30 daily health email (`[XB health]`), as one "Member removals" row that ends "Forward this email to Claude", never as a decision email to the owner and never as a per-run or "success" email (owner, 21 Nov 2026: set up once, email only on errors to fix). There is no daily summary block and no real-time email for this tool (Controller, 14 Dec 2026). **The health line must be on before any write switch** (step HR1 before X4).
+
+**How the health line gets its facts.** The task runs the status wrapper, not the tool directly:
+
+1. The wrapper runs `xb_member_removals.py scheduled [--apply]` (unchanged) with the same interpreter and config, and passes its output and exit code through. It stops the run after 520 seconds, before the task's 10-minute limit (exit 1; an open write stays `UNCERTAIN`, as when the task limit stopped it).
+2. It then runs `digest --hours 24` (read only) and `check-config` (no login, no ledger).
+3. It writes `last_run_status.json` (temp file, then replace) into the status folder given at install (`-StatusDir`): a Drive-synced folder of its own, as the stock and AR/AP exports use, never the removals state root. The server PC's daily health check reads it there.
+4. A missing or refused status folder, or a failed write, never stops or changes the run: the wrapper still exits with the tool's own exit code and prints one line on stderr, `{"member_removals_status": "written"}` (or `status_dir_invalid`, `write_failed`, `internal_error`).
+
+**What the status file holds** (codes and counts only: never a MemberNo, full or masked, a keyed ref, a name or a path). The example is `tests/fixtures/member_removals_status.fake.fixture`; the daily health check reads the same shape.
+
+| Key | Meaning |
+|---|---|
+| `schema` | `xb.directlocal.member_removals.status.v1` |
+| `finished_at` | When the wrapper finished, Singapore time with offset |
+| `mode` | `observe` or `apply` (how the task was installed) |
+| `expire_write_enabled`, `revoke_write_enabled` | The switches from `check-config`; `null` if it refused |
+| `result`, `exit` | `completed` (0), `completed_with_alerts` (3), `refused` (2), `stopped_at_limit` (1), `no_answer`, `crashed` (other), `not_started` (1); `exit` is the wrapper's own exit code |
+| `refusal_code` | A refused run's code (for example `removal_uncertain_unresolved`, `member_core_ledger_missing`), else `null` |
+| `run_stopped` | The run's own stop code (for example `stop_file_present`, `writer_busy`), else `null` |
+| `digest_ok` | Whether the 24-hour digest answered; when `false` the four blocks below are `null` |
+| `runs_24h` | `completed`, `unfinished` |
+| `removals_24h` | `expired`, `revoked`, `restored` |
+| `open` | `uncertain`, `held` (each latches every write run) |
+| `alerts_24h` | Every alert code in the table below plus `unknown`: new cases in the last 24 hours. A per-member alert counts the members it named; the others count the runs that raised them. Any other code is counted under `unknown` |
+
+The tool raises a per-member alert once per member and problem, so a new case is in the 24-hour window of the status file the health check reads on one morning only. Refusals, crashes, a run that is too old and open writes show every morning until fixed. The daily health check's own rules (which row is FAIL or WARN, and the thresholds) live with the health check, not here.
+
+After a forwarded health email, Claude writes a read-only VM prompt (`status`, `digest`, and `undo-list --show` on the VM screen only), then either gives staff a hand-fix list (inside the company only) or prepares the `resolve` or `release-held` step with the owner's OK words.
 
 | Code | Meaning | Action |
 |---|---|---|
@@ -102,7 +132,7 @@ Every alert is "no write, logged". It reaches people only through the daily summ
 | `revoke_needs_person`, `revoke_member_changed`, `revoke_link_voided`, `refund_on_extend` | A refund the tool will not revoke | A person checks the order and the member; hand edit if due |
 | `removal_surge` | More due expires than the surge stop | Owner approves a batch plan (section 7) |
 | `clock_mismatch` | VM and AutoCount clocks over 10 minutes apart | Fix the clock; nothing was written |
-| `write_uncertain` / `write_held` | An unclear write; the tool latches | `resolve` after the deadline / `release-held` after a look |
+| `write_uncertain` / `write_held` (`restore_uncertain` / `restore_held` for a restore) | An unclear write; the tool latches | `resolve` after the deadline / `release-held` after a look |
 | `writer_busy_again`, `member_reads_capped` | Capacity | Usually clears next run |
 | `removal_held_released` | A member whose removal was `HELD` and then released (`release-held`) is skipped for good by the tool | Staff set the type by hand if still due |
 
@@ -110,16 +140,16 @@ Every alert is "no write, logged". It reaches people only through the daily summ
 
 | Step | What | Owner OK words | Pass bar | Rollback |
 |---|---|---|---|---|
-| F-EXP | Read-only VM counts: `MEMBER`s by `ExpiryDate` month Nov 2026-Mar 2027, NULL / before 2020, `refund_on_basis` count in the member core digest (counts only) | none (read-only) | Counts recorded | n/a |
+| F-EXP | Read-only VM counts, folded into the X2 sitting: `MEMBER`s by `ExpiryDate` month Dec 2026-Jun 2027, past due, NULL / before 2020, inactive `MEMBER`s, the member core ledger `user_version` (removals needs 2), `refund_on_basis` count in the member core digest (counts only). The last split (24 Nov 2026) had no `MEMBER` due before Apr 2027 | none (read-only) | Counts recorded; the first due date goes to the Controller for the X4 first-move check | n/a |
 | X0 | Owner adds fake test members in the **test book** `AED_TESTINGAPI`: `MEMBER` expired, expiring today, future, NULL, 2000-01-01, inactive expired; `GUEST` and `Default` expired | "REMOVALS TEST MEMBERS" | Present as listed | Delete them by hand |
-| X1 | Test book rehearsal: `init`, `expire` observe, then `--apply` with cap 2, kill one save mid-call, `resolve` after the deadline, a staff edit between read and save, `restore` one, `undo-list --show` | "REMOVALS REHEARSAL" | Only expired active `MEMBER`s moved; expiry unchanged; NULL/2000/inactive untouched; the killed save resolved without a second save; restore exact | Test book only |
-| X2 | Live install in **observe**: clone at the merge commit, live config (switches off), `check-config`, `init`, installer dry run, `-Register -Mode observe`, one `scheduled` by hand | "REMOVALS INSTALL" | exit 0/3; `would_expire` matches F-EXP's past-due count; `would_revoke` matches the `refund_on_basis` upgrades | Disable the task; remove the new state root |
-| X3 | E3 summary block + health line on | "SUMMARY REMOVALS ON", "HEALTH REMOVALS ON" + the n8n re-import OK | Block shows CLEAN/WARN as expected | Settings key back to off |
-| X4 | **Expire pilot**: `expire_write_enabled` true, cap 3, reinstall `-Mode apply`; check each in AutoCount (type `GUEST`, expiry unchanged) and at a till | "REMOVALS EXPIRE PILOT" | 3 `DONE`, 0 `UNCERTAIN`, 0 `HELD` | `restore --run <run_id> --max 3` (own OK) or by hand; switch off |
+| X1 | Test book rehearsal: `init`, `expire` observe, then `--apply` with cap 2, kill one save mid-call, `resolve` after the deadline, a staff edit between read and save, `restore` one, `undo-list --show` | "REMOVALS REHEARSAL" | **Passed 24 Nov 2026.** Only expired active `MEMBER`s moved; expiry unchanged; NULL/2000/inactive untouched; the killed save resolved without a second save; restore exact | Test book only |
+| X2 | Live install in **observe** (week of 21 Dec 2026): pinned clone at the merge commit that has the status wrapper, live config (switches off), `check-config`, `init`, F-EXP, confirm the Drive-synced status folder on the VM, installer dry run with `-StatusDir`, `-Register -Mode observe -StatusDir <folder>`, one wrapper run by hand (the task's exact action) | "REMOVALS INSTALL" | exit 0/3; `would_expire` matches F-EXP's past-due count; `would_revoke` matches the `refund_on_basis` upgrades; stderr ends `{"member_removals_status": "written"}`; `last_run_status.json` is in the status folder and reaches the server PC's Drive | Disable the task; remove the new state root |
+| HR1 | Health line on (replaces the old summary step): after the daily health check's other live steps, update `XB Daily Health` in n8n from main and switch on `expected.member_removals` on the server PC (`check-settings`, `run --no-send`); the steps are in [the daily health check](../daily_health_check.md) once its removals job is built | "HEALTH REMOVALS ON" + the n8n update OK | `run --no-send` shows the "Member removals" job OK (or the row it should show) | Settings key back to `not_installed` |
+| X4 | **Expire pilot** (early January, after 3 clean health mornings following HR1): `expire_write_enabled` true, cap 3, reinstall `-Mode apply` with the same `-StatusDir`; when a member is due, check each in AutoCount (type `GUEST`, expiry unchanged) and at a till | "REMOVALS EXPIRE PILOT" | 3 days of apply runs with no "Member removals" row (0 writes while nothing is due). First real move: the day after the first due date F-EXP found, a read-only VM check (`digest`, and AutoCount shows `GUEST` with the expiry unchanged) | `restore --run <run_id> --max 3` (own OK) or by hand; switch off |
 | X5 | **Revoke pilot** with the named test person: S$300+ order -> member core upgrade -> full refund -> `refund_on_basis` -> revoke on with cap 1 | "REMOVALS REVOKE PILOT" (+ the owner's purchase and refund OK, asked mid-December) | Test member `GUEST`, expiry unchanged; tag gone next tags run; no other member touched | `restore --removal-ref <r-ref>` or by hand |
-| X6 | Normal caps: expire 10/run, revoke 3/run, 20/day | "REMOVALS NORMAL CAP" | 3 clean days in the email | Back to pilot caps, or switches off |
+| X6 | Normal caps: expire 10/run, revoke 3/run, 20/day | "REMOVALS NORMAL CAP" | 3 mornings with no "Member removals" row in the health email | Back to pilot caps, or switches off |
 
-Installer: task `\XB\XB-MemberRemovals`, hourly at :40 (away from the BF2 :57-:03 window and the tags :11 runs), `IgnoreNew`, 10-minute limit, `LogonType Password`, dry run unless `-Register`; `-Mode apply` is refused unless a write switch is on.
+Installer: task `\XB\XB-MemberRemovals`, hourly at :40 (away from the BF2 :57-:03 window and the tags :11 runs), `IgnoreNew`, 10-minute limit, `LogonType Password`, dry run unless `-Register`; `-Mode apply` is refused unless a write switch is on. The action runs the status wrapper with `--status-dir`; `-StatusDir` is required and must be an existing full path, not a drive root, and not the removals state root or a folder inside it (the wrapper checks the same again on every run).
 
 **Rollback, in order of reach:** (1) `STOP` file or `Disable-ScheduledTask -TaskPath \XB\ -TaskName XB-MemberRemovals`; (2) switches false; (3) `restore` from the undo list (own OK, `restore_enabled`) or a hand edit (`MEMBER` again; nothing else to put back); (4) the ledger stays as the record while any removal can be restored.
 
