@@ -8,6 +8,8 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
   stock export, the AR/AP aging export and the nightly sales extract (its finance folder), each a
   ``last_run_status.json`` + ``latest_manifest.json`` pair (from the sales manifest only its data time,
   ``as_of_local``, is read: no figure leaves the file);
+- the member removals task's codes-only ``last_run_status.json`` (#268), written by the VM wrapper
+  ``directlocal/xb_member_removals_status.py`` into its own Drive-synced folder (no member data in it);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
 - its own records of the last 14 days (``health_<date>.json``).
 
@@ -59,6 +61,7 @@ EXIT_SETTINGS = 2
 # The member-sync daily summary is not watched (owner, 6 Dec 2026: taken out of the health check).
 JOBS = (
     "member_tags",
+    "member_removals",
     "ac2_stock_export",
     "stock_alert_route",
     "arap_export",
@@ -131,11 +134,26 @@ REASONS: dict[str, dict[str, str]] = {
         "last_run_too_old": FAIL, "task_query_failed": WARN, "mirror_fetch_failed": WARN, "mirror_locked": WARN,
         "mirror_stuck_running": WARN, "task_result_nonzero": WARN, "last_run_old": WARN,
     },
+    # #268 R2: the hourly member removals task on the AC2 VM, judged from its codes-only status file (see
+    # MemberRemovalsRules below). FAIL repeats every morning until fixed; needs_person counts new cases of the
+    # last 24 h only, so each case shows once.
+    "member_removals": {
+        "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "run_refused": FAIL,
+        "run_crashed": FAIL, "writes_open": FAIL, "last_run_old": WARN, "needs_person": WARN, "run_problems": WARN,
+        "removal_surge": WARN,
+    },
     "server_tasks": {"pause_expired": FAIL, "task_query_failed": WARN, "unknown_task": WARN},
     "checker": {"pause_expired": FAIL, "previous_send_failed": WARN},
     "drive_folder": {"pause_expired": FAIL, "folder_missing": FAIL},
 }
 MAX_REASONS = 6
+# A job may carry one `detail` code that explains one of its reasons (the n8n workflow holds the same map):
+# the closed refusal code of a refused removals run, for example `removal_uncertain_unresolved`. Every other
+# entry carries null. The code follows the VM tools' own code rule (DETAIL_RE): lower case, digits, `_:.-`,
+# at most 80 characters and never a run of 4 digits (that could be part of a member number).
+DETAIL_REASONS = {"member_removals": "run_refused"}
+DETAIL_RE = re.compile(r"^[a-z0-9_:.-]{1,80}$")
+DIGITS_RE = re.compile(r"[0-9]{4}")
 
 # Default thresholds in minutes (design section 3.2). Settings may override each within its range.
 THRESHOLDS: dict[str, tuple[int, int, int]] = {
@@ -159,12 +177,17 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     "energygrid_retention_fail_age": (50 * 60, 60, 7 * 1440),
     "mirror_warn_age": (8 * 1440, 1440, 30 * 1440),
     "mirror_fail_age": (15 * 1440, 1440, 60 * 1440),
+    # The member removals task runs hourly: no new status for over 3 h is a WARN, over 26 h (a whole day,
+    # task disabled, VM down, wrapper broken) a FAIL.
+    "removals_warn_age": (180, 60, 1440),
+    "removals_fail_age": (26 * 60, 120, 7 * 1440),
 }
 WARN_FAIL_PAIRS = (
     ("stock_warn_age", "stock_fail_age"), ("stock_warn_run_seconds", "stock_fail_run_seconds"),
     ("arap_warn_age", "arap_fail_age"), ("sales_warn_age", "sales_fail_age"),
     ("energygrid_bills_warn_age", "energygrid_bills_fail_age"),
     ("energygrid_retention_warn_age", "energygrid_retention_fail_age"), ("mirror_warn_age", "mirror_fail_age"),
+    ("removals_warn_age", "removals_fail_age"),
 )
 
 # Task Scheduler result codes that are a state, not a failed run.
@@ -209,8 +232,10 @@ AGE_MAX = 1000000
 COUNT_MAX = 10000
 
 SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
-                 "mirror_log_dir", "task_path", "tasks", "known_tasks", "expected", "thresholds", "pauses", "send"}
-FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "mirror_log_dir")
+                 "removals_folder", "mirror_log_dir", "task_path", "tasks", "known_tasks", "expected", "thresholds",
+                 "pauses", "send"}
+FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
+               "mirror_log_dir")
 TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker")
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 PAUSE_KEYS = {"job", "until", "reason_code"}
@@ -418,6 +443,7 @@ def observe(settings: Mapping[str, Any], *, task_reader: Callable[[str], list[di
         "sales_manifest": json_reader(sales / MANIFEST_FILE),
         "mirror_status": json_reader(Path(settings["mirror_log_dir"]) / STATUS_FILE),
         "drive_root_ok": bool(is_dir(settings["drive_root"])),
+        **{job.obs_key: job.read(settings, json_reader) for job in STATUS_FILE_JOBS},
     }
 
 
@@ -461,12 +487,16 @@ def age_minutes(then: datetime | None, now: datetime) -> int | None:
 
 
 def _job(job: str, state: str, verdict: str, reasons: list[str] | None = None, *, age: int | None = None,
-         exit_code: int | None = None, count: int | None = None) -> dict[str, Any]:
+         exit_code: int | None = None, count: int | None = None, detail: str | None = None) -> dict[str, Any]:
     return {"job": job, "state": state, "verdict": verdict, "reasons": list(reasons or []), "since": None,
-            "until": None, "pause_reason": None, "age_min": age, "exit": exit_code, "count": count}
+            "until": None, "pause_reason": None, "age_min": age, "exit": exit_code, "count": count, "detail": detail}
 
 
-def _judged(job: str, reasons: list[str], **figures: Any) -> dict[str, Any]:
+def is_detail_code(value: Any) -> bool:
+    return isinstance(value, str) and DETAIL_RE.fullmatch(value) is not None and DIGITS_RE.search(value) is None
+
+
+def _judged(job: str, reasons: list[str], *, detail: str | None = None, **figures: Any) -> dict[str, Any]:
     levels = REASONS[job]
     unique = list(dict.fromkeys(reasons))
     order = list(levels)
@@ -474,7 +504,11 @@ def _judged(job: str, reasons: list[str], **figures: Any) -> dict[str, Any]:
     if not unique:
         return _job(job, "on", "OK", [], **figures)
     verdict = FAIL if levels[unique[0]] == FAIL else WARN
-    return _job(job, "on", verdict, unique[:MAX_REASONS], **figures)
+    kept = unique[:MAX_REASONS]
+    # The detail goes out only with the one reason it explains, and only as a well-formed code.
+    if not (DETAIL_REASONS.get(job) in kept and is_detail_code(detail)):
+        detail = None
+    return _job(job, "on", verdict, kept, detail=detail, **figures)
 
 
 def judge_export(job: str, status: Mapping[str, Any] | None, manifest: Mapping[str, Any] | None,
@@ -567,6 +601,143 @@ def judge_alert_route(job: str, status: Mapping[str, Any] | None) -> dict[str, A
 
     reason = ALERT_REASONS.get((status or {}).get("alert_status"))
     return _judged(job, [reason] if reason else [])
+
+
+# --------------------------------------------------------------------------------------------- #
+# Jobs judged from one codes-only status file (#268 R2)
+# --------------------------------------------------------------------------------------------- #
+
+class MemberRemovalsRules:
+    """The closed status file of the hourly member removals task (``\\XB\\XB-MemberRemovals`` on the AC2 VM),
+    written by ``directlocal/xb_member_removals_status.py`` after every run (schema
+    ``xb.directlocal.member_removals.status.v1``; shared fake example
+    ``tests/fixtures/member_removals_status.fake.fixture``). Default-deny: a file that is not exactly that
+    shape is ``status_missing``, and an alert code the VM side did not know is counted there under ``unknown``,
+    which is a run problem here. Only codes and counts are read; the file holds no member data."""
+
+    schema = "xb.directlocal.member_removals.status.v1"
+    keys = ("schema", "finished_at", "mode", "expire_write_enabled", "revoke_write_enabled", "result", "exit",
+            "refusal_code", "run_stopped", "digest_ok", "runs_24h", "removals_24h", "open", "alerts_24h")
+    results = ("completed", "completed_with_alerts", "refused", "stopped_at_limit", "no_answer", "crashed",
+               "not_started")
+    # A run that did not end with the tool's own answer: stopped at the wrapper's time limit, could not start,
+    # ended without its result line, or exited with a code other than 0, 2 or 3.
+    crashed = ("stopped_at_limit", "no_answer", "crashed", "not_started")
+    # Per-member cases a person must look at (each raised once per member and problem by the tool).
+    needs_person = ("expiry_unreadable", "member_no_unsupported", "active_flag_unexpected", "revoke_needs_person",
+                    "revoke_member_changed", "revoke_link_voided", "refund_on_extend", "removal_held_released")
+    # Run problems: the three known codes, plus `unknown` (an alert code the VM side did not know).
+    run_alerts = ("clock_mismatch", "member_reads_capped", "writer_busy_again")
+    # An unclear or held write: shown by `open` (writes_open) while it is still open, so not counted again.
+    write_alerts = ("write_uncertain", "write_held", "restore_uncertain", "restore_held")
+    surge = ("removal_surge",)
+    alert_keys = needs_person + run_alerts + write_alerts + surge + ("unknown",)
+    blocks = {"runs_24h": ("completed", "unfinished"), "removals_24h": ("expired", "revoked", "restored"),
+              "open": ("uncertain", "held"), "alerts_24h": alert_keys}
+    finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+    count_max = 10 ** 6
+    exit_min, exit_max = -(2 ** 31), 2 ** 32 - 1
+
+    @staticmethod
+    def _whole(value: Any, low: int, high: int) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+    def valid(self, status: Any) -> bool:
+        """Exactly the VM wrapper's contract (its check_status), else False."""
+
+        if not (isinstance(status, dict) and set(status) == set(self.keys) and status["schema"] == self.schema):
+            return False
+        if not (isinstance(status["finished_at"], str) and self.finished_re.fullmatch(status["finished_at"])):
+            return False
+        if status["mode"] not in ("observe", "apply") or status["result"] not in self.results:
+            return False
+        if not all(status[key] is None or isinstance(status[key], bool)
+                   for key in ("expire_write_enabled", "revoke_write_enabled")):
+            return False
+        if not self._whole(status["exit"], self.exit_min, self.exit_max):
+            return False
+        refused = status["result"] == "refused"
+        if (status["exit"] == 2) != refused or (status["refusal_code"] is not None) != refused:
+            return False
+        if refused and not is_detail_code(status["refusal_code"]):
+            return False
+        stopped = status["run_stopped"]
+        if stopped is not None and not (status["result"] in ("completed", "completed_with_alerts")
+                                        and is_detail_code(stopped)):
+            return False
+        if not isinstance(status["digest_ok"], bool):
+            return False
+        for key, names in self.blocks.items():
+            block = status[key]
+            if not status["digest_ok"]:
+                if block is not None:
+                    return False
+            elif not (isinstance(block, dict) and set(block) == set(names)
+                      and all(self._whole(n, 0, self.count_max) for n in block.values())):
+                return False
+        return True
+
+    def reasons(self, status: Mapping[str, Any]) -> tuple[list[str], dict[str, Any]]:
+        """The job's own reasons (the reader adds the age reasons) and its figures."""
+
+        reasons: list[str] = []
+        if status["result"] == "refused":
+            reasons.append("run_refused")
+        elif status["result"] in self.crashed:
+            reasons.append("run_crashed")
+        if not status["digest_ok"]:
+            # The 24-hour digest did not answer: nothing below can be judged, and that is a run problem.
+            return reasons + ["run_problems"], {"detail": status["refusal_code"]}
+        alerts = status["alerts_24h"]
+        if status["open"]["uncertain"] or status["open"]["held"]:
+            reasons.append("writes_open")
+        people = sum(alerts[code] for code in self.needs_person)
+        if people:
+            reasons.append("needs_person")
+        if status["runs_24h"]["unfinished"] or any(alerts[code] for code in self.run_alerts + ("unknown",)):
+            reasons.append("run_problems")
+        if any(alerts[code] for code in self.surge):
+            reasons.append("removal_surge")
+        return reasons, {"detail": status["refusal_code"], "count": min(people, COUNT_MAX) if people else None}
+
+
+class StatusFileJob:
+    """A job judged from one closed, codes-only ``last_run_status.json`` that a VM task writes into its own
+    Drive-synced folder (settings key ``folder_key``). The reader owns what every such job shares: the file is
+    missing, unreadable or not the job's contract (FAIL ``status_missing``, judged alone), and the age of its
+    ``finished_at`` (``last_run_old`` / ``last_run_too_old`` against the job's two thresholds). The job's
+    ``rules`` own the rest. A later job of this kind (for example the member sync) is one more entry in
+    STATUS_FILE_JOBS with its own rules object."""
+
+    def __init__(self, job: str, folder_key: str, warn_key: str, fail_key: str, rules: Any) -> None:
+        self.job = job
+        self.folder_key = folder_key
+        self.warn_key = warn_key
+        self.fail_key = fail_key
+        self.rules = rules
+        self.obs_key = job + "_status"
+
+    def read(self, settings: Mapping[str, Any],
+             json_reader: Callable[[Path], dict[str, Any] | None]) -> dict[str, Any] | None:
+        return json_reader(Path(settings[self.folder_key]) / STATUS_FILE)
+
+    def judge(self, status: Any, now: datetime, limits: Mapping[str, int]) -> dict[str, Any]:
+        if not self.rules.valid(status):
+            return _judged(self.job, ["status_missing"])
+        age = age_minutes(parse_time(status["finished_at"]), now)
+        reasons = []
+        if age is None or age > limits[self.fail_key]:
+            reasons.append("last_run_too_old")
+        elif age > limits[self.warn_key]:
+            reasons.append("last_run_old")
+        own, figures = self.rules.reasons(status)
+        return _judged(self.job, reasons + own, age=age, **figures)
+
+
+STATUS_FILE_JOBS = (
+    StatusFileJob("member_removals", "removals_folder", "removals_warn_age", "removals_fail_age",
+                  MemberRemovalsRules()),
+)
 
 
 def _find_task(tasks: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
@@ -667,6 +838,7 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
         "server_tasks": judge_server_tasks(tasks, settings),
         "checker": judge_checker(records, today),
         "drive_folder": _judged("drive_folder", [] if obs["drive_root_ok"] else ["folder_missing"]),
+        **{job.job: job.judge(obs[job.obs_key], now, limits) for job in STATUS_FILE_JOBS},
     }
     jobs = []
     for job in JOBS:
@@ -687,7 +859,7 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
             expired = [p for p in pauses if now - p["until"] <= timedelta(days=EXPIRED_PAUSE_LOOKBACK_DAYS)]
             if expired and entry["verdict"] != "OK":
                 entry = _judged(job, ["pause_expired"] + entry["reasons"], age=entry["age_min"],
-                                exit_code=entry["exit"], count=entry["count"])
+                                exit_code=entry["exit"], count=entry["count"], detail=entry["detail"])
             if entry["verdict"] != "OK":
                 entry["since"] = _since(job, today, records)
         jobs.append(entry)
