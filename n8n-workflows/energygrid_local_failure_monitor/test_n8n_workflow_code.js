@@ -121,8 +121,44 @@ assert.deepEqual(dedupe.parameters,{operation:'removeItemsSeenInPreviousExecutio
 // #333 LATER L2: the source export carries no runtime state (alert series, open incidents, report day).
 assert.strictEqual(workflow.staticData,null);
 assert.equal(workflow.connections['One Attempt Per Incident'].main[0][0].node,'Send Owner Alert Email');
-assert.equal(Object.keys(workflow.connections).length,6);
-assert.ok(!workflow.connections['Send Owner Alert Email'],'the email call is the last node');
+assert.equal(Object.keys(workflow.connections).length,8);
+// #117 E3c: the sender's answer is checked, never dropped. Each answer the call node can put on its regular
+// output (continueRegularOutput: a thrown call, for example the sender not published, becomes an item with
+// `error` and no `outcome`) is walked offline through the exported connections, If and Stop and Error nodes.
+// `send_failed` ends quietly because the sender logs it and XB Daily Health counts it; `rejected`, `error`
+// and a failed call end the run as failed with a closed code, so EnergyGrid - Monitor Error Log writes a row.
+const routeSenderAnswer=(answer)=>{
+  let name='Send Owner Alert Email',output=0,item={json:answer};
+  for(let hops=0;hops<5;hops++){
+    const next=((workflow.connections[name]||{}).main||[])[output]||[];
+    if(next.length===0) return {ended:name};
+    assert.equal(next.length,1,name+' has one next node');
+    const node=find(next[0].node);name=node.name;
+    if(node.type==='n8n-nodes-base.stopAndError') return {failed:node.parameters.errorMessage,at:name};
+    assert.equal(node.type,'n8n-nodes-base.if',name);assert.equal(node.typeVersion,2.2);
+    const c=node.parameters.conditions;
+    assert.equal(c.combinator,'and');assert.equal(c.options.typeValidation,'strict');assert.equal(c.conditions.length,1);
+    const [cond]=c.conditions;
+    assert.deepEqual([cond.rightValue,cond.operator],[true,{type:'boolean',operation:'equals'}]);
+    const expr=/^=\{\{([\s\S]*)\}\}$/.exec(cond.leftValue);assert.ok(expr,'one expression');
+    const value=vm.runInNewContext('('+expr[1]+')',{$json:item.json});
+    assert.equal(typeof value,'boolean','strict validation needs a boolean');
+    output=value?0:1;
+  }
+  throw new Error('route too long');
+};
+// The sender's closed answers, as documented in n8n-workflows/README.md ("Return: exactly { ok, outcome, code }").
+const opsReadme=fs.readFileSync(path.join(__dirname,'..','README.md'),'utf8');
+assert.ok(opsReadme.includes("`outcome` one of `sent`, `folded`, `folded_flood`, `send_failed`, `rejected`, `error`."));
+for(const outcome of ['sent','folded','folded_flood','send_failed'])
+  assert.deepEqual(routeSenderAnswer({ok:outcome!=='send_failed',outcome,code:''}),{ended:'Alert Accepted By Sender'},outcome);
+const notSent={failed:'EG_MONITOR_ALERT_NOT_SENT',at:'Fail Run When Alert Not Sent'};
+for(const answer of [{ok:false,outcome:'rejected',code:'ALERT_KEYS'},{ok:false,outcome:'error',code:'LOG_READ'},
+  {error:'Workflow is not active'},{},{ok:true},{ok:true,outcome:'SENT'},{ok:true,outcome:['sent']},{ok:true,outcome:'sent '}])
+  assert.deepEqual(routeSenderAnswer(answer),notSent,'a sender answer is dropped silently: '+JSON.stringify(answer));
+assert.equal(find('Fail Run When Alert Not Sent').typeVersion,1);
+assert.deepEqual(find('Fail Run When Alert Not Sent').parameters,{errorType:'errorMessage',errorMessage:'EG_MONITOR_ALERT_NOT_SENT'});
+assert.ok(!workflow.connections['Fail Run When Alert Not Sent'],'the run ends at the failure');
 // Cross-contract: every alert the Code nodes can emit passes the sender's own Validate Alert Request code,
 // mapped exactly as the call node maps it, and names no other system.
 const validateCode=ops.nodes.find(n=>n.name==='Validate Alert Request').parameters.jsCode;
