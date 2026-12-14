@@ -32,6 +32,7 @@ SCRIPT = ROOT / "scripts" / "xb_daily_health.py"
 INSTALLER = ROOT / "scripts" / "install_daily_health_task.ps1"
 EXAMPLE = ROOT / "config" / "daily_health.example.json"
 RUNBOOK = ROOT / "docs" / "daily_health_check.md"
+REMOVALS_FIXTURE = ROOT / "tests" / "fixtures" / "member_removals_status.fake.fixture"
 SGT = health.SGT
 NOW = datetime(2026, 11, 19, 7, 30, tzinfo=SGT)  # a Thursday
 SECRET = "FAKE-HEALTH-SECRET-0001"
@@ -42,7 +43,8 @@ def raw_settings(tmp, **overrides):
     raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
     raw.update(record_dir=str(Path(tmp) / "records"), drive_root=str(Path(tmp) / "drive"),
                stock_folder=str(Path(tmp) / "drive" / "stock"), arap_folder=str(Path(tmp) / "drive" / "arap"),
-               sales_folder=str(Path(tmp) / "drive" / "sales"), mirror_log_dir=str(Path(tmp) / "mirror"))
+               sales_folder=str(Path(tmp) / "drive" / "sales"), removals_folder=str(Path(tmp) / "drive" / "removals"),
+               mirror_log_dir=str(Path(tmp) / "mirror"))
     raw["tasks"] = {"energygrid_daily_bills": "Example Bills Task", "energygrid_retention": "Example Retention Task",
                     "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth"}
     raw["send"] = dict(raw["send"], webhook_url="http://127.0.0.1:5678/webhook/test-health-path-0001",
@@ -80,7 +82,24 @@ def healthy_obs():
                            "as_of_local": "2026-11-19T02:40:02"},
         "mirror_status": {"status": "ok"},
         "drive_root_ok": True,
+        # The member removals wrapper's status file after the 07:10 hourly run (the R1 shared fixture).
+        "member_removals_status": removals_status(),
     }
+
+
+def removals_status(**changes):
+    """The shared R1 fixture (the VM wrapper's exact contract), finished at 07:10 on the check day, changed by
+    top-level keys or, for a digest block, ``<block>__<key>=n`` (for example ``open__held=1``)."""
+
+    status = json.loads(REMOVALS_FIXTURE.read_text(encoding="utf-8"))
+    status["finished_at"] = "2026-11-19T07:10:04+08:00"
+    for key, value in changes.items():
+        if "__" in key:
+            block, name = key.split("__")
+            status[block][name] = value
+        else:
+            status[key] = value
+    return status
 
 
 def record(day, verdicts, send_status="posted"):
@@ -184,10 +203,10 @@ class SettingsTests(unittest.TestCase):
 class RuleTests(unittest.TestCase):
     def test_a_healthy_morning_is_all_ok_and_n8n_jobs_are_left_to_n8n(self):
         event = judge()
-        # 15 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
-        # extract and its alert route (#246 L8-D).
+        # 16 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
+        # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2).
         self.assertEqual([e["job"] for e in event["jobs"]], [
-            "member_tags", "ac2_stock_export", "stock_alert_route", "arap_export", "arap_alert_route",
+            "member_tags", "member_removals", "ac2_stock_export", "stock_alert_route", "arap_export", "arap_alert_route",
             "ac2_sales_export", "sales_alert_route", "energygrid_daily_bills", "energygrid_retention", "drive_mirror", "n8n_workflows", "simba_intake",
             "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
@@ -196,7 +215,7 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(event["notes"], [])
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
-                if e["job"] in ("member_tags", "simba_intake", "sales_alert_route"):
+                if e["job"] in ("member_tags", "member_removals", "simba_intake", "sales_alert_route"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -387,7 +406,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 15)
+        self.assertEqual(len(jobs), 16)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -671,6 +690,298 @@ class SalesExportTests(unittest.TestCase):
             self.assertEqual((e["verdict"], e["reasons"], e["age_min"]), ("WARN", ["data_old", "run_failed"], 1740))
 
 
+def removals_on():
+    return dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], member_removals="on")
+
+
+def removals_judge(status=None, now=NOW, expected=None, pauses=None, records=None, **thresholds):
+    """The event with the member removals job `on` (unless `expected` says otherwise) and its status file
+    replaced by `status` (`None` keeps the healthy one; MISSING means no file)."""
+
+    obs = healthy_obs()
+    if status is MISSING:
+        obs["member_removals_status"] = None
+    elif status is not None:
+        obs["member_removals_status"] = status
+    overrides = {"expected": expected or removals_on()}
+    if pauses is not None:
+        overrides["pauses"] = pauses
+    if thresholds:
+        overrides["thresholds"] = thresholds
+    return health.judge(settings(**overrides), obs, records or {}, now)
+
+
+MISSING = object()
+
+
+class MemberRemovalsTests(unittest.TestCase):
+    """#268 R2: the hourly member removals task on the AC2 VM, judged from the codes-only status file its
+    wrapper (directlocal/xb_member_removals_status.py, R1) writes into a Drive folder."""
+
+    def removals(self, status=None, **kwargs):
+        return entry(removals_judge(status, **kwargs), "member_removals")
+
+    def test_a_clean_hourly_run_is_silent(self):
+        event = removals_judge()
+        e = entry(event, "member_removals")
+        # 07:30 - 07:10:04 = 19 min.
+        self.assertEqual((e["state"], e["verdict"], e["reasons"], e["since"], e["age_min"], e["count"], e["detail"]),
+                         ("on", "OK", [], None, 19, None, None))
+        self.assertEqual(health.worst(event), "OK")
+        self.assertEqual(problems(event), [])
+        # An observe-mode run with alerts but no person case (exit 3), switches on, removals done: still silent.
+        busy = removals_status(result="completed_with_alerts", exit=3, mode="apply", expire_write_enabled=True,
+                               removals_24h__expired=3, alerts_24h__write_uncertain=1)
+        self.assertEqual(self.removals(busy)["verdict"], "OK")
+
+    def test_every_fail_and_warn_reason_from_the_fixture(self):
+        cases = (
+            # FAIL
+            ("status_missing", MISSING, "FAIL", None, None),
+            ("last_run_too_old", removals_status(finished_at="2026-11-18T05:29:00+08:00"), "FAIL", None, None),
+            ("run_refused", removals_status(result="refused", exit=2, refusal_code="removal_uncertain_unresolved"),
+             "FAIL", None, "removal_uncertain_unresolved"),
+            ("run_crashed", removals_status(result="stopped_at_limit", exit=1), "FAIL", None, None),
+            ("writes_open", removals_status(open__uncertain=1), "FAIL", None, None),
+            # WARN
+            ("last_run_old", removals_status(finished_at="2026-11-19T04:29:00+08:00"), "WARN", None, None),
+            ("needs_person", removals_status(alerts_24h__revoke_needs_person=2), "WARN", 2, None),
+            ("run_problems", removals_status(alerts_24h__clock_mismatch=1), "WARN", None, None),
+            ("removal_surge", removals_status(alerts_24h__removal_surge=1), "WARN", None, None),
+        )
+        for reason, status, verdict, count, detail in cases:
+            with self.subTest(reason=reason):
+                event = removals_judge(status)
+                e = entry(event, "member_removals")
+                self.assertEqual((e["verdict"], e["reasons"], e["count"], e["detail"]), (verdict, [reason], count, detail))
+                self.assertEqual(e["since"], "2026-11-19")
+                self.assertEqual(problems(event), [("member_removals", verdict, [reason])])
+        # Every reason of the job is covered above (pause_expired has its own test).
+        self.assertEqual({c[0] for c in cases} | {"pause_expired"}, set(health.REASONS["member_removals"]))
+
+    def test_status_missing_covers_any_file_that_is_not_the_contract(self):
+        def without(key):
+            status = removals_status()
+            status.pop(key)
+            return status
+
+        bad = (
+            [], "text", {}, without("digest_ok"), dict(removals_status(), extra=1),
+            removals_status(schema="xb.directlocal.member_removals.status.v0"),
+            removals_status(finished_at="2026-11-19T07:10:04"),           # no offset
+            removals_status(finished_at="2026-11-19T07:10:04Z"),
+            removals_status(mode="write"), removals_status(result="exploded"), removals_status(exit="0"),
+            removals_status(exit=True), removals_status(expire_write_enabled="yes"),
+            removals_status(result="refused", exit=2, refusal_code=None),      # refused without its code
+            removals_status(result="refused", exit=2, refusal_code="Removal Uncertain"),
+            removals_status(result="refused", exit=2, refusal_code="member_12345678"),  # 4+ digits
+            removals_status(exit=2),                                            # exit 2 but not refused
+            removals_status(refusal_code="removal_uncertain_unresolved"),       # code without a refusal
+            removals_status(result="crashed", exit=1, run_stopped="writer_busy"),
+            removals_status(digest_ok=False),                                   # blocks must then be null
+            removals_status(open__uncertain=-1), removals_status(open__held=1.5), removals_status(open__held=True),
+            removals_status(alerts_24h__new_code=1), removals_status(runs_24h=None),
+            dict(removals_status(), alerts_24h={k: 0 for k in health.MemberRemovalsRules.alert_keys[:-1]}),
+        )
+        for status in bad:
+            with self.subTest(status=status if not isinstance(status, dict) else sorted(status)[:3]):
+                e = self.removals(status)
+                self.assertEqual((e["verdict"], e["reasons"], e["age_min"], e["detail"]), ("FAIL", ["status_missing"], None, None))
+
+    def test_run_results(self):
+        for result, exit_code in (("stopped_at_limit", 1), ("not_started", 1), ("no_answer", 0), ("no_answer", 3),
+                                  ("crashed", 1), ("crashed", 4294967295), ("crashed", -1)):
+            e = self.removals(removals_status(result=result, exit=exit_code))
+            self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["run_crashed"]), (result, exit_code))
+        # The tool's own stop codes (STOP file, writer busy) are not judged here; writer_busy_again is.
+        for stopped in ("stop_file_present", "writer_busy", "uncertain:writer_timeout_exit_unconfirmed"):
+            self.assertEqual(self.removals(removals_status(run_stopped=stopped))["verdict"], "OK", stopped)
+        # Any well-formed refusal code goes out as the detail of run_refused, and only there.
+        for code in ("member_core_ledger_missing", "removals_rule_settings_changed", "bridge_failed:login_timeout",
+                     "unreadable_refusal"):
+            e = self.removals(removals_status(result="refused", exit=2, refusal_code=code))
+            self.assertEqual((e["reasons"], e["detail"]), (["run_refused"], code))
+
+    def test_every_needs_person_code_is_one_warn_with_the_member_count(self):
+        for code in health.MemberRemovalsRules.needs_person:
+            e = self.removals(removals_status(**{"alerts_24h__" + code: 1}))
+            self.assertEqual((e["verdict"], e["reasons"], e["count"]), ("WARN", ["needs_person"], 1), code)
+        status = removals_status(alerts_24h__expiry_unreadable=2, alerts_24h__refund_on_extend=3)
+        self.assertEqual(self.removals(status)["count"], 5)
+        # Counts are of new cases in the last 24 h, so a case shows on one morning only: the next day's
+        # status no longer counts it.
+        self.assertEqual(self.removals(removals_status())["verdict"], "OK")
+
+    def test_every_run_problem(self):
+        cases = [removals_status(**{"alerts_24h__" + code: 1}) for code in ("clock_mismatch", "member_reads_capped",
+                                                                             "writer_busy_again", "unknown")]
+        cases.append(removals_status(runs_24h__unfinished=1))
+        null_blocks = {"runs_24h": None, "removals_24h": None, "open": None, "alerts_24h": None}
+        cases.append(removals_status(digest_ok=False, **null_blocks))
+        for status in cases:
+            e = self.removals(status)
+            self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["run_problems"]))
+        # Without the digest only the run itself and its age are judged.
+        e = self.removals(removals_status(digest_ok=False, result="refused", exit=2,
+                                          refusal_code="member_core_ledger_missing", **null_blocks))
+        self.assertEqual((e["verdict"], e["reasons"], e["detail"]),
+                         ("FAIL", ["run_refused", "run_problems"], "member_core_ledger_missing"))
+
+    def test_open_writes_fail_until_resolved(self):
+        for change in ({"open__uncertain": 1}, {"open__held": 2}, {"open__uncertain": 1, "open__held": 1}):
+            e = self.removals(removals_status(**change))
+            self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["writes_open"]), change)
+
+    def test_worst_case_keeps_the_fail_reasons_and_their_detail(self):
+        status = removals_status(finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2,
+                                 refusal_code="removal_held_rows_present", open__held=1,
+                                 alerts_24h__revoke_link_voided=1, alerts_24h__unknown=1, alerts_24h__removal_surge=1)
+        pauses = [{"job": "member_removals", "until": "2026-11-18T18:00", "reason_code": "vm_work"}]
+        e = self.removals(status, pauses=pauses)
+        # 7 reasons, cut to the event's 6: every FAIL first, so the refusal and its code always stay.
+        self.assertEqual(e["reasons"], ["pause_expired", "last_run_too_old", "run_refused", "writes_open",
+                                        "needs_person", "run_problems"])
+        self.assertEqual((e["verdict"], e["detail"], e["count"]), ("FAIL", "removal_held_rows_present", 1))
+
+    def test_thresholds_can_be_overridden(self):
+        status = removals_status(finished_at="2026-11-19T05:30:00+08:00")  # 120 min old
+        self.assertEqual(self.removals(status)["verdict"], "OK")
+        self.assertEqual(self.removals(status, removals_warn_age=90)["reasons"], ["last_run_old"])
+        older = removals_status(finished_at="2026-11-19T05:29:00+08:00")  # 121 min old
+        self.assertEqual(self.removals(older, removals_warn_age=60, removals_fail_age=120)["reasons"],
+                         ["last_run_too_old"])
+        self.assertEqual((settings()["thresholds"]["removals_warn_age"], settings()["thresholds"]["removals_fail_age"]),
+                         (180, 1560))
+        # Exactly at a threshold is still fine; one minute over is not.
+        self.assertEqual(self.removals(removals_status(finished_at="2026-11-19T04:30:00+08:00"))["verdict"], "OK")
+        self.assertEqual(self.removals(removals_status(finished_at="2026-11-18T05:30:00+08:00"))["reasons"],
+                         ["last_run_old"])
+        for bad in ({"removals_warn_age": 30}, {"removals_fail_age": 99999},
+                    {"removals_warn_age": 600, "removals_fail_age": 600}):
+            raw = raw_settings("C:\\fake-root")
+            raw["thresholds"].update(bad)
+            with self.assertRaises(health.SettingsError, msg=bad):
+                health.parse_settings(raw, NOW)
+
+    def test_not_installed_off_and_paused_show_no_problem(self):
+        broken = removals_status(result="refused", exit=2, refusal_code="removal_uncertain_unresolved", open__held=1)
+        for state in ("not_installed", "off"):
+            event = removals_judge(broken, expected=dict(removals_on(), member_removals=state))
+            e = entry(event, "member_removals")
+            self.assertEqual((e["state"], e["verdict"], e["reasons"], e["detail"], e["since"]), (state, "NA", [], None, None))
+            self.assertEqual(problems(event), [])
+        # The example settings start the job not_installed: before live step HR1 it is never judged.
+        self.assertEqual(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"]["member_removals"], "not_installed")
+        event = removals_judge(MISSING, expected=json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"])
+        self.assertEqual(entry(event, "member_removals")["verdict"], "NA")
+        pauses = [{"job": "member_removals", "until": "2026-11-20T18:00", "reason_code": "vm_work"}]
+        event = removals_judge(broken, pauses=pauses)
+        e = entry(event, "member_removals")
+        self.assertEqual((e["state"], e["verdict"], e["reasons"], e["detail"], e["until"], e["pause_reason"]),
+                         ("paused", "NA", [], None, "2026-11-20T18:00", "vm_work"))
+        self.assertEqual(problems(event), [])
+
+    def test_since_repeats_from_the_checkers_own_records(self):
+        records = {d: record(d, {"member_removals": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
+        e = self.removals(removals_status(open__held=1), records=records)
+        self.assertEqual((e["verdict"], e["since"]), ("FAIL", "2026-11-17"))
+
+    def test_settings_need_the_removals_folder_and_the_job(self):
+        def refused(mutate):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            return caught.exception.code
+
+        # The live settings file before step HR1 is refused loudly, not half-read.
+        self.assertEqual(refused(lambda r: r.pop("removals_folder")), "settings_keys")
+        self.assertEqual(refused(lambda r: r["expected"].pop("member_removals")), "settings_expected_keys")
+        self.assertEqual(refused(lambda r: r.update(removals_folder="G:\\My Drive\\REPLACE-WITH-X")),
+                         "settings_removals_folder_invalid")
+        self.assertEqual(refused(lambda r: r.update(removals_folder="removals")), "settings_removals_folder_invalid")
+        self.assertEqual(refused(lambda r: r["expected"].update(member_removals="maybe")), "settings_expected_value")
+
+    def test_observe_reads_the_status_file_from_the_removals_folder_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = settings(tmp)
+            for name, folder in (("stock", "stock_folder"), ("removals", "removals_folder")):
+                Path(parsed[folder]).mkdir(parents=True)
+                (Path(parsed[folder]) / health.STATUS_FILE).write_text(json.dumps({"from": name}), encoding="utf-8")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+        self.assertEqual(obs["member_removals_status"], {"from": "removals"})
+        self.assertEqual(obs["stock_status"], {"from": "stock"})
+
+    def test_the_contract_is_the_vm_wrappers_own(self):
+        # The checker holds its own copy of the R1 contract (the server never imports VM code at run time);
+        # this pins the copy to the wrapper's lists and to the shared fixture.
+        sys.path.insert(0, str(ROOT / "directlocal"))
+        import xb_member_removals_status as ws  # noqa: E402
+
+        rules = health.MemberRemovalsRules
+        self.assertEqual(rules.schema, ws.STATUS_SCHEMA)
+        self.assertEqual(rules.keys, ws.STATUS_KEYS)
+        self.assertEqual(rules.results, ws.RESULTS)
+        self.assertEqual(rules.needs_person, ws.NEEDS_PERSON_ALERTS)
+        self.assertEqual(rules.run_alerts, ws.RUN_PROBLEM_ALERTS)
+        self.assertEqual(rules.write_alerts, ws.WRITE_ALERTS)
+        self.assertEqual(rules.surge, ws.SURGE_ALERTS)
+        self.assertEqual(rules.alert_keys, ws.ALERTS_KEYS)
+        self.assertEqual(rules.blocks, {"runs_24h": ws.RUNS_KEYS, "removals_24h": ws.REMOVALS_KEYS,
+                                        "open": ws.OPEN_KEYS, "alerts_24h": ws.ALERTS_KEYS})
+        self.assertEqual(set(rules.crashed) | {"completed", "completed_with_alerts", "refused"}, set(ws.RESULTS))
+        fixture = json.loads(REMOVALS_FIXTURE.read_text(encoding="utf-8"))
+        ws.check_status(fixture)
+        self.assertTrue(rules().valid(fixture))
+
+    def test_status_files_written_by_the_real_wrapper(self):
+        # The real R1 wrapper (its run, judge, digest view and folder writer) with a fake child process writes
+        # the file; the checker reads that folder as it is.
+        sys.path.insert(0, str(ROOT / "directlocal"))
+        import xb_member_removals_status as ws  # noqa: E402
+
+        def runner_for(exit_code, answer, digest):
+            def runner(argv, timeout):
+                if "digest" in argv:
+                    return 0, json.dumps(digest) + "\n", ""
+                if "check-config" in argv:
+                    return 0, json.dumps({"status": "ok", "expire_write_enabled": False,
+                                          "revoke_write_enabled": False}) + "\n", ""
+                return exit_code, json.dumps(answer) + "\n", ""
+            return runner
+
+        clean = {"status": "ok", "runs": {"completed": 24, "unfinished": 0}, "window": {}, "open": {},
+                 "alerts": {}, "alert_refs": []}
+        cases = (
+            (0, {"status": "ok", "stopped": None}, clean, "OK", [], None, None),
+            (2, {"status": "refused", "code": "removal_uncertain_unresolved"}, clean, "FAIL", ["run_refused"],
+             None, "removal_uncertain_unresolved"),
+            (3, {"status": "ok", "stopped": None},
+             dict(clean, alerts={"refund_on_extend": 1, "some_new_code": 2},
+                  alert_refs=[{"code": "refund_on_extend", "ref": "r-fake-001"}]),
+             "WARN", ["needs_person", "run_problems"], 1, None),
+            (0, {"status": "ok", "stopped": None}, dict(clean, open={"uncertain_writes": 1, "held_writes": 0}),
+             "FAIL", ["writes_open"], None, None),
+            (0, {"status": "ok"}, {"status": "refused", "code": "ledger_locked"}, "WARN", ["run_problems"], None, None),
+            (7, {}, clean, "FAIL", ["run_crashed"], None, None),
+        )
+        for exit_code, answer, digest, verdict, reasons, count, detail in cases:
+            with self.subTest(exit=exit_code, verdict=verdict, reasons=reasons):
+                with tempfile.TemporaryDirectory() as tmp:
+                    parsed = settings(tmp)
+                    folder = Path(parsed["removals_folder"])
+                    folder.mkdir(parents=True)
+                    run = ws.RemovalsStatusRun(runner=runner_for(exit_code, answer, digest),
+                                               clock=lambda: NOW - timedelta(minutes=20), stdout=io.StringIO(),
+                                               stderr=io.StringIO(), python="python")
+                    run.run(str(Path(tmp) / "fake-removals-config.json"), apply=False, status_dir=str(folder))
+                    obs = dict(healthy_obs(), member_removals_status=health.observe(
+                        parsed, task_reader=lambda path: [])["member_removals_status"])
+                    e = entry(health.judge(settings(expected=removals_on()), obs, {}, NOW), "member_removals")
+                self.assertEqual((e["verdict"], e["reasons"], e["count"], e["detail"], e["age_min"]),
+                                 (verdict, reasons, count, detail, 20))
+
+
 class PauseTests(unittest.TestCase):
     def broken_stock(self):
         obs = healthy_obs()
@@ -724,7 +1035,8 @@ class PauseTests(unittest.TestCase):
 
 class PrivacyTests(unittest.TestCase):
     EVENT_KEYS = {"schema", "date", "checked_at", "jobs", "notes"}
-    ENTRY_KEYS = {"job", "state", "verdict", "reasons", "since", "until", "pause_reason", "age_min", "exit", "count"}
+    ENTRY_KEYS = {"job", "state", "verdict", "reasons", "since", "until", "pause_reason", "age_min", "exit", "count",
+                  "detail"}
 
     def worst_case_event(self):
         obs = healthy_obs()
@@ -755,6 +1067,10 @@ class PrivacyTests(unittest.TestCase):
                 self.assertTrue(e[key] is None or (isinstance(e[key], int) and e[key] >= 0), (e["job"], key))
             for key in ("since", "until"):
                 self.assertTrue(e[key] is None or re.fullmatch(r"\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?", e[key]), e[key])
+            # Only a refused removals run carries a detail code (#268 R2).
+            if e["detail"] is not None:
+                self.assertEqual((e["job"], "run_refused" in e["reasons"]), ("member_removals", True))
+                self.assertTrue(health.is_detail_code(e["detail"]), e["detail"])
         self.assertRegex(text, r"^[\x20-\x7E]+$")
 
     def test_the_task_query_is_read_only_and_cannot_be_injected(self):
