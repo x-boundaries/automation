@@ -611,6 +611,29 @@ class TestProvenance(T):
         bad = unit({"fn": "check", "data": data, "text": "Net sales were S$1,200.00."})[0]
         self.assertEqual(bad["figures"]["unverified"], ["S$1,200.00"])
 
+    def money_check(self, summary, text):
+        data = [{"period": "2026-11-01 to 2026-11-10", "summary": summary}]
+        return unit({"fn": "check", "data": data, "text": text})[0]["figures"]
+
+    def test_p16_a_range_dash_between_two_amounts_is_not_a_minus(self):
+        # "S$100-S$200" is a range: S$200 stays positive, so a signed "-S$200" in the answer is not in the data.
+        f = self.money_check("Range S$100-S$200 a pair.", "Pairs sell for S$100 to S$200.")
+        self.assertEqual(f["unverified"], [], json.dumps(f))
+        self.assertEqual(self.money_check("Range S$100-S$200 a pair.", "The change was -S$200.")["unverified"], ["-S$200"])
+
+    def test_p17_a_spaced_dash_before_an_amount_is_a_separator(self):
+        # "Sales - S$500" is a label and an amount, not minus 500.
+        self.assertEqual(self.money_check("Sales - S$500 net.", "Sales were S$500.")["unverified"], [])
+        self.assertEqual(self.money_check("Sales - S$500 net.", "Sales fell by -S$500.")["unverified"], ["-S$500"])
+        # An attached dash after a space or at the start is still a minus.
+        self.assertEqual(self.money_check("Fees -S$10.00 and refunds:-S$4.00.", "Fees -S$10.00, refunds -S$4.00.")["unverified"], [])
+
+    def test_p18_other_currency_prefixes_are_figures_not_words(self):
+        # A known word "HK$1" (or "A$2", "~S$3") would cut the answer's HK$1,100.00 down to an unverified "100.00".
+        summary = "HK$1,100.00 in Hong Kong, A$2,200.00 in Australia, ~S$3,300.00 at home, €4,400.00 and £5,500.00 abroad."
+        f = self.money_check(summary, "HK$1,100.00, A$2,200.00, ~S$3,300.00, €4,400.00 and £5,500.00.")
+        self.assertEqual(f["unverified"], [], json.dumps(f))
+
     def test_p1_figures_from_the_data_pass(self):
         c = self.check("L sold 71 and M 52 (1 Aug to 7 Dec 2026). Fees S$120.50. Margin 32.9%. 5 of 40 shown. FK-1001.")
         self.assertTrue(c["ok"], c)

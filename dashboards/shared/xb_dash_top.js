@@ -947,6 +947,8 @@
       });
     }
 
+    // prefill keeps what the viewer typed: lastFill is the box as prefill left it, keptDraft the viewer's own text.
+    var lastFill = "", keptDraft = "";
     var api = {
       // role: "user" | "assistant". Assistant text goes through cfg.renderAnswer (which must return
       // sanitised HTML); without it, and for user text, the text is shown as plain text.
@@ -1026,10 +1028,15 @@
       setStatus: function (text) { statusOverride = text || null; paint(); },
       getPick: function () { return { model: pick.model, effort: pick.effort }; },
       focusInput: function () { el.input.focus(); },
-      // Puts a question in the box (in place of what is there), with the cursor at its end. It never
+      // Puts a question in the box, with the cursor at its end. A draft the viewer typed stays, with the
+      // question on the line after it; a later prefill swaps only the question it put there. It never
       // sends: onSend runs only when the viewer presses Send or Enter.
       prefill: function (text) {
-        el.input.value = String(text == null ? "" : text).slice(0, Q_MAX);
+        var q = String(text == null ? "" : text).slice(0, Q_MAX);
+        if (el.input.value !== lastFill) keptDraft = el.input.value.replace(/\s+$/, "");
+        var room = Q_MAX - q.length - 1;
+        el.input.value = keptDraft && room > 0 ? keptDraft.slice(0, room) + "\n" + q : q;
+        lastFill = el.input.value;
         var end = el.input.value.length;
         el.input.setSelectionRange(end, end);
       }
