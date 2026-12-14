@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts import autocount_stock_balance_hourly as hourly  # noqa: E402
+from tests import ops_alert_chain as chain  # noqa: E402
 
 WORKFLOW = ROOT / "n8n-workflows" / "ac2_stock_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -29,7 +30,7 @@ README = ROOT / "n8n-workflows" / "README.md"
 CODE_NODE = "Validate Alert Event"
 SUB_VALIDATE_NODE = "Validate Alert Request"
 CALL_NODE = "Send Alert Email"
-CALL_FIELDS = ["system", "severity", "key", "short", "lines"]
+CALL_FIELDS = ["system", "severity", "key", "short", "lines", "report"]
 ALLOWED_TYPES = {
     "n8n-nodes-base.webhook",
     "n8n-nodes-base.code",
@@ -79,7 +80,8 @@ const results = cases.map((body) => {
     let sub = null;
     if (out.length === 1 && out[0].json.valid === true) {
       const j = out[0].json;
-      const call = { system: 'AC2-STOCK', severity: j.severity, key: j.key, short: j.short, lines: j.lines };
+      const call = { system: 'AC2-STOCK', severity: j.severity, key: j.key, short: j.short, lines: j.lines,
+        report: j.report };
       sub = new Function('$input', subCode)({ all: () => [{ json: call }] });
     }
     return { ok: true, out, sub };
@@ -201,14 +203,14 @@ class WorkflowShapeTests(unittest.TestCase):
             "key": "={{ $json.key }}",
             "short": "={{ $json.short }}",
             "lines": "={{ $json.lines }}",
+            "report": "={{ $json.report }}",
         })
         self.assertEqual([f["id"] for f in inputs["schema"]], CALL_FIELDS)
         self.assertFalse(any(f["removed"] for f in inputs["schema"]))
         self.assertIs(inputs["convertFieldsToString"], False, "lines must stay an array")
         sub = json.loads(SUB_WORKFLOW.read_text(encoding="utf-8"))
         trigger = next(n for n in sub["nodes"] if n["type"] == "n8n-nodes-base.executeWorkflowTrigger")
-        declared = [(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]
-                    if v["name"] != "report"]  # the sender's optional table-first input (#117 E1)
+        declared = [(v["name"], v["type"]) for v in trigger["parameters"]["workflowInputs"]["values"]]
         self.assertEqual(declared, [(f["id"], f["type"]) for f in inputs["schema"]])
         # No automatic retry: a retried sub-workflow call could send a second email.
         for key in ("retryOnFail", "maxTries", "waitBetweenTries", "continueOnFail", "alwaysOutputData"):
@@ -283,24 +285,26 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
     def test_real_exporter_events_render_a_closed_email_request(self):
         cases = [
             (failed_event(), "ERROR", "run_failed:ledger_mismatch",
-             ["AC2 stock export: ERROR", "- Hourly export FAILED: ledger_mismatch", "Run: 01234567",
-              "Hour: 2026-10-29 14:00 (UTC+08:00)"]),
+             ["- Hourly stock export | FAIL | - | Nothing new published this hour",
+              "Run 01234567 | hour 2026-10-29 14:00 UTC+08:00 | failure ledger_mismatch"]),
             (event(large_balance_count=2), "WARN", "large_balance",
-             ["AC2 stock export: WARN", "- Large balances: 2 row(s)"]),
+             ["- Large balances | WARN | 2 rows | Above the threshold; check the documents in AutoCount"]),
             (event(daily_close_status="failed", late_change_day_count=3), "ERROR", "daily_close_failed+late_change",
-             ["- Daily close file not written", "- Late ledger changes: 3 day(s)"]),
+             ["- Daily close file | FAIL | - | Not written; the next run retries",
+              "- Late ledger changes | WARN | 3 days | Older than the restate window"]),
             (event(delivery_status="copy_failed", feed_status="failed", item_index_status="failed"), "ERROR",
              "delivery_failed+feed_failed+item_index_failed",
-             ["- Drive delivery failed: copy_failed", "- Dashboard feed not published", "- Item index not published"]),
+             ["- Drive copy | FAIL | - | Not updated", "- Dashboard feed | FAIL | - | Not published",
+              "- Item index | FAIL | - | Not published", "delivery copy_failed"]),
             (event("repeat", large_balance_count=1), "WARN", "large_balance",
-             ["AC2 stock export: still not resolved (daily reminder)"]),
+             ["- Large balances | WARN | 1 row |"]),
         ]
         results = self.run_cases([body for body, *_ in cases])
         for (body, severity, short, expected), result in zip(cases, results):
             with self.subTest(conditions=body["conditions"]):
                 self.assertTrue(result["ok"], result)
                 (item,) = result["out"]
-                self.assertEqual(set(item["json"]), {"valid", "severity", "key", "short", "lines"})
+                self.assertEqual(set(item["json"]), {"valid", "severity", "key", "short", "lines", "report"})
                 self.assertIs(item["json"]["valid"], True)
                 self.assertEqual(item["json"]["severity"], severity)
                 self.assertEqual(item["json"]["short"], short)
@@ -374,6 +378,108 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
                 self.assertRegex(item["json"]["reason"], r"^AC2_ALERT_[A-Z_]+$")
                 self.assertEqual(set(item["json"]), {"valid", "reason"})
                 self.assertIsNone(result["sub"], "a rejected event never reaches the email sub-workflow")
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class TableFirstEmailTests(unittest.TestCase):
+    """#117 email tables E3a: the email the sender really builds from this caller's request (decisions 1A, 3A)."""
+
+    def test_subject_is_the_outcome_and_stable_per_problem(self):
+        # The subject threads repeats in Gmail, so it carries no time, run id or reminder word, and one problem
+        # always gives the same subject. Codes moved to the small print (decision 1A).
+        cases = [
+            ("Stock export failed", [failed_event(), failed_event("source_error")]),
+            ("Stock export: Large balances to check",
+             [event(large_balance_count=2), event("repeat", large_balance_count=9, run_id="f" * 32)]),
+            ("Stock export: Daily close not written and late ledger changes",
+             [event(daily_close_status="failed", late_change_day_count=3),
+              event("repeat", daily_close_status="failed", late_change_day_count=1)]),
+            ("Stock export: Drive copy not updated",
+             [event(delivery_status="copy_failed"), event(delivery_status="verify_failed")]),
+            ("Stock export: Drive copy not updated and 2 more problems",
+             [event(delivery_status="copy_failed", feed_status="failed", item_index_status="failed")]),
+        ]
+        bodies = [body for _, group in cases for body in group]
+        results = iter(chain.send(WORKFLOW, "AC2-STOCK", bodies))
+        for title, group in cases:
+            for body in group:
+                with self.subTest(title=title, kind=body["alert_kind"]):
+                    result = next(results)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["mail"]["subject"], "[XB alert] " + title)
+                    self.assertEqual(result["out"][0]["json"]["report"]["title"], title)
+
+    def test_email_is_one_table_row_per_problem_with_next_and_one_note(self):
+        body = event(delivery_status="copy_failed", feed_status="failed", large_balance_count=2, late_change_day_count=4)
+        (result,) = chain.send(WORKFLOW, "AC2-STOCK", [body])
+        report = result["out"][0]["json"]["report"]
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["headline"],
+                         "The 14:00 stock run on 29 Oct 2026 finished: 2 steps failed and 2 things to check.")
+        (section,) = report["sections"]
+        self.assertEqual([c["label"] for c in section["columns"]], ["What", "Status", "Count", "Action"])
+        self.assertEqual([row["cells"] for row in section["rows"]], [
+            ["Drive copy", "FAIL", "-", "Not updated"],
+            ["Dashboard feed", "FAIL", "-", "Not published"],
+            ["Large balances", "WARN", "2 rows", "Above the threshold; check the documents in AutoCount"],
+            ["Late ledger changes", "WARN", "4 days", "Older than the restate window"],
+        ])
+        self.assertEqual(report["next"], "Forward this email to Claude.")
+        self.assertEqual(report["notes"], ["Run 01234567 | hour 2026-10-29 14:00 UTC+08:00 | delivery copy_failed"
+                                           " | runbook stock_balance_hourly_runbook.md, Failure classes"])
+        mail = result["mail"]
+        self.assertEqual(result["render_code"], "")
+        self.assertIn("What | Status | Count | Action\n- Drive copy | FAIL | - | Not updated\n", mail["text"])
+        self.assertIn("\nNext: Forward this email to Claude.\n", mail["text"])
+        # Small print: the caller's one note, then the sender's line (G2 L2: at most two lines).
+        self.assertEqual(mail["text"].split("\n--\n")[1].strip().split("\n"), [
+            report["notes"][0],
+            "AC2-STOCK | ERROR | delivery_failed+feed_failed+large_balance+late_change"
+            " | XB automation: repeats within 60 minutes are folded"])
+        for cell in ("Drive copy", "Late ledger changes", "4 days", "Forward this email to Claude."):
+            self.assertIn(cell, mail["html"])
+
+    def test_text_only_fallback_keeps_every_row(self):
+        # G2 L3: if the HTML cannot be built, the sender mails Decide's text alone; it must still carry the rows.
+        body = event("repeat", daily_close_status="failed", delivery_status="verify_failed", item_index_status="failed",
+                     large_balance_count=3)
+        (result,) = chain.send(WORKFLOW, "AC2-STOCK", [body])
+        rows = result["out"][0]["json"]["report"]["sections"][0]["rows"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(result["out"][0]["json"]["lines"][:4], ["- " + " | ".join(row["cells"]) for row in rows])
+        fallback = result["decide"]["mail"]["text"]
+        self.assertTrue(fallback.startswith("Stock export: Daily close not written and 3 more problems\n"
+                                            "Daily reminder, still not fixed. The 14:00 stock run"))
+        for row in rows:
+            self.assertIn("- " + " | ".join(row["cells"]), fallback)
+        self.assertIn("Next: Forward this email to Claude.", fallback)
+
+    def test_every_closed_value_sends_a_table_email(self):
+        cases = [failed_event(failure_class) for failure_class in hourly.ALERT_FAILURE_CLASSES + ("unknown",)]
+        cases += [event(kind, delivery_status=value, daily_close_status="failed", feed_status="failed",
+                        item_index_status="failed", large_balance_count=hourly.ALERT_COUNT_MAX, late_change_day_count=1)
+                  for kind in hourly.ALERT_KINDS for value in ("verify_failed", "copy_failed")]
+        for body, result in zip(cases, chain.send(WORKFLOW, "AC2-STOCK", cases)):
+            with self.subTest(failure_class=body["failure_class"], kind=body["alert_kind"]):
+                self.assertTrue(result["ok"], result)
+                self.assertIsNotNone(result.get("mail"), result.get("sub"))
+                self.assertEqual(result["render_code"], "")
+                self.assertIn("\nWhat | Status | Count | Action\n- ", result["mail"]["text"])
+
+    def test_a_refused_report_or_failed_send_never_answers_200(self):
+        # The sender refuses a report whose status does not fit the severity: no email, outcome `rejected`.
+        (refused,) = chain.run_chain(WORKFLOW, "AC2-STOCK", [{"body": failed_event(), "report_patch": {"status": "OK"}}])
+        self.assertEqual(refused["sub"][0]["json"], {"valid": False, "reason": "OPS_ALERT_REPORT_STATUS"})
+        self.assertIsNone(refused.get("mail"))
+        # The caller's committed conditions send every non-delivered answer to an error response for the VM.
+        expected = {"sent": 200, "folded": 200, "folded_flood": 200, "send_failed": 502, "rejected": 500, "error": 500}
+        edges = {(source, index): target for source, index, target in EXPECTED_EDGES}
+        for outcome, (handled, failed) in chain.routes(WORKFLOW, "AC2-STOCK", list(expected)).items():
+            with self.subTest(outcome=outcome):
+                node = edges[("Email Was Handled", 0 if handled else 1)]
+                if node == "Email Send Failed":
+                    node = edges[(node, 0 if failed else 1)]
+                self.assertEqual(RESPONSE_CODES[node], expected[outcome])
 
 
 if __name__ == "__main__":
