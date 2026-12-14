@@ -6,6 +6,7 @@
   "stock_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-STOCK-FOLDER",
   "arap_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-ARAP-FOLDER",
   "sales_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-SALES-FINANCE-FOLDER",
+  "removals_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-REMOVALS-STATUS-FOLDER",
   "mirror_log_dir": "C:\\XB\\drive_mirror\\logs",
   "task_path": "\\XB\\",
   "tasks": {
@@ -17,6 +18,7 @@
   "known_tasks": [],
   "expected": {
     "member_tags": "not_installed",
+    "member_removals": "not_installed",
     "ac2_stock_export": "on",
     "stock_alert_route": "on",
     "arap_export": "on",
@@ -49,7 +51,9 @@
     "energygrid_retention_warn_age": 1560,
     "energygrid_retention_fail_age": 3000,
     "mirror_warn_age": 11520,
-    "mirror_fail_age": 21600
+    "mirror_fail_age": 21600,
+    "removals_warn_age": 180,
+    "removals_fail_age": 1560
   },
   "pauses": [],
   "send": {

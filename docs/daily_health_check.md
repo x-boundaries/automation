@@ -44,6 +44,7 @@ Claude's first look per job (these were the email's old `Next:` texts):
 | Job id | First look |
 | --- | --- |
 | `member_tags` | The member sync daily summary. |
+| `member_removals` | A read-only VM prompt for the AC2 server: `xb_member_removals.py status`, `digest --hours 24` and, for an open or held write or a hand-check case, `undo-list --show` on the VM screen only (never copied out). Then either a hand-fix list for staff (inside the company only) or the `resolve` / `release-held` step with the owner's OK words ([member_removals_runbook.md](autocount2-automation/member_removals_runbook.md), "Alerts and who acts"). For `status_missing` or an old run: the task `\XB\XB-MemberRemovals` on the VM and its status folder in Drive. |
 | `ac2_stock_export` | The AC2 VM is on and signed in, then Task Scheduler "XB AC2 Hourly Stock Balance" ([stock_balance_hourly_runbook.md](autocount2-automation/stock_balance_hourly_runbook.md), "Failure classes"). |
 | `stock_alert_route` | The stock alert workflow in n8n and its webhook secret on the VM ([stock_balance_hourly_runbook.md](autocount2-automation/stock_balance_hourly_runbook.md), "Error alerts"). |
 | `arap_export` | The AC2 VM is on, then its AR/AP aging task ([arap_aging_runbook.md](autocount2-automation/arap_aging_runbook.md)). |
@@ -64,6 +65,7 @@ Claude's first look per job (these were the email's old `Next:` texts):
 1. **07:30, server PC.** Task `\XB\XB-DailyHealth` runs `xb_daily_health.py run`. It reads:
    - Task Scheduler folder `\XB\` on the server PC (`Get-ScheduledTask` and `Get-ScheduledTaskInfo` only);
    - the AC2 VM's `last_run_status.json` and `latest_manifest.json` for the hourly stock export, the AR/AP aging export and the nightly sales extract (its finance folder), which already reach this PC through Google Drive for desktop. From the sales manifest only its data time (`as_of_local`) is used; no figure is copied anywhere;
+   - the member removals task's codes-only `last_run_status.json` in its own Drive status folder (written by the VM wrapper after every hourly run; counts and closed codes only, no member data);
    - the Drive mirror's `last_run_status.json` in its log folder;
    - its own records of the last 14 days.
 2. It judges each job (section "Rules"), writes `health_<date>.json` (codes, counts and dates only) into `record_dir`, and POSTs one `xb.daily_health.v1` event to `http://127.0.0.1:5678/webhook/<private path>` with the Header Auth secret from Windows Credential Manager. One POST, 10 s timeout, no retry, no proxy, no redirect. It always exits 0; only broken settings exit 2.
@@ -84,6 +86,7 @@ Python never sends email itself: that would copy a credential out of n8n.
 | Job id | Line label | Judged by | Starts as |
 | --- | --- | --- | --- |
 | `member_tags` | Member tags | the #288 summary (its own email); OK when `on` | `not_installed` |
+| `member_removals` | Member removals | checker: the removals status file in its Drive status folder | `not_installed`; set to `on` only at step HR1, after the removals install X2 (the status file reaches this PC) |
 | `ac2_stock_export` | AC2 hourly stock export | checker: stock status pair on Drive | `on` |
 | `stock_alert_route` | Stock alert route | checker: `alert_status` in the stock status file | `on` |
 | `arap_export` | AR/AP export | checker: AR/AP status pair on Drive | `on` |
@@ -118,6 +121,7 @@ The check runs at 07:30 SGT; ages are measured at check time. Thresholds are in 
 | EnergyGrid daily bills | last result not 0 (`task_result_nonzero`); last run over 26 h ago | task Disabled without a pause (`task_disabled`); last run over 50 h ago; task missing |
 | EnergyGrid retention | exit 20 (`retention_held`) or 64 (`retention_refused`); other non-zero result; last run over 26 h ago | Disabled without a pause; last run over 50 h ago; task missing |
 | Drive mirror | exit 4 `FETCH_FAILED` (`mirror_fetch_failed`) or 7 `LOCKED` (`mirror_locked`); status file stuck at `running` while the task is not running (`mirror_stuck_running`); last run over 8 days ago | exit 1, 2, 3, 5 or 6 (`mirror_failed`); Disabled without a pause; last run over 15 days ago; task missing |
+| Member removals | last run over 3 h ago (`last_run_old`; the task runs hourly); new per-member cases in the last 24 h that a person must check (`needs_person`, with a count: `expiry_unreadable`, `member_no_unsupported`, `active_flag_unexpected`, `revoke_needs_person`, `revoke_member_changed`, `revoke_link_voided`, `refund_on_extend`, `removal_held_released`; each case is counted on one morning only); run problems in the last 24 h (`run_problems`: an unfinished run, `clock_mismatch`, `member_reads_capped`, `writer_busy_again`, an alert code the VM wrapper did not know (`unknown`), or the 24-hour digest did not answer); the surge stop was hit (`removal_surge`: more members due than one run may move, so a batch plan is needed) | status file missing, unreadable or not exactly the wrapper's shape (`status_missing`, judged alone); last run over 26 h ago (`last_run_too_old`: task disabled, VM down or the wrapper broken); the last run was refused (`run_refused`, exit 2; its closed refusal code, for example `removal_uncertain_unresolved`, is shown on the row); the last run crashed, could not start, ended without its result line or was stopped at the wrapper's time limit (`run_crashed`); an unclear or held write is open (`writes_open`: every write run stays stopped until `resolve` or `release-held`) |
 | Server task list | a task in `\XB\` that is neither a job's task nor in `known_tasks` (`unknown_task`, with a count) | none |
 | Health checker | yesterday's own record says its POST failed (`previous_send_failed`) | the 08:15 dead-man found no report today (`checker_missing`) |
 | Drive folder | none | the Drive report folder is not reachable on the server PC (`folder_missing`) |
@@ -159,7 +163,8 @@ A planned stop that lasts past 07:30 goes into `pauses` in the settings file:
 
 `xb.daily_health.v1`, closed. Keys exactly `schema`, `date` (SGT), `checked_at` (`YYYY-MM-DDTHH:MM+08:00`, at most 60 min from n8n's clock), `jobs`, `notes`.
 
-- `jobs`: all 15 jobs, in the order of the Jobs table, each with exactly `job`, `state` (`on`, `off`, `not_installed`, `paused`), `verdict` (`OK`, `WARN`, `FAIL`; `N8N` for an n8n-judged job that is `on`; `NA` when not `on`), `reasons` (0-6 closed codes of that job; the verdict must equal their worst level), `since` (a date for WARN and FAIL, else `null`), `until` and `pause_reason` (paused jobs only), `age_min`, `exit`, `count` (whole numbers or `null`).
+- `jobs`: all 16 jobs, in the order of the Jobs table, each with exactly `job`, `state` (`on`, `off`, `not_installed`, `paused`), `verdict` (`OK`, `WARN`, `FAIL`; `N8N` for an n8n-judged job that is `on`; `NA` when not `on`), `reasons` (0-6 closed codes of that job; the verdict must equal their worst level), `since` (a date for WARN and FAIL, else `null`), `until` and `pause_reason` (paused jobs only), `age_min`, `exit`, `count` (whole numbers or `null`), and `detail`.
+- `detail`: `null`, except on `member_removals` when its reasons include `run_refused`: then the refused run's closed code, in the VM tools' code form (lower case, digits and `_:.-`, at most 80 characters, never 4 digits in a row, so never part of a member number). n8n refuses a missing, malformed or misplaced detail (`HEALTH_DETAIL`).
 - `notes`: `[]` or `["vm_or_drive_down"]`.
 
 No task name, path, host name, message, address or business value is in the event. n8n refuses any other key or value.
@@ -173,12 +178,13 @@ No task name, path, host name, message, address or business value is in the even
 | `record_dir` | Private local folder for `health_<date>.json` records. |
 | `drive_root` | The Drive report folder on the server PC (the `drive_folder` job). |
 | `stock_folder`, `arap_folder`, `sales_folder` | The Drive folders that hold each export's `last_run_status.json` and `latest_manifest.json`. For the sales extract this is its **finance** folder (`AC2 Sales Margin - finance (cost)`): only there does the job write its manifest and status. The checker reads the data time and status codes only. |
+| `removals_folder` | The Drive-synced status folder the member removals task writes its `last_run_status.json` into (its installer's `-StatusDir` on the VM, as this PC sees it). Required even while `member_removals` is `not_installed`. |
 | `mirror_log_dir` | The Drive mirror's `log_dir` (its `last_run_status.json`). |
 | `task_path` | `\XB\`. |
 | `tasks` | The Task Scheduler names of `energygrid_daily_bills`, `energygrid_retention`, `drive_mirror` and `checker`. |
 | `known_tasks` | Other task names in `\XB\` that are known and not watched (not `unknown_task`). |
-| `expected` | `on`, `off` or `not_installed` for each of the 15 jobs. A key for any other job (for example the removed `member_sync_summary`) makes the settings invalid (`settings_expected_keys`, exit 2). |
-| `thresholds` | Optional overrides, minutes (see the example for names and defaults). |
+| `expected` | `on`, `off` or `not_installed` for each of the 16 jobs. A key for any other job (for example the removed `member_sync_summary`) makes the settings invalid (`settings_expected_keys`, exit 2). |
+| `thresholds` | Optional overrides, minutes (see the example for names and defaults; the member removals pair is `removals_warn_age` 180 and `removals_fail_age` 1560). |
 | `pauses` | Planned pauses (above). |
 | `send` | `enabled`; `webhook_url` (`http://127.0.0.1:<port>/webhook/<path>` only: the request carries the secret, so it never leaves the PC); `auth_header_name` (the Header Auth credential's header name); `secret_credential_target` (the Windows Credential Manager generic credential that holds the secret); `timeout_seconds` (5-10). |
 
@@ -349,9 +355,26 @@ What the owner sees afterwards: nothing on a good night. A missed or failed nigh
 | --- | --- | --- | --- |
 | HE1 | Back up the live `XB Daily Health` (full GET through the local API into a git-ignored `.n8n-workflow-backups/` copy, with its sha256) and diff it node by node against the pre-PR export: drift beyond the known private values stops the step. Update it in place from the merged export through the local API (PUT of name, nodes, connections and settings), keeping every private value (webhook path, table IDs, sender workflow ID, `WATCH` IDs), and set `Read Text-Only Emails` -> the `xb_alert_email_log` table ID (the same as `Read Failed Alert Emails`). Then POST `/activate` and read back: `active` true, `activeVersionId` equals `versionId`, `Read Text-Only Emails` present, and `Judge And Build Email` equal to the merged export's apart from the private values. | "HEALTH EMAIL TABLES" | Re-apply the backup (PUT, then POST `/activate`); read back. |
 
+### Member removals
+
+The hourly member removals task on the AC2 VM (`\XB\XB-MemberRemovals`) runs through a status wrapper that writes a codes-only `last_run_status.json` into a Drive-synced folder of its own after every run ([member removals runbook](autocount2-automation/member_removals_runbook.md), "Alerts and who acts"). The checker now judges it as the job `member_removals` (rules above). The reader is generic (one status file per job, per-job rules), so a later job of this kind, such as a member-sync status, is one more job entry.
+
+The event changes again (**16** jobs, and every job entry gains `detail`), and the settings gain `removals_folder`, one `expected` key and two optional thresholds, so the checker, its settings and the n8n workflow change **in one sitting**, between 08:15 and the next 07:30 (`HEALTH_JOBS` or `HEALTH_ENTRY_KEYS` 400, or `settings_keys` / `settings_expected_keys` exit 2 otherwise, and the 08:15 dead-man mails a FAIL). Only `Validate Health Event`, `Judge And Build Email`, `Decide Dead-Man` and the `Start Here` note change; the checker event otherwise, the email layout and the `xb_health_runs` rows stay as they are. HS1 and HE1 went live on 14 Dec 2026 from main at dbe0ff6; the export is unchanged between that commit and this change's base, so the drift check compares the live workflow against the export at dbe0ff6.
+
+**Until HR1 is done, no other step updates the live `XB Daily Health` from `main`.** Once this change is on `main`, the export's `Validate Health Event` wants 16 jobs with `detail`, while the live checker still sends 15 without it: an update from `main` alone makes every morning's event fail. A step that only binds its own `WATCH` ID in that window edits that one entry in place in the live workflow, or waits for HR1.
+
+Prerequisites for HR1: the removals install X2 is done and the status folder's `last_run_status.json` is visible on this PC through Google Drive for desktop (`schema` `xb.directlocal.member_removals.status.v1`, `finished_at` within the last hour); the HS1 and HE1 updates are live. If the file is not there, HR1 stops: the job would FAIL `status_missing` every morning.
+
+| # | Step | OK words | Rollback |
+| --- | --- | --- | --- |
+| HR1 | **n8n first.** (1) Back up the live `XB Daily Health`: a full GET through the local API (`http://127.0.0.1:5678/api/v1` only) into a private, git-ignored backup folder, with its sha256 and `versionId`. (2) Drift check: diff it node by node by name against the export at dbe0ff6 (node ids and positions ignored; Code nodes line by line); only the known private values may differ (webhook path and `webhookId`, the table IDs, the sender workflow ID, the `WATCH` IDs, credential bindings, defaults n8n drops, sticky sizes); anything else stops the step. (3) Private import copy: the merged export with every live private value carried in and the live node ids and positions kept, saved next to the backup (never in a git folder). Leave the `bind_later` placeholders that are still unbound as they are. (4) PUT `{name, nodes, connections, settings}` (never `staticData`), only if `versionId` is unchanged since the backup; then POST `/activate`. (5) Read back: `active` true, `activeVersionId` equals the new `versionId`, the stored nodes, connections and name equal what was sent, settings and `staticData` equal the backup, and the sha256 of each changed Code node (`Validate Health Event`, `Judge And Build Email` with the private `WATCH` IDs put back as placeholders, `Decide Dead-Man`) equals the merged export's. **Then the server, same sitting:** (6) back up `config\daily_health.local.json` (sha256) and today's `health_<date>.json`; (7) bring the clone the task runs from to the merged main; (8) add `"removals_folder"` (the status folder's path on this PC) and `"member_removals": "on"` to `expected`; (9) `check-settings` (`{"ok": true}`), then `run --no-send` and read the summary line: `member_removals` must be `OK` on a normal morning, or show the row the status file calls for. | "HEALTH REMOVALS ON" | Re-apply the n8n backup (PUT, then POST `/activate`; read back), return the clone to the previous commit and restore the settings backup, together; then `check-settings`. |
+| HR2 | Observe the next three mornings (records only): `member_removals` `OK` in `health_<date>.json`, no `HEALTH_*` rejection, no dead-man FAIL. This is the "3 clean health mornings" the removals expire pilot X4 waits for. | none (records) | None. |
+
+What the owner sees afterwards: nothing on a normal day; on Mondays "Member removals" is one of the OK jobs. A problem gives one row in the 07:30 email, for example `Member removals | FAIL | 22 Dec | The last run was refused (removal_uncertain_unresolved)` (repeated every morning until fixed) or `Member removals | WARN | 22 Dec | 2 member(s) need a hand check (new in the last 24 h)` (that morning only). No name, member number or decision is ever in the email.
+
 ## Privacy
 
-- Event and records: job ids, closed codes, whole numbers and dates only. No names, phones, emails, member numbers, customer ids, paths, host names, item codes or amounts.
+- Event and records: job ids, closed codes, whole numbers and dates only (the one `detail` is a closed refusal code in the VM tools' code form). No names, phones, emails, member numbers, customer ids, paths, host names, item codes or amounts.
 - Email rows and lines are written in n8n from fixed templates; the only other text is the fixed workflow labels in the `WATCH` settings of `Judge And Build Email`.
 - Credentials: Gmail stays in `XB Ops Alert Email` (reused, never copied; the health workflow has no Gmail node). No Telegram node or credential. The n8n API key lives only in an n8n `n8nApi` credential. The webhook secret is a Header Auth credential in n8n and a Credential Manager entry on the server PC.
 - `XB Daily Health` saves no executions (the webhook item holds the Header Auth secret).

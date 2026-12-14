@@ -25,7 +25,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_daily_health as health  # noqa: E402
-from test_xb_daily_health import healthy_obs, record, settings  # noqa: E402
+from test_xb_daily_health import (MISSING, healthy_obs, record, removals_judge, removals_on,  # noqa: E402
+                                  removals_status, settings)
 
 WORKFLOW = ROOT / "n8n-workflows" / "xb_daily_health.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -674,17 +675,17 @@ class JudgeTests(unittest.TestCase):
         # the paused and not-watched jobs and the Monday rule; over 200 characters the names drop their detail,
         # then become counts, and the rule is always whole.
         plan = judge_plan(golden_inputs())
-        self.assertEqual(plan["mail"]["report"]["notes"], [
-            "Not watched: Member tags (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet). "
-            + RULE])
+        self.assertEqual(plan["mail"]["report"]["notes"], [GOLDEN_NOTE])
+        self.assertIn("Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).", plan["mail"]["lines"])
         pauses = [{"job": "drive_mirror", "until": "2026-11-20T18:00", "reason_code": "sitting"}]
         (note,) = judge_plan(checker_event(pauses=pauses))["mail"]["report"]["notes"]
-        self.assertEqual(note, "Paused: Drive mirror. Not watched: Member tags, Sales alert route, SIMBA intake. " + RULE)
+        self.assertEqual(note, "Paused: Drive mirror. Not watched: Member tags, Member removals, Sales alert route, "
+                               "SIMBA intake. " + RULE)
         many = [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                 for job in ("drive_mirror", "arap_export", "energygrid_retention", "ac2_sales_export")]
         plan = judge_plan(checker_event(pauses=many))
         (note,) = plan["mail"]["report"]["notes"]
-        self.assertEqual(note, "Paused: 4 jobs. Not watched: 3 jobs. " + RULE)
+        self.assertEqual(note, "Paused: 4 jobs. Not watched: 4 jobs. " + RULE)
         # The fallback lines keep the full detail, in watch order.
         self.assertIn("Paused: AR/AP export until 20 Nov 18:00 (maintenance); AC2 nightly sales export until 20 Nov "
                       "18:00 (maintenance); EnergyGrid retention until 20 Nov 18:00 (maintenance); Drive mirror until "
@@ -725,7 +726,7 @@ class JudgeTests(unittest.TestCase):
                                                                      ["Checks this week", "INFO", "-"]])
         self.assertEqual(job_lines(plan, "Checks this week"),
                          ["- Checks this week | INFO | - | 7 of 7 daily checks ran; 1 send failure(s)"])
-        self.assertIn("Not watched: Member tags (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).",
+        self.assertIn("Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).",
                       plan["mail"]["lines"])
         self.assertEqual(plan["mail"]["lines"][-1], RULE)
         checked, decided = through_sender(plan)
@@ -1424,6 +1425,205 @@ class SalesNightTests(unittest.TestCase):
         self.assertIn("WARN  Sales alert route. Next: forward this email to Claude.", lines)
 
 
+REMOVALS_REASON_STATUS = {
+    # Each member removals reason (#268 R2), as the checker judges it from the R1 status file.
+    "status_missing": MISSING,
+    "last_run_too_old": removals_status(finished_at="2026-11-18T05:29:00+08:00"),
+    "run_refused": removals_status(result="refused", exit=2, refusal_code="removal_uncertain_unresolved"),
+    "run_crashed": removals_status(result="stopped_at_limit", exit=1),
+    "writes_open": removals_status(open__uncertain=1),
+    "last_run_old": removals_status(finished_at="2026-11-19T04:29:00+08:00"),
+    "needs_person": removals_status(alerts_24h__revoke_needs_person=2),
+    "run_problems": removals_status(alerts_24h__unknown=1),
+    "removal_surge": removals_status(alerts_24h__removal_surge=1),
+}
+REMOVALS_FAIL_STATUS = removals_status(result="refused", exit=2, refusal_code="removal_uncertain_unresolved",
+                                       open__uncertain=1)
+REMOVALS_FAIL_RECORDS = {d: record(d, {"member_removals": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
+REMOVALS_FAIL_SENTENCE = ("The last run was refused (removal_uncertain_unresolved); a removal write is unclear or held "
+                          "(writes stop until resolved)")
+REMOVALS_OK_JOBS = ("Member removals, AC2 hourly stock export, Stock alert route, AR/AP export, AR/AP alert route, AC2 "
+                    "nightly sales export, EnergyGrid daily bills, EnergyGrid retention, Drive mirror, n8n workflows, "
+                    "Server task list, Health checker, Drive folder")
+REMOVALS_NOTE = "Not watched: Member tags (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet). " + RULE
+
+
+def monday_obs():
+    """healthy_obs() moved to Mon 23 Nov 2026 (every job OK at 07:30), the removals file at 07:10."""
+
+    obs = healthy_obs()
+    for status in ("stock_status", "arap_status", "sales_status"):
+        for key in ("started_at", "finished_at"):
+            obs[status][key] = obs[status][key].replace("2026-11-19", "2026-11-23")
+    obs["sales_manifest"]["as_of_local"] = obs["sales_manifest"]["as_of_local"].replace("2026-11-19", "2026-11-23")
+    obs["stock_manifest"]["finished_at"] = obs["stock_status"]["finished_at"]
+    obs["tasks"] = [dict(t, last_run=t["last_run"].replace("2026-11-18", "2026-11-22").replace("2026-11-19",
+                    "2026-11-23").replace("2026-11-15", "2026-11-22")) for t in obs["tasks"]]
+    obs["member_removals_status"] = removals_status(finished_at="2026-11-23T07:10:04+08:00")
+    return obs
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class MemberRemovalsEmailTests(unittest.TestCase):
+    """#268 R2: the member removals job from the real checker, through Validate, Judge and the sender."""
+
+    def test_validate_accepts_every_removals_event_from_the_checker(self):
+        events = [removals_judge(), removals_judge(expected=json.loads(json.dumps(settings()["expected"])))]
+        events += [removals_judge(status) for status in REMOVALS_REASON_STATUS.values()]
+        events.append(removals_judge(REMOVALS_FAIL_STATUS, records=REMOVALS_FAIL_RECORDS))
+        events.append(removals_judge(REMOVALS_FAIL_STATUS, pauses=[{"job": "member_removals", "until": "2026-11-20T18:00",
+                                                                    "reason_code": "vm_work"}]))
+        # The worst case: 7 reasons cut to 6, the FAIL ones first, so the refusal keeps its code.
+        events.append(removals_judge(removals_status(
+            finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2, refusal_code="removal_held_rows_present",
+            open__held=1, alerts_24h__revoke_link_voided=1, alerts_24h__unknown=1, alerts_24h__removal_surge=1),
+            pauses=[{"job": "member_removals", "until": "2026-11-18T18:00", "reason_code": "vm_work"}]))
+        self.assertEqual(len(events[0]["jobs"]), 16)
+        for event, out in zip(events, validate(*events)):
+            self.assertIs(out["valid"], True, out)
+            self.assertEqual(out["event"], event)
+        self.assertEqual({r for e in events for r in next(j for j in e["jobs"] if j["job"] == "member_removals")["reasons"]},
+                         set(health.REASONS["member_removals"]))
+
+    def test_unknown_reasons_old_events_and_bad_details_are_refused(self):
+        refused = removals_judge(REMOVALS_REASON_STATUS["run_refused"])
+
+        def changed(base, mutate):
+            event = json.loads(json.dumps(base))
+            mutate(event)
+            return event
+
+        def job(event, name="member_removals"):
+            return next(e for e in event["jobs"] if e["job"] == name)
+
+        base = removals_judge()
+        cases = {
+            # The event before this change (15 jobs, no member_removals) and an entry without `detail`.
+            "HEALTH_JOBS": [changed(base, lambda e: e["jobs"].remove(job(e)))],
+            "HEALTH_ENTRY_KEYS": [changed(base, lambda e: job(e, "checker").pop("detail")),
+                                  changed(base, lambda e: job(e).pop("detail"))],
+            # An unknown reason, or another job's reason, gets 400.
+            "HEALTH_REASONS": [changed(base, lambda e: job(e).update(reasons=["removal_exploded"], verdict="FAIL",
+                                                                     since="2026-11-19")),
+                               changed(base, lambda e: job(e).update(reasons=["data_old"], verdict="WARN",
+                                                                     since="2026-11-19")),
+                               changed(base, lambda e: job(e, "checker").update(reasons=["run_refused"], verdict="FAIL",
+                                                                                since="2026-11-19"))],
+            "HEALTH_DETAIL": [
+                changed(refused, lambda e: job(e).update(detail=None)),                       # refusal without its code
+                changed(refused, lambda e: job(e).update(detail="Removal refused")),          # free text
+                changed(refused, lambda e: job(e).update(detail="member_12345678")),          # 4 digits in a row
+                changed(refused, lambda e: job(e).update(detail="x" * 81)),
+                changed(refused, lambda e: job(e).update(detail="")),
+                changed(refused, lambda e: job(e).update(detail=7)),
+                changed(base, lambda e: job(e).update(detail="removal_uncertain_unresolved")),   # OK job
+                changed(removals_judge(REMOVALS_REASON_STATUS["writes_open"]),
+                        lambda e: job(e).update(detail="removal_uncertain_unresolved")),         # not run_refused
+                changed(base, lambda e: job(e, "checker").update(detail="removal_uncertain_unresolved")),
+                changed(base, lambda e: job(e, "member_tags").update(detail="x")),           # not_installed
+            ],
+        }
+        flat = [(reason, body) for reason, bodies in cases.items() for body in bodies]
+        for (reason, body), out in zip(flat, validate(*[b for _, b in flat])):
+            with self.subTest(reason=reason, body=str(body)[:80]):
+                self.assertEqual(out, {"valid": False, "reason": reason})
+        (ok,) = validate(changed(refused, lambda e: job(e).update(detail="bridge_failed:login.timeout-x")))
+        self.assertIs(ok["valid"], True)
+
+    def test_golden_fail_day(self):
+        # Thu 19 Nov: an unclear write since Tue, so every write run since is refused. One row, FAIL, since 17 Nov.
+        plan = judge_plan(removals_judge(REMOVALS_FAIL_STATUS, records=REMOVALS_FAIL_RECORDS))
+        report = plan["mail"]["report"]
+        self.assertEqual((report["title"], report["status"], report["headline"], report["next"], report["notes"]),
+                         ("1 of 13 jobs needs a look, Thu 19 Nov", "FAIL", "Member removals failed.", FORWARD,
+                          [REMOVALS_NOTE]))
+        self.assertEqual(table_rows(plan), [
+            ["Member removals", "FAIL", "17 Nov", REMOVALS_FAIL_SENTENCE],
+            ["12 other jobs", "OK", "-", "AC2 hourly stock export, Stock alert route, AR/AP export, AR/AP alert route, "
+                                         "AC2 nightly sales export and 7 more"],
+        ])
+        self.assertEqual(problem_lines(plan), ["- Member removals | FAIL | 17 Nov | " + REMOVALS_FAIL_SENTENCE])
+        self.assertEqual((plan["mail"]["severity"], plan["mail"]["short"], plan["send"]), ("ERROR", "FAIL 1 jobs 2026-11-19", True))
+        self.assertEqual(plan["row"]["fail_jobs"], "member_removals")
+        checked, decided = through_sender(plan)
+        self.assertIs(checked["valid"], True, checked)
+        self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 13 jobs needs a look, Thu 19 Nov")
+        code, text, html = rendered(decided)
+        self.assertEqual(code, "")
+        self.assertIn("- Member removals | FAIL | 17 Nov | " + REMOVALS_FAIL_SENTENCE, text.split("\n"))
+        self.assertIn("removal_uncertain_unresolved", html)
+        self.assertIn("Member removals", html)
+
+    def test_golden_warn_day(self):
+        # Two new members the tool will not touch: one WARN row, on this morning only.
+        plan = judge_plan(removals_judge(removals_status(alerts_24h__revoke_needs_person=1,
+                                                         alerts_24h__expiry_unreadable=1)))
+        report = plan["mail"]["report"]
+        self.assertEqual((report["title"], report["status"], report["headline"]),
+                         ("1 of 13 jobs needs a look, Thu 19 Nov", "WARN", "Member removals needs a look."))
+        self.assertEqual(table_rows(plan)[0],
+                         ["Member removals", "WARN", "19 Nov", "2 member(s) need a hand check (new in the last 24 h)"])
+        self.assertEqual(problem_lines(plan),
+                         ["- Member removals | WARN | 19 Nov | 2 member(s) need a hand check (new in the last 24 h)"])
+        self.assertEqual(plan["row"]["warn_jobs"], "member_removals")
+        checked, decided = through_sender(plan)
+        self.assertIs(checked["valid"], True, checked)
+        self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 13 jobs needs a look, Thu 19 Nov")
+        code, text, _ = rendered(decided)
+        self.assertEqual(code, "")
+        self.assertIn("- Member removals | WARN | 19 Nov | 2 member(s) need a hand check (new in the last 24 h)",
+                      text.split("\n"))
+        # The next morning the cases are no longer new: no row, and an OK weekday sends nothing.
+        plan = judge_plan(removals_judge())
+        self.assertIs(plan["send"], False)
+        self.assertEqual(problem_lines(plan), [])
+
+    def test_monday_ok_counts_member_removals_among_the_ok_jobs(self):
+        monday = datetime(2026, 11, 23, 7, 30, tzinfo=SGT)
+        monday_ms = int(monday.timestamp() * 1000)
+        event = health.judge(settings(expected=removals_on()), monday_obs(), {}, monday)
+        runs = [{"date": "2026-11-%d" % d, "kind": "check", "verdict": "OK", "email": "not_due", "fail_jobs": "",
+                 "warn_jobs": ""} for d in (17, 18, 19, 20, 21, 22)]
+        plan = judge_plan(event, judge_reads(runs=runs), now_ms=monday_ms)
+        self.assertIs(plan["send"], True)
+        report = plan["mail"]["report"]
+        self.assertEqual((report["title"], report["status"], report["headline"], report["notes"]),
+                         ("All 13 jobs OK, Mon 23 Nov", "OK", "All 13 watched jobs are OK.", [REMOVALS_NOTE]))
+        self.assertEqual([cells[:3] for cells in table_rows(plan)], [["13 jobs", "OK", "-"],
+                                                                     ["Checks this week", "INFO", "-"]])
+        self.assertEqual(job_lines(plan, "13 jobs"), ["- 13 jobs | OK | - | " + REMOVALS_OK_JOBS])
+        checked, decided = through_sender(plan)
+        self.assertIs(checked["valid"], True, checked)
+        self.assertEqual(decided["mail"]["subject"], "[XB health] All 13 jobs OK, Mon 23 Nov")
+        code, text, _ = rendered(decided)
+        self.assertEqual(code, "")
+        self.assertIn("Member removals", text)
+
+    def test_every_removals_reason_renders_inside_the_sender_limits(self):
+        event = removals_judge()
+        e = next(j for j in event["jobs"] if j["job"] == "member_removals")
+        reasons = list(health.REASONS["member_removals"])
+        for start in range(0, len(reasons), 3):
+            chosen = reasons[start:start + 3] + (["run_refused"] if "run_refused" not in reasons[start:start + 3] else [])
+            e.update(reasons=sorted(chosen, key=lambda r: (health.REASONS["member_removals"][r] != "FAIL", reasons.index(r))),
+                     verdict="FAIL", since="2026-11-05", age_min=1000000, exit=None, count=10000, detail="x" * 80)
+            plan = judge_plan(event)
+            for line in plan["mail"]["lines"]:
+                self.assertLessEqual(len(line), 300)
+                self.assertRegex(line, r"^[\x20-\x7E]*$")
+            checked, decided = through_sender(plan)
+            self.assertIs(checked["valid"], True, (chosen, checked))
+            self.assertEqual(rendered(decided)[0], "")
+
+    def test_dead_man_retry_names_member_removals(self):
+        row = {"date": "2026-11-20", "kind": "check", "verdict": "FAIL", "watched": 13, "problems": 1,
+               "fail_jobs": "member_removals", "warn_jobs": "", "email": "send_failed", "code": ""}
+        (result,) = run_cases([{"workflow": str(WORKFLOW), "node": DEADMAN, "items": [row], "now_ms": DeadManTests.AT}])
+        self.assertTrue(result["ok"], result)
+        self.assertIn("FAIL  Member removals. Next: forward this email to Claude.",
+                      result["out"][0]["json"]["mail"]["lines"])
+
+
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
 class DeadManTests(unittest.TestCase):
     AT = int(datetime(2026, 11, 20, 8, 15, tzinfo=SGT).timestamp() * 1000)
@@ -1673,8 +1873,7 @@ class OwnerNextTests(unittest.TestCase):
 
 GOLDEN_OK_JOBS = ("Stock alert route, AR/AP export, AR/AP alert route, AC2 nightly sales export, EnergyGrid daily bills, "
                   "EnergyGrid retention, n8n workflows, Server task list, Health checker, Drive folder")
-GOLDEN_NOTE = ("Not watched: Member tags (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet). "
-               + RULE)
+GOLDEN_NOTE = "Not watched: Member tags, Member removals, Sales alert route, SIMBA intake. " + RULE
 GOLDEN_REPORT = {
     "title": "2 of 12 jobs need a look, Thu 19 Nov",
     "status": "FAIL",
@@ -1721,7 +1920,7 @@ GOLDEN_TEXT = "\n".join([
     "",
     "Next: Forward this email to Claude.",
     "",
-    "Not watched: Member tags (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).",
+    "Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).",
     RULE,
     "",
     "--",
