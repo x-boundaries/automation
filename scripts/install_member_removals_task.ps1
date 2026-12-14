@@ -1,7 +1,9 @@
 <#
-Registers the #268 slice E member removals tool (directlocal\xb_member_removals.py scheduled,
-observe or --apply) as the Windows Task Scheduler task \XB\XB-MemberRemovals. Same pattern as the
-member benefits installer (scripts\install_member_benefits_task.ps1); see
+Registers the #268 slice E member removals tool as the Windows Task Scheduler task
+\XB\XB-MemberRemovals. The task runs the status wrapper directlocal\xb_member_removals_status.py,
+which runs directlocal\xb_member_removals.py scheduled (observe or --apply, unchanged) and then
+writes a codes-only last_run_status.json into -StatusDir for the daily health check. Same pattern
+as the member benefits installer (scripts\install_member_benefits_task.ps1); see
 docs\autocount2-automation\member_removals_runbook.md.
 
 NOT RUN BY THE BUILD. Without -Register this script only validates and prints the task XML it
@@ -29,12 +31,16 @@ Behaviour:
 - RepoRoot must be a pinned clone, C:\XB\golive\automation-<purpose>-<sha7> at a detached HEAD
   with no changed tracked files (scripts\xb_pinned_clone.ps1). Registering from any other folder
   is refused; the dry run says so. See docs/autocount2-automation/vm_pinned_clones_runbook.md.
+- StatusDir is the Drive-synced folder that gets last_run_status.json after every run (the
+  daily health check reads it). It must be an existing full path, not a drive root, and not the
+  removals state root or a folder inside it (the private ledger folder). The wrapper checks the
+  same again on every run; a refused folder never stops or changes the removals run.
 - The printed XML is exactly the XML that -Register registers. No password or secret is in it.
 
 Windows PowerShell 5.1 compatible. Dry run (the default):
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install_member_removals_task.ps1 `
       -UserId "EXAMPLE-PC\example-user" -ConfigPath "C:\path\to\member_removals.live.json" `
-      -PythonExe "C:\path\to\python.exe"
+      -PythonExe "C:\path\to\python.exe" -StatusDir "C:\path\to\drive\member_removals_status"
 #>
 param(
     [Parameter(Mandatory = $true)]
@@ -43,6 +49,8 @@ param(
     [string]$ConfigPath,
     [Parameter(Mandatory = $true)]
     [string]$PythonExe,
+    [Parameter(Mandatory = $true)]
+    [string]$StatusDir,
     [string]$Mode = "observe",
     [int]$OffsetMinutes = 40,
     [string]$LogonType = "Password",
@@ -88,12 +96,46 @@ $scriptPath = Join-Path $RepoRoot "directlocal\xb_member_removals.py"
 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
     throw "Removals script not found under the repository root."
 }
+$wrapperPath = Join-Path $RepoRoot "directlocal\xb_member_removals_status.py"
+if (-not (Test-Path -LiteralPath $wrapperPath -PathType Leaf)) {
+    throw "Removals status wrapper not found under the repository root."
+}
 if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
     throw "Config file not found."
 }
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
 if (-not [System.IO.Path]::IsPathRooted($PythonExe) -or -not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
     throw "PythonExe must be the full path to an existing python.exe, not a name resolved from PATH."
+}
+
+# The status folder: an existing full path, never a drive root (a trailing \ would also escape the
+# closing quote of the task argument), never the removals state root or a folder inside it.
+# Through powershell -File, "C:\folder\" passes a literal quote: refuse it in plain words.
+if ($StatusDir.IndexOfAny([System.IO.Path]::GetInvalidPathChars()) -ge 0 -or $StatusDir.Contains('"')) {
+    throw "StatusDir has a character a folder path cannot have (often a quote: do not end the folder with \ before the closing quote)."
+}
+if (-not [System.IO.Path]::IsPathRooted($StatusDir) -or -not (Test-Path -LiteralPath $StatusDir -PathType Container)) {
+    throw "StatusDir must be the full path to an existing folder (the Drive-synced status folder)."
+}
+$StatusDir = [System.IO.Path]::GetFullPath((Resolve-Path -LiteralPath $StatusDir).ProviderPath)
+if ($null -eq [System.IO.Path]::GetDirectoryName($StatusDir)) {
+    throw "StatusDir may not be a drive root."
+}
+$StatusDir = $StatusDir.TrimEnd([char[]]@('\', '/'))
+$stateRootText = $null
+try {
+    $stateRootText = [string](([System.IO.File]::ReadAllText($ConfigPath) | ConvertFrom-Json).state_root)
+}
+catch {
+    $stateRootText = $null
+}
+if ([string]::IsNullOrWhiteSpace($stateRootText)) {
+    throw "The config has no readable state_root; the status folder cannot be checked against it."
+}
+$stateRoot = [System.IO.Path]::GetFullPath($stateRootText).TrimEnd([char[]]@('\', '/'))
+if ([string]::Equals($StatusDir, $stateRoot, [StringComparison]::OrdinalIgnoreCase) -or
+    $StatusDir.StartsWith($stateRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "StatusDir may not be the removals state root or a folder inside it (the private ledger folder)."
 }
 
 $checked = & $PythonExe $scriptPath check-config --config $ConfigPath
@@ -122,8 +164,8 @@ function ConvertTo-XbXmlText {
 $startAt = (Get-Date).Date.AddMinutes($OffsetMinutes).ToString("yyyy-MM-ddTHH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)
 $enabled = $(if ($Disabled) { "false" } else { "true" })
 $applyFlag = $(if ($Mode -ceq "apply") { " --apply" } else { "" })
-$arguments = "`"$scriptPath`" scheduled --config `"$ConfigPath`"$applyFlag"
-$description = "#268 member removals ($Mode, book $book), hourly at :$($OffsetMinutes.ToString('00')). Write switches expire_write_enabled and revoke_write_enabled live in the config; see member_removals_runbook.md."
+$arguments = "`"$wrapperPath`" scheduled --config `"$ConfigPath`" --status-dir `"$StatusDir`"$applyFlag"
+$description = "#268 member removals ($Mode, book $book), hourly at :$($OffsetMinutes.ToString('00')), through the status wrapper (last_run_status.json for the daily health check). Write switches expire_write_enabled and revoke_write_enabled live in the config; see member_removals_runbook.md."
 $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -181,6 +223,7 @@ $taskXml = @"
 if (-not $Register) {
     Write-Host "Dry run (the default): would register $TaskPath$TaskName"
     Write-Host "Mode $Mode. Book $book; hourly from 00:$($OffsetMinutes.ToString('00')), no end; IgnoreNew; PT10M limit; LeastPrivilege; LogonType Password; enabled $enabled."
+    Write-Host "Status file: last_run_status.json in the status folder after every run (codes and counts only)."
     Write-Host (Format-XbPinnedCloneLine $pinProblem)
     Write-Host "Task XML:"
     Write-Host $taskXml
@@ -203,4 +246,4 @@ finally {
     $credential = $null
 }
 Write-Host "Registered scheduled task: $TaskPath$TaskName (book $book, mode $Mode, enabled $enabled)."
-Write-Host "Off switch: Disable-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName. Check the run summary and digest after the first run."
+Write-Host "Off switch: Disable-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName. Check the run summary, the digest and last_run_status.json in the status folder after the first run."

@@ -1,0 +1,44 @@
+{
+  "schema": "xb.directlocal.member_removals.status.v1",
+  "finished_at": "2026-12-21T09:40:31+08:00",
+  "mode": "observe",
+  "expire_write_enabled": false,
+  "revoke_write_enabled": false,
+  "result": "completed",
+  "exit": 0,
+  "refusal_code": null,
+  "run_stopped": null,
+  "digest_ok": true,
+  "runs_24h": {
+    "completed": 24,
+    "unfinished": 0
+  },
+  "removals_24h": {
+    "expired": 0,
+    "revoked": 0,
+    "restored": 0
+  },
+  "open": {
+    "uncertain": 0,
+    "held": 0
+  },
+  "alerts_24h": {
+    "expiry_unreadable": 0,
+    "member_no_unsupported": 0,
+    "active_flag_unexpected": 0,
+    "revoke_needs_person": 0,
+    "revoke_member_changed": 0,
+    "revoke_link_voided": 0,
+    "refund_on_extend": 0,
+    "removal_held_released": 0,
+    "clock_mismatch": 0,
+    "member_reads_capped": 0,
+    "writer_busy_again": 0,
+    "write_uncertain": 0,
+    "write_held": 0,
+    "restore_uncertain": 0,
+    "restore_held": 0,
+    "removal_surge": 0,
+    "unknown": 0
+  }
+}
