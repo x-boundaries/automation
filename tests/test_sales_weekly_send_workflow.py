@@ -383,6 +383,26 @@ class SalesWeeklySendCodeTests(tsw.Base):
         self.assertIn("X-BOUNDARIES - SALES</div>", html.get_content())
         self.assertTrue(text.get_content().replace("\r\n", "\n").endswith("Replies go to the owner."))
 
+    def test_each_email_states_the_outcome_and_is_table_first(self):
+        # Email tables E5 (decisions 1A, 2A): the subject names the channel, the week and the result; the
+        # rendered email has the INFO status, S$ amounts, one note in the small print and no "What happened".
+        events = self.task_events()
+        subject_re = re.compile(r"^\[XB sales TEST\] Weekly sales (Shopify|MG store|JBM store|Shopee and Lazada|"
+                                r"All channels) week to 6 Dec: (S\$[0-9,]+ net sales(, ([+-][0-9.]+%|new))?|no sales)$")
+        for event, r in zip(events, self.check(*events, render=True)):
+            notice = event["notices"][0]
+            with self.subTest(kind=notice["kind"]):
+                self.assertEqual(r["raw"]["render_code"], "")
+                msg = decode_raw(r["raw"]["raw"])
+                self.assertRegex(msg["Subject"], subject_re)
+                text, html = (part.get_content().replace("\r\n", "\n") for part in msg.iter_parts())
+                self.assertIn("\nINFO | Week to Sun 6 Dec 2026 - S$ ex-GST", text)
+                self.assertIn("\n--\n%s\n" % notice["report"]["notes"][0], text)
+                self.assertIn("Definitions: sales_weekly.md", html)
+                for gone in ("SGD", "What happened", "WHAT HAPPENED"):
+                    self.assertNotIn(gone, text)
+                    self.assertNotIn(gone, html)
+
     def test_every_hold_becomes_one_ops_alert_and_no_staff_email(self):
         cases = [(code, channel) for code, channel in zip(sw.HOLD_CODES, sw.HELD_CHANNELS)]
         events = [self.held_event(code, channel) for code, channel in cases]

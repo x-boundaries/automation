@@ -34,6 +34,9 @@ TARGETS = {
     "ac2_arap_weekly_summary.workflow.json": {
         "Validate Summary Event": ["report-check"],
     },
+    "accounts_reminder.workflow.json": {
+        "Validate Reminder Event": ["report-check"],
+    },
     "sales_weekly_send.workflow.json": {
         "Validate Sales Event": ["report-check"],
     },

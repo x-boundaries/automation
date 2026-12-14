@@ -157,20 +157,20 @@ AR_PART_BEFORE = [
     [
         "Weekly AR/AP summary, week of 2026-11-16 (AutoCount data as at 2026-11-17 14:30 SGT).",
         "",
-        "CUSTOMERS (AR): SGD 1,750.00 overdue in total, 2 customers; no earlier week to compare yet.",
-        "Overdue SGD 200.00 or more (2), largest first; online-shop customers left out:",
-        "- DEBT-A01 Example Trading A: SGD 1,450.00 overdue, oldest 99 days, last paid 2026-09-15 SGD 200.00; "
-        "unapplied credit SGD 80.00",
-        "- DEBT-A04 Example Retail D: SGD 300.00 overdue, oldest 306 days, last paid 2026-02-01 SGD 50.00; "
-        "unapplied credit SGD 50.00",
+        "CUSTOMERS (AR): S$1,750.00 overdue in total, 2 customers; no earlier week to compare yet.",
+        "Overdue S$200.00 or more (2), largest first; online-shop customers left out:",
+        "- DEBT-A01 Example Trading A: S$1,450.00 overdue, oldest 99 days, last paid 2026-09-15 S$200.00; "
+        "unapplied credit S$80.00",
+        "- DEBT-A04 Example Retail D: S$300.00 overdue, oldest 306 days, last paid 2026-02-01 S$50.00; "
+        "unapplied credit S$50.00",
     ],
     [
         "Weekly AR/AP summary, week of 2026-11-23 (AutoCount data as at 2026-11-23 09:30 SGT).",
         "",
-        "CUSTOMERS (AR): SGD 250.00 overdue in total, 1 customer; change since 2026-11-17: -SGD 1,500.00.",
-        "Overdue SGD 200.00 or more (1), largest first; online-shop customers left out:",
-        "- DEBT-A01 Example Trading A: SGD 250.00 overdue, oldest 105 days, last paid 2026-11-20 SGD 1,200.00, "
-        "change -SGD 1,200.00; unapplied credit SGD 80.00",
+        "CUSTOMERS (AR): S$250.00 overdue in total, 1 customer; change since 2026-11-17: -S$1,500.00.",
+        "Overdue S$200.00 or more (1), largest first; online-shop customers left out:",
+        "- DEBT-A01 Example Trading A: S$250.00 overdue, oldest 105 days, last paid 2026-11-20 S$1,200.00, "
+        "change -S$1,200.00; unapplied credit S$80.00",
     ],
 ]
 
@@ -619,16 +619,19 @@ class SummaryTests(TrackingTestCase):
         self.assertEqual(lines[0], "Weekly AR/AP summary, week of 2026-11-23 (AutoCount data as at 2026-11-23 09:30 SGT).")
         # After the payments only DEBT-A01's part-paid invoice (250.00) is overdue among the regular
         # customers; the online-shop customer is left out of the list and the totals.
-        self.assertIn("CUSTOMERS (AR): SGD 250.00 overdue in total, 1 customer; change since 2026-11-17: -SGD 1,500.00.",
+        self.assertIn("CUSTOMERS (AR): S$250.00 overdue in total, 1 customer; change since 2026-11-17: -S$1,500.00.",
                       text)
-        self.assertIn("No customer is overdue SGD 500.00 or more (online-shop customers left out).", text)
+        self.assertIn("No customer is overdue S$500.00 or more (online-shop customers left out).", text)
         self.assertNotIn("DEBT-WEB", text)
         # No supplier is selected (ap_scope empty, the default): no supplier code, name or amount.
         self.assertIn("Supplier payments: none selected yet.", lines)
         for leak in ("CRED-", "Example Supplier", "PI-0", "1,335.00", "560.00", "210.00"):
             self.assertNotIn(leak, text)
-        self.assertNotIn("Note: no supplier payments are keyed in AutoCount yet", text)
-        self.assertIn("Note: these figures are not yet checked against the AutoCount aging menus.", text)
+        self.assertNotIn(tracking.UNPAID, lines)
+        # One closing note (email tables E5): the open check, the files and the runbook.
+        self.assertEqual(lines[-2:], ["", "Not yet checked against the AutoCount aging menus. Details: "
+                                          "ar_tracker_latest.csv and ap_tracker_latest.csv on Drive; runbook: "
+                                          "arap_aging_runbook.md."])
 
     def test_the_ar_part_is_unchanged_for_customers_overdue_in_both_weeks(self):
         transport = Transport()
@@ -647,8 +650,8 @@ class SummaryTests(TrackingTestCase):
         self.assertNotIn("(new)", first)  # no earlier week: nothing is marked
         self.run_summary(self.MON_0930, transport, data=new_customer_book())
         lines = json.loads(transport.calls[-1]["body"])["lines"]
-        self.assertIn("- DEBT-N01 Example New Customer (new): SGD 700.00 overdue, oldest 5 days, no payment on record, "
-                      "change +SGD 700.00", lines)
+        self.assertIn("- DEBT-N01 Example New Customer (new): S$700.00 overdue, oldest 5 days, no payment on record, "
+                      "change +S$700.00", lines)
         self.assertTrue(any(line.startswith("- DEBT-A01 Example Trading A: ") for line in lines))
 
     def test_selected_suppliers_are_listed_per_invoice_by_due_date(self):
@@ -658,17 +661,17 @@ class SummaryTests(TrackingTestCase):
         start = lines.index("SUPPLIERS (AP), selected suppliers, by invoice due date:")
         self.assertEqual(lines[start:start + 8], [
             "SUPPLIERS (AP), selected suppliers, by invoice due date:",
-            "Overdue: SGD 1,895.00, 2 invoices",
-            "  - CRED-B01 Example Supplier Japan, PI-0501: SGD 1,335.00 (JPY 150,000.00), due 2026-11-04",
-            "  - CRED-B03 Example Supplier Local, PI-0503: SGD 560.00, due 2026-11-20",
-            "Due this week (2026-11-23 to 2026-11-29): SGD 210.00, 1 invoice",
-            "  - CRED-B03 Example Supplier Local, PI-0504: SGD 210.00, due 2026-11-24",
-            "Due next week (2026-11-30 to 2026-12-06): SGD 0.00, 0 invoices",
+            "Overdue: S$1,895.00, 2 invoices",
+            "  - CRED-B01 Example Supplier Japan, PI-0501: S$1,335.00 (JPY 150,000.00), due 2026-11-04",
+            "  - CRED-B03 Example Supplier Local, PI-0503: S$560.00, due 2026-11-20",
+            "Due this week (2026-11-23 to 2026-11-29): S$210.00, 1 invoice",
+            "  - CRED-B03 Example Supplier Local, PI-0504: S$210.00, due 2026-11-24",
+            "Due next week (2026-11-30 to 2026-12-06): S$0.00, 0 invoices",
             "",
         ])
         text = "\n".join(lines)
         self.assertNotIn("CRED-B02", text)  # not selected
-        self.assertIn("Note: no supplier payments are keyed in AutoCount yet", text)
+        self.assertEqual(lines[-2], tracking.UNPAID)
 
     def test_invoices_dated_before_the_scope_start_are_left_out(self):
         transport = Transport()
@@ -677,9 +680,9 @@ class SummaryTests(TrackingTestCase):
         lines = json.loads(transport.calls[-1]["body"])["lines"]
         text = "\n".join(lines)
         self.assertIn("SUPPLIERS (AP), selected suppliers, invoices dated from 2026-11-15, by due date:", lines)
-        self.assertIn("Overdue: SGD 0.00, 0 invoices", lines)
+        self.assertIn("Overdue: S$0.00, 0 invoices", lines)
         self.assertNotIn("PI-0503", text)  # dated 14 Nov
-        self.assertIn("  - CRED-B03 Example Supplier Local, PI-0504: SGD 210.00, due 2026-11-24", lines)
+        self.assertIn("  - CRED-B03 Example Supplier Local, PI-0504: S$210.00, due 2026-11-24", lines)
 
     def test_a_supplier_with_no_invoice_keyed_is_named_never_shown_as_nothing_due(self):
         # Brimag B0 (2 Dec): its invoices are not keyed in AutoCount at all. Zero bands would read as
@@ -694,7 +697,7 @@ class SummaryTests(TrackingTestCase):
             "",
         ])
         text = "\n".join(lines)
-        for zero in ("Overdue: SGD 0.00", "Due this week", "Due next week"):
+        for zero in ("Overdue: S$0.00", "Due this week", "Due next week"):
             self.assertNotIn(zero, text)
 
     def test_a_supplier_with_no_invoice_keyed_is_listed_after_the_others(self):
@@ -704,11 +707,11 @@ class SummaryTests(TrackingTestCase):
         start = lines.index("SUPPLIERS (AP), selected suppliers, by invoice due date:")
         self.assertEqual(lines[start:start + 8], [
             "SUPPLIERS (AP), selected suppliers, by invoice due date:",
-            "Overdue: SGD 560.00, 1 invoice",
-            "  - CRED-B03 Example Supplier Local, PI-0503: SGD 560.00, due 2026-11-20",
-            "Due this week (2026-11-23 to 2026-11-29): SGD 210.00, 1 invoice",
-            "  - CRED-B03 Example Supplier Local, PI-0504: SGD 210.00, due 2026-11-24",
-            "Due next week (2026-11-30 to 2026-12-06): SGD 0.00, 0 invoices",
+            "Overdue: S$560.00, 1 invoice",
+            "  - CRED-B03 Example Supplier Local, PI-0503: S$560.00, due 2026-11-20",
+            "Due this week (2026-11-23 to 2026-11-29): S$210.00, 1 invoice",
+            "  - CRED-B03 Example Supplier Local, PI-0504: S$210.00, due 2026-11-24",
+            "Due next week (2026-11-30 to 2026-12-06): S$0.00, 0 invoices",
             "- CRED-B04 Example Freight E: no invoice keyed in AutoCount, so the amount due is unknown.",
             "",
         ])
@@ -733,10 +736,10 @@ class SummaryTests(TrackingTestCase):
         lines = payload["lines"]
         start = lines.index("SUPPLIERS (AP), all suppliers, invoices dated from 2026-11-15, by due date:")
         self.assertEqual(lines[start + 1:start + 7], [
-            "Overdue: SGD 0.00, 0 invoices",
-            "Due this week (2026-11-23 to 2026-11-29): SGD 210.00, 1 invoice",
-            "  - CRED-B03 Example Supplier Local, PI-0504: SGD 210.00, due 2026-11-24",
-            "Due next week (2026-11-30 to 2026-12-06): SGD 0.00, 0 invoices",
+            "Overdue: S$0.00, 0 invoices",
+            "Due this week (2026-11-23 to 2026-11-29): S$210.00, 1 invoice",
+            "  - CRED-B03 Example Supplier Local, PI-0504: S$210.00, due 2026-11-24",
+            "Due next week (2026-11-30 to 2026-12-06): S$0.00, 0 invoices",
             "- All suppliers are included; suppliers with no invoice dated from 2026-11-15 keyed in AutoCount "
             "are not listed.",
             "",
@@ -747,7 +750,8 @@ class SummaryTests(TrackingTestCase):
         report = payload["report"]
         self.assertEqual([s["heading"] for s in report["sections"]][1:], ["Suppliers to pay, by due date"])
         self.assertEqual(report["sections"][1]["intro"], "All suppliers, invoices dated from 2026-11-15. "
-                         "Suppliers with no invoice keyed in AutoCount are not listed.")
+                         "Suppliers with no invoice keyed in AutoCount are not listed. " + tracking.UNPAID)
+        self.assertLessEqual(len(report["sections"][1]["intro"]), 200)
         self.assertTrue(tracking.report_fits(report))
 
     def test_all_suppliers_with_no_invoice_in_the_scope_never_reads_as_nothing_due(self):
@@ -763,7 +767,7 @@ class SummaryTests(TrackingTestCase):
             "",
         ])
         text = json.dumps(payload)
-        for wrong in ("Overdue: SGD 0.00", "none selected", "None selected", "CRED-B0"):
+        for wrong in ("Overdue: S$0.00", "none selected", "None selected", "CRED-B0"):
             self.assertNotIn(wrong, text)
         self.assertEqual(payload["report"]["sections"][1], {
             "heading": "Supplier payments", "kind": "bullets", "columns": [],
@@ -781,7 +785,7 @@ class SummaryTests(TrackingTestCase):
             "so the amount due is unknown.",
             "",
         ])
-        self.assertNotIn("Overdue: SGD 0.00", "\n".join(lines))
+        self.assertNotIn("Overdue: S$0.00", "\n".join(lines))
 
     def test_a_later_invoice_is_not_in_the_weekly(self):
         transport = Transport()
@@ -789,7 +793,7 @@ class SummaryTests(TrackingTestCase):
         text = "\n".join(json.loads(transport.calls[-1]["body"])["lines"])
         # PI-0502 falls due on 16 Dec (later than next week); PI-0505 has been overdue since April.
         self.assertNotIn("PI-0502", text)
-        self.assertIn("  - CRED-B02 Example Supplier US, PI-0505: SGD 670.00 (USD 500.00), due 2026-04-19", text)
+        self.assertIn("  - CRED-B02 Example Supplier US, PI-0505: S$670.00 (USD 500.00), due 2026-04-19", text)
 
     def test_other_system_names_in_party_names_are_lower_cased(self):
         data = base.fixture_data()
@@ -805,10 +809,10 @@ class SummaryTests(TrackingTestCase):
         transport = Transport()
         self.run_summary(self.MON_0930, transport, ar_overdue_min_amount=200)
         text = "\n".join(json.loads(transport.calls[-1]["body"])["lines"])
-        self.assertIn("Overdue SGD 200.00 or more (2), largest first; online-shop customers left out:", text)
-        self.assertIn("- DEBT-A01 Example Trading A: SGD 1,450.00 overdue, oldest 105 days, last paid 2026-09-15 "
-                      "SGD 200.00; unapplied credit SGD 80.00", text)
-        self.assertIn("- DEBT-A04 Example Retail D: SGD 300.00 overdue, oldest 312 days, last paid 2026-02-01 SGD 50.00",
+        self.assertIn("Overdue S$200.00 or more (2), largest first; online-shop customers left out:", text)
+        self.assertIn("- DEBT-A01 Example Trading A: S$1,450.00 overdue, oldest 105 days, last paid 2026-09-15 "
+                      "S$200.00; unapplied credit S$80.00", text)
+        self.assertIn("- DEBT-A04 Example Retail D: S$300.00 overdue, oldest 312 days, last paid 2026-02-01 S$50.00",
                       text)
         self.assertIn("no earlier week to compare yet", text)
 
@@ -818,8 +822,8 @@ class SummaryTests(TrackingTestCase):
                          scope={"creditors": ["CRED-B01", "CRED-B02", "CRED-B03"]})
         lines = json.loads(transport.calls[-1]["body"])["lines"]
         text = "\n".join(lines)
-        # DEBT-A04 is overdue exactly SGD 300.00: it counts, but only one customer fits the list.
-        self.assertIn("Overdue SGD 300.00 or more (2), largest first; online-shop customers left out:", text)
+        # DEBT-A04 is overdue exactly S$300.00: it counts, but only one customer fits the list.
+        self.assertIn("Overdue S$300.00 or more (2), largest first; online-shop customers left out:", text)
         self.assertEqual(sum(line.startswith("- DEBT-") for line in lines), 1)
         self.assertIn("- DEBT-A01 Example Trading A:", text)
         self.assertIn("- +1 more: see ar_tracker_latest.csv", text)
@@ -835,7 +839,7 @@ class SummaryTests(TrackingTestCase):
         self.assertEqual((web["online_shop"], web["overdue_change"]), ("true", "400.00"))
         text = "\n".join(json.loads(transport.calls[-1]["body"])["lines"])
         # Only DEBT-A04's cleared 300.00 moves the line; it is no longer open, yet its change counts.
-        self.assertIn("CUSTOMERS (AR): SGD 1,450.00 overdue in total, 1 customer; change since 2026-11-17: -SGD 300.00.",
+        self.assertIn("CUSTOMERS (AR): S$1,450.00 overdue in total, 1 customer; change since 2026-11-17: -S$300.00.",
                       text)
 
     def test_long_lists_fit_the_sender_limits(self):
@@ -874,24 +878,24 @@ class SummaryTests(TrackingTestCase):
         self.assertEqual(second["schema"], "xb.ac2.arap_weekly_summary.v2")
         report, text = second["report"], "\n".join(second["lines"])
         # The AR totals, count and change: the same Decimal figures as the lines' AR line.
-        self.assertIn("CUSTOMERS (AR): SGD 2,450.00 overdue in total, 3 customers; change since 2026-11-17: +SGD 700.00.",
+        self.assertIn("CUSTOMERS (AR): S$2,450.00 overdue in total, 3 customers; change since 2026-11-17: +S$700.00.",
                       text)
-        self.assertEqual(report["headline"], "Customers owe SGD 2,450.00 overdue, change since 2026-11-17: +SGD 700.00. "
-                                             "Suppliers: SGD 210.00 due this week, SGD 1,895.00 already overdue.")
+        self.assertEqual(report["headline"], "Customers owe S$2,450.00 overdue, change since 2026-11-17: +S$700.00. "
+                                             "Suppliers: S$210.00 due this week, S$1,895.00 already overdue.")
         self.assertEqual(report["kpis"], [
-            {"label": "Customers overdue", "value": "SGD 2,450.00", "tone": "neg", "delta": "+SGD 700.00 since 2026-11-17"},
-            {"label": "Customers with overdue", "value": "3", "tone": "none", "note": "2 owe SGD 500.00 or more"},
-            {"label": "Suppliers overdue", "value": "SGD 1,895.00", "tone": "neg", "note": "2 invoices"},
-            {"label": "Due this week", "value": "SGD 210.00", "tone": "none", "note": "1 invoice; next week SGD 0.00"},
+            {"label": "Customers overdue", "value": "S$2,450.00", "tone": "neg", "delta": "+S$700.00 since 2026-11-17"},
+            {"label": "Customers with overdue", "value": "3", "tone": "none", "note": "2 owe S$500.00 or more"},
+            {"label": "Suppliers overdue", "value": "S$1,895.00", "tone": "neg", "note": "2 invoices"},
+            {"label": "Due this week", "value": "S$210.00", "tone": "none", "note": "1 invoice; next week S$0.00"},
         ])
         # The AP bands: the same totals and counts as the lines' band lines.
-        for band in ("Overdue: SGD 1,895.00, 2 invoices", "Due this week (2026-11-23 to 2026-11-29): SGD 210.00, 1 invoice",
-                     "Due next week (2026-11-30 to 2026-12-06): SGD 0.00, 0 invoices"):
+        for band in ("Overdue: S$1,895.00, 2 invoices", "Due this week (2026-11-23 to 2026-11-29): S$210.00, 1 invoice",
+                     "Due next week (2026-11-30 to 2026-12-06): S$0.00, 0 invoices"):
             self.assertIn(band, second["lines"])
         self.assertEqual(report_cells(report), [
             ("DEBT-A01", ["Example Trading A", "1,450.00", "0.00"], "none"),
             ("DEBT-N01", ["Example New Customer", "700.00", "+700.00"], "none"),
-            (None, ["1 more customer under SGD 500.00", "300.00", "0.00"], "muted"),
+            (None, ["1 more customer under S$500.00", "300.00", "0.00"], "muted"),
             (None, ["All customers overdue (3)", "2,450.00", "+700.00"], "total"),
             (None, ["Overdue, 2 invoices", "", "1,895.00"], "band_red"),
             ("CRED-B01", ["Example Supplier Japan", "2026-11-04", "1,335.00"], "item"),
@@ -906,9 +910,15 @@ class SummaryTests(TrackingTestCase):
                                                                               (None, "neg")])
         self.assertEqual(customers[1]["sub"], "Oldest 5 days (new), no payment on record")
         self.assertEqual(report["sections"][1]["rows"][1]["sub"], "Invoice PI-0501, JPY 150,000.00")
-        self.assertEqual(report["notes"][:2], [
-            "No supplier payments are keyed in AutoCount yet, so every supplier invoice reads unpaid.",
-            "These figures are not yet checked against the AutoCount aging menus."])
+        # Table-first (email tables E5): INFO, the week in the title (G2 L1), one note (G2 L2, decision 2A);
+        # the supplier-payment caveat sits with the supplier table.
+        self.assertEqual((report["title"], report["status"]), ("Weekly AR/AP summary, week of 23 Nov 2026", "INFO"))
+        self.assertEqual(report["notes"], [
+            "Not yet checked against the AutoCount aging menus. Details: ar_tracker_latest.csv and "
+            "ap_tracker_latest.csv on Drive; runbook: arap_aging_runbook.md."])
+        self.assertEqual(report["sections"][1]["intro"], "Selected suppliers. " + tracking.UNPAID)
+        self.assertEqual([c["label"] for c in report["sections"][0]["columns"]], ["Customer", "Overdue (S$)", "Change"])
+        self.assertNotIn("SGD", json.dumps(report).replace('"SGD"', ""))
         self.assertNotIn("CRED-B02", json.dumps(report))  # not selected
         # Week one has no earlier week: no change figure anywhere, as in the lines.
         self.assertEqual(first["report"]["kpis"][0]["note"], "No earlier week to compare yet")
@@ -920,8 +930,8 @@ class SummaryTests(TrackingTestCase):
         self.run_summary(TUE, transport)
         self.run_summary(self.MON_0930, transport, data=paid_book())
         report = json.loads(transport.calls[-1]["body"])["report"]
-        self.assertEqual(report["kpis"][0], {"label": "Customers overdue", "value": "SGD 250.00", "tone": "pos",
-                                             "delta": "-SGD 1,500.00 since 2026-11-17"})
+        self.assertEqual(report["kpis"][0], {"label": "Customers overdue", "value": "S$250.00", "tone": "pos",
+                                             "delta": "-S$1,500.00 since 2026-11-17"})
         self.assertEqual(len(report["kpis"]), 2, "no supplier tiles without selected suppliers")
         self.assertEqual(report["sections"][1], {"heading": "Supplier payments", "kind": "bullets", "columns": [],
                                                  "rows": [{"cells": ["None selected yet."], "style": "muted"}]})
@@ -947,9 +957,9 @@ class SummaryTests(TrackingTestCase):
         self.assertTrue(tracking.report_fits(report))
         self.assertTrue(all(1 <= len(s["rows"]) <= 25 for s in report["sections"]))
         customers, suppliers, not_keyed = report["sections"]
-        # 61 customers at or over SGD 500 (the 60 added and DEBT-A01): 20 listed, the rest counted.
+        # 61 customers at or over S$500 (the 60 added and DEBT-A01): 20 listed, the rest counted.
         self.assertEqual([r["cells"][:2] for r in customers["rows"][-3:]], [
-            ["+41 more: see ar_tracker_latest.csv", "25,420.00"], ["1 more customer under SGD 500.00", "300.00"],
+            ["+41 more: see ar_tracker_latest.csv", "25,420.00"], ["1 more customer under S$500.00", "300.00"],
             ["All customers overdue (62)", "39,520.00"]])
         self.assertEqual(len(customers["rows"]), 23)
         self.assertIn(["+5 more: see ap_open_items_latest.csv", "", "500.00"], [r["cells"] for r in suppliers["rows"]])
@@ -965,13 +975,17 @@ class SummaryTests(TrackingTestCase):
         self.assertIn("ALL CUSTOMERS OVERDUE (62)", sender["text"].upper())
 
     def test_the_report_never_grows_past_the_limits(self):
-        report = {"title": "t", "period": "p", "headline": "h", "kpis": [], "notes": [],
+        report = {"title": "t", "period": "p", "headline": "h", "kpis": [], "notes": ["n"],
                   "sections": [{"heading": "s", "kind": "bullets", "columns": [], "rows": [{"cells": ["x"]}] * 25}]}
         self.assertTrue(tracking.report_fits(report))
         for broken in ({**report, "sections": [{**report["sections"][0], "rows": [{"cells": ["x"]}] * 26}]},
                        {**report, "sections": [{**report["sections"][0], "rows": [{"cells": ["x" * 121]}]}]},
                        {**report, "sections": [{**report["sections"][0], "rows": [{"cells": ["x"], "sub": "y" * 201}]}]},
                        {**report, "headline": "h" * 201},
+                       {**report, "next": "x" * 201},
+                       {**report, "sections": [{**report["sections"][0], "intro": "i" * 201}]},
+                       {**report, "notes": ["n", "m"]},  # one small-print note (G2 L2)
+                       {**report, "notes": ["n" * 201]},
                        {**report, "notes": ["n" * 199] * 400}):
             self.assertFalse(tracking.report_fits(broken))
 
@@ -989,9 +1003,9 @@ def at(day, hour=9):
 
 HEADER_0930 = "Supplier invoices to pay soon (AutoCount data as at 2026-11-%02d 09:30 SGT):"
 FOOTER = ("Each invoice is listed once, 3 working days before it falls due (or on the first day it is keyed "
-          "after that). If an invoice is already paid, ignore its line.")
-PI_0503 = "- CRED-B03 Example Supplier Local, PI-0503: SGD 560.00, due Fri 2026-11-20"
-PI_0504 = "- CRED-B03 Example Supplier Local, PI-0504: SGD 210.00, due Tue 2026-11-24"
+          "after that). Runbook: arap_aging_runbook.md.")
+PI_0503 = "- CRED-B03 Example Supplier Local, PI-0503: S$560.00, due Fri 2026-11-20"
+PI_0504 = "- CRED-B03 Example Supplier Local, PI-0504: S$210.00, due Tue 2026-11-24"
 
 
 class ReminderTests(TrackingTestCase):
@@ -1078,7 +1092,7 @@ class ReminderTests(TrackingTestCase):
         self.run_reminder(at(19), transport, data=later, scope=scope)
         payload = json.loads(transport.calls[-1]["body"])
         self.assertEqual(payload["lines"], [
-            HEADER_0930 % 19, "- CRED-B09 Example New Supplier, PI-0509: SGD 300.00, due Mon 2026-11-23", PI_0504,
+            HEADER_0930 % 19, "- CRED-B09 Example New Supplier, PI-0509: S$300.00, due Mon 2026-11-23", PI_0504,
             "", FOOTER])
         self.assertEqual(sorted(k["creditor"] for k in payload["keyed"]), ["CRED-B03", "CRED-B09"])
         # The same later export with a list: only the listed supplier.
@@ -1099,7 +1113,7 @@ class ReminderTests(TrackingTestCase):
         payload = json.loads(call["body"].decode("ascii"))
         self.assertEqual(tuple(payload), tracking.REMINDER_PAYLOAD_KEYS)
         self.assertEqual((payload["schema"], payload["event"], payload["day"]),
-                         ("xb.ac2.ap_due_reminder.v1", "ac2_ap_due_reminder", "2026-11-17"))
+                         ("xb.ac2.ap_due_reminder.v2", "ac2_ap_due_reminder", "2026-11-17"))
         self.assertEqual(payload["run_id"], run_id.hex)
         # Every open selected invoice, listed or not, for the not-keyed check.
         self.assertEqual(payload["keyed"], [{"creditor": "CRED-B03", "doc_no": "PI-0503", "ref": "REF-503"},
@@ -1107,6 +1121,61 @@ class ReminderTests(TrackingTestCase):
         status = without_status_run_id((self.archive / arap.LAST_RUN_STATUS_NAME).read_text(encoding="utf-8"), run_id)
         for leak in ("CRED-B03", "PI-0503", "Example Supplier", "560"):
             self.assertNotIn(leak, status)
+
+    def test_the_reminder_is_a_to_do_table_one_row_per_invoice(self):
+        # Email tables E5: the AP_DUE reminder as a table-first report, the day in the title (G2 L1), one note
+        # (G2 L2) and one text line per row for the text-only fallback (G2 L3).
+        transport = Transport()
+        self.run_reminder(at(21), transport, data=self.foreign_book(), scope=self.FOREIGN_SCOPE)
+        payload = json.loads(transport.calls[-1]["body"])
+        report = payload["report"]
+        self.assertEqual({k: report[k] for k in ("title", "status", "period", "headline", "next", "notes", "kpis")}, {
+            "title": "3 supplier invoices to pay, Sat 21 Nov 2026",
+            "status": "TO DO",
+            "period": "AutoCount data as at 2026-11-21 09:30 SGT",
+            "headline": "S$1,440.00 in all; 1 already past its due date.",
+            "next": "Pay or schedule each invoice. If one is already paid, ignore its row.",
+            "notes": [FOOTER],
+            "kpis": [],
+        })
+        (table,) = report["sections"]
+        self.assertEqual((table["heading"], [c["label"] for c in table["columns"]]),
+                         ("", ["Supplier", "Invoice", "Due", "Amount (S$)"]))
+        self.assertEqual([(r["tag"], r["cells"], r["tones"][2], r.get("sub")) for r in table["rows"]], [
+            ("CRED-B03", ["Example Supplier Local", "PI-0503", "Fri 20 Nov 2026, past due", "560.00"], "warn", None),
+            ("CRED-B03", ["Example Supplier Local", "PI-0504", "Tue 24 Nov 2026", "210.00"], "none", None),
+            ("CRED-B07", ["Example Supplier Euro", "PI-0507", "Wed 25 Nov 2026", "670.00"], "none", "EUR 500.00"),
+        ])
+        invoice_lines = [line for line in payload["lines"] if line.startswith("- CRED-")]
+        self.assertEqual(len(invoice_lines), len(table["rows"]))
+        self.assertTrue(tracking.report_fits(report))
+        self.assertNotIn("SGD", json.dumps(payload))
+
+    @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to load the shared renderer")
+    def test_the_reminder_report_passes_the_senders_check(self):
+        transport = Transport()
+        self.run_reminder(at(21), transport, data=self.foreign_book(), scope=self.FOREIGN_SCOPE)
+        sender = shared_renderer(json.loads(transport.calls[-1]["body"])["report"])
+        self.assertEqual(sender["problem"], "")
+        self.assertIn("TO DO", sender["text"])
+        self.assertIn("Next: Pay or schedule each invoice.", sender["text"])
+
+    def test_a_day_with_nothing_to_list_has_no_report(self):
+        transport = Transport()
+        self.run_reminder(at(16), transport)
+        payload = json.loads(transport.calls[-1]["body"])
+        self.assertEqual((payload["lines"], payload["report"]), ([], None))
+
+    FOREIGN_SCOPE = {"creditors": ["CRED-B03", "CRED-B07"]}
+
+    @staticmethod
+    def foreign_book():
+        """The fake book plus a euro supplier with one invoice due Wed 25 Nov (EUR 500.00 at 1.34)."""
+        data = base.fixture_data()
+        data["ap_parties"].append(base.party("CRED-B07", "Example Supplier Euro", ccy="EUR"))
+        data["ap_invoice"].append(base.debit(507, "CRED-B07", "2026-11-16", "2026-11-25", "500.00", ccy="EUR",
+                                             rate="1.34", prefix="PI"))
+        return data
 
     def test_not_before_the_send_hour_and_never_when_off(self):
         transport = Transport()
@@ -1177,10 +1246,15 @@ class ReminderTests(TrackingTestCase):
         first = self.lines(transport)
         self.assertTrue(tracking.fits(first), (len(first), len("\n".join(first))))
         self.assertEqual(sum(line.startswith("- CRED-B03") for line in first), tracking.REMINDER_MAX_ITEMS)
-        self.assertIn("- +16 more in the next email.", first)  # 46 due: 30 listed
+        self.assertIn("- +22 more in the next email.", first)  # 46 due: 24 listed
+        report = json.loads(transport.calls[-1]["body"])["report"]
+        rows = report["sections"][0]["rows"]
+        self.assertEqual(len(rows), 25)  # 24 invoices and the "+22 more" row: the sender's row cap
+        self.assertEqual(rows[-1], {"cells": ["+22 more in the next email", "", "", ""], "style": "muted"})
+        self.assertTrue(tracking.report_fits(report))
         self.run_reminder(at(18), transport, data=data)
         second = self.lines(transport)
-        self.assertEqual(sum(line.startswith("- CRED-B03") for line in second), 16)
+        self.assertEqual(sum(line.startswith("- CRED-B03") for line in second), 22)
         self.assertEqual(len(json.loads(transport.calls[-1]["body"])["keyed"]), 47)
 
 
