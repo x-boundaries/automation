@@ -53,7 +53,7 @@ Both use the same internal threshold (not an owner setting, never in owner text)
 
 ## Emails (through `XB Ops Alert Email`, system `KIT-RETAG`)
 
-Only errors are emailed. A good run, a quiet run and a dry run send nothing. Every email is one `ERROR` with a table-first report (#117 email tables E3b): subject `[XB alert] <title>` with the title below (one fixed outcome per problem, so repeats thread in Gmail), one top line, a What / Status / Count / Detail table (one row per problem; a failed write's closed code is the row's small tag), "Next: Forward this email to Claude." and the runbook plus `KIT-RETAG ERROR <short>` in the small print. The plain-text part carries one line per table row. After the email the run ends as failed (`End Run As Failed`), also when the sender refuses or cannot send it.
+Only errors are emailed. A good run, a quiet run and a dry run send nothing. Every email is one `ERROR` with a table-first report (step E3b): subject `[XB alert] <title>` with the title below (one fixed outcome per problem, so repeats thread in Gmail), one top line, a What / Status / Count / Detail table (one row per problem; a failed write's closed code is the row's small tag), "Next: Forward this email to Claude." and the runbook plus `KIT-RETAG ERROR <short>` in the small print. The plain-text part carries one line per table row. After the email the run ends as failed (`End Run As Failed`), also when the sender refuses or cannot send it.
 
 | `short` | When | Subject title, then the top line |
 | --- | --- | --- |
