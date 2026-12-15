@@ -82,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
             "session": {"check_days": config.check_days, "keep_alive_only": config.keep_alive_only,
                         "headed": config.headed},
             "account": config.masked_account,
+            # The answer field's key names only; the account value is never read offline.
+            "account_source": {"operation": config.account_source.operation,
+                               "field": config.account_source.field_text},
             "alert": config.alert.enabled,
         })
     if args.command == "sign-in":

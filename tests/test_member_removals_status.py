@@ -5,8 +5,10 @@ The wrapper runs the removals tool's ``scheduled`` command as a child, then the 
 status folder for the daily health check. These tests prove: the child's argv, output and exit
 code are passed through; a stop at the time limit, a child that cannot start and a crash are
 reported; every status-file case keeps closed keys and codes only; a status-file failure never
-changes the exit code; the write is temp-then-replace; and the shared fixture is exactly what the
-writer produces. The real removals CLI answers in ``RealEngineTests`` (in process, against the
+changes the exit code; the file is written in place through the exporters' Drive-safe writer (a
+verified temp, then the same bytes into the existing file, never a rename: Drive for desktop keeps
+a renamed-over file as a numbered copy in the My Drive root); and the shared fixture is exactly
+what the writer produces. The real removals CLI answers in ``RealEngineTests`` (in process, against the
 removals tests' fake book) and ``RealSubprocessTests`` (real child processes).
 
 No AutoCount, Shopify, network or scheduled task. Fake data only (fake 9-digit numbers).
@@ -20,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,7 +35,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "directlocal"))
 sys.path.insert(0, str(ROOT / "tests"))
+sys.path.insert(0, str(ROOT / "scripts"))
 
+import autocount_stock_balance_hourly as stock  # noqa: E402  (the exporters' Drive-safe writer)
 import xb_member_benefits as mb  # noqa: E402
 import xb_member_removals as mr  # noqa: E402
 import xb_member_removals_status as ws  # noqa: E402
@@ -322,7 +327,7 @@ class StatusFolderTests(Base):
                 self.assertFalse((folder / ws.STATUS_NAME).exists())
 
     def test_write_failure_and_internal_error_keep_the_exit_code(self):
-        with mock.patch.object(ws.os, "replace", side_effect=PermissionError("locked")):
+        with mock.patch.object(stock, "overwrite_in_place", side_effect=PermissionError("locked")), mock.patch("time.sleep"):
             exit_code, _, err = self.wrap(FakeRunner(scheduled=(2, refused("clock_mismatch"), "")))
         self.assertEqual((exit_code, self.status_line(err)), (2, "write_failed"))
 
@@ -340,23 +345,83 @@ class StatusFolderTests(Base):
         exit_code, _, err = self.wrap(FakeRunner(scheduled=(2, refused("removals_config_invalid"), "")))
         self.assertEqual((exit_code, self.status_line(err), self.status()["refusal_code"]), (2, "written", "removals_config_invalid"))
 
-    def test_temp_then_replace(self):
-        stale = self.status_dir / (ws.STATUS_NAME + ".tmp")
-        stale.write_text("left over", encoding="utf-8")
-        (self.status_dir / ws.STATUS_NAME).write_text("old", encoding="utf-8")
-        moves = []
-        real_replace = os.replace
+    def target(self) -> Path:
+        return self.status_dir / ws.STATUS_NAME
 
-        def replace(src, dst):
-            moves.append((Path(src).name, Path(dst).name, json.loads(Path(src).read_text(encoding="utf-8"))["schema"]))
-            real_replace(src, dst)
+    def expected_bytes(self) -> bytes:
+        return (json.dumps(self.status(), indent=2) + "\n").encode("ascii")
 
-        with mock.patch.object(ws.os, "replace", side_effect=replace):
-            self.wrap(FakeRunner())
-        self.assertEqual(moves, [(ws.STATUS_NAME + ".tmp", ws.STATUS_NAME, ws.STATUS_SCHEMA)])
-        self.assertFalse(stale.exists())
+    def assert_only_the_status_file(self):
         self.assertEqual(sorted(p.name for p in self.status_dir.iterdir()), [ws.STATUS_NAME])
-        self.assertEqual(self.status()["schema"], ws.STATUS_SCHEMA)
+
+    def test_written_in_place_never_renamed(self):
+        """Drive for desktop keeps every file a rename replaces as a numbered copy in the My Drive
+        root (#117, 6 Dec 2026): the status file keeps its file identity and nothing is renamed."""
+        renames = []
+
+        def record(name):
+            def call(src, dst, *args, **kwargs):
+                renames.append((name, Path(src).name, Path(dst).name))
+                raise AssertionError("rename into the status folder")
+            return call
+
+        with mock.patch("os.replace", side_effect=record("replace")), mock.patch("os.rename", side_effect=record("rename")):
+            _, _, first = self.wrap(FakeRunner())
+            self.assertEqual(renames, [])
+            identity = os.stat(self.target()).st_ino
+            exit_code, _, second = self.wrap(FakeRunner(scheduled=(3, scheduled_answer(alerts=["clock_mismatch"]), "")))
+        self.assertEqual(renames, [])
+        self.assertEqual((self.status_line(first), self.status_line(second), exit_code), ("written", "written", 3))
+        self.assertEqual(os.stat(self.target()).st_ino, identity)
+        self.assertEqual(self.status()["result"], "completed_with_alerts")
+        self.assertEqual(self.target().read_bytes(), self.expected_bytes())
+        self.assert_only_the_status_file()
+
+    def test_a_target_that_cannot_be_written_keeps_the_old_file_and_removes_the_temp(self):
+        self.target().write_bytes(b'{"old": true}\n')
+        os.chmod(self.target(), stat.S_IREAD)
+        self.addCleanup(os.chmod, self.target(), stat.S_IREAD | stat.S_IWRITE)
+        with mock.patch("time.sleep"):  # the writer's retries for a file a sync client holds
+            exit_code, _, err = self.wrap(FakeRunner(scheduled=(2, refused("clock_mismatch"), "")))
+        self.assertEqual((exit_code, self.status_line(err)), (2, "write_failed"))
+        self.assertEqual(self.target().read_bytes(), b'{"old": true}\n')
+        self.assert_only_the_status_file()
+
+    def test_a_temp_copy_that_does_not_reread_is_never_written(self):
+        self.target().write_bytes(b'{"old": true}\n')
+
+        def bad_copy(path, data):
+            stock.write_exclusive(path, data[:-2])
+
+        with mock.patch.object(stock, "copy_bytes_exclusive", side_effect=bad_copy):
+            exit_code, _, err = self.wrap(FakeRunner())
+        self.assertEqual((exit_code, self.status_line(err)), (0, "write_failed"))
+        self.assertEqual(self.target().read_bytes(), b'{"old": true}\n')
+        self.assert_only_the_status_file()
+
+    def test_a_target_that_does_not_reread_is_reported_and_the_temp_removed(self):
+        def short_write(path, data):
+            Path(path).write_bytes(data[:-2])
+
+        with mock.patch.object(stock, "overwrite_in_place", side_effect=short_write):
+            exit_code, _, err = self.wrap(FakeRunner(scheduled=(3, scheduled_answer(alerts=["x"]), "")))
+        self.assertEqual((exit_code, self.status_line(err)), (3, "write_failed"))
+        self.assert_only_the_status_file()
+
+    def test_a_stale_temp_from_a_stopped_run_is_cleared(self):
+        stale = self.status_dir / (".%s.%s.tmp" % (ws.STATUS_NAME, ws.TEMP_TAG))
+        stale.write_text("left over", encoding="utf-8")
+        _, _, err = self.wrap(FakeRunner())
+        self.assertEqual(self.status_line(err), "written")
+        self.assertEqual(self.target().read_bytes(), self.expected_bytes())
+        self.assert_only_the_status_file()
+
+    def test_a_writer_that_cannot_load_never_changes_the_exit_code(self):
+        with mock.patch.object(ws, "drive_writer", side_effect=ImportError("writer")):
+            exit_code, out, err = self.wrap(FakeRunner(scheduled=(3, scheduled_answer(alerts=["clock_mismatch"]), "")))
+        self.assertEqual((exit_code, self.status_line(err)), (3, "internal_error"))
+        self.assertIn('"alerts":["clock_mismatch"]', out)
+        self.assertFalse(self.target().exists())
 
 
 class ContractTests(unittest.TestCase):

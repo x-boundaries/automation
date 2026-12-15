@@ -164,7 +164,7 @@ When the bridge gave no answer at all (reason `bridge_no_answer`), `detail` says
 - `exit_code`: the process exit code in hex (`0xC00000FD` is a stack overflow);
 - `last_step`: the last step the bridge named on its error output before it stopped, such as `PurchaseInvoice.PartialTransfer`. The bridge writes only fixed step names there.
 
-The file is replaced whole (written to a temporary name, then renamed). The poster rewrites it only when something changed (a new answered `approved_at` or `requested_at` counts, even with the same status and reason), and rewrites a missing one.
+The file is written in place, never by a rename: a temporary copy beside it must re-read to the same bytes, then those bytes go into the existing file, which must re-read to them, and the copy is removed (the stock and AR/AP exporters' own writer, `publish_verified` in `scripts/autocount_stock_balance_hourly.py`). Drive for desktop keeps every file a rename replaces as a parentless numbered copy in the My Drive root. A write that fails leaves the old file and fails the run (`result_write_failed`). The poster rewrites it only when something changed (a new answered `approved_at` or `requested_at` counts, even with the same status and reason), and rewrites a missing one.
 
 ## Settings
 
@@ -208,7 +208,7 @@ python autocount-ap-poster\xb_ap_poster.py <command> --settings <path>
 | `session-smoke` | logs in as the posting user and runs the session a post uses up to `PurchaseInvoiceCommand.Create` (pins, login, book check), then finds the transfer and save calls; no `AddNew`, no `Save`. Prints `steps` reached and, on failure, the same `detail` as a held post. Works with `dry_run` on | nothing in the book (AutoCount may note the login itself) |
 | `transfer-preview --row-id <row_id>` | test book only, with `dry_run` on or off: for one approved row whose guards all pass, the bridge runs a post's own steps (`AddNew`, header and marker, `PartialTransfer` per line) and its pre-save check, then stops. No claim and no `Save`: AutoCount drops the unsaved document. Prints the check's answer (`ok`, `header_ok`, `problem`), the row counts, the detail column names that may hold the source line (`source_columns`) and, per transferred row: the item code's last 3 characters, quantity, unit price, source type and line key, the plan line its source key names (`plan_line`, empty while the key is), which checked cells are empty, which source columns are filled, and the number in each filled numeric source column (`numbers`). A row a post would hold gets `row_would_hold` with its reasons, and the bridge is not started | nothing in the book (AutoCount may note the login itself) |
 | `counts` | PI and AP invoice row counts (to prove a dry run wrote nothing) | nothing |
-| `run` | one poster run | results, audit; AutoCount only when switched on |
+| `run [--status-dir <folder>]` | one poster run; with `--status-dir`, then `last_run_status.json` in that folder (Status file, below) | results, audit, the status file; AutoCount only when switched on |
 | `status` | the ledger's view of each row, and `login_hold` (`since`, `night_failures`, `night_try`) or null | nothing |
 | `proof-native-duplicate --row-id <id>` | test book only: posts an approval whose only failing guard is the duplicate supplier invoice number, to prove AutoCount refuses it too | test book |
 
@@ -216,9 +216,36 @@ python autocount-ap-poster\xb_ap_poster.py <command> --settings <path>
 
 Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attention` in the output and the audit); 3 stopped by `STOP`; 4 another run holds the lock.
 
+## Status file (for the daily health check)
+
+`run --status-dir <folder>` writes `last_run_status.json` into that folder after every run, however the run ended: fine, needing attention, stopped, locked out, failed, or an unexpected error (that one is first recorded in the audit as `run_failed` with reason `unexpected_error` and a `run_end`, so the statuses of the next 24 hours count it, then raised as before; its text is never written). The scheduled task passes a Drive-synced folder, so the daily health check on the server PC can read it. The file is written in place through the same writer as the result files, never by a rename. Schema `xb.ap_poster.status.v1`; the shared example is [tests/fixtures/ap_poster_status.fake.fixture](../tests/fixtures/ap_poster_status.fake.fixture). It holds closed keys, codes and counts only: never a row id, supplier, creditor, invoice number, amount or path.
+
+| Key | Meaning |
+| --- | --- |
+| `schema`, `finished_at` | the schema, and when the run ended (SGT, `+08:00`) |
+| `book_live`, `dry_run` | whether the settings name the live book; the settings' `dry_run` |
+| `exit`, `result` | the run's exit code, and `ok` (0), `attention` (2), `stopped` (3, the `STOP` file), `locked` (4, another run holds the lock) or `failed` (the run failed: `run_failed`, an unreadable audit, or an unexpected error, exit 1) |
+| `attention` | every code below, each with how many runs of the 24 hours up to `finished_at` raised it (this run included; from the audit's `run_end` lines, plus `run_failed` for a run that failed), so a problem at 10:00 still shows at the next morning's health check after many clean runs: `ac2_login_refused`, `run_failed`, `readback_mismatch`, `undo_readback_mismatch`, `posted_after_bridge_error`, `more_than_one_pi_with_marker`, `post_recovered_after_crash`, `cancel_recovered_after_crash`, `bridge_no_answer`, `bridge_timeout`, `bridge_output_unreadable`, `post_unconfirmed`, `autocount_build_not_qualified`, `undo_failed`, `undo_pi_not_ours`, `undo_waiting_dry_run`, and `unknown` for any other code (a bridge error code, an unreadable queue file); the audit's `run_end` line has the codes themselves |
+| `login_hold` | null, or `since` (the date of the refused login that set it) and `night_failures` (refusals at the night retry since then) |
+| `rows` | `held_auto` (held by a check, tried again by itself), `held_new_tick` (not posted: waits for a new tick), `waiting_login` (held by a refused login until the night retry), `posted_24h` (PIs posted in the last 24 hours), `dry_run` (dry-run answers) |
+
+`rows` and `login_hold` are both null when the run could not read its audit (`locked`, or `failed` before reading it), so a null `login_hold` means "no hold" only when `rows` is not null. `attention` then holds this run's own codes only (a `failed` run always counts `run_failed`).
+
+The status file never changes the run: the run goes first, and the poster then writes one line to stderr, `{"ap_poster_status": "written"}`, or instead of `written`: `status_dir_invalid` (the folder is not an existing full path, or it is the state or queue folder or inside one), `write_failed` or `internal_error`. A run with bad settings (exit 1) writes no status file; the health check then sees the file grow old. `--status-dir` goes with `run` only (`status_dir_run_only` otherwise).
+
+## Scheduled task
+
+[scripts/install_autocount_ap_poster_task.ps1](../scripts/install_autocount_ap_poster_task.ps1) registers `\XB\XB-APPoster`: `python autocount-ap-poster\xb_ap_poster.py run --settings <live settings> --status-dir <status folder>` from a pinned clone.
+
+- **When:** one trigger, a one-time start at 00:05 that repeats every 15 minutes with no end: runs start at :05, :20, :35 and :50, away from member sync (:00, :15, :30, :45) and member tags (:11). The 00:05 run is the night login retry. `-OffsetMinutes` moves the 5 (1 to 14, never 11).
+- **How:** IgnoreNew (a start is skipped while a run is still going), a 10-minute limit, LeastPrivilege, LogonType Password as the Windows account that holds the `AUTOPOST` and SQL reader credential entries (hold 5).
+- **Dry run by default:** without `-Register` it checks everything and prints the exact task XML; it reads nothing from Task Scheduler. It checks the settings with the task's own `python.exe` (`check-config`), refuses the live book with `dry_run` false (posting is switched on later, in the settings), refuses a status folder that is the state or queue folder or inside one, and refuses a name other than `XB-APPoster` or `XB-APPoster-<word>` (for example `XB-APPoster-Test` for the test book). `-Register` also needs a pinned clone, refuses a task that already exists, and asks for the account's Windows password (straight to Task Scheduler).
+- **Upgrades:** a new pinned clone, then [scripts/xb_repoint_task_clone.ps1](../scripts/xb_repoint_task_clone.ps1) re-points the task (dry run first; `-Apply` with the owner's OK). The settings and state folders stay where they are.
+- **Off switch:** `Disable-ScheduledTask -TaskPath \XB\ -TaskName XB-APPoster`. For an instant stop, the `STOP` file.
+
 ## Failure and recovery
 
-- **A run fails** (SQL down, credential missing): exit 2, `run_failed` in the audit, nothing half-done. Fix the cause; the next run carries on.
+- **A run fails** (SQL down, credential missing): exit 2, `run_failed` in the audit, nothing half-done. Fix the cause; the next run carries on. An unexpected error (a bug) exits 1 with Python's error after the same `run_failed` (reason `unexpected_error`).
 - **AutoCount refuses the login** (`ac2_login_refused`; no free licence seat, or a wrong password or an inactive `AUTOPOST`, which AutoCount answers alike). Nothing reaches AutoCount before the login, so nothing is half-done.
   - The run stops calling AutoCount: the approval that met the refusal and every approval behind it are `HELD` `ac2_login_refused` with `retry: "auto"`, and undos wait. Exit 2.
   - A login hold is set (`login_refused` in the audit). While it is set, a run by day makes no login and adds no audit line per row; an approval ticked meanwhile waits for the night too.
@@ -274,11 +301,34 @@ AutoCount's own SDK connects to SQL Server with its built-in admin login whichev
 4. **Brimag goes live on tax code `NR`** (the accountant's answer, 10 Dec 2026): the live settings carry `suppliers.brimag.tax_code` `NR`, and Brimag's live PC lines carry `NR` (otherwise every row holds with `pc_tax_code_mismatch`). The accountant still confirms the creditor terms. The test proof runs on `TX`, the test PC's tax code.
 5. **Live user:** done 15 Dec 2026. `AUTOPOST` is in its own group only (not `ADMINS`), with the 11 rights the test-book proof needed; `check-rights` and `session-smoke` answered ok. Its credential entry is stored for the Windows account that will run the scheduled task, so the task at hold 6 runs as that account (another account would need the entry stored again).
    - The rights are what the test-book proof used (the test book had a broad PI set for the proof); the live settings' `ac2.expected_rights` hold that list, and `check-rights` proves the live user holds exactly it.
-6. **Scheduled task** installed on the server from a pinned clone, and run failures routed to the ops alert email.
+6. **Scheduled task** installed on the server from a pinned clone (Scheduled task, above), writing the status file into a Drive-synced folder, and the daily health check's `ap_poster` job reading it, so a run failure or a refused night retry reaches the 07:30 health email and from there the ops alert email. The health job is a separate change; until it is deployed nothing watches the poster.
 7. Owner phrase **"OK AP posting on Brimag"**: settings `book` live, `live_ok` true, `dry_run` false, Brimag `enabled` true, `from_date` 2027-01-01.
+
+## Switch-on, in order
+
+Each step with an owner phrase or a VM change needs the owner's OK at that time. [docs/ap_approvals.md](../docs/ap_approvals.md) live steps 4 and 5 are the approval side of steps 2 and 6 here.
+
+1. **Code merged:** the refused-login hold and night retry, the approval page wording, this status file and installer, and the health job `ap_poster`. The backup restore test has passed (planned separately).
+2. **"OK AP approvals on"** ([docs/ap_approvals.md](../docs/ap_approvals.md) live step 4, including 4.1: the live Sync, Daily Notices and notice email updated from the merged exports, so the held-by-login wording is live).
+3. **On the server:** a pinned clone of merged main, and the live settings:
+   - `book` `AED_XBOUNDARIES`, `live_ok` true, **`dry_run` true**;
+   - `ac2.credential_target` `XB-AC2-APPoster`, `ac2.assembly_pins` from `probe`, `ac2.expected_rights` the 11 rights (hold 5);
+   - `sql.identity` the read-only login `xb_ac2_readonly` (`sql_login`, its Credential Manager entry);
+   - Brimag `tax_code` `NR`, `enabled` false; `from_date` 2027-01-01; `run_budget_seconds` 240.
+
+   Then, with that settings file: `check-config` (the server sees the queue folders), `check-schema`, `check-rights --user AUTOPOST`, `probe` (pins), `session-smoke` (one login) and `counts` (note the numbers).
+4. **Install the task** (hold 6) with `-StatusDir` the Drive-synced status folder: the installer's dry run, then `-Register`, then one `Start-ScheduledTask` and a look at `last_run_status.json` (`result` `ok`, `dry_run` true). This is a **dry-run soak on the live book**: the poster never logs in, and each real approval gets a `DRY_RUN` row saying it would post or hold. Before any write it proves on the live book the creditor mapping, the `NR` tax code on the live PC lines (else `pc_tax_code_mismatch`, hold 4) and the PC quantities and prices. Wanted before step 6: at least one Brimag row `would: post`, and `counts` unchanged.
+5. **Server PC health settings:** add the `ap_poster` status folder and its `expected` block to the health settings **in the same step as** deploying the health checker that knows the job. The checker wants exact key sets: a checker without the keys in its settings stops at `settings_keys`, and the 07:30 run then fails into the 08:15 dead-man email. Then switch the job on and read back one health run.
+6. **"OK AP posting on Brimag"** (hold 7) together with **"OK AP approvals go-live"** (ap_approvals live step 5): in the settings `dry_run` false and Brimag `enabled` true (no reinstall: the task reads the settings on every run). Watch the first post: `counts` +1, result `POSTED`, no `readback_mismatch_*`, `last_run_status.json` `result` `ok`; accounts open the PI in AutoCount and confirm it.
+7. **Rollback, any time:** create `STOP` in the state folder (instant), or set `dry_run` true; disable the task; undo posted rows from the Sheet. Approvals already in the queue wait; nothing is lost.
+
+Notes for go-live:
+- **Invoices dated before `from_date`** (2027-01-01) are held `before_from_date` for good: with a December go-live, Brimag invoices dated December 2026 are keyed by hand. Tell accounts.
+- **Seat release is not proven at seat level.** Member sync has logged in through the SDK about 100 times a day for weeks with no licence lockout reported, so a finished SDK process most likely frees its seat (an inference, not a proof). `AUTOPOST` is its own user and takes its own seat for a few seconds per post. The night retry and its health alert are the backstop; if it fires, the likely causes are AutoCount left open overnight on a PC, or the licence count.
 
 ## Tests
 
-- `python -m unittest tests.test_autocount_ap_poster` (any OS): decision matrix, guards, crash recovery, undo, the refused-login hold and night retry (a table of every hold state, run time and answer), the run budget, the SQL identity check, settings, file contract.
+- `python -m unittest tests.test_autocount_ap_poster` (any OS): decision matrix, guards, crash recovery, undo, the refused-login hold and night retry (a table of every hold state, run time and answer), the run budget, the SQL identity check, settings, file contract, and the status file (closed keys, no row data, every run outcome, a folder that cannot be used never changing the run).
+- `python -m unittest tests.test_autocount_ap_poster_installer_ps` (Windows PowerShell 5.1): the task installer's dry run only (the trigger, limits and account settings in the printed XML, the offset and name rules, the live book refused with `dry_run` false, the status folder rules), and proof that the dry run never loads Task Scheduler's module. Nothing is ever registered.
 - `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes, including the real session path (login through the member adapter, pins, book check, post, the read-only session smoke and the transfer preview, and a refused login that stops at `Bridge.Login` before any claim) against a stand-in AutoCount folder whose assemblies need a version redirect.
 - CI: `.github/workflows/autocount-ap-poster-tests.yml`.
