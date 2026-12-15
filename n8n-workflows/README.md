@@ -10,10 +10,12 @@ The production n8n instance runs from a Docker Compose stack outside this reposi
 
 | Key | Pinned value | Why |
 | --- | --- | --- |
-| `N8N_IMAGE` | `docker.n8n.io/n8nio/n8n:2.48.5` | #332 Q4, 21 Nov 2026: the stack no longer follows `:stable`, so a pull or an image update cannot move n8n to 3.x by itself. The runbooks in this directory are checked against `n8n@2.48.5`. |
-| `N8N_RUNNERS_TASK_TIMEOUT` | `300` | #332 Q5, 20 Nov 2026: keeps the 2.x Code node task timeout (300 s) after a 3.x upgrade, where the default drops to 60 s. No effect on 2.x. |
+| `N8N_IMAGE` | `docker.n8n.io/n8nio/n8n:3.6.4` | #332 slice U, 15 Dec 2026: the instance moved from 2.48.5 to 3.6.4 (the `stable` release that day). An exact version tag, never `:latest` or `:stable`, so a pull or the menu's Update cannot move n8n to another version by itself. |
+| `N8N_RUNNERS_TASK_TIMEOUT` | `300` | #332 Q5, 20 Nov 2026: keeps the Code node task timeout at 300 s on 3.x, where the default is 60 s. |
 
-- Change `N8N_IMAGE` only on purpose, for a 3.x upgrade, after a backup and an approved G-plan in #332.
+- Change `N8N_IMAGE` only on purpose, for a version change, after a backup and an approved plan in #332. The menu's Update pulls whatever tag `N8N_IMAGE` names; it does not change the tag.
+- **3.x database migrations are one-way.** Going back to 2.48.5 needs both the 15 Dec 2026 pre-upgrade database dump and `N8N_IMAGE=docker.n8n.io/n8nio/n8n:2.48.5`; a database that 3.x has started on never runs on 2.x. Anything written after that dump is lost.
+- The runbooks in this directory that cite `n8n@2.48.5` source were checked against that version. On 3.6.4 the 19 active workflows kept their versions, every webhook route registered and all credentials decrypted (15 Dec 2026 smoke); recheck a cited source behaviour against 3.6.4 the next time its runbook step is used.
 - cloudflared is **not** pinned, on purpose: it stays on `cloudflare/cloudflared:latest` and updates through the menu's Update (owner, 22 Nov 2026). Do not add a cloudflared pin.
 - Hardening (#332 F2, F3, F5, 22 Nov 2026): the production compose fails closed when `N8N_IMAGE` is missing (`${N8N_IMAGE:?...}`, no `:stable` fallback); the menu's Restart and Start tunnel recreate with `--pull never`, so Restart and Start tunnel never pull; Update and Restore do (Restore uses the backup's `N8N_IMAGE`, see below), and plain Start pulls only when the image is missing locally; cloudflared receives only `TUNNEL_TOKEN`, not the whole `.env`.
 - **Never re-copy the setup templates over the live files.** The production menu is a copy of the Toolkit `n8n-environment-setup` template, and the production compose is a derivative of that template with local XB changes. Re-copying either one would undo these fixes.
