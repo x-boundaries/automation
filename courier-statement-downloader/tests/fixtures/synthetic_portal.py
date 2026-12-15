@@ -35,6 +35,9 @@ OTHER_ACCOUNT_NAME = "Other Example Sdn Bhd"
 # Expiry modes: how the portal treats a run (see Scenario.expiry).
 EXPIRY_MODES = ("", "redirect_login", "spa_login", "human_check", "api_42401", "api_401", "signed_out",
                 "server_error", "no_marker", "api_other", "api_needed_other")
+# Profile answer modes: how the page's own ``_m=get_corporate`` answer looks (see Scenario.corporate).
+CORPORATE_MODES = ("", "none", "ret_other", "ret_10001", "field_missing", "field_object", "oversized",
+                   "twice_differ", "elsewhere")
 # Renewal modes: what the statement page's own token renewal does (see Scenario.refresh).
 REFRESH_MODES = ("", "ok", "10001", "10004", "bad", "twice", "http_500")
 
@@ -45,7 +48,8 @@ class Scenario:
     drift: bool = False
     expiry: str = ""                            # see EXPIRY_MODES; "" = the session works
     refresh: str = ""                           # see REFRESH_MODES; "" = no renewal this visit
-    account_name: str = FAKE_ACCOUNT_NAME       # the business name the page header shows
+    account_name: str = FAKE_ACCOUNT_NAME       # the company name in the page's own profile answer
+    corporate: str = ""                         # see CORPORATE_MODES; "" = one answer holding the name
     post_order_on_load: bool = False
     telemetry_on_load: bool = False
     pushstate_on_load: bool = False
@@ -98,6 +102,7 @@ class SyntheticPortal:
         self.token = ""
         self.tokens_issued: list[str] = []
         self.sign_ins = 0
+        self.corporate_calls = 0
         portal = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -169,8 +174,14 @@ class SyntheticPortal:
                     if not self._signed_in():
                         return self._json({"ret": 10001})
                     return self._json({"ret": 0, "data": {"rows": len(scenario.months)}})
+                if path == "/index.php/" and operation == "get_corporate":
+                    if not self._signed_in():
+                        return self._json({"ret": 10001})
+                    return self._json(portal.corporate_answer())
                 if path == "/index.php/" and operation == "banner":
                     # A widget the statement page does not need.
+                    if scenario.corporate == "elsewhere":  # the name field, but in another operation's answer
+                        return self._json({"ret": 0, "data": {"corp_name": scenario.account_name}})
                     return self._json({"ret": 7 if scenario.expiry == "api_other" else 0})
                 if path.startswith("/statements/files/"):
                     if not self._signed_in():
@@ -248,6 +259,30 @@ class SyntheticPortal:
             self.tokens_issued.append(self.token)
             return self.token
 
+    def corporate_answer(self) -> dict:
+        """The profile answer. Its data also holds a canary token that must never
+        leave the answer (the bot reads one configured field and keeps its digest)."""
+
+        mode = self.scenario.corporate
+        with self._lock:
+            self.corporate_calls += 1
+            second = self.corporate_calls % 2 == 0
+        if mode == "ret_other":
+            return {"ret": 30005, "msg": "Busy"}
+        if mode == "ret_10001":
+            return {"ret": 10001, "msg": "Please sign in again"}
+        name: object = self.scenario.account_name
+        if mode == "twice_differ" and second:
+            name = OTHER_ACCOUNT_NAME
+        if mode == "field_object":
+            name = {"en": name}
+        data = {"corp_id": 999, "corp_name": name, "im_token": "canary-im-" + uuid.uuid4().hex}
+        if mode == "field_missing":
+            del data["corp_name"]
+        if mode == "oversized":
+            data["pad"] = "x" * 300_000
+        return {"ret": 0, "data": data}
+
     def count(self, method: str, prefix: str) -> int:
         with self._lock:
             return sum(1 for m, p in self.requests if m == method and p.startswith(prefix))
@@ -308,7 +343,9 @@ class SyntheticPortal:
             first_year = ""
             plain_rows = "".join(self._row_html(m, _label(m), row_class) for m in scenario.months)
         title = "" if scenario.expiry == "no_marker" else '<h1 id="statements-title">Statements</h1>'
-        header = f'<header><span id="account-name">{scenario.account_name}</span></header>'
+        # The page shows no company name: the account comes from the profile answer only.
+        header = '<header><span id="account-name">Account</span></header>'
+        corporate_calls = {"none": 0, "elsewhere": 0, "twice_differ": 2}.get(scenario.corporate, 1)
         extra = [self._telemetry_js()]
         if scenario.post_order_on_load:
             extra.append("fetch('/api/orders', {method: 'POST', body: '{}'}).catch(() => {});")
@@ -394,6 +431,9 @@ async function load() {{
     await fetch('/index.php/?_m=refresh_token', {{method: 'POST', headers: {{'Content-Type': 'application/json'}},
       body: '{{"source":"restore"}}'}}).catch(() => {{}});
   }}
+  for (let i = 0; i < {corporate_calls}; i++) {{
+    await fetch('/index.php/?_m=get_corporate').catch(() => {{}});
+  }}
   fetch('/index.php/?_m=banner').catch(() => {{}});
   const r = await fetch('/index.php/?_m=statement_list').catch(() => null);
   const j = r ? await r.json().catch(() => ({{}})) : {{}};
@@ -435,12 +475,12 @@ def portal_config(portal: SyntheticPortal, root: Path, **overrides) -> dict:
         "account": {
             "expected_sha256": hashlib.sha256(b"example trading pte ltd").hexdigest(),
             "masked": "***ltd",
+            "source": {"operation": "_m=get_corporate", "field": "data.corp_name"},
         },
         "alert": {"enabled": False},
         "selectors": {
             "logged_in": "#statements-title",
             "signed_out": "#signed-out",
-            "account_marker": "#account-name",
             "statement_row": "tr.statement-row",
             "row_month": "td.month",
             "summary_download": "button.dl-summary",
