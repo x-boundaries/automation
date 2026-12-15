@@ -105,9 +105,12 @@ class N8nExportGuardsWorkflowTests(unittest.TestCase):
         start = readme.index("## Production n8n instance pins (#332)")
         section = readme[start:readme.index("## Current Workflow Exports", start)]
         for phrase in (
-            "| `N8N_IMAGE` | `docker.n8n.io/n8nio/n8n:2.48.5` |",
+            # #332 slice U (15 Dec 2026): live moved to 3.6.4 and follows :latest by owner choice ("B").
+            "| `N8N_IMAGE` | `docker.n8n.io/n8nio/n8n:latest` (3.6.4 as of 15 Dec 2026) |",
             "| `N8N_RUNNERS_TASK_TIMEOUT` | `300` |",
-            "Change `N8N_IMAGE` only on purpose, for a 3.x upgrade, after a backup and an approved G-plan in #332.",
+            "**Before any menu Update, take a backup (menu 7, Back up now) and read the new n8n release notes:**",
+            "The menu's Update pulls the tag `N8N_IMAGE` names and recreates n8n; it does not change the tag.",
+            "**3.x database migrations are one-way.**",
             "backups made before 21 Nov 2026 carry `N8N_IMAGE=docker.n8n.io/n8nio/n8n:stable`",
             "After a restore from one, check `N8N_IMAGE` and the running n8n version",
             # Controller note (hardening report, 22 Nov 2026): cloudflared stays unpinned by owner choice; the
