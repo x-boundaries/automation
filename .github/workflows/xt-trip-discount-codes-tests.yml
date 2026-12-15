@@ -13,6 +13,8 @@ on:
       - "n8n-workflows/xt_till_status_alert.workflow.json"
       - "tests/test_xt_till_status_alert_workflow.py"
       - "directlocal/xb_xt_till_status.py"
+      # #355 S1: the traveller phone tests share their number vectors with the member sync's phone rule.
+      - "directlocal/xb_member_sync.py"
       - "n8n-workflows/ops_alert_email.workflow.json"
       - "n8n-workflows/xb_daily_health.workflow.json"
       - "n8n-workflows/README.md"

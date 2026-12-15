@@ -78,6 +78,11 @@ HEADERS = ["Ready", "Row no.", "Guest name", "Email", "Trip", "Trip code", "Invo
 PAX = "Participant no. on booking"
 PAX_AT = 12
 PAX_HEADERS = HEADERS[:PAX_AT] + [PAX] + HEADERS[PAX_AT:]
+# #355 S1 (G0 no-phone, 15 Dec 2026): the consultant's WhatsApp column, after Email in his block (read only). The
+# workflow copies it onto each made code as the admin-only metafield xb_xt.traveller_phone for the till tool (S2).
+PHONE = "Phone (WhatsApp)"
+PHONE_HEADERS = HEADERS[:4] + [PHONE] + HEADERS[4:]
+CUSTOMER_AT = HEADERS.index("Shopify customer ID")
 STATUSES = ["CHECK_ROW", "NEEDS_EMAIL", "NEEDS_SHOPIFY_ACCOUNT", "CHECK_EMAIL", "CONFLICT", "HELD", "ERROR", "DONE",
             "ADOPTED", "EXPIRED_NO_ACCOUNT"]
 NODE_TYPES = {
@@ -185,6 +190,13 @@ def layout(**columns):
     return value
 
 
+def export_layout(**columns):
+    """The export layout with some roles renamed: the participant sheets below have no WhatsApp column."""
+    value = copy.deepcopy(EXPORT_LAYOUT)
+    value["columns"].update(columns)
+    return value
+
+
 def row(ready=True, invoice="INV-000123", email="traveller1@example.com", trip="Fake Trip", deposit=None,
         departure=None, status="", code="", created="", ends="", pax=None, name="Fake Traveller"):
     """One fake row in layout v3 order (A-T); `pax` inserts a traveller cell at PAX_AT (see PAX_HEADERS)."""
@@ -240,6 +252,10 @@ def adopt_ok(write):
         "__typename": "DiscountCodeBasic", "usageLimit": 3, "endsAt": iso(write["end_iso"])}}, "userErrors": []}}}
 
 
+def default_write_ok(write):
+    return {"create": create_ok, "adopt": adopt_ok, "phone": phone_ok}[write["kind"]](write)
+
+
 def account_ok(account, num=7700):
     return {"data": {"customerCreate": {"customer": {"id": "gid://shopify/Customer/%d" % num}, "userErrors": []}}}
 
@@ -251,6 +267,54 @@ def read_back_ok(account, num=7700, **changes):
              "defaultEmailAddress": {"emailAddress": account["email"], "marketingState": "NOT_SUBSCRIBED"}}
     found.update(changes)
     return {"data": {"customer": found}}
+
+
+def prow(phone="", customer="", **kw):
+    """One fake row for PHONE_HEADERS: `row()` with the WhatsApp cell after Email and the customer ID cell set."""
+    cells = row(**kw)
+    cells += [""] * (len(HEADERS) - len(cells))
+    cells[CUSTOMER_AT] = customer
+    cells.insert(4, phone)
+    while cells and cells[-1] == "":
+        cells.pop()
+    return cells
+
+
+def mobile(n, lead="9"):
+    """A fake Singapore-shaped 8-digit mobile, built at run time: no phone-shaped text in this public file."""
+    return lead + "%07d" % n
+
+
+def member_no(n, lead="9"):
+    """The member-number form of mobile(n): 65 and the 8 digits."""
+    return "65" + mobile(n, lead)
+
+
+def made(n, phone, customer=None, status="DONE", ends=None, code=None):
+    """A row made by an earlier run (DONE or ADOPTED, its code, end date and customer); invoice INV-<n>."""
+    return prow(phone, str(7000 + n) if customer is None else customer, invoice="INV-%06d" % n,
+                email="made%d@example.com" % n, status=status, code=code or "XT-INV%06d" % n,
+                created="20 Nov 2026 10:00", ends=serial(2027, 5, 1) if ends is None else ends)
+
+
+def phone_node(n, number=None, owners=None, ends="2027-05-01T15:59:59Z", typename="DiscountCodeBasic"):
+    """A made code as the phone check reads it, with its xb_xt.traveller_phone metafield (None = not set)."""
+    node = code_node(n, owners=owners or (7000 + n,), uses=1, limit=3, ends=ends, typename=typename)
+    node["travellerPhone"] = None if number is None else {"value": number, "compareDigest": "fake-digest-%d" % n}
+    return node
+
+
+def phone_answer(item, nodes):
+    """Look Up Shopify's answer to one phone check item: c1, c2 ... in the item's order (missing code: null)."""
+    return {"data": {"c%d" % (k + 1): nodes.get(c["code"]) for k, c in enumerate(item["checks"])}}
+
+
+def phone_ok(write):
+    if write["op"] == "set":
+        return {"data": {"metafieldsSet": {"metafields": [{"namespace": "xb_xt", "key": "traveller_phone",
+                                                           "value": write["number"]}], "userErrors": []}}}
+    return {"data": {"metafieldsDelete": {"deletedMetafields": [{"ownerId": write["node_id"], "namespace": "xb_xt",
+                                                                 "key": "traveller_phone"}], "userErrors": []}}}
 
 
 def reread_of(sheet_value):
@@ -270,6 +334,7 @@ class XtBase(unittest.TestCase):
         EXPORT_LAYOUT = cls.expr_raw(value, {})
         LAYOUT = copy.deepcopy(EXPORT_LAYOUT)
         LAYOUT["columns"]["traveller"] = ""
+        LAYOUT["columns"]["phone"] = ""  # most fake sheets have no WhatsApp column (#355 S1 adds it)
 
     @staticmethod
     def expr_raw(expr, json_value):
@@ -410,8 +475,7 @@ class XtBase(unittest.TestCase):
                 upstream = trail["accounts"] = self.check_accounts(decided, created, backs)
             to_write = self.expr(self.nodes[TO_WRITE]["parameters"]["conditions"]["conditions"][0]["leftValue"], upstream)
             if to_write:
-                results = [write_results(w) if write_results else (create_ok(w) if w["kind"] == "create" else adopt_ok(w))
-                           for w in upstream["writes"]]
+                results = [write_results(w) if write_results else default_write_ok(w) for w in upstream["writes"]]
                 upstream = trail["written"] = self.check_writes(upstream, results)
         trail["to_update"] = self.expr(self.nodes[TO_UPDATE]["parameters"]["conditions"]["conditions"][0]["leftValue"],
                                        upstream)
@@ -458,7 +522,8 @@ class XtShapeTests(XtBase):
                                   "ACCOUNT_TAG": TAG})
         self.assertTrue(layout_expr.startswith("={{ ({") and layout_expr.endswith("}) }}"))
         self.assertEqual(sorted(EXPORT_LAYOUT), ["columns", "invoice_pattern", "last_row", "tab", "version"])
-        self.assertEqual(sorted(EXPORT_LAYOUT["columns"]), sorted(["ready", "invoice", "traveller", "name", "email", "trip",
+        self.assertEqual(sorted(EXPORT_LAYOUT["columns"]), sorted(["ready", "invoice", "traveller", "name", "email", "phone",
+                                                                   "trip",
                                                                    "deposit",
                                                             "departure", "code", "ends", "valid_until", "status",
                                                             "message", "customer", "checked", "made"]))
@@ -522,12 +587,16 @@ class XtShapeTests(XtBase):
         self.assertEqual(sorted(set(re.findall(r"\b(discount\w+(?:Create|Update|Delete|Activate|Deactivate))\b", text))),
                          ["discountCodeBasicCreate", "discountCodeBasicUpdate"])
         self.assertEqual(sorted(set(re.findall(r"\b(customer[A-Z]\w*)\(", text))), ["customerByIdentifier", "customerCreate"])
+        # #355 S1: the traveller's phone goes onto the discount code (a metafield), never onto a customer.
+        self.assertEqual(sorted(set(re.findall(r"\b(metafields?[A-Z]\w*)\(", text))), ["metafieldsDelete", "metafieldsSet"])
+        self.assertEqual(text.count("phone: 'Phone (WhatsApp)'"), 1, "the one sheet layout role")
+        text = text.replace("phone: 'Phone (WhatsApp)'", "")
         for forbidden in ("customerUpdate", "customerDelete", "tagsAdd", "tagsRemove", "customerSet", "customerMerge",
                           "customerSendAccountInviteEmail", "customerEmailMarketingConsentUpdate",
                           "customerGenerateAccountActivationUrl", "emailMarketingConsent", "phone:", "addresses:",
                           "discountCodeDelete", "discountCodeBulk", "write_customers"):
             self.assertNotIn(forbidden, text, forbidden)
-        self.assertEqual(len(re.findall(r"\bmutation\b", text)), 3)
+        self.assertEqual(len(re.findall(r"\bmutation\b", text)), 5)
 
     def test_alert_call_pins_the_system_and_every_email_ends_the_run_as_failed(self):
         params = self.nodes[SEND]["parameters"]
@@ -826,7 +895,7 @@ class XtDecideTests(XtBase):
         return self.check(sheet(*(rows or (row(),))), settings(**run))
 
     def numbered(self, *rows):
-        return self.check(sheet(*rows, header=PAX_HEADERS), settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT)))
+        return self.check(sheet(*rows, header=PAX_HEADERS), settings(SHEET_LAYOUT=export_layout(phone="")))
 
     def test_with_account_creation_off_a_row_without_an_account_waits(self):
         out = self.decide(self.base(ACCOUNT_CREATE_CAP=0), [answer()])
@@ -1469,21 +1538,23 @@ class XtLayoutTests(XtBase):
                          (3, "Travellers", "^INV-([0-9]{1,12})$"))
         self.assertEqual(EXPORT_LAYOUT["columns"], {
             "ready": "Ready", "invoice": "Invoice no. (deposit)", "traveller": PAX, "name": "Guest name", "email": "Email",
-            "trip": "Trip",
+            "phone": PHONE, "trip": "Trip",
             "deposit": "Deposit date", "departure": "Departure date", "code": "Discount code", "status": "Code status",
             "made": "Code created in Shopify (SGT)", "ends": "Shopify end date (SGT)", "valid_until": "Code valid until",
             "message": "Message", "customer": "Shopify customer ID", "checked": ""})
         written = {v for k, v in EXPORT_LAYOUT["columns"].items()
                    if k in ("code", "status", "made", "ends", "valid_until", "message", "customer")}
-        letters = "ABCDEFGHIJKLMNOPQRSTU"
-        self.assertEqual(sorted(letters[PAX_HEADERS.index(h)] for h in written), list("NOPQRTU"))
+        # The live sheet has the WhatsApp column after Email (G0 #355 no-phone, 15 Dec 2026): read only, in his block.
+        live = PAX_HEADERS[:4] + [PHONE] + PAX_HEADERS[4:]
+        letters = "ABCDEFGHIJKLMNOPQRSTUV"
+        self.assertEqual(sorted(letters[live.index(h)] for h in written), list("OPQRSUV"))
         read_only = {v for v in EXPORT_LAYOUT["columns"].values() if v and v not in written}
-        self.assertEqual(sorted(letters[PAX_HEADERS.index(h)] for h in read_only), list("ACDEGHJM"))
+        self.assertEqual(sorted(letters[live.index(h)] for h in read_only), list("ACDEFHIKN"))
 
     def test_the_export_layout_on_a_participant_sheet_end_to_end(self):
         # Layout v3 as exported: one-row invoices keep the plain name; a two-row invoice gets -01 and -02 by the
         # consultant's participant no., and participant 1 also adopts an old plain-name code.
-        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        run = settings(SHEET_LAYOUT=export_layout(phone=""))
         value = sheet(row(invoice="INV-000300", email="solo@example.com", pax=1),
                       row(invoice="INV-000400", email="lead@example.com", pax=1),
                       row(invoice="INV-000400", email="mate@example.com", pax=2), header=PAX_HEADERS)
@@ -1510,7 +1581,7 @@ class XtLayoutTests(XtBase):
         # Shopify is never asked. A row still to do whose name is already on a made row is CHECK_ROW, so no second
         # code is made or moved. The sheet stamps each participant no. once, so the Messages say that sorting and
         # deleting rows are safe (owner, 1 Dec 2026).
-        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        run = settings(SHEET_LAYOUT=export_layout(phone=""))
         rows = [row(invoice="INV-000400", email="lead@example.com", pax=1, status="DONE", code="XT-INV000400-02"),
                 row(invoice="INV-000400", email="mate@example.com", pax=2),
                 row(invoice="INV-000500", email="solo@example.com", pax=1, status="ADOPTED", code="XT-INV000500"),
@@ -1565,7 +1636,7 @@ class XtLayoutTests(XtBase):
         # invoice can hold 2, 3 or 1, 2, 4, or one row that is not participant 1. Each row keeps -NN by its own number;
         # only a lone participant 1 takes the plain name. A lone participant 2 must not take the plain name, which a
         # deleted participant 1 may hold for another customer.
-        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        run = settings(SHEET_LAYOUT=export_layout(phone=""))
         out = self.check(sheet(row(invoice="INV-000900", email="b@example.com", pax=2),
                                row(invoice="INV-000900", email="c@example.com", pax=3),
                                row(invoice="INV-000910", email="d@example.com", pax=2),
@@ -1601,7 +1672,7 @@ class XtLayoutTests(XtBase):
     def test_a_lone_participant_2_makes_its_own_code_beside_a_deleted_participant_1_code(self):
         # The deleted participant 1 holds the plain code XT-INV000910 for another customer. The lone participant 2
         # gets XT-INV000910-02 made for its own customer; the plain code is left alone (no CONFLICT, nothing moved).
-        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        run = settings(SHEET_LAYOUT=export_layout(phone=""))
         codes = {"XT-INV000910": code_node(1, owners=(7301,), limit=3, ends="2027-11-03T15:59:59Z")}
 
         def shopify(l):
@@ -1624,7 +1695,7 @@ class XtLayoutTests(XtBase):
         # the lead's row was deleted. The mate's row now computes the plain name; the lookup must still find the
         # -02 code it already holds (by the invoice's other names, and by the code cell when it holds one) and
         # adopt it, never make a second code.
-        run = settings(SHEET_LAYOUT=copy.deepcopy(EXPORT_LAYOUT))
+        run = settings(SHEET_LAYOUT=export_layout(phone=""))
         codes = {"XT-INV000700-01": code_node(1, owners=(7201,), limit=3, ends="2027-11-03T15:59:59Z"),
                  "XT-INV000700-02": code_node(2, owners=(7202,), limit=3, ends="2027-11-03T15:59:59Z")}
 
@@ -1694,7 +1765,7 @@ class XtLayoutTests(XtBase):
 class XtAlertTests(XtBase):
     CODES = ("settings_invalid", "sheet_read_failed", "sheet_layout_changed", "sheet_too_long", "token_failed", "too_many_rows",
              "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed", "rows_moved",
-             "sheet_reread_failed", "sheet_write_failed", "day_record_unreadable")
+             "sheet_reread_failed", "sheet_write_failed", "day_record_unreadable", "phone_failed")
 
     # #117 email tables: the subject is the outcome (decision 1A), one fixed title per problem code. Pinned word for word.
     TITLES = {
@@ -1713,9 +1784,10 @@ class XtAlertTests(XtBase):
         "sheet_reread_failed": "XT trip codes: sheet not read again before writing",
         "sheet_write_failed": "XT trip codes: row results not written back to the sheet",
         "day_record_unreadable": "XT trip codes: day's count of travellers not readable",
+        "phone_failed": "XT trip codes: traveller phones not copied onto codes",
     }
     COUNTED = {"too_many_rows", "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed",
-               "rows_moved", "sheet_reread_failed", "sheet_write_failed"}
+               "rows_moved", "sheet_reread_failed", "sheet_write_failed", "phone_failed"}
 
     def test_every_problem_code_has_its_own_subject_and_passes_the_sender(self):
         self.assertEqual(set(self.TITLES), set(self.CODES))
@@ -1732,7 +1804,8 @@ class XtAlertTests(XtBase):
         alert = self.alert([{"code": c, "count": 99999} for c in self.CODES])
         self.assertEqual(alert["key"], "several_problems")
         report, rows = self.assert_table_alert(alert, "XT trip codes: several run problems")
-        self.assertEqual(report["headline"], "A run had 15 problems. Each problem is emailed at most once a day.")
+        self.assertEqual(report["headline"], "A run had %d problems. Each problem is emailed at most once a day."
+                         % len(self.CODES))
         self.assertEqual([r["tag"] for r in rows], list(self.CODES))
         for line in alert["lines"]:
             self.assertLessEqual(len(line), 300)
@@ -1884,6 +1957,48 @@ SAME_LOGIC = {CHECK: "240679762716f953", CHECK_WRITES: "b7591782c0e31638", CHECK
 # Decide Code Writes: the constants and mutations, and every per-row decision (account, create, adopt, conflict).
 DECIDE_PARTS = {("const SHARE = ", "const CUSTOMER_RE"): "3aeb68725840b70b",
                 ("const createWrite = ", "let all = "): "9e225ed5703e8a99"}
+# #355 S1 (15 Dec 2026): the traveller's phone onto the code. The pinned nodes it touches change only by these
+# exact (new, old) pairs and the marked phone block, so undoing them must give the pins above back.
+S1_BLOCK = ("// ---- 4c. the traveller's phone onto the code (#355 S1) ---- //\n", "// ---- end of the traveller's phone ---- //\n\n")
+S1_LAYOUT_PAIRS = [
+    ("const OPTIONAL_ROLES = ['traveller', 'name', 'phone', 'trip', 'ends', 'valid_until', 'customer', 'checked', 'made'];",
+     "const OPTIONAL_ROLES = ['traveller', 'name', 'trip', 'ends', 'valid_until', 'customer', 'checked', 'made'];"),
+    ("// phone (#355 S1): the consultant's WhatsApp column, read only to copy it onto the made code (section 4c).\nconst READ_ONLY_ROLES = ['ready', 'invoice', 'traveller', 'name', 'phone', 'email', 'trip', 'deposit', 'departure'];",
+     "const READ_ONLY_ROLES = ['ready', 'invoice', 'traveller', 'name', 'email', 'trip', 'deposit', 'departure'];"),
+    ("  if (names.phone && !names.customer) return null; // a code's phone is checked against the row's customer (4c)\n",
+     ''),
+]
+S1_CHECK_EXTRA_PAIRS = [
+    ("// 4c. The traveller's phone onto the code (#355 S1): every made code (DONE or ADOPTED) is checked for the\n//    admin-only metafield xb_xt.traveller_phone, so Decide Code Writes can copy the sheet's WhatsApp phone onto it.\n",
+     ''),
+    ("// The phone checks (4c) go after the row lookups, also when the lookup brake held the rows.\nconst sent = queued.concat(phoneItems);\nconst plan = decided.map((d) => ({ row: d.row, status: d.status, message: d.message }));\nif (dryRun) {\n  return [{ json: { mode: sent.length ? 'lookup' : 'dry_run', dry_run: true, decided, updates: [], lookups: sent, accounts, made_today: madeToday,\n    plan, problems: [], summary: { rows: rows.length, ready: todo.length, decided: decided.length, lookups: queued.length,\n      held: queued.length === lookups.length ? 0 : lookups.length, ...phoneSummary } } }];\n}\nreturn [{ json: { mode: sent.length ? 'lookup' : (decided.length ? 'sheet_only' : 'no_change'), dry_run: false, decided,\n  updates: sent.length ? [] : decided, lookups: sent, accounts, made_today: madeToday, plan: [], problems,\n  summary: { rows: rows.length, ready: todo.length, decided: decided.length, lookups: queued.length, ...phoneSummary } } }];",
+     "const plan = decided.map((d) => ({ row: d.row, status: d.status, message: d.message }));\nif (dryRun) {\n  return [{ json: { mode: queued.length ? 'lookup' : 'dry_run', dry_run: true, decided, updates: [], lookups: queued, accounts, made_today: madeToday,\n    plan, problems: [], summary: { rows: rows.length, ready: todo.length, decided: decided.length, lookups: queued.length,\n      held: queued.length === lookups.length ? 0 : lookups.length } } }];\n}\nreturn [{ json: { mode: queued.length ? 'lookup' : (decided.length ? 'sheet_only' : 'no_change'), dry_run: false, decided,\n  updates: queued.length ? [] : decided, lookups: queued, accounts, made_today: madeToday, plan: [], problems,\n  summary: { rows: rows.length, ready: todo.length, decided: decided.length, lookups: queued.length } } }];"),
+]
+S1_WRITES_PAIRS = [
+    ("// A phone write (#355 S1, kind 'phone') changes no row: it counts as done only when metafieldsSet answered with no\n// errors and exactly xb_xt.traveller_phone with the planned value, or metafieldsDelete with no errors (a metafield\n// already gone counts as removed). Anything else is `phone_failed`; the next run reads the code again and retries.\n",
+     ''),
+    ("const PHONE_NS = 'xb_xt';\nconst PHONE_KEY = 'traveller_phone';\nconst phoneDone = (write, result) => {\n  if (!result || typeof result !== 'object' || result.error !== undefined) return false;\n  if (Array.isArray(result.errors) && result.errors.length) return false;\n  const answer = result.data && result.data[write.op === 'set' ? 'metafieldsSet' : 'metafieldsDelete'];\n  if (!answer || !Array.isArray(answer.userErrors) || answer.userErrors.length) return false;\n  if (write.op === 'clear') {\n    const gone = Array.isArray(answer.deletedMetafields) && answer.deletedMetafields.length === 1 ? answer.deletedMetafields : null;\n    return Boolean(gone && (gone[0] === null\n      || (gone[0].ownerId === write.node_id && gone[0].namespace === PHONE_NS && gone[0].key === PHONE_KEY)));\n  }\n  const set = Array.isArray(answer.metafields) && answer.metafields.length === 1 ? answer.metafields[0] : null;\n  return Boolean(set && set.namespace === PHONE_NS && set.key === PHONE_KEY && set.value === write.number);\n};\n\nlet failed = 0;\nlet phoneWrites = 0;\nlet phoneFailed = 0;\nwrites.forEach((write, i) => {\n  if (write.kind === 'phone') {\n    phoneWrites += 1;\n    if (!(results.length === writes.length && phoneDone(write, results[i]))) phoneFailed += 1;\n    return;\n  }\n  const ok = results.length === writes.length && done(write, results[i]);",
+     'let failed = 0;\nwrites.forEach((write, i) => {\n  const ok = results.length === writes.length && done(write, results[i]);'),
+    ("if (failed) problems.push({ code: 'write_failed', count: failed });\nif (phoneFailed) problems.push({ code: 'phone_failed', count: phoneFailed });\nconst codeWrites = writes.length - phoneWrites;\nreturn [{ json: { mode: 'written', dry_run: false, updates, problems,\n  summary: { writes: codeWrites, done: codeWrites - failed, failed, phone_writes: phoneWrites, phone_failed: phoneFailed } } }];",
+     "if (failed) problems.push({ code: 'write_failed', count: failed });\nreturn [{ json: { mode: 'written', dry_run: false, updates, problems,\n  summary: { writes: writes.length, done: writes.length - failed, failed } } }];"),
+]
+S1_SETTINGS_PAIRS = [
+    ("    phone: 'Phone (WhatsApp)',\n",
+     ''),
+]
+
+
+def without_s1(code, pairs, block=None):
+    """The code before #355 S1: the marked phone block removed and each (new, old) pair put back (each exactly once)."""
+    if block:
+        start = code.index(block[0])
+        code = code[:start] + code[code.index(block[1], start) + len(block[1]):]
+    for new, old in pairs:
+        assert code.count(new) == 1, new[:80]
+        code = code.replace(new, old)
+    return code
+
+
 # G2 R1 (8 Dec 2026): Check Intake Rows gains only the daily brake floor block and the `made_today` it returns.
 FLOOR_START, FLOOR_END = "// ---- daily brake floor ---- //\n", "// ---- end of the daily brake floor ---- //\n"
 FLOOR_OUT = " made_today: madeToday,"
@@ -2239,13 +2354,294 @@ class XtFrequentRunTests(XtBase):
 
     # ---- nothing else changed ---- #
     def test_the_account_and_code_logic_is_unchanged(self):
+        # #355 S1 changed Run Settings (the phone role), the layout block (also in Build Sheet Update), Check Intake Rows
+        # and Check Code Writes only by the S1 pairs and the marked phone block; Decide Code Writes' pinned parts not.
+        s1 = {SETTINGS: S1_SETTINGS_PAIRS, BUILD_SHEET: S1_LAYOUT_PAIRS}
         for name, pinned in UNCHANGED_NODES.items():
-            node = {k: v for k, v in self.nodes[name].items() if k not in ("position", "id")}
+            node = copy.deepcopy({k: v for k, v in self.nodes[name].items() if k not in ("position", "id")})
+            if name == SETTINGS:
+                for a in node["parameters"]["assignments"]["assignments"]:
+                    if a["name"] == "SHEET_LAYOUT":
+                        a["value"] = without_s1(a["value"], s1[name])
+            elif name in s1:
+                node["parameters"]["jsCode"] = without_s1(node["parameters"]["jsCode"], s1[name])
             self.assertEqual(fingerprint(node), pinned, name)
         for name, pinned in SAME_LOGIC.items():
             code = self.nodes[name]["parameters"]["jsCode"]
-            self.assertEqual(fingerprint(worded(without_floor(code) if name == CHECK else code, 1)), pinned, name)
+            if name == CHECK:
+                code = without_floor(without_s1(code, S1_LAYOUT_PAIRS + S1_CHECK_EXTRA_PAIRS, S1_BLOCK))
+            elif name == CHECK_WRITES:
+                code = without_s1(code, S1_WRITES_PAIRS)
+            self.assertEqual(fingerprint(worded(code, 1)), pinned, name)
         decide = self.nodes[DECIDE]["parameters"]["jsCode"]
         for (start, end), pinned in DECIDE_PARTS.items():
             part = decide[decide.index(start):decide.index(end)]
             self.assertEqual(fingerprint(worded(part, 1)), pinned, start)
+
+
+class XtTravellerPhoneTests(XtBase):
+    """#355 S1 (G0 no-phone, 15 Dec 2026; owner pick A): the WhatsApp phone from the intake sheet goes onto each made
+    code as the admin-only metafield xb_xt.traveller_phone, so the till tool (S2) can match a traveller with no phone
+    on Shopify. Customers stay untouched. Every phone here is a fake Singapore-shaped number built at run time (mobile(), member_no()), so no
+    phone-shaped text sits in this public file (the personal-data guard)."""
+
+    NS, KEY = "xb_xt", "traveller_phone"
+
+    def phone_check(self, *rows, run=None, **columns):
+        lay = layout(phone=PHONE, **columns)
+        return self.check(sheet(*rows, header=PHONE_HEADERS), run or settings(SHEET_LAYOUT=lay))
+
+    def items(self, base):
+        return [item for item in base["lookups"] if item.get("kind") == "phone"]
+
+    def checks(self, base):
+        return [c for item in self.items(base) for c in item["checks"]]
+
+    def answers(self, base, nodes, row_answer=None):
+        return [phone_answer(item, nodes) if item.get("kind") == "phone" else row_answer(item)
+                for item in base["lookups"]]
+
+    def phone_writes(self, decided):
+        return [w for w in decided["writes"] if w["kind"] == "phone"]
+
+    # ---- the sheet side ---- #
+    def test_the_export_layout_reads_the_whatsapp_column(self):
+        self.assertEqual(EXPORT_LAYOUT["columns"]["phone"], PHONE)
+
+    def test_the_sheet_phone_follows_the_member_sync_phone_rule(self):
+        # Shared vectors with directlocal/xb_member_sync.phone_member_no (the till's MemberNo rule): the same text gives
+        # the same member number. A Sheets cell holding a whole number (UNFORMATTED_VALUE) reads as its digits.
+        import sys
+        sys.path.insert(0, str(ROOT / "directlocal"))
+        import xb_member_sync
+        m = mobile(1234567)
+        texts = [m, m[:4] + " " + m[4:], "+65 " + m[:4] + " " + m[4:], "65" + m, "+65" + m, "(65) " + m[:4] + "-" + m[4:],
+                 ".".join("65" + m), mobile(1234567, "8"), mobile(1234567, "3"), mobile(1234567, "6"), mobile(1234567, "7"),
+                 "12345", "0" + m + "8", "+65" + mobile(2345678, "1"), "65" + mobile(2345678, "1"),
+                 "+" + " ".join(["44", "20", "7946", "0000"]), "44" + "1234567890", "+0" + "123456789", m[:7], "abc",
+                 "+65 " + m[:4] + " " + m[4:] + " ext 2", "".join(chr(0xFF10 + int(d)) for d in m), "1" * 41, "", "   "]
+        numbers = [int(m), int("65" + m), 12345, int(m) + 0.5, -int(m), True]
+        values = texts + numbers
+        rows = [made(i + 1, v) for i, v in enumerate(values)]
+        out = self.phone_check(*rows)
+        got = {c["row"]: c["number"] for c in self.checks(out)}
+
+        def expected(value):
+            if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+                return None, "invalid"
+            if isinstance(value, (int, float)):
+                return xb_member_sync.phone_member_no(str(int(value))) if value >= 0 else (None, "invalid")
+            return xb_member_sync.phone_member_no(value)
+        want = {i + 2: expected(v) for i, v in enumerate(values)}
+        self.assertEqual(got, {r: (digits or "") for r, (digits, _) in want.items()})
+        self.assertEqual(out["summary"]["phone_invalid"], sum(1 for _, s in want.values() if s == "invalid"))
+        self.assertEqual(out["summary"]["phone_codes"], len(values))
+        self.assertEqual(got[2], member_no(1234567))
+        self.assertEqual(got[len(texts) + 2], member_no(1234567), "a number cell")
+
+    def test_only_made_rows_with_a_live_code_and_a_customer_are_checked(self):
+        rows = [made(1, mobile(1234567)), made(2, mobile(1234568), status="ADOPTED"), made(3, mobile(1234569), customer=""),
+                made(4, mobile(1234570), ends=serial(2026, 11, 23)), made(5, mobile(1234571), status="EXPIRED_NO_ACCOUNT"),
+                made(6, mobile(1234572), code="Some code"), prow(mobile(1234573), invoice="INV-000007", email="todo7@example.com"),
+                made(8, mobile(1234574), code="XT-INV000009"), made(9, mobile(1234575)),
+                made(10, mobile(1234576), ends=serial(2026, 11, 24))]
+        out = self.phone_check(*rows)
+        # Row 2 DONE, row 3 ADOPTED, row 11 ends today: checked. No customer, ended before today, not made, a code
+        # cell that is not an XT code, or one code on two rows (rows 9 and 10: which phone is it?): never checked.
+        self.assertEqual([(c["row"], c["code"], c["customer"]) for c in self.checks(out)],
+                         [(2, "XT-INV000001", "7001"), (3, "XT-INV000002", "7002"), (11, "XT-INV000010", "7010")])
+        (item,) = self.items(out)
+        self.assertEqual(item["variables"], {"c1": "XT-INV000001", "c2": "XT-INV000002", "c3": "XT-INV000010"})
+        query = item["query"]
+        self.assertTrue(query.startswith("query XtCodePhones($c1: String!, $c2: String!, $c3: String!) { "), query)
+        self.assertIn('travellerPhone: metafield(namespace: "xb_xt", key: "traveller_phone") { value compareDigest }', query)
+        self.assertEqual(re.findall(r"\b(\w+): codeDiscountNodeByCode\(code: \$(\w+)\)", query),
+                         [("c1", "c1"), ("c2", "c2"), ("c3", "c3")])
+        self.assertNotIn("mutation", query)
+        # The row lookups are the same as before; the to-do row is looked up as always.
+        self.assertEqual([l["row"] for l in out["lookups"] if l.get("kind") != "phone"], [8])
+
+    def test_phone_checks_go_in_chunks_of_25_codes(self):
+        out = self.phone_check(*[made(n, "9%07d" % n) for n in range(1, 52)])
+        self.assertEqual([len(item["checks"]) for item in self.items(out)], [25, 25, 1])
+        self.assertEqual(self.items(out)[1]["variables"]["c1"], "XT-INV000026")
+
+    def test_without_the_phone_role_the_requests_are_exactly_todays(self):
+        rows = [made(1, mobile(1234567)), prow(mobile(1234568), invoice="INV-000002", email="todo2@example.com")]
+        with_column = self.check(sheet(*rows, header=PHONE_HEADERS))
+        plain = self.check(sheet(made(1, "")[:4] + made(1, "")[5:], row(invoice="INV-000002", email="todo2@example.com")))
+        self.assertEqual(with_column["lookups"], plain["lookups"])
+        self.assertEqual(self.items(with_column), [])
+        self.assertEqual([l["row"] for l in with_column["lookups"]], [3])
+
+    def test_the_phone_role_needs_its_header_a_read_only_place_and_the_customer_column(self):
+        out = self.phone_check(made(1, mobile(1234567)), customer="")
+        self.assertEqual(out["problems"], [{"code": "settings_invalid", "count": 1}], "phone without customer column")
+        out = self.check(sheet(made(1, "")[:4] + made(1, "")[5:]), settings(SHEET_LAYOUT=layout(phone=PHONE)))
+        self.assertEqual(out["problems"], [{"code": "sheet_layout_changed", "count": 1}], "the header must exist")
+        moved = HEADERS + [PHONE]
+        out = self.check({"values": [moved]}, settings(SHEET_LAYOUT=layout(phone=PHONE)))
+        self.assertEqual(out["problems"], [{"code": "sheet_layout_changed", "count": 1}],
+                         "the phone is read only: it sits in the consultant's block")
+
+    # ---- the Shopify side ---- #
+    def test_a_new_phone_is_set_a_changed_one_updated_and_a_cleared_one_removed(self):
+        # The G0 acceptance row: a coded row with a phone, one blank, one invalid, one changed since the last run.
+        rows = [made(1, mobile(1234567)), made(2, ""), made(3, "12345"), made(4, mobile(2222222)), made(5, mobile(3333333)),
+                made(6, ""), made(7, "12345")]
+        base = self.phone_check(*rows)
+        nodes = {"XT-INV000001": phone_node(1), "XT-INV000002": phone_node(2), "XT-INV000003": phone_node(3),
+                 "XT-INV000004": phone_node(4, member_no(1111111, "8")), "XT-INV000005": phone_node(5, member_no(3333333)),
+                 "XT-INV000006": phone_node(6, member_no(1111111, "8")), "XT-INV000007": phone_node(7, member_no(1111111, "8"))}
+        out = self.decide(base, self.answers(base, nodes))
+        writes = self.phone_writes(out)
+        self.assertEqual([(w["row"], w["op"], w["code"]) for w in writes],
+                         [(2, "set", "XT-INV000001"), (5, "set", "XT-INV000004"), (7, "clear", "XT-INV000006"),
+                          (8, "clear", "XT-INV000007")])
+        set1, set4, clear6, clear7 = writes
+        self.assertEqual(set1["variables"], {"metafields": [{
+            "ownerId": "gid://shopify/DiscountCodeNode/5001", "namespace": self.NS, "key": self.KEY,
+            "type": "single_line_text_field", "value": member_no(1234567), "compareDigest": None}]})
+        self.assertEqual(set4["variables"]["metafields"][0]["value"], member_no(2222222))
+        self.assertEqual(set4["variables"]["metafields"][0]["compareDigest"], "fake-digest-4", "compare and set")
+        self.assertEqual(clear6["variables"], {"metafields": [{"ownerId": "gid://shopify/DiscountCodeNode/5006",
+                                                               "namespace": self.NS, "key": self.KEY}]})
+        self.assertEqual(clear7["node_id"], "gid://shopify/DiscountCodeNode/5007", "an invalid phone counts as blank")
+        for w in (set1, set4):
+            self.assertTrue(w["query"].startswith("mutation XtPhoneSet($metafields: [MetafieldsSetInput!]!) "
+                                                  "{ metafieldsSet(metafields: $metafields) {"), w["query"])
+        for w in (clear6, clear7):
+            self.assertTrue(w["query"].startswith("mutation XtPhoneClear($metafields: [MetafieldIdentifierInput!]!) "
+                                                  "{ metafieldsDelete(metafields: $metafields) {"), w["query"])
+        for w in writes:
+            self.assertNotIn("customer", w["query"].lower(), "no customer mutation")
+            self.assertTrue(w["variables"]["metafields"][0]["ownerId"].startswith("gid://shopify/DiscountCodeNode/"))
+        self.assertEqual(out["updates"], [], "the rows and their Message stay as they are")
+        self.assertEqual(out["problems"], [])
+        self.assertEqual({k: out["summary"][k] for k in ("phone_sets", "phone_clears", "phone_held", "phone_skipped")},
+                         {"phone_sets": 2, "phone_clears": 2, "phone_held": 0, "phone_skipped": 0})
+        self.assertEqual(self.static.get("xtDay", {}).get("used", 0), 0, "phone writes are not travellers of the day")
+
+    def test_a_code_that_is_not_the_rows_is_never_written(self):
+        rows = [made(1, mobile(1234567)), made(2, mobile(1234568)), made(3, mobile(1234569)), made(4, mobile(1234570)), made(5, mobile(1234571))]
+        base = self.phone_check(*rows)
+        nodes = {"XT-INV000001": phone_node(1, owners=(9999,)),  # locked to another customer
+                 "XT-INV000002": None,  # gone from Shopify
+                 "XT-INV000003": phone_node(3, typename="DiscountCodeApp"),
+                 "XT-INV000004": phone_node(4, ends="2026-11-23T15:59:59Z"),  # ended
+                 "XT-INV000005": phone_node(5, owners=(7005, 7006))}  # two customers
+        out = self.decide(base, self.answers(base, nodes))
+        self.assertEqual(self.phone_writes(out), [])
+        self.assertEqual(out["summary"]["phone_skipped"], 5)
+        self.assertEqual((out["updates"], out["problems"]), ([], []))
+
+    def test_at_most_30_phone_writes_a_run_and_the_rest_next_run_without_an_email(self):
+        rows = [made(n, "9%07d" % n) for n in range(1, 32)]
+        base = self.phone_check(*rows)
+        nodes = {"XT-INV%06d" % n: phone_node(n) for n in range(1, 32)}
+        out = self.decide(base, self.answers(base, nodes))
+        self.assertEqual([w["row"] for w in self.phone_writes(out)], list(range(2, 32)))
+        self.assertEqual((out["summary"]["phone_held"], out["problems"], out["updates"]), (1, [], []))
+        for n in range(1, 31):
+            nodes["XT-INV%06d" % n] = phone_node(n, "659%07d" % n)
+        out = self.decide(base, self.answers(base, nodes))
+        self.assertEqual([(w["row"], w["variables"]["metafields"][0]["value"]) for w in self.phone_writes(out)],
+                         [(32, member_no(31))])
+
+    def test_phone_writes_do_not_use_the_code_brakes(self):
+        # 30 travellers' code writes and 5 phone writes in one run: all go; the day record counts only travellers.
+        todo = [prow("", invoice="INV-%06d" % n, email="t%d@example.com" % n) for n in range(100, 130)]
+        rows = todo + [made(n, "9%07d" % n) for n in range(1, 6)]
+        base = self.phone_check(*rows)
+        nodes = {"XT-INV%06d" % n: phone_node(n) for n in range(1, 6)}
+        out = self.decide(base, self.answers(base, nodes, lambda l: answer(customer(8000 + l["row"], l["email"]))))
+        kinds = [w["kind"] for w in out["writes"]]
+        self.assertEqual((kinds.count("create"), kinds.count("phone")), (30, 5))
+        self.assertEqual(out["problems"], [])
+        self.assertEqual(self.static["xtDay"]["used"], 30)
+
+    def test_a_failed_phone_read_is_one_problem_and_the_rows_still_go(self):
+        rows = [prow("", invoice="INV-000100", email="t100@example.com"), made(1, mobile(1234567)), made(2, mobile(1234568))]
+        base = self.phone_check(*rows)
+        for bad in ({"error": "500"}, {"errors": [{"message": "x"}]}, {"data": None},
+                    {"errors": [{"message": "x", "extensions": {"code": "THROTTLED"}}]}):
+            answers = [bad if l.get("kind") == "phone" else answer(customer(7100, "t100@example.com"))
+                       for l in base["lookups"]]
+            out = self.decide(base, answers)
+            self.assertEqual([w["kind"] for w in out["writes"]], ["create"], bad)
+            self.assertEqual(out["problems"], [{"code": "phone_failed", "count": 2}], bad)
+        out = self.decide(base, [answer(customer(7100, "t100@example.com"))])  # one answer short
+        self.assertEqual([u["status"] for u in out["updates"]], ["ERROR"])
+        self.assertEqual(out["problems"], [{"code": "lookup_failed", "count": 1}, {"code": "phone_failed", "count": 2}])
+        self.assertEqual(out["writes"], [])
+
+    def test_dry_run_plans_the_phone_writes_and_writes_nothing(self):
+        lay = layout(phone=PHONE)
+        base = self.phone_check(made(1, mobile(1234567)), made(2, ""), run=settings(DRY_RUN=True, SHEET_LAYOUT=lay))
+        self.assertEqual((base["mode"], len(self.items(base))), ("lookup", 1))
+        nodes = {"XT-INV000001": phone_node(1), "XT-INV000002": phone_node(2, member_no(1111111, "8"))}
+        out = self.decide(base, self.answers(base, nodes))
+        self.assertEqual((out["mode"], out["writes"]), ("dry_run", []))
+        self.assertEqual([(p["row"], p["status"], p["code"]) for p in out["plan"]],
+                         [(2, "would SET traveller phone", "XT-INV000001"), (3, "would CLEAR traveller phone", "XT-INV000002")])
+        self.assertNotIn("659", json.dumps(out["plan"]) + json.dumps(out["summary"]), "no phone in the plan")
+        self.assertNotIn("658", json.dumps(out["plan"]) + json.dumps(out["summary"]))
+
+    def test_confirmed_phone_writes_touch_no_row_and_unconfirmed_ones_are_one_problem(self):
+        rows = [prow("", invoice="INV-000100", email="t100@example.com"), made(1, mobile(1234567)), made(2, "")]
+        base = self.phone_check(*rows)
+        nodes = {"XT-INV000001": phone_node(1), "XT-INV000002": phone_node(2, member_no(1111111, "8"))}
+        decided = self.decide(base, self.answers(base, nodes, lambda l: answer(customer(7100, "t100@example.com"))))
+        create, set1, clear2 = decided["writes"]
+        out = self.check_writes(decided, [create_ok(create), phone_ok(set1), phone_ok(clear2)])
+        self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(2, "DONE")])
+        self.assertEqual(out["problems"], [])
+        gone = phone_ok(clear2)
+        gone["data"]["metafieldsDelete"]["deletedMetafields"] = [None]  # already removed: still gone
+        self.assertEqual(self.check_writes(decided, [create_ok(create), phone_ok(set1), gone])["problems"], [])
+        bad_sets = [{"error": "422"}, {"errors": [{"message": "x"}]}, {"data": None},
+                    {"data": {"metafieldsSet": {"metafields": [], "userErrors": [
+                        {"field": ["metafields", "0", "compareDigest"], "code": "STALE_OBJECT", "message": "x"}]}}},
+                    {"data": {"metafieldsSet": {"metafields": [], "userErrors": []}}}]
+        for change in ({"value": member_no(9999999)}, {"key": "other"}, {"namespace": "custom"}):
+            good = phone_ok(set1)
+            good["data"]["metafieldsSet"]["metafields"][0].update(change)
+            bad_sets.append(good)
+        for bad in bad_sets:
+            out = self.check_writes(decided, [create_ok(create), bad, phone_ok(clear2)])
+            self.assertEqual([(u["row"], u["status"]) for u in out["updates"]], [(2, "DONE")], bad)
+            self.assertEqual(out["problems"], [{"code": "phone_failed", "count": 1}], bad)
+        bad_clear = phone_ok(clear2)
+        bad_clear["data"]["metafieldsDelete"]["userErrors"] = [{"field": ["metafields"], "message": "x"}]
+        out = self.check_writes(decided, [create_ok(create), phone_ok(set1), bad_clear])
+        self.assertEqual(out["problems"], [{"code": "phone_failed", "count": 1}])
+        out = self.check_writes(decided, [create_ok(create)])
+        self.assertEqual(out["problems"], [{"code": "write_failed", "count": 1}, {"code": "phone_failed", "count": 2}],
+                         "a short answer fails every write")
+
+    def test_end_to_end_a_new_code_and_a_phone_in_one_run(self):
+        rows = [prow(mobile(8888888), invoice="INV-000100", email="t100@example.com"), made(1, mobile(1234567))]
+        value = sheet(*rows, header=PHONE_HEADERS)
+        run = settings(SHEET_LAYOUT=layout(phone=PHONE))
+
+        def shopify(l):
+            return phone_answer(l, {"XT-INV000001": phone_node(1)}) if l.get("kind") == "phone" \
+                else answer(customer(7100, "t100@example.com"))
+        trail = self.full_run(value, shopify, run=run)
+        self.assertEqual([(w["kind"], w["row"]) for w in trail["decide"]["writes"]], [("create", 2), ("phone", 3)])
+        self.assertEqual(trail["written"]["summary"], {"writes": 1, "done": 1, "failed": 0, "phone_writes": 1,
+                                                       "phone_failed": 0})
+        cells = {d["range"]: d["values"][0][0] for d in trail["built"]["body"]["data"]}
+        self.assertTrue(all(r.endswith("2") for r in cells), "only the new code's row is written: " + str(sorted(cells)))
+        self.assertEqual(trail["final"]["problems"], [])
+        # The new code gets its phone at the next run, once the sheet shows it DONE.
+        made_now = prow(mobile(8888888), "7100", invoice="INV-000100", email="t100@example.com", status="DONE",
+                        code="XT-INV000100", ends=serial(2027, 11, 3), created="24 Nov 2026 10:00")
+        nxt = self.phone_check(made_now, made(1, mobile(1234567)))
+        self.assertEqual([(c["row"], c["code"], c["number"]) for c in self.checks(nxt)],
+                         [(2, "XT-INV000100", member_no(8888888)), (3, "XT-INV000001", member_no(1234567))])
+
+    def test_a_phone_failure_emails_once_a_day(self):
+        (sent,) = self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_failed", "count": 2}]}], {})
+        self.assertEqual(sent["json"]["alert"]["key"], "phone_failed")
+        self.assertEqual(self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_failed", "count": 1}]}], {}), [])
