@@ -184,7 +184,10 @@ function apNoticeRow(entry) {
   const reason = entry.detail === '' ? AP_NOTICE_SEE_NOTE : entry.detail;
   let sub = '';
   if (entry.state === 'POSTED' && entry.detail !== '') sub = 'AutoCount ' + entry.detail;
-  if (entry.state === 'HELD') sub = 'Tried again on every run (' + reason + ')';
+  // A guard hold is checked again on every run; after a refused AutoCount login (ac2_login_refused) the poster
+  // makes no login until its night run (#117 decision D1), so that line says tonight. Neither needs staff.
+  if (entry.state === 'HELD') sub = (entry.detail.split(',').includes('ac2_login_refused')
+    ? 'Tried again tonight by itself, no action needed (' : 'Tried again by itself (') + reason + ')';
   if (entry.state === 'NOT_POSTED') sub = 'Fix the cause, clear Approve and tick it again (' + reason + ')';
   if (entry.state === 'DRY_RUN') sub = 'Would ' + entry.detail;
   if (sub !== '') row.sub = sub;
