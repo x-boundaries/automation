@@ -187,7 +187,7 @@ A private JSON file on the server (template: [settings.example.json](settings.ex
 | `ac2.expected_rights` | the exact list of AutoCount right IDs (CmdIDs) the posting user should hold; read by `check-rights` |
 | `sql` | read-only connection (`ApplicationIntent=ReadOnly`): `server`, `odbc_driver`, `encrypt`, `trust_server_certificate`, `query_timeout_seconds`, `identity` |
 | `sql.identity.auth_mode` | `windows_integrated` (default: the task's Windows login) or `sql_login` |
-| `sql.identity.sql_login`, `sql.identity.credential_target` | `sql_login` only: the SQL login (the read-only `xb_ac2_reader` once it exists; `sa` is refused here and at every connection) and the Windows Credential Manager entry holding its password, read in memory only |
+| `sql.identity.sql_login`, `sql.identity.credential_target` | `sql_login` only: the SQL login (the read-only `xb_ac2_readonly`, once it has been set up for the readers; `sa` is refused here and at every connection) and the Windows Credential Manager entry holding its password, read in memory only |
 | `sql.identity.allow_privileged_identity` | default false: a connection whose login is `sysadmin` or `db_owner` (or SQL Server cannot tell) is refused (`sql_identity_privileged`). Set true only while the reads still use the task's Windows login and it is an administrator |
 | `suppliers.<key>` | `enabled`, full `creditor_code`, `tax_code` (Brimag `NR`, confirmed by the accountant), PI `description` |
 

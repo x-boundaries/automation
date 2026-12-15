@@ -1861,7 +1861,7 @@ class SqlIdentityTests(unittest.TestCase):
         self.assertEqual((code, out["error"]), (ap.EXIT_ATTENTION, "sql_book_identity_mismatch"))
 
     def sql_login(self, **over) -> dict:
-        return self.settings(auth_mode="sql_login", sql_login="xb_ac2_reader", credential_target="XB-AC2-SQLReader-Test", **over)
+        return self.settings(auth_mode="sql_login", sql_login="xb_ac2_readonly", credential_target="XB-AC2-SQLReader-Test", **over)
 
     def test_sql_login_builds_uid_and_pwd_from_credential_manager_and_never_shows_them(self):
         asked, connected = [], []
@@ -1869,13 +1869,13 @@ class SqlIdentityTests(unittest.TestCase):
 
         def cred_read(target):
             asked.append(target)
-            return "xb_ac2_reader", secret
+            return "xb_ac2_readonly", secret
 
-        code, out, text = self.main("check-schema", ac22_book(login="xb_ac2_reader"), self.sql_login(), cred_read=cred_read, connected=connected)
+        code, out, text = self.main("check-schema", ac22_book(login="xb_ac2_readonly"), self.sql_login(), cred_read=cred_read, connected=connected)
         self.assertEqual((code, out["ok"]), (ap.EXIT_OK, True))
         self.assertEqual(asked, ["XB-AC2-SQLReader-Test"])
         self.assertEqual(len(connected), 1)
-        self.assertIn("UID={xb_ac2_reader};", connected[0])
+        self.assertIn("UID={xb_ac2_readonly};", connected[0])
         self.assertIn("PWD={example-only-pw;}}x};", connected[0])  # ODBC braces, a closing brace doubled
         self.assertNotIn("Trusted_Connection", connected[0])
         self.assertIn("ApplicationIntent=ReadOnly", connected[0])
@@ -1896,9 +1896,9 @@ class SqlIdentityTests(unittest.TestCase):
             return lambda target: value
 
         cases = {
-            "another login answered": (ac22_book(login="EXAMPLE\\xb-task"), cred(("xb_ac2_reader", "example-only")), "sql_identity_login_mismatch"),
-            "credential missing": (ac22_book(login="xb_ac2_reader"), cred(None), "sql_credential_missing"),
-            "credential empty": (ac22_book(login="xb_ac2_reader"), cred(("xb_ac2_reader", "")), "sql_credential_secret_invalid"),
+            "another login answered": (ac22_book(login="EXAMPLE\\xb-task"), cred(("xb_ac2_readonly", "example-only")), "sql_identity_login_mismatch"),
+            "credential missing": (ac22_book(login="xb_ac2_readonly"), cred(None), "sql_credential_missing"),
+            "credential empty": (ac22_book(login="xb_ac2_readonly"), cred(("xb_ac2_readonly", "")), "sql_credential_secret_invalid"),
         }
         for name, (book, cred_read, error) in cases.items():
             with self.subTest(name=name):
@@ -1908,7 +1908,7 @@ class SqlIdentityTests(unittest.TestCase):
         def broken(target):
             raise OSError("vendor text that names example-only")
 
-        code, out, text = self.main("counts", ac22_book(login="xb_ac2_reader"), self.sql_login(), cred_read=broken)
+        code, out, text = self.main("counts", ac22_book(login="xb_ac2_readonly"), self.sql_login(), cred_read=broken)
         self.assertEqual(out["error"], "sql_credential_unreadable")
         self.assertNotIn("vendor text", text)
 
@@ -1936,13 +1936,13 @@ class SqlIdentityTests(unittest.TestCase):
         raw["sql"].pop("identity", None)
         self.assertEqual(ap.parse_settings(raw).sql["identity"],
                          {"auth_mode": "windows_integrated", "sql_login": None, "credential_target": None, "allow_privileged_identity": False})
-        self.assertIsNone(code(auth_mode="sql_login", sql_login="xb_ac2_reader", credential_target="XB-AC2-SQLReader"))
+        self.assertIsNone(code(auth_mode="sql_login", sql_login="xb_ac2_readonly", credential_target="XB-AC2-SQLReader"))
         for login in ("sa", "SA", "Sa"):
             self.assertEqual(code(auth_mode="sql_login", sql_login=login, credential_target="XB-AC2-SQLReader"), "settings_sql_login_sa_refused")
         self.assertEqual(code(auth_mode="sql_login", credential_target="XB-AC2-SQLReader"), "settings_sql_login_invalid")
         self.assertEqual(code(auth_mode="sql_login", sql_login="xb reader;x", credential_target="T"), "settings_sql_login_invalid")
-        self.assertEqual(code(auth_mode="sql_login", sql_login="xb_ac2_reader"), "settings_sql_credential_target_invalid")
-        self.assertEqual(code(sql_login="xb_ac2_reader"), "settings_sql_identity_invalid")
+        self.assertEqual(code(auth_mode="sql_login", sql_login="xb_ac2_readonly"), "settings_sql_credential_target_invalid")
+        self.assertEqual(code(sql_login="xb_ac2_readonly"), "settings_sql_identity_invalid")
         self.assertEqual(code(credential_target="XB-AC2-SQLReader"), "settings_sql_identity_invalid")
         self.assertEqual(code(auth_mode="kerberos"), "settings_sql_auth_mode_invalid")
         self.assertEqual(code(allow_privileged_identity="true"), "settings_sql_allow_privileged_identity_invalid")
