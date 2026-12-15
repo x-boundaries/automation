@@ -121,8 +121,24 @@ class FakeShopify:
         return state, code
 
 
+def ring(day: date, rung: datetime | None | bool) -> datetime | None:
+    """A receipt's ``CreatedTime``: noon on its ring day unless given (None: missing)."""
+    return datetime.combine(day, datetime.min.time()) + timedelta(hours=12) if rung is True else rung
+
+
+def in_read_window(row: dict, start_at: datetime, end_at: datetime) -> bool:
+    """The pinned receipt WHERE: the ring time in the window, or no ring time
+    and the POS day in the window (read so it is counted as missing)."""
+    if row["CreatedTime"] is not None:
+        return start_at <= row["CreatedTime"] < end_at
+    return start_at <= row["DocDate"] < end_at
+
+
 class FakeBook:
-    """Rows in the pinned SQL's shapes; ``calls`` records each read."""
+    """Rows in the pinned SQL's shapes; ``calls`` records each read. A
+    receipt's ``day`` is the day it was rung at the till (``CreatedTime``);
+    ``doc_day`` is the till's POS day (``DocDate``), the same unless given
+    (#355: a counter left open keeps an older POS day)."""
 
     def __init__(self):
         self.members: dict[str, str] = {}
@@ -143,23 +159,24 @@ class FakeBook:
         found = {m["MemberNo"].strip().casefold() for m in members}
         start_at, end_at = datetime.combine(start, datetime.min.time()), datetime.combine(end, datetime.min.time())
         receipts = [r for r in self.receipts if r["MemberNo"] is not None and r["MemberNo"].strip().casefold() in found
-                    and start_at <= r["DocDate"] < end_at]
-        remarks = [r for r in self.remarks if start_at <= r["DocDate"] < end_at]
+                    and in_read_window(r, start_at, end_at)]
+        remarks = [r for r in self.remarks if in_read_window(r, start_at, end_at)]
         return {"clock": self.clock, "sync": self.sync, "members": members, "receipts": receipts, "remarks": remarks}
 
-    def receipt(self, member_no, day: date, *, discount="15.00%", cancelled="F", positive=1, lines=1) -> int:
+    def receipt(self, member_no, day: date, *, discount="15.00%", cancelled="F", positive=1, lines=1, doc_day=None, rung=True) -> int:
         self.doc += 1
         for _ in range(lines):
-            self.receipts.append({"DocKey": self.doc, "DocDate": datetime.combine(day, datetime.min.time()), "Cancelled": cancelled,
+            self.receipts.append({"DocKey": self.doc, "DocDate": datetime.combine(doc_day or day, datetime.min.time()),
+                                  "CreatedTime": ring(day, rung), "Cancelled": cancelled,
                                   "IsPositive": positive, "MemberNo": member_no, "Discount": discount})
         return self.doc
 
-    def remark(self, text, day: date, *, doc_key=None, cancelled="F", positive=1) -> int:
+    def remark(self, text, day: date, *, doc_key=None, cancelled="F", positive=1, doc_day=None, rung=True) -> int:
         if doc_key is None:
             self.doc += 1
             doc_key = self.doc
-        self.remarks.append({"DocKey": doc_key, "DocDate": datetime.combine(day, datetime.min.time()), "Cancelled": cancelled,
-                             "IsPositive": positive, "RemarkCode": text})
+        self.remarks.append({"DocKey": doc_key, "DocDate": datetime.combine(doc_day or day, datetime.min.time()),
+                             "CreatedTime": ring(day, rung), "Cancelled": cancelled, "IsPositive": positive, "RemarkCode": text})
         return doc_key
 
 
@@ -380,9 +397,66 @@ class PinnedTextTests(unittest.TestCase):
         "clock": "a314ef8734a87477c596f0042636e5b70d9eab5562c8baa331eb061280bce6af",
         "sync": "b0b93832f16f5fd1c3bb1e08c3068a628ca37f3170501a2e2d150526951c7440",
         "members": "8e3b67c7c6d02fab6ee43a51c41c95d0521a8754e3a1f2b26386ff6054ec2e6d",
+        "receipts": "b79fa3450d5d6bcdbdb6fb455317443d986279dbe133bdc31c133d5aebe64d7b",
+        "remark": "2bbd68c93b1d1ed56ef6c415f41022cb65865ae99429f9fa512f0168f4b159b1",
+    }
+    # Before #355 slice B (DocDate window and day); never again.
+    DOCDATE_PINNED = {
         "receipts": "d8053ae16990b0fed46039e6a55b3b57450b673899df2706646a038f8fa1c2ed",
         "remark": "c9528bb19d3ee2fda61d3f346eb18956183c1939df78e0ec674ef39c8387f0a2",
     }
+
+    def test_b3_receipt_reads_filter_and_date_on_the_ring_time(self):
+        hashes = xt.queries_sha256("Remarks")
+        for name, old in self.DOCDATE_PINNED.items():
+            self.assertNotEqual(hashes[name], old, name)
+        window = "(p.CreatedTime >= ? AND p.CreatedTime < ?) OR (p.CreatedTime IS NULL AND p.DocDate >= ? AND p.DocDate < ?)"
+        for text in (xt.RECEIPTS_QUERY, xt.remark_query("Remarks")):
+            self.assertIn("SELECT p.DocKey, p.CreatedTime, p.Cancelled", text)
+            self.assertIn("WHERE (%s) AND " % window, text)
+            self.assertNotIn("DocDate", text.split(" FROM ")[0])  # the POS day is never the receipt's day
+        self.assertEqual(xt.RECEIPTS_QUERY.count("?"), 4 + xt.MEMBER_BATCH)
+        self.assertEqual(xt.remark_query("Remarks").count("?"), 4)
+
+    def test_b3_reader_sends_the_window_twice_then_the_batch(self):
+        """The real SQL session, over a recording connection: each text gets
+        exactly as many parameters as it has ``?``, window first."""
+
+        class Cursor:
+            description = [("DocKey",), ("CreatedTime",)]
+
+            def __init__(self, sent):
+                self.sent = sent
+
+            def execute(self, sql, *params):
+                self.sent.append((sql, params))
+
+            def fetchall(self):
+                return []
+
+        class Connection:
+            timeout = None
+
+            def __init__(self):
+                self.sent = []
+
+            def cursor(self):
+                return Cursor(self.sent)
+
+        root = Path(tempfile.mkdtemp(prefix="xb-xt-sql-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        sql = dict(raw_config(root, root, root)["sql"], remark_column="Remarks")
+        config = xt.parse_config(raw_config(root, root, root, sql=sql))
+        connection = Connection()
+        session = xt.SqlSession(connection, config, RuntimeError)
+        start, end = datetime(2026, 11, 1), datetime(2026, 12, 2)
+        session.read_receipts(start, end, [sg(1)])
+        session.read_remarks(start, end)
+        (receipts_sql, receipts_params), (remark_sql, remark_params) = connection.sent[-2:]
+        self.assertEqual((receipts_sql, remark_sql), (xt.RECEIPTS_QUERY, xt.remark_query("Remarks")))
+        self.assertEqual(receipts_params[:5], (start, end, start, end, sg(1)))
+        self.assertEqual(len(receipts_params), receipts_sql.count("?"))
+        self.assertEqual(remark_params, (start, end, start, end))
 
     def test_sql_texts_are_pinned_single_read_only_selects(self):
         """T21: every text is one read-only SELECT (the POS check's guard) and hash-pinned."""
@@ -499,6 +573,42 @@ class CountingTests(unittest.TestCase):
         self.book.receipt(sg(1), date(2026, 11, 28))
         member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 28), "member")
         self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 1})
+
+    # #355 slice B: the receipt day is the day it was rung at the till
+    # (CreatedTime). DocDate is the day the till's POS counter was opened and
+    # lags by up to 7 days when a counter stays open (VM read, 15 Dec 2026).
+    def test_b1_use_rung_on_the_codes_first_day_with_an_older_pos_day_counts_once(self):
+        self.book.receipt(sg(1), date(2026, 11, 1), doc_day=date(2026, 10, 29))
+        self.assertEqual(self.count(), {self.code.gid: 1})
+
+    def test_b1_ring_day_decides_the_codes_last_day_too(self):
+        """Rung the day after the code ended on a counter opened before: not a use."""
+        self.book.receipt(sg(1), date(2027, 11, 2), doc_day=date(2027, 10, 31))
+        self.assertEqual(self.count(), {self.code.gid: 0})
+
+    def test_b2_member_rate_rung_after_member_since_but_dated_before_is_not_a_use(self):
+        """The over-count the G0 plan found: a traveller who became MEMBER on
+        28 Nov and bought at the member rate on 30 Nov, on a counter opened
+        25 Nov, is a member sale, never an XT use. A sale rung on 27 Nov is."""
+        self.book.receipt(sg(1), date(2026, 11, 30), doc_day=date(2026, 11, 25))
+        self.book.receipt(sg(1), date(2026, 11, 27), doc_day=date(2026, 11, 25))
+        member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 28), "member")
+        self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 1})
+
+    def test_ring_time_is_taken_in_singapore_time(self):
+        """A ring time with a time zone is read in Singapore time: 23:30 SGT
+        on 31 Oct is 15:30 UTC, still before the code's first day; 00:30 SGT
+        on 1 Nov (16:30 UTC on 31 Oct, POS day 31 Oct) is its first day."""
+        self.book.receipt(sg(1), date(2026, 10, 31), rung=datetime(2026, 10, 31, 15, 30, tzinfo=timezone.utc))
+        self.book.receipt(sg(1), date(2026, 10, 31), rung=datetime(2026, 10, 31, 16, 30, tzinfo=timezone.utc))
+        self.assertEqual(self.count(), {self.code.gid: 1})
+
+    def test_receipt_with_no_ring_time_is_never_a_use(self):
+        self.book.receipt(sg(1), date(2026, 11, 20), rung=None)
+        self.book.remark(code_name(1), date(2026, 11, 20), rung=None)
+        receipts = xt.group_receipts(self.book.receipts, self.book.remarks)
+        self.assertEqual([r["day"] for r in receipts], [None, None])
+        self.assertEqual(self.count(), {self.code.gid: 0})
 
     def test_unknown_type_is_never_counted_by_member_no(self):
         self.book.receipt(sg(1), date(2026, 11, 20))
@@ -660,6 +770,38 @@ class EngineTests(Base):
         self.assertEqual(result["counts"]["till_status:link_conflict"], 1)
         self.assertIn("link_conflict", result["alerts"])
 
+    def test_b4_lagged_receipts_count_once_across_runs_and_close_on_time(self):
+        """A code made 1 Dec with one online use. Two in-store sales rung on
+        1 Dec and 2 Dec on a counter opened 28 Nov (DocDate 28 Nov): both are
+        uses (the DocDate rule missed both for good). Recounted the next run,
+        each still counts once: total 3, closed once, never written again."""
+        code, member_no = self.guest_code(1, online=1, created=date(2026, 12, 1))
+        self.book.receipt(member_no, date(2026, 12, 1), doc_day=date(2026, 11, 28))
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["in_store_uses"], 1)
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2)])
+        self.now = datetime(2026, 12, 2, 4, 0, tzinfo=timezone.utc)
+        self.book.clock = datetime(2026, 12, 2, 12, 0)
+        self.book.sync = [{"Location": o, "LastSyncTime": datetime(2026, 12, 2, 11, 50)} for o in ("OUT01", "OUT02")]
+        self.book.receipt(member_no, date(2026, 12, 2), doc_day=date(2026, 11, 28))
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["in_store_uses"], 2)
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2), ("close", code.gid, None)])
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["in_store_uses"], 2)
+        self.assertEqual(len(self.shopify.writes), 2)
+        self.assertNotIn("receipt_time_missing", result["counts"])
+
+    def test_receipt_with_no_ring_time_is_counted_as_missing_never_as_a_use(self):
+        """Never a silent fall back to DocDate: a receipt with no ring time is
+        read (by its POS day), shown in ``receipt_time_missing`` and not counted."""
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20), rung=None, lines=2)
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["receipt_time_missing"], 1)
+        self.assertEqual(result["counts"]["in_store_uses"], 0)
+        self.assertEqual(self.shopify.writes, [])
+
     def test_t15_stale_till_sync_blocks_every_write_but_counts(self):
         code, member_no = self.guest_code(1, online=2)
         self.book.receipt(member_no, date(2026, 11, 20))
@@ -784,6 +926,147 @@ class EngineTests(Base):
         config = self.cfg(outlet_hours=self.HOURS)
         self.assertEqual(config.summary()["outlet_hours"], 2)
         self.assertEqual(self.cfg().summary()["outlet_hours"], 0)
+
+    # #355 slice A (G0 15 Dec 2026, decisions D1 and D2): a quiet outlet open
+    # Mon-Sat 10:00-17:00 and shut on Sunday, whose till is often off on an
+    # open day with no sales. Fake values: OUT02 is the quiet outlet with an
+    # allowance of 1260 open minutes (3 whole open days); OUT01 stays busy on
+    # the list form and the global 240. December 2026: Mon 7 to Mon 14.
+    QUIET_DAY = ["10:00", "17:00"]
+    WEEK_HOURS = {"OUT01": ["10:00", "21:00"],
+                  "OUT02": dict.fromkeys(("mon", "tue", "wed", "thu", "fri", "sat"), QUIET_DAY)}
+    QUIET = {"OUT02": 1260}
+
+    def test_a2_closed_sunday_adds_no_lag(self):
+        """Last sync Sat 16:51, run Mon 11:00: 9 + 0 (Sunday shut) + 60 = 69
+        open minutes, under 240 even without an allowance. The same hours on
+        the list form count Sunday's 420 too (489, stale)."""
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.at(datetime(2026, 12, 14, 11, 0), datetime(2026, 12, 14, 10, 55), datetime(2026, 12, 12, 16, 51))
+        result = self.run_engine(apply=True, outlet_hours=self.WEEK_HOURS)
+        self.assertNotIn("pos_sync_stale", result["alerts"])
+        self.assertNotIn("stale_outlets", result["counts"])
+        self.assertTrue(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [("close", code.gid, None)])
+        every_day = {"OUT01": ["10:00", "21:00"], "OUT02": self.QUIET_DAY}
+        self.assertIn("pos_sync_stale", self.run_engine(outlet_hours=every_day)["alerts"])
+        # Sunday itself, however long, adds nothing: Sun 16:00 is still 9.
+        self.at(datetime(2026, 12, 13, 16, 0), datetime(2026, 12, 13, 15, 55), datetime(2026, 12, 12, 16, 51))
+        self.assertNotIn("pos_sync_stale", self.run_engine(outlet_hours=self.WEEK_HOURS)["alerts"])
+
+    def test_a2_weekday_lag_counts_each_days_own_window(self):
+        """Per weekday windows can differ: OUT02 open only Sat 12:00-14:00 and
+        Mon 10:00-17:00. Last sync Sat 13:00, run Mon 12:59: 60 + 0 + 179 =
+        239 open minutes (quiet); Mon 13:01 is 241 (stale)."""
+        hours = {"OUT01": ["10:00", "21:00"], "OUT02": {"sat": ["12:00", "14:00"], "mon": ["10:00", "17:00"]}}
+        self.at(datetime(2026, 12, 14, 12, 59), datetime(2026, 12, 14, 12, 55), datetime(2026, 12, 12, 13, 0))
+        self.assertNotIn("pos_sync_stale", self.run_engine(outlet_hours=hours)["alerts"])
+        self.at(datetime(2026, 12, 14, 13, 1), datetime(2026, 12, 14, 12, 55), datetime(2026, 12, 12, 13, 0))
+        result = self.run_engine(outlet_hours=hours)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(result["counts"]["stale_outlets"], 1)
+
+    def test_a3_quiet_outlet_within_its_allowance_writes(self):
+        """The G0 worked example: OUT02 last synced Mon 16:51. Thu 16:00 is
+        9 + 420 + 420 + 360 = 1209 open minutes, within 1260: no alert, no
+        stale count, writes go on. Thu 17:20 is 1269: stale, every write held."""
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.at(datetime(2026, 12, 10, 16, 0), datetime(2026, 12, 10, 15, 55), datetime(2026, 12, 7, 16, 51))
+        result = self.run_engine(apply=True, outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=self.QUIET)
+        self.assertNotIn("pos_sync_stale", result["alerts"])
+        self.assertNotIn("stale_outlets", result["counts"])
+        self.assertTrue(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [("close", code.gid, None)])
+        # Without the allowance the same run is stale (the global 240): the rule today.
+        self.assertIn("pos_sync_stale", self.run_engine(outlet_hours=self.WEEK_HOURS)["alerts"])
+
+    def test_a3_quiet_outlet_over_its_allowance_alerts_and_holds_writes(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.at(datetime(2026, 12, 10, 17, 20), datetime(2026, 12, 10, 17, 15), datetime(2026, 12, 7, 16, 51))
+        result = self.run_engine(apply=True, outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=self.QUIET)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(result["counts"]["stale_outlets"], 1)
+        self.assertFalse(result["writes_allowed"])
+        self.assertEqual(result["counts"]["would_close"], 1)
+        self.assertEqual(self.shopify.writes, [])
+        # A till off from Sat 16:51 to Wed: Sat 9, Sun 0, Mon 420, Tue 420 =
+        # 849 by Tue close and Wed 10:00, within the allowance.
+        self.at(datetime(2026, 12, 16, 10, 0), datetime(2026, 12, 16, 9, 55), datetime(2026, 12, 12, 16, 51))
+        result = self.run_engine(apply=True, outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=self.QUIET)
+        self.assertNotIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(self.shopify.writes, [("close", code.gid, None)])
+
+    def test_a4_busy_outlet_stale_while_quiet_one_is_fine_holds_writes(self):
+        """The allowance is per outlet: OUT01 keeps the global 240."""
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 12, 9))
+        # OUT01 last synced Thu 11:00: 300 open minutes at 16:00. OUT02 at 1209.
+        self.at(datetime(2026, 12, 10, 16, 0), datetime(2026, 12, 10, 11, 0), datetime(2026, 12, 7, 16, 51))
+        result = self.run_engine(apply=True, outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=self.QUIET)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(result["counts"]["stale_outlets"], 1)
+        self.assertFalse(result["writes_allowed"])
+        self.assertEqual(self.shopify.writes, [])
+
+    def test_a5_unknown_sync_is_stale_whatever_the_allowance(self):
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20))
+        self.at(datetime(2026, 12, 10, 16, 0), datetime(2026, 12, 10, 15, 55), datetime(2026, 12, 10, 15, 55))
+        self.book.sync = self.book.sync[:1]  # no sync row for OUT02
+        result = self.run_engine(apply=True, outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=self.QUIET)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(result["counts"]["stale_outlets"], 1)
+        self.assertFalse(result["writes_allowed"])
+        self.book.sync.append({"Location": "OUT02", "LastSyncTime": "2026-12-10"})  # not a time
+        result = self.run_engine(apply=True, outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=self.QUIET)
+        self.assertIn("pos_sync_stale", result["alerts"])
+        self.assertEqual(self.shopify.writes, [])
+        # A sync time ahead of the run is no lag, as on the list form.
+        self.book.sync[1]["LastSyncTime"] = datetime(2026, 12, 10, 16, 30)
+        self.assertNotIn("pos_sync_stale", self.run_engine(outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=self.QUIET)["alerts"])
+
+    def test_a6_weekday_hours_and_allowance_are_checked(self):
+        for bad in ({"OUT02": {}}, {"OUT02": {"monday": self.QUIET_DAY}}, {"OUT02": {"Mon": self.QUIET_DAY}},
+                    {"OUT02": {"mon": ["17:00", "10:00"]}}, {"OUT02": {"mon": ["10:00", "10:00"]}},
+                    {"OUT02": {"mon": "10:00-17:00"}}, {"OUT02": {"mon": ["10:00"]}}, {"OUT02": {"mon": None}},
+                    {"OUT02": {"mon": {"open": "10:00", "close": "17:00"}}}, {"OUT02": {"mon": ["10:00", "24:00"]}},
+                    {"OUT03": {"mon": self.QUIET_DAY}}, {"OUT02": None}, {"OUT02": 7}):
+            with self.subTest(hours=bad):
+                self.assertEqual(self.code(lambda: self.cfg(outlet_hours=bad)), "xt_config_outlet_hours_invalid")
+        for bad in ([], {"OUT03": 1260}, {"OUT01": 1260}, {"OUT02": "1260"}, {"OUT02": 1260.0}, {"OUT02": True},
+                    {"OUT02": 29}, {"OUT02": 5041}, {"OUT02": None}):
+            with self.subTest(allowance=bad):
+                # OUT01 has no outlet_hours here: an allowance on clock time is refused.
+                hours = {"OUT02": self.WEEK_HOURS["OUT02"]}
+                self.assertEqual(self.code(lambda: self.cfg(outlet_hours=hours, outlet_stale_minutes=bad)),
+                                 "xt_config_outlet_stale_minutes_invalid")
+        # An allowance with no shop hours at all is refused too.
+        self.assertEqual(self.code(lambda: self.cfg(outlet_stale_minutes=self.QUIET)), "xt_config_outlet_stale_minutes_invalid")
+        for good in ({"OUT02": 30}, {"OUT02": 5040}, {}):
+            with self.subTest(allowance=good):
+                self.cfg(outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=good)
+        # Every weekday may be set, each with its own window.
+        self.cfg(outlet_hours={"OUT02": {"mon": ["09:00", "18:00"], "sun": ["11:00", "15:00"]}})
+
+    def test_a7_check_config_shows_counts_not_values(self):
+        summary = self.cfg(outlet_hours=self.WEEK_HOURS, outlet_stale_minutes=self.QUIET).summary()
+        self.assertEqual(summary["outlet_hours"], 2)
+        self.assertEqual(summary["outlet_stale_minutes"], 1)
+        self.assertNotIn("1260", json.dumps(summary))
+        self.assertEqual(self.cfg().summary()["outlet_stale_minutes"], 0)
+
+    def test_a8_list_form_means_every_day(self):
+        """The old list form still loads and means the same window every day,
+        Sunday included: Sat 16:51 to Mon 11:00 on 10:00-17:00 is 489."""
+        config = self.cfg(outlet_hours={"OUT02": self.QUIET_DAY})
+        self.assertEqual(xt.sync_lag(datetime(2026, 12, 12, 16, 51, tzinfo=xt.SGT), datetime(2026, 12, 14, 11, 0, tzinfo=xt.SGT),
+                                     config.outlet_hours["OUT02"], timedelta(minutes=600)), timedelta(minutes=489))
+        week = self.cfg(outlet_hours=self.WEEK_HOURS)
+        self.assertEqual(xt.sync_lag(datetime(2026, 12, 12, 16, 51, tzinfo=xt.SGT), datetime(2026, 12, 14, 11, 0, tzinfo=xt.SGT),
+                                     week.outlet_hours["OUT02"], timedelta(minutes=600)), timedelta(minutes=69))
 
     def test_t18_clock_mismatch_blocks_writes(self):
         code, member_no = self.guest_code(1, online=2)

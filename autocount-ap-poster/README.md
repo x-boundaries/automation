@@ -30,6 +30,9 @@ Expense bills (utilities, telco, Town Council, courier) are **out of scope**: Au
 - **Per-supplier switch** `enabled` (default false) and **`from_date`** (default 2027-01-01): an invoice dated before it is held, enforced only once the supplier is switched on (dry run reports it).
 - **Its own AutoCount user** (`AUTOPOST`, limited rights). The poster refuses `sa` and refuses a user who is in the `ADMINS` group. The password lives in Windows Credential Manager on the server, never in a file.
 - **Writes only on the qualified build:** the sha256 of `AutoCount.dll`, `AutoCount.Invoicing.dll` and `AutoCount.Purchase.dll` must match the pins in the settings, so an AutoCount update stops posting until it is proven again.
+- **A refused AutoCount login waits for the night** (`ac2_login_refused`): when AutoCount refuses the poster's login (no free licence seat, or a wrong password or an inactive user, which give the same answer), the run makes no further AutoCount call, keeps every approval and undo, and exits 2. From then on only a run that starts between 00:00 and 00:59 SGT logs in, once a night; see Failure and recovery.
+- **No new AutoCount call after `run_budget_seconds`** (default 240) of a run, so a run that starts at :05 has finished before member sync's busy :15. What is left waits for the next run.
+- **Its SQL reads check who they are first.** Before any other query on a connection, the poster reads its own login, book and roles: `sa` is always refused, another book is refused, and a `sysadmin` or `db_owner` login is refused unless `sql.identity.allow_privileged_identity` is true (the same rule as the stock, AR/AP and sales extracts).
 - **Read-back by SQL is the truth.** Every PI carries a marker `AUTO-<12 hex>` in `RefNo2`. After a post, the poster looks for that marker by SELECT: found means posted, not found means not posted, whatever the bridge said.
 - **Nothing is deleted.** Undo cancels the PI (AutoCount keeps it, marked cancelled). The poster never edits or deletes an approved or undo file.
 
@@ -92,7 +95,7 @@ All files are UTF-8 JSON. `<row_id>` matches `^[a-z0-9][a-z0-9_-]{7,63}$` and eq
 - `payload` is the `pending/<row_id>.json` payload, copied unchanged. `item_code` is **our** AutoCount item code (from our sales report), not the supplier's.
 - `payload_sha256` = sha256 of the canonical form of `payload`: keys sorted at every level, no whitespace (`,` and `:` separators), UTF-8, non-ASCII characters written as is (not `\u` escaped). A mismatch holds the row (`approval_payload_sha256_mismatch`).
 - `approved_at` (with a time zone) identifies the approval. Each approval is posted at most once. After an undo, a **new tick** (new `approved_at`) is needed to post the row again.
-- **Which holds are retried:** a guard hold (the table above) is checked again on every run, and the approval posts by itself once the cause is fixed (result `retry: "auto"`). A post that was tried and not made (AutoCount or the bridge refused it, the bridge gave no answer, or the post could not be confirmed) is never tried again for that approval, nor is an approval whose file changed after the tick (`approval_changed_after_tick`): the result says `retry: "new_tick"`, and only a new tick tries again. The approval workflow then tells staff to clear Approve, which puts the row back to WAITING for a new Approve, and its daily email lists the row as `Not posted`, not `Held`.
+- **Which holds are retried:** a guard hold (the table above) is checked again on every run, and the approval posts by itself once the cause is fixed (result `retry: "auto"`). A refused AutoCount login (`ac2_login_refused`, also `retry: "auto"`) is tried again by itself at the night retry, 00:00-00:59 SGT, with no new tick; approvals ticked while it waits wait for that night too. A post that was tried and not made (AutoCount or the bridge refused it, the bridge gave no answer, or the post could not be confirmed) is never tried again for that approval, nor is an approval whose file changed after the tick (`approval_changed_after_tick`): the result says `retry: "new_tick"`, and only a new tick tries again. The approval workflow then tells staff to clear Approve, which puts the row back to WAITING for a new Approve, and its daily email lists the row as `Not posted`, not `Held`.
 - **Undo, then post again:** cancelling a PI cancels its AP invoice too, but both keep the supplier invoice number, and AutoCount refuses that number again. So the approval workflow keeps the row `CANCELLED` (it offers no new Approve), and any new approval of the same invoice is held with `supplier_invoice_no_used_by_cancelled` and never reaches AutoCount. To re-enter the invoice, accounts key it into AutoCount by hand with a suffix on the supplier invoice number (for example `-R1`), and the automation owner drops the row (Failure and recovery, "Drop a row for good").
 - A tick the poster first sees while the row is `POSTED` is **used up**: it is answered (`POSTED`, with its `approved_at`) and never posts later, even after an undo. Only a tick made after the undo is taken as a new approval (and held, as above, while a cancelled document keeps its supplier invoice number).
 - Keys are closed: an unknown key holds the row (`approval_payload_keys_invalid`). Currency must be `SGD`.
@@ -103,7 +106,7 @@ All files are UTF-8 JSON. `<row_id>` matches `^[a-z0-9][a-z0-9_-]{7,63}$` and eq
 {"schema": "xb.ap_posting.undo.v1", "row_id": "consign-ex000001", "requested_at": "2027-01-10T09:30:00+08:00"}
 ```
 
-Each `requested_at` is acted on once. An undo for a row that is not posted is ignored (audit only). Undo waits while the poster is in dry run.
+Each `requested_at` is acted on once. An undo for a row that is not posted is ignored (audit only). Undo waits while the poster is in dry run, while a refused login waits for the night retry (the undo is not used up, and the row's result file is left as it was before that undo, the post's answer or an earlier undo's, so the Sheet keeps the row `UNDO_REQUESTED`), and when the run budget is spent.
 
 ### `results/<row_id>.json` (written by the poster; n8n copies it into the Sheet)
 
@@ -131,7 +134,7 @@ Each result names the tick it answers, so the approval workflow can tell a fresh
 | `status` | Meaning | `reason` |
 | --- | --- | --- |
 | `DRY_RUN` | Nothing written. `would` is `post` or `hold`. | why it would be held, comma-separated |
-| `HELD` | Not posted. `retry: "auto"`: fix the cause and the poster posts it by itself on a later run. `retry: "new_tick"`: fix the cause, then clear Approve and tick it again. | `auto`: the guard codes above. `new_tick`: a post tried and not made (`ac2_refused_*`, `ac2_call_failed`, `autocount_build_not_qualified`, `sdk_surface_*`, `transfer_result_mismatch`, `bridge_failed`, `bridge_no_answer`, `post_unconfirmed`, and the bridge's other codes), or `approval_changed_after_tick` |
+| `HELD` | Not posted. `retry: "auto"`: fix the cause and the poster posts it by itself on a later run. `retry: "new_tick"`: fix the cause, then clear Approve and tick it again. | `auto`: the guard codes above, and `ac2_login_refused` (AutoCount refused the login; tried again at the night retry). `new_tick`: a post tried and not made (`ac2_refused_*`, `ac2_call_failed`, `autocount_build_not_qualified`, `sdk_surface_*`, `transfer_result_mismatch`, `bridge_failed`, `bridge_no_answer`, `post_unconfirmed`, and the bridge's other codes), or `approval_changed_after_tick` |
 | `POSTED` | The PI exists; `ac2_doc_no` is its number. | normally null; `readback_mismatch_*` or `posted_after_bridge_error` need a person to check the PI; `undo_*` means an undo was refused and the PI is still live |
 | `CANCELLED` | The PI was cancelled by an undo. | normally null; `undo_readback_pc_transfered_qty` means the cancel did not give the PC lines back exactly what the PI took, and needs a person |
 
@@ -154,6 +157,8 @@ When the last post or undo was tried and not made, the file also carries `detail
 
 These fields are step, type, call, check, hint and assembly names, line numbers, row counts and an HRESULT only, each kept only when it matches a strict pattern. A path is cut to its file name, and vendor messages never appear. The same `detail` is in the audit's `post_not_made` or `cancel_not_made` line.
 
+For `ac2_login_refused` on the row whose post met the refusal, `detail` is `{"stage": "login", "step": "Bridge.Login", "code": "autocount_session_initialization_failed"}`; rows held behind it have no `detail`.
+
 When the bridge gave no answer at all (reason `bridge_no_answer`), `detail` says how it ended instead:
 - `stage`: `bridge_crashed` (it exited with an error and no answer), `bridge_output_unreadable` or `bridge_timeout`;
 - `exit_code`: the process exit code in hex (`0xC00000FD` is a stack overflow);
@@ -172,6 +177,7 @@ A private JSON file on the server (template: [settings.example.json](settings.ex
 | `dry_run` | default true |
 | `from_date` | default `2027-01-01` |
 | `max_posts_per_run` | default 10 (1-50) |
+| `run_budget_seconds` | default 240 (60-840): no new AutoCount call after this many seconds of a run; the rest waits for the next run (`post_deferred` or `undo_waiting`, reason `run_budget`) |
 | `queue_root` | folder holding `approved/`, `undo/` and `results/`: the `AP posting queue` folder as Drive for desktop shows it on the server, `<Drive for desktop drive>\My Drive\Automation\AC2\AP posting queue` (it moved there from the My Drive root in December 2026; the folder itself is the same) |
 | `state_root` | private local folder: `audit.jsonl`, `poster.lock`, `claims/`, `STOP` |
 | `ac2.assembly_root` | AutoCount 2.2 program folder |
@@ -179,7 +185,10 @@ A private JSON file on the server (template: [settings.example.json](settings.ex
 | `ac2.credential_target` | Windows Credential Manager entry (generic) holding the `AUTOPOST` user and password |
 | `ac2.assembly_pins` | sha256 of the three DLLs; required once any write is possible (from `probe`) |
 | `ac2.expected_rights` | the exact list of AutoCount right IDs (CmdIDs) the posting user should hold; read by `check-rights` |
-| `sql` | read-only connection (Windows login, `ApplicationIntent=ReadOnly`) |
+| `sql` | read-only connection (`ApplicationIntent=ReadOnly`): `server`, `odbc_driver`, `encrypt`, `trust_server_certificate`, `query_timeout_seconds`, `identity` |
+| `sql.identity.auth_mode` | `windows_integrated` (default: the task's Windows login) or `sql_login` |
+| `sql.identity.sql_login`, `sql.identity.credential_target` | `sql_login` only: the SQL login (the read-only `xb_ac2_readonly`, once it has been set up for the readers; `sa` is refused here and at every connection) and the Windows Credential Manager entry holding its password, read in memory only |
+| `sql.identity.allow_privileged_identity` | default false: a connection whose login is `sysadmin` or `db_owner` (or SQL Server cannot tell) is refused (`sql_identity_privileged`). Set true only while the reads still use the task's Windows login and it is an administrator |
 | `suppliers.<key>` | `enabled`, full `creditor_code`, `tax_code` (Brimag `NR`, confirmed by the accountant), PI `description` |
 
 ## Commands
@@ -200,14 +209,23 @@ python autocount-ap-poster\xb_ap_poster.py <command> --settings <path>
 | `transfer-preview --row-id <row_id>` | test book only, with `dry_run` on or off: for one approved row whose guards all pass, the bridge runs a post's own steps (`AddNew`, header and marker, `PartialTransfer` per line) and its pre-save check, then stops. No claim and no `Save`: AutoCount drops the unsaved document. Prints the check's answer (`ok`, `header_ok`, `problem`), the row counts, the detail column names that may hold the source line (`source_columns`) and, per transferred row: the item code's last 3 characters, quantity, unit price, source type and line key, the plan line its source key names (`plan_line`, empty while the key is), which checked cells are empty, which source columns are filled, and the number in each filled numeric source column (`numbers`). A row a post would hold gets `row_would_hold` with its reasons, and the bridge is not started | nothing in the book (AutoCount may note the login itself) |
 | `counts` | PI and AP invoice row counts (to prove a dry run wrote nothing) | nothing |
 | `run` | one poster run | results, audit; AutoCount only when switched on |
-| `status` | the ledger's view of each row | nothing |
+| `status` | the ledger's view of each row, and `login_hold` (`since`, `night_failures`, `night_try`) or null | nothing |
 | `proof-native-duplicate --row-id <id>` | test book only: posts an approval whose only failing guard is the duplicate supplier invoice number, to prove AutoCount refuses it too | test book |
+
+`session-smoke`, `transfer-preview` and `proof-native-duplicate` are run by hand and log in whether or not a refused login is waiting for the night.
 
 Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attention` in the output and the audit); 3 stopped by `STOP`; 4 another run holds the lock.
 
 ## Failure and recovery
 
-- **A run fails** (SQL down, credential missing, AutoCount login refused): exit 2, `run_failed` in the audit, nothing half-done. Fix the cause; the next run carries on.
+- **A run fails** (SQL down, credential missing): exit 2, `run_failed` in the audit, nothing half-done. Fix the cause; the next run carries on.
+- **AutoCount refuses the login** (`ac2_login_refused`; no free licence seat, or a wrong password or an inactive `AUTOPOST`, which AutoCount answers alike). Nothing reaches AutoCount before the login, so nothing is half-done.
+  - The run stops calling AutoCount: the approval that met the refusal and every approval behind it are `HELD` `ac2_login_refused` with `retry: "auto"`, and undos wait. Exit 2.
+  - A login hold is set (`login_refused` in the audit). While it is set, a run by day makes no login and adds no audit line per row; an approval ticked meanwhile waits for the night too.
+  - The night retry: the first run that starts between 00:00 and 00:59 SGT (normally 00:05) logs `night_try` and runs normally. A login that works logs `login_ok` and clears the hold, and the held rows post by themselves with no new tick. A refusal there counts one night failure (`status` shows `night_failures`), and no other run that night tries again.
+  - A run with nothing for AutoCount to do clears the hold (`login_hold_cleared`, `no_work`). A dry run never logs in and leaves the hold as it is.
+  - A refusal that keeps coming back at night means AutoCount clients left open overnight, the licence count, or the `AUTOPOST` user or its stored password: check those, then wait for the next night. `session-smoke` run by hand proves the login works now, but it does not clear the hold: the rows still wait for the night retry.
+- **The SQL identity is refused** (`sql_identity_sa_refused`, `sql_identity_privileged`, `sql_identity_login_mismatch`, `sql_book_identity_mismatch`, `sql_identity_unreadable`): every command that reads SQL stops before any other query. Point `sql.identity` at the read-only login, or, while the reads still use the Windows login, set `allow_privileged_identity` true. `sql_credential_missing` or `sql_credential_unreadable`: store the `credential_target` entry for the Windows account the task runs as.
 - **The server dies mid-post:** the audit holds a `post_intent`. The next run after the intent's deadline (bridge timeout + 60 s) looks for the marker by SQL: found = recorded as posted (and flagged for a check), not found = released and posted again normally.
 - **`audit.jsonl` ends with a partial line** (power cut during a write): the poster stops with `audit_tail_invalid`. Move the file aside, keep it, remove the partial last line in a copy, put the copy back, run again.
 - **An AutoCount update:** the pins no longer match, every write stops with `autocount_build_not_qualified` (exit 2). Rerun `probe` and the test-book proof, then update the pins. The rows held meanwhile carry `retry: "new_tick"` and are not retried by themselves: once the pins are updated, ask accounts to clear Approve on each of them and tick it again (the Sheet note says the same).
@@ -242,27 +260,25 @@ A claim file is created right before `Save` or `CancelDocument`, so a repeated f
 - The member adapter's own handler reads a variable of the function that registered it, so once that function has returned, a load that reaches it fails as a `FileLoadException`. The bridge removes that handler right after login.
 - `probe` reports `dependencies`: every assembly the AutoCount assemblies reference is loaded the same way, and each one that will not load is listed (name, HRESULT, exception types). This is read only, with no login.
 
-AutoCount's own SDK connects to SQL Server with its built-in admin login whichever AutoCount user logs in (as for the member tools). The poster never uses or changes that login; its own reads use the read-only Windows login.
+AutoCount's own SDK connects to SQL Server with its built-in admin login whichever AutoCount user logs in (as for the member tools). The poster never uses or changes that login; its own reads use the login `sql.identity` names, checked as above.
 
 ## Switch-on holds (each needs its own owner step)
 
 1. **Test-book proof passed** on `AED_TESTINGAPI`: PC to PI partial transfer, read-back by SELECT, cancel (and whether the PC quantities come back), AutoCount's duplicate refusal, a dry run that writes nothing.
-2. **AutoCount licence:** whether a separate AutoCount user (or SDK use) needs an extra licence or seat. Question for the AutoCount dealer, not answerable from the server. The poster never reuses an `ADMINS` login.
+2. **AutoCount licence:** the owner accepted the seat risk on 15 Dec 2026, and the dealer is not asked. `AUTOPOST` takes its own seat for a few seconds per post or cancel (one login each). A refused login waits for the night retry (Failure and recovery). The poster never reuses an `ADMINS` login.
 3. **Invoice approval workflow** (built separately) merged and set up, writing this file contract. On the server:
    - the Google account that Drive for desktop uses there can see `My Drive\Automation\AC2` (the approvals Sheet and the `AP posting queue` folder sit there);
    - the live settings' `queue_root` is `<Drive for desktop drive>\My Drive\Automation\AC2\AP posting queue`, not the old My Drive root path;
    - `check-config` with the live settings answers `ok` (a `queue_root_missing` answer means a wrong path or a folder the server's Drive account cannot see);
    - the live `AP Approvals - Sync Ticks And Results`, `AP Approvals - Daily Notices` and `XB Accounts Notice Email` run the merged exports ([docs/ap_approvals.md](../docs/ap_approvals.md), Live steps 4.1, read back again at step 5). The copies imported on 10 Dec 2026 run older code, which tells staff that a refused approval (`retry: "new_tick"`) is tried again by itself.
 4. **Brimag goes live on tax code `NR`** (the accountant's answer, 10 Dec 2026): the live settings carry `suppliers.brimag.tax_code` `NR`, and Brimag's live PC lines carry `NR` (otherwise every row holds with `pc_tax_code_mismatch`). The accountant still confirms the creditor terms. The test proof runs on `TX`, the test PC's tax code.
-5. **Live user:** `AUTOPOST` created in the live book; credential stored on the server.
-   - The test book gets a broad PI rights set for the proof.
-   - Before live use, that set is trimmed to what the proof showed was needed: any access-denied it hit, and the rights the transfer, post and cancel actually used.
-   - `check-rights` then proves the live user holds exactly that list.
+5. **Live user:** done 15 Dec 2026. `AUTOPOST` is in its own group only (not `ADMINS`), with the 11 rights the test-book proof needed; `check-rights` and `session-smoke` answered ok. Its credential entry is stored for the Windows account that will run the scheduled task, so the task at hold 6 runs as that account (another account would need the entry stored again).
+   - The rights are what the test-book proof used (the test book had a broad PI set for the proof); the live settings' `ac2.expected_rights` hold that list, and `check-rights` proves the live user holds exactly it.
 6. **Scheduled task** installed on the server from a pinned clone, and run failures routed to the ops alert email.
 7. Owner phrase **"OK AP posting on Brimag"**: settings `book` live, `live_ok` true, `dry_run` false, Brimag `enabled` true, `from_date` 2027-01-01.
 
 ## Tests
 
-- `python -m unittest tests.test_autocount_ap_poster` (any OS): decision matrix, guards, crash recovery, undo, settings, file contract.
-- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes, including the real session path (login through the member adapter, pins, book check, post, the read-only session smoke and the transfer preview) against a stand-in AutoCount folder whose assemblies need a version redirect.
+- `python -m unittest tests.test_autocount_ap_poster` (any OS): decision matrix, guards, crash recovery, undo, the refused-login hold and night retry (a table of every hold state, run time and answer), the run budget, the SQL identity check, settings, file contract.
+- `python -m unittest tests.test_autocount_ap_poster_bridge_ps` (Windows PowerShell 5.1): the bridge with compiled stand-in SDK classes, including the real session path (login through the member adapter, pins, book check, post, the read-only session smoke and the transfer preview, and a refused login that stops at `Bridge.Login` before any claim) against a stand-in AutoCount folder whose assemblies need a version redirect.
 - CI: `.github/workflows/autocount-ap-poster-tests.yml`.

@@ -30,6 +30,13 @@ SGT = timezone(timedelta(hours=8))
 NOW = datetime(2027, 1, 10, 10, 0, tzinfo=SGT)
 CREDITOR = "400-X001"
 PINS = {name: "a" * 64 for name in ap.BRIDGE_ASSEMBLIES}
+# The bridge's answer to a refused AutoCount login, as Bridge._call keeps it (error_answer).
+LOGIN_REFUSED_ANSWER = {"error": "autocount_session_initialization_failed", "stage": "before_save", "step": "Bridge.Login"}
+
+
+def at(day: int, hour: int, minute: int) -> datetime:
+    """A run start in SGT, January 2027."""
+    return datetime(2027, 1, day, hour, minute, tzinfo=SGT)
 
 
 def base_settings(tmp: Path, **over) -> dict:
@@ -198,6 +205,13 @@ class FakeBridge:
         if self.mode == "unknown_saved":
             self.book.save_pi(payload)
             raise ap.BridgeOutcomeUnknown("bridge_timeout")
+        if self.mode == "login_refused":
+            # What the real bridge answers when AutoCount refuses the login (no seat, wrong password, inactive
+            # user): the member adapter turns every login failure into this one code (bridge test below).
+            return dict(LOGIN_REFUSED_ANSWER)
+        if self.mode == "login_refused_but_saved":
+            self.book.save_pi(payload)
+            return dict(LOGIN_REFUSED_ANSWER)
         raise AssertionError(self.mode)
 
     def transfer_preview(self, payload):
@@ -212,6 +226,8 @@ class FakeBridge:
             if self.book.returns_qty_on_cancel:  # the DocTransfer rows stay (VM proof r9)
                 self.book.move_transfered(self.book.pi_links(payload["doc_key"]), -1)
             return {"ok": True, "route": "command"}
+        if self.cancel_mode == "login_refused":
+            return dict(LOGIN_REFUSED_ANSWER)
         return {"error": "ac2_refused_cancel", "stage": "save", "exception_type": "AutoCount.Example.TransferedDocNotAllowToCancelException"}
 
 
@@ -925,6 +941,397 @@ class ProofTests(PosterCase):
         self.assertEqual(caught.exception.code, "proof_needs_test_book_posting_on")
 
 
+ROWS = ("consign-ex000001", "consign-ex000002", "consign-ex000003")
+
+
+def small(n: int) -> dict:
+    """A one-line approval body that passes every guard; three of them fit the fake PC lines."""
+    return payload(invoice_no=f"INV-EX-010{n}", lines=[{"item_code": "ITEMA01", "description": "Example tent", "qty": "1", "unit_cost": "10.00"}],
+                   subtotal="10.00", total="10.00")
+
+
+class LoginRefusalTests(PosterCase):
+    """A refused AutoCount login (no free seat, a wrong password, an inactive user) is the STOP class
+    `ac2_login_refused`: the run stops calling AutoCount, every approval and undo is kept, and the poster
+    tries again by itself once a night, in its runs that start 00:00-00:59 SGT (G0 plan 15 Dec, 4.1-4.2)."""
+
+    def put_three(self):
+        for n, row_id in enumerate(ROWS, 1):
+            self.put(approved(row_id=row_id, body=small(n)))
+
+    def run_at(self, when: datetime, settings: ap.Settings | None = None) -> tuple[int, ap.Poster]:
+        self.now = when
+        return self.run_poster(settings or self.posting())
+
+    def events(self) -> list[str]:
+        return [e["event"] for e in self.audit()]
+
+    def last_run(self) -> list[dict]:
+        """The audit lines of the latest run."""
+        lines = self.audit()
+        start = max(i for i, e in enumerate(lines) if e["event"] == "run_start")
+        return lines[start:]
+
+    def ledger(self) -> ap.Ledger:
+        return ap.Ledger(self.tmp / "state" / "audit.jsonl", lambda: self.now)
+
+    def test_a_refused_login_no_longer_uses_up_the_approval(self):
+        # The escaped bug (G0 plan 15 Dec, 2): a refused login was held `new_tick`, so accounts had to clear
+        # Approve and tick again, and every later approval in the run logged in again and was used up too.
+        self.put_three()
+        self.bridge.mode = "login_refused"
+        code, poster = self.run_at(at(10, 14, 20))
+        self.assertEqual(code, ap.EXIT_ATTENTION)
+        self.assertEqual(len(self.bridge.posts), 1, "the run makes no further AutoCount call after a refused login")
+        for row_id in ROWS:
+            result = self.result(row_id)
+            self.assertEqual((result["status"], result["reason"], result["retry"]), ("HELD", "ac2_login_refused", "auto"), row_id)
+            self.assertEqual(result["approved_at"], "2027-01-09T09:00:00+08:00")
+            self.assertEqual(poster.ledger.row(row_id).refused_keys, set(), row_id)
+        first = self.result(ROWS[0])
+        self.assertEqual(first["detail"], {"stage": "login", "step": "Bridge.Login", "code": "autocount_session_initialization_failed"})
+        self.assertIn("login_refused", self.events())
+        self.assertIn("ac2_login_refused", self.audit()[-1]["attention"])
+        self.assertEqual(self.audit()[-1]["event"], "run_end")
+        # the same approvals, never ticked again, post at the night run
+        self.bridge.mode = "ok"
+        code, _ = self.run_at(at(11, 0, 5))
+        self.assertEqual(code, ap.EXIT_OK)
+        self.assertEqual([self.result(r)["status"] for r in ROWS], ["POSTED"] * 3)
+        self.assertEqual([self.result(r)["approved_at"] for r in ROWS], ["2027-01-09T09:00:00+08:00"] * 3)
+        self.assertEqual(len(self.book.pis), 3)
+
+    def test_sql_still_decides_a_pi_with_the_marker_is_posted(self):
+        self.put(approved())
+        self.bridge.mode = "login_refused_but_saved"
+        self.run_at(at(10, 14, 20))
+        self.assertEqual((self.result()["status"], self.result()["reason"]), ("POSTED", "posted_after_bridge_error"))
+        self.assertIsNone(self.ledger().login_hold)
+        self.assertNotIn("login_refused", self.events())
+
+    def test_other_failures_at_or_after_login_are_unchanged(self):
+        answers = {
+            "same code at a later step": {"error": "autocount_session_initialization_failed", "stage": "before_save",
+                                          "step": "PurchaseInvoice.PartialTransfer"},
+            "another code at the login step": {"error": "autocount_password_missing", "stage": "before_save", "step": "Bridge.Login"},
+            "the code with no step": {"error": "autocount_session_initialization_failed", "stage": "before_save"},
+        }
+        for name, answer in answers.items():
+            with self.subTest(name=name):
+                self.setUp()
+                self.put(approved())
+                self.bridge.post = lambda fence, deadline, payload, claims, answer=answer: dict(answer)
+                self.run_at(at(10, 14, 20))
+                self.assertEqual((self.result()["status"], self.result()["retry"]), ("HELD", "new_tick"))
+                self.assertIsNone(self.ledger().login_hold)
+        with self.subTest(name="no answer, last step the login"):
+            self.setUp()
+            self.put(approved())
+
+            def no_answer(*args):
+                raise ap.BridgeOutcomeUnknown("bridge_timeout", {"stage": "bridge_timeout", "last_step": "Bridge.Login"})
+
+            self.bridge.post = no_answer
+            self.run_at(at(10, 14, 20))
+            self.assertEqual((self.result()["status"], self.result()["reason"], self.result()["retry"]), ("HELD", "bridge_no_answer", "new_tick"))
+            self.assertIsNone(self.ledger().login_hold)
+
+    def test_a_hold_waits_by_day_with_no_login_and_no_new_audit_line_per_row(self):
+        self.put_three()
+        self.bridge.mode = "login_refused"
+        self.run_at(at(10, 14, 20))
+        made, results = self.bridge_made, {r: self.result(r) for r in ROWS}
+        self.bridge.mode = "ok"  # a seat is free again: still no daytime login (decision D1)
+        code, _ = self.run_at(at(10, 14, 35))
+        self.assertEqual(code, ap.EXIT_ATTENTION)
+        self.assertEqual((len(self.bridge.posts), self.bridge_made), (1, made), "no AutoCount call and no credential read by day")
+        self.assertEqual([e["event"] for e in self.last_run()], ["run_start", "run_end"])
+        self.assertEqual({r: self.result(r) for r in ROWS}, results)
+        # an approval ticked later that day waits for the night too (D1 A)
+        self.put(approved(row_id="consign-ex000004", approved_at="2027-01-10T15:00:00+08:00", body=small(4)))
+        self.run_at(at(10, 15, 5))
+        self.assertEqual(len(self.bridge.posts), 1)
+        self.assertEqual((self.result("consign-ex000004")["reason"], self.result("consign-ex000004")["retry"]), ("ac2_login_refused", "auto"))
+        self.run_at(at(11, 0, 5))
+        self.assertEqual(len(self.book.pis), 4)
+
+    def test_one_try_a_night_and_each_failed_night_is_counted(self):
+        self.put_three()
+        self.bridge.mode = "login_refused"
+        self.run_at(at(10, 14, 20))
+        self.assertEqual((self.ledger().login_hold.since, self.ledger().login_hold.night_failures), ("2027-01-10", 0))
+        # first night: the 00:05 run tries once and is refused again
+        self.run_at(at(11, 0, 5))
+        self.assertEqual(len(self.bridge.posts), 2)
+        self.assertIn("night_try", [e["event"] for e in self.last_run()])
+        for minute in (20, 35, 50):
+            code, _ = self.run_at(at(11, 0, minute))
+            self.assertEqual(code, ap.EXIT_ATTENTION)
+        self.assertEqual(len(self.bridge.posts), 2, "at most one try a night")
+        hold = self.ledger().login_hold
+        self.assertEqual((hold.since, hold.night_failures, hold.night_try), ("2027-01-10", 1, "2027-01-11"))
+        self.run_at(at(11, 1, 5))
+        self.run_at(at(11, 23, 50))
+        self.assertEqual(len(self.bridge.posts), 2)
+        # second night: one more try, refused again
+        self.run_at(at(12, 0, 5))
+        self.assertEqual((len(self.bridge.posts), self.ledger().login_hold.night_failures), (3, 2))
+        # third night: the login works, every row posts and the hold clears
+        self.bridge.mode = "ok"
+        code, _ = self.run_at(at(13, 0, 5))
+        self.assertEqual(code, ap.EXIT_OK)
+        self.assertIsNone(self.ledger().login_hold)
+        self.assertIn("login_ok", [e["event"] for e in self.last_run()])
+        self.assertEqual([self.result(r)["status"] for r in ROWS], ["POSTED"] * 3)
+
+    def posted(self, row_id="consign-ex000001", n=1):
+        self.put(approved(row_id=row_id, body=small(n)))
+        self.run_at(at(10, 10, 0))
+        self.assertEqual(self.result(row_id)["status"], "POSTED")
+
+    def test_an_undo_whose_cancel_login_is_refused_stays_pending_for_the_night(self):
+        self.posted()
+        posted_answer = self.result()
+        self.undo(at="2027-01-10T14:10:00+08:00")
+        self.bridge.cancel_mode = "login_refused"
+        code, poster = self.run_at(at(10, 14, 20))
+        self.assertEqual(code, ap.EXIT_ATTENTION)
+        self.assertEqual(len(self.bridge.cancels), 1)
+        self.assertNotIn("undo_processed", self.events(), "the undo is not used up")
+        self.assertIn("cancel_login_refused", self.events())
+        self.assertEqual(poster.ledger.row("consign-ex000001").status, "POSTED")
+        # the row's answer is still the post: the Sheet keeps waiting for the undo instead of showing it refused
+        self.assertEqual(self.result(), posted_answer)
+        self.assertNotIn("requested_at", self.result())
+        self.run_at(at(10, 14, 35))
+        self.assertEqual(len(self.bridge.cancels), 1)
+        self.assertEqual([e["event"] for e in self.last_run()], ["run_start", "run_end"])
+        self.bridge.cancel_mode = "ok"
+        self.run_at(at(11, 0, 5))
+        self.assertEqual((self.result()["status"], self.result()["requested_at"]), ("CANCELLED", "2027-01-10T14:10:00+08:00"))
+        self.assertIsNone(self.ledger().login_hold)
+
+    def test_a_retried_undo_refused_at_login_keeps_the_earlier_undo_answer(self):
+        # G2 15 Dec F1: the first undo was refused by AutoCount, accounts cleared Undo and ticked it again, and the
+        # new cancel's login was refused. The result became POSTED with the old undo reason and no requested_at,
+        # which the approval workflow reads as an undo answer with no key (AP_RESULT_KEY_MISMATCH every run).
+        self.posted()
+        self.bridge.cancel_mode = "refused"
+        self.undo(at="2027-01-10T13:50:00+08:00")
+        self.run_at(at(10, 14, 0))
+        refused_answer = self.result()
+        self.assertEqual((refused_answer["status"], refused_answer["reason"], refused_answer["requested_at"]),
+                         ("POSTED", "undo_ac2_refused_cancel", "2027-01-10T13:50:00+08:00"))
+        self.undo(at="2027-01-10T14:10:00+08:00")
+        self.bridge.cancel_mode = "login_refused"
+        _, poster = self.run_at(at(10, 14, 20))
+        self.assertEqual(len(self.bridge.cancels), 2)
+        self.assertEqual(self.result(), refused_answer, "the earlier undo answer stands until the retried undo is answered")
+        self.assertNotIn("result_written", [e["event"] for e in self.last_run()])
+        replay = self.ledger()
+        self.assertEqual(replay.rows, poster.ledger.rows)
+        self.bridge.cancel_mode = "ok"
+        self.run_at(at(11, 0, 5))
+        self.assertEqual((self.result()["status"], self.result()["requested_at"]), ("CANCELLED", "2027-01-10T14:10:00+08:00"))
+
+    def test_a_first_undo_refused_at_login_keeps_the_post_answer_with_its_detail(self):
+        # G2 15 Dec F1, first undo: a post answer that carries detail (posted after a bridge error) lost it.
+        self.put(approved(body=small(1)))
+        self.bridge.mode = "error_but_saved"
+        self.run_at(at(10, 10, 0))
+        posted_answer = self.result()
+        self.assertEqual((posted_answer["status"], posted_answer["reason"]), ("POSTED", "posted_after_bridge_error"))
+        self.assertIn("detail", posted_answer)
+        self.undo(at="2027-01-10T14:10:00+08:00")
+        self.bridge.cancel_mode = "login_refused"
+        _, poster = self.run_at(at(10, 14, 20))
+        self.assertEqual(len(self.bridge.cancels), 1)
+        self.assertEqual(self.result(), posted_answer)
+        self.assertEqual(self.ledger().rows, poster.ledger.rows)
+
+    def test_an_undo_ticked_during_a_hold_waits_for_the_night(self):
+        self.posted("consign-ex000001")
+        self.put(approved(row_id="consign-ex000002", body=small(2)))
+        self.bridge.mode = "login_refused"
+        self.run_at(at(10, 14, 20))
+        self.undo(at="2027-01-10T14:30:00+08:00")
+        self.run_at(at(10, 14, 35))
+        self.assertEqual(len(self.bridge.cancels), 0)
+        waiting = [e for e in self.last_run() if e["event"] == "undo_waiting"]
+        self.assertEqual([(e["row_id"], e["reason"]) for e in waiting], [("consign-ex000001", "ac2_login_refused")])
+        self.run_at(at(10, 14, 50))
+        self.assertEqual([e["event"] for e in self.last_run()], ["run_start", "run_end"], "one waiting line per undo, not one per run")
+        self.bridge.mode = "ok"
+        self.run_at(at(11, 0, 5))
+        self.assertEqual((self.result("consign-ex000001")["status"], self.result("consign-ex000002")["status"]), ("CANCELLED", "POSTED"))
+
+    def test_a_refused_login_also_stops_the_undos_behind_it(self):
+        self.posted("consign-ex000002", 2)
+        self.undo(row_id="consign-ex000002", at="2027-01-10T14:00:00+08:00")
+        self.put(approved(row_id="consign-ex000001", body=small(1)))
+        self.bridge.mode = "login_refused"
+        self.run_at(at(10, 14, 20))
+        self.assertEqual((len(self.bridge.posts), len(self.bridge.cancels)), (2, 0))  # the first post at 10:00, the refused one now
+        self.assertNotIn("undo_processed", self.events())
+
+    def test_a_hold_with_nothing_for_autocount_clears_without_a_login(self):
+        self.put(approved())
+        self.bridge.mode = "login_refused"
+        self.run_at(at(10, 14, 20))
+        (self.tmp / "queue" / "approved" / "consign-ex000001.json").unlink()  # the row was dropped
+        code, _ = self.run_at(at(10, 14, 35))
+        self.assertEqual((code, len(self.bridge.posts)), (ap.EXIT_OK, 1))
+        self.assertEqual([(e["event"], e.get("reason")) for e in self.last_run()][1:-1], [("login_hold_cleared", "no_work")])
+        self.assertIsNone(self.ledger().login_hold)
+
+    def test_dry_run_never_logs_in_and_leaves_the_hold(self):
+        self.put(approved())
+        self.bridge.mode = "login_refused"
+        self.run_at(at(10, 14, 20))
+        before = self.ledger().login_hold
+        for when in (at(10, 14, 35), at(11, 0, 5)):
+            self.run_at(when, self.settings())
+        self.assertEqual(len(self.bridge.posts), 1)
+        self.assertEqual(self.result()["status"], "DRY_RUN")
+        self.assertEqual(self.ledger().login_hold, before)
+
+    def test_ledger_replay_gives_the_same_hold_and_rows(self):
+        self.posted("consign-ex000004", 4)
+        self.put_three()
+        self.undo(row_id="consign-ex000004", at="2027-01-10T13:00:00+08:00")
+        self.bridge.mode = "login_refused"
+        self.bridge.cancel_mode = "login_refused"
+        self.run_at(at(10, 14, 20))
+        self.run_at(at(11, 0, 5))
+        self.run_at(at(11, 0, 20))
+        _, poster = self.run_at(at(11, 14, 20))
+        replay = self.ledger()
+        self.assertEqual(replay.login_hold, poster.ledger.login_hold)
+        self.assertEqual(replay.rows, poster.ledger.rows)
+        self.assertEqual(replay.undo_done, poster.ledger.undo_done)
+        self.bridge.mode = self.bridge.cancel_mode = "ok"
+        _, poster = self.run_at(at(12, 0, 5))
+        self.assertIsNone(self.ledger().login_hold)
+        self.assertEqual(self.ledger().rows, poster.ledger.rows)
+
+
+class RunBudgetTests(PosterCase):
+    def test_no_new_autocount_call_after_the_run_budget(self):
+        for n, row_id in enumerate(ROWS, 1):
+            self.put(approved(row_id=row_id, body=small(n)))
+        self.put(approved(row_id="consign-ex000009", body=small(9)))
+        real_post = self.bridge.post
+
+        def slow_post(*args):
+            self.now += timedelta(seconds=130)  # each post takes 130 s of the run
+            return real_post(*args)
+
+        self.bridge.post = slow_post
+        self.run_poster(self.posting())
+        # posts start at 0 s and 130 s; at 260 s the 240 s budget is spent
+        self.assertEqual(len(self.bridge.posts), 2)
+        deferred = [(e["row_id"], e["reason"]) for e in self.audit() if e["event"] == "post_deferred"]
+        self.assertEqual(deferred, [("consign-ex000003", "run_budget"), ("consign-ex000009", "run_budget")])
+        self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.posts), 4)
+        self.assertEqual(self.result("consign-ex000003")["status"], "POSTED")
+
+    def test_an_undo_past_the_budget_waits_for_the_next_run(self):
+        self.put(approved(body=small(1)))
+        self.run_poster(self.posting())
+        self.undo()
+        self.put(approved(row_id="consign-ex000002", body=small(2)))
+        real_post = self.bridge.post
+
+        def slow_post(*args):
+            self.now += timedelta(seconds=300)
+            return real_post(*args)
+
+        self.bridge.post = slow_post
+        self.run_poster(self.posting())
+        self.assertEqual(len(self.bridge.cancels), 0)
+        self.assertEqual([e.get("reason") for e in self.audit() if e["event"] == "undo_waiting"], ["run_budget"])
+        self.assertNotIn("undo_processed", [e["event"] for e in self.audit()])
+        self.run_poster(self.posting())
+        self.assertEqual(self.result()["status"], "CANCELLED")
+
+    def test_run_budget_setting(self):
+        tmp = self.tmp
+        self.assertEqual(ap.parse_settings(base_settings(tmp)).run_budget_seconds, 240)
+        raw = base_settings(tmp)
+        raw.pop("run_budget_seconds", None)
+        self.assertEqual(ap.parse_settings(raw).run_budget_seconds, 240)
+        for bad in (0, 59, 841, "240", True, 240.0):
+            with self.subTest(bad=bad), self.assertRaises(ap.PosterError) as caught:
+                ap.parse_settings(base_settings(tmp, run_budget_seconds=bad))
+            self.assertEqual(caught.exception.code, "settings_run_budget_seconds_invalid")
+
+
+class LoginHoldMatrixTests(PosterCase):
+    """The closure matrix of the G0 plan (15 Dec, 4.2), one row per case: the hold at run start, the run's start
+    time (SGT), whether work is waiting for AutoCount, and the login's answer."""
+
+    DAY = "2027-01-10"
+    NIGHT = "2027-01-11"
+    CASES = [
+        # name, hold at start, run start, work waiting, bridge answer, dry run -> AutoCount calls, hold after, exit, new events
+        ("no hold, day, work, login ok", None, at(10, 14, 20), True, "ok", False, 1, None, 0, []),
+        ("no hold, day, no work", None, at(10, 14, 20), False, "ok", False, 0, None, 0, []),
+        ("no hold, day, refused", None, at(10, 14, 20), True, "login_refused", False, 1, (DAY, 0, None), 2, ["login_refused"]),
+        ("no hold, night, refused", None, at(11, 0, 5), True, "login_refused", False, 1, (NIGHT, 1, NIGHT), 2, ["login_refused"]),
+        ("hold, day, work", "day", at(10, 14, 20), True, "ok", False, 0, (DAY, 0, None), 2, []),
+        ("hold, day, no work", "day", at(10, 14, 20), False, "ok", False, 0, None, 0, ["login_hold_cleared"]),
+        ("hold, 00:59 is still the night", "day", at(11, 0, 59), True, "ok", False, 1, None, 0, ["night_try", "login_ok"]),
+        ("hold, 01:00 is day again", "day", at(11, 1, 0), True, "ok", False, 0, (DAY, 0, None), 2, []),
+        ("hold, 23:59 is day", "day", at(10, 23, 59), True, "ok", False, 0, (DAY, 0, None), 2, []),
+        ("hold, night, no try yet, login ok", "day", at(11, 0, 5), True, "ok", False, 1, None, 0, ["night_try", "login_ok"]),
+        ("hold, night, no try yet, refused", "day", at(11, 0, 5), True, "login_refused", False, 1, (DAY, 1, NIGHT), 2,
+         ["night_try", "login_refused"]),
+        ("hold, night, no try yet, no work", "day", at(11, 0, 5), False, "ok", False, 0, None, 0, ["login_hold_cleared"]),
+        ("hold, night, tried tonight, work", "tried", at(11, 0, 20), True, "ok", False, 0, (DAY, 1, NIGHT), 2, []),
+        ("hold, night, tried tonight, no work", "tried", at(11, 0, 20), False, "ok", False, 0, None, 0, ["login_hold_cleared"]),
+        ("hold, tried last night, next night", "tried", at(12, 0, 5), True, "ok", False, 1, None, 0, ["night_try", "login_ok"]),
+        ("hold, dry run, work", "day", at(11, 0, 5), True, "ok", True, 0, (DAY, 0, None), 0, []),
+        ("hold, dry run, no work", "day", at(11, 0, 5), False, "ok", True, 0, (DAY, 0, None), 0, []),
+    ]
+    LOGIN_EVENTS = {"login_refused", "night_try", "login_ok", "login_hold_cleared"}
+
+    def seed(self, hold: str | None):
+        ledger = ap.Ledger(self.tmp / "state" / "audit.jsonl", lambda: at(10, 14, 0))
+        if hold is not None:
+            ledger.append("login_refused", date=self.DAY, night=False, op="post")
+        if hold == "tried":
+            ledger.append("login_refused", date=self.NIGHT, night=True, op="post")
+
+    def test_closure_matrix(self):
+        for name, hold, when, work, mode, dry_run, calls, after, code, new_events in self.CASES:
+            with self.subTest(name=name):
+                self.setUp()
+                self.seed(hold)
+                if work:
+                    self.put(approved())
+                self.bridge.mode = mode
+                self.now = when
+                settings = self.settings(supplier={"enabled": True}, dry_run=dry_run)
+                got_code, poster = self.run_poster(settings)
+                self.assertEqual(len(self.bridge.posts), calls)
+                state = poster.ledger.login_hold
+                self.assertEqual(None if state is None else (state.since, state.night_failures, state.night_try), after)
+                self.assertEqual(got_code, code)
+                run = self.audit()[max(i for i, e in enumerate(self.audit()) if e["event"] == "run_start"):]
+                self.assertEqual([e["event"] for e in run if e["event"] in self.LOGIN_EVENTS], new_events)
+                if after is not None and work and not dry_run:
+                    self.assertEqual((self.result()["reason"], self.result()["retry"]), ("ac2_login_refused", "auto"))
+
+    def test_the_stop_file_and_the_lock_come_before_the_hold(self):
+        self.seed("day")
+        self.put(approved())
+        (self.tmp / "state" / "STOP").write_text("", encoding="utf-8")
+        self.now = at(11, 0, 5)
+        code, poster = self.run_poster(self.posting())
+        self.assertEqual((code, len(self.bridge.posts), poster.ledger.login_hold.night_try), (ap.EXIT_STOPPED, 0, None))
+
+
 class SettingsTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="xb-ap-settings-"))
@@ -1227,9 +1634,14 @@ AC22_USER_TABLES = {"UsersGroup": ("UserID", "UserGroupID", "AutoKey"), "UserGro
                     "AccessRight": ("CmdID", "UserID")}
 
 
-def ac22_book(*, memberships=(), rights=()) -> SqliteAsOdbc:
+def ac22_book(*, memberships=(), rights=(), login="EXAMPLE\\xb-task", database="AED_TESTINGAPI", sysadmin=0, db_owner=0) -> SqliteAsOdbc:
+    """The connection's identity (login, book, sysadmin and db_owner flags) as SQL Server reports it; None for
+    a flag SQL Server could not determine (it returns NULL)."""
     conn = sqlite3.connect(":memory:")
-    conn.create_function("DB_NAME", 0, lambda: "AED_TESTINGAPI")
+    conn.create_function("DB_NAME", 0, lambda: database)
+    conn.create_function("SUSER_SNAME", 0, lambda: login)
+    conn.create_function("IS_SRVROLEMEMBER", 1, lambda role: sysadmin if role == "sysadmin" else 0)
+    conn.create_function("IS_MEMBER", 1, lambda role: db_owner if role == "db_owner" else 0)
     for table, cols in AC22_USER_TABLES.items():
         conn.execute(f"CREATE TABLE {table} ({', '.join(cols)})")
     conn.executemany("INSERT INTO UsersGroup (UserID, UserGroupID) VALUES (?, ?)", memberships)
@@ -1311,6 +1723,235 @@ class AutoCountUserTableTests(unittest.TestCase):
         self.assertEqual(self.run_check_rights(ac22_book(), [], "--user", "AUTOPOST")[1]["error"], "expected_rights_not_set")
         with self.assertRaises(ap.PosterError):
             ap.parse_settings({**base_settings(self.tmp), "ac2": {**base_settings(self.tmp)["ac2"], "expected_rights": ["A", "a"]}})
+
+
+class RecordingBook(SqliteAsOdbc):
+    """Records every SQL text run, to prove the identity check comes before any business query."""
+
+    def __init__(self, book: SqliteAsOdbc):
+        super().__init__(book.conn)
+        self.texts: list[str] = []
+
+    def cursor(self):
+        cursor, texts = super().cursor(), self.texts
+        execute = cursor.execute
+
+        def recorded(sql, *params):
+            texts.append(sql)
+            return execute(sql, *params)
+
+        cursor.execute = recorded
+        return cursor
+
+
+class SqlIdentityTests(unittest.TestCase):
+    """The poster's SQL reads refuse a privileged identity, as the extracts' readers do (security G0 15 Dec, S1.3):
+    sa always; sysadmin or db_owner unless sql.identity.allow_privileged_identity is true; another book always."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="xb-ap-identity-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for sub in ("approved", "undo", "results"):
+            (self.tmp / "queue" / sub).mkdir(parents=True)
+        (self.tmp / "queue" / "approved" / "consign-ex000001.json").write_text(json.dumps(approved()), encoding="utf-8")
+
+    def settings(self, **identity) -> dict:
+        raw = base_settings(self.tmp, dry_run=False, supplier={"enabled": True})
+        raw["sql"]["identity"] = {"auth_mode": "windows_integrated", "allow_privileged_identity": False, **identity}
+        raw["ac2"]["expected_rights"] = H1_RIGHTS
+        return raw
+
+    def main(self, command: str, book: SqliteAsOdbc, raw: dict, *args: str, cred_read=None, connected: list | None = None) -> tuple[int, dict, str]:
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        self.addCleanup(book.conn.close)  # a command that never connects leaves it open
+
+        def connect(conn_str):
+            if connected is not None:
+                connected.append(conn_str)
+            return book
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = ap.main([command, "--settings", str(path), *args], clock=lambda: NOW,
+                           reader_factory=lambda s: ap.SqlReader(s, connect=connect, cred_read=cred_read),
+                           bridge_factory=lambda s: FakeBridge(FakeBook()))
+        text = out.getvalue()
+        return code, json.loads(text.strip().splitlines()[-1]), text
+
+    def test_a_privileged_identity_stops_every_sql_command_before_any_business_query(self):
+        cases = {"sysadmin": dict(sysadmin=1), "db_owner": dict(db_owner=1), "sysadmin unknown (NULL)": dict(sysadmin=None),
+                 "db_owner unknown (NULL)": dict(db_owner=None)}
+        for name, flags in cases.items():
+            for command, args in (("check-schema", ()), ("counts", ()), ("check-rights", ("--user", "AUTOPOST")), ("run", ())):
+                with self.subTest(identity=name, command=command):
+                    book = RecordingBook(ac22_book(**flags))
+                    code, out, _ = self.main(command, book, self.settings(), *args)
+                    self.assertEqual(code, ap.EXIT_ATTENTION)
+                    if command == "run":
+                        self.assertIn("sql_identity_privileged", out["attention"])
+                    else:
+                        self.assertEqual(out["error"], "sql_identity_privileged")
+                    self.assertEqual(book.texts, [ap.SQL["identity"]], "nothing but the identity query ran")
+
+    def test_a_refused_connection_is_never_kept_for_the_next_read(self):
+        # G2 15 Dec F2: the connection was kept before its identity check passed; a refused one must be closed
+        # and every later read must check a new connection again.
+        connected = []
+
+        def connect(conn_str):
+            book = RecordingBook(ac22_book(sysadmin=1))
+            self.addCleanup(book.conn.close)
+            connected.append(book)
+            return book
+
+        reader = ap.SqlReader(ap.parse_settings(self.settings()), connect=connect)
+        for _ in range(2):
+            with self.assertRaises(ap.PosterError) as caught:
+                reader.missing_columns()
+            self.assertEqual(caught.exception.code, "sql_identity_privileged")
+        self.assertEqual(len(connected), 2, "the refused connection was not reused")
+        self.assertEqual([b.texts for b in connected], [[ap.SQL["identity"]]] * 2)
+
+    def test_an_unreadable_identity_is_refused_and_its_connection_closed(self):
+        class NoRows:
+            closed = 0
+            description = [("login_name",), ("db",), ("is_sysadmin",), ("is_db_owner",)]
+
+            def cursor(self):
+                return self
+
+            def execute(self, sql, *params):
+                if sql != ap.SQL["identity"]:
+                    raise AssertionError("a business query ran on an unchecked connection")
+
+            def fetchall(self):
+                return []
+
+            def close(self):
+                NoRows.closed += 1
+
+        reader = ap.SqlReader(ap.parse_settings(self.settings()), connect=lambda conn_str: NoRows())
+        for _ in range(2):
+            with self.assertRaises(ap.PosterError) as caught:
+                reader.missing_columns()
+            self.assertEqual(caught.exception.code, "sql_identity_unreadable")
+        self.assertEqual(NoRows.closed, 2)
+
+    def test_allow_privileged_identity_keeps_the_windows_login_working(self):
+        book = RecordingBook(ac22_book(sysadmin=1, db_owner=1))
+        code, out, _ = self.main("check-schema", book, self.settings(allow_privileged_identity=True))
+        self.assertEqual((code, out["ok"], out["missing_columns"]), (ap.EXIT_OK, True, []))
+        self.assertEqual(book.texts[0], ap.SQL["identity"])
+        self.assertEqual(book.texts.count(ap.SQL["identity"]), 1, "one identity check per connection")
+
+    def test_an_ordinary_login_reads(self):
+        code, out, _ = self.main("check-rights", ac22_book(memberships=[("AUTOPOST", "AUTOPOST-GROUP")],
+                                                          rights=[(r, "AUTOPOST-GROUP") for r in H1_RIGHTS]), self.settings(), "--user", "AUTOPOST")
+        self.assertEqual((code, out["ok"]), (ap.EXIT_OK, True))
+
+    def test_sa_is_refused_even_when_privileged_identities_are_allowed(self):
+        for login in ("sa", "SA", " sa "):
+            with self.subTest(login=login):
+                code, out, _ = self.main("check-schema", ac22_book(login=login, sysadmin=1), self.settings(allow_privileged_identity=True))
+                self.assertEqual((code, out["error"]), (ap.EXIT_ATTENTION, "sql_identity_sa_refused"))
+
+    def test_another_book_is_refused(self):
+        code, out, _ = self.main("counts", ac22_book(database="AED_XBOUNDARIES"), self.settings())
+        self.assertEqual((code, out["error"]), (ap.EXIT_ATTENTION, "sql_book_identity_mismatch"))
+
+    def sql_login(self, **over) -> dict:
+        return self.settings(auth_mode="sql_login", sql_login="xb_ac2_readonly", credential_target="XB-AC2-SQLReader-Test", **over)
+
+    def test_sql_login_builds_uid_and_pwd_from_credential_manager_and_never_shows_them(self):
+        asked, connected = [], []
+        secret = "example-only-pw;}x"
+
+        def cred_read(target):
+            asked.append(target)
+            return "xb_ac2_readonly", secret
+
+        code, out, text = self.main("check-schema", ac22_book(login="xb_ac2_readonly"), self.sql_login(), cred_read=cred_read, connected=connected)
+        self.assertEqual((code, out["ok"]), (ap.EXIT_OK, True))
+        self.assertEqual(asked, ["XB-AC2-SQLReader-Test"])
+        self.assertEqual(len(connected), 1)
+        self.assertIn("UID={xb_ac2_readonly};", connected[0])
+        self.assertIn("PWD={example-only-pw;}}x};", connected[0])  # ODBC braces, a closing brace doubled
+        self.assertNotIn("Trusted_Connection", connected[0])
+        self.assertIn("ApplicationIntent=ReadOnly", connected[0])
+        self.assertNotIn("example-only-pw", text)
+        # a failed connection names no part of the connection string
+        def refuse(conn_str):
+            raise RuntimeError("driver text " + conn_str)
+
+        out = io.StringIO()
+        path = self.tmp / "settings.json"
+        with redirect_stdout(out):
+            ap.main(["counts", "--settings", str(path)], reader_factory=lambda s: ap.SqlReader(s, connect=refuse, cred_read=cred_read))
+        self.assertEqual(json.loads(out.getvalue())["error"], "sql_connect_failed")
+        self.assertNotIn("example-only-pw", out.getvalue())
+
+    def test_sql_login_refusals(self):
+        def cred(value):
+            return lambda target: value
+
+        cases = {
+            "another login answered": (ac22_book(login="EXAMPLE\\xb-task"), cred(("xb_ac2_readonly", "example-only")), "sql_identity_login_mismatch"),
+            "credential missing": (ac22_book(login="xb_ac2_readonly"), cred(None), "sql_credential_missing"),
+            "credential empty": (ac22_book(login="xb_ac2_readonly"), cred(("xb_ac2_readonly", "")), "sql_credential_secret_invalid"),
+        }
+        for name, (book, cred_read, error) in cases.items():
+            with self.subTest(name=name):
+                code, out, _ = self.main("counts", book, self.sql_login(), cred_read=cred_read)
+                self.assertEqual((code, out["error"]), (ap.EXIT_ATTENTION, error))
+
+        def broken(target):
+            raise OSError("vendor text that names example-only")
+
+        code, out, text = self.main("counts", ac22_book(login="xb_ac2_readonly"), self.sql_login(), cred_read=broken)
+        self.assertEqual(out["error"], "sql_credential_unreadable")
+        self.assertNotIn("vendor text", text)
+
+    def test_windows_login_reads_no_credential(self):
+        connected = []
+
+        def cred_read(target):
+            raise AssertionError("no credential is read for the Windows login")
+
+        self.main("counts", ac22_book(), self.settings(), cred_read=cred_read, connected=connected)
+        self.assertIn("Trusted_Connection=yes", connected[0])
+        self.assertNotIn("UID=", connected[0])
+
+    def test_identity_settings(self):
+        def code(**identity):
+            raw = base_settings(self.tmp)
+            raw["sql"]["identity"] = identity
+            try:
+                ap.parse_settings(raw)
+                return None
+            except ap.PosterError as exc:
+                return exc.code
+
+        raw = base_settings(self.tmp)
+        raw["sql"].pop("identity", None)
+        self.assertEqual(ap.parse_settings(raw).sql["identity"],
+                         {"auth_mode": "windows_integrated", "sql_login": None, "credential_target": None, "allow_privileged_identity": False})
+        self.assertIsNone(code(auth_mode="sql_login", sql_login="xb_ac2_readonly", credential_target="XB-AC2-SQLReader"))
+        for login in ("sa", "SA", "Sa"):
+            self.assertEqual(code(auth_mode="sql_login", sql_login=login, credential_target="XB-AC2-SQLReader"), "settings_sql_login_sa_refused")
+        self.assertEqual(code(auth_mode="sql_login", credential_target="XB-AC2-SQLReader"), "settings_sql_login_invalid")
+        self.assertEqual(code(auth_mode="sql_login", sql_login="xb reader;x", credential_target="T"), "settings_sql_login_invalid")
+        self.assertEqual(code(auth_mode="sql_login", sql_login="xb_ac2_readonly"), "settings_sql_credential_target_invalid")
+        self.assertEqual(code(sql_login="xb_ac2_readonly"), "settings_sql_identity_invalid")
+        self.assertEqual(code(credential_target="XB-AC2-SQLReader"), "settings_sql_identity_invalid")
+        self.assertEqual(code(auth_mode="kerberos"), "settings_sql_auth_mode_invalid")
+        self.assertEqual(code(allow_privileged_identity="true"), "settings_sql_allow_privileged_identity_invalid")
+        self.assertEqual(code(other=1), "settings_sql_identity_keys_invalid")
+
+    def test_check_config_refuses_sa_before_any_connection(self):
+        raw = self.settings(auth_mode="sql_login", sql_login="sa", credential_target="XB-AC2-SQLReader")
+        code, out, _ = self.main("check-config", ac22_book(), raw)
+        self.assertEqual((code, out["error"]), (ap.EXIT_USAGE, "settings_sql_login_sa_refused"))
 
 
 class CliTests(unittest.TestCase):
