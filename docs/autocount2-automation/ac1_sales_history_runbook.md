@@ -120,10 +120,9 @@ The other options are the same as the units build. The console prints each year'
 6. Touch nothing else in the folder: the nightly job's files (feed, workbooks, `latest_manifest.json`, `last_run_status.json`, `sales_item_days.json.gz`) keep their times, and no `.ac1_*.tmp` file is left behind.
 7. Delete the scratch copy, and record the time, sha256, bytes and year totals in the private mailbox (never in this repository).
 
-**Rollback:** move the two copied files to the Drive bin. Nothing else reads them until the Hub does.
+**Rollback:** move the two copied files to the Drive bin. The Hub then shows a note on History (AC1) instead of its figures; nothing else reads them.
 
 ## Not in this step (each needs its own owner OK)
 
 - A page reading the file. The stock dashboard read it in Buying > History until that page was retired (deleted) on 9 Dec 2026; the XB Performance Hub is the next reader (a claude.ai artifact, with copies in the private mailbox).
 - Re-exporting AC1 months (2024-12 is missing; 2025-01 looks partial), or an AC1 export by location that would settle the channel question.
-- The Hub reading the money file.

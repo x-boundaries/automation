@@ -294,6 +294,9 @@ on:
       - "dashboards/hub/hub_metrics.js"
       - "tests/test_hub_metrics.py"
       - "tests/fixtures/hub_metrics.fake.fixture"
+      # Hub AC1 money history and the feed's .gz choice (#246 Hub H5): Node over the real AC1 builder's
+      # output from fake workbooks, in the `rest` shard. Exact entry.
+      - "tests/test_hub_ac1_money.py"
       # Hub Report mode (#246 Hub H3): the report PDF writer; the `rest` shard runs tests/test_hub_report.py
       # (Node over the same fake fixture). Exact entries.
       - "dashboards/hub/hub_pdf.js"

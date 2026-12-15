@@ -325,7 +325,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     // spec: [{key, label, ms, fail}]; log counts starts and the most loads running at once.
     log.active = 0; log.maxActive = 0; log.started = [];
     return spec.map(function (f) {
-      return { key: f.key, label: f.label, load: function () {
+      return { key: f.key, label: f.label, notUsed: f.notUsed ? function () { return f.notUsed; } : undefined, load: function () {
         log.started.push(f.key); log.active++; log.maxActive = Math.max(log.maxActive, log.active);
         return new Promise(function (res, rej) {
           setTimeout(function () {
@@ -986,6 +986,21 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       out.steps.push(splashSnap("done"));
       out.ok = res.ok; out.maxActive = log.maxActive; out.started = log.started.length; out.ready = s.ready;
     },
+    "splash-unused": async function () {
+      // An optional file the page refused: it finishes as "not used", never "Loaded", and the page still unlocks.
+      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 3000 : 10, notUsed: f.key === "old" ? "Not used: see History" : "" }); });
+      var log = {}, s = splash(fakeFiles(spec, log));
+      var p = s.ctl.start();
+      // Wait for the state, not a fixed time: a slow runner may still be loading another file at a fixed mark.
+      var t0 = Date.now(), snap = splashSnap("one still loading");
+      while (Date.now() - t0 < 2500 && snap.rows.filter(function (r) { return r[1] === "Loading" || r[1] === "Waiting"; }).length !== 1) {
+        await sleep(20); snap = splashSnap("one still loading");
+      }
+      out.steps.push(snap);
+      var res = await p;
+      out.steps.push(splashSnap("done"));
+      out.ok = res.ok; out.ready = s.ready;
+    },
     "splash-slow": async function () {
       var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 600 : 10 }); });
       var log = {}, s = splash(fakeFiles(spec, log), { slowAfterMs: 100 });
@@ -1090,6 +1105,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       case "ask-states": return scenarios["ask-states"];
       case "splash-ok": return scenarios["splash-ok"];
       case "splash-slow": return scenarios["splash-slow"];
+      case "splash-unused": return scenarios["splash-unused"];
       case "splash-fail": return scenarios["splash-fail"];
       case "splash-reload": return scenarios["splash-reload"];
       case "splash-lock": return scenarios["splash-lock"];
