@@ -47,11 +47,24 @@ only a person may answer, so:
    console catches up at once. If the console's own check stops, the stop is
    shown on screen and the next daily run sends the one email.
 
-The account check compares the SHA-256 of the account name shown on the page
-(trimmed, single-spaced, lower case) with `account.expected_sha256`. A
-different account stops with `LL_WRONG_ACCOUNT` and latches the same way. The
-name itself is never printed or stored: output shows only the masked form from
-the config (`***` and the last 3 characters).
+The account check reads the account from the portal's own answer, not from the
+page (the statement page never shows the company name). `account.source` pins
+one read operation on an answer host (for example `_m=get_corporate`) and one
+field path in its JSON answer. From each HTTP 2xx, `ret` 0 answer to that
+operation the bot reads that one field, a string or number, and compares its
+SHA-256 (trimmed, single-spaced, lower case) with `account.expected_sha256` in
+memory, keeping only whether it matched. Nothing is listed or downloaded, and a
+keep-alive is not `LL_OK`, until a matching answer came in the same run. Any
+answer for a different account stops with `LL_WRONG_ACCOUNT` and latches the
+same way; a session stop or a guard refusal wins over it. No matching answer
+within one step's time (no call, a non-zero `ret`, a missing field or one of
+another type) stops with `LL_LAYOUT_DRIFT`, `drift.key` `account_source`, and a
+count-only note in `drift.account_source`: `operation_seen`, `ret_zero`,
+`field_present`, `field_type`, and the plain key names (`data_keys`) of the
+last object on the field path (`keys_at`), other names only counted
+(`other_keys`). That is enough to fix the field in one config edit. The value
+itself is never printed or stored: output shows only the masked form from the
+config (`***` and the last 3 characters).
 
 The profile folder holds the session, so its access list is the protection:
 inheritance off, and only the Windows user that runs the bot and SYSTEM may
@@ -121,7 +134,7 @@ order: `human_check`, `login_page`, `session_refused`, `refresh_refused`,
    `LL_ALREADY_FILED` without opening the portal.
 5. Opens the saved profile headless, set to Singapore English (`en-SG`) and
    Singapore time, on the statement page, waits for the signed-in marker and
-   checks the account.
+   checks the account from the portal's own profile answer.
 6. Keep-alive: waits for the page to settle and closes. Download: reads the
    statement rows (where a row shows the month name only, the year comes from
    the page's year picker), takes each file as a browser download, files it
@@ -146,7 +159,9 @@ other names `{k}`, values `{v}`, ids `{x}`, digits `{n}`, anything holding an
 A `LL_LAYOUT_DRIFT` line holds a `drift` block: `key` names the step that did
 not match, and `selectors` gives, for each selector in the config, how many
 elements `matched` and how many were `visible`. Only config key names and
-numbers are printed: never the selector text, page text or a screenshot.
+numbers are printed: never the selector text, page text or a screenshot. An
+`account_source` drift also holds the count-only `account_source` note (see
+"How the sign-in works").
 
 ## Commands
 
@@ -194,7 +209,8 @@ paths, and a config with a password login (schema v1).
   first; the bot treats reaching any of them as the end of the session.
 - `guard.writes`: the renewal entry (`purpose: refresh`, pinned to its
   operation key) and, only if the portal needs one, a `statement_export` entry.
-- `guard.answer_hosts`: the hosts whose JSON answers the bot reads `ret` from.
+- `guard.answer_hosts`: the hosts whose JSON answers the bot reads `ret` from
+  (and, from the `account.source` operation's answer, the account field).
 - `session.profile_dir`: the private profile folder (made by the set-up
   script). `session.check_days`: days between keep-alive visits (1-7).
   `session.keep_alive_only`: true makes `run` visit but never download (the
@@ -204,13 +220,19 @@ paths, and a config with a password login (schema v1).
   out to refuse a headless browser with the saved sign-in (checked in live
   step L2).
 - `account.expected_sha256` and `account.masked`: see "How the sign-in works".
-  Compute the hash on the server PC from the account name as the page shows it;
-  never put the name itself in a file.
+  Compute the hash on the server PC from the company name as the portal shows
+  it; never put the name itself in a file.
+- `account.source`: exactly `{"operation": "<name>=<value>", "field":
+  "<key>.<key>"}`. The operation is one pin of plain letters, digits and `_`;
+  the field is 1-4 plain keys joined by dots. Neither may name a token,
+  password, secret, key, cookie, session or auth, and the operation may not
+  name an action the guard always refuses; anything else is
+  `LL_CONFIG_INVALID`. `check-config` shows both.
 - `alert`: the loopback n8n webhook, the Header Auth header name and the
   Windows Credential Manager entry that holds its secret (read at send time,
   never printed). `enabled: false` switches the email off (the latch still
   holds).
-- `selectors`: `logged_in`, `signed_out`, `account_marker`, `captcha_marker`,
+- `selectors`: `logged_in`, `signed_out`, `captcha_marker`,
   the statement row and its parts. `year_picker` (optional) names the statement
   page's year control; for a picker that is not a `<select>`, `year_option`
   names one year's option and holds `{year}`.
@@ -272,6 +294,11 @@ file, a staged file or an alert event. They show:
   a renewal answered with a 307 to an order path, a download answered with a
   302 to an order page, an export write outside a download or twice in one, a
   service worker and a websocket;
+- the account check from the profile answer: a match, another account, two
+  answers that differ, a session-ending `ret` on that answer, and each drift
+  (no call, a non-zero `ret`, too large, a missing field, a field that is an
+  object, the field only in another operation's answer), with the count-only
+  note and neither account name anywhere in the output;
 - the year picker, server-named downloads, invalid files and drift counts;
 - the sign-in console end to end: a plain Chromium window (headless in the
   test, and without Chrome's sandbox, which fails now and then on the hosted
