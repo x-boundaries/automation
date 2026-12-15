@@ -332,6 +332,11 @@ class ExportContractTests(unittest.TestCase):
     def test_trigger_reads_sales_report_emails_only(self) -> None:
         trigger = self.nodes["Watch Mailbox For Sales Report Emails"]
         self.assertEqual(trigger["type"], "n8n-nodes-base.gmailTrigger")
+        # v1.4 is what n8n 3.0 runs every older Gmail Trigger as (#332 slice C); it caps each poll at maxResults.
+        self.assertEqual(trigger["typeVersion"], 1.4)
+        self.assertEqual(trigger["parameters"]["maxResults"], 10)
+        self.assertIs(trigger["parameters"]["simple"], True)
+        self.assertEqual(trigger["parameters"]["pollTimes"]["item"], [{"mode": "everyMinute"}])
         self.assertEqual(trigger["parameters"]["filters"], {"q": 'subject:"Sales Report" has:attachment'})
 
     def test_http_nodes_only_read_gmail_and_write_drive(self) -> None:
