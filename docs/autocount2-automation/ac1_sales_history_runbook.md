@@ -20,6 +20,8 @@ Script: `scripts/ac1_sales_history_build.py` (stdlib only). Tests: `tests/test_a
 
 The AC1 monthly profit-margin report exports, one workbook per month named `YYYY-MM.xlsx`, one sheet, header in row 1 with exactly these columns: Item Code, Description, Desc 2, Item Group, Item Type, UOM, Sold Qty, Subtotal, Total Cost, Profit, Margin(%), Markup(%), Average Subtotal, Average Total Cost. One row per item; the last row is the report's grand total (no item code).
 
+**Where the folder is on the AC2 VM:** `C:\XB\_archive\vm-cleanup-20261201\AC1_EXPORTED_STOCK_PROFITMARGIN`. The VM clean-up of 1 Dec 2026 moved it there from `C:\XB\AC1_EXPORTED_STOCK_PROFITMARGIN`, which no longer exists on the VM; the money build of 15 Dec 2026 read it from the new path as `--ac1-dir`. It holds 41 month workbooks, 2023-02 to 2026-07 with 2024-12 missing, and the item list `.STOCK ITEM LIST FULL.xlsx` (its name starts with a dot).
+
 The folder also holds an item list workbook; it does not match `YYYY-MM.xlsx`, so it is ignored and listed by name in the manifest. Its balance column is one undated all-location total and is not used. **Its name must not start with a date:** any file whose name starts `YYYY-M` (for example `2026-11-08 item list.xlsx` or `2026-01.csv`) looks like a month file and stops the build. Keep only month workbooks and the item list workbook in the folder.
 
 **Confidential:** the AC1 folder holds cost, price and margin data. It stays on the VM. Never copy the workbooks into the repo, a ticket, Drive or a chat.
@@ -108,7 +110,7 @@ The other options are the same as the units build. The console prints each year'
 
 ### Publish the money file to the finance folder (manual, owner OK each time)
 
-**Not done yet.** The first copy needs the owner's OK for this exact step; so does every later copy. The script refuses to write into the Drive folder (it holds the nightly job's `last_run_status.json`), so every publish is a manual copy.
+**First copy done on 15 Dec 2026** (09:08 SGT, with the owner's OK; data sha256 and bytes recorded in the private mailbox). Every later copy needs the owner's OK for that exact step. The script refuses to write into the Drive folder (it holds the nightly job's `last_run_status.json`), so every publish is a manual copy.
 
 1. Check the time: never between 02:30 and 03:30 SGT (the nightly sales job writes to this folder at 02:40), and never between :55 and :05 past the hour.
 2. Run the money build (above) into a private scratch folder and keep its console output. It must end with `OK:` and print the data sha256.
@@ -124,4 +126,4 @@ The other options are the same as the units build. The console prints each year'
 
 - A page reading the file. The stock dashboard read it in Buying > History until that page was retired (deleted) on 9 Dec 2026; the XB Performance Hub is the next reader (a claude.ai artifact, with copies in the private mailbox).
 - Re-exporting AC1 months (2024-12 is missing; 2025-01 looks partial), or an AC1 export by location that would settle the channel question.
-- The first copy of the money file to the finance folder, and the Hub reading it.
+- The Hub reading the money file.
