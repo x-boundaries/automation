@@ -184,6 +184,11 @@ on:
       - "courier-statement-downloader/courier_statement_downloader/run.py"
       - "courier-statement-downloader/courier_statement_downloader/status.py"
       - "tests/fixtures/courier_statements_status.fake.fixture"
+      # The AP poster job (#117 AUTOPOST S3) reads the status file the poster writes after every run:
+      # its tests pin the checker's copy of that contract to the shared fixture the poster's writer is
+      # tested against, so a change to either side runs the checker tests too.
+      - "autocount-ap-poster/xb_ap_poster.py"
+      - "tests/fixtures/ap_poster_status.fake.fixture"
       # Repo-wide n8n export guards (#288 T2 no Telegram, #332 T4 Always Output Data on a multi-output
       # node). Both run in the same full-repository suite (`rest` shard). Exact entries, not globs.
       - "tests/test_no_telegram_nodes.py"
