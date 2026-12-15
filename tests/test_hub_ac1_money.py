@@ -12,6 +12,8 @@ No Google Drive, Claude, AutoCount or network access. A missing Node runtime fai
 import copy
 import gzip
 import json
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -308,6 +310,52 @@ class FeedSourceTests(unittest.TestCase):
     def test_a_listed_gz_without_a_proper_hash_throws(self):
         out = run_node([{"fn": "feed", "manifest": {"outputs": {"finance": {"sales_margin_feed.json.gz": "not-a-hash"}}}}])[0]
         self.assertEqual(out, {"error": "feed_manifest"})
+
+
+FAKE_RULES = ROOT / "tests" / "fixtures" / "xb_ask_rules.fake.md"
+
+
+def rules_blocks(md):
+    """The fenced `rules <name>` blocks of a rules document, as XBAsk.parseRulesDoc reads them."""
+    return {m.group(1): m.group(2) for m in re.finditer(r"```rules (\w+)\n(.*?)\n```", md, re.S)}
+
+
+def ac1_rules_problems(blocks):
+    """What the Hub's Ask rules must say about AC1 money history (PR 493 G2 L1 and L2). Each check names the
+    wrong answer it prevents: AC2-only sourcing hides AC1 figures' source, a year-on-year answer over part years
+    compares unlike periods, and an AC1 margin read as after fees is set against the wrong AC2 margin."""
+    skeleton, hub = blocks.get("skeleton", ""), blocks.get("page_hub", "")
+    out = []
+    if not re.search(r"\bAC1\b", skeleton):
+        out.append("skeleton: name AC1 history as a source as well as AC2")
+    if not re.search(r"AC1 years[^\n]*month for month", hub) or not re.search(r"month counts", hub):
+        out.append("page_hub: compare AC1 years month for month, or name each year's month counts")
+    if not re.search(r"AC1 margin[^\n.]*before any fees", hub):
+        out.append("page_hub: AC1 margin is before any fees")
+    return out
+
+
+class AskRulesTests(unittest.TestCase):
+    """The AC1 lines the Hub's Ask rules must carry. CI checks the fake fixture (same block format); the
+    private rules file is checked too when XB_ASK_RULES_FILE points at it (local runs only)."""
+
+    def test_the_fake_rules_carry_the_ac1_lines(self):
+        self.assertEqual(ac1_rules_problems(rules_blocks(FAKE_RULES.read_text(encoding="utf-8"))), [])
+
+    def test_rules_without_the_ac1_lines_are_caught(self):
+        # The v7 shape: AC2-only skeleton, part-year AC1 years not flagged, no fee basis for AC1 margin.
+        old = {"skeleton": "The figures come from AutoCount (AC2) export files.",
+               "page_hub": "AC1 history has sales, cost and margin. Jan 2025 is partial: never compare it with another month."}
+        self.assertEqual(len(ac1_rules_problems(old)), 3)
+        fixed = {"skeleton": "AC2 and AC1 history exports.",
+                 "page_hub": "AC1 margin is Subtotal minus Total Cost, before any fees. Compare AC1 years month for month, or name each year's month counts."}
+        self.assertEqual(ac1_rules_problems(fixed), [])
+
+    def test_the_private_rules_carry_the_ac1_lines(self):
+        path = os.environ.get("XB_ASK_RULES_FILE")
+        if not path:
+            self.skipTest("XB_ASK_RULES_FILE not set: the private rules file is checked on the build PC only (CI has no private files)")
+        self.assertEqual(ac1_rules_problems(rules_blocks(Path(path).read_text(encoding="utf-8"))), [])
 
 
 if __name__ == "__main__":

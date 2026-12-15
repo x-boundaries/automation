@@ -63,6 +63,7 @@ async function preloadCase(name) {
     return d[i].p.finally(() => { active--; });
   } }));
   if (name === 'sync-throw') files[2].load = () => { throw Object.assign(new Error('boom'), { code: 'sync' }); };
+  if (name === 'unused') files[5].notUsed = (v) => (v && v.refused ? 'Not used: see History' : '');
   let result = null;
   const run = T.runPreload(files, opts).then((r) => { result = r; });
   await flush();
@@ -95,6 +96,11 @@ async function preloadCase(name) {
     out.startedAfter = started.slice();
     out.lastUpdate = updates[updates.length - 1];
     out.liveTimers = timers.filter((t) => t.live).length;
+  } else if (name === 'unused') {
+    for (let i = 0; i < 8; i++) { d[i].res(i === 5 ? { refused: true } : { n: i }); await flush(); }
+    await run;
+    out.ok = result.ok; out.keys = Object.keys(result.results).sort(); out.f5 = result.results.f5;
+    out.lastUpdate = updates[updates.length - 1];
   } else if (name === 'sync-throw') {
     d[0].res(1); d[1].res(1); await flush(); await run;
     out.ok = result.ok; out.failed = result.failed.key; out.code = result.failed.error.code;
@@ -135,7 +141,8 @@ function tryCall(fn) { try { return { value: fn() }; } catch (e) { return { erro
     else if (c.fn === 'status') out.push(T.statusLine(T.DEFAULT_MODELS, T.DEFAULT_EFFORTS, c.pick));
     else if (c.fn === 'preloadConfig') out.push(await tryCall(() => T.runPreload(c.files === 'dup'
         ? [{ key: 'a', label: 'A', load: () => 1 }, { key: 'a', label: 'B', load: () => 1 }]
-        : c.files === 'empty' ? [] : [{ key: 'a', label: '', load: () => 1 }])));
+        : c.files === 'empty' ? [] : c.files === 'badNotUsed' ? [{ key: 'a', label: 'A', load: () => 1, notUsed: 'text' }]
+        : [{ key: 'a', label: '', load: () => 1 }])));
     else if (c.fn === 'consts') out.push({ q: T.Q_MAX, starters: T.MAX_STARTERS, slow: T.SLOW_AFTER_MS, conc: T.CONCURRENCY, timeout: T.FILE_TIMEOUT_MS,
                                           layout: T.DOCK_LAYOUT, dock: T.DOCK_FULL_QUERY, slowAnswer: T.SLOW_ANSWER_MS, find: T.MULTI_FIND_AT });
     else if (c.fn === 'multiSummary') out.push(T.multiSummary(c.f, c.values));
@@ -349,8 +356,8 @@ class PureParts(unittest.TestCase):
 class PreloadRunner(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.ok, cls.slow, cls.fail, cls.sync, cls.timeout, cls.drained = run_node(
-            [{"fn": "preload", "name": n} for n in ("ok", "slow", "fail", "sync-throw", "timeout", "drained")])
+        cls.ok, cls.slow, cls.fail, cls.sync, cls.timeout, cls.drained, cls.unused = run_node(
+            [{"fn": "preload", "name": n} for n in ("ok", "slow", "fail", "sync-throw", "timeout", "drained", "unused")])
 
     def test_success_loads_every_file_four_at_a_time(self):
         self.assertEqual(self.ok["startedFirst"], [0, 1, 2, 3])
@@ -398,9 +405,20 @@ class PreloadRunner(unittest.TestCase):
         self.assertTrue(d["drainedAfterAll"])
         self.assertEqual(d["startedTotal"], 4, "nothing new starts after the failure")
 
+    def test_a_file_loaded_but_not_used_finishes_without_being_counted_as_loaded(self):
+        # PR 493 G2 L3: a refused optional file showed "Loaded" with a tick.
+        u = self.unused
+        self.assertTrue(u["ok"], "the page still unlocks")
+        self.assertEqual(u["keys"], ["f%d" % i for i in range(8)])
+        self.assertEqual(u["f5"], {"refused": True}, "the page still gets the loader's answer (its note)")
+        self.assertEqual(u["lastUpdate"]["done"], 8)
+        states = {r["key"]: (r["status"], r.get("note", "")) for r in u["lastUpdate"]["rows"]}
+        self.assertEqual(states["f5"], ("unused", "Not used: see History"))
+        self.assertEqual(states["f0"], ("done", ""))
+
     def test_bad_file_lists_are_refused(self):
-        dup, empty, nolabel = run_node([{"fn": "preloadConfig", "files": f} for f in ("dup", "empty", "nolabel")])
-        for r in (dup, empty, nolabel):
+        dup, empty, nolabel, bad = run_node([{"fn": "preloadConfig", "files": f} for f in ("dup", "empty", "nolabel", "badNotUsed")])
+        for r in (dup, empty, nolabel, bad):
             self.assertEqual(r.get("error"), "XBT_CONFIG")
 
 
@@ -408,7 +426,7 @@ class PreloadRunner(unittest.TestCase):
 
 FRAMES = [
     ("top", 1400), ("top", 375), ("top-dark", 1400), ("ask-states", 1400),
-    ("splash-ok", 1400), ("splash-slow", 1400), ("splash-fail", 1400), ("splash-fail", 375), ("splash-reload", 1400),
+    ("splash-ok", 1400), ("splash-slow", 1400), ("splash-unused", 1400), ("splash-fail", 1400), ("splash-fail", 375), ("splash-reload", 1400),
     ("top", 680), ("splash-lock", 1400), ("splash-retry-now", 1400),
     ("top", 360), ("multi", 1400), ("multi", 375), ("dock-lock", 1400), ("ask-waits", 1400), ("ask-waits", 375),
 ]
@@ -981,6 +999,17 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertTrue(waiting["appHidden"])
         self.assertLessEqual(r["maxActive"], 4, "never more than 4 Drive calls at once, retries included")
         self.assertFalse(after["splashShown"] or after["appHidden"])
+        self.assertEqual(len(r["ready"]), 1)
+
+    def test_splash_marks_a_file_not_used_instead_of_loaded(self):
+        # PR 493 G2 L3: the row names what happened, and the count leaves it out of "loaded".
+        r = self.r[("splash-unused", 1400)]
+        waiting, done = r["steps"]
+        self.assertIn(["old", "Not used: see History"], waiting["rows"])
+        self.assertIn(["days", "Loading"], waiting["rows"])
+        self.assertEqual(waiting["count"], "6 of 8 loaded · 1 not used")
+        self.assertTrue(r["ok"])
+        self.assertFalse(done["splashShown"] or done["appHidden"], "the page unlocks")
         self.assertEqual(len(r["ready"]), 1)
 
     def test_splash_has_one_live_region_the_count(self):
