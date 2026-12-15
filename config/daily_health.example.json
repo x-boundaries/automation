@@ -7,6 +7,7 @@
   "arap_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-ARAP-FOLDER",
   "sales_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-SALES-FINANCE-FOLDER",
   "removals_folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-REMOVALS-STATUS-FOLDER",
+  "courier_folder": "C:\\REPLACE-WITH-COURIER-STATE-FOLDER",
   "mirror_log_dir": "C:\\XB\\drive_mirror\\logs",
   "task_path": "\\XB\\",
   "tasks": {
@@ -27,6 +28,7 @@
     "sales_alert_route": "not_installed",
     "energygrid_daily_bills": "on",
     "energygrid_retention": "on",
+    "courier_statements": "not_installed",
     "drive_mirror": "on",
     "n8n_workflows": "on",
     "simba_intake": "not_installed",
@@ -53,7 +55,9 @@
     "mirror_warn_age": 11520,
     "mirror_fail_age": 21600,
     "removals_warn_age": 180,
-    "removals_fail_age": 1560
+    "removals_fail_age": 1560,
+    "courier_warn_age": 1560,
+    "courier_fail_age": 3000
   },
   "pauses": [],
   "send": {

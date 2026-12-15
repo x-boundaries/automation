@@ -3,7 +3,8 @@
 lock -> latch check (no browser while latched; resend the latch's email only
 if it was not delivered) -> choose the action -> profile checks -> open the
 portal with the saved sign-in -> account check -> keep-alive, list or
-download -> validate (all) -> guard check -> stage -> record.
+download -> validate (all) -> guard check -> stage -> record -> the codes-only
+status file for the daily health check (daily ``run`` only; status.py).
 
 Actions:
 
@@ -33,6 +34,7 @@ from .files import (KINDS, FileInvalid, alert_due, month_key, previous_month, st
 from .guard import ReadOnlyGuard
 from .portal import PlaywrightPortal
 from .profile import SessionProfile
+from .status import StatusFile, build_status, newest_filed_month
 from .store import ALERT_DONE, RunLock, StatementStore, sha256_hex
 
 PortalFactory = Callable[[Config, ReadOnlyGuard], object]
@@ -87,6 +89,7 @@ class StatementRun:
         alert_sender: AlertSender | None = None,
         profile: SessionProfile | None = None,
         shapes: bool = False,
+        status_file: StatusFile | None = None,
     ) -> None:
         self._config = config
         self._today = today
@@ -94,6 +97,7 @@ class StatementRun:
         self._alert_sender = alert_sender or WebhookAlertSender(config.alert)
         self._profile = profile or SessionProfile(config.profile_dir)
         self._shapes = shapes
+        self._status = status_file or StatusFile(config.state_dir)
         self._guard = config.build_guard()
         self._alive = False
         self._action = "none"
@@ -132,6 +136,8 @@ class StatementRun:
                 result["action"] = self._action
                 store.record_run(self._today, command, self._action, result.get("month"), code, reason,
                                  self._alive)
+                if command == "run":
+                    self._write_status(store, code, result)
         except CourierError as error:
             # Lock busy or state unusable: nothing else was touched.
             code = error.code
@@ -144,6 +150,19 @@ class StatementRun:
         if self._shapes:
             result["shapes"] = self._guard.shape_log()
         return result
+
+    def _write_status(self, store: StatementStore, code: str, result: dict[str, object]) -> None:
+        """The daily run's codes-only status file for the server's daily health check. Never changes the
+        run's own code: when the file cannot be written, the old one grows old and the health check says so."""
+
+        try:
+            last_filed = newest_filed_month(store.filed_months())
+            self._status.write(build_status(
+                finished_at=self._status.now(), action=self._action, code=code,
+                keep_alive_only=self._config.keep_alive_only, last_filed_month=last_filed,
+                missed_months=len(result.get("missed") or ())))
+        except (CourierError, OSError):
+            result["status_file"] = "write_failed"
 
     # --- latch and alert -------------------------------------------------
 
@@ -295,6 +314,7 @@ def run_command(
     alert_sender: AlertSender | None = None,
     profile: SessionProfile | None = None,
     shapes: bool = False,
+    status_file: StatusFile | None = None,
 ) -> Mapping[str, object]:
     return StatementRun(config, today=today, portal_factory=portal_factory, alert_sender=alert_sender,
-                        profile=profile, shapes=shapes).execute(command, month, visit=visit)
+                        profile=profile, shapes=shapes, status_file=status_file).execute(command, month, visit=visit)

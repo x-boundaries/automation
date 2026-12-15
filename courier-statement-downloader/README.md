@@ -190,8 +190,14 @@ python -m courier_statement_downloader --config <config.json> download --month 2
   a script on the portal's origin in a headless browser whose every request is
   answered locally or refused, so the portal is never contacted. A number the
   profile does not hold is `null`; `"busy"` means a run holds the profile.
-- `run` is the daily task. `keep-alive`, `list` and `download` do one thing
-  each, for supervised runs. `download` without `--month` takes last month in
+- `run` is the daily task. After every daily run that holds the lock it also
+  writes a codes-only `last_run_status.json` into `paths.state_dir` for the
+  server's daily health check (`status.py`: the result code and exit status,
+  what the run chose, `keep_alive_only`, the newest fully filed month and a
+  count of missed months; no account, file name, path or page text). A failed
+  write adds `"status_file": "write_failed"` to the output line and keeps the
+  result code. `keep-alive`, `list` and `download` do one thing
+  each, for supervised runs, and leave the status file as it was. `download` without `--month` takes last month in
   Singapore time.
 
 ## Config

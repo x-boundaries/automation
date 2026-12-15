@@ -176,6 +176,14 @@ on:
       # checker's copy of that contract to the wrapper and to the shared fixture.
       - "directlocal/xb_member_removals_status.py"
       - "tests/fixtures/member_removals_status.fake.fixture"
+      # The courier statements job (#342 S2) reads the status file the courier downloader's daily run
+      # writes: its tests pin the checker's copy of that contract (codes, exits, keys) to the downloader
+      # and to the shared fixture, and run the real daily run against a fake portal.
+      - "courier-statement-downloader/courier_statement_downloader/errors.py"
+      - "courier-statement-downloader/courier_statement_downloader/files.py"
+      - "courier-statement-downloader/courier_statement_downloader/run.py"
+      - "courier-statement-downloader/courier_statement_downloader/status.py"
+      - "tests/fixtures/courier_statements_status.fake.fixture"
       # Repo-wide n8n export guards (#288 T2 no Telegram, #332 T4 Always Output Data on a multi-output
       # node). Both run in the same full-repository suite (`rest` shard). Exact entries, not globs.
       - "tests/test_no_telegram_nodes.py"

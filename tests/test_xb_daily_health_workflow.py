@@ -25,8 +25,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_daily_health as health  # noqa: E402
-from test_xb_daily_health import (MISSING, healthy_obs, record, removals_judge, removals_on,  # noqa: E402
-                                  removals_status, settings)
+from test_xb_daily_health import (MISSING, courier_judge, courier_status, healthy_obs, record,  # noqa: E402
+                                  removals_judge, removals_on, removals_status, settings)
 
 WORKFLOW = ROOT / "n8n-workflows" / "xb_daily_health.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -676,16 +676,16 @@ class JudgeTests(unittest.TestCase):
         # then become counts, and the rule is always whole.
         plan = judge_plan(golden_inputs())
         self.assertEqual(plan["mail"]["report"]["notes"], [GOLDEN_NOTE])
-        self.assertIn("Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).", plan["mail"]["lines"])
+        self.assertIn("Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), Courier statements (not live yet), SIMBA intake (not live yet).", plan["mail"]["lines"])
         pauses = [{"job": "drive_mirror", "until": "2026-11-20T18:00", "reason_code": "sitting"}]
         (note,) = judge_plan(checker_event(pauses=pauses))["mail"]["report"]["notes"]
         self.assertEqual(note, "Paused: Drive mirror. Not watched: Member tags, Member removals, Sales alert route, "
-                               "SIMBA intake. " + RULE)
+                               "Courier statements, SIMBA intake. " + RULE)
         many = [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                 for job in ("drive_mirror", "arap_export", "energygrid_retention", "ac2_sales_export")]
         plan = judge_plan(checker_event(pauses=many))
         (note,) = plan["mail"]["report"]["notes"]
-        self.assertEqual(note, "Paused: 4 jobs. Not watched: 4 jobs. " + RULE)
+        self.assertEqual(note, "Paused: 4 jobs. Not watched: 5 jobs. " + RULE)
         # The fallback lines keep the full detail, in watch order.
         self.assertIn("Paused: AR/AP export until 20 Nov 18:00 (maintenance); AC2 nightly sales export until 20 Nov "
                       "18:00 (maintenance); EnergyGrid retention until 20 Nov 18:00 (maintenance); Drive mirror until "
@@ -726,7 +726,7 @@ class JudgeTests(unittest.TestCase):
                                                                      ["Checks this week", "INFO", "-"]])
         self.assertEqual(job_lines(plan, "Checks this week"),
                          ["- Checks this week | INFO | - | 7 of 7 daily checks ran; 1 send failure(s)"])
-        self.assertIn("Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).",
+        self.assertIn("Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), Courier statements (not live yet), SIMBA intake (not live yet).",
                       plan["mail"]["lines"])
         self.assertEqual(plan["mail"]["lines"][-1], RULE)
         checked, decided = through_sender(plan)
@@ -1445,7 +1445,7 @@ REMOVALS_FAIL_SENTENCE = ("The last run was refused (removal_uncertain_unresolve
 REMOVALS_OK_JOBS = ("Member removals, AC2 hourly stock export, Stock alert route, AR/AP export, AR/AP alert route, AC2 "
                     "nightly sales export, EnergyGrid daily bills, EnergyGrid retention, Drive mirror, n8n workflows, "
                     "Server task list, Health checker, Drive folder")
-REMOVALS_NOTE = "Not watched: Member tags (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet). " + RULE
+REMOVALS_NOTE = "Not watched: Member tags, Sales alert route, Courier statements, SIMBA intake. " + RULE
 
 
 def monday_obs():
@@ -1478,7 +1478,7 @@ class MemberRemovalsEmailTests(unittest.TestCase):
             finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2, refusal_code="removal_held_rows_present",
             open__held=1, alerts_24h__revoke_link_voided=1, alerts_24h__unknown=1, alerts_24h__removal_surge=1),
             pauses=[{"job": "member_removals", "until": "2026-11-18T18:00", "reason_code": "vm_work"}]))
-        self.assertEqual(len(events[0]["jobs"]), 16)
+        self.assertEqual(len(events[0]["jobs"]), 17)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -1621,6 +1621,148 @@ class MemberRemovalsEmailTests(unittest.TestCase):
         (result,) = run_cases([{"workflow": str(WORKFLOW), "node": DEADMAN, "items": [row], "now_ms": DeadManTests.AT}])
         self.assertTrue(result["ok"], result)
         self.assertIn("FAIL  Member removals. Next: forward this email to Claude.",
+                      result["out"][0]["json"]["mail"]["lines"])
+
+
+COURIER_REASON_STATUS = {
+    # Each courier statements reason (#342 S2), as the checker judges it from the downloader's status file.
+    "status_missing": MISSING,
+    "last_run_too_old": courier_status(finished_at="2026-11-17T05:29:00+08:00"),
+    "run_stopped": courier_status(code="LL_LAYOUT_DRIFT", action="download", exit=30),
+    "statement_missing": courier_status(last_filed_month="2026-09"),
+    "last_run_old": courier_status(finished_at="2026-11-18T05:29:00+08:00"),
+    "sign_in_needed": courier_status(code="LL_SIGN_IN_NEEDED", action="latched", exit=20),
+    "months_missed": courier_status(missed_months=2),
+}
+COURIER_FAIL_STATUS = courier_status(code="LL_LAYOUT_DRIFT", action="download", exit=30, last_filed_month="2026-09")
+COURIER_FAIL_RECORDS = {d: record(d, {"courier_statements": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
+COURIER_FAIL_SENTENCE = ("The last run stopped without filing (ll_layout_drift); last month's statement is still not "
+                         "filed after the 12th")
+COURIER_SIGN_IN_SENTENCE = "The courier portal needs the owner to sign in again (the bot stopped visiting)"
+COURIER_NOTE = "Not watched: Member tags, Member removals, Sales alert route, SIMBA intake. " + RULE
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class CourierStatementsEmailTests(unittest.TestCase):
+    """#342 S2: the courier statements job from the real checker, through Validate, Judge and the sender."""
+
+    def test_validate_accepts_every_courier_event_from_the_checker(self):
+        events = [courier_judge(), courier_judge(expected=json.loads(json.dumps(settings()["expected"])))]
+        events += [courier_judge(status) for status in COURIER_REASON_STATUS.values()]
+        events.append(courier_judge(COURIER_FAIL_STATUS, records=COURIER_FAIL_RECORDS))
+        events.append(courier_judge(COURIER_FAIL_STATUS, pauses=[{"job": "courier_statements",
+                                                                  "until": "2026-11-20T18:00",
+                                                                  "reason_code": "maintenance"}]))
+        # The worst case: every FAIL reason with its detail, and the count.
+        events.append(courier_judge(courier_status(
+            finished_at="2026-11-16T09:31:07+08:00", code="LL_GUARD_BLOCKED", action="download", exit=30,
+            last_filed_month=None, missed_months=120),
+            pauses=[{"job": "courier_statements", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
+        self.assertEqual(len(events[0]["jobs"]), 17)
+        for event, out in zip(events, validate(*events)):
+            self.assertIs(out["valid"], True, out)
+            self.assertEqual(out["event"], event)
+        self.assertEqual({r for e in events for r in next(j for j in e["jobs"]
+                                                          if j["job"] == "courier_statements")["reasons"]},
+                         set(health.REASONS["courier_statements"]))
+
+    def test_unknown_reasons_old_events_and_bad_details_are_refused(self):
+        stopped = courier_judge(COURIER_REASON_STATUS["run_stopped"])
+
+        def changed(base, mutate):
+            event = json.loads(json.dumps(base))
+            mutate(event)
+            return event
+
+        def job(event, name="courier_statements"):
+            return next(e for e in event["jobs"] if e["job"] == name)
+
+        base = courier_judge()
+        cases = {
+            # The event before this change (16 jobs, no courier_statements).
+            "HEALTH_JOBS": [changed(base, lambda e: e["jobs"].remove(job(e)))],
+            # An unknown reason, or another job's reason, gets 400.
+            "HEALTH_REASONS": [changed(base, lambda e: job(e).update(reasons=["courier_exploded"], verdict="FAIL",
+                                                                     since="2026-11-19")),
+                               changed(base, lambda e: job(e).update(reasons=["run_refused"], verdict="FAIL",
+                                                                     since="2026-11-19", detail="ll_layout_drift")),
+                               changed(base, lambda e: job(e, "drive_mirror").update(
+                                   reasons=["statement_missing"], verdict="FAIL", since="2026-11-19"))],
+            "HEALTH_DETAIL": [
+                changed(stopped, lambda e: job(e).update(detail=None)),                 # a stop without its code
+                changed(stopped, lambda e: job(e).update(detail="LL_LAYOUT_DRIFT")),    # not the code form
+                changed(stopped, lambda e: job(e).update(detail="drift at 2026")),
+                changed(base, lambda e: job(e).update(detail="ll_layout_drift")),       # OK job
+                changed(courier_judge(COURIER_REASON_STATUS["sign_in_needed"]),
+                        lambda e: job(e).update(detail="ll_sign_in_needed")),           # not run_stopped
+            ],
+        }
+        flat = [(reason, body) for reason, bodies in cases.items() for body in bodies]
+        for (reason, body), out in zip(flat, validate(*[b for _, b in flat])):
+            with self.subTest(reason=reason, body=str(body)[:80]):
+                self.assertEqual(out, {"valid": False, "reason": reason})
+
+    def test_golden_fail_day(self):
+        # Thu 19 Nov: the portal page changed on Tue, so October's statement was never fetched. One row, FAIL,
+        # since 17 Nov, with the stop code.
+        plan = judge_plan(courier_judge(COURIER_FAIL_STATUS, records=COURIER_FAIL_RECORDS))
+        report = plan["mail"]["report"]
+        self.assertEqual((report["title"], report["status"], report["headline"], report["next"], report["notes"]),
+                         ("1 of 13 jobs needs a look, Thu 19 Nov", "FAIL", "Courier statements failed.", FORWARD,
+                          [COURIER_NOTE]))
+        self.assertEqual(table_rows(plan)[0], ["Courier statements", "FAIL", "17 Nov", COURIER_FAIL_SENTENCE])
+        self.assertEqual(problem_lines(plan), ["- Courier statements | FAIL | 17 Nov | " + COURIER_FAIL_SENTENCE])
+        self.assertEqual((plan["mail"]["severity"], plan["mail"]["short"], plan["send"]),
+                         ("ERROR", "FAIL 1 jobs 2026-11-19", True))
+        self.assertEqual(plan["row"]["fail_jobs"], "courier_statements")
+        checked, decided = through_sender(plan)
+        self.assertIs(checked["valid"], True, checked)
+        self.assertEqual(decided["mail"]["subject"], "[XB health] 1 of 13 jobs needs a look, Thu 19 Nov")
+        code, text, html = rendered(decided)
+        self.assertEqual(code, "")
+        self.assertIn("- Courier statements | FAIL | 17 Nov | " + COURIER_FAIL_SENTENCE, text.split("\n"))
+        self.assertIn("ll_layout_drift", html)
+
+    def test_golden_sign_in_and_missed_month_rows(self):
+        plan = judge_plan(courier_judge(COURIER_REASON_STATUS["sign_in_needed"]))
+        report = plan["mail"]["report"]
+        self.assertEqual((report["title"], report["status"], report["headline"]),
+                         ("1 of 13 jobs needs a look, Thu 19 Nov", "WARN", "Courier statements needs a look."))
+        self.assertEqual(problem_lines(plan), ["- Courier statements | WARN | 19 Nov | " + COURIER_SIGN_IN_SENTENCE])
+        checked, decided = through_sender(plan)
+        self.assertIs(checked["valid"], True, checked)
+        self.assertEqual(rendered(decided)[0], "")
+        plan = judge_plan(courier_judge(COURIER_REASON_STATUS["months_missed"]))
+        self.assertEqual(problem_lines(plan), ["- Courier statements | WARN | 19 Nov | 2 older statement month(s) are "
+                                               "no longer listed and were not filed"])
+        # A normal morning: no row, and an OK weekday sends nothing.
+        plan = judge_plan(courier_judge())
+        self.assertIs(plan["send"], False)
+        self.assertEqual(problem_lines(plan), [])
+
+    def test_every_courier_reason_renders_inside_the_sender_limits(self):
+        event = courier_judge()
+        e = next(j for j in event["jobs"] if j["job"] == "courier_statements")
+        reasons = list(health.REASONS["courier_statements"])
+        for start in range(0, len(reasons), 3):
+            chosen = reasons[start:start + 3] + (["run_stopped"] if "run_stopped" not in reasons[start:start + 3] else [])
+            e.update(reasons=sorted(chosen, key=lambda r: (health.REASONS["courier_statements"][r] != "FAIL",
+                                                           reasons.index(r))),
+                     verdict="FAIL", since="2026-11-05", age_min=1000000, exit=None, count=10000, detail="x" * 80)
+            plan = judge_plan(event)
+            for line in plan["mail"]["lines"]:
+                self.assertLessEqual(len(line), 300)
+                self.assertRegex(line, r"^[\x20-\x7E]*$")
+            checked, decided = through_sender(plan)
+            self.assertIs(checked["valid"], True, (chosen, checked))
+            self.assertEqual(rendered(decided)[0], "")
+
+    def test_dead_man_retry_names_courier_statements(self):
+        row = {"date": "2026-11-20", "kind": "check", "verdict": "WARN", "watched": 13, "problems": 1,
+               "fail_jobs": "", "warn_jobs": "courier_statements", "email": "send_failed", "code": ""}
+        (result,) = run_cases([{"workflow": str(WORKFLOW), "node": DEADMAN, "items": [row], "now_ms": DeadManTests.AT}])
+        self.assertTrue(result["ok"], result)
+        self.assertIn("WARN  Courier statements. Next: forward this email to Claude.",
                       result["out"][0]["json"]["mail"]["lines"])
 
 
@@ -1873,7 +2015,7 @@ class OwnerNextTests(unittest.TestCase):
 
 GOLDEN_OK_JOBS = ("Stock alert route, AR/AP export, AR/AP alert route, AC2 nightly sales export, EnergyGrid daily bills, "
                   "EnergyGrid retention, n8n workflows, Server task list, Health checker, Drive folder")
-GOLDEN_NOTE = "Not watched: Member tags, Member removals, Sales alert route, SIMBA intake. " + RULE
+GOLDEN_NOTE = "Not watched: Member tags, Member removals, Sales alert route, Courier statements, SIMBA intake. " + RULE
 GOLDEN_REPORT = {
     "title": "2 of 12 jobs need a look, Thu 19 Nov",
     "status": "FAIL",
@@ -1920,7 +2062,7 @@ GOLDEN_TEXT = "\n".join([
     "",
     "Next: Forward this email to Claude.",
     "",
-    "Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), SIMBA intake (not live yet).",
+    "Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), Courier statements (not live yet), SIMBA intake (not live yet).",
     RULE,
     "",
     "--",
