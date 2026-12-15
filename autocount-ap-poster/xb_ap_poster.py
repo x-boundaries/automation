@@ -9,6 +9,8 @@ in README.md next to this file):
   approved/<row_id>.json  an approved invoice (written by n8n, never edited here)
   undo/<row_id>.json      a request to cancel the row's posted PI
   results/<row_id>.json   the outcome for the approval Sheet (written here)
+With `run --status-dir <folder>`, each run also leaves a codes-only
+last_run_status.json there for the daily health check.
 
 Safety, in order:
   - dry run is the default: no AutoCount session is opened at all, only
@@ -129,6 +131,29 @@ EXIT_USAGE = 1
 EXIT_ATTENTION = 2
 EXIT_STOPPED = 3
 EXIT_LOCKED = 4
+
+# The codes-only status file a `run --status-dir <folder>` leaves for the daily health check (G0 plan 15 Dec 2026,
+# 4.4). Closed keys and codes and counts only: never a row id, supplier, invoice number, amount or path. The
+# shared example is tests/fixtures/ap_poster_status.fake.fixture.
+STATUS_SCHEMA = "xb.ap_poster.status.v1"
+UNEXPECTED_ERROR = "unexpected_error"  # the ledger code for a run that ended on an unexpected error
+STATUS_NAME = "last_run_status.json"
+STATUS_KEYS = ("schema", "finished_at", "book_live", "dry_run", "exit", "result", "attention", "login_hold", "rows")
+# result by exit code; "failed" when the run itself failed (run_failed, an unreadable audit, a crash)
+STATUS_RESULTS = {"ok": (EXIT_OK,), "attention": (EXIT_ATTENTION,), "stopped": (EXIT_STOPPED,), "locked": (EXIT_LOCKED,),
+                  "failed": (EXIT_USAGE, EXIT_ATTENTION)}
+# The attention codes the run names on its own (each counted by how often the run raised it); any other code,
+# such as a bridge error code or an unreadable queue file's code, is counted under "unknown" (default-deny).
+STATUS_ATTENTION_CODES = (
+    LOGIN_REFUSED, "run_failed", "readback_mismatch", "undo_readback_mismatch", "posted_after_bridge_error", "more_than_one_pi_with_marker",
+    "post_recovered_after_crash", "cancel_recovered_after_crash", "bridge_no_answer", "bridge_timeout", "bridge_output_unreadable",
+    "post_unconfirmed", "autocount_build_not_qualified", "undo_failed", "undo_pi_not_ours", "undo_waiting_dry_run",
+)
+STATUS_UNKNOWN = "unknown"
+STATUS_ROW_KEYS = ("held_auto", "held_new_tick", "waiting_login", "posted_24h", "dry_run")
+STATUS_LINES = ("written", "status_dir_invalid", "write_failed", "internal_error")  # the one stderr line a status write leaves
+STATUS_FINISHED_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00\Z")
+STATUS_COUNT_MAX = 10 ** 6
 
 
 class PosterError(Exception):
@@ -487,6 +512,31 @@ def parse_undo(raw: Any, file_row_id: str) -> UndoRequest:
     return UndoRequest(file_row_id, _timestamp(raw["requested_at"], "undo_requested_at_invalid"))
 
 
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"  # holds the exporters' Drive-safe writer
+WRITE_TAG = "write"  # the writer's temp beside a file is ".<name>.write.tmp"
+
+
+def drive_writer() -> Any:
+    """The exporters' Drive-safe writer (scripts/autocount_stock_balance_hourly.py: publish_verified), loaded only
+    when a file is written to a Drive folder."""
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.append(str(SCRIPTS_DIR))
+    import autocount_stock_balance_hourly as stock
+
+    return stock
+
+
+def publish_in_place(target: Path, data: bytes) -> None:
+    """Writes one file into a Drive for desktop folder (the queue's results/, the status folder) in place, never by
+    a rename: Drive keeps every file a rename replaces as a parentless numbered copy in the My Drive root (#117,
+    #416). A temp beside it must re-read to the bytes' hash, then the same bytes go into the existing file (the same
+    file and Drive file ID), which must re-read to the hash; then the temp is removed. Any failure removes the temp
+    (OSError); a failure before the target write leaves the old file as it was."""
+    writer = drive_writer()
+    target.with_name(".%s.%s.tmp" % (target.name, WRITE_TAG)).unlink(missing_ok=True)  # a run stopped mid-write left it
+    writer.publish_verified(target, data, WRITE_TAG)
+
+
 class QueueFolder:
     """Reads approved/ and undo/, writes results/. Never edits or deletes an
     approved or undo file."""
@@ -530,10 +580,10 @@ class QueueFolder:
         folder = self.root / "results"
         if not folder.is_dir():
             raise PosterError("queue_results_folder_missing")
-        target = folder / f"{row_id}.json"
-        temp = folder / f".{row_id}.{secrets.token_hex(4)}.tmp"
-        temp.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-        os.replace(temp, target)
+        try:
+            publish_in_place(folder / f"{row_id}.json", (json.dumps(result, sort_keys=True, indent=2) + "\n").encode("utf-8"))
+        except OSError:
+            raise PosterError("result_write_failed") from None
 
 
 # --------------------------------------------------------------------------
@@ -593,6 +643,9 @@ class Ledger:
         self.rows: dict[str, RowState] = {}
         self.undo_done: set[str] = set()
         self.login_hold: LoginHold | None = None
+        self.posted_at: list[str] = []  # when each `posted` line was written (the status file's posted_24h)
+        self.run_attention: list[tuple[str, list[Any]]] = []  # (when, codes) of each run_end with codes (the status file's attention)
+        self._failed_runs: set[Any] = set()  # run ids with a run_failed line
         self.run_id = "run-" + secrets.token_hex(6)
         self._load()
 
@@ -621,6 +674,12 @@ class Ledger:
         row_id = e.get("row_id")
         if kind == "undo_processed":
             self.undo_done.add(e["undo_key"])
+        elif kind == "run_failed":
+            self._failed_runs.add(e.get("run_id"))
+        elif kind == "run_end":
+            codes = list(e.get("attention") or []) + (["run_failed"] if e.get("run_id") in self._failed_runs else [])
+            if codes:
+                self.run_attention.append((e["at"], codes))
         self._apply_login(kind, e)
         if not isinstance(row_id, str):
             return
@@ -645,6 +704,7 @@ class Ledger:
             r.marker, r.fence, r.intent_at, r.intent_deadline = e["marker"], e["fence"], e["at"], e["deadline"]
             r.reasons, r.would = [], None
         elif kind == "posted":
+            self.posted_at.append(e["at"])
             r.status, r.doc_no, r.doc_key, r.marker = "POSTED", e["doc_no"], e["doc_key"], e["marker"]
             r.reasons = list(e.get("reasons", []))
             r.posted_keys.add(e["approval_key"])
@@ -1399,6 +1459,7 @@ def result_record(row: RowState, settings: Settings, at: str) -> dict[str, Any] 
 class RunSummary:
     counts: dict[str, int] = field(default_factory=dict)
     attention: list[str] = field(default_factory=list)
+    failed: str | None = None  # the code of a run that failed (run_failed)
 
     def bump(self, key: str) -> None:
         self.counts[key] = self.counts.get(key, 0) + 1
@@ -1503,7 +1564,17 @@ class Poster:
             self._write_results()
         except PosterError as exc:
             self.ledger.append("run_failed", reason=exc.code)
+            self.summary.failed = exc.code
             self._attention(exc.code)
+        except Exception:
+            # An unexpected error is raised as before, but first ends the run in the ledger, so the status files
+            # of the next 24 hours still count it under run_failed (the error's text is never written).
+            self.summary.failed = UNEXPECTED_ERROR
+            self._attention(UNEXPECTED_ERROR)
+            with contextlib.suppress(Exception):
+                self.ledger.append("run_failed", reason=UNEXPECTED_ERROR)
+                self.ledger.append("run_end", counts=self.summary.counts, attention=sorted(set(self.summary.attention)))
+            raise
         self.ledger.append("run_end", counts=self.summary.counts, attention=sorted(set(self.summary.attention)))
         return EXIT_ATTENTION if self.summary.attention else EXIT_OK
 
@@ -1902,6 +1973,155 @@ class Poster:
 
 
 # --------------------------------------------------------------------------
+# The status file for the daily health check
+# --------------------------------------------------------------------------
+
+
+def status_result(exit_code: int, failed: bool) -> str:
+    if failed:
+        return "failed"
+    return {EXIT_OK: "ok", EXIT_ATTENTION: "attention", EXIT_STOPPED: "stopped", EXIT_LOCKED: "locked"}.get(exit_code, "failed")
+
+
+def status_attention(codes: Iterable[Any]) -> dict[str, int]:
+    """Every closed code, in order, with how many times it is in `codes`; any other code counts under "unknown"."""
+    counts = {code: 0 for code in (*STATUS_ATTENTION_CODES, STATUS_UNKNOWN)}
+    for code in codes:
+        key = code if code in STATUS_ATTENTION_CODES else STATUS_UNKNOWN
+        counts[key] = min(counts[key] + 1, STATUS_COUNT_MAX)
+    return counts
+
+
+def attention_24h(ledger: Ledger, now: datetime) -> list[Any]:
+    """The attention codes of every run that ended in the 24 hours up to `now` (this run included), each run's
+    codes once (run_end keeps them without repeats, plus run_failed for a run that failed). The task runs every
+    15 minutes, so a problem of the day must outlive the runs after it until the 07:30 health check."""
+    since = now - timedelta(hours=24)
+    return [code for at, codes in ledger.run_attention if since < datetime.fromisoformat(at) <= now for code in dict.fromkeys(codes)]
+
+
+def status_rows(ledger: Ledger, now: datetime) -> dict[str, int]:
+    """Row counts from the ledger: held and tried again by itself (a guard hold), held until a new tick, held
+    until the night login retry, PIs posted in the last 24 hours, and dry-run answers."""
+    rows = list(ledger.rows.values())
+    waiting = [r for r in rows if r.status == "HELD" and not r.new_tick and r.reasons == [LOGIN_REFUSED]]
+    since = now - timedelta(hours=24)
+    return {
+        "held_auto": sum(1 for r in rows if r.status == "HELD" and not r.new_tick) - len(waiting),
+        "held_new_tick": sum(1 for r in rows if r.status == "HELD" and r.new_tick),
+        "waiting_login": len(waiting),
+        "posted_24h": sum(1 for at in ledger.posted_at if datetime.fromisoformat(at) > since),
+        "dry_run": sum(1 for r in rows if r.status == "DRY_RUN"),
+    }
+
+
+def build_status(*, finished: datetime, settings: Settings, exit_code: int, failed: bool, attention: Iterable[str],
+                 ledger: Ledger | None) -> dict[str, Any]:
+    """The status of one run. `attention`, `rows` and `login_hold` come from the ledger: `attention` counts, per
+    code, the runs of the last 24 hours that raised it. When the run could not read the ledger (locked out, or
+    failed before reading it) `rows` and `login_hold` are null and `attention` holds this run's codes only."""
+    result = status_result(exit_code, failed)
+    if ledger is not None:
+        codes = attention_24h(ledger, finished)
+    else:
+        codes = list(dict.fromkeys(attention))
+    if result == "failed" and "run_failed" not in codes:
+        codes.append("run_failed")  # a failed run the ledger could not record (or that never read it)
+    hold = ledger.login_hold if ledger is not None else None
+    status = {
+        "schema": STATUS_SCHEMA,
+        "finished_at": finished.astimezone(SGT).replace(microsecond=0).isoformat(),
+        "book_live": settings.book == LIVE_BOOK,
+        "dry_run": settings.dry_run,
+        "exit": exit_code,
+        "result": result,
+        "attention": status_attention(codes),
+        "login_hold": None if hold is None else {"since": hold.since, "night_failures": hold.night_failures},
+        "rows": None if ledger is None else status_rows(ledger, finished),
+    }
+    check_status(status)
+    return status
+
+
+def _status_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= STATUS_COUNT_MAX
+
+
+def check_status(status: Any) -> None:
+    """The closed status-file contract (the daily health check reads the same shape)."""
+
+    def need(ok: bool, what: str) -> None:
+        if not ok:
+            raise PosterError("status_%s_invalid" % what)
+
+    need(isinstance(status, dict) and list(status) == list(STATUS_KEYS), "keys")
+    need(status["schema"] == STATUS_SCHEMA, "schema")
+    need(isinstance(status["finished_at"], str) and STATUS_FINISHED_RE.match(status["finished_at"]) is not None, "finished_at")
+    need(isinstance(status["book_live"], bool) and isinstance(status["dry_run"], bool), "settings")
+    need(status["result"] in STATUS_RESULTS, "result")
+    need(type(status["exit"]) is int and status["exit"] in STATUS_RESULTS[status["result"]], "exit")
+    attention = status["attention"]
+    need(isinstance(attention, dict) and list(attention) == [*STATUS_ATTENTION_CODES, STATUS_UNKNOWN]
+         and all(_status_count(n) for n in attention.values()), "attention")
+    need(status["result"] != "failed" or attention["run_failed"] > 0, "attention")
+    rows, hold = status["rows"], status["login_hold"]
+    need(rows is not None or status["result"] in ("locked", "failed"), "rows")
+    need(rows is None or (isinstance(rows, dict) and list(rows) == list(STATUS_ROW_KEYS) and all(_status_count(n) for n in rows.values())), "rows")
+    need(hold is None or (rows is not None and isinstance(hold, dict) and list(hold) == ["since", "night_failures"]
+                          and isinstance(hold["since"], str) and DATE_RE.match(hold["since"]) is not None
+                          and _status_count(hold["night_failures"])), "login_hold")
+
+
+class StatusFolder:
+    """Owns the status folder: checked before every write (an existing full path outside the private state
+    folder and the queue folder), written in place only, never by a rename (publish_in_place)."""
+
+    def __init__(self, folder: str | Path, settings: Settings):
+        self.folder = Path(folder)
+        self.settings = settings
+
+    def check(self) -> Path:
+        if not (self.folder.is_absolute() and self.folder.is_dir()):
+            raise PosterError("status_dir_invalid")
+        resolved = self.folder.resolve()
+        for private in (self.settings.state_root, self.settings.queue_root):
+            root = private.resolve()
+            if resolved == root or root in resolved.parents:
+                raise PosterError("status_dir_invalid")
+        return resolved
+
+    def write(self, status: Mapping[str, Any]) -> None:
+        check_status(status)
+        folder = self.check()
+        try:
+            publish_in_place(folder / STATUS_NAME, (json.dumps(status, indent=2) + "\n").encode("utf-8"))
+        except OSError:
+            raise PosterError("write_failed") from None
+
+
+class RunStatus:
+    """Leaves the status of one `run` in the status folder, whatever the run's outcome. It never changes the
+    run or its exit code: a refused folder or a failed write only changes the one line it writes to stderr."""
+
+    def __init__(self, folder: str | Path, settings: Settings, clock: Callable[[], datetime], stderr: Any = None):
+        self.folder = StatusFolder(folder, settings)
+        self.settings = settings
+        self.clock = clock
+        self.stderr = stderr
+
+    def write(self, exit_code: int, *, failed: bool, attention: Iterable[str], ledger: Ledger | None) -> None:
+        try:
+            self.folder.write(build_status(finished=self.clock(), settings=self.settings, exit_code=exit_code, failed=failed,
+                                           attention=attention, ledger=ledger))
+            line = "written"
+        except PosterError as exc:
+            line = exc.code if exc.code in STATUS_LINES else "internal_error"
+        except Exception:  # noqa: BLE001 - a status bug must never change the run's result
+            line = "internal_error"
+        (self.stderr or sys.stderr).write(json.dumps({"ap_poster_status": line}, sort_keys=True) + "\n")
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -1935,13 +2155,21 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
     parser.add_argument("--settings", required=True)
     parser.add_argument("--row-id")
     parser.add_argument("--user")
+    parser.add_argument("--status-dir", help="run only: the Drive-synced folder that gets last_run_status.json after the run")
     args = parser.parse_args(argv)
     now = clock or (lambda: datetime.now(timezone(timedelta(hours=8))))
+    if args.status_dir is not None and args.command != "run":
+        _emit({"ok": False, "error": "status_dir_run_only"})
+        return EXIT_USAGE
     try:
         settings = load_settings(args.settings)
     except PosterError as exc:
         _emit({"ok": False, "error": exc.code})
         return EXIT_USAGE
+    # The run's status is left in the status folder however the run ends (bad settings aside: the health check
+    # then finds the status file growing old).
+    status = RunStatus(args.status_dir, settings, now) if args.status_dir is not None else None
+    ledger: Ledger | None = None
     if args.command == "check-config":
         # A queue_root the server cannot see (for example a Drive folder moved, or not shared with the server's
         # Drive account) would otherwise fail only at the first run.
@@ -2014,10 +2242,22 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
                 return EXIT_OK
             code = poster.run()
             _emit({"ok": code == EXIT_OK, "exit": code, "counts": poster.summary.counts, "attention": sorted(set(poster.summary.attention))})
+            if status is not None:
+                status.write(code, failed=poster.summary.failed is not None, attention=poster.summary.attention, ledger=ledger)
             return code
     except PosterError as exc:
         _emit({"ok": False, "error": exc.code})
-        return EXIT_LOCKED if exc.code == "poster_already_running" else EXIT_ATTENTION
+        code = EXIT_LOCKED if exc.code == "poster_already_running" else EXIT_ATTENTION
+        if status is not None:
+            locked = code == EXIT_LOCKED  # another run holds the lock: it leaves its own status when it ends
+            status.write(code, failed=not locked, attention=[] if locked else [exc.code], ledger=None)
+        return code
+    except Exception:
+        # An unexpected error still leaves a failed status (Python then exits 1 with the error, as before). A run
+        # that read the ledger has recorded the failure there, so the status counts it with the day's other runs.
+        if status is not None:
+            status.write(EXIT_USAGE, failed=True, attention=[], ledger=ledger)
+        raise
     finally:
         reader.close()
 

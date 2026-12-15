@@ -16,7 +16,10 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+import os
+import stat
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -2044,6 +2047,341 @@ class CliTests(unittest.TestCase):
         with ap.run_lock(settings.state_root):
             code, out = self.main("run")
         self.assertEqual((code, out["error"]), (ap.EXIT_LOCKED, "poster_already_running"))
+
+
+STATUS_FIXTURE = ROOT / "tests" / "fixtures" / "ap_poster_status.fake.fixture"
+
+
+class NoRenameSpy:
+    """os.replace and os.rename, recorded and refused: Drive for desktop keeps every file a rename replaces as a
+    parentless numbered copy in the My Drive root (#117, #416), so no writer may rename into a Drive folder."""
+
+    def __init__(self, case: unittest.TestCase):
+        self.calls: list[tuple[str, str]] = []
+        for name in ("replace", "rename"):
+            patcher = mock.patch.object(os, name, side_effect=self._record(name))
+            patcher.start()
+            case.addCleanup(patcher.stop)
+
+    def _record(self, name):
+        def call(src, dst, *args, **kwargs):
+            self.calls.append((name, str(dst)))
+            raise AssertionError("rename into a Drive folder")
+        return call
+
+
+class DriveWriteTests(PosterCase):
+    """The queue's results/ and the status folder are Drive for desktop folders: each file is written in place
+    through the exporters' Drive-safe writer (a verified temp, then the same bytes into the same file), never by
+    a rename (G2 F1 and P1, PR #489)."""
+
+    def test_results_are_written_in_place_never_renamed(self):
+        self.put(approved())
+        self.run_poster(self.settings())  # DRY_RUN result
+        target = self.tmp / "queue" / "results" / "consign-ex000001.json"
+        identity = os.stat(target).st_ino
+        spy = NoRenameSpy(self)
+        code, _ = self.run_poster(self.posting())  # the result changes to POSTED
+        self.assertEqual((code, spy.calls), (ap.EXIT_OK, []))
+        self.assertEqual(self.result()["status"], "POSTED")
+        self.assertEqual(os.stat(target).st_ino, identity)
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["consign-ex000001.json"])
+        # a temp left by a run stopped mid-write is cleared by the next write of that file
+        (target.parent / ".consign-ex000001.json.write.tmp").write_text("left over", encoding="utf-8")
+        self.undo()
+        self.run_poster(self.posting())
+        self.assertEqual((self.result()["status"], spy.calls), ("CANCELLED", []))
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["consign-ex000001.json"])
+
+    def test_a_result_that_cannot_be_written_fails_the_run_and_keeps_the_old_file(self):
+        self.put(approved())
+        self.run_poster(self.settings())
+        target = self.tmp / "queue" / "results" / "consign-ex000001.json"
+        before = target.read_bytes()
+        os.chmod(target, stat.S_IREAD)
+        self.addCleanup(os.chmod, target, stat.S_IREAD | stat.S_IWRITE)
+        with mock.patch("time.sleep"):  # the writer retries a file a sync client holds
+            code, poster = self.run_poster(self.posting())
+        self.assertEqual((code, poster.summary.failed), (ap.EXIT_ATTENTION, "result_write_failed"))
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["consign-ex000001.json"])
+
+    def test_the_status_file_is_written_in_place_never_renamed(self):
+        status_dir = self.tmp / "drive" / "ap_poster_status"
+        status_dir.mkdir(parents=True)
+        settings = self.settings()
+        ledger = ap.Ledger(self.tmp / "state" / "audit.jsonl", lambda: self.now)
+        ap.RunStatus(status_dir, settings, lambda: self.now, stderr=io.StringIO()).write(ap.EXIT_OK, failed=False, attention=[], ledger=ledger)
+        target = status_dir / ap.STATUS_NAME
+        identity = os.stat(target).st_ino
+        spy = NoRenameSpy(self)
+        err = io.StringIO()
+        ap.RunStatus(status_dir, settings, lambda: self.now, stderr=err).write(ap.EXIT_STOPPED, failed=False, attention=[], ledger=ledger)
+        self.assertEqual((json.loads(err.getvalue())["ap_poster_status"], spy.calls), ("written", []))
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["result"], "stopped")
+        self.assertEqual(os.stat(target).st_ino, identity)
+        self.assertEqual(sorted(p.name for p in status_dir.iterdir()), [ap.STATUS_NAME])
+
+
+class StatusFileTests(unittest.TestCase):
+    """`run --status-dir <folder>` (G0 plan 15 Dec 2026, 4.4): after every run the poster leaves a codes-only
+    last_run_status.json for the daily health check. A status write never changes the run or its exit code."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="xb-ap-status-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for sub in ("approved", "undo", "results"):
+            (self.tmp / "queue" / sub).mkdir(parents=True)
+        self.status_dir = self.tmp / "drive" / "ap_poster_status"
+        self.status_dir.mkdir(parents=True)
+        self.book = FakeBook()
+        self.bridge = FakeBridge(self.book)
+        self.now = NOW
+        self.raw = base_settings(self.tmp)
+
+    def posting(self, **supplier) -> None:
+        self.raw = base_settings(self.tmp, book="AED_XBOUNDARIES", live_ok=True, dry_run=False, supplier={"enabled": True, **supplier})
+
+    def put(self, record: dict, sub="approved"):
+        (self.tmp / "queue" / sub / f"{record['row_id']}.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def run_main(self, *args: str, status_dir=None, command="run") -> tuple[int, dict, str | None]:
+        path = self.tmp / "settings.json"
+        path.write_text(json.dumps(self.raw), encoding="utf-8")
+        extra = [] if status_dir is False else ["--status-dir", str(self.status_dir if status_dir is None else status_dir)]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = ap.main([command, "--settings", str(path), *extra, *args], reader_factory=lambda s: self.book,
+                           bridge_factory=lambda s: self.bridge, clock=lambda: self.now)
+        lines = [json.loads(l) for l in err.getvalue().splitlines() if l.strip()]
+        self.assertLessEqual(len(lines), 1, err.getvalue())
+        return code, json.loads(out.getvalue().strip().splitlines()[-1]), lines[0]["ap_poster_status"] if lines else None
+
+    def status(self) -> dict:
+        return json.loads((self.status_dir / ap.STATUS_NAME).read_text(encoding="utf-8"))
+
+    def zero_attention(self, **counts) -> dict:
+        value = {code: 0 for code in (*ap.STATUS_ATTENTION_CODES, "unknown")}
+        value.update(counts)
+        return value
+
+    def test_a_refused_login_shows_as_a_login_hold_with_closed_keys_and_no_row_data(self):
+        self.posting()
+        for n, row_id in enumerate(ROWS, 1):
+            self.put(approved(row_id=row_id, body=small(n)))
+        self.bridge.mode = "login_refused"
+        self.now = at(10, 14, 20)
+        code, out, line = self.run_main()
+        self.assertEqual((code, line), (ap.EXIT_ATTENTION, "written"))
+        status = self.status()
+        self.assertEqual(list(status), list(ap.STATUS_KEYS))
+        self.assertEqual(status, {
+            "schema": "xb.ap_poster.status.v1", "finished_at": "2027-01-10T14:20:00+08:00", "book_live": True, "dry_run": False,
+            "exit": 2, "result": "attention", "attention": self.zero_attention(ac2_login_refused=1),  # runs, not rows
+            "login_hold": {"since": "2027-01-10", "night_failures": 0},
+            "rows": {"held_auto": 0, "held_new_tick": 0, "waiting_login": 3, "posted_24h": 0, "dry_run": 0}})
+        # No row id, supplier, creditor, invoice number, amount or path in the file.
+        text = (self.status_dir / ap.STATUS_NAME).read_text(encoding="utf-8")
+        for secret in (*ROWS, "consign", "brimag", CREDITOR, "X001", "INV-EX", "10.00", str(self.tmp), "AED_", "\\", "/"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(sorted(p.name for p in self.status_dir.iterdir()), [ap.STATUS_NAME])
+        # the night retry is refused again: one night failure
+        self.now = at(11, 0, 5)
+        code, _out, line = self.run_main()
+        self.assertEqual((code, line, self.status()["login_hold"]), (ap.EXIT_ATTENTION, "written", {"since": "2027-01-10", "night_failures": 1}))
+        self.assertEqual(self.status()["attention"]["ac2_login_refused"], 2, "both refused runs of the last 24 hours")
+        # and works the night after: the hold clears and the rows post
+        self.bridge.mode = "ok"
+        self.now = at(12, 0, 5)
+        code, _out, _line = self.run_main()
+        status = self.status()
+        self.assertEqual((code, status["result"], status["login_hold"]), (ap.EXIT_OK, "ok", None))
+        self.assertEqual(status["rows"], {"held_auto": 0, "held_new_tick": 0, "waiting_login": 0, "posted_24h": 3, "dry_run": 0})
+        self.assertEqual(status["attention"], self.zero_attention())
+        self.now = at(13, 0, 6)
+        self.run_main()
+        self.assertEqual(self.status()["rows"]["posted_24h"], 0, "posts older than 24 hours are not counted")
+
+    def test_attention_covers_every_run_of_the_last_24_hours(self):
+        """The task runs every 15 minutes: a problem at 10:05 must still show in the status a clean 13:05 run
+        leaves, so the 07:30 health check of the next day sees it (Controller ruling for S2, option A)."""
+        self.posting()
+        self.put(approved())
+        self.bridge.mode = "error_but_saved"  # posted_after_bridge_error
+        self.now = at(10, 10, 5)
+        self.assertEqual(self.run_main()[0], ap.EXIT_ATTENTION)
+        self.book.creditor_active = lambda code: (_ for _ in ()).throw(ap.PosterError("sql_query_failed"))
+        self.put(approved(row_id="consign-ex000002", body=small(2)))
+        self.now = at(10, 10, 20)
+        self.assertEqual(self.run_main()[0], ap.EXIT_ATTENTION)  # run_failed
+        del self.book.creditor_active
+        (self.tmp / "queue" / "approved" / "consign-ex000002.json").unlink()
+        self.now = at(10, 13, 5)
+        code, out, line = self.run_main()
+        self.assertEqual((code, out["attention"], line), (ap.EXIT_OK, [], "written"))
+        status = self.status()
+        self.assertEqual((status["result"], status["exit"]), ("ok", 0))
+        self.assertEqual(status["attention"], self.zero_attention(posted_after_bridge_error=1, run_failed=1, unknown=1))
+        ap.check_status(status)
+        # each code counts the runs that raised it, and only runs of the last 24 hours
+        self.now = at(11, 10, 10)
+        self.run_main()
+        self.assertEqual(self.status()["attention"], self.zero_attention(run_failed=1, unknown=1))
+        self.now = at(11, 10, 21)
+        self.run_main()
+        self.assertEqual(self.status()["attention"], self.zero_attention())
+
+    def test_attention_codes_outside_the_closed_list_count_under_unknown(self):
+        self.posting()
+        self.put(approved())
+        self.bridge.mode = "unnamed"  # bridge_failed: not one of the status file's codes
+        code, out, line = self.run_main()
+        self.assertEqual((code, out["attention"], line), (ap.EXIT_ATTENTION, ["bridge_failed"], "written"))
+        status = self.status()
+        self.assertEqual(status["attention"], self.zero_attention(unknown=1))
+        self.assertEqual(status["rows"]["held_new_tick"], 1)
+        self.assertNotIn("bridge_failed", json.dumps(status))
+        self.assertEqual(ap.status_attention(["readback_mismatch", "x", "y", "readback_mismatch"]),
+                         self.zero_attention(readback_mismatch=2, unknown=2))
+
+    def test_dry_run_guard_holds_and_test_book(self):
+        self.put(approved())
+        self.put(approved(row_id="consign-ex000002", body=payload(check_result="MISMATCH")))
+        code, _out, line = self.run_main()
+        status = self.status()
+        self.assertEqual((code, line, status["result"], status["book_live"], status["dry_run"]), (ap.EXIT_OK, "written", "ok", False, True))
+        self.assertEqual(status["rows"], {"held_auto": 0, "held_new_tick": 0, "waiting_login": 0, "posted_24h": 0, "dry_run": 2})
+        self.posting(creditor_code="400-X999")  # creditor not found: a guard hold
+        self.run_main()
+        self.assertEqual(self.status()["rows"]["held_auto"], 2)
+
+    def test_stopped_locked_and_failed_runs_still_leave_a_status(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        (state / "STOP").write_text("", encoding="utf-8")
+        code, _out, line = self.run_main()
+        status = self.status()
+        self.assertEqual((code, line, status["result"], status["exit"]), (ap.EXIT_STOPPED, "written", "stopped", 3))
+        self.assertIsNotNone(status["rows"])
+        (state / "STOP").unlink()
+        with ap.run_lock(state):
+            code, _out, line = self.run_main()
+        status = self.status()
+        self.assertEqual((code, line, status["result"], status["exit"], status["rows"], status["login_hold"]),
+                         (ap.EXIT_LOCKED, "written", "locked", 4, None, None))
+        self.assertEqual(status["attention"], self.zero_attention())
+        # a run that fails inside (an SQL read refused): the ledger is read, so the rows are there
+        self.book.creditor_active = lambda code: (_ for _ in ()).throw(ap.PosterError("sql_query_failed"))
+        self.posting()
+        self.put(approved())
+        code, out, line = self.run_main()
+        status = self.status()
+        self.assertEqual((code, line, status["result"], status["exit"]), (ap.EXIT_ATTENTION, "written", "failed", 2))
+        self.assertEqual(status["attention"], self.zero_attention(run_failed=1, unknown=1))
+        self.assertIsNotNone(status["rows"])
+        # an audit with a partial last line: the run stops before reading the ledger
+        with open(state / "audit.jsonl", "ab") as handle:
+            handle.write(b'{"partial"')
+        code, out, line = self.run_main()
+        status = self.status()
+        self.assertEqual((code, out["error"], line, status["result"], status["rows"]), (ap.EXIT_ATTENTION, "audit_tail_invalid", "written", "failed", None))
+        self.assertEqual(status["attention"], self.zero_attention(run_failed=1, unknown=1))
+
+    def test_an_unexpected_error_leaves_a_failed_status_and_is_raised_as_before(self):
+        self.posting()
+        self.put(approved())
+        self.book.creditor_active = lambda code: (_ for _ in ()).throw(RuntimeError("example driver error"))
+        with self.assertRaises(RuntimeError):
+            self.run_main()
+        status = self.status()
+        # The run had read the ledger, so its rows are there; the error's own text never is.
+        self.assertEqual((status["result"], status["exit"]), ("failed", 1))
+        self.assertEqual(status["rows"], {"held_auto": 0, "held_new_tick": 0, "waiting_login": 0, "posted_24h": 0, "dry_run": 0})
+        self.assertEqual(status["attention"], self.zero_attention(run_failed=1, unknown=1))
+        self.assertNotIn("example driver error", json.dumps(status))
+
+    def test_a_status_folder_that_cannot_be_used_never_changes_the_run(self):
+        self.posting()
+        self.put(approved())
+        state = self.tmp / "state"
+        (state / "health").mkdir(parents=True)
+        a_file = self.tmp / "a-file.txt"
+        a_file.write_text("x", encoding="utf-8")
+        cases = {
+            "missing": self.tmp / "missing",
+            "relative": Path("relative-status-folder"),
+            "a file": a_file,
+            "the state folder": state,
+            "inside the state folder": state / "health",
+            "the queue folder": self.tmp / "queue",
+            "inside the queue folder": self.tmp / "queue" / "results",
+        }
+        for name, folder in cases.items():
+            with self.subTest(name=name):
+                code, out, line = self.run_main(status_dir=folder)
+                self.assertEqual((code, out["ok"], line), (ap.EXIT_OK, True, "status_dir_invalid"))
+                self.assertFalse(any(p.name.startswith(ap.STATUS_NAME) for p in self.tmp.rglob("*")))
+        # a write that fails (the writer's temp name is taken by a folder)
+        (self.status_dir / (".%s.%s.tmp" % (ap.STATUS_NAME, ap.WRITE_TAG))).mkdir()
+        code, out, line = self.run_main()
+        self.assertEqual((code, out["ok"], line), (ap.EXIT_OK, True, "write_failed"))
+        self.assertFalse((self.status_dir / ap.STATUS_NAME).exists())
+        # without --status-dir nothing is written and no status line is printed
+        code, _out, line = self.run_main(status_dir=False)
+        self.assertEqual((code, line), (ap.EXIT_OK, None))
+
+    def test_an_unexpected_error_still_counts_in_the_next_runs_24h_attention(self):
+        # G2 F2: a run that crashed leaves a run_failed and a run_end, so the clean runs after it keep showing it.
+        self.posting()
+        self.put(approved())
+        self.book.creditor_active = lambda code: (_ for _ in ()).throw(RuntimeError("example driver error"))
+        self.now = at(10, 10, 5)
+        with self.assertRaises(RuntimeError):
+            self.run_main()
+        self.assertEqual(self.status()["attention"]["run_failed"], 1)
+        del self.book.creditor_active
+        self.now = at(10, 10, 20)
+        code, _out, line = self.run_main()
+        status = self.status()
+        self.assertEqual((code, line, status["result"]), (ap.EXIT_OK, "written", "ok"))
+        self.assertEqual(status["attention"], self.zero_attention(run_failed=1, unknown=1))
+        failed = [e for e in map(json.loads, (self.tmp / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines())
+                  if e["event"] in ("run_failed", "run_end")][:2]
+        self.assertEqual([(e["event"], e.get("reason")) for e in failed], [("run_failed", "unexpected_error"), ("run_end", None)])
+
+    def test_a_writer_that_cannot_load_gives_internal_error_and_never_changes_the_run(self):
+        # G2 F3: the status file's last catch. No approvals, so only the status file needs the writer.
+        with mock.patch.object(ap, "drive_writer", side_effect=ImportError("writer")):
+            code, out, line = self.run_main()
+        self.assertEqual((code, out["ok"], line), (ap.EXIT_OK, True, "internal_error"))
+        self.assertFalse((self.status_dir / ap.STATUS_NAME).exists())
+
+    def test_status_dir_goes_with_run_only(self):
+        for command in ("status", "check-config", "counts"):
+            with self.subTest(command=command):
+                code, out, line = self.run_main(command=command)
+                self.assertEqual((code, out, line), (ap.EXIT_USAGE, {"ok": False, "error": "status_dir_run_only"}, None))
+
+    def test_fixture_and_contract(self):
+        fixture = json.loads(STATUS_FIXTURE.read_text(encoding="utf-8"))
+        ap.check_status(fixture)
+        self.assertEqual(list(fixture), list(ap.STATUS_KEYS))
+        bad = {
+            "extra key": dict(fixture, extra=1),
+            "result does not match exit": dict(fixture, result="ok"),
+            "ok without rows": dict(fixture, result="ok", exit=0, rows=None),
+            "hold without rows": dict(fixture, result="failed", attention=dict(fixture["attention"], run_failed=1), rows=None),
+            "failed without run_failed": dict(fixture, result="failed"),
+            "a code missing": dict(fixture, attention={k: v for k, v in fixture["attention"].items() if k != "unknown"}),
+            "a negative count": dict(fixture, rows=dict(fixture["rows"], posted_24h=-1)),
+            "a bool count": dict(fixture, rows=dict(fixture["rows"], dry_run=True)),
+            "not SGT": dict(fixture, finished_at="2027-01-10T06:21:07+00:00"),
+            "a row id in the hold": dict(fixture, login_hold={"since": "consign-ex000001", "night_failures": 0}),
+        }
+        for name, value in bad.items():
+            with self.subTest(name=name):
+                with self.assertRaises(ap.PosterError):
+                    ap.check_status(value)
 
 
 if __name__ == "__main__":

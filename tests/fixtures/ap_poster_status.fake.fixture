@@ -1,0 +1,38 @@
+{
+  "schema": "xb.ap_poster.status.v1",
+  "finished_at": "2027-01-10T14:21:07+08:00",
+  "book_live": true,
+  "dry_run": false,
+  "exit": 2,
+  "result": "attention",
+  "attention": {
+    "ac2_login_refused": 3,
+    "run_failed": 0,
+    "readback_mismatch": 0,
+    "undo_readback_mismatch": 0,
+    "posted_after_bridge_error": 0,
+    "more_than_one_pi_with_marker": 0,
+    "post_recovered_after_crash": 0,
+    "cancel_recovered_after_crash": 0,
+    "bridge_no_answer": 0,
+    "bridge_timeout": 0,
+    "bridge_output_unreadable": 0,
+    "post_unconfirmed": 0,
+    "autocount_build_not_qualified": 0,
+    "undo_failed": 0,
+    "undo_pi_not_ours": 0,
+    "undo_waiting_dry_run": 0,
+    "unknown": 0
+  },
+  "login_hold": {
+    "since": "2027-01-10",
+    "night_failures": 0
+  },
+  "rows": {
+    "held_auto": 1,
+    "held_new_tick": 0,
+    "waiting_login": 2,
+    "posted_24h": 4,
+    "dry_run": 0
+  }
+}
