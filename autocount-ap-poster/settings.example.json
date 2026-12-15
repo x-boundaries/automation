@@ -5,6 +5,7 @@
   "dry_run": true,
   "from_date": "2027-01-01",
   "max_posts_per_run": 10,
+  "run_budget_seconds": 240,
   "queue_root": "C:\\example\\AP posting",
   "state_root": "C:\\example\\ap-poster-state",
   "ac2": {
@@ -20,7 +21,11 @@
     "odbc_driver": "ODBC Driver 17 for SQL Server",
     "encrypt": false,
     "trust_server_certificate": true,
-    "query_timeout_seconds": 60
+    "query_timeout_seconds": 60,
+    "identity": {
+      "auth_mode": "windows_integrated",
+      "allow_privileged_identity": false
+    }
   },
   "suppliers": {
     "brimag": {
