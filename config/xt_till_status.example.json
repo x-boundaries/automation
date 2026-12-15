@@ -62,6 +62,7 @@
   "code_lookback_days": 460,
   "sync_stale_minutes": 240,
   "outlet_hours": {},
+  "outlet_stale_minutes": {},
   "shopify_max_code_pages": 20,
   "http_timeout_seconds": 30,
   "alert": {

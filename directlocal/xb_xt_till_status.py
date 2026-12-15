@@ -25,7 +25,7 @@ What one run does (``observe`` or ``apply``)
 3. Reads AutoCount read-only over SQL (the read-only login; ``sa`` refused):
    the login's identity, the server clock, the till sync times per outlet,
    the travellers' member records (MemberNo and MemberType only) and their
-   receipts (DocKey, day, cancelled flag, sign of total, line discount texts;
+   receipts (DocKey, ring time, cancelled flag, sign of total, line discount texts;
    with ``sql.remark_column`` set, only the ``XT-INV`` token of the remark).
 4. Counts in-store uses per code (design r1 6.2): one completed receipt
    (not cancelled, total above zero) in the code's days, either naming the
@@ -36,8 +36,9 @@ What one run does (``observe`` or ``apply``)
 5. Decides per open code: total = online (``asyncUsageCount``) + in-store.
    Total 3 or more: close. Else the limit is 3 - in-store, never above what
    this tool lowered it from and never above 3. No Shopify write at all when
-   a till has not synced for ``sync_stale_minutes`` (of its shop's open
-   minutes when ``outlet_hours`` gives them), the AutoCount clock is
+   a till has not synced for ``sync_stale_minutes`` (or its outlet's
+   ``outlet_stale_minutes``; of its shop's open minutes when ``outlet_hours``
+   gives them), the AutoCount clock is
    more than 10 minutes from the VM's, or a read failed (only an under-count
    is accepted; a code is never closed early).
 6. ``apply`` only (switch on, per-run cap, ``STOP`` file): an INTENT row is
@@ -219,10 +220,15 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "code_lookback_days": 460,
     # V-XT0: one outlet was about two hours behind on a shop day.
     "sync_stale_minutes": 240,
-    # Shop hours per outlet, {"<outlet>": ["HH:MM", "HH:MM"]} in Singapore
-    # time: only open minutes count towards ``sync_stale_minutes`` (a till
-    # syncs only while its shop is open). An outlet left out counts every hour.
+    # Shop hours per outlet in Singapore time: only open minutes count towards
+    # ``sync_stale_minutes`` (a till syncs only while its shop is open). Either
+    # ["HH:MM", "HH:MM"] (every day) or {"mon": ["HH:MM", "HH:MM"], ...} (per
+    # weekday; a weekday left out is closed). An outlet left out counts every hour.
     "outlet_hours": {},
+    # #355: a longer allowance, in open minutes, for a quiet outlet whose till
+    # is often off on an open day with no sales ({"<outlet>": minutes}). Only
+    # for an outlet with ``outlet_hours``; others use ``sync_stale_minutes``.
+    "outlet_stale_minutes": {},
     "shopify_max_code_pages": 20,
     "http_timeout_seconds": 30,
     "alert": copy.deepcopy(stock.DEFAULT_SETTINGS["alert"]),
@@ -248,6 +254,9 @@ _SQL_KEYS = {
     "allow_privileged_identity": False, "lock_timeout_ms": 5000, "query_timeout_seconds": 60, "max_attempts": 3,
     "retry_backoff_seconds": 2, "remark_column": None,
 }
+
+
+OutletHours = Mapping[int, tuple[time_of_day, time_of_day]]  # weekday (Monday 0) -> open, close
 
 
 @dataclass(frozen=True)
@@ -283,7 +292,8 @@ class XtConfig:
     max_moves_per_day: int = 60
     surge_stop_count: int = 30
     max_tag_writes_per_run: int = 20
-    outlet_hours: Mapping[str, tuple[time_of_day, time_of_day]] = field(default_factory=dict)
+    outlet_hours: Mapping[str, OutletHours] = field(default_factory=dict)
+    outlet_stale_minutes: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def any_write_enabled(self) -> bool:
@@ -319,7 +329,8 @@ class XtConfig:
             "xt_member_type": self.xt_member_type, "shopify_customer_tag": self.shopify_customer_tag,
             "member_rates": [str(r) for r in self.member_rates], "outlets": len(self.outlets),
             "max_code_writes_per_run": self.max_code_writes_per_run, "code_lookback_days": self.code_lookback_days,
-            "sync_stale_minutes": self.sync_stale_minutes, "outlet_hours": len(self.outlet_hours), "remark_column": self.sql["remark_column"],
+            "sync_stale_minutes": self.sync_stale_minutes, "outlet_hours": len(self.outlet_hours),
+            "outlet_stale_minutes": len(self.outlet_stale_minutes), "remark_column": self.sql["remark_column"],
             "sql_auth_mode": self.sql["auth_mode"], "alert_enabled": self.alert["webhook_enabled"],
             "queries_sha256": queries_sha256(self.sql["remark_column"]),
         }
@@ -416,6 +427,7 @@ def parse_config(value: Any) -> XtConfig:
             or not all(isinstance(o, str) and OUTLET_RE.match(o) for o in outlets)):
         raise dl.DirectLocalError("xt_config_outlets_invalid")
     hours = _parse_outlet_hours(merged["outlet_hours"], outlets)
+    allowances = _parse_outlet_stale_minutes(merged["outlet_stale_minutes"], hours)
     alert = merged["alert"]
     if not isinstance(alert, dict) or set(alert) != set(stock.DEFAULT_SETTINGS["alert"]):
         raise dl.DirectLocalError("xt_config_alert_invalid")
@@ -431,45 +443,73 @@ def parse_config(value: Any) -> XtConfig:
         xt_member_type=mv.check_type_name(merged["xt_member_type"], merged["xt_member_type_max_length"]), shopify_customer_tag=check_tag_name(merged["shopify_customer_tag"]),
         shopify_write_enabled=merged["shopify_write_enabled"], member_rates=tuple(Decimal(str(r)) for r in rates), alert=alert, **numbers,
         **{key: merged[key] for key in S2_SWITCHES}, **ac2, outlet_hours=hours,
+        outlet_stale_minutes=allowances,
     )
 
 
 _HHMM_RE = re.compile(r"\A([01][0-9]|2[0-3]):([0-5][0-9])\Z")
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")  # date.weekday() order
+OUTLET_STALE_BOUNDS = (30, 5040)  # half an hour to 12 whole open days of 7 h
 
 
-def _parse_outlet_hours(value: Any, outlets: list[str]) -> dict[str, tuple[time_of_day, time_of_day]]:
-    """``{"<outlet>": ["HH:MM", "HH:MM"]}``: each a configured outlet, open
-    before close on the same day (no shop is open past midnight)."""
+def _parse_window(window: Any) -> tuple[time_of_day, time_of_day]:
+    if not isinstance(window, list) or len(window) != 2 or not all(isinstance(t, str) and _HHMM_RE.match(t) for t in window):
+        raise dl.DirectLocalError("xt_config_outlet_hours_invalid")
+    opens, closes = (time_of_day(int(t[:2]), int(t[3:])) for t in window)
+    if not opens < closes:
+        raise dl.DirectLocalError("xt_config_outlet_hours_invalid")
+    return opens, closes
+
+
+def _parse_outlet_hours(value: Any, outlets: list[str]) -> dict[str, OutletHours]:
+    """``{"<outlet>": ["HH:MM", "HH:MM"]}`` (the same window every day) or
+    ``{"<outlet>": {"mon": ["HH:MM", "HH:MM"], ...}}`` (per weekday, ``mon``
+    to ``sun``; a weekday left out is closed, at least one day). Each a
+    configured outlet, open before close on the same day (no shop is open
+    past midnight). Returned as weekday number -> window."""
 
     if not isinstance(value, dict) or not set(value) <= set(outlets):
         raise dl.DirectLocalError("xt_config_outlet_hours_invalid")
-    hours = {}
-    for outlet, window in value.items():
-        if not isinstance(window, list) or len(window) != 2 or not all(isinstance(t, str) and _HHMM_RE.match(t) for t in window):
+    hours: dict[str, OutletHours] = {}
+    for outlet, spec in value.items():
+        if isinstance(spec, list):
+            window = _parse_window(spec)
+            hours[outlet] = dict.fromkeys(range(7), window)
+        elif isinstance(spec, dict) and spec and set(spec) <= set(WEEKDAYS):
+            hours[outlet] = {WEEKDAYS.index(day): _parse_window(window) for day, window in spec.items()}
+        else:
             raise dl.DirectLocalError("xt_config_outlet_hours_invalid")
-        opens, closes = (time_of_day(int(t[:2]), int(t[3:])) for t in window)
-        if not opens < closes:
-            raise dl.DirectLocalError("xt_config_outlet_hours_invalid")
-        hours[outlet] = (opens, closes)
     return hours
 
 
-def sync_lag(last: datetime, now: datetime, hours: tuple[time_of_day, time_of_day] | None, limit: timedelta) -> timedelta:
+def _parse_outlet_stale_minutes(value: Any, hours: Mapping[str, OutletHours]) -> dict[str, int]:
+    """``{"<outlet>": minutes}``: only for an outlet with shop hours (a long
+    allowance on clock time would hide a real fault overnight)."""
+
+    if not isinstance(value, dict) or not set(value) <= set(hours):
+        raise dl.DirectLocalError("xt_config_outlet_stale_minutes_invalid")
+    return {outlet: _require_int(minutes, "xt_config_outlet_stale_minutes_invalid", *OUTLET_STALE_BOUNDS)
+            for outlet, minutes in value.items()}
+
+
+def sync_lag(last: datetime, now: datetime, hours: OutletHours | None, limit: timedelta) -> timedelta:
     """How far a till's last finished sync is behind ``now``. With shop hours
-    only the open minutes between the two count: a till syncs only while its
-    shop is open, so a shut shop is no lag (owner choice A, 9 Dec 2026). The
-    sum stops once it is over ``limit``. A sync time ahead of ``now`` is no lag."""
+    only the open minutes between the two count, each day in its weekday's
+    window (a closed weekday adds none): a till syncs only while its shop is
+    open, so a shut shop is no lag (owner choice A, 9 Dec 2026; weekdays #355).
+    The sum stops once it is over ``limit``. A sync time ahead of ``now`` is no lag."""
 
     if hours is None:
         return now - last
-    opens, closes = hours
     start, end = last.astimezone(SGT), now.astimezone(SGT)
     lag = timedelta(0)
     day = start.date()
     while day <= end.date() and lag <= limit:
-        window = (max(start, datetime.combine(day, opens, SGT)), min(end, datetime.combine(day, closes, SGT)))
-        if window[1] > window[0]:
-            lag += window[1] - window[0]
+        if day.weekday() in hours:
+            opens, closes = hours[day.weekday()]
+            window = (max(start, datetime.combine(day, opens, SGT)), min(end, datetime.combine(day, closes, SGT)))
+            if window[1] > window[0]:
+                lag += window[1] - window[0]
         day += timedelta(days=1)
     return lag
 
@@ -552,14 +592,22 @@ CLOCK_QUERY = "SELECT SYSDATETIME() AS ServerNow"
 _IN_LIST = ", ".join("?" for _ in range(MEMBER_BATCH))
 # MemberNo and MemberType only: no name, phone, email or other column.
 MEMBERS_QUERY = "SELECT m.MemberNo, m.MemberType FROM dbo.Member m WHERE m.MemberNo IN (%s)" % _IN_LIST
+# A receipt's day is the day it was rung at the till: Pos.CreatedTime (#355,
+# VM read 15 Dec 2026: never NULL, never batched by sync, always inside its
+# till session). Pos.DocDate is the day the till's POS counter was opened and
+# stays on it while the counter is left open (up to 7 days seen), so it is
+# never the day. A receipt with no ring time is still read, by its DocDate, so
+# the run can show it (``receipt_time_missing``) instead of missing it silently;
+# it never counts. Parameters: start, end, start, end.
+RECEIPT_WINDOW = "(p.CreatedTime >= ? AND p.CreatedTime < ?) OR (p.CreatedTime IS NULL AND p.DocDate >= ? AND p.DocDate < ?)"
 # One row per discounted line (or one row with Discount NULL). Pos.Total (the
 # column V-XT0 counted receipts with) is reduced to its sign inside SQL; no
 # amount, item or cashier is read.
 RECEIPTS_QUERY = (
-    "SELECT p.DocKey, p.DocDate, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, p.MemberNo, d.Discount "
+    "SELECT p.DocKey, p.CreatedTime, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, p.MemberNo, d.Discount "
     "FROM dbo.Pos p "
     "LEFT JOIN dbo.PosDtl d ON d.DocKey = p.DocKey AND d.Discount IS NOT NULL AND LTRIM(RTRIM(d.Discount)) <> N'' "
-    "WHERE p.DocDate >= ? AND p.DocDate < ? AND p.MemberNo IN (%s)" % _IN_LIST
+    "WHERE (%s) AND p.MemberNo IN (%s)" % (RECEIPT_WINDOW, _IN_LIST)
 )
 
 
@@ -570,9 +618,9 @@ def remark_query(column: str) -> str:
     if column not in REMARK_COLUMNS:
         raise dl.DirectLocalError("xt_config_sql_remark_column_invalid")
     return (
-        "SELECT p.DocKey, p.DocDate, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, "
+        "SELECT p.DocKey, p.CreatedTime, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, "
         "SUBSTRING(p.[%s], PATINDEX(N'%%XT-INV[0-9]%%', p.[%s]), 24) AS RemarkCode "
-        "FROM dbo.Pos p WHERE p.DocDate >= ? AND p.DocDate < ? AND PATINDEX(N'%%XT-INV[0-9]%%', p.[%s]) > 0" % (column, column, column)
+        "FROM dbo.Pos p WHERE (%s) AND PATINDEX(N'%%XT-INV[0-9]%%', p.[%s]) > 0" % (column, column, RECEIPT_WINDOW, column)
     )
 
 
@@ -693,10 +741,10 @@ class SqlSession:
         return self._dicts(MEMBERS_QUERY, *_padded(batch))
 
     def read_receipts(self, start: datetime, end: datetime, batch: list[str]) -> list[dict[str, Any]]:
-        return self._dicts(RECEIPTS_QUERY, start, end, *_padded(batch))
+        return self._dicts(RECEIPTS_QUERY, start, end, start, end, *_padded(batch))
 
     def read_remarks(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
-        return self._dicts(remark_query(self.remark_column), start, end) if self.remark_column else []
+        return self._dicts(remark_query(self.remark_column), start, end, start, end) if self.remark_column else []
 
 
 class ReadFailure(Exception):
@@ -1118,27 +1166,31 @@ class Traveller:
         return "Traveller()"
 
 
-def _day(value: Any) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    return None
+def ring_day(value: Any) -> date | None:
+    """The Singapore day a receipt was rung at the till (``Pos.CreatedTime``;
+    AutoCount gives it in Singapore time, without a zone). None: no ring time."""
+
+    if not isinstance(value, datetime):
+        return None
+    return value.astimezone(SGT).date() if value.tzinfo else value.date()
 
 
 def group_receipts(rows: Iterable[Mapping[str, Any]], remarks: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Receipt rows (one per discount line) and remark rows -> one dict per
-    DocKey with its discount texts and the remark code token, if any."""
+    DocKey with its ring day (None when the till gave no ring time: never a
+    use), discount texts and the remark code token, if any."""
 
     receipts: dict[Any, dict[str, Any]] = {}
     for row in rows:
-        receipt = receipts.setdefault(row["DocKey"], {"doc_key": row["DocKey"], "day": _day(row.get("DocDate")), "cancelled": row.get("Cancelled"),
+        receipt = receipts.setdefault(row["DocKey"], {"doc_key": row["DocKey"], "day": ring_day(row.get("CreatedTime")),
+                                                      "cancelled": row.get("Cancelled"),
                                                       "positive": row.get("IsPositive"), "member_no": row.get("MemberNo"),
                                                       "discounts": [], "remark_code": None})
         if row.get("Discount") is not None:
             receipt["discounts"].append(row["Discount"])
     for row in remarks:
-        receipt = receipts.setdefault(row["DocKey"], {"doc_key": row["DocKey"], "day": _day(row.get("DocDate")), "cancelled": row.get("Cancelled"),
+        receipt = receipts.setdefault(row["DocKey"], {"doc_key": row["DocKey"], "day": ring_day(row.get("CreatedTime")),
+                                                      "cancelled": row.get("Cancelled"),
                                                       "positive": row.get("IsPositive"), "member_no": None, "discounts": [], "remark_code": None})
         match = REMARK_TOKEN_RE.search(str(row.get("RemarkCode") or ""))
         receipt["remark_code"] = match.group(0).upper() if match else None
@@ -1872,6 +1924,9 @@ class XtEngine:
                 raise ReadFailure("sql_read_failed") from None
             people = self._people(usable, travellers, snapshot["members"], today, summary)
             receipts = group_receipts(snapshot["receipts"], snapshot["remarks"])
+            missing = sum(1 for receipt in receipts if receipt["day"] is None)
+            if missing:
+                summary.count("receipt_time_missing", missing)  # read, shown, never counted as a use
             uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type)
             writes_ok = self._guards(snapshot, now, summary)
             plans = self._plans(usable, uses, summary)
@@ -1973,11 +2028,12 @@ class XtEngine:
     def _guards(self, snapshot: Mapping[str, Any], now: datetime, summary: RunSummary) -> bool:
         """Run-level: no Shopify write when a till sync is stale or the
         AutoCount clock is off (design 3.5; counts could be low). A sync is
-        stale when its lag, in the outlet's shop hours if set, is over
-        ``sync_stale_minutes``."""
+        stale when its lag, in the outlet's shop hours if set, is over the
+        outlet's ``outlet_stale_minutes``, else ``sync_stale_minutes``."""
 
         ok = True
-        limit = timedelta(minutes=self.config.sync_stale_minutes)
+        default = self.config.sync_stale_minutes
+        limits = {o: timedelta(minutes=self.config.outlet_stale_minutes.get(o, default)) for o in self.config.outlets}
         latest: dict[str, datetime] = {}
         for row in snapshot["sync"]:
             value = row.get("LastSyncTime")
@@ -1990,7 +2046,7 @@ class XtEngine:
         # No sync time (no row, or not a time) is unknown, so stale: writes
         # held and alerted, never taken as fine.
         stale = [o for o in self.config.outlets
-                 if o not in latest or sync_lag(latest[o], now, self.config.outlet_hours.get(o), limit) > limit]
+                 if o not in latest or sync_lag(latest[o], now, self.config.outlet_hours.get(o), limits[o]) > limits[o]]
         if stale:
             summary.counts["stale_outlets"] = len(stale)
             summary.alert("pos_sync_stale")
