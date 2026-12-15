@@ -6,20 +6,21 @@ Workflow JSON in this directory is source-controlled evidence of workflow design
 
 ## Production n8n instance pins (#332)
 
-The production n8n instance runs from a Docker Compose stack outside this repository. Its `.env` carries two deliberate pins, each set with an owner OK:
+The production n8n instance runs from a Docker Compose stack outside this repository. Its `.env` sets these two values, each with an owner OK:
 
-| Key | Pinned value | Why |
+| Key | Value | Why |
 | --- | --- | --- |
-| `N8N_IMAGE` | `docker.n8n.io/n8nio/n8n:3.6.4` | #332 slice U, 15 Dec 2026: the instance moved from 2.48.5 to 3.6.4 (the `stable` release that day). An exact version tag, never `:latest` or `:stable`, so a pull or the menu's Update cannot move n8n to another version by itself. |
+| `N8N_IMAGE` | `docker.n8n.io/n8nio/n8n:latest` (3.6.4 as of 15 Dec 2026) | #332 slice U, 15 Dec 2026: the instance moved from 2.48.5 to 3.6.4 (that day's `latest` and `stable`). Not pinned, by owner choice: the menu's Update follows the newest n8n release. |
 | `N8N_RUNNERS_TASK_TIMEOUT` | `300` | #332 Q5, 20 Nov 2026: keeps the Code node task timeout at 300 s on 3.x, where the default is 60 s. |
 
-- Change `N8N_IMAGE` only on purpose, for a version change, after a backup and an approved plan in #332. The menu's Update pulls whatever tag `N8N_IMAGE` names; it does not change the tag.
+- **Before any menu Update, take a backup (menu 7, Back up now) and read the new n8n release notes:** Update pulls whatever `:latest` is that day, which can be a new minor or major version, and starts it at once.
+- The menu's Update pulls the tag `N8N_IMAGE` names and recreates n8n; it does not change the tag. Restart and Start tunnel never pull, so n8n changes version only at an Update (or a Restore).
 - **3.x database migrations are one-way.** Going back to 2.48.5 needs both the 15 Dec 2026 pre-upgrade database dump and `N8N_IMAGE=docker.n8n.io/n8nio/n8n:2.48.5`; a database that 3.x has started on never runs on 2.x. Anything written after that dump is lost.
-- The runbooks in this directory that cite `n8n@2.48.5` source were checked against that version. On 3.6.4 the 19 active workflows kept their versions, every webhook route registered and all credentials decrypted (15 Dec 2026 smoke); recheck a cited source behaviour against 3.6.4 the next time its runbook step is used.
+- The runbooks in this directory that cite `n8n@2.48.5` source were checked against that version. On 3.6.4 the 19 active workflows kept their versions, every webhook route registered and all credentials decrypted (15 Dec 2026 smoke); recheck a cited source behaviour against the running version the next time its runbook step is used.
 - cloudflared is **not** pinned, on purpose: it stays on `cloudflare/cloudflared:latest` and updates through the menu's Update (owner, 22 Nov 2026). Do not add a cloudflared pin.
 - Hardening (#332 F2, F3, F5, 22 Nov 2026): the production compose fails closed when `N8N_IMAGE` is missing (`${N8N_IMAGE:?...}`, no `:stable` fallback); the menu's Restart and Start tunnel recreate with `--pull never`, so Restart and Start tunnel never pull; Update and Restore do (Restore uses the backup's `N8N_IMAGE`, see below), and plain Start pulls only when the image is missing locally; cloudflared receives only `TUNNEL_TOKEN`, not the whole `.env`.
 - **Never re-copy the setup templates over the live files.** The production menu is a copy of the Toolkit `n8n-environment-setup` template, and the production compose is a derivative of that template with local XB changes. Re-copying either one would undo these fixes.
-- **Restoring from an older backup:** backups made before 21 Nov 2026 carry `N8N_IMAGE=docker.n8n.io/n8nio/n8n:stable`, and a restore uses the backup's value (it checks that the image is trusted, not which version it is). After a restore from one, check `N8N_IMAGE` and the running n8n version, and put the pin above back if they differ.
+- **Restoring from an older backup:** backups made before 21 Nov 2026 carry `N8N_IMAGE=docker.n8n.io/n8nio/n8n:stable`, and a restore uses the backup's value (it checks that the image is trusted, not which version it is). After a restore from one, check `N8N_IMAGE` and the running n8n version, and set `N8N_IMAGE` back to the value above if they differ.
 
 ## Current Workflow Exports
 

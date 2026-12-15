@@ -105,11 +105,11 @@ class N8nExportGuardsWorkflowTests(unittest.TestCase):
         start = readme.index("## Production n8n instance pins (#332)")
         section = readme[start:readme.index("## Current Workflow Exports", start)]
         for phrase in (
-            # #332 slice U (15 Dec 2026): live moved to 3.6.4; the pin stays an exact version tag.
-            "| `N8N_IMAGE` | `docker.n8n.io/n8nio/n8n:3.6.4` |",
+            # #332 slice U (15 Dec 2026): live moved to 3.6.4 and follows :latest by owner choice ("B").
+            "| `N8N_IMAGE` | `docker.n8n.io/n8nio/n8n:latest` (3.6.4 as of 15 Dec 2026) |",
             "| `N8N_RUNNERS_TASK_TIMEOUT` | `300` |",
-            "Change `N8N_IMAGE` only on purpose, for a version change, after a backup and an approved plan in #332.",
-            "The menu's Update pulls whatever tag `N8N_IMAGE` names; it does not change the tag.",
+            "**Before any menu Update, take a backup (menu 7, Back up now) and read the new n8n release notes:**",
+            "The menu's Update pulls the tag `N8N_IMAGE` names and recreates n8n; it does not change the tag.",
             "**3.x database migrations are one-way.**",
             "backups made before 21 Nov 2026 carry `N8N_IMAGE=docker.n8n.io/n8nio/n8n:stable`",
             "After a restore from one, check `N8N_IMAGE` and the running n8n version",
@@ -128,10 +128,6 @@ class N8nExportGuardsWorkflowTests(unittest.TestCase):
             "Re-copying either one would undo these fixes.",
         ):
             self.assertIn(phrase, section)
-        # The N8N_IMAGE pin is an exact x.y.z tag, never a moving one such as :latest or :stable.
-        image_rows = [line for line in section.splitlines() if line.startswith("| `N8N_IMAGE` |")]
-        self.assertEqual(len(image_rows), 1)
-        self.assertRegex(image_rows[0], r"^\| `N8N_IMAGE` \| `docker\.n8n\.io/n8nio/n8n:\d+\.\d+\.\d+` \|")
         self.assertNotIn("CLOUDFLARED_IMAGE", section)
         self.assertNotIn("so only Update pulls an image", section)
 
