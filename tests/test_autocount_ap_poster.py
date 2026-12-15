@@ -2103,7 +2103,7 @@ class StatusFileTests(unittest.TestCase):
         self.assertEqual(list(status), list(ap.STATUS_KEYS))
         self.assertEqual(status, {
             "schema": "xb.ap_poster.status.v1", "finished_at": "2027-01-10T14:20:00+08:00", "book_live": True, "dry_run": False,
-            "exit": 2, "result": "attention", "attention": self.zero_attention(ac2_login_refused=3),
+            "exit": 2, "result": "attention", "attention": self.zero_attention(ac2_login_refused=1),  # runs, not rows
             "login_hold": {"since": "2027-01-10", "night_failures": 0},
             "rows": {"held_auto": 0, "held_new_tick": 0, "waiting_login": 3, "posted_24h": 0, "dry_run": 0}})
         # No row id, supplier, creditor, invoice number, amount or path in the file.
@@ -2115,6 +2115,7 @@ class StatusFileTests(unittest.TestCase):
         self.now = at(11, 0, 5)
         code, _out, line = self.run_main()
         self.assertEqual((code, line, self.status()["login_hold"]), (ap.EXIT_ATTENTION, "written", {"since": "2027-01-10", "night_failures": 1}))
+        self.assertEqual(self.status()["attention"]["ac2_login_refused"], 2, "both refused runs of the last 24 hours")
         # and works the night after: the hold clears and the rows post
         self.bridge.mode = "ok"
         self.now = at(12, 0, 5)
@@ -2126,6 +2127,35 @@ class StatusFileTests(unittest.TestCase):
         self.now = at(13, 0, 6)
         self.run_main()
         self.assertEqual(self.status()["rows"]["posted_24h"], 0, "posts older than 24 hours are not counted")
+
+    def test_attention_covers_every_run_of_the_last_24_hours(self):
+        """The task runs every 15 minutes: a problem at 10:05 must still show in the status a clean 13:05 run
+        leaves, so the 07:30 health check of the next day sees it (Controller ruling for S2, option A)."""
+        self.posting()
+        self.put(approved())
+        self.bridge.mode = "error_but_saved"  # posted_after_bridge_error
+        self.now = at(10, 10, 5)
+        self.assertEqual(self.run_main()[0], ap.EXIT_ATTENTION)
+        self.book.creditor_active = lambda code: (_ for _ in ()).throw(ap.PosterError("sql_query_failed"))
+        self.put(approved(row_id="consign-ex000002", body=small(2)))
+        self.now = at(10, 10, 20)
+        self.assertEqual(self.run_main()[0], ap.EXIT_ATTENTION)  # run_failed
+        del self.book.creditor_active
+        (self.tmp / "queue" / "approved" / "consign-ex000002.json").unlink()
+        self.now = at(10, 13, 5)
+        code, out, line = self.run_main()
+        self.assertEqual((code, out["attention"], line), (ap.EXIT_OK, [], "written"))
+        status = self.status()
+        self.assertEqual((status["result"], status["exit"]), ("ok", 0))
+        self.assertEqual(status["attention"], self.zero_attention(posted_after_bridge_error=1, run_failed=1, unknown=1))
+        ap.check_status(status)
+        # each code counts the runs that raised it, and only runs of the last 24 hours
+        self.now = at(11, 10, 10)
+        self.run_main()
+        self.assertEqual(self.status()["attention"], self.zero_attention(run_failed=1, unknown=1))
+        self.now = at(11, 10, 21)
+        self.run_main()
+        self.assertEqual(self.status()["attention"], self.zero_attention())
 
     def test_attention_codes_outside_the_closed_list_count_under_unknown(self):
         self.posting()

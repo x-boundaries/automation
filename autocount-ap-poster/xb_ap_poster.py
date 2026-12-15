@@ -618,6 +618,8 @@ class Ledger:
         self.undo_done: set[str] = set()
         self.login_hold: LoginHold | None = None
         self.posted_at: list[str] = []  # when each `posted` line was written (the status file's posted_24h)
+        self.run_attention: list[tuple[str, list[Any]]] = []  # (when, codes) of each run_end with codes (the status file's attention)
+        self._failed_runs: set[Any] = set()  # run ids with a run_failed line
         self.run_id = "run-" + secrets.token_hex(6)
         self._load()
 
@@ -646,6 +648,12 @@ class Ledger:
         row_id = e.get("row_id")
         if kind == "undo_processed":
             self.undo_done.add(e["undo_key"])
+        elif kind == "run_failed":
+            self._failed_runs.add(e.get("run_id"))
+        elif kind == "run_end":
+            codes = list(e.get("attention") or []) + (["run_failed"] if e.get("run_id") in self._failed_runs else [])
+            if codes:
+                self.run_attention.append((e["at"], codes))
         self._apply_login(kind, e)
         if not isinstance(row_id, str):
             return
@@ -1940,13 +1948,21 @@ def status_result(exit_code: int, failed: bool) -> str:
     return {EXIT_OK: "ok", EXIT_ATTENTION: "attention", EXIT_STOPPED: "stopped", EXIT_LOCKED: "locked"}.get(exit_code, "failed")
 
 
-def status_attention(codes: Iterable[str]) -> dict[str, int]:
-    """Every closed code, in order, with how often the run raised it; any other code counts under "unknown"."""
+def status_attention(codes: Iterable[Any]) -> dict[str, int]:
+    """Every closed code, in order, with how many times it is in `codes`; any other code counts under "unknown"."""
     counts = {code: 0 for code in (*STATUS_ATTENTION_CODES, STATUS_UNKNOWN)}
     for code in codes:
         key = code if code in STATUS_ATTENTION_CODES else STATUS_UNKNOWN
         counts[key] = min(counts[key] + 1, STATUS_COUNT_MAX)
     return counts
+
+
+def attention_24h(ledger: Ledger, now: datetime) -> list[Any]:
+    """The attention codes of every run that ended in the 24 hours up to `now` (this run included), each run's
+    codes once (run_end keeps them without repeats, plus run_failed for a run that failed). The task runs every
+    15 minutes, so a problem of the day must outlive the runs after it until the 07:30 health check."""
+    since = now - timedelta(hours=24)
+    return [code for at, codes in ledger.run_attention if since < datetime.fromisoformat(at) <= now for code in dict.fromkeys(codes)]
 
 
 def status_rows(ledger: Ledger, now: datetime) -> dict[str, int]:
@@ -1966,10 +1982,14 @@ def status_rows(ledger: Ledger, now: datetime) -> dict[str, int]:
 
 def build_status(*, finished: datetime, settings: Settings, exit_code: int, failed: bool, attention: Iterable[str],
                  ledger: Ledger | None) -> dict[str, Any]:
-    """The status of one run. `rows` and `login_hold` come from the ledger; both are null when the run could
-    not read it (locked out, or failed before reading it)."""
+    """The status of one run. `attention`, `rows` and `login_hold` come from the ledger: `attention` counts, per
+    code, the runs of the last 24 hours that raised it. When the run could not read the ledger (locked out, or
+    failed before reading it) `rows` and `login_hold` are null and `attention` holds this run's codes only."""
     result = status_result(exit_code, failed)
-    codes = list(attention) + (["run_failed"] if result == "failed" else [])
+    if ledger is not None:
+        codes = attention_24h(ledger, finished)
+    else:
+        codes = list(dict.fromkeys(attention)) + (["run_failed"] if result == "failed" else [])
     hold = ledger.login_hold if ledger is not None else None
     status = {
         "schema": STATUS_SCHEMA,
@@ -2006,7 +2026,7 @@ def check_status(status: Any) -> None:
     attention = status["attention"]
     need(isinstance(attention, dict) and list(attention) == [*STATUS_ATTENTION_CODES, STATUS_UNKNOWN]
          and all(_status_count(n) for n in attention.values()), "attention")
-    need((attention["run_failed"] > 0) == (status["result"] == "failed"), "attention")
+    need(status["result"] != "failed" or attention["run_failed"] > 0, "attention")
     rows, hold = status["rows"], status["login_hold"]
     need(rows is not None or status["result"] in ("locked", "failed"), "rows")
     need(rows is None or (isinstance(rows, dict) and list(rows) == list(STATUS_ROW_KEYS) and all(_status_count(n) for n in rows.values())), "rows")
