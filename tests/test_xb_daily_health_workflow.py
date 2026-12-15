@@ -1781,7 +1781,7 @@ POSTER_NOTE = ("Not watched: Member tags, Member removals, Sales alert route, Co
 POSTER_SENTENCES = {
     "status_missing": "Its status file is missing or unreadable",
     "last_run_too_old": "No new run for 2 h (last 05:29)",
-    "run_failed": "The last run failed and stopped (the approvals wait in the queue)",
+    "run_failed": "A run failed and stopped in the last 24 h (the approvals wait in the queue)",
     "login_refused_night": "AutoCount refused the login at the night retry (1 night(s)): licence full, or AutoCount "
                            "left open overnight",
     "login_hold_overnight": "An AutoCount login refused on an earlier day was not retried at night (the night run "
@@ -1793,7 +1793,7 @@ POSTER_SENTENCES = {
     "last_run_old": "No new run for 56 min (last 06:34)",
     "stopped": "Its STOP file is on, so it posts nothing",
     "poster_locked": "The last run found another run still holding the lock",
-    "poster_problems": "An AutoCount call or an undo had a problem in the last run (no answer, time-out, unclear "
+    "poster_problems": "An AutoCount call or an undo had a problem in the last 24 h (no answer, time-out, unclear "
                        "answer, unknown AutoCount build or code)",
 }
 

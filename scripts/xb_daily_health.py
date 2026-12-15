@@ -829,7 +829,9 @@ class ApPosterRules:
         "bridge_no_answer", "bridge_timeout", "bridge_output_unreadable", "post_unconfirmed",
         "autocount_build_not_qualified", "undo_failed", "undo_pi_not_ours", "undo_waiting_dry_run", "unknown",
     )
-    # Every attention code has one decision (`run_failed` follows the result `failed`). What AutoCount holds may not
+    # Each attention count is the number of runs in the 24 h before finished_at that raised the code (a failed run
+    # counts under `run_failed`), so a daytime problem is still there at 07:30 after the clean runs that followed it.
+    # Every attention code has one decision (`run_failed` is always FAIL). What AutoCount holds may not
     # be what was meant, or an undo did not happen: a person checks it (FAIL).
     fail_codes = {"readback_mismatch": "readback_mismatch", "undo_readback_mismatch": "readback_mismatch",
                   "posted_after_bridge_error": "posted_after_bridge_error",
@@ -875,7 +877,7 @@ class ApPosterRules:
                 and status["exit"] in self.results[result]):
             return False
         attention = status["attention"]
-        if not self._counts(attention, self.attention_codes) or (attention["run_failed"] > 0) != (result == "failed"):
+        if not self._counts(attention, self.attention_codes) or (result == "failed" and not attention["run_failed"]):
             return False
         rows, hold = status["rows"], status["login_hold"]
         if rows is None:
@@ -893,8 +895,9 @@ class ApPosterRules:
 
         reasons: list[str] = []
         result, attention, hold = status["result"], status["attention"], status["login_hold"]
-        if result == "failed":
-            # Also while a login hold waits for the night (G2 S1 F4): a failed run is always a FAIL.
+        if attention["run_failed"]:
+            # The last run or another run of the last 24 h failed (a failed last run always counts itself). Also
+            # while a login hold waits for the night (G2 S1 F4): a failed run is always a FAIL.
             reasons.append("run_failed")
         count = None
         if hold is not None:

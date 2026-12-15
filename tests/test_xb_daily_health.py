@@ -1487,6 +1487,17 @@ class ApPosterTests(unittest.TestCase):
                             attention__ac2_login_refused=1, login_hold={"since": "2026-11-18", "night_failures": 0})
         self.assertEqual(self.poster(old)["reasons"], ["last_run_too_old", "login_hold_overnight"])
 
+    def test_problems_of_the_last_24_hours_still_count_after_a_clean_run(self):
+        # The poster counts each attention code over the runs of the 24 h before finished_at (Controller pick A,
+        # 15 Dec 2026): the task runs every 15 minutes, so a daytime problem must outlive the clean runs after it
+        # until 07:30. A run that failed earlier in the day therefore shows on a clean last run too.
+        e = self.poster(poster_status(attention__run_failed=2))
+        self.assertEqual((e["verdict"], e["reasons"], e["count"]), ("FAIL", ["run_failed"], None))
+        e = self.poster(poster_status(attention__readback_mismatch=1, attention__bridge_timeout=3))
+        self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["readback_mismatch", "poster_problems"]))
+        e = self.poster(poster_status(attention__ac2_login_refused=4))
+        self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
+
     def test_every_attention_code_has_a_decision(self):
         # The poster's closed attention codes (the shared fixture's keys) each lead to one FAIL reason, the WARN
         # poster_problems, or nothing (self-healing or expected). A new code on the writer side fails here first.
@@ -1535,7 +1546,6 @@ class ApPosterTests(unittest.TestCase):
             poster_status(result="done"), poster_status(exit=2),                 # exit not the result's own
             poster_status(exit=True), poster_status(exit="0"), poster_status(exit=0.0),
             poster_status(exit=3, result="locked", rows=None),
-            poster_status(attention__run_failed=1),                             # run_failed but not failed
             poster_status(exit=2, result="failed", rows=None),                  # failed without run_failed
             poster_status(attention__undo_failed=-1), poster_status(attention__undo_failed=True),
             poster_status(attention__undo_failed=1.0), poster_status(attention__undo_failed=10 ** 6 + 1),
