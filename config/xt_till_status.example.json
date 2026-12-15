@@ -44,6 +44,7 @@
   "ac2_write_enabled": false,
   "create_enabled": false,
   "tag_write_enabled": false,
+  "code_phone_enabled": false,
   "type_move_state_root": null,
   "ac2_credential_target": null,
   "ac2_login_mode": null,

@@ -44,6 +44,7 @@
   "ac2_write_enabled": false,
   "create_enabled": false,
   "tag_write_enabled": false,
+  "code_phone_enabled": false,
   "type_move_state_root": "C:\\XB\\xb268-type-move-live",
   "ac2_credential_target": "XB-AC2-MemberSync",
   "ac2_login_mode": "owner_shared",

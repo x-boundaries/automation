@@ -443,7 +443,9 @@
 
   // ---------------------------------------------------------------- 4. preload (pure core)
 
-  // files: [{key, label, load: () => Promise}]. Never rejects: resolves
+  // files: [{key, label, load: () => Promise, notUsed?: (value) => text}]. A file whose notUsed returns
+  // text loaded but is not used (an optional file the page refused or could not find): it still counts
+  // as finished, so the page unlocks, and its row shows that text instead of "Loaded". Never rejects: resolves
   //   {ok: true, results: {key: value}, timings: {key: ms}, drained} or
   //   {ok: false, failed: {key, label, error}, timings, drained}.
   // Unlock rule: ok only when every file has loaded. After the first failure no new load starts and
@@ -457,6 +459,7 @@
     files.forEach(function (f) {
       if (!f || !idOk(f.key) || keys[f.key]) fail("preload file keys must be unique plain names");
       if (!f.label || typeof f.load !== "function") fail("preload file " + f.key + " needs a label and a load function");
+      if (f.notUsed != null && typeof f.notUsed !== "function") fail("preload file " + f.key + ": notUsed must be a function");
       keys[f.key] = true;
     });
     var limit = Math.max(1, Math.min(opts.concurrency || CONCURRENCY, CONCURRENCY));
@@ -480,7 +483,7 @@
       var loading = rows.filter(function (r) { return r.status === "loading"; });
       return {
         total: rows.length, done: done, active: active,
-        rows: rows.map(function (r) { return { key: r.key, label: r.label, status: r.status }; }),
+        rows: rows.map(function (r) { return { key: r.key, label: r.label, status: r.status, note: r.note || "" }; }),
         slow: slow && !failed && loading.length ? loading[0].label : null,
         failed: failed ? { key: failed.key, label: failed.label } : null
       };
@@ -539,7 +542,9 @@
         p.then(function (value) {
           if (!finish()) return;
           if (settled) return checkDrained();
-          row.status = "done";
+          var note = f.notUsed ? String(f.notUsed(value) || "") : "";
+          row.status = note ? "unused" : "done";
+          row.note = note;
           results[f.key] = value;
           timings[f.key] = Math.round(now() - started[f.key]);
           done++;
@@ -1296,10 +1301,13 @@
       lastSnap = s;
       bar.max = s.total || 1;
       bar.value = s.done;
-      countEl.textContent = s.done + " of " + s.total + " loaded";
+      // The count names only the files really loaded; a file loaded but not used is counted apart.
+      var loaded = s.rows.filter(function (r) { return r.status === "done"; }).length;
+      var unused = s.rows.filter(function (r) { return r.status === "unused"; }).length;
+      countEl.textContent = loaded + " of " + s.total + " loaded" + (unused ? " · " + unused + " not used" : "");
       list.innerHTML = s.rows.map(function (r) {
-        var word = { waiting: "Waiting", loading: "Loading", done: "Loaded", failed: "Failed" }[r.status];
-        var mark = { waiting: "·", loading: "◌", done: "✓", failed: "✕" }[r.status];
+        var word = r.status === "unused" ? r.note : { waiting: "Waiting", loading: "Loading", done: "Loaded", failed: "Failed" }[r.status];
+        var mark = { waiting: "·", loading: "◌", done: "✓", unused: "–", failed: "✕" }[r.status];
         return '<li class="xbt-file xbt-' + r.status + '" data-key="' + esc(r.key) + '"><span class="xbt-mark' +
           (r.status === "loading" ? " xbt-spin" : "") + '" aria-hidden="true">' + mark + "</span>" +
           '<span class="xbt-file-name">' + esc(r.label) + '</span><span class="xbt-file-state">' + word + "</span></li>";
@@ -1328,10 +1336,10 @@
       // from lock(): the named file shows Failed and is not counted as loaded.
       var s = lastSnap || waitingSnap();
       var rows = s.rows.map(function (r) {
-        return { key: r.key, label: r.label, status: r.key === f.key ? "failed" : r.status };
+        return { key: r.key, label: r.label, status: r.key === f.key ? "failed" : r.status, note: r.note || "" };
       });
       paint({ total: s.total, rows: rows, slow: null, failed: { key: f.key, label: f.label },
-              done: rows.filter(function (r) { return r.status === "done"; }).length });
+              done: rows.filter(function (r) { return r.status === "done" || r.status === "unused"; }).length });
       root.hidden = false;
       card.classList.add("xbt-failed");
       head.textContent = "Could not load " + f.label;
