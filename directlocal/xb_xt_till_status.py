@@ -64,8 +64,21 @@ code writes and only with its own switches (all off by default):
 read the type) is merged, and ``create_enabled`` until S4 (#155 link) too:
 the two module flags below are removed by those slices.
 
-Never: a ``MEMBER`` move, any other customer field or tag, any metafield,
-raising a limit above 3, reopening a closed code.
+#355 no-phone slice S2, only with ``code_phone_enabled`` (off by default):
+10. The codes read also asks for the code's metafield ``xb_xt.traveller_phone``
+    (the traveller's phone from the XT intake sheet, which the n8n workflow
+    "XT Trip Discount Codes" stores on the code; read with the Shopify
+    phone's normaliser, then only a Singapore ``65`` + 8 digits result, so
+    ``+65`` and 8 digits or 8 digits alone both work). A customer with no
+    link and no Shopify phone is matched by it on all their codes; the
+    Shopify phone always wins. Safe side: two different code phones on one
+    customer match nothing (``code_phone_conflict``), and a code phone that
+    another customer also holds (on any code, as a Shopify phone or as a
+    link) matches nobody (``phone_shared``). Off, the tool sends today's
+    query and matches as before.
+
+Never: a ``MEMBER`` move, any other customer field or tag, any metafield
+write, raising a limit above 3, reopening a closed code.
 
 Alerts: errors only, one sanitized event (closed codes and whole numbers) to
 the n8n workflow "XT Till Status - Error Email", which mails it through
@@ -199,6 +212,9 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "ac2_write_enabled": False,
     "create_enabled": False,
     "tag_write_enabled": False,
+    # #355 no-phone slice S2 (off by default): also match a traveller by the
+    # phone stored on the code (metafield xb_xt.traveller_phone).
+    "code_phone_enabled": False,
     # Slice S2 AutoCount child (as the removals tool): the shared type-move
     # lock, the AutoCount sign-in from Windows Credential Manager, the write
     # deadline, and the caps (G0 addendum r2 sections 3 and 5).
@@ -294,6 +310,7 @@ class XtConfig:
     max_tag_writes_per_run: int = 20
     outlet_hours: Mapping[str, OutletHours] = field(default_factory=dict)
     outlet_stale_minutes: Mapping[str, int] = field(default_factory=dict)
+    code_phone_enabled: bool = False
 
     @property
     def any_write_enabled(self) -> bool:
@@ -321,6 +338,7 @@ class XtConfig:
         return {
             "status": "ok", "autocount_book": self.autocount_book, "api_version": self.shopify.api_version,
             "shopify_write_enabled": self.shopify_write_enabled, "s2_switches": {k: getattr(self, k) for k in S2_SWITCHES},
+            "code_phone_enabled": self.code_phone_enabled,
             "type_move_lock": self.type_move_state_root is not None,
             "ac2_credential": "credential_manager" if self.ac2_credential_target else "owner_console_environment",
             "ac2_login_mode": self.ac2_login_mode,
@@ -415,6 +433,8 @@ def parse_config(value: Any) -> XtConfig:
     for key in S2_SWITCHES:
         if not isinstance(merged[key], bool):
             raise dl.DirectLocalError(f"xt_config_{key}_invalid")
+    if not isinstance(merged["code_phone_enabled"], bool):
+        raise dl.DirectLocalError("xt_config_code_phone_enabled_invalid")
     if merged["create_enabled"] and not merged["ac2_write_enabled"]:
         raise dl.DirectLocalError("xt_config_create_needs_ac2_write")
     ac2 = _parse_ac2(merged, live=book == sync.LIVE_BOOK)
@@ -443,7 +463,7 @@ def parse_config(value: Any) -> XtConfig:
         xt_member_type=mv.check_type_name(merged["xt_member_type"], merged["xt_member_type_max_length"]), shopify_customer_tag=check_tag_name(merged["shopify_customer_tag"]),
         shopify_write_enabled=merged["shopify_write_enabled"], member_rates=tuple(Decimal(str(r)) for r in rates), alert=alert, **numbers,
         **{key: merged[key] for key in S2_SWITCHES}, **ac2, outlet_hours=hours,
-        outlet_stale_minutes=allowances,
+        outlet_stale_minutes=allowances, code_phone_enabled=merged["code_phone_enabled"],
     )
 
 
@@ -821,7 +841,15 @@ DEACTIVATE_MUTATION = """mutation XbXtTillClose($id: ID!) {
   discountCodeDeactivate(id: $id) {
     codeDiscountNode { id codeDiscount { __typename ... on DiscountCodeBasic { status } } } userErrors { field code message } }
 }"""
-READ_QUERIES = frozenset({direct.SESSION_QUERY, CODES_QUERY, mv.CUSTOMER_QUERY})
+# #355 no-phone slice S2: today's query plus the code node's traveller phone
+# metafield, sent only with ``code_phone_enabled`` (DiscountCodeNode needs
+# read_discounts, which the app has; nothing else is asked for).
+CODE_PHONE_NAMESPACE, CODE_PHONE_KEY = "xb_xt", "traveller_phone"
+PHONE_MATCHES = ("phone", "code_phone")  # the match kinds that find a record by a phone number
+CODES_QUERY_WITH_PHONE = CODES_QUERY.replace(
+    "nodes { id codeDiscount {",
+    'nodes { id metafield(namespace: "%s", key: "%s") { value } codeDiscount {' % (CODE_PHONE_NAMESPACE, CODE_PHONE_KEY), 1)
+READ_QUERIES = frozenset({direct.SESSION_QUERY, CODES_QUERY, CODES_QUERY_WITH_PHONE, mv.CUSTOMER_QUERY})
 MUTATIONS = {"limit": (LIMIT_MUTATION, "discountCodeBasicUpdate"), "close": (DEACTIVATE_MUTATION, "discountCodeDeactivate")}
 MUTATION_TEXTS = frozenset(text for text, _field in MUTATIONS.values())
 TAG_LIST_MAX = 250
@@ -864,6 +892,11 @@ class XtCode:
     phone: str | None
     problem: str | None = None
     customer_tags: tuple[str, ...] | None = None  # None: not read (slice S2 reads the customer's tags with the code)
+    # #355 no-phone slice S2: the traveller phone stored on the code, in the
+    # MemberNo form (None: not read, absent or invalid); ``code_phone_invalid``:
+    # a value was there but not in that form (treated as absent, counted).
+    code_phone: str | None = None
+    code_phone_invalid: bool = False
 
     def __repr__(self) -> str:  # holds a phone
         return "XtCode()"
@@ -882,10 +915,37 @@ def _sg_day(value: Any) -> date | None:
     return parsed.astimezone(SGT).date()
 
 
-def parse_code(node: Any) -> XtCode | None:
+def parse_code_phone(node: Mapping[str, Any]) -> tuple[str | None, bool]:
+    """``(member_no, invalid)`` from the code node's ``metafield``, read with
+    the same normaliser as the Shopify phone (``phone_member_no``), then
+    default-deny: only a Singapore result (``65`` + 8 digits, the S1
+    contract) is used, so ``+65`` and 8 digits, 8 digits alone or ``65`` and
+    8 digits all give it, and the match tries both MemberNo forms, as for the
+    Shopify phone. A blank value is absent; anything else (refused by the
+    normaliser, or a non-Singapore number it accepts) is treated as absent
+    and marked invalid. A bad value never stops the read: it is the sheet's
+    data, not Shopify's shape."""
+
+    metafield = node.get("metafield")
+    if metafield is None:
+        return None, False
+    value = metafield.get("value") if isinstance(metafield, dict) else None
+    if not isinstance(value, str):
+        return None, True
+    digits, state = sync.phone_member_no(value)
+    if state == "absent":
+        return None, False
+    if digits is not None and sync.sg_local(digits) is not None:
+        return digits, False
+    return None, True
+
+
+def parse_code(node: Any, *, read_code_phone: bool = False) -> XtCode | None:
     """A ``codeDiscountNodes`` entry. None for a code whose name is not an
     XT name (the search is a candidate list only). A wrong shape of a field
-    stops the read; an unexpected but readable discount is ``problem``."""
+    stops the read; an unexpected but readable discount is ``problem``.
+    ``read_code_phone``: also take the traveller phone metafield (only the
+    query sent with ``code_phone_enabled`` asks for it)."""
 
     _shape(isinstance(node, dict) and isinstance(node.get("id"), str) and bool(CODE_GID_RE.fullmatch(node["id"])))
     discount = node.get("codeDiscount")
@@ -937,7 +997,9 @@ def parse_code(node: Any) -> XtCode | None:
         phone = number.get("phoneNumber") if number else None
         listed = customer.get("tags")
         _shape(isinstance(listed, list) and len(listed) <= TAG_LIST_MAX and all(isinstance(t, str) for t in listed))
-        return XtCode(node["id"], title, status, created, ends, limit, online, customer_gid, phone, problem, tuple(listed))
+        code_phone, code_phone_invalid = parse_code_phone(node) if read_code_phone else (None, False)
+        return XtCode(node["id"], title, status, created, ends, limit, online, customer_gid, phone, problem, tuple(listed),
+                      code_phone=code_phone, code_phone_invalid=code_phone_invalid)
     return XtCode(node["id"], title, status, created, ends, limit, online, customer_gid, phone, problem)
 
 
@@ -963,9 +1025,11 @@ class XtShopifyClient(direct.ShopifyDirectClient):
     throttled answer (not executed), never on a transport failure, timeout
     or 5xx."""
 
-    def __init__(self, *, mutations_enabled: bool, tag_mutations_enabled: bool = False, customer_tag: str | None = None, **kwargs: Any):
+    def __init__(self, *, mutations_enabled: bool, tag_mutations_enabled: bool = False, customer_tag: str | None = None,
+                 code_phone_enabled: bool = False, **kwargs: Any):
         super().__init__(**kwargs)
         self.mutations_enabled = bool(mutations_enabled)
+        self.code_phone_enabled = code_phone_enabled is True
         self.tag_mutations_enabled = bool(tag_mutations_enabled)
         self.customer_tag = customer_tag
         self._mutation_errors: list[str] = []
@@ -1001,13 +1065,14 @@ class XtShopifyClient(direct.ShopifyDirectClient):
 
         found: dict[str, XtCode] = {}
         complete = True
+        query = CODES_QUERY_WITH_PHONE if self.code_phone_enabled else CODES_QUERY
         for search in CODE_SEARCHES:
             after = None
             for _ in range(max_pages):
-                page = self.execute(CODES_QUERY, {"first": CODES_PAGE, "after": after, "search": search}).get("codeDiscountNodes")
+                page = self.execute(query, {"first": CODES_PAGE, "after": after, "search": search}).get("codeDiscountNodes")
                 _shape(isinstance(page, dict) and isinstance(page.get("nodes"), list) and isinstance(page.get("pageInfo"), dict))
                 for node in page["nodes"]:
-                    code = parse_code(node)
+                    code = parse_code(node, read_code_phone=self.code_phone_enabled)
                     if code is not None:
                         found[code.gid] = code
                 if page["pageInfo"].get("hasNextPage") is False:
@@ -1160,7 +1225,7 @@ class Traveller:
     member_no: str | None
     member_type: str | None
     member_since: date | None
-    status: str  # matched, member, xt_type, no_till_record, no_phone, memberno_conflict, link_conflict, type_other
+    status: str  # matched, member, xt_type, no_till_record, no_phone, memberno_conflict, link_conflict, type_other, phone_shared, code_phone_conflict
 
     def __repr__(self) -> str:
         return "Traveller()"
@@ -1960,27 +2025,84 @@ class XtEngine:
 
     def _match(self, codes: list[XtCode], links: tags.LinkSet, summary: RunSummary) -> tuple[dict[str, tuple[str, Any]], list[str]]:
         """Each code's customer -> how to find the AutoCount record: a clean
-        link (``link``), else the phone's MemberNo in both forms (``phone``).
-        Returns the match per code GID and every number to read."""
+        link (``link``), else the Shopify phone's MemberNo in both forms
+        (``phone``), else, only with ``code_phone_enabled``, the phone stored
+        on the customer's codes (``code_phone``). Like the Shopify phone, a
+        code phone belongs to the customer: one distinct code phone on their
+        codes matches all of them. Safe side, a missed count over a wrong one:
+        two or more different code phones on one customer's codes match
+        nothing (``code_phone_conflict``); a code phone that another customer
+        also holds (on any of its codes however it matched, as its Shopify
+        phone or as its link) matches nobody (``phone_shared``): one number
+        is never two travellers. Returns the match per code GID and every
+        number to read."""
 
+        def forms_of(digits: str) -> tuple[str, ...]:
+            return tuple(f for f in (digits, sync.sg_local(digits)) if f)
+
+        code_phone_on = self.config.code_phone_enabled
         matches: dict[str, tuple[str, Any]] = {}
         numbers: set[str] = set()
+        claimed: dict[str, set[str]] = {}  # MemberNo key -> customers holding it (link, Shopify phone or code phone)
+        phones_of: dict[str, set[str]] = {}  # customer -> the distinct code phones on their codes
+        waiting: list[XtCode] = []  # no link and no Shopify phone: the code phone decides
+
+        def claim(forms: Iterable[str], customer: str) -> None:
+            for form in forms:
+                claimed.setdefault(sync.member_no_key(form), set()).add(customer)
+
         for code in codes:
-            gid = code.customer_gid
+            gid = code.customer_gid or ""
+            digits, _state = sync.phone_member_no(code.phone)
+            if code_phone_on:
+                if code.code_phone_invalid:
+                    summary.count("code_phone_invalid")
+                if digits is not None and code.code_phone is not None and code.code_phone != digits:
+                    summary.count("phone_sources_differ")  # the Shopify phone wins
+                if digits is not None:
+                    claim(forms_of(digits), gid)
+                if gid in links.basis:
+                    claim((links.basis[gid][0],), gid)
+                if code.code_phone is not None:
+                    # Claimed whatever matched this customer (G2 r1 F1): a second customer with
+                    # the same code phone must see it as taken.
+                    claim(forms_of(code.code_phone), gid)
+                    phones_of.setdefault(gid, set()).add(code.code_phone)
             if gid in links.conflicts:
                 matches[code.gid] = ("link_conflict", None)
             elif gid in links.basis:
                 member_no = links.basis[gid][0]
                 matches[code.gid] = ("link", member_no)
                 numbers.add(member_no)
-            else:
-                digits, state = sync.phone_member_no(code.phone)
-                if digits is None:
-                    matches[code.gid] = ("no_phone", None)
-                    continue
-                forms = tuple(f for f in (digits, sync.sg_local(digits)) if f)
+            elif digits is not None:
+                forms = forms_of(digits)
                 matches[code.gid] = ("phone", forms)
                 numbers.update(forms)
+            elif code_phone_on:
+                waiting.append(code)
+            else:
+                matches[code.gid] = ("no_phone", None)
+        for code in waiting:
+            gid = code.customer_gid or ""
+            phones = phones_of.get(gid, set())
+            if not phones:
+                matches[code.gid] = ("no_phone", None)
+                continue
+            if len(phones) > 1:
+                matches[code.gid] = ("code_phone_conflict", None)  # G2 r1 F3, Controller ruling
+                continue
+            forms = forms_of(next(iter(phones)))
+            holders = set().union(*(claimed[sync.member_no_key(f)] for f in forms))
+            if holders - {gid}:
+                matches[code.gid] = ("phone_shared", None)
+                continue
+            matches[code.gid] = ("code_phone", forms)
+            numbers.update(forms)
+        if code_phone_on:  # what the switch adds, by source
+            for kind, _value in matches.values():
+                source = {"link": "link", "phone": "customer_phone", "code_phone": "code_phone"}.get(kind)
+                if source:
+                    summary.count("match_source:" + source)
         return matches, sorted(numbers)
 
     def _people(self, codes: list[XtCode], matches: Mapping[str, tuple[str, Any]], members: list[Mapping[str, Any]], today: date,
@@ -1995,13 +2117,17 @@ class XtEngine:
             found: list[tuple[str, str]] = []
             if kind == "link":
                 found = [book[k] for k in (sync.member_no_key(value),) if k in book]
-            elif kind == "phone":
+            elif kind in PHONE_MATCHES:
                 found = [book[sync.member_no_key(f)] for f in value if sync.member_no_key(f) in book]
             if kind == "link_conflict":
                 self._alert_once(summary, "link_conflict", code.gid, code.name)
                 status = "link_conflict"
             elif kind == "no_phone":
                 status = "no_phone"
+            elif kind in ("phone_shared", "code_phone_conflict"):
+                # Count and ref only: the alert workflow takes no new alert code yet (G0 no-phone S2).
+                status = kind
+                summary.ref(kind, code.name)
             elif len(found) > 1:
                 self._alert_once(summary, "memberno_conflict", code.gid, code.name)
                 status = "memberno_conflict"
@@ -2445,11 +2571,17 @@ class XtTripStep:
 
     # -- the step -------------------------------------------------------------
     @staticmethod
-    def _phone_keys(code: XtCode) -> set[str]:
+    def _phone_keys(code: XtCode, match: tuple[str, Any] | None = None) -> set[str]:
+        """The code customer's Shopify phone in both MemberNo forms, plus the
+        code phone's when that is how the code was matched."""
+
+        keys: set[str] = set()
         digits, _state = sync.phone_member_no(code.phone)
-        if digits is None:
-            return set()
-        return {sync.member_no_key(f) for f in (digits, sync.sg_local(digits)) if f}
+        if digits is not None:
+            keys = {sync.member_no_key(f) for f in (digits, sync.sg_local(digits)) if f}
+        if match is not None and match[0] == "code_phone":
+            keys |= {sync.member_no_key(f) for f in match[1]}
+        return keys
 
     def run(self, *, codes: Mapping[str, XtCode], usable: list[XtCode], people: Mapping[str, Traveller], matches: Mapping[str, tuple[str, Any]],
             uses: Mapping[str, int], members: list[Mapping[str, Any]], scope: str, apply: bool, writes_ok: bool,
@@ -2526,7 +2658,7 @@ class XtTripStep:
                 ons.append((member_no, code))
                 summary.count("would_type_on")
             elif member_type == xt_type:
-                if key in self._phone_keys(code):
+                if key in self._phone_keys(code, matches.get(code.gid)):
                     adopts.append((member_no, code))
                     summary.count("would_adopt")
                 else:
@@ -2535,7 +2667,8 @@ class XtTripStep:
         for code in usable:
             person = people.get(code.gid)
             kind, value = matches.get(code.gid, (None, None))
-            if person is None or person.status != "no_till_record" or kind != "phone" or not live(code) or code.customer_gid in seen_customers:
+            if (person is None or person.status != "no_till_record" or kind not in PHONE_MATCHES or not live(code)
+                    or code.customer_gid in seen_customers):
                 continue
             seen_customers.add(code.customer_gid)
             creates.append((code, value[0]))
@@ -2733,7 +2866,7 @@ def build_real_engine(config: XtConfig, ledger: XtLedger, *, environ: Mapping[st
     transport = direct.UrllibTransport()
     shopify = XtShopifyClient(
         mutations_enabled=apply and config.shopify_write_enabled, tag_mutations_enabled=apply and config.tag_write_enabled,
-        customer_tag=config.shopify_customer_tag, shop_domain=config.shopify.shop_domain,
+        customer_tag=config.shopify_customer_tag, code_phone_enabled=config.code_phone_enabled, shop_domain=config.shopify.shop_domain,
         api_version=config.shopify.api_version, token_provider=token_provider(config.shopify, environ, transport, dl.utc_now),
         transport=transport, timeout=config.http_timeout_seconds,
     )

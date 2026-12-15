@@ -14,6 +14,8 @@ each test's docstring.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
 import os
 import re
@@ -31,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "directlocal"))
 
 import xb_directlocal as dl  # noqa: E402
+import xb_member_sync  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 import xb_xt_till_status as xt  # noqa: E402
 
@@ -67,9 +70,15 @@ def code_name(n: int, suffix: str = "") -> str:
 
 
 def make_code(n: int, *, phone_n: int | None = None, created=date(2026, 11, 1), ends=date(2027, 11, 1), limit=3, online=0,
-              status="ACTIVE", problem=None, customer_n: int | None = None, name: str | None = None) -> xt.XtCode:
-    return xt.XtCode(code_gid(n), name or code_name(n), status, created, ends, limit, online, customer_gid(customer_n or n),
+              status="ACTIVE", problem=None, customer_n: int | None = None, name: str | None = None,
+              code_phone: str | None = None, code_phone_invalid: bool = False) -> xt.XtCode:
+    """``code_phone``: #355 no-phone slice S2, the traveller phone the XT
+    codes workflow stores on the code (metafield ``xb_xt.traveller_phone``)."""
+    code = xt.XtCode(code_gid(n), name or code_name(n), status, created, ends, limit, online, customer_gid(customer_n or n),
                      None if phone_n is None else "+" + sg(phone_n), problem)
+    if code_phone is not None or code_phone_invalid:
+        code = dataclasses.replace(code, code_phone=code_phone, code_phone_invalid=code_phone_invalid)
+    return code
 
 
 def raw_config(root: Path, sync_root: Path, core_root: Path, **overrides) -> dict:
@@ -116,8 +125,9 @@ class FakeShopify:
         state, code = self.answer or (xt.DONE, None)
         if state == xt.DONE:
             old = self.store[gid]
-            self.store[gid] = xt.XtCode(old.gid, old.name, "EXPIRED" if op == "close" else old.status, old.created_day, old.ends_day,
-                                        value if op == "limit" else old.usage_limit, old.online, old.customer_gid, old.phone, old.problem)
+            # As read again: the customer's tags are not carried (S1 shape); every other field is.
+            self.store[gid] = dataclasses.replace(old, status="EXPIRED" if op == "close" else old.status,
+                                                  usage_limit=value if op == "limit" else old.usage_limit, customer_tags=None)
         return state, code
 
 
@@ -246,6 +256,9 @@ class Base(unittest.TestCase):
             self.assertNotIn(code.customer_gid or "-", text)
             if code.phone:
                 self.assertNotIn(code.phone, text)
+            if getattr(code, "code_phone", None):
+                self.assertNotIn(code.code_phone, text)
+                self.assertNotIn(code.code_phone[2:], text)
 
 
 # --------------------------------------------------------------------------
@@ -493,7 +506,8 @@ class PinnedTextTests(unittest.TestCase):
             for word in ("customerUpdate", "customerCreate", "customerDelete", "metafieldsSet", "discountCodeActivate"):
                 self.assertNotIn(word, text)
             self.assertNotRegex(text, r"\.SaveMember\(")  # the AutoCount write is only in the PowerShell child
-        self.assertEqual(xt.READ_QUERIES, frozenset({direct.SESSION_QUERY, xt.CODES_QUERY, mv.CUSTOMER_QUERY}))
+        # #355 no-phone S2 adds one read: the codes query with the code phone metafield (switch on only).
+        self.assertEqual(xt.READ_QUERIES, frozenset({direct.SESSION_QUERY, xt.CODES_QUERY, xt.CODES_QUERY_WITH_PHONE, mv.CUSTOMER_QUERY}))
         self.assertIn("customers { id tags defaultPhoneNumber", xt.CODES_QUERY)
 
     def test_write_variables_checked_before_anything(self):
@@ -1421,6 +1435,328 @@ class ClientTests(unittest.TestCase):
                                   "currentAppInstallation": {"accessScopes": [{"handle": "read_discounts"}, {"handle": "write_orders"}]}}])
         with self.assertRaises(direct.ShopifyDirectError):
             client.verify_session(store_gid=STORE_GID)
+
+
+# --------------------------------------------------------------------------
+# #355 no-phone slice S2: the traveller phone stored on the code
+# (metafield xb_xt.traveller_phone, written by the XT codes workflow, slice S1)
+# --------------------------------------------------------------------------
+
+# CODES_QUERY as merged before this slice: with the switch off the tool sends
+# exactly this text, so nothing it reads changes.
+CODES_QUERY_SHA256_BEFORE_CODE_PHONE = "2f65df6d944a40551eb9c9aca766a2a1d84141124195e836a204669818f96e23"
+METAFIELD_SELECTION = 'metafield(namespace: "xb_xt", key: "traveller_phone") { value }'
+
+
+def phone_node(n=1, metafield="absent", **kw):
+    """A code node whose customer has no Shopify phone, carrying ``metafield``
+    (the metafield object, None, or "absent" for no key at all)."""
+    value = node(n, **kw)
+    value["codeDiscount"]["context"]["customers"][0]["defaultPhoneNumber"] = None
+    if metafield != "absent":
+        value["metafield"] = metafield
+    return value
+
+
+class CodePhoneClientTests(unittest.TestCase):
+    def client(self, answers, *, code_phone):
+        transport = FakeTransport(answers)
+        client = xt.XtShopifyClient(mutations_enabled=False, code_phone_enabled=code_phone, shop_domain=SHOP, api_version="2026-10",
+                                    token_provider=direct.StaticTokenProvider("x" * 32), transport=transport, sleep=lambda s: None)
+        return client, transport
+
+    def page(self, *nodes):
+        return {"codeDiscountNodes": {"nodes": list(nodes), "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+
+    def test_switch_off_sends_todays_query_and_ignores_any_metafield(self):
+        self.assertEqual(hashlib.sha256(xt.CODES_QUERY.encode("utf-8")).hexdigest(), CODES_QUERY_SHA256_BEFORE_CODE_PHONE)
+        page = self.page(phone_node(1, {"value": sg(5)}))
+        client, transport = self.client([page, page], code_phone=False)
+        codes, _ = client.codes(1)
+        self.assertEqual({b["query"] for b in transport.bodies}, {xt.CODES_QUERY})
+        code = codes[code_gid(1)]
+        self.assertEqual((code.phone, code.code_phone, code.code_phone_invalid), (None, None, False))
+
+    def test_switch_on_reads_the_code_metafield_only(self):
+        """The one added selection is the metafield on the code node; the
+        rest of the query is today's text."""
+        self.assertIn(METAFIELD_SELECTION, xt.CODES_QUERY_WITH_PHONE)
+        self.assertEqual(xt.CODES_QUERY_WITH_PHONE.replace(" " + METAFIELD_SELECTION, "", 1), xt.CODES_QUERY)
+        self.assertLess(xt.CODES_QUERY_WITH_PHONE.index(METAFIELD_SELECTION), xt.CODES_QUERY_WITH_PHONE.index("codeDiscount {"))
+        self.assertIn(xt.CODES_QUERY_WITH_PHONE, xt.READ_QUERIES)
+        self.assertNotIn("metafieldsSet", xt.CODES_QUERY_WITH_PHONE)
+        page = self.page(phone_node(1, {"value": sg(5)}))
+        client, transport = self.client([page, page], code_phone=True)
+        codes, _ = client.codes(1)
+        self.assertEqual({b["query"] for b in transport.bodies}, {xt.CODES_QUERY_WITH_PHONE})
+        self.assertEqual((codes[code_gid(1)].code_phone, codes[code_gid(1)].code_phone_invalid), (sg(5), False))
+        self.assertNotIn(sg(5), repr(codes[code_gid(1)]))
+
+    def test_metafield_value_uses_the_shopify_phone_normaliser(self):
+        """Controller 15 Dec: the code phone goes through the same
+        ``phone_member_no`` as the Shopify phone, so ``+65`` and 8 digits,
+        8 digits alone, ``65`` and 8 digits and spaced forms all give 65 + 8
+        digits. A blank value is absent; what the normaliser refuses is
+        treated as absent and marked invalid; nothing stops the read."""
+        for metafield, expected in (("absent", (None, False)), (None, (None, False)), ({"value": ""}, (None, False)),
+                                    ({"value": " "}, (None, False))):
+            code = xt.parse_code(phone_node(1, metafield), read_code_phone=True)
+            self.assertEqual((code.code_phone, code.code_phone_invalid), expected, metafield)
+        spaced = "+65 " + local(5)[:4] + " " + local(5)[4:]
+        for value in (sg(5), "+" + sg(5), local(5), " " + sg(5), sg(5) + " ", spaced, "(65) " + local(5)):
+            code = xt.parse_code(phone_node(1, {"value": value}), read_code_phone=True)
+            self.assertEqual((code.code_phone, code.code_phone_invalid), (sg(5), False), value)
+            self.assertEqual(code.code_phone, xb_member_sync.phone_member_no(value)[0])  # one normaliser, not a copy
+        bad_values = ("abc", "65" + "1" * 8, "6591234", "+65" + "1" * 8, "0" + local(5), local(5) + "x",
+                      int(sg(5)), None, True, ["x"], {"v": 1})
+        for value in bad_values:
+            code = xt.parse_code(phone_node(1, {"value": value}), read_code_phone=True)
+            self.assertEqual((code.code_phone, code.code_phone_invalid), (None, True), value)
+        for metafield in ("text", ["x"], 7, {"other": sg(5)}):
+            code = xt.parse_code(phone_node(1, metafield), read_code_phone=True)
+            self.assertEqual((code.code_phone, code.code_phone_invalid), (None, True), metafield)
+        # Read only when asked: today's parse never looks at the key.
+        code = xt.parse_code(phone_node(1, {"value": sg(5)}))
+        self.assertEqual((code.code_phone, code.code_phone_invalid), (None, False))
+        # A code that is not the XT shape keeps no code phone.
+        code = xt.parse_code(phone_node(1, {"value": sg(5)}, percentage=0.2), read_code_phone=True)
+        self.assertEqual((code.problem, code.code_phone), ("not_15_percent", None))
+
+
+class CodePhoneEngineTests(Base):
+    def test_switch_is_off_by_default_shown_and_checked(self):
+        self.assertIs(self.cfg().code_phone_enabled, False)
+        self.assertIs(self.cfg().summary()["code_phone_enabled"], False)
+        self.assertIs(self.cfg(code_phone_enabled=True).summary()["code_phone_enabled"], True)
+        for bad in ("yes", 1, None):
+            self.assertEqual(self.code(lambda: self.cfg(code_phone_enabled=bad)), "xt_config_code_phone_enabled_invalid", bad)
+        for path in (EXAMPLE_CONFIG, LIVE_EXAMPLE_CONFIG):
+            self.assertIs(json.loads(path.read_text(encoding="utf-8"))["code_phone_enabled"], False, path.name)
+
+    def test_no_phone_traveller_matched_by_the_code_phone_only_with_the_switch_on(self):
+        """G0 acceptance S2 row 1."""
+        code = self.shopify.add(make_code(1, code_phone=sg(1)))
+        self.book.members[sg(1)] = "GUEST"
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        result = self.run_engine()
+        self.assertEqual((result["counts"]["till_status:no_phone"], result["counts"]["in_store_uses"]), (1, 0))
+        self.assertFalse([key for key in result["counts"] if key.startswith(("match_source:", "code_phone", "phone_"))])
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual((counts["till_status:matched"], counts["match_source:code_phone"], counts["in_store_uses"], counts["would_lower"]),
+                         (1, 1, 1, 1))
+        self.assertNotIn("till_status:no_phone", counts)
+        self.run_engine(apply=True, code_phone_enabled=True)
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2)])
+
+    def test_switch_off_counts_exactly_as_without_any_code_phone(self):
+        """Off, a code phone changes nothing at all: same counts, refs and alerts."""
+        self.guest_code(1, online=1)
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        self.shopify.add(make_code(2))
+        self.shopify.add(make_code(3, phone_n=3))
+        self.book.members[sg(2)] = "GUEST"
+        self.book.receipt(sg(2), date(2026, 11, 21))
+        self.run_engine()
+        before = self.run_engine()  # the second run: once-a-day alerts already spent
+        for n, phone in ((1, sg(9)), (2, sg(2)), (3, sg(2))):
+            self.shopify.store[code_gid(n)] = dataclasses.replace(self.shopify.store[code_gid(n)], code_phone=phone)
+        self.shopify.add(make_code(4, code_phone_invalid=True))
+        after = self.run_engine()
+        # G2 r1 F4: a run with link and Shopify phone matches, off, adds none of the slice's counts or refs.
+        self.assertEqual((before["counts"]["till_status:matched"], after["counts"]["till_status:matched"]), (1, 1))
+        self.assertEqual(after["counts"]["till_status:no_till_record"], 1)
+        new_keys = [key for key in after["counts"] if key.startswith(("match_source:", "code_phone", "phone_"))
+                    or key in ("till_status:phone_shared", "till_status:code_phone_conflict")]
+        self.assertEqual(new_keys, [])
+        self.assertFalse([r for r in after["refs"] if r["code"] in ("phone_shared", "code_phone_conflict")])
+        self.assertEqual(after["counts"]["till_status:no_phone"], before["counts"]["till_status:no_phone"] + 1)
+        after["counts"]["till_status:no_phone"] -= 1
+        after["counts"]["codes_read"] -= 1
+        after["counts"]["codes_open"] -= 1
+        self.assertEqual((after["counts"], after["alerts"], after["refs"]), (before["counts"], before["alerts"], before["refs"]))
+
+    def test_matched_traveller_member_no_works_as_today(self):
+        """A code-phone match is an ordinary match: a MEMBER record's
+        receipts are never XT uses."""
+        self.shopify.add(make_code(1, code_phone=sg(1)))
+        self.book.members[sg(1)] = "MEMBER"
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        self.assertEqual((result["counts"]["till_status:member"], result["counts"]["in_store_uses"]), (1, 0))
+
+    def test_one_code_phone_on_two_customers_is_no_match(self):
+        """G0 acceptance S2 row 2: both codes ``phone_shared``, no use. The
+        alert workflow takes no new code yet, so it is a count and a ref."""
+        self.shopify.add(make_code(1, code_phone=sg(7)))
+        self.shopify.add(make_code(2, code_phone=sg(7)))
+        self.book.members[sg(7)] = "GUEST"
+        self.book.receipt(sg(7), date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        self.assertEqual((result["counts"]["till_status:phone_shared"], result["counts"]["in_store_uses"]), (2, 0))
+        self.assertNotIn("match_source:code_phone", result["counts"])
+        self.assertEqual(sorted(r["xt_code"] for r in result["refs"] if r["code"] == "phone_shared"), [code_name(1), code_name(2)])
+        self.assertNotIn("phone_shared", result["alerts"])
+        self.assertNotIn("phone_shared", xt.ALERT_CODES)
+        self.assertEqual([c for c in self.book.calls[-1][0] if c in (sg(7), local(7))], [])  # the shared number is not even read
+
+    def test_two_codes_of_one_customer_with_one_code_phone_match(self):
+        self.shopify.add(make_code(1, customer_n=5, code_phone=sg(5)))
+        self.shopify.add(make_code(2, customer_n=5, code_phone=sg(5), created=date(2026, 11, 10)))
+        self.book.members[sg(5)] = "GUEST"
+        result = self.run_engine(code_phone_enabled=True)
+        self.assertEqual((result["counts"]["till_status:matched"], result["counts"]["match_source:code_phone"]), (2, 2))
+        self.assertNotIn("till_status:phone_shared", result["counts"])
+
+    def test_code_phone_of_another_customers_phone_or_link_is_no_match(self):
+        """The other customer's own phone or link wins; the code phone is
+        refused."""
+        self.shopify.add(make_code(1, phone_n=1))
+        self.shopify.add(make_code(2, code_phone=sg(1)))
+        self.guest_code(3)
+        self.shopify.add(make_code(4, code_phone=sg(3)))
+        self.book.members[sg(1)] = "GUEST"
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual((counts["till_status:matched"], counts["till_status:phone_shared"]), (2, 2))
+        self.assertEqual((counts["match_source:customer_phone"], counts["match_source:link"]), (1, 1))
+        self.assertEqual((counts["in_store_uses"], counts["would_lower"]), (1, 1))
+        lowered = [r["xt_code"] for r in result["refs"] if r["code"] == "would_lower"]
+        self.assertEqual(lowered, [code_name(1)])
+
+    def test_customer_phone_wins_over_a_different_code_phone(self):
+        """G0 acceptance S2 row 3."""
+        self.shopify.add(make_code(1, phone_n=1, code_phone=sg(2)))
+        self.book.members[sg(1)] = "GUEST"
+        self.book.members[sg(2)] = "GUEST"
+        self.book.receipt(sg(2), date(2026, 11, 20))  # the code phone's record: never read for this code
+        self.book.receipt(sg(1), date(2026, 11, 21))
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual((counts["match_source:customer_phone"], counts["phone_sources_differ"], counts["in_store_uses"]), (1, 1, 1))
+        self.assertNotIn(sg(2), self.book.calls[-1][0])
+        self.shopify.store[code_gid(1)] = dataclasses.replace(self.shopify.store[code_gid(1)], code_phone=sg(1))
+        self.assertNotIn("phone_sources_differ", self.run_engine(code_phone_enabled=True)["counts"])
+
+    def test_link_still_wins(self):
+        self.guest_code(1, code_phone=sg(9))
+        self.book.members[sg(9)] = "GUEST"
+        result = self.run_engine(code_phone_enabled=True)
+        self.assertEqual((result["counts"]["match_source:link"], result["counts"]["till_status:matched"]), (1, 1))
+        self.assertNotIn(sg(9), self.book.calls[-1][0])
+
+    def test_plus65_and_bare_8_digit_code_phones_match_either_till_member_no_shape(self):
+        """Controller 15 Dec (VM read: till MemberNos are 65 + 8 digits or 8
+        digits): a code phone written ``+65`` + 8 digits or as 8 digits alone
+        finds the record in either shape, as the Shopify phone does."""
+        for n, written, till_no in ((1, "+65" + local(1), local(1)), (2, local(2), sg(2)), (3, "+65" + local(3), sg(3)),
+                                    (4, local(4), local(4))):
+            phone, invalid = xt.parse_code_phone({"metafield": {"value": written}})
+            self.assertFalse(invalid, written)
+            self.shopify.add(make_code(n, code_phone=phone))
+            self.book.members[till_no] = "GUEST"
+            self.book.receipt(till_no, date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual((counts["till_status:matched"], counts["match_source:code_phone"], counts["in_store_uses"], counts["would_lower"]),
+                         (4, 4, 4, 4))
+
+    def test_bad_code_phone_is_absent_and_counted(self):
+        """G0 acceptance S2 row 5."""
+        self.shopify.add(make_code(1, code_phone_invalid=True))
+        result = self.run_engine(code_phone_enabled=True)
+        self.assertEqual((result["counts"]["till_status:no_phone"], result["counts"]["code_phone_invalid"]), (1, 1))
+        self.assertEqual(result["status"], "ok")
+
+
+class CodePhoneG2Round1Tests(Base):
+    """G2 round 1 (PR 496, head a0f1942): the reviewer's probes P1-P5, kept
+    as permanent tests, with the Controller's F3 ruling."""
+
+    def test_p1_code_phone_also_on_a_shopify_phone_customers_code_is_no_match(self):
+        """F1 (High): X matched by its Shopify phone still holds its code phone."""
+        self.shopify.add(make_code(1, phone_n=1, code_phone=sg(7)))  # X
+        self.shopify.add(make_code(2, code_phone=sg(7)))  # Y
+        self.book.members[sg(1)] = "GUEST"
+        self.book.members[sg(7)] = "GUEST"
+        self.book.receipt(sg(7), date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual(counts.get("till_status:phone_shared"), 1)
+        self.assertEqual(counts.get("in_store_uses"), 0)
+        self.assertEqual((counts.get("till_status:matched"), counts.get("match_source:customer_phone")), (1, 1))
+        self.assertNotIn("match_source:code_phone", counts)
+        self.assertEqual([r["xt_code"] for r in result["refs"] if r["code"] == "phone_shared"], [code_name(2)])
+
+    def test_p2_code_phone_also_on_a_linked_customers_code_is_no_match(self):
+        """F1 (High): the same when X is matched by its link."""
+        self.guest_code(3, code_phone=sg(7))
+        self.shopify.add(make_code(2, code_phone=sg(7)))
+        self.book.members[sg(7)] = "GUEST"
+        self.book.receipt(sg(7), date(2026, 11, 20))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual(counts.get("till_status:phone_shared"), 1)
+        self.assertEqual(counts.get("in_store_uses"), 0)
+        self.assertEqual(counts.get("match_source:link"), 1)
+
+    def test_p2b_shared_phone_blocks_type_moves_and_creates_for_the_second_customer(self):
+        """F1 effect: no TREKKERS move or create for Y on the shared number."""
+        self.shopify.add(make_code(1, phone_n=1, code_phone=sg(7)))
+        self.shopify.add(make_code(2, code_phone=sg(7)))
+        self.book.members[sg(1)] = "GUEST"
+        self.book.members[sg(7)] = "GUEST"
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual((counts.get("would_type_on"), counts.get("would_create")), (1, None))  # X only
+
+    def test_p3_link_in_8_digit_form_blocks_code_phone(self):
+        self.book.members[local(3)] = "GUEST"
+        self.sync_links.append((customer_gid(3), local(3)))
+        self.shopify.add(make_code(3))
+        self.shopify.add(make_code(4, code_phone=sg(3)))
+        self.book.receipt(local(3), date(2026, 11, 20))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual(counts.get("till_status:phone_shared"), 1)
+        self.assertEqual(counts.get("in_store_uses"), 1)
+
+    def test_p4_reader_accepts_only_a_singapore_member_number(self):
+        """F2 (Controller): through ``phone_member_no``, then only an SG
+        result (65 + 8 digits); the Shopify path is unchanged."""
+        foreign = ("60" + "1" * 9, "+60" + "1" * 9, "1" * 9, "44" + "1" * 11, "+86" + "1" * 11)  # fake, built in code
+        for value in foreign:
+            self.assertEqual(xt.parse_code_phone({"metafield": {"value": value}}), (None, True), value)
+            self.assertEqual(xb_member_sync.phone_member_no(value)[1], "ok", value)  # the shared normaliser still takes it
+        for value in (sg(5), "+" + sg(5), local(5)):
+            self.assertEqual(xt.parse_code_phone({"metafield": {"value": value}}), (sg(5), False), value)
+
+    def test_p5_one_customer_with_two_different_code_phones_gets_no_code_phone_match(self):
+        """F3 (Controller ruling): two or more different code phones on one
+        customer's codes: no code-phone match for that customer, counted, a
+        ref per code; neither number is read, nothing moved or created."""
+        self.shopify.add(make_code(1, customer_n=5, code_phone=sg(1)))
+        self.shopify.add(make_code(2, customer_n=5, code_phone=sg(2), created=date(2026, 11, 10)))
+        self.book.members[sg(1)] = "GUEST"
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual(counts.get("till_status:code_phone_conflict"), 2)
+        for key in ("till_status:matched", "till_status:no_till_record", "match_source:code_phone", "would_type_on", "would_create"):
+            self.assertNotIn(key, counts)
+        self.assertEqual(counts.get("in_store_uses"), 0)
+        self.assertEqual(sorted(r["xt_code"] for r in result["refs"] if r["code"] == "code_phone_conflict"), [code_name(1), code_name(2)])
+        self.assertFalse({sg(1), local(1), sg(2), local(2)} & set(self.book.calls[-1][0]))
+        self.assertNotIn("code_phone_conflict", result["alerts"])
+
+    def test_p5b_one_code_phone_is_the_customers_phone_for_all_their_codes(self):
+        """Like the Shopify phone, the code phone belongs to the customer:
+        their other code (here with an invalid value) matches by it too."""
+        self.shopify.add(make_code(1, customer_n=5, code_phone=sg(1)))
+        self.shopify.add(make_code(2, customer_n=5, code_phone_invalid=True, created=date(2026, 11, 10)))
+        self.book.members[sg(1)] = "GUEST"
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual((counts.get("match_source:code_phone"), counts.get("code_phone_invalid"), counts.get("till_status:matched")),
+                         (2, 1, 2))
+        self.assertNotIn("till_status:code_phone_conflict", counts)
 
 
 # --------------------------------------------------------------------------

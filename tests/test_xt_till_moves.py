@@ -631,6 +631,37 @@ class CreateTests(TripBase):
         self.assertEqual(result["counts"]["created"], 1)
 
 
+class CodePhoneTripTests(TripBase):
+    """#355 no-phone slice S2: a traveller found by the phone stored on the
+    code gets a record and is adopted exactly as one found by the Shopify
+    phone, only with ``code_phone_enabled``."""
+
+    def code_phone_traveller(self, n=1):
+        code = dataclasses.replace(make_code(n, code_phone=sg(n)), customer_tags=())
+        self.shopify.add(code)
+        self.tagshop.customers[customer_gid(n)] = mv.Customer(customer_gid(n), "Fake", "Traveller", f"fake{n}@example.com", None)
+        return code
+
+    def test_create_uses_the_code_phone(self):
+        """G0 acceptance S2 row 4."""
+        self.code_phone_traveller(1)
+        result = self.run_trip(create_enabled=True)
+        self.assertEqual((result["counts"].get("would_create"), self.ac2.saves), (None, []))
+        result = self.run_trip(create_enabled=True, code_phone_enabled=True)
+        self.assertEqual(result["counts"]["created"], 1)
+        save = self.ac2.saves[0]
+        self.assertEqual({k: save[k] for k in ("kind", "member_no", "alt_member_no", "to_type", "mobile_phone")},
+                         {"kind": "create", "member_no": sg(1), "alt_member_no": sg(1)[2:], "to_type": XT, "mobile_phone": sg(1)})
+
+    def test_staff_made_record_is_adopted_by_the_code_phone(self):
+        self.book.members[sg(1)] = XT
+        self.code_phone_traveller(1)
+        result = self.run_trip(code_phone_enabled=True)
+        self.assertEqual(result["counts"]["adopted"], 1)
+        self.assertNotIn("xt_type_not_ours", result["alerts"])
+        self.assertEqual(self.ac2.saves, [])
+
+
 class UnclearWriteTests(TripBase):
     def test_uncertain_stops_and_blocks_until_resolved_by_read_back(self):
         self.traveller(1)
