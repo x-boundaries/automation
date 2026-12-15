@@ -81,6 +81,8 @@ PAX_HEADERS = HEADERS[:PAX_AT] + [PAX] + HEADERS[PAX_AT:]
 # #355 S1 (G0 no-phone, 15 Dec 2026): the consultant's WhatsApp column, after Email in his block (read only). The
 # workflow copies it onto each made code as the admin-only metafield xb_xt.traveller_phone for the till tool (S2).
 PHONE = "Phone (WhatsApp)"
+# The only traveller_phone value the till tool (no-phone S2) accepts: the Singapore member number.
+SG_MEMBER_NO = re.compile(r"65[3689][0-9]{7}")
 PHONE_HEADERS = HEADERS[:4] + [PHONE] + HEADERS[4:]
 CUSTOMER_AT = HEADERS.index("Shopify customer ID")
 STATUSES = ["CHECK_ROW", "NEEDS_EMAIL", "NEEDS_SHOPIFY_ACCOUNT", "CHECK_EMAIL", "CONFLICT", "HELD", "ERROR", "DONE",
@@ -2410,7 +2412,8 @@ class XtTravellerPhoneTests(XtBase):
 
     def test_the_sheet_phone_follows_the_member_sync_phone_rule(self):
         # Shared vectors with directlocal/xb_member_sync.phone_member_no (the till's MemberNo rule): the same text gives
-        # the same member number. A Sheets cell holding a whole number (UNFORMATTED_VALUE) reads as its digits.
+        # the same Singapore member number, and only that. A Sheets cell holding a whole number (UNFORMATTED_VALUE)
+        # reads as its digits.
         import sys
         sys.path.insert(0, str(ROOT / "directlocal"))
         import xb_member_sync
@@ -2426,18 +2429,51 @@ class XtTravellerPhoneTests(XtBase):
         out = self.phone_check(*rows)
         got = {c["row"]: c["number"] for c in self.checks(out)}
 
-        def expected(value):
+        def member_rule(value):
             if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
                 return None, "invalid"
             if isinstance(value, (int, float)):
                 return xb_member_sync.phone_member_no(str(int(value))) if value >= 0 else (None, "invalid")
             return xb_member_sync.phone_member_no(value)
+
+        def expected(value):
+            # The S2 contract (Controller, 15 Dec 2026): only the Singapore member number, 65 + 8 digits, is written;
+            # a number the member rule keeps as international is not written and counts as invalid.
+            digits, state = member_rule(value)
+            return (digits, state) if not digits or SG_MEMBER_NO.fullmatch(digits) else (None, "invalid")
         want = {i + 2: expected(v) for i, v in enumerate(values)}
         self.assertEqual(got, {r: (digits or "") for r, (digits, _) in want.items()})
         self.assertEqual(out["summary"]["phone_invalid"], sum(1 for _, s in want.values() if s == "invalid"))
         self.assertEqual(out["summary"]["phone_codes"], len(values))
         self.assertEqual(got[2], member_no(1234567))
         self.assertEqual(got[len(texts) + 2], member_no(1234567), "a number cell")
+
+    def test_only_the_singapore_member_number_is_written(self):
+        # The S2 contract (Controller, 15 Dec 2026; S2 parse_code_phone): the metafield value is exactly 65 + 8 digits,
+        # no +, spaces or dashes. Anything that cannot be put in that form is never written, and is counted.
+        m = mobile(7654321)
+        good = {"+65 " + m[:4] + " " + m[4:]: "65" + m, m: "65" + m, "+65-" + m[:4] + "-" + m[4:]: "65" + m,
+                "65 " + m: "65" + m, mobile(7654321, "8"): member_no(7654321, "8")}
+        bad = ["+" + " ".join(["44", "20", "7946", "0000"]), "44" + "1234567890", "+" + m, "1" + m, m[:7], m + "1",
+               mobile(7654321, "1"), mobile(7654321, "7"), "+65" + m[:7], "65" + m + "1", "+65 " + m + " ext", "call me"]
+        values = list(good) + bad
+        out = self.phone_check(*[made(i + 1, v) for i, v in enumerate(values)])
+        got = {c["row"]: c["number"] for c in self.checks(out)}
+        self.assertEqual(got, {i + 2: good.get(v, "") for i, v in enumerate(values)})
+        for number in got.values():
+            self.assertTrue(number == "" or SG_MEMBER_NO.fullmatch(number), number)
+        self.assertEqual(out["summary"]["phone_invalid"], len(bad))
+        # Through Decide Code Writes: a number that is not the Singapore form is not written; a code that already
+        # holds a value for that row has it removed (the sheet no longer gives a number the till can use).
+        nodes = {"XT-INV%06d" % (i + 1): phone_node(i + 1) for i in range(len(values))}
+        nodes["XT-INV%06d" % len(values)] = phone_node(len(values), member_no(1111111, "8"))
+        decided = self.decide(out, self.answers(out, nodes))
+        writes = self.phone_writes(decided)
+        sets = [w for w in writes if w["op"] == "set"]
+        self.assertEqual(sorted(w["variables"]["metafields"][0]["value"] for w in sets), sorted(good.values()))
+        self.assertEqual([(w["op"], w["code"]) for w in writes if w["op"] != "set"],
+                         [("clear", "XT-INV%06d" % len(values))])
+        self.assertEqual(decided["summary"]["phone_skipped"], 0)
 
     def test_only_made_rows_with_a_live_code_and_a_customer_are_checked(self):
         rows = [made(1, mobile(1234567)), made(2, mobile(1234568), status="ADOPTED"), made(3, mobile(1234569), customer=""),
