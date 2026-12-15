@@ -988,11 +988,15 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     },
     "splash-unused": async function () {
       // An optional file the page refused: it finishes as "not used", never "Loaded", and the page still unlocks.
-      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 400 : 10, notUsed: f.key === "old" ? "Not used: see History" : "" }); });
+      var spec = EIGHT.map(function (f) { return Object.assign({}, f, { ms: f.key === "days" ? 3000 : 10, notUsed: f.key === "old" ? "Not used: see History" : "" }); });
       var log = {}, s = splash(fakeFiles(spec, log));
       var p = s.ctl.start();
-      await sleep(150);
-      out.steps.push(splashSnap("one still loading"));
+      // Wait for the state, not a fixed time: a slow runner may still be loading another file at a fixed mark.
+      var t0 = Date.now(), snap = splashSnap("one still loading");
+      while (Date.now() - t0 < 2500 && snap.rows.filter(function (r) { return r[1] === "Loading" || r[1] === "Waiting"; }).length !== 1) {
+        await sleep(20); snap = splashSnap("one still loading");
+      }
+      out.steps.push(snap);
       var res = await p;
       out.steps.push(splashSnap("done"));
       out.ok = res.ok; out.ready = s.ready;
