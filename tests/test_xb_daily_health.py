@@ -33,6 +33,8 @@ INSTALLER = ROOT / "scripts" / "install_daily_health_task.ps1"
 EXAMPLE = ROOT / "config" / "daily_health.example.json"
 RUNBOOK = ROOT / "docs" / "daily_health_check.md"
 REMOVALS_FIXTURE = ROOT / "tests" / "fixtures" / "member_removals_status.fake.fixture"
+COURIER_FIXTURE = ROOT / "tests" / "fixtures" / "courier_statements_status.fake.fixture"
+COURIER_PACKAGE = ROOT / "courier-statement-downloader"
 SGT = health.SGT
 NOW = datetime(2026, 11, 19, 7, 30, tzinfo=SGT)  # a Thursday
 SECRET = "FAKE-HEALTH-SECRET-0001"
@@ -44,7 +46,7 @@ def raw_settings(tmp, **overrides):
     raw.update(record_dir=str(Path(tmp) / "records"), drive_root=str(Path(tmp) / "drive"),
                stock_folder=str(Path(tmp) / "drive" / "stock"), arap_folder=str(Path(tmp) / "drive" / "arap"),
                sales_folder=str(Path(tmp) / "drive" / "sales"), removals_folder=str(Path(tmp) / "drive" / "removals"),
-               mirror_log_dir=str(Path(tmp) / "mirror"))
+               courier_folder=str(Path(tmp) / "courier" / "state"), mirror_log_dir=str(Path(tmp) / "mirror"))
     raw["tasks"] = {"energygrid_daily_bills": "Example Bills Task", "energygrid_retention": "Example Retention Task",
                     "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth"}
     raw["send"] = dict(raw["send"], webhook_url="http://127.0.0.1:5678/webhook/test-health-path-0001",
@@ -84,7 +86,16 @@ def healthy_obs():
         "drive_root_ok": True,
         # The member removals wrapper's status file after the 07:10 hourly run (the R1 shared fixture).
         "member_removals_status": removals_status(),
+        # The courier downloader's status file after yesterday's 09:30 daily run (the shared fixture).
+        "courier_statements_status": courier_status(),
     }
+
+
+def courier_status(**changes):
+    """The shared courier fixture (the downloader's StatusFile contract): yesterday's 09:31 run, October filed,
+    changed by top-level keys."""
+
+    return dict(json.loads(COURIER_FIXTURE.read_text(encoding="utf-8")), **changes)
 
 
 def removals_status(**changes):
@@ -203,19 +214,22 @@ class SettingsTests(unittest.TestCase):
 class RuleTests(unittest.TestCase):
     def test_a_healthy_morning_is_all_ok_and_n8n_jobs_are_left_to_n8n(self):
         event = judge()
-        # 16 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
-        # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2).
+        # 17 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
+        # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2), plus the courier
+        # statement downloader (#342 S2).
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_tags", "member_removals", "ac2_stock_export", "stock_alert_route", "arap_export", "arap_alert_route",
-            "ac2_sales_export", "sales_alert_route", "energygrid_daily_bills", "energygrid_retention", "drive_mirror", "n8n_workflows", "simba_intake",
-            "server_tasks", "checker", "drive_folder"])
+            "ac2_sales_export", "sales_alert_route", "energygrid_daily_bills", "energygrid_retention",
+            "courier_statements", "drive_mirror", "n8n_workflows", "simba_intake", "server_tasks", "checker",
+            "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
         self.assertEqual([e["job"] for e in event["jobs"]], list(health.JOBS))
         self.assertEqual(event["notes"], [])
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
-                if e["job"] in ("member_tags", "member_removals", "simba_intake", "sales_alert_route"):
+                if e["job"] in ("member_tags", "member_removals", "simba_intake", "sales_alert_route",
+                                "courier_statements"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -406,7 +420,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 16)
+        self.assertEqual(len(jobs), 17)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -980,6 +994,344 @@ class MemberRemovalsTests(unittest.TestCase):
                     e = entry(health.judge(settings(expected=removals_on()), obs, {}, NOW), "member_removals")
                 self.assertEqual((e["verdict"], e["reasons"], e["count"], e["detail"], e["age_min"]),
                                  (verdict, reasons, count, detail, 20))
+
+
+def courier_on():
+    return dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], courier_statements="on")
+
+
+def courier_judge(status=None, now=NOW, expected=None, pauses=None, records=None, **thresholds):
+    """The event with the courier job `on` (unless `expected` says otherwise) and its status file replaced by
+    `status` (`None` keeps the healthy one; MISSING means no file)."""
+
+    obs = healthy_obs()
+    if status is MISSING:
+        obs["courier_statements_status"] = None
+    elif status is not None:
+        obs["courier_statements_status"] = status
+    overrides = {"expected": expected or courier_on()}
+    if pauses is not None:
+        overrides["pauses"] = pauses
+    if thresholds:
+        overrides["thresholds"] = thresholds
+    return health.judge(settings(**overrides), obs, records or {}, now)
+
+
+def courier_package():
+    """The real downloader package (no browser is started: every portal here is a fake)."""
+
+    if str(COURIER_PACKAGE) not in sys.path:
+        sys.path.append(str(COURIER_PACKAGE))
+    import courier_statement_downloader.errors as errors  # noqa: E402
+    import courier_statement_downloader.files as files  # noqa: E402
+    import courier_statement_downloader.run as run  # noqa: E402
+    import courier_statement_downloader.status as status  # noqa: E402
+    import courier_statement_downloader.config as config  # noqa: E402
+    return errors, files, run, status, config
+
+
+class CourierStatementsTests(unittest.TestCase):
+    """#342 S2: the courier statement downloader's daily run on this PC, judged from the codes-only status file
+    its run writes into its state folder (courier_statement_downloader/status.py)."""
+
+    def courier(self, status=None, **kwargs):
+        return entry(courier_judge(status, **kwargs), "courier_statements")
+
+    def test_a_normal_morning_is_silent(self):
+        event = courier_judge()
+        e = entry(event, "courier_statements")
+        # 07:30 on the 19th - 09:31:07 on the 18th = 21 h 58 min; October (last month) is filed.
+        self.assertEqual((e["state"], e["verdict"], e["reasons"], e["since"], e["age_min"], e["count"], e["detail"]),
+                         ("on", "OK", [], None, 1318, None, None))
+        self.assertEqual(problems(event), [])
+        # Nothing due, a keep-alive visit, a download, last month already filed, or not listed yet before the
+        # 12th: all silent.
+        for code, action, exit_code in (("LL_NOTHING_DUE", "none", 0), ("LL_OK", "download", 0),
+                                        ("LL_ALREADY_FILED", "download", 0), ("LL_RUN_IN_PROGRESS", "none", 40)):
+            self.assertEqual(self.courier(courier_status(code=code, action=action, exit=exit_code))["verdict"], "OK",
+                             code)
+        early = datetime(2026, 11, 12, 7, 30, tzinfo=SGT)
+        not_yet = courier_status(finished_at="2026-11-11T09:31:07+08:00", code="LL_NOT_YET_AVAILABLE",
+                                 action="download", exit=10, last_filed_month="2026-09")
+        self.assertEqual(self.courier(not_yet, now=early)["verdict"], "OK")
+
+    def test_every_fail_and_warn_reason_from_the_fixture(self):
+        cases = (
+            # FAIL
+            ("status_missing", MISSING, "FAIL", None, None),
+            ("last_run_too_old", courier_status(finished_at="2026-11-17T05:29:00+08:00"), "FAIL", None, None),
+            ("run_stopped", courier_status(code="LL_LAYOUT_DRIFT", action="download", exit=30), "FAIL", None,
+             "ll_layout_drift"),
+            ("statement_missing", courier_status(last_filed_month="2026-09"), "FAIL", None, None),
+            # WARN
+            ("last_run_old", courier_status(finished_at="2026-11-18T05:29:00+08:00"), "WARN", None, None),
+            ("sign_in_needed", courier_status(code="LL_SIGN_IN_NEEDED", action="latched", exit=20), "WARN", None,
+             None),
+            ("months_missed", courier_status(missed_months=2), "WARN", 2, None),
+        )
+        for reason, status, verdict, count, detail in cases:
+            with self.subTest(reason=reason):
+                event = courier_judge(status)
+                e = entry(event, "courier_statements")
+                self.assertEqual((e["verdict"], e["reasons"], e["count"], e["detail"]), (verdict, [reason], count, detail))
+                self.assertEqual(e["since"], "2026-11-19")
+                self.assertEqual(problems(event), [("courier_statements", verdict, [reason])])
+        # Every reason of the job is covered above (pause_expired has its own test).
+        self.assertEqual({c[0] for c in cases} | {"pause_expired"}, set(health.REASONS["courier_statements"]))
+
+    def test_status_missing_covers_any_file_that_is_not_the_contract(self):
+        def without(key):
+            status = courier_status()
+            status.pop(key)
+            return status
+
+        bad = (
+            [], "text", {}, without("missed_months"), dict(courier_status(), extra=1),
+            courier_status(schema="xb.courier_statements.status.v0"),
+            courier_status(finished_at="2026-11-18T09:31:07"),                 # no offset
+            courier_status(finished_at="2026-11-18T09:31:07Z"),
+            courier_status(finished_at="2026-11-18T01:31:07+00:00"),           # not Singapore time
+            courier_status(action="list"), courier_status(code="LL_SOMETHING_NEW"),
+            courier_status(exit=30),                                            # exit not the code's own
+            courier_status(code="LL_LAYOUT_DRIFT", exit=0),
+            courier_status(exit="0"), courier_status(exit=True), courier_status(exit=-1),
+            courier_status(keep_alive_only="no"), courier_status(keep_alive_only=None),
+            courier_status(last_filed_month="2026-13"), courier_status(last_filed_month="2026-1"),
+            courier_status(last_filed_month=202610), courier_status(last_filed_month="2026-10-01"),
+            courier_status(missed_months=-1), courier_status(missed_months=1.5), courier_status(missed_months=True),
+            courier_status(missed_months=121), courier_status(missed_months=None),
+        )
+        for status in bad:
+            with self.subTest(status=status if not isinstance(status, dict) else sorted(status.items())[:4]):
+                e = self.courier(status)
+                self.assertEqual((e["verdict"], e["reasons"], e["age_min"], e["detail"], e["count"]),
+                                 ("FAIL", ["status_missing"], None, None, None))
+
+    def test_every_stopped_code_goes_out_as_the_detail(self):
+        errors, _, _, _, _ = courier_package()
+        stopped = [code for code, (exit_code, _) in errors.CODES.items() if exit_code in (2, 30)]
+        self.assertEqual(sorted(stopped), sorted([
+            "LL_CONFIG_INVALID", "LL_BROWSER_UNAVAILABLE", "LL_LAYOUT_DRIFT", "LL_FILE_INVALID", "LL_GUARD_BLOCKED",
+            "LL_DUPLICATE_CONFLICT", "LL_STATE_ERROR", "LL_UNEXPECTED_ERROR"]))
+        for code in stopped:
+            e = self.courier(courier_status(code=code, action="download", exit=errors.CODES[code][0]))
+            self.assertEqual((e["verdict"], e["reasons"], e["detail"]), ("FAIL", ["run_stopped"], code.lower()), code)
+            self.assertTrue(health.is_detail_code(e["detail"]), code)
+        # A wrong-account latch is a sign-in too.
+        e = self.courier(courier_status(code="LL_WRONG_ACCOUNT", action="download", exit=20))
+        self.assertEqual((e["verdict"], e["reasons"], e["detail"]), ("WARN", ["sign_in_needed"], None))
+
+    def test_last_months_statement_is_due_after_the_12th(self):
+        def at(day, last, **changes):
+            now = datetime(day.year, day.month, day.day, 7, 30, tzinfo=SGT)
+            finished = (now - timedelta(hours=22)).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+            return self.courier(courier_status(finished_at=finished, last_filed_month=last, **changes), now=now)
+
+        # The 12th still waits (the portal may release late); the 13th does not.
+        self.assertEqual(at(date(2026, 12, 12), "2026-10")["reasons"], [])
+        self.assertEqual(at(date(2026, 12, 13), "2026-10")["reasons"], ["statement_missing"])
+        self.assertEqual(at(date(2026, 12, 13), "2026-11")["reasons"], [])
+        self.assertEqual(at(date(2026, 12, 13), None)["reasons"], ["statement_missing"])
+        # Across the year end: in January, December is last month.
+        self.assertEqual(at(date(2027, 1, 13), "2026-11")["reasons"], ["statement_missing"])
+        self.assertEqual(at(date(2027, 1, 13), "2026-12")["reasons"], [])
+        self.assertEqual(at(date(2027, 1, 2), "2026-10")["reasons"], [])
+        # While the downloader only keeps the sign-in alive (live step L3), no statement is expected.
+        self.assertEqual(at(date(2026, 12, 20), None, keep_alive_only=True)["reasons"], [])
+        # A stop and a missing month show together, the stop's code kept.
+        e = at(date(2026, 12, 13), "2026-10", code="LL_NOT_YET_AVAILABLE", action="download", exit=10)
+        self.assertEqual((e["verdict"], e["reasons"], e["detail"]), ("FAIL", ["statement_missing"], None))
+
+    def test_worst_case_keeps_the_fail_reasons_and_their_detail(self):
+        status = courier_status(finished_at="2026-11-16T09:31:07+08:00", code="LL_GUARD_BLOCKED", action="download",
+                                exit=30, last_filed_month="2026-08", missed_months=3)
+        pauses = [{"job": "courier_statements", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]
+        e = self.courier(status, pauses=pauses)
+        self.assertEqual(e["reasons"], ["pause_expired", "last_run_too_old", "run_stopped", "statement_missing",
+                                        "months_missed"])
+        self.assertEqual((e["verdict"], e["detail"], e["count"]), ("FAIL", "ll_guard_blocked", 3))
+
+    def test_thresholds_can_be_overridden(self):
+        self.assertEqual((settings()["thresholds"]["courier_warn_age"], settings()["thresholds"]["courier_fail_age"]),
+                         (1560, 3000))
+        # Exactly at a threshold is still fine; one minute over is not.
+        self.assertEqual(self.courier(courier_status(finished_at="2026-11-18T05:30:00+08:00"))["verdict"], "OK")
+        self.assertEqual(self.courier(courier_status(finished_at="2026-11-17T05:30:00+08:00"))["reasons"],
+                         ["last_run_old"])
+        self.assertEqual(self.courier(courier_status(), courier_warn_age=600)["reasons"], ["last_run_old"])
+        self.assertEqual(self.courier(courier_status(), courier_warn_age=600, courier_fail_age=1200)["reasons"],
+                         ["last_run_too_old"])
+        for bad in ({"courier_warn_age": 30}, {"courier_fail_age": 99999},
+                    {"courier_warn_age": 1600, "courier_fail_age": 1600}):
+            raw = raw_settings("C:\\fake-root")
+            raw["thresholds"].update(bad)
+            with self.assertRaises(health.SettingsError, msg=bad):
+                health.parse_settings(raw, NOW)
+
+    def test_not_installed_off_and_paused_show_no_problem(self):
+        broken = courier_status(code="LL_LAYOUT_DRIFT", action="download", exit=30, last_filed_month=None)
+        for state in ("not_installed", "off"):
+            event = courier_judge(broken, expected=dict(courier_on(), courier_statements=state))
+            e = entry(event, "courier_statements")
+            self.assertEqual((e["state"], e["verdict"], e["reasons"], e["detail"], e["since"]),
+                             (state, "NA", [], None, None))
+            self.assertEqual(problems(event), [])
+        # The example settings start the job not_installed: merging changes nothing until its live step.
+        example = json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"]
+        self.assertEqual(example["courier_statements"], "not_installed")
+        self.assertEqual(entry(courier_judge(MISSING, expected=example), "courier_statements")["verdict"], "NA")
+        pauses = [{"job": "courier_statements", "until": "2026-11-20T18:00", "reason_code": "maintenance"}]
+        e = self.courier(broken, pauses=pauses)
+        self.assertEqual((e["state"], e["verdict"], e["reasons"], e["until"], e["pause_reason"]),
+                         ("paused", "NA", [], "2026-11-20T18:00", "maintenance"))
+
+    def test_since_repeats_from_the_checkers_own_records(self):
+        records = {d: record(d, {"courier_statements": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
+        e = self.courier(courier_status(last_filed_month="2026-09"), records=records)
+        self.assertEqual((e["verdict"], e["since"]), ("FAIL", "2026-11-17"))
+
+    def test_settings_need_the_courier_folder_and_the_job(self):
+        def refused(mutate):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            return caught.exception.code
+
+        # The live settings file from before this change is refused loudly, not half-read (HR1's lesson: every
+        # key is needed even while the job is not_installed).
+        self.assertEqual(refused(lambda r: r.pop("courier_folder")), "settings_keys")
+        self.assertEqual(refused(lambda r: r["expected"].pop("courier_statements")), "settings_expected_keys")
+        self.assertEqual(refused(lambda r: r.update(courier_folder="C:\\REPLACE-WITH-COURIER-STATE-FOLDER")),
+                         "settings_courier_folder_invalid")
+        self.assertEqual(refused(lambda r: r.update(courier_folder="state")), "settings_courier_folder_invalid")
+        self.assertEqual(refused(lambda r: r.update(courier_folder="\\\\server\\share\\state")),
+                         "settings_courier_folder_invalid")
+        self.assertEqual(refused(lambda r: r["expected"].update(courier_statements="maybe")),
+                         "settings_expected_value")
+
+    def test_observe_reads_the_status_file_from_the_courier_folder_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = settings(tmp)
+            for name, folder in (("removals", "removals_folder"), ("courier", "courier_folder")):
+                Path(parsed[folder]).mkdir(parents=True)
+                (Path(parsed[folder]) / health.STATUS_FILE).write_text(json.dumps({"from": name}), encoding="utf-8")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+        self.assertEqual(obs["courier_statements_status"], {"from": "courier"})
+        self.assertEqual(obs["member_removals_status"], {"from": "removals"})
+
+    def test_the_contract_is_the_downloaders_own(self):
+        # The checker holds its own copy of the downloader's status contract (the checker never imports the
+        # downloader at run time); this pins the copy to the downloader's lists and to the shared fixture.
+        errors, files, _, status, _ = courier_package()
+        rules = health.CourierStatementsRules
+        self.assertEqual(rules.schema, status.STATUS_SCHEMA)
+        self.assertEqual(rules.keys, status.STATUS_KEYS)
+        self.assertEqual(rules.actions, status.ACTIONS)
+        self.assertEqual(rules.codes, {code: exit_code for code, (exit_code, _) in errors.CODES.items()})
+        self.assertEqual(rules.sign_in, errors.LATCH_CODES)
+        self.assertEqual(rules.statement_due_after_day, files.ALERT_AFTER_DAY)
+        self.assertEqual(rules.missed_max, status.MISSED_MAX)
+        self.assertEqual(health.STATUS_FILE, status.STATUS_FILENAME)
+        fixture = json.loads(COURIER_FIXTURE.read_text(encoding="utf-8"))
+        self.assertTrue(rules().valid(fixture))
+        built = status.build_status(finished_at=datetime(2026, 11, 18, 9, 31, 7, tzinfo=SGT), action="keep_alive",
+                                    code="LL_OK", keep_alive_only=False, last_filed_month="2026-10", missed_months=0)
+        self.assertEqual(built, fixture)
+
+    def test_status_files_written_by_the_real_daily_run(self):
+        # The real downloader (its daily run, store, catch-up and StatusFile) with a fake portal and a fake saved
+        # sign-in writes the file into its state folder; the checker reads that folder as it is.
+        _, _, run, status, config = courier_package()
+
+        class SignedIn:
+            def acl_problem(self):
+                return None
+
+            def has_sign_in(self):
+                return True
+
+        class Portal:
+            def __init__(self, months, stop=None):
+                self.months, self.stop = months, stop
+
+            def factory(self, cfg, guard):
+                self.cfg = cfg
+                return self
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def open_session(self):
+                if self.stop:
+                    raise run.CourierError(*self.stop)
+                return {"match": True, "masked": self.cfg.masked_account}
+
+            def keep_alive(self):
+                pass
+
+            def list_statements(self):
+                return list(self.months)
+
+            def download(self, month, kind):
+                if kind == "summary":
+                    return b"%PDF-1.4\n% fake statement " + month.encode("ascii") + b"\n%%EOF\n", False
+                return b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 1528, False
+
+        class Silent:
+            def send(self, payload):
+                return "disabled"
+
+        cases = (
+            # (run day, months listed, stop, health check time, verdict, reasons, detail, count)
+            (date(2026, 11, 3), ("2026-10",), None, datetime(2026, 11, 4, 7, 30, tzinfo=SGT), "OK", [], None, None),
+            (date(2026, 11, 13), ("2026-09",), None, datetime(2026, 11, 14, 7, 30, tzinfo=SGT), "FAIL",
+             ["statement_missing"], None, None),
+            (date(2026, 11, 3), ("2026-10",), ("LL_SIGN_IN_NEEDED", "login_page"),
+             datetime(2026, 11, 4, 7, 30, tzinfo=SGT), "WARN", ["sign_in_needed"], None, None),
+            (date(2026, 11, 3), ("2026-10",), ("LL_LAYOUT_DRIFT", ""), datetime(2026, 11, 4, 7, 30, tzinfo=SGT),
+             "FAIL", ["run_stopped"], "ll_layout_drift", None),
+            (date(2026, 11, 3), ("2026-10", "2026-08"), None, datetime(2026, 11, 4, 7, 30, tzinfo=SGT), "WARN",
+             ["months_missed"], None, 1),
+        )
+        for day, months, stop, check_at, verdict, reasons, detail, count in cases:
+            with self.subTest(day=day, months=months, stop=stop), tempfile.TemporaryDirectory() as tmp:
+                parsed = settings(tmp)
+                state = Path(parsed["courier_folder"])
+                cfg = config.parse_config({
+                    "schema": "courier-statement-config/v2",
+                    "portal": {"name": "Courier", "base_url": "https://portal.example.com",
+                               "statements_path": "/settings/statements", "login_paths": ["/login"]},
+                    "guard": {"writes": [{"purpose": "refresh", "method": "POST", "host": "portal.example.com",
+                                          "path": "/index.php/", "operations": ["_m=refresh_token"]}],
+                              "download_paths": ["/files/{id}"]},
+                    "session": {"profile_dir": str(Path(tmp) / "courier" / "profile")},
+                    "account": {"expected_sha256": "0" * 64, "masked": "***ltd"},
+                    "alert": {"enabled": False},
+                    "selectors": {k: "#" + k for k in ("logged_in", "account_marker", "statement_row", "row_month",
+                                                        "summary_download", "breakdown_download")},
+                    "files": {"label": "Courier"},
+                    "paths": {"state_dir": str(state), "staging_dir": str(Path(tmp) / "courier" / "staging")},
+                })
+                if count:  # August was filed long ago; September is no longer listed
+                    store = run.StatementStore(cfg.state_dir, cfg.staging_dir)
+                    portal = Portal(months)
+                    for kind in ("summary", "breakdown"):
+                        data, _ = portal.download("2026-08", kind)
+                        store.stage("2026-08", kind, "2026-08 %s" % kind, data)
+                finished = check_at - timedelta(hours=22)
+                result = run.run_command(cfg, "run", today=day, portal_factory=Portal(months, stop).factory,
+                                         alert_sender=Silent(), profile=SignedIn(),
+                                         status_file=status.StatusFile(state, clock=lambda f=finished: f))
+                self.assertNotIn("status_file", result)
+                obs = dict(healthy_obs(), courier_statements_status=health.observe(
+                    parsed, task_reader=lambda path: [])["courier_statements_status"])
+                e = entry(health.judge(settings(tmp, expected=courier_on()), obs, {}, check_at), "courier_statements")
+            self.assertEqual((e["verdict"], e["reasons"], e["detail"], e["count"], e["age_min"]),
+                             (verdict, reasons, detail, count, 22 * 60))
 
 
 class PauseTests(unittest.TestCase):
