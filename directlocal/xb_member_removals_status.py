@@ -11,7 +11,8 @@ with the same arguments plus ``--status-dir`` (``scheduled --config <live config
    write run refuses until ``resolve``; nothing is re-sent), and the run is reported;
 3. runs ``xb_member_removals.py digest --hours 24`` (read only: no lock, no login, no write) and
    ``check-config`` (no login, no ledger) for the two write switches;
-4. writes ``last_run_status.json`` into the status folder (temp file, then replace). The daily
+4. writes ``last_run_status.json`` into the status folder in place, never by a rename (a verified
+   temp file, then the same bytes into the existing file; see ``StatusFolder``). The daily
    health check on the server PC reads it through Drive, as it reads the stock and AR/AP
    exports' status files. Closed keys and codes and counts only: never a MemberNo (full or
    masked), a keyed ``r-``/``m-``/``o-`` ref, a name or a path;
@@ -41,7 +42,8 @@ The status file (schema ``xb.directlocal.member_removals.status.v1``; the shared
   tool raises it once per member and problem); any other alert counts the runs that raised it.
   An alert code not in ALERT_CODES is counted under ``unknown`` (default-deny).
 
-Standard library only.
+Standard library, plus the exporters' Drive-safe writer from ``scripts/`` (loaded only to write the
+status file).
 """
 
 from __future__ import annotations
@@ -58,9 +60,11 @@ from typing import Any, Callable, Mapping, TextIO
 
 HERE = Path(__file__).resolve().parent
 ENGINE_SCRIPT = HERE / "xb_member_removals.py"
+SCRIPTS = HERE.parent / "scripts"  # holds the exporters' Drive-safe writer (see drive_writer)
 
 STATUS_SCHEMA = "xb.directlocal.member_removals.status.v1"
 STATUS_NAME = "last_run_status.json"
+TEMP_TAG = "write"  # the writer's temp is ".last_run_status.json.write.tmp" beside the file
 SGT = timezone(timedelta(hours=8))
 
 # The task stops a run at 10 minutes (PT10M). The child is stopped first, and the digest and
@@ -294,8 +298,27 @@ def removals_state_root(config: str | Path) -> Path | None:
         return None
 
 
+def drive_writer() -> Any:
+    """The exporters' Drive-safe writer (``scripts/autocount_stock_balance_hourly.py``:
+    ``publish_verified``), loaded only when the status file is written, so a problem loading it can
+    never stop the removals run: it only gives the ``internal_error`` status line."""
+
+    if str(SCRIPTS) not in sys.path:
+        sys.path.append(str(SCRIPTS))
+    import autocount_stock_balance_hourly as stock
+
+    return stock
+
+
 class StatusFolder:
-    """Owns the status folder: checked before every write, written temp-then-replace only."""
+    """Owns the status folder: checked before every write, written in place only (never a rename).
+
+    The folder is a Drive for desktop folder, and Drive keeps every file a rename replaces as a
+    parentless numbered copy in the My Drive root (#117, 6 Dec 2026). So the file goes through the
+    exporters' ``publish_verified``: a temp beside it that must re-read to the bytes' hash, then the
+    same bytes written into the existing file (open for update, truncate, fsync: the same file and
+    Drive file ID), re-read to the hash, then the temp removed. Any failure removes the temp; a
+    failure before the target write leaves the old file as it was."""
 
     def __init__(self, folder: str | Path, config: str | Path) -> None:
         self.folder = Path(folder)
@@ -313,14 +336,13 @@ class StatusFolder:
     def write(self, status: Mapping[str, Any]) -> None:
         check_status(status)
         folder = self.check()
+        writer = drive_writer()
         target = folder / STATUS_NAME
-        temp = folder / (STATUS_NAME + ".tmp")
+        temp = folder / (".%s.%s.tmp" % (STATUS_NAME, TEMP_TAG))
+        data = (json.dumps(status, indent=2) + "\n").encode("utf-8")
         try:
-            temp.unlink(missing_ok=True)
-            with open(temp, "x", encoding="utf-8", newline="\n") as handle:
-                json.dump(status, handle, indent=2)
-                handle.write("\n")
-            os.replace(temp, target)
+            temp.unlink(missing_ok=True)  # a temp left by a run stopped mid-write would block the exclusive create
+            writer.publish_verified(target, data, TEMP_TAG)
         except OSError:
             raise StatusError("write_failed") from None
 

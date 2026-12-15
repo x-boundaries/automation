@@ -7,7 +7,7 @@
       "id": "00000000-0000-4117-8000-000000000007",
       "name": "Watch Mailbox For Town Council Notices",
       "type": "n8n-nodes-base.gmailTrigger",
-      "typeVersion": 1.2,
+      "typeVersion": 1.4,
       "position": [
         0,
         400
@@ -21,6 +21,7 @@
           ]
         },
         "simple": true,
+        "maxResults": 10,
         "filters": {
           "q": "subject:\"Monthly E Notice from Tanjong Pagar Town Council\" has:attachment"
         },
