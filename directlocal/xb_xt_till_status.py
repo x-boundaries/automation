@@ -68,12 +68,14 @@ the two module flags below are removed by those slices.
 10. The codes read also asks for the code's metafield ``xb_xt.traveller_phone``
     (the traveller's phone from the XT intake sheet, which the n8n workflow
     "XT Trip Discount Codes" stores on the code; read with the Shopify
-    phone's normaliser, so ``+65`` and 8 digits or 8 digits alone both work).
-    A code whose customer has no
-    link and no Shopify phone is matched by it; the Shopify phone always
-    wins. A code phone that another customer also has (on a code, as a
-    Shopify phone or as a link) matches nobody (``phone_shared``). Off, the
-    tool sends today's query and matches as before.
+    phone's normaliser, then only a Singapore ``65`` + 8 digits result, so
+    ``+65`` and 8 digits or 8 digits alone both work). A customer with no
+    link and no Shopify phone is matched by it on all their codes; the
+    Shopify phone always wins. Safe side: two different code phones on one
+    customer match nothing (``code_phone_conflict``), and a code phone that
+    another customer also holds (on any code, as a Shopify phone or as a
+    link) matches nobody (``phone_shared``). Off, the tool sends today's
+    query and matches as before.
 
 Never: a ``MEMBER`` move, any other customer field or tag, any metafield
 write, raising a limit above 3, reopening a closed code.
@@ -915,12 +917,14 @@ def _sg_day(value: Any) -> date | None:
 
 def parse_code_phone(node: Mapping[str, Any]) -> tuple[str | None, bool]:
     """``(member_no, invalid)`` from the code node's ``metafield``, read with
-    the same normaliser as the Shopify phone (``phone_member_no``): ``+65``
-    and 8 digits, 8 digits alone or ``65`` and 8 digits all give ``65`` + 8
-    digits, and the match then tries both MemberNo forms, as for the Shopify
-    phone. A blank value is absent; anything the normaliser refuses is
-    treated as absent and marked invalid. A bad value never stops the read:
-    it is the sheet's data, not Shopify's shape."""
+    the same normaliser as the Shopify phone (``phone_member_no``), then
+    default-deny: only a Singapore result (``65`` + 8 digits, the S1
+    contract) is used, so ``+65`` and 8 digits, 8 digits alone or ``65`` and
+    8 digits all give it, and the match tries both MemberNo forms, as for the
+    Shopify phone. A blank value is absent; anything else (refused by the
+    normaliser, or a non-Singapore number it accepts) is treated as absent
+    and marked invalid. A bad value never stops the read: it is the sheet's
+    data, not Shopify's shape."""
 
     metafield = node.get("metafield")
     if metafield is None:
@@ -929,7 +933,11 @@ def parse_code_phone(node: Mapping[str, Any]) -> tuple[str | None, bool]:
     if not isinstance(value, str):
         return None, True
     digits, state = sync.phone_member_no(value)
-    return digits, state == "invalid"
+    if state == "absent":
+        return None, False
+    if digits is not None and sync.sg_local(digits) is not None:
+        return digits, False
+    return None, True
 
 
 def parse_code(node: Any, *, read_code_phone: bool = False) -> XtCode | None:
@@ -1217,7 +1225,7 @@ class Traveller:
     member_no: str | None
     member_type: str | None
     member_since: date | None
-    status: str  # matched, member, xt_type, no_till_record, no_phone, memberno_conflict, link_conflict, type_other, phone_shared
+    status: str  # matched, member, xt_type, no_till_record, no_phone, memberno_conflict, link_conflict, type_other, phone_shared, code_phone_conflict
 
     def __repr__(self) -> str:
         return "Traveller()"
@@ -2019,10 +2027,15 @@ class XtEngine:
         """Each code's customer -> how to find the AutoCount record: a clean
         link (``link``), else the Shopify phone's MemberNo in both forms
         (``phone``), else, only with ``code_phone_enabled``, the phone stored
-        on the code (``code_phone``). A code phone that another customer also
-        has (on a code, as a Shopify phone or as a link) matches nobody
-        (``phone_shared``): one number is never two travellers. Returns the
-        match per code GID and every number to read."""
+        on the customer's codes (``code_phone``). Like the Shopify phone, a
+        code phone belongs to the customer: one distinct code phone on their
+        codes matches all of them. Safe side, a missed count over a wrong one:
+        two or more different code phones on one customer's codes match
+        nothing (``code_phone_conflict``); a code phone that another customer
+        also holds (on any of its codes however it matched, as its Shopify
+        phone or as its link) matches nobody (``phone_shared``): one number
+        is never two travellers. Returns the match per code GID and every
+        number to read."""
 
         def forms_of(digits: str) -> tuple[str, ...]:
             return tuple(f for f in (digits, sync.sg_local(digits)) if f)
@@ -2031,14 +2044,15 @@ class XtEngine:
         matches: dict[str, tuple[str, Any]] = {}
         numbers: set[str] = set()
         claimed: dict[str, set[str]] = {}  # MemberNo key -> customers holding it (link, Shopify phone or code phone)
-        by_code_phone: list[tuple[XtCode, tuple[str, ...]]] = []
+        phones_of: dict[str, set[str]] = {}  # customer -> the distinct code phones on their codes
+        waiting: list[XtCode] = []  # no link and no Shopify phone: the code phone decides
 
-        def claim(forms: Iterable[str], customer: str | None) -> None:
+        def claim(forms: Iterable[str], customer: str) -> None:
             for form in forms:
-                claimed.setdefault(sync.member_no_key(form), set()).add(customer or "")
+                claimed.setdefault(sync.member_no_key(form), set()).add(customer)
 
         for code in codes:
-            gid = code.customer_gid
+            gid = code.customer_gid or ""
             digits, _state = sync.phone_member_no(code.phone)
             if code_phone_on:
                 if code.code_phone_invalid:
@@ -2049,6 +2063,11 @@ class XtEngine:
                     claim(forms_of(digits), gid)
                 if gid in links.basis:
                     claim((links.basis[gid][0],), gid)
+                if code.code_phone is not None:
+                    # Claimed whatever matched this customer (G2 r1 F1): a second customer with
+                    # the same code phone must see it as taken.
+                    claim(forms_of(code.code_phone), gid)
+                    phones_of.setdefault(gid, set()).add(code.code_phone)
             if gid in links.conflicts:
                 matches[code.gid] = ("link_conflict", None)
             elif gid in links.basis:
@@ -2059,15 +2078,22 @@ class XtEngine:
                 forms = forms_of(digits)
                 matches[code.gid] = ("phone", forms)
                 numbers.update(forms)
-            elif code_phone_on and code.code_phone is not None:
-                forms = forms_of(code.code_phone)
-                claim(forms, gid)
-                by_code_phone.append((code, forms))
+            elif code_phone_on:
+                waiting.append(code)
             else:
                 matches[code.gid] = ("no_phone", None)
-        for code, forms in by_code_phone:
+        for code in waiting:
+            gid = code.customer_gid or ""
+            phones = phones_of.get(gid, set())
+            if not phones:
+                matches[code.gid] = ("no_phone", None)
+                continue
+            if len(phones) > 1:
+                matches[code.gid] = ("code_phone_conflict", None)  # G2 r1 F3, Controller ruling
+                continue
+            forms = forms_of(next(iter(phones)))
             holders = set().union(*(claimed[sync.member_no_key(f)] for f in forms))
-            if holders - {code.customer_gid or ""}:
+            if holders - {gid}:
                 matches[code.gid] = ("phone_shared", None)
                 continue
             matches[code.gid] = ("code_phone", forms)
@@ -2098,10 +2124,10 @@ class XtEngine:
                 status = "link_conflict"
             elif kind == "no_phone":
                 status = "no_phone"
-            elif kind == "phone_shared":
+            elif kind in ("phone_shared", "code_phone_conflict"):
                 # Count and ref only: the alert workflow takes no new alert code yet (G0 no-phone S2).
-                status = "phone_shared"
-                summary.ref("phone_shared", code.name)
+                status = kind
+                summary.ref(kind, code.name)
             elif len(found) > 1:
                 self._alert_once(summary, "memberno_conflict", code.gid, code.name)
                 status = "memberno_conflict"
