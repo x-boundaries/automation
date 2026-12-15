@@ -27,7 +27,8 @@
   },
   "account": {
     "expected_sha256": "REPLACE_WITH_SHA256_OF_THE_ACCOUNT_NAME",
-    "masked": "***REPLACE_WITH_LAST_3"
+    "masked": "***REPLACE_WITH_LAST_3",
+    "source": {"operation": "_m=get_corporate", "field": "data.REPLACE_WITH_COMPANY_NAME_KEY"}
   },
   "alert": {
     "enabled": true,
@@ -38,7 +39,6 @@
   "selectors": {
     "logged_in": "REPLACE_WITH_SIGNED_IN_MARKER",
     "signed_out": "REPLACE_WITH_SIGNED_OUT_MARKER",
-    "account_marker": "REPLACE_WITH_ACCOUNT_NAME_ELEMENT",
     "captcha_marker": "REPLACE_WITH_HUMAN_CHECK_ELEMENT",
     "statement_row": "REPLACE_WITH_STATEMENT_ROW",
     "row_month": "REPLACE_WITH_ROW_MONTH_CELL",
