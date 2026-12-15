@@ -164,7 +164,7 @@ When the bridge gave no answer at all (reason `bridge_no_answer`), `detail` says
 - `exit_code`: the process exit code in hex (`0xC00000FD` is a stack overflow);
 - `last_step`: the last step the bridge named on its error output before it stopped, such as `PurchaseInvoice.PartialTransfer`. The bridge writes only fixed step names there.
 
-The file is replaced whole (written to a temporary name, then renamed). The poster rewrites it only when something changed (a new answered `approved_at` or `requested_at` counts, even with the same status and reason), and rewrites a missing one.
+The file is written in place, never by a rename: a temporary copy beside it must re-read to the same bytes, then those bytes go into the existing file, which must re-read to them, and the copy is removed (the stock and AR/AP exporters' own writer, `publish_verified` in `scripts/autocount_stock_balance_hourly.py`). Drive for desktop keeps every file a rename replaces as a parentless numbered copy in the My Drive root. A write that fails leaves the old file and fails the run (`result_write_failed`). The poster rewrites it only when something changed (a new answered `approved_at` or `requested_at` counts, even with the same status and reason), and rewrites a missing one.
 
 ## Settings
 
@@ -218,7 +218,7 @@ Exit codes: 0 fine; 1 bad settings or arguments; 2 needs attention (see `attenti
 
 ## Status file (for the daily health check)
 
-`run --status-dir <folder>` writes `last_run_status.json` into that folder after every run, however the run ended: fine, needing attention, stopped, locked out, failed, or an unexpected error (that one is still raised afterwards, as before). The scheduled task passes a Drive-synced folder, so the daily health check on the server PC can read it. The file is replaced whole (a temporary name, then a rename). Schema `xb.ap_poster.status.v1`; the shared example is [tests/fixtures/ap_poster_status.fake.fixture](../tests/fixtures/ap_poster_status.fake.fixture). It holds closed keys, codes and counts only: never a row id, supplier, creditor, invoice number, amount or path.
+`run --status-dir <folder>` writes `last_run_status.json` into that folder after every run, however the run ended: fine, needing attention, stopped, locked out, failed, or an unexpected error (that one is first recorded in the audit as `run_failed` with reason `unexpected_error` and a `run_end`, so the statuses of the next 24 hours count it, then raised as before; its text is never written). The scheduled task passes a Drive-synced folder, so the daily health check on the server PC can read it. The file is written in place through the same writer as the result files, never by a rename. Schema `xb.ap_poster.status.v1`; the shared example is [tests/fixtures/ap_poster_status.fake.fixture](../tests/fixtures/ap_poster_status.fake.fixture). It holds closed keys, codes and counts only: never a row id, supplier, creditor, invoice number, amount or path.
 
 | Key | Meaning |
 | --- | --- |
@@ -245,7 +245,7 @@ The status file never changes the run: the run goes first, and the poster then w
 
 ## Failure and recovery
 
-- **A run fails** (SQL down, credential missing): exit 2, `run_failed` in the audit, nothing half-done. Fix the cause; the next run carries on.
+- **A run fails** (SQL down, credential missing): exit 2, `run_failed` in the audit, nothing half-done. Fix the cause; the next run carries on. An unexpected error (a bug) exits 1 with Python's error after the same `run_failed` (reason `unexpected_error`).
 - **AutoCount refuses the login** (`ac2_login_refused`; no free licence seat, or a wrong password or an inactive `AUTOPOST`, which AutoCount answers alike). Nothing reaches AutoCount before the login, so nothing is half-done.
   - The run stops calling AutoCount: the approval that met the refusal and every approval behind it are `HELD` `ac2_login_refused` with `retry: "auto"`, and undos wait. Exit 2.
   - A login hold is set (`login_refused` in the audit). While it is set, a run by day makes no login and adds no audit line per row; an approval ticked meanwhile waits for the night too.
@@ -317,7 +317,7 @@ Each step with an owner phrase or a VM change needs the owner's OK at that time.
    - Brimag `tax_code` `NR`, `enabled` false; `from_date` 2027-01-01; `run_budget_seconds` 240.
 
    Then, with that settings file: `check-config` (the server sees the queue folders), `check-schema`, `check-rights --user AUTOPOST`, `probe` (pins), `session-smoke` (one login) and `counts` (note the numbers).
-4. **Install the task** (hold 6) with `--status-dir` the Drive-synced status folder: the installer's dry run, then `-Register`, then one `Start-ScheduledTask` and a look at `last_run_status.json` (`result` `ok`, `dry_run` true). This is a **dry-run soak on the live book**: the poster never logs in, and each real approval gets a `DRY_RUN` row saying it would post or hold. Before any write it proves on the live book the creditor mapping, the `NR` tax code on the live PC lines (else `pc_tax_code_mismatch`, hold 4) and the PC quantities and prices. Wanted before step 6: at least one Brimag row `would: post`, and `counts` unchanged.
+4. **Install the task** (hold 6) with `-StatusDir` the Drive-synced status folder: the installer's dry run, then `-Register`, then one `Start-ScheduledTask` and a look at `last_run_status.json` (`result` `ok`, `dry_run` true). This is a **dry-run soak on the live book**: the poster never logs in, and each real approval gets a `DRY_RUN` row saying it would post or hold. Before any write it proves on the live book the creditor mapping, the `NR` tax code on the live PC lines (else `pc_tax_code_mismatch`, hold 4) and the PC quantities and prices. Wanted before step 6: at least one Brimag row `would: post`, and `counts` unchanged.
 5. **Server PC health settings:** add the `ap_poster` status folder and its `expected` block to the health settings **in the same step as** deploying the health checker that knows the job. The checker wants exact key sets: a checker without the keys in its settings stops at `settings_keys`, and the 07:30 run then fails into the 08:15 dead-man email. Then switch the job on and read back one health run.
 6. **"OK AP posting on Brimag"** (hold 7) together with **"OK AP approvals go-live"** (ap_approvals live step 5): in the settings `dry_run` false and Brimag `enabled` true (no reinstall: the task reads the settings on every run). Watch the first post: `counts` +1, result `POSTED`, no `readback_mismatch_*`, `last_run_status.json` `result` `ok`; accounts open the PI in AutoCount and confirm it.
 7. **Rollback, any time:** create `STOP` in the state folder (instant), or set `dry_run` true; disable the task; undo posted rows from the Sheet. Approvals already in the queue wait; nothing is lost.

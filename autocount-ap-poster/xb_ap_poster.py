@@ -136,6 +136,7 @@ EXIT_LOCKED = 4
 # 4.4). Closed keys and codes and counts only: never a row id, supplier, invoice number, amount or path. The
 # shared example is tests/fixtures/ap_poster_status.fake.fixture.
 STATUS_SCHEMA = "xb.ap_poster.status.v1"
+UNEXPECTED_ERROR = "unexpected_error"  # the ledger code for a run that ended on an unexpected error
 STATUS_NAME = "last_run_status.json"
 STATUS_KEYS = ("schema", "finished_at", "book_live", "dry_run", "exit", "result", "attention", "login_hold", "rows")
 # result by exit code; "failed" when the run itself failed (run_failed, an unreadable audit, a crash)
@@ -511,6 +512,31 @@ def parse_undo(raw: Any, file_row_id: str) -> UndoRequest:
     return UndoRequest(file_row_id, _timestamp(raw["requested_at"], "undo_requested_at_invalid"))
 
 
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"  # holds the exporters' Drive-safe writer
+WRITE_TAG = "write"  # the writer's temp beside a file is ".<name>.write.tmp"
+
+
+def drive_writer() -> Any:
+    """The exporters' Drive-safe writer (scripts/autocount_stock_balance_hourly.py: publish_verified), loaded only
+    when a file is written to a Drive folder."""
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.append(str(SCRIPTS_DIR))
+    import autocount_stock_balance_hourly as stock
+
+    return stock
+
+
+def publish_in_place(target: Path, data: bytes) -> None:
+    """Writes one file into a Drive for desktop folder (the queue's results/, the status folder) in place, never by
+    a rename: Drive keeps every file a rename replaces as a parentless numbered copy in the My Drive root (#117,
+    #416). A temp beside it must re-read to the bytes' hash, then the same bytes go into the existing file (the same
+    file and Drive file ID), which must re-read to the hash; then the temp is removed. Any failure removes the temp
+    (OSError); a failure before the target write leaves the old file as it was."""
+    writer = drive_writer()
+    target.with_name(".%s.%s.tmp" % (target.name, WRITE_TAG)).unlink(missing_ok=True)  # a run stopped mid-write left it
+    writer.publish_verified(target, data, WRITE_TAG)
+
+
 class QueueFolder:
     """Reads approved/ and undo/, writes results/. Never edits or deletes an
     approved or undo file."""
@@ -554,10 +580,10 @@ class QueueFolder:
         folder = self.root / "results"
         if not folder.is_dir():
             raise PosterError("queue_results_folder_missing")
-        target = folder / f"{row_id}.json"
-        temp = folder / f".{row_id}.{secrets.token_hex(4)}.tmp"
-        temp.write_text(json.dumps(result, sort_keys=True, indent=2) + "\n", encoding="utf-8")
-        os.replace(temp, target)
+        try:
+            publish_in_place(folder / f"{row_id}.json", (json.dumps(result, sort_keys=True, indent=2) + "\n").encode("utf-8"))
+        except OSError:
+            raise PosterError("result_write_failed") from None
 
 
 # --------------------------------------------------------------------------
@@ -1540,6 +1566,15 @@ class Poster:
             self.ledger.append("run_failed", reason=exc.code)
             self.summary.failed = exc.code
             self._attention(exc.code)
+        except Exception:
+            # An unexpected error is raised as before, but first ends the run in the ledger, so the status files
+            # of the next 24 hours still count it under run_failed (the error's text is never written).
+            self.summary.failed = UNEXPECTED_ERROR
+            self._attention(UNEXPECTED_ERROR)
+            with contextlib.suppress(Exception):
+                self.ledger.append("run_failed", reason=UNEXPECTED_ERROR)
+                self.ledger.append("run_end", counts=self.summary.counts, attention=sorted(set(self.summary.attention)))
+            raise
         self.ledger.append("run_end", counts=self.summary.counts, attention=sorted(set(self.summary.attention)))
         return EXIT_ATTENTION if self.summary.attention else EXIT_OK
 
@@ -1989,7 +2024,9 @@ def build_status(*, finished: datetime, settings: Settings, exit_code: int, fail
     if ledger is not None:
         codes = attention_24h(ledger, finished)
     else:
-        codes = list(dict.fromkeys(attention)) + (["run_failed"] if result == "failed" else [])
+        codes = list(dict.fromkeys(attention))
+    if result == "failed" and "run_failed" not in codes:
+        codes.append("run_failed")  # a failed run the ledger could not record (or that never read it)
     hold = ledger.login_hold if ledger is not None else None
     status = {
         "schema": STATUS_SCHEMA,
@@ -2037,7 +2074,7 @@ def check_status(status: Any) -> None:
 
 class StatusFolder:
     """Owns the status folder: checked before every write (an existing full path outside the private state
-    folder and the queue folder), written temp-then-replace only."""
+    folder and the queue folder), written in place only, never by a rename (publish_in_place)."""
 
     def __init__(self, folder: str | Path, settings: Settings):
         self.folder = Path(folder)
@@ -2056,13 +2093,8 @@ class StatusFolder:
     def write(self, status: Mapping[str, Any]) -> None:
         check_status(status)
         folder = self.check()
-        target, temp = folder / STATUS_NAME, folder / (STATUS_NAME + ".tmp")
         try:
-            temp.unlink(missing_ok=True)
-            with open(temp, "x", encoding="utf-8", newline="\n") as handle:
-                json.dump(status, handle, indent=2)
-                handle.write("\n")
-            os.replace(temp, target)
+            publish_in_place(folder / STATUS_NAME, (json.dumps(status, indent=2) + "\n").encode("utf-8"))
         except OSError:
             raise PosterError("write_failed") from None
 
@@ -2137,6 +2169,7 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
     # The run's status is left in the status folder however the run ends (bad settings aside: the health check
     # then finds the status file growing old).
     status = RunStatus(args.status_dir, settings, now) if args.status_dir is not None else None
+    ledger: Ledger | None = None
     if args.command == "check-config":
         # A queue_root the server cannot see (for example a Drive folder moved, or not shared with the server's
         # Drive account) would otherwise fail only at the first run.
@@ -2220,9 +2253,10 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
             status.write(code, failed=not locked, attention=[] if locked else [exc.code], ledger=None)
         return code
     except Exception:
-        # An unexpected error still leaves a failed status (Python then exits 1 with the error, as before).
+        # An unexpected error still leaves a failed status (Python then exits 1 with the error, as before). A run
+        # that read the ledger has recorded the failure there, so the status counts it with the day's other runs.
         if status is not None:
-            status.write(EXIT_USAGE, failed=True, attention=[], ledger=None)
+            status.write(EXIT_USAGE, failed=True, attention=[], ledger=ledger)
         raise
     finally:
         reader.close()

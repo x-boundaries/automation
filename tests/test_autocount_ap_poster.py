@@ -16,7 +16,10 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+import os
+import stat
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -2049,6 +2052,77 @@ class CliTests(unittest.TestCase):
 STATUS_FIXTURE = ROOT / "tests" / "fixtures" / "ap_poster_status.fake.fixture"
 
 
+class NoRenameSpy:
+    """os.replace and os.rename, recorded and refused: Drive for desktop keeps every file a rename replaces as a
+    parentless numbered copy in the My Drive root (#117, #416), so no writer may rename into a Drive folder."""
+
+    def __init__(self, case: unittest.TestCase):
+        self.calls: list[tuple[str, str]] = []
+        for name in ("replace", "rename"):
+            patcher = mock.patch.object(os, name, side_effect=self._record(name))
+            patcher.start()
+            case.addCleanup(patcher.stop)
+
+    def _record(self, name):
+        def call(src, dst, *args, **kwargs):
+            self.calls.append((name, str(dst)))
+            raise AssertionError("rename into a Drive folder")
+        return call
+
+
+class DriveWriteTests(PosterCase):
+    """The queue's results/ and the status folder are Drive for desktop folders: each file is written in place
+    through the exporters' Drive-safe writer (a verified temp, then the same bytes into the same file), never by
+    a rename (G2 F1 and P1, PR #489)."""
+
+    def test_results_are_written_in_place_never_renamed(self):
+        self.put(approved())
+        self.run_poster(self.settings())  # DRY_RUN result
+        target = self.tmp / "queue" / "results" / "consign-ex000001.json"
+        identity = os.stat(target).st_ino
+        spy = NoRenameSpy(self)
+        code, _ = self.run_poster(self.posting())  # the result changes to POSTED
+        self.assertEqual((code, spy.calls), (ap.EXIT_OK, []))
+        self.assertEqual(self.result()["status"], "POSTED")
+        self.assertEqual(os.stat(target).st_ino, identity)
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["consign-ex000001.json"])
+        # a temp left by a run stopped mid-write is cleared by the next write of that file
+        (target.parent / ".consign-ex000001.json.write.tmp").write_text("left over", encoding="utf-8")
+        self.undo()
+        self.run_poster(self.posting())
+        self.assertEqual((self.result()["status"], spy.calls), ("CANCELLED", []))
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["consign-ex000001.json"])
+
+    def test_a_result_that_cannot_be_written_fails_the_run_and_keeps_the_old_file(self):
+        self.put(approved())
+        self.run_poster(self.settings())
+        target = self.tmp / "queue" / "results" / "consign-ex000001.json"
+        before = target.read_bytes()
+        os.chmod(target, stat.S_IREAD)
+        self.addCleanup(os.chmod, target, stat.S_IREAD | stat.S_IWRITE)
+        with mock.patch("time.sleep"):  # the writer retries a file a sync client holds
+            code, poster = self.run_poster(self.posting())
+        self.assertEqual((code, poster.summary.failed), (ap.EXIT_ATTENTION, "result_write_failed"))
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["consign-ex000001.json"])
+
+    def test_the_status_file_is_written_in_place_never_renamed(self):
+        status_dir = self.tmp / "drive" / "ap_poster_status"
+        status_dir.mkdir(parents=True)
+        settings = self.settings()
+        ledger = ap.Ledger(self.tmp / "state" / "audit.jsonl", lambda: self.now)
+        ap.RunStatus(status_dir, settings, lambda: self.now, stderr=io.StringIO()).write(ap.EXIT_OK, failed=False, attention=[], ledger=ledger)
+        target = status_dir / ap.STATUS_NAME
+        identity = os.stat(target).st_ino
+        spy = NoRenameSpy(self)
+        err = io.StringIO()
+        ap.RunStatus(status_dir, settings, lambda: self.now, stderr=err).write(ap.EXIT_STOPPED, failed=False, attention=[], ledger=ledger)
+        self.assertEqual((json.loads(err.getvalue())["ap_poster_status"], spy.calls), ("written", []))
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["result"], "stopped")
+        self.assertEqual(os.stat(target).st_ino, identity)
+        self.assertEqual(sorted(p.name for p in status_dir.iterdir()), [ap.STATUS_NAME])
+
+
 class StatusFileTests(unittest.TestCase):
     """`run --status-dir <folder>` (G0 plan 15 Dec 2026, 4.4): after every run the poster leaves a codes-only
     last_run_status.json for the daily health check. A status write never changes the run or its exit code."""
@@ -2220,7 +2294,10 @@ class StatusFileTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_main()
         status = self.status()
-        self.assertEqual((status["result"], status["exit"], status["rows"]), ("failed", 1, None))
+        # The run had read the ledger, so its rows are there; the error's own text never is.
+        self.assertEqual((status["result"], status["exit"]), ("failed", 1))
+        self.assertEqual(status["rows"], {"held_auto": 0, "held_new_tick": 0, "waiting_login": 0, "posted_24h": 0, "dry_run": 0})
+        self.assertEqual(status["attention"], self.zero_attention(run_failed=1, unknown=1))
         self.assertNotIn("example driver error", json.dumps(status))
 
     def test_a_status_folder_that_cannot_be_used_never_changes_the_run(self):
@@ -2244,14 +2321,40 @@ class StatusFileTests(unittest.TestCase):
                 code, out, line = self.run_main(status_dir=folder)
                 self.assertEqual((code, out["ok"], line), (ap.EXIT_OK, True, "status_dir_invalid"))
                 self.assertFalse(any(p.name.startswith(ap.STATUS_NAME) for p in self.tmp.rglob("*")))
-        # a write that fails (the temp name is taken by a folder)
-        (self.status_dir / (ap.STATUS_NAME + ".tmp")).mkdir()
+        # a write that fails (the writer's temp name is taken by a folder)
+        (self.status_dir / (".%s.%s.tmp" % (ap.STATUS_NAME, ap.WRITE_TAG))).mkdir()
         code, out, line = self.run_main()
         self.assertEqual((code, out["ok"], line), (ap.EXIT_OK, True, "write_failed"))
         self.assertFalse((self.status_dir / ap.STATUS_NAME).exists())
         # without --status-dir nothing is written and no status line is printed
         code, _out, line = self.run_main(status_dir=False)
         self.assertEqual((code, line), (ap.EXIT_OK, None))
+
+    def test_an_unexpected_error_still_counts_in_the_next_runs_24h_attention(self):
+        # G2 F2: a run that crashed leaves a run_failed and a run_end, so the clean runs after it keep showing it.
+        self.posting()
+        self.put(approved())
+        self.book.creditor_active = lambda code: (_ for _ in ()).throw(RuntimeError("example driver error"))
+        self.now = at(10, 10, 5)
+        with self.assertRaises(RuntimeError):
+            self.run_main()
+        self.assertEqual(self.status()["attention"]["run_failed"], 1)
+        del self.book.creditor_active
+        self.now = at(10, 10, 20)
+        code, _out, line = self.run_main()
+        status = self.status()
+        self.assertEqual((code, line, status["result"]), (ap.EXIT_OK, "written", "ok"))
+        self.assertEqual(status["attention"], self.zero_attention(run_failed=1, unknown=1))
+        failed = [e for e in map(json.loads, (self.tmp / "state" / "audit.jsonl").read_text(encoding="utf-8").splitlines())
+                  if e["event"] in ("run_failed", "run_end")][:2]
+        self.assertEqual([(e["event"], e.get("reason")) for e in failed], [("run_failed", "unexpected_error"), ("run_end", None)])
+
+    def test_a_writer_that_cannot_load_gives_internal_error_and_never_changes_the_run(self):
+        # G2 F3: the status file's last catch. No approvals, so only the status file needs the writer.
+        with mock.patch.object(ap, "drive_writer", side_effect=ImportError("writer")):
+            code, out, line = self.run_main()
+        self.assertEqual((code, out["ok"], line), (ap.EXIT_OK, True, "internal_error"))
+        self.assertFalse((self.status_dir / ap.STATUS_NAME).exists())
 
     def test_status_dir_goes_with_run_only(self):
         for command in ("status", "check-config", "counts"):
