@@ -1557,6 +1557,7 @@ class ApPosterTests(unittest.TestCase):
             poster_status(login_hold=dict(hold, extra=1)), poster_status(login_hold={"since": "2026-11-19"}),
             poster_status(login_hold=dict(hold, since="19 Nov")), poster_status(login_hold=dict(hold, since=None)),
             poster_status(login_hold=dict(hold, since="2026-11-19T00:05")),
+            poster_status(login_hold=dict(hold, since="2026-02-30")),            # no such day
             poster_status(login_hold=dict(hold, night_failures=-1)),
             poster_status(login_hold=dict(hold, night_failures=True)), poster_status(login_hold=[]),
             poster_status(exit=4, result="locked", rows=None, login_hold=hold),  # a hold needs the ledger's rows
