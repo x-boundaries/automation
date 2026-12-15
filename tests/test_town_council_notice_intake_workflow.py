@@ -371,8 +371,12 @@ class StaticContractTests(unittest.TestCase):
     def test_trigger_polls_for_notices_with_attachments_only(self) -> None:
         trigger = self.nodes["Watch Mailbox For Town Council Notices"]
         self.assertEqual("n8n-nodes-base.gmailTrigger", trigger["type"])
+        # v1.4 is what n8n 3.0 runs every older Gmail Trigger as (#332 slice C); it caps each poll at maxResults.
+        self.assertEqual(1.4, trigger["typeVersion"])
+        self.assertEqual(10, trigger["parameters"]["maxResults"])
+        self.assertIs(True, trigger["parameters"]["simple"])
         self.assertEqual([{"mode": "everyMinute"}], trigger["parameters"]["pollTimes"]["item"])
-        self.assertEqual('subject:"' + SUBJECT + '" has:attachment', trigger["parameters"]["filters"]["q"])
+        self.assertEqual({"q": 'subject:"' + SUBJECT + '" has:attachment'}, trigger["parameters"]["filters"])
         self.assertEqual(["Intake Settings"], self.target("Watch Mailbox For Town Council Notices"))
 
     def test_http_nodes_are_bounded_and_my_drive_only(self) -> None:
