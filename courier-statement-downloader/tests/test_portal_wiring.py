@@ -19,7 +19,7 @@ import unittest
 from courier_statement_downloader.config import parse_config
 from courier_statement_downloader.errors import CourierError
 from courier_statement_downloader.guard import PathTemplate, ReadRule
-from courier_statement_downloader.portal import PlaywrightPortal, account_digest, answer_ret
+from courier_statement_downloader.portal import PlaywrightPortal, account_digest, answer_json, ret_of
 
 PORTAL = "https://portal.example.com"
 API = "https://api.example.com"
@@ -340,12 +340,12 @@ class PortalWiringTests(unittest.TestCase):
         self.assertEqual(self.route(FakeRequest("GET", PORTAL + "/assets/app.js")).actions, ["continue"])
 
     def test_answer_ret_reads_the_top_level_number_only(self) -> None:
-        self.assertEqual(answer_ret(b'{"ret": 0}'), 0)
-        self.assertEqual(answer_ret(b'\xef\xbb\xbf{"ret": 10001}'), 10001)
+        self.assertEqual(ret_of(answer_json(b'{"ret": 0}')), 0)
+        self.assertEqual(ret_of(answer_json(b'\xef\xbb\xbf{"ret": 10001}')), 10001)
         for body in (b'{"data": {"ret": 0}}', b'[{"ret": 0}]', b'{"ret": 1.5}', b'{"ret": null}', b"\xff",
                      b'{"ret": 0, "pad": "' + b"x" * 300_000 + b'"}'):
             with self.subTest(body=body[:30]):
-                self.assertIsNone(answer_ret(body))
+                self.assertIsNone(ret_of(answer_json(body)))
 
     # --- page loads --------------------------------------------------------
 

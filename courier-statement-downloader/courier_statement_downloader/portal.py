@@ -98,15 +98,11 @@ def answer_json(body: bytes) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def _ret_of(data: dict | None) -> int | None:
+def ret_of(data: dict | None) -> int | None:
+    """The answer object's top-level integer ``ret``, or None."""
+
     ret = data.get("ret") if data is not None else None
     return ret if isinstance(ret, int) and not isinstance(ret, bool) else None
-
-
-def answer_ret(body: bytes) -> int | None:
-    """The top-level ``ret`` of a JSON answer, or None. Nothing else is read."""
-
-    return _ret_of(answer_json(body))
 
 
 def _value_type(value: object) -> str:
@@ -149,7 +145,7 @@ class AccountAnswerCheck:
         """One answer to the pinned operation: its status and parsed object (or None)."""
 
         self._seen += 1
-        if not (200 <= status < 300 and _ret_of(data) == 0):
+        if not (200 <= status < 300 and ret_of(data) == 0):
             return
         self._ret_zero += 1
         node: object = data
@@ -331,7 +327,7 @@ class PlaywrightPortal:
             data = answer_json(response.body())
         except Exception:
             data = None
-        ret = _ret_of(data)
+        ret = ret_of(data)
         if decision.category == "read" and self.account.pinned(urlsplit(url).query):
             self.account.note(status, data)
         del data
