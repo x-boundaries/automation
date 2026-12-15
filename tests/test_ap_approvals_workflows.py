@@ -1126,14 +1126,14 @@ class DailyNoticeTests(unittest.TestCase):
         self.assertEqual([
             {"cells": ["Example Consignor", "...002", "5 Nov 2026", "Posted"], "sub": "AutoCount PI-00123",
              "tones": ["none", "none", "none", "pos"]},
-            {"cells": ["Example Consignor", "...003", "5 Nov 2026", "Held"], "sub": "Tried again on every run (item_not_found)",
+            {"cells": ["Example Consignor", "...003", "5 Nov 2026", "Held"], "sub": "Tried again by itself (item_not_found)",
              "tones": ["none", "none", "none", "warn"]},
             {"cells": ["Example Consignor", "...005", "5 Nov 2026", "Dry run"], "sub": "Would hold",
              "tones": ["none", "none", "none", "muted"]},
             {"cells": ["Example Consignor", "...006", "5 Nov 2026", "Cancelled"], "tones": ["none", "none", "none", "muted"]}],
             section["rows"])
         self.assertEqual(["- Example Consignor | ...002 | 5 Nov 2026 | Posted: AutoCount PI-00123",
-                          "- Example Consignor | ...003 | 5 Nov 2026 | Held: Tried again on every run (item_not_found)"],
+                          "- Example Consignor | ...003 | 5 Nov 2026 | Held: Tried again by itself (item_not_found)"],
                          posted["lines"][3:5])
         for request in (approve, posted):
             with self.subTest(request["kind"]):
@@ -1192,9 +1192,9 @@ class DailyNoticeTests(unittest.TestCase):
         held.append(sheet_row("consign-0123456789ab0003", status="HELD", status_at=sgt(NOW_MS - MINUTE), note="Checked by accounts"))
         (posted,) = self.build(held)
         self.assertEqual("0 posted, 2 held, 1 not posted, 0 cancelled, 0 dry run", posted["short"])
-        self.assertEqual([("Held", "Tried again on every run (item_not_found)"),
+        self.assertEqual([("Held", "Tried again by itself (item_not_found)"),
                           ("Not posted", "Fix the cause, clear Approve and tick it again (ac2_refused_other)"),
-                          ("Held", "Tried again on every run (see the note in the Sheet)")],
+                          ("Held", "Tried again by itself (see the note in the Sheet)")],
                          [(r["cells"][3], r["sub"]) for r in posted["report"]["sections"][0]["rows"]])
         self.assertNotIn("posts by itself", json.dumps(posted))
         self.assertTrue(notice_accepted(posted)["valid"], posted)
@@ -1208,6 +1208,50 @@ class DailyNoticeTests(unittest.TestCase):
         self.assertEqual("NOTICE_SHORT", self.refused(old_short))
         self.assertEqual("NOTICE_KEYS", self.refused(lines_only))
         self.assertEqual("NOTICE_REPORT_VALUE", self.refused(promise))
+
+    def test_an_approval_held_by_a_refused_autocount_login_waits_for_tonight(self) -> None:
+        # #117 S4 (Controller decision D1 A): after a refused AutoCount login every approval waits for the poster's
+        # night run, so neither the Sheet note nor the daily email may say "tried again on every run". The note comes
+        # from the real Sync, as the Sheet holds it; a guard hold keeps the general wording.
+        t1 = NOW_MS - 40 * MINUTE
+        rows, files, contents = [], [], {}
+        for index, reason in enumerate(("ac2_login_refused", "item_not_found")):
+            row_id = "consign-0123456789ab%04d" % (index + 1)
+            rows.append(sheet_row(row_id, status="APPROVED", approve=True, status_at=sgt(t1)))
+            files += [queue_file("approved", row_id, t1), queue_file("results", row_id, NOW_MS - 10 * MINUTE)]
+            contents[files[-2]["id"]] = approved_file(row_id, t1)
+            contents[files[-1]["id"]] = result_file(row_id, "HELD", NOW_MS - 10 * MINUTE, reason=reason, approved_at=sgt(t1),
+                                                    retry="auto")
+        sync = SyncRound(rows, files, contents)
+        notes = [sync.update(r["row_id"])["note"] for r in rows]
+        self.assertEqual("Held (ac2_login_refused): AutoCount refused the poster's login (no free seat, or the login"
+                         " failed). The poster tries it again by itself tonight, after midnight. No need to tick again.",
+                         notes[0])
+        self.assertNotIn("every run", notes[0])
+        self.assertTrue(notes[1].startswith("Held (item_not_found): the poster tries it again on every run"), notes[1])
+        held = [sheet_row(r["row_id"], status="HELD", approve=True, status_at=sgt(NOW_MS - MINUTE), note=note)
+                for r, note in zip(rows, notes)]
+        (posted,) = self.build(held)
+        self.assertEqual("0 posted, 2 held, 0 not posted, 0 cancelled, 0 dry run", posted["short"])
+        tonight = "Tried again tonight by itself, no action needed (ac2_login_refused)"
+        self.assertEqual([("Held", tonight), ("Held", "Tried again by itself (item_not_found)")],
+                         [(r["cells"][3], r["sub"]) for r in posted["report"]["sections"][0]["rows"]])
+        self.assertEqual(["- Example Consignor | ...001 | 5 Nov 2026 | Held: " + tonight,
+                          "- Example Consignor | ...002 | 5 Nov 2026 | Held: Tried again by itself (item_not_found)"],
+                         posted["lines"][3:5])
+        self.assertNotIn("every run", json.dumps(posted))
+        accepted = notice_accepted(posted)
+        self.assertTrue(accepted["valid"], accepted)
+        self.assertEqual(posted["report"], accepted["report"])
+        # The sender rebuilds each line from its codes: the general line for a refused login, or the tonight line
+        # for a guard hold, is refused.
+        rows_out = posted["report"]["sections"][0]["rows"]
+        for first, second in ((dict(rows_out[0], sub="Tried again by itself (ac2_login_refused)"), rows_out[1]),
+                              (rows_out[0], dict(rows_out[1], sub="Tried again tonight by itself, no action needed"
+                                                                  " (item_not_found)"))):
+            forged = dict(posted, report=dict(posted["report"], sections=[dict(posted["report"]["sections"][0],
+                                                                               rows=[first, second])]))
+            self.assertEqual("NOTICE_REPORT_VALUE", self.refused(forged))
 
     def test_more_than_twenty_and_no_page_link(self) -> None:
         rows = [sheet_row("consign-0123456789ab%04d" % i) for i in range(23)]

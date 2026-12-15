@@ -65,6 +65,7 @@ automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the
 | `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
 | `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
 | `HELD`, note `Held (...)` | a check failed before AutoCount was called (reason codes in the note); the poster keeps the approval and checks it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
+| `HELD`, note `Held (ac2_login_refused)` | AutoCount refused the poster's login (no free seat, or the login failed). After that the poster makes no AutoCount login until its night run, just after midnight, so every approval waits for tonight | nothing: the poster tries it again by itself tonight. Ticking again changes nothing |
 | `HELD`, note `Not posted (...)` | AutoCount or the poster's link to it refused this approval (for example a closed period, a credit limit, or an AutoCount update); the poster never tries this approval again | fix the cause (ask accounts if unsure), then clear **Approve**: at the next sync the row goes back to `WAITING` with the note `Ready to approve again (last try not posted: <reason codes>)`, and a new **Approve** sends it again |
 | `POSTED` | the PI is in AutoCount (`ac2_doc_no`) | check it in AutoCount; tick **Undo** only to cancel it |
 | `UNDO_REQUESTED` | the undo file is written; the poster cancels the PI on its next run | nothing |
@@ -117,7 +118,8 @@ notice is one table-first email: a status word, one top line, one table **Suppli
   waiting invoice with a `WAITING` badge. Ref `apapprove:<date>`, so one per day.
 - `AP_POSTED`, every day at 09:00 when the poster answered in the last 24 hours: title "Invoice posting, last 24
   hours", the counts as the top line, one row per answer: Posted (green, with the AutoCount number under the
-  supplier), Held (amber: "Tried again on every run (<reason codes>)"), Not posted (red: "Fix the cause, clear Approve
+  supplier), Held (amber: "Tried again by itself (<reason codes>)", or "Tried again tonight by itself, no action needed
+  (ac2_login_refused)" when AutoCount refused the poster's login), Not posted (red: "Fix the cause, clear Approve
   and tick it again (<reason codes>)": AutoCount or its link refused it), Cancelled, Dry run ("Would post" or "Would
   hold"). Status TO DO when anything was posted, held or not posted, else INFO. Ref `apposted:<date>`.
 
