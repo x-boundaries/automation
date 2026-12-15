@@ -1767,7 +1767,8 @@ class XtLayoutTests(XtBase):
 class XtAlertTests(XtBase):
     CODES = ("settings_invalid", "sheet_read_failed", "sheet_layout_changed", "sheet_too_long", "token_failed", "too_many_rows",
              "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed", "rows_moved",
-             "sheet_reread_failed", "sheet_write_failed", "day_record_unreadable", "phone_failed")
+             "sheet_reread_failed", "sheet_write_failed", "day_record_unreadable", "phone_failed",
+             "phone_header_missing")
 
     # #117 email tables: the subject is the outcome (decision 1A), one fixed title per problem code. Pinned word for word.
     TITLES = {
@@ -1787,6 +1788,7 @@ class XtAlertTests(XtBase):
         "sheet_write_failed": "XT trip codes: row results not written back to the sheet",
         "day_record_unreadable": "XT trip codes: day's count of travellers not readable",
         "phone_failed": "XT trip codes: traveller phones not copied onto codes",
+        "phone_header_missing": "XT trip codes: traveller phone column not found",
     }
     COUNTED = {"too_many_rows", "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed",
                "rows_moved", "sheet_reread_failed", "sheet_write_failed", "phone_failed"}
@@ -1969,8 +1971,12 @@ S1_LAYOUT_PAIRS = [
      "const READ_ONLY_ROLES = ['ready', 'invoice', 'traveller', 'name', 'email', 'trip', 'deposit', 'departure'];"),
     ("  if (names.phone && !names.customer) return null; // a code's phone is checked against the row's customer (4c)\n",
      ''),
+    ("    if (hits.length !== 1) {\n      // G2 L5 (Controller, 15 Dec 2026): without exactly one phone header only the phone sync (4c) is skipped.\n"
+     "      if (role === 'phone') { at[role] = -1; continue; }\n      return null;\n    }\n",
+     "    if (hits.length !== 1) return null;\n"),
 ]
 S1_CHECK_EXTRA_PAIRS = [
+    ("if (phoneHeaderMissing) problems.push({ code: 'phone_header_missing' }); // 4c, G2 L5\n", ''),
     ("// 4c. The traveller's phone onto the code (#355 S1): every made code (DONE or ADOPTED) is checked for the\n//    admin-only metafield xb_xt.traveller_phone, so Decide Code Writes can copy the sheet's WhatsApp phone onto it.\n",
      ''),
     ("// The phone checks (4c) go after the row lookups, also when the lookup brake held the rows.\nconst sent = queued.concat(phoneItems);\nconst plan = decided.map((d) => ({ row: d.row, status: d.status, message: d.message }));\nif (dryRun) {\n  return [{ json: { mode: sent.length ? 'lookup' : 'dry_run', dry_run: true, decided, updates: [], lookups: sent, accounts, made_today: madeToday,\n    plan, problems: [], summary: { rows: rows.length, ready: todo.length, decided: decided.length, lookups: queued.length,\n      held: queued.length === lookups.length ? 0 : lookups.length, ...phoneSummary } } }];\n}\nreturn [{ json: { mode: sent.length ? 'lookup' : (decided.length ? 'sheet_only' : 'no_change'), dry_run: false, decided,\n  updates: sent.length ? [] : decided, lookups: sent, accounts, made_today: madeToday, plan: [], problems,\n  summary: { rows: rows.length, ready: todo.length, decided: decided.length, lookups: queued.length, ...phoneSummary } } }];",
@@ -1981,7 +1987,7 @@ S1_WRITES_PAIRS = [
      ''),
     ("const PHONE_NS = 'xb_xt';\nconst PHONE_KEY = 'traveller_phone';\nconst phoneDone = (write, result) => {\n  if (!result || typeof result !== 'object' || result.error !== undefined) return false;\n  if (Array.isArray(result.errors) && result.errors.length) return false;\n  const answer = result.data && result.data[write.op === 'set' ? 'metafieldsSet' : 'metafieldsDelete'];\n  if (!answer || !Array.isArray(answer.userErrors) || answer.userErrors.length) return false;\n  if (write.op === 'clear') {\n    const gone = Array.isArray(answer.deletedMetafields) && answer.deletedMetafields.length === 1 ? answer.deletedMetafields : null;\n    return Boolean(gone && (gone[0] === null\n      || (gone[0].ownerId === write.node_id && gone[0].namespace === PHONE_NS && gone[0].key === PHONE_KEY)));\n  }\n  const set = Array.isArray(answer.metafields) && answer.metafields.length === 1 ? answer.metafields[0] : null;\n  return Boolean(set && set.namespace === PHONE_NS && set.key === PHONE_KEY && set.value === write.number);\n};\n\nlet failed = 0;\nlet phoneWrites = 0;\nlet phoneFailed = 0;\nwrites.forEach((write, i) => {\n  if (write.kind === 'phone') {\n    phoneWrites += 1;\n    if (!(results.length === writes.length && phoneDone(write, results[i]))) phoneFailed += 1;\n    return;\n  }\n  const ok = results.length === writes.length && done(write, results[i]);",
      'let failed = 0;\nwrites.forEach((write, i) => {\n  const ok = results.length === writes.length && done(write, results[i]);'),
-    ("if (failed) problems.push({ code: 'write_failed', count: failed });\nif (phoneFailed) problems.push({ code: 'phone_failed', count: phoneFailed });\nconst codeWrites = writes.length - phoneWrites;\nreturn [{ json: { mode: 'written', dry_run: false, updates, problems,\n  summary: { writes: codeWrites, done: codeWrites - failed, failed, phone_writes: phoneWrites, phone_failed: phoneFailed } } }];",
+    ("if (failed) problems.push({ code: 'write_failed', count: failed });\n// G2 L2: one phone_failed entry a run; a failed read (Decide Code Writes) and failed writes here add up.\nconst earlierPhone = problems.findIndex((p) => p && p.code === 'phone_failed');\nif (phoneFailed && earlierPhone >= 0) {\n  problems[earlierPhone] = { ...problems[earlierPhone], count: problems[earlierPhone].count + phoneFailed };\n} else if (phoneFailed) problems.push({ code: 'phone_failed', count: phoneFailed });\nconst codeWrites = writes.length - phoneWrites;\nreturn [{ json: { mode: 'written', dry_run: false, updates, problems,\n  summary: { writes: codeWrites, done: codeWrites - failed, failed, phone_writes: phoneWrites, phone_failed: phoneFailed } } }];",
      "if (failed) problems.push({ code: 'write_failed', count: failed });\nreturn [{ json: { mode: 'written', dry_run: false, updates, problems,\n  summary: { writes: writes.length, done: writes.length - failed, failed } } }];"),
 ]
 S1_SETTINGS_PAIRS = [
@@ -2510,15 +2516,53 @@ class XtTravellerPhoneTests(XtBase):
         self.assertEqual(self.items(with_column), [])
         self.assertEqual([l["row"] for l in with_column["lookups"]], [3])
 
-    def test_the_phone_role_needs_its_header_a_read_only_place_and_the_customer_column(self):
+    def test_the_phone_role_needs_a_read_only_place_and_the_customer_column(self):
         out = self.phone_check(made(1, mobile(1234567)), customer="")
         self.assertEqual(out["problems"], [{"code": "settings_invalid", "count": 1}], "phone without customer column")
-        out = self.check(sheet(made(1, "")[:4] + made(1, "")[5:]), settings(SHEET_LAYOUT=layout(phone=PHONE)))
-        self.assertEqual(out["problems"], [{"code": "sheet_layout_changed", "count": 1}], "the header must exist")
         moved = HEADERS + [PHONE]
         out = self.check({"values": [moved]}, settings(SHEET_LAYOUT=layout(phone=PHONE)))
         self.assertEqual(out["problems"], [{"code": "sheet_layout_changed", "count": 1}],
                          "the phone is read only: it sits in the consultant's block")
+
+    def test_a_missing_renamed_or_doubled_phone_header_skips_only_the_phone_sync(self):
+        # G2 L5 (Controller ruling, 15 Dec 2026): the consultant must not be able to stop code making by renaming the
+        # WhatsApp column. Without exactly one such header the run goes on exactly as without the phone role, sends no
+        # phone read, and raises one phone_header_missing (emailed once a day).
+        rows = [made(1, mobile(1234567)), prow(mobile(1234568), invoice="INV-000002", email="todo2@example.com")]
+        today = self.check(sheet(*[r[:4] + r[5:] for r in rows]), settings(SHEET_LAYOUT=layout(phone="")))
+        renamed = PHONE_HEADERS[:4] + ["WhatsApp no."] + PHONE_HEADERS[5:]
+        doubled = PHONE_HEADERS[:4] + [PHONE, PHONE] + PHONE_HEADERS[5:]
+        cases = {"missing": (sheet(*[r[:4] + r[5:] for r in rows]), ),
+                 "renamed": (sheet(*rows, header=renamed), ),
+                 "doubled": (sheet(*[r[:5] + [r[4]] + r[5:] for r in rows], header=doubled), )}
+        for case, (values,) in cases.items():
+            with self.subTest(case=case):
+                out = self.check(values, settings(SHEET_LAYOUT=layout(phone=PHONE)))
+                self.assertEqual(out["problems"], [{"code": "phone_header_missing"}])
+                self.assertEqual(self.items(out), [], "no phone read")
+                self.assertEqual(out["lookups"], today["lookups"], "the row lookups are exactly as without the role")
+                self.assertEqual((out["mode"], out["decided"]), (today["mode"], today["decided"]))
+                self.assertEqual({k: out["summary"][k] for k in ("phone_codes", "phone_invalid", "phone_header_missing")},
+                                 {"phone_codes": 0, "phone_invalid": 0, "phone_header_missing": 1})
+                # It travels through Decide Code Writes with the rows' own result.
+                decided = self.decide(out, [answer(customer(7002, "todo2@example.com"))])
+                self.assertEqual([w["kind"] for w in decided["writes"]], ["create"])
+                self.assertEqual(decided["problems"], [{"code": "phone_header_missing"}])
+        # With the header back (or no phone role at all) nothing is raised.
+        self.assertEqual(self.phone_check(*rows)["problems"], [])
+        self.assertEqual(self.phone_check(*rows)["summary"]["phone_header_missing"], 0)
+        self.assertEqual(today["problems"], [])
+        # A run with nothing to look up still emails it: the problem reaches Error To Email through Rows To Update.
+        out = self.check(sheet(made(1, "")[:4] + made(1, "")[5:]), settings(SHEET_LAYOUT=layout(phone=PHONE)))
+        self.assertEqual((out["mode"], out["problems"]), ("no_change", [{"code": "phone_header_missing"}]))
+        # A dry run shows it in its summary and emails nothing.
+        dry = self.check(values, settings(SHEET_LAYOUT=layout(phone=PHONE), DRY_RUN=True))
+        self.assertEqual((dry["problems"], dry["summary"]["phone_header_missing"]), ([], 1))
+
+    def test_the_phone_header_problem_is_emailed_once_a_day_without_a_count(self):
+        (sent,) = self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_header_missing"}]}], {})
+        self.assertEqual(sent["json"]["alert"]["key"], "phone_header_missing")
+        self.assertEqual(self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_header_missing"}]}], {}), [])
 
     # ---- the Shopify side ---- #
     def test_a_new_phone_is_set_a_changed_one_updated_and_a_cleared_one_removed(self):
@@ -2676,6 +2720,24 @@ class XtTravellerPhoneTests(XtBase):
         nxt = self.phone_check(made_now, made(1, mobile(1234567)))
         self.assertEqual([(c["row"], c["code"], c["number"]) for c in self.checks(nxt)],
                          [(2, "XT-INV000100", member_no(8888888)), (3, "XT-INV000001", member_no(1234567))])
+
+    def test_a_read_and_a_write_failure_in_one_run_are_one_phone_failed_problem(self):
+        # G2 L2: Decide Code Writes raises phone_failed for a failed read, Check Code Writes for a failed write in
+        # the same run; they are one entry with the counts added, so the email lists it once under its own subject.
+        more = self.phone_check(*[made(n, mobile(1234560 + n)) for n in range(1, 32)])
+        self.assertEqual(len(self.items(more)), 2)
+        nodes = {c["code"]: phone_node(c["row"] - 1) for c in self.checks(more)}
+        answers = [phone_answer(more["lookups"][0], nodes), {"error": "500"}]
+        decided = self.decide(more, answers)
+        self.assertEqual(decided["problems"], [{"code": "phone_failed", "count": 6}])
+        writes = self.phone_writes(decided)
+        results = [phone_ok(w) for w in writes]
+        results[0] = {"error": "422"}
+        out = self.check_writes(decided, results)
+        self.assertEqual(out["problems"], [{"code": "phone_failed", "count": 7}])
+        self.assertEqual(decided["problems"], [{"code": "phone_failed", "count": 6}], "the earlier entry is not changed")
+        (sent,) = self.run_node(BUILD_ALERT, [out], {})
+        self.assertEqual(sent["json"]["alert"]["key"], "phone_failed", "one problem, not 'several run problems'")
 
     def test_a_phone_failure_emails_once_a_day(self):
         (sent,) = self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_failed", "count": 2}]}], {})
