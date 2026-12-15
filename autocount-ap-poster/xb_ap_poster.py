@@ -561,6 +561,7 @@ class RowState:
     new_tick: bool = False  # HELD and never tried again for this approval (RETRY_NEW_TICK)
     approved_at: str | None = None  # the approval the latest post or hold answer answers
     requested_at: str | None = None  # the undo the latest undo answer answers (None after a new approval answer)
+    before_cancel: tuple[list[str], dict[str, Any] | None, bool, str | None] | None = None  # the answer a refused cancel login puts back
 
 
 @dataclass
@@ -624,6 +625,9 @@ class Ledger:
         if not isinstance(row_id, str):
             return
         r = self.row(row_id)
+        if kind == "cancel_intent":
+            # The row's answer before this cancel (a cancel starts only from POSTED), put back if its login is refused.
+            r.before_cancel = (list(r.reasons), r.detail, r.new_tick, r.requested_at)
         if kind in ("evaluated", "post_intent", "posted", "post_released", "cancel_intent", "cancelled", "post_not_made", "cancel_not_made",
                     "post_login_refused"):
             r.detail = e.get("detail")
@@ -662,9 +666,14 @@ class Ledger:
             # Held and tried again by itself (retry "auto"): the approval is not used up (no refused_keys entry).
             r.status, r.reasons = "HELD", [LOGIN_REFUSED]
         elif kind == "cancel_login_refused":
-            # The PI stands and the undo stays pending (no undo_processed). The row's answer goes back to its post,
-            # so the approval Sheet keeps waiting for the undo instead of showing it refused.
-            r.status, r.requested_at = "POSTED", None
+            # The PI stands and the undo stays pending (no undo_processed). The row's answer goes back to what it was
+            # before the cancel (the post, or an earlier undo answer), so the result file is not rewritten and the
+            # approval Sheet keeps waiting for this undo instead of showing it refused.
+            if r.before_cancel is None:
+                raise PosterError("audit_line_invalid")  # always follows its cancel_intent
+            r.status = "POSTED"
+            reasons, r.detail, r.new_tick, r.requested_at = r.before_cancel
+            r.reasons = list(reasons)
             if self.login_hold is not None:
                 self.login_hold.waiting_undos.add(e["undo_key"])
 
@@ -845,27 +854,34 @@ class SqlReader:
             conn_str = ";".join(parts) + ";"
             try:
                 if self._connect is not None:
-                    self._conn = self._connect(conn_str)
+                    conn = self._connect(conn_str)
                 else:
                     import pyodbc  # type: ignore
 
-                    self._conn = pyodbc.connect(conn_str, autocommit=True, timeout=15)
-                    self._conn.timeout = int(s["query_timeout_seconds"])
+                    conn = pyodbc.connect(conn_str, autocommit=True, timeout=15)
+                    conn.timeout = int(s["query_timeout_seconds"])
             except Exception:  # noqa: BLE001 - driver text may hold connection details
                 raise PosterError("sql_connect_failed") from None
             finally:
                 del conn_str, parts
             try:
-                check_sql_identity(self._rows("identity")[0], self.settings)
-            except PosterError:
-                self.close()  # a refused connection is never used
-                raise
+                rows = self._rows("identity", conn=conn)
+                if not rows:
+                    raise PosterError("sql_identity_unreadable")
+                check_sql_identity(rows[0], self.settings)
+            except BaseException as exc:
+                with contextlib.suppress(Exception):
+                    conn.close()  # a refused or unchecked connection is never kept
+                if isinstance(exc, PosterError) or not isinstance(exc, Exception):
+                    raise
+                raise PosterError("sql_identity_unreadable") from None
+            self._conn = conn  # kept only once its identity check passed
         return self._conn
 
-    def _rows(self, name: str, *params: Any) -> list[dict[str, Any]]:
+    def _rows(self, name: str, *params: Any, conn: Any = None) -> list[dict[str, Any]]:
         sql = SQL[name]
         assert_read_only(sql)
-        conn = self._connection() if name != "identity" else self._conn
+        conn = self._connection() if conn is None else conn
         try:
             cursor = conn.cursor()
             cursor.execute(sql, *params)

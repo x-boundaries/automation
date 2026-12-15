@@ -1111,6 +1111,44 @@ class LoginRefusalTests(PosterCase):
         self.assertEqual((self.result()["status"], self.result()["requested_at"]), ("CANCELLED", "2027-01-10T14:10:00+08:00"))
         self.assertIsNone(self.ledger().login_hold)
 
+    def test_a_retried_undo_refused_at_login_keeps_the_earlier_undo_answer(self):
+        # G2 15 Dec F1: the first undo was refused by AutoCount, accounts cleared Undo and ticked it again, and the
+        # new cancel's login was refused. The result became POSTED with the old undo reason and no requested_at,
+        # which the approval workflow reads as an undo answer with no key (AP_RESULT_KEY_MISMATCH every run).
+        self.posted()
+        self.bridge.cancel_mode = "refused"
+        self.undo(at="2027-01-10T13:50:00+08:00")
+        self.run_at(at(10, 14, 0))
+        refused_answer = self.result()
+        self.assertEqual((refused_answer["status"], refused_answer["reason"], refused_answer["requested_at"]),
+                         ("POSTED", "undo_ac2_refused_cancel", "2027-01-10T13:50:00+08:00"))
+        self.undo(at="2027-01-10T14:10:00+08:00")
+        self.bridge.cancel_mode = "login_refused"
+        _, poster = self.run_at(at(10, 14, 20))
+        self.assertEqual(len(self.bridge.cancels), 2)
+        self.assertEqual(self.result(), refused_answer, "the earlier undo answer stands until the retried undo is answered")
+        self.assertNotIn("result_written", [e["event"] for e in self.last_run()])
+        replay = self.ledger()
+        self.assertEqual(replay.rows, poster.ledger.rows)
+        self.bridge.cancel_mode = "ok"
+        self.run_at(at(11, 0, 5))
+        self.assertEqual((self.result()["status"], self.result()["requested_at"]), ("CANCELLED", "2027-01-10T14:10:00+08:00"))
+
+    def test_a_first_undo_refused_at_login_keeps_the_post_answer_with_its_detail(self):
+        # G2 15 Dec F1, first undo: a post answer that carries detail (posted after a bridge error) lost it.
+        self.put(approved(body=small(1)))
+        self.bridge.mode = "error_but_saved"
+        self.run_at(at(10, 10, 0))
+        posted_answer = self.result()
+        self.assertEqual((posted_answer["status"], posted_answer["reason"]), ("POSTED", "posted_after_bridge_error"))
+        self.assertIn("detail", posted_answer)
+        self.undo(at="2027-01-10T14:10:00+08:00")
+        self.bridge.cancel_mode = "login_refused"
+        _, poster = self.run_at(at(10, 14, 20))
+        self.assertEqual(len(self.bridge.cancels), 1)
+        self.assertEqual(self.result(), posted_answer)
+        self.assertEqual(self.ledger().rows, poster.ledger.rows)
+
     def test_an_undo_ticked_during_a_hold_waits_for_the_night(self):
         self.posted("consign-ex000001")
         self.put(approved(row_id="consign-ex000002", body=small(2)))
@@ -1755,6 +1793,50 @@ class SqlIdentityTests(unittest.TestCase):
                     else:
                         self.assertEqual(out["error"], "sql_identity_privileged")
                     self.assertEqual(book.texts, [ap.SQL["identity"]], "nothing but the identity query ran")
+
+    def test_a_refused_connection_is_never_kept_for_the_next_read(self):
+        # G2 15 Dec F2: the connection was kept before its identity check passed; a refused one must be closed
+        # and every later read must check a new connection again.
+        connected = []
+
+        def connect(conn_str):
+            book = RecordingBook(ac22_book(sysadmin=1))
+            self.addCleanup(book.conn.close)
+            connected.append(book)
+            return book
+
+        reader = ap.SqlReader(ap.parse_settings(self.settings()), connect=connect)
+        for _ in range(2):
+            with self.assertRaises(ap.PosterError) as caught:
+                reader.missing_columns()
+            self.assertEqual(caught.exception.code, "sql_identity_privileged")
+        self.assertEqual(len(connected), 2, "the refused connection was not reused")
+        self.assertEqual([b.texts for b in connected], [[ap.SQL["identity"]]] * 2)
+
+    def test_an_unreadable_identity_is_refused_and_its_connection_closed(self):
+        class NoRows:
+            closed = 0
+            description = [("login_name",), ("db",), ("is_sysadmin",), ("is_db_owner",)]
+
+            def cursor(self):
+                return self
+
+            def execute(self, sql, *params):
+                if sql != ap.SQL["identity"]:
+                    raise AssertionError("a business query ran on an unchecked connection")
+
+            def fetchall(self):
+                return []
+
+            def close(self):
+                NoRows.closed += 1
+
+        reader = ap.SqlReader(ap.parse_settings(self.settings()), connect=lambda conn_str: NoRows())
+        for _ in range(2):
+            with self.assertRaises(ap.PosterError) as caught:
+                reader.missing_columns()
+            self.assertEqual(caught.exception.code, "sql_identity_unreadable")
+        self.assertEqual(NoRows.closed, 2)
 
     def test_allow_privileged_identity_keeps_the_windows_login_working(self):
         book = RecordingBook(ac22_book(sysadmin=1, db_owner=1))
