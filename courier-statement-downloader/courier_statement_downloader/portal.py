@@ -33,9 +33,16 @@ LL_SIGN_IN_NEEDED and one fixed reason, with no retry and no second page:
   the statement page needs (``session.needed_operations``), or the signed-in
   page not showing within one step's time.
 
-Before anything else is read, the account shown on the page is checked against
-a hash in the config (LL_WRONG_ACCOUNT on a mismatch); the value itself is
-never kept or printed.
+The account is checked before anything is listed or downloaded, and a
+keep-alive is LL_OK only once it matched. The page shows no account name, so
+the check reads the portal's own answer to one pinned read operation
+(``account.source``, e.g. ``_m=get_corporate`` on an answer host): from an
+HTTP 2xx, ``ret`` 0 answer it reads one configured field only, keeps whether
+its sha256 equals ``account.expected_sha256`` and drops the rest. Any answer
+in the run whose field is another account stops with LL_WRONG_ACCOUNT; the
+signs above and guard refusals win over it. No matching answer within one
+step's time is LL_LAYOUT_DRIFT ``account_source`` with a count-only note. The
+value itself is never kept or printed.
 """
 
 from __future__ import annotations
@@ -47,10 +54,10 @@ import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-from .config import Config
+from .config import AccountSource, Config
 from .errors import CourierError
 from .files import parse_month_text, server_name_months
-from .guard import REFRESH_PURPOSE, Decision, ReadOnlyGuard, operation_pinned
+from .guard import REFRESH_PURPOSE, Decision, ReadOnlyGuard, operation_pinned, shown_word
 
 POLL_MS = 100
 CAPTCHA_FRAME_HINTS = ("recaptcha", "hcaptcha", "turnstile", "captcha", "arkoselabs")
@@ -60,7 +67,7 @@ YEAR_SETTLE_MS = 2000     # wait at most this long for rows to change after a ye
 _YEAR = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 # Selector keys whose match counts a drift reports (keys only, never the
 # selector text); at most MAX_COUNTED elements are checked for visibility.
-SESSION_SELECTORS = ("logged_in", "signed_out", "account_marker", "captcha_marker")
+SESSION_SELECTORS = ("logged_in", "signed_out", "captcha_marker")
 STATEMENT_SELECTORS = ("statement_row", "row_month", "year_picker", "summary_download", "breakdown_download")
 MAX_COUNTED = 50
 REFUSED_STATUSES = (401, 403)                        # an answer host's "not signed in"
@@ -70,14 +77,17 @@ MAX_ANSWER_BYTES = 256 * 1024                        # a larger answer is not re
 PROFILE_IN_USE_HINTS = ("processsingleton", "already in use", "profile appears to be in use")
 
 
+MAX_NOTE_KEYS = 32                                   # key names a drift note shows at most
+
+
 def account_digest(text: str) -> str:
-    """sha256 of the account marker's text, trimmed, single-spaced and lower case."""
+    """sha256 of the account value, trimmed, single-spaced and lower case."""
 
     return hashlib.sha256(" ".join((text or "").split()).lower().encode("utf-8")).hexdigest()
 
 
-def answer_ret(body: bytes) -> int | None:
-    """The top-level ``ret`` of a JSON answer, or None. Nothing else is read."""
+def answer_json(body: bytes) -> dict | None:
+    """A JSON answer's top-level object, or None (too large, not JSON, not an object)."""
 
     if len(body) > MAX_ANSWER_BYTES:
         return None
@@ -85,10 +95,87 @@ def answer_ret(body: bytes) -> int | None:
         data = json.loads(body.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(data, dict):
-        return None
-    ret = data.get("ret")
+    return data if isinstance(data, dict) else None
+
+
+def _ret_of(data: dict | None) -> int | None:
+    ret = data.get("ret") if data is not None else None
     return ret if isinstance(ret, int) and not isinstance(ret, bool) else None
+
+
+def answer_ret(body: bytes) -> int | None:
+    """The top-level ``ret`` of a JSON answer, or None. Nothing else is read."""
+
+    return _ret_of(answer_json(body))
+
+
+def _value_type(value: object) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string" if value.strip() else "blank"
+    if value is None:
+        return "null"
+    return "list" if isinstance(value, list) else "object" if isinstance(value, dict) else "other"
+
+
+class AccountAnswerCheck:
+    """Owns the account check from the portal's own answer (see the module notes).
+
+    For each HTTP 2xx, ``ret`` 0 answer to the pinned operation it reads one
+    field; a string or number is hashed at once and only whether the hash
+    matched is kept. For a drift note it keeps counts and the shape of the
+    latest such answer along the field path: whether the field is there, its
+    type, and the key names of the last object on the path (plain words only,
+    the rest counted). Never a value, never any other part of the answer."""
+
+    def __init__(self, source: AccountSource, expected_sha256: str) -> None:
+        self._operation = source.operation
+        self._field = source.field
+        self._expected = expected_sha256
+        self.matched = False
+        self.mismatched = False
+        self._seen = 0
+        self._ret_zero = 0
+        self._shape: dict[str, object] = {"field_present": False, "field_type": "missing", "keys_at": "",
+                                          "data_keys": [], "other_keys": 0}
+
+    def pinned(self, query: str) -> bool:
+        return operation_pinned((self._operation,), query)
+
+    def note(self, status: int, data: dict | None) -> None:
+        """One answer to the pinned operation: its status and parsed object (or None)."""
+
+        self._seen += 1
+        if not (200 <= status < 300 and _ret_of(data) == 0):
+            return
+        self._ret_zero += 1
+        node: object = data
+        holder, depth, holder_depth = data, 0, 0   # holder: the last object on the path
+        for key in self._field:
+            if not isinstance(node, dict) or key not in node:
+                break
+            node, depth = node[key], depth + 1
+            if isinstance(node, dict):
+                holder, holder_depth = node, depth
+        present = depth == len(self._field)
+        kind = _value_type(node) if present else "missing"
+        names = sorted(k for k in holder if shown_word(k))[:MAX_NOTE_KEYS]
+        self._shape = {"field_present": present, "field_type": kind,
+                       "keys_at": ".".join(self._field[:holder_depth]), "data_keys": names,
+                       "other_keys": len(holder) - len(names)}
+        if kind in ("string", "number"):
+            if account_digest(str(node)) == self._expected:
+                self.matched = True
+            else:
+                self.mismatched = True
+
+    def drift_note(self) -> dict[str, object]:
+        """Counts and key names only: enough to fix ``account.source.field`` in one edit."""
+
+        return {"operation_seen": self._seen, "ret_zero": self._ret_zero, **self._shape}
 
 
 class PlaywrightPortal:
@@ -104,6 +191,7 @@ class PlaywrightPortal:
         self._passed: set[Any] = set()
         self._signs: list[str] = []
         self._answer_hosts = frozenset(config.answer_hosts)
+        self.account = AccountAnswerCheck(config.account_source, config.expected_account_sha256)
         # Numbers only, for the run's JSON line.
         self.answers = {"read": 0, "renewals": 0, "other_nonzero": 0}
 
@@ -227,7 +315,8 @@ class PlaywrightPortal:
 
     def _note_answer(self, url: str, decision: Decision, response: Any, navigation: bool) -> None:
         """Turn an answer into a sign (see the module notes). Reads the status
-        and, from an answer host's JSON, the top-level `ret` only."""
+        and, from an answer host's JSON, the top-level `ret`; from the pinned
+        account operation's answer also the one account field."""
 
         status = int(response.status)
         if navigation and status >= 500:
@@ -239,9 +328,13 @@ class PlaywrightPortal:
             self._sign("session_refused")
             return
         try:
-            ret = answer_ret(response.body())
+            data = answer_json(response.body())
         except Exception:
-            ret = None
+            data = None
+        ret = _ret_of(data)
+        if decision.category == "read" and self.account.pinned(urlsplit(url).query):
+            self.account.note(status, data)
+        del data
         if decision.purpose == REFRESH_PURPOSE:
             self.answers["renewals"] += 1
             if ret in REFUSED_RETS:
@@ -294,6 +387,8 @@ class PlaywrightPortal:
             raise CourierError("LL_SIGN_IN_NEEDED", "unexpected_response")
         if self._guard.violations:
             raise CourierError("LL_GUARD_BLOCKED", self._guard.violations[0].reason)
+        if self.account.mismatched:  # any answer in this run for another account
+            raise CourierError("LL_WRONG_ACCOUNT")
 
     # --- page helpers ----------------------------------------------------
 
@@ -403,28 +498,21 @@ class PlaywrightPortal:
         return self._check_account()
 
     def _check_account(self) -> dict[str, object]:
-        """Compare the account marker's text with the config's hash, in memory."""
+        """Wait up to one step for a matching account answer (it may have come
+        already). _check stops first on a session sign, a guard refusal or an
+        answer for another account."""
 
-        selector = self._config.selectors["account_marker"]
-
-        def marker_text() -> str | None:
+        def matched() -> bool | None:
             self._check()
-            try:
-                locator = self._page.locator(selector)
-                if locator.count() != 1:
-                    return None
-                text = locator.first.inner_text()
-            except Exception:
-                return None
-            return text if text and text.strip() else None
+            return True if self.account.matched else None
 
-        text = self._wait_for(marker_text, self._config.step_ms)
-        if text is None:
-            raise CourierError("LL_LAYOUT_DRIFT", "account_marker")
-        match = account_digest(text) == self._config.expected_account_sha256
-        del text
-        if not match:
-            raise CourierError("LL_WRONG_ACCOUNT")
+        self._wait_for(matched, self._config.step_ms)
+        self._check()
+        if not self.account.matched:
+            error = CourierError("LL_LAYOUT_DRIFT", "account_source")
+            error.drift = {"key": "account_source", "selectors": self._selector_counts(SESSION_SELECTORS),
+                           "account_source": self.account.drift_note()}
+            raise error
         return {"match": True, "masked": self._config.masked_account}
 
     def keep_alive(self) -> None:

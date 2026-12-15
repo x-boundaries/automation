@@ -9,9 +9,11 @@ writes and page loads, and how each portal answer turns into a stop reason.
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 from pathlib import Path
 import re
 import tempfile
+import time
 import unittest
 
 from courier_statement_downloader.config import parse_config
@@ -22,6 +24,15 @@ from courier_statement_downloader.portal import PlaywrightPortal, account_digest
 PORTAL = "https://portal.example.com"
 API = "https://api.example.com"
 RENEW = API + "/index.php/?_m=refresh_token"
+CORP = "_m=get_corporate"
+FAKE_NAME = "Example Trading Pte Ltd"
+OTHER_NAME = "Other Example Sdn Bhd"
+
+
+def corp_answer(name=FAKE_NAME, ret=0, **data) -> bytes:
+    """A fake profile answer: the company name field plus any other data keys."""
+
+    return json.dumps({"ret": ret, "data": {"corp_id": 999, "corp_name": name, **data}}).encode("utf-8")
 
 
 def wiring_config(root: Path, **guard):
@@ -34,9 +45,10 @@ def wiring_config(root: Path, **guard):
                               "path": "/index.php/", "operations": ["_m=refresh_token"]}],
                   "download_paths": ["/files/{id}"], **guard},
         "session": {"profile_dir": str(root / "profile"), "needed_operations": ["_m=statement_list"]},
-        "account": {"expected_sha256": account_digest("Example Trading Pte Ltd"), "masked": "***ltd"},
+        "account": {"expected_sha256": account_digest(FAKE_NAME), "masked": "***ltd",
+                    "source": {"operation": CORP, "field": "data.corp_name"}},
         "alert": {"enabled": False},
-        "selectors": {k: "#" + k for k in ("logged_in", "account_marker", "statement_row", "row_month",
+        "selectors": {k: "#" + k for k in ("logged_in", "statement_row", "row_month",
                                             "summary_download", "breakdown_download")},
         "files": {"label": "Courier"},
         "paths": {"state_dir": str(root / "state"), "staging_dir": str(root / "staging")},
@@ -117,6 +129,13 @@ class FakePage:
 
     def on(self, event: str, handler) -> None:
         self.listeners[event] = handler
+
+
+class FakeWaitPage:
+    """Only what the account wait needs: a pause."""
+
+    def wait_for_timeout(self, ms: int) -> None:
+        time.sleep(ms / 1000)
 
 
 class FakeContext:
@@ -419,6 +438,121 @@ class PortalWiringTests(unittest.TestCase):
         self.assertEqual(route.actions, ["abort:blockedbyclient"])
         self.assertEqual(self.reasons(), [])
         self.assertEqual(len(self.guard.refused), 1)
+
+    # --- the account check: one pinned field of the portal's own profile answer ---
+
+    def corp(self, body: bytes, status: int = 200, query: str = CORP, base: str = API) -> FakeRoute:
+        return self.route(FakeRequest("GET", base + "/index.php/?" + query), FakeResponse(None, status, body=body))
+
+    def again(self) -> None:
+        self.tearDown()
+        self.setUp()
+
+    def check_account(self):
+        """Run the account step with a short wait; the stop it raises, or its result."""
+
+        self.portal._config = replace(self.config, step_ms=1000)
+        self.portal._page = FakeWaitPage()
+        try:
+            return self.portal._check_account()
+        except CourierError as error:
+            return error
+
+    def test_profile_answer_with_the_expected_name_passes(self) -> None:
+        route = self.corp(corp_answer("  example   TRADING pte ltd "))
+        self.assertEqual(route.actions, ["fetch", "fulfill"])
+        self.assertIsNone(self.stop())
+        self.assertEqual(self.check_account(), {"match": True, "masked": "***ltd"})
+        # Only the outcome of the digest compare is kept, never the value.
+        self.assertNotIn("example trading", repr(vars(self.portal.account)).lower())
+
+    def test_profile_answer_for_another_account_stops_with_wrong_account(self) -> None:
+        for name, value in {"other name": OTHER_NAME, "a number": 12345}.items():
+            with self.subTest(name=name):
+                self.again()
+                self.corp(corp_answer(value))
+                self.assertEqual(self.stop(), ("LL_WRONG_ACCOUNT", ""))
+                error = self.check_account()
+                self.assertEqual((error.code, error.drift), ("LL_WRONG_ACCOUNT", None))
+
+    def test_two_profile_answers_that_differ_stop_with_wrong_account(self) -> None:
+        for order in ((FAKE_NAME, OTHER_NAME), (OTHER_NAME, FAKE_NAME)):
+            with self.subTest(order=order):
+                self.again()
+                for name in order:
+                    self.corp(corp_answer(name))
+                self.assertEqual(self.stop(), ("LL_WRONG_ACCOUNT", ""))
+
+    def test_session_signs_and_guard_refusals_win_over_the_account(self) -> None:
+        self.corp(corp_answer(OTHER_NAME))
+        self.route(FakeRequest("POST", API + "/api/unknown-write"))
+        self.assertEqual(self.stop(), ("LL_GUARD_BLOCKED", "write_not_allowed"))
+        self.answer("_m=banner", 200, b'{"ret": 42401}')
+        self.assertEqual(self.stop(), ("LL_SIGN_IN_NEEDED", "session_refused"))
+        self.again()
+        self.corp(corp_answer(FAKE_NAME, ret=10001))
+        self.assertEqual(self.stop(), ("LL_SIGN_IN_NEEDED", "session_refused"))
+        self.assertEqual(self.check_account().detail, "session_refused")
+        self.again()
+        self.corp(b"", status=401)
+        self.assertEqual(self.check_account().detail, "session_refused")
+
+    def test_only_the_pinned_operations_answer_is_read_for_the_account(self) -> None:
+        # The same field in another operation's answer, the operation pinned twice,
+        # a longer operation name, and the pinned operation on a host whose answers
+        # are not read: none counts, and none adds a key name to the drift note.
+        self.answer("_m=banner", 200, corp_answer())
+        self.answer("_m=statement_list", 200, corp_answer())
+        self.corp(corp_answer(), query=CORP + "&" + CORP)
+        self.corp(corp_answer(), query="_m=get_corporate_list")
+        response = FakeResponse(None, 200, body=corp_answer())
+        self.assertEqual(self.route(FakeRequest("GET", PORTAL + "/index.php/?" + CORP), response).actions,
+                         ["continue"])
+        self.assertEqual(response.body_reads, 0)
+        self.assertIsNone(self.stop())
+        error = self.check_account()
+        self.assertEqual((error.code, error.detail), ("LL_LAYOUT_DRIFT", "account_source"))
+        self.assertEqual(error.drift["account_source"], {
+            "operation_seen": 0, "ret_zero": 0, "field_present": False, "field_type": "missing",
+            "keys_at": "", "data_keys": [], "other_keys": 0})
+
+    def test_a_missing_or_unusable_field_is_drift_with_a_count_only_note(self) -> None:
+        empty = {"operation_seen": 0, "ret_zero": 0, "field_present": False, "field_type": "missing",
+                 "keys_at": "", "data_keys": [], "other_keys": 0}
+        seen = {**empty, "operation_seen": 1}
+        read = {**seen, "ret_zero": 1, "keys_at": "data", "data_keys": ["corp_id", "corp_name"]}
+        cases = {
+            "no call": ([], empty),
+            "ret not zero": ([(200, corp_answer(ret=30005))], seen),
+            "HTTP 500": ([(500, corp_answer())], seen),
+            "not JSON": ([(200, b"<html>busy</html>")], seen),
+            "oversized": ([(200, corp_answer(pad="x" * 300_000))], seen),
+            # Key names show only when they are plain words: ids, emails and
+            # long names are counted, never shown.
+            "field missing": ([(200, json.dumps({"ret": 0, "data": {
+                "corp_id": 999, "corpType": 2, "100234": "x", "someone@example.com": 1, "a" * 40: 1,
+            }}).encode("utf-8"))], {**read, "data_keys": ["corpType", "corp_id"], "other_keys": 3}),
+            "data not an object": ([(200, json.dumps({"ret": 0, "data": FAKE_NAME}).encode("utf-8"))],
+                                   {**seen, "ret_zero": 1, "data_keys": ["data", "ret"]}),
+            "field an object": ([(200, corp_answer({"en": FAKE_NAME, "zh": FAKE_NAME}))],
+                                {**read, "field_present": True, "field_type": "object", "keys_at": "data.corp_name",
+                                 "data_keys": ["en", "zh"]}),
+            "field a list": ([(200, corp_answer([FAKE_NAME]))], {**read, "field_present": True, "field_type": "list"}),
+            "field null": ([(200, corp_answer(None))], {**read, "field_present": True, "field_type": "null"}),
+            "field true": ([(200, corp_answer(True))], {**read, "field_present": True, "field_type": "boolean"}),
+            "field blank": ([(200, corp_answer("   "))], {**read, "field_present": True, "field_type": "blank"}),
+        }
+        for name, (answers, note) in cases.items():
+            with self.subTest(case=name):
+                self.again()
+                for status, body in answers:
+                    self.corp(body, status=status)
+                self.assertIsNone(self.stop())
+                error = self.check_account()
+                self.assertEqual((error.code, error.detail), ("LL_LAYOUT_DRIFT", "account_source"))
+                self.assertEqual(error.drift["key"], "account_source")
+                self.assertEqual(error.drift["account_source"], note)
+                self.assertNotIn("example trading", json.dumps(error.drift).lower())
 
     def test_account_digest_is_normalised(self) -> None:
         self.assertEqual(account_digest("  Example   Trading\nPte LTD "), account_digest("example trading pte ltd"))
