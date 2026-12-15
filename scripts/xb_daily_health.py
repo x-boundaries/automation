@@ -10,6 +10,8 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
   ``as_of_local``, is read: no figure leaves the file);
 - the member removals task's codes-only ``last_run_status.json`` (#268), written by the VM wrapper
   ``directlocal/xb_member_removals_status.py`` into its own Drive-synced folder (no member data in it);
+- the courier statement downloader's codes-only ``last_run_status.json`` (#342), written by its daily run into
+  its local state folder on this PC (no account, file name or portal text in it);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
 - its own records of the last 14 days (``health_<date>.json``).
 
@@ -70,6 +72,7 @@ JOBS = (
     "sales_alert_route",
     "energygrid_daily_bills",
     "energygrid_retention",
+    "courier_statements",
     "drive_mirror",
     "n8n_workflows",
     "simba_intake",
@@ -142,16 +145,24 @@ REASONS: dict[str, dict[str, str]] = {
         "run_crashed": FAIL, "writes_open": FAIL, "last_run_old": WARN, "needs_person": WARN, "run_problems": WARN,
         "removal_surge": WARN,
     },
+    # #342 S2: the courier statement downloader's daily run on this PC, judged from its codes-only status file
+    # (see CourierStatementsRules below). A stopped run or a statement still missing after the 12th repeats every
+    # morning until fixed; a needed sign-in repeats until the owner signs in; months_missed shows once.
+    "courier_statements": {
+        "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "run_stopped": FAIL,
+        "statement_missing": FAIL, "last_run_old": WARN, "sign_in_needed": WARN, "months_missed": WARN,
+    },
     "server_tasks": {"pause_expired": FAIL, "task_query_failed": WARN, "unknown_task": WARN},
     "checker": {"pause_expired": FAIL, "previous_send_failed": WARN},
     "drive_folder": {"pause_expired": FAIL, "folder_missing": FAIL},
 }
 MAX_REASONS = 6
 # A job may carry one `detail` code that explains one of its reasons (the n8n workflow holds the same map):
-# the closed refusal code of a refused removals run, for example `removal_uncertain_unresolved`. Every other
+# the closed refusal code of a refused removals run, for example `removal_uncertain_unresolved`, or the
+# closed result code of a stopped courier run in lower case, for example `ll_layout_drift`. Every other
 # entry carries null. The code follows the VM tools' own code rule (DETAIL_RE): lower case, digits, `_:.-`,
 # at most 80 characters and never a run of 4 digits (that could be part of a member number).
-DETAIL_REASONS = {"member_removals": "run_refused"}
+DETAIL_REASONS = {"member_removals": "run_refused", "courier_statements": "run_stopped"}
 DETAIL_RE = re.compile(r"^[a-z0-9_:.-]{1,80}$")
 DIGITS_RE = re.compile(r"[0-9]{4}")
 
@@ -181,13 +192,17 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # task disabled, VM down, wrapper broken) a FAIL.
     "removals_warn_age": (180, 60, 1440),
     "removals_fail_age": (26 * 60, 120, 7 * 1440),
+    # The courier daily run starts at 09:30 and writes its status file every day (also when nothing is due),
+    # so at 07:30 a healthy file is about 22 h old: over 26 h means yesterday's run is missing, over 50 h two.
+    "courier_warn_age": (26 * 60, 60, 7 * 1440),
+    "courier_fail_age": (50 * 60, 120, 14 * 1440),
 }
 WARN_FAIL_PAIRS = (
     ("stock_warn_age", "stock_fail_age"), ("stock_warn_run_seconds", "stock_fail_run_seconds"),
     ("arap_warn_age", "arap_fail_age"), ("sales_warn_age", "sales_fail_age"),
     ("energygrid_bills_warn_age", "energygrid_bills_fail_age"),
     ("energygrid_retention_warn_age", "energygrid_retention_fail_age"), ("mirror_warn_age", "mirror_fail_age"),
-    ("removals_warn_age", "removals_fail_age"),
+    ("removals_warn_age", "removals_fail_age"), ("courier_warn_age", "courier_fail_age"),
 )
 
 # Task Scheduler result codes that are a state, not a failed run.
@@ -232,10 +247,10 @@ AGE_MAX = 1000000
 COUNT_MAX = 10000
 
 SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
-                 "removals_folder", "mirror_log_dir", "task_path", "tasks", "known_tasks", "expected", "thresholds",
-                 "pauses", "send"}
+                 "removals_folder", "courier_folder", "mirror_log_dir", "task_path", "tasks", "known_tasks", "expected",
+                 "thresholds", "pauses", "send"}
 FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
-               "mirror_log_dir")
+               "courier_folder", "mirror_log_dir")
 TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker")
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 PAUSE_KEYS = {"job", "until", "reason_code"}
@@ -496,6 +511,10 @@ def is_detail_code(value: Any) -> bool:
     return isinstance(value, str) and DETAIL_RE.fullmatch(value) is not None and DIGITS_RE.search(value) is None
 
 
+def is_whole(value: Any, low: int, high: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+
 def _judged(job: str, reasons: list[str], *, detail: str | None = None, **figures: Any) -> dict[str, Any]:
     levels = REASONS[job]
     unique = list(dict.fromkeys(reasons))
@@ -638,9 +657,7 @@ class MemberRemovalsRules:
     count_max = 10 ** 6
     exit_min, exit_max = -(2 ** 31), 2 ** 32 - 1
 
-    @staticmethod
-    def _whole(value: Any, low: int, high: int) -> bool:
-        return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+    _whole = staticmethod(is_whole)
 
     def valid(self, status: Any) -> bool:
         """Exactly the VM wrapper's contract (its check_status), else False."""
@@ -677,7 +694,7 @@ class MemberRemovalsRules:
                 return False
         return True
 
-    def reasons(self, status: Mapping[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
         """The job's own reasons (the reader adds the age reasons) and its figures."""
 
         reasons: list[str] = []
@@ -701,13 +718,90 @@ class MemberRemovalsRules:
         return reasons, {"detail": status["refusal_code"], "count": min(people, COUNT_MAX) if people else None}
 
 
+class CourierStatementsRules:
+    """The closed status file of the courier statement downloader's daily run (``\\XB\\Courier Statements`` on
+    this PC, 09:30), written by ``courier_statement_downloader/status.py`` into its state folder after every
+    daily run (schema ``xb.courier_statements.status.v1``; shared fake example
+    ``tests/fixtures/courier_statements_status.fake.fixture``). Default-deny: a file that is not exactly that
+    shape, or whose exit status does not match its code, is ``status_missing``. Only codes, a month and a count
+    are read; the file holds no account, file name or portal text."""
+
+    schema = "xb.courier_statements.status.v1"
+    keys = ("schema", "finished_at", "action", "code", "exit", "keep_alive_only", "last_filed_month",
+            "missed_months")
+    actions = ("none", "download", "keep_alive", "latched")
+    # Every result code of the downloader and its exit status (its errors.CODES; a test pins this copy).
+    codes = {
+        "LL_OK": 0, "LL_ALREADY_FILED": 0, "LL_NOTHING_DUE": 0, "LL_CONFIG_INVALID": 2, "LL_BROWSER_UNAVAILABLE": 2,
+        "LL_SIGN_IN_NEEDED": 20, "LL_WRONG_ACCOUNT": 20, "LL_LAYOUT_DRIFT": 30, "LL_NOT_YET_AVAILABLE": 10,
+        "LL_FILE_INVALID": 30, "LL_GUARD_BLOCKED": 30, "LL_DUPLICATE_CONFLICT": 30, "LL_RUN_IN_PROGRESS": 40,
+        "LL_STATE_ERROR": 30, "LL_UNEXPECTED_ERROR": 30,
+    }
+    # The bot stopped and opens the portal again only after the owner signs in (one courier email says so).
+    sign_in = ("LL_SIGN_IN_NEEDED", "LL_WRONG_ACCOUNT")
+    # Stopped without filing (exit 30) or a set-up problem on this PC (exit 2): a builder looks.
+    stopped_exits = (2, 30)
+    # Last month's statement is looked for from the 2nd; still not filed after the 12th is a problem
+    # (the downloader's own ALERT_AFTER_DAY).
+    statement_due_after_day = 12
+    finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+    month_re = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+    missed_max = 120
+
+    def valid(self, status: Any) -> bool:
+        """Exactly the downloader's StatusFile contract, else False."""
+
+        if not (isinstance(status, dict) and set(status) == set(self.keys) and status["schema"] == self.schema):
+            return False
+        if not (isinstance(status["finished_at"], str) and self.finished_re.fullmatch(status["finished_at"])):
+            return False
+        if status["action"] not in self.actions or status["code"] not in self.codes:
+            return False
+        if not (is_whole(status["exit"], 0, 255) and status["exit"] == self.codes[status["code"]]):
+            return False
+        if not isinstance(status["keep_alive_only"], bool):
+            return False
+        last = status["last_filed_month"]
+        if last is not None and not (isinstance(last, str) and self.month_re.fullmatch(last)):
+            return False
+        return is_whole(status["missed_months"], 0, self.missed_max)
+
+    @staticmethod
+    def previous_month(today: date) -> str:
+        last = today.replace(day=1) - timedelta(days=1)
+        return "%04d-%02d" % (last.year, last.month)
+
+    def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
+        """The job's own reasons (the reader adds the age reasons) and its figures."""
+
+        reasons: list[str] = []
+        detail = None
+        if status["exit"] in self.stopped_exits:
+            reasons.append("run_stopped")
+            detail = status["code"].lower()
+        today = now.astimezone(SGT).date()
+        # Judged on the check day, not the run day, so a run that stopped writing still shows the month.
+        # Not while the downloader is set to keep-alive visits only (live step L3): it downloads nothing then.
+        if not status["keep_alive_only"] and today.day > self.statement_due_after_day:
+            last = status["last_filed_month"]
+            if last is None or last < self.previous_month(today):
+                reasons.append("statement_missing")
+        if status["code"] in self.sign_in:
+            reasons.append("sign_in_needed")
+        missed = status["missed_months"]
+        if missed:
+            reasons.append("months_missed")
+        return reasons, {"detail": detail, "count": missed or None}
+
+
 class StatusFileJob:
     """A job judged from one closed, codes-only ``last_run_status.json`` that a VM task writes into its own
     Drive-synced folder (settings key ``folder_key``). The reader owns what every such job shares: the file is
     missing, unreadable or not the job's contract (FAIL ``status_missing``, judged alone), and the age of its
     ``finished_at`` (``last_run_old`` / ``last_run_too_old`` against the job's two thresholds). The job's
-    ``rules`` own the rest. A later job of this kind (for example the member sync) is one more entry in
-    STATUS_FILE_JOBS with its own rules object."""
+    ``rules`` own the rest: ``valid(status)`` and ``reasons(status, now)``. The folder may be Drive-synced from
+    the VM (member removals) or local on this PC (courier statements). A later job of this kind (for example
+    the member sync) is one more entry in STATUS_FILE_JOBS with its own rules object."""
 
     def __init__(self, job: str, folder_key: str, warn_key: str, fail_key: str, rules: Any) -> None:
         self.job = job
@@ -730,13 +824,15 @@ class StatusFileJob:
             reasons.append("last_run_too_old")
         elif age > limits[self.warn_key]:
             reasons.append("last_run_old")
-        own, figures = self.rules.reasons(status)
+        own, figures = self.rules.reasons(status, now)
         return _judged(self.job, reasons + own, age=age, **figures)
 
 
 STATUS_FILE_JOBS = (
     StatusFileJob("member_removals", "removals_folder", "removals_warn_age", "removals_fail_age",
                   MemberRemovalsRules()),
+    StatusFileJob("courier_statements", "courier_folder", "courier_warn_age", "courier_fail_age",
+                  CourierStatementsRules()),
 )
 
 
