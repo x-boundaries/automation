@@ -244,7 +244,8 @@ Running the email again files nothing twice, sends no second notice, and adds th
 
    Read back that all four AP workflows are published. The poster stays in dry run, so a tick gives `DRY_RUN` rows
    only. Read back after the next consignment email: one `WAITING` row, its pending file, no alert.
-5. **"OK AP approvals go-live"** (with the poster's own switch-on): first read back that the live Sync, Daily
+5. **"OK AP approvals go-live"** (together with the poster's own switch-on, step 6 of its
+   [ordered switch-on](../autocount-ap-poster/README.md#switch-on-in-order)): first read back that the live Sync, Daily
    Notices and `XB Accounts Notice Email` still match the merged exports (step 4.1); if an export changed since,
    update that copy again the same way. When the notice code changed, update the notice email and Daily Notices
    together, back to back and not around 09:00: a sender on one version refuses notices built by the other. Then
