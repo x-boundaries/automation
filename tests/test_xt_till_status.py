@@ -1563,6 +1563,13 @@ class CodePhoneEngineTests(Base):
             self.shopify.store[code_gid(n)] = dataclasses.replace(self.shopify.store[code_gid(n)], code_phone=phone)
         self.shopify.add(make_code(4, code_phone_invalid=True))
         after = self.run_engine()
+        # G2 r1 F4: a run with link and Shopify phone matches, off, adds none of the slice's counts or refs.
+        self.assertEqual((before["counts"]["till_status:matched"], after["counts"]["till_status:matched"]), (1, 1))
+        self.assertEqual(after["counts"]["till_status:no_till_record"], 1)
+        new_keys = [key for key in after["counts"] if key.startswith(("match_source:", "code_phone", "phone_"))
+                    or key in ("till_status:phone_shared", "till_status:code_phone_conflict")]
+        self.assertEqual(new_keys, [])
+        self.assertFalse([r for r in after["refs"] if r["code"] in ("phone_shared", "code_phone_conflict")])
         self.assertEqual(after["counts"]["till_status:no_phone"], before["counts"]["till_status:no_phone"] + 1)
         after["counts"]["till_status:no_phone"] -= 1
         after["counts"]["codes_read"] -= 1
@@ -1661,6 +1668,95 @@ class CodePhoneEngineTests(Base):
         result = self.run_engine(code_phone_enabled=True)
         self.assertEqual((result["counts"]["till_status:no_phone"], result["counts"]["code_phone_invalid"]), (1, 1))
         self.assertEqual(result["status"], "ok")
+
+
+class CodePhoneG2Round1Tests(Base):
+    """G2 round 1 (PR 496, head a0f1942): the reviewer's probes P1-P5, kept
+    as permanent tests, with the Controller's F3 ruling."""
+
+    def test_p1_code_phone_also_on_a_shopify_phone_customers_code_is_no_match(self):
+        """F1 (High): X matched by its Shopify phone still holds its code phone."""
+        self.shopify.add(make_code(1, phone_n=1, code_phone=sg(7)))  # X
+        self.shopify.add(make_code(2, code_phone=sg(7)))  # Y
+        self.book.members[sg(1)] = "GUEST"
+        self.book.members[sg(7)] = "GUEST"
+        self.book.receipt(sg(7), date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual(counts.get("till_status:phone_shared"), 1)
+        self.assertEqual(counts.get("in_store_uses"), 0)
+        self.assertEqual((counts.get("till_status:matched"), counts.get("match_source:customer_phone")), (1, 1))
+        self.assertNotIn("match_source:code_phone", counts)
+        self.assertEqual([r["xt_code"] for r in result["refs"] if r["code"] == "phone_shared"], [code_name(2)])
+
+    def test_p2_code_phone_also_on_a_linked_customers_code_is_no_match(self):
+        """F1 (High): the same when X is matched by its link."""
+        self.guest_code(3, code_phone=sg(7))
+        self.shopify.add(make_code(2, code_phone=sg(7)))
+        self.book.members[sg(7)] = "GUEST"
+        self.book.receipt(sg(7), date(2026, 11, 20))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual(counts.get("till_status:phone_shared"), 1)
+        self.assertEqual(counts.get("in_store_uses"), 0)
+        self.assertEqual(counts.get("match_source:link"), 1)
+
+    def test_p2b_shared_phone_blocks_type_moves_and_creates_for_the_second_customer(self):
+        """F1 effect: no TREKKERS move or create for Y on the shared number."""
+        self.shopify.add(make_code(1, phone_n=1, code_phone=sg(7)))
+        self.shopify.add(make_code(2, code_phone=sg(7)))
+        self.book.members[sg(1)] = "GUEST"
+        self.book.members[sg(7)] = "GUEST"
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual((counts.get("would_type_on"), counts.get("would_create")), (1, None))  # X only
+
+    def test_p3_link_in_8_digit_form_blocks_code_phone(self):
+        self.book.members[local(3)] = "GUEST"
+        self.sync_links.append((customer_gid(3), local(3)))
+        self.shopify.add(make_code(3))
+        self.shopify.add(make_code(4, code_phone=sg(3)))
+        self.book.receipt(local(3), date(2026, 11, 20))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual(counts.get("till_status:phone_shared"), 1)
+        self.assertEqual(counts.get("in_store_uses"), 1)
+
+    def test_p4_reader_accepts_only_a_singapore_member_number(self):
+        """F2 (Controller): through ``phone_member_no``, then only an SG
+        result (65 + 8 digits); the Shopify path is unchanged."""
+        foreign = ("60" + "1" * 9, "+60" + "1" * 9, "1" * 9, "44" + "1" * 11, "+86" + "1" * 11)  # fake, built in code
+        for value in foreign:
+            self.assertEqual(xt.parse_code_phone({"metafield": {"value": value}}), (None, True), value)
+            self.assertEqual(xb_member_sync.phone_member_no(value)[1], "ok", value)  # the shared normaliser still takes it
+        for value in (sg(5), "+" + sg(5), local(5)):
+            self.assertEqual(xt.parse_code_phone({"metafield": {"value": value}}), (sg(5), False), value)
+
+    def test_p5_one_customer_with_two_different_code_phones_gets_no_code_phone_match(self):
+        """F3 (Controller ruling): two or more different code phones on one
+        customer's codes: no code-phone match for that customer, counted, a
+        ref per code; neither number is read, nothing moved or created."""
+        self.shopify.add(make_code(1, customer_n=5, code_phone=sg(1)))
+        self.shopify.add(make_code(2, customer_n=5, code_phone=sg(2), created=date(2026, 11, 10)))
+        self.book.members[sg(1)] = "GUEST"
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual(counts.get("till_status:code_phone_conflict"), 2)
+        for key in ("till_status:matched", "till_status:no_till_record", "match_source:code_phone", "would_type_on", "would_create"):
+            self.assertNotIn(key, counts)
+        self.assertEqual(counts.get("in_store_uses"), 0)
+        self.assertEqual(sorted(r["xt_code"] for r in result["refs"] if r["code"] == "code_phone_conflict"), [code_name(1), code_name(2)])
+        self.assertFalse({sg(1), local(1), sg(2), local(2)} & set(self.book.calls[-1][0]))
+        self.assertNotIn("code_phone_conflict", result["alerts"])
+
+    def test_p5b_one_code_phone_is_the_customers_phone_for_all_their_codes(self):
+        """Like the Shopify phone, the code phone belongs to the customer:
+        their other code (here with an invalid value) matches by it too."""
+        self.shopify.add(make_code(1, customer_n=5, code_phone=sg(1)))
+        self.shopify.add(make_code(2, customer_n=5, code_phone_invalid=True, created=date(2026, 11, 10)))
+        self.book.members[sg(1)] = "GUEST"
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual((counts.get("match_source:code_phone"), counts.get("code_phone_invalid"), counts.get("till_status:matched")),
+                         (2, 1, 2))
+        self.assertNotIn("till_status:code_phone_conflict", counts)
 
 
 # --------------------------------------------------------------------------
