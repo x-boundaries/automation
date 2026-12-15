@@ -31,7 +31,7 @@ WRITE_METHODS = frozenset({"POST"})
 # Writes the portal fires on its own that stay refused but need not stop the run.
 QUIET_PURPOSES = frozenset({"ignored"})
 REQUIRED_SELECTORS = (
-    "logged_in", "account_marker", "statement_row", "row_month", "summary_download", "breakdown_download",
+    "logged_in", "statement_row", "row_month", "summary_download", "breakdown_download",
 )
 # signed_out: the page's not-signed-in state. captcha_marker: a human check on
 # the page. year_picker: the statement page's year control, when rows show the
@@ -45,6 +45,31 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _MASKED = re.compile(r"\*\*\*[a-z0-9]{3}\Z")
 _HEADER_NAME = re.compile(r"[A-Za-z][A-Za-z0-9-]{1,40}\Z")
 _CREDENTIAL_TARGET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{2,80}\Z")
+# account.source: one name=value query pin of plain ASCII word characters, and
+# a field path of 1-4 plain keys joined by dots.
+_SOURCE_OPERATION = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}=[A-Za-z0-9_]{1,64}\Z")
+_FIELD_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,40}\Z")
+MAX_FIELD_DEPTH = 4
+# The account field is read and hashed, so it may never name a credential:
+# any of these inside the operation or a field key refuses the config.
+SECRET_WORDS = ("token", "password", "secret", "key", "cookie", "session", "auth")
+
+
+@dataclass(frozen=True)
+class AccountSource:
+    """Where the account check reads the account: one field of the portal's
+    own JSON answer to one pinned read operation (see portal.AccountAnswerCheck)."""
+
+    operation: str             # name=value, e.g. "_m=get_corporate"
+    field: tuple[str, ...]     # the dotted path's keys, e.g. ("data", "corp_name")
+
+    @property
+    def field_text(self) -> str:
+        return ".".join(self.field)
+
+
+def names_secret(*texts: str) -> bool:
+    return any(word in text.lower() for text in texts for word in SECRET_WORDS)
 
 
 @dataclass(frozen=True)
@@ -81,6 +106,7 @@ class Config:
     needed_operations: tuple[str, ...]
     expected_account_sha256: str
     masked_account: str
+    account_source: AccountSource
     alert: AlertSettings
     selectors: dict[str, str]
     label: str
@@ -241,6 +267,21 @@ class _Reader:
             rules.append(ReadRule(host, self.template(entry["path"], where), operations))
         return tuple(rules)
 
+    def account_source(self, value: Any) -> AccountSource:
+        """Default deny: exactly {operation, field}, each in its plain form, naming
+        no credential and no action the guard always refuses."""
+
+        entry = self.obj(value, {"operation", "field"}, {"operation", "field"}, "account.source")
+        operation = self.text(entry["operation"], "account.source.operation", 128)
+        if (not _SOURCE_OPERATION.match(operation) or has_forbidden_token(operation)
+                or names_secret(operation)):
+            raise self.fail("account.source.operation must be one plain name=value pin naming no action or secret")
+        field = tuple(self.text(entry["field"], "account.source.field", 200).split("."))
+        if (not 1 <= len(field) <= MAX_FIELD_DEPTH or not all(_FIELD_KEY.match(key) for key in field)
+                or names_secret(*field)):
+            raise self.fail("account.source.field must be 1-4 plain keys joined by dots, naming no secret")
+        return AccountSource(operation, field)
+
     def number(self, value: Any, where: str, low: int, high: int) -> int:
         if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
             raise self.fail(where + " is out of range")
@@ -350,7 +391,8 @@ def parse_config(data: Any) -> Config:
     needed_operations = r.operations(session.get("needed_operations", []), "session.needed_operations", pinned=True)
     if has_forbidden_token(*needed_operations):
         raise r.fail("session.needed_operations names an action the guard always refuses")
-    account = r.obj(top["account"], {"expected_sha256", "masked"}, {"expected_sha256", "masked"}, "account")
+    account = r.obj(top["account"], {"expected_sha256", "masked", "source"}, {"expected_sha256", "masked", "source"},
+                    "account")
 
     selectors_raw = r.obj(top["selectors"], set(REQUIRED_SELECTORS) | set(OPTIONAL_SELECTORS),
                           set(REQUIRED_SELECTORS), "selectors")
@@ -389,6 +431,7 @@ def parse_config(data: Any) -> Config:
         needed_operations=needed_operations,
         expected_account_sha256=r.matching(account["expected_sha256"], _SHA256, "account.expected_sha256"),
         masked_account=r.matching(account["masked"], _MASKED, "account.masked"),
+        account_source=r.account_source(account["source"]),
         alert=r.alert(top["alert"]),
         selectors=selectors,
         label=label,
