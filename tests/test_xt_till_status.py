@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "directlocal"))
 
 import xb_directlocal as dl  # noqa: E402
+import xb_member_sync  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 import xb_xt_till_status as xt  # noqa: E402
 
@@ -1491,14 +1492,22 @@ class CodePhoneClientTests(unittest.TestCase):
         self.assertEqual((codes[code_gid(1)].code_phone, codes[code_gid(1)].code_phone_invalid), (sg(5), False))
         self.assertNotIn(sg(5), repr(codes[code_gid(1)]))
 
-    def test_metafield_value_must_be_the_member_number_form(self):
-        """Only the form the workflow writes (``phone_member_no`` output,
-        e.g. 65 + 8 digits) is used. Anything else is treated as absent and
-        marked invalid; nothing stops the read."""
-        for metafield, expected in (("absent", (None, False)), (None, (None, False)), ({"value": sg(5)}, (sg(5), False))):
+    def test_metafield_value_uses_the_shopify_phone_normaliser(self):
+        """Controller 15 Dec: the code phone goes through the same
+        ``phone_member_no`` as the Shopify phone, so ``+65`` and 8 digits,
+        8 digits alone, ``65`` and 8 digits and spaced forms all give 65 + 8
+        digits. A blank value is absent; what the normaliser refuses is
+        treated as absent and marked invalid; nothing stops the read."""
+        for metafield, expected in (("absent", (None, False)), (None, (None, False)), ({"value": ""}, (None, False)),
+                                    ({"value": " "}, (None, False))):
             code = xt.parse_code(phone_node(1, metafield), read_code_phone=True)
             self.assertEqual((code.code_phone, code.code_phone_invalid), expected, metafield)
-        bad_values = ("abc", "", " ", local(5), "+" + sg(5), sg(5) + " ", " " + sg(5), "65" + "1" * 8, "6591234", "65 9" + "0" * 7,
+        spaced = "+65 " + local(5)[:4] + " " + local(5)[4:]
+        for value in (sg(5), "+" + sg(5), local(5), " " + sg(5), sg(5) + " ", spaced, "(65) " + local(5)):
+            code = xt.parse_code(phone_node(1, {"value": value}), read_code_phone=True)
+            self.assertEqual((code.code_phone, code.code_phone_invalid), (sg(5), False), value)
+            self.assertEqual(code.code_phone, xb_member_sync.phone_member_no(value)[0])  # one normaliser, not a copy
+        bad_values = ("abc", "65" + "1" * 8, "6591234", "+65" + "1" * 8, "0" + local(5), local(5) + "x",
                       int(sg(5)), None, True, ["x"], {"v": 1})
         for value in bad_values:
             code = xt.parse_code(phone_node(1, {"value": value}), read_code_phone=True)
@@ -1629,6 +1638,22 @@ class CodePhoneEngineTests(Base):
         result = self.run_engine(code_phone_enabled=True)
         self.assertEqual((result["counts"]["match_source:link"], result["counts"]["till_status:matched"]), (1, 1))
         self.assertNotIn(sg(9), self.book.calls[-1][0])
+
+    def test_plus65_and_bare_8_digit_code_phones_match_either_till_member_no_shape(self):
+        """Controller 15 Dec (VM read: till MemberNos are 65 + 8 digits or 8
+        digits): a code phone written ``+65`` + 8 digits or as 8 digits alone
+        finds the record in either shape, as the Shopify phone does."""
+        for n, written, till_no in ((1, "+65" + local(1), local(1)), (2, local(2), sg(2)), (3, "+65" + local(3), sg(3)),
+                                    (4, local(4), local(4))):
+            phone, invalid = xt.parse_code_phone({"metafield": {"value": written}})
+            self.assertFalse(invalid, written)
+            self.shopify.add(make_code(n, code_phone=phone))
+            self.book.members[till_no] = "GUEST"
+            self.book.receipt(till_no, date(2026, 11, 20))
+        result = self.run_engine(code_phone_enabled=True)
+        counts = result["counts"]
+        self.assertEqual((counts["till_status:matched"], counts["match_source:code_phone"], counts["in_store_uses"], counts["would_lower"]),
+                         (4, 4, 4, 4))
 
     def test_bad_code_phone_is_absent_and_counted(self):
         """G0 acceptance S2 row 5."""

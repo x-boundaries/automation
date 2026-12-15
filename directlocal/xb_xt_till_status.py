@@ -67,8 +67,9 @@ the two module flags below are removed by those slices.
 #355 no-phone slice S2, only with ``code_phone_enabled`` (off by default):
 10. The codes read also asks for the code's metafield ``xb_xt.traveller_phone``
     (the traveller's phone from the XT intake sheet, which the n8n workflow
-    "XT Trip Discount Codes" stores on the code; only the MemberNo form it
-    writes, e.g. ``65`` + 8 digits, is used). A code whose customer has no
+    "XT Trip Discount Codes" stores on the code; read with the Shopify
+    phone's normaliser, so ``+65`` and 8 digits or 8 digits alone both work).
+    A code whose customer has no
     link and no Shopify phone is matched by it; the Shopify phone always
     wins. A code phone that another customer also has (on a code, as a
     Shopify phone or as a link) matches nobody (``phone_shared``). Off, the
@@ -913,19 +914,22 @@ def _sg_day(value: Any) -> date | None:
 
 
 def parse_code_phone(node: Mapping[str, Any]) -> tuple[str | None, bool]:
-    """``(member_no, invalid)`` from the code node's ``metafield``. Only the
-    exact MemberNo form the XT codes workflow writes is used (``65`` + 8
-    digits, or a full international number, as ``phone_member_no`` gives
-    it); any other value is treated as absent and marked invalid. A bad
-    value never stops the read: it is the sheet's data, not Shopify's shape."""
+    """``(member_no, invalid)`` from the code node's ``metafield``, read with
+    the same normaliser as the Shopify phone (``phone_member_no``): ``+65``
+    and 8 digits, 8 digits alone or ``65`` and 8 digits all give ``65`` + 8
+    digits, and the match then tries both MemberNo forms, as for the Shopify
+    phone. A blank value is absent; anything the normaliser refuses is
+    treated as absent and marked invalid. A bad value never stops the read:
+    it is the sheet's data, not Shopify's shape."""
 
     metafield = node.get("metafield")
     if metafield is None:
         return None, False
     value = metafield.get("value") if isinstance(metafield, dict) else None
-    if isinstance(value, str) and sync.phone_member_no(value) == (value, "ok"):
-        return value, False
-    return None, True
+    if not isinstance(value, str):
+        return None, True
+    digits, state = sync.phone_member_no(value)
+    return digits, state == "invalid"
 
 
 def parse_code(node: Any, *, read_code_phone: bool = False) -> XtCode | None:

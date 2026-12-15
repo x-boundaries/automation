@@ -121,7 +121,7 @@ Each hourly run, after the code limits, in this order (all under the shared type
 
 ## Travellers with no phone on Shopify: the phone on the code (no-phone slice S2)
 
-Most travellers' Shopify accounts have no phone (new accounts are made without one, owner rule 1 Dec 2026), so the tool cannot find their till record. The XT intake sheet holds the phone CK uses for WhatsApp; the codes workflow (no-phone slice S1, [XT trip codes runbook](xt_trip_discount_codes.md)) stores it on the discount code as the admin-only metafield `xb_xt.traveller_phone`, in the member number form (`65` + 8 digits). With `code_phone_enabled` true this tool uses it:
+Most travellers' Shopify accounts have no phone (new accounts are made without one, owner rule 1 Dec 2026), so the tool cannot find their till record. The XT intake sheet holds the phone CK uses for WhatsApp; the codes workflow (no-phone slice S1, [XT trip codes runbook](xt_trip_discount_codes.md)) stores it on the discount code as the admin-only metafield `xb_xt.traveller_phone`. With `code_phone_enabled` true this tool uses it, read with the same normaliser as the Shopify phone: `+65` and 8 digits, 8 digits alone and `65` and 8 digits (spaces allowed) all give the same member number, and the till record is looked up in both shapes (`65` + 8 digits and 8 digits), as for the Shopify phone:
 
 | Situation | Match |
 | --- | --- |
@@ -129,7 +129,7 @@ Most travellers' Shopify accounts have no phone (new accounts are made without o
 | The customer has a Shopify phone | The Shopify phone, as before. If the code phone differs, the Shopify phone wins and the run counts `phone_sources_differ` |
 | No link, no Shopify phone, a code phone | The code phone's member number, in both forms (`match_source:code_phone`); from there exactly as a phone match: uses are counted by that member number, S2 moves the record to `TREKKERS`, adopts a staff-made `TREKKERS` record with that number, and creates a record with `MobilePhone` = that number when none exists (`create_enabled`) |
 | The same code phone is also another customer's (a code phone, a Shopify phone or a link) | No match: `till_status:phone_shared` with a ref naming each code; the number is not read. Two codes of one customer may share their phone. Not an email alert yet (the alert workflow refuses new codes); look at the counts in `observe` output |
-| The metafield holds anything but the member number form (8 digits alone, `+65` and 8 digits, spaces, text) | Treated as absent and counted `code_phone_invalid`; never guessed |
+| The metafield holds something the normaliser refuses (text, too few digits, a `65` number that is not a Singapore mobile or landline) | Treated as absent and counted `code_phone_invalid`; never guessed. A blank value is simply absent |
 
 - **Switch off (the default):** the tool sends exactly the codes query it sent before this slice (a test pins its SHA-256), ignores any metafield and counts nothing new.
 - **Switch on:** the run also counts `match_source:link`, `match_source:customer_phone` and `match_source:code_phone`, so a hand `observe` with a copy of the config shows what the switch adds before it goes on.
