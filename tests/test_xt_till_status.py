@@ -121,8 +121,24 @@ class FakeShopify:
         return state, code
 
 
+def ring(day: date, rung: datetime | None | bool) -> datetime | None:
+    """A receipt's ``CreatedTime``: noon on its ring day unless given (None: missing)."""
+    return datetime.combine(day, datetime.min.time()) + timedelta(hours=12) if rung is True else rung
+
+
+def in_read_window(row: dict, start_at: datetime, end_at: datetime) -> bool:
+    """The pinned receipt WHERE: the ring time in the window, or no ring time
+    and the POS day in the window (read so it is counted as missing)."""
+    if row["CreatedTime"] is not None:
+        return start_at <= row["CreatedTime"] < end_at
+    return start_at <= row["DocDate"] < end_at
+
+
 class FakeBook:
-    """Rows in the pinned SQL's shapes; ``calls`` records each read."""
+    """Rows in the pinned SQL's shapes; ``calls`` records each read. A
+    receipt's ``day`` is the day it was rung at the till (``CreatedTime``);
+    ``doc_day`` is the till's POS day (``DocDate``), the same unless given
+    (#355: a counter left open keeps an older POS day)."""
 
     def __init__(self):
         self.members: dict[str, str] = {}
@@ -143,23 +159,24 @@ class FakeBook:
         found = {m["MemberNo"].strip().casefold() for m in members}
         start_at, end_at = datetime.combine(start, datetime.min.time()), datetime.combine(end, datetime.min.time())
         receipts = [r for r in self.receipts if r["MemberNo"] is not None and r["MemberNo"].strip().casefold() in found
-                    and start_at <= r["DocDate"] < end_at]
-        remarks = [r for r in self.remarks if start_at <= r["DocDate"] < end_at]
+                    and in_read_window(r, start_at, end_at)]
+        remarks = [r for r in self.remarks if in_read_window(r, start_at, end_at)]
         return {"clock": self.clock, "sync": self.sync, "members": members, "receipts": receipts, "remarks": remarks}
 
-    def receipt(self, member_no, day: date, *, discount="15.00%", cancelled="F", positive=1, lines=1) -> int:
+    def receipt(self, member_no, day: date, *, discount="15.00%", cancelled="F", positive=1, lines=1, doc_day=None, rung=True) -> int:
         self.doc += 1
         for _ in range(lines):
-            self.receipts.append({"DocKey": self.doc, "DocDate": datetime.combine(day, datetime.min.time()), "Cancelled": cancelled,
+            self.receipts.append({"DocKey": self.doc, "DocDate": datetime.combine(doc_day or day, datetime.min.time()),
+                                  "CreatedTime": ring(day, rung), "Cancelled": cancelled,
                                   "IsPositive": positive, "MemberNo": member_no, "Discount": discount})
         return self.doc
 
-    def remark(self, text, day: date, *, doc_key=None, cancelled="F", positive=1) -> int:
+    def remark(self, text, day: date, *, doc_key=None, cancelled="F", positive=1, doc_day=None, rung=True) -> int:
         if doc_key is None:
             self.doc += 1
             doc_key = self.doc
-        self.remarks.append({"DocKey": doc_key, "DocDate": datetime.combine(day, datetime.min.time()), "Cancelled": cancelled,
-                             "IsPositive": positive, "RemarkCode": text})
+        self.remarks.append({"DocKey": doc_key, "DocDate": datetime.combine(doc_day or day, datetime.min.time()),
+                             "CreatedTime": ring(day, rung), "Cancelled": cancelled, "IsPositive": positive, "RemarkCode": text})
         return doc_key
 
 
@@ -380,9 +397,66 @@ class PinnedTextTests(unittest.TestCase):
         "clock": "a314ef8734a87477c596f0042636e5b70d9eab5562c8baa331eb061280bce6af",
         "sync": "b0b93832f16f5fd1c3bb1e08c3068a628ca37f3170501a2e2d150526951c7440",
         "members": "8e3b67c7c6d02fab6ee43a51c41c95d0521a8754e3a1f2b26386ff6054ec2e6d",
+        "receipts": "b79fa3450d5d6bcdbdb6fb455317443d986279dbe133bdc31c133d5aebe64d7b",
+        "remark": "2bbd68c93b1d1ed56ef6c415f41022cb65865ae99429f9fa512f0168f4b159b1",
+    }
+    # Before #355 slice B (DocDate window and day); never again.
+    DOCDATE_PINNED = {
         "receipts": "d8053ae16990b0fed46039e6a55b3b57450b673899df2706646a038f8fa1c2ed",
         "remark": "c9528bb19d3ee2fda61d3f346eb18956183c1939df78e0ec674ef39c8387f0a2",
     }
+
+    def test_b3_receipt_reads_filter_and_date_on_the_ring_time(self):
+        hashes = xt.queries_sha256("Remarks")
+        for name, old in self.DOCDATE_PINNED.items():
+            self.assertNotEqual(hashes[name], old, name)
+        window = "(p.CreatedTime >= ? AND p.CreatedTime < ?) OR (p.CreatedTime IS NULL AND p.DocDate >= ? AND p.DocDate < ?)"
+        for text in (xt.RECEIPTS_QUERY, xt.remark_query("Remarks")):
+            self.assertIn("SELECT p.DocKey, p.CreatedTime, p.Cancelled", text)
+            self.assertIn("WHERE (%s) AND " % window, text)
+            self.assertNotIn("DocDate", text.split(" FROM ")[0])  # the POS day is never the receipt's day
+        self.assertEqual(xt.RECEIPTS_QUERY.count("?"), 4 + xt.MEMBER_BATCH)
+        self.assertEqual(xt.remark_query("Remarks").count("?"), 4)
+
+    def test_b3_reader_sends_the_window_twice_then_the_batch(self):
+        """The real SQL session, over a recording connection: each text gets
+        exactly as many parameters as it has ``?``, window first."""
+
+        class Cursor:
+            description = [("DocKey",), ("CreatedTime",)]
+
+            def __init__(self, sent):
+                self.sent = sent
+
+            def execute(self, sql, *params):
+                self.sent.append((sql, params))
+
+            def fetchall(self):
+                return []
+
+        class Connection:
+            timeout = None
+
+            def __init__(self):
+                self.sent = []
+
+            def cursor(self):
+                return Cursor(self.sent)
+
+        root = Path(tempfile.mkdtemp(prefix="xb-xt-sql-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        sql = dict(raw_config(root, root, root)["sql"], remark_column="Remarks")
+        config = xt.parse_config(raw_config(root, root, root, sql=sql))
+        connection = Connection()
+        session = xt.SqlSession(connection, config, RuntimeError)
+        start, end = datetime(2026, 11, 1), datetime(2026, 12, 2)
+        session.read_receipts(start, end, [sg(1)])
+        session.read_remarks(start, end)
+        (receipts_sql, receipts_params), (remark_sql, remark_params) = connection.sent[-2:]
+        self.assertEqual((receipts_sql, remark_sql), (xt.RECEIPTS_QUERY, xt.remark_query("Remarks")))
+        self.assertEqual(receipts_params[:5], (start, end, start, end, sg(1)))
+        self.assertEqual(len(receipts_params), receipts_sql.count("?"))
+        self.assertEqual(remark_params, (start, end, start, end))
 
     def test_sql_texts_are_pinned_single_read_only_selects(self):
         """T21: every text is one read-only SELECT (the POS check's guard) and hash-pinned."""
@@ -499,6 +573,42 @@ class CountingTests(unittest.TestCase):
         self.book.receipt(sg(1), date(2026, 11, 28))
         member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 28), "member")
         self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 1})
+
+    # #355 slice B: the receipt day is the day it was rung at the till
+    # (CreatedTime). DocDate is the day the till's POS counter was opened and
+    # lags by up to 7 days when a counter stays open (VM read, 15 Dec 2026).
+    def test_b1_use_rung_on_the_codes_first_day_with_an_older_pos_day_counts_once(self):
+        self.book.receipt(sg(1), date(2026, 11, 1), doc_day=date(2026, 10, 29))
+        self.assertEqual(self.count(), {self.code.gid: 1})
+
+    def test_b1_ring_day_decides_the_codes_last_day_too(self):
+        """Rung the day after the code ended on a counter opened before: not a use."""
+        self.book.receipt(sg(1), date(2027, 11, 2), doc_day=date(2027, 10, 31))
+        self.assertEqual(self.count(), {self.code.gid: 0})
+
+    def test_b2_member_rate_rung_after_member_since_but_dated_before_is_not_a_use(self):
+        """The over-count the G0 plan found: a traveller who became MEMBER on
+        28 Nov and bought at the member rate on 30 Nov, on a counter opened
+        25 Nov, is a member sale, never an XT use. A sale rung on 27 Nov is."""
+        self.book.receipt(sg(1), date(2026, 11, 30), doc_day=date(2026, 11, 25))
+        self.book.receipt(sg(1), date(2026, 11, 27), doc_day=date(2026, 11, 25))
+        member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 28), "member")
+        self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 1})
+
+    def test_ring_time_is_taken_in_singapore_time(self):
+        """A ring time with a time zone is read in Singapore time: 23:30 SGT
+        on 31 Oct is 15:30 UTC, still before the code's first day; 00:30 SGT
+        on 1 Nov (16:30 UTC on 31 Oct, POS day 31 Oct) is its first day."""
+        self.book.receipt(sg(1), date(2026, 10, 31), rung=datetime(2026, 10, 31, 15, 30, tzinfo=timezone.utc))
+        self.book.receipt(sg(1), date(2026, 10, 31), rung=datetime(2026, 10, 31, 16, 30, tzinfo=timezone.utc))
+        self.assertEqual(self.count(), {self.code.gid: 1})
+
+    def test_receipt_with_no_ring_time_is_never_a_use(self):
+        self.book.receipt(sg(1), date(2026, 11, 20), rung=None)
+        self.book.remark(code_name(1), date(2026, 11, 20), rung=None)
+        receipts = xt.group_receipts(self.book.receipts, self.book.remarks)
+        self.assertEqual([r["day"] for r in receipts], [None, None])
+        self.assertEqual(self.count(), {self.code.gid: 0})
 
     def test_unknown_type_is_never_counted_by_member_no(self):
         self.book.receipt(sg(1), date(2026, 11, 20))
@@ -659,6 +769,38 @@ class EngineTests(Base):
         result = self.run_engine()
         self.assertEqual(result["counts"]["till_status:link_conflict"], 1)
         self.assertIn("link_conflict", result["alerts"])
+
+    def test_b4_lagged_receipts_count_once_across_runs_and_close_on_time(self):
+        """A code made 1 Dec with one online use. Two in-store sales rung on
+        1 Dec and 2 Dec on a counter opened 28 Nov (DocDate 28 Nov): both are
+        uses (the DocDate rule missed both for good). Recounted the next run,
+        each still counts once: total 3, closed once, never written again."""
+        code, member_no = self.guest_code(1, online=1, created=date(2026, 12, 1))
+        self.book.receipt(member_no, date(2026, 12, 1), doc_day=date(2026, 11, 28))
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["in_store_uses"], 1)
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2)])
+        self.now = datetime(2026, 12, 2, 4, 0, tzinfo=timezone.utc)
+        self.book.clock = datetime(2026, 12, 2, 12, 0)
+        self.book.sync = [{"Location": o, "LastSyncTime": datetime(2026, 12, 2, 11, 50)} for o in ("OUT01", "OUT02")]
+        self.book.receipt(member_no, date(2026, 12, 2), doc_day=date(2026, 11, 28))
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["in_store_uses"], 2)
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2), ("close", code.gid, None)])
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["in_store_uses"], 2)
+        self.assertEqual(len(self.shopify.writes), 2)
+        self.assertNotIn("receipt_time_missing", result["counts"])
+
+    def test_receipt_with_no_ring_time_is_counted_as_missing_never_as_a_use(self):
+        """Never a silent fall back to DocDate: a receipt with no ring time is
+        read (by its POS day), shown in ``receipt_time_missing`` and not counted."""
+        code, member_no = self.guest_code(1, online=2)
+        self.book.receipt(member_no, date(2026, 11, 20), rung=None, lines=2)
+        result = self.run_engine(apply=True)
+        self.assertEqual(result["counts"]["receipt_time_missing"], 1)
+        self.assertEqual(result["counts"]["in_store_uses"], 0)
+        self.assertEqual(self.shopify.writes, [])
 
     def test_t15_stale_till_sync_blocks_every_write_but_counts(self):
         code, member_no = self.guest_code(1, online=2)

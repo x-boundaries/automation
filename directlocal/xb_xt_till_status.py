@@ -25,7 +25,7 @@ What one run does (``observe`` or ``apply``)
 3. Reads AutoCount read-only over SQL (the read-only login; ``sa`` refused):
    the login's identity, the server clock, the till sync times per outlet,
    the travellers' member records (MemberNo and MemberType only) and their
-   receipts (DocKey, day, cancelled flag, sign of total, line discount texts;
+   receipts (DocKey, ring time, cancelled flag, sign of total, line discount texts;
    with ``sql.remark_column`` set, only the ``XT-INV`` token of the remark).
 4. Counts in-store uses per code (design r1 6.2): one completed receipt
    (not cancelled, total above zero) in the code's days, either naming the
@@ -592,14 +592,22 @@ CLOCK_QUERY = "SELECT SYSDATETIME() AS ServerNow"
 _IN_LIST = ", ".join("?" for _ in range(MEMBER_BATCH))
 # MemberNo and MemberType only: no name, phone, email or other column.
 MEMBERS_QUERY = "SELECT m.MemberNo, m.MemberType FROM dbo.Member m WHERE m.MemberNo IN (%s)" % _IN_LIST
+# A receipt's day is the day it was rung at the till: Pos.CreatedTime (#355,
+# VM read 15 Dec 2026: never NULL, never batched by sync, always inside its
+# till session). Pos.DocDate is the day the till's POS counter was opened and
+# stays on it while the counter is left open (up to 7 days seen), so it is
+# never the day. A receipt with no ring time is still read, by its DocDate, so
+# the run can show it (``receipt_time_missing``) instead of missing it silently;
+# it never counts. Parameters: start, end, start, end.
+RECEIPT_WINDOW = "(p.CreatedTime >= ? AND p.CreatedTime < ?) OR (p.CreatedTime IS NULL AND p.DocDate >= ? AND p.DocDate < ?)"
 # One row per discounted line (or one row with Discount NULL). Pos.Total (the
 # column V-XT0 counted receipts with) is reduced to its sign inside SQL; no
 # amount, item or cashier is read.
 RECEIPTS_QUERY = (
-    "SELECT p.DocKey, p.DocDate, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, p.MemberNo, d.Discount "
+    "SELECT p.DocKey, p.CreatedTime, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, p.MemberNo, d.Discount "
     "FROM dbo.Pos p "
     "LEFT JOIN dbo.PosDtl d ON d.DocKey = p.DocKey AND d.Discount IS NOT NULL AND LTRIM(RTRIM(d.Discount)) <> N'' "
-    "WHERE p.DocDate >= ? AND p.DocDate < ? AND p.MemberNo IN (%s)" % _IN_LIST
+    "WHERE (%s) AND p.MemberNo IN (%s)" % (RECEIPT_WINDOW, _IN_LIST)
 )
 
 
@@ -610,9 +618,9 @@ def remark_query(column: str) -> str:
     if column not in REMARK_COLUMNS:
         raise dl.DirectLocalError("xt_config_sql_remark_column_invalid")
     return (
-        "SELECT p.DocKey, p.DocDate, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, "
+        "SELECT p.DocKey, p.CreatedTime, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, "
         "SUBSTRING(p.[%s], PATINDEX(N'%%XT-INV[0-9]%%', p.[%s]), 24) AS RemarkCode "
-        "FROM dbo.Pos p WHERE p.DocDate >= ? AND p.DocDate < ? AND PATINDEX(N'%%XT-INV[0-9]%%', p.[%s]) > 0" % (column, column, column)
+        "FROM dbo.Pos p WHERE (%s) AND PATINDEX(N'%%XT-INV[0-9]%%', p.[%s]) > 0" % (column, column, RECEIPT_WINDOW, column)
     )
 
 
@@ -733,10 +741,10 @@ class SqlSession:
         return self._dicts(MEMBERS_QUERY, *_padded(batch))
 
     def read_receipts(self, start: datetime, end: datetime, batch: list[str]) -> list[dict[str, Any]]:
-        return self._dicts(RECEIPTS_QUERY, start, end, *_padded(batch))
+        return self._dicts(RECEIPTS_QUERY, start, end, start, end, *_padded(batch))
 
     def read_remarks(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
-        return self._dicts(remark_query(self.remark_column), start, end) if self.remark_column else []
+        return self._dicts(remark_query(self.remark_column), start, end, start, end) if self.remark_column else []
 
 
 class ReadFailure(Exception):
@@ -1158,27 +1166,31 @@ class Traveller:
         return "Traveller()"
 
 
-def _day(value: Any) -> date | None:
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    return None
+def ring_day(value: Any) -> date | None:
+    """The Singapore day a receipt was rung at the till (``Pos.CreatedTime``;
+    AutoCount gives it in Singapore time, without a zone). None: no ring time."""
+
+    if not isinstance(value, datetime):
+        return None
+    return value.astimezone(SGT).date() if value.tzinfo else value.date()
 
 
 def group_receipts(rows: Iterable[Mapping[str, Any]], remarks: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Receipt rows (one per discount line) and remark rows -> one dict per
-    DocKey with its discount texts and the remark code token, if any."""
+    DocKey with its ring day (None when the till gave no ring time: never a
+    use), discount texts and the remark code token, if any."""
 
     receipts: dict[Any, dict[str, Any]] = {}
     for row in rows:
-        receipt = receipts.setdefault(row["DocKey"], {"doc_key": row["DocKey"], "day": _day(row.get("DocDate")), "cancelled": row.get("Cancelled"),
+        receipt = receipts.setdefault(row["DocKey"], {"doc_key": row["DocKey"], "day": ring_day(row.get("CreatedTime")),
+                                                      "cancelled": row.get("Cancelled"),
                                                       "positive": row.get("IsPositive"), "member_no": row.get("MemberNo"),
                                                       "discounts": [], "remark_code": None})
         if row.get("Discount") is not None:
             receipt["discounts"].append(row["Discount"])
     for row in remarks:
-        receipt = receipts.setdefault(row["DocKey"], {"doc_key": row["DocKey"], "day": _day(row.get("DocDate")), "cancelled": row.get("Cancelled"),
+        receipt = receipts.setdefault(row["DocKey"], {"doc_key": row["DocKey"], "day": ring_day(row.get("CreatedTime")),
+                                                      "cancelled": row.get("Cancelled"),
                                                       "positive": row.get("IsPositive"), "member_no": None, "discounts": [], "remark_code": None})
         match = REMARK_TOKEN_RE.search(str(row.get("RemarkCode") or ""))
         receipt["remark_code"] = match.group(0).upper() if match else None
@@ -1912,6 +1924,9 @@ class XtEngine:
                 raise ReadFailure("sql_read_failed") from None
             people = self._people(usable, travellers, snapshot["members"], today, summary)
             receipts = group_receipts(snapshot["receipts"], snapshot["remarks"])
+            missing = sum(1 for receipt in receipts if receipt["day"] is None)
+            if missing:
+                summary.count("receipt_time_missing", missing)  # read, shown, never counted as a use
             uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type)
             writes_ok = self._guards(snapshot, now, summary)
             plans = self._plans(usable, uses, summary)
