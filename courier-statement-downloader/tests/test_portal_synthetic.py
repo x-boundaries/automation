@@ -47,6 +47,7 @@ EXPORT_WRITE = {"purpose": "statement_export", "method": "POST", "host": "127.0.
 REFRESH_WRITE = {"purpose": "refresh", "method": "POST", "host": "127.0.0.1", "path": "/index.php/",
                  "operations": ["_m=refresh_token"]}
 RENEW = "/index.php/?_m=refresh_token"
+CORP = "/index.php/?_m=get_corporate"
 SHORT = {"step_ms": 1500, "download_ms": 1500}
 
 
@@ -90,8 +91,9 @@ class PortalSyntheticTests(unittest.TestCase):
         return portal, result
 
     def assert_no_secrets(self, portal: SyntheticPortal) -> None:
-        """No session token, no account name: not in a result, the state file,
-        a filed statement or an alert event."""
+        """No session token, no account name (ours or another), no other value of
+        the profile answer: not in a result, the state file, a filed statement or
+        an alert event."""
 
         places = list(self.results) + [json.dumps(p) for p in self.sender.payloads]
         state = self.root / "state" / STATE_FILENAME
@@ -102,8 +104,9 @@ class PortalSyntheticTests(unittest.TestCase):
             self.assertNotIn("canary-", text)
             for token in portal.tokens_issued:
                 self.assertNotIn(token, text)
-            self.assertNotIn(FAKE_ACCOUNT_NAME, text)
-            self.assertNotIn(FAKE_ACCOUNT_NAME.lower(), text)
+            for name in (FAKE_ACCOUNT_NAME, OTHER_ACCOUNT_NAME):
+                self.assertNotIn(name, text)
+                self.assertNotIn(name.lower(), text)
 
     def staged(self) -> dict[str, bytes]:
         folder = self.root / "staging"
@@ -169,7 +172,7 @@ class PortalSyntheticTests(unittest.TestCase):
             self.assertEqual((result["code"], result["action"]), ("LL_OK", "keep_alive"), result)
             visit = portal.requests[before:]
             self.assertEqual({(m, p) for m, p in visit}, {
-                ("GET", "/settings/statements"), ("POST", RENEW),
+                ("GET", "/settings/statements"), ("POST", RENEW), ("GET", CORP),
                 ("GET", "/index.php/?_m=banner"), ("GET", "/index.php/?_m=statement_list")})
             self.assertEqual([m for m, _ in visit].count("POST"), 1)  # the renewal and no other write
             self.assertEqual(portal.count("GET", "/statements/files/"), 0)
@@ -296,13 +299,63 @@ class PortalSyntheticTests(unittest.TestCase):
         self.assertEqual(result["drift"]["selectors"]["statement_row"], {"matched": 0, "visible": 0})
         self.assertIsNone(self.latch())
 
-    def test_missing_account_marker_prints_the_session_counts(self) -> None:
-        _, result = self.run_case(Scenario(), selectors={"account_marker": "#not-on-page"}, timeouts=SHORT)
-        self.assertEqual(result["code"], "LL_LAYOUT_DRIFT", result)
-        self.assertEqual(result["drift"]["key"], "account_marker")
-        self.assertEqual(result["drift"]["selectors"]["account_marker"], {"matched": 0, "visible": 0})
-        self.assertEqual(result["drift"]["selectors"]["logged_in"], {"matched": 1, "visible": 1})
-        self.assertNotIn("#not-on-page", json.dumps(result))
+    # --- the account check: the portal's own profile answer ----------------
+
+    def test_keep_alive_checks_the_account_from_the_profile_answer(self) -> None:
+        portal, result = self.run_case(Scenario(), command="keep-alive")
+        self.assertEqual((result["code"], result["action"]), ("LL_OK", "keep_alive"), result)
+        self.assertEqual(result["account"], {"match": True, "masked": "***ltd"})
+        self.assertEqual(portal.count("GET", CORP), 1)
+
+    def test_profile_answer_for_another_account_stops_before_any_download(self) -> None:
+        for name, scenario in {
+            "another name": Scenario(account_name=OTHER_ACCOUNT_NAME),
+            "a second answer differs": Scenario(corporate="twice_differ"),
+        }.items():
+            for command in ("keep-alive", "download"):
+                with self.subTest(case=name, command=command):
+                    self.fresh_root()
+                    portal, result = self.run_case(scenario, command=command, timeouts=SHORT)
+                    self.assertEqual(result["code"], "LL_WRONG_ACCOUNT", result)
+                    self.assertNotIn("account", result)
+                    self.assertEqual(result["alert"], "sent")
+                    self.assertEqual(self.latch()["code"], "LL_WRONG_ACCOUNT")
+                    self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+                    self.assertEqual(self.staged(), {})
+
+    def test_profile_answer_that_ends_the_session_wins(self) -> None:
+        portal, result = self.run_case(Scenario(corporate="ret_10001"), command="keep-alive", timeouts=SHORT)
+        self.assertEqual((result["code"], result.get("reason")), ("LL_SIGN_IN_NEEDED", "session_refused"), result)
+        self.assertEqual(self.latch()["reason"], "session_refused")
+        self.assertEqual(len(self.sender.payloads), 1)
+
+    def test_missing_or_unusable_account_field_is_drift_with_a_count_only_note(self) -> None:
+        seen = {"operation_seen": 1, "ret_zero": 0, "field_present": False, "field_type": "missing",
+                "keys_at": "", "data_keys": [], "other_keys": 0}
+        cases = {
+            "no profile call": ("none", {**seen, "operation_seen": 0}),
+            "name only in another answer": ("elsewhere", {**seen, "operation_seen": 0}),
+            "answer not ret 0": ("ret_other", seen),
+            "answer too large": ("oversized", seen),
+            "field missing": ("field_missing", {**seen, "ret_zero": 1, "keys_at": "data",
+                                                "data_keys": ["corp_id", "im_token"]}),
+            "field an object": ("field_object", {**seen, "ret_zero": 1, "field_present": True,
+                                                 "field_type": "object", "keys_at": "data.corp_name",
+                                                 "data_keys": ["en"]}),
+        }
+        for name, (mode, note) in cases.items():
+            for command in ("keep-alive", "download"):
+                with self.subTest(case=name, command=command):
+                    self.fresh_root()
+                    portal, result = self.run_case(Scenario(corporate=mode), command=command, timeouts=SHORT)
+                    self.assertEqual((result["code"], result["drift"]["key"]), ("LL_LAYOUT_DRIFT", "account_source"),
+                                     result)
+                    self.assertEqual(result["drift"]["account_source"], note)
+                    self.assertEqual(result["drift"]["selectors"]["logged_in"], {"matched": 1, "visible": 1})
+                    self.assertIsNone(self.latch())  # a drift never latches and sends no email
+                    self.assertEqual(self.sender.payloads, [])
+                    self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+                    self.assertEqual(self.staged(), {})
 
     def test_download_button_drift_prints_the_statement_counts(self) -> None:
         _, result = self.run_case(Scenario(), selectors={"summary_download": "button.missing"}, timeouts=SHORT)

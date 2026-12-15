@@ -291,7 +291,10 @@ def path_shape(path: str) -> str:
     return "/" + "/".join(shaped)
 
 
-def _shown(text: str) -> bool:
+def shown_word(text: str) -> bool:
+    """True when a name or value may show in a shape or drift note: a short
+    plain word (see _PLAIN_WORD) holding no email."""
+
     return len(text) <= MAX_SHOWN and bool(_PLAIN_WORD.match(text)) and not _holds_email(text)
 
 
@@ -302,11 +305,11 @@ def query_shape(query: str) -> str:
 
     shaped = []
     for name, value in parse_qsl(query, keep_blank_values=True)[:20]:
-        name = name if _shown(name) else "{k}"
+        name = name if shown_word(name) else "{k}"
         if value == "":
             shaped.append(name)
         else:
-            shaped.append(name + "=" + (value if _shown(value) else "{v}"))
+            shaped.append(name + "=" + (value if shown_word(value) else "{v}"))
     return "&".join(shaped)
 
 

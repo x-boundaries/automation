@@ -30,6 +30,7 @@ FAKE_VALUES = {
     "REPLACE_WITH_STATEMENT_LIST_OPERATION": "_m=statement_list",
     "REPLACE_WITH_SHA256_OF_THE_ACCOUNT_NAME": FAKE_ACCOUNT_SHA256,
     "***REPLACE_WITH_LAST_3": "***ltd",
+    "data.REPLACE_WITH_COMPANY_NAME_KEY": "data.corp_name",
     "http://127.0.0.1:5678/webhook/REPLACE_WITH_WEBHOOK_PATH": "http://127.0.0.1:5678/webhook/courier-sign-in",
     "REPLACE_WITH_HEADER_NAME": "X-Courier-Alert",
     "REPLACE_WITH_CREDENTIAL_MANAGER_TARGET": "xb-courier-alert-test",
@@ -81,6 +82,8 @@ class ConfigReaderTests(unittest.TestCase):
         self.assertEqual((config.check_days, config.keep_alive_only, config.headed), (1, False, False))
         self.assertEqual(config.needed_operations, ("_m=statement_list",))
         self.assertEqual(config.masked_account, "***ltd")
+        self.assertEqual((config.account_source.operation, config.account_source.field),
+                         ("_m=get_corporate", ("data", "corp_name")))
         self.assertTrue(config.alert.enabled)
         self.assertEqual(config.alert.timeout_seconds, 20)
 
@@ -197,6 +200,7 @@ class ConfigReaderTests(unittest.TestCase):
             "masked without stars": lambda d: d["account"].update(masked="ltd"),
             "masked too long": lambda d: d["account"].update(masked="***tdltd"),
             "masked upper case": lambda d: d["account"].update(masked="***LTD"),
+            "missing account source": lambda d: d["account"].pop("source"),
             # alert
             "missing alert": lambda d: d.pop("alert"),
             "alert https": lambda d: d["alert"].update(webhook_url="https://127.0.0.1:5678/webhook/x"),
@@ -215,7 +219,7 @@ class ConfigReaderTests(unittest.TestCase):
             "year option without picker": lambda d: d["selectors"].update(year_option="text={year}"),
             "year option without year": lambda d: d["selectors"].update(year_picker="#year", year_option="#y"),
             "missing selector": lambda d: d["selectors"].pop("summary_download"),
-            "missing account marker": lambda d: d["selectors"].pop("account_marker"),
+            "old page account marker": lambda d: d["selectors"].update(account_marker="#account-name"),
             "missing signed-in marker": lambda d: d["selectors"].pop("logged_in"),
             "unknown selector": lambda d: d["selectors"].update(order_button="#x"),
             "placeholder selector": lambda d: d["selectors"].update(logged_in="REPLACE_WITH_SIGNED_IN"),
@@ -309,6 +313,8 @@ class ConfigReaderTests(unittest.TestCase):
             self.assertEqual(result["needed_operations"], ["_m=statement_list"])
             self.assertEqual(result["session"], {"check_days": 1, "keep_alive_only": False, "headed": False})
             self.assertEqual(result["account"], "***ltd")
+            # The answer field's key name is shown so an operator can check it; never a value.
+            self.assertEqual(result["account_source"], {"operation": "_m=get_corporate", "field": "data.corp_name"})
             self.assertIs(result["alert"], True)
             # Nothing of the account hash or the alert's secret entry is printed.
             text = json.dumps(result)
@@ -319,6 +325,88 @@ class ConfigReaderTests(unittest.TestCase):
             self.assertEqual((status, result["code"]), (2, "LL_CONFIG_INVALID"))
             status, result = self.run_cli("--config", str(path), "download", "--month", "2026-13")
             self.assertEqual(status, 2)
+
+    def test_account_source_takes_one_plain_pin_and_one_plain_field_path(self) -> None:
+        """account.source is read default-deny: anything outside the plain shape is refused."""
+
+        def with_source(**source) -> dict:
+            data = filled_example()
+            data["account"]["source"] = source
+            return data
+
+        for name, field in {
+            "one key": "name",
+            "two levels": "data.corp_name",
+            "four levels": "data.corporate.profile_v2.Name",
+            "camel case": "data.corporateName",
+            "41-character key": "data." + "a" * 41,
+        }.items():
+            with self.subTest(valid=name):
+                config = parse_config(with_source(operation="_m=get_corporate", field=field))
+                self.assertEqual(config.account_source.field, tuple(field.split(".")))
+
+        hostile = {
+            # the field path
+            "empty field": {"field": ""},
+            "blank field": {"field": "   "},
+            "field with a space": {"field": "data.corp name"},
+            "trailing space": {"field": "data.corp_name "},
+            "double dot": {"field": "data..corp_name"},
+            "leading dot": {"field": ".data.corp_name"},
+            "trailing dot": {"field": "data.corp_name."},
+            "parent segment": {"field": "data.."},
+            "list index": {"field": "data.list[0]"},
+            "bracket key": {"field": "data['corp_name']"},
+            "segment starting with a digit": {"field": "data.0name"},
+            "cyrillic lookalike": {"field": "d\u0430ta.corp_name"},
+            "full-width letters": {"field": "\uff44\uff41\uff54\uff41"},
+            "five levels": {"field": "a.b.c.d.e"},
+            "42-character key": {"field": "data." + "a" * 42},
+            "very long": {"field": "a" * 5000},
+            "dash in a key": {"field": "data.corp-name"},
+            "token key": {"field": "data.access_token"},
+            "camel token key": {"field": "data.accessToken"},
+            "password key": {"field": "data.Password"},
+            "secret key": {"field": "data.client_secret"},
+            "api key": {"field": "data.api_key"},
+            "cookie key": {"field": "data.cookie"},
+            "session key": {"field": "data.session_id"},
+            "auth key": {"field": "data.authorization"},
+            "token as a parent": {"field": "token.corp_name"},
+            "field not a string": {"field": ["data", "corp_name"]},
+            "field a number": {"field": 7},
+            "field placeholder": {"field": "data.REPLACE_WITH_COMPANY_NAME_KEY"},
+            # the operation pin
+            "bare operation name": {"operation": "_m"},
+            "empty operation": {"operation": ""},
+            "operation without a name": {"operation": "=get_corporate"},
+            "operation with two pins": {"operation": "_m=get_corporate&lang=en"},
+            "operation with two equals": {"operation": "_m=get_corporate=1"},
+            "operation with a space": {"operation": "_m=get corporate"},
+            "operation with a dot": {"operation": "_m=get.corporate"},
+            "operation cyrillic lookalike": {"operation": "_m=g\u0435t_corporate"},
+            "operation names a user": {"operation": "_m=get_user_info"},
+            "operation names a wallet": {"operation": "_m=wallet_list"},
+            "operation names a token": {"operation": "_m=get_token"},
+            "operation names a session": {"operation": "_m=session_check"},
+            "operation names auth": {"operation": "_m=auth_info"},
+            "operation very long": {"operation": "_m=" + "a" * 70},
+            "operation not a string": {"operation": ["_m=get_corporate"]},
+            # the object itself
+            "extra key": {"host": "sg-gw.example.com"},
+            "missing field": {"field": None},
+            "missing operation": {"operation": None},
+        }
+        for name, change in hostile.items():
+            with self.subTest(hostile=name):
+                source = {"operation": "_m=get_corporate", "field": "data.corp_name", **change}
+                source = {k: v for k, v in source.items() if v is not None}
+                self.assert_refused(with_source(**source))
+        for name, value in {"a list": [], "a string": "_m=get_corporate", "null": None}.items():
+            with self.subTest(source=name):
+                data = filled_example()
+                data["account"]["source"] = value
+                self.assert_refused(data)
 
     def test_password_login_commands_are_gone(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

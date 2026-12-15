@@ -35,6 +35,7 @@ RUNBOOK = ROOT / "docs" / "daily_health_check.md"
 REMOVALS_FIXTURE = ROOT / "tests" / "fixtures" / "member_removals_status.fake.fixture"
 COURIER_FIXTURE = ROOT / "tests" / "fixtures" / "courier_statements_status.fake.fixture"
 COURIER_PACKAGE = ROOT / "courier-statement-downloader"
+POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "ap_poster_status.fake.fixture"
 SGT = health.SGT
 NOW = datetime(2026, 11, 19, 7, 30, tzinfo=SGT)  # a Thursday
 SECRET = "FAKE-HEALTH-SECRET-0001"
@@ -46,7 +47,8 @@ def raw_settings(tmp, **overrides):
     raw.update(record_dir=str(Path(tmp) / "records"), drive_root=str(Path(tmp) / "drive"),
                stock_folder=str(Path(tmp) / "drive" / "stock"), arap_folder=str(Path(tmp) / "drive" / "arap"),
                sales_folder=str(Path(tmp) / "drive" / "sales"), removals_folder=str(Path(tmp) / "drive" / "removals"),
-               courier_folder=str(Path(tmp) / "courier" / "state"), mirror_log_dir=str(Path(tmp) / "mirror"))
+               courier_folder=str(Path(tmp) / "courier" / "state"),
+               ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"), mirror_log_dir=str(Path(tmp) / "mirror"))
     raw["tasks"] = {"energygrid_daily_bills": "Example Bills Task", "energygrid_retention": "Example Retention Task",
                     "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth"}
     raw["send"] = dict(raw["send"], webhook_url="http://127.0.0.1:5678/webhook/test-health-path-0001",
@@ -88,6 +90,8 @@ def healthy_obs():
         "member_removals_status": removals_status(),
         # The courier downloader's status file after yesterday's 09:30 daily run (the shared fixture).
         "courier_statements_status": courier_status(),
+        # The AP poster's status file after its 07:20 run (the shared fixture as a clean run, no hold).
+        "ap_poster_status": poster_status(),
     }
 
 
@@ -214,12 +218,12 @@ class SettingsTests(unittest.TestCase):
 class RuleTests(unittest.TestCase):
     def test_a_healthy_morning_is_all_ok_and_n8n_jobs_are_left_to_n8n(self):
         event = judge()
-        # 17 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
+        # 18 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
         # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2), plus the courier
-        # statement downloader (#342 S2).
+        # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3).
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_tags", "member_removals", "ac2_stock_export", "stock_alert_route", "arap_export", "arap_alert_route",
-            "ac2_sales_export", "sales_alert_route", "energygrid_daily_bills", "energygrid_retention",
+            "ac2_sales_export", "sales_alert_route", "ap_poster", "energygrid_daily_bills", "energygrid_retention",
             "courier_statements", "drive_mirror", "n8n_workflows", "simba_intake", "server_tasks", "checker",
             "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
@@ -229,7 +233,7 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_tags", "member_removals", "simba_intake", "sales_alert_route",
-                                "courier_statements"):
+                                "courier_statements", "ap_poster"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -420,7 +424,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 17)
+        self.assertEqual(len(jobs), 18)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -1309,9 +1313,10 @@ class CourierStatementsTests(unittest.TestCase):
                                           "path": "/index.php/", "operations": ["_m=refresh_token"]}],
                               "download_paths": ["/files/{id}"]},
                     "session": {"profile_dir": str(Path(tmp) / "courier" / "profile")},
-                    "account": {"expected_sha256": "0" * 64, "masked": "***ltd"},
+                    "account": {"expected_sha256": "0" * 64, "masked": "***ltd",
+                                "source": {"operation": "_m=get_corporate", "field": "data.corp_name"}},
                     "alert": {"enabled": False},
-                    "selectors": {k: "#" + k for k in ("logged_in", "account_marker", "statement_row", "row_month",
+                    "selectors": {k: "#" + k for k in ("logged_in", "statement_row", "row_month",
                                                         "summary_download", "breakdown_download")},
                     "files": {"label": "Courier"},
                     "paths": {"state_dir": str(state), "staging_dir": str(Path(tmp) / "courier" / "staging")},
@@ -1332,6 +1337,339 @@ class CourierStatementsTests(unittest.TestCase):
                 e = entry(health.judge(settings(tmp, expected=courier_on()), obs, {}, check_at), "courier_statements")
             self.assertEqual((e["verdict"], e["reasons"], e["detail"], e["count"], e["age_min"]),
                              (verdict, reasons, detail, count, 22 * 60))
+
+
+# --------------------------------------------------------------------------------------------- #
+# #117 AUTOPOST S3: the AP poster's codes-only status file (written by `xb_ap_poster.py run --status-dir`)
+# --------------------------------------------------------------------------------------------- #
+
+def poster_status(**changes):
+    """The shared AP poster fixture (the poster's status contract, #117 AUTOPOST S2) as a clean run that finished at
+    07:20 on the check day with no hold, changed by top-level keys or ``<block>__<key>=n`` (for example
+    ``attention__undo_failed=1``)."""
+
+    status = json.loads(POSTER_FIXTURE.read_text(encoding="utf-8"))
+    status.update(finished_at="2026-11-19T07:20:41+08:00", exit=0, result="ok", login_hold=None)
+    status["attention"]["ac2_login_refused"] = 0
+    status["rows"]["waiting_login"] = 0
+    for key, value in changes.items():
+        if "__" in key:
+            block, name = key.split("__")
+            status[block][name] = value
+        else:
+            status[key] = value
+    return status
+
+
+def poster_failed(exit_code=2, **changes):
+    """A run that failed (`run_failed`, an unreadable audit or a crash): the poster leaves no rows and no hold."""
+
+    return poster_status(exit=exit_code, result="failed", rows=None, attention__run_failed=1, **changes)
+
+
+def poster_on():
+    return dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], ap_poster="on")
+
+
+def poster_judge(status=None, now=NOW, expected=None, pauses=None, records=None, **thresholds):
+    """The event with the AP poster job `on` (unless `expected` says otherwise) and its status file replaced by
+    `status` (`None` keeps the healthy one; MISSING means no file)."""
+
+    obs = healthy_obs()
+    if status is MISSING:
+        obs["ap_poster_status"] = None
+    elif status is not None:
+        obs["ap_poster_status"] = status
+    overrides = {"expected": expected or poster_on()}
+    if pauses is not None:
+        overrides["pauses"] = pauses
+    if thresholds:
+        overrides["thresholds"] = thresholds
+    return health.judge(settings(**overrides), obs, records or {}, now)
+
+
+# Each AP poster reason (G0 plan 4.4 and the G2 S1 notes F3/F4), as the checker judges it from the status file.
+POSTER_REASON_STATUS = {
+    "status_missing": MISSING,
+    "last_run_too_old": poster_status(finished_at="2026-11-19T05:29:00+08:00"),
+    "run_failed": poster_failed(),
+    # The night retry at 00:05 was refused too (licence full, or AutoCount left open overnight).
+    "login_refused_night": poster_status(exit=2, result="attention", attention__ac2_login_refused=2,
+                                         login_hold={"since": "2026-11-18", "night_failures": 1},
+                                         rows__waiting_login=2),
+    # G2 S1 F4: the night run failed before any login (credential unreadable), so it used up that night with
+    # night_failures 0; the later night runs make no call, and the hold from yesterday is still set at 07:30.
+    "login_hold_overnight": poster_status(exit=2, result="attention", attention__ac2_login_refused=2,
+                                          login_hold={"since": "2026-11-18", "night_failures": 0},
+                                          rows__waiting_login=2),
+    "readback_mismatch": poster_status(exit=2, result="attention", attention__readback_mismatch=1),
+    "posted_after_bridge_error": poster_status(exit=2, result="attention", attention__posted_after_bridge_error=1),
+    "more_than_one_pi_with_marker": poster_status(exit=2, result="attention",
+                                                  attention__more_than_one_pi_with_marker=1),
+    "undo_failed": poster_status(exit=2, result="attention", attention__undo_failed=1),
+    "last_run_old": poster_status(finished_at="2026-11-19T06:34:00+08:00"),
+    "stopped": poster_status(exit=3, result="stopped"),
+    "poster_locked": poster_status(exit=4, result="locked", rows=None),
+    "poster_problems": poster_status(exit=2, result="attention", attention__bridge_timeout=1),
+}
+
+
+class ApPosterTests(unittest.TestCase):
+    """#117 AUTOPOST S3: the AP poster's 15-minute VM task, judged from the codes-only status file each run leaves in
+    its Drive-synced status folder (G0 plan 4.4; the writer is slice S2)."""
+
+    def poster(self, status=None, **kwargs):
+        return entry(poster_judge(status, **kwargs), "ap_poster")
+
+    def test_a_clean_run_is_silent(self):
+        event = poster_judge()
+        e = entry(event, "ap_poster")
+        self.assertEqual((e["state"], e["verdict"], e["reasons"], e["age_min"], e["count"], e["detail"], e["since"]),
+                         ("on", "OK", [], 9, None, None, None))
+        self.assertEqual(problems(event), [])
+        # The dry-run soak on the live book (switch-on step 4) and the test book are runs like any other.
+        self.assertEqual(self.poster(poster_status(dry_run=True, rows__dry_run=3))["verdict"], "OK")
+        self.assertEqual(self.poster(poster_status(book_live=False))["verdict"], "OK")
+
+    def test_a_daytime_hold_waiting_for_tonight_sends_nothing(self):
+        # G0 plan 4.4 (owner: email only on errors to fix): a refused login by day sets the hold; the rows wait for
+        # the night retry, which heals it by itself. The shared fixture is that state on its own day.
+        fixture = json.loads(POSTER_FIXTURE.read_text(encoding="utf-8"))
+        e = self.poster(fixture, now=datetime(2027, 1, 10, 14, 30, tzinfo=SGT))
+        self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
+        # The same on the check day, also with a dry-run undo and crash recoveries.
+        held = poster_status(exit=2, result="attention", attention__ac2_login_refused=3,
+                             attention__undo_waiting_dry_run=1, attention__post_recovered_after_crash=1,
+                             attention__cancel_recovered_after_crash=1,
+                             login_hold={"since": "2026-11-19", "night_failures": 0}, rows__waiting_login=3)
+        e = self.poster(held)
+        self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
+
+    def test_every_fail_and_warn_reason(self):
+        for reason, status in POSTER_REASON_STATUS.items():
+            with self.subTest(reason=reason):
+                event = poster_judge(status)
+                e = entry(event, "ap_poster")
+                verdict = health.REASONS["ap_poster"][reason]
+                self.assertEqual((e["verdict"], e["reasons"]), (verdict, [reason]))
+                self.assertEqual(problems(event), [("ap_poster", verdict, [reason])])
+        self.assertEqual(set(POSTER_REASON_STATUS) | {"pause_expired"}, set(health.REASONS["ap_poster"]))
+        # G0 plan 4.4 verdicts, plus the builder's picks for the codes the plan left open (S3 builder note).
+        fail = {r for r, v in health.REASONS["ap_poster"].items() if v == "FAIL"}
+        self.assertEqual(fail, {"pause_expired", "status_missing", "last_run_too_old", "run_failed",
+                                "login_refused_night", "login_hold_overnight", "readback_mismatch",
+                                "posted_after_bridge_error", "more_than_one_pi_with_marker", "undo_failed"})
+
+    def test_a_refusal_at_the_night_retry_counts_its_night_failures(self):
+        # The count is the night failures since the hold was set: one per night the retry was refused.
+        for nights in (1, 2, 7):
+            e = self.poster(poster_status(exit=2, result="attention", attention__ac2_login_refused=1,
+                                          login_hold={"since": "2026-11-12", "night_failures": nights}))
+            self.assertEqual((e["verdict"], e["reasons"], e["count"]), ("FAIL", ["login_refused_night"], nights))
+        # A first refusal inside tonight's window (no hold before it) is that night's failure too.
+        e = self.poster(poster_status(exit=2, result="attention", attention__ac2_login_refused=1,
+                                      login_hold={"since": "2026-11-19", "night_failures": 1}))
+        self.assertEqual((e["verdict"], e["reasons"], e["count"]), ("FAIL", ["login_refused_night"], 1))
+
+    def test_a_failed_run_fails_with_or_without_a_hold(self):
+        # G2 S1 F4: a run that failed (for example the credential could not be read) is a FAIL every time, also
+        # while a hold waits for the night; S2 writes no hold or rows for it.
+        for exit_code in (1, 2):
+            self.assertEqual(self.poster(poster_failed(exit_code))["reasons"], ["run_failed"])
+        # The night run failed before the login, the 00:20 run waits: the hold from yesterday is still set.
+        e = self.poster(POSTER_REASON_STATUS["login_hold_overnight"])
+        self.assertEqual((e["verdict"], e["reasons"], e["count"]), ("FAIL", ["login_hold_overnight"], None))
+        # A hold set today (by day) has not met a night yet.
+        today = poster_status(exit=2, result="attention", attention__ac2_login_refused=1,
+                              login_hold={"since": "2026-11-19", "night_failures": 0})
+        self.assertEqual(self.poster(today)["verdict"], "OK")
+        # The hold is judged on the check day, not the run day: a status file that stopped growing still shows it.
+        old = poster_status(finished_at="2026-11-18T23:50:00+08:00", exit=2, result="attention",
+                            attention__ac2_login_refused=1, login_hold={"since": "2026-11-18", "night_failures": 0})
+        self.assertEqual(self.poster(old)["reasons"], ["last_run_too_old", "login_hold_overnight"])
+
+    def test_problems_of_the_last_24_hours_still_count_after_a_clean_run(self):
+        # The poster counts each attention code over the runs of the 24 h before finished_at (Controller pick A,
+        # 15 Dec 2026): the task runs every 15 minutes, so a daytime problem must outlive the clean runs after it
+        # until 07:30. A run that failed earlier in the day therefore shows on a clean last run too.
+        e = self.poster(poster_status(attention__run_failed=2))
+        self.assertEqual((e["verdict"], e["reasons"], e["count"]), ("FAIL", ["run_failed"], None))
+        e = self.poster(poster_status(attention__readback_mismatch=1, attention__bridge_timeout=3))
+        self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["readback_mismatch", "poster_problems"]))
+        e = self.poster(poster_status(attention__ac2_login_refused=4))
+        self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
+
+    def test_every_attention_code_has_a_decision(self):
+        # The poster's closed attention codes (the shared fixture's keys) each lead to one FAIL reason, the WARN
+        # poster_problems, or nothing (self-healing or expected). A new code on the writer side fails here first.
+        codes = list(json.loads(POSTER_FIXTURE.read_text(encoding="utf-8"))["attention"])
+        rules = health.ApPosterRules
+        self.assertEqual(list(rules.attention_codes), codes)
+        groups = (set(rules.fail_codes), set(rules.problem_codes), set(rules.quiet_codes), {"run_failed"})
+        self.assertEqual(set().union(*groups), set(codes))
+        self.assertEqual(sum(len(g) for g in groups), len(codes))
+        for code in codes:
+            if code == "run_failed":
+                continue
+            with self.subTest(code=code):
+                e = self.poster(poster_status(exit=2, result="attention", **{"attention__" + code: 1}))
+                if code in rules.quiet_codes:
+                    self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
+                elif code in rules.problem_codes:
+                    self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["poster_problems"]))
+                else:
+                    self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", [rules.fail_codes[code]]))
+        self.assertEqual(rules.fail_codes["undo_readback_mismatch"], "readback_mismatch")
+        self.assertIn("unknown", rules.problem_codes)
+        self.assertEqual(set(rules.quiet_codes), {"ac2_login_refused", "post_recovered_after_crash",
+                                                  "cancel_recovered_after_crash", "undo_waiting_dry_run"})
+
+    def test_status_missing_covers_any_file_that_is_not_the_contract(self):
+        def without(key):
+            status = poster_status()
+            status.pop(key)
+            return status
+
+        def attention_without(code):
+            status = poster_status()
+            status["attention"].pop(code)
+            return status
+
+        hold = {"since": "2026-11-19", "night_failures": 0}
+        shapes = [
+            MISSING, [], "text", {}, without("rows"), without("login_hold"), dict(poster_status(), extra=1),
+            poster_status(schema="xb.ap_poster.status.v0"),
+            poster_status(finished_at="2026-11-19T07:20:41"),                    # no offset
+            poster_status(finished_at="2026-11-19T07:20:41Z"),
+            poster_status(finished_at="2026-11-18T23:20:41+00:00"),              # not Singapore time
+            poster_status(finished_at="2026-11-19T07:20:41.5+08:00"),
+            poster_status(book_live="true"), poster_status(book_live=None), poster_status(dry_run=0),
+            poster_status(result="done"), poster_status(exit=2),                 # exit not the result's own
+            poster_status(exit=True), poster_status(exit="0"), poster_status(exit=0.0),
+            poster_status(exit=3, result="locked", rows=None),
+            poster_status(exit=2, result="failed", rows=None),                  # failed without run_failed
+            poster_status(attention__undo_failed=-1), poster_status(attention__undo_failed=True),
+            poster_status(attention__undo_failed=1.0), poster_status(attention__undo_failed=10 ** 6 + 1),
+            poster_status(attention__undo_failed="1"),
+            attention_without("unknown"), poster_status(attention__brand_new_code=1), poster_status(attention=[]),
+            poster_status(rows=None),                                           # an ok run always has its rows
+            poster_status(rows__held_auto=-1), poster_status(rows__posted_24h=None), poster_status(rows__extra=0),
+            poster_status(rows=[]),
+            poster_status(login_hold=dict(hold, extra=1)), poster_status(login_hold={"since": "2026-11-19"}),
+            poster_status(login_hold=dict(hold, since="19 Nov")), poster_status(login_hold=dict(hold, since=None)),
+            poster_status(login_hold=dict(hold, since="2026-11-19T00:05")),
+            poster_status(login_hold=dict(hold, since="2026-02-30")),            # no such day
+            poster_status(login_hold=dict(hold, night_failures=-1)),
+            poster_status(login_hold=dict(hold, night_failures=True)), poster_status(login_hold=[]),
+            poster_status(exit=4, result="locked", rows=None, login_hold=hold),  # a hold needs the ledger's rows
+        ]
+        for status in shapes:
+            with self.subTest(status=str(status)[:90]):
+                e = self.poster(status)
+                self.assertEqual((e["verdict"], e["reasons"], e["age_min"]), ("FAIL", ["status_missing"], None))
+
+    def test_worst_case_keeps_the_fail_reasons_first(self):
+        status = poster_failed(finished_at="2026-11-18T07:00:00+08:00", attention__readback_mismatch=1,
+                               attention__posted_after_bridge_error=1, attention__more_than_one_pi_with_marker=1,
+                               attention__undo_failed=1, attention__bridge_no_answer=1)
+        pauses = [{"job": "ap_poster", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]
+        e = self.poster(status, pauses=pauses)
+        self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", [
+            "pause_expired", "last_run_too_old", "run_failed", "readback_mismatch", "posted_after_bridge_error",
+            "more_than_one_pi_with_marker"]))
+        self.assertEqual(len(e["reasons"]), health.MAX_REASONS)
+
+    def test_thresholds_can_be_overridden(self):
+        self.assertEqual((settings()["thresholds"]["ap_poster_warn_age"], settings()["thresholds"]["ap_poster_fail_age"]),
+                         (45, 120))
+        # Runs at :05, :20, :35 and :50: two missed runs are still fine, three are a WARN, eight a FAIL.
+        self.assertEqual(self.poster(poster_status(finished_at="2026-11-19T06:45:00+08:00"))["verdict"], "OK")
+        self.assertEqual(self.poster(poster_status(finished_at="2026-11-19T05:30:00+08:00"))["reasons"],
+                         ["last_run_old"])
+        self.assertEqual(self.poster(poster_status(), ap_poster_warn_age=5)["reasons"], ["last_run_old"])
+        self.assertEqual(self.poster(poster_status(finished_at="2026-11-19T07:00:00+08:00"), ap_poster_warn_age=5,
+                                     ap_poster_fail_age=20)["reasons"], ["last_run_too_old"])
+        for bad in ({"ap_poster_warn_age": 4}, {"ap_poster_fail_age": 14}, {"ap_poster_fail_age": 1441},
+                    {"ap_poster_warn_age": 120, "ap_poster_fail_age": 120}):
+            with self.subTest(bad=bad), self.assertRaises(health.SettingsError):
+                settings(thresholds=bad)
+
+    def test_not_installed_off_and_paused_show_no_problem(self):
+        broken = poster_failed()
+        for state in ("not_installed", "off"):
+            event = poster_judge(broken, expected=dict(poster_on(), ap_poster=state))
+            e = entry(event, "ap_poster")
+            self.assertEqual((e["state"], e["verdict"], e["reasons"], e["since"]), (state, "NA", [], None))
+            self.assertEqual(problems(event), [])
+        # The example settings start the job not_installed: merging changes nothing until switch-on step 5.
+        example = json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"]
+        self.assertEqual(example["ap_poster"], "not_installed")
+        self.assertEqual(entry(poster_judge(MISSING, expected=example), "ap_poster")["verdict"], "NA")
+        pauses = [{"job": "ap_poster", "until": "2026-11-20T18:00", "reason_code": "vm_work"}]
+        e = self.poster(broken, pauses=pauses)
+        self.assertEqual((e["state"], e["verdict"], e["reasons"], e["until"], e["pause_reason"]),
+                         ("paused", "NA", [], "2026-11-20T18:00", "vm_work"))
+
+    def test_since_repeats_from_the_checkers_own_records(self):
+        records = {d: record(d, {"ap_poster": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
+        e = self.poster(POSTER_REASON_STATUS["login_refused_night"], records=records)
+        self.assertEqual((e["verdict"], e["since"]), ("FAIL", "2026-11-17"))
+
+    def test_settings_need_the_poster_folder_and_the_job(self):
+        def refused(mutate):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            return caught.exception.code
+
+        # G0 plan 8.4.v: a settings file from before this change is refused loudly, so the keys and the checker
+        # ship in one step (every key is needed even while the job is not_installed).
+        self.assertEqual(refused(lambda r: r.pop("ap_poster_folder")), "settings_keys")
+        self.assertEqual(refused(lambda r: r["expected"].pop("ap_poster")), "settings_expected_keys")
+        self.assertEqual(refused(lambda r: r.update(ap_poster_folder="G:\\My Drive\\REPLACE-WITH-AP-POSTER-STATUS")),
+                         "settings_ap_poster_folder_invalid")
+        self.assertEqual(refused(lambda r: r.update(ap_poster_folder="status")), "settings_ap_poster_folder_invalid")
+        self.assertEqual(refused(lambda r: r.update(ap_poster_folder="\\\\server\\share\\status")),
+                         "settings_ap_poster_folder_invalid")
+        self.assertEqual(refused(lambda r: r["expected"].update(ap_poster="maybe")), "settings_expected_value")
+
+    def test_observe_reads_the_status_file_from_the_poster_folder_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parsed = settings(tmp)
+            for name, folder in (("removals", "removals_folder"), ("courier", "courier_folder"),
+                                 ("poster", "ap_poster_folder")):
+                Path(parsed[folder]).mkdir(parents=True)
+                (Path(parsed[folder]) / health.STATUS_FILE).write_text(json.dumps({"from": name}), encoding="utf-8")
+            obs = health.observe(parsed, task_reader=lambda path: [])
+        self.assertEqual(obs["ap_poster_status"], {"from": "poster"})
+        self.assertEqual(obs["courier_statements_status"], {"from": "courier"})
+        self.assertEqual(obs["member_removals_status"], {"from": "removals"})
+
+    def test_the_contract_is_the_shared_fixture(self):
+        # The checker holds its own copy of the poster's status contract and never imports the poster. Both sides
+        # pin to the same fixture: the poster's tests check its writer against it (S2), this test checks the reader.
+        fixture = json.loads(POSTER_FIXTURE.read_text(encoding="utf-8"))
+        rules = health.ApPosterRules
+        self.assertTrue(rules().valid(fixture))
+        self.assertEqual(rules.schema, fixture["schema"])
+        self.assertEqual(rules.keys, tuple(fixture))
+        self.assertEqual(rules.row_keys, tuple(fixture["rows"]))
+        self.assertEqual(rules.hold_keys, tuple(fixture["login_hold"]))
+        self.assertEqual(health.STATUS_FILE, "last_run_status.json")
+        self.assertEqual(set(rules.results), {"ok", "attention", "stopped", "locked", "failed"})
+        # Every valid result and exit pair, and only those (the poster's exit codes 0-4).
+        for result, exits in rules.results.items():
+            for exit_code in range(0, 6):
+                changes = {"result": result, "exit": exit_code}
+                if result in ("locked", "failed"):
+                    changes["rows"] = None
+                if result == "failed":
+                    changes["attention__run_failed"] = 1
+                with self.subTest(result=result, exit=exit_code):
+                    self.assertEqual(rules().valid(poster_status(**changes)), exit_code in exits)
+        self.assertEqual(rules.results, {"ok": (0,), "attention": (2,), "stopped": (3,), "locked": (4,),
+                                         "failed": (1, 2)})
 
 
 class PauseTests(unittest.TestCase):
