@@ -61,6 +61,19 @@ AUDIT_SCHEMA = "xb.ap_poster.audit.v1"
 RETRY_AUTO = "auto"
 RETRY_NEW_TICK = "new_tick"
 
+# A refused AutoCount login (no free licence seat, a wrong password, an inactive user: the member adapter turns
+# each into the one code below, at the bridge step Bridge.Login) is the STOP class LOGIN_REFUSED: the run makes
+# no further AutoCount call, keeps every approval and undo (retry "auto"), and AutoCount is tried again only by
+# a run that starts in the night window, at most once a night (G0 plan 15 Dec 2026, 4.1-4.2).
+LOGIN_REFUSED = "ac2_login_refused"
+LOGIN_STEP = "Bridge.Login"
+LOGIN_FAILED_CODE = "autocount_session_initialization_failed"
+# The bridge steps up to and including the login; an answer from any later step passed the login.
+PRE_LOGIN_STEPS = frozenset({"Bridge.Pins", "Bridge.Resolver", LOGIN_STEP})
+SGT = timezone(timedelta(hours=8))
+NIGHT_WINDOW_HOUR = 0  # runs that start 00:00-00:59 SGT (the task runs at 00:05, 00:20, 00:35, 00:50)
+RUN_BUDGET = "run_budget"
+
 TEST_BOOK = "AED_TESTINGAPI"
 LIVE_BOOK = "AED_XBOUNDARIES"
 ALLOWED_BOOKS = (TEST_BOOK, LIVE_BOOK)
@@ -130,11 +143,18 @@ class PosterError(Exception):
 # Settings
 # --------------------------------------------------------------------------
 
-_SETTINGS_KEYS = {"schema", "book", "live_ok", "dry_run", "from_date", "max_posts_per_run", "queue_root", "state_root", "ac2", "sql", "suppliers"}
+_SETTINGS_KEYS = {"schema", "book", "live_ok", "dry_run", "from_date", "max_posts_per_run", "run_budget_seconds", "queue_root", "state_root", "ac2",
+                  "sql", "suppliers"}
 _AC2_KEYS = {"assembly_root", "server", "credential_target", "assembly_pins", "bridge_timeout_seconds", "expected_rights"}
 CMD_ID_RE = re.compile(r"\A[A-Za-z0-9_.\-]{1,100}\Z")
 USER_ID_RE = re.compile(r"\A[A-Za-z0-9_.\-]{1,50}\Z")
-_SQL_KEYS = {"server", "odbc_driver", "encrypt", "trust_server_certificate", "query_timeout_seconds"}
+_SQL_KEYS = {"server", "odbc_driver", "encrypt", "trust_server_certificate", "query_timeout_seconds", "identity"}
+# Who the SQL reads connect as (the same block as the extracts' readers): the task's Windows login, or a SQL login
+# whose password is a Windows Credential Manager entry. sa is never allowed; sysadmin or db_owner only when
+# allow_privileged_identity is true.
+_SQL_IDENTITY_KEYS = {"auth_mode", "sql_login", "credential_target", "allow_privileged_identity"}
+SQL_AUTH_MODES = ("windows_integrated", "sql_login")
+SQL_LOGIN_RE = re.compile(r"\A[A-Za-z0-9_.-]{1,128}\Z")
 _SUPPLIER_KEYS = {"enabled", "creditor_code", "tax_code", "description"}
 
 
@@ -154,6 +174,7 @@ class Settings:
     dry_run: bool
     from_date: date
     max_posts_per_run: int
+    run_budget_seconds: int
     queue_root: Path
     state_root: Path
     ac2: Mapping[str, Any]
@@ -167,7 +188,9 @@ class Settings:
     def summary(self) -> dict[str, Any]:
         return {
             "book": self.book, "live_ok": self.live_ok, "dry_run": self.dry_run, "from_date": self.from_date.isoformat(),
-            "max_posts_per_run": self.max_posts_per_run,
+            "max_posts_per_run": self.max_posts_per_run, "run_budget_seconds": self.run_budget_seconds,
+            "sql_identity": {"auth_mode": self.sql["identity"]["auth_mode"], "sql_login": mask(self.sql["identity"]["sql_login"]),
+                             "allow_privileged_identity": self.sql["identity"]["allow_privileged_identity"]},
             "suppliers": {k: {"enabled": s.enabled, "creditor_code": mask(s.creditor_code), "tax_code": s.tax_code} for k, s in sorted(self.suppliers.items())},
             "assembly_pins": sorted(self.ac2.get("assembly_pins") or {}),
         }
@@ -219,6 +242,8 @@ def parse_settings(value: Any) -> Settings:
     dry_run = _bool(value.get("dry_run", True), "settings_dry_run_invalid")
     from_date = _iso_date(value.get("from_date", DEFAULT_FROM_DATE), "settings_from_date_invalid")
     max_posts = _int(value.get("max_posts_per_run", 10), "settings_max_posts_per_run_invalid", 1, 50)
+    # No new AutoCount call after this many seconds of a run, so a run started at :05 ends before member sync's :15.
+    run_budget = _int(value.get("run_budget_seconds", 240), "settings_run_budget_seconds_invalid", 60, 840)
     queue_root = Path(_text(value.get("queue_root"), "settings_queue_root_invalid"))
     state_root = Path(_text(value.get("state_root"), "settings_state_root_invalid"))
 
@@ -252,6 +277,7 @@ def parse_settings(value: Any) -> Settings:
     _bool(sql["encrypt"], "settings_sql_encrypt_invalid")
     _bool(sql["trust_server_certificate"], "settings_sql_trust_server_certificate_invalid")
     _int(sql["query_timeout_seconds"], "settings_sql_query_timeout_invalid", 1, 600)
+    sql["identity"] = _sql_identity(sql.get("identity", {}))
 
     raw_suppliers = value.get("suppliers")
     if not isinstance(raw_suppliers, dict) or not raw_suppliers:
@@ -274,10 +300,30 @@ def parse_settings(value: Any) -> Settings:
         description = _text(raw.get("description", "Consignment invoice"), "settings_supplier_description_invalid", 80)
         suppliers[key] = SupplierSettings(key, enabled, creditor, tax_code, description)
 
-    settings = Settings(book, live_ok, dry_run, from_date, max_posts, queue_root, state_root, ac2, sql, suppliers)
+    settings = Settings(book, live_ok, dry_run, from_date, max_posts, run_budget, queue_root, state_root, ac2, sql, suppliers)
     if settings.writes_possible and set(ac2["assembly_pins"]) != set(BRIDGE_ASSEMBLIES):
         raise PosterError("settings_ac2_assembly_pins_required")
     return settings
+
+
+def _sql_identity(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or set(raw) - _SQL_IDENTITY_KEYS:
+        raise PosterError("settings_sql_identity_keys_invalid")
+    mode = raw.get("auth_mode", "windows_integrated")
+    if mode not in SQL_AUTH_MODES:
+        raise PosterError("settings_sql_auth_mode_invalid")
+    allow = _bool(raw.get("allow_privileged_identity", False), "settings_sql_allow_privileged_identity_invalid")
+    login, target = raw.get("sql_login"), raw.get("credential_target")
+    if mode == "sql_login":
+        if not isinstance(login, str) or not SQL_LOGIN_RE.match(login):
+            raise PosterError("settings_sql_login_invalid")
+        if login.casefold() == "sa":
+            raise PosterError("settings_sql_login_sa_refused")
+        if not isinstance(target, str) or not CRED_TARGET_RE.match(target):
+            raise PosterError("settings_sql_credential_target_invalid")
+    elif login is not None or target is not None:
+        raise PosterError("settings_sql_identity_invalid")  # only used with auth_mode sql_login
+    return {"auth_mode": mode, "sql_login": login, "credential_target": target, "allow_privileged_identity": allow}
 
 
 def load_settings(path: str | Path) -> Settings:
@@ -517,6 +563,17 @@ class RowState:
     requested_at: str | None = None  # the undo the latest undo answer answers (None after a new approval answer)
 
 
+@dataclass
+class LoginHold:
+    """Set by a refused AutoCount login, cleared by the next login that works or by a run with nothing for
+    AutoCount to do. While it is set, only a run that starts in the night window calls AutoCount, once a night."""
+
+    since: str  # SGT date of the refusal that set it
+    night_failures: int = 0  # refusals in the night window since it was set
+    night_try: str | None = None  # SGT date of the last night that tried
+    waiting_undos: set[str] = field(default_factory=set)  # undos already logged as waiting for it
+
+
 def _key_time(key: Any, row_id: str) -> str | None:
     """`approved_at` or `requested_at` back from a "<row_id>@<time>" key."""
     if isinstance(key, str) and key.startswith(row_id + "@"):
@@ -534,6 +591,7 @@ class Ledger:
         self.clock = clock
         self.rows: dict[str, RowState] = {}
         self.undo_done: set[str] = set()
+        self.login_hold: LoginHold | None = None
         self.run_id = "run-" + secrets.token_hex(6)
         self._load()
 
@@ -562,13 +620,15 @@ class Ledger:
         row_id = e.get("row_id")
         if kind == "undo_processed":
             self.undo_done.add(e["undo_key"])
+        self._apply_login(kind, e)
         if not isinstance(row_id, str):
             return
         r = self.row(row_id)
-        if kind in ("evaluated", "post_intent", "posted", "post_released", "cancel_intent", "cancelled", "post_not_made", "cancel_not_made"):
+        if kind in ("evaluated", "post_intent", "posted", "post_released", "cancel_intent", "cancelled", "post_not_made", "cancel_not_made",
+                    "post_login_refused"):
             r.detail = e.get("detail")
             r.new_tick = kind == "post_not_made" or bool(e.get("new_tick"))
-        if kind in ("evaluated", "post_intent", "posted", "post_not_made", "approval_used_up"):
+        if kind in ("evaluated", "post_intent", "posted", "post_not_made", "approval_used_up", "post_login_refused"):
             # A post or hold answer: it answers this approval, not an earlier undo.
             r.approved_at, r.requested_at = _key_time(e.get("approval_key"), row_id), None
         elif kind in ("cancel_intent", "undo_processed"):
@@ -598,6 +658,29 @@ class Ledger:
             r.status, r.reasons = "CANCELLED", list(e.get("reasons", []))
         elif kind == "cancel_not_made":
             r.status, r.reasons = "POSTED", list(e.get("reasons", []))
+        elif kind == "post_login_refused":
+            # Held and tried again by itself (retry "auto"): the approval is not used up (no refused_keys entry).
+            r.status, r.reasons = "HELD", [LOGIN_REFUSED]
+        elif kind == "cancel_login_refused":
+            # The PI stands and the undo stays pending (no undo_processed). The row's answer goes back to its post,
+            # so the approval Sheet keeps waiting for the undo instead of showing it refused.
+            r.status, r.requested_at = "POSTED", None
+            if self.login_hold is not None:
+                self.login_hold.waiting_undos.add(e["undo_key"])
+
+    def _apply_login(self, kind: Any, e: Mapping[str, Any]) -> None:
+        if kind == "login_refused":
+            hold = self.login_hold or LoginHold(since=e["date"])
+            if e.get("night"):
+                hold.night_failures += 1
+                hold.night_try = e["date"]  # a refusal in the window is that night's try
+            self.login_hold = hold
+        elif kind == "night_try" and self.login_hold is not None:
+            self.login_hold.night_try = e["date"]
+        elif kind in ("login_ok", "login_hold_cleared"):
+            self.login_hold = None
+        elif kind == "undo_waiting" and e.get("reason") == LOGIN_REFUSED and self.login_hold is not None:
+            self.login_hold.waiting_undos.add(e["undo_key"])
 
     def append(self, event: str, **fields: Any) -> None:
         record = {"schema": AUDIT_SCHEMA, "at": self.clock().isoformat(), "run_id": self.run_id, "event": event, **fields}
@@ -642,6 +725,10 @@ def run_lock(state_root: Path) -> Iterator[None]:
 
 SQL = {
     "db_name": "SELECT DB_NAME() AS db",
+    # Who this connection is, read before any other query on it. Neither function needs a permission;
+    # each returns NULL when SQL Server cannot tell, which counts as privileged.
+    "identity": ("SELECT SUSER_SNAME() AS login_name, DB_NAME() AS db, IS_SRVROLEMEMBER('sysadmin') AS is_sysadmin, "
+                 "IS_MEMBER('db_owner') AS is_db_owner"),
     "columns": ("SELECT TABLE_NAME AS t, COLUMN_NAME AS c FROM INFORMATION_SCHEMA.COLUMNS "
                 "WHERE TABLE_NAME IN ('PI', 'PIDTL', 'PurchaseConsignment', 'PurchaseConsignmentDTL', 'DocTransfer', 'APInvoice', 'Creditor', 'UsersGroup', 'AccessRight')"),
     "creditor": "SELECT AccNo, IsActive FROM Creditor WHERE AccNo = ?",
@@ -697,23 +784,65 @@ def assert_read_only(sql: str) -> None:
         raise PosterError("sql_text_refused")
 
 
-class SqlReader:
-    """Read-only AutoCount reads through the VM's read-only extract login
-    (Windows integrated, ApplicationIntent=ReadOnly). Never sa."""
+def check_sql_identity(row: Mapping[str, Any], settings: Settings) -> None:
+    """Fail-closed check of the connection's identity, the same rules as the extracts' readers: sa is never
+    used; the database must be the settings' book; a sql_login connection must be that login; sysadmin or
+    db_owner (or unknown, NULL) only when allow_privileged_identity is true. Codes only, never names."""
 
-    def __init__(self, settings: Settings, connect: Callable[[str], Any] | None = None):
+    identity = settings.sql["identity"]
+    login = str(row.get("login_name") or "").strip()
+    if login.casefold() == "sa":
+        raise PosterError("sql_identity_sa_refused")  # not configurable
+    if str(row.get("db") or "") != settings.book:
+        raise PosterError("sql_book_identity_mismatch")
+    if identity["auth_mode"] == "sql_login" and login.casefold() != identity["sql_login"].casefold():
+        raise PosterError("sql_identity_login_mismatch")
+    privileged = row.get("is_sysadmin") != 0 or row.get("is_db_owner") != 0
+    if privileged and not identity["allow_privileged_identity"]:
+        raise PosterError("sql_identity_privileged")
+
+
+def _odbc_value(value: str) -> str:
+    return "{" + value.replace("}", "}}") + "}"
+
+
+class SqlReader:
+    """Read-only AutoCount reads (ApplicationIntent=ReadOnly) as the login sql.identity names: the task's
+    Windows login, or a SQL login whose password is read from Windows Credential Manager. Each connection's
+    identity is checked before any other query on it (check_sql_identity)."""
+
+    def __init__(self, settings: Settings, connect: Callable[[str], Any] | None = None,
+                 cred_read: Callable[[str], tuple[str, str] | None] | None = None):
         self.settings = settings
         self._connect = connect
+        self._cred_read = cred_read
         self._conn: Any = None
+
+    def _sql_password(self) -> str:
+        try:
+            value = (self._cred_read or _win_cred_read)(self.settings.sql["identity"]["credential_target"])
+        except Exception:  # noqa: BLE001 - OS text never surfaces
+            raise PosterError("sql_credential_unreadable") from None
+        if value is None:
+            raise PosterError("sql_credential_missing")
+        password = value[1]
+        if not isinstance(password, str) or not password or len(password) > 256:
+            raise PosterError("sql_credential_secret_invalid")
+        return password
 
     def _connection(self) -> Any:
         if self._conn is None:
             s = self.settings.sql
-            conn_str = ";".join([
+            parts = [
                 "DRIVER={%s}" % s["odbc_driver"], "SERVER=%s" % s["server"], "DATABASE=%s" % self.settings.book, "APP=xb_ap_poster",
-                "ApplicationIntent=ReadOnly", "Trusted_Connection=yes", "Encrypt=%s" % ("yes" if s["encrypt"] else "no"),
+                "ApplicationIntent=ReadOnly", "Encrypt=%s" % ("yes" if s["encrypt"] else "no"),
                 "TrustServerCertificate=%s" % ("yes" if s["trust_server_certificate"] else "no"),
-            ]) + ";"
+            ]
+            if s["identity"]["auth_mode"] == "windows_integrated":
+                parts.append("Trusted_Connection=yes")
+            else:
+                parts += ["UID=" + _odbc_value(s["identity"]["sql_login"]), "PWD=" + _odbc_value(self._sql_password())]
+            conn_str = ";".join(parts) + ";"
             try:
                 if self._connect is not None:
                     self._conn = self._connect(conn_str)
@@ -724,14 +853,19 @@ class SqlReader:
                     self._conn.timeout = int(s["query_timeout_seconds"])
             except Exception:  # noqa: BLE001 - driver text may hold connection details
                 raise PosterError("sql_connect_failed") from None
-            if self.db_name() != self.settings.book:
-                raise PosterError("sql_book_identity_mismatch")
+            finally:
+                del conn_str, parts
+            try:
+                check_sql_identity(self._rows("identity")[0], self.settings)
+            except PosterError:
+                self.close()  # a refused connection is never used
+                raise
         return self._conn
 
     def _rows(self, name: str, *params: Any) -> list[dict[str, Any]]:
         sql = SQL[name]
         assert_read_only(sql)
-        conn = self._connection() if name != "db_name" else self._conn
+        conn = self._connection() if name != "identity" else self._conn
         try:
             cursor = conn.cursor()
             cursor.execute(sql, *params)
@@ -857,6 +991,22 @@ def load_credential(target: str, cred_read: Callable[[str], tuple[str, str] | No
     if not isinstance(password, str) or not password or len(password) > 256:
         raise PosterError("ac2_credential_secret_invalid")
     return Ac2Credential(user_id, password)
+
+
+def is_login_refusal(answer: Mapping[str, Any] | None) -> bool:
+    """The bridge's answer when AutoCount refused the login: the member adapter's one login-failure code at
+    the step Bridge.Login. A crash or timeout there (no answer) and every other code are not."""
+    return isinstance(answer, Mapping) and answer.get("error") == LOGIN_FAILED_CODE and answer.get("step") == LOGIN_STEP
+
+
+def passed_login(answer: Mapping[str, Any] | None, unknown: Mapping[str, str] | None) -> bool:
+    """True when the bridge got past Bridge.Login: an answer that is not an error, or an error (or a crash)
+    at a later step."""
+    if isinstance(answer, Mapping):
+        step = answer.get("step") if "error" in answer else None
+        return "error" not in answer or (isinstance(step, str) and step not in PRE_LOGIN_STEPS)
+    last = (unknown or {}).get("last_step")
+    return isinstance(last, str) and last not in PRE_LOGIN_STEPS
 
 
 def bridge_detail(answer: Mapping[str, Any] | None) -> dict[str, str]:
@@ -1252,12 +1402,52 @@ class Poster:
         self.clock = clock
         self._bridge: Any = None
         self.summary = RunSummary()
+        self._start_clock()
+
+    def _start_clock(self) -> None:
+        self._started = self.clock()
+        local = self._started.astimezone(SGT)
+        self._today = local.date().isoformat()
+        self._in_night_window = local.hour == NIGHT_WINDOW_HOUR
+        self._refused_now = False  # AutoCount refused a login in this run
+        self._night_try_logged = False
+        self._ac2_work = False  # something in this run needed AutoCount
 
     # -- helpers ---------------------------------------------------------
     def bridge(self) -> Any:
         if self._bridge is None:
             self._bridge = self.bridge_factory()
         return self._bridge
+
+    def _ac2_gate(self) -> str | None:
+        """Asked right before each AutoCount call (post or cancel): None when the call may go ahead, else why
+        not: LOGIN_REFUSED (a login was refused in this run, or a hold waits for the night window and this
+        night's try is used up) or RUN_BUDGET (run_budget_seconds of this run have passed)."""
+
+        self._ac2_work = True
+        hold = self.ledger.login_hold
+        if self._refused_now:
+            return LOGIN_REFUSED
+        if hold is not None and not self._night_try_logged and (not self._in_night_window or hold.night_try == self._today):
+            return LOGIN_REFUSED
+        if (self.clock() - self._started).total_seconds() >= self.settings.run_budget_seconds:
+            return RUN_BUDGET
+        if hold is not None and not self._night_try_logged:
+            self.ledger.append("night_try", date=self._today)
+            self._night_try_logged = True
+        return None
+
+    def _note_login(self, answer: Mapping[str, Any] | None, unknown: Mapping[str, str] | None) -> None:
+        """A bridge answer that got past the login clears the hold."""
+        if self.ledger.login_hold is not None and passed_login(answer, unknown):
+            self.ledger.append("login_ok")
+
+    def _login_refused(self, op: str) -> None:
+        """STOP class: no further AutoCount call in this run; the hold is set (counted as a failed night when
+        the run started in the window)."""
+        self._refused_now = True
+        self.ledger.append("login_refused", date=self._today, night=self._in_night_window, op=op)
+        self._attention(LOGIN_REFUSED)
 
     def _deadline(self) -> datetime:
         return self.clock() + timedelta(seconds=self.settings.ac2["bridge_timeout_seconds"] + 60)
@@ -1270,6 +1460,7 @@ class Poster:
 
     # -- run -------------------------------------------------------------
     def run(self) -> int:
+        self._start_clock()
         self.ledger.append("run_start", book=self.settings.book, dry_run=self.settings.dry_run, live_ok=self.settings.live_ok)
         if (self.settings.state_root / "STOP").exists():
             self.ledger.append("run_stopped", reason="kill_switch")
@@ -1290,6 +1481,9 @@ class Poster:
                     self._attention(item.code)
                     continue
                 self._handle_undo(item)
+            if self.ledger.login_hold is not None and not self.settings.dry_run and not self._ac2_work:
+                # Nothing needs AutoCount: no login is owed, so nothing waits for the night.
+                self.ledger.append("login_hold_cleared", reason="no_work")
             self._write_results()
         except PosterError as exc:
             self.ledger.append("run_failed", reason=exc.code)
@@ -1373,8 +1567,18 @@ class Poster:
             self._evaluated(approval, "HELD", reasons, None)
             self.summary.bump("held")
             return 0
+        why_not = self._ac2_gate()
+        if why_not == LOGIN_REFUSED:
+            # Waits for the night retry with no login; the approval is kept (retry "auto").
+            self._evaluated(approval, "HELD", [LOGIN_REFUSED], None)
+            self.summary.bump("waiting_login")
+            self._attention(LOGIN_REFUSED)
+            return 0
         if posts_so_far >= self.settings.max_posts_per_run:
             self.ledger.append("post_deferred", row_id=approval.row_id, reason="max_posts_per_run")
+            return 0
+        if why_not == RUN_BUDGET:
+            self.ledger.append("post_deferred", row_id=approval.row_id, reason=RUN_BUDGET)
             return 0
         self._post(approval, supplier, allocations)
         return 1
@@ -1412,6 +1616,7 @@ class Poster:
         except BridgeOutcomeUnknown as exc:
             answer, unknown = None, exc.detail
             self._attention(str(exc))
+        self._note_login(answer, unknown)
         self._settle_post(approval.row_id, approval.key, marker, answer, allocations, approval, supplier, unknown, transfered_before)
 
     def _settle_post(self, row_id: str, approval_key: str, marker: str, answer: dict[str, Any] | None, allocations: list[Allocation] | None,
@@ -1441,6 +1646,13 @@ class Poster:
             self.ledger.append("posted", row_id=row_id, approval_key=approval_key, marker=marker, doc_no=str(doc["doc_no"]), doc_key=int(doc["doc_key"]),
                                reasons=reasons, **detail)
             self.summary.bump("posted")
+            return
+        if is_login_refusal(answer):
+            # Nothing reaches AddNew before the login, and SQL found no PI: safe to try the same approval again.
+            self._login_refused("post")
+            self.ledger.append("post_login_refused", row_id=row_id, approval_key=approval_key, reasons=[LOGIN_REFUSED],
+                               detail={"stage": "login", "step": LOGIN_STEP, "code": LOGIN_FAILED_CODE})
+            self.summary.bump("waiting_login")
             return
         if answer is not None and "error" not in answer:
             code = "post_unconfirmed"
@@ -1552,6 +1764,15 @@ class Poster:
             self.ledger.append("undo_processed", row_id=undo.row_id, undo_key=undo.key, outcome="POSTED")
             self._attention("undo_pi_not_ours")
             return
+        why_not = self._ac2_gate()
+        if why_not is not None:
+            # The undo file stays pending (no undo_processed) and is tried by a later run.
+            hold = self.ledger.login_hold
+            if why_not != LOGIN_REFUSED or hold is None or undo.key not in hold.waiting_undos:
+                self.ledger.append("undo_waiting", row_id=undo.row_id, undo_key=undo.key, reason=why_not)
+            if why_not == LOGIN_REFUSED:
+                self._attention(LOGIN_REFUSED)
+            return
         bridge = self.bridge()
         fence = "fence-" + secrets.token_hex(16)
         deadline = self._deadline()
@@ -1566,6 +1787,7 @@ class Poster:
         except BridgeOutcomeUnknown as exc:
             answer, unknown = None, exc.detail
             self._attention(str(exc))
+        self._note_login(answer, unknown)
         self._settle_cancel(undo.row_id, undo.key, answer, unknown, transfered_before)
 
     def _settle_cancel(self, row_id: str, undo_key: str | None, answer: dict[str, Any] | None, unknown: dict[str, str] | None = None,
@@ -1579,6 +1801,13 @@ class Poster:
                 self._attention("undo_readback_mismatch")
             self.ledger.append("cancelled", row_id=row_id, doc_no=row.doc_no, reasons=reasons)
             self.summary.bump("cancelled")
+        elif undo_key is not None and is_login_refusal(answer):
+            # SQL shows the PI is not cancelled and the login was refused: the undo is not used up.
+            self._login_refused("cancel")
+            self.ledger.append("cancel_login_refused", row_id=row_id, undo_key=undo_key, reasons=["undo_" + LOGIN_REFUSED],
+                               detail={"stage": "login", "step": LOGIN_STEP, "code": LOGIN_FAILED_CODE})
+            self.summary.bump("waiting_login")
+            return
         else:
             code = (answer or {}).get("error") or ("cancel_unconfirmed" if answer is not None else "bridge_no_answer")
             self.ledger.append("cancel_not_made", row_id=row_id, reasons=["undo_" + code], **(failure_detail(answer) or ({"detail": unknown} if unknown else {})))
@@ -1749,7 +1978,9 @@ def main(argv: list[str] | None = None, *, reader_factory: Callable[[Settings], 
         with run_lock(settings.state_root):
             ledger = Ledger(settings.state_root / "audit.jsonl", now)
             if args.command == "status":
-                _emit({"ok": True, "rows": {r.row_id: {"status": r.status, "doc_no": r.doc_no, "reasons": r.reasons} for r in ledger.rows.values()}})
+                hold = ledger.login_hold
+                _emit({"ok": True, "rows": {r.row_id: {"status": r.status, "doc_no": r.doc_no, "reasons": r.reasons} for r in ledger.rows.values()},
+                       "login_hold": None if hold is None else {"since": hold.since, "night_failures": hold.night_failures, "night_try": hold.night_try}})
                 return EXIT_OK
             poster = Poster(settings, ledger, QueueFolder(settings.queue_root), reader, make_bridge, now)
             if args.command == "transfer-preview":

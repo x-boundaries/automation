@@ -486,6 +486,28 @@ class BridgeTests(unittest.TestCase):
                                  "Bridge.CheckTransfer", "PurchaseInvoice.Save"])
         self.assertNotIn("example-only", self.last_stderr)
 
+    def test_a_refused_login_answers_the_login_failure_code_at_bridge_login_before_any_claim(self):
+        # G0 plan 15 Dec (4.1): the poster treats exactly this answer as `ac2_login_refused` and tries the same
+        # approval or undo again at night. The stand-in's UserSession.Login returns false for a wrong password,
+        # as AutoCount does for a full licence, a wrong password or an inactive user; the member adapter turns
+        # that into its one login-failure code.
+        root = self.build_real_stand_in()
+        pins = {name: ap.sha256_hex((root / name).read_bytes()) for name in ap.BRIDGE_ASSEMBLIES}
+        env = dict(self.real_env(), XB_AP_TEST_SECRET="example-refused")
+        cancel = {"book": "AED_TESTINGAPI", "doc_key": 900, "doc_no": "PI-EX900", "ref_no2": ap.marker_for("consign-ex000001")}
+        for operation, body in (("post", post_payload()), ("cancel", cancel)):
+            with self.subTest(operation=operation):
+                stdin = dict(request(self.fence, body), assembly_pins=pins)
+                code, out = self.direct("-Operation", operation, "-EnableProductionAdapter", "-TargetBook", "AED_TESTINGAPI", "-FenceId", self.fence,
+                                        "-ClaimDirectory", str(self.claims), "-WriteDeadlineUtc", self.deadline(), "-AcRoot", str(root),
+                                        stdin=json.dumps(stdin) + "\n", env=env)
+                self.assertEqual((code, out), (1, {"error": "autocount_session_initialization_failed", "stage": "before_save", "step": "Bridge.Login"}))
+                steps = [ln[7:] for ln in self.last_stderr.splitlines() if ln.startswith("XBSTEP ")]
+                self.assertEqual(steps, ["Bridge.Pins", "Bridge.Resolver", "Bridge.Login"], "nothing after the login: no AddNew, no cancel")
+                self.assertEqual(list(self.claims.iterdir()), [], "no claim file")
+                self.assertNotIn("example-refused", self.last_stderr)
+                self.assertTrue(ap.is_login_refusal(ap.error_answer(out, self.last_stderr.encode("utf-8"))))
+
     def test_session_smoke_reaches_create_and_finds_the_post_calls_without_writing(self):
         # The read-only check the VM can run without a write approval.
         root = self.build_real_stand_in()
