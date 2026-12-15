@@ -12,6 +12,8 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
   ``directlocal/xb_member_removals_status.py`` into its own Drive-synced folder (no member data in it);
 - the courier statement downloader's codes-only ``last_run_status.json`` (#342), written by its daily run into
   its local state folder on this PC (no account, file name or portal text in it);
+- the AP poster's codes-only ``last_run_status.json`` (#117 AUTOPOST), written by each 15-minute run of its VM task
+  into its own Drive-synced folder (no row id, supplier, invoice number, amount or path in it);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
 - its own records of the last 14 days (``health_<date>.json``).
 
@@ -70,6 +72,7 @@ JOBS = (
     "arap_alert_route",
     "ac2_sales_export",
     "sales_alert_route",
+    "ap_poster",
     "energygrid_daily_bills",
     "energygrid_retention",
     "courier_statements",
@@ -122,6 +125,15 @@ REASONS: dict[str, dict[str, str]] = {
     # The sales extract's own alert route (AC2-SALES), judged exactly like the stock alert route.
     "sales_alert_route": {
         "pause_expired": FAIL, "alert_send_failed": WARN, "alert_secret_unavailable": WARN, "alert_error": WARN,
+    },
+    # #117 AUTOPOST S3: the AP poster's 15-minute task on the AC2 VM, judged from its codes-only status file (see
+    # ApPosterRules below). A refused login by day waits for the night retry and heals by itself (no reason); a
+    # refusal at the night retry, or a hold still set after a night, repeats every morning until it clears.
+    "ap_poster": {
+        "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "run_failed": FAIL,
+        "login_refused_night": FAIL, "login_hold_overnight": FAIL, "readback_mismatch": FAIL,
+        "posted_after_bridge_error": FAIL, "more_than_one_pi_with_marker": FAIL, "undo_failed": FAIL,
+        "last_run_old": WARN, "stopped": WARN, "poster_locked": WARN, "poster_problems": WARN,
     },
     "energygrid_daily_bills": {
         "pause_expired": FAIL, "task_missing": FAIL, "task_disabled": FAIL, "last_run_too_old": FAIL,
@@ -196,6 +208,10 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # so at 07:30 a healthy file is about 22 h old: over 26 h means yesterday's run is missing, over 50 h two.
     "courier_warn_age": (26 * 60, 60, 7 * 1440),
     "courier_fail_age": (50 * 60, 120, 14 * 1440),
+    # The AP poster runs at :05, :20, :35 and :50 and writes its status file after every run: no new file for over
+    # 45 min (three runs missed) is a WARN, over 2 h a FAIL.
+    "ap_poster_warn_age": (45, 5, 600),
+    "ap_poster_fail_age": (120, 15, 1440),
 }
 WARN_FAIL_PAIRS = (
     ("stock_warn_age", "stock_fail_age"), ("stock_warn_run_seconds", "stock_fail_run_seconds"),
@@ -203,6 +219,7 @@ WARN_FAIL_PAIRS = (
     ("energygrid_bills_warn_age", "energygrid_bills_fail_age"),
     ("energygrid_retention_warn_age", "energygrid_retention_fail_age"), ("mirror_warn_age", "mirror_fail_age"),
     ("removals_warn_age", "removals_fail_age"), ("courier_warn_age", "courier_fail_age"),
+    ("ap_poster_warn_age", "ap_poster_fail_age"),
 )
 
 # Task Scheduler result codes that are a state, not a failed run.
@@ -247,10 +264,10 @@ AGE_MAX = 1000000
 COUNT_MAX = 10000
 
 SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
-                 "removals_folder", "courier_folder", "mirror_log_dir", "task_path", "tasks", "known_tasks", "expected",
+                 "removals_folder", "courier_folder", "ap_poster_folder", "mirror_log_dir", "task_path", "tasks", "known_tasks", "expected",
                  "thresholds", "pauses", "send"}
 FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
-               "courier_folder", "mirror_log_dir")
+               "courier_folder", "ap_poster_folder", "mirror_log_dir")
 TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker")
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 PAUSE_KEYS = {"job", "until", "reason_code"}
@@ -794,6 +811,112 @@ class CourierStatementsRules:
         return reasons, {"detail": detail, "count": missed or None}
 
 
+class ApPosterRules:
+    """The closed status file of the AP poster's VM task (``\\XB\\XB-APPoster`` on the AC2 VM, every 15 minutes),
+    written by ``autocount-ap-poster/xb_ap_poster.py run --status-dir`` after every run (schema
+    ``xb.ap_poster.status.v1``; shared fake example ``tests/fixtures/ap_poster_status.fake.fixture``, which the
+    poster's own tests also check its writer against). Default-deny: a file that is not exactly that shape is
+    ``status_missing``, and an attention code the poster did not know arrives counted under ``unknown``. Only codes,
+    counts, flags and one date are read; the file holds no row id, supplier, invoice number, amount or path."""
+
+    schema = "xb.ap_poster.status.v1"
+    keys = ("schema", "finished_at", "book_live", "dry_run", "exit", "result", "attention", "login_hold", "rows")
+    # The run's result and the poster exit codes it may carry (0 ok, 1 usage, 2 attention, 3 STOP file, 4 locked).
+    results = {"ok": (0,), "attention": (2,), "stopped": (3,), "locked": (4,), "failed": (1, 2)}
+    attention_codes = (
+        "ac2_login_refused", "run_failed", "readback_mismatch", "undo_readback_mismatch", "posted_after_bridge_error",
+        "more_than_one_pi_with_marker", "post_recovered_after_crash", "cancel_recovered_after_crash",
+        "bridge_no_answer", "bridge_timeout", "bridge_output_unreadable", "post_unconfirmed",
+        "autocount_build_not_qualified", "undo_failed", "undo_pi_not_ours", "undo_waiting_dry_run", "unknown",
+    )
+    # Every attention code has one decision (`run_failed` follows the result `failed`). What AutoCount holds may not
+    # be what was meant, or an undo did not happen: a person checks it (FAIL).
+    fail_codes = {"readback_mismatch": "readback_mismatch", "undo_readback_mismatch": "readback_mismatch",
+                  "posted_after_bridge_error": "posted_after_bridge_error",
+                  "more_than_one_pi_with_marker": "more_than_one_pi_with_marker", "undo_failed": "undo_failed"}
+    # An AutoCount call that went wrong, an AutoCount build the poster does not know, an undo of a PI it did not
+    # post, or a code the poster did not know (WARN poster_problems).
+    problem_codes = ("bridge_no_answer", "bridge_timeout", "bridge_output_unreadable", "post_unconfirmed",
+                     "autocount_build_not_qualified", "undo_pi_not_ours", "unknown")
+    # Healed or expected by itself: a refused login by day (the rows wait for the night retry; a refusal at the
+    # night retry shows through login_hold), a post or cancel recovered after a crash, an undo waiting in a dry run.
+    quiet_codes = ("ac2_login_refused", "post_recovered_after_crash", "cancel_recovered_after_crash",
+                   "undo_waiting_dry_run")
+    row_keys = ("held_auto", "held_new_tick", "waiting_login", "posted_24h", "dry_run")
+    hold_keys = ("since", "night_failures")
+    finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+    date_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    count_max = 10 ** 6
+
+    def _counts(self, block: Any, names: tuple[str, ...]) -> bool:
+        return (isinstance(block, dict) and set(block) == set(names)
+                and all(is_whole(n, 0, self.count_max) for n in block.values()))
+
+    def _date(self, value: Any) -> bool:
+        if not (isinstance(value, str) and self.date_re.fullmatch(value)):
+            return False
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            return False
+        return True
+
+    def valid(self, status: Any) -> bool:
+        """Exactly the poster's status contract (its check_status), else False."""
+
+        if not (isinstance(status, dict) and set(status) == set(self.keys) and status["schema"] == self.schema):
+            return False
+        if not (isinstance(status["finished_at"], str) and self.finished_re.fullmatch(status["finished_at"])):
+            return False
+        if not (isinstance(status["book_live"], bool) and isinstance(status["dry_run"], bool)):
+            return False
+        result = status["result"]
+        if not (isinstance(result, str) and result in self.results and is_whole(status["exit"], 0, 255)
+                and status["exit"] in self.results[result]):
+            return False
+        attention = status["attention"]
+        if not self._counts(attention, self.attention_codes) or (attention["run_failed"] > 0) != (result == "failed"):
+            return False
+        rows, hold = status["rows"], status["login_hold"]
+        if rows is None:
+            if result not in ("locked", "failed"):  # only a run that never read its ledger leaves no rows
+                return False
+        elif not self._counts(rows, self.row_keys):
+            return False
+        if hold is None:
+            return True
+        return (rows is not None and isinstance(hold, dict) and set(hold) == set(self.hold_keys)
+                and self._date(hold["since"]) and is_whole(hold["night_failures"], 0, self.count_max))
+
+    def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
+        """The job's own reasons (the reader adds the age reasons) and its figures."""
+
+        reasons: list[str] = []
+        result, attention, hold = status["result"], status["attention"], status["login_hold"]
+        if result == "failed":
+            # Also while a login hold waits for the night (G2 S1 F4): a failed run is always a FAIL.
+            reasons.append("run_failed")
+        count = None
+        if hold is not None:
+            today = now.astimezone(SGT).date().isoformat()
+            if hold["night_failures"]:
+                # The night retry was refused too: licence full, or AutoCount left open overnight.
+                reasons.append("login_refused_night")
+                count = min(hold["night_failures"], COUNT_MAX)
+            elif hold["since"] < today:
+                # A night has passed since the refusal and the hold is still set: that night's run failed before
+                # its login (G2 S1 F4) or did not run. Judged on the check day, not the run day.
+                reasons.append("login_hold_overnight")
+        reasons += [reason for code, reason in self.fail_codes.items() if attention[code]]
+        if result == "stopped":
+            reasons.append("stopped")
+        elif result == "locked":
+            reasons.append("poster_locked")
+        if any(attention[code] for code in self.problem_codes):
+            reasons.append("poster_problems")
+        return reasons, {"count": count}
+
+
 class StatusFileJob:
     """A job judged from one closed, codes-only ``last_run_status.json`` that a VM task writes into its own
     Drive-synced folder (settings key ``folder_key``). The reader owns what every such job shares: the file is
@@ -833,6 +956,7 @@ STATUS_FILE_JOBS = (
                   MemberRemovalsRules()),
     StatusFileJob("courier_statements", "courier_folder", "courier_warn_age", "courier_fail_age",
                   CourierStatementsRules()),
+    StatusFileJob("ap_poster", "ap_poster_folder", "ap_poster_warn_age", "ap_poster_fail_age", ApPosterRules()),
 )
 
 
