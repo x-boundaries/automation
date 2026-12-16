@@ -38,7 +38,7 @@ CODES: dict[str, tuple[int, str]] = {
 SIGN_IN_REASONS = (
     "no_session",           # no saved sign-in, or the page shows the signed-out state
     "login_page",           # the portal sent the browser to its sign-in page
-    "human_check",          # a human check (captcha) showed or was requested
+    "human_check",          # a human check (captcha) showed or was requested (not the refused SDK script)
     "session_refused",      # the portal answered that the sign-in is no longer valid
     "refresh_refused",      # the page's own sign-in renewal was refused or failed
     "unexpected_response",  # a page or a needed answer failed, or the signed-in page never showed

@@ -60,9 +60,11 @@ class FakeFrame:
 
 
 class FakeRequest:
-    def __init__(self, method: str, url: str, *, navigation: bool = False, frame_unreadable: bool = False) -> None:
+    def __init__(self, method: str, url: str, *, navigation: bool = False, frame_unreadable: bool = False,
+                 resource_type: str = "other") -> None:
         self.method = method
         self.url = url
+        self.resource_type = resource_type
         self._navigation = navigation
         self._frame_unreadable = frame_unreadable
 
@@ -390,6 +392,30 @@ class PortalWiringTests(unittest.TestCase):
 
     def test_human_check_host_stops_with_human_check(self) -> None:
         route = self.route(FakeRequest("GET", "https://hcaptcha.com/1/api.js"))
+        self.assertEqual(route.actions, ["abort:blockedbyclient"])
+        self.assertEqual(self.stop(), ("LL_SIGN_IN_NEEDED", "human_check"))
+
+    def test_refused_human_check_sdk_script_does_not_stop(self) -> None:
+        route = self.route(FakeRequest("GET", "https://js.hcaptcha.com/1/api.js?render=explicit",
+                                       resource_type="script"))
+        self.assertEqual(route.actions, ["abort:blockedbyclient"])  # never loaded
+        self.assertIsNone(self.stop())
+        self.assertEqual(self.guard.summary()["captcha_script_refused"], 1)
+
+    def test_human_check_sdk_url_loaded_as_anything_but_a_script_stops(self) -> None:
+        for resource_type in ("document", "fetch", "other"):
+            with self.subTest(resource_type=resource_type):
+                self.guard = self.config.build_guard()
+                self.portal = PlaywrightPortal(self.config, self.guard)
+                route = self.route(FakeRequest("GET", "https://js.hcaptcha.com/1/api.js",
+                                               resource_type=resource_type))
+                self.assertEqual(route.actions, ["abort:blockedbyclient"])
+                self.assertEqual(self.stop(), ("LL_SIGN_IN_NEEDED", "human_check"))
+
+    def test_unreadable_resource_type_fails_closed(self) -> None:
+        request = FakeRequest("GET", "https://js.hcaptcha.com/1/api.js")
+        del request.resource_type  # reading it raises AttributeError
+        route = self.route(request)
         self.assertEqual(route.actions, ["abort:blockedbyclient"])
         self.assertEqual(self.stop(), ("LL_SIGN_IN_NEEDED", "human_check"))
 

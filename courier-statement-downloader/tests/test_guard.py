@@ -540,5 +540,109 @@ class RegionalReadOperations(unittest.TestCase):
                 make_guard(read_operations=[rule])
 
 
+SDK_SCRIPT = "https://js.hcaptcha.com/1/api.js?onload=hcLoaded&custom=true&render=explicit&sentry=false"
+
+
+class HumanCheckScriptTests(unittest.TestCase):
+    """The portal's app preloads the hCaptcha SDK script. The guard refuses it
+    (it never loads), records it as quiet and does not stop the run. Any other
+    sign of a human check still stops."""
+
+    def test_refused_sdk_script_load_is_quiet(self) -> None:
+        guard = make_guard()
+        for _ in range(3):
+            decision = guard.decide("GET", SDK_SCRIPT, navigation=False, resource_type="script")
+            self.assertEqual((decision.allowed, decision.reason, decision.captcha),
+                             (False, "captcha_script_refused", False))
+            guard.record(decision)
+        self.assertFalse(guard.captcha_seen)
+        self.assertEqual(guard.violations, [])
+        self.assertEqual(len(guard.refused), 3)
+        summary = guard.summary()
+        self.assertEqual(summary["captcha_script_refused"], 3)
+        self.assertEqual(summary["violations"], 0)
+        self.assertEqual([(r["reason"], r["host"], r["path"], r["count"]) for r in summary["refused"]],
+                         [("captcha_script_refused", "js.hcaptcha.com", "/{n}/api.js", 3)])
+        for version in ("https://js.hcaptcha.com/2/api.js", "https://js.hcaptcha.com/123456789012/api.js"):
+            with self.subTest(url=version):
+                self.assertEqual(guard.decide("GET", version, navigation=False, resource_type="script").reason,
+                                 "captcha_script_refused")
+
+    def test_quiet_script_does_not_depend_on_the_portal_scheme(self) -> None:
+        # A loopback test portal is plain http; the script itself is pinned to https.
+        guard = make_guard(portal_scheme="http", portal_host="127.0.0.1")
+        self.assertEqual(guard.decide("GET", SDK_SCRIPT, navigation=False, resource_type="script").reason,
+                         "captcha_script_refused")
+        plain = guard.decide("GET", "http://js.hcaptcha.com/1/api.js", navigation=False, resource_type="script")
+        self.assertEqual((plain.reason, plain.captcha), ("scheme_refused", True))
+
+    # (method, url, navigation, resource_type, reason): each still sets captcha_seen
+    STILL_STOPS = [
+        # the same script URL, but not a script load (or the type is unknown)
+        ("GET", SDK_SCRIPT, False, "", "captcha_host"),
+        ("GET", SDK_SCRIPT, False, "document", "captcha_host"),    # an iframe
+        ("GET", SDK_SCRIPT, False, "fetch", "captcha_host"),
+        ("GET", SDK_SCRIPT, False, "xhr", "captcha_host"),
+        ("GET", SDK_SCRIPT, True, "script", "page_not_allowed"),   # a page load
+        ("HEAD", SDK_SCRIPT, False, "script", "captcha_host"),
+        ("POST", SDK_SCRIPT, False, "script", "write_not_allowed"),
+        ("GET", "http://js.hcaptcha.com/1/api.js", False, "script", "scheme_refused"),
+        # any other path on the SDK host
+        ("GET", "https://js.hcaptcha.com/1/secure-api.js", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/api.js", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/v1/api.js", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/1/api.js/x", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/1/API.js", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/1234567890123/api.js", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/1//api.js", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/%31/api.js", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/x/../1/api.js", False, "script", "captcha_host"),
+        ("GET", "https://js.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html", False, "script", "captcha_host"),
+        # the same path on any other bot-check host
+        ("GET", "https://hcaptcha.com/1/api.js", False, "script", "captcha_host"),
+        ("GET", "https://api.hcaptcha.com/1/api.js", False, "script", "captcha_host"),
+        ("GET", "https://newassets.hcaptcha.com/1/api.js", False, "script", "captcha_host"),
+        ("GET", "https://www.google.com/recaptcha/api.js", False, "script", "captcha_host"),
+        ("GET", "https://challenges.cloudflare.com/turnstile/v0/api.js", False, "script", "captcha_host"),
+        # the challenge itself
+        ("GET", "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html", False, "document",
+         "captcha_host"),
+        ("POST", "https://api.hcaptcha.com/checksiteconfig?v=1&host=portal.example.com", False, "fetch",
+         "write_not_allowed"),
+    ]
+
+    def test_every_other_human_check_request_still_stops(self) -> None:
+        for method, url, navigation, resource_type, reason in self.STILL_STOPS:
+            with self.subTest(method=method, url=url, navigation=navigation, resource_type=resource_type):
+                guard = make_guard()
+                decision = guard.decide(method, url, navigation=navigation, resource_type=resource_type)
+                self.assertEqual((decision.allowed, decision.reason, decision.captcha), (False, reason, True))
+                guard.record(decision)
+                self.assertTrue(guard.captcha_seen)
+                self.assertEqual(guard.summary()["captcha_script_refused"], 0)
+
+    def test_quiet_script_never_hides_a_later_human_check(self) -> None:
+        guard = make_guard()
+        guard.record(guard.decide("GET", SDK_SCRIPT, navigation=False, resource_type="script"))
+        self.assertFalse(guard.captcha_seen)
+        guard.record(guard.decide("GET", "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html",
+                                  navigation=False, resource_type="document"))
+        self.assertTrue(guard.captcha_seen)
+
+    def test_sdk_script_that_answered_anyway_is_a_violation(self) -> None:
+        # A response for the script means it was not stopped: never quiet.
+        guard = make_guard()
+        guard.record_leak("GET", SDK_SCRIPT, False)
+        self.assertEqual([(d.reason, d.captcha) for d in guard.violations], [("response_after_refusal", True)])
+        self.assertTrue(guard.captcha_seen)
+
+    def test_quiet_script_does_not_open_the_sdk_host_anywhere_else(self) -> None:
+        for field in ("read_hosts", "download_hosts"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                make_guard(**{field: ["js.hcaptcha.com"]})
+        with self.assertRaises(ValueError):
+            make_guard(read_operations=[ReadRule("js.hcaptcha.com", P("/1/api.js"), ("onload=x",))])
+
+
 if __name__ == "__main__":
     unittest.main()

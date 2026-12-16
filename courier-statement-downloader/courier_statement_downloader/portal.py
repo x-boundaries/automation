@@ -23,7 +23,8 @@ Any sign that the saved sign-in has ended stops the run at once with
 LL_SIGN_IN_NEEDED and one fixed reason, with no retry and no second page:
 
 * ``login_page``: a page load of, redirect to or in-page route to a sign-in path;
-* ``human_check``: a request to a bot-check host, or a captcha frame or marker;
+* ``human_check``: a request to a bot-check host, or a captcha frame or marker
+  (the refused hCaptcha SDK script load alone is quiet, see guard.py);
 * ``session_refused``: an answer host's HTTP 401/403, or its JSON ``ret`` being
   10001, 10004, 42401 or 42402 (the only field of an answer that is read);
 * ``refresh_refused``: the renewal answered anything but ``ret`` 0, or a second
@@ -264,10 +265,22 @@ class PlaywrightPortal:
         except Exception:
             return True
 
+    @staticmethod
+    def _resource_type(request: Any) -> str:
+        """The browser's label for the request ("script", "document", ...); ""
+        when it cannot be read, which the guard never takes for a script."""
+
+        try:
+            value = request.resource_type
+        except Exception:
+            return ""
+        return value if isinstance(value, str) else ""
+
     def _on_route(self, route: Any) -> None:
         request = route.request
         navigation = self._is_main_navigation(request)
-        decision = self._guard.decide(request.method, request.url, navigation=navigation)
+        decision = self._guard.decide(request.method, request.url, navigation=navigation,
+                                      resource_type=self._resource_type(request))
         self._guard.record(decision)
         if not decision.allowed:
             route.abort("blockedbyclient")
@@ -369,7 +382,9 @@ class PlaywrightPortal:
             self._guard.check_page_url(frame.url)
 
     def _check(self, *, look: bool = True) -> None:
-        """Stop at once on any sign the session ended, then on any guard refusal."""
+        """Stop at once on any sign the session ended, then on any guard refusal.
+        A refused hCaptcha SDK script load is not a sign (the guard keeps it
+        out of captcha_seen); a captcha frame or marker always is."""
 
         if self._guard.captcha_seen or (look and self._captcha_on_page()):
             raise CourierError("LL_SIGN_IN_NEEDED", "human_check")
