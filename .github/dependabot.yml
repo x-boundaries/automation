@@ -16,6 +16,7 @@ updates:
       - dependency-name: "dependabot/fetch-metadata"  # pinned by Toolkit's auto-merge template
   - package-ecosystem: "pip"
     directories:
+      - "/courier-statement-downloader"
       - "/energygrid-bill-downloader"
       - "/member_gateway"
     schedule:
