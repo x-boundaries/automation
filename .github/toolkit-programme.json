@@ -19,7 +19,7 @@
     "auto_merge": "patch-minor",
     "github_actions": "owner"
   },
-  "min_toolkit": "3.316.0",
+  "min_toolkit": "3.320.0",
   "task_prs": {
     "auto_merge": "after-gates",
     "merge_train": "on"
