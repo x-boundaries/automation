@@ -106,6 +106,18 @@ def ret_of(data: dict | None) -> int | None:
     return ret if isinstance(ret, int) and not isinstance(ret, bool) else None
 
 
+def as_attachment(headers: dict[str, str]) -> dict[str, str]:
+    """An answer's headers with Content-Disposition made ``attachment``, so the
+    browser downloads it. Other headers are kept, and so is a file name the
+    server gave (the month check reads it)."""
+
+    kept = {k: v for k, v in headers.items() if k.lower() != "content-disposition"}
+    given = next((v for k, v in headers.items() if k.lower() == "content-disposition"), "")
+    _, _, params = given.split("\n")[0].partition(";")  # a repeated header comes joined by newlines
+    kept["content-disposition"] = "attachment" + ("; " + params.strip() if params.strip() else "")
+    return kept
+
+
 def _value_type(value: object) -> str:
     if isinstance(value, bool):
         return "boolean"
@@ -320,6 +332,11 @@ class PlaywrightPortal:
         else:
             self._note_answer(request.url, decision, response, navigation)
         self._passed.add(request)
+        if decision.reason == "statement_download" and 200 <= response.status < 300:
+            # A statement file reached by a page load always goes to the download
+            # path: a plain or inline PDF would otherwise open in the viewer.
+            route.fulfill(response=response, headers=as_attachment(response.headers))
+            return
         route.fulfill(response=response)
 
     def _note_answer(self, url: str, decision: Decision, response: Any, navigation: bool) -> None:
