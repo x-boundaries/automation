@@ -86,7 +86,7 @@ SG_MEMBER_NO = re.compile(r"65[3689][0-9]{7}")
 PHONE_HEADERS = HEADERS[:4] + [PHONE] + HEADERS[4:]
 CUSTOMER_AT = HEADERS.index("Shopify customer ID")
 STATUSES = ["CHECK_ROW", "NEEDS_EMAIL", "NEEDS_SHOPIFY_ACCOUNT", "CHECK_EMAIL", "CONFLICT", "HELD", "ERROR", "DONE",
-            "ADOPTED", "EXPIRED_NO_ACCOUNT"]
+            "ADOPTED", "EXPIRED_NO_ACCOUNT", "CANCELLED"]
 NODE_TYPES = {
     TRIGGER: "n8n-nodes-base.scheduleTrigger", "Manual Run": "n8n-nodes-base.manualTrigger",
     SETTINGS: "n8n-nodes-base.set", READ: "n8n-nodes-base.httpRequest", TOKEN: "n8n-nodes-base.httpRequest",
@@ -193,7 +193,7 @@ def layout(**columns):
 
 
 def export_layout(**columns):
-    """The export layout with some roles renamed: the participant sheets below have no WhatsApp column."""
+    """The export layout with some roles renamed: the participant sheets below have no WhatsApp or Trip status column."""
     value = copy.deepcopy(EXPORT_LAYOUT)
     value["columns"].update(columns)
     return value
@@ -255,7 +255,13 @@ def adopt_ok(write):
 
 
 def default_write_ok(write):
-    return {"create": create_ok, "adopt": adopt_ok, "phone": phone_ok}[write["kind"]](write)
+    return {"create": create_ok, "adopt": adopt_ok, "phone": phone_ok, "ends": ends_ok}[write["kind"]](write)
+
+
+def ends_ok(write):
+    """Shopify's answer to an end-date-only update (change or cancel), exactly as planned."""
+    return {"data": {"discountCodeBasicUpdate": {"codeDiscountNode": {"id": write["node_id"], "codeDiscount": {
+        "__typename": "DiscountCodeBasic", "endsAt": iso(write["end_iso"])}}, "userErrors": []}}}
 
 
 def account_ok(account, num=7700):
@@ -337,6 +343,7 @@ class XtBase(unittest.TestCase):
         LAYOUT = copy.deepcopy(EXPORT_LAYOUT)
         LAYOUT["columns"]["traveller"] = ""
         LAYOUT["columns"]["phone"] = ""  # most fake sheets have no WhatsApp column (#355 S1 adds it)
+        LAYOUT["columns"]["trip_status"] = ""  # nor a Trip status column (change or cancel adds it)
 
     @staticmethod
     def expr_raw(expr, json_value):
@@ -525,7 +532,7 @@ class XtShapeTests(XtBase):
         self.assertTrue(layout_expr.startswith("={{ ({") and layout_expr.endswith("}) }}"))
         self.assertEqual(sorted(EXPORT_LAYOUT), ["columns", "invoice_pattern", "last_row", "tab", "version"])
         self.assertEqual(sorted(EXPORT_LAYOUT["columns"]), sorted(["ready", "invoice", "traveller", "name", "email", "phone",
-                                                                   "trip",
+                                                                   "trip", "trip_status",
                                                                    "deposit",
                                                             "departure", "code", "ends", "valid_until", "status",
                                                             "message", "customer", "checked", "made"]))
@@ -598,7 +605,7 @@ class XtShapeTests(XtBase):
                           "customerGenerateAccountActivationUrl", "emailMarketingConsent", "phone:", "addresses:",
                           "discountCodeDelete", "discountCodeBulk", "write_customers"):
             self.assertNotIn(forbidden, text, forbidden)
-        self.assertEqual(len(re.findall(r"\bmutation\b", text)), 5)
+        self.assertEqual(len(re.findall(r"\bmutation\b", text)), 6)  # change or cancel (#355, 17 Dec 2026): XtCodeEnds
 
     def test_alert_call_pins_the_system_and_every_email_ends_the_run_as_failed(self):
         params = self.nodes[SEND]["parameters"]
@@ -897,7 +904,7 @@ class XtDecideTests(XtBase):
         return self.check(sheet(*(rows or (row(),))), settings(**run))
 
     def numbered(self, *rows):
-        return self.check(sheet(*rows, header=PAX_HEADERS), settings(SHEET_LAYOUT=export_layout(phone="")))
+        return self.check(sheet(*rows, header=PAX_HEADERS), settings(SHEET_LAYOUT=export_layout(phone="", trip_status="")))
 
     def test_with_account_creation_off_a_row_without_an_account_waits(self):
         out = self.decide(self.base(ACCOUNT_CREATE_CAP=0), [answer()])
@@ -1540,7 +1547,7 @@ class XtLayoutTests(XtBase):
                          (3, "Travellers", "^INV-([0-9]{1,12})$"))
         self.assertEqual(EXPORT_LAYOUT["columns"], {
             "ready": "Ready", "invoice": "Invoice no. (deposit)", "traveller": PAX, "name": "Guest name", "email": "Email",
-            "phone": PHONE, "trip": "Trip",
+            "phone": PHONE, "trip": "Trip", "trip_status": TRIP_STATUS,
             "deposit": "Deposit date", "departure": "Departure date", "code": "Discount code", "status": "Code status",
             "made": "Code created in Shopify (SGT)", "ends": "Shopify end date (SGT)", "valid_until": "Code valid until",
             "message": "Message", "customer": "Shopify customer ID", "checked": ""})
@@ -1548,15 +1555,18 @@ class XtLayoutTests(XtBase):
                    if k in ("code", "status", "made", "ends", "valid_until", "message", "customer")}
         # The live sheet has the WhatsApp column after Email (G0 #355 no-phone, 15 Dec 2026): read only, in his block.
         live = PAX_HEADERS[:4] + [PHONE] + PAX_HEADERS[4:]
-        letters = "ABCDEFGHIJKLMNOPQRSTUV"
-        self.assertEqual(sorted(letters[live.index(h)] for h in written), list("OPQRSUV"))
+        # Change or cancel (#355, 17 Dec 2026): the Trip status column goes right after Departure date (runbook X11).
+        at = live.index("Departure date") + 1
+        live = live[:at] + [TRIP_STATUS] + live[at:]
+        letters = "ABCDEFGHIJKLMNOPQRSTUVW"
+        self.assertEqual(sorted(letters[live.index(h)] for h in written), list("PQRSTVW"))
         read_only = {v for v in EXPORT_LAYOUT["columns"].values() if v and v not in written}
-        self.assertEqual(sorted(letters[live.index(h)] for h in read_only), list("ACDEFHIKN"))
+        self.assertEqual(sorted(letters[live.index(h)] for h in read_only), list("ACDEFHIKLO"))
 
     def test_the_export_layout_on_a_participant_sheet_end_to_end(self):
         # Layout v3 as exported: one-row invoices keep the plain name; a two-row invoice gets -01 and -02 by the
         # consultant's participant no., and participant 1 also adopts an old plain-name code.
-        run = settings(SHEET_LAYOUT=export_layout(phone=""))
+        run = settings(SHEET_LAYOUT=export_layout(phone="", trip_status=""))
         value = sheet(row(invoice="INV-000300", email="solo@example.com", pax=1),
                       row(invoice="INV-000400", email="lead@example.com", pax=1),
                       row(invoice="INV-000400", email="mate@example.com", pax=2), header=PAX_HEADERS)
@@ -1583,7 +1593,7 @@ class XtLayoutTests(XtBase):
         # Shopify is never asked. A row still to do whose name is already on a made row is CHECK_ROW, so no second
         # code is made or moved. The sheet stamps each participant no. once, so the Messages say that sorting and
         # deleting rows are safe (owner, 1 Dec 2026).
-        run = settings(SHEET_LAYOUT=export_layout(phone=""))
+        run = settings(SHEET_LAYOUT=export_layout(phone="", trip_status=""))
         rows = [row(invoice="INV-000400", email="lead@example.com", pax=1, status="DONE", code="XT-INV000400-02"),
                 row(invoice="INV-000400", email="mate@example.com", pax=2),
                 row(invoice="INV-000500", email="solo@example.com", pax=1, status="ADOPTED", code="XT-INV000500"),
@@ -1638,7 +1648,7 @@ class XtLayoutTests(XtBase):
         # invoice can hold 2, 3 or 1, 2, 4, or one row that is not participant 1. Each row keeps -NN by its own number;
         # only a lone participant 1 takes the plain name. A lone participant 2 must not take the plain name, which a
         # deleted participant 1 may hold for another customer.
-        run = settings(SHEET_LAYOUT=export_layout(phone=""))
+        run = settings(SHEET_LAYOUT=export_layout(phone="", trip_status=""))
         out = self.check(sheet(row(invoice="INV-000900", email="b@example.com", pax=2),
                                row(invoice="INV-000900", email="c@example.com", pax=3),
                                row(invoice="INV-000910", email="d@example.com", pax=2),
@@ -1674,7 +1684,7 @@ class XtLayoutTests(XtBase):
     def test_a_lone_participant_2_makes_its_own_code_beside_a_deleted_participant_1_code(self):
         # The deleted participant 1 holds the plain code XT-INV000910 for another customer. The lone participant 2
         # gets XT-INV000910-02 made for its own customer; the plain code is left alone (no CONFLICT, nothing moved).
-        run = settings(SHEET_LAYOUT=export_layout(phone=""))
+        run = settings(SHEET_LAYOUT=export_layout(phone="", trip_status=""))
         codes = {"XT-INV000910": code_node(1, owners=(7301,), limit=3, ends="2027-11-03T15:59:59Z")}
 
         def shopify(l):
@@ -1697,7 +1707,7 @@ class XtLayoutTests(XtBase):
         # the lead's row was deleted. The mate's row now computes the plain name; the lookup must still find the
         # -02 code it already holds (by the invoice's other names, and by the code cell when it holds one) and
         # adopt it, never make a second code.
-        run = settings(SHEET_LAYOUT=export_layout(phone=""))
+        run = settings(SHEET_LAYOUT=export_layout(phone="", trip_status=""))
         codes = {"XT-INV000700-01": code_node(1, owners=(7201,), limit=3, ends="2027-11-03T15:59:59Z"),
                  "XT-INV000700-02": code_node(2, owners=(7202,), limit=3, ends="2027-11-03T15:59:59Z")}
 
@@ -1768,7 +1778,7 @@ class XtAlertTests(XtBase):
     CODES = ("settings_invalid", "sheet_read_failed", "sheet_layout_changed", "sheet_too_long", "token_failed", "too_many_rows",
              "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed", "rows_moved",
              "sheet_reread_failed", "sheet_write_failed", "day_record_unreadable", "phone_failed",
-             "phone_header_missing")
+             "phone_header_missing", "too_many_code_changes", "trip_check_failed", "code_change_failed")
 
     # #117 email tables: the subject is the outcome (decision 1A), one fixed title per problem code. Pinned word for word.
     TITLES = {
@@ -1789,9 +1799,13 @@ class XtAlertTests(XtBase):
         "day_record_unreadable": "XT trip codes: day's count of travellers not readable",
         "phone_failed": "XT trip codes: traveller phones not copied onto codes",
         "phone_header_missing": "XT trip codes: traveller phone column not found",
+        "too_many_code_changes": "XT trip codes: too many code changes in one run",
+        "trip_check_failed": "XT trip codes: codes not checked against the trip status and dates",
+        "code_change_failed": "XT trip codes: code end dates not changed in Shopify",
     }
     COUNTED = {"too_many_rows", "too_many_codes", "queue_stuck", "lookup_failed", "account_failed", "write_failed",
-               "rows_moved", "sheet_reread_failed", "sheet_write_failed", "phone_failed"}
+               "rows_moved", "sheet_reread_failed", "sheet_write_failed", "phone_failed", "too_many_code_changes",
+               "trip_check_failed", "code_change_failed"}
 
     def test_every_problem_code_has_its_own_subject_and_passes_the_sender(self):
         self.assertEqual(set(self.TITLES), set(self.CODES))
@@ -1994,6 +2008,87 @@ S1_SETTINGS_PAIRS = [
     ("    phone: 'Phone (WhatsApp)',\n",
      ''),
 ]
+
+
+# Change or cancel (#355, owner 16 Dec 2026): the nodes it touches change only by these exact (new, old) pairs and the
+# marked blocks, so undoing them (before the S1 undo above) must give the code before it back.
+CC_BLOCK = ("// ---- change or cancel (#355, owner 16 Dec 2026) ---- //\n", "// ---- end of change or cancel ---- //\n")
+CC_READER = ("// ---- change or cancel: the Trip status reader (#355, owner 16 Dec 2026) ---- //\n",
+             "// ---- end of the Trip status reader ---- //\n")
+CC_LAYOUT_PAIRS = [
+    ("const OPTIONAL_ROLES = ['traveller', 'name', 'phone', 'trip', 'trip_status', 'ends', 'valid_until', 'customer', 'checked', 'made'];",
+     "const OPTIONAL_ROLES = ['traveller', 'name', 'phone', 'trip', 'ends', 'valid_until', 'customer', 'checked', 'made'];"),
+    ("// trip_status (change or cancel, #355, owner 16 Dec 2026): the consultant's Trip status column, read only: blank or Cancelled.\n"
+     "const READ_ONLY_ROLES = ['ready', 'invoice', 'traveller', 'name', 'phone', 'email', 'trip', 'trip_status', 'deposit', 'departure'];",
+     "const READ_ONLY_ROLES = ['ready', 'invoice', 'traveller', 'name', 'phone', 'email', 'trip', 'deposit', 'departure'];"),
+    ("  if (names.trip_status && !names.customer) return null; // a code is changed only when locked to the row's customer\n", ''),
+]
+CC_CHECK_PAIRS = [
+    ("// 4d. Change or cancel (#355, owner 16 Dec 2026): the Trip status column and the dates of made codes are checked\n"
+     "//    every run, so Decide Code Writes can move a code's end date, end it, or bring it back.\n", ''),
+    ("const todo = rows.filter((r) => r.ready && !FINAL.includes(r.status) && !tripHeld(r));",
+     "const todo = rows.filter((r) => r.ready && !FINAL.includes(r.status));"),
+    ("  return [...new Set(names)].filter((name) => name !== r.code && name !== legacy && !cancelledCodes.has(name))\n"
+     "    .slice(0, SIBLING_MAX);",
+     "  return [...new Set(names)].filter((name) => name !== r.code && name !== legacy).slice(0, SIBLING_MAX);"),
+    ("  const taken = rows.find((o) => o.row !== r.row && heldCodeOf(o) === r.code);",
+     "  const taken = rows.find((o) => o.row !== r.row && MADE.includes(o.status) && o.written === r.code);"),
+    ("  if (text(r.c[COL.message]) === note || TRIP_NOTES.includes(text(r.c[COL.message]))) continue;",
+     "  if (text(r.c[COL.message]) === note) continue;"),
+    ("const sent = queued.concat(phoneItems, tripItems);", "const sent = queued.concat(phoneItems);"),
+    ("lookups.length, ...phoneSummary, ...tripSummary } } }];", "lookups.length, ...phoneSummary } } }];"),
+    ("...phoneSummary,\n    ...tripSummary } } }];", "...phoneSummary } } }];"),
+]
+CC_DECIDE_PAIRS = [
+    ("// Change or cancel (#355, owner 16 Dec 2026): List Lookups also carries the trip checks of made and cancelled codes\n"
+     "// (Check Intake Rows 4d); end-date-only writes follow the Trip status column and the dates (the block below).\n", ''),
+    ("const isTrip = (l) => Boolean(l) && l.kind === 'trip'; // change or cancel: the trip checks, apart too\n", ''),
+    ("const lookups = sent.filter((l) => !isPhone(l) && !isTrip(l));", "const lookups = sent.filter((l) => !isPhone(l));"),
+    ("const results = aligned ? answers.filter((a, i) => !isPhone(sent[i]) && !isTrip(sent[i])) : [];\n"
+     "const tripLookups = sent.map((l, i) => ({ l, reply: aligned ? answers[i] : undefined })).filter((x) => isTrip(x.l));\n",
+     "const results = aligned ? answers.filter((a, i) => !isPhone(sent[i])) : [];\n"),
+    ("    code: w.code })))\n  .concat(tripPlan)\n  .sort(", "    code: w.code })))\n  .sort("),
+    ("  stuck: stuck.length, ...phoneSummary, ...tripSummary };", "  stuck: stuck.length, ...phoneSummary };"),
+    (".concat(phoneWrites.slice(0, PHONE_CAP), tripSend);", ".concat(phoneWrites.slice(0, PHONE_CAP));"),
+]
+CC_WRITES_PAIRS = [
+    ("// An end-date write (change or cancel, #355, kind 'ends') changes its row only when confirmed (the block below).\n", ''),
+    ("  if (write.kind === 'ends') {\n    endsWrites += 1;\n"
+     "    if (results.length === writes.length && endsDone(write, results[i])) updates.push(write.update);\n"
+     "    else {\n      endsFailed += 1;\n"
+     "      updates.push({ row: write.row, note_only: true, message: ENDS_FAILED, code: '', ends: '', customer: '',\n"
+     "        checked: write.checked, made: '', key: write.key });\n    }\n    return;\n  }\n", ''),
+    ("if (endsFailed) problems.push({ code: 'code_change_failed', count: endsFailed });\n", ''),
+    ("const codeWrites = writes.length - phoneWrites - endsWrites;", "const codeWrites = writes.length - phoneWrites;"),
+    ("phone_failed: phoneFailed,\n  ends_writes: endsWrites, ends_failed: endsFailed } } }];", "phone_failed: phoneFailed } } }];"),
+]
+CC_SHEET_PAIRS = CC_LAYOUT_PAIRS + [
+    ("// A change or cancel (#355, owner 16 Dec 2026) writes exactly its own `roles` (written roles only).\n"
+     "const rolesFor = (u) => (u.note_only ? ['message'] : Array.isArray(u.roles) ? u.roles.filter((role) => WRITTEN.includes(role))\n"
+     "  : u.status === 'DONE'",
+     "const rolesFor = (u) => (u.note_only ? ['message'] : u.status === 'DONE'"),
+]
+CC_SETTINGS_PAIRS = [("    trip_status: 'Trip status',\n", '')]
+CC_ALERT_PAIRS = [
+    ("  too_many_code_changes: ['Too many code changes in one run', 'None was changed; the rows say Held. Check Trip status and the dates for a fill-down slip'],\n"
+     "  trip_check_failed: ['Codes not checked against the trip status and dates', 'Tried again at the next run; codes and rows are unchanged'],\n"
+     "  code_change_failed: ['Code end dates not changed in Shopify', 'Those rows say so and are tried again at the next run'],\n", ''),
+    (", 'phone_failed', 'too_many_code_changes', 'trip_check_failed', 'code_change_failed'];", ", 'phone_failed'];"),
+]
+# The whole code of the nodes no earlier pin covers, as on main before change or cancel (e147310).
+BEFORE_CC = {DECIDE: "72b051f2ac4215ee", BUILD_ALERT: "c5c13c1bd664bb70"}
+
+
+def without_cc(code, pairs, blocks=()):
+    """The code before change or cancel: each marked block removed (and the blank line it added after a blank line),
+    then each (new, old) pair put back (each exactly once)."""
+    for start_mark, end_mark in blocks:
+        start = code.index(start_mark)
+        end = code.index(end_mark, start) + len(end_mark)
+        if code[start - 2:start] == "\n\n" and code.startswith("\n", end):
+            end += 1
+        code = code[:start] + code[end:]
+    return without_s1(code, pairs)
 
 
 def without_s1(code, pairs, block=None):
@@ -2364,27 +2459,35 @@ class XtFrequentRunTests(XtBase):
     def test_the_account_and_code_logic_is_unchanged(self):
         # #355 S1 changed Run Settings (the phone role), the layout block (also in Build Sheet Update), Check Intake Rows
         # and Check Code Writes only by the S1 pairs and the marked phone block; Decide Code Writes' pinned parts not.
+        # Change or cancel (#355, 17 Dec 2026) changed the same nodes, Decide Code Writes and Build Error Alert only by
+        # its own pairs and marked blocks: undone first, they give the S1 code (and main's whole code) back.
         s1 = {SETTINGS: S1_SETTINGS_PAIRS, BUILD_SHEET: S1_LAYOUT_PAIRS}
+        cc = {SETTINGS: CC_SETTINGS_PAIRS, BUILD_SHEET: CC_SHEET_PAIRS}
         for name, pinned in UNCHANGED_NODES.items():
             node = copy.deepcopy({k: v for k, v in self.nodes[name].items() if k not in ("position", "id")})
             if name == SETTINGS:
                 for a in node["parameters"]["assignments"]["assignments"]:
                     if a["name"] == "SHEET_LAYOUT":
-                        a["value"] = without_s1(a["value"], s1[name])
+                        a["value"] = without_s1(without_cc(a["value"], cc[name]), s1[name])
             elif name in s1:
-                node["parameters"]["jsCode"] = without_s1(node["parameters"]["jsCode"], s1[name])
+                node["parameters"]["jsCode"] = without_s1(without_cc(node["parameters"]["jsCode"], cc[name]), s1[name])
             self.assertEqual(fingerprint(node), pinned, name)
         for name, pinned in SAME_LOGIC.items():
             code = self.nodes[name]["parameters"]["jsCode"]
             if name == CHECK:
+                code = without_cc(code, CC_LAYOUT_PAIRS + CC_CHECK_PAIRS, (CC_READER, CC_BLOCK))
                 code = without_floor(without_s1(code, S1_LAYOUT_PAIRS + S1_CHECK_EXTRA_PAIRS, S1_BLOCK))
             elif name == CHECK_WRITES:
-                code = without_s1(code, S1_WRITES_PAIRS)
+                code = without_s1(without_cc(code, CC_WRITES_PAIRS, (CC_BLOCK,)), S1_WRITES_PAIRS)
             self.assertEqual(fingerprint(worded(code, 1)), pinned, name)
         decide = self.nodes[DECIDE]["parameters"]["jsCode"]
         for (start, end), pinned in DECIDE_PARTS.items():
             part = decide[decide.index(start):decide.index(end)]
             self.assertEqual(fingerprint(worded(part, 1)), pinned, start)
+        before = {DECIDE: without_cc(decide, CC_DECIDE_PAIRS, (CC_BLOCK,)),
+                  BUILD_ALERT: without_cc(self.nodes[BUILD_ALERT]["parameters"]["jsCode"], CC_ALERT_PAIRS)}
+        for name, pinned in BEFORE_CC.items():
+            self.assertEqual(fingerprint(before[name]), pinned, name)
 
 
 class XtTravellerPhoneTests(XtBase):
@@ -2710,7 +2813,7 @@ class XtTravellerPhoneTests(XtBase):
         trail = self.full_run(value, shopify, run=run)
         self.assertEqual([(w["kind"], w["row"]) for w in trail["decide"]["writes"]], [("create", 2), ("phone", 3)])
         self.assertEqual(trail["written"]["summary"], {"writes": 1, "done": 1, "failed": 0, "phone_writes": 1,
-                                                       "phone_failed": 0})
+                                                       "phone_failed": 0, "ends_writes": 0, "ends_failed": 0})
         cells = {d["range"]: d["values"][0][0] for d in trail["built"]["body"]["data"]}
         self.assertTrue(all(r.endswith("2") for r in cells), "only the new code's row is written: " + str(sorted(cells)))
         self.assertEqual(trail["final"]["problems"], [])
@@ -2743,3 +2846,494 @@ class XtTravellerPhoneTests(XtBase):
         (sent,) = self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_failed", "count": 2}]}], {})
         self.assertEqual(sent["json"]["alert"]["key"], "phone_failed")
         self.assertEqual(self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_failed", "count": 1}]}], {}), [])
+
+
+# ---- change or cancel (#355, owner decision INT-AUT355-001, 16 Dec 2026) ---- #
+# The consultant edits the departure (or deposit) date and the code's end date follows; he picks "Cancelled" in the
+# new `Trip status` column and the code is ended; he clears it and the code comes back. A cancelled code on the sheet
+# is marked "CANCELLED <code>" with status CANCELLED, so nobody copies and sends it. Codes keep 3 uses: only `endsAt`
+# is ever written. More than 20 end-date changes in one run writes none of them.
+TRIP_STATUS = "Trip status"
+TRIP_AT = HEADERS.index("Departure date") + 1  # in the consultant's block, right after Departure date
+TRIP_HEADERS = HEADERS[:TRIP_AT] + [TRIP_STATUS] + HEADERS[TRIP_AT:]
+MESSAGE_AT = HEADERS.index("Message")
+TODAY = serial(2026, 11, 24)  # NOW_MS is 24 Nov 2026 10:00 SGT
+RULE_END = serial(2027, 11, 3)  # max(deposit 3 Nov 2026 + 12 months, departure 1 May 2027): the default rows' rule
+RULE_ISO = "2027-11-03T15:59:59.000Z"
+NOW_ISO = "2026-11-24T02:00:00.000Z"
+NOTE_UNKNOWN = "Trip status not recognised: leave it blank or pick Cancelled."
+NOTE_DATES = "Code end date not changed: check the deposit and departure dates."
+NOTE_NOT_FOUND = "Code not found as expected in Shopify; its end date was not changed. Tell XB."
+NOTE_UNCHECKED = ("Trip cancelled, but this row's code or customer ID is not as the automation wrote it, so the code "
+                  "was not ended. Tell XB.")
+NOTE_HELD = "Held: too many code changes in one run; nothing changed. Tell XB."
+NOTE_FAILED = "Shopify did not confirm the end date change; tried again at the next run."
+NOTE_NO_CODE = "Trip cancelled: no code made."
+CHECK_TRIP = "Check: Trip status (leave it blank or pick Cancelled)."
+
+
+def ended_note(stamp):
+    return "Trip cancelled: code ended %s. Do not send it." % stamp
+
+
+def letter_of(index):
+    out, n = "", index + 1
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        out = chr(65 + r) + out
+    return out
+
+
+def trow(trip="", customer="", message="", **kw):
+    """One fake row for TRIP_HEADERS: `row()` with the Trip status cell, the customer ID and the Message set."""
+    cells = row(**kw)
+    cells += [""] * (len(HEADERS) - len(cells))
+    cells[CUSTOMER_AT] = customer
+    cells[MESSAGE_AT] = message
+    cells.insert(TRIP_AT, trip)
+    while cells and cells[-1] == "":
+        cells.pop()
+    return cells
+
+
+def tmade(n, trip="", status="DONE", code=None, ends=None, customer=None, message="", **kw):
+    """A row made by an earlier run (invoice INV-<n>, customer 7000 + n, end date the rule's), with its Trip status."""
+    return trow(trip, str(7000 + n) if customer is None else customer, message, invoice="INV-%06d" % n,
+                email="made%d@example.com" % n, status=status, code=code or "XT-INV%06d" % n,
+                created="20 Nov 2026 10:00", ends=RULE_END if ends is None else ends, **kw)
+
+
+def tcancelled(n, trip="Cancelled", ends=TODAY, message=None, **kw):
+    """A row whose code an earlier run ended: status CANCELLED and the code cell marked."""
+    return tmade(n, trip, status="CANCELLED", code="CANCELLED XT-INV%06d" % n, ends=ends,
+                 message=ended_note("24 Nov 2026 10:00") if message is None else message, **kw)
+
+
+def trip_node(n, ends="2027-11-03T15:59:59Z", owners=None, typename="DiscountCodeBasic"):
+    """A made code as the trip check reads it: id, end date and the customers it is locked to."""
+    return code_node(n, owners=(7000 + n,) if owners is None else owners, uses=1, limit=3, ends=ends, typename=typename)
+
+
+def trip_answer(item, nodes):
+    return {"data": {"c%d" % (k + 1): nodes.get(c["code"]) for k, c in enumerate(item["checks"])}}
+
+
+class XtTripChangeCancelTests(XtBase):
+    def run_check(self, *rows, run=None, dry=False, **columns):
+        lay = layout(trip_status=TRIP_STATUS, **columns)
+        return self.check(sheet(*rows, header=TRIP_HEADERS), run or settings(SHEET_LAYOUT=lay, DRY_RUN=dry))
+
+    @staticmethod
+    def items(base):
+        return [item for item in base["lookups"] if item.get("kind") == "trip"]
+
+    def checks(self, base):
+        return [c for item in self.items(base) for c in item["checks"]]
+
+    def answers(self, base, nodes, row_answer=None):
+        return [trip_answer(item, nodes) if item.get("kind") == "trip" else row_answer(item) for item in base["lookups"]]
+
+    def decide_trip(self, base, nodes, row_answer=None):
+        return self.decide(base, self.answers(base, nodes, row_answer))
+
+    @staticmethod
+    def ends_writes(decided):
+        return [w for w in decided["writes"] if w["kind"] == "ends"]
+
+    @staticmethod
+    def of_row(out, number):
+        return [u for u in out["updates"] if u["row"] == number]
+
+    def cells(self, upstream, sheet_rows):
+        built = self.build_sheet(upstream, sheet(*sheet_rows, header=TRIP_HEADERS),
+                                 settings(SHEET_LAYOUT=layout(trip_status=TRIP_STATUS)))
+        return {d["range"].split("!")[1]: d["values"][0][0] for d in built["body"]["data"]}
+
+    @staticmethod
+    def cell(name, number):
+        return letter_of(TRIP_HEADERS.index(name)) + str(number)
+
+    # ---- the sheet side ---- #
+    def test_the_export_layout_reads_the_trip_status_column(self):
+        self.assertEqual(EXPORT_LAYOUT["columns"]["trip_status"], TRIP_STATUS)
+
+    def test_the_trip_status_reader_is_default_deny(self):
+        # Only blank and "Cancelled" (any letter case, ASCII spaces around it) mean something. Every other value,
+        # hostile look-alikes included, changes nothing in Shopify and makes no code. Characters outside ASCII are built
+        # from code points (the hostile-input families: invisible, look-alike, line breaks, odd spaces).
+        cp = chr
+        blank = ["", "   "]
+        cancelled = ["Cancelled", "cancelled", "CANCELLED", " Cancelled ", "cAnCeLlEd"]
+        hostile = ["Canceled", "Cancelled.", "Cancel", "Not cancelled", "Cancelled" + cp(0x200B), cp(0xA0) + "Cancelled",
+                   "C" + cp(0x0430) + "ncelled", cp(0xFF23) + "ancelled", "Cancelled\nCancelled", "Cancelled\r",
+                   "Cancelled" + cp(0x2028), cp(0xFEFF) + "Cancelled", "\tCancelled", cp(0xA0), "\t", cp(0x3000),
+                   "Postponed", "Changed", "No", "Yes", "TRUE", True, False, 0, 1]
+        values = blank + cancelled + hostile
+        rows = [trow(v, invoice="INV-%06d" % (100 + i), email="t%d@example.com" % i) for i, v in enumerate(values)]
+        out = self.run_check(*rows)
+        looked_up = sorted(l["row"] for l in out["lookups"] if l.get("kind") != "trip")
+        self.assertEqual(looked_up, [i + 2 for i in range(len(blank))])
+        decided = {d["row"]: (d["status"], d["message"]) for d in out["decided"]}
+        for i, v in enumerate(values):
+            with self.subTest(value=repr(v)):
+                if i < len(blank):
+                    self.assertNotIn(i + 2, decided)
+                elif i < len(blank) + len(cancelled):
+                    self.assertEqual(decided[i + 2], ("CANCELLED", NOTE_NO_CODE))
+                else:
+                    self.assertEqual(decided[i + 2], ("CHECK_ROW", CHECK_TRIP))
+        # A made row with such a value: one note, no Shopify read, nothing changed.
+        made_rows = [tmade(n + 1, v) for n, v in enumerate(hostile)]
+        out = self.run_check(*made_rows)
+        self.assertEqual(self.items(out), [])
+        self.assertEqual([(d["row"], d.get("note_only"), d["message"]) for d in out["decided"]],
+                         [(n + 2, True, NOTE_UNKNOWN) for n in range(len(hostile))])
+
+    def test_without_the_trip_status_role_the_run_is_exactly_todays(self):
+        rows = [tmade(1, "Cancelled"), tmade(2), trow("Cancelled", invoice="INV-000300", email="t3@example.com")]
+        off = self.check(sheet(*rows, header=TRIP_HEADERS), settings(SHEET_LAYOUT=layout(trip_status="")))
+        plain_rows = [r[:TRIP_AT] + r[TRIP_AT + 1:] for r in rows]
+        today = self.check(sheet(*plain_rows), settings())
+        self.assertEqual(self.items(off), [])
+        self.assertEqual((off["lookups"], off["decided"], off["mode"]), (today["lookups"], today["decided"], today["mode"]))
+        # A row an earlier run cancelled stays as it is while the role is off: never looked up, so never revived.
+        frozen = self.check(sheet(tcancelled(1, ""), header=TRIP_HEADERS), settings(SHEET_LAYOUT=layout(trip_status="")))
+        self.assertEqual((frozen["lookups"], frozen["decided"]), ([], []))
+        # Nor does a row cancelled before it had a code: switching the role off never makes a cancelled trip's code.
+        codeless = trow("Cancelled", "", NOTE_NO_CODE, status="CANCELLED", invoice="INV-000300", email="t3@example.com")
+        held = self.check(sheet(codeless, header=TRIP_HEADERS), settings(SHEET_LAYOUT=layout(trip_status="")))
+        self.assertEqual((held["lookups"], held["decided"]), ([], []))
+
+    def test_the_role_needs_the_customer_column_a_read_only_place_and_its_header(self):
+        out = self.run_check(tmade(1), customer="")
+        self.assertEqual(out["problems"], [{"code": "settings_invalid", "count": 1}], "trip status without customer column")
+        lay = settings(SHEET_LAYOUT=layout(trip_status=TRIP_STATUS))
+        moved = HEADERS + [TRIP_STATUS]
+        self.assertEqual(self.check({"values": [moved]}, lay)["problems"], [{"code": "sheet_layout_changed", "count": 1}],
+                         "the trip status is read only: it sits in the consultant's block")
+        # Unlike the phone column, a missing, renamed or doubled Trip status header stops the run: without it a
+        # cancelled row could get a code, or a cancelled code could be moved back to its old end date.
+        renamed = TRIP_HEADERS[:TRIP_AT] + ["Status of trip"] + TRIP_HEADERS[TRIP_AT + 1:]
+        doubled = TRIP_HEADERS[:TRIP_AT] + [TRIP_STATUS, TRIP_STATUS] + TRIP_HEADERS[TRIP_AT + 1:]
+        for header in (HEADERS, renamed, doubled):
+            out = self.check(sheet(tmade(1)[:len(header)], header=header), lay)
+            self.assertEqual((out["problems"], out["lookups"]), ([{"code": "sheet_layout_changed", "count": 1}], []))
+
+    def test_a_codeless_cancelled_row_gets_no_lookup_account_or_code_and_clearing_lets_it_go(self):
+        new = dict(invoice="INV-000300", email="t3@example.com")
+        out = self.run_check(trow("Cancelled", **new), trow("Cancelled", status="ERROR", invoice="INV-000301",
+                                                              email="t4@example.com"),
+                             trow("Cancelled", ready=False, invoice="INV-000302", email="t5@example.com"))
+        self.assertEqual(out["lookups"], [])
+        self.assertEqual([(u["row"], u["status"], u["message"]) for u in out["updates"]],
+                         [(2, "CANCELLED", NOTE_NO_CODE), (3, "CANCELLED", NOTE_NO_CODE)])
+        self.assertEqual(out["mode"], "sheet_only")
+        cells = self.cells(out, [trow("Cancelled", **new), trow("Cancelled", status="ERROR", invoice="INV-000301",
+                                                                 email="t4@example.com")])
+        self.assertEqual(cells, {self.cell("Code status", 2): "CANCELLED", self.cell("Message", 2): NOTE_NO_CODE,
+                                 self.cell("Code status", 3): "CANCELLED", self.cell("Message", 3): NOTE_NO_CODE})
+        # The next run finds it already so: nothing is written again.
+        again = self.run_check(trow("Cancelled", status="CANCELLED", message=NOTE_NO_CODE, **new))
+        self.assertEqual((again["mode"], again["updates"], again["lookups"]), ("no_change", [], []))
+        # Cleared: the row goes as usual (looked up, and its code made or adopted).
+        cleared = self.run_check(trow("", status="CANCELLED", message=NOTE_NO_CODE, **new))
+        self.assertEqual([l["row"] for l in cleared["lookups"]], [2])
+
+    # ---- the Shopify side ---- #
+    def test_a_cancelled_code_is_ended_by_its_end_date_only(self):
+        rows = [tmade(1, "Cancelled"), tmade(2), tmade(3, "Cancelled", status="ADOPTED")]
+        base = self.run_check(*rows)
+        self.assertEqual([(c["row"], c["code"], c["want"]) for c in self.checks(base)],
+                         [(2, "XT-INV000001", "ended"), (3, "XT-INV000002", "rule"), (4, "XT-INV000003", "ended")])
+        (item,) = self.items(base)
+        self.assertTrue(item["query"].startswith("query XtCodeEnds($c1: String!, $c2: String!, $c3: String!) { "),
+                        item["query"])
+        self.assertNotIn("mutation", item["query"])
+        nodes = {"XT-INV%06d" % n: trip_node(n) for n in (1, 2, 3)}
+        decided = self.decide_trip(base, nodes)
+        writes = self.ends_writes(decided)
+        self.assertEqual([(w["row"], w["op"], w["code"]) for w in writes], [(2, "end", "XT-INV000001"),
+                                                                           (4, "end", "XT-INV000003")])
+        for w, n in zip(writes, (1, 3)):
+            self.assertEqual(w["variables"], {"id": "gid://shopify/DiscountCodeNode/%d" % (5000 + n),
+                                              "basicCodeDiscount": {"endsAt": NOW_ISO}})
+            self.assertTrue(w["query"].startswith("mutation XtCodeEnds($id: ID!, $basicCodeDiscount: "
+                                                  "DiscountCodeBasicInput!) { discountCodeBasicUpdate(id: $id, "
+                                                  "basicCodeDiscount: $basicCodeDiscount) {"), w["query"])
+            self.assertNotIn("usageLimit", w["query"] + json.dumps(w["variables"]), "codes keep 3 uses")
+        self.assertEqual(decided["updates"], [], "the rows change only once Shopify confirms")
+        self.assertEqual(self.static.get("xtDay", {}).get("used", 0), 0, "not travellers of the day")
+        out = self.check_writes(decided, [ends_ok(w) for w in decided["writes"]])
+        self.assertEqual(out["problems"], [])
+        for number, code in ((2, "XT-INV000001"), (4, "XT-INV000003")):
+            (u,) = self.of_row(out, number)
+            self.assertEqual((u["status"], u["code"], u["ends_serial"], u["message"]),
+                             ("CANCELLED", "CANCELLED " + code, TODAY, ended_note("24 Nov 2026 10:00")))
+        cells = self.cells(out, rows)
+        self.assertEqual(cells, {
+            self.cell("Code status", 2): "CANCELLED", self.cell("Discount code", 2): "CANCELLED XT-INV000001",
+            self.cell("Shopify end date (SGT)", 2): TODAY, self.cell("Code valid until", 2): TODAY,
+            self.cell("Message", 2): ended_note("24 Nov 2026 10:00"),
+            self.cell("Code status", 4): "CANCELLED", self.cell("Discount code", 4): "CANCELLED XT-INV000003",
+            self.cell("Shopify end date (SGT)", 4): TODAY, self.cell("Code valid until", 4): TODAY,
+            self.cell("Message", 4): ended_note("24 Nov 2026 10:00")})
+
+    def test_a_code_already_ended_on_a_cancelled_row_is_marked_without_a_write(self):
+        rows = [tmade(1, "Cancelled"), tcancelled(2), tcancelled(3, ends=TODAY - 1)]
+        base = self.run_check(*rows)
+        self.assertEqual([c["row"] for c in self.checks(base)], [2, 3], "a code the sheet shows ended before today is "
+                                                                         "not read again")
+        nodes = {"XT-INV000001": trip_node(1, ends="2026-11-20T15:59:59Z"),
+                 "XT-INV000002": trip_node(2, ends="2026-11-24T01:00:00Z")}
+        decided = self.decide_trip(base, nodes)
+        self.assertEqual(self.ends_writes(decided), [])
+        self.assertEqual([(u["row"], u["status"], u["code"], u["ends_serial"], u["message"]) for u in decided["updates"]],
+                         [(2, "CANCELLED", "CANCELLED XT-INV000001", serial(2026, 11, 20), ended_note("20 Nov 2026 23:59"))])
+
+    def test_a_date_edit_moves_the_end_date_only(self):
+        rows = [tmade(1, departure=serial(2028, 1, 10)), tmade(2, deposit=serial(2027, 1, 5), status="ADOPTED"),
+                tmade(3, departure=serial(2028, 2, 1))]
+        base = self.run_check(*rows)
+        nodes = {"XT-INV000001": trip_node(1), "XT-INV000002": trip_node(2), "XT-INV000003": trip_node(3, ends=None)}
+        decided = self.decide_trip(base, nodes)
+        writes = self.ends_writes(decided)
+        self.assertEqual([(w["row"], w["op"], w["variables"]["basicCodeDiscount"]) for w in writes],
+                         [(2, "move", {"endsAt": "2028-01-10T15:59:59.000Z"}), (3, "move", {"endsAt": "2028-01-05T15:59:59.000Z"}),
+                          (4, "move", {"endsAt": "2028-02-01T15:59:59.000Z"})])
+        out = self.check_writes(decided, [ends_ok(w) for w in decided["writes"]])
+        self.assertEqual([(u["row"], u.get("status"), u["ends_serial"], u["message"]) for u in out["updates"]],
+                         [(2, "DONE", serial(2028, 1, 10), "End date changed to 10 Jan 2028 to follow the trip dates."),
+                          (3, "ADOPTED", serial(2028, 1, 5), "End date changed to 5 Jan 2028 to follow the trip dates."),
+                          (4, "DONE", serial(2028, 2, 1), "End date changed to 1 Feb 2028 to follow the trip dates.")])
+        cells = self.cells(out, rows)
+        self.assertEqual(cells, {self.cell(h, n): v for n, d in ((2, serial(2028, 1, 10)), (3, serial(2028, 1, 5)),
+                                                                  (4, serial(2028, 2, 1)))
+                                 for h, v in (("Shopify end date (SGT)", d), ("Code valid until", d),
+                                              ("Message", "End date changed to %s to follow the trip dates."
+                                               % {2: "10 Jan 2028", 3: "5 Jan 2028", 4: "1 Feb 2028"}[n]))},
+                         "only the two end-date cells and the Message: status, code, customer and made stay")
+
+    def test_clearing_cancelled_brings_the_code_back(self):
+        rows = [tcancelled(1, ""), tcancelled(2, "", ends=serial(2026, 11, 1)), tcancelled(3, "")]
+        base = self.run_check(*rows)
+        self.assertEqual([(c["row"], c["want"]) for c in self.checks(base)], [(2, "rule"), (3, "rule"), (4, "rule")])
+        nodes = {"XT-INV000001": trip_node(1, ends="2026-11-24T01:00:00Z"),
+                 "XT-INV000002": trip_node(2, ends="2026-11-01T01:00:00Z"),
+                 "XT-INV000003": trip_node(3)}  # already back in Shopify (a write-back that failed): sheet only
+        decided = self.decide_trip(base, nodes)
+        self.assertEqual([(w["row"], w["op"], w["variables"]["basicCodeDiscount"]) for w in self.ends_writes(decided)],
+                         [(2, "restore", {"endsAt": RULE_ISO}), (3, "restore", {"endsAt": RULE_ISO})])
+        back = "Cancellation undone: code valid until 3 Nov 2027."
+        self.assertEqual([(u["row"], u["status"], u["code"], u["message"]) for u in decided["updates"]],
+                         [(4, "DONE", "XT-INV000003", back)])
+        out = self.check_writes(decided, [ends_ok(w) for w in decided["writes"]])
+        self.assertEqual(sorted((u["row"], u["status"], u["code"], u["ends_serial"], u["message"]) for u in out["updates"]),
+                         [(n, "DONE", "XT-INV%06d" % (n - 1), RULE_END, back) for n in (2, 3, 4)])
+        cells = self.cells(out, rows)
+        self.assertEqual({k: v for k, v in cells.items() if k.endswith("2")}, {
+            self.cell("Code status", 2): "DONE", self.cell("Discount code", 2): "XT-INV000001",
+            self.cell("Shopify end date (SGT)", 2): RULE_END, self.cell("Code valid until", 2): RULE_END,
+            self.cell("Message", 2): back})
+
+    def test_todays_sheet_plans_no_change(self):
+        # The live check before the first real run: 28 DONE and 3 ADOPTED codes, none cancelled, every end date already
+        # the rule's. The first dry run must plan 0 changes; any planned change is drift to look at first.
+        rows = [tmade(n, status="ADOPTED" if n > 28 else "DONE") for n in range(1, 32)]
+        base = self.run_check(*rows, dry=True)
+        self.assertEqual([len(item["checks"]) for item in self.items(base)], [25, 6])
+        nodes = {"XT-INV%06d" % n: trip_node(n) for n in range(1, 32)}
+        decided = self.decide_trip(base, nodes)
+        self.assertEqual((decided["mode"], decided["writes"], decided["plan"], decided["problems"]),
+                         ("dry_run", [], [], []))
+        self.assertEqual({k: decided["summary"][k] for k in ("trip_checked", "code_changes", "code_changes_held",
+                                                             "trip_sheet_fixes", "trip_notes", "trip_skipped")},
+                         {"trip_checked": 31, "code_changes": 0, "code_changes_held": 0, "trip_sheet_fixes": 0,
+                          "trip_notes": 0, "trip_skipped": 0})
+        real = self.decide_trip(self.run_check(*rows), nodes)
+        self.assertEqual((real["mode"], real["writes"], real["updates"], real["problems"]), ("sheet_only", [], [], []))
+
+    def test_a_sheet_end_date_out_of_step_with_shopify_is_put_right_without_a_write(self):
+        rows = [tmade(1, ends=serial(2027, 5, 1))]  # a move confirmed by Shopify whose write-back failed
+        decided = self.decide_trip(self.run_check(*rows), {"XT-INV000001": trip_node(1)})
+        self.assertEqual(self.ends_writes(decided), [])
+        self.assertEqual([(u["row"], u["ends_serial"], u["message"]) for u in decided["updates"]],
+                         [(2, RULE_END, "End date changed to 3 Nov 2027 to follow the trip dates.")])
+
+    def test_codes_that_are_not_the_rows_are_never_changed(self):
+        rows = [tmade(n, "Cancelled" if n % 2 else "", departure=serial(2028, 1, 10)) for n in range(1, 7)]
+        base = self.run_check(*rows)
+        nodes = {"XT-INV000001": None, "XT-INV000002": trip_node(2, owners=(9999,)),
+                 "XT-INV000003": trip_node(3, owners=(7003, 7004)), "XT-INV000004": trip_node(4, typename="DiscountCodeApp"),
+                 "XT-INV000005": trip_node(5, ends="soon"), "XT-INV000006": trip_node(6, owners=())}
+        decided = self.decide_trip(base, nodes)
+        self.assertEqual(self.ends_writes(decided), [])
+        self.assertEqual([(u["row"], u.get("note_only"), u["message"]) for u in decided["updates"]],
+                         [(n, True, NOTE_NOT_FOUND) for n in range(2, 8)])
+        self.assertEqual((decided["summary"]["trip_skipped"], decided["problems"]), (6, []))
+        # A row whose code is on two rows, or with no customer ID, is not read: a cancelled one says so.
+        rows = [tmade(1, "Cancelled"), tmade(2, "Cancelled", code="XT-INV000001"), tmade(3, "Cancelled", customer=""),
+                tmade(4, customer="")]
+        out = self.run_check(*rows)
+        self.assertEqual(self.items(out), [])
+        self.assertEqual([(d["row"], d["message"]) for d in out["decided"]],
+                         [(2, NOTE_UNCHECKED), (3, NOTE_UNCHECKED), (4, NOTE_UNCHECKED)])
+
+    def test_bad_dates_change_nothing_but_a_cancel_still_goes(self):
+        rows = [tmade(1, departure=serial(2026, 10, 1)), tmade(2, deposit="soon"), tmade(3, "Cancelled", deposit="soon")]
+        base = self.run_check(*rows)
+        self.assertEqual([(d["row"], d["message"]) for d in base["decided"]], [(2, NOTE_DATES), (3, NOTE_DATES)])
+        self.assertEqual([(c["row"], c["want"]) for c in self.checks(base)], [(4, "ended")])
+        decided = self.decide_trip(base, {"XT-INV000003": trip_node(3)})
+        self.assertEqual([(w["row"], w["op"]) for w in self.ends_writes(decided)], [(4, "end")])
+
+    def test_more_than_20_changes_in_one_run_writes_none(self):
+        # The named failure: "Cancelled" filled down a column by mistake would end many live codes.
+        for count, held in ((20, False), (21, True)):
+            with self.subTest(count=count):
+                self.static = {}
+                rows = [tmade(n, "Cancelled" if n <= 15 else "", departure=serial(2028, 1, 10)) for n in range(1, count + 1)]
+                rows.append(tmade(count + 1, "Cancelled"))  # already ended: a sheet fix, not a Shopify change
+                base = self.run_check(*rows)
+                nodes = {"XT-INV%06d" % n: trip_node(n) for n in range(1, count + 1)}
+                nodes["XT-INV%06d" % (count + 1)] = trip_node(count + 1, ends="2026-11-20T15:59:59Z")
+                decided = self.decide_trip(base, nodes)
+                notes = [u for u in decided["updates"] if u.get("message") == NOTE_HELD]
+                if held:
+                    self.assertEqual(self.ends_writes(decided), [])
+                    self.assertEqual(sorted(u["row"] for u in notes), list(range(2, count + 2)))
+                    self.assertTrue(all(u.get("note_only") for u in notes))
+                    self.assertEqual(decided["problems"], [{"code": "too_many_code_changes", "count": count}])
+                    self.assertEqual(decided["summary"]["code_changes_held"], count)
+                else:
+                    self.assertEqual(len(self.ends_writes(decided)), count)
+                    self.assertEqual((notes, decided["problems"]), ([], []))
+                self.assertEqual([u["status"] for u in decided["updates"] if u["row"] == count + 2], ["CANCELLED"])
+        dry = self.decide_trip(self.run_check(*rows, dry=True), nodes)
+        self.assertEqual((dry["writes"], dry["problems"], dry["summary"]["code_changes_held"]), ([], [], 21))
+
+    def test_dry_run_plans_the_changes_and_writes_nothing(self):
+        rows = [tmade(1, "Cancelled"), tmade(2, departure=serial(2028, 1, 10)), tcancelled(3, "")]
+        base = self.run_check(*rows, dry=True)
+        nodes = {"XT-INV000001": trip_node(1), "XT-INV000002": trip_node(2),
+                 "XT-INV000003": trip_node(3, ends="2026-11-24T01:00:00Z")}
+        out = self.decide_trip(base, nodes)
+        self.assertEqual((out["mode"], out["writes"], out["updates"]), ("dry_run", [], []))
+        self.assertEqual([(p["row"], p["status"], p["code"]) for p in out["plan"]],
+                         [(2, "would END code", "XT-INV000001"), (3, "would MOVE end date", "XT-INV000002"),
+                          (4, "would RESTORE code", "XT-INV000003")])
+        self.assertEqual({k: out["summary"][k] for k in ("code_ends", "code_moves", "code_restores", "code_changes")},
+                         {"code_ends": 1, "code_moves": 1, "code_restores": 1, "code_changes": 3})
+        self.assertNotIn("example.com", json.dumps(out["plan"]))
+
+    def test_a_failed_read_or_write_never_changes_a_rows_status(self):
+        rows = [trow("", invoice="INV-000300", email="t3@example.com"), tmade(1, "Cancelled"), tmade(2, "Cancelled")]
+        base = self.run_check(*rows)
+        new = lambda l: answer(customer(7300, "t3@example.com"))  # noqa: E731
+        for bad in ({"error": "500"}, {"errors": [{"message": "x"}]}, {"data": None},
+                    {"errors": [{"message": "x", "extensions": {"code": "THROTTLED"}}]}):
+            answers = [bad if l.get("kind") == "trip" else new(l) for l in base["lookups"]]
+            out = self.decide(base, answers)
+            self.assertEqual([w["kind"] for w in out["writes"]], ["create"], bad)
+            self.assertEqual((out["problems"], out["updates"]), ([{"code": "trip_check_failed", "count": 2}], []), bad)
+        out = self.decide(base, [new(None)])  # one answer short: every row and check fails
+        self.assertEqual(out["problems"], [{"code": "lookup_failed", "count": 1}, {"code": "trip_check_failed", "count": 2}])
+        decided = self.decide_trip(base, {"XT-INV000001": trip_node(1), "XT-INV000002": trip_node(2)}, new)
+        create, end1, end2 = decided["writes"]
+        refused = {"data": {"discountCodeBasicUpdate": {"codeDiscountNode": None, "userErrors": [
+            {"field": ["basicCodeDiscount", "endsAt"], "code": "INVALID", "message": "x"}]}}}
+        wrong_end = ends_ok(end1)
+        wrong_end["data"]["discountCodeBasicUpdate"]["codeDiscountNode"]["codeDiscount"]["endsAt"] = RULE_ISO
+        wrong_id = ends_ok(end1)
+        wrong_id["data"]["discountCodeBasicUpdate"]["codeDiscountNode"]["id"] = "gid://shopify/DiscountCodeNode/1"
+        for bad in ({"error": "422"}, {"errors": [{"message": "x"}]}, {"data": None}, refused, wrong_end, wrong_id):
+            out = self.check_writes(decided, [create_ok(create), bad, ends_ok(end2)])
+            self.assertEqual([(u["row"], u.get("status"), u.get("note_only"), u["message"]) for u in out["updates"]
+                              if u["row"] == 3], [(3, None, True, NOTE_FAILED)], bad)
+            self.assertEqual(out["problems"], [{"code": "code_change_failed", "count": 1}], bad)
+            self.assertNotIn("ERROR", [u.get("status") for u in out["updates"] if u["row"] in (3, 4)])
+        self.assertEqual(self.check_writes(decided, [create_ok(create)])["problems"],
+                         [{"code": "write_failed", "count": 1}, {"code": "code_change_failed", "count": 2}])
+
+    def test_notes_are_written_once_and_cleared_when_the_row_is_right_again(self):
+        out = self.run_check(tmade(1, "Postponed", message=NOTE_UNKNOWN))
+        self.assertEqual((out["decided"], out["lookups"]), ([], []), "already says so: not written again")
+        base = self.run_check(tmade(1, message=NOTE_UNKNOWN), tmade(2, message=NOTE_HELD), tmade(3, message="Own words"))
+        decided = self.decide_trip(base, {"XT-INV%06d" % n: trip_node(n) for n in (1, 2, 3)})
+        self.assertEqual([(u["row"], u.get("note_only"), u["message"]) for u in decided["updates"]],
+                         [(2, True, ""), (3, True, "")])
+        # A made code that stays under its old name ("Code ... stays") and has a trip note: one Message, no flip-flop.
+        stays = tmade(5, "Postponed", code="XT-INV000099")
+        out = self.run_check(stays)
+        self.assertEqual([(d["row"], d["message"]) for d in out["decided"]], [(2, NOTE_UNKNOWN)])
+        stays = tmade(5, "Postponed", code="XT-INV000099", message=NOTE_UNKNOWN)
+        self.assertEqual(self.run_check(stays)["decided"], [])
+
+    def test_a_cancelled_rows_code_is_never_taken_or_adopted_by_another_row(self):
+        # Without a participant column a new row above takes the invoice's plain name, the cancelled row's code.
+        rows = [trow("", invoice="INV-000001", email="new@example.com"), tcancelled(1)]
+        out = self.run_check(*rows)
+        self.assertEqual([(d["row"], d["status"]) for d in out["decided"]], [(2, "CHECK_ROW")])
+        self.assertIn("Code XT-INV000001 is already on row 3", out["decided"][0]["message"])
+        # A new row of the same invoice below it never asks for the cancelled code as one of the invoice's names.
+        out = self.run_check(tcancelled(1), trow("", invoice="INV-000001", email="new@example.com"))
+        (lookup,) = [l for l in out["lookups"] if l.get("kind") != "trip"]
+        self.assertNotIn("XT-INV000001", lookup["siblings"] + [lookup["code"]])
+
+    def test_end_to_end_cancel_then_undo_then_a_date_edit(self):
+        run = settings(SHEET_LAYOUT=layout(trip_status=TRIP_STATUS))
+        shop = {"XT-INV000001": trip_node(1)}
+
+        def shopify(l):
+            return trip_answer(l, shop)
+
+        def apply(write):
+            shop[write["code"]]["codeDiscount"]["endsAt"] = iso(write["end_iso"])
+            return ends_ok(write)
+
+        def after(trail, cells):
+            for u in trail["final"].get("updates") or trail["written"]["updates"]:
+                for name, key in (("Code status", "status"), ("Discount code", "code"), ("Message", "message")):
+                    if key in u and (key != "status" or not u.get("note_only")):
+                        cells[TRIP_HEADERS.index(name)] = u[key]
+                if "ends_serial" in u:
+                    cells[TRIP_HEADERS.index("Shopify end date (SGT)")] = u["ends_serial"]
+            return cells
+
+        cells = tmade(1, "Cancelled")
+        trail = self.full_run(sheet(cells, header=TRIP_HEADERS), shopify, run=run, write_results=apply)
+        self.assertEqual(shop["XT-INV000001"]["codeDiscount"]["endsAt"], iso(NOW_ISO))
+        cells = after(trail, cells)
+        self.assertEqual(cells[TRIP_HEADERS.index("Discount code")], "CANCELLED XT-INV000001")
+        quiet = self.full_run(sheet(cells, header=TRIP_HEADERS), shopify, run=run, write_results=apply)
+        self.assertEqual((quiet["decide"]["writes"], quiet["to_update"]), ([], False), "nothing more to do")
+        cells[TRIP_AT] = ""
+        trail = self.full_run(sheet(cells, header=TRIP_HEADERS), shopify, run=run, write_results=apply)
+        self.assertEqual(shop["XT-INV000001"]["codeDiscount"]["endsAt"], iso(RULE_ISO))
+        cells = after(trail, cells)
+        self.assertEqual((cells[TRIP_HEADERS.index("Code status")], cells[TRIP_HEADERS.index("Discount code")]),
+                         ("DONE", "XT-INV000001"))
+        cells[TRIP_HEADERS.index("Departure date")] = serial(2028, 1, 10)
+        trail = self.full_run(sheet(cells, header=TRIP_HEADERS), shopify, run=run, write_results=apply)
+        self.assertEqual(shop["XT-INV000001"]["codeDiscount"]["endsAt"], "2028-01-10T15:59:59Z")
+        self.assertEqual(trail["final"]["problems"], [])
+        self.assertEqual(self.static.get("xtDay", {}).get("used", 0), 0)
+
+    def test_the_new_problems_email_once_a_day(self):
+        for code in ("too_many_code_changes", "trip_check_failed", "code_change_failed"):
+            (sent,) = self.run_node(BUILD_ALERT, [{"problems": [{"code": code, "count": 2}]}], {})
+            self.assertEqual(sent["json"]["alert"]["key"], code)
+            self.assertEqual(self.run_node(BUILD_ALERT, [{"problems": [{"code": code, "count": 1}]}], {}), [])
+
+    def test_runbook_readme_and_notes_describe_change_and_cancel(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        for text in ("## Change or cancel", "`Trip status`", "`CANCELLED`", "CANCELLED XT-INV", "`too_many_code_changes`",
+                     "`trip_check_failed`", "`code_change_failed`", "OK XT SHEET TRIP STATUS",
+                     "OK XT CODES CHANGE AND CANCEL", "OK XT CODES TEST ROW", "| X11 |", "| X12 |", "| X13 |",
+                     "plans 0 changes", "never `usageLimit`"):
+            self.assertIn(text, runbook)
+        self.assertNotIn("changes nothing in Shopify: tell XB", runbook)
+        stickies = "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES)
+        for text in ("Trip status", "Cancelled", "20 end-date changes"):
+            self.assertIn(text, stickies)
+        self.assertIn("Trip status", README.read_text(encoding="utf-8"))
+        self.assertIn("Trip status", ROOT_README.read_text(encoding="utf-8"))
