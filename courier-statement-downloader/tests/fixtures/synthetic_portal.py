@@ -33,13 +33,25 @@ _FILE_KINDS = {"summary": ("summary", "pdf"), "breakdown": ("breakdown", "xlsx")
 FAKE_ACCOUNT_NAME = "Example Trading Pte Ltd"   # normalised: "example trading pte ltd", masked "***ltd"
 OTHER_ACCOUNT_NAME = "Other Example Sdn Bhd"
 # Expiry modes: how the portal treats a run (see Scenario.expiry).
-EXPIRY_MODES = ("", "redirect_login", "spa_login", "human_check", "api_42401", "api_401", "signed_out",
-                "server_error", "no_marker", "api_other", "api_needed_other")
+EXPIRY_MODES = ("", "redirect_login", "spa_login", "human_check", "api_42401", "api_42402", "api_401", "api_403",
+                "signed_out", "server_error", "no_marker", "api_other", "api_needed_other")
 # Profile answer modes: how the page's own ``_m=get_corporate`` answer looks (see Scenario.corporate).
 CORPORATE_MODES = ("", "none", "ret_other", "ret_10001", "field_missing", "field_object", "oversized",
                    "twice_differ", "elsewhere")
 # Renewal modes: what the statement page's own token renewal does (see Scenario.refresh).
 REFRESH_MODES = ("", "ok", "10001", "10004", "bad", "twice", "http_500")
+# Human-check requests the statement page starts by itself (see Scenario.human_check_load). The hosts
+# are the real bot-check hosts on purpose: the guard refuses every one, so nothing leaves the PC.
+SDK_SCRIPT = "https://js.hcaptcha.com/1/api.js?onload=hcLoaded{i}&custom=true&render=explicit&sentry=false"
+CHALLENGE_FRAME = "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html"
+HUMAN_CHECK_LOADS = {
+    "": (),
+    "sdk_script": (SDK_SCRIPT,) * 3,                                  # the app's preload, three times
+    "sdk_script_then_frame": (SDK_SCRIPT,),                           # then a challenge frame
+    "other_sdk_path": ("https://js.hcaptcha.com/1/secure-api.js",),
+    "sdk_url_by_fetch": (),                                           # the script URL, fetched
+    "other_check_script": ("https://www.google.com/recaptcha/api.js",),
+}
 
 
 @dataclass
@@ -68,6 +80,7 @@ class Scenario:
     server_name_month: str = ""                 # month the server-made name claims, if not the row's
     server_name_to_month: str = ""              # month of the name's to-date, if not the from-date's
     stray_dated_row: str = ""                   # a "Mon YYYY" row for this month in the newest year's list
+    human_check_load: str = ""                  # see HUMAN_CHECK_LOADS; "" = none
     files: dict[str, bytes] = field(default_factory=dict)
 
     def file_for(self, name: str) -> bytes:
@@ -167,8 +180,10 @@ class SyntheticPortal:
                 if path == "/index.php/" and operation == "statement_list":
                     if scenario.expiry == "api_401":
                         return self._json({"ret": 401}, status=401)
-                    if scenario.expiry == "api_42401":
-                        return self._json({"ret": 42401, "msg": "Please sign in again"})
+                    if scenario.expiry == "api_403":
+                        return self._json({"ret": 403}, status=403)
+                    if scenario.expiry in ("api_42401", "api_42402"):
+                        return self._json({"ret": int(scenario.expiry[4:]), "msg": "Please sign in again"})
                     if scenario.expiry == "api_needed_other":
                         return self._json({"ret": 30005, "msg": "Busy"})
                     if not self._signed_in():
@@ -369,6 +384,19 @@ class SyntheticPortal:
         if scenario.expiry == "human_check":
             extra.append("const f = document.createElement('iframe'); f.src = 'https://hcaptcha.com/checkbox';"
                          " document.body.appendChild(f);")
+        load_call = "load();"
+        scripts = HUMAN_CHECK_LOADS[scenario.human_check_load]
+        if scenario.human_check_load == "sdk_script_then_frame":
+            # The page's own answers wait until the challenge frame is asked for, so the
+            # run cannot finish before the frame's request reaches the guard.
+            load_call = ("window.afterScript = () => { const f = document.createElement('iframe');"
+                         f" f.src = '{CHALLENGE_FRAME}'; document.body.appendChild(f); setTimeout(load, 300); }};")
+        for i, src in enumerate(scripts):
+            after = " s.onerror = () => window.afterScript && window.afterScript();" if i == 0 else ""
+            extra.append(f"{{ const s = document.createElement('script'); s.src = '{src.format(i=i)}';{after}"
+                         " document.head.appendChild(s); }")
+        if scenario.human_check_load == "sdk_url_by_fetch":
+            extra.append(f"fetch('{SDK_SCRIPT.format(i=0)}').catch(() => {{}});")
         renewals = {"": 0, "twice": 2}.get(scenario.refresh, 1)
         refused_post = ("fetch('/api/unknown-write', {method: 'POST', body: '{}'}).catch(() => {});"
                         if scenario.refused_post_on_download else "")
@@ -443,7 +471,7 @@ async function load() {{
   if ('{first_year}') showYear('{first_year}');
   else document.getElementById('rows').innerHTML = PLAIN_ROWS;
 }}
-load();
+{load_call}
 {''.join(extra)}
 </script></body></html>""".encode("utf-8")
 

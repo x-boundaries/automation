@@ -22,7 +22,12 @@ PlaywrightPortal):
   configured read operation: exact path, a pinned name=value operation key, and
   a host that is exact or ``{region}`` (2-12 lower-case letters) followed by an
   exact rest ("{region}-gw.example.com");
-* websockets never reach a server.
+* websockets never reach a server;
+* a request to a bot-check host is refused and ends the run (``captcha_seen``),
+  with one exception: the hCaptcha SDK script that the portal's app preloads
+  (a GET loaded as a script, ``js.hcaptcha.com/{n}/api.js``) is still refused,
+  so it never runs and no challenge can show, but it is quiet
+  (``captcha_script_refused``, counted in the summary) and does not stop it.
 
 Every decision is kept as a shape (method, host, path shape and query keys,
 never bodies). A shape shows a query name or value only when it is a short
@@ -70,7 +75,7 @@ FORBIDDEN_INSIDE = ("order", "wallet", "topup", "payment", "checkout", "recharge
 
 # Hosts that serve bot checks. A request to one is refused and ends the run
 # (LL_SIGN_IN_NEEDED, reason human_check): the bot never loads, solves, skips
-# or works around a bot check.
+# or works around a bot check. The one quiet case is the SDK script below.
 CAPTCHA_HOSTS = frozenset({
     "www.google.com", "www.gstatic.com", "www.recaptcha.net", "recaptcha.net",
     "hcaptcha.com", "js.hcaptcha.com", "api.hcaptcha.com", "newassets.hcaptcha.com",
@@ -336,6 +341,16 @@ def _query_text(query: str) -> str:
     return " ".join(k + " " + v for k, v in parse_qsl(query, keep_blank_values=True))
 
 
+# The hCaptcha SDK script itself, which the portal's app preloads on every
+# page. Only an https GET the browser loads as a script, to exactly this host
+# and path, is quiet; it is refused all the same. Any other path or host, another
+# method, a page or frame load, a fetch, or a response that arrived anyway
+# still ends the run.
+CAPTCHA_SDK_HOST = "js.hcaptcha.com"
+CAPTCHA_SDK_PATH = PathTemplate.parse("/{n}/api.js", digits=True)
+CAPTCHA_SCRIPT_REFUSED = "captcha_script_refused"
+
+
 class ReadOnlyGuard:
     """Owns the request and navigation policy and the record of what it refused."""
 
@@ -404,7 +419,10 @@ class ReadOnlyGuard:
 
     # --- decisions -------------------------------------------------------
 
-    def decide(self, method: str, url: str, *, navigation: bool) -> Decision:
+    def decide(self, method: str, url: str, *, navigation: bool, resource_type: str = "") -> Decision:
+        """resource_type: the browser's own label for the request ("script",
+        "document", "fetch", ...); "" when unknown, which is never a script."""
+
         method = (method or "").upper()
         try:
             parts = urlsplit(url)
@@ -414,15 +432,20 @@ class ReadOnlyGuard:
             query = parts.query
         except ValueError:
             return Decision(False, "navigation" if navigation else "read", "unparsable_url", method, "", "/?")
-        decision = self._decide(method, scheme, host, path, query, navigation)
+        decision = self._decide(method, scheme, host, path, query, navigation, resource_type)
         return replace(decision, query_shape=query_shape(query))
 
-    def _decide(self, method, scheme, host, path, query, navigation) -> Decision:
+    def _decide(self, method, scheme, host, path, query, navigation, resource_type) -> Decision:
         shape = path_shape(path)
         captcha = host in CAPTCHA_HOSTS
         is_write = method not in READ_METHODS
         category = "write" if is_write else ("navigation" if navigation else "read")
 
+        if (method == "GET" and not navigation and resource_type == "script" and scheme == "https"
+                and host == CAPTCHA_SDK_HOST and CAPTCHA_SDK_PATH.matches(path)):
+            # Pinned to https itself, so it does not depend on the portal's scheme
+            # (a loopback test portal is plain http).
+            return Decision(False, "read", CAPTCHA_SCRIPT_REFUSED, method, host, shape)
         if scheme in ("ws", "wss"):
             return Decision(False, "websocket", "websocket_refused", method, host, shape)
         if scheme != self._scheme or (scheme == "http" and host not in LOOPBACK_HOSTS):
@@ -541,6 +564,7 @@ class ReadOnlyGuard:
             counts[key] = counts.get(key, 0) + 1
         return {
             "violations": len(self.violations),
+            "captcha_script_refused": sum(1 for d in self.refused if d.reason == CAPTCHA_SCRIPT_REFUSED),
             "refused": [
                 {"category": k[0], "reason": k[1], "method": k[2], "host": k[3], "path": k[4], "count": n}
                 for k, n in sorted(counts.items())

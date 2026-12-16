@@ -479,6 +479,76 @@ class PortalSyntheticTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "LL_GUARD_BLOCKED")
             self.assertEqual(portal.count("POST", "/api/unknown-write"), 0)
 
+    # --- the human-check SDK preload ------------------------------------------
+
+    def test_refused_human_check_sdk_preload_does_not_stop_the_run(self) -> None:
+        # The app preloads the hCaptcha SDK script (three times, as seen live). The guard refuses
+        # every load, so no script runs and no challenge can show; the run goes on.
+        for command, files in (("keep-alive", 0), ("download", 2)):
+            with self.subTest(command=command):
+                self.fresh_root()
+                _, result = self.run_case(Scenario(human_check_load="sdk_script"), command=command)
+                self.assertEqual(result["code"], "LL_OK", result)
+                self.assertEqual(result["account"], {"match": True, "masked": "***ltd"})
+                self.assertEqual(result["guard"]["captcha_script_refused"], 3)
+                self.assertEqual(result["guard"]["violations"], 0)
+                self.assertEqual([(r["reason"], r["host"], r["path"], r["count"]) for r in result["guard"]["refused"]],
+                                 [("captcha_script_refused", "js.hcaptcha.com", "/{n}/api.js", 3)])
+                self.assertEqual(len(self.staged()), files)
+                self.assertIsNone(self.latch())
+                self.assertEqual(self.sender.payloads, [])
+
+    HUMAN_CHECK_STOPS = {
+        "challenge frame after the refused script": "sdk_script_then_frame",
+        "another path on the script host": "other_sdk_path",
+        "the script URL fetched, not loaded as a script": "sdk_url_by_fetch",
+        "another bot-check host's script": "other_check_script",
+    }
+
+    def test_any_other_human_check_request_still_stops(self) -> None:
+        for name, load in self.HUMAN_CHECK_STOPS.items():
+            with self.subTest(case=name):
+                self.fresh_root()
+                with self.session(Scenario(human_check_load=load), timeouts=SHORT) as (portal, config):
+                    result = self.run_bot(config)
+                    self.assertEqual((result["code"], result.get("reason")), ("LL_SIGN_IN_NEEDED", "human_check"),
+                                     result)
+                    self.assertEqual(result["alert"], "sent")
+                    self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+                    self.assertEqual(self.staged(), {})
+                    self.assertEqual(self.latch()["reason"], "human_check")
+
+    # Every other stop, with the refused SDK script on the same page.
+    STOPS_WITH_SDK_SCRIPT = {
+        "redirect to the sign-in page": (dict(expiry="redirect_login"), "LL_SIGN_IN_NEEDED", "login_page"),
+        "in-page route to the sign-in page": (dict(expiry="spa_login"), "LL_SIGN_IN_NEEDED", "login_page"),
+        "human check on the page": (dict(expiry="human_check"), "LL_SIGN_IN_NEEDED", "human_check"),
+        "answer 42401": (dict(expiry="api_42401"), "LL_SIGN_IN_NEEDED", "session_refused"),
+        "answer 42402": (dict(expiry="api_42402"), "LL_SIGN_IN_NEEDED", "session_refused"),
+        "answer HTTP 401": (dict(expiry="api_401"), "LL_SIGN_IN_NEEDED", "session_refused"),
+        "answer HTTP 403": (dict(expiry="api_403"), "LL_SIGN_IN_NEEDED", "session_refused"),
+        "renewal refused": (dict(refresh="bad"), "LL_SIGN_IN_NEEDED", "refresh_refused"),
+        "second renewal": (dict(refresh="twice"), "LL_SIGN_IN_NEEDED", "refresh_refused"),
+        "order write from the page": (dict(post_order_on_load=True), "LL_GUARD_BLOCKED", "forbidden_action"),
+    }
+
+    def test_every_other_stop_still_stops_with_the_sdk_script_refused(self) -> None:
+        for name, (fields, code, reason) in self.STOPS_WITH_SDK_SCRIPT.items():
+            with self.subTest(case=name):
+                self.fresh_root()
+                scenario = Scenario(human_check_load="sdk_script", **fields)
+                with self.session(scenario, timeouts=SHORT) as (portal, config):
+                    result = self.run_bot(config)
+                    self.assertEqual(result["code"], code, result)
+                    if code == "LL_SIGN_IN_NEEDED":
+                        self.assertEqual(result["reason"], reason, result)
+                    else:  # a guard block carries no reason in the result; the guard summary has it
+                        self.assertGreaterEqual(result["guard"]["violations"], 1, result)
+                        self.assertIn(reason, {r["reason"] for r in result["guard"]["refused"]}, result)
+                    self.assertEqual(portal.count("GET", "/statements/files/"), 0)
+                    self.assertEqual(portal.count("POST", "/api/orders"), 0)
+                    self.assertEqual(self.staged(), {})
+
     # --- quiet telemetry patterns -------------------------------------------
 
     QUIET = [{"purpose": "ignored", "method": "POST", "host": "127.0.0.1", "path": "/api/v{n}/collect"},

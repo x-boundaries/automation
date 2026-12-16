@@ -85,7 +85,7 @@ the bot's browser starts is decided by a read-only guard before it is sent:
 | Writes (anything but GET, HEAD, OPTIONS) | Refused unless they match an exact entry in the config **and** that entry's step is open. Each entry may pin the request's operation query key (for example `_m=refresh_token` on a shared API gateway path); the write must then carry exactly that key and value. The renewal entry (`purpose: refresh`) is open for one request per run; a second renewal is refused and stops the run (`refresh_refused`). The statement export entry, if the portal needs one, is open only inside one file download, for one request. Refused even then if the path or query names an order, wallet, top-up, payment, team, user or similar action. There is no sign-in write. |
 | Page loads (main page and popups) and in-page route changes | Only the statement page, any listed landing page and the statement download paths. A sign-in path (`login_paths`) is never opened: reaching one stops the run as `login_page`. |
 | Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. A GET to any other host is allowed only as a listed read operation (see Config). |
-| Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops as `human_check`. The bot never loads, answers, skips or fakes a human check. |
+| Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops as `human_check`. The bot never loads, answers, skips or fakes a human check. One exception to the stop, not to the refusal: the portal's app preloads the hCaptcha SDK script on its pages, so a GET loaded as a script to exactly `js.hcaptcha.com/{n}/api.js` is refused, counted (`captcha_script_refused`) and does not stop the run. The script never runs, so no challenge can show. Any other path or bot-check host, a fetch or frame load of that URL, a captcha frame or marker on the page, the sign-in page or a refused session answer still stops. |
 | Websockets | Taken by the guard and never connected onward. |
 | Service workers | Blocked, so no request can leave the guard's sight. |
 
@@ -149,7 +149,8 @@ order: `human_check`, `login_page`, `session_refused`, `refresh_refused`,
 Every run prints one JSON line: the result code, a plain message, the action
 (`download`, `keep_alive`, `latched` or `none`), the reason for a stop, the
 alert outcome, the masked account, the files (name, size, SHA-256) and a
-summary of what the guard refused (host and path shape, never queries). It
+summary of what the guard refused (host and path shape, never queries, and
+`captcha_script_refused`: how many hCaptcha SDK script loads it refused). It
 never prints a cookie, token, portal text or file contents. With `--shapes`
 (on `list` or `download`) it also prints every request the guard decided, as
 method, host, path shape and query shape (short plain operation words only;
