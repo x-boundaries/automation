@@ -83,7 +83,7 @@ the bot's browser starts is decided by a read-only guard before it is sent:
 | Request | Rule |
 |---|---|
 | Writes (anything but GET, HEAD, OPTIONS) | Refused unless they match an exact entry in the config **and** that entry's step is open. Each entry may pin the request's operation query key (for example `_m=refresh_token` on a shared API gateway path); the write must then carry exactly that key and value. The renewal entry (`purpose: refresh`) is open for one request per run; a second renewal is refused and stops the run (`refresh_refused`). The statement export entry, if the portal needs one, is open only inside one file download, for one request. Refused even then if the path or query names an order, wallet, top-up, payment, team, user or similar action. There is no sign-in write. |
-| Page loads (main page and popups) and in-page route changes | Only the statement page, any listed landing page and the statement download paths. A sign-in path (`login_paths`) is never opened: reaching one stops the run as `login_page`. |
+| Page loads (main page and popups) and in-page route changes | Only the statement page, any listed landing page and the statement download paths (`guard.download_hosts` and `guard.download_paths`). A statement file reached this way always goes to the download step, even when the server answers a plain or inline PDF that a browser would otherwise open; a file name the server gives is kept, so its month is still checked. A sign-in path (`login_paths`) is never opened: reaching one stops the run as `login_page`. |
 | Reads (scripts, styles, data) | Only the portal host and the hosts listed in the config. A read to the portal host is allowed whatever its path: this assumes the portal never changes anything on a GET request. A GET to any other host is allowed only as a listed read operation (see Config). |
 | Bot-check hosts (reCAPTCHA, hCaptcha, Turnstile and similar) | Always refused; the run stops as `human_check`. The bot never loads, answers, skips or fakes a human check. One exception to the stop, not to the refusal: the portal's app preloads the hCaptcha SDK script on its pages, so a GET loaded as a script to exactly `js.hcaptcha.com/{n}/api.js` is refused, counted (`captcha_script_refused`) and does not stop the run. The script never runs, so no challenge can show. Any other path or bot-check host, a fetch or frame load of that URL, a captcha frame or marker on the page, the sign-in page or a refused session answer still stops. |
 | Websockets | Taken by the guard and never connected onward. |
@@ -207,7 +207,11 @@ Copy `config/courier.example.json` to a private folder outside the repository
 and fill every `REPLACE_WITH_` value. The reader refuses unknown keys, leftover
 placeholders, plain http (except a loopback test portal), and path patterns
 other than these: literal segments, `{id}` or `{month}` as a whole segment, an
-optional trailing slash and, for quiet writes only, `{n}` once. Page paths are
+optional trailing slash, for quiet writes only `{n}` once and, for
+`guard.download_paths` only, exactly one leading `//` (a file store's pre-signed
+file URL whose key itself starts with `/`, such as
+`//statement/{id}/{id}/{id}/{id}`; such an entry matches only a path starting
+with exactly `//` whose rest is plain, never `///`). Page paths are
 literal. It also refuses page paths and allowed writes that name a money or
 account action, write methods other than POST, a sign-in path among the page
 paths, and a config with a password login (schema v1).
@@ -301,6 +305,11 @@ file, a staged file or an alert event. They show:
   a renewal answered with a 307 to an order path, a download answered with a
   302 to an order page, an export write outside a download or twice in one, a
   service worker and a websocket;
+- statement files on a second loopback host (a fake file store whose URL path
+  starts with `//`): an attachment, a plain PDF, an inline PDF, a popup and a
+  server-named file are all filed, the store gets the exact `//` path and no
+  portal cookie; a `///` path and a config without the store's entries are
+  refused before anything reaches the store;
 - the account check from the profile answer: a match, another account, two
   answers that differ, a session-ending `ret` on that answer, and each drift
   (no call, a non-zero `ret`, too large, a missing field, a field that is an
