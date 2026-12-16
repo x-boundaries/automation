@@ -77,6 +77,19 @@ the two module flags below are removed by those slices.
     link) matches nobody (``phone_shared``). Off, the tool sends today's
     query and matches as before.
 
+#508 "Add a missed in-store use", by hand with the owner's OK for that case:
+11. ``add-use --code XT-INV... --receipt <DocNo> [--apply]`` adds one till
+    receipt the till could not link to the traveller (no member number on
+    it) as an in-store use of the code. It reads only (the code, the links
+    and the receipt by number, two more pinned ``SELECT`` texts) and refuses
+    with a plain reason unless the code is an open XT code, the receipt is
+    completed, above zero, has a member-rate line, was rung in the code's
+    days, is not counted already for any code and the code has a use left.
+    It writes only its own ledger row (no name or phone), never Shopify or
+    AutoCount. Every run then counts it like a matched receipt (recounted,
+    so a void drops it); ``remove-use`` takes it back. The ledger stays at
+    version 2 (a new table), so the member tools keep reading it.
+
 Never: a ``MEMBER`` move, any other customer field or tag, any metafield
 write, raising a limit above 3, reopening a closed code.
 
@@ -85,7 +98,8 @@ the n8n workflow "XT Till Status - Error Email", which mails it through
 "XB Ops Alert Email" (system ``XT-TILL``), each problem at most once a day.
 
 Privacy: the ledger (private state root on the VM) keeps code IDs and names,
-the travellers' MemberNos, this tool's writes and counts. Output carries
+the travellers' MemberNos, this tool's writes and counts, and added uses'
+receipt keys and numbers with the job tag that added them. Output carries
 codes, counts, code names and MemberNos masked to the last 3 characters.
 """
 
@@ -631,6 +645,22 @@ RECEIPTS_QUERY = (
 )
 
 
+# #508 "add this use": a receipt added to a code by hand, read by its own key
+# every run (a void drops the use), and read once by its receipt number when
+# it is added. The same columns as RECEIPTS_QUERY (no amount, item, cashier,
+# remark or customer column); MemberNo only to show whether staff put a member
+# on the receipt. Never a window: the code's days are checked in Python.
+_ADDED_RECEIPT_SELECT = (
+    "SELECT p.DocKey, p.CreatedTime, p.Cancelled, CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive, p.MemberNo, d.Discount "
+    "FROM dbo.Pos p "
+    "LEFT JOIN dbo.PosDtl d ON d.DocKey = p.DocKey AND d.Discount IS NOT NULL AND LTRIM(RTRIM(d.Discount)) <> N'' "
+)
+ADDED_RECEIPTS_QUERY = _ADDED_RECEIPT_SELECT + "WHERE p.DocKey IN (%s)" % _IN_LIST
+# dbo.Pos.DocNo is nvarchar(30) (VM read, 15 Dec 2026). A number that names
+# two receipts is refused (``receipt_ambiguous``), never guessed.
+NAMED_RECEIPT_QUERY = _ADDED_RECEIPT_SELECT + "WHERE p.DocNo = ?"
+
+
 def remark_query(column: str) -> str:
     """Receipts whose remark holds ``XT-INV``: only the 24 characters from
     the code's first letter are read, never the rest of the remark."""
@@ -645,7 +675,8 @@ def remark_query(column: str) -> str:
 
 
 def all_query_texts(remark_column: str | None = None) -> dict[str, str]:
-    texts = {"identity": IDENTITY_QUERY, "clock": CLOCK_QUERY, "sync": SYNC_QUERY, "members": MEMBERS_QUERY, "receipts": RECEIPTS_QUERY}
+    texts = {"identity": IDENTITY_QUERY, "clock": CLOCK_QUERY, "sync": SYNC_QUERY, "members": MEMBERS_QUERY, "receipts": RECEIPTS_QUERY,
+             "added_receipts": ADDED_RECEIPTS_QUERY, "named_receipt": NAMED_RECEIPT_QUERY}
     if remark_column is not None:
         texts["remark"] = remark_query(remark_column)
     return texts
@@ -766,6 +797,12 @@ class SqlSession:
     def read_remarks(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
         return self._dicts(remark_query(self.remark_column), start, end, start, end) if self.remark_column else []
 
+    def read_receipts_by_key(self, batch: list[int]) -> list[dict[str, Any]]:
+        return self._dicts(ADDED_RECEIPTS_QUERY, *_padded(batch))
+
+    def read_receipt_by_no(self, doc_no: str) -> list[dict[str, Any]]:
+        return self._dicts(NAMED_RECEIPT_QUERY, doc_no)
+
 
 class ReadFailure(Exception):
     """A read that stops the run before any Shopify write (closed code)."""
@@ -782,12 +819,15 @@ SQL_FAILURES = {
 
 
 def read_book(source: Any, config: XtConfig, *, numbers: Iterable[str], start: date, end: date, environ: Mapping[str, str] | None,
-              sleep: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+              sleep: Callable[[float], None] = time.sleep, doc_keys: Iterable[int] = (), doc_no: str | None = None) -> dict[str, Any]:
     """Identity check first, then clock, sync, members and receipts on one
-    connection; bounded retries on a lock timeout only."""
+    connection; bounded retries on a lock timeout only. #508: ``doc_keys``
+    (the receipts added by hand) and ``doc_no`` (a receipt being added) are
+    read in the same session; with neither, exactly the reads before #508."""
 
     settings = config.sql_settings
     numbers = list(numbers)
+    doc_keys = list(doc_keys)
     start_at = datetime.combine(start, datetime.min.time())
     end_at = datetime.combine(end, datetime.min.time())
     for attempt in range(1, config.sql["max_attempts"] + 1):
@@ -811,11 +851,14 @@ def read_book(source: Any, config: XtConfig, *, numbers: Iterable[str], start: d
                 found = sorted({str(row["MemberNo"]) for row in members if row.get("MemberNo") is not None})
                 receipts = [row for batch in _batches(found) for row in session.read_receipts(start_at, end_at, batch)]
                 remarks = session.read_remarks(start_at, end_at)
+                added = [row for batch in _batches(doc_keys) for row in session.read_receipts_by_key(batch)]
+                named = session.read_receipt_by_no(doc_no) if doc_no is not None else []
         except stock.SourceLockTimeout:
             continue
         except stock.SourceReadError:
             raise ReadFailure("sql_read_failed") from None
-        return {"clock": clock, "sync": sync_rows, "members": members, "receipts": receipts, "remarks": remarks}
+        return {"clock": clock, "sync": sync_rows, "members": members, "receipts": receipts, "remarks": remarks, "added": added,
+                "named": named}
     raise ReadFailure("sql_lock_timeout")
 
 
@@ -1262,17 +1305,26 @@ def group_receipts(rows: Iterable[Mapping[str, Any]], remarks: Iterable[Mapping[
     return sorted(receipts.values(), key=lambda r: (r["day"] or date.min, str(r["doc_key"])))
 
 
+def in_code_days(code: XtCode, day: date | None) -> bool:
+    """A ring day from the code's first day to its end day (both included)."""
+
+    return day is not None and code.created_day is not None and code.created_day <= day and (code.ends_day is None or day <= code.ends_day)
+
+
 def count_uses(codes: list[XtCode], travellers: Mapping[str, Traveller], receipts: list[dict[str, Any]],
-               member_rates: Iterable[Decimal], xt_type: str | None = None) -> dict[str, int]:
+               member_rates: Iterable[Decimal], xt_type: str | None = None, attribution: dict[Any, str] | None = None) -> dict[str, int]:
     """In-store uses per code GID. A receipt counts once, for at most one
     code: the code named in its remark; else, by the traveller's MemberNo with
     a member-rate line while not MEMBER, the code of that traveller that ends
     first and still has uses left (else the first that ends). Only completed
     receipts (``Cancelled`` 'F', total above zero) in the code's days count.
-    A record of the traveller type (``xt_type``, slice S2) is not ``MEMBER``."""
+    A record of the traveller type (``xt_type``, slice S2) is not ``MEMBER``.
+    ``attribution`` (#508), when given, gets each counted receipt's DocKey ->
+    the code GID it counted for."""
 
     rates = set(member_rates)
     uses = {code.gid: 0 for code in codes}
+    counted = attribution if attribution is not None else {}
     by_name = {code.name: code for code in codes}
     by_member: dict[str, list[XtCode]] = {}
     for code in codes:
@@ -1280,16 +1332,14 @@ def count_uses(codes: list[XtCode], travellers: Mapping[str, Traveller], receipt
         if person is not None and person.member_no is not None:
             by_member.setdefault(sync.member_no_key(person.member_no), []).append(code)
 
-    def in_window(code: XtCode, day: date | None) -> bool:
-        return day is not None and code.created_day is not None and code.created_day <= day and (code.ends_day is None or day <= code.ends_day)
-
     for receipt in receipts:
         if str(receipt["cancelled"] or "").strip() != "F" or receipt["positive"] != 1:
             continue  # voided, a return or a zero receipt: never a use (and never gives one back)
         day = receipt["day"]
         named = by_name.get(receipt["remark_code"]) if receipt["remark_code"] else None
-        if named is not None and in_window(named, day):
+        if named is not None and in_code_days(named, day):
             uses[named.gid] += 1
+            counted[receipt["doc_key"]] = named.gid
             continue
         if not receipt["member_no"] or not any(pos.rate_of(text, rates) is not None for text in receipt["discounts"]):
             continue
@@ -1300,14 +1350,83 @@ def count_uses(codes: list[XtCode], travellers: Mapping[str, Traveller], receipt
                 continue  # a type this tool does not know: never counted
             if person.member_since is not None and day is not None and day >= person.member_since:
                 continue  # member rate, not an XT use
-            if in_window(code, day):
+            if in_code_days(code, day):
                 candidates.append(code)
         if not candidates:
             continue
         candidates.sort(key=lambda c: (c.ends_day or date.max, c.name))
         open_codes = [c for c in candidates if c.online + uses[c.gid] < USES_PER_CODE]
-        uses[(open_codes or candidates)[0].gid] += 1
+        chosen = (open_codes or candidates)[0]
+        uses[chosen.gid] += 1
+        counted[receipt["doc_key"]] = chosen.gid
     return uses
+
+
+# #508: what ``add-use`` checks, shown by its dry run in this order.
+ADD_USE_CHECKS = ("code_open", "receipt_found", "receipt_completed", "receipt_above_zero", "member_rate_line", "in_code_days",
+                  "traveller_not_member", "not_counted", "uses_left")
+# The receipt number as staff see it (dbo.Pos.DocNo, nvarchar 30). Sent only
+# as a SQL parameter; the pattern keeps a typo or pasted text out.
+RECEIPT_NO_RE = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z/_.-]{0,29}\Z")
+# The job tag of who ran it (for example the Controller job id): lower case,
+# digits and hyphens, never a person's name or a phone.
+USE_BY_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{1,39}\Z")
+
+
+def _use_arguments(code_name: Any, receipt: Any, by: Any) -> tuple[str, str, str]:
+    """``add-use`` / ``remove-use`` arguments: an XT code name (any case),
+    a receipt number and a job tag, all required; else ``xt_arguments_invalid``."""
+
+    if not all(isinstance(value, str) for value in (code_name, receipt, by)):
+        raise dl.DirectLocalError("xt_arguments_invalid")
+    name, doc_no = code_name.strip().upper(), receipt.strip()
+    if not CODE_RE.fullmatch(name) or not RECEIPT_NO_RE.fullmatch(doc_no) or not USE_BY_RE.fullmatch(by):
+        raise dl.DirectLocalError("xt_arguments_invalid")
+    return name, doc_no, by
+
+
+def _with_added_rows(snapshot: Mapping[str, Any], extra: Iterable[Mapping[str, Any]] = ()) -> list[Mapping[str, Any]]:
+    """The member receipts' rows plus the #508 rows (added uses, a receipt
+    being added) of receipts not already among them: one receipt, one set of
+    rows. A receipt with the traveller's member number is already there."""
+
+    rows = list(snapshot["receipts"])
+    for source in (snapshot.get("added") or [], extra):
+        seen = {row["DocKey"] for row in rows}  # taken per source, so every line of a new receipt is kept
+        rows.extend(row for row in source if row["DocKey"] not in seen)
+    return rows
+
+
+def added_use_problem(code: XtCode, person: Traveller | None, receipt: Mapping[str, Any] | None, member_rates: Iterable[Decimal],
+                      xt_type: str | None) -> str | None:
+    """#508: why a receipt added by hand to ``code`` is not a use (None: it
+    is). The checks of a matched receipt (design r1 6.2), the member number
+    aside: completed (``Cancelled`` 'F'), total above zero, a member-rate
+    line, rung in the code's days, and, when the code's traveller is matched
+    to a till record, not a ``MEMBER`` that day (the member rate) and not a
+    type this tool does not know. ``add-use`` refuses with this reason; every
+    run leaves the use uncounted with it (a later void drops the use)."""
+
+    if receipt is None:
+        return "receipt_not_found"
+    day = receipt["day"]
+    if day is None:
+        return "receipt_time_missing"
+    if str(receipt["cancelled"] or "").strip() != "F":
+        return "receipt_cancelled"
+    if receipt["positive"] != 1:
+        return "receipt_not_above_zero"
+    rates = set(member_rates)
+    if not any(pos.rate_of(text, rates) is not None for text in receipt["discounts"]):
+        return "receipt_no_member_rate_line"
+    if not in_code_days(code, day):
+        return "receipt_outside_code_days"
+    if person is not None and person.member_no is not None:
+        if person.member_type not in NON_MEMBER_TYPES and person.member_type != MEMBER and (xt_type is None or person.member_type != xt_type):
+            return "traveller_type_other"
+        if person.member_since is not None and day >= person.member_since:
+            return "traveller_member"
+    return None
 
 
 @dataclass(frozen=True)
@@ -1476,6 +1595,36 @@ CREATE TRIGGER tag_writes_transition BEFORE UPDATE OF state ON tag_writes
          OR (OLD.state = 'UNCERTAIN' AND NEW.state IN ('DONE', 'NOT_WRITTEN')))
   BEGIN SELECT RAISE(ABORT, 'tag_write_transition_invalid'); END;
 """
+# #508 "add this use": a till receipt added to a code by hand (owner's OK per
+# case). Added in place to a version 2 ledger with no version change: the
+# member sign-up sync reads this ledger and accepts only version 2
+# (xb_member_sync.XT_LEDGER_VERSION), and older XT code accepts a version 2
+# ledger with this extra table (it then counts no added use: the safe side).
+# No name or phone: the code, the receipt's key and number, the job tag.
+# At most one active use per receipt; a removed use stays removed (adding it
+# again is a new row).
+LEDGER_SCHEMA_ADDED = """
+CREATE TABLE added_uses(
+  use_id TEXT PRIMARY KEY CHECK (use_id GLOB 'xa-[0-9a-f]*' AND length(use_id) = 35),
+  code_gid TEXT NOT NULL CHECK (code_gid GLOB 'gid://shopify/DiscountCodeNode/[1-9]*'),
+  code_name TEXT NOT NULL CHECK (code_name GLOB 'XT-INV[0-9]*'),
+  doc_key INTEGER NOT NULL CHECK (typeof(doc_key) = 'integer' AND doc_key > 0),
+  doc_no TEXT NOT NULL CHECK (length(doc_no) BETWEEN 1 AND 30),
+  added_by TEXT NOT NULL CHECK (length(added_by) BETWEEN 2 AND 40), added_run_id TEXT NOT NULL, added_at TEXT NOT NULL,
+  removed_by TEXT, removed_run_id TEXT, removed_at TEXT,
+  CHECK ((removed_at IS NULL) = (removed_run_id IS NULL) AND (removed_at IS NULL) = (removed_by IS NULL)),
+  CHECK (removed_by IS NULL OR length(removed_by) BETWEEN 2 AND 40));
+CREATE UNIQUE INDEX added_uses_one_active ON added_uses(doc_key) WHERE removed_at IS NULL;
+CREATE TRIGGER added_uses_new_is_active BEFORE INSERT ON added_uses
+  WHEN NEW.removed_at IS NOT NULL OR NEW.removed_by IS NOT NULL OR NEW.removed_run_id IS NOT NULL
+  BEGIN SELECT RAISE(ABORT, 'added_use_must_start_active'); END;
+CREATE TRIGGER added_uses_no_delete BEFORE DELETE ON added_uses BEGIN SELECT RAISE(ABORT, 'added_use_immutable'); END;
+CREATE TRIGGER added_uses_binding_immutable BEFORE UPDATE OF use_id, code_gid, code_name, doc_key, doc_no, added_by, added_run_id, added_at
+  ON added_uses BEGIN SELECT RAISE(ABORT, 'added_use_immutable'); END;
+CREATE TRIGGER added_uses_removed_stay BEFORE UPDATE ON added_uses
+  WHEN OLD.removed_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'added_use_removed'); END;
+"""
+ADDED_USES_TABLE = "added_uses"
 MOVE_OPEN_STATES = ("INTENT", "UNCERTAIN")
 
 
@@ -1494,19 +1643,27 @@ class XtLedger:
             tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             s2_tables = {"periods", "type_moves", "move_releases", "tag_writes"}
             if not (version == 0 and not tables) and (version not in LEDGER_VERSIONS or "code_writes" not in tables
-                                                      or (version == 1 and tables & s2_tables) or (version == 2 and not s2_tables <= tables)):
+                                                      or (version == 1 and tables & (s2_tables | {ADDED_USES_TABLE}))
+                                                      or (version == 2 and not s2_tables <= tables)):
                 raise dl.DirectLocalError("xt_ledger_not_recognised")
             for pragma in ("journal_mode=WAL", "synchronous=FULL", "foreign_keys=ON", "trusted_schema=OFF", "recursive_triggers=ON"):
                 self.conn.execute(f"PRAGMA {pragma}")
             if version < SCHEMA_VERSION:
-                # A new ledger, or a slice S1 ledger: the S2 tables are added
-                # in the same transaction as the version (all or nothing).
+                # A new ledger, or a slice S1 ledger: the S2 tables (and #508's
+                # added uses) are added in the same transaction as the version
+                # (all or nothing).
                 with self.tx() as conn:
                     for statement in dl._split_sql(LEDGER_SCHEMA) if version == 0 else []:
                         conn.execute(statement)
-                    for statement in dl._split_sql(LEDGER_SCHEMA_S2):
+                    for statement in dl._split_sql(LEDGER_SCHEMA_S2) + dl._split_sql(LEDGER_SCHEMA_ADDED):
                         conn.execute(statement)
                     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            elif ADDED_USES_TABLE not in tables:
+                # #508: a version 2 ledger made before the added uses gets the
+                # table in place, in one transaction, with no version change.
+                with self.tx() as conn:
+                    for statement in dl._split_sql(LEDGER_SCHEMA_ADDED):
+                        conn.execute(statement)
         except sqlite3.DatabaseError:
             if self.conn is not None:
                 self.conn.close()
@@ -1617,11 +1774,21 @@ class XtLedger:
         return {"original": limits[0]["value_before"] if limits else None, "last_limit": limits[-1]["value_after"] if limits else None,
                 "closed_in_store": closes[-1]["in_store"] if closes else None}
 
-    def traveller(self, code_gid: str, member_no: str | None, member_type: str | None, today: date, created_day: date | None) -> date | None:
+    def traveller(self, code_gid: str, member_no: str | None, member_type: str | None, today: date, created_day: date | None,
+                  *, record: bool = True) -> date | None:
         """Records the code's traveller and returns ``member_since``: the
         first day this tool saw the record as MEMBER (the code's first day
-        when the very first sighting was already MEMBER). Set once."""
+        when the very first sighting was already MEMBER). Set once.
+        ``record`` false (#508 ``add-use`` checks): the same answer, nothing
+        written."""
 
+        if not record:
+            row = self.conn.execute("SELECT member_since FROM travellers WHERE code_gid = ?", (code_gid,)).fetchone()
+            if row is not None and row["member_since"] is not None:
+                return date.fromisoformat(row["member_since"])
+            if member_type != MEMBER:
+                return None
+            return (created_day or today) if row is None else today
         now = dl.ts(self.now())
         with self.tx() as conn:
             row = conn.execute("SELECT * FROM travellers WHERE code_gid = ?", (code_gid,)).fetchone()
@@ -1722,6 +1889,32 @@ class XtLedger:
     def open_tag_writes(self) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM tag_writes WHERE state IN ('INTENT', 'UNCERTAIN') ORDER BY rowid").fetchall()
 
+    # -- #508: uses added by hand ---------------------------------------------
+    def active_added_uses(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM added_uses WHERE removed_at IS NULL ORDER BY rowid").fetchall()
+
+    def find_added_use(self, code_name: str, doc_no: str) -> sqlite3.Row | None:
+        """The active use of this code for this receipt number (compared as
+        AutoCount compares it: case and outer spaces ignored)."""
+
+        key = doc_no.strip().casefold()
+        for row in self.conn.execute("SELECT * FROM added_uses WHERE code_name = ? AND removed_at IS NULL ORDER BY rowid", (code_name,)):
+            if row["doc_no"].strip().casefold() == key:
+                return row
+        return None
+
+    def add_use(self, *, run_id: str, code: XtCode, doc_key: int, doc_no: str, by: str) -> str:
+        use_id = f"xa-{uuid.uuid4().hex}"
+        with self.tx() as conn:
+            conn.execute("INSERT INTO added_uses(use_id, code_gid, code_name, doc_key, doc_no, added_by, added_run_id, added_at) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (use_id, code.gid, code.name, doc_key, doc_no, by, run_id, dl.ts(self.now())))
+        return use_id
+
+    def remove_use(self, use_id: str, *, run_id: str, by: str) -> None:
+        with self.tx() as conn:
+            conn.execute("UPDATE added_uses SET removed_by = ?, removed_run_id = ?, removed_at = ? WHERE use_id = ? AND removed_at IS NULL",
+                         (by, run_id, dl.ts(self.now()), use_id))
+
     def status(self, config: XtConfig) -> dict[str, Any]:
         self.check_binding(config)
         conn = self.conn
@@ -1731,6 +1924,8 @@ class XtLedger:
         return {"status": "ok", "command": "status", "code_writes": writes, "open_writes": len(self.open_writes()),
                 "type_moves": moves, "open_moves": len(self.open_moves()), "held_moves": len(self.unreleased_held()),
                 "open_periods": len(self.open_periods()), "tag_writes": tag_writes,
+                "added_uses": {"active": len(self.active_added_uses()),
+                               "removed": conn.execute("SELECT COUNT(*) FROM added_uses WHERE removed_at IS NOT NULL").fetchone()[0]},
                 "reviews": conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0],
                 "runs": conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0], "stop_file_present": (self.root / STOP_FILE).exists()}
 
@@ -1929,6 +2124,9 @@ class XtEngine:
         self.move_lock = move_lock or (lambda: type_move_lock(config))
         self._inputs = inputs or (lambda: (tags.read_sync_links(config), *tags.read_member_core(config)))
         self._core_traveller = core_traveller or (lambda: tags.read_member_core_traveller_type(config))
+        # #508: false while add-use checks a receipt (reads only: no traveller
+        # row and no review row is written).
+        self._record = True
 
     def member_core_ready(self, now: datetime) -> bool:
         """#355 slice S3: see the module function ``member_core_ready``."""
@@ -1937,7 +2135,7 @@ class XtEngine:
 
     def _alert_once(self, summary: RunSummary, code: str, subject: str, code_name: str, member_no: str | None = None) -> None:
         summary.count(code)
-        if self.ledger.review_once(f"{code}:{subject}", code):
+        if self._record and self.ledger.review_once(f"{code}:{subject}", code):
             summary.alert(code)
             summary.ref(code, code_name, member_no)
 
@@ -1980,19 +2178,17 @@ class XtEngine:
             # Slice S2: every record with an open period is read too (its code
             # may have ended or left the lookback).
             numbers = sorted(set(numbers) | {row["member_no"] for row in self.ledger.open_periods()})
-            start = min((c.created_day for c in usable), default=today)
-            try:
-                snapshot = self.book(numbers, start, today + timedelta(days=1))
-            except ReadFailure:
-                raise
-            except Exception:  # noqa: BLE001 - any SQL problem stops the run before a write
-                raise ReadFailure("sql_read_failed") from None
+            added = self.ledger.active_added_uses()
+            snapshot = self._read_book(numbers, min((c.created_day for c in usable), default=today), today,
+                                       sorted({row["doc_key"] for row in added}))
             people = self._people(usable, travellers, snapshot["members"], today, summary)
-            receipts = group_receipts(snapshot["receipts"], snapshot["remarks"])
+            receipts = group_receipts(_with_added_rows(snapshot), snapshot["remarks"])
             missing = sum(1 for receipt in receipts if receipt["day"] is None)
             if missing:
                 summary.count("receipt_time_missing", missing)  # read, shown, never counted as a use
-            uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type)
+            counted: dict[Any, str] = {}
+            uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, counted)
+            self._count_added(usable, people, receipts, added, uses, counted, summary)
             writes_ok = self._guards(snapshot, now, summary)
             plans = self._plans(usable, uses, summary)
             self._write(plans, summary, run_id=run_id, apply=apply and writes_ok and self.config.shopify_write_enabled)
@@ -2007,6 +2203,167 @@ class XtEngine:
                   "counts": dict(sorted(summary.counts.items())), "alerts": list(summary.alerts), "refs": list(summary.refs),
                   "stopped": summary.stopped, "writes_allowed": writes_ok}
         self.ledger.finish_run(run_id, result)
+        return result
+
+    def _read_book(self, numbers: list[str], start: date, today: date, doc_keys: list[int], doc_no: str | None = None) -> dict[str, Any]:
+        """The SQL snapshot from the code window's first day to today. The
+        #508 reads (added receipts by key, a receipt by number) are asked for
+        only when there is one, so a ledger with no added use reads exactly
+        as before #508."""
+
+        extra: dict[str, Any] = {}
+        if doc_keys:
+            extra["doc_keys"] = doc_keys
+        if doc_no is not None:
+            extra["doc_no"] = doc_no
+        try:
+            return self.book(numbers, start, today + timedelta(days=1), **extra)
+        except ReadFailure:
+            raise
+        except Exception:  # noqa: BLE001 - any SQL problem stops the run before a write
+            raise ReadFailure("sql_read_failed") from None
+
+    def _count_added(self, codes: list[XtCode], people: Mapping[str, Traveller], receipts: list[dict[str, Any]],
+                     added: Iterable[sqlite3.Row], uses: dict[str, int], counted: dict[Any, str], summary: RunSummary) -> None:
+        """#508: each active use added by hand counts once for its code, like
+        a matched receipt, when the receipt still passes ``added_use_problem``
+        and nothing else counted it (a remark or a member number, or another
+        added use). Else it is left out, counted and named in a ref (no alert
+        email: the alert workflow takes no new alert code yet). Recounted
+        every run, so a void drops it and the limit goes back up."""
+
+        by_gid = {code.gid: code for code in codes}
+        by_key = {receipt["doc_key"]: receipt for receipt in receipts}
+        for row in added:
+            code = by_gid.get(row["code_gid"])
+            problem = "code_not_read" if code is None else added_use_problem(
+                code, people.get(code.gid), by_key.get(row["doc_key"]), self.config.member_rates, self.config.xt_member_type)
+            if problem is None and row["doc_key"] in counted:
+                problem = "receipt_already_counted"
+            if problem is not None:
+                summary.count("added_use_not_counted:" + problem)
+                summary.ref("added_use_not_counted", row["code_name"], reason=problem, receipt_masked=mask(row["doc_no"]))
+                continue
+            uses[code.gid] += 1
+            counted[row["doc_key"]] = code.gid
+            summary.count("added_uses")
+
+    def add_use(self, *, code_name: Any, receipt: Any, by: Any, apply: bool) -> dict[str, Any]:
+        """#508 ``add-use``: adds one till receipt the till could not link to
+        a traveller as an in-store use of the named code, after the owner's
+        OK for that case. Reads only (Shopify codes, links and AutoCount, the
+        run's own reads plus the receipt by number), then checks: the code is
+        an open XT code in the lookback; the receipt number names exactly one
+        receipt; ``added_use_problem`` finds nothing; no remark, member
+        number or other added use already counts it; the code has a use
+        left. Any failed check is refused with its reason. Writes only its
+        own ledger row (and a run row), never Shopify or AutoCount: the next
+        ``apply`` run changes the code. A dry run unless ``apply``."""
+
+        name, doc_no, tag = _use_arguments(code_name, receipt, by)
+        self.ledger.check_binding(self.config)
+        if self.ledger.find_added_use(name, doc_no) is not None:
+            raise dl.DirectLocalError("already_added")
+        summary = RunSummary("add-use")
+        today = self.ledger.now().astimezone(SGT).date()
+        self._record = False
+        try:
+            code, usable, links = self._use_code(name, today)
+            matches, numbers = self._match(usable, links, summary)
+            numbers = sorted(set(numbers) | {row["member_no"] for row in self.ledger.open_periods()})
+            added = self.ledger.active_added_uses()
+            try:
+                snapshot = self._read_book(numbers, min(c.created_day for c in usable), today, sorted({row["doc_key"] for row in added}),
+                                           doc_no)
+            except ReadFailure as exc:
+                raise dl.DirectLocalError(exc.code) from None
+            named = {row.get("DocKey") for row in snapshot.get("named") or []}
+            if not named:
+                raise dl.DirectLocalError("receipt_not_found")
+            if len(named) > 1:
+                raise dl.DirectLocalError("receipt_ambiguous")
+            doc_key = named.pop()
+            if type(doc_key) is not int or doc_key <= 0:
+                raise dl.DirectLocalError("receipt_not_found")
+            if any(row["doc_key"] == doc_key for row in added):
+                # Active for another code, even one this run does not read (deleted, or out of the lookback).
+                raise dl.DirectLocalError("receipt_already_counted")
+            people = self._people(usable, matches, snapshot["members"], today, summary)
+            receipts = group_receipts(_with_added_rows(snapshot, snapshot.get("named") or []), snapshot["remarks"])
+            counted: dict[Any, str] = {}
+            uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, counted)
+            self._count_added(usable, people, receipts, added, uses, counted, summary)
+            row = next(r for r in receipts if r["doc_key"] == doc_key)
+            problem = added_use_problem(code, people.get(code.gid), row, self.config.member_rates, self.config.xt_member_type)
+            if problem is not None:
+                raise dl.DirectLocalError(problem)
+            if doc_key in counted:
+                raise dl.DirectLocalError("receipt_already_counted")
+            in_store = uses.get(code.gid, 0)
+            if code.online + in_store >= USES_PER_CODE:
+                raise dl.DirectLocalError("code_uses_full")
+        finally:
+            self._record = True
+        result = {"status": "ok", "command": "add-use" if apply else "add-use-dry-run", "xt_code": code.name, "receipt_masked": mask(doc_no),
+                  "checks": list(ADD_USE_CHECKS), "member_on_receipt": bool(row["member_no"]), "online": code.online,
+                  "usage_limit": code.usage_limit, "in_store_uses": in_store, "in_store_uses_after": in_store + 1}
+        if apply:
+            run_id = self.ledger.start_run("add-use")
+            self.ledger.add_use(run_id=run_id, code=code, doc_key=doc_key, doc_no=doc_no, by=tag)
+            result["run_id"] = run_id
+            self.ledger.finish_run(run_id, result)
+        return result
+
+    def _use_code(self, name: str, today: date) -> tuple[XtCode, list[XtCode], tags.LinkSet]:
+        """``add-use``: the links and every XT code, read as a run reads them,
+        and the named code, which must be an open XT code in the lookback."""
+
+        try:
+            links = tags.build_links(*self._inputs())
+        except dl.DirectLocalError:
+            raise dl.DirectLocalError("links_unreadable") from None
+        try:
+            self.shopify.verify_session(store_gid=self.config.shopify.store_gid)
+            codes, complete = self.shopify.codes(self.config.shopify_max_code_pages)
+        except dl.DirectLocalError:
+            raise dl.DirectLocalError("shopify_read_failed") from None
+        if not complete:
+            raise dl.DirectLocalError("shopify_read_failed")
+        named = [code for code in codes.values() if code.name == name]
+        if not named:
+            raise dl.DirectLocalError("code_not_found")
+        if len(named) > 1:
+            raise dl.DirectLocalError("code_ambiguous")
+        code = named[0]
+        horizon = today - timedelta(days=self.config.code_lookback_days)
+        if code.problem is not None:
+            raise dl.DirectLocalError("code_not_xt_shape")
+        if code.status != "ACTIVE":
+            raise dl.DirectLocalError("code_not_active")
+        if code.created_day is None or code.created_day < horizon:
+            raise dl.DirectLocalError("code_out_of_scope")
+        usable = [c for c in sorted(codes.values(), key=lambda c: c.name)
+                  if c.problem is None and c.created_day is not None and c.created_day >= horizon]
+        return code, usable, links
+
+    def remove_use(self, *, code_name: Any, receipt: Any, by: Any, apply: bool) -> dict[str, Any]:
+        """#508 ``remove-use``: takes back one use added by hand (owner's OK).
+        No read: the next run counts without it, so the limit goes back up
+        (never above 3) and a code this tool closed stays closed
+        (``closed_then_voided``). A dry run unless ``apply``."""
+
+        name, doc_no, tag = _use_arguments(code_name, receipt, by)
+        self.ledger.check_binding(self.config)
+        row = self.ledger.find_added_use(name, doc_no)
+        if row is None:
+            raise dl.DirectLocalError("not_found")
+        result = {"status": "ok", "command": "remove-use" if apply else "remove-use-dry-run", "xt_code": row["code_name"],
+                  "receipt_masked": mask(row["doc_no"])}
+        if apply:
+            run_id = self.ledger.start_run("remove-use")
+            self.ledger.remove_use(row["use_id"], run_id=run_id, by=tag)
+            result["run_id"] = run_id
+            self.ledger.finish_run(run_id, result)
         return result
 
     def _settle(self, codes: Mapping[str, XtCode], summary: RunSummary) -> None:
@@ -2140,7 +2497,7 @@ class XtEngine:
                 summary.count(f"till_status:{status}")
                 continue
             member_no, member_type = found[0]
-            since = self.ledger.traveller(code.gid, member_no, member_type, today, code.created_day)
+            since = self.ledger.traveller(code.gid, member_no, member_type, today, code.created_day, record=self._record)
             if member_type == MEMBER:
                 status = "member"
             elif member_type == self.config.xt_member_type:
@@ -2885,11 +3242,14 @@ def build_real_engine(config: XtConfig, ledger: XtLedger, *, environ: Mapping[st
         ac2 = mv.XtBridgeClient(dl.default_bridge_command(mv.BRIDGE_SCRIPT), autocount_book=config.autocount_book, claims=claims,
                                 env=env, deadline_seconds=config.write_deadline_seconds)
     return XtEngine(config, ledger, shopify=shopify, ac2=ac2,
-                    book=lambda numbers, start, end: read_book(source, config, numbers=numbers, start=start, end=end, environ=environ))
+                    book=lambda numbers, start, end, **extra: read_book(source, config, numbers=numbers, start=start, end=end,
+                                                                         environ=environ, **extra))
 
 
-COMMANDS = ("check-config", "init", "status", "observe", "apply", "undo-shopify", "digest", "resolve", "release-held", "undo")
+COMMANDS = ("check-config", "init", "status", "observe", "apply", "undo-shopify", "digest", "resolve", "release-held", "undo",
+            "add-use", "remove-use")
 AC2_COMMANDS = ("resolve", "release-held", "undo")
+USE_COMMANDS = ("add-use", "remove-use")  # #508
 
 
 def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, XtLedger, bool], XtEngine] | None = None,
@@ -2899,10 +3259,13 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, X
     parser.add_argument("--config", required=True)
     parser.add_argument("--hours", type=int, default=24, help="digest only: the last N hours of runs (1-720)")
     parser.add_argument("--max", type=int, default=0, help="undo-shopify, undo: at most N codes or records (1-20)")
-    parser.add_argument("--apply", action="store_true", help="release-held, undo: write (default: dry run)")
+    parser.add_argument("--apply", action="store_true", help="release-held, undo, add-use, remove-use: write (default: dry run)")
     parser.add_argument("--move-ref", help="release-held only: the m- ref of one HELD move")
     parser.add_argument("--member-last3", help="release-held only: the last 3 characters of the MemberNo")
     parser.add_argument("--finding", help="release-held only: as_intended or not_as_intended (what the owner saw in AutoCount)")
+    parser.add_argument("--code", help="add-use, remove-use: the XT code name (XT-INV...)")
+    parser.add_argument("--receipt", help="add-use, remove-use: the till receipt number (DocNo)")
+    parser.add_argument("--by", help="add-use, remove-use: the job tag of who ran it (lower case, digits, hyphens; never a name)")
     args = parser.parse_args(argv)
     environ = os.environ if environ is None else environ
     try:
@@ -2933,7 +3296,7 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, X
     except dl.DirectLocalError as exc:
         if exc.code == "ledger_locked_by_another_owner":
             _emit({"status": "busy", "code": exc.code})  # the hourly run of the hour before is still going
-            return 0
+            return 3 if args.command in USE_COMMANDS else 0  # #508: nothing was added or removed: run it again
         _ledger_alert(config, root, clock, environ, transport, args.command)
         _emit({"status": "refused", "code": exc.code})
         return 2
@@ -2957,6 +3320,11 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, X
         factory = engine_factory or (lambda cfg, led, write: build_real_engine(cfg, led, environ=environ, apply=write,
                                                                               ac2_needed=args.command in AC2_COMMANDS))
         engine = factory(config, ledger, apply)
+        if args.command in USE_COMMANDS:
+            # #508: a refusal (a failed check, with its reason) exits 2 below.
+            use = engine.add_use if args.command == "add-use" else engine.remove_use
+            _emit(use(code_name=args.code, receipt=args.receipt, by=args.by, apply=args.apply))
+            return 0
         if args.command == "undo-shopify":
             result = engine.undo_shopify(limit=args.max)
             _emit(result)
