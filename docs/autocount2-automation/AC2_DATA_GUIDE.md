@@ -367,7 +367,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 | 21 | How did each store do last week? | newest `store_sales_week_ending_<YYYY-MM-DD>.xlsx` (C) | Read each store's row: sales, documents, average basket, against last week and last year. |
 | 22 | What was the Shopee margin after fees in Oct 2026, and is it final? | `sales_margin_feed.json` (F) | `months[]` with `month` = `2026-10`: `platforms.Shopee.margin_after_fees` (and `sales`, `fees`); `status.Shopee.state` and `reason`. |
 | 23 | Which brands made the most margin last month? | `sales_margin_feed.json` (F) | That month's `brands[]`: sort by `net_profit` (or `profit_after_fees` for the marketplace); say if the month is provisional. |
-| 24 | What were sales and margin for brand `EXAMPLEBRAND` in 2024? | `ac1_sales_monthly_money.json.gz` (F), if copied in | Rows whose item's `item_type` is that brand and whose `month` is in 2024: sum `subtotal` and `cost`; margin = (subtotal - cost) / subtotal. Report `gaps` (Dec 2024 is missing) and the label "AC1 history (channel mix unconfirmed)". |
+| 24 | What were sales and margin for brand `EXAMPLEBRAND` in 2024? | `ac1_sales_monthly_money.json.gz` (F) | Rows whose item's `item_type` is that brand and whose `month` is in 2024: sum `subtotal` and `cost`; margin = (subtotal - cost) / subtotal. Report `gaps` (Dec 2024 is missing) and the label "AC1 history (channel mix unconfirmed)". |
 
 ## Traps at a glance
 
