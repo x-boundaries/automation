@@ -688,14 +688,27 @@ class StaticTests(unittest.TestCase):
             path.read_bytes().decode("ascii")
 
 
-def init_ledger(root: Path) -> None:
+BOOK = "AED_TESTINGAPI"
+
+
+def init_ledger(root: Path, book: str = BOOK) -> None:
     """An initialised ledger made by the tool's own ``init`` (what the VM ran)."""
 
     ledger = tm.MoveLedger(root)
     try:
-        ledger.init_meta("AED_TESTINGAPI")
+        ledger.init_meta(book)
     finally:
         ledger.close()
+
+
+def names(root: Path) -> list[str]:
+    return sorted(path.name for path in Path(root).iterdir())
+
+
+def side_files(root: Path) -> list[str]:
+    """SQLite's WAL side files next to the ledger."""
+
+    return [name for name in names(root) if name in (tm.LEDGER_FILE + "-wal", tm.LEDGER_FILE + "-shm")]
 
 
 class LedgerProbeTests(unittest.TestCase):
@@ -709,8 +722,8 @@ class LedgerProbeTests(unittest.TestCase):
         self.root = self.temp / "type move"
         self.root.mkdir()
 
-    def problem(self, root) -> str | None:
-        return tm.TypeMoveLedgerProbe(root).problem()
+    def problem(self, root, book: str = BOOK) -> str | None:
+        return tm.TypeMoveLedgerProbe(root, book).problem()
 
     def test_absent_root_or_file_is_missing_and_nothing_is_created(self):
         absent = self.temp / "no such folder"
@@ -752,30 +765,164 @@ class LedgerProbeTests(unittest.TestCase):
         finally:
             ledger.close()
 
+    def lock_free(self) -> bool:
+        try:
+            dl._OwnerLock(self.root / tm.LOCK_FILE).release()
+        except dl.DirectLocalError:
+            return False
+        return True
+
+    def test_a_ledger_for_another_book_is_refused(self):
+        """PR 516 G2 L2: a ledger the type move set up for the other AutoCount
+        book (a test-book ledger under a live root, or the reverse) is the
+        type move's own binding-mismatch code, not a pass."""
+        init_ledger(self.root, "AED_XBOUNDARIES")
+        self.assertEqual(self.problem(self.root, "AED_TESTINGAPI"), "type_move_ledger_binding_mismatch")
+        self.assertIsNone(self.problem(self.root, "AED_XBOUNDARIES"))
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            with tm.writer_lock(str(self.root), "AED_TESTINGAPI"):
+                pass
+        self.assertEqual(caught.exception.code, "type_move_ledger_binding_mismatch")
+        self.assertTrue(self.lock_free())
+        with tm.writer_lock(str(self.root), "AED_XBOUNDARIES"):
+            self.assertFalse(self.lock_free())
+        for book in ("aed_xboundaries", "", None):
+            with self.subTest(book=book), self.assertRaises(dl.DirectLocalError) as caught:
+                tm.TypeMoveLedgerProbe(self.root, book)
+            self.assertEqual(caught.exception.code, "autocount_book_not_authorised")
+
+    def test_the_check_leaves_no_wal_or_shm_file(self):
+        """PR 516 G2 L3: checking a closed ledger leaves no -wal or -shm file
+        next to it (before: the read-only open left both)."""
+        init_ledger(self.root)
+        before = names(self.root)
+        self.assertEqual(side_files(self.root), [])
+        self.assertIsNone(self.problem(self.root))
+        self.assertEqual(self.problem(self.root, "AED_XBOUNDARIES"), "type_move_ledger_binding_mismatch")
+        with tm.writer_lock(str(self.root), BOOK):
+            pass
+        self.assertEqual(names(self.root), before)
+        # A type move that has it open keeps its own side files; the check
+        # reads through them (a write sits in the WAL only) and adds none.
+        ledger = tm.MoveLedger(self.root)
+        try:
+            ledger.start_run("status")
+            open_files = names(self.root)
+            self.assertIsNone(self.problem(self.root))
+            self.assertEqual(names(self.root), open_files)
+        finally:
+            ledger.close()
+        self.assertEqual(side_files(self.root), [])
+
+    def test_the_check_opens_sqlite_read_only(self):
+        """Both opens (closed ledger: immutable; open ledger: through its
+        side files) are SQLite's read-only mode, never read-write."""
+        init_ledger(self.root)
+        opened = []
+        real_connect = sqlite3.connect
+
+        def connect(database, *args, **kwargs):
+            opened.append(str(database))
+            return real_connect(database, *args, **kwargs)
+        with mock.patch.object(tm.sqlite3, "connect", connect):
+            self.assertIsNone(self.problem(self.root))
+            ledger = tm.MoveLedger(self.root)
+            opened.clear()  # MoveLedger's own read-write open is not the check's
+            try:
+                self.assertIsNone(self.problem(self.root))
+            finally:
+                ledger.close()
+            self.assertIsNone(self.problem(self.root))
+        self.assertEqual([uri.rsplit("?", 1)[1] for uri in opened], ["mode=ro", "mode=ro&immutable=1"])
+
+    def test_a_busy_ledger_has_its_own_code(self):
+        """PR 516 G2 L3: a ledger another connection holds exclusively is
+        ``type_move_ledger_busy`` (before: not initialised)."""
+        init_ledger(self.root)
+        holder = sqlite3.connect(self.root / tm.LEDGER_FILE, isolation_level=None)
+        try:
+            holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+            holder.execute("SELECT COUNT(*) FROM meta").fetchone()  # the first read takes the exclusive hold
+            self.assertEqual(self.problem(self.root), "type_move_ledger_busy")
+            with self.assertRaises(dl.DirectLocalError) as caught:
+                with tm.writer_lock(str(self.root), BOOK):
+                    pass
+            self.assertEqual(caught.exception.code, "type_move_ledger_busy")
+        finally:
+            holder.close()
+        self.assertIsNone(self.problem(self.root))
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0, "needs file modes and a non-root user")
+    def test_an_unreadable_ledger_has_its_own_code(self):
+        """PR 516 G2 L3: a ledger file SQLite cannot open is
+        ``type_move_ledger_unreadable`` (before: not initialised)."""
+        init_ledger(self.root)
+        path = self.root / tm.LEDGER_FILE
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        self.assertEqual(self.problem(self.root), "type_move_ledger_unreadable")
+
+    def test_a_network_root_has_its_own_code_and_is_never_opened(self):
+        """PR 516 G2 L3: a UNC or mapped-drive root is
+        ``type_move_ledger_on_network_drive`` before any file access (the
+        type move's WAL ledger is not safe on a network drive; before: not
+        initialised or missing). Windows answers for mapped drives; the
+        stand-in here answers for the drive letter only."""
+        untouched = mock.patch.object(Path, "is_file", side_effect=AssertionError("touched the share"))
+        for root in ("//example.invalid/share/type move", r"\\example.invalid\share\type move", r"\\?\UNC\example.invalid\share"):
+            with self.subTest(root=root), untouched:
+                self.assertEqual(self.problem(root), "type_move_ledger_on_network_drive")
+        asked = []
+
+        def remote(drive: str) -> bool:
+            asked.append(drive)
+            return drive.upper() == "Z:"
+        with mock.patch.object(tm, "_drive_is_remote", remote), untouched:
+            self.assertEqual(self.problem(r"Z:\xb\type move"), "type_move_ledger_on_network_drive")
+            with self.assertRaises(dl.DirectLocalError) as caught:
+                with tm.writer_lock("z:/xb/type move", BOOK):
+                    pass
+            self.assertEqual(caught.exception.code, "type_move_ledger_on_network_drive")
+        self.assertEqual(asked, ["Z:", "z:"])
+        init_ledger(self.root)
+        share = Path("//example.invalid/share/type move") / tm.LEDGER_FILE
+        with mock.patch.object(Path, "resolve", lambda path, strict=False: share):  # a local folder that links to a share
+            self.assertEqual(self.problem(self.root), "type_move_ledger_on_network_drive")
+        (self.root / tm.LEDGER_FILE).unlink()
+        with mock.patch.object(tm, "_drive_is_remote", lambda drive: False):  # a local root is checked as before
+            self.assertEqual(self.problem(self.root), "type_move_ledger_missing")
+            init_ledger(self.root)
+            self.assertIsNone(self.problem(self.root))
+
+    def test_the_problem_codes_are_listed_for_the_writers(self):
+        self.assertEqual(set(tm.LEDGER_PROBLEMS), {
+            "type_move_ledger_missing", "type_move_ledger_not_initialised", "type_move_ledger_binding_mismatch",
+            "type_move_ledger_busy", "type_move_ledger_unreadable", "type_move_ledger_on_network_drive"})
+
     def test_require_raises_the_code(self):
         with self.assertRaises(dl.DirectLocalError) as caught:
-            tm.TypeMoveLedgerProbe(self.root).require()
+            tm.TypeMoveLedgerProbe(self.root, BOOK).require()
         self.assertEqual(caught.exception.code, "type_move_ledger_missing")
         init_ledger(self.root)
-        tm.TypeMoveLedgerProbe(self.root).require()
+        tm.TypeMoveLedgerProbe(self.root, BOOK).require()
 
     def test_writer_lock_checks_the_ledger_then_holds_the_type_move_lock(self):
-        with tm.writer_lock(None):  # no root (test book): no lock, no check
+        with tm.writer_lock(None, BOOK):  # no root (test book): no lock, no check
             pass
         with self.assertRaises(dl.DirectLocalError) as caught:
-            with tm.writer_lock(str(self.root)):
+            with tm.writer_lock(str(self.root), BOOK):
                 pass
         self.assertEqual(caught.exception.code, "type_move_ledger_missing")
         self.assertFalse((self.root / tm.LOCK_FILE).exists())
         init_ledger(self.root)
-        with tm.writer_lock(str(self.root)):
+        with tm.writer_lock(str(self.root), BOOK):
             with self.assertRaises(dl.DirectLocalError) as caught:
                 dl._OwnerLock(self.root / tm.LOCK_FILE)  # what MoveLedger takes first
             self.assertEqual(caught.exception.code, "ledger_locked_by_another_owner")
         held = dl._OwnerLock(self.root / tm.LOCK_FILE)
         try:
             with self.assertRaises(dl.DirectLocalError) as caught:
-                with tm.writer_lock(str(self.root)):
+                with tm.writer_lock(str(self.root), BOOK):
                     pass
             self.assertEqual(caught.exception.code, "type_move_running")
         finally:

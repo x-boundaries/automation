@@ -2040,12 +2040,12 @@ class TypeMoveLockTests(Base):
         self.assertEqual(self.code(lambda: bm.type_move_lock(self.cfg(type_move_state_root=str(empty))).__enter__()), "type_move_ledger_not_initialised")
 
 
-def init_type_move_ledger(root: Path) -> None:
+def init_type_move_ledger(root: Path, book: str = "AED_TESTINGAPI") -> None:
     """An initialised type-move ledger made by the type move's own ``init``."""
 
     ledger = tm.MoveLedger(root)
     try:
-        ledger.init_meta("AED_TESTINGAPI")
+        ledger.init_meta(book)
     finally:
         ledger.close()
 
@@ -2192,6 +2192,22 @@ class TypeMoveLedgerCheckConfigTests(Base):
         init_type_move_ledger(self.move_root)
         code, out, _ = self.run_main("check-config", cfg={"benefits_write_enabled": True, "type_move_state_root": str(self.move_root)})
         self.assertEqual((code, out["status"], out["benefits_write_enabled"]), (0, "ok", True))
+
+    def test_write_config_refuses_a_ledger_for_the_other_book(self):
+        """PR 516 G2 L2: a type-move ledger set up for the live book under a
+        test-book write config is refused by check-config and by apply at
+        the lock (before: both went ahead), with no -wal or -shm file left
+        (L3)."""
+        init_type_move_ledger(self.move_root, "AED_XBOUNDARIES")
+        write = {"benefits_write_enabled": True, "type_move_state_root": str(self.move_root)}
+        code, out, _ = self.run_main("check-config", cfg=write)
+        self.assertEqual((code, out), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        self.assertEqual(self.run_main("init", cfg=write)[1]["status"], "initialised")
+        self.guest_with_order(1)
+        code, out, _ = self.run_main("apply", cfg=write)
+        self.assertEqual((code, out), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        self.assertEqual(self.book.saves, 0)
+        self.assertEqual([p.name for p in self.move_root.iterdir() if p.name.endswith(("-wal", "-shm"))], [])
 
 
 # --------------------------------------------------------------------------
