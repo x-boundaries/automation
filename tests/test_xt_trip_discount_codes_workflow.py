@@ -3064,10 +3064,11 @@ class XtNeedsPhoneTests(XtBase):
         (status_row,) = [line for line in runbook.splitlines() if line.startswith("| `NEEDS_PHONE` |")]
         for text in ("own", "Consultant"):
             self.assertIn(text, status_row)
-        for text in ("OK XT SHEET NEEDS PHONE", "OK XT CODES NEEDS PHONE", "| X14 |", "| X15 |", "`Lists!A12`",
-                     "INT-AUT512-001", "live since 16 Dec 2026"):
+        for text in ("OK XT SHEET NEEDS PHONE", "OK XT CODES NEEDS PHONE", "| X14 |", "| X15 |", "After X11",
+                     "first empty cell below the status list", "INT-AUT512-001", "live since 16 Dec 2026"):
             self.assertIn(text, runbook)
         self.assertNotIn("reaches the live workflow only by step X10", runbook)
+        self.assertNotIn("Lists!A12", runbook)  # X11 (change or cancel) adds CANCELLED to the Lists tab first
         self.assertNotIn("only this step is skipped", runbook)
         self.assertIn("NEEDS_PHONE", self.nodes["Read Stage"]["parameters"]["content"])
         self.assertIn("NEEDS_PHONE", self.nodes["Start Here"]["parameters"]["content"])
