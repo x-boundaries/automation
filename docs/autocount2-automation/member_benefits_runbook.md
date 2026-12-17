@@ -72,7 +72,7 @@ Each receipt row keeps the gift-card-paid amount (`gift_card_cents`) and the gat
 ## 4. Commands
 
 ```
-python directlocal\xb_member_benefits.py check-config --config <config>   # no login, no network, no ledger
+python directlocal\xb_member_benefits.py check-config --config <config>   # no login, no network, no ledger write (with the write switch on it reads the type-move ledger, read only; section 6)
 python directlocal\xb_member_benefits.py init        --config <config>   # creates the ledger (own state root)
 python directlocal\xb_member_benefits.py observe     --config <config>   # the scheduled default: reads + would_* counts
 python directlocal\xb_member_benefits.py apply       --config <config>   # needs benefits_write_enabled true
@@ -167,7 +167,7 @@ Stop condition: the first run refuses `shopify_token_scope_not_expected` or `sho
 - `apply` takes the **#268 type move's own ledger lock** (`member_type_move.lock` in `type_move_state_root`) for the whole run. While it is held, every type move command that opens its ledger (`init`, `snapshot`, `move`, `resolve`, `rollback`, `reconcile`, `status`) refuses with `ledger_locked_by_another_owner`; while a type move command holds it, `apply` refuses with `type_move_running`. The lock is an OS lock, released if a process dies. The type move code is unchanged.
 - The type move is attended (no scheduled task). **Before any type move command** (step S1 below), the benefits task is paused, so no benefits run adds AutoCount sessions during a batch.
 - `observe` and `index` never save, so they do not take the lock (they are still paused by S1).
-- **The type move state root must stay in place** (with its `member_type_move.sqlite3`) while `type_move_state_root` is configured: if it is archived or moved, `apply` refuses every run with `type_move_state_root_invalid`. Change the config in the same sitting as any archive of the type move.
+- **The type move state root must stay in place** (with its `member_type_move.sqlite3`, made by the type move's `init`) while `type_move_state_root` is configured: if it is archived, moved or never initialised, `check-config` with `benefits_write_enabled` refuses with `type_move_ledger_missing` (no file) or `type_move_ledger_not_initialised` (a file with no `init`), and `apply` refuses every run with the same code before any write. The check opens the ledger read only and never creates it; run the type move's `init` to make it. The member removals and XT till status tools check it the same way. Change the config in the same sitting as any archive of the type move.
 - The #155 sync only creates members (never edits a type), so it cannot touch the same member edit; it writes ChangeLog `I` rows only.
 
 ### S1. Pause the benefits task around a type move command (from B1 on)
