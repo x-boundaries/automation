@@ -2,7 +2,7 @@
 
 Checks each consignment supplier's monthly invoice against our sales report for the same supplier and month, files the invoice in the supplier's Drive folder and tells accounts the result. Workflow export: [`n8n-workflows/consignment_invoice_check.workflow.json`](../n8n-workflows/consignment_invoice_check.workflow.json), live name `Consignment Invoices - Check Against Sales Report`.
 
-Status: built and tested offline only. Not imported, not active. Each live step below needs its own owner OK.
+Status: imported into n8n and inactive (checked 16 Dec 2026, when it was re-imported for n8n 3 readiness). It cannot run yet: its trigger has no Gmail credential, and its `Supplier Settings` and the ids of the workflows it calls are still `REPLACE_WITH_` placeholders. It goes live with the other invoice intakes on the accounts mailbox ([below](#go-live-with-the-other-invoice-intakes)). Each live step below needs its own owner OK.
 
 ## What it does
 
