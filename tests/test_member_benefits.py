@@ -2019,7 +2019,7 @@ class TypeMoveLockTests(Base):
     def test_apply_and_the_type_move_never_hold_the_lock_together(self):
         move_root = self.temp / "type-move"
         move_root.mkdir()
-        (move_root / tm.LEDGER_FILE).write_bytes(b"")
+        init_type_move_ledger(move_root)
         cfg = self.cfg(type_move_state_root=str(move_root))
         with bm.type_move_lock(cfg):
             with self.assertRaises(dl.DirectLocalError) as caught:
@@ -2033,7 +2033,21 @@ class TypeMoveLockTests(Base):
             self.assertEqual(caught.exception.code, "type_move_running")
         finally:
             held.release()
-        self.assertEqual(self.code(lambda: bm.type_move_lock(self.cfg(type_move_state_root=str(self.temp / "nope"))).__enter__()), "type_move_state_root_invalid")
+        self.assertEqual(self.code(lambda: bm.type_move_lock(self.cfg(type_move_state_root=str(self.temp / "nope"))).__enter__()), "type_move_ledger_missing")
+        empty = self.temp / "empty-ledger"
+        empty.mkdir()
+        (empty / tm.LEDGER_FILE).write_bytes(b"")
+        self.assertEqual(self.code(lambda: bm.type_move_lock(self.cfg(type_move_state_root=str(empty))).__enter__()), "type_move_ledger_not_initialised")
+
+
+def init_type_move_ledger(root: Path) -> None:
+    """An initialised type-move ledger made by the type move's own ``init``."""
+
+    ledger = tm.MoveLedger(root)
+    try:
+        ledger.init_meta("AED_TESTINGAPI")
+    finally:
+        ledger.close()
 
 
 class CliTests(Base):
@@ -2142,6 +2156,42 @@ class CliTests(Base):
         other = {"shopify": {"store_gid": "gid://shopify/Shop/2", "shop_domain": SHOP, "api_version": "2026-10",
                              "auth": {"method": "client_credentials", "client_id_env": "XB_SHOPIFY_BENEFITS_CLIENT_ID", "client_secret_env": "XB_SHOPIFY_BENEFITS_CLIENT_SECRET"}}}
         self.assertEqual(self.run_main("status", cfg=other)[:2], (2, {"status": "refused", "code": "benefits_ledger_binding_mismatch"}))
+
+
+class TypeMoveLedgerCheckConfigTests(Base):
+    """#268 S1: with the write switch on, ``check-config`` refuses a
+    type-move root that holds no initialised ledger, instead of saying ok and
+    leaving every ``apply`` to refuse at the lock."""
+
+    run_main = CliTests.run_main
+
+    def setUp(self):
+        super().setUp()
+        self.move_root = self.temp / "type move"  # a space in the root
+        self.move_root.mkdir()
+
+    def test_write_config_refuses_a_missing_or_uninitialised_ledger(self):
+        write = {"benefits_write_enabled": True, "type_move_state_root": str(self.move_root)}
+        code, out, _ = self.run_main("check-config", cfg=write)
+        self.assertEqual((code, out), (2, {"status": "refused", "code": "type_move_ledger_missing"}))
+        self.assertEqual(list(self.move_root.iterdir()), [])  # the check creates nothing
+        tm.MoveLedger(self.move_root).close()  # the schema without ``init``
+        code, out, _ = self.run_main("check-config", cfg=write)
+        self.assertEqual((code, out), (2, {"status": "refused", "code": "type_move_ledger_not_initialised"}))
+        self.assertEqual(self.run_main("init", cfg=write)[1]["status"], "initialised")  # the member core's own ledger
+        self.guest_with_order(1)
+        code, out, _ = self.run_main("apply", cfg=write)
+        self.assertEqual((code, out), (2, {"status": "refused", "code": "type_move_ledger_not_initialised"}))
+        self.assertEqual(self.book.saves, 0)
+
+    def test_observe_config_is_unchanged_and_an_initialised_ledger_passes(self):
+        absent = self.temp / "absent"
+        code, out, _ = self.run_main("check-config", cfg={"benefits_write_enabled": False, "type_move_state_root": str(absent)})
+        self.assertEqual((code, out["status"]), (0, "ok"))
+        self.assertFalse(absent.exists())
+        init_type_move_ledger(self.move_root)
+        code, out, _ = self.run_main("check-config", cfg={"benefits_write_enabled": True, "type_move_state_root": str(self.move_root)})
+        self.assertEqual((code, out["status"], out["benefits_write_enabled"]), (0, "ok", True))
 
 
 # --------------------------------------------------------------------------

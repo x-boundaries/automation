@@ -125,7 +125,7 @@ from datetime import date, datetime, timedelta, timezone
 from datetime import time as time_of_day
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, ContextManager, Iterable, Iterator, Mapping
 
 _HERE = Path(__file__).resolve().parent
 for _path in (_HERE, _HERE.parent / "scripts"):
@@ -2087,26 +2087,36 @@ _LAST3_RE = re.compile(r"\A[0-9A-Za-z]{3}\Z")
 _MOVE_REF_RE = re.compile(r"\Am-[0-9a-f]{%d}\Z" % dl.MEMBER_REF_HEX)
 
 
-@contextmanager
-def type_move_lock(config: XtConfig) -> Iterator[None]:
+def type_move_lock(config: XtConfig) -> ContextManager[None]:
     """Every AutoCount write holds the type move's own ledger lock, as the
     member core and the removals tool do, so the member writers never run
-    together. Busy raises ``type_move_running``. No root (test book): no lock."""
+    together. Busy raises ``type_move_running``; a root with no initialised
+    ledger refuses first (#268 S1). No root (test book): no lock."""
 
-    if config.type_move_state_root is None:
-        yield
-        return
-    root = Path(config.type_move_state_root)
-    if not (root / tm.LEDGER_FILE).is_file():
-        raise dl.DirectLocalError("type_move_state_root_invalid")
-    try:
-        lock = dl._OwnerLock(root / tm.LOCK_FILE)
-    except dl.DirectLocalError:
-        raise dl.DirectLocalError("type_move_running") from None
-    try:
-        yield
-    finally:
-        lock.release()
+    return tm.writer_lock(config.type_move_state_root)
+
+
+def check_type_move_ledger(config: XtConfig) -> None:
+    """#268 S1: ``check-config`` refuses a config with the AutoCount switch
+    on whose type-move root holds no initialised ledger."""
+
+    if config.ac2_write_enabled and config.type_move_state_root is not None:
+        tm.TypeMoveLedgerProbe(config.type_move_state_root).require()
+
+
+def _lock_refused(summary: RunSummary, exc: dl.DirectLocalError) -> None:
+    """The shared lock refused inside a run: busy is ``writer_busy``; a root
+    with no initialised ledger (#268 S1) stops the moves with its own stop
+    code and ``move_refused`` (a code the alert workflow already takes), so
+    the run still finishes. Anything else is raised."""
+
+    if exc.code == "type_move_running":
+        summary.alert("writer_busy")
+    elif exc.code in tm.LEDGER_PROBLEMS:
+        summary.alert("move_refused")
+        summary.stopped = summary.stopped or exc.code
+    else:
+        raise exc
 
 
 class _StopMoves(Exception):
@@ -2844,9 +2854,7 @@ class XtEngine:
         except _StopMoves:
             pass
         except dl.DirectLocalError as exc:
-            if exc.code != "type_move_running":
-                raise
-            summary.alert("writer_busy")
+            _lock_refused(summary, exc)
         result = {"status": "ok", "command": command, "run_id": run_id, "counts": dict(sorted(summary.counts.items())),
                   "alerts": list(summary.alerts), "refs": list(summary.refs), "stopped": summary.stopped}
         self.ledger.finish_run(run_id, result)
@@ -3113,9 +3121,7 @@ class XtTripStep:
             except _StopMoves:
                 pass
             except dl.DirectLocalError as exc:
-                if exc.code != "type_move_running":
-                    raise
-                summary.alert("writer_busy")
+                _lock_refused(summary, exc)
 
         # 5. The customer tag, after the moves (not after an unclear one).
         self._tags(codes, live, scope=scope, apply=apply and writes_ok and summary.stopped is None)
@@ -3313,6 +3319,7 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, X
     try:
         config = load_config(args.config)
         if args.command == "check-config":
+            check_type_move_ledger(config)
             _emit(config.summary())
             return 0
         # The write switches are refused before any sign-in, read or ledger write.
