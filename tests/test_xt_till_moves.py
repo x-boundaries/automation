@@ -531,6 +531,7 @@ class MoveTests(TripBase):
         self.assertEqual((result["counts"]["type_on"], result["stopped"]), (1, None))
         self.assertEqual(len(self.ac2.saves), 1)
         self.assertEqual(self.book.members[member_no], XT)
+        self.assertEqual(self.tagshop.tag_writes, [("add", code.customer_gid, TAG)])  # so the empty tag list above means something
         # Undo with the ledger gone again: refused the same way, finished.
         for path in move_root.iterdir():
             if path.name.startswith(tm.LEDGER_FILE):

@@ -479,6 +479,73 @@ class MoveLedger:
 
 
 # --------------------------------------------------------------------------
+# The shared write lock of the AutoCount member writers (#268 S1)
+# --------------------------------------------------------------------------
+
+LEDGER_MISSING = "type_move_ledger_missing"
+LEDGER_NOT_INITIALISED = "type_move_ledger_not_initialised"
+LEDGER_PROBLEMS = (LEDGER_MISSING, LEDGER_NOT_INITIALISED)
+
+
+class TypeMoveLedgerProbe:
+    """Read-only check that a type-move state root holds a ledger made by
+    this tool's ``init``. The member core, member removals and XT till status
+    run it in ``check-config`` (write switch on) and before taking the shared
+    lock, so a missing or empty ledger is one clear refusal code instead of a
+    late error. It never creates the ledger: a missing file is refused before
+    any open, and the open is SQLite's read-only mode."""
+
+    def __init__(self, root: str | Path):
+        self.path = Path(root) / LEDGER_FILE
+
+    def problem(self) -> str | None:
+        """``None`` when initialised, else ``type_move_ledger_missing`` (no
+        file under the ledger name) or ``type_move_ledger_not_initialised``
+        (a file that is not SQLite, unreadable, or has no ``init`` row)."""
+
+        if not self.path.is_file():
+            return LEDGER_MISSING
+        try:
+            conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+        except (sqlite3.Error, OSError, ValueError):
+            return LEDGER_NOT_INITIALISED
+        try:
+            row = conn.execute("SELECT tool FROM meta WHERE id = 1").fetchone()
+        except sqlite3.Error:
+            return LEDGER_NOT_INITIALISED
+        finally:
+            conn.close()
+        return None if row is not None and row[0] == TOOL else LEDGER_NOT_INITIALISED
+
+    def require(self) -> None:
+        problem = self.problem()
+        if problem is not None:
+            raise dl.DirectLocalError(problem)
+
+
+@contextmanager
+def writer_lock(root: str | None) -> Iterator[None]:
+    """The lock every AutoCount member writer holds while it writes (the
+    member core's ``apply``, member removals and XT till status), so they and
+    the type move never write together. Refuses first when the root holds no
+    initialised ledger (``TypeMoveLedgerProbe``); busy raises
+    ``type_move_running``. No root (test book): no lock."""
+
+    if root is None:
+        yield
+        return
+    TypeMoveLedgerProbe(root).require()
+    try:
+        lock = dl._OwnerLock(Path(root) / LOCK_FILE)
+    except dl.DirectLocalError:
+        raise dl.DirectLocalError("type_move_running") from None
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+# --------------------------------------------------------------------------
 # Bridge client
 # --------------------------------------------------------------------------
 
