@@ -2152,6 +2152,69 @@ class AddUseTests(Base):
         self.book.receipt(member_no, RECEIPT_DAY)
         self.assertEqual(self.refused("add-use", first.name, self.walk_in(day=RECEIPT_DAY + timedelta(days=1))), "code_uses_full")
 
+    def two_open_codes_with_member_receipts(self, receipts: int) -> tuple[xt.XtCode, xt.XtCode]:
+        """``two_codes`` with no online use on either, and ``receipts`` of
+        the traveller's member receipts on different days in both codes' days."""
+        first, second, member_no = self.two_codes()
+        self.shopify.store[first.gid] = dataclasses.replace(first, online=0)
+        for day in range(receipts):
+            self.book.receipt(member_no, RECEIPT_DAY + timedelta(days=day))
+        return first, second
+
+    def test_two_codes_add_use_on_the_later_code_refuses_when_the_moved_receipt_has_no_code_left(self):
+        """PR 521 G2 M1: both codes are full from six member receipts. An
+        add to the code that ends later pushes one member receipt off it;
+        with no code left it lands on the first code, which would go to 4
+        (``over_three_uses``). So the add is refused like before L3, and
+        nothing is written."""
+        first, second = self.two_open_codes_with_member_receipts(6)
+        receipt = self.walk_in(day=RECEIPT_DAY + timedelta(days=7))
+        before = self.tables()
+        self.assertEqual(self.refused("add-use", second.name, receipt), "code_uses_full")
+        self.assertEqual(self.tables(), before)
+        result = self.run_engine()
+        self.assertNotIn("over_three_uses", result["alerts"])
+        self.assertEqual(result["counts"]["in_store_uses"], 6)
+
+    def test_two_codes_add_use_on_the_later_code_moves_a_receipt_to_the_first_code_with_a_use_left(self):
+        """The control for M1: with five member receipts the first code has
+        a use left, so the receipt pushed off the second code lands there;
+        the add is accepted and the next run counts both codes at 3."""
+        first, second = self.two_open_codes_with_member_receipts(5)
+        receipt = self.walk_in(day=RECEIPT_DAY + timedelta(days=7))
+        dry = self.use("add-use", second.name, receipt, apply=False)
+        self.assertEqual((dry["in_store_uses"], dry["in_store_uses_after"]), (2, 3))
+        self.use("add-use", second.name, receipt)
+        result = self.run_engine()
+        self.assertNotIn("over_three_uses", result["alerts"])
+        self.assertEqual((result["counts"]["in_store_uses"], result["counts"]["added_uses"]), (6, 1))
+
+    def test_another_travellers_code_already_over_its_uses_does_not_refuse_the_add(self):
+        """M1's check refuses only a code this add raises: another
+        traveller's code already at 4 is the run's ``over_three_uses``
+        alert, not a reason to refuse this code's use."""
+        other, member_no = self.guest_code(2, online=3)
+        self.book.receipt(member_no, RECEIPT_DAY)
+        self.assertIn("over_three_uses", self.run_engine()["alerts"])
+        dry = self.use("add-use", self.no_phone_code(1).name, self.walk_in(day=RECEIPT_DAY + timedelta(days=1)), apply=False)
+        self.assertEqual((dry["status"], dry["in_store_uses"], dry["in_store_uses_after"]), ("ok", 0, 1))
+
+    def test_add_use_counts_the_codes_own_earlier_added_uses(self):
+        """PR 521 G2 L1: uses already added to the code count towards its
+        use left (before any run closes it), so a 4th add is refused and the
+        dry run shows the added uses in ``in_store_uses``."""
+        code = self.no_phone_code(1)
+        for day in range(2):
+            self.use("add-use", code.name, self.walk_in(day=RECEIPT_DAY + timedelta(days=day)))
+        third = self.walk_in(day=RECEIPT_DAY + timedelta(days=2))
+        dry = self.use("add-use", code.name, third, apply=False)
+        self.assertEqual((dry["in_store_uses"], dry["in_store_uses_after"]), (2, 3))
+        self.use("add-use", code.name, third)
+        before = self.tables()
+        self.assertEqual(self.refused("add-use", code.name, self.walk_in(day=RECEIPT_DAY + timedelta(days=3))), "code_uses_full")
+        self.assertEqual(self.tables(), before)
+        self.assertEqual(self.shopify.store[code.gid].status, "ACTIVE")  # no run closed it: the ledger's added uses refuse it
+
     def test_a_repeated_receipt_number_takes_the_one_receipt_in_the_codes_days(self):
         """PR 511 G2 L4: a receipt number can name more than one receipt
         (another outlet's till, or a till counter that started again). Only

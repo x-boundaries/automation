@@ -2367,7 +2367,8 @@ class XtEngine:
         receipt, or exactly one that could be in the code's days;
         ``added_use_problem`` finds nothing; no remark, member number or
         other added use already counts it; the code has a use left, counted
-        as the next run will count it. Any failed check is refused with its reason. Writes only its
+        as the next run will count it, and no other code goes over its uses
+        because of it. Any failed check is refused with its reason. Writes only its
         own ledger row (and a run row), never Shopify or AutoCount: the next
         ``apply`` run changes the code. A dry run unless ``apply``."""
 
@@ -2425,9 +2426,14 @@ class XtEngine:
             # Counted as the next run will count it: the added use first, so
             # a member receipt of the same traveller on this code moves to
             # their other code if that one has a use left (PR 511 G2 L3).
-            after = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, None,
-                               {**fixed, doc_key: code.gid})[code.gid]
-            if code.online + after > USES_PER_CODE:
+            # Every code is checked, not only this one: a member receipt
+            # pushed off this code with no open code left lands on the
+            # traveller's code that ends first (PR 521 G2 M1).
+            after_all = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, None,
+                                   {**fixed, doc_key: code.gid})
+            after = after_all[code.gid]
+            if code.online + after > USES_PER_CODE or any(
+                    other.online + after_all[other.gid] > USES_PER_CODE and after_all[other.gid] > uses[other.gid] for other in usable):
                 raise dl.DirectLocalError("code_uses_full")
         finally:
             self._record = True
