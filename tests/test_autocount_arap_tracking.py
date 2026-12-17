@@ -438,6 +438,18 @@ class TrackerTests(TrackingTestCase):
         self.assertEqual((a05["outstanding"], a05["overdue"], a05["unapplied"]), ("0.00", "100.00", "-100.00"))
         self.assertEqual(self.state()["weeks"]["2026-11-16"]["ar"]["DEBT-A05"], [0.0, 100.0])
 
+    def test_a_party_whose_not_yet_due_debt_equals_its_unapplied_credit_is_tracked(self):
+        # #388 M07: outstanding 0.00 and overdue 0.00, so only the unapplied clause of snapshot_of
+        # keeps this party in the week snapshot and the tracker rows.
+        data = base.fixture_data()
+        data["ar_parties"].append(base.party("DEBT-A06", "Example Club F"))
+        data["ar_invoice"].append(base.debit(110, "DEBT-A06", "2026-11-10", "2026-12-10", "100.00"))
+        data["ar_payment"].append(base.payment(208, "DEBT-A06", "2026-11-12", "100.00"))
+        self.run_at(TUE, data=data)
+        a06 = self.rows("ar")["DEBT-A06"]
+        self.assertEqual((a06["outstanding"], a06["overdue"], a06["unapplied"]), ("0.00", "0.00", "-100.00"))
+        self.assertEqual(self.state()["weeks"]["2026-11-16"]["ar"]["DEBT-A06"], [0.0, 0.0])
+
     def test_the_week_snapshot_is_the_first_run_of_the_week(self):
         self.run_at(TUE)
         first = copy.deepcopy(self.state()["weeks"]["2026-11-16"])

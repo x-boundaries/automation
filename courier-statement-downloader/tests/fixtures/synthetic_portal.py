@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import re
+import socket
 import threading
 import time
 import uuid
@@ -81,6 +82,8 @@ class Scenario:
     server_name_to_month: str = ""              # month of the name's to-date, if not the from-date's
     stray_dated_row: str = ""                   # a "Mon YYYY" row for this month in the newest year's list
     human_check_load: str = ""                  # see HUMAN_CHECK_LOADS; "" = none
+    file_store: dict[str, str] = field(default_factory=dict)  # kind -> file URL on another host (FakeFileStore)
+    file_store_popup: bool = False              # open the file-store URL in a popup, not the same tab
     files: dict[str, bytes] = field(default_factory=dict)
 
     def file_for(self, name: str) -> bytes:
@@ -414,6 +417,7 @@ const BLOB = {"true" if scenario.blob_download else "false"};
 const SERVER_MONTH = '{scenario.server_name_month}';
 const SERVER_TO_MONTH = '{scenario.server_name_to_month}';
 const PLAIN_ROWS = {json.dumps(plain_rows)};
+const STORE = {json.dumps(scenario.file_store)};
 function serverName(f) {{
   const kind = f.split('-')[0];
   const month = SERVER_MONTH || f.slice(kind.length + 1);
@@ -432,6 +436,11 @@ async function fetchFile(b) {{
     a.href = URL.createObjectURL(await r.blob());
     a.download = serverName(b.dataset.f);
     document.body.appendChild(a); a.click(); a.remove();
+    return;
+  }}
+  const stored = STORE[b.dataset.f.split('-')[0]];
+  if (stored) {{
+    setTimeout(() => {{ {"window.open(stored, '_blank')" if scenario.file_store_popup else "location.href = stored"}; }}, {delay});
     return;
   }}
   setTimeout(() => {{ location.href = '/statements/files/' + b.dataset.f; }}, {delay});
@@ -474,6 +483,102 @@ async function load() {{
 {load_call}
 {''.join(extra)}
 </script></body></html>""".encode("utf-8")
+
+
+STORE_KEYS = {"summary": "a1b2c3d4e5f60718293a4b5c6d7e8f90.pdf", "breakdown": "0f9e8d7c6b5a49382716a5b4c3d2e1f0.xlsx"}
+# A pre-signed object URL's query, with fake values only.
+STORE_QUERY = ("X-Amz-Algorithm=AWS4-HMAC-SHA256"
+               "&X-Amz-Credential=EXAMPLEKEYID%2F20261216%2Fap-southeast-1%2Fs3%2Faws4_request"
+               "&X-Amz-Date=20261216T143700Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host"
+               "&X-Amz-Signature=" + "0123456789abcdef" * 4)
+# How the file store answers: summary headers, breakdown headers.
+STORE_HEADERS = {
+    "attachment": ({"Content-Type": "application/pdf", "Content-Disposition": 'attachment; filename="statement.pdf"'},
+                   {"Content-Type": "application/octet-stream",
+                    "Content-Disposition": 'attachment; filename="breakdown.xlsx"'}),
+    "plain": ({"Content-Type": "application/pdf"}, {"Content-Type": "application/octet-stream"}),
+    "inline": ({"Content-Type": "application/pdf", "Content-Disposition": "inline"},
+               {"Content-Type": "application/octet-stream", "Content-Disposition": "inline"}),
+    # inline, but with the server's own dated file name, which the month check reads
+    "inline_named": (
+        {"Content-Type": "application/pdf",
+         "Content-Disposition": f'inline; filename="Statement_en_{FAKE_ACCOUNT}_20261101_20261128.pdf"'},
+        {"Content-Type": "application/octet-stream",
+         "Content-Disposition": f'inline; filename="Statement_en_{FAKE_ACCOUNT}_20261101_20261128.xlsx"'}),
+}
+
+
+class FakeFileStore:
+    """A second loopback host ("localhost", on 127.0.0.1 and ::1) that answers like
+    an object store's pre-signed file URL whose key itself starts with "/", so the
+    URL path starts with "//". It answers 403 unless the exact path and a signature
+    came. Each hit records whether the path kept its "//" and whether a cookie came.
+
+    It reads the raw request line: Python's http.server collapses a leading "//"
+    in self.path, and urlsplit("//x") would read "x" as a host."""
+
+    def __init__(self, scenario: Scenario, headers: str = "attachment", prefix: str = "//") -> None:
+        self.hits: list[dict] = []
+        self.prefix = prefix
+        store = self
+        lock = threading.Lock()
+        files = {"//statement/101/202/303/" + STORE_KEYS[kind]: (kind, data)
+                 for kind, data in (("summary", scenario.file_for("summary-2026-11")),
+                                    ("breakdown", scenario.file_for("breakdown-2026-11")))}
+        answers = dict(zip(("summary", "breakdown"), STORE_HEADERS[headers]))
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                target = self.raw_requestline.split()[1].decode("ascii")
+                path, _, query = target.partition("?")
+                with lock:
+                    store.hits.append({"path": path, "signed": "X-Amz-Signature=" in query,
+                                       "cookie": bool(self.headers.get("Cookie"))})
+                found = files.get(path)
+                if not found or "X-Amz-Signature=" not in query:
+                    body = b"<Error><Code>SignatureDoesNotMatch</Code></Error>"
+                    headers = {"Content-Type": "application/xml"}
+                    status = 403
+                else:
+                    kind, body = found
+                    headers, status = answers[kind], 200
+                self.send_response(status)
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self._servers = [ThreadingHTTPServer(("127.0.0.1", 0), Handler)]
+        self.port = self._servers[0].server_address[1]
+
+        class V6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        try:  # "localhost" may resolve to ::1 first
+            self._servers.append(V6Server(("::1", self.port), Handler))
+        except OSError:
+            pass
+
+    def url(self, kind: str) -> str:
+        return f"http://localhost:{self.port}{self.prefix}statement/101/202/303/{STORE_KEYS[kind]}?{STORE_QUERY}"
+
+    @property
+    def urls(self) -> dict[str, str]:
+        return {kind: self.url(kind) for kind in STORE_KEYS}
+
+    def __enter__(self) -> "FakeFileStore":
+        for server in self._servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        for server in self._servers:
+            server.shutdown()
+            server.server_close()
 
 
 def portal_config(portal: SyntheticPortal, root: Path, **overrides) -> dict:

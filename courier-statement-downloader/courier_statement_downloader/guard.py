@@ -39,7 +39,10 @@ and ``{month}`` as whole segments, and an optional trailing slash (a
 telemetry path such as ``/api/{n}/envelope/`` ends with one; matching stays
 exact, so ``/a/`` matches only ``/a/``). Quiet-write templates may also hold
 ``{n}`` (1-12 ASCII digits) once, inside one segment, and their host may hold
-``{n}`` once in its first label. Nothing else (no regex, no wildcards).
+``{n}`` once in its first label. A download path may start with exactly one
+``//`` (a file store's pre-signed file URL whose key itself starts with "/");
+it then matches only a path starting with exactly ``//`` whose rest is plain.
+Nothing else (no regex, no wildcards).
 """
 
 from __future__ import annotations
@@ -119,11 +122,19 @@ class PathTemplate:
     segments: tuple[str, ...]
 
     @classmethod
-    def parse(cls, text: object, *, digits: bool = False) -> "PathTemplate":
-        """digits: the template is a quiet write's and may hold ``{n}`` once."""
+    def parse(cls, text: object, *, digits: bool = False, leading_empty: bool = False) -> "PathTemplate":
+        """digits: the template is a quiet write's and may hold ``{n}`` once.
+        leading_empty: the template is a download path's and may start with
+        exactly one "//" (a file store key that itself starts with "/"); the
+        rest is read as any other template."""
 
         if not isinstance(text, str) or not text.startswith("/") or len(text) > 256:
             raise TemplateError("path template must be a string starting with /")
+        if leading_empty and text.startswith("//"):
+            rest = cls.parse(text[1:], digits=digits)
+            if not rest.segments:
+                raise TemplateError("path template must name a file after //")
+            return cls(text, ("",) + rest.segments)
         if text == "/":
             return cls(text, ())
         if text.count("{n}") > (1 if digits else 0):
@@ -142,6 +153,9 @@ class PathTemplate:
         return cls(text, tuple(parts))
 
     def matches(self, path: str) -> bool:
+        if self.segments[:1] == ("",):
+            # Exactly one leading "//", then a plain path: "///..." never matches.
+            return path.startswith("//") and PathTemplate(self.text[1:], self.segments[1:]).matches(path[1:])
         if not _path_is_plain(path):
             return False
         if path == "/":

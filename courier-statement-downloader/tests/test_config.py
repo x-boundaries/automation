@@ -442,5 +442,51 @@ class DigitPatternsOnlyWhereRuled(unittest.TestCase):
         self.refused(lambda c: c["portal"].update(landing_paths=["/home{n}"]))
 
 
+class DoubleSlashOnlyInDownloadPaths(unittest.TestCase):
+    """A file store's key may start with "/" (path "//..."): only guard.download_paths
+    may say so, with exactly one leading "//"."""
+
+    STORE = "//statement/{id}/{id}/{id}/{id}"
+
+    def data(self, mutate=None) -> dict:
+        data = with_read_operation(copy.deepcopy(filled_example()))
+        data["guard"].update(download_hosts=["files.example.com"], download_paths=[self.STORE])
+        if mutate:
+            mutate(data)
+        return data
+
+    def assert_refused(self, mutate) -> None:
+        with self.assertRaises(CourierError) as caught:
+            parse_config(self.data(mutate))
+        self.assertEqual(caught.exception.code, "LL_CONFIG_INVALID")
+
+    def test_download_paths_take_one_leading_double_slash(self) -> None:
+        config = parse_config(self.data())
+        self.assertEqual([t.text for t in config.download_paths], [self.STORE])
+        decision = config.build_guard().decide(
+            "GET", "https://files.example.com//statement/101/202/303/a1b2c3.pdf?X-Amz-Signature=ab12", navigation=True)
+        self.assertEqual((decision.allowed, decision.reason), (True, "statement_download"))
+
+    def test_download_paths_refuse_other_double_slashes(self) -> None:
+        for text in ("//", "///statement/{id}", "//statement//{id}", "/statement//{id}", "//statement/../{id}",
+                     "//statement/{n}"):
+            with self.subTest(text=text):
+                self.assert_refused(lambda d: d["guard"].update(download_paths=[text]))
+
+    def test_every_other_path_still_refuses_a_double_slash(self) -> None:
+        refresh = lambda d: d["guard"]["writes"][0]  # noqa: E731
+        for name, mutate in {
+            "statements path": lambda d: d["portal"].update(statements_path="//settings/statements"),
+            "landing path": lambda d: d["portal"].update(landing_paths=["//home"]),
+            "sign-in path": lambda d: d["portal"].update(login_paths=["//login"]),
+            "write path": lambda d: refresh(d).update(path="//index.php/"),
+            "quiet write path": lambda d: d["guard"].update(quiet_writes=[
+                {"purpose": "ignored", "method": "POST", "host": "t.example.net", "path": "//t"}]),
+            "read operation path": lambda d: d["guard"]["read_operations"][0].update(path="//index.php/"),
+        }.items():
+            with self.subTest(name=name):
+                self.assert_refused(mutate)
+
+
 if __name__ == "__main__":
     unittest.main()
