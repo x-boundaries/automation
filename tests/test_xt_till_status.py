@@ -149,7 +149,10 @@ class FakeBook:
     """Rows in the pinned SQL's shapes; ``calls`` records each read. A
     receipt's ``day`` is the day it was rung at the till (``CreatedTime``);
     ``doc_day`` is the till's POS day (``DocDate``), the same unless given
-    (#355: a counter left open keeps an older POS day)."""
+    (#355: a counter left open keeps an older POS day). #508: each receipt
+    has a receipt number (``DocNo``, fake ``R`` + 6 digits unless given);
+    ``extra`` records the reads by receipt key and by receipt number, made
+    only when the engine asks for them."""
 
     def __init__(self):
         self.members: dict[str, str] = {}
@@ -158,11 +161,14 @@ class FakeBook:
         self.sync = [{"Location": "OUT01", "LastSyncTime": FRESH_SYNC}, {"Location": "OUT02", "LastSyncTime": FRESH_SYNC}]
         self.clock = SERVER_NOW
         self.calls: list[tuple] = []
+        self.extra: list[dict] = []
         self.fail: Exception | None = None
         self.doc = 0
 
-    def __call__(self, numbers, start, end):
+    def __call__(self, numbers, start, end, **extra):
         self.calls.append((tuple(numbers), start, end))
+        if extra:
+            self.extra.append(extra)
         if self.fail is not None:
             raise self.fail
         keys = {n.strip().casefold() for n in numbers}
@@ -172,15 +178,35 @@ class FakeBook:
         receipts = [r for r in self.receipts if r["MemberNo"] is not None and r["MemberNo"].strip().casefold() in found
                     and in_read_window(r, start_at, end_at)]
         remarks = [r for r in self.remarks if in_read_window(r, start_at, end_at)]
-        return {"clock": self.clock, "sync": self.sync, "members": members, "receipts": receipts, "remarks": remarks}
+        doc_keys, doc_no = set(extra.get("doc_keys") or ()), extra.get("doc_no")
+        added = [self._row(r) for r in self.receipts if r["DocKey"] in doc_keys]
+        named = [self._row(r) for r in self.receipts if doc_no is not None and r["DocNo"].strip().casefold() == doc_no.strip().casefold()]
+        return {"clock": self.clock, "sync": self.sync, "members": members, "receipts": [self._row(r) for r in receipts], "remarks": remarks,
+                "added": added, "named": named}
 
-    def receipt(self, member_no, day: date, *, discount="15.00%", cancelled="F", positive=1, lines=1, doc_day=None, rung=True) -> int:
+    @staticmethod
+    def _row(row: dict) -> dict:
+        """As the pinned receipt reads return it: no ``DocNo`` column."""
+        return {k: v for k, v in row.items() if k != "DocNo"}
+
+    def receipt(self, member_no, day: date, *, discount="15.00%", cancelled="F", positive=1, lines=1, doc_day=None, rung=True,
+                doc_no: str | None = None) -> int:
         self.doc += 1
         for _ in range(lines):
-            self.receipts.append({"DocKey": self.doc, "DocDate": datetime.combine(doc_day or day, datetime.min.time()),
+            self.receipts.append({"DocKey": self.doc, "DocNo": doc_no or self.doc_no(self.doc),
+                                  "DocDate": datetime.combine(doc_day or day, datetime.min.time()),
                                   "CreatedTime": ring(day, rung), "Cancelled": cancelled,
                                   "IsPositive": positive, "MemberNo": member_no, "Discount": discount})
         return self.doc
+
+    @staticmethod
+    def doc_no(doc_key: int) -> str:
+        return f"R{doc_key:06d}"
+
+    def void(self, doc_key: int) -> None:
+        for row in self.receipts:
+            if row["DocKey"] == doc_key:
+                row["Cancelled"] = "T"
 
     def remark(self, text, day: date, *, doc_key=None, cancelled="F", positive=1, doc_day=None, rung=True) -> int:
         if doc_key is None:
@@ -413,6 +439,9 @@ class PinnedTextTests(unittest.TestCase):
         "members": "8e3b67c7c6d02fab6ee43a51c41c95d0521a8754e3a1f2b26386ff6054ec2e6d",
         "receipts": "b79fa3450d5d6bcdbdb6fb455317443d986279dbe133bdc31c133d5aebe64d7b",
         "remark": "2bbd68c93b1d1ed56ef6c415f41022cb65865ae99429f9fa512f0168f4b159b1",
+        # #508: the receipts added by hand (by key) and a receipt being added (by number).
+        "added_receipts": "10e9c422544a931cc44ec9ce921ef57d751b9204fca420113b012b118d056c0b",
+        "named_receipt": "93cf1847f08febddfb9352c014e42c19034ba1a102a1a76092d5db5c83be2f3f",
     }
     # Before #355 slice B (DocDate window and day); never again.
     DOCDATE_PINNED = {
@@ -1891,6 +1920,540 @@ class CliTests(Base):
         self.shopify.fail_read = "shopify_graphql_error"
         code, out = self.main("observe", "--config", path, factory=self.factory)
         self.assertEqual((code, out["failure_code"]), (1, "shopify_read_failed"))
+
+
+# --------------------------------------------------------------------------
+# #508: add-use and remove-use, a missed in-store use added by receipt
+# (15 Dec no-phone G0, slice 3, with its state model)
+# --------------------------------------------------------------------------
+
+RECEIPT_DAY = date(2026, 11, 20)
+JOB = "job-xt-add-1"
+
+
+class AddUseTests(Base):
+    """A till sale rung with no member on the receipt (the 15 Dec 18:07
+    kind) cannot be matched to a traveller. ``add-use`` records it against
+    a named code after the receipt passes read-only checks; every run then
+    counts it like a matched receipt. Fake data only."""
+
+    def no_phone_code(self, n=1, **kw) -> xt.XtCode:
+        """A traveller the till cannot match: no link and no Shopify phone."""
+        return self.shopify.add(make_code(n, **kw))
+
+    def walk_in(self, day=RECEIPT_DAY, **kw) -> str:
+        """A completed 15% receipt with no member on it; returns its DocNo."""
+        return self.book.doc_no(self.book.receipt(None, day, **kw))
+
+    def use(self, command, code, receipt, *, apply=True, by=JOB, config=None) -> dict:
+        engine = self.engine(config)
+        call = engine.add_use if command == "add-use" else engine.remove_use
+        result = call(code_name=code, receipt=receipt, by=by, apply=apply)
+        self.assert_private(result)
+        self.assertNotIn(receipt, json.dumps(result))  # the receipt number is masked to its last 3
+        return result
+
+    def refused(self, command, code, receipt, *, by=JOB, config=None) -> str:
+        return self.code(lambda: self.use(command, code, receipt, by=by, config=config))
+
+    def table(self, name: str) -> int:
+        ledger = self.ledgers[0] if self.ledgers else self.ledger()
+        return ledger.conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+
+    def tables(self) -> dict[str, int]:
+        return {name: self.table(name) for name in ("added_uses", "runs", "travellers", "reviews", "code_writes")}
+
+    def limit(self, code: xt.XtCode) -> int:
+        return self.shopify.store[code.gid].usage_limit
+
+    def test_accepted_add_counts_like_a_matched_receipt_and_remove_use_takes_it_back(self):
+        code = self.no_phone_code(1)
+        receipt = self.walk_in()
+        self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 0)  # nothing on the receipt links it to the code
+        dry = self.use("add-use", code.name, receipt, apply=False)
+        self.assertEqual((dry["status"], dry["command"], dry["in_store_uses"], dry["in_store_uses_after"]), ("ok", "add-use-dry-run", 0, 1))
+        self.assertEqual(dry["receipt_masked"], xt.mask(receipt))
+        self.assertTrue(dry["receipt_masked"].endswith(receipt[-3:]) and receipt[:-3] not in dry["receipt_masked"])
+        self.assertEqual(set(dry["checks"]), set(xt.ADD_USE_CHECKS))
+        self.assertEqual(self.table("added_uses"), 0)
+        done = self.use("add-use", code.name.lower(), receipt)  # the code name in any case
+        self.assertEqual((done["status"], done["command"]), ("ok", "add-use"))
+        self.assertEqual(self.table("added_uses"), 1)
+        observe = self.run_engine()
+        self.assertEqual((observe["counts"]["in_store_uses"], observe["counts"]["added_uses"], observe["counts"]["would_lower"]), (1, 1, 1))
+        applied = self.run_engine(apply=True)
+        self.assertEqual(self.limit(code), 2)
+        self.assertNotIn("limit_changed_outside", applied["alerts"])
+        removed = self.use("remove-use", code.name, receipt)
+        self.assertEqual((removed["status"], removed["command"]), ("ok", "remove-use"))
+        again = self.run_engine(apply=True)
+        self.assertEqual((again["counts"]["raised"], again["counts"]["in_store_uses"], self.limit(code)), (1, 0, 3))
+        self.assertNotIn("added_uses", again["counts"])
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2), ("limit", code.gid, 3)])
+
+    def test_each_refusal_reason_writes_nothing(self):
+        """The receipt and code checks, each refused with its plain reason
+        and no ledger row or run row."""
+
+        def code_setup(**kw):
+            def setup():
+                return self.no_phone_code(1, **kw).name, self.walk_in()
+            return setup
+
+        def receipt_setup(**kw):
+            def setup():
+                return self.no_phone_code(1, ends=date(2026, 11, 25)).name, self.walk_in(**kw)
+            return setup
+
+        def counted_by_member():
+            code, member_no = self.guest_code(1)
+            return code.name, self.book.doc_no(self.book.receipt(member_no, RECEIPT_DAY))
+
+        def traveller_is_member():
+            code, _member_no = self.guest_code(1, member_type="MEMBER")
+            return code.name, self.walk_in()
+
+        def traveller_type_unknown():
+            code, _member_no = self.guest_code(1, member_type="OTHER")
+            return code.name, self.walk_in()
+
+        def another_persons_member_no():
+            self.book.members[sg(9)] = "MEMBER"
+            return self.no_phone_code(1).name, self.book.doc_no(self.book.receipt(sg(9), RECEIPT_DAY))
+
+        def member_travellers_own_receipt():
+            # A MEMBER traveller's own sale, which no run counts, given to another traveller's code.
+            self.guest_code(2, member_type="MEMBER")
+            return self.no_phone_code(1).name, self.book.doc_no(self.book.receipt(sg(2), RECEIPT_DAY))
+
+        def ambiguous():
+            self.book.receipt(None, RECEIPT_DAY, doc_no="R777777")
+            self.book.receipt(None, RECEIPT_DAY, doc_no="R777777")
+            return self.no_phone_code(1).name, "R777777"
+
+        cases = [
+            ("receipt_not_found", lambda: (self.no_phone_code(1).name, "R999999")),
+            ("receipt_ambiguous", ambiguous),
+            ("receipt_cancelled", receipt_setup(cancelled="T")),
+            ("receipt_not_above_zero", receipt_setup(positive=0)),
+            ("receipt_no_member_rate_line", receipt_setup(discount="20.00%")),
+            ("receipt_no_member_rate_line", receipt_setup(discount=None)),
+            ("receipt_time_missing", receipt_setup(rung=None)),
+            ("receipt_outside_code_days", receipt_setup(day=date(2026, 10, 31))),  # before the code was made
+            ("receipt_outside_code_days", receipt_setup(day=date(2026, 11, 26))),  # after its end day
+            ("receipt_already_counted", counted_by_member),
+            ("traveller_member", traveller_is_member),
+            ("traveller_type_other", traveller_type_unknown),
+            ("receipt_has_member_no", another_persons_member_no),
+            ("receipt_has_member_no", member_travellers_own_receipt),
+            ("code_not_found", lambda: ("XT-INV999999", self.walk_in())),
+            ("code_not_active", code_setup(status="EXPIRED")),
+            ("code_not_xt_shape", code_setup(problem="combines")),
+            ("code_out_of_scope", code_setup(created=TODAY - timedelta(days=500))),
+            ("code_uses_full", code_setup(online=3)),
+        ]
+        for expected, setup in cases:
+            with self.subTest(expected=expected):
+                self.shopify.store.clear()
+                doc, self.book = self.book.doc, FakeBook()
+                self.book.doc = doc
+                self.sync_links.clear()
+                code, receipt = setup()
+                before = self.tables()
+                self.assertEqual(self.refused("add-use", code, receipt), expected)
+                self.assertEqual(self.tables(), before)
+
+    def test_counted_by_the_remark_or_by_another_code_is_already_counted(self):
+        remark_config = self.cfg(sql=dict(raw_config(self.root, self.sync_root, self.core_root)["sql"], remark_column="Remarks"))
+        first, second = self.no_phone_code(1), self.no_phone_code(2)
+        named = self.book.receipt(None, RECEIPT_DAY)
+        self.book.remark(first.name, RECEIPT_DAY, doc_key=named)
+        self.assertEqual(self.refused("add-use", second.name, self.book.doc_no(named), config=remark_config), "receipt_already_counted")
+        receipt = self.walk_in()
+        self.use("add-use", first.name, receipt)
+        self.assertEqual(self.refused("add-use", second.name, receipt), "receipt_already_counted")
+        self.assertEqual(self.refused("add-use", first.name, receipt), "already_added")
+
+    def test_a_receipt_active_on_a_code_no_longer_read_is_refused_not_crashed(self):
+        gone, other = self.no_phone_code(1), self.no_phone_code(2)
+        receipt = self.walk_in()
+        self.use("add-use", gone.name, receipt)
+        del self.shopify.store[gone.gid]  # deleted in Shopify: its added use is left uncounted, still active
+        self.assertEqual(self.run_engine()["counts"]["added_use_not_counted:code_not_read"], 1)
+        self.assertEqual(self.refused("add-use", other.name, receipt), "receipt_already_counted")
+
+    def test_arguments_and_read_failures_are_refused(self):
+        code = self.no_phone_code(1)
+        receipt = self.walk_in()
+        for bad in (("MG-1", receipt, JOB), (code.name, "", JOB), (code.name, "R1; DROP", JOB), (code.name, "R" * 31, JOB),
+                    (code.name, receipt, "A Person"), (code.name, receipt, ""), (code.name, receipt, None), (None, receipt, JOB)):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.refused("add-use", bad[0], bad[1], by=bad[2]), "xt_arguments_invalid")
+                self.assertEqual(self.refused("remove-use", bad[0], bad[1], by=bad[2]), "xt_arguments_invalid")
+        self.shopify.fail_read = "shopify_graphql_error"
+        self.assertEqual(self.refused("add-use", code.name, receipt), "shopify_read_failed")
+        self.shopify.fail_read = None
+        self.shopify.complete = False
+        self.assertEqual(self.refused("add-use", code.name, receipt), "shopify_read_failed")
+        self.shopify.complete = True
+        self.book.fail = RuntimeError("down")
+        self.assertEqual(self.refused("add-use", code.name, receipt), "sql_read_failed")
+        self.assertEqual(self.table("added_uses"), 0)
+
+    def test_void_after_add_drops_the_use_and_raises_the_limit_back(self):
+        code = self.no_phone_code(1)
+        receipt = self.walk_in()
+        self.use("add-use", code.name, receipt)
+        self.run_engine(apply=True)
+        self.assertEqual(self.limit(code), 2)
+        self.book.void(self.book.doc)
+        result = self.run_engine(apply=True)
+        self.assertEqual((result["counts"]["raised"], self.limit(code)), (1, 3))
+        self.assertEqual(result["counts"]["added_use_not_counted:receipt_cancelled"], 1)
+        self.assertEqual(result["refs"][0], {"code": "added_use_not_counted", "xt_code": code.name, "reason": "receipt_cancelled",
+                                             "receipt_masked": xt.mask(receipt)})
+
+    def test_void_after_a_close_never_reopens_the_code(self):
+        code = self.no_phone_code(1, online=2)
+        self.use("add-use", code.name, self.walk_in())
+        self.run_engine(apply=True)
+        self.assertEqual(self.shopify.store[code.gid].status, "EXPIRED")
+        self.book.void(self.book.doc)
+        result = self.run_engine(apply=True)
+        self.assertIn("closed_then_voided", result["alerts"])
+        self.assertEqual(self.shopify.writes, [("close", code.gid, None)])
+
+    def test_limit_floor_and_cap(self):
+        """Added uses lower the limit 2, 1, then close (never 0); taken back,
+        the limit goes up to 3 and never above; a closed code stays closed."""
+        code = self.no_phone_code(1)
+        receipts = [self.walk_in(day=RECEIPT_DAY + timedelta(days=i)) for i in range(3)]
+        for receipt in receipts:
+            self.use("add-use", code.name, receipt)
+            self.run_engine(apply=True)
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2), ("limit", code.gid, 1), ("close", code.gid, None)])
+        self.use("remove-use", code.name, receipts[2])
+        self.assertIn("closed_then_voided", self.run_engine(apply=True)["alerts"])
+        self.assertEqual(len(self.shopify.writes), 3)
+        other = self.no_phone_code(2)
+        receipt = self.walk_in()
+        self.use("add-use", other.name, receipt)
+        self.run_engine(apply=True)
+        self.use("remove-use", other.name, receipt)
+        self.run_engine(apply=True)
+        self.run_engine(apply=True)
+        self.assertEqual([w for w in self.shopify.writes if w[1] == other.gid], [("limit", other.gid, 2), ("limit", other.gid, 3)])
+
+    def test_state_model(self):
+        """G0 state model for slice 3: command x state of (code, receipt)."""
+        matrix = [
+            # (state, command, expected result, active rows after, run counts the use)
+            ("none", "add-use", "ok", 1, True),
+            ("none", "remove-use", "not_found", 0, False),
+            ("active", "add-use", "already_added", 1, True),
+            ("active", "remove-use", "ok", 0, False),
+            ("removed", "add-use", "ok", 1, True),
+            ("removed", "remove-use", "not_found", 0, False),
+        ]
+        for state, command, expected, active_after, counted in matrix:
+            with self.subTest(state=state, command=command):
+                # A fresh code and receipt per row; receipt keys stay unique across rows, as in AutoCount.
+                self.shopify.store.clear()
+                doc, self.book = self.book.doc, FakeBook()
+                self.book.doc = doc
+                code = self.no_phone_code(100 + len(self.book.receipts) + doc)
+                receipt = self.walk_in()
+                if state in ("active", "removed"):
+                    self.use("add-use", code.name, receipt)
+                if state == "removed":
+                    self.use("remove-use", code.name, receipt)
+                if expected == "ok":
+                    self.assertEqual(self.use(command, code.name, receipt)["status"], "ok")
+                else:
+                    self.assertEqual(self.refused(command, code.name, receipt), expected)
+                active = self.ledgers[0].conn.execute("SELECT COUNT(*) FROM added_uses WHERE code_gid = ? AND removed_at IS NULL",
+                                                      (code.gid,)).fetchone()[0]
+                self.assertEqual(active, active_after)
+                self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 1 if counted else 0)
+
+    def test_dry_runs_write_nothing_and_add_use_writes_only_its_row(self):
+        self.guest_code(5)  # a matched traveller: a run would record it
+        self.sync_links.append((customer_gid(6), sg(6)))
+        self.sync_links.append((customer_gid(6), sg(7)))  # a link conflict: a run would record a review
+        self.shopify.add(make_code(6))
+        code = self.no_phone_code(1)
+        receipt = self.walk_in()
+        self.ledger()
+        before = self.tables()
+        self.use("add-use", code.name, receipt, apply=False)
+        self.assertEqual(self.tables(), before)
+        self.use("add-use", code.name, receipt)
+        self.assertEqual(self.tables(), dict(before, added_uses=1, runs=before["runs"] + 1))
+        after_add = self.tables()
+        self.use("remove-use", code.name, receipt, apply=False)
+        self.assertEqual(self.tables(), after_add)
+        self.assertEqual(self.ledgers[0].conn.execute("SELECT COUNT(*) FROM added_uses WHERE removed_at IS NULL").fetchone()[0], 1)
+
+    def test_empty_ledger_reads_and_counts_exactly_as_before(self):
+        code, member_no = self.guest_code(1)
+        self.book.receipt(member_no, RECEIPT_DAY)
+        result = self.run_engine()
+        self.assertEqual(self.book.extra, [])  # the book is read as before #508, with no receipt-key read
+        self.assertEqual(result["counts"]["in_store_uses"], 1)
+        self.assertFalse([key for key in result["counts"] if key.startswith("added_use")])
+        self.use("add-use", code.name, self.walk_in(day=RECEIPT_DAY + timedelta(days=1)))
+        self.book.extra.clear()
+        self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 2)
+        self.assertEqual(self.book.extra, [{"doc_keys": [2]}])
+
+    def test_a_use_counted_later_by_the_remark_is_never_counted_twice(self):
+        remark_config = dict(raw_config(self.root, self.sync_root, self.core_root)["sql"], remark_column="Remarks")
+        code = self.no_phone_code(1)
+        receipt = self.walk_in()
+        self.use("add-use", code.name, receipt)
+        self.book.remark(code.name, RECEIPT_DAY, doc_key=self.book.doc)
+        result = self.run_engine(sql=remark_config)
+        self.assertEqual((result["counts"]["in_store_uses"], result["counts"]["added_use_not_counted:receipt_already_counted"]), (1, 1))
+
+    def test_a_member_number_put_on_the_receipt_later_drops_the_use(self):
+        """Recounted like add-use checks: another person's member number put
+        on the receipt after the add leaves the use uncounted; the traveller's
+        own number counts it once, by that number."""
+        self.book.members[sg(9)] = "MEMBER"
+        for whose, counts in (("own", {"in_store_uses": 1, "added_use_not_counted:receipt_already_counted": 1}),
+                              ("other", {"in_store_uses": 0, "added_use_not_counted:receipt_has_member_no": 1})):
+            with self.subTest(whose=whose):
+                self.shopify.store.clear()
+                self.sync_links.clear()
+                code, member_no = self.guest_code(1 if whose == "own" else 2)
+                receipt = self.walk_in()
+                self.use("add-use", code.name, receipt)
+                for row in self.book.receipts:
+                    if row["DocKey"] == self.book.doc:
+                        row["MemberNo"] = member_no if whose == "own" else sg(9)
+                result = self.run_engine()
+                self.assertEqual({key: result["counts"].get(key, 0) for key in counts}, counts)
+
+    def test_ledger_checks_for_added_uses(self):
+        ledger = self.ledger()
+        row = {"use_id": "xa-" + "0" * 32, "code_gid": code_gid(1), "code_name": code_name(1), "doc_key": 5, "doc_no": "R000005",
+               "added_by": JOB, "added_run_id": "r", "added_at": "t"}
+
+        def insert(**values):
+            data = dict(row, **values)
+            with ledger.tx() as conn:
+                conn.execute("INSERT INTO added_uses(%s) VALUES (%s)" % (", ".join(data), ", ".join("?" for _ in data)), tuple(data.values()))
+
+        for bad in ({"removed_by": JOB, "removed_run_id": "r", "removed_at": "t"}, {"code_gid": customer_gid(1)}, {"code_name": "MG-1"},
+                    {"doc_key": "R5"}, {"doc_key": 0}, {"doc_no": ""}, {"use_id": "x"}, {"added_by": ""}):
+            with self.subTest(bad=bad), self.assertRaises(sqlite3.DatabaseError):
+                insert(**bad)
+        insert()
+        with self.assertRaises(sqlite3.DatabaseError):
+            insert(use_id="xa-" + "1" * 32, code_gid=code_gid(2), code_name=code_name(2))  # one active use per receipt
+        for statement in ("DELETE FROM added_uses", "UPDATE added_uses SET doc_key = 6", "UPDATE added_uses SET code_gid = '%s'" % code_gid(2)):
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.DatabaseError):
+                with ledger.tx() as conn:
+                    conn.execute(statement)
+        with ledger.tx() as conn:
+            conn.execute("UPDATE added_uses SET removed_by = ?, removed_run_id = 'r2', removed_at = 't2'", (JOB,))
+        with self.assertRaises(sqlite3.DatabaseError):
+            with ledger.tx() as conn:
+                conn.execute("UPDATE added_uses SET removed_by = NULL, removed_run_id = NULL, removed_at = NULL")  # never active again
+        insert(use_id="xa-" + "2" * 32)  # added again: a new row
+
+    def test_ledger_stays_version_2_for_the_member_sync_reader(self):
+        """The member sign-up sync reads this ledger and accepts only version
+        2, and older XT code accepts a version 2 ledger with the extra table:
+        the table is added in place, with no version change."""
+        old = xt.XtLedger(self.root, clock=lambda: self.now)
+        with old.tx() as conn:
+            conn.execute("DROP TABLE added_uses")  # a ledger made before #508
+        old.init_meta(self.cfg())
+        old.close()
+        code = self.no_phone_code(1)
+        self.use("add-use", code.name, self.walk_in())
+        conn = self.ledgers[0].conn
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(xb_member_sync.XT_LEDGER_VERSION, xt.SCHEMA_VERSION)
+        config = self.cfg()
+        binding = mock.Mock(autocount_book=config.autocount_book, shopify=mock.Mock(store_gid=config.shopify.store_gid,
+                                                                                    shop_domain=config.shopify.shop_domain))
+        self.assertEqual(xb_member_sync.read_xt_created(self.root, binding), frozenset())
+        self.assertEqual(xt.ledger_digest(self.root, hours=24, now=self.now, config=config)["status"], "ok")
+
+    def test_status_shows_added_uses(self):
+        code = self.no_phone_code(1)
+        receipt = self.walk_in()
+        self.use("add-use", code.name, receipt)
+        self.use("remove-use", code.name, receipt)
+        self.use("add-use", code.name, receipt)
+        self.assertEqual(self.ledgers[0].status(self.cfg())["added_uses"], {"active": 1, "removed": 1})
+
+
+class AddUseReadTests(unittest.TestCase):
+    """#508's two pinned reads through the real SQL session and ``read_book``."""
+
+    class Session:
+        def __init__(self, sent):
+            self.sent = sent
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def read_identity(self):
+            return {}
+
+        def read_clock(self):
+            return SERVER_NOW
+
+        def read_sync(self):
+            return []
+
+        def read_members(self, batch):
+            self.sent.append(("members", tuple(batch)))
+            return [{"MemberNo": batch[0], "MemberType": "GUEST"}]
+
+        def read_receipts(self, start, end, batch):
+            self.sent.append(("receipts", tuple(batch)))
+            return []
+
+        def read_remarks(self, start, end):
+            return []
+
+        def read_receipts_by_key(self, batch):
+            self.sent.append(("added", tuple(batch)))
+            return []
+
+        def read_receipt_by_no(self, doc_no):
+            self.sent.append(("named", doc_no))
+            return []
+
+    def read(self, **extra):
+        root = Path(tempfile.mkdtemp(prefix="xb-xt-sql-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        config = xt.parse_config(raw_config(root, root, root))
+        sent: list = []
+        source = mock.Mock(open_session=lambda: self.Session(sent))
+        with mock.patch.object(xt.stock, "check_identity", lambda *a: None):
+            snapshot = xt.read_book(source, config, numbers=[sg(1)], start=date(2026, 11, 1), end=date(2026, 12, 2), environ={}, **extra)
+        return sent, snapshot
+
+    def test_no_added_use_sends_exactly_the_reads_before_508(self):
+        sent, snapshot = self.read()
+        self.assertEqual(sent, [("members", (sg(1),)), ("receipts", (sg(1),))])
+        self.assertEqual((snapshot["added"], snapshot["named"]), ([], []))
+
+    def test_added_uses_and_a_named_receipt_are_read_in_the_same_session(self):
+        keys = list(range(1, xt.MEMBER_BATCH + 3))
+        sent, _snapshot = self.read(doc_keys=keys, doc_no="R000123")
+        self.assertEqual(sent[2:], [("added", tuple(keys[:xt.MEMBER_BATCH])), ("added", tuple(keys[xt.MEMBER_BATCH:])), ("named", "R000123")])
+
+    def test_the_real_engine_passes_the_508_reads_to_read_book(self):
+        """The engine the CLI builds asks ``read_book`` for the added
+        receipts and the named one (a run with an added use, and add-use)."""
+        root = Path(tempfile.mkdtemp(prefix="xb-xt-engine-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        config = xt.parse_config(raw_config(root, root, root))
+        ledger = xt.XtLedger(root)
+        self.addCleanup(ledger.close)
+        environ = {name: "fake-" + str(i) * 32 for i, name in enumerate(sorted(config.shopify.auth_env.values()))}
+        engine = xt.build_real_engine(config, ledger, environ=environ, apply=False)
+        book = {"receipts": [], "remarks": [], "members": [], "added": [], "named": []}
+        with mock.patch.object(xt, "read_book", return_value=book) as read:
+            self.assertIs(engine._read_book([sg(1)], date(2026, 11, 1), date(2026, 12, 1), [5], "R000005"), book)
+            self.assertIs(engine._read_book([sg(1)], date(2026, 11, 1), date(2026, 12, 1), []), book)
+        first, second = read.call_args_list
+        self.assertEqual((first.kwargs["doc_keys"], first.kwargs["doc_no"]), ([5], "R000005"))
+        self.assertNotIn("doc_keys", second.kwargs)
+        self.assertNotIn("doc_no", second.kwargs)
+
+    def test_the_session_sends_the_pinned_texts_with_their_parameters(self):
+        class Cursor:
+            description = [("DocKey",)]
+
+            def __init__(self, sent):
+                self.sent = sent
+
+            def execute(self, sql, *params):
+                self.sent.append((sql, params))
+
+            def fetchall(self):
+                return []
+
+        class Connection:
+            timeout = None
+
+            def __init__(self):
+                self.sent = []
+
+            def cursor(self):
+                return Cursor(self.sent)
+
+        root = Path(tempfile.mkdtemp(prefix="xb-xt-sql-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        connection = Connection()
+        session = xt.SqlSession(connection, xt.parse_config(raw_config(root, root, root)), RuntimeError)
+        session.read_receipts_by_key([7, 9])
+        session.read_receipt_by_no("R000123")
+        (added_sql, added_params), (named_sql, named_params) = connection.sent[-2:]
+        self.assertEqual((added_sql, named_sql), (xt.ADDED_RECEIPTS_QUERY, xt.NAMED_RECEIPT_QUERY))
+        self.assertEqual(added_params, (7, 9) + (None,) * (xt.MEMBER_BATCH - 2))
+        self.assertEqual(named_params, ("R000123",))
+        for text in (xt.ADDED_RECEIPTS_QUERY, xt.NAMED_RECEIPT_QUERY):
+            xt.pos.assert_read_only(text)
+            for column in ("Name", "Phone", "Mobile", "Email", "Address", "Amount", "Remarks"):
+                self.assertNotRegex(text, rf"\b{column}\b")
+            self.assertIn("CASE WHEN p.Total > 0 THEN 1 ELSE 0 END AS IsPositive", text)
+        self.assertTrue(named_sql.endswith("WHERE p.DocNo = ?"))
+
+
+class AddUseCliTests(CliTests):
+    def test_add_use_dry_run_apply_remove_and_refusal_exit_codes(self):
+        path = str(self.write_config())
+        self.main("init", "--config", path)
+        code = self.shopify.add(make_code(1))
+        receipt = self.book.doc_no(self.book.receipt(None, RECEIPT_DAY))
+        exit_code, out = self.main("add-use", "--config", path, "--code", code.name, "--receipt", receipt, "--by", JOB, factory=self.factory)
+        self.assertEqual((exit_code, out["command"]), (0, "add-use-dry-run"))
+        exit_code, out = self.main("add-use", "--config", path, "--code", code.name, "--receipt", receipt, "--by", JOB, "--apply",
+                                   factory=self.factory)
+        self.assertEqual((exit_code, out["command"]), (0, "add-use"))
+        self.assertNotIn(receipt, json.dumps(out))
+        exit_code, out = self.main("add-use", "--config", path, "--code", code.name, "--receipt", receipt, "--by", JOB, "--apply",
+                                   factory=self.factory)
+        self.assertEqual((exit_code, out), (2, {"status": "refused", "code": "already_added"}))
+        exit_code, out = self.main("observe", "--config", path, factory=self.factory)
+        self.assertEqual(out["counts"]["in_store_uses"], 1)
+        exit_code, out = self.main("remove-use", "--config", path, "--code", code.name, "--receipt", receipt, "--by", JOB, "--apply",
+                                   factory=self.factory)
+        self.assertEqual((exit_code, out["command"]), (0, "remove-use"))
+        self.assertEqual(self.main("status", "--config", path)[1]["added_uses"], {"active": 0, "removed": 1})
+
+    def test_add_use_refuses_a_receipt_with_a_member_number_on_it(self):
+        """A mistyped receipt number most likely lands on a member's 15% sale:
+        any member number on the receipt is refused, dry run or not."""
+        path = str(self.write_config())
+        self.main("init", "--config", path)
+        code = self.shopify.add(make_code(1))
+        receipt = self.book.doc_no(self.book.receipt(sg(9), RECEIPT_DAY))  # someone else's member number
+        for apply in ((), ("--apply",)):
+            exit_code, out = self.main("add-use", "--config", path, "--code", code.name, "--receipt", receipt, "--by", JOB, *apply,
+                                       factory=self.factory)
+            self.assertEqual((exit_code, out), (2, {"status": "refused", "code": "receipt_has_member_no"}))
+        self.assertEqual(self.main("status", "--config", path)[1]["added_uses"], {"active": 0, "removed": 0})
+
+    def test_add_use_while_a_run_holds_the_ledger_is_a_hold_not_ok(self):
+        path = str(self.write_config())
+        self.main("init", "--config", path)
+        holder = xt.XtLedger(self.root, clock=lambda: self.now)
+        self.addCleanup(holder.close)
+        exit_code, out = self.main("add-use", "--config", path, "--code", code_name(1), "--receipt", "R000001", "--by", JOB, "--apply",
+                                   factory=self.factory)
+        self.assertEqual((exit_code, out["status"]), (3, "busy"))
 
 
 if __name__ == "__main__":
