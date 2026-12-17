@@ -2869,6 +2869,9 @@ NOTE_UNCHECKED = ("Trip cancelled, but this row's code or customer ID is not as 
 NOTE_HELD = "Held: too many code changes in one run; nothing changed. Tell XB."
 NOTE_FAILED = "Shopify did not confirm the end date change; tried again at the next run."
 NOTE_NO_CODE = "Trip cancelled: no code made."
+NOTE_OUTSIDE = ("Code end date was changed outside the automation (for example closed after 3 uses), so it was not "
+                "changed. Tell XB if the trip dates need it.")
+TILL_CLOSED = "2026-11-23T05:12:00Z"  # the XT till status tool closed the code at 3 uses: its end is the close time
 CHECK_TRIP = "Check: Trip status (leave it blank or pick Cancelled)."
 
 
@@ -3079,7 +3082,7 @@ class XtTripChangeCancelTests(XtBase):
             self.cell("Message", 4): ended_note("24 Nov 2026 10:00")})
 
     def test_a_code_already_ended_on_a_cancelled_row_is_marked_without_a_write(self):
-        rows = [tmade(1, "Cancelled"), tcancelled(2), tcancelled(3, ends=TODAY - 1)]
+        rows = [tmade(1, "Cancelled", ends=serial(2026, 11, 20)), tcancelled(2), tcancelled(3, ends=TODAY - 1)]
         base = self.run_check(*rows)
         self.assertEqual([c["row"] for c in self.checks(base)], [2, 3], "a code the sheet shows ended before today is "
                                                                          "not read again")
@@ -3094,7 +3097,7 @@ class XtTripChangeCancelTests(XtBase):
         rows = [tmade(1, departure=serial(2028, 1, 10)), tmade(2, deposit=serial(2027, 1, 5), status="ADOPTED"),
                 tmade(3, departure=serial(2028, 2, 1))]
         base = self.run_check(*rows)
-        nodes = {"XT-INV000001": trip_node(1), "XT-INV000002": trip_node(2), "XT-INV000003": trip_node(3, ends=None)}
+        nodes = {"XT-INV000001": trip_node(1), "XT-INV000002": trip_node(2), "XT-INV000003": trip_node(3)}
         decided = self.decide_trip(base, nodes)
         writes = self.ends_writes(decided)
         self.assertEqual([(w["row"], w["op"], w["variables"]["basicCodeDiscount"]) for w in writes],
@@ -3134,6 +3137,118 @@ class XtTripChangeCancelTests(XtBase):
             self.cell("Code status", 2): "DONE", self.cell("Discount code", 2): "XT-INV000001",
             self.cell("Shopify end date (SGT)", 2): RULE_END, self.cell("Code valid until", 2): RULE_END,
             self.cell("Message", 2): back})
+
+    # ---- a code ended or changed outside the automation (G2 round 1, M1) ---- #
+    # The XT till status tool closes a code at 3 uses (online and in store) with discountCodeDeactivate, which sets its
+    # end to the close time. The row is untouched, so the code's end is no longer one this automation wrote: the end of
+    # the day in the row's end-date cell (or, on a cancelled row, a time on that day). Moving or restoring it would
+    # reopen a used-up code for a 4th use. Such a code gets one standing note and no write.
+    def test_a_code_closed_at_the_till_is_never_reopened_by_a_date_sync(self):
+        last_day = "2027-11-03T05:12:00Z"  # closed on its last day: the cell's day, but not the 23:59:59 written
+        rows = [tmade(1), tmade(2, departure=serial(2028, 1, 10)), tmade(3), tmade(4, message=NOTE_OUTSIDE)]
+        base = self.run_check(*rows)
+        nodes = {"XT-INV000001": trip_node(1, ends=TILL_CLOSED), "XT-INV000002": trip_node(2, ends=TILL_CLOSED),
+                 "XT-INV000003": trip_node(3, ends=last_day), "XT-INV000004": trip_node(4, ends=TILL_CLOSED)}
+        decided = self.decide_trip(base, nodes)
+        self.assertEqual(self.ends_writes(decided), [])
+        self.assertEqual([(u["row"], u.get("note_only"), u["message"]) for u in decided["updates"]],
+                         [(2, True, NOTE_OUTSIDE), (3, True, NOTE_OUTSIDE), (4, True, NOTE_OUTSIDE)],
+                         "one standing note, not written again while it stands")
+        self.assertEqual((decided["problems"], decided["summary"]["code_changes"]), ([], 0))
+        dry = self.decide_trip(self.run_check(*rows, dry=True), nodes)
+        self.assertEqual([p["status"] for p in dry["plan"] if str(p["status"]).startswith("would")], [])
+        # A code with no end date, or with an end changed by hand in Shopify (even by one second), is not this
+        # automation's either.
+        for ends in (None, "2027-12-31T15:59:59Z", "2027-11-03T15:59:58Z", "2027-11-03T16:00:00Z"):
+            with self.subTest(ends=ends):
+                decided = self.decide_trip(self.run_check(tmade(1, departure=serial(2028, 1, 10))),
+                                           {"XT-INV000001": trip_node(1, ends=ends)})
+                self.assertEqual(self.ends_writes(decided), [])
+                self.assertEqual([(u["row"], u["message"]) for u in decided["updates"]], [(2, NOTE_OUTSIDE)])
+        # Put right by hand (the end the row shows again): the note is cleared.
+        decided = self.decide_trip(self.run_check(tmade(1, message=NOTE_OUTSIDE)), {"XT-INV000001": trip_node(1)})
+        self.assertEqual([(u["row"], u.get("note_only"), u["message"]) for u in decided["updates"]], [(2, True, "")])
+
+    def test_a_till_closed_code_cancelled_then_cleared_is_never_reopened(self):
+        rows = [tmade(1, "Cancelled")]
+        decided = self.decide_trip(self.run_check(*rows), {"XT-INV000001": trip_node(1, ends=TILL_CLOSED)})
+        self.assertEqual(self.ends_writes(decided), [])
+        closed = ended_note("23 Nov 2026 13:12")
+        self.assertEqual([(u["row"], u["status"], u["code"], u["message"]) for u in decided["updates"]],
+                         [(2, "CANCELLED", "CANCELLED XT-INV000001", closed)])
+        self.assertEqual(self.cells(decided, rows), {
+            self.cell("Code status", 2): "CANCELLED", self.cell("Discount code", 2): "CANCELLED XT-INV000001",
+            self.cell("Message", 2): closed}, "the end-date cells keep the end this automation wrote")
+        # Cleared: the code's end is the till's, not one on the row, so it is not restored.
+        cleared = tcancelled(1, "", ends=RULE_END, message=closed)
+        decided = self.decide_trip(self.run_check(cleared), {"XT-INV000001": trip_node(1, ends=TILL_CLOSED)})
+        self.assertEqual(self.ends_writes(decided), [])
+        self.assertEqual([(u["row"], u.get("note_only"), u["message"]) for u in decided["updates"]],
+                         [(2, True, NOTE_OUTSIDE)])
+        # A cancelled row whose code was given another end by hand is not restored either.
+        for ends in (None, "2026-11-25T01:00:00Z"):
+            with self.subTest(ends=ends):
+                decided = self.decide_trip(self.run_check(tcancelled(1, "")), {"XT-INV000001": trip_node(1, ends=ends)})
+                self.assertEqual(self.ends_writes(decided), [])
+                self.assertEqual([(u["row"], u["message"]) for u in decided["updates"]], [(2, NOTE_OUTSIDE)])
+
+    def test_end_to_end_a_till_closed_code_stays_closed(self):
+        run = settings(SHEET_LAYOUT=layout(trip_status=TRIP_STATUS))
+        shop = {"XT-INV000001": trip_node(1, ends=TILL_CLOSED)}
+
+        def shopify(l):
+            return trip_answer(l, shop)
+
+        def no_write(write):
+            self.fail("a till-closed code got a Shopify write: %s" % write["op"])
+
+        def written(trail, cells):
+            # What the sheet write puts in each cell, by its column letter.
+            for d in (trail.get("built") or {}).get("body", {}).get("data", []):
+                column = re.match(r"[A-Z]+", d["range"].split("!")[1]).group(0)
+                index = sum((ord(ch) - 64) * 26 ** k for k, ch in enumerate(reversed(column))) - 1
+                cells += [""] * (index + 1 - len(cells))
+                cells[index] = d["values"][0][0]
+            return cells
+
+        cells = tmade(1)
+        steps = (("untouched", None, None, NOTE_OUTSIDE),
+                 ("date edit", "Departure date", serial(2028, 1, 10), NOTE_OUTSIDE),
+                 ("cancelled", TRIP_STATUS, "Cancelled", ended_note("23 Nov 2026 13:12")),
+                 ("cleared", TRIP_STATUS, "", NOTE_OUTSIDE))
+        for step, column, value, message in steps:
+            with self.subTest(step=step):
+                if column:
+                    cells[TRIP_HEADERS.index(column)] = value
+                trail = self.full_run(sheet(cells, header=TRIP_HEADERS), shopify, run=run, write_results=no_write)
+                self.assertEqual(trail["decide"]["writes"], [])
+                cells = written(trail, cells)
+                self.assertEqual((cells[TRIP_HEADERS.index("Message")],
+                                  cells[TRIP_HEADERS.index("Shopify end date (SGT)")]), (message, RULE_END))
+        self.assertEqual(shop["XT-INV000001"]["codeDiscount"]["endsAt"], TILL_CLOSED)
+        self.assertEqual(cells[TRIP_HEADERS.index("Discount code")], "CANCELLED XT-INV000001")
+
+    # ---- the end date follows the rule both ways (G2 round 1, L1) ---- #
+    def test_a_date_edit_can_bring_the_end_date_earlier(self):
+        rows = [tmade(1, deposit=serial(2026, 1, 5))]  # rule end: the later of 5 Jan 2027 and 1 May 2027
+        decided = self.decide_trip(self.run_check(*rows), {"XT-INV000001": trip_node(1)})
+        self.assertEqual([(w["op"], w["variables"]["basicCodeDiscount"]) for w in self.ends_writes(decided)],
+                         [("move", {"endsAt": "2027-05-01T15:59:59.000Z"})])
+
+    def test_a_code_ended_by_its_own_rule_comes_back_when_the_dates_move_later(self):
+        ended = serial(2026, 11, 1)
+        rows = [tmade(1, ends=ended, deposit=serial(2025, 10, 1), departure=serial(2025, 11, 1)),
+                tmade(2, ends=ended, deposit=serial(2025, 10, 1), departure=serial(2028, 1, 10))]
+        base = self.run_check(*rows)
+        self.assertEqual([c["row"] for c in self.checks(base)], [3], "a code ended by a rule end still past is not read")
+        decided = self.decide_trip(base, {"XT-INV000002": trip_node(2, ends="2026-11-01T15:59:59Z")})
+        self.assertEqual([(w["row"], w["op"], w["variables"]["basicCodeDiscount"]) for w in self.ends_writes(decided)],
+                         [(3, "move", {"endsAt": "2028-01-10T15:59:59.000Z"})])
+
+    def test_a_cancelled_code_reopened_by_hand_is_ended_again(self):
+        decided = self.decide_trip(self.run_check(tcancelled(1)), {"XT-INV000001": trip_node(1)})
+        self.assertEqual([(w["op"], w["variables"]["basicCodeDiscount"]) for w in self.ends_writes(decided)],
+                         [("end", {"endsAt": NOW_ISO})])
 
     def test_todays_sheet_plans_no_change(self):
         # The live check before the first real run: 28 DONE and 3 ADOPTED codes, none cancelled, every end date already
@@ -3245,7 +3360,10 @@ class XtTripChangeCancelTests(XtBase):
         wrong_end["data"]["discountCodeBasicUpdate"]["codeDiscountNode"]["codeDiscount"]["endsAt"] = RULE_ISO
         wrong_id = ends_ok(end1)
         wrong_id["data"]["discountCodeBasicUpdate"]["codeDiscountNode"]["id"] = "gid://shopify/DiscountCodeNode/1"
-        for bad in ({"error": "422"}, {"errors": [{"message": "x"}]}, {"data": None}, refused, wrong_end, wrong_id):
+        user_errors = ends_ok(end1)
+        user_errors["data"]["discountCodeBasicUpdate"]["userErrors"] = refused["data"]["discountCodeBasicUpdate"]["userErrors"]
+        for bad in ({"error": "422"}, {"errors": [{"message": "x"}]}, {"data": None}, refused, wrong_end, wrong_id,
+                    user_errors):
             out = self.check_writes(decided, [create_ok(create), bad, ends_ok(end2)])
             self.assertEqual([(u["row"], u.get("status"), u.get("note_only"), u["message"]) for u in out["updates"]
                               if u["row"] == 3], [(3, None, True, NOTE_FAILED)], bad)
@@ -3329,11 +3447,12 @@ class XtTripChangeCancelTests(XtBase):
         for text in ("## Change or cancel", "`Trip status`", "`CANCELLED`", "CANCELLED XT-INV", "`too_many_code_changes`",
                      "`trip_check_failed`", "`code_change_failed`", "OK XT SHEET TRIP STATUS",
                      "OK XT CODES CHANGE AND CANCEL", "OK XT CODES TEST ROW", "| X11 |", "| X12 |", "| X13 |",
-                     "plans 0 changes", "never `usageLimit`"):
+                     "plans 0 changes", "never `usageLimit`", "same off-hours window", "Never reopens a closed code",
+                     NOTE_OUTSIDE):
             self.assertIn(text, runbook)
         self.assertNotIn("changes nothing in Shopify: tell XB", runbook)
         stickies = "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES)
-        for text in ("Trip status", "Cancelled", "20 end-date changes"):
+        for text in ("Trip status", "Cancelled", "20 end-date changes", "closed at the till after 3 uses"):
             self.assertIn(text, stickies)
         self.assertIn("Trip status", README.read_text(encoding="utf-8"))
         self.assertIn("Trip status", ROOT_README.read_text(encoding="utf-8"))
