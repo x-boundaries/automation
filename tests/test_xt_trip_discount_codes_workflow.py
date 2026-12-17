@@ -85,8 +85,8 @@ PHONE = "Phone (WhatsApp)"
 SG_MEMBER_NO = re.compile(r"65[3689][0-9]{7}")
 PHONE_HEADERS = HEADERS[:4] + [PHONE] + HEADERS[4:]
 CUSTOMER_AT = HEADERS.index("Shopify customer ID")
-STATUSES = ["CHECK_ROW", "NEEDS_EMAIL", "NEEDS_SHOPIFY_ACCOUNT", "CHECK_EMAIL", "CONFLICT", "HELD", "ERROR", "DONE",
-            "ADOPTED", "EXPIRED_NO_ACCOUNT"]
+STATUSES = ["CHECK_ROW", "NEEDS_EMAIL", "NEEDS_PHONE", "NEEDS_SHOPIFY_ACCOUNT", "CHECK_EMAIL", "CONFLICT", "HELD", "ERROR",
+            "DONE", "ADOPTED", "EXPIRED_NO_ACCOUNT"]
 NODE_TYPES = {
     TRIGGER: "n8n-nodes-base.scheduleTrigger", "Manual Run": "n8n-nodes-base.manualTrigger",
     SETTINGS: "n8n-nodes-base.set", READ: "n8n-nodes-base.httpRequest", TOKEN: "n8n-nodes-base.httpRequest",
@@ -1967,16 +1967,18 @@ S1_BLOCK = ("// ---- 4c. the traveller's phone onto the code (#355 S1) ---- //\n
 S1_LAYOUT_PAIRS = [
     ("const OPTIONAL_ROLES = ['traveller', 'name', 'phone', 'trip', 'ends', 'valid_until', 'customer', 'checked', 'made'];",
      "const OPTIONAL_ROLES = ['traveller', 'name', 'trip', 'ends', 'valid_until', 'customer', 'checked', 'made'];"),
-    ("// phone (#355 S1): the consultant's WhatsApp column, read only to copy it onto the made code (section 4c).\nconst READ_ONLY_ROLES = ['ready', 'invoice', 'traveller', 'name', 'phone', 'email', 'trip', 'deposit', 'departure'];",
+    ("// phone (#355 S1, #512): the consultant's WhatsApp column, read only: a new code needs it (section 3b) and it is\n"
+     "// copied onto the made code (section 4c).\nconst READ_ONLY_ROLES = ['ready', 'invoice', 'traveller', 'name', 'phone', 'email', 'trip', 'deposit', 'departure'];",
      "const READ_ONLY_ROLES = ['ready', 'invoice', 'traveller', 'name', 'email', 'trip', 'deposit', 'departure'];"),
     ("  if (names.phone && !names.customer) return null; // a code's phone is checked against the row's customer (4c)\n",
      ''),
-    ("    if (hits.length !== 1) {\n      // G2 L5 (Controller, 15 Dec 2026): without exactly one phone header only the phone sync (4c) is skipped.\n"
+    ("    if (hits.length !== 1) {\n      // G2 L5 (Controller, 15 Dec 2026): a missing or doubled phone header does not stop the run here; Check Intake\n"
+     "      // Rows then makes no new code (owner Q2 A on #512, section 3b) and skips the phone sync (4c).\n"
      "      if (role === 'phone') { at[role] = -1; continue; }\n      return null;\n    }\n",
      "    if (hits.length !== 1) return null;\n"),
 ]
 S1_CHECK_EXTRA_PAIRS = [
-    ("if (phoneHeaderMissing) problems.push({ code: 'phone_header_missing' }); // 4c, G2 L5\n", ''),
+    ("if (phoneHeaderMissing) problems.push({ code: 'phone_header_missing' }); // 3b and 4c\n", ''),
     ("// 4c. The traveller's phone onto the code (#355 S1): every made code (DONE or ADOPTED) is checked for the\n//    admin-only metafield xb_xt.traveller_phone, so Decide Code Writes can copy the sheet's WhatsApp phone onto it.\n",
      ''),
     ("// The phone checks (4c) go after the row lookups, also when the lookup brake held the rows.\nconst sent = queued.concat(phoneItems);\nconst plan = decided.map((d) => ({ row: d.row, status: d.status, message: d.message }));\nif (dryRun) {\n  return [{ json: { mode: sent.length ? 'lookup' : 'dry_run', dry_run: true, decided, updates: [], lookups: sent, accounts, made_today: madeToday,\n    plan, problems: [], summary: { rows: rows.length, ready: todo.length, decided: decided.length, lookups: queued.length,\n      held: queued.length === lookups.length ? 0 : lookups.length, ...phoneSummary } } }];\n}\nreturn [{ json: { mode: sent.length ? 'lookup' : (decided.length ? 'sheet_only' : 'no_change'), dry_run: false, decided,\n  updates: sent.length ? [] : decided, lookups: sent, accounts, made_today: madeToday, plan: [], problems,\n  summary: { rows: rows.length, ready: todo.length, decided: decided.length, lookups: queued.length, ...phoneSummary } } }];",
@@ -1993,6 +1995,27 @@ S1_WRITES_PAIRS = [
 S1_SETTINGS_PAIRS = [
     ("    phone: 'Phone (WhatsApp)',\n",
      ''),
+]
+
+
+# #512 (17 Dec 2026): Check Intake Rows gains only the marked 3b block (the number rule moved up from the S1 block, and
+# the NEEDS_PHONE rule), its header lines and these exact (new, old) pairs in the row loop: the end date is worked out
+# before NEEDS_EMAIL (expired rows are not held for a phone) and NEEDS_PHONE comes after CHECK_EMAIL.
+NP_BLOCK = ("// ---- 3b. no new code without the traveller's own mobile (#512) ---- //\n",
+            "// ---- end of the traveller's own mobile ---- //\n")
+NP_END = ("  const yearOn = plusYear(deposit);\n  const later = num(yearOn) >= num(departure) ? yearOn : departure;\n"
+          "  const earlier = num(yearOn) <= num(departure) ? yearOn : departure;\n"
+          "  const end = settings.VALIDITY_RULE === 'later' ? later : earlier;\n"
+          "  const endMs = Date.UTC(end.y, end.m - 1, end.d, 15, 59, 59); // 23:59:59 SGT\n")
+NP_CHECK_PAIRS = [
+    ("// 3b. No new code without the traveller's own mobile (#512): NEEDS_PHONE when the phone cell is blank, not a\n"
+     "//    Singapore mobile or already on another traveller's row, or the phone header is missing (section 3b).\n", ""),
+    (NP_END + "  // 3b (#512): a row past its end date gets no new code, so it is not held for a phone.\n"
+     "  const needsPhone = endMs < now ? '' : phoneProblemOf(r);\n"
+     "  if (!r.email) { update(r, 'NEEDS_EMAIL', \"Add this traveller's own email.\" + (needsPhone ? ' ' + needsPhone : '')); "
+     "continue; }\n",
+     "  if (!r.email) { update(r, 'NEEDS_EMAIL', \"Add this traveller's own email.\"); continue; }\n"),
+    ("  if (needsPhone) { update(r, 'NEEDS_PHONE', needsPhone); continue; }\n", NP_END),
 ]
 
 
@@ -2364,6 +2387,7 @@ class XtFrequentRunTests(XtBase):
     def test_the_account_and_code_logic_is_unchanged(self):
         # #355 S1 changed Run Settings (the phone role), the layout block (also in Build Sheet Update), Check Intake Rows
         # and Check Code Writes only by the S1 pairs and the marked phone block; Decide Code Writes' pinned parts not.
+        # #512 changed Check Intake Rows only by its marked 3b block and the NP pairs.
         s1 = {SETTINGS: S1_SETTINGS_PAIRS, BUILD_SHEET: S1_LAYOUT_PAIRS}
         for name, pinned in UNCHANGED_NODES.items():
             node = copy.deepcopy({k: v for k, v in self.nodes[name].items() if k not in ("position", "id")})
@@ -2377,6 +2401,7 @@ class XtFrequentRunTests(XtBase):
         for name, pinned in SAME_LOGIC.items():
             code = self.nodes[name]["parameters"]["jsCode"]
             if name == CHECK:
+                code = without_s1(code, NP_CHECK_PAIRS, NP_BLOCK)
                 code = without_floor(without_s1(code, S1_LAYOUT_PAIRS + S1_CHECK_EXTRA_PAIRS, S1_BLOCK))
             elif name == CHECK_WRITES:
                 code = without_s1(code, S1_WRITES_PAIRS)
@@ -2524,41 +2549,6 @@ class XtTravellerPhoneTests(XtBase):
         self.assertEqual(out["problems"], [{"code": "sheet_layout_changed", "count": 1}],
                          "the phone is read only: it sits in the consultant's block")
 
-    def test_a_missing_renamed_or_doubled_phone_header_skips_only_the_phone_sync(self):
-        # G2 L5 (Controller ruling, 15 Dec 2026): the consultant must not be able to stop code making by renaming the
-        # WhatsApp column. Without exactly one such header the run goes on exactly as without the phone role, sends no
-        # phone read, and raises one phone_header_missing (emailed once a day).
-        rows = [made(1, mobile(1234567)), prow(mobile(1234568), invoice="INV-000002", email="todo2@example.com")]
-        today = self.check(sheet(*[r[:4] + r[5:] for r in rows]), settings(SHEET_LAYOUT=layout(phone="")))
-        renamed = PHONE_HEADERS[:4] + ["WhatsApp no."] + PHONE_HEADERS[5:]
-        doubled = PHONE_HEADERS[:4] + [PHONE, PHONE] + PHONE_HEADERS[5:]
-        cases = {"missing": (sheet(*[r[:4] + r[5:] for r in rows]), ),
-                 "renamed": (sheet(*rows, header=renamed), ),
-                 "doubled": (sheet(*[r[:5] + [r[4]] + r[5:] for r in rows], header=doubled), )}
-        for case, (values,) in cases.items():
-            with self.subTest(case=case):
-                out = self.check(values, settings(SHEET_LAYOUT=layout(phone=PHONE)))
-                self.assertEqual(out["problems"], [{"code": "phone_header_missing"}])
-                self.assertEqual(self.items(out), [], "no phone read")
-                self.assertEqual(out["lookups"], today["lookups"], "the row lookups are exactly as without the role")
-                self.assertEqual((out["mode"], out["decided"]), (today["mode"], today["decided"]))
-                self.assertEqual({k: out["summary"][k] for k in ("phone_codes", "phone_invalid", "phone_header_missing")},
-                                 {"phone_codes": 0, "phone_invalid": 0, "phone_header_missing": 1})
-                # It travels through Decide Code Writes with the rows' own result.
-                decided = self.decide(out, [answer(customer(7002, "todo2@example.com"))])
-                self.assertEqual([w["kind"] for w in decided["writes"]], ["create"])
-                self.assertEqual(decided["problems"], [{"code": "phone_header_missing"}])
-        # With the header back (or no phone role at all) nothing is raised.
-        self.assertEqual(self.phone_check(*rows)["problems"], [])
-        self.assertEqual(self.phone_check(*rows)["summary"]["phone_header_missing"], 0)
-        self.assertEqual(today["problems"], [])
-        # A run with nothing to look up still emails it: the problem reaches Error To Email through Rows To Update.
-        out = self.check(sheet(made(1, "")[:4] + made(1, "")[5:]), settings(SHEET_LAYOUT=layout(phone=PHONE)))
-        self.assertEqual((out["mode"], out["problems"]), ("no_change", [{"code": "phone_header_missing"}]))
-        # A dry run shows it in its summary and emails nothing.
-        dry = self.check(values, settings(SHEET_LAYOUT=layout(phone=PHONE), DRY_RUN=True))
-        self.assertEqual((dry["problems"], dry["summary"]["phone_header_missing"]), ([], 1))
-
     def test_the_phone_header_problem_is_emailed_once_a_day_without_a_count(self):
         (sent,) = self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_header_missing"}]}], {})
         self.assertEqual(sent["json"]["alert"]["key"], "phone_header_missing")
@@ -2630,7 +2620,7 @@ class XtTravellerPhoneTests(XtBase):
 
     def test_phone_writes_do_not_use_the_code_brakes(self):
         # 30 travellers' code writes and 5 phone writes in one run: all go; the day record counts only travellers.
-        todo = [prow("", invoice="INV-%06d" % n, email="t%d@example.com" % n) for n in range(100, 130)]
+        todo = [prow(mobile(n), invoice="INV-%06d" % n, email="t%d@example.com" % n) for n in range(100, 130)]  # #512: own mobile
         rows = todo + [made(n, "9%07d" % n) for n in range(1, 6)]
         base = self.phone_check(*rows)
         nodes = {"XT-INV%06d" % n: phone_node(n) for n in range(1, 6)}
@@ -2641,7 +2631,7 @@ class XtTravellerPhoneTests(XtBase):
         self.assertEqual(self.static["xtDay"]["used"], 30)
 
     def test_a_failed_phone_read_is_one_problem_and_the_rows_still_go(self):
-        rows = [prow("", invoice="INV-000100", email="t100@example.com"), made(1, mobile(1234567)), made(2, mobile(1234568))]
+        rows = [prow(mobile(100), invoice="INV-000100", email="t100@example.com"), made(1, mobile(1234567)), made(2, mobile(1234568))]
         base = self.phone_check(*rows)
         for bad in ({"error": "500"}, {"errors": [{"message": "x"}]}, {"data": None},
                     {"errors": [{"message": "x", "extensions": {"code": "THROTTLED"}}]}):
@@ -2668,7 +2658,7 @@ class XtTravellerPhoneTests(XtBase):
         self.assertNotIn("658", json.dumps(out["plan"]) + json.dumps(out["summary"]))
 
     def test_confirmed_phone_writes_touch_no_row_and_unconfirmed_ones_are_one_problem(self):
-        rows = [prow("", invoice="INV-000100", email="t100@example.com"), made(1, mobile(1234567)), made(2, "")]
+        rows = [prow(mobile(100), invoice="INV-000100", email="t100@example.com"), made(1, mobile(1234567)), made(2, "")]
         base = self.phone_check(*rows)
         nodes = {"XT-INV000001": phone_node(1), "XT-INV000002": phone_node(2, member_no(1111111, "8"))}
         decided = self.decide(base, self.answers(base, nodes, lambda l: answer(customer(7100, "t100@example.com"))))
@@ -2743,3 +2733,237 @@ class XtTravellerPhoneTests(XtBase):
         (sent,) = self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_failed", "count": 2}]}], {})
         self.assertEqual(sent["json"]["alert"]["key"], "phone_failed")
         self.assertEqual(self.run_node(BUILD_ALERT, [{"problems": [{"code": "phone_failed", "count": 1}]}], {}), [])
+
+
+# #512 (owner, INT-AUT355-003 and INT-AUT512-001, 17 Dec 2026): no new code without the traveller's own mobile number.
+NP_ABSENT = "Add this traveller's own Singapore mobile number in Phone (WhatsApp)."
+NP_INVALID = "Phone (WhatsApp) is not a Singapore mobile number. Add this traveller's own."
+NP_SHARED = "Same mobile as row %d. Each traveller needs their own mobile number."
+NP_COLUMN = "The Phone (WhatsApp) column is missing or doubled. Tell XB."
+
+
+class XtNeedsPhoneTests(XtBase):
+    """#512: the shop tills find a traveller only by mobile number, so a ticked row with no valid Singapore mobile of its
+    own gets no Shopify lookup, account or code: it waits as NEEDS_PHONE (not final, checked again every run) until the
+    consultant types the traveller's own mobile. Owner Q1 A: a number already on another traveller's row (another email)
+    makes the later row NEEDS_PHONE. Q2 A: a missing or doubled phone header holds every new code and emails
+    phone_header_missing. Q3 A: codes already made are not touched. The phone role '' switches the rule off. Every phone
+    here is built at run time (mobile(), member_no()), every email is example.com."""
+
+    def run_of(self, **kw):
+        return settings(SHEET_LAYOUT=layout(phone=PHONE), **kw)
+
+    def todo(self, n, phone, **kw):
+        """A row ticked Ready and still to do: invoice INV-000<100+n>, its own email t<n>@example.com."""
+        kw.setdefault("email", "t%d@example.com" % n)
+        return prow(phone, invoice="INV-%06d" % (100 + n), **kw)
+
+    def gate(self, *rows, run=None, header=PHONE_HEADERS):
+        return self.check(sheet(*rows, header=header), run or self.run_of())
+
+    def row_lookups(self, out):
+        return [l for l in out["lookups"] if l.get("kind") != "phone"]
+
+    def statuses(self, out):
+        return {d["row"]: (d["status"], d["message"]) for d in out["decided"]}
+
+    def shopify(self, l):
+        return phone_answer(l, {}) if l.get("kind") == "phone" else answer(customer(7000 + l["row"], l["email"]))
+
+    def cells(self, trail):
+        return [(d["range"], d["values"][0][0]) for d in trail["built"]["body"]["data"]]
+
+    # T1
+    def test_a_ticked_row_without_a_phone_waits_as_needs_phone_with_no_shopify_call(self):
+        out = self.gate(self.todo(1, ""), self.todo(2, mobile(2)))
+        self.assertEqual(self.statuses(out), {2: ("NEEDS_PHONE", NP_ABSENT)})
+        self.assertEqual([l["row"] for l in self.row_lookups(out)], [3], "no lookup for the row without a phone")
+        self.assertEqual(out["problems"], [], "a row problem, never an email")
+        # Through the real path: the sheet gets the status, message and checked time only; Shopify is never asked.
+        trail = self.full_run(sheet(self.todo(1, "  "), header=PHONE_HEADERS), lambda l: self.fail("no Shopify call"),
+                              run=self.run_of())
+        self.assertNotIn("decide", trail)
+        self.assertEqual([v for _, v in self.cells(trail)], ["NEEDS_PHONE", NP_ABSENT])
+        self.assertEqual(trail["final"]["problems"], [])
+        # A dry run plans it and writes nothing.
+        dry = self.gate(self.todo(1, ""), run=self.run_of(DRY_RUN=True))
+        self.assertEqual((dry["mode"], dry["updates"], dry["plan"]),
+                         ("dry_run", [], [{"row": 2, "status": "NEEDS_PHONE", "message": NP_ABSENT}]))
+
+    # T2
+    def test_a_phone_that_is_not_a_singapore_mobile_waits_as_needs_phone(self):
+        m = mobile(1234567)
+        bad = ["+" + " ".join(["44", "20", "7946", "0000"]), m[:7], m + "1", "65" + mobile(1234567, "1"),
+               mobile(1234567, "7"), "+" + m, "call me", 12345, int(m) + 0.5, True]
+        out = self.gate(*[self.todo(i, v) for i, v in enumerate(bad)])
+        self.assertEqual(self.statuses(out), {i + 2: ("NEEDS_PHONE", NP_INVALID) for i in range(len(bad))})
+        self.assertEqual(self.row_lookups(out), [])
+
+    # T3
+    def test_every_valid_form_gets_its_code_as_today(self):
+        forms = [mobile(1), mobile(2)[:4] + " " + mobile(2)[4:], "+65 " + mobile(3)[:4] + " " + mobile(3)[4:],
+                 "65" + mobile(4), "+65" + mobile(5, "8"), "(65) " + mobile(6, "6")[:4] + "-" + mobile(6, "6")[4:],
+                 int(mobile(7)), int("65" + mobile(8, "3"))]
+        rows = [self.todo(i, v) for i, v in enumerate(forms)] + [self.todo(50, "")]
+        trail = self.full_run(sheet(*rows, header=PHONE_HEADERS), self.shopify, run=self.run_of())
+        self.assertEqual([l["row"] for l in self.row_lookups(trail["check"])], list(range(2, 2 + len(forms))))
+        done = {u["row"]: u["status"] for u in trail["written"]["updates"]}
+        self.assertEqual(done, {**{r: "DONE" for r in range(2, 2 + len(forms))}, 2 + len(forms): "NEEDS_PHONE"})
+        self.assertEqual(self.statuses(trail["check"]), {2 + len(forms): ("NEEDS_PHONE", NP_ABSENT)})
+        self.assertEqual(trail["final"]["problems"], [])
+
+    # T4
+    def test_once_the_mobile_is_typed_in_the_next_run_makes_the_code_and_the_run_after_copies_the_phone(self):
+        first = self.full_run(sheet(self.todo(1, ""), header=PHONE_HEADERS), self.shopify, run=self.run_of())
+        self.assertEqual([v for _, v in self.cells(first)], ["NEEDS_PHONE", NP_ABSENT])
+        # The consultant types the traveller's own mobile; the row still shows NEEDS_PHONE from the first run.
+        second = self.full_run(sheet(self.todo(1, mobile(1), status="NEEDS_PHONE"), header=PHONE_HEADERS), self.shopify,
+                               run=self.run_of())
+        (write,) = second["decide"]["writes"]
+        self.assertEqual((write["kind"], write["code"], write["customer"]), ("create", "XT-INV000101", "7002"))
+        self.assertEqual([(u["row"], u["status"]) for u in second["written"]["updates"]], [(2, "DONE")])
+        # The run after: the made code gets the traveller's phone (#355 S1, unchanged).
+        made_now = prow(mobile(1), "7002", invoice="INV-000101", email="t1@example.com", status="DONE",
+                        code="XT-INV000101", ends=serial(2027, 11, 3), created="24 Nov 2026 10:00")
+        third = self.gate(made_now)
+        self.assertEqual(self.statuses(third), {})
+        self.assertEqual([(c["row"], c["code"], c["number"]) for item in third["lookups"] for c in item["checks"]],
+                         [(2, "XT-INV000101", member_no(1))])
+
+    # T5
+    def test_made_codes_without_a_phone_are_not_touched(self):
+        # Owner Q3 A: DONE and ADOPTED rows with no phone keep their status and message; only the S1 phone step reads
+        # their code (and clears a stored phone). A ticked row still to do in the same sheet waits.
+        rows = [made(1, ""), made(2, "", status="ADOPTED"), made(3, "12345"), self.todo(4, "")]
+        out = self.gate(*rows)
+        self.assertEqual(self.statuses(out), {5: ("NEEDS_PHONE", NP_ABSENT)})
+        self.assertEqual([(c["row"], c["number"]) for item in out["lookups"] for c in item.get("checks", [])],
+                         [(2, ""), (3, ""), (4, "")])
+        self.assertEqual(self.row_lookups(out), [])
+        nodes = {"XT-INV000001": phone_node(1, member_no(1111111, "8")), "XT-INV000002": phone_node(2),
+                 "XT-INV000003": phone_node(3)}
+        decided = self.decide(out, [phone_answer(item, nodes) for item in out["lookups"]])
+        self.assertEqual([(w["kind"], w["op"], w["code"]) for w in decided["writes"]], [("phone", "clear", "XT-INV000001")])
+        self.assertEqual([(u["row"], u["status"]) for u in decided["updates"]], [(5, "NEEDS_PHONE")])
+
+    # T6
+    def test_a_row_past_its_end_date_is_not_held_for_a_phone(self):
+        expired = self.todo(1, "", deposit=serial(2025, 1, 2), departure=serial(2025, 3, 1))
+        out = self.gate(expired, self.todo(2, ""))
+        (l,) = self.row_lookups(out)
+        self.assertEqual((l["row"], l["expired"], l["variables"]["withCustomer"]), (2, True, False))
+        self.assertEqual(self.statuses(out), {3: ("NEEDS_PHONE", NP_ABSENT)})
+        decided = self.decide(out, [answer(None, None)])
+        self.assertEqual(sorted((u["row"], u["status"]) for u in decided["updates"]),
+                         [(2, "EXPIRED_NO_ACCOUNT"), (3, "NEEDS_PHONE")])
+        self.assertEqual(decided["writes"], [])
+
+    # T7
+    def test_no_email_and_no_phone_asks_for_both_in_one_status(self):
+        out = self.gate(self.todo(1, "", email=""), self.todo(2, mobile(2), email=""),
+                        self.todo(3, "", email="", deposit=serial(2025, 1, 2), departure=serial(2025, 3, 1)))
+        self.assertEqual(self.statuses(out), {
+            2: ("NEEDS_EMAIL", "Add this traveller's own email. " + NP_ABSENT),
+            3: ("NEEDS_EMAIL", "Add this traveller's own email."),
+            4: ("NEEDS_EMAIL", "Add this traveller's own email.")})
+        off = self.gate(self.todo(1, "", email=""), run=settings(SHEET_LAYOUT=layout(phone="")))
+        self.assertEqual(self.statuses(off), {2: ("NEEDS_EMAIL", "Add this traveller's own email.")})
+
+    # T8
+    def test_rows_waiting_for_a_phone_use_no_brake_count_or_email(self):
+        rows = [self.todo(i, "") for i in range(35)] + [self.todo(40, mobile(40)), self.todo(41, mobile(41))]
+        trail = self.full_run(sheet(*rows, header=PHONE_HEADERS), self.shopify, run=self.run_of())
+        self.assertEqual([l["row"] for l in self.row_lookups(trail["check"])], [37, 38])
+        statuses = {u["row"]: u["status"] for u in trail["written"]["updates"]}
+        self.assertEqual(statuses, {**{r: "NEEDS_PHONE" for r in range(2, 37)}, 37: "DONE", 38: "DONE"})
+        waiting = [u for u in trail["decide"]["updates"] if u["status"] == "NEEDS_PHONE"]
+        self.assertEqual(len(waiting), 35)
+        self.assertNotIn("HELD", json.dumps(trail["decide"]["updates"]))
+        self.assertEqual(self.static["xtDay"]["used"], 2, "only the two codes count toward the 30 a day")
+        self.assertEqual(self.static.get("xtHeld", {}).get("since", {}), {})
+        self.assertEqual(trail["final"]["problems"], [])
+        # More than 300 rows waiting for a phone is not the 300-lookup brake.
+        many = self.gate(*[self.todo(i, "") for i in range(301)])
+        self.assertEqual((many["problems"], self.row_lookups(many)), ([], []))
+        self.assertEqual({d["status"] for d in many["decided"]}, {"NEEDS_PHONE"})
+
+    # T9
+    def test_a_mobile_already_on_another_travellers_row_waits_as_needs_phone(self):
+        # Owner Q1 A: the lead's number pasted on a participant's row makes the till tool match nobody on it.
+        lead = mobile(1)
+        out = self.gate(self.todo(1, lead), self.todo(2, lead), self.todo(3, "+65 " + lead[:4] + " " + lead[4:]))
+        self.assertEqual(self.statuses(out), {3: ("NEEDS_PHONE", NP_SHARED % 2), 4: ("NEEDS_PHONE", NP_SHARED % 2)})
+        self.assertEqual([l["row"] for l in self.row_lookups(out)], [2], "the lead's own row goes")
+        # An earlier row not ticked yet still holds the number (the lead is often ticked last).
+        out = self.gate(self.todo(1, lead, ready=False), self.todo(2, lead))
+        self.assertEqual(self.statuses(out), {3: ("NEEDS_PHONE", NP_SHARED % 2)})
+        # A made code holding the number, wherever its row is, holds the new row.
+        out = self.gate(self.todo(2, mobile(5)), made(1, mobile(5)))
+        self.assertEqual(self.statuses(out), {2: ("NEEDS_PHONE", NP_SHARED % 3)})
+        # The same person on two trips (same email) keeps the same number.
+        out = self.gate(self.todo(1, lead), self.todo(2, lead, email="t1@example.com", trip="Other Trip"))
+        self.assertEqual(self.statuses(out), {})
+        self.assertEqual([l["row"] for l in self.row_lookups(out)], [2, 3])
+
+    # T10
+    def test_a_missing_renamed_or_doubled_phone_header_holds_every_new_code_and_emails(self):
+        # Owner Q2 A (supersedes the G2 L5 ruling of 15 Dec 2026): without exactly one phone header nothing proves a
+        # traveller has a mobile, so new codes stop until the header is back; made codes and expired rows are as before.
+        expired = self.todo(3, "", deposit=serial(2025, 1, 2), departure=serial(2025, 3, 1))
+        rows = [made(1, mobile(1)), self.todo(2, mobile(2)), expired]
+        renamed = PHONE_HEADERS[:4] + ["WhatsApp no."] + PHONE_HEADERS[5:]
+        doubled = PHONE_HEADERS[:4] + [PHONE, PHONE] + PHONE_HEADERS[5:]
+        cases = {"missing": sheet(*[r[:4] + r[5:] for r in rows]),
+                 "renamed": sheet(*rows, header=renamed),
+                 "doubled": sheet(*[r[:5] + [r[4]] + r[5:] for r in rows], header=doubled)}
+        for case, values in cases.items():
+            with self.subTest(case=case):
+                out = self.check(values, self.run_of())
+                self.assertEqual(self.statuses(out), {3: ("NEEDS_PHONE", NP_COLUMN)})
+                self.assertEqual([(l["row"], l["expired"]) for l in out["lookups"]], [(4, True)], "no phone read")
+                self.assertEqual(out["problems"], [{"code": "phone_header_missing"}])
+                self.assertEqual(out["summary"]["phone_header_missing"], 1)
+                decided = self.decide(out, [answer(None, None)])
+                self.assertEqual(decided["writes"], [])
+                self.assertEqual(decided["problems"], [{"code": "phone_header_missing"}])
+        dry = self.check(cases["renamed"], self.run_of(DRY_RUN=True))
+        self.assertEqual((dry["problems"], dry["summary"]["phone_header_missing"]), ([], 1))
+        self.assertIn({"row": 3, "status": "NEEDS_PHONE", "message": NP_COLUMN}, dry["plan"])
+        # A run with nothing to look up still emails it, and the email says new codes wait.
+        out = self.check(sheet(made(1, "")[:4] + made(1, "")[5:]), self.run_of())
+        self.assertEqual((out["mode"], out["problems"]), ("no_change", [{"code": "phone_header_missing"}]))
+        report, table = self.assert_table_alert(self.alert([{"code": "phone_header_missing"}]),
+                                                "XT trip codes: traveller phone column not found")
+        self.assertEqual(table[0]["cells"][3],
+                         "No new codes: ticked rows wait as NEEDS_PHONE until the sheet's phone header is back")
+
+    # T11
+    def test_the_phone_role_off_makes_codes_as_before(self):
+        rows = [self.todo(1, ""), self.todo(2, "12345"), self.todo(3, mobile(9)), self.todo(4, mobile(9))]
+        on = self.gate(*rows)
+        self.assertEqual(set(self.statuses(on)), {2, 3, 5})
+        trail = self.full_run(sheet(*rows, header=PHONE_HEADERS), self.shopify,
+                              run=settings(SHEET_LAYOUT=layout(phone="")))
+        self.assertEqual(trail["check"]["decided"], [])
+        self.assertEqual({u["row"]: u["status"] for u in trail["written"]["updates"]},
+                         {2: "DONE", 3: "DONE", 4: "DONE", 5: "DONE"})
+
+    # T12
+    def test_the_runbook_notes_and_readmes_describe_needs_phone(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        (status_row,) = [line for line in runbook.splitlines() if line.startswith("| `NEEDS_PHONE` |")]
+        for text in ("own", "Consultant"):
+            self.assertIn(text, status_row)
+        for text in ("OK XT SHEET NEEDS PHONE", "OK XT CODES NEEDS PHONE", "| X11 |", "| X12 |", "`Lists!A12`",
+                     "INT-AUT512-001", "live since 16 Dec 2026"):
+            self.assertIn(text, runbook)
+        self.assertNotIn("reaches the live workflow only by step X10", runbook)
+        self.assertNotIn("only this step is skipped", runbook)
+        self.assertIn("NEEDS_PHONE", self.nodes["Read Stage"]["parameters"]["content"])
+        self.assertIn("NEEDS_PHONE", self.nodes["Start Here"]["parameters"]["content"])
+        self.assertNotIn("codes are made as usual", self.nodes["Start Here"]["parameters"]["content"])
+        root = ROOT_README.read_text(encoding="utf-8")
+        (xt_row,) = [line for line in root.splitlines() if line.startswith("| XT trip discount codes")]
+        self.assertNotIn("Built, not live yet (no-phone slice S1", xt_row)
+        self.assertIn("NEEDS_PHONE", xt_row)
+        self.assertIn("NEEDS_PHONE", README.read_text(encoding="utf-8"))
