@@ -1744,9 +1744,13 @@ class XtLedger:
 
     def capped_before(self, run_id: str) -> tuple[int, int]:
         """INT-AUT355-004: the ``moves_capped`` counts of the two latest
-        finished ``apply`` runs before ``run_id`` that did not fail, latest
-        first (0 for a run that capped nothing, or when there are fewer than
-        two). Read from the runs table the tool already keeps: no new file."""
+        finished ``apply`` runs before ``run_id`` that did not fail and
+        reached the moves, latest first (0 when there are fewer than two).
+        A run that reached the moves records the count, 0 included; a run
+        that held them (stale till, member core not ready, an open or held
+        move, a surge) records none and is skipped, so it neither resets nor
+        advances the streak. Read from the runs table the tool already keeps:
+        no new file."""
 
         found: list[int] = []
         rows = self.conn.execute("SELECT summary FROM runs WHERE command = 'apply' AND summary IS NOT NULL AND run_id <> ? "
@@ -1759,7 +1763,9 @@ class XtLedger:
             if not isinstance(summary, dict) or summary.get("status") != "ok":
                 continue
             counts = summary.get("counts")
-            found.append(_count(counts.get("moves_capped")) if isinstance(counts, dict) else 0)
+            if not isinstance(counts, dict) or "moves_capped" not in counts:
+                continue  # held its moves (or failed before them): not a run before
+            found.append(_count(counts["moves_capped"]))
             if len(found) == 2:
                 break
         latest, earlier = (found + [0, 0])[:2]
@@ -3078,8 +3084,9 @@ class XtTripStep:
             offs = offs[:room]
             ons = ons[:max(0, room - len(offs))]
             creates = creates[:max(0, room - len(offs) - len(ons))]
-        if capped and ac2_ok:
-            # INT-AUT355-004: always counted (run output, exit code 3); alerted
+        if ac2_ok:
+            # INT-AUT355-004: counted in every run that reached the moves (0
+            # included, so the next runs can tell it from a held run); alerted
             # (emailed) only when the backlog grew two runs in a row.
             before = self.ledger.capped_before(self.run_id)
             if capped > before[0] > before[1]:
