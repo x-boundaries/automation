@@ -66,7 +66,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, ContextManager, Iterator, Mapping
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -1049,26 +1049,21 @@ class _Stop(Exception):
     """An unclear write: the run stops here."""
 
 
-@contextmanager
-def type_move_lock(config: RemovalsConfig) -> Iterator[None]:
+def type_move_lock(config: RemovalsConfig) -> ContextManager[None]:
     """Every write holds the type move's own ledger lock, as the member core's
     ``apply`` does, so the three AutoCount member writers never run together.
-    Busy raises ``type_move_running``."""
+    Busy raises ``type_move_running``; a root with no initialised ledger
+    refuses first (#268 S1)."""
 
-    if config.type_move_state_root is None:
-        yield
-        return
-    root = Path(config.type_move_state_root)
-    if not (root / tm.LEDGER_FILE).is_file():
-        raise dl.DirectLocalError("type_move_state_root_invalid")
-    try:
-        lock = dl._OwnerLock(root / tm.LOCK_FILE)
-    except dl.DirectLocalError:
-        raise dl.DirectLocalError("type_move_running") from None
-    try:
-        yield
-    finally:
-        lock.release()
+    return tm.writer_lock(config.type_move_state_root)
+
+
+def check_type_move_ledger(config: RemovalsConfig) -> None:
+    """#268 S1: ``check-config`` refuses a config with any write switch on
+    (restore too) whose type-move root holds no initialised ledger."""
+
+    if any(getattr(config, switch) for switch in _SWITCHES) and config.type_move_state_root is not None:
+        tm.TypeMoveLedgerProbe(config.type_move_state_root).require()
 
 
 class RemovalsEngine:
@@ -1815,6 +1810,7 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[RemovalsCon
     try:
         config = load_config(args.config, core_loader=core_loader)
         if args.command == "check-config":
+            check_type_move_ledger(config)
             _emit({"status": "ok", **config.summary()})
             return 0
         kinds = RUN_KINDS.get(args.command)

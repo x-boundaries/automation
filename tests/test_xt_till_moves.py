@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "directlocal"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_directlocal as dl  # noqa: E402
+import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 import xb_xt_till_moves as mv  # noqa: E402
 import xb_xt_till_status as xt  # noqa: E402
@@ -489,6 +490,55 @@ class MoveTests(TripBase):
         (self.root / xt.STOP_FILE).write_text("", encoding="utf-8")
         self.assertIn("stop_file_present", self.run_trip()["alerts"])
         self.assertEqual((self.ac2.saves, self.ledger_rows("type_moves")), ([], []))
+
+    def test_missing_type_move_ledger_stops_moves_and_finishes_the_run(self):
+        """#268 S1: the shared type-move ledger gone (or never initialised)
+        after check-config: the real lock refuses, the run records
+        ``move_refused`` (a code the alert workflow already takes) with the
+        exact stop code, writes nothing to AutoCount or the tag, and is
+        finished (before: the code escaped the run and left it unfinished).
+        Then the same for ``undo``."""
+        move_root = self.temp / "type move"  # a space in the root
+        move_root.mkdir()
+        code, member_no = self.traveller(1)
+        config = self.cfg(ac2_write_enabled=True, tag_write_enabled=True, type_move_state_root=str(move_root))
+        ledger = self.ledger(config)
+
+        def engine():  # the real shared lock (no move_lock stand-in)
+            return xt.XtEngine(config, ledger, shopify=self.tagshop, book=self.book, ac2=self.ac2,
+                               writer_probe=lambda pid, created: "exited", core_traveller=self.core_traveller(config),
+                               inputs=lambda: (list(self.sync_links), list(self.claims), list(self.voided)))
+
+        def unfinished() -> int:
+            return ledger.conn.execute("SELECT COUNT(*) FROM runs WHERE finished_at IS NULL").fetchone()[0]
+
+        for problem in ("type_move_ledger_missing", "type_move_ledger_not_initialised"):
+            with self.subTest(problem=problem):
+                if problem == "type_move_ledger_not_initialised":
+                    tm.MoveLedger(move_root).close()  # the schema without ``init``
+                result = engine().run(apply=True)
+                self.assert_private(result)
+                self.assertEqual(result["stopped"], problem)
+                self.assertIn("move_refused", result["alerts"])
+                self.assertEqual((self.ac2.saves, self.tagshop.tag_writes, unfinished()), ([], [], 0))
+        # Positive control: the ledger initialised, the same run moves and tags.
+        moving = tm.MoveLedger(move_root)
+        try:
+            moving.init_meta("AED_TESTINGAPI")
+        finally:
+            moving.close()
+        result = engine().run(apply=True)
+        self.assertEqual((result["counts"]["type_on"], result["stopped"]), (1, None))
+        self.assertEqual(len(self.ac2.saves), 1)
+        self.assertEqual(self.book.members[member_no], XT)
+        self.assertEqual(self.tagshop.tag_writes, [("add", code.customer_gid, TAG)])  # so the empty tag list above means something
+        # Undo with the ledger gone again: refused the same way, finished.
+        for path in move_root.iterdir():
+            if path.name.startswith(tm.LEDGER_FILE):
+                path.unlink()
+        result = engine().undo(limit=1, apply=True)
+        self.assertEqual((result["stopped"], "move_refused" in result["alerts"]), ("type_move_ledger_missing", True))
+        self.assertEqual((len(self.ac2.saves), self.book.members[member_no], unfinished()), (1, XT, 0))
 
     def test_busy_lock_and_switch_off(self):
         self.traveller(1)

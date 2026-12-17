@@ -60,7 +60,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, ContextManager, Iterable, Iterator, Mapping
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -142,7 +142,6 @@ SHOPIFY_ORDER_WINDOW = timedelta(days=60)  # read_orders sees orders created in 
 MAX_UPGRADES_PER_RUN_LIMIT = 20
 OBSERVE_REREAD = timedelta(hours=24)
 INDEX_MAX_LIMIT = 1000
-TYPE_MOVE_LOCK_FILE = tm.LOCK_FILE
 
 PAID_STATUSES = frozenset({"PAID", "PARTIALLY_REFUNDED", "REFUNDED"})
 # Receipts whose decision is settled: replay only records refunds on them.
@@ -2748,27 +2747,22 @@ class BenefitsEngine:
 # Shared write lock with the #268 type move
 # --------------------------------------------------------------------------
 
-@contextmanager
-def type_move_lock(config: BenefitsConfig) -> Iterator[None]:
+def type_move_lock(config: BenefitsConfig) -> ContextManager[None]:
     """``apply`` holds the type move's own ledger lock for the whole run, so
     the two tools never write AutoCount members at the same time: while this
     is held the type move refuses (``ledger_locked_by_another_owner``), and
-    while a type move command holds it this run refuses (``type_move_running``)."""
+    while a type move command holds it this run refuses (``type_move_running``).
+    A root with no initialised ledger refuses first (#268 S1)."""
 
-    if config.type_move_state_root is None:
-        yield
-        return
-    root = Path(config.type_move_state_root)
-    if not (root / tm.LEDGER_FILE).is_file():
-        raise dl.DirectLocalError("type_move_state_root_invalid")
-    try:
-        lock = dl._OwnerLock(root / TYPE_MOVE_LOCK_FILE)
-    except dl.DirectLocalError:
-        raise dl.DirectLocalError("type_move_running") from None
-    try:
-        yield
-    finally:
-        lock.release()
+    return tm.writer_lock(config.type_move_state_root)
+
+
+def check_type_move_ledger(config: BenefitsConfig) -> None:
+    """#268 S1: ``check-config`` refuses a write config whose type-move root
+    holds no initialised ledger (the lock ``apply`` takes would refuse)."""
+
+    if config.benefits_write_enabled and config.type_move_state_root is not None:
+        tm.TypeMoveLedgerProbe(config.type_move_state_root).require()
 
 
 # --------------------------------------------------------------------------
@@ -3047,6 +3041,7 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[BenefitsCon
     try:
         config = load_config(args.config)
         if args.command == "check-config":
+            check_type_move_ledger(config)
             _emit({"status": "ok", **config.summary()})
             return 0
         # The write switch is refused before any login, read or ledger write.
