@@ -60,7 +60,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterator, Mapping
 
 _HERE = Path(__file__).resolve().parent
@@ -479,43 +479,107 @@ class MoveLedger:
 
 
 # --------------------------------------------------------------------------
-# The shared write lock of the AutoCount member writers (#268 S1)
+# The shared write lock of the member type writers (#268 S1)
 # --------------------------------------------------------------------------
 
 LEDGER_MISSING = "type_move_ledger_missing"
 LEDGER_NOT_INITIALISED = "type_move_ledger_not_initialised"
-LEDGER_PROBLEMS = (LEDGER_MISSING, LEDGER_NOT_INITIALISED)
+LEDGER_OTHER_BOOK = "type_move_ledger_binding_mismatch"  # the type move's own code for the same mismatch
+LEDGER_BUSY = "type_move_ledger_busy"
+LEDGER_UNREADABLE = "type_move_ledger_unreadable"
+LEDGER_ON_NETWORK_DRIVE = "type_move_ledger_on_network_drive"
+LEDGER_PROBLEMS = (LEDGER_MISSING, LEDGER_NOT_INITIALISED, LEDGER_OTHER_BOOK, LEDGER_BUSY, LEDGER_UNREADABLE, LEDGER_ON_NETWORK_DRIVE)
+
+_DRIVE_REMOTE = 4  # GetDriveTypeW: a mapped network drive
+# SQLite primary result codes the probe tells apart (``sqlite3.Error.sqlite_errorcode`` & 0xFF).
+_SQLITE_ERROR, _SQLITE_BUSY, _SQLITE_LOCKED, _SQLITE_NOTADB = 1, 5, 6, 26
+
+
+def _drive_is_remote(drive: str) -> bool:
+    """Windows' own answer for a drive letter such as ``Z:``: a mapped
+    network drive. Elsewhere there are no drive letters."""
+
+    if os.name != "nt":
+        return False
+    import ctypes
+
+    return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == _DRIVE_REMOTE
+
+
+def _on_network_drive(root: str | Path) -> bool:
+    """A UNC root (``\\\\host\\share`` or ``//host/share``, the ``\\\\?\\``
+    forms too) or a mapped network drive, judged from the text without
+    touching the share."""
+
+    text = str(root)
+    if text.startswith(("\\\\", "//")):
+        return True
+    drive = PureWindowsPath(text).drive
+    return len(drive) == 2 and drive[1] == ":" and _drive_is_remote(drive)
 
 
 class TypeMoveLedgerProbe:
     """Read-only check that a type-move state root holds a ledger made by
-    this tool's ``init``. The member core, member removals and XT till status
-    run it in ``check-config`` (write switch on) and before taking the shared
-    lock, so a missing or empty ledger is one clear refusal code instead of a
-    late error. It never creates the ledger: a missing file is refused before
-    any open, and the open is SQLite's read-only mode."""
+    this tool's ``init`` for the writer's AutoCount book. The member core,
+    member removals and XT till status run it in ``check-config`` (write
+    switch on) and before taking the shared lock, so each problem is one
+    clear refusal code instead of a late error.
 
-    def __init__(self, root: str | Path):
+    It never creates or changes anything: a network root is refused before
+    any file access, a missing file before any open, and the open is SQLite's
+    read-only mode. With no ``-wal`` or ``-shm`` file next to the ledger no
+    connection has it open (a WAL connection keeps them while open), so the
+    read is ``immutable`` and leaves no side file; while a type move holds
+    it, the read goes through the side files that are already there. The
+    ``init`` row never changes after ``init``."""
+
+    def __init__(self, root: str | Path, autocount_book: str):
+        self.root = root
         self.path = Path(root) / LEDGER_FILE
+        self.autocount_book = sync.check_book(autocount_book)
 
     def problem(self) -> str | None:
-        """``None`` when initialised, else ``type_move_ledger_missing`` (no
-        file under the ledger name) or ``type_move_ledger_not_initialised``
-        (a file that is not SQLite, unreadable, or has no ``init`` row)."""
+        """``None`` when initialised for the book, else one of
+        ``LEDGER_PROBLEMS``: ``..._on_network_drive`` (UNC or mapped root,
+        where SQLite's WAL ledger is not safe), ``..._missing`` (no file under
+        the ledger name), ``..._busy`` (another connection holds it),
+        ``..._unreadable`` (SQLite cannot open or read the file),
+        ``..._not_initialised`` (not SQLite, or no ``init`` row of this tool)
+        or ``..._binding_mismatch`` (``init`` ran for the other book)."""
 
+        if _on_network_drive(self.root):
+            return LEDGER_ON_NETWORK_DRIVE
         if not self.path.is_file():
             return LEDGER_MISSING
+        in_use = any(self.path.with_name(self.path.name + suffix).exists() for suffix in ("-wal", "-shm"))
         try:
-            conn = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        except (sqlite3.Error, OSError, ValueError):
-            return LEDGER_NOT_INITIALISED
+            resolved = self.path.resolve()
+            if _on_network_drive(resolved):  # a local folder that links to a share
+                return LEDGER_ON_NETWORK_DRIVE
+            uri = resolved.as_uri() + ("?mode=ro" if in_use else "?mode=ro&immutable=1")
+            conn = sqlite3.connect(uri, uri=True, timeout=1)
+        except sqlite3.Error as exc:
+            return self._code(exc)
+        except (OSError, ValueError):
+            return LEDGER_UNREADABLE
         try:
-            row = conn.execute("SELECT tool FROM meta WHERE id = 1").fetchone()
-        except sqlite3.Error:
-            return LEDGER_NOT_INITIALISED
+            row = conn.execute("SELECT tool, autocount_book FROM meta WHERE id = 1").fetchone()
+        except sqlite3.Error as exc:
+            return self._code(exc)
         finally:
             conn.close()
-        return None if row is not None and row[0] == TOOL else LEDGER_NOT_INITIALISED
+        if row is None or row[0] != TOOL:
+            return LEDGER_NOT_INITIALISED
+        return None if row[1] == self.autocount_book else LEDGER_OTHER_BOOK
+
+    @staticmethod
+    def _code(exc: sqlite3.Error) -> str:
+        primary = (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF
+        if primary in (_SQLITE_BUSY, _SQLITE_LOCKED):
+            return LEDGER_BUSY
+        if primary in (_SQLITE_NOTADB, _SQLITE_ERROR):  # not SQLite, or no meta table or column
+            return LEDGER_NOT_INITIALISED
+        return LEDGER_UNREADABLE
 
     def require(self) -> None:
         problem = self.problem()
@@ -524,17 +588,19 @@ class TypeMoveLedgerProbe:
 
 
 @contextmanager
-def writer_lock(root: str | None) -> Iterator[None]:
-    """The lock every AutoCount member writer holds while it writes (the
-    member core's ``apply``, member removals and XT till status), so they and
-    the type move never write together. Refuses first when the root holds no
-    initialised ledger (``TypeMoveLedgerProbe``); busy raises
-    ``type_move_running``. No root (test book): no lock."""
+def writer_lock(root: str | None, autocount_book: str) -> Iterator[None]:
+    """The type move's own ledger lock, held while writing by the member
+    core's ``apply``, member removals and XT till status, so they and the type
+    move never write together. (The member sign-up sync also creates
+    AutoCount members but does not take this lock.) Refuses first when the
+    root holds no usable ledger for ``autocount_book``
+    (``TypeMoveLedgerProbe``); busy raises ``type_move_running``. No root
+    (test book): no lock."""
 
     if root is None:
         yield
         return
-    TypeMoveLedgerProbe(root).require()
+    TypeMoveLedgerProbe(root, autocount_book).require()
     try:
         lock = dl._OwnerLock(Path(root) / LOCK_FILE)
     except dl.DirectLocalError:

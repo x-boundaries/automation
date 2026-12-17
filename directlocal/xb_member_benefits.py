@@ -2754,15 +2754,15 @@ def type_move_lock(config: BenefitsConfig) -> ContextManager[None]:
     while a type move command holds it this run refuses (``type_move_running``).
     A root with no initialised ledger refuses first (#268 S1)."""
 
-    return tm.writer_lock(config.type_move_state_root)
+    return tm.writer_lock(config.type_move_state_root, config.autocount_book)
 
 
 def check_type_move_ledger(config: BenefitsConfig) -> None:
     """#268 S1: ``check-config`` refuses a write config whose type-move root
-    holds no initialised ledger (the lock ``apply`` takes would refuse)."""
+    holds no usable ledger for the book (the lock ``apply`` takes would refuse)."""
 
     if config.benefits_write_enabled and config.type_move_state_root is not None:
-        tm.TypeMoveLedgerProbe(config.type_move_state_root).require()
+        tm.TypeMoveLedgerProbe(config.type_move_state_root, config.autocount_book).require()
 
 
 # --------------------------------------------------------------------------

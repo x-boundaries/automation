@@ -541,7 +541,7 @@ class MoveTests(TripBase):
         holder = sqlite3.connect(move_root / tm.LEDGER_FILE, isolation_level=None)
         try:  # another connection holds the ledger: the busy code, alerted as writer_busy
             holder.execute("PRAGMA locking_mode=EXCLUSIVE")
-            holder.execute("UPDATE meta SET created_at = created_at WHERE id = 1")
+            holder.execute("SELECT COUNT(*) FROM meta").fetchone()  # the first read takes the exclusive hold
             result = engine().run(apply=True)
             self.assertEqual((result["stopped"], "writer_busy" in result["alerts"]), ("type_move_ledger_busy", True))
             self.assertNotIn("type_move_ledger_refused", result["alerts"])

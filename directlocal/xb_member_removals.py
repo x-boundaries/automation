@@ -31,8 +31,9 @@ only ``MemberType`` is assigned (``GUEST``); ``ExpiryDate`` is never written
 and must read back unchanged. INTENT before the child; DONE / SKIPPED /
 NOT_WRITTEN / UNCERTAIN / HELD after; UNCERTAIN is settled by read-back only
 (``resolve``), never re-sent. Per-run caps, a per-day cap counted from the
-ledger, a surge stop, the ``STOP`` file and the type move lock (shared by
-every AutoCount member writer) bound every run.
+ledger, a surge stop, the ``STOP`` file and the type move lock (shared with
+the type move, the member core's ``apply`` and XT till status; the member
+sign-up sync does not take it) bound every run.
 
 Undo: ``undo-list`` (masked; ``--show`` prints full MemberNos on the VM screen
 only) and ``restore`` (profile ``benefit_x1r``, ``GUEST`` -> ``MEMBER`` for a
@@ -155,8 +156,9 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     "surge_stop_count": 100,
     "surge_ack_until": None,
     "write_deadline_seconds": 120,
-    # The #268 type move's state root: every write takes its lock, so the
-    # three AutoCount member writers never run together. Required on the live
+    # The #268 type move's state root: every write takes its lock, so this
+    # tool, the member core, XT till status and the type move never write
+    # together (the sign-up sync does not take it). Required on the live
     # book once any write switch is on.
     "type_move_state_root": None,
     "ac2_credential_target": None,
@@ -1051,19 +1053,20 @@ class _Stop(Exception):
 
 def type_move_lock(config: RemovalsConfig) -> ContextManager[None]:
     """Every write holds the type move's own ledger lock, as the member core's
-    ``apply`` does, so the three AutoCount member writers never run together.
-    Busy raises ``type_move_running``; a root with no initialised ledger
+    ``apply`` and XT till status do, so these three tools and the type move
+    never write together (the member sign-up sync does not take it). Busy
+    raises ``type_move_running``; a root with no usable ledger for the book
     refuses first (#268 S1)."""
 
-    return tm.writer_lock(config.type_move_state_root)
+    return tm.writer_lock(config.type_move_state_root, config.autocount_book)
 
 
 def check_type_move_ledger(config: RemovalsConfig) -> None:
     """#268 S1: ``check-config`` refuses a config with any write switch on
-    (restore too) whose type-move root holds no initialised ledger."""
+    (restore too) whose type-move root holds no usable ledger for the book."""
 
     if any(getattr(config, switch) for switch in _SWITCHES) and config.type_move_state_root is not None:
-        tm.TypeMoveLedgerProbe(config.type_move_state_root).require()
+        tm.TypeMoveLedgerProbe(config.type_move_state_root, config.autocount_book).require()
 
 
 class RemovalsEngine:

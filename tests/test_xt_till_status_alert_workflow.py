@@ -321,7 +321,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         (res,) = self.run_cases([event(alerts=["type_move_ledger_refused"])])
         report, rows = self.assert_email(res, "ERROR", "alerts:type_move_ledger_refused")
         self.assertEqual(rows, [{"cells": ["Member type lock file is missing, not set up or not usable", "FAIL",
-                                           "No AutoCount change made: run the type move's init or fix type_move_state_root"],
+                                           "No AutoCount change made: run the type move init or fix type_move_state_root"],
                                  "tag": "type_move_ledger_refused"}])
         self.assertEqual(report["title"], "XT till status: Member type lock file is missing, not set up or not usable")
         (res,) = self.run_cases([event(alerts=["move_refused"])])
@@ -356,7 +356,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         almost = everything[:-1]
         first, second, failed = self.run_cases([event(alerts=everything), event(alerts=almost),
                                                 failed_event("sql_read_failed", alerts=everything)])
-        for res, key in ((first, "alerts:many-3fffffff"), (second, "alerts:many-1fffffff"), (failed, "failed:sql_read_failed")):
+        for res, key in ((first, "alerts:many-7fffffff"), (second, "alerts:many-3fffffff"), (failed, "failed:sql_read_failed")):
             _, rows = self.assert_email(res, "ERROR", key)
             described = [r["tag"] for r in rows if r.get("tag") in ALERT_CODES]
             more = [r for r in rows if r["cells"][0] == "More problems (codes only)"]

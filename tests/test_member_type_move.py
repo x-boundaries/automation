@@ -814,6 +814,27 @@ class LedgerProbeTests(unittest.TestCase):
             ledger.close()
         self.assertEqual(side_files(self.root), [])
 
+    def test_the_check_opens_sqlite_read_only(self):
+        """Both opens (closed ledger: immutable; open ledger: through its
+        side files) are SQLite's read-only mode, never read-write."""
+        init_ledger(self.root)
+        opened = []
+        real_connect = sqlite3.connect
+
+        def connect(database, *args, **kwargs):
+            opened.append(str(database))
+            return real_connect(database, *args, **kwargs)
+        with mock.patch.object(tm.sqlite3, "connect", connect):
+            self.assertIsNone(self.problem(self.root))
+            ledger = tm.MoveLedger(self.root)
+            opened.clear()  # MoveLedger's own read-write open is not the check's
+            try:
+                self.assertIsNone(self.problem(self.root))
+            finally:
+                ledger.close()
+            self.assertIsNone(self.problem(self.root))
+        self.assertEqual([uri.rsplit("?", 1)[1] for uri in opened], ["mode=ro", "mode=ro&immutable=1"])
+
     def test_a_busy_ledger_has_its_own_code(self):
         """PR 516 G2 L3: a ledger another connection holds exclusively is
         ``type_move_ledger_busy`` (before: not initialised)."""
@@ -821,7 +842,7 @@ class LedgerProbeTests(unittest.TestCase):
         holder = sqlite3.connect(self.root / tm.LEDGER_FILE, isolation_level=None)
         try:
             holder.execute("PRAGMA locking_mode=EXCLUSIVE")
-            holder.execute("UPDATE meta SET created_at = created_at WHERE id = 1")
+            holder.execute("SELECT COUNT(*) FROM meta").fetchone()  # the first read takes the exclusive hold
             self.assertEqual(self.problem(self.root), "type_move_ledger_busy")
             with self.assertRaises(dl.DirectLocalError) as caught:
                 with tm.writer_lock(str(self.root), BOOK):
@@ -863,6 +884,11 @@ class LedgerProbeTests(unittest.TestCase):
                     pass
             self.assertEqual(caught.exception.code, "type_move_ledger_on_network_drive")
         self.assertEqual(asked, ["Z:", "z:"])
+        init_ledger(self.root)
+        share = Path("//example.invalid/share/type move") / tm.LEDGER_FILE
+        with mock.patch.object(Path, "resolve", lambda path, strict=False: share):  # a local folder that links to a share
+            self.assertEqual(self.problem(self.root), "type_move_ledger_on_network_drive")
+        (self.root / tm.LEDGER_FILE).unlink()
         with mock.patch.object(tm, "_drive_is_remote", lambda drive: False):  # a local root is checked as before
             self.assertEqual(self.problem(self.root), "type_move_ledger_missing")
             init_ledger(self.root)
