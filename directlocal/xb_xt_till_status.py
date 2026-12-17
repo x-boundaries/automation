@@ -2016,10 +2016,12 @@ ALERT_CODES = ("pos_sync_stale", "clock_mismatch", "xt_code_unexpected", "limit_
                "xt_type_not_ours", "xt_type_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
                "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable",
                # member tools slice S3
-               "member_core_not_ready")
+               "member_core_not_ready",
+               # #268 PR 516 L1: the shared type-move ledger refused the AutoCount writes
+               "type_move_ledger_refused")
 EMAIL_COUNT_KEYS = ("codes_read", "codes_open", "in_store_uses", "would_lower", "would_raise", "would_close", "lowered", "raised", "closed")
 ALERT_KEEP_DAYS = 8
-ALERT_MAX = 30  # the alert workflow's MAX_ALERTS; every code fits, so none is dropped
+ALERT_MAX = 31  # the alert workflow's MAX_ALERTS; every code fits, so none is dropped
 COUNT_MAX = 1_000_000
 
 
@@ -2123,31 +2125,37 @@ _MOVE_REF_RE = re.compile(r"\Am-[0-9a-f]{%d}\Z" % dl.MEMBER_REF_HEX)
 
 def type_move_lock(config: XtConfig) -> ContextManager[None]:
     """Every AutoCount write holds the type move's own ledger lock, as the
-    member core and the removals tool do, so the member writers never run
-    together. Busy raises ``type_move_running``; a root with no initialised
-    ledger refuses first (#268 S1). No root (test book): no lock."""
+    member core and the removals tool do, so these three tools and the type
+    move never write together (the member sign-up sync does not take it).
+    Busy raises ``type_move_running``; a root with no usable ledger for the
+    book refuses first (#268 S1). No root (test book): no lock."""
 
-    return tm.writer_lock(config.type_move_state_root)
+    return tm.writer_lock(config.type_move_state_root, config.autocount_book)
 
 
 def check_type_move_ledger(config: XtConfig) -> None:
     """#268 S1: ``check-config`` refuses a config with the AutoCount switch
-    on whose type-move root holds no initialised ledger."""
+    on whose type-move root holds no usable ledger for the book."""
 
     if config.ac2_write_enabled and config.type_move_state_root is not None:
-        tm.TypeMoveLedgerProbe(config.type_move_state_root).require()
+        tm.TypeMoveLedgerProbe(config.type_move_state_root, config.autocount_book).require()
 
 
 def _lock_refused(summary: RunSummary, exc: dl.DirectLocalError) -> None:
-    """The shared lock refused inside a run: busy is ``writer_busy``; a root
-    with no initialised ledger (#268 S1) stops the moves with its own stop
-    code and ``move_refused`` (a code the alert workflow already takes), so
-    the run still finishes. Anything else is raised."""
+    """The shared lock refused inside a run: busy (the lock, or the ledger
+    held by another connection) is ``writer_busy``; any other ledger problem
+    (#268 S1: missing, not set up, the other book, unreadable or on a network
+    drive) is ``type_move_ledger_refused`` (PR 516 L1: its own email row, not
+    the AutoCount helper's ``move_refused``). Each stops the moves, a ledger
+    problem with its exact code in ``stopped``, so the run still finishes.
+    Anything else is raised."""
 
-    if exc.code == "type_move_running":
+    if exc.code in ("type_move_running", tm.LEDGER_BUSY):
         summary.alert("writer_busy")
+        if exc.code == tm.LEDGER_BUSY:
+            summary.stopped = summary.stopped or exc.code
     elif exc.code in tm.LEDGER_PROBLEMS:
-        summary.alert("move_refused")
+        summary.alert("type_move_ledger_refused")
         summary.stopped = summary.stopped or exc.code
     else:
         raise exc

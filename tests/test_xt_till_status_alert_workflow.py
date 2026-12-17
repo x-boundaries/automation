@@ -51,10 +51,12 @@ ALERT_CODES = ["pos_sync_stale", "clock_mismatch", "xt_code_unexpected", "limit_
                "xt_type_not_ours", "xt_type_without_code", "xt_changed_at_till", "xt_move_surge", "moves_capped", "writer_busy",
                "tag_not_ours", "tag_write_failed", "tag_scope_missing", "create_unstorable",
                # member tools slice S3
-               "member_core_not_ready"]
+               "member_core_not_ready",
+               # #268 PR 516 L1: the shared type-move ledger refused the AutoCount writes
+               "type_move_ledger_refused"]
 ERROR_ALERTS = {"write_uncertain", "write_rejected", "write_unresolved", "closed_then_voided", "limit_changed_outside",
                 "move_held", "move_uncertain", "move_unresolved", "move_refused", "xt_type_missing", "xt_type_changed_open_records",
-                "xt_move_surge", "tag_write_failed", "tag_scope_missing", "member_core_not_ready"}
+                "xt_move_surge", "tag_write_failed", "tag_scope_missing", "member_core_not_ready", "type_move_ledger_refused"}
 
 def xt_module():
     sys.path.insert(0, str(ROOT / "directlocal"))
@@ -207,9 +209,9 @@ class WorkflowShapeTests(unittest.TestCase):
         # The event lists its alerts sorted ascending; the node checks that order against its own sorted list.
         self.assertEqual(js_list(code, "ALERT_CODES"), sorted(ALERT_CODES))
         self.assertEqual(set(js_list(code, "ERROR_ALERTS")), ERROR_ALERTS)
-        self.assertIn("const MAX_ALERTS = 30;", code)
+        self.assertIn("const MAX_ALERTS = 31;", code)
         self.assertEqual(tuple(ALERT_CODES), xt_module().ALERT_CODES)  # the VM side lists the same codes
-        self.assertGreaterEqual(30, len(ALERT_CODES))
+        self.assertEqual(len(ALERT_CODES), xt_module().ALERT_MAX)  # every code fits in one event
         for reader in (".headers", "['headers']", '["headers"]'):
             self.assertNotIn(reader, code)
 
@@ -313,6 +315,19 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assertEqual(report["notes"], ["Run 01234567: codes read 40, open 12, in-store uses 9; would lower/raise/close "
                                            "2/1/1; lowered 0, raised 0, closed 0. Runbook: docs/xt_till_status.md"])
 
+    def test_ledger_refusal_names_the_type_move_ledger_not_the_helper(self):
+        """PR 516 G2 L1: a missing, not set up, other-book or unusable type-move ledger has its own row that names
+        the ledger and the fix; the AutoCount helper's refusal keeps its own words."""
+        (res,) = self.run_cases([event(alerts=["type_move_ledger_refused"])])
+        report, rows = self.assert_email(res, "ERROR", "alerts:type_move_ledger_refused")
+        self.assertEqual(rows, [{"cells": ["Member type lock file is missing, not set up or not usable", "FAIL",
+                                           "No AutoCount change made: run the type move init or fix type_move_state_root"],
+                                 "tag": "type_move_ledger_refused"}])
+        self.assertEqual(report["title"], "XT till status: Member type lock file is missing, not set up or not usable")
+        (res,) = self.run_cases([event(alerts=["move_refused"])])
+        _, rows = self.assert_email(res, "ERROR", "alerts:move_refused")
+        self.assertEqual(rows[0]["cells"][0], "AutoCount helper refused to read or save a member")
+
     def test_moves_capped_row_says_the_backlog_grew(self):
         """INT-AUT355-004: the tool sends moves_capped only when the capped backlog grew two runs in a row, so the
         row says that and what to check, not that the rest are done later."""
@@ -335,13 +350,13 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assertEqual(report["title"], "XT till status: A code was used more than 3 times (+3 more)")
 
     def test_every_alert_at_once_fits_the_sender_with_an_exact_short_key(self):
-        """30 codes do not fit the table's 25 rows and the sender's 4000 characters as plain rows: as many as fit are
+        """31 codes do not fit the table's 25 rows and the sender's 4000 characters as plain rows: as many as fit are
         described in order and the rest are still named, by code, in packed rows of at most 120 characters."""
         everything = sorted(ALERT_CODES)
         almost = everything[:-1]
         first, second, failed = self.run_cases([event(alerts=everything), event(alerts=almost),
                                                 failed_event("sql_read_failed", alerts=everything)])
-        for res, key in ((first, "alerts:many-3fffffff"), (second, "alerts:many-1fffffff"), (failed, "failed:sql_read_failed")):
+        for res, key in ((first, "alerts:many-7fffffff"), (second, "alerts:many-3fffffff"), (failed, "failed:sql_read_failed")):
             _, rows = self.assert_email(res, "ERROR", key)
             described = [r["tag"] for r in rows if r.get("tag") in ALERT_CODES]
             more = [r for r in rows if r["cells"][0] == "More problems (codes only)"]

@@ -1910,6 +1910,21 @@ class CliTests(Base):
         code, out = self.main("check-config", "--config", path)
         self.assertEqual((code, out["status"], out["s2_switches"]["ac2_write_enabled"]), (0, "ok", True))
 
+    def test_check_config_refuses_a_type_move_ledger_for_the_other_book(self):
+        """PR 516 G2 L2: the live book's type-move ledger under a test-book
+        config is refused (before: ok), and the check leaves no -wal or -shm
+        file (L3)."""
+        move_root = self.temp / "type move"
+        move_root.mkdir()
+        ledger = tm.MoveLedger(move_root)
+        try:
+            ledger.init_meta("AED_XBOUNDARIES")
+        finally:
+            ledger.close()
+        path = str(self.write_config(ac2_write_enabled=True, type_move_state_root=str(move_root)))
+        self.assertEqual(self.main("check-config", "--config", path), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        self.assertEqual([p.name for p in move_root.iterdir() if p.name.endswith(("-wal", "-shm"))], [])
+
     def test_check_config_without_the_ac2_switch_is_unchanged(self):
         absent = self.temp / "absent"
         path = str(self.write_config(shopify_write_enabled=True, tag_write_enabled=True, type_move_state_root=str(absent)))

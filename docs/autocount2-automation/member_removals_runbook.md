@@ -72,7 +72,7 @@ Fixed (not configurable): the expiry floor 2020-01-01 and the 10-minute clock to
 
 **Busy is not an error.** When the type move lock is held (the member core's `apply`, or a type move command), `--apply` runs record `writer_busy`, write nothing and exit 0; only the second busy run in a row alerts (`writer_busy_again`).
 
-**The type move ledger must exist.** With any write switch on (`restore_enabled` too) and `type_move_state_root` set, `check-config` refuses with `type_move_ledger_missing` (no `member_type_move.sqlite3` in that root) or `type_move_ledger_not_initialised` (a file the type move's `init` never set up), and every `--apply` run refuses with the same code before any write. The check is read only and never creates the file; the type move's `init` makes it. Observe-only configs are not checked.
+**The type move ledger must exist.** With any write switch on (`restore_enabled` too) and `type_move_state_root` set, `check-config` refuses with `type_move_ledger_missing` (no `member_type_move.sqlite3` in that root), `type_move_ledger_not_initialised` (a file the type move's `init` never set up), `type_move_ledger_binding_mismatch` (set up for the other AutoCount book), `type_move_ledger_busy` (another program holds it), `type_move_ledger_unreadable` (SQLite cannot read it) or `type_move_ledger_on_network_drive` (a UNC or mapped-drive folder), and every `--apply` run (`restore --apply` too) refuses with the same code before any write. The check is read only and never creates the file; the type move's `init` makes it. Observe-only configs are not checked.
 
 ## 4. Commands
 
