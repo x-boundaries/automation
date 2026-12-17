@@ -82,9 +82,10 @@ the two module flags below are removed by those slices.
     receipt the till could not link to the traveller (no member number on
     it) as an in-store use of the code. It reads only (the code, the links
     and the receipt by number, two more pinned ``SELECT`` texts) and refuses
-    with a plain reason unless the code is an open XT code, the receipt is
-    completed, above zero, has a member-rate line, was rung in the code's
-    days, is not counted already for any code and the code has a use left.
+    with a plain reason unless the code is an open XT code, the receipt has
+    no member number on it, is completed, above zero, has a member-rate
+    line, was rung in the code's days, is not counted already for any code
+    and the code has a use left.
     It writes only its own ledger row (no name or phone), never Shopify or
     AutoCount. Every run then counts it like a matched receipt (recounted,
     so a void drops it); ``remove-use`` takes it back. The ledger stays at
@@ -1363,8 +1364,8 @@ def count_uses(codes: list[XtCode], travellers: Mapping[str, Traveller], receipt
 
 
 # #508: what ``add-use`` checks, shown by its dry run in this order.
-ADD_USE_CHECKS = ("code_open", "receipt_found", "receipt_completed", "receipt_above_zero", "member_rate_line", "in_code_days",
-                  "traveller_not_member", "not_counted", "uses_left")
+ADD_USE_CHECKS = ("code_open", "receipt_found", "no_member_no", "receipt_completed", "receipt_above_zero", "member_rate_line",
+                  "in_code_days", "traveller_not_member", "not_counted", "uses_left")
 # The receipt number as staff see it (dbo.Pos.DocNo, nvarchar 30). Sent only
 # as a SQL parameter; the pattern keeps a typo or pasted text out.
 RECEIPT_NO_RE = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z/_.-]{0,29}\Z")
@@ -1400,15 +1401,19 @@ def _with_added_rows(snapshot: Mapping[str, Any], extra: Iterable[Mapping[str, A
 def added_use_problem(code: XtCode, person: Traveller | None, receipt: Mapping[str, Any] | None, member_rates: Iterable[Decimal],
                       xt_type: str | None) -> str | None:
     """#508: why a receipt added by hand to ``code`` is not a use (None: it
-    is). The checks of a matched receipt (design r1 6.2), the member number
-    aside: completed (``Cancelled`` 'F'), total above zero, a member-rate
-    line, rung in the code's days, and, when the code's traveller is matched
-    to a till record, not a ``MEMBER`` that day (the member rate) and not a
-    type this tool does not know. ``add-use`` refuses with this reason; every
+    is). The checks of a matched receipt (design r1 6.2): completed
+    (``Cancelled`` 'F'), total above zero, a member-rate line, rung in the
+    code's days, and, when the code's traveller is matched to a till record,
+    not a ``MEMBER`` that day (the member rate) and not a type this tool does
+    not know. Plus no member number on the receipt: a receipt with one is
+    counted by its number or not at all, and a mistyped receipt number most
+    likely names a member's sale. ``add-use`` refuses with this reason; every
     run leaves the use uncounted with it (a later void drops the use)."""
 
     if receipt is None:
         return "receipt_not_found"
+    if str(receipt["member_no"] or "").strip():
+        return "receipt_has_member_no"
     day = receipt["day"]
     if day is None:
         return "receipt_time_missing"
@@ -2236,10 +2241,13 @@ class XtEngine:
         by_key = {receipt["doc_key"]: receipt for receipt in receipts}
         for row in added:
             code = by_gid.get(row["code_gid"])
-            problem = "code_not_read" if code is None else added_use_problem(
-                code, people.get(code.gid), by_key.get(row["doc_key"]), self.config.member_rates, self.config.xt_member_type)
-            if problem is None and row["doc_key"] in counted:
+            if code is None:
+                problem = "code_not_read"
+            elif row["doc_key"] in counted:
                 problem = "receipt_already_counted"
+            else:
+                problem = added_use_problem(code, people.get(code.gid), by_key.get(row["doc_key"]), self.config.member_rates,
+                                            self.config.xt_member_type)
             if problem is not None:
                 summary.count("added_use_not_counted:" + problem)
                 summary.ref("added_use_not_counted", row["code_name"], reason=problem, receipt_masked=mask(row["doc_no"]))
@@ -2293,19 +2301,19 @@ class XtEngine:
             counted: dict[Any, str] = {}
             uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, counted)
             self._count_added(usable, people, receipts, added, uses, counted, summary)
+            if doc_key in counted:  # first: a receipt the traveller's own member number counts says so
+                raise dl.DirectLocalError("receipt_already_counted")
             row = next(r for r in receipts if r["doc_key"] == doc_key)
             problem = added_use_problem(code, people.get(code.gid), row, self.config.member_rates, self.config.xt_member_type)
             if problem is not None:
                 raise dl.DirectLocalError(problem)
-            if doc_key in counted:
-                raise dl.DirectLocalError("receipt_already_counted")
             in_store = uses.get(code.gid, 0)
             if code.online + in_store >= USES_PER_CODE:
                 raise dl.DirectLocalError("code_uses_full")
         finally:
             self._record = True
         result = {"status": "ok", "command": "add-use" if apply else "add-use-dry-run", "xt_code": code.name, "receipt_masked": mask(doc_no),
-                  "checks": list(ADD_USE_CHECKS), "member_on_receipt": bool(row["member_no"]), "online": code.online,
+                  "checks": list(ADD_USE_CHECKS), "online": code.online,
                   "usage_limit": code.usage_limit, "in_store_uses": in_store, "in_store_uses_after": in_store + 1}
         if apply:
             run_id = self.ledger.start_run("add-use")

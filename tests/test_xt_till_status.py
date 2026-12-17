@@ -1948,7 +1948,6 @@ class AddUseTests(Base):
         self.assertEqual(dry["receipt_masked"], xt.mask(receipt))
         self.assertTrue(dry["receipt_masked"].endswith(receipt[-3:]) and receipt[:-3] not in dry["receipt_masked"])
         self.assertEqual(set(dry["checks"]), set(xt.ADD_USE_CHECKS))
-        self.assertIs(dry["member_on_receipt"], False)
         self.assertEqual(self.table("added_uses"), 0)
         done = self.use("add-use", code.name.lower(), receipt)  # the code name in any case
         self.assertEqual((done["status"], done["command"]), ("ok", "add-use"))
@@ -1987,6 +1986,19 @@ class AddUseTests(Base):
             code, _member_no = self.guest_code(1, member_type="MEMBER")
             return code.name, self.walk_in()
 
+        def traveller_type_unknown():
+            code, _member_no = self.guest_code(1, member_type="OTHER")
+            return code.name, self.walk_in()
+
+        def another_persons_member_no():
+            self.book.members[sg(9)] = "MEMBER"
+            return self.no_phone_code(1).name, self.book.doc_no(self.book.receipt(sg(9), RECEIPT_DAY))
+
+        def member_travellers_own_receipt():
+            # A MEMBER traveller's own sale, which no run counts, given to another traveller's code.
+            self.guest_code(2, member_type="MEMBER")
+            return self.no_phone_code(1).name, self.book.doc_no(self.book.receipt(sg(2), RECEIPT_DAY))
+
         def ambiguous():
             self.book.receipt(None, RECEIPT_DAY, doc_no="R777777")
             self.book.receipt(None, RECEIPT_DAY, doc_no="R777777")
@@ -2004,6 +2016,9 @@ class AddUseTests(Base):
             ("receipt_outside_code_days", receipt_setup(day=date(2026, 11, 26))),  # after its end day
             ("receipt_already_counted", counted_by_member),
             ("traveller_member", traveller_is_member),
+            ("traveller_type_other", traveller_type_unknown),
+            ("receipt_has_member_no", another_persons_member_no),
+            ("receipt_has_member_no", member_travellers_own_receipt),
             ("code_not_found", lambda: ("XT-INV999999", self.walk_in())),
             ("code_not_active", code_setup(status="EXPIRED")),
             ("code_not_xt_shape", code_setup(problem="combines")),
@@ -2172,6 +2187,25 @@ class AddUseTests(Base):
         self.book.remark(code.name, RECEIPT_DAY, doc_key=self.book.doc)
         result = self.run_engine(sql=remark_config)
         self.assertEqual((result["counts"]["in_store_uses"], result["counts"]["added_use_not_counted:receipt_already_counted"]), (1, 1))
+
+    def test_a_member_number_put_on_the_receipt_later_drops_the_use(self):
+        """Recounted like add-use checks: another person's member number put
+        on the receipt after the add leaves the use uncounted; the traveller's
+        own number counts it once, by that number."""
+        self.book.members[sg(9)] = "MEMBER"
+        for whose, counts in (("own", {"in_store_uses": 1, "added_use_not_counted:receipt_already_counted": 1}),
+                              ("other", {"in_store_uses": 0, "added_use_not_counted:receipt_has_member_no": 1})):
+            with self.subTest(whose=whose):
+                self.shopify.store.clear()
+                self.sync_links.clear()
+                code, member_no = self.guest_code(1 if whose == "own" else 2)
+                receipt = self.walk_in()
+                self.use("add-use", code.name, receipt)
+                for row in self.book.receipts:
+                    if row["DocKey"] == self.book.doc:
+                        row["MemberNo"] = member_no if whose == "own" else sg(9)
+                result = self.run_engine()
+                self.assertEqual({key: result["counts"].get(key, 0) for key in counts}, counts)
 
     def test_ledger_checks_for_added_uses(self):
         ledger = self.ledger()
@@ -2371,6 +2405,19 @@ class AddUseCliTests(CliTests):
                                    factory=self.factory)
         self.assertEqual((exit_code, out["command"]), (0, "remove-use"))
         self.assertEqual(self.main("status", "--config", path)[1]["added_uses"], {"active": 0, "removed": 1})
+
+    def test_add_use_refuses_a_receipt_with_a_member_number_on_it(self):
+        """A mistyped receipt number most likely lands on a member's 15% sale:
+        any member number on the receipt is refused, dry run or not."""
+        path = str(self.write_config())
+        self.main("init", "--config", path)
+        code = self.shopify.add(make_code(1))
+        receipt = self.book.doc_no(self.book.receipt(sg(9), RECEIPT_DAY))  # someone else's member number
+        for apply in ((), ("--apply",)):
+            exit_code, out = self.main("add-use", "--config", path, "--code", code.name, "--receipt", receipt, "--by", JOB, *apply,
+                                       factory=self.factory)
+            self.assertEqual((exit_code, out), (2, {"status": "refused", "code": "receipt_has_member_no"}))
+        self.assertEqual(self.main("status", "--config", path)[1]["added_uses"], {"active": 0, "removed": 0})
 
     def test_add_use_while_a_run_holds_the_ledger_is_a_hold_not_ok(self):
         path = str(self.write_config())
