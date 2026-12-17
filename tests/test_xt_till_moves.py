@@ -427,7 +427,7 @@ class MoveTests(TripBase):
             self.traveller(n)
         result = self.run_trip(max_on_per_run=2)
         self.assertEqual((result["counts"]["type_on"], result["counts"]["moves_capped"]), (2, 2))
-        self.assertIn("moves_capped", result["alerts"])
+        self.assertNotIn("moves_capped", result["alerts"])  # INT-AUT355-004: a single capped run is counted, not emailed
         self.assertEqual(len({s["member_no"] for s in self.ac2.saves}), len(self.ac2.saves))
 
     def test_surge_means_observe_only(self):
@@ -444,7 +444,8 @@ class MoveTests(TripBase):
         self.assertEqual(len(self.ac2.saves), 2)
         result = self.run_trip(max_moves_per_day=2)
         self.assertEqual(len(self.ac2.saves), 2)
-        self.assertIn("moves_capped", result["alerts"])
+        self.assertEqual(result["counts"]["moves_capped"], 1)
+        self.assertNotIn("moves_capped", result["alerts"])  # the backlog did not grow (1 then 1)
 
     def test_day_cap_counts_every_move_that_may_have_landed(self):
         """INTENT, UNCERTAIN, HELD and DONE count against the day cap;
@@ -475,7 +476,8 @@ class MoveTests(TripBase):
             self.use_up(code)
         result = self.run_trip(max_moves_per_day=4)
         self.assertEqual((result["counts"]["would_type_off"], result["counts"]["type_off"]), (3, 1))
-        self.assertIn("moves_capped", result["alerts"])
+        self.assertEqual(result["counts"]["moves_capped"], 2)
+        self.assertNotIn("moves_capped", result["alerts"])  # one growth (0 then 2), not two in a row
 
     def test_stale_till_or_clock_or_stop_file_blocks_moves(self):
         self.traveller(1)
@@ -632,6 +634,138 @@ class MoveTests(TripBase):
         self.assertEqual((result["counts"]["undo_skipped_adopted"], result["counts"]["type_off"]), (1, 1))
         self.assertEqual((self.book.members[staff_made], self.book.members[moved]), (XT, "GUEST"))
         self.assertEqual([s["member_no"] for s in self.ac2.saves], [moved, moved])
+
+class QuietCapTests(TripBase):
+    """INT-AUT355-004 (#355): ``moves_capped`` is always counted, but alerted
+    (emailed) only when the capped backlog is higher than the run before, two
+    runs in a row. Only finished ``apply`` runs that did not fail count as
+    the runs before; every other alert is unchanged."""
+
+    def add_travellers(self, *numbers: int) -> None:
+        for n in numbers:
+            self.traveller(n)
+
+    def capped_run(self) -> dict:
+        return self.run_trip(max_on_per_run=1)
+
+    def test_single_capped_run_is_counted_not_alerted(self):
+        self.add_travellers(1, 2, 3)
+        result = self.capped_run()
+        self.assertEqual((result["counts"]["type_on"], result["counts"]["moves_capped"]), (1, 2))
+        self.assertNotIn("moves_capped", result["alerts"])
+        self.assertEqual(result["alerts"], [])
+
+    def test_backlog_growing_two_runs_in_a_row_alerts(self):
+        self.add_travellers(1, 2)
+        first = self.capped_run()  # 2 waiting, 1 moved: capped 1 (0 -> 1, one growth)
+        self.assertEqual((first["counts"]["moves_capped"], first["alerts"]), (1, []))
+        self.add_travellers(3, 4)
+        second = self.capped_run()  # 3 waiting, 1 moved: capped 2 (1 -> 2, the second growth in a row)
+        self.assertEqual(second["counts"]["moves_capped"], 2)
+        self.assertIn("moves_capped", second["alerts"])
+        self.add_travellers(5, 6)
+        third = self.capped_run()  # still growing: still alerted (the email itself goes once a day)
+        self.assertEqual(third["counts"]["moves_capped"], 3)
+        self.assertIn("moves_capped", third["alerts"])
+
+    def test_shrinking_backlog_does_not_alert(self):
+        self.add_travellers(1, 2, 3, 4)
+        counts = []
+        for _ in range(3):
+            result = self.capped_run()
+            counts.append(result["counts"]["moves_capped"])
+            self.assertNotIn("moves_capped", result["alerts"])
+        self.assertEqual(counts, [3, 2, 1])
+
+    def test_growth_must_be_two_runs_in_a_row(self):
+        self.add_travellers(1, 2)
+        self.assertNotIn("moves_capped", self.capped_run()["alerts"])  # capped 1
+        self.add_travellers(3)
+        steady = self.capped_run()  # capped 1 again: no growth
+        self.assertEqual((steady["counts"]["moves_capped"], steady["alerts"]), (1, []))
+        self.add_travellers(4, 5)
+        grew = self.capped_run()  # capped 2: one growth after a steady run
+        self.assertEqual((grew["counts"]["moves_capped"], grew["alerts"]), (2, []))
+        self.add_travellers(6, 7)
+        again = self.capped_run()  # capped 3: the second growth in a row
+        self.assertIn("moves_capped", again["alerts"])
+
+    def test_observe_and_failed_runs_are_not_runs_before(self):
+        self.add_travellers(1, 2)
+        first = self.capped_run()
+        self.assertEqual((first["counts"]["moves_capped"], first["alerts"]), (1, []))
+        self.run_trip(apply=False)  # observe: counts no cap, not a run before
+        self.book.fail = RuntimeError("down")
+        self.assertEqual(self.capped_run()["status"], "failed")  # a failed run: not a run before
+        self.book.fail = None
+        self.add_travellers(3, 4)
+        result = self.capped_run()  # runs before: 1 then 0 (none) -> 0, 1, 2 grew twice in a row
+        self.assertEqual(result["counts"]["moves_capped"], 2)
+        self.assertIn("moves_capped", result["alerts"])
+
+    def held_run(self) -> dict:
+        """An apply run that holds AutoCount moves (a stale till): it never
+        reaches the move stage, so it is not a run before."""
+        sync, self.book.sync = self.book.sync, []
+        try:
+            result = self.capped_run()
+        finally:
+            self.book.sync = sync
+        self.assertEqual((result["status"], result["writes_allowed"]), ("ok", False))
+        self.assertNotIn("moves_capped", result["counts"])
+        self.assertNotIn("moves_capped", result["alerts"])
+        return result
+
+    def test_held_run_does_not_reset_a_shrinking_backlog(self):
+        """G2 M1 (a): backlog 4, held, 2, 3. The held run is skipped, so 3
+        is above 2 but 2 is below 4: one growth, no alert."""
+        self.add_travellers(1, 2, 3, 4, 5)
+        self.assertEqual(self.capped_run()["counts"]["moves_capped"], 4)
+        self.held_run()
+        two = self.run_trip(max_on_per_run=2)
+        self.assertEqual((two["counts"]["moves_capped"], two["alerts"]), (2, []))
+        self.add_travellers(6, 7)
+        three = self.capped_run()
+        self.assertEqual(three["counts"]["moves_capped"], 3)
+        self.assertNotIn("moves_capped", three["alerts"])
+
+    def test_held_runs_do_not_hide_a_growing_backlog(self):
+        """G2 M1 (b): 2, held, 4, held, 6, held, 8 grows every capped run:
+        alerted from the second growth on (0, 2, 4)."""
+        self.add_travellers(1, 2, 3)
+        first = self.capped_run()
+        self.assertEqual((first["counts"]["moves_capped"], first["alerts"]), (2, []))
+        seen = []
+        n = 3
+        for _ in range(3):
+            self.held_run()
+            self.add_travellers(n + 1, n + 2, n + 3)
+            n += 3
+            result = self.capped_run()
+            seen.append((result["counts"]["moves_capped"], "moves_capped" in result["alerts"]))
+        self.assertEqual(seen, [(4, True), (6, True), (8, True)])
+
+    def test_run_that_reached_moves_and_capped_nothing_counts_0(self):
+        """G2 L1: a clean apply run records moves_capped 0 and counts as a
+        run before: 1, 0, 2 is one growth (no alert); 3 then alerts."""
+        self.add_travellers(1, 2)
+        self.assertEqual(self.capped_run()["counts"]["moves_capped"], 1)
+        clean = self.run_trip(max_on_per_run=5)
+        self.assertEqual((clean["counts"]["moves_capped"], clean["alerts"]), (0, []))
+        self.add_travellers(3, 4, 5)
+        two = self.capped_run()
+        self.assertEqual((two["counts"]["moves_capped"], two["alerts"]), (2, []))
+        self.add_travellers(6, 7)
+        three = self.capped_run()
+        self.assertEqual(three["counts"]["moves_capped"], 3)
+        self.assertIn("moves_capped", three["alerts"])
+
+    def test_other_alerts_are_unchanged_in_a_capped_run(self):
+        self.add_travellers(1, 2, 3, 4)
+        result = self.run_trip(max_on_per_run=1, surge_stop_count=3)
+        self.assertIn("xt_move_surge", result["alerts"])
+        self.assertEqual(self.ac2.saves, [])
+
 
 class CreateTests(TripBase):
     def customer(self, n, first="Fake", last="Traveller"):
@@ -966,6 +1100,16 @@ class CliTests(TripBase):
         self.assertEqual(self.main("undo", "--config", path, "--max", "0")[1]["code"], "undo_max_invalid")
         summary = self.main("check-config", "--config", path)[1]
         self.assertEqual(summary["s2_switches"]["ac2_write_enabled"], True)
+
+    def test_single_capped_run_exits_3_with_the_count_and_no_alert(self):
+        """INT-AUT355-004: nothing is hidden: the output and the exit code
+        still show a capped run, but no alert (so no email) is raised."""
+        path = str(self.write_config(ac2_write_enabled=True, max_on_per_run=1))
+        self.main("init", "--config", path)
+        for n in (1, 2, 3):
+            self.traveller(n)
+        code, out = self.main("apply", "--config", path)
+        self.assertEqual((code, out["counts"]["moves_capped"], out["alerts"]), (3, 2, []))
 
 
 if __name__ == "__main__":

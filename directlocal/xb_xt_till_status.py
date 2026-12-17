@@ -1742,6 +1742,35 @@ class XtLedger:
         with self.tx() as conn:
             conn.execute("UPDATE runs SET finished_at = ?, summary = ? WHERE run_id = ?", (dl.ts(self.now()), json.dumps(summary, sort_keys=True), run_id))
 
+    def capped_before(self, run_id: str) -> tuple[int, int]:
+        """INT-AUT355-004: the ``moves_capped`` counts of the two latest
+        finished ``apply`` runs before ``run_id`` that did not fail and
+        reached the moves, latest first (0 when there are fewer than two).
+        A run that reached the moves records the count, 0 included; a run
+        that held them (stale till, member core not ready, an open or held
+        move, a surge) records none and is skipped, so it neither resets nor
+        advances the streak. Read from the runs table the tool already keeps:
+        no new file."""
+
+        found: list[int] = []
+        rows = self.conn.execute("SELECT summary FROM runs WHERE command = 'apply' AND summary IS NOT NULL AND run_id <> ? "
+                                 "ORDER BY rowid DESC", (run_id,))
+        for (text,) in rows:
+            try:
+                summary = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(summary, dict) or summary.get("status") != "ok":
+                continue
+            counts = summary.get("counts")
+            if not isinstance(counts, dict) or "moves_capped" not in counts:
+                continue  # held its moves (or failed before them): not a run before
+            found.append(_count(counts["moves_capped"]))
+            if len(found) == 2:
+                break
+        latest, earlier = (found + [0, 0])[:2]
+        return latest, earlier
+
     def review_once(self, subject: str, code: str) -> bool:
         with self.tx() as conn:
             if conn.execute("SELECT 1 FROM reviews WHERE subject = ?", (subject,)).fetchone() is not None:
@@ -3063,8 +3092,13 @@ class XtTripStep:
             offs = offs[:room]
             ons = ons[:max(0, room - len(offs))]
             creates = creates[:max(0, room - len(offs) - len(ons))]
-        if capped and ac2_ok:
-            summary.alert("moves_capped")
+        if ac2_ok:
+            # INT-AUT355-004: counted in every run that reached the moves (0
+            # included, so the next runs can tell it from a held run); alerted
+            # (emailed) only when the backlog grew two runs in a row.
+            before = self.ledger.capped_before(self.run_id)
+            if capped > before[0] > before[1]:
+                summary.alert("moves_capped")
             summary.counts["moves_capped"] = capped
 
         # 4. AutoCount writes, under the shared lock: ends first, then starts.
@@ -3369,7 +3403,8 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, X
         _emit(result)
         if result["status"] == "failed":
             return 1
-        return 3 if result["alerts"] or result["stopped"] else 0
+        # INT-AUT355-004: a capped run still exits 3 when its alert is held back.
+        return 3 if result["alerts"] or result["stopped"] or result["counts"].get("moves_capped") else 0
     except dl.DirectLocalError as exc:
         _emit({"status": "refused", "code": exc.code})
         return 2
