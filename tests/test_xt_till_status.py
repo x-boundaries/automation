@@ -669,6 +669,23 @@ class CountingTests(unittest.TestCase):
         self.book.remark(code_name(2), date(2026, 11, 22))  # named: always the named code
         self.assertEqual(self.count([first, second], people), {first.gid: 1, second.gid: 2})
 
+    def test_a_remark_use_counts_before_a_member_receipt_picks_a_code(self):
+        """The rule of PR 511 G2 L3 for the other fixed use: a remark names
+        its code, so it counts first even when rung later, and the earlier
+        member receipt goes to the second code instead of taking the first
+        code's last use (before: first 2, over 3; second 0)."""
+        first = make_code(1, ends=date(2027, 1, 31), online=2)
+        second = make_code(2, ends=date(2027, 6, 30), customer_n=1)
+        people = {first.gid: self.person, second.gid: self.person}
+        self.book.receipt(sg(1), date(2026, 11, 20))
+        self.book.remark(code_name(1), date(2026, 11, 21))
+        self.assertEqual(self.count([first, second], people), {first.gid: 1, second.gid: 1})
+
+    def test_a_voided_or_returned_remark_receipt_is_never_a_use(self):
+        self.book.remark(code_name(1), date(2026, 11, 20), cancelled="T")
+        self.book.remark(code_name(1), date(2026, 11, 21), positive=0)
+        self.assertEqual(self.count(), {self.code.gid: 0})
+
     def test_t25_voided_receipt_drops_out_of_the_recount(self):
         self.book.receipt(sg(1), date(2026, 11, 20))
         self.assertEqual(self.count(), {self.code.gid: 1})
@@ -2073,6 +2090,79 @@ class AddUseTests(Base):
         self.use("add-use", first.name, receipt)
         self.assertEqual(self.refused("add-use", second.name, receipt), "receipt_already_counted")
         self.assertEqual(self.refused("add-use", first.name, receipt), "already_added")
+
+    def two_codes(self) -> tuple[xt.XtCode, xt.XtCode, str]:
+        """One traveller with two codes: the first ends first and has 2 online uses."""
+        first, member_no = self.guest_code(1, ends=date(2027, 1, 31), online=2)
+        second = self.shopify.add(make_code(2, ends=date(2027, 6, 30), customer_n=1))
+        return first, second, member_no
+
+    def test_two_codes_a_member_receipt_never_lands_on_a_code_an_added_use_filled(self):
+        """PR 511 G2 L3: an added use is fixed to its code, so it counts
+        first; the traveller's member receipt then goes to their code that
+        ends first and still has a use left, the second one. Before, the
+        member receipt took the first code's last use, the added use made it
+        4 (``over_three_uses``) and the second code was not lowered."""
+        first, second, member_no = self.two_codes()
+        self.use("add-use", first.name, self.walk_in())
+        self.book.receipt(member_no, RECEIPT_DAY + timedelta(days=1))
+        result = self.run_engine(apply=True)
+        self.assertNotIn("over_three_uses", result["alerts"])
+        self.assertEqual((result["counts"]["in_store_uses"], result["counts"]["added_uses"]), (2, 1))
+        self.assertEqual((self.shopify.store[first.gid].status, self.limit(second)), ("EXPIRED", 2))
+        self.assertEqual(sorted(self.shopify.writes), [("close", first.gid, None), ("limit", second.gid, 2)])
+
+    def test_two_codes_add_use_counts_with_the_member_receipt_moved_to_the_other_code(self):
+        """L3 in ``add-use``: the first code is full only because the
+        traveller's member receipt sits on it. Adding the use moves that
+        receipt to the second code, so the use is accepted (before:
+        ``code_uses_full``) and the next run closes the first code at 3 and
+        lowers the second, with no ``over_three_uses``."""
+        first, second, member_no = self.two_codes()
+        self.book.receipt(member_no, RECEIPT_DAY)
+        receipt = self.walk_in(day=RECEIPT_DAY + timedelta(days=1))
+        dry = self.use("add-use", first.name, receipt, apply=False)
+        self.assertEqual((dry["online"], dry["in_store_uses"], dry["in_store_uses_after"]), (2, 1, 1))
+        self.use("add-use", first.name, receipt)
+        result = self.run_engine(apply=True)
+        self.assertNotIn("over_three_uses", result["alerts"])
+        self.assertEqual((self.shopify.store[first.gid].status, self.limit(second)), ("EXPIRED", 2))
+        self.assertEqual(sorted(self.shopify.writes), [("close", first.gid, None), ("limit", second.gid, 2)])
+
+    def test_two_codes_add_use_still_refuses_a_code_its_own_uses_fill(self):
+        """The member receipt moves only to a code with a use left: with the
+        second code full too, the first stays full and the add is refused."""
+        first, second, member_no = self.two_codes()
+        self.shopify.store[second.gid] = dataclasses.replace(second, online=3)
+        self.book.receipt(member_no, RECEIPT_DAY)
+        self.assertEqual(self.refused("add-use", first.name, self.walk_in(day=RECEIPT_DAY + timedelta(days=1))), "code_uses_full")
+
+    def test_a_repeated_receipt_number_takes_the_one_receipt_in_the_codes_days(self):
+        """PR 511 G2 L4: a receipt number can name more than one receipt
+        (another outlet's till, or a till counter that started again). Only
+        a receipt rung in the code's days can be a use, so ``add-use`` takes
+        that one and the dry run says how many receipts the number named.
+        Two that could be in the code's days (one with no ring time counts
+        as could) are still refused, never guessed."""
+        code = self.no_phone_code(1)
+        self.book.receipt(None, date(2025, 11, 20), doc_no="R777777")  # a year before the code was made
+        wanted = self.book.receipt(None, RECEIPT_DAY, doc_no="R777777")
+        dry = self.use("add-use", code.name, "R777777", apply=False)
+        self.assertEqual((dry["receipts_named"], dry["in_store_uses_after"]), (2, 1))
+        self.use("add-use", code.name, "R777777")
+        self.assertEqual(self.ledgers[0].find_added_use(code.name, "R777777")["doc_key"], wanted)
+        result = self.run_engine()
+        self.assertEqual((result["counts"]["in_store_uses"], result["counts"]["added_uses"]), (1, 1))
+        for other_day, rung in ((RECEIPT_DAY + timedelta(days=1), True), (RECEIPT_DAY, None)):
+            with self.subTest(other_day=other_day, rung=rung):
+                self.book.receipt(None, RECEIPT_DAY, doc_no="R888888")
+                self.book.receipt(None, other_day, doc_no="R888888", rung=rung)
+                self.assertEqual(self.refused("add-use", self.no_phone_code(2).name, "R888888"), "receipt_ambiguous")
+                self.book.receipts = [row for row in self.book.receipts if row["DocNo"] != "R888888"]
+
+    def test_a_single_receipt_number_says_it_named_one(self):
+        dry = self.use("add-use", self.no_phone_code(1).name, self.walk_in(), apply=False)
+        self.assertEqual(dry["receipts_named"], 1)
 
     def test_a_receipt_active_on_a_code_no_longer_read_is_refused_not_crashed(self):
         gone, other = self.no_phone_code(1), self.no_phone_code(2)
