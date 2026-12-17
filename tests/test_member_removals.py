@@ -1447,6 +1447,56 @@ class CliTests(Base):
         self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_not_initialised"}))
         self.assertEqual(self.book.saves, [])
 
+    def test_restore_apply_refuses_at_the_lock_without_a_usable_type_move_ledger(self):
+        """PR 516 G2 L6: ``restore --apply`` takes the shared lock, so a
+        type-move ledger that is gone, never set up or for the other book
+        after check-config refuses there: no AutoCount save, the member
+        stays as the removal left them. Positive control: the ledger back,
+        the same restore saves."""
+        move_root = self.temp / "type move"  # a space in the root
+        move_root.mkdir()
+        init_type_move_ledger(move_root)
+        path = self.write_configs(expire_write_enabled=True, restore_enabled=True, type_move_state_root=str(move_root))
+        no = self.book.add(1)
+        self.cli("init", "--config", str(path))
+        code, out = self.cli("scheduled", "--config", str(path), "--apply", factory=self.factory())
+        run_id = json.loads(out)["run_id"]
+        self.assertEqual((code, self.book.members[no]["MemberType"], len(self.book.saves)), (0, "GUEST", 1))
+        restore = ("restore", "--config", str(path), "--apply", "--run", run_id, "--max", "1")
+
+        def drop_ledger():
+            for item in move_root.iterdir():
+                if item.name.startswith(tm.LEDGER_FILE):
+                    item.unlink()
+        drop_ledger()
+        code, out = self.cli(*restore, factory=self.factory())
+        self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_missing"}))
+        tm.MoveLedger(move_root).close()  # the schema without ``init``
+        code, out = self.cli(*restore, factory=self.factory())
+        self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_not_initialised"}))
+        drop_ledger()
+        init_type_move_ledger(move_root, "AED_XBOUNDARIES")
+        code, out = self.cli(*restore, factory=self.factory())
+        self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        self.assertEqual((self.book.members[no]["MemberType"], len(self.book.saves)), ("GUEST", 1))
+        drop_ledger()
+        init_type_move_ledger(move_root)
+        code, out = self.cli(*restore, factory=self.factory())
+        self.assertEqual((code, json.loads(out)["counts"]), (0, {"restored": 1}))
+        self.assertEqual((self.book.members[no]["MemberType"], self.book.saves[-1][0]), ("MEMBER", "restore"))
+
+    def test_check_config_refuses_a_type_move_ledger_for_the_other_book(self):
+        """PR 516 G2 L2: a type-move ledger set up for the live book under a
+        test-book config is refused by check-config (before: ok), and the
+        check leaves no -wal or -shm file (L3)."""
+        move_root = self.temp / "type move"
+        move_root.mkdir()
+        init_type_move_ledger(move_root, "AED_XBOUNDARIES")
+        path = self.write_configs(restore_enabled=True, type_move_state_root=str(move_root))
+        code, out = self.cli("check-config", "--config", str(path))
+        self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        self.assertEqual([p.name for p in move_root.iterdir() if p.name.endswith(("-wal", "-shm"))], [])
+
     def test_check_config_observe_is_unchanged_and_an_initialised_ledger_passes(self):
         absent = self.temp / "absent"
         code, out = self.cli("check-config", "--config", str(self.write_configs(type_move_state_root=str(absent))))
@@ -1465,12 +1515,12 @@ class CliTests(Base):
         self.assertEqual(json.loads(out)["code"], "removals_state_root_shared")
 
 
-def init_type_move_ledger(root: Path) -> None:
+def init_type_move_ledger(root: Path, book: str = "AED_TESTINGAPI") -> None:
     """An initialised type-move ledger made by the type move's own ``init``."""
 
     ledger = tm.MoveLedger(root)
     try:
-        ledger.init_meta("AED_TESTINGAPI")
+        ledger.init_meta(book)
     finally:
         ledger.close()
 

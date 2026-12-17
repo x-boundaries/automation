@@ -494,12 +494,13 @@ class MoveTests(TripBase):
         self.assertEqual((self.ac2.saves, self.ledger_rows("type_moves")), ([], []))
 
     def test_missing_type_move_ledger_stops_moves_and_finishes_the_run(self):
-        """#268 S1: the shared type-move ledger gone (or never initialised)
-        after check-config: the real lock refuses, the run records
-        ``move_refused`` (a code the alert workflow already takes) with the
-        exact stop code, writes nothing to AutoCount or the tag, and is
-        finished (before: the code escaped the run and left it unfinished).
-        Then the same for ``undo``."""
+        """#268 S1: the shared type-move ledger gone, never initialised or
+        set up for the other book after check-config: the real lock refuses,
+        the run records ``type_move_ledger_refused`` (PR 516 G2 L1: its own
+        alert, so the email names the ledger, not the AutoCount helper) with
+        the exact stop code, writes nothing to AutoCount or the tag, and is
+        finished. A busy ledger is ``writer_busy`` (another member tool is
+        writing). Then the same for ``undo``."""
         move_root = self.temp / "type move"  # a space in the root
         move_root.mkdir()
         code, member_no = self.traveller(1)
@@ -514,21 +515,40 @@ class MoveTests(TripBase):
         def unfinished() -> int:
             return ledger.conn.execute("SELECT COUNT(*) FROM runs WHERE finished_at IS NULL").fetchone()[0]
 
-        for problem in ("type_move_ledger_missing", "type_move_ledger_not_initialised"):
+        def init_move_ledger(book: str) -> None:
+            for path in move_root.iterdir():
+                if path.name.startswith(tm.LEDGER_FILE):
+                    path.unlink()
+            moving = tm.MoveLedger(move_root)
+            try:
+                moving.init_meta(book)
+            finally:
+                moving.close()
+
+        for problem in ("type_move_ledger_missing", "type_move_ledger_not_initialised", "type_move_ledger_binding_mismatch"):
             with self.subTest(problem=problem):
                 if problem == "type_move_ledger_not_initialised":
                     tm.MoveLedger(move_root).close()  # the schema without ``init``
+                if problem == "type_move_ledger_binding_mismatch":
+                    init_move_ledger("AED_XBOUNDARIES")  # the live book's ledger under a test-book config
                 result = engine().run(apply=True)
                 self.assert_private(result)
                 self.assertEqual(result["stopped"], problem)
-                self.assertIn("move_refused", result["alerts"])
+                self.assertIn("type_move_ledger_refused", result["alerts"])
+                self.assertNotIn("move_refused", result["alerts"])
                 self.assertEqual((self.ac2.saves, self.tagshop.tag_writes, unfinished()), ([], [], 0))
-        # Positive control: the ledger initialised, the same run moves and tags.
-        moving = tm.MoveLedger(move_root)
-        try:
-            moving.init_meta("AED_TESTINGAPI")
+        init_move_ledger("AED_TESTINGAPI")
+        holder = sqlite3.connect(move_root / tm.LEDGER_FILE, isolation_level=None)
+        try:  # another connection holds the ledger: the busy code, alerted as writer_busy
+            holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+            holder.execute("UPDATE meta SET created_at = created_at WHERE id = 1")
+            result = engine().run(apply=True)
+            self.assertEqual((result["stopped"], "writer_busy" in result["alerts"]), ("type_move_ledger_busy", True))
+            self.assertNotIn("type_move_ledger_refused", result["alerts"])
+            self.assertEqual((self.ac2.saves, self.tagshop.tag_writes, unfinished()), ([], [], 0))
         finally:
-            moving.close()
+            holder.close()
+        # Positive control: the ledger initialised, the same run moves and tags.
         result = engine().run(apply=True)
         self.assertEqual((result["counts"]["type_on"], result["stopped"]), (1, None))
         self.assertEqual(len(self.ac2.saves), 1)
@@ -539,7 +559,7 @@ class MoveTests(TripBase):
             if path.name.startswith(tm.LEDGER_FILE):
                 path.unlink()
         result = engine().undo(limit=1, apply=True)
-        self.assertEqual((result["stopped"], "move_refused" in result["alerts"]), ("type_move_ledger_missing", True))
+        self.assertEqual((result["stopped"], "type_move_ledger_refused" in result["alerts"]), ("type_move_ledger_missing", True))
         self.assertEqual((len(self.ac2.saves), self.book.members[member_no], unfinished()), (1, XT, 0))
 
     def test_busy_lock_and_switch_off(self):
