@@ -688,5 +688,99 @@ class StaticTests(unittest.TestCase):
             path.read_bytes().decode("ascii")
 
 
+def init_ledger(root: Path) -> None:
+    """An initialised ledger made by the tool's own ``init`` (what the VM ran)."""
+
+    ledger = tm.MoveLedger(root)
+    try:
+        ledger.init_meta("AED_TESTINGAPI")
+    finally:
+        ledger.close()
+
+
+class LedgerProbeTests(unittest.TestCase):
+    """#268 S1: the read-only check the member core, member removals and XT
+    till status run (in ``check-config`` and before taking the shared lock)
+    that the type-move state root holds an initialised ledger."""
+
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp(prefix="xb type move probe "))  # a space in every root
+        self.addCleanup(shutil.rmtree, self.temp, True)
+        self.root = self.temp / "type move"
+        self.root.mkdir()
+
+    def problem(self, root) -> str | None:
+        return tm.TypeMoveLedgerProbe(root).problem()
+
+    def test_absent_root_or_file_is_missing_and_nothing_is_created(self):
+        absent = self.temp / "no such folder"
+        self.assertEqual(self.problem(absent), "type_move_ledger_missing")
+        self.assertEqual(self.problem(str(absent)), "type_move_ledger_missing")
+        self.assertFalse(absent.exists())
+        self.assertEqual(self.problem(self.root), "type_move_ledger_missing")
+        self.assertEqual(list(self.root.iterdir()), [])  # read only: no ledger, lock or journal file made
+
+    def test_a_folder_under_the_ledger_name_is_missing(self):
+        (self.root / tm.LEDGER_FILE).mkdir()
+        self.assertEqual(self.problem(self.root), "type_move_ledger_missing")
+
+    def test_a_file_that_is_not_an_initialised_ledger_is_not_initialised(self):
+        path = self.root / tm.LEDGER_FILE
+        other = sqlite3.connect(self.temp / "other.sqlite3")
+        other.executescript("CREATE TABLE meta(id INTEGER PRIMARY KEY, tool TEXT); INSERT INTO meta VALUES (1, 'xb155_member_sync');")
+        other.close()
+        cases = {
+            "zero bytes": b"",
+            "not SQLite": b"not a database " * 300,
+            "another tool's meta": (self.temp / "other.sqlite3").read_bytes(),
+        }
+        for name, data in cases.items():
+            with self.subTest(name=name):
+                path.write_bytes(data)
+                self.assertEqual(self.problem(self.root), "type_move_ledger_not_initialised")
+                self.assertEqual(path.read_bytes(), data)  # never written
+        path.unlink()
+        tm.MoveLedger(self.root).close()  # the schema without ``init`` (a status before init)
+        self.assertEqual(self.problem(self.root), "type_move_ledger_not_initialised")
+
+    def test_an_initialised_ledger_passes_even_while_a_type_move_has_it_open(self):
+        init_ledger(self.root)
+        self.assertIsNone(self.problem(self.root))
+        ledger = tm.MoveLedger(self.root)  # holds the type move's own lock and an open WAL connection
+        try:
+            self.assertIsNone(self.problem(self.root))
+        finally:
+            ledger.close()
+
+    def test_require_raises_the_code(self):
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            tm.TypeMoveLedgerProbe(self.root).require()
+        self.assertEqual(caught.exception.code, "type_move_ledger_missing")
+        init_ledger(self.root)
+        tm.TypeMoveLedgerProbe(self.root).require()
+
+    def test_writer_lock_checks_the_ledger_then_holds_the_type_move_lock(self):
+        with tm.writer_lock(None):  # no root (test book): no lock, no check
+            pass
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            with tm.writer_lock(str(self.root)):
+                pass
+        self.assertEqual(caught.exception.code, "type_move_ledger_missing")
+        self.assertFalse((self.root / tm.LOCK_FILE).exists())
+        init_ledger(self.root)
+        with tm.writer_lock(str(self.root)):
+            with self.assertRaises(dl.DirectLocalError) as caught:
+                dl._OwnerLock(self.root / tm.LOCK_FILE)  # what MoveLedger takes first
+            self.assertEqual(caught.exception.code, "ledger_locked_by_another_owner")
+        held = dl._OwnerLock(self.root / tm.LOCK_FILE)
+        try:
+            with self.assertRaises(dl.DirectLocalError) as caught:
+                with tm.writer_lock(str(self.root)):
+                    pass
+            self.assertEqual(caught.exception.code, "type_move_running")
+        finally:
+            held.release()
+
+
 if __name__ == "__main__":
     unittest.main()

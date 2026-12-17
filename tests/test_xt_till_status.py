@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT / "directlocal"))
 
 import xb_directlocal as dl  # noqa: E402
 import xb_member_sync  # noqa: E402
+import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 import xb_xt_till_status as xt  # noqa: E402
 
@@ -1872,6 +1873,32 @@ class CliTests(Base):
             self.assertIs(self.main("status", "--config", path)[1]["member_core_ready"], True)
         code, digest = self.main("digest", "--config", path)
         self.assertEqual((digest["runs"]["completed"], digest["latest"]["would_lower"]), (1, 1))
+
+    def test_check_config_refuses_ac2_writes_without_an_initialised_type_move_ledger(self):
+        """#268 S1: with the AutoCount switch on, check-config refuses a
+        type-move root that holds no initialised ledger (before: ok, and the
+        first AutoCount move raised inside the run)."""
+        move_root = self.temp / "type move"  # a space in the root
+        move_root.mkdir()
+        path = str(self.write_config(ac2_write_enabled=True, type_move_state_root=str(move_root)))
+        self.assertEqual(self.main("check-config", "--config", path), (2, {"status": "refused", "code": "type_move_ledger_missing"}))
+        self.assertEqual(list(move_root.iterdir()), [])  # the check creates nothing
+        tm.MoveLedger(move_root).close()  # the schema without ``init``
+        self.assertEqual(self.main("check-config", "--config", path), (2, {"status": "refused", "code": "type_move_ledger_not_initialised"}))
+        ledger = tm.MoveLedger(move_root)
+        try:
+            ledger.init_meta("AED_TESTINGAPI")
+        finally:
+            ledger.close()
+        code, out = self.main("check-config", "--config", path)
+        self.assertEqual((code, out["status"], out["s2_switches"]["ac2_write_enabled"]), (0, "ok", True))
+
+    def test_check_config_without_the_ac2_switch_is_unchanged(self):
+        absent = self.temp / "absent"
+        path = str(self.write_config(shopify_write_enabled=True, tag_write_enabled=True, type_move_state_root=str(absent)))
+        code, out = self.main("check-config", "--config", path)
+        self.assertEqual((code, out["status"]), (0, "ok"))
+        self.assertFalse(absent.exists())
 
     def test_apply_and_undo_refused_with_switch_off_before_any_read(self):
         path = str(self.write_config())

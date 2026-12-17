@@ -1399,7 +1399,7 @@ class CliTests(Base):
         """Mutation target 16: apply holds the type move lock; busy is a skip."""
         move_root = self.temp / "move"
         move_root.mkdir()
-        (move_root / tm.LEDGER_FILE).write_bytes(b"")
+        init_type_move_ledger(move_root)
         path = self.write_configs(expire_write_enabled=True, type_move_state_root=str(move_root))
         self.book.add(1)
         self.cli("init", "--config", str(path))
@@ -1425,10 +1425,54 @@ class CliTests(Base):
         self.assertEqual((code, seen), (0, [True]))
         self.assertEqual(len(self.book.saves), 1)
 
+    def test_check_config_refuses_a_write_config_without_an_initialised_type_move_ledger(self):
+        """#268 S1: any write switch (restore too) with a type-move root that
+        holds no initialised ledger is refused by check-config, not only by
+        the first --apply run at the lock."""
+        move_root = self.temp / "type move"  # a space in the root
+        move_root.mkdir()
+        for switch in mr._SWITCHES:
+            with self.subTest(switch=switch):
+                path = self.write_configs(**{switch: True}, type_move_state_root=str(move_root))
+                code, out = self.cli("check-config", "--config", str(path))
+                self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_missing"}))
+        self.assertEqual(list(move_root.iterdir()), [])  # the check creates nothing
+        tm.MoveLedger(move_root).close()  # the schema without ``init``
+        path = self.write_configs(expire_write_enabled=True, type_move_state_root=str(move_root))
+        code, out = self.cli("check-config", "--config", str(path))
+        self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_not_initialised"}))
+        self.book.add(1)
+        self.cli("init", "--config", str(path))
+        code, out = self.cli("scheduled", "--config", str(path), "--apply", factory=self.factory())
+        self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_not_initialised"}))
+        self.assertEqual(self.book.saves, [])
+
+    def test_check_config_observe_is_unchanged_and_an_initialised_ledger_passes(self):
+        absent = self.temp / "absent"
+        code, out = self.cli("check-config", "--config", str(self.write_configs(type_move_state_root=str(absent))))
+        self.assertEqual((code, json.loads(out)["status"]), (0, "ok"))  # the X2 observe install relies on this
+        self.assertFalse(absent.exists())
+        move_root = self.temp / "move"
+        move_root.mkdir()
+        init_type_move_ledger(move_root)
+        path = self.write_configs(expire_write_enabled=True, revoke_write_enabled=True, restore_enabled=True, type_move_state_root=str(move_root))
+        code, out = self.cli("check-config", "--config", str(path))
+        self.assertEqual((code, json.loads(out)["status"]), (0, "ok"))
+
     def test_state_root_never_shared(self):
         path = self.write_configs(state_root=str(self.core_root))
         code, out = self.cli("init", "--config", str(path))
         self.assertEqual(json.loads(out)["code"], "removals_state_root_shared")
+
+
+def init_type_move_ledger(root: Path) -> None:
+    """An initialised type-move ledger made by the type move's own ``init``."""
+
+    ledger = tm.MoveLedger(root)
+    try:
+        ledger.init_meta("AED_TESTINGAPI")
+    finally:
+        ledger.close()
 
 
 if __name__ == "__main__":
