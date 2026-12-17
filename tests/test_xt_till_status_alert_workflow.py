@@ -313,6 +313,15 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assertEqual(report["notes"], ["Run 01234567: codes read 40, open 12, in-store uses 9; would lower/raise/close "
                                            "2/1/1; lowered 0, raised 0, closed 0. Runbook: docs/xt_till_status.md"])
 
+    def test_moves_capped_row_says_the_backlog_grew(self):
+        """INT-AUT355-004: the tool sends moves_capped only when the capped backlog grew two runs in a row, so the
+        row says that and what to check, not that the rest are done later."""
+        (res,) = self.run_cases([event(alerts=["moves_capped"])])
+        report, rows = self.assert_email(res, "WARN", "alerts:moves_capped")
+        self.assertEqual(rows, [{"cells": ["Type changes waiting grew two runs in a row", "WARN",
+                                           "Over the run or day limit: check the XT trips and the caps"], "tag": "moves_capped"}])
+        self.assertEqual(report["title"], "XT till status: Type changes waiting grew two runs in a row")
+
     def test_mixed_alerts_take_the_highest_severity_and_join_in_order(self):
         (res,) = self.run_cases([event(alerts=["over_three_uses", "write_rejected", "pos_sync_stale"])])
         report, rows = self.assert_email(res, "ERROR", "alerts:over_three_uses+pos_sync_stale+write_rejected")
