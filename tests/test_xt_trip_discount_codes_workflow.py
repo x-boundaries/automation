@@ -2954,7 +2954,7 @@ class XtNeedsPhoneTests(XtBase):
         (status_row,) = [line for line in runbook.splitlines() if line.startswith("| `NEEDS_PHONE` |")]
         for text in ("own", "Consultant"):
             self.assertIn(text, status_row)
-        for text in ("OK XT SHEET NEEDS PHONE", "OK XT CODES NEEDS PHONE", "| X11 |", "| X12 |", "`Lists!A12`",
+        for text in ("OK XT SHEET NEEDS PHONE", "OK XT CODES NEEDS PHONE", "| X14 |", "| X15 |", "`Lists!A12`",
                      "INT-AUT512-001", "live since 16 Dec 2026"):
             self.assertIn(text, runbook)
         self.assertNotIn("reaches the live workflow only by step X10", runbook)
