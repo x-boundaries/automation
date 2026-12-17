@@ -327,6 +327,93 @@ class PathTemplateReader(unittest.TestCase):
         self.assertEqual(Q("/api/v{n}/collect").segments, ("api", "v{n}", "collect"))
 
 
+def D(text: str) -> PathTemplate:
+    """A download path's template, which may start with exactly one "//"."""
+
+    return PathTemplate.parse(text, leading_empty=True)
+
+
+# A pre-signed object URL: its key starts with "/", so its path starts with "//".
+STORE_FILE = "//statement/101/202/303/a1b2c3d4e5f60718293a4b5c6d7e8f90.pdf"
+STORE_QUERY = ("?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=EXAMPLEKEYID%2F20261216%2Fs3"
+               "&X-Amz-Date=20261216T143700Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host"
+               "&X-Amz-Signature=" + "0123456789abcdef" * 4)
+
+
+class DoubleSlashDownloadPaths(unittest.TestCase):
+    STORE = "//statement/{id}/{id}/{id}/{id}"
+
+    def test_a_download_template_may_start_with_one_double_slash(self) -> None:
+        store = D(self.STORE)
+        self.assertEqual(store.segments, ("", "statement", "{id}", "{id}", "{id}", "{id}"))
+        self.assertTrue(store.matches(STORE_FILE))
+        for path in ("/statement/101/202/303/a.pdf", "///statement/101/202/303/a.pdf",
+                     "////statement/101/202/303/a.pdf", "//statement//101/202/303/a.pdf",
+                     "//statement/101/202/303//a.pdf", "//statement/101/202/303/a.pdf/",
+                     "//statement/../202/303/a.pdf", "//statement/101/202/303/..", "//statement/./202/303/a.pdf",
+                     "//statement/101/202/303/a%2Fb.pdf", "//statement/101/202/303/a b.pdf",
+                     "//statement/101/202/303/a\\b.pdf", "//statement/101/202/303", "//statement/101/202/303/a/b",
+                     "//Statement/101/202/303/a.pdf", "//", "/", ""):
+            with self.subTest(path=path):
+                self.assertFalse(store.matches(path))
+
+    def test_the_double_slash_needs_the_flag(self) -> None:
+        with self.assertRaises(TemplateError):
+            P(self.STORE)
+        with self.assertRaises(TemplateError):
+            Q("//statement/{id}")
+
+    def test_hostile_double_slash_templates_are_still_refused(self) -> None:
+        for text in ("//", "///", "///statement/{id}", "//statement//{id}", "//statement/../{id}",
+                     "//statement/./{id}", "//statement/{x}", "//statement/.*", "//statement/a%2fb",
+                     "//statement/{n}", "//" + "a" * 300, "/statement//{id}"):
+            with self.subTest(text=text), self.assertRaises(TemplateError):
+                D(text)
+        for text in PathTemplateReader.HOSTILE:
+            if text == "/":
+                continue
+            with self.subTest(text=text), self.assertRaises(TemplateError):
+                D(text)
+
+    def test_single_slash_templates_are_unchanged_by_the_flag(self) -> None:
+        plain = D("/statements/files/{id}")
+        self.assertEqual(plain.segments, P("/statements/files/{id}").segments)
+        self.assertTrue(plain.matches("/statements/files/a.pdf"))
+        self.assertFalse(plain.matches("//statements/files/a.pdf"))
+
+    def test_guard_decisions_for_a_file_store(self) -> None:
+        guard = make_guard(download_hosts=["files.example.com"], download_paths=[D(self.STORE)])
+        cases = [
+            ("https://files.example.com" + STORE_FILE + STORE_QUERY, True, "statement_download"),
+            ("https://files.example.com" + STORE_FILE, True, "statement_download"),
+            ("https://files.example.com/" + STORE_FILE + STORE_QUERY, False, "page_not_allowed"),
+            ("https://files.example.com" + STORE_FILE.replace("/statement/", "/statement//") + STORE_QUERY,
+             False, "page_not_allowed"),
+            ("https://files.example.com" + STORE_FILE[1:] + STORE_QUERY, False, "page_not_allowed"),
+            ("https://files.example.com//statement/101/202/303/order-1.pdf" + STORE_QUERY, False, "forbidden_action"),
+            ("https://files.example.com" + STORE_FILE + STORE_QUERY + "&next=wallet", False, "forbidden_action"),
+            ("https://other.example.net" + STORE_FILE + STORE_QUERY, False, "page_not_allowed"),
+            ("http://files.example.com" + STORE_FILE + STORE_QUERY, False, "scheme_refused"),
+            # the page and sign-in templates still refuse "//"
+            ("https://portal.example.com//settings/statements", False, "page_not_allowed"),
+            ("https://portal.example.com//login", False, "page_not_allowed"),
+        ]
+        for url, allowed, reason in cases:
+            with self.subTest(url=url):
+                decision = guard.decide("GET", url, navigation=True)
+                self.assertEqual((decision.allowed, decision.reason), (allowed, reason))
+        # A write to the file store's path is never a download.
+        write = guard.decide("POST", "https://files.example.com" + STORE_FILE + STORE_QUERY, navigation=False)
+        self.assertEqual((write.allowed, write.reason), (False, "write_not_allowed"))
+
+    def test_shape_of_a_file_store_url_masks_the_key_and_signature(self) -> None:
+        guard = make_guard(download_hosts=["files.example.com"], download_paths=[D(self.STORE)])
+        decision = guard.decide("GET", "https://files.example.com" + STORE_FILE + STORE_QUERY, navigation=True)
+        self.assertEqual(decision.path_shape, "//statement/{n}/{n}/{n}/{x}")
+        self.assertNotIn("0123456789abcdef", decision.query_shape)
+        self.assertNotIn("EXAMPLEKEYID", decision.query_shape)
+
+
 class HostPatterns(unittest.TestCase):
     def test_digits_only_in_the_first_label_of_a_quiet_write_host(self) -> None:
         self.assertEqual(parse_host_pattern("o{n}.ingest.example.net", allow_digits=True), "o{n}.ingest.example.net")

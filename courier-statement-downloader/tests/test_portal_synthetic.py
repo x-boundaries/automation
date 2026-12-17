@@ -29,8 +29,8 @@ from courier_statement_downloader.run import run_command
 from courier_statement_downloader.store import STATE_FILENAME, StatementStore
 from tests.fixtures.fake_files import fake_html, fake_pdf, fake_xlsx
 from tests.fixtures.session_fakes import RecordingSender, private_profile
-from tests.fixtures.synthetic_portal import (FAKE_ACCOUNT_NAME, OTHER_ACCOUNT_NAME, Scenario, SyntheticPortal,
-                                             owner_sign_in, portal_config)
+from tests.fixtures.synthetic_portal import (FAKE_ACCOUNT_NAME, OTHER_ACCOUNT_NAME, STORE_KEYS, FakeFileStore,
+                                             Scenario, SyntheticPortal, owner_sign_in, portal_config)
 
 try:
     import playwright  # noqa: F401
@@ -690,6 +690,67 @@ class PortalSyntheticTests(unittest.TestCase):
                                        ".then(() => 1, () => 0)")
             self.assertEqual(portal.count("POST", "/api/statements/export"), 0)
             self.assertEqual([d.reason for d in guard.violations], ["write_step_closed"])
+
+    # --- statement files on a file store (a pre-signed object URL) --------
+
+    # The live portal sends the browser to an object store whose key starts
+    # with "/", so the URL path starts with "//".
+    STORE_GUARD = {"download_hosts": ["localhost"], "download_paths": ["//statement/{id}/{id}/{id}/{id}"]}
+    STORE_PATHS = sorted("//statement/101/202/303/" + key for key in STORE_KEYS.values())
+
+    def run_store_case(self, headers: str = "attachment", *, popup: bool = False, prefix: str = "//",
+                       guard: dict | None = None):
+        scenario = Scenario(file_store_popup=popup)
+        with FakeFileStore(scenario, headers, prefix) as store:
+            scenario.file_store = store.urls
+            portal, result = self.run_case(scenario, guard=self.STORE_GUARD if guard is None else guard)
+        return store, portal, result
+
+    def assert_store_files_filed(self, store: FakeFileStore, result: dict) -> None:
+        self.assertEqual(result["code"], "LL_OK", result)
+        self.assertEqual(result["guard"]["violations"], 0)
+        self.assertEqual(self.staged(), {
+            "2026-11 Courier statement.pdf": fake_pdf("2026-11"),
+            "2026-11 Courier statement breakdown.xlsx": fake_xlsx("2026-11"),
+        })
+        # The store got the exact "//" path, signed, and never the portal's cookies.
+        self.assertEqual(sorted(h["path"] for h in store.hits), self.STORE_PATHS)
+        self.assertTrue(all(h["signed"] and not h["cookie"] for h in store.hits), store.hits)
+
+    def test_statement_files_from_a_double_slash_file_store_path(self) -> None:
+        store, _, result = self.run_store_case("attachment")
+        self.assert_store_files_filed(store, result)
+
+    def test_plain_or_inline_pdf_from_the_file_store_is_still_a_download(self) -> None:
+        # A PDF answered without "attachment" would open in the browser's viewer.
+        for headers in ("plain", "inline"):
+            with self.subTest(headers=headers):
+                self.fresh_root()
+                store, _, result = self.run_store_case(headers)
+                self.assert_store_files_filed(store, result)
+
+    def test_file_store_url_in_a_popup_is_a_download(self) -> None:
+        store, _, result = self.run_store_case("plain", popup=True)
+        self.assert_store_files_filed(store, result)
+
+    def test_server_file_name_from_the_file_store_is_still_month_checked(self) -> None:
+        store, _, result = self.run_store_case("inline_named")
+        self.assert_store_files_filed(store, result)
+        self.assertEqual([f["server_month_checked"] for f in result["files"]], [True, True])
+
+    def test_triple_slash_file_store_path_is_refused_before_it_is_sent(self) -> None:
+        store, _, result = self.run_store_case(prefix="///")
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertIn("page_not_allowed", {r["reason"] for r in result["guard"]["refused"]})
+        self.assertEqual(store.hits, [])
+        self.assertEqual(self.staged(), {})
+
+    def test_file_store_without_its_config_entries_is_refused_before_it_is_sent(self) -> None:
+        store, _, result = self.run_store_case(guard={"download_paths": ["/statements/files/{id}"]})
+        self.assertEqual(result["code"], "LL_GUARD_BLOCKED", result)
+        self.assertIn("page_not_allowed", {r["reason"] for r in result["guard"]["refused"]})
+        self.assertEqual(store.hits, [])
+        self.assertEqual(self.staged(), {})
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ import unittest
 from courier_statement_downloader.config import parse_config
 from courier_statement_downloader.errors import CourierError
 from courier_statement_downloader.guard import PathTemplate, ReadRule
-from courier_statement_downloader.portal import PlaywrightPortal, account_digest, answer_json, ret_of
+from courier_statement_downloader.portal import PlaywrightPortal, account_digest, answer_json, as_attachment, ret_of
 
 PORTAL = "https://portal.example.com"
 API = "https://api.example.com"
@@ -80,10 +80,11 @@ class FakeRequest:
 
 class FakeResponse:
     def __init__(self, request: FakeRequest | None, status: int = 200, location: str | None = None,
-                 body: bytes = b"") -> None:
+                 body: bytes = b"", headers: dict[str, str] | None = None) -> None:
         self.request = request
         self.status = status
         self.headers = {"location": location} if location else {}
+        self.headers.update(headers or {})
         self._body = body
         self.body_reads = 0
 
@@ -98,6 +99,7 @@ class FakeRoute:
         self._response = response
         self._fetch_fails = fetch_fails
         self.actions: list[str] = []
+        self.fulfilled_headers: dict[str, str] | None = None
 
     def fetch(self, max_redirects: int):
         assert max_redirects == 0
@@ -112,8 +114,9 @@ class FakeRoute:
     def abort(self, code: str) -> None:
         self.actions.append("abort:" + code)
 
-    def fulfill(self, response) -> None:
+    def fulfill(self, response, headers: dict[str, str] | None = None) -> None:
         self.actions.append("fulfill")
+        self.fulfilled_headers = headers
 
 
 class FakeWebSocket:
@@ -350,6 +353,32 @@ class PortalWiringTests(unittest.TestCase):
                 self.assertIsNone(ret_of(answer_json(body)))
 
     # --- page loads --------------------------------------------------------
+
+    def test_a_statement_file_page_load_is_always_handed_over_as_a_download(self) -> None:
+        file_url = PORTAL + "/files/a1b2c3.pdf"
+        for given, sent in (({}, "attachment"),
+                            ({"Content-Disposition": "inline"}, "attachment"),
+                            ({"content-disposition": 'inline; filename="s.pdf"'}, 'attachment; filename="s.pdf"'),
+                            ({"content-disposition": 'attachment; filename="s.pdf"'}, 'attachment; filename="s.pdf"')):
+            with self.subTest(given=given):
+                response = FakeResponse(None, 200, headers={"content-type": "application/pdf", **given})
+                route = self.route(FakeRequest("GET", file_url, navigation=True), response)
+                self.assertEqual(route.actions, ["fetch", "fulfill"])
+                self.assertEqual(route.fulfilled_headers, {"content-type": "application/pdf",
+                                                           "content-disposition": sent})
+        # Not a file answer, or not a statement file: the answer goes on as it came.
+        for url, status in ((file_url, 404), (file_url, 500), (PORTAL + "/settings/statements", 200)):
+            with self.subTest(url=url, status=status):
+                route = self.route(FakeRequest("GET", url, navigation=True),
+                                   FakeResponse(None, status, headers={"content-type": "text/html"}))
+                self.assertEqual((route.actions, route.fulfilled_headers), (["fetch", "fulfill"], None))
+
+    def test_as_attachment_keeps_other_headers_and_the_first_disposition_only(self) -> None:
+        self.assertEqual(as_attachment({"Content-Type": "application/pdf", "Content-Length": "9"}),
+                         {"Content-Type": "application/pdf", "Content-Length": "9", "content-disposition": "attachment"})
+        self.assertEqual(as_attachment({"content-disposition": 'inline; filename="a.pdf"\nattachment; filename="b"'}),
+                         {"content-disposition": 'attachment; filename="a.pdf"'})
+        self.assertEqual(as_attachment({"content-disposition": "inline;  "}), {"content-disposition": "attachment"})
 
     def test_page_redirect_to_an_order_page_is_never_followed(self) -> None:
         route = self.route(FakeRequest("GET", PORTAL + "/settings/statements", navigation=True),

@@ -194,17 +194,17 @@ class _Reader:
             raise self.fail(where + " must be a short list")
         return tuple(self.host(v, where) for v in value)
 
-    def template(self, value: Any, where: str, *, digits: bool = False) -> PathTemplate:
+    def template(self, value: Any, where: str, *, digits: bool = False, leading_empty: bool = False) -> PathTemplate:
         self.text(value, where, 256)
         try:
-            return PathTemplate.parse(value, digits=digits)
+            return PathTemplate.parse(value, digits=digits, leading_empty=leading_empty)
         except TemplateError as exc:
             raise self.fail(where + " is not a plain path template") from exc
 
-    def templates(self, value: Any, where: str) -> tuple[PathTemplate, ...]:
+    def templates(self, value: Any, where: str, *, leading_empty: bool = False) -> tuple[PathTemplate, ...]:
         if not isinstance(value, list) or len(value) > 10:
             raise self.fail(where + " must be a short list")
-        return tuple(self.template(v, where) for v in value)
+        return tuple(self.template(v, where, leading_empty=leading_empty) for v in value)
 
     def page_paths(self, value: Any, where: str, *, at_least: int = 0) -> tuple[str, ...]:
         paths = tuple(t.text for t in self.templates(value, where))
@@ -421,7 +421,8 @@ def parse_config(data: Any) -> Config:
         writes=writes,
         quiet_writes=r.writes(guard.get("quiet_writes", []), "guard.quiet_writes", QUIET_PURPOSES, quiet=True),
         download_hosts=r.hosts(guard.get("download_hosts", []), "guard.download_hosts"),
-        download_paths=r.templates(guard["download_paths"], "guard.download_paths"),
+        # A file store's key may itself start with "/" (path "//..."): only here.
+        download_paths=r.templates(guard["download_paths"], "guard.download_paths", leading_empty=True),
         read_operations=r.read_operations(guard.get("read_operations", []), "guard.read_operations"),
         answer_hosts=answer_hosts,
         profile_dir=r.folder(session["profile_dir"], "session.profile_dir"),
