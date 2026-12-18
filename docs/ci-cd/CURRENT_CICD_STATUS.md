@@ -29,8 +29,15 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `xb-kit-retagger-tests.yml` | Pull request (paths), manual | Kit re-tagger n8n Code-node contracts and export validation |
 | `xt-trip-discount-codes-tests.yml` | Pull request (paths), manual | XT trip discount codes and XT till status email contracts, intake sheet script tests, export validation |
 
-Job-time budgets are in `.github/ci-checkup.json`: 10 minutes per job, and a
-test job with no matrix that reaches 10 minutes gets shards.
+Job-time budgets are in `.github/ci-checkup.json`: 12 minutes per job (hosted
+Windows runners vary up to about 2x from run to run), and a test job with no
+matrix that reaches 10 minutes gets shards.
+
+Last CI check-up: 18 Dec 2026, on the member-gateway changes. The path filters
+on the member-gateway pull request trigger stay: none of its jobs is a required
+check, so a pull request that skips them never waits on them. The other test
+workflows still use tag-pinned actions and have no concurrency group; they are
+left for their own change.
 
 ## Member gateway workflow
 
