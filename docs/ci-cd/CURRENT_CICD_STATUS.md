@@ -14,7 +14,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `courier-statement-downloader-tests.yml` | Pull request (paths), manual | Courier statement downloader on Windows: unit, synthetic browser and set-up script tests, sign-in alert contract |
 | `dependency-auto-merge.yml` | Pull request | Toolkit template: turns on auto-merge for Dependabot patch and minor updates when the binding allows it |
 | `energygrid-bill-downloader-tests.yml` | Pull request (paths), manual | EnergyGrid bill downloader on Windows, five legs |
-| `member-create-uat-tests.yml` | Pull request (paths), manual | Member creation UAT: Ubuntu focused tests and a four-leg Windows full suite |
+| `member-create-uat-tests.yml` | Pull request (paths), manual | Member creation UAT: Ubuntu focused tests and the Windows full suite in the member-gateway workflow's ten legs |
 | `member-gateway-tests.yml` | Pull request and main push (paths), weekly, manual | Member gateway, DirectLocal and member-sync tests, plus the repository offline suite in four legs |
 | `n8n-export-guards.yml` | Pull request (paths), manual | Repo-wide n8n export guards and the live-import helper's offline dry run |
 | `personal-data-guard.yml` | Pull request, main push | Toolkit template: email addresses, phone numbers and WhatsApp links in what a change adds |
@@ -33,11 +33,11 @@ Job-time budgets are in `.github/ci-checkup.json`: 12 minutes per job (hosted
 Windows runners vary up to about 2x from run to run), and a test job with no
 matrix that reaches 10 minutes gets shards.
 
-Last CI check-up: 18 Dec 2026, on the member-gateway changes. The path filters
-on the member-gateway pull request trigger stay: none of its jobs is a required
-check, so a pull request that skips them never waits on them. The other test
-workflows still use tag-pinned actions and have no concurrency group; they are
-left for their own change.
+Last CI check-up: 18 Dec 2026, on the member-gateway and member-create-uat
+changes. The path filters on both pull request triggers stay: none of their jobs
+is a required check, so a pull request that skips them never waits on them. The
+other test workflows still use tag-pinned actions and have no concurrency group;
+they are left for their own change.
 
 ## Member gateway workflow
 
@@ -110,17 +110,23 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   weekly on main (`cron: "17 14 * * 0"`, Sunday 22:17 SGT) and on manual
   dispatch, so modules outside the path filters still get a full run.
   `tests/test_member_gateway_ci.py` pins the path entries and the single cron.
-- The member-create-uat workflow's `windows-full-suite` job is a four-leg
-  `fail-fast: false` matrix (CI speed-up): `focused`, `mg-deployment`,
-  `bounded-import` and `rest`, each running
-  `tests/_run_ci_full_suite.py --shard <leg>` on the same asserted exact head.
-  `rest` is the complement of the named whole-module groups, so new modules
-  land there automatically; an unknown shard or a group module that
-  contributes no test fails closed. The focused create-UAT modules run once, in
-  the `focused` leg, instead of twice. `tests/test_member_create_uat_ci.py`
-  pins the matrix and the exact run line, rejects narrowing, conditions,
-  exit-code masking and matrix include/exclude, and proves test by test
-  against a plain discover that the four legs partition the accepted set.
+- The member-create-uat workflow runs the Windows full suite as the same ten
+  legs (#211 row 7): `powershell-static`, `powershell-worker-tooling` and
+  `bounded-import-security` (two legs each, through
+  `tests/_ci_annotated_unittest.py --member-gateway-shard <job> <leg>`) and
+  `full-offline-regression` (four legs, through
+  `tests/_run_ci_full_suite.py --full-offline-leg <leg>`), every leg on the same
+  asserted exact head with the PowerShell parse check. Its old four whole-module
+  shards (`windows-full-suite`: `focused`, `mg-deployment`, `bounded-import`,
+  `rest`) and the runner's `--shard` flag are gone. Before (8 runs, 17-18 Dec):
+  `rest` took 1630-2277 s (27-38 min), `bounded-import` 432-831 s,
+  `mg-deployment` 329-634 s, `focused` 249-414 s, against the 720 s job budget.
+  The workflow has read-only top-level permissions, full-SHA action pins and the
+  member-gateway concurrency group. `tests/test_member_create_uat_ci.py` pins
+  the whole file the same way (only the path list, one SHA per action and the
+  runner's legs come from outside the pinned text), fails if the runner gains a
+  targeted job this workflow does not run, and proves test by test against a
+  plain discover that the ten legs run every accepted test exactly once.
 
 - Shopify M1 (#155 G3) adds the four Shopify schemas, the Shopify example
   config, migration 0006 and `tests/test_member_gateway_shopify_ps.py` to the
@@ -158,7 +164,7 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
 - n8n export guards (#334 G2 L2) add `.github/workflows/n8n-export-guards.yml`.
   The repo-wide guards `tests/test_no_telegram_nodes.py` (#288 T2) and
   `tests/test_n8n3_always_output_data_guard.py` (#332 T4) also run in the
-  member-create-uat-tests `rest` shard, but that workflow triggers on listed
+  member-create-uat-tests Windows legs, but that workflow triggers on listed
   paths only. This job runs both on any pull request that changes
   `n8n-workflows/**`, on the literal head, with no secret or live system.
   `tests/test_n8n_export_guards_ci.py` pins the trigger and the run line and
