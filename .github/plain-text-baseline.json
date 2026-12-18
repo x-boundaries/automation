@@ -437,12 +437,6 @@
     {
       "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
       "rule": "number-reference",
-      "fingerprint": "9dfcaf16724691c0b31b81225e73222df8a10c149b2017fac455a2ae387e381b",
-      "count": 5
-    },
-    {
-      "file": "docs/ci-cd/CURRENT_CICD_STATUS.md",
-      "rule": "number-reference",
       "fingerprint": "a35e2d5629f7871663d8810be505c4ee21e8254f5267a3493b1817fcdd4748c5",
       "count": 1
     },
