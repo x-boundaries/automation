@@ -483,7 +483,8 @@ Offline validation for this path is the dedicated regression command:
 python -m unittest tests.test_member_gateway_bounded_import_security -v
 ```
 
-The hosted `bounded-import-security` job runs that exact command on Windows.
+The hosted `bounded-import-security` job runs this module's tests on Windows,
+split across its two parallel legs (`docs/ci-cd/CURRENT_CICD_STATUS.md`).
 It uses synthetic fixtures only and has no live credentials, Docker target,
 generic importer hook, or n8n mutation authority.
 
@@ -507,4 +508,4 @@ at claim time. Private operations live under
 python -m unittest tests.test_member_welcome_email_bounded_import_security -v
 ```
 
-The hosted `bounded-import-security` job runs that command as a separate step.
+The hosted `bounded-import-security` job runs this module's tests in its second leg.

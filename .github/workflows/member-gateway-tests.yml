@@ -343,8 +343,15 @@ jobs:
         shell: bash
         run: git diff --check HEAD^ HEAD
 
+  # Each targeted Windows job below runs as two parallel legs (#211): tests/_run_ci_full_suite.py
+  # names each leg's tests, the last leg takes the rest, and tests/test_member_gateway_ci.py
+  # proves the legs run every test of the job's modules exactly once.
   powershell-static:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -366,29 +373,16 @@ jobs:
         run: python tests/directlocal_acl_ci_diagnostic.py
       - name: Run worker and adapter offline behavioral tests
         shell: pwsh
-        run: >-
-          python tests/_ci_annotated_unittest.py tests.test_member_gateway_worker_static
-          tests.test_member_gateway_adapter_ps
-          tests.test_member_gateway_worker_cycle_ps
-          tests.test_member_gateway_shopify_ps
-          tests.test_directlocal_bridge_ps
-          tests.test_directlocal_realbridge_ps
-          tests.test_member_directlocal_realcore
-          tests.test_member_directlocal_poller
-          tests.test_directlocal_e7_testbook_ps
-          tests.test_directlocal_code_custody_ps
-          tests.test_member_sync_bridge_ps
-          tests.test_member_type_move_ps
-          tests.test_member_benefits_ps
-          tests.test_member_removals_ps
-          tests.test_member_tags_ps
-          tests.test_xt_till_status_ps
-          tests.test_xt_till_moves_ps
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard powershell-static ${{ matrix.leg }}
 
   powershell-worker-tooling:
     # The worker tooling module is the largest single module, so it runs in its own
     # parallel job instead of serially inside powershell-static (#211).
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -407,10 +401,14 @@ jobs:
           python-version: "3.12"
       - name: Run worker tooling offline tests
         shell: pwsh
-        run: python tests/_ci_annotated_unittest.py tests.test_member_gateway_worker_deployment
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard powershell-worker-tooling ${{ matrix.leg }}
 
   bounded-import-security:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -429,10 +427,7 @@ jobs:
           python-version: "3.12"
       - name: Run bounded import security regressions
         shell: pwsh
-        run: python -m unittest tests.test_member_gateway_bounded_import_security -v
-      - name: Run welcome-email bounded import security regressions
-        shell: pwsh
-        run: python -m unittest tests.test_member_welcome_email_bounded_import_security -v
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard bounded-import-security ${{ matrix.leg }}
 
   n8n-offline:
     runs-on: ubuntu-latest
@@ -487,7 +482,7 @@ jobs:
 
   # Runs in parallel with the targeted jobs. It skips only the modules that the
   # windows-latest powershell-static, powershell-worker-tooling and
-  # bounded-import-security jobs run on the same asserted exact head;
+  # bounded-import-security legs run on the same asserted exact head;
   # tests/test_member_gateway_ci.py proves the shard union.
   full-offline-regression:
     runs-on: windows-latest
