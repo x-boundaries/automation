@@ -243,8 +243,8 @@ class MemberCreateUatCiTests(unittest.TestCase):
                 ["--shard", "nope"],
                 ["--shard", "rest", "rest"],
                 ["--shard", "rest", "-k", "x"],
-                ["--shard", "rest", runner.SKIP_MEMBER_GATEWAY_TARGETED_FLAG],
-                [runner.SKIP_MEMBER_GATEWAY_TARGETED_FLAG, "--shard", "rest"],
+                ["--shard", "rest", runner.FULL_OFFLINE_LEG_FLAG],
+                [runner.FULL_OFFLINE_LEG_FLAG, "--shard", "rest"],
                 ["--shard=rest"],
                 ["--shard", "focused.SomeClass"],
             ):
@@ -276,13 +276,14 @@ class MemberCreateUatCiTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Ran 2 tests", stderr)
 
-    def test_skip_member_gateway_targeted_path_is_unchanged(self):
+    def test_plain_and_full_offline_leg_paths_are_unchanged(self):
         runner = _load_full_suite_runner()
         trivial = unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             with mock.patch.object(runner.unittest.TestLoader, "discover", return_value=trivial):
                 self.assertEqual(runner.main([]), 0)
-                self.assertEqual(runner.main([runner.SKIP_MEMBER_GATEWAY_TARGETED_FLAG]), 2)
+                # No targeted member-gateway module contributed a test: the leg fails closed.
+                self.assertEqual(runner.main([runner.FULL_OFFLINE_LEG_FLAG, str(runner.full_offline_legs()[-1])]), 2)
 
 
 if __name__ == "__main__":
