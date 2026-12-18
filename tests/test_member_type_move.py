@@ -862,6 +862,43 @@ class LedgerProbeTests(unittest.TestCase):
         self.addCleanup(path.chmod, 0o600)
         self.assertEqual(self.problem(self.root), "type_move_ledger_unreadable")
 
+    @unittest.skipUnless(os.name == "nt", "Windows share modes")
+    def test_a_ledger_held_without_sharing_is_unreadable_and_the_writer_lock_refuses(self):
+        """PR 519 G2 L2: the unreadable code on Windows, where the VM runs
+        the writers, through the writer lock. Another handle holds the
+        ledger with no sharing, so SQLite cannot open it: the probe says
+        ``type_move_ledger_unreadable`` and ``writer_lock`` refuses with
+        that code before taking the lock (before PR 516 L3: not
+        initialised). Positive control: the handle closed, the same lock is
+        taken. The Windows full-suite CI job runs this; the posix test above
+        runs on the Linux gateway-tests job."""
+        import ctypes
+        from ctypes import wintypes
+
+        init_ledger(self.root)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        generic_read, no_sharing, open_existing, normal = 0x80000000, 0, 3, 0x80
+        handle = kernel32.CreateFileW(str(self.root / tm.LEDGER_FILE), generic_read, no_sharing, None, open_existing, normal, None)
+        self.assertNotEqual(handle, wintypes.HANDLE(-1).value, ctypes.get_last_error())
+        held = [handle]
+        self.addCleanup(lambda: held and kernel32.CloseHandle(held.pop()))
+        self.assertEqual(self.problem(self.root), "type_move_ledger_unreadable")
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            with tm.writer_lock(str(self.root), BOOK):
+                self.fail("the lock was taken over an unreadable ledger")
+        self.assertEqual(caught.exception.code, "type_move_ledger_unreadable")
+        dl._OwnerLock(self.root / tm.LOCK_FILE).release()  # the refusal left the lock free
+        kernel32.CloseHandle(held.pop())
+        self.assertIsNone(self.problem(self.root))
+        with tm.writer_lock(str(self.root), BOOK):
+            with self.assertRaises(dl.DirectLocalError) as caught:
+                dl._OwnerLock(self.root / tm.LOCK_FILE)
+            self.assertEqual(caught.exception.code, "ledger_locked_by_another_owner")
+
     def test_a_network_root_has_its_own_code_and_is_never_opened(self):
         """PR 516 G2 L3: a UNC or mapped-drive root is
         ``type_move_ledger_on_network_drive`` before any file access (the

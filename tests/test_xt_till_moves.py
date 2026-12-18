@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / "directlocal"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_directlocal as dl  # noqa: E402
+import xb_member_sync as sync  # noqa: E402
 import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
 import xb_xt_till_moves as mv  # noqa: E402
@@ -561,6 +562,47 @@ class MoveTests(TripBase):
         result = engine().undo(limit=1, apply=True)
         self.assertEqual((result["stopped"], "type_move_ledger_refused" in result["alerts"]), ("type_move_ledger_missing", True))
         self.assertEqual((len(self.ac2.saves), self.book.members[member_no], unfinished()), (1, XT, 0))
+
+    def test_live_book_config_refuses_a_test_book_type_move_ledger(self):
+        """PR 519 G2 L1: the other direction, through the real lock. A
+        live-book config with the AutoCount switch on whose type-move root
+        holds the test book's ledger: the run records
+        ``type_move_ledger_refused`` with the exact stop code, writes nothing
+        to AutoCount or the tag, and is finished. This fails if the lock
+        checks the ledger against a fixed book instead of
+        ``config.autocount_book``. Positive control: the live book's ledger
+        there, the same run moves and tags."""
+        move_root = self.temp / "type move"
+        move_root.mkdir()
+        _, member_no = self.traveller(1)
+        config = self.cfg(ac2_write_enabled=True, tag_write_enabled=True, type_move_state_root=str(move_root), autocount_book=sync.LIVE_BOOK,
+                          ac2_credential_target=sync.LIVE_CREDENTIAL_TARGET, ac2_login_mode="owner_shared")
+        ledger = self.ledger(config)
+
+        def engine():  # the real shared lock (no move_lock stand-in)
+            return xt.XtEngine(config, ledger, shopify=self.tagshop, book=self.book, ac2=self.ac2,
+                               writer_probe=lambda pid, created: "exited", core_traveller=self.core_traveller(config),
+                               inputs=lambda: (list(self.sync_links), list(self.claims), list(self.voided)))
+
+        def init_move_ledger(book: str) -> None:
+            for path in move_root.iterdir():
+                path.unlink()
+            moving = tm.MoveLedger(move_root)
+            try:
+                moving.init_meta(book)
+            finally:
+                moving.close()
+
+        init_move_ledger(sync.TEST_BOOK)
+        result = engine().run(apply=True)
+        self.assert_private(result)
+        self.assertEqual((result["stopped"], "type_move_ledger_refused" in result["alerts"]), ("type_move_ledger_binding_mismatch", True))
+        self.assertEqual((self.ac2.saves, self.tagshop.tag_writes, self.book.members[member_no]), ([], [], "GUEST"))
+        self.assertEqual(ledger.conn.execute("SELECT COUNT(*) FROM runs WHERE finished_at IS NULL").fetchone()[0], 0)
+        init_move_ledger(sync.LIVE_BOOK)
+        result = engine().run(apply=True)
+        self.assertEqual((result["counts"]["type_on"], result["stopped"]), (1, None))
+        self.assertEqual((len(self.ac2.saves), self.book.members[member_no]), (1, XT))
 
     def test_busy_lock_and_switch_off(self):
         self.traveller(1)
