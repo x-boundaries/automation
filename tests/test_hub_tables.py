@@ -1,0 +1,176 @@
+"""Offline tests for the Hub's sortable tables and Export to Excel model (dashboards/hub/hub_tables.js, #292).
+
+The private Hub page sorts every table by clicking its column title and exports what a table shows to a .xlsx
+file. The page reads each cell's text; this module turns that text into a value (numbers as numbers, dates as
+dates, blanks last), orders rows, and turns a table on screen into a sheet for dashboards/hub/hub_xlsx.js.
+
+Node runs the real module; every value here is made up. A missing Node runtime fails the tests.
+"""
+
+import json
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE = ROOT / "dashboards" / "hub" / "hub_tables.js"
+
+DRIVER = r"""
+const T = require(process.argv[1]);
+let buf = '';
+process.stdin.on('data', (d) => { buf += d; });
+process.stdin.on('end', () => {
+  const out = JSON.parse(buf).map((c) => {
+    try { return T[c.fn].apply(null, c.args); }
+    catch (e) { return { error: e.code || String(e.message) }; }
+  });
+  process.stdout.write(JSON.stringify(out));
+});
+"""
+
+def day(iso):
+    """Days since 1 Jan 1970 for an ISO day, the number cellValue gives a date."""
+    import datetime
+    return (datetime.date.fromisoformat(iso) - datetime.date(1970, 1, 1)).days
+
+
+def run(*calls):
+    proc = subprocess.run(["node", "-e", DRIVER, str(MODULE)], input=json.dumps([{"fn": f, "args": a} for f, a in calls]),
+                          capture_output=True, text=True, timeout=120, encoding="utf-8")
+    if proc.returncode != 0:
+        raise AssertionError("node failed: " + proc.stderr[-2000:])
+    return json.loads(proc.stdout)
+
+
+def values(*texts):
+    return run(*[("cellValue", [t]) for t in texts])
+
+
+class CellValueTests(unittest.TestCase):
+    def test_money_counts_and_signs(self):
+        got = values("1,234.50", "-1,234.50", "S$1,234.50", "-S$1,234.50", "+S$123.00", "12", "2.3", "0", "+1.2 pts", "-0.5 pts")
+        self.assertEqual([(g["kind"], g["sort"], g["value"], g["fmt"]) for g in got], [
+            ("num", 1234.5, 1234.5, "#,##0.00"), ("num", -1234.5, -1234.5, "#,##0.00"), ("num", 1234.5, 1234.5, "#,##0.00"),
+            ("num", -1234.5, -1234.5, "#,##0.00"), ("num", 123, 123, "#,##0.00"), ("num", 12, 12, "#,##0"), ("num", 2.3, 2.3, "#,##0.0"),
+            ("num", 0, 0, "#,##0"), ("num", 1.2, 1.2, "#,##0.0"), ("num", -0.5, -0.5, "#,##0.0")])
+
+    def test_percent_is_a_fraction_and_the_arrow_gives_the_sign(self):
+        got = values("12.3%", "0.00%", "-5%", "▼ 12.30%", "▲ 3.0%", "+S$123.00 ▲ 12.0%")
+        self.assertEqual([(g["kind"], g["fmt"]) for g in got], [("num", "0.0%"), ("num", "0.00%"), ("num", "0%"), ("num", "0.00%"), ("num", "0.0%"), ("num", "#,##0.00")])
+        for g, want in zip(got, [0.123, 0, -0.05, -0.123, 0.03, 123]):
+            self.assertAlmostEqual(g["sort"], want, places=12)
+            self.assertAlmostEqual(g["value"], want, places=12)
+        # The down arrow sorts below the up arrow, whatever the size (F2: the sign is only in the glyph).
+        self.assertLess(got[3]["sort"], got[4]["sort"])
+
+    def test_blank_words_sort_as_blank_and_keep_their_text(self):
+        got = values("n/a", "no %", "(no %)", "none", "Gap", "", "   ", "no sales", "—", "-")
+        self.assertEqual({g["kind"] for g in got}, {"blank"})
+        self.assertEqual({g["sort"] for g in got}, {None})
+        self.assertEqual([g["value"] for g in got], ["n/a", "no %", "(no %)", "none", "Gap", "", "", "no sales", "—", "-"])
+
+    def test_capped_cover_sorts_as_its_floor_and_exports_as_text(self):
+        (g,) = values("99+")
+        self.assertEqual((g["kind"], g["sort"], g["value"], g["fmt"]), ("num", 100, "99+", None))
+
+    def test_days_months_and_week_ranges(self):
+        got = values("2026-11-02", "1 Oct 2026", "21 Nov 2026", "2026-11", "Nov 2026", "Sept 2025", "2026-11-02 to 2026-11-08")
+        self.assertEqual([(g["kind"], g["sort"], g["fmt"]) for g in got], [
+            ("date", day("2026-11-02"), "d mmm yyyy"), ("date", day("2026-10-01"), "d mmm yyyy"), ("date", day("2026-11-21"), "d mmm yyyy"),
+            ("date", day("2026-11-01"), "mmm yyyy"), ("date", day("2026-11-01"), "mmm yyyy"), ("date", day("2025-09-01"), "mmm yyyy"),
+            ("date", day("2026-11-02"), None)])
+        self.assertEqual(got[-1]["value"], "2026-11-02 to 2026-11-08")   # a week range exports as its own words
+
+    def test_text_and_impossible_dates_stay_text(self):
+        got = values("ZP001", "Shopee", "2026-13-01", "31 Feb 2026", "12 apples", "S$", "1.2.3")
+        self.assertEqual([g["kind"] for g in got], ["text"] * 7)
+        self.assertEqual(got[0]["sort"], "ZP001")
+
+
+class ColumnKindTests(unittest.TestCase):
+    def test_kinds(self):
+        dates = [{"kind": "date"}, {"kind": "blank"}, {"kind": "date"}]
+        codes = [{"kind": "text"}, {"kind": "num"}]
+        got = run(("columnKind", [True, codes]), ("columnKind", [False, dates]), ("columnKind", [False, codes]),
+                  ("columnKind", [False, [{"kind": "blank"}]]), ("columnKind", [False, []]))
+        self.assertEqual(got, ["num", "date", "text", "text", "text"])
+
+
+class SortOrderTests(unittest.TestCase):
+    def order(self, texts, kind, direction, pinned=None):
+        cells = values(*texts)
+        (got,) = run(("sortOrder", [cells, pinned or [False] * len(texts), direction, kind]))
+        return got
+
+    def test_numbers_sort_as_numbers_blanks_last_both_ways(self):
+        texts = ["1,000.00", "n/a", "-5.00", "200.00", "no %", "▼ 1.0%"]
+        self.assertEqual(self.order(texts, "num", 1), [2, 5, 3, 0, 1, 4])
+        self.assertEqual(self.order(texts, "num", -1), [0, 3, 5, 2, 1, 4])
+
+    def test_text_in_a_number_column_counts_as_blank(self):
+        self.assertEqual(self.order(["5", "Total so far", "3"], "num", 1), [2, 0, 1])
+
+    def test_dates_sort_by_day(self):
+        texts = ["Nov 2026", "2026-10-15", "1 Oct 2026", "", "2026-11-02 to 2026-11-08"]
+        self.assertEqual(self.order(texts, "date", 1), [2, 1, 0, 4, 3])
+        self.assertEqual(self.order(texts, "date", -1), [4, 0, 1, 2, 3])
+
+    def test_text_uses_natural_order_and_ties_keep_the_page_order(self):
+        texts = ["A10", "a2", "B1", "A2", "", "a2"]
+        self.assertEqual(self.order(texts, "text", 1), [1, 3, 5, 0, 2, 4])
+        self.assertEqual(self.order(texts, "text", -1), [2, 0, 1, 3, 5, 4])
+
+    def test_pinned_rows_stay_last_in_their_order(self):
+        texts = ["3", "1", "9", "2"]
+        self.assertEqual(self.order(texts, "num", 1, [False, True, False, False]), [3, 0, 2, 1])
+        self.assertEqual(self.order(texts, "num", -1, [True, False, True, False]), [3, 1, 0, 2])
+
+    def test_next_direction_is_ascending_then_descending(self):
+        got = run(("nextDir", [None, "Net sales"]), ("nextDir", [{"col": "Net sales", "dir": 1}, "Net sales"]),
+                  ("nextDir", [{"col": "Net sales", "dir": -1}, "Net sales"]), ("nextDir", [{"col": "Month", "dir": -1}, "Net sales"]))
+        self.assertEqual(got, [1, -1, 1, 1])
+
+
+class SheetTests(unittest.TestCase):
+    def test_a_table_on_screen_becomes_typed_cells(self):
+        spec = {"name": "Trend", "columns": [{"label": "Month"}, {"label": "Net sales", "num": True}, {"label": "Code"}, {"label": "Change", "num": True}],
+                "rows": [["Nov 2026", "S$1,234.50", "00123", "▼ 12.30%"], ["2026-10-01", "n/a", "ZP001", "99+"], ["", "-2.00", "", "Gap"]]}
+        (got,) = run(("sheet", [spec]))
+        self.assertEqual(got["name"], "Trend")
+        self.assertEqual([c["label"] for c in got["columns"]], ["Month", "Net sales", "Code", "Change"])
+        r0, r1, r2 = got["rows"]
+        self.assertEqual(r0[0], {"t": "d", "v": day("2026-11-01"), "fmt": "mmm yyyy"})
+        self.assertEqual(r0[1], {"t": "n", "v": 1234.5, "fmt": "#,##0.00"})
+        self.assertEqual(r0[2], {"t": "s", "v": "00123"})                      # a code stays text: leading zeros survive
+        self.assertEqual(r0[3]["t"], "n")
+        self.assertAlmostEqual(r0[3]["v"], -0.123, places=12)
+        self.assertEqual(r0[3]["fmt"], "0.00%")
+        self.assertEqual(r1, [{"t": "d", "v": day("2026-10-01"), "fmt": "d mmm yyyy"}, {"t": "s", "v": "n/a"}, {"t": "s", "v": "ZP001"}, {"t": "s", "v": "99+"}])
+        self.assertEqual(r2, [None, {"t": "n", "v": -2, "fmt": "#,##0.00"}, None, {"t": "s", "v": "Gap"}])
+
+    def test_a_week_range_column_exports_as_text(self):
+        (got,) = run(("sheet", [{"name": "Weeks", "columns": [{"label": "Week"}], "rows": [["2026-11-02 to 2026-11-08"], ["2026-11-09 to 2026-11-15"]]}]))
+        self.assertEqual(got["rows"], [[{"t": "s", "v": "2026-11-02 to 2026-11-08"}], [{"t": "s", "v": "2026-11-09 to 2026-11-15"}]])
+
+    def test_rows_must_match_the_columns(self):
+        (got,) = run(("sheet", [{"name": "X", "columns": [{"label": "A"}], "rows": [["1", "2"]]}]))
+        self.assertEqual(got, {"error": "sheet_shape"})
+
+
+class FileNameTests(unittest.TestCase):
+    def test_file_names(self):
+        got = run(("fileName", [["XB Hub", "Trend and fees", "Sales and margin by month", "Nov 2026"]]),
+                  ("fileName", [["XB Hub", "Data issues", 'Lazada: "held" <orders>/?*|\\', ""]]),
+                  ("fileName", [["XB Hub", "x" * 300]]),
+                  ("fileName", [["XB Hub", "History (AC1)", "History (AC1)", ""]]),
+                  ("fileName", [["XB Hub", "Buying, Clear speed", "Clear speed", ""]]),
+                  ("fileName", [["XB Hub", "Items and brands", "Brands, Nov 2026", "Nov 2026"]]))
+        self.assertEqual(got[0], "XB Hub - Trend and fees - Sales and margin by month - Nov 2026.xlsx")
+        self.assertEqual(got[1], "XB Hub - Data issues - Lazada held orders.xlsx")
+        self.assertTrue(got[2].endswith(".xlsx") and len(got[2]) <= 150)
+        # A part already said in an earlier one is left out (a table named like its view, a period in the title).
+        self.assertEqual(got[3:], ["XB Hub - History (AC1).xlsx", "XB Hub - Buying, Clear speed.xlsx", "XB Hub - Items and brands - Brands, Nov 2026.xlsx"])
+
+
+if __name__ == "__main__":
+    unittest.main()
