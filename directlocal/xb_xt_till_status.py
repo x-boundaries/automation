@@ -86,7 +86,11 @@ the two module flags below are removed by those slices.
     with a plain reason unless the code is an open XT code, the receipt has
     no member number on it, is completed, above zero, has a member-rate
     line, was rung in the code's days, is not counted already for any code
-    and the code has a use left.
+    and the code has a use left. A receipt number that names several
+    receipts (another outlet, or a till counter that started again) is
+    taken only when exactly one of them could be in the code's days.
+    Added uses count before any member receipt picks one of a traveller's
+    codes, so a member receipt never lands on a code an added use filled.
     It writes only its own ledger row (no name or phone), never Shopify or
     AutoCount. Every run then counts it like a matched receipt (recounted,
     so a void drops it); ``remove-use`` takes it back. The ledger stays at
@@ -658,8 +662,10 @@ _ADDED_RECEIPT_SELECT = (
     "LEFT JOIN dbo.PosDtl d ON d.DocKey = p.DocKey AND d.Discount IS NOT NULL AND LTRIM(RTRIM(d.Discount)) <> N'' "
 )
 ADDED_RECEIPTS_QUERY = _ADDED_RECEIPT_SELECT + "WHERE p.DocKey IN (%s)" % _IN_LIST
-# dbo.Pos.DocNo is nvarchar(30) (VM read, 15 Dec 2026). A number that names
-# two receipts is refused (``receipt_ambiguous``), never guessed.
+# dbo.Pos.DocNo is nvarchar(30) (VM read, 15 Dec 2026). Whether it is unique
+# across outlets and over time is not known (runbook step AU-V1): a number
+# that names several receipts is taken only when exactly one could be in the
+# code's days, else refused (``receipt_ambiguous``), never guessed.
 NAMED_RECEIPT_QUERY = _ADDED_RECEIPT_SELECT + "WHERE p.DocNo = ?"
 
 
@@ -1314,16 +1320,39 @@ def in_code_days(code: XtCode, day: date | None) -> bool:
     return day is not None and code.created_day is not None and code.created_day <= day and (code.ends_day is None or day <= code.ends_day)
 
 
+def receipt_completed(receipt: Mapping[str, Any]) -> bool:
+    """Completed (``Cancelled`` 'F') with a total above zero: a voided, a
+    return or a zero receipt is never a use (and never gives one back)."""
+
+    return str(receipt["cancelled"] or "").strip() == "F" and receipt["positive"] == 1
+
+
+def remark_named(receipt: Mapping[str, Any], by_name: Mapping[str, XtCode]) -> XtCode | None:
+    """The code a completed receipt names in its remark, when it was rung
+    in that code's days; else None."""
+
+    named = by_name.get(receipt["remark_code"]) if receipt["remark_code"] else None
+    return named if named is not None and receipt_completed(receipt) and in_code_days(named, receipt["day"]) else None
+
+
 def count_uses(codes: list[XtCode], travellers: Mapping[str, Traveller], receipts: list[dict[str, Any]],
-               member_rates: Iterable[Decimal], xt_type: str | None = None, attribution: dict[Any, str] | None = None) -> dict[str, int]:
+               member_rates: Iterable[Decimal], xt_type: str | None = None, attribution: dict[Any, str] | None = None,
+               added: Mapping[Any, str] | None = None) -> dict[str, int]:
     """In-store uses per code GID. A receipt counts once, for at most one
-    code: the code named in its remark; else, by the traveller's MemberNo with
-    a member-rate line while not MEMBER, the code of that traveller that ends
-    first and still has uses left (else the first that ends). Only completed
-    receipts (``Cancelled`` 'F', total above zero) in the code's days count.
-    A record of the traveller type (``xt_type``, slice S2) is not ``MEMBER``.
-    ``attribution`` (#508), when given, gets each counted receipt's DocKey ->
-    the code GID it counted for."""
+    code: the code named in its remark; else a use added by hand (#508,
+    ``added``: DocKey -> code GID, each one already passed
+    ``added_use_problem`` and is named in no remark); else, by the
+    traveller's MemberNo with a member-rate line while not MEMBER, the code
+    of that traveller that ends first and still has uses left (else the
+    first that ends). Only completed receipts (``Cancelled`` 'F', total
+    above zero) in the code's days count. A record of the traveller type
+    (``xt_type``, slice S2) is not ``MEMBER``. ``attribution`` (#508), when
+    given, gets each counted receipt's DocKey -> the code GID it counted for.
+
+    Uses fixed to a code (a remark, an added use) count first; only then do
+    the member receipts pick a code. So a member receipt never takes a use
+    a fixed one needs, and one traveller's second code is lowered instead of
+    the first going over 3 (PR 511 G2 L3)."""
 
     rates = set(member_rates)
     uses = {code.gid: 0 for code in codes}
@@ -1336,14 +1365,19 @@ def count_uses(codes: list[XtCode], travellers: Mapping[str, Traveller], receipt
             by_member.setdefault(sync.member_no_key(person.member_no), []).append(code)
 
     for receipt in receipts:
-        if str(receipt["cancelled"] or "").strip() != "F" or receipt["positive"] != 1:
-            continue  # voided, a return or a zero receipt: never a use (and never gives one back)
-        day = receipt["day"]
-        named = by_name.get(receipt["remark_code"]) if receipt["remark_code"] else None
-        if named is not None and in_code_days(named, day):
+        named = remark_named(receipt, by_name)
+        if named is not None:
             uses[named.gid] += 1
             counted[receipt["doc_key"]] = named.gid
+    for doc_key, gid in (added or {}).items():
+        if gid in uses and doc_key not in counted:
+            uses[gid] += 1
+            counted[doc_key] = gid
+
+    for receipt in receipts:
+        if receipt["doc_key"] in counted or not receipt_completed(receipt):
             continue
+        day = receipt["day"]
         if not receipt["member_no"] or not any(pos.rate_of(text, rates) is not None for text in receipt["discounts"]):
             continue
         candidates = []
@@ -2241,8 +2275,9 @@ class XtEngine:
             if missing:
                 summary.count("receipt_time_missing", missing)  # read, shown, never counted as a use
             counted: dict[Any, str] = {}
-            uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, counted)
-            self._count_added(usable, people, receipts, added, uses, counted, summary)
+            fixed = self._added_to_count(usable, people, receipts, added)
+            uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, counted, fixed)
+            self._count_added(usable, people, receipts, added, fixed, counted, summary)
             writes_ok = self._guards(snapshot, now, summary)
             plans = self._plans(usable, uses, summary)
             self._write(plans, summary, run_id=run_id, apply=apply and writes_ok and self.config.shopify_write_enabled)
@@ -2277,13 +2312,35 @@ class XtEngine:
         except Exception:  # noqa: BLE001 - any SQL problem stops the run before a write
             raise ReadFailure("sql_read_failed") from None
 
+    def _added_to_count(self, codes: list[XtCode], people: Mapping[str, Traveller], receipts: list[dict[str, Any]],
+                        added: Iterable[sqlite3.Row]) -> dict[Any, str]:
+        """#508: DocKey -> code GID of each active use added by hand that
+        counts this run: its code was read, no remark counts the receipt,
+        and the receipt still passes ``added_use_problem`` (so it has no
+        member number on it and no member receipt can count it).
+        ``count_uses`` counts these before any member receipt picks a code
+        (PR 511 G2 L3)."""
+
+        by_gid = {code.gid: code for code in codes}
+        by_name = {code.name: code for code in codes}
+        by_key = {receipt["doc_key"]: receipt for receipt in receipts}
+        fixed: dict[Any, str] = {}
+        for row in added:
+            code, receipt = by_gid.get(row["code_gid"]), by_key.get(row["doc_key"])
+            if code is None or (receipt is not None and remark_named(receipt, by_name) is not None):
+                continue
+            if added_use_problem(code, people.get(code.gid), receipt, self.config.member_rates, self.config.xt_member_type) is None:
+                fixed[row["doc_key"]] = code.gid
+        return fixed
+
     def _count_added(self, codes: list[XtCode], people: Mapping[str, Traveller], receipts: list[dict[str, Any]],
-                     added: Iterable[sqlite3.Row], uses: dict[str, int], counted: dict[Any, str], summary: RunSummary) -> None:
+                     added: Iterable[sqlite3.Row], fixed: Mapping[Any, str], counted: Mapping[Any, str], summary: RunSummary) -> None:
         """#508: each active use added by hand counts once for its code, like
-        a matched receipt, when the receipt still passes ``added_use_problem``
-        and nothing else counted it (a remark or a member number, or another
-        added use). Else it is left out, counted and named in a ref (no alert
-        email: the alert workflow takes no new alert code yet). Recounted
+        a matched receipt, when ``_added_to_count`` took it (``count_uses``
+        counted it). Else it is left out, counted and named in a ref (no
+        alert email: the alert workflow takes no new alert code yet): its
+        code was not read, a remark or a member number already counts the
+        receipt, or the receipt now fails ``added_use_problem``. Recounted
         every run, so a void drops it and the limit goes back up."""
 
         by_gid = {code.gid: code for code in codes}
@@ -2292,18 +2349,16 @@ class XtEngine:
             code = by_gid.get(row["code_gid"])
             if code is None:
                 problem = "code_not_read"
+            elif row["doc_key"] in fixed:
+                summary.count("added_uses")
+                continue
             elif row["doc_key"] in counted:
                 problem = "receipt_already_counted"
             else:
                 problem = added_use_problem(code, people.get(code.gid), by_key.get(row["doc_key"]), self.config.member_rates,
                                             self.config.xt_member_type)
-            if problem is not None:
-                summary.count("added_use_not_counted:" + problem)
-                summary.ref("added_use_not_counted", row["code_name"], reason=problem, receipt_masked=mask(row["doc_no"]))
-                continue
-            uses[code.gid] += 1
-            counted[row["doc_key"]] = code.gid
-            summary.count("added_uses")
+            summary.count("added_use_not_counted:" + problem)
+            summary.ref("added_use_not_counted", row["code_name"], reason=problem, receipt_masked=mask(row["doc_no"]))
 
     def add_use(self, *, code_name: Any, receipt: Any, by: Any, apply: bool) -> dict[str, Any]:
         """#508 ``add-use``: adds one till receipt the till could not link to
@@ -2311,9 +2366,11 @@ class XtEngine:
         OK for that case. Reads only (Shopify codes, links and AutoCount, the
         run's own reads plus the receipt by number), then checks: the code is
         an open XT code in the lookback; the receipt number names exactly one
-        receipt; ``added_use_problem`` finds nothing; no remark, member
-        number or other added use already counts it; the code has a use
-        left. Any failed check is refused with its reason. Writes only its
+        receipt, or exactly one that could be in the code's days;
+        ``added_use_problem`` finds nothing; no remark, member number or
+        other added use already counts it; the code has a use left, counted
+        as the next run will count it, and no other code goes over its uses
+        because of it. Any failed check is refused with its reason. Writes only its
         own ledger row (and a run row), never Shopify or AutoCount: the next
         ``apply`` run changes the code. A dry run unless ``apply``."""
 
@@ -2334,11 +2391,21 @@ class XtEngine:
                                            doc_no)
             except ReadFailure as exc:
                 raise dl.DirectLocalError(exc.code) from None
-            named = {row.get("DocKey") for row in snapshot.get("named") or []}
+            named_rows = snapshot.get("named") or []
+            named = {row.get("DocKey") for row in named_rows}
+            receipts_named = len(named)
             if not named:
                 raise dl.DirectLocalError("receipt_not_found")
             if len(named) > 1:
-                raise dl.DirectLocalError("receipt_ambiguous")
+                # PR 511 G2 L4: a receipt number can name more than one
+                # receipt (another outlet's till, or a till counter that
+                # started again). Only one rung in the code's days can be a
+                # use, so a number with exactly one such receipt names it; a
+                # receipt with no ring time could be in them. Else refused.
+                could = {r["doc_key"] for r in group_receipts(named_rows, []) if r["day"] is None or in_code_days(code, r["day"])}
+                if len(could) != 1:
+                    raise dl.DirectLocalError("receipt_ambiguous")
+                named = could
             doc_key = named.pop()
             if type(doc_key) is not int or doc_key <= 0:
                 raise dl.DirectLocalError("receipt_not_found")
@@ -2346,10 +2413,11 @@ class XtEngine:
                 # Active for another code, even one this run does not read (deleted, or out of the lookback).
                 raise dl.DirectLocalError("receipt_already_counted")
             people = self._people(usable, matches, snapshot["members"], today, summary)
-            receipts = group_receipts(_with_added_rows(snapshot, snapshot.get("named") or []), snapshot["remarks"])
+            chosen = [r for r in named_rows if r.get("DocKey") == doc_key]
+            receipts = group_receipts(_with_added_rows(snapshot, chosen), snapshot["remarks"])
             counted: dict[Any, str] = {}
-            uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, counted)
-            self._count_added(usable, people, receipts, added, uses, counted, summary)
+            fixed = self._added_to_count(usable, people, receipts, added)
+            uses = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, counted, fixed)
             if doc_key in counted:  # first: a receipt the traveller's own member number counts says so
                 raise dl.DirectLocalError("receipt_already_counted")
             row = next(r for r in receipts if r["doc_key"] == doc_key)
@@ -2357,13 +2425,23 @@ class XtEngine:
             if problem is not None:
                 raise dl.DirectLocalError(problem)
             in_store = uses.get(code.gid, 0)
-            if code.online + in_store >= USES_PER_CODE:
+            # Counted as the next run will count it: the added use first, so
+            # a member receipt of the same traveller on this code moves to
+            # their other code if that one has a use left (PR 511 G2 L3).
+            # Every code is checked, not only this one: a member receipt
+            # pushed off this code with no open code left lands on the
+            # traveller's code that ends first (PR 521 G2 M1).
+            after_all = count_uses(usable, people, receipts, self.config.member_rates, self.config.xt_member_type, None,
+                                   {**fixed, doc_key: code.gid})
+            after = after_all[code.gid]
+            if code.online + after > USES_PER_CODE or any(
+                    other.online + after_all[other.gid] > USES_PER_CODE and after_all[other.gid] > uses[other.gid] for other in usable):
                 raise dl.DirectLocalError("code_uses_full")
         finally:
             self._record = True
         result = {"status": "ok", "command": "add-use" if apply else "add-use-dry-run", "xt_code": code.name, "receipt_masked": mask(doc_no),
-                  "checks": list(ADD_USE_CHECKS), "online": code.online,
-                  "usage_limit": code.usage_limit, "in_store_uses": in_store, "in_store_uses_after": in_store + 1}
+                  "checks": list(ADD_USE_CHECKS), "receipts_named": receipts_named, "online": code.online,
+                  "usage_limit": code.usage_limit, "in_store_uses": in_store, "in_store_uses_after": after}
         if apply:
             run_id = self.ledger.start_run("add-use")
             self.ledger.add_use(run_id=run_id, code=code, doc_key=doc_key, doc_no=doc_no, by=tag)
