@@ -827,7 +827,7 @@ class QuietCapTests(TripBase):
 
     def test_digest_shows_capped_runs_the_quiet_rule_held_back(self):
         """PR 517 G2 L4 (#355 row 7): the digest counts the runs that left
-        moves waiting, how many of them were not emailed (the quiet rule held
+        moves waiting, how many of them were not alerted (the quiet rule held
         the alert back), and the moves waiting after the latest run that
         reached the moves, so a building backlog shows without an email.
         Held, observe and failed runs record no count and are not counted."""

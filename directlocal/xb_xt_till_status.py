@@ -3328,7 +3328,7 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
                 if isinstance(code, str) and _DIGEST_CODE_RE.fullmatch(code):
                     alerts[code] = alerts.get(code, 0) + 1
             # PR 517 G2 L4: capped runs, including the ones the quiet rule
-            # (INT-AUT355-004) kept from emailing. Only a run that reached the
+            # (INT-AUT355-004) kept from alerting. Only a run that reached the
             # moves records ``moves_capped`` (0 included); held, observe and
             # failed runs record none and are left out, as in capped_before.
             run_counts = stored.get("counts")
