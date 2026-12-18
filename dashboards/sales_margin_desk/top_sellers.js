@@ -98,9 +98,12 @@
         returnedUnits: num(r, "returned_units"), returnedSales: num(r, "returned_sales")
       };
     });
+    // other_charges (#520 S3b): fee-coded lines off the marketplace, such as Shopify shipping; not sales, not fees.
+    // Files from before it have no such column: read as 0.
     var unallocated = (raw.unallocated || []).map(function (u) {
       var ch = channels[u[UF.channel]];
-      return { month: str(u[UF.month]), channel: ch ? ch.name : "", discounts: u[UF.discounts] || 0, fees: u[UF.fees] || 0 };
+      return { month: str(u[UF.month]), channel: ch ? ch.name : "", discounts: u[UF.discounts] || 0, fees: u[UF.fees] || 0,
+        otherCharges: UF.other_charges === undefined ? 0 : u[UF.other_charges] || 0 };
     });
     var months = (raw.months || []).map(function (m) {
       var st = m.status || {}, prov = Object.keys(st).filter(function (p) { return st[p] && st[p].state !== "final"; });
@@ -338,9 +341,11 @@
     var prevTotal = null;
     if (prevGroups) { prevTotal = zero(); Object.keys(prevGroups).forEach(function (k) { add(prevTotal, prevGroups[k].t); }); finish(prevTotal, days, null); }
     var touched = monthsBetween(from, to);
-    var unalloc = { discounts: 0, fees: 0, months: touched };
+    var unalloc = { discounts: 0, fees: 0, otherCharges: 0, months: touched };
     model.unallocated.forEach(function (u) {
-      if (touched.indexOf(u.month) >= 0 && chans.indexOf(u.channel) >= 0) { unalloc.discounts += u.discounts; unalloc.fees += u.fees; }
+      if (touched.indexOf(u.month) >= 0 && chans.indexOf(u.channel) >= 0) {
+        unalloc.discounts += u.discounts; unalloc.fees += u.fees; unalloc.otherCharges += u.otherCharges;
+      }
     });
     // Final or Provisional is the Shopee and Lazada settlement status: it only applies when the marketplace
     // is in the view. Store, Shopify and other sales are complete once the month ends.
@@ -350,7 +355,9 @@
     return {
       from: from, to: to, fromIso: dayIso(from), toIso: dayIso(to), days: days, clamped: per.clamped,
       channels: chans, groupBy: groupBy, query: query,
-      showAfterFees: chans.length === 1 && chans[0] === MARKETPLACE,
+      // Fees are marketplace fees, held only on marketplace rows (#520 S3b): any view with the marketplace has a
+      // margin after marketplace fees; without it the column would equal Margin %.
+      showAfterFees: chans.indexOf(MARKETPLACE) >= 0,
       groups: list, total: finish(total, days, totalStock), prevPeriod: prev ? { fromIso: dayIso(prev.from), toIso: dayIso(prev.to) } : null,
       prevTotal: prevTotal, sparkMonths: spark.months, unallocated: unalloc, provisional: provisional,
       coverage: { matchedUnits: matchedUnits, units: allUnits, unmatchedItems: Object.keys(unmatched).sort() },
@@ -374,12 +381,14 @@
   var FEED_TABS = ["overview", "items", "orders", "stores", "issues"];
 
   function cents(v) { return Math.round(v) / 100; }
-  function measures(t, withPrev) {
-    var o = { qty: t.units, sales_sgd: cents(t.sales), cost_sgd: cents(t.cost), margin_pct: t.marginPct === null ? "n/a" : Math.round(t.marginPct * 1000) / 10 };
+  function pct1(v) { return v === null ? "n/a" : Math.round(v * 1000) / 10; }
+  function measures(t, withPrev, afterFees) {
+    var o = { qty: t.units, sales_sgd: cents(t.sales), cost_sgd: cents(t.cost), margin_pct: pct1(t.marginPct) };
     if (t.fees) o.marketplace_fees_sgd = cents(t.fees);
+    if (afterFees) o.margin_after_marketplace_fees_pct = pct1(t.marginAfterFeesPct);
     if (t.stockNow !== null && t.stockNow !== undefined) o.stock_now = t.stockNow;
     if (t.cover) o.weeks_of_cover = t.cover.state === "ok" ? Math.round(t.cover.weeks * 10) / 10 : t.cover.state;
-    if (withPrev && t.prev) o.previous_period = { qty: t.prev.units, sales_sgd: cents(t.prev.sales), margin_pct: t.prev.marginPct === null ? "n/a" : Math.round(t.prev.marginPct * 1000) / 10 };
+    if (withPrev && t.prev) o.previous_period = { qty: t.prev.units, sales_sgd: cents(t.prev.sales), margin_pct: pct1(t.prev.marginPct) };
     return o;
   }
   /* The snapshot the page sends with each question: the view on screen plus month totals per channel.
@@ -397,14 +406,16 @@
         stock_now_as_of: view.stockAvailable ? view.stockAsOf : "not available",
         coverage: view.coverage.matchedUnits + " of " + view.coverage.units + " units matched to the item index"
       },
-      total: measures(Object.assign({ prev: view.prevTotal }, view.total), true),
-      rows: view.groups.map(function (g) { return Object.assign({ name: g.label }, measures(g, true)); }),
+      total: measures(Object.assign({ prev: view.prevTotal }, view.total), true, view.showAfterFees),
+      rows: view.groups.map(function (g) { return Object.assign({ name: g.label }, measures(g, true, view.showAfterFees)); }),
       top_products: products.slice(0, top).map(function (x) {
-        return Object.assign({ product: x.p.name, style_code: x.p.styleCode || "", brand: x.p.brand, group: x.g, consignment: x.p.consignment, skus: x.p.skus.length }, measures(x.p, false));
+        return Object.assign({ product: x.p.name, style_code: x.p.styleCode || "", brand: x.p.brand, group: x.g, consignment: x.p.consignment, skus: x.p.skus.length }, measures(x.p, false, view.showAfterFees));
       }),
       products_listed: Math.min(top, products.length) + " of " + products.length,
       vouchers_and_fees_on_no_item_sgd: { discounts: cents(view.unallocated.discounts), fees: cents(view.unallocated.fees), months: view.unallocated.months },
-      months_by_channel: monthlyByChannel(model).map(function (t) { return { month: t.month, channel: t.channel, qty: t.units, sales_sgd: cents(t.sales), cost_sgd: cents(t.cost), margin_pct: t.marginPct === null ? "n/a" : Math.round(t.marginPct * 1000) / 10, marketplace_fees_sgd: cents(t.fees) }; }),
+      // Shipping and other charges on channels other than the marketplace: not sales, not marketplace fees.
+      other_charges_not_sales_sgd: { amount: cents(view.unallocated.otherCharges), months: view.unallocated.months },
+      months_by_channel: monthlyByChannel(model).map(function (t) { return { month: t.month, channel: t.channel, qty: t.units, sales_sgd: cents(t.sales), cost_sgd: cents(t.cost), margin_pct: pct1(t.marginPct), marketplace_fees_sgd: cents(t.fees) }; }),
       data_from: dayIso(model.dataFrom), data_to: dayIso(model.dataTo), basis: model.basis
     };
   }

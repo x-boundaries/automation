@@ -1191,5 +1191,56 @@ class RealBuilderTests(unittest.TestCase):
         self.assertTrue(tones & {"ahead", "behind", "level"}, tones)
 
 
+
+class OtherChargesRealBuilderTests(unittest.TestCase):
+    """#520 S3b (Q1): a Shopify shipping line is other charges in the item days file, so Home's margin after fees
+    for a group with Shopify no longer rises by it (real builder, fake lines plus one fake shipping line)."""
+
+    @classmethod
+    def setUpClass(cls):
+        import csv
+        from test_sales_margin_build import LINES, BuildRun
+        cls._tmp = tempfile.mkdtemp(prefix="hub_metrics_other_")
+        with open(LINES, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            header, rows = reader.fieldnames, list(reader)
+        shopify = next(r for r in rows if r["doc_no"] == "IV-2611-0301")
+        rows.append(dict(shopify, item_code="ZF004", item_description="Shipping", item_group="FAKE-FEE-GROUP",
+                         qty="1", subtotal="9.17", cost="0", item_category="", item_brand=""))
+        path = Path(cls._tmp) / "lines.csv"
+        with path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=header)
+            writer.writeheader()
+            writer.writerows(rows)
+        cls.run_ = BuildRun(cls._tmp, lines=(path,))
+        cls.base = BuildRun(Path(cls._tmp) / "base")
+        for run in (cls.run_, cls.base):
+            if run.proc.returncode != 0:
+                raise AssertionError(run.proc.stdout + run.proc.stderr)
+        read = lambda run: json.loads(gzip.decompress((run.out / "finance" / "sales_item_days.json.gz").read_bytes()))  # noqa: E731
+        cls.item_days, cls.base_days = read(cls.run_), read(cls.base)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def test_t9_shopify_group_has_no_fees_and_both_margins_agree(self):
+        new, old = run_node([{"fn": "groups", "itemDays": self.item_days, "month": "2026-11"},
+                             {"fn": "groups", "itemDays": self.base_days, "month": "2026-11"}])
+        rows = {r["key"]: r["totals"] for r in new["rows"]}
+        before = {r["key"]: r["totals"] for r in old["rows"]}
+        shop = rows["shopify_mg"]
+        self.assertEqual(shop["fees"], 0)
+        self.assertEqual(shop["marginAfterFees"], shop["marginBeforeFees"])
+        self.assertEqual((shop["sales"], shop["cost"]), (before["shopify_mg"]["sales"], before["shopify_mg"]["cost"]),
+                         "shipping is not a sale")
+        self.assertEqual(rows["esales"], before["esales"], "marketplace figures do not move")
+        self.assertEqual(new["total"]["totals"]["fees"], old["total"]["totals"]["fees"])
+
+    def test_t9_files_still_reconcile_with_the_feed(self):
+        out = run_node([{"fn": "reconcile", "itemDays": self.item_days, "feed": self.run_.feed}])[0]
+        self.assertIs(out, True, out)
+
+
 if __name__ == "__main__":
     unittest.main()

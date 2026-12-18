@@ -490,11 +490,14 @@ ITEM_FIELDS = ("code", "description", "category", "brand", "group")
 # channel the customer groups split (wholesale, key accounts ...), else null. Readers read by name.
 ROW_FIELDS = ("day", "channel", "item", "units", "gross", "discount", "net_sale", "cost", "fees",
               "giveaway_units", "returned_units", "returned_sales", "customer_group")
-UNALLOCATED_FIELDS = ("month", "channel", "discounts", "fees", "customer_group")
+# other_charges (appended, #520 S3b): fee-coded lines off the marketplace (today Shopify shipping), per month
+# and channel: neither sales nor fees. Readers read by name.
+UNALLOCATED_FIELDS = ("month", "channel", "discounts", "fees", "customer_group", "other_charges")
 ITEM_DAYS_BASIS = (
     "Ex-GST. Sales after shared vouchers and discounts. Credit notes and till returns negative. "
-    "Cost = AutoCount stock cost. Fees = marketplace fees shared over items (other channels' fees are not "
-    "in AutoCount)"
+    "Cost = AutoCount stock cost. Fees = marketplace fees, shared over marketplace items only (other channels' "
+    "own fees are not in AutoCount). Other charges = fee-coded lines on other channels, such as Shopify shipping: "
+    "not sales and not fees"
 )
 _ONE = Decimal("1")
 _NONE = ((), "")
@@ -524,8 +527,8 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
       later document with no products (a fee-only document) is dated on that document's day, so
       each month ties to the feed.
     - Other channels take their document's discount share (fees are never shared there).
-    - Deductions on no product (and fee lines off the marketplace) go to `unallocated` per month
-      and channel.
+    - Deductions on no product go to `unallocated` per month and channel. A fee line off the
+      marketplace is never a marketplace fee: it goes to that channel's `other_charges` (#520 S3b).
     - Cost is rounded to cents per month, channel and platform with a running total, so the rows
       add up to the rounded month total.
     - Returned units and sales come from lines with a negative quantity (credit notes, till
@@ -548,7 +551,7 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
     results = {r.line.seq: r for r in allocation.products}
     sums = defaultdict(_row_sums)
     costs = defaultdict(list)  # (month, channel, platform) -> [(row key, seq, cost)]
-    unallocated = defaultdict(lambda: [ZERO, ZERO])  # (month, channel, group) -> [discounts, fees]
+    unallocated = defaultdict(lambda: [ZERO, ZERO, ZERO])  # (month, channel, group) -> [discounts, fees, other]
     latest, latest_attr = {}, {}
     for l in lines:
         kind, channel = kinds[l.seq], channel_of[l.seq]
@@ -556,7 +559,7 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
             if channel != market_channel:
                 bucket = unallocated[(l.month, channel, group_at(l))]
                 if kind == "fee":
-                    bucket[1] += l.subtotal
+                    bucket[2] += l.subtotal
                 else:  # a discount line: whatever share_discounts could not give to a product
                     bucket[0] += l.subtotal + shares[l.seq]
             continue
@@ -625,27 +628,28 @@ def item_day_rows(lines, kinds, channel_of, shares, allocation, market_channel, 
                       brand, line.item_group])
     rows = [[key[0], key[1], item_index[key[2]], _number(units[0]), *money, _number(units[1]), _number(units[2]),
              returned_sales, key[3]] for key, units, money, returned_sales in kept]
-    unalloc = [[month, channel_index[channel], to_cents(d), to_cents(f), grp]
-               for (month, channel, grp), (d, f) in sorted(
+    unalloc = [[month, channel_index[channel], to_cents(d), to_cents(f), grp, to_cents(o)]
+               for (month, channel, grp), (d, f, o) in sorted(
                    unallocated.items(),
                    key=lambda kv: (kv[0][0], channel_index[kv[0][1]], -1 if kv[0][2] is None else kv[0][2]))
-               if to_cents(d) or to_cents(f)]
+               if to_cents(d) or to_cents(f) or to_cents(o)]
     return items, rows, unalloc
 
 
 def item_days_month_totals(rows, unallocated, data_from):
-    """{(month, channel index): {sales, discounts, cost, fees}} in cents: rows + unallocated."""
-    out = defaultdict(lambda: {"sales": 0, "discounts": 0, "cost": 0, "fees": 0})
+    """{(month, channel index): {sales, discounts, cost, fees, other_charges}} in cents: rows + unallocated."""
+    out = defaultdict(lambda: {"sales": 0, "discounts": 0, "cost": 0, "fees": 0, "other_charges": 0})
     for r in rows:
         t = out[((data_from + timedelta(days=r[0])).strftime("%Y-%m"), r[1])]
         t["sales"] += r[6]
         t["discounts"] += r[5]
         t["cost"] += r[7]
         t["fees"] += r[8]
+    at = {name: i for i, name in enumerate(UNALLOCATED_FIELDS)}
     for u in unallocated:
-        month, channel, discounts, fees = u[:4]
-        t = out[(month, channel)]
-        t["sales"] += discounts
-        t["discounts"] += discounts
-        t["fees"] += fees
+        t = out[(u[at["month"]], u[at["channel"]])]
+        t["sales"] += u[at["discounts"]]
+        t["discounts"] += u[at["discounts"]]
+        t["fees"] += u[at["fees"]]
+        t["other_charges"] += u[at["other_charges"]]
     return out
