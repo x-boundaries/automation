@@ -1,12 +1,12 @@
 # AP approvals (approve before posting into AutoCount)
 
-A consignment invoice that the consignment invoice check filed as `MATCH`, and (from v2, #197) a supplier bill of a
+A consignment invoice that the consignment invoice check filed as `MATCH`, and (from v2) a supplier bill of a
 known payable that the invoice reader filed, gets one row in a private Google Sheet, `AP approvals`. A person approves it there (or on the approval page); only then does the AutoCount AP poster on the
 AutoCount server key it as a Purchase Invoice. The poster's answer comes back into the same row. Nothing is ever
 posted without a tick, and this lane never touches AutoCount itself.
 
 Status: **built, off**. Five inactive n8n exports (v2 adds `AP Approvals - Refresh Lists` and the bill rows; its
-own live steps are under [v2: supplier bills](#v2-supplier-bills-197)), a change to the consignment check (switched off by its
+own live steps are under [v2: supplier bills](#v2-supplier-bills)), a change to the consignment check (switched off by its
 `approval_rows` setting) and two new kinds in `XB Accounts Notice Email`. Every live step below needs its own owner
 OK. The AutoCount AP poster is a separate lane (`autocount-ap-poster/`, its own switch-on holds).
 
@@ -88,7 +88,7 @@ ticked again between two syncs counts as never cleared. Ticking both boxes, or *
 
 ## The Suppliers and Lists tabs
 
-v2 (#197, owner decisions INT-AUT197-002 and -004). Each tab's row 1 holds its headers (exact text, any order).
+v2 (owner decisions INT-AUT197-002 and -004). Each tab's row 1 holds its headers (exact text, any order).
 
 `Suppliers` (the supplier table: which AutoCount creditor, account and tax code each kind of bill posts to; anyone
 who can approve may edit it, on the approval page or in the Sheet; accounts create the creditors themselves in
@@ -114,7 +114,7 @@ written and the alert `AP_SUPPLIER_AMBIGUOUS` names the rows; a damaged row a bi
 `tax_rate`, `tax_description`, `as_at`. The three lists sit side by side, one code per row, from three CSV files in
 the AR/AP export folder (`ac2_folder_id`): `ap_parties_latest.csv` (code, name, active), `ac2_accounts_latest.csv`
 (code, name, type, active) and `ac2_tax_codes_latest.csv` (code, rate, description), each found by exact name,
-exactly one of each. The AutoCount side writes them (#197 slice R1). A creditor counts as active only when
+exactly one of each. The AutoCount side writes them (the AutoCount list export, plan slice R1). A creditor counts as active only when
 `creditor_active` is `TRUE`.
 
 The `Lists` tab is what Add Row, Sync and the page check codes against. If it cannot be read or its header is wrong,
@@ -213,7 +213,7 @@ viewer's Google Drive connector (tool `search_files`), Google Sheets connector (
 `update_values`) and edit access to the Sheet. Offline tests: `tests/test_ap_approval_page.py` (the real page in
 headless Chrome behind fake connectors, fake rows only).
 
-v2 (#197) adds, for bills:
+v2 adds, for bills:
 
 - A **No matching supplier** section first (and a red count tile): `NO_SUPPLIER` bills, with no Approve button.
   `no_mapping`: **Add to supplier table** opens a form filled from the bill (source, the registration number or
@@ -260,7 +260,7 @@ the next run that works acts on them.
 | `AP_SUPPLIER_AMBIGUOUS` (v2) | two or more supplier-table rows match one bill; nothing was written for it | change or clear the extra row (give each a different `match_value`) |
 | `AP_SUPPLIERS_INVALID` (v2) | a supplier-table row a bill would match is damaged (unknown source or handling, a bad code, an `ap_inbox` row without `match_value`) | fix that row; the page lists it with "Fix: ..." |
 | `AP_SUPPLIERS_COLUMNS`, `AP_LISTS_COLUMNS` (v2) | a header in row 1 of the `Suppliers` or `Lists` tab is missing, renamed or doubled; bills stop, consignment rows carry on | restore the header text |
-| `AP_LISTS_FILE_MISSING`, `AP_LISTS_FILE_DUPLICATE` (v2, Refresh Lists) | an AutoCount list file is not in the AR/AP export folder, or is there twice | check the AutoCount list export (#197 R1); the `Lists` tab keeps its last good copy |
+| `AP_LISTS_FILE_MISSING`, `AP_LISTS_FILE_DUPLICATE` (v2, Refresh Lists) | an AutoCount list file is not in the AR/AP export folder, or is there twice | check the AutoCount list export (the AutoCount list export); the `Lists` tab keeps its last good copy |
 | `AP_LISTS_FILE_INVALID`, `AP_LISTS_TOO_LONG` (v2, Refresh Lists) | a list file has the wrong columns, a bad code, or more rows than the tab may hold | check the AutoCount list export; nothing was written |
 | `AP_LISTS_NOT_READ_BACK` (v2, Refresh Lists) | the `Lists` tab did not read back as written | check the tab's protection (only digital@ edits it); the next hour writes it again |
 
@@ -343,7 +343,7 @@ Running the email again files nothing twice, sends no second notice, and adds th
    accounts@ with the director and the accounts lead in cc. accounts@ files them under `Automation/Notices` (its
    Gmail filter).
 
-### v2: supplier bills (#197)
+### v2: supplier bills
 
 Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 bill row until every reader of it
 (the page, the poster, Sync, Daily Notices and the notice email) reads v2, and the v2 writers fire only on an
@@ -393,7 +393,7 @@ invalid row, moved columns, a row moved during the write, every result status, r
 undo they answer (a re-held approval, a retried undo, a posting after an undo), re-arming, the undo flow, the daily
 notices (one table each, rebuilt and compared by the real `XB Accounts Notice Email` validator, bad shapes refused,
 both parts rendered by the real Render Email) and the alerts through the real `XB Ops Alert Email`
-validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. v2 (#197): bill rows (no mapping gives `NO_SUPPLIER`, a
+validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. v2: bill rows (no mapping gives `NO_SUPPLIER`, a
 tick on it is refused and writes no file; a mapping gives `WAITING` with the codes; a changed account at the tick goes
 into approved v2; two matching rows alert and write nothing; consignment unchanged), the supplier table moving a row
 from `NO_SUPPLIER` to `WAITING`, the `NO_SUPPLIER` notice rows, and Refresh Lists. The page tests add the bill
