@@ -412,12 +412,34 @@ class TopSellersFakeDataTest(unittest.TestCase):
         v = self.view()
         self.assertIsNone(group(v, "JACKETS")["marginPct"])  # return only: sales <= 0 -> n/a
         self.assertAlmostEqual(v["total"]["marginPct"], (72000 - 23000) / 72000)
-        self.assertFalse(v["showAfterFees"])
-        self.assertFalse(self.view(channels=["marketplace", "shopify"])["showAfterFees"])
         m = self.view(channels=["marketplace"])
         self.assertTrue(m["showAfterFees"])
         want = oracle("2026-09-01", "2026-09-30", ["marketplace"])
         self.assertAlmostEqual(m["total"]["marginAfterFeesPct"], (want["sales"] - want["cost"] + want["fees"]) / want["sales"])
+
+    def test_t7_margin_after_marketplace_fees_shows_for_every_view_with_the_marketplace(self):
+        # #520 S3b (L4): fees are marketplace fees, held only on marketplace rows, so a mix with the marketplace
+        # (and All) has a true margin after marketplace fees. Without the marketplace it would equal Margin %.
+        cases = [([], True), (["marketplace", "shopify"], True), (["mg_pos", "marketplace", "jbm_pos"], True),
+                 (["mg_pos"], False), (["shopify", "mg_pos"], False)]
+        views = self.call(*[{"fn": "view", "opts": dict(SEP, channels=c)} for c, _ in cases])
+        self.assertEqual([v["showAfterFees"] for v in views], [want for _, want in cases])
+        for (chans, _), v in zip(cases, views):
+            want = oracle("2026-09-01", "2026-09-30", chans or None)
+            self.assertAlmostEqual(v["total"]["marginAfterFeesPct"], (want["sales"] - want["cost"] + want["fees"]) / want["sales"])
+        # Every non-marketplace row carries no fee, so off the marketplace the two margins are the same.
+        self.assertTrue(all(r[6] == 0 for r in ROWS if r[1] != "marketplace"))
+        self.assertEqual(views[3]["total"]["marginAfterFeesPct"], views[3]["total"]["marginPct"])
+
+    def test_t7_chat_snapshot_carries_the_after_fee_margin_only_with_the_marketplace(self):
+        mix, stores = self.call({"fn": "snapshot", "opts": dict(SEP, channels=["marketplace", "shopify"])},
+                                {"fn": "snapshot", "opts": dict(SEP, channels=["mg_pos"])})
+        want = oracle("2026-09-01", "2026-09-30", ["marketplace", "shopify"])
+        pct = (want["sales"] - want["cost"] + want["fees"]) / want["sales"] * 100
+        self.assertAlmostEqual(mix["total"]["margin_after_marketplace_fees_pct"], pct, delta=0.05)
+        self.assertTrue(all("margin_after_marketplace_fees_pct" in r for r in mix["rows"] + mix["top_products"]))
+        for row in [stores["total"]] + stores["rows"] + stores["top_products"]:
+            self.assertNotIn("margin_after_marketplace_fees_pct", row)
 
     def test_consignment_marker_and_index_category_wins(self):
         v = self.view()
@@ -477,6 +499,22 @@ class TopSellersFakeDataTest(unittest.TestCase):
         self.assertEqual((v["unallocated"]["discounts"], v["unallocated"]["fees"]), (-700, -150))
         m = self.view(channels=["marketplace"], **{"to": "2026-10-15"})
         self.assertEqual((m["unallocated"]["discounts"], m["unallocated"]["fees"]), (-500, -225))
+
+    def test_t8_other_charges_show_apart_and_are_not_sales_or_fees(self):
+        # #520 S3b (Q1): shipping and other fee-coded lines off the marketplace (item days column other_charges).
+        d = make_item_days()
+        d["unallocated_fields"] = ["month", "channel", "other_charges", "discounts", "fees"]  # read by name
+        d["unallocated"] = [[u[0], u[1], 0, u[2], u[3]] for u in UNALLOCATED] + [["2026-09", 1, 917, 0, 0], ["2026-10", 1, 300, 0, 0]]
+        calls = [{"fn": "view", "itemDays": d, "opts": dict(SEP, channels=c)} for c in ([], ["shopify"], ["marketplace"])]
+        calls.append({"fn": "view", "opts": SEP})  # a file from before S3b: no other_charges column
+        calls.append({"fn": "snapshot", "itemDays": d, "opts": SEP})
+        every, shop, market, old, snap = self.call(*calls)
+        self.assertEqual([x["unallocated"]["otherCharges"] for x in (every, shop, market, old)], [917, 917, 0, 0])
+        self.assertEqual((every["unallocated"]["discounts"], every["unallocated"]["fees"]), (-700, -150))
+        self.assertEqual(every["total"]["sales"], old["total"]["sales"])
+        self.assertEqual(every["total"]["fees"], old["total"]["fees"])
+        self.assertEqual(snap["other_charges_not_sales_sgd"], {"amount": 9.17, "months": ["2026-09"]})
+        self.assertEqual(snap["vouchers_and_fees_on_no_item_sgd"]["fees"], -1.5)
 
     # P8
     def test_p8_previous_period(self):
@@ -557,11 +595,12 @@ class TopSellersFakeDataTest(unittest.TestCase):
         self.assertEqual(snap["months_by_channel"][0]["month"], "2026-08")
         # Exact field sets: a new field in the snapshot must be added here on purpose.
         self.assertEqual(set(snap), {"view", "total", "rows", "top_products", "products_listed",
-                                     "vouchers_and_fees_on_no_item_sgd", "months_by_channel", "data_from", "data_to",
-                                     "basis"})
+                                     "vouchers_and_fees_on_no_item_sgd", "other_charges_not_sales_sgd", "months_by_channel",
+                                     "data_from", "data_to", "basis"})
         self.assertEqual(set(snap["view"]), {"period", "channels", "grouped_by", "search", "previous_period",
                                              "provisional_months", "stock_now_as_of", "coverage"})
-        measures = {"qty", "sales_sgd", "cost_sgd", "margin_pct", "marketplace_fees_sgd", "stock_now", "weeks_of_cover"}
+        measures = {"qty", "sales_sgd", "cost_sgd", "margin_pct", "marketplace_fees_sgd", "margin_after_marketplace_fees_pct",
+                    "stock_now", "weeks_of_cover"}
         for row in snap["rows"] + [snap["total"]]:
             self.assertLessEqual(set(row), measures | {"name", "previous_period"}, row)
         for p in snap["top_products"]:
