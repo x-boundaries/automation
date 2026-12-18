@@ -36,6 +36,10 @@
  *
  * Filters (owner, 9 Dec 2026): list filters are multi-select with "All" first and as the default.
  * selection(picked, options) turns a list of picks into the values to use; "All" means no filter.
+ *
+ * Seasons (owner, 18 Dec 2026, #292): FW = Aug-Jan and SS = Feb-Jul, each named by the year it starts
+ * (26FW = Aug 2026 to Jan 2027, so January stays in the previous year's FW). seasonList(model) lists the
+ * seasons with sales in the item days file, newest first, clamped to the file's days ("to date" while running).
  */
 (function (root, factory) {
   "use strict";
@@ -248,6 +252,41 @@
     if (to < from) throw fail("month_not_in_data", ym);
     return { month: ym, from: from, to: to, startsLate: from > monthStart(ym), partial: to < monthEnd(ym) };
   }
+  // ---- Seasons (#292, owner 18 Dec 2026): FW = Aug to Jan, SS = Feb to Jul, each named by the year it starts
+  // (26FW = Aug 2026 to Jan 2027). January belongs to the FW that started the August before.
+  function seasonOf(ym) {
+    checkMonth(ym);
+    var y = +ym.slice(0, 4), m = +ym.slice(5, 7);
+    var half = m >= 2 && m <= 7 ? "SS" : "FW", start = half === "SS" ? y : m === 1 ? y - 1 : y;
+    var first = start + (half === "SS" ? "-02" : "-08");
+    return { key: String(start).slice(2) + half, half: half, startYear: start, firstMonth: first, lastMonth: addMonths(first, 5) };
+  }
+  /* seasonList(model) -> the seasons the item days file holds sales in, newest first. A season is listed once
+   * any of its days in the file has an item line or a voucher / fee on no item, so a new season appears with its
+   * first sales. Each: { key, short, label, from, to (ISO days, clamped to the file), firstMonth, lastMonth,
+   * toDate (the file ends before the season does), startsLate (the file starts after it began), emptyMonths
+   * (months of the season in the file with nothing in them) }. A season's figures are the from-to period's. */
+  function seasonList(model) {
+    var busy = {};
+    model.rows.forEach(function (r) { busy[monthOf(r.day)] = true; });
+    model.unallocated.forEach(function (u) { busy[u.month] = true; });
+    var out = [], seen = {};
+    model.months.slice().reverse().forEach(function (ym) {
+      var s = seasonOf(ym);
+      if (seen[s.key]) return;
+      seen[s.key] = true;
+      var covered = model.months.filter(function (m) { return m >= s.firstMonth && m <= s.lastMonth; });
+      if (!covered.some(function (m) { return busy[m]; })) return;
+      var from = Math.max(monthStart(s.firstMonth), model.dataFrom), to = Math.min(monthEnd(s.lastMonth), model.dataTo);
+      var toDate = to < monthEnd(s.lastMonth), late = from > monthStart(s.firstMonth);
+      var short = s.key + (toDate ? " to date" : "");
+      out.push({ key: s.key, short: short,
+        label: short + " (" + (late ? dayLabel(from) : monthLabel(s.firstMonth)) + " to " + (toDate ? dayLabel(to) : monthLabel(s.lastMonth)) + ")",
+        from: dayIso(from), to: dayIso(to), firstMonth: s.firstMonth, lastMonth: s.lastMonth, toDate: toDate, startsLate: late,
+        emptyMonths: covered.filter(function (m) { return !busy[m]; }) });
+    });
+    return out;
+  }
   // Vouchers and fees on no item are dated by month only, so they belong to a period only when it holds
   // the whole of each of its months that the file has (the current month counts up to data_to).
   function holdsWholeMonths(model, from, to) {
@@ -369,12 +408,33 @@
         feeLines: lines(m.fee_items, "fees", "fee"), discountLines: lines(m.discount_items, "discounts", "voucher"),
         brands: rowsOf(m.brands, "brand"), items: rowsOf(m.items, "item_code"),
         issues: { noFee: count("no_fee_orders"), unallocated: count("unallocated") },
-        held: Object.keys(m.held_orders || {}).map(function (p) { var h = m.held_orders[p] || {}; return { platform: p, orders: Array.isArray(h.orders) ? h.orders.length : 0, text: str(h.text) }; })
+        held: Object.keys(m.held_orders || {}).map(function (p) { var h = m.held_orders[p] || {}; return { platform: p, stored: h.stored !== false, orders: Array.isArray(h.orders) ? h.orders.length : 0, text: str(h.text) }; })
       };
     });
     // The writer sorts months; the latest month (target pace's as-of day) relies on that, so check it.
     months.forEach(function (m, i) { if (i && m.month <= months[i - 1].month) throw fail("feed_inconsistent", "feed months are not in order at " + m.month); });
     return { asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, platforms: platforms, months: months };
+  }
+  /* dataChecks(feedMonth, platform): the one rule for the Hub's marketplace data checks (#292), so the Sales &
+   * margin summary's "To check" and the Data issues view agree. feedMonth is one month of parseMarginFeed;
+   * platform is "all" (or empty) or one platform. Needs a check: a platform month restated after it was final,
+   * held orders, invoices with products but no fees, vouchers or fees on no item (the last three are Home's data
+   * check). A held-orders check the feed could not store (no pending-orders file) is never clear: it is listed
+   * in `unconfirmed` with the feed's own text and is not counted. toCheck = restated platforms + platforms with
+   * held orders + 1 for any no-fee invoice + 1 for any unallocated line (one per item the Data issues view lists). */
+  function dataChecks(m, platform) {
+    if (!m || !m.issues || !m.status || !Array.isArray(m.held)) throw fail("feed_month", "no feed month to check");
+    var on = function (p) { return !platform || platform === "all" || p === platform; };
+    var restated = Object.keys(m.status).filter(function (p) { return on(p) && m.status[p].restated > 0; });
+    var held = m.held.filter(function (h) { return on(h.platform); });
+    var heldWith = held.filter(function (h) { return h.stored && h.orders > 0; });
+    var noFee = m.issues.noFee.filter(function (r) { return on(str(r.platform)); }).length;
+    var unallocated = m.issues.unallocated.filter(function (r) { return on(str(r.platform)); }).length;
+    return {
+      restated: restated, heldOrders: heldWith.reduce(function (n, h) { return n + h.orders; }, 0), noFee: noFee, unallocated: unallocated,
+      unconfirmed: held.filter(function (h) { return !h.stored; }).map(function (h) { return { platform: h.platform, text: h.text }; }),
+      toCheck: restated.length + heldWith.length + (noFee ? 1 : 0) + (unallocated ? 1 : 0)
+    };
   }
   function feedMonth(feed, ym) {
     var m = feed.months.filter(function (x) { return x.month === ym; })[0];
@@ -1536,7 +1596,7 @@
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
-    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals,
+    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
