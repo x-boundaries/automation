@@ -20,6 +20,21 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   service container is introduced. `powershell-worker-tooling` runs only
   `tests.test_member_gateway_worker_deployment`, the largest single module, in
   parallel with `powershell-static` (#211).
+- `powershell-static`, `powershell-worker-tooling` and `bounded-import-security`
+  each run as a two-leg `fail-fast: false` matrix (`leg: [1, 2]`, #211, owner
+  18 Dec). Each leg runs
+  `tests/_ci_annotated_unittest.py --member-gateway-shard <job> <leg>`, which
+  loads the job's modules and keeps that leg's tests:
+  `MEMBER_GATEWAY_TARGETED_SHARDS` in `tests/_run_ci_full_suite.py` names leg 1
+  (whole modules for `powershell-static`, the `MemberGatewayWorkerDeploymentTests`
+  class for `powershell-worker-tooling`, the 20 slowest forms-importer tests for
+  `bounded-import-security`) and leg 2 takes the rest, so a new test or class
+  always runs. A stale selector, a test two legs select or an empty leg fails
+  the leg. `tests/test_member_gateway_ci.py` proves the matrix equals the
+  runner's legs and that the legs run every test of the job's modules exactly
+  once. Measured on hosted Windows before the split (Dec 2026): about 7-9.5 min,
+  5.5-9 min and 6.5-13.5 min per job. Split by measured per-test times, the
+  legs hold about 4.4/4.4, 4.7/2.9 and 5.7/5.7 min of test time.
 - `full-offline-regression` runs in parallel with the targeted jobs (#211). It
   runs `tests/_run_ci_full_suite.py --skip-member-gateway-targeted`, which
   skips only the whole modules that the windows-latest `powershell-static`,
