@@ -197,6 +197,9 @@ def load_settings(raw):
         )
         if view.match == "rest" and (view.group != "channel" or view.allocate):
             raise BuildError("settings", f"view {name}: a rest view must be a channel view without allocation")
+        if view.match == "filter" and not (view.doc_types or view.debtor_codes or view.locations or view.outlets):
+            # A filter view with no filter matches every line: as a channel it would take every sale.
+            raise BuildError("settings", f"view {name} has no filter (doc_types, debtor_codes, locations or outlets)")
         if view.allocate:
             if not view.debtor_codes or set(view.debtor_codes) - set(platforms):
                 raise BuildError("settings", f"view {name}: an allocated view needs debtor_codes listed in platforms")
@@ -208,6 +211,12 @@ def load_settings(raw):
         raise BuildError("settings", "view names must be unique")
     if sum(1 for v in views if v.allocate) != 1:
         raise BuildError("settings", "exactly one view must have allocate: true (the marketplace view)")
+    # Channel views are tried in order and the first match wins: a filtered view before the allocated one
+    # would take marketplace lines out of the fee allocation.
+    first = next((v for v in views if v.group == "channel" and v.match == "filter"), None)
+    if first is None or not first.allocate:
+        allocated = next(v.name for v in views if v.allocate)
+        raise BuildError("settings", f"the allocated view {allocated} must be the first channel view with a filter")
     if sum(1 for v in views if v.match == "rest") > 1:
         raise BuildError("settings", "at most one rest view")
 

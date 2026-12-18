@@ -796,5 +796,353 @@ class FeedShapeTest(TempDirCase):
         self.assertEqual(run.result["previous_feed"], "not given")
 
 
+# ---------------------------------------------------------------------------------------------
+# #520 S3b: margin by channel. The settings guard (L8), Shopify by customer account (L5), fee lines
+# off the marketplace (L1), the zero-value return (X10), and the channel, allocation and boundary-day
+# rules (L11). Fake codes only.
+
+def example_raw():
+    return json.loads(SETTINGS.read_text(encoding="utf-8"))
+
+
+def fake_line(seq, **kw):
+    """One parsed line through the real reader (blank cells unless given)."""
+    row = {c: "" for c in model.LINE_COLUMNS}
+    row.update(doc_type="IV", doc_no="IV-T-0001", doc_date="2026-11-02", item_code="ZP001", qty="1",
+               subtotal="0.00", cost="0", last_modified="2026-11-02T10:00:00")
+    row.update(kw)
+    (parsed,) = model.parse_lines([row], list(model.LINE_COLUMNS), "t", start_seq=seq)
+    return parsed
+
+
+def lines_of(*rows):
+    return [fake_line(i, **r) for i, r in enumerate(rows)]
+
+
+SHOPEE = dict(debtor_code="FAKE-DEBTOR-SHOPEE", company_name="SHOPEE SG", location="FAKE-LOC-MKT")
+LAZADA = dict(debtor_code="FAKE-DEBTOR-LAZADA", company_name="Lazada", location="FAKE-LOC-MKT")
+SHOPIFY = dict(debtor_code="FAKE-DEBTOR-SHOPIFY", company_name="Example Shopify")
+
+
+class SettingsGuardTest(TempDirCase):
+    """L8: a channel or overlay view with no filter would take every line; a filtered channel view
+    before the marketplace view would take marketplace lines out of the allocation. Both stop the run."""
+
+    def assert_settings_error(self, change, words):
+        run = self.build(settings=self.settings_with(change))
+        self.assertEqual(run.proc.returncode, 2, run.proc.stdout + run.proc.stderr)
+        self.assertEqual(run.result["failure_class"], "settings", run.result)
+        for word in words:
+            self.assertIn(word, run.result["message"])
+
+    def test_t1_channel_view_with_no_filter_stops(self):
+        self.assert_settings_error(lambda raw: raw["views"].insert(1, {"name": "everything"}),
+                                   ["everything", "no filter"])
+
+    def test_t1_filterless_view_first_stops_too(self):
+        self.assert_settings_error(lambda raw: raw["views"].insert(0, {"name": "everything"}),
+                                   ["everything", "no filter"])
+
+    def test_t2_overlay_view_with_no_filter_stops(self):
+        self.assert_settings_error(lambda raw: raw["views"].append({"name": "all_overlay", "group": "overlay"}),
+                                   ["all_overlay", "no filter"])
+
+    def test_t3_filtered_channel_view_before_the_marketplace_view_stops(self):
+        self.assert_settings_error(lambda raw: raw["views"].insert(0, {"name": "invoices", "doc_types": ["IV"]}),
+                                   ["marketplace", "first"])
+
+    def test_t4_valid_settings_still_load(self):
+        # Positive controls: the example; a match none view (no filter) before the marketplace; the rest
+        # view last; an overlay with a location filter.
+        settings = model.load_settings(example_raw())
+        self.assertEqual([v.name for v in settings.views][:2], ["marketplace", "shopify"])
+        self.assertEqual(settings.views[-1].group, "overlay")
+        raw = example_raw()
+        raw["views"].insert(0, {"name": "future_shop", "label": "Future shop", "match": "none"})
+        self.assertEqual(model.load_settings(raw).views[0].name, "future_shop")
+        self.assertEqual(example_raw()["views"][-2]["match"], "rest")
+        self.ok(settings=self.settings_with(lambda raw: raw["views"].insert(0, {"name": "future_shop", "match": "none"})))
+
+
+class ChannelRulesTest(TempDirCase):
+    """How lines land in channels (L5, L11), checked on the example settings with the real model."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.settings = model.load_settings(example_raw())
+
+    def channels(self, lines, settings=None):
+        channel, members = model.assign_views(lines, settings or self.settings)
+        return [channel[l.seq] for l in lines], members
+
+    def test_t12_shopify_counts_by_customer_account_at_any_location(self):
+        # INT-AUT520-001 (owner, 18 Dec 2026): the Shopify account at any stock location, HQ-booked orders
+        # included; never a location rule.
+        lines = lines_of(dict(SHOPIFY, doc_no="IV-T-0001", location="FAKE-LOC-HQ", subtotal="50.00"),
+                         dict(SHOPIFY, doc_type="CN", doc_no="CN-T-0001", location="FAKE-LOC-MKT", qty="-1",
+                              subtotal="-50.00"),
+                         dict(debtor_code="FAKE-DEBTOR-WALKIN", doc_no="IV-T-0002", location="FAKE-LOC-SHOPIFY",
+                              subtotal="30.00"))
+        self.assertEqual(self.channels(lines)[0], ["shopify", "shopify", "other"])
+        shopify = next(v for v in example_raw()["views"] if v["name"] == "shopify")
+        self.assertEqual(shopify["debtor_codes"], ["FAKE-DEBTOR-SHOPIFY"])
+        self.assertEqual(set(shopify["doc_types"]), {"IV", "CN"})
+        self.assertFalse({"locations", "outlets", "match", "group"} & set(shopify))
+
+    def test_t14_receipt_on_another_till_outlet_is_not_a_store_sale(self):
+        lines = lines_of(dict(doc_type="POS", doc_no="POS-T-1", outlet="FAKE-OUTLET-MG", location="FAKE-LOC-MG"),
+                         dict(doc_type="POS", doc_no="POS-T-2", outlet="FAKE-OUTLET-JBM", location="FAKE-LOC-MKT"),
+                         dict(doc_type="POS", doc_no="POS-T-3", outlet="FAKE-OUTLET-POPUP", location="FAKE-LOC-MG"))
+        self.assertEqual(self.channels(lines)[0], ["mg_pos", "jbm_pos", "other"])
+
+    def test_t15_the_first_matching_channel_view_wins(self):
+        raw = example_raw()
+        # A store view whose filter overlaps the MG till view, and a location view after the marketplace.
+        raw["views"].insert(3, {"name": "mg_location", "doc_types": ["POS"], "locations": ["FAKE-LOC-MG"]})
+        raw["views"].insert(1, {"name": "mkt_location", "locations": ["FAKE-LOC-MKT"]})
+        names = [v["name"] for v in raw["views"]]
+        self.assertEqual(names[:5], ["marketplace", "mkt_location", "shopify", "mg_pos", "mg_location"])
+        lines = lines_of(dict(SHOPEE, doc_no="IV-T-0001", order_id="1", subtotal="10.00"),
+                         dict(doc_type="POS", doc_no="POS-T-1", outlet="FAKE-OUTLET-MG", location="FAKE-LOC-MG"),
+                         dict(doc_type="POS", doc_no="POS-T-2", outlet="FAKE-OUTLET-POPUP", location="FAKE-LOC-MG"),
+                         dict(SHOPIFY, doc_no="IV-T-0002", location="FAKE-LOC-MKT"))
+        self.assertEqual(self.channels(lines, model.load_settings(raw))[0],
+                         ["marketplace", "mg_pos", "mg_location", "mkt_location"])
+        # The two store views the other way round: the earlier one still wins.
+        raw["views"][3], raw["views"][4] = raw["views"][4], raw["views"][3]
+        self.assertEqual(self.channels(lines, model.load_settings(raw))[0][1], "mg_location")
+
+    def test_t16_cash_sales_and_debit_notes_on_the_shopify_account_are_not_shopify(self):
+        lines = lines_of(dict(SHOPIFY, doc_type="CS", doc_no="CS-T-1"), dict(SHOPIFY, doc_type="DN", doc_no="DN-T-1"),
+                         dict(SHOPIFY, doc_type="IV", doc_no="IV-T-1"))
+        self.assertEqual(self.channels(lines)[0], ["other", "other", "shopify"])
+
+    def test_t17_location_overlay_takes_only_its_location(self):
+        lines = lines_of(dict(SHOPEE, doc_no="IV-T-1", order_id="1", location="FAKE-LOC-MKT"),
+                         dict(SHOPEE, doc_no="IV-T-2", order_id="2", location="FAKE-LOC-HQ"))
+        chans, members = self.channels(lines)
+        self.assertEqual(chans, ["marketplace", "marketplace"])
+        self.assertEqual([l.doc_no for l in members["marketplace_location"]], ["IV-T-1"])
+
+
+class FeeLinesOffTheMarketplaceTest(TempDirCase):
+    """L1: fee classification and the unknown-fee stop apply on every channel. The S2 dry run (VM, 1 Dec
+    2026) found fee-coded lines off the marketplace only on the Shopify account; its shipping line stays a
+    fee-coded line: never a sale, never an item, and (S3b) not a marketplace fee either."""
+
+    def with_shopify_shipping(self, *extra):
+        header, rows = self.fixture_rows()
+        shopify = next(r for r in rows if r["doc_no"] == "IV-2611-0301")
+        rows.append(dict(shopify, item_code="ZF004", item_description="Shipping", item_group="FAKE-FEE-GROUP",
+                         qty="1", subtotal="9.17", cost="0", item_category="", item_brand=""))
+        rows += [dict(shopify, **e) for e in extra]
+        return self.write_lines("shipping.csv", header, rows)
+
+    def test_t10_shopify_shipping_line_is_a_fee_coded_line_not_a_sale(self):
+        run = self.ok(lines=[self.with_shopify_shipping()])
+        with open(run.out / "sales" / "sales_lines_2026-11.csv", newline="", encoding="utf-8") as fh:
+            rows = {(r["doc_no"], r["item_code"]): r for r in csv.DictReader(fh)}
+        ship = rows[("IV-2611-0301", "ZF004")]
+        self.assertEqual((ship["channel"], ship["kind"], ship["allocated_discount"], ship["net_subtotal"]),
+                         ("shopify", "fee", "", ""))
+        # Store figures (M1): the Shopify week is the product only, never the shipping line.
+        week = run.feed["stores"]["weeks"][0]["views"]["shopify"]
+        self.assertEqual((week["sales"], [i["item_code"] for i in week["top_items"]]), (95.0, ["ZP001"]))
+        month = next(m for m in run.feed["stores"]["months"] if m["month"] == "2026-11")
+        self.assertEqual(month["views"]["shopify"]["sales"], 95.0)
+        # The marketplace figures do not move.
+        base = BuildRun(Path(self.tmp) / "base")
+        self.assertEqual(run.month("2026-11")["whole"], base.month("2026-11")["whole"])
+        # Item days: other charges for Shopify, no marketplace fee, no item.
+        import gzip
+        data = json.loads(gzip.decompress((run.out / "finance" / "sales_item_days.json.gz").read_bytes()))
+        unalloc = [dict(zip(data["unallocated_fields"], u)) for u in data["unallocated"]]
+        shop = [u for u in unalloc if data["channels"][u["channel"]]["name"] == "shopify"]
+        self.assertEqual([(u["month"], u["discounts"], u["fees"], u.get("other_charges")) for u in shop],
+                         [("2026-11", 0, 0, 917)])
+        self.assertNotIn("ZF004", [i[0] for i in data["items"]])
+
+    def test_t11_unknown_fee_item_alone_on_a_shopify_document_stops(self):
+        path = self.with_shopify_shipping(dict(doc_no="IV-2611-0302", item_code="ZF099", item_description="New charge",
+                                               item_group="FAKE-FEE-GROUP", qty="1", subtotal="-3.00", cost="0",
+                                               item_category="", item_brand=""))
+        run = self.build(lines=[path])
+        self.assertEqual(run.proc.returncode, 2, run.proc.stdout)
+        self.assertEqual(run.result["failure_class"], "unknown_fee_item")
+        self.assertIn("IV-2611-0302", run.result["message"])
+
+
+class CreditNoteBoundaryTest(TempDirCase):
+    def test_t13_zero_value_return_as_the_only_product_passes(self):
+        # X10: a credit note whose only product is a zero-value return (a free gift sent back) adds up to 0,
+        # not above it: no sign error.
+        header, rows = self.fixture_rows()
+        shopify = next(r for r in rows if r["doc_no"] == "IV-2611-0301")
+        rows.append(dict(shopify, doc_type="CN", doc_no="CN-2611-0301", item_code="ZP004",
+                         item_description="ZZ_000004_Test Cap", qty="-1", subtotal="0.00", cost="-3.00"))
+        run = self.ok(lines=[self.write_lines("cn0.csv", header, rows)])
+        self.assertEqual(run.result["status"], "success")
+        kinds = {0: "product"}
+        model.check_credit_note_signs(lines_of(dict(doc_type="CN", doc_no="CN-T-1", qty="-1", subtotal="0.00")), kinds)
+        with self.assertRaises(model.BuildError):
+            model.check_credit_note_signs(lines_of(dict(doc_type="CN", doc_no="CN-T-1", qty="-1", subtotal="0.01")),
+                                          kinds)
+
+
+class AllocationTargetTest(unittest.TestCase):
+    """L11: where marketplace deductions go when products are all zero, and which documents a late fee
+    may land on."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.settings = model.load_settings(example_raw())
+
+    def allocate(self, lines):
+        kinds, _ = model.classify_lines(lines, self.settings)
+        return model.allocate(model.build_documents(lines, self.settings, kinds))
+
+    def test_t18_all_zero_products_leave_the_deductions_unallocated(self):
+        o1 = dict(SHOPEE, doc_no="IV-T-1", order_id="1", mp_order_id="M1")
+        o2 = dict(SHOPEE, doc_no="IV-T-2", order_id="2", mp_order_id="M2")
+        alloc = self.allocate(lines_of(
+            dict(o1, item_code="ZP004", subtotal="0.00", cost="3"),
+            dict(o1, item_code="ZP002", subtotal="0.00", cost="2"),
+            dict(o1, item_code="ZF001", subtotal="-1.00"),
+            # One zero product beside a priced one: the fee goes to the priced product.
+            dict(o2, item_code="ZP004", subtotal="0.00", cost="3"),
+            dict(o2, item_code="ZP001", subtotal="50.00"),
+            dict(o2, item_code="ZF001", subtotal="-2.00")))
+        self.assertEqual([(u["doc"].doc_no, u["fees"], u["reason"]) for u in alloc.unallocated],
+                         [("IV-T-1", Decimal("-1.00"), "all products are zero")])
+        got = {(p.doc.doc_no, p.line.item_code): (p.fee_share, p.flags) for p in alloc.products}
+        self.assertEqual(got, {("IV-T-1", "ZP004"): (0, ["giveaway"]), ("IV-T-1", "ZP002"): (0, ["giveaway"]),
+                               ("IV-T-2", "ZP004"): (0, ["giveaway"]), ("IV-T-2", "ZP001"): (Decimal("-2.00"), [])})
+
+    def test_t19_late_fees_go_to_invoices_never_to_credit_notes(self):
+        o = dict(LAZADA, order_id="9", mp_order_id="M9")
+        alloc = self.allocate(lines_of(
+            dict(o, doc_no="IV-T-1", doc_date="2026-11-01", item_code="ZP001", subtotal="100.00"),
+            dict(o, doc_type="CN", doc_no="CN-T-1", doc_date="2026-11-03", item_code="ZP002", qty="-1",
+                 subtotal="-20.00"),
+            dict(o, doc_no="IV-T-2", doc_date="2026-11-10", item_code="ZF001", subtotal="-3.00"),
+            # A fee-only credit note (a fee refund) after the invoice: on the invoice too.
+            dict(o, doc_type="CN", doc_no="CN-T-2", doc_date="2026-11-12", item_code="ZF001", subtotal="1.00")))
+        got = {p.doc.doc_no: (p.fee_share, p.late_fee_share) for p in alloc.products}
+        self.assertEqual(got, {"IV-T-1": (Decimal("-2.00"), Decimal("-2.00")), "CN-T-1": (0, 0)})
+        self.assertEqual(alloc.unallocated, [])
+
+    def test_t20_fee_only_document_on_the_same_day_as_its_invoice_is_shared(self):
+        o = dict(LAZADA, order_id="9", mp_order_id="M9", doc_date="2026-11-05")
+        alloc = self.allocate(lines_of(dict(o, doc_no="IV-T-1", item_code="ZP001", subtotal="100.00"),
+                                       dict(o, doc_no="IV-T-2", item_code="ZF005", subtotal="-3.00")))
+        self.assertEqual([(p.fee_share, p.late_fee_share) for p in alloc.products],
+                         [(Decimal("-3.00"), Decimal("-3.00"))])
+        self.assertEqual(alloc.unallocated, [])
+
+
+class BoundaryDayTest(unittest.TestCase):
+    """L11 boundary days: each rule's first day it applies and the moment before (example settings)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.settings = model.load_settings(example_raw())
+
+    def status(self, rows, platform, month, as_of, pending=None):
+        lines = lines_of(*rows)
+        kinds, _ = model.classify_lines(lines, self.settings)
+        docs = model.build_documents(lines, self.settings, kinds)
+        return model.month_status(docs, platform, month, datetime.fromisoformat(as_of),
+                                  self.settings.final_rules[platform], pending)
+
+    def sale(self, base, doc_no, doc_date, last_modified, fee=True):
+        rows = [dict(base, doc_no=doc_no, order_id=doc_no, mp_order_id=doc_no, doc_date=doc_date,
+                     last_modified=last_modified, item_code="ZP001", subtotal="100.00")]
+        if fee:
+            rows.append(dict(rows[0], item_code="ZF001", subtotal="-5.00"))
+        return rows
+
+    def test_shopee_is_final_on_the_tenth_not_the_ninth(self):
+        rows = self.sale(SHOPEE, "IV-T-1", "2026-11-20", "2026-11-20T10:00:00")
+        self.assertEqual(self.status(rows, "Shopee", "2026-11", "2026-12-10T00:00:00")["state"], "final")
+        self.assertEqual(self.status(rows, "Shopee", "2026-11", "2026-12-09T23:59:00")["reasons"],
+                         ["Provisional: Shopee final from 10 Dec"])
+
+    def test_lazada_resave_window_ends_on_day_35(self):
+        rows = self.sale(LAZADA, "IV-T-1", "2026-10-28", "2026-10-28T10:00:00")
+        # Unicart+ status stored, nothing pending: only the invoice's own re-save window (28 Oct + 35 = 2 Dec).
+        self.assertEqual(self.status(rows, "Lazada", "2026-10", "2026-12-02T00:00:00", pending=[])["state"], "final")
+        self.assertEqual(self.status(rows, "Lazada", "2026-10", "2026-12-01T23:59:00", pending=[])["reasons"],
+                         ["Provisional: Lazada re-save window until 2 Dec"])
+
+    def test_invoice_without_fees_is_an_accepted_exception_from_day_45(self):
+        rows = self.sale(LAZADA, "IV-T-1", "2026-10-01", "2026-10-01T10:00:00", fee=False)
+        at45 = self.status(rows, "Lazada", "2026-10", "2026-11-15T09:00:00", pending=[])
+        self.assertEqual((at45["checks"]["accepted_exceptions"], at45["checks"]["no_fee_orders_waiting"]), (1, 0))
+        at44 = self.status(rows, "Lazada", "2026-10", "2026-11-14T09:00:00", pending=[])
+        self.assertEqual((at44["checks"]["accepted_exceptions"], at44["checks"]["no_fee_orders_waiting"]), (0, 1))
+
+    def test_a_change_exactly_stable_days_ago_is_settled(self):
+        rows = self.sale(SHOPEE, "IV-T-1", "2026-10-20", "2026-12-08T09:00:00")
+        self.assertEqual(self.status(rows, "Shopee", "2026-10", "2026-12-11T09:00:00")["state"], "final")
+        self.assertEqual(self.status(rows, "Shopee", "2026-10", "2026-12-11T08:59:59")["reasons"],
+                         ["Provisional: 1 Shopee documents changed in the last 3 days"])
+
+    def test_missing_last_modified_holds_the_month(self):
+        rows = self.sale(SHOPEE, "IV-T-1", "2026-10-20", "")
+        self.assertEqual(self.status(rows, "Shopee", "2026-10", "2026-12-11T09:00:00")["reasons"],
+                         ["Provisional: 1 Shopee documents have no last-modified time"])
+
+    def test_unicart_status_wins_over_error_text_and_only_this_month_is_held(self):
+        cfg = self.settings.pending_orders
+        header = [cfg["columns"][c] for c in model.PENDING_COLUMNS]
+        rows = [dict(zip(header, r)) for r in (
+            ["M-POSTED", "2026-10-03", "Posted", "2026-10-30T10:00:00", "Lazada payment reconciliation data (old)", ""],
+            ["M-NEXT", "2026-11-03", "", "", "lazada payment reconciliation data (fees", ""],
+            ["M-OTHER", "2026-10-04", "", "", "Some other error", ""])]
+        pending = model.parse_pending_orders(rows, header, self.settings, "p.csv")
+        self.assertEqual([p.state for p in pending], ["posted", "pending", "other"])
+        sale = self.sale(LAZADA, "IV-T-1", "2026-10-01", "2026-10-01T10:00:00")
+        st = self.status(sale, "Lazada", "2026-10", "2026-12-06T09:00:00", pending=pending)
+        self.assertEqual((st["state"], st["checks"]["pending_orders"]), ("final", 0), "the November order holds November")
+        nov = self.status(self.sale(LAZADA, "IV-T-2", "2026-11-01", "2026-11-01T10:00:00"), "Lazada", "2026-11",
+                          "2027-01-06T09:00:00", pending=pending)
+        self.assertEqual(nov["reasons"], ["Provisional: 1 Lazada orders awaiting reconciliation"])
+
+    def test_store_week_runs_monday_to_sunday(self):
+        from sales_margin_outputs import store_week_figures
+        lines = lines_of(dict(doc_type="POS", doc_no="POS-T-1", doc_date="2026-11-29", subtotal="10.00"),
+                         dict(doc_type="POS", doc_no="POS-T-2", doc_date="2026-11-30", subtotal="20.00"),
+                         dict(doc_type="POS", doc_no="POS-T-3", doc_date="2026-11-23", subtotal="40.00"),
+                         dict(doc_type="POS", doc_no="POS-T-4", doc_date="2026-11-22", subtotal="80.00"))
+        kinds = {l.seq: "product" for l in lines}
+        shares = {l.seq: model.ZERO for l in lines}
+        week = store_week_figures(lines, kinds, shares, date(2026, 11, 23), date(2026, 11, 29), 10)
+        self.assertEqual(week["sales"], Decimal("50.00"), "Sunday 29 Nov and Monday 23 Nov in; 30 Nov and 22 Nov out")
+
+
+class StoreWeekAsOfTest(TempDirCase):
+    def test_last_complete_week_ends_on_the_sunday_before_the_run(self):
+        monday = self.ok(as_of="2026-11-30T09:00:00").feed["stores"]["weeks"][0]
+        self.assertEqual((monday["week_start"], monday["week_end"]), ("2026-11-23", "2026-11-29"))
+        sunday = BuildRun(Path(self.tmp) / "sun", as_of="2026-11-29T23:00:00")
+        self.assertEqual(sunday.proc.returncode, 0, sunday.proc.stdout)
+        week = sunday.feed["stores"]["weeks"][0]
+        self.assertEqual((week["week_start"], week["week_end"]), ("2026-11-16", "2026-11-22"), "Sunday's week is not over")
+
+
+class ReportOrderTest(unittest.TestCase):
+    def test_workbook_items_sort_without_regard_to_case(self):
+        import sales_margin_outputs as outputs
+        settings = model.load_settings(example_raw())
+        o = dict(SHOPEE, doc_no="IV-T-1", order_id="1", mp_order_id="M1", doc_date="2026-10-05")
+        lines = lines_of(dict(o, item_code="ZP001", item_description="beta socks", subtotal="10.00"),
+                         dict(o, item_code="ZP002", item_description="Alpha cap", subtotal="10.00"),
+                         dict(o, item_code="ZP003", item_description="Charlie top", subtotal="10.00"))
+        kinds, _ = model.classify_lines(lines, settings)
+        docs = model.build_documents(lines, settings, kinds)
+        rows = outputs.report_rows(docs, "2026-10", True, ["Shopee", "Lazada"])
+        self.assertEqual([r["cells"][1] for r in rows if r["kind"] == "detail"], ["Alpha cap", "beta socks", "Charlie top"])
+
+
 if __name__ == "__main__":
     unittest.main()

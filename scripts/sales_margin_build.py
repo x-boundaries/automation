@@ -528,17 +528,19 @@ class SalesMarginBuild:
         return outputs.ITEM_DAYS_NAME
 
     def _check_item_days(self, rows, unallocated, names):
-        """Rows + unallocated must equal every month and channel's lines: sales, discounts and fees
-        exactly, and cost rounded per platform as the feed rounds it."""
-        want = defaultdict(lambda: {"sales": 0, "discounts": 0, "cost": 0, "fees": 0})
-        exact = defaultdict(lambda: {"sales": model.ZERO, "discounts": model.ZERO, "fees": model.ZERO})
+        """Rows + unallocated must equal every month and channel's lines: sales, discounts, fees and
+        other charges exactly, and cost rounded per platform as the feed rounds it. A fee line is a
+        marketplace fee only in the marketplace channel; elsewhere it is that channel's other charges."""
+        want = defaultdict(lambda: {"sales": 0, "discounts": 0, "cost": 0, "fees": 0, "other_charges": 0})
+        exact = defaultdict(lambda: {"sales": model.ZERO, "discounts": model.ZERO, "fees": model.ZERO,
+                                     "other_charges": model.ZERO})
         cost = defaultdict(lambda: model.ZERO)
         market_docs = {(d.doc_type, d.doc_no): d.platform for d in self.docs.values()}
         for l in self.lines:
             channel, kind = self.channel[l.seq], self.kinds[l.seq]
             key = (l.month, names.index(channel))
             if kind == "fee":
-                exact[key]["fees"] += l.subtotal
+                exact[key]["fees" if channel == self.market_channel else "other_charges"] += l.subtotal
                 continue
             exact[key]["sales"] += l.subtotal
             if kind == "discount":

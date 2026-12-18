@@ -90,7 +90,8 @@ class ItemDaysFixtureTest(TempDirCase):
         self.assertEqual(d["row_fields"], ["day", "channel", "item", "units", "gross", "discount", "net_sale", "cost",
                                            "fees", "giveaway_units", "returned_units", "returned_sales",
                                            "customer_group"])
-        self.assertEqual(d["unallocated_fields"], ["month", "channel", "discounts", "fees", "customer_group"])
+        self.assertEqual(d["unallocated_fields"], ["month", "channel", "discounts", "fees", "customer_group",
+                                                  "other_charges"])
         self.assertEqual([g["name"] for g in d["customer_groups"]], ["wholesale", "key_account", "other"])
         self.assertEqual(d["customer_group_channels"], ["other"])
         self.assertEqual(d["items"], [
@@ -124,7 +125,7 @@ class ItemDaysFixtureTest(TempDirCase):
                 g = got[r["date"][:7]]
                 for k in ("net_sale", "discount", "cost", "fees"):
                     g[k] += r[k]
-        for month, channel, discounts, fees, _ in self.data["unallocated"]:
+        for month, channel, discounts, fees, *_ in self.data["unallocated"]:
             if self.data["channels"][channel]["name"] == "marketplace":
                 got[month]["net_sale"] += discounts
                 got[month]["discount"] += discounts
@@ -133,7 +134,7 @@ class ItemDaysFixtureTest(TempDirCase):
             want = {k: sum(cents(p[f]) for p in m["platforms"].values())
                     for k, f in (("net_sale", "sales"), ("discount", "discounts"), ("cost", "cost"), ("fees", "fees"))}
             self.assertEqual(dict(got[m["month"]]), want, m["month"])
-        self.assertIn(["2026-10", 0, 0, -150, None], self.data["unallocated"], "IV-2610-0106 fee on no invoice")
+        self.assertIn(["2026-10", 0, 0, -150, None, 0], self.data["unallocated"], "IV-2610-0106 fee on no invoice")
 
     def test_t2_store_views_tie_to_the_feed_store_months(self):
         for m in self.run_.feed["stores"]["months"]:
@@ -255,7 +256,7 @@ class ItemDaysVariantTest(TempDirCase):
         self.assertEqual(pick(find(item_rows, "2026-11-10", "other", "ZP001"), "gross", "discount", "net_sale"),
                          (6000, -2400, 3600))
         # The wholesale customer is in the example's private list: group 0 (wholesale).
-        self.assertIn(["2026-11", CHANNELS.index("other"), -500, 0, 0], data["unallocated"])
+        self.assertIn(["2026-11", CHANNELS.index("other"), -500, 0, 0, 0], data["unallocated"])
 
     def test_late_fee_in_the_next_month_ties_both_months(self):
         header, rows = self.fixture_rows()
@@ -315,6 +316,96 @@ class ItemDaysVariantTest(TempDirCase):
                 r["item_category"] = "" if r["doc_no"] == "POS-0003" else "SOCKS-NEW"
         _, _, data = self.built(rows)
         self.assertEqual(next(i for i in data["items"] if i[0] == "ZP002")[2], "SOCKS-NEW")
+
+
+
+class OtherChargesTest(TempDirCase):
+    """#520 S3b, Q1 (owner, 18 Dec 2026): a fee-coded line off the marketplace (Shopify shipping) is reported
+    apart as other charges per month and channel: never sales, never a fee, and never on another channel's
+    items. Fees stay marketplace fees, shared only over marketplace items."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.mkdtemp(prefix="sales_item_days_other_")
+        with open(LINES, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            cls.header, rows = reader.fieldnames, list(reader)
+        shopify = next(r for r in rows if r["doc_no"] == "IV-2611-0301")
+        rows.append(dict(shopify, item_code="ZF004", item_description="Shipping", item_group="FAKE-FEE-GROUP",
+                         qty="1", subtotal="9.17", cost="0", item_category="", item_brand=""))
+        cls.lines = Path(cls._tmp) / "lines.csv"
+        with cls.lines.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=cls.header)
+            writer.writeheader()
+            writer.writerows(rows)
+        cls.run_ = BuildRun(cls._tmp, lines=(cls.lines,))
+        cls.raw, cls.data = load(cls.run_)
+        cls.rows = rows_as_dicts(cls.data)
+        cls.unalloc = [dict(zip(cls.data["unallocated_fields"], u)) for u in cls.data["unallocated"]]
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls._tmp, ignore_errors=True)
+
+    def test_t5_shopify_shipping_is_other_charges_not_fees(self):
+        self.assertEqual(self.run_.proc.returncode, 0, self.run_.proc.stdout + self.run_.proc.stderr)
+        self.assertEqual(self.data["unallocated_fields"][-1], "other_charges")
+        got = [(u["month"], CHANNELS[u["channel"]], u["discounts"], u["fees"], u["other_charges"])
+               for u in self.unalloc if u["other_charges"] or CHANNELS[u["channel"]] == "shopify"]
+        self.assertEqual(got, [("2026-11", "shopify", 0, 0, 917)])
+        self.assertTrue(all(r["fees"] == 0 for r in self.rows if r["channel_name"] != "marketplace"))
+        self.assertTrue(all(u["fees"] == 0 for u in self.unalloc if CHANNELS[u["channel"]] != "marketplace"))
+        # The shipping line is not a sale: the Shopify month is the product only.
+        shop = [r for r in self.rows if r["channel_name"] == "shopify"]
+        self.assertEqual((sum(r["net_sale"] for r in shop), sum(r["fees"] for r in shop)), (9500, 0))
+        # Marketplace fees still tie to the feed to the cent: rows + unallocated.
+        for m in self.run_.feed["months"]:
+            fees = sum(r["fees"] for r in self.rows if r["channel_name"] == "marketplace" and r["date"][:7] == m["month"])
+            fees += sum(u["fees"] for u in self.unalloc if u["month"] == m["month"] and u["channel"] == 0)
+            self.assertEqual(fees, sum(cents(p["fees"]) for p in m["platforms"].values()), m["month"])
+
+    def test_t5_basis_says_so(self):
+        self.assertIn("other charges", self.data["basis"].lower())
+
+    def run_tampered(self, tamper):
+        """The builder in-process, with the item-days rows changed before its tie-out check."""
+        import contextlib
+        import io
+        import sales_margin_build as builder
+        real = builder.outputs.item_day_rows
+
+        def changed(*args, **kw):
+            items, rows, unallocated = real(*args, **kw)
+            fields = list(builder.outputs.UNALLOCATED_FIELDS)
+            return items, rows, [tamper(dict(zip(fields, u)), fields) for u in unallocated]
+        builder.outputs.item_day_rows = changed
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = builder.main(["--settings", str(ROOT / "config" / "sales_margin.example.json"),
+                                     "--lines", str(self.lines), "--out-dir", str(Path(self.tmp) / "out"),
+                                     "--as-of", "2026-12-01T09:00:00"])
+        finally:
+            builder.outputs.item_day_rows = real
+        return code, json.loads(out.getvalue())
+
+    def test_t6_tie_out_checks_other_charges_per_month_and_channel(self):
+        def keep(u, fields):
+            return [u[f] for f in fields]
+
+        def as_fees(u, fields):  # the shape before S3b: shipping inside fees
+            u["fees"], u["other_charges"] = u["fees"] + u["other_charges"], 0
+            return [u[f] for f in fields]
+
+        def one_cent(u, fields):
+            if u["other_charges"]:
+                u["other_charges"] += 1
+            return [u[f] for f in fields]
+        self.assertEqual(self.run_tampered(keep)[0], 0)
+        for tamper in (as_fees, one_cent):
+            code, result = self.run_tampered(tamper)
+            self.assertEqual((code, result["failure_class"]), (2, "item_days_mismatch"), tamper.__name__)
+            self.assertIn("2026-11 shopify", result["message"])
 
 
 if __name__ == "__main__":
