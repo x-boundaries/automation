@@ -227,12 +227,12 @@ The finance dashboard is the **XB Performance Hub**, a private claude.ai page. I
 
 **Sales & margin tidy (built 18 Dec 2026; live once the owner publishes the page).** Same figures and the same "How this is worked out" texts (checked figure for figure, and text for text, against the live page on fake data); only the layout and two names change:
 
-- **One row of tabs:** Summary and the seven views, the one shown underlined; the summary's Go deeper groups the views by what they cover (All channels; Marketplace (Shopee and Lazada); Before go-live), with a "to check" mark on Data issues when it has rows.
+- **One row of tabs:** Summary and the seven views, the one shown underlined; the summary's Go deeper groups the views by what they cover (All channels; Marketplace (Shopee and Lazada); Before go-live), with a "to check" mark on Data issues when its "to check" count is above 0 (one rule for both, `dataChecks` in `dashboards/hub/hub_metrics.js`).
 - **Summary headline:** the same sentence as Home's ("November is 11.5% behind October so far."); with No comparison, the month's net sales.
 - **Closed by default:** every "How this is worked out" is a closed line under its table or card, here and on the Monthly report screen (the report's tables, Copy for email, Download PDF and saved sent copies are unchanged).
 - **More columns:** wide tables show their main columns first; More columns shows the rest, and the choice is kept per table on this device (when the browser blocks storage, the main columns show each visit). Long lists (Trend months, store weeks) show the latest rows with Show all.
 - **Order lookup** (was Order drill-down; Ask Claude's view name stays `order_drill_down`): opens on the search box and shows an order once one is looked up.
-- **Data issues:** a list of what needs a check (restated months, held orders, invoices without fees first), each with its rows behind Show the rows; empty checks fold into one All clear line.
+- **Data issues:** a list of what needs a check (restated months, held orders, invoices without fees, vouchers or fees on no item), each with its rows behind Show the rows; empty checks fold into one All clear line. A held-orders check with no pending-orders file is never folded: it stays listed as Not available with the feed's text and the re-save date the month waits for.
 - **History (AC1):** Show and Year sit in the panel; AC1 beside AC2 by year is behind its own line.
 
 **Sales & margin views.** The Sales Margin Desk's views, with the same figures (checked figure for figure on fake data; the Trend table follows the Channel picked, which now opens on All channels rather than Esales):
