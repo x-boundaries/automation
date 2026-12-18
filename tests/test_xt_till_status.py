@@ -1749,15 +1749,58 @@ class CodePhoneG2Round1Tests(Base):
         self.assertEqual(counts.get("till_status:phone_shared"), 1)
         self.assertEqual(counts.get("in_store_uses"), 1)
 
-    def test_p4_reader_accepts_only_a_singapore_member_number(self):
-        """F2 (Controller): through ``phone_member_no``, then only an SG
-        result (65 + 8 digits); the Shopify path is unchanged."""
-        foreign = ("60" + "1" * 9, "+60" + "1" * 9, "1" * 9, "44" + "1" * 11, "+86" + "1" * 11)  # fake, built in code
+    def test_p4_reader_accepts_any_member_number_the_normaliser_gives(self):
+        """INT-AUT355-005 (owner, 18 Dec 2026; supersedes the Singapore-only
+        part of INT-AUT355-003): a foreign mobile counts, as for the Shopify
+        phone. Every value ``phone_member_no`` takes with state ok is used as
+        it gives it; what it refuses stays absent and invalid."""
+        foreign = ("60" + "1" * 9, "+60" + "1" * 9, "1" * 9, "44" + "1" * 11, "+86" + "1" * 11, "+44" + "7" * 10)  # fake, built in code
         for value in foreign:
-            self.assertEqual(xt.parse_code_phone({"metafield": {"value": value}}), (None, True), value)
-            self.assertEqual(xb_member_sync.phone_member_no(value)[1], "ok", value)  # the shared normaliser still takes it
+            digits, state = xb_member_sync.phone_member_no(value)
+            self.assertEqual(state, "ok", value)
+            self.assertEqual(xt.parse_code_phone({"metafield": {"value": value}}), (digits, False), value)
         for value in (sg(5), "+" + sg(5), local(5)):
             self.assertEqual(xt.parse_code_phone({"metafield": {"value": value}}), (sg(5), False), value)
+        for value in ("1234567", "+1234567", "traveller phone", "0" + "1" * 9, "+0" + "1" * 9, "1" * 16, "+65" + "1" * 8):
+            self.assertEqual(xt.parse_code_phone({"metafield": {"value": value}}), (None, True), value)
+
+    def test_p4b_foreign_code_phone_matches_the_member_with_those_digits(self):
+        """INT-AUT355-005: a ``+44`` code phone finds the AutoCount member
+        whose MemberNo is 44 and the 10 digits (one form: no Singapore 8-digit
+        alternative), and counts its use like any phone match."""
+        foreign = "44" + "7" * 10  # fake, built in code
+        phone, invalid = xt.parse_code_phone({"metafield": {"value": "+" + foreign}})
+        self.assertEqual((phone, invalid), (foreign, False))
+        self.shopify.add(make_code(1, code_phone=phone))
+        self.book.members[foreign] = "GUEST"
+        self.book.receipt(foreign, date(2026, 11, 20))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual((counts.get("till_status:matched"), counts.get("match_source:code_phone"), counts.get("in_store_uses"),
+                          counts.get("would_lower")), (1, 1, 1, 1))
+        self.assertNotIn("code_phone_invalid", counts)
+        self.assertIn(foreign, self.book.calls[-1][0])
+
+    def test_p4c_foreign_code_phone_held_by_another_customer_is_shared(self):
+        """The shared-number rule holds for a foreign number: another
+        customer's Shopify phone with the same digits blocks the code-phone
+        match (``phone_shared``); that customer keeps its own match."""
+        foreign = "44" + "7" * 10  # fake, built in code
+        self.shopify.add(dataclasses.replace(make_code(1), phone="+" + foreign))
+        self.shopify.add(make_code(2, code_phone=foreign))
+        self.book.members[foreign] = "GUEST"
+        self.book.receipt(foreign, date(2026, 11, 20))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual((counts.get("till_status:phone_shared"), counts.get("match_source:customer_phone"), counts.get("in_store_uses")),
+                         (1, 1, 1))
+        self.assertNotIn("match_source:code_phone", counts)
+
+    def test_p4d_two_different_foreign_code_phones_on_one_customer_conflict(self):
+        """The conflict rule holds for foreign numbers too."""
+        self.shopify.add(make_code(1, customer_n=5, code_phone="44" + "7" * 10))
+        self.shopify.add(make_code(2, customer_n=5, code_phone="60" + "1" * 9, created=date(2026, 11, 10)))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual(counts.get("till_status:code_phone_conflict"), 2)
+        self.assertNotIn("match_source:code_phone", counts)
 
     def test_p5_one_customer_with_two_different_code_phones_gets_no_code_phone_match(self):
         """F3 (Controller ruling): two or more different code phones on one

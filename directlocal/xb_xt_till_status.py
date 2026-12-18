@@ -68,8 +68,9 @@ the two module flags below are removed by those slices.
 10. The codes read also asks for the code's metafield ``xb_xt.traveller_phone``
     (the traveller's phone from the XT intake sheet, which the n8n workflow
     "XT Trip Discount Codes" stores on the code; read with the Shopify
-    phone's normaliser, then only a Singapore ``65`` + 8 digits result, so
-    ``+65`` and 8 digits or 8 digits alone both work). A customer with no
+    phone's normaliser: any member number it gives, Singapore or foreign,
+    INT-AUT355-005, so ``+65`` and 8 digits or 8 digits alone both work, and
+    ``+44`` and 10 digits gives ``44`` and the 10 digits). A customer with no
     link and no Shopify phone is matched by it on all their codes; the
     Shopify phone always wins. Safe side: two different code phones on one
     customer match nothing (``code_phone_conflict``), and a code phone that
@@ -961,14 +962,15 @@ def _sg_day(value: Any) -> date | None:
 
 def parse_code_phone(node: Mapping[str, Any]) -> tuple[str | None, bool]:
     """``(member_no, invalid)`` from the code node's ``metafield``, read with
-    the same normaliser as the Shopify phone (``phone_member_no``), then
-    default-deny: only a Singapore result (``65`` + 8 digits, the S1
-    contract) is used, so ``+65`` and 8 digits, 8 digits alone or ``65`` and
-    8 digits all give it, and the match tries both MemberNo forms, as for the
-    Shopify phone. A blank value is absent; anything else (refused by the
-    normaliser, or a non-Singapore number it accepts) is treated as absent
-    and marked invalid. A bad value never stops the read: it is the sheet's
-    data, not Shopify's shape."""
+    the same normaliser as the Shopify phone (``phone_member_no``): any
+    member number it gives is used, Singapore or foreign (owner decision
+    INT-AUT355-005, 18 Dec 2026). ``+65`` and 8 digits, 8 digits alone or
+    ``65`` and 8 digits give ``65`` + 8 digits, and the match tries both
+    MemberNo forms; a foreign number keeps its country code and has one
+    form, as for the Shopify phone. A blank value is absent; a value the
+    normaliser refuses is treated as absent and marked invalid, never
+    guessed. A bad value never stops the read: it is the sheet's data, not
+    Shopify's shape."""
 
     metafield = node.get("metafield")
     if metafield is None:
@@ -979,7 +981,7 @@ def parse_code_phone(node: Mapping[str, Any]) -> tuple[str | None, bool]:
     digits, state = sync.phone_member_no(value)
     if state == "absent":
         return None, False
-    if digits is not None and sync.sg_local(digits) is not None:
+    if state == "ok" and digits is not None:
         return digits, False
     return None, True
 
