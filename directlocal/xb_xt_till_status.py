@@ -68,8 +68,9 @@ the two module flags below are removed by those slices.
 10. The codes read also asks for the code's metafield ``xb_xt.traveller_phone``
     (the traveller's phone from the XT intake sheet, which the n8n workflow
     "XT Trip Discount Codes" stores on the code; read with the Shopify
-    phone's normaliser, then only a Singapore ``65`` + 8 digits result, so
-    ``+65`` and 8 digits or 8 digits alone both work). A customer with no
+    phone's normaliser: any member number it gives, Singapore or foreign,
+    INT-AUT355-005, so ``+65`` and 8 digits or 8 digits alone both work, and
+    ``+44`` and 10 digits gives ``44`` and the 10 digits). A customer with no
     link and no Shopify phone is matched by it on all their codes; the
     Shopify phone always wins. Safe side: two different code phones on one
     customer match nothing (``code_phone_conflict``), and a code phone that
@@ -967,14 +968,15 @@ def _sg_day(value: Any) -> date | None:
 
 def parse_code_phone(node: Mapping[str, Any]) -> tuple[str | None, bool]:
     """``(member_no, invalid)`` from the code node's ``metafield``, read with
-    the same normaliser as the Shopify phone (``phone_member_no``), then
-    default-deny: only a Singapore result (``65`` + 8 digits, the S1
-    contract) is used, so ``+65`` and 8 digits, 8 digits alone or ``65`` and
-    8 digits all give it, and the match tries both MemberNo forms, as for the
-    Shopify phone. A blank value is absent; anything else (refused by the
-    normaliser, or a non-Singapore number it accepts) is treated as absent
-    and marked invalid. A bad value never stops the read: it is the sheet's
-    data, not Shopify's shape."""
+    the same normaliser as the Shopify phone (``phone_member_no``): any
+    member number it gives is used, Singapore or foreign (owner decision
+    INT-AUT355-005, 18 Dec 2026). ``+65`` and 8 digits, 8 digits alone or
+    ``65`` and 8 digits give ``65`` + 8 digits, and the match tries both
+    MemberNo forms; a foreign number keeps its country code and has one
+    form, as for the Shopify phone. A blank value is absent; a value the
+    normaliser refuses is treated as absent and marked invalid, never
+    guessed. A bad value never stops the read: it is the sheet's data, not
+    Shopify's shape."""
 
     metafield = node.get("metafield")
     if metafield is None:
@@ -985,7 +987,7 @@ def parse_code_phone(node: Mapping[str, Any]) -> tuple[str | None, bool]:
     digits, state = sync.phone_member_no(value)
     if state == "absent":
         return None, False
-    if digits is not None and sync.sg_local(digits) is not None:
+    if state == "ok" and digits is not None:
         return digits, False
     return None, True
 
@@ -3286,7 +3288,8 @@ _DIGEST_CODE_RE = re.compile(r"^[a-z0-9_:]{1,64}$")
 
 def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) -> dict[str, Any]:
     """Runs, failures and alert codes over the last ``hours``, open writes,
-    and the latest run's counts. Codes and whole numbers only."""
+    capped runs (``capped``) and the latest run's counts. Codes and whole
+    numbers only."""
 
     path = Path(root) / LEDGER_FILE
     if not path.is_file():
@@ -3307,6 +3310,7 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
         completed = unfinished = failed = 0
         alerts: dict[str, int] = {}
         latest: dict[str, Any] = {}
+        capped = {"runs": 0, "quiet": 0, "latest": 0}
         for row in conn.execute("SELECT finished_at, summary FROM runs WHERE started_at >= ? ORDER BY started_at", (since,)):
             if row["finished_at"] is None:
                 unfinished += 1
@@ -3323,6 +3327,16 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
             for code in stored.get("alerts") or []:
                 if isinstance(code, str) and _DIGEST_CODE_RE.fullmatch(code):
                     alerts[code] = alerts.get(code, 0) + 1
+            # PR 517 G2 L4: capped runs, including the ones the quiet rule
+            # (INT-AUT355-004) kept from alerting. Only a run that reached the
+            # moves records ``moves_capped`` (0 included); held, observe and
+            # failed runs record none and are left out, as in capped_before.
+            run_counts = stored.get("counts")
+            if stored.get("status") == "ok" and isinstance(run_counts, dict) and "moves_capped" in run_counts:
+                capped["latest"] = _count(run_counts["moves_capped"])
+                if capped["latest"]:
+                    capped["runs"] += 1
+                    capped["quiet"] += "moves_capped" not in (stored.get("alerts") or [])
         counts = latest.get("counts") if isinstance(latest.get("counts"), dict) else {}
         open_writes = conn.execute("SELECT COUNT(*) FROM code_writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
         creates = 0
@@ -3337,7 +3351,7 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
             open_writes += conn.execute("SELECT COUNT(*) FROM type_moves WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
             open_writes += conn.execute("SELECT COUNT(*) FROM tag_writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
         return {"status": "ok", "command": "digest", "hours": hours, "runs": {"completed": completed, "unfinished": unfinished, "failed": failed},
-                "alerts": dict(sorted(alerts.items())), "open_writes": open_writes, "creates": creates,
+                "alerts": dict(sorted(alerts.items())), "open_writes": open_writes, "creates": creates, "capped": capped,
                 "latest": {key: _count(counts.get(key)) for key in EMAIL_COUNT_KEYS}}
     except sqlite3.Error:
         raise dl.DirectLocalError("xt_ledger_unreadable") from None
