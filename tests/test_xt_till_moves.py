@@ -822,6 +822,42 @@ class QuietCapTests(TripBase):
         self.assertEqual(three["counts"]["moves_capped"], 3)
         self.assertIn("moves_capped", three["alerts"])
 
+    def digest_capped(self, **kwargs) -> dict:
+        return xt.ledger_digest(self.root, hours=kwargs.get("hours", 24), now=kwargs.get("now", self.now), config=self.cfg())["capped"]
+
+    def test_digest_shows_capped_runs_the_quiet_rule_held_back(self):
+        """PR 517 G2 L4 (#355 row 7): the digest counts the runs that left
+        moves waiting, how many of them were not emailed (the quiet rule held
+        the alert back), and the moves waiting after the latest run that
+        reached the moves, so a building backlog shows without an email.
+        Held, observe and failed runs record no count and are not counted."""
+        self.add_travellers(1, 2)
+        self.held_run()
+        self.run_trip(apply=False)  # observe
+        self.book.fail = RuntimeError("down")
+        self.assertEqual(self.capped_run()["status"], "failed")
+        self.book.fail = None
+        self.assertEqual(self.digest_capped(), {"runs": 0, "quiet": 0, "latest": 0})
+        self.assertEqual(self.capped_run()["alerts"], [])  # capped 1, quiet
+        self.assertEqual(self.digest_capped(), {"runs": 1, "quiet": 1, "latest": 1})
+        self.add_travellers(3)
+        self.assertEqual(self.capped_run()["alerts"], [])  # capped 1 again, quiet (steady)
+        self.add_travellers(4, 5)
+        two = self.capped_run()  # capped 2, quiet (one growth after a steady run)
+        self.assertEqual((two["counts"]["moves_capped"], two["alerts"]), (2, []))
+        self.assertEqual(self.digest_capped(), {"runs": 3, "quiet": 3, "latest": 2})
+        self.add_travellers(6, 7)
+        three = self.capped_run()  # capped 3: the second growth in a row is alerted
+        self.assertEqual(three["counts"]["moves_capped"], 3)
+        self.assertIn("moves_capped", three["alerts"])
+        self.assertEqual(self.digest_capped(), {"runs": 4, "quiet": 3, "latest": 3})
+        self.held_run()  # measures no backlog: the latest waiting count stays 3
+        self.assertEqual(self.digest_capped(), {"runs": 4, "quiet": 3, "latest": 3})
+        clean =self.run_trip(max_on_per_run=5)  # reached the moves, capped nothing
+        self.assertEqual(clean["counts"]["moves_capped"], 0)
+        self.assertEqual(self.digest_capped(), {"runs": 4, "quiet": 3, "latest": 0})
+        self.assertEqual(self.digest_capped(hours=1, now=self.now + timedelta(hours=2)), {"runs": 0, "quiet": 0, "latest": 0})
+
     def test_other_alerts_are_unchanged_in_a_capped_run(self):
         self.add_travellers(1, 2, 3, 4)
         result = self.run_trip(max_on_per_run=1, surge_stop_count=3)

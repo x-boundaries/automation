@@ -3208,7 +3208,8 @@ _DIGEST_CODE_RE = re.compile(r"^[a-z0-9_:]{1,64}$")
 
 def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) -> dict[str, Any]:
     """Runs, failures and alert codes over the last ``hours``, open writes,
-    and the latest run's counts. Codes and whole numbers only."""
+    capped runs (``capped``) and the latest run's counts. Codes and whole
+    numbers only."""
 
     path = Path(root) / LEDGER_FILE
     if not path.is_file():
@@ -3229,6 +3230,7 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
         completed = unfinished = failed = 0
         alerts: dict[str, int] = {}
         latest: dict[str, Any] = {}
+        capped = {"runs": 0, "quiet": 0, "latest": 0}
         for row in conn.execute("SELECT finished_at, summary FROM runs WHERE started_at >= ? ORDER BY started_at", (since,)):
             if row["finished_at"] is None:
                 unfinished += 1
@@ -3245,6 +3247,16 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
             for code in stored.get("alerts") or []:
                 if isinstance(code, str) and _DIGEST_CODE_RE.fullmatch(code):
                     alerts[code] = alerts.get(code, 0) + 1
+            # PR 517 G2 L4: capped runs, including the ones the quiet rule
+            # (INT-AUT355-004) kept from emailing. Only a run that reached the
+            # moves records ``moves_capped`` (0 included); held, observe and
+            # failed runs record none and are left out, as in capped_before.
+            run_counts = stored.get("counts")
+            if stored.get("status") == "ok" and isinstance(run_counts, dict) and "moves_capped" in run_counts:
+                capped["latest"] = _count(run_counts["moves_capped"])
+                if capped["latest"]:
+                    capped["runs"] += 1
+                    capped["quiet"] += "moves_capped" not in (stored.get("alerts") or [])
         counts = latest.get("counts") if isinstance(latest.get("counts"), dict) else {}
         open_writes = conn.execute("SELECT COUNT(*) FROM code_writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
         creates = 0
@@ -3259,7 +3271,7 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: XtConfig) ->
             open_writes += conn.execute("SELECT COUNT(*) FROM type_moves WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
             open_writes += conn.execute("SELECT COUNT(*) FROM tag_writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
         return {"status": "ok", "command": "digest", "hours": hours, "runs": {"completed": completed, "unfinished": unfinished, "failed": failed},
-                "alerts": dict(sorted(alerts.items())), "open_writes": open_writes, "creates": creates,
+                "alerts": dict(sorted(alerts.items())), "open_writes": open_writes, "creates": creates, "capped": capped,
                 "latest": {key: _count(counts.get(key)) for key in EMAIL_COUNT_KEYS}}
     except sqlite3.Error:
         raise dl.DirectLocalError("xt_ledger_unreadable") from None
