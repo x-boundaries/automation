@@ -2028,7 +2028,7 @@ NP_END = ("  const yearOn = plusYear(deposit);\n  const later = num(yearOn) >= n
           "  const endMs = Date.UTC(end.y, end.m - 1, end.d, 15, 59, 59); // 23:59:59 SGT\n")
 NP_CHECK_PAIRS = [
     ("// 3b. No new code without the traveller's own mobile (#512): NEEDS_PHONE when the phone cell is blank, not a\n"
-     "//    Singapore mobile or already on another traveller's row, or the phone header is missing (section 3b).\n", ""),
+     "//    valid mobile or already on another traveller's row, or the phone header is missing (section 3b).\n", ""),
     (NP_END + "  // 3b (#512): a row past its end date gets no new code, so it is not held for a phone.\n"
      "  const needsPhone = endMs < now ? '' : phoneProblemOf(r);\n"
      "  if (!r.email) { update(r, 'NEEDS_EMAIL', \"Add this traveller's own email.\" + (needsPhone ? ' ' + needsPhone : '')); "
@@ -2558,8 +2558,8 @@ class XtTravellerPhoneTests(XtBase):
 
     def test_the_sheet_phone_follows_the_member_sync_phone_rule(self):
         # Shared vectors with directlocal/xb_member_sync.phone_member_no (the till's MemberNo rule): the same text gives
-        # the same Singapore member number, and only that. A Sheets cell holding a whole number (UNFORMATTED_VALUE)
-        # reads as its digits.
+        # the same member number, Singapore or foreign (owner INT-AUT512-002, 18 Dec 2026), and anything the rule calls
+        # invalid stays invalid. A Sheets cell holding a whole number (UNFORMATTED_VALUE) reads as its digits.
         import sys
         sys.path.insert(0, str(ROOT / "directlocal"))
         import xb_member_sync
@@ -2568,8 +2568,9 @@ class XtTravellerPhoneTests(XtBase):
                  ".".join("65" + m), mobile(1234567, "8"), mobile(1234567, "3"), mobile(1234567, "6"), mobile(1234567, "7"),
                  "12345", "0" + m + "8", "+65" + mobile(2345678, "1"), "65" + mobile(2345678, "1"),
                  "+" + " ".join(["44", "20", "7946", "0000"]), "44" + "1234567890", "+0" + "123456789", m[:7], "abc",
-                 "+65 " + m[:4] + " " + m[4:] + " ext 2", "".join(chr(0xFF10 + int(d)) for d in m), "1" * 41, "", "   "]
-        numbers = [int(m), int("65" + m), 12345, int(m) + 0.5, -int(m), True]
+                 "+65 " + m[:4] + " " + m[4:] + " ext 2", "".join(chr(0xFF10 + int(d)) for d in m), "1" * 41, "", "   ",
+                 "+" + "4420794", "+" + "4" * 16, "4" * 16, "+" + m, "1" + m, m + "1", "+1 " + m[:3] + " " + m[3:]]
+        numbers = [int(m), int("65" + m), 12345, int(m) + 0.5, -int(m), True, int("44" + m), int("1" + m)]
         values = texts + numbers
         # One traveller's codes (one email): a number on two travellers' codes is not copied (#512 row 5), and these
         # vectors check the number rule only.
@@ -2584,34 +2585,34 @@ class XtTravellerPhoneTests(XtBase):
                 return xb_member_sync.phone_member_no(str(int(value))) if value >= 0 else (None, "invalid")
             return xb_member_sync.phone_member_no(value)
 
-        def expected(value):
-            # The S2 contract (Controller, 15 Dec 2026): only the Singapore member number, 65 + 8 digits, is written;
-            # a number the member rule keeps as international is not written and counts as invalid.
-            digits, state = member_rule(value)
-            return (digits, state) if not digits or SG_MEMBER_NO.fullmatch(digits) else (None, "invalid")
-        want = {i + 2: expected(v) for i, v in enumerate(values)}
+        want = {i + 2: member_rule(v) for i, v in enumerate(values)}
+        self.assertTrue(any(d and not SG_MEMBER_NO.fullmatch(d) for d, _ in want.values()), "foreign vectors")
         self.assertEqual(got, {r: (digits or "") for r, (digits, _) in want.items()})
         self.assertEqual(out["summary"]["phone_invalid"], sum(1 for _, s in want.values() if s == "invalid"))
         self.assertEqual(out["summary"]["phone_codes"], len(values))
         self.assertEqual(got[2], member_no(1234567))
         self.assertEqual(got[len(texts) + 2], member_no(1234567), "a number cell")
+        self.assertEqual(got[texts.index("+" + " ".join(["44", "20", "7946", "0000"])) + 2], "44" + "2079460000")
 
-    def test_only_the_singapore_member_number_is_written(self):
-        # The S2 contract (Controller, 15 Dec 2026; S2 parse_code_phone): the metafield value is exactly 65 + 8 digits,
-        # no +, spaces or dashes. Anything that cannot be put in that form is never written, and is counted.
+    def test_the_member_number_is_written_singapore_or_foreign(self):
+        # Owner INT-AUT512-002 (18 Dec 2026; till tool parse_code_phone in PR 525): the metafield value is the member
+        # number the member sync's rule gives: 65 + 8 digits for Singapore, the full digits with the country code for a
+        # foreign number, no +, spaces or dashes. Anything the rule calls invalid is never written, and is counted.
         m = mobile(7654321)
         good = {"+65 " + m[:4] + " " + m[4:]: "65" + m, m: "65" + m, "+65-" + m[:4] + "-" + m[4:]: "65" + m,
-                "65 " + m: "65" + m, mobile(7654321, "8"): member_no(7654321, "8")}
-        bad = ["+" + " ".join(["44", "20", "7946", "0000"]), "44" + "1234567890", "+" + m, "1" + m, m[:7], m + "1",
-               mobile(7654321, "1"), mobile(7654321, "7"), "+65" + m[:7], "65" + m + "1", "+65 " + m + " ext", "call me"]
+                "65 " + m: "65" + m, mobile(7654321, "8"): member_no(7654321, "8"),
+                "+" + " ".join(["44", "20", "7946", "0000"]): "44" + "2079460000", "44" + "1234567890": "44" + "1234567890",
+                "+" + m: m, "1" + m: "1" + m, m + "1": m + "1"}
+        bad = [m[:7], "+" + "4420794", mobile(7654321, "1"), mobile(7654321, "7"), "+65" + m[:7], "65" + m + "1",
+               "+65 " + m + " ext", "call me", "0" + m, "+0" + m]
         values = list(good) + bad
         out = self.phone_check(*[one_traveller(made(i + 1, v)) for i, v in enumerate(values)])  # one email: #512 row 5
         got = {c["row"]: c["number"] for c in self.checks(out)}
         self.assertEqual(got, {i + 2: good.get(v, "") for i, v in enumerate(values)})
         for number in got.values():
-            self.assertTrue(number == "" or SG_MEMBER_NO.fullmatch(number), number)
+            self.assertTrue(number == "" or re.fullmatch(r"[1-9][0-9]{7,14}", number), number)
         self.assertEqual(out["summary"]["phone_invalid"], len(bad))
-        # Through Decide Code Writes: a number that is not the Singapore form is not written; a code that already
+        # Through Decide Code Writes: a number the rule calls invalid is not written; a code that already
         # holds a value for that row has it removed (the sheet no longer gives a number the till can use).
         nodes = {"XT-INV%06d" % (i + 1): phone_node(i + 1) for i in range(len(values))}
         nodes["XT-INV%06d" % len(values)] = phone_node(len(values), member_no(1111111, "8"))
@@ -2853,16 +2854,19 @@ class XtTravellerPhoneTests(XtBase):
 
 
 # #512 (owner, INT-AUT355-003 and INT-AUT512-001, 17 Dec 2026): no new code without the traveller's own mobile number.
-NP_ABSENT = "Add this traveller's own Singapore mobile number in Phone (WhatsApp)."
-NP_INVALID = ("Phone (WhatsApp) is not a Singapore mobile number. Add this traveller's own. If they have only a "
-              "foreign number, tell XB.")
+# Owner INT-AUT512-002 (18 Dec 2026): a foreign mobile counts the same as a Singapore one.
+NP_ABSENT = "Add this traveller's own mobile number in Phone (WhatsApp)."
+NP_INVALID = ("Phone (WhatsApp) is not a valid mobile number. Add this traveller's own, with the country code if it is "
+              "not a Singapore number.")
+FOREIGN = "+" + " ".join(["44", "20", "7946", "0000"])  # a UK drama-range number, built at run time
+FOREIGN_NO = "44" + "2079460000"
 NP_SHARED = "Same mobile as row %d. Each traveller needs their own mobile number."
 NP_COLUMN = "The Phone (WhatsApp) column is missing or doubled. Tell XB."
 
 
 class XtNeedsPhoneTests(XtBase):
-    """#512: the shop tills find a traveller only by mobile number, so a ticked row with no valid Singapore mobile of its
-    own gets no Shopify lookup, account or code: it waits as NEEDS_PHONE (not final, checked again every run) until the
+    """#512: the shop tills find a traveller only by mobile number, so a ticked row with no valid mobile of its
+    own (Singapore or foreign, owner INT-AUT512-002) gets no Shopify lookup, account or code: it waits as NEEDS_PHONE (not final, checked again every run) until the
     consultant types the traveller's own mobile. Owner Q1 A: a number already on another traveller's row (another email)
     makes the later row NEEDS_PHONE. Q2 A: a missing or doubled phone header holds every new code and emails
     phone_header_missing. Q3 A: codes already made are not touched. The phone role '' switches the rule off. Every phone
@@ -2909,10 +2913,11 @@ class XtNeedsPhoneTests(XtBase):
                          ("dry_run", [], [{"row": 2, "status": "NEEDS_PHONE", "message": NP_ABSENT}]))
 
     # T2
-    def test_a_phone_that_is_not_a_singapore_mobile_waits_as_needs_phone(self):
+    def test_a_phone_that_is_not_a_valid_mobile_waits_as_needs_phone(self):
+        # Invalid by the member sync's rule: a foreign number of 7 digits, a wrong length or first digit, text.
         m = mobile(1234567)
-        bad = ["+" + " ".join(["44", "20", "7946", "0000"]), m[:7], m + "1", "65" + mobile(1234567, "1"),
-               mobile(1234567, "7"), "+" + m, "call me", 12345, int(m) + 0.5, True]
+        bad = ["+" + "4420794", m[:7], "65" + mobile(1234567, "1"), mobile(1234567, "7"), "0" + m, "+0" + m,
+               "65" + m + "1", "call me", 12345, int(m) + 0.5, True]
         out = self.gate(*[self.todo(i, v) for i, v in enumerate(bad)])
         self.assertEqual(self.statuses(out), {i + 2: ("NEEDS_PHONE", NP_INVALID) for i in range(len(bad))})
         self.assertEqual(self.row_lookups(out), [])
@@ -2921,7 +2926,7 @@ class XtNeedsPhoneTests(XtBase):
     def test_every_valid_form_gets_its_code_as_today(self):
         forms = [mobile(1), mobile(2)[:4] + " " + mobile(2)[4:], "+65 " + mobile(3)[:4] + " " + mobile(3)[4:],
                  "65" + mobile(4), "+65" + mobile(5, "8"), "(65) " + mobile(6, "6")[:4] + "-" + mobile(6, "6")[4:],
-                 int(mobile(7)), int("65" + mobile(8, "3"))]
+                 int(mobile(7)), int("65" + mobile(8, "3")), FOREIGN, "44" + mobile(9), "+1 " + mobile(10)]
         rows = [self.todo(i, v) for i, v in enumerate(forms)] + [self.todo(50, "")]
         trail = self.full_run(sheet(*rows, header=PHONE_HEADERS), self.shopify, run=self.run_of())
         self.assertEqual([l["row"] for l in self.row_lookups(trail["check"])], list(range(2, 2 + len(forms))))
@@ -3852,13 +3857,45 @@ class XtFollowUpRowsTests(XtBase):
         self.assertEqual((self.phone_rows(fixed), fixed["summary"]["phone_shared"]),
                          ([(2, member_no(1)), (3, member_no(2))], 0))
 
-    # #512 row 6 (PR 513 G2 L4)
-    def test_the_not_a_singapore_mobile_message_says_what_to_do_for_a_foreign_number(self):
-        foreign = "+" + " ".join(["44", "20", "7946", "0000"])
-        out = self.gate(self.todo(1, foreign), self.todo(2, foreign, email=""))
-        self.assertEqual(self.statuses(out), {2: ("NEEDS_PHONE", NP_INVALID),
-                                              3: ("NEEDS_EMAIL", "Add this traveller's own email. " + NP_INVALID)})
-        self.assertIn("only a foreign number, tell XB", NP_INVALID)
+    # #512 row 6 (PR 513 G2 L4; owner INT-AUT512-002, 18 Dec 2026)
+    def test_the_needs_phone_messages_ask_for_a_valid_mobile_with_its_country_code(self):
+        short = "+" + "4420794"
+        out = self.gate(self.todo(1, short), self.todo(2, "call me", email=""), self.todo(3, ""),
+                        self.todo(4, "", email=""))
+        self.assertEqual(self.statuses(out), {
+            2: ("NEEDS_PHONE", "Phone (WhatsApp) is not a valid mobile number. Add this traveller's own, with the "
+                               "country code if it is not a Singapore number."),
+            3: ("NEEDS_EMAIL", "Add this traveller's own email. " + NP_INVALID),
+            4: ("NEEDS_PHONE", "Add this traveller's own mobile number in Phone (WhatsApp)."),
+            5: ("NEEDS_EMAIL", "Add this traveller's own email. " + NP_ABSENT)})
+        for _, message in self.statuses(out).values():
+            self.assertNotIn("tell XB", message)
+            self.assertNotIn("Singapore mobile", message)
+
+    # Owner INT-AUT512-002 (18 Dec 2026): a traveller's own foreign mobile gets a code, the same as a Singapore one.
+    def test_a_foreign_mobile_gets_its_code_and_its_member_number_on_the_code(self):
+        rows = [self.todo(1, FOREIGN), self.todo(2, "44" + mobile(9)), self.todo(3, "+" + "4420794")]
+        trail = self.full_run(sheet(*rows, header=BOTH_HEADERS), self.shopify_of({}), run=self.live_run())
+        self.assertEqual(self.row_lookups(trail["check"]), [2, 3], "the Shopify lookup, as for a Singapore number")
+        self.assertEqual({u["row"]: u["status"] for u in trail["written"]["updates"]},
+                         {2: "DONE", 3: "DONE", 4: "NEEDS_PHONE"})
+        self.assertEqual([(w["kind"], w["code"]) for w in trail["decide"]["writes"]],
+                         [("create", "XT-INV000101"), ("create", "XT-INV000102")])
+        # The run after: the made codes get the member number the rule gives (full digits, country code, no +).
+        later = self.gate(bmade(1, FOREIGN), bmade(2, "44" + mobile(9)))
+        self.assertEqual(self.phone_rows(later), [(2, FOREIGN_NO), (3, "44" + mobile(9))])
+        nodes = {"XT-INV%06d" % n: phone_node(n) for n in (1, 2)}
+        decided = self.decide(later, [self.shopify_of(nodes)(l) for l in later["lookups"]])
+        self.assertEqual(sorted(w["variables"]["metafields"][0]["value"] for w in decided["writes"]
+                                if w["kind"] == "phone" and w["op"] == "set"), sorted([FOREIGN_NO, "44" + mobile(9)]))
+
+    def test_one_foreign_number_is_never_two_travellers(self):
+        # The same foreign number written two ways is one number: the later traveller waits, the made code is shared.
+        out = self.gate(bmade(1, FOREIGN), self.todo(2, FOREIGN_NO), self.todo(3, " ".join(["44", "20", "7946", "0000"])))
+        self.assertEqual(self.statuses(out), {3: ("NEEDS_PHONE", NP_SHARED % 2), 4: ("NEEDS_PHONE", NP_SHARED % 2)})
+        self.assertEqual(self.row_lookups(out), [])
+        shared = self.gate(bmade(1, FOREIGN), bmade(2, FOREIGN_NO))
+        self.assertEqual((self.phone_rows(shared), shared["summary"]["phone_shared"]), ([], 2))
 
     # #512 row 8 (PR 513 G2d L6)
     def test_a_cancelled_row_holding_its_ended_code_blocks_the_same_mobile_anywhere_in_the_sheet(self):
@@ -4012,12 +4049,16 @@ class XtFollowUpRowsTests(XtBase):
         self.assertIn("X12 result", steps["X15"])
         self.assertIn("X10 result if X15 goes live first", steps["X15"])
         # The How to use text change is a live step with its own OK, never an edit outside one.
-        for text in ("OK XT SHEET HOW TO USE", "item 4", "item 8", "every 15 minutes", "Trip status"):
+        for text in ("OK XT SHEET HOW TO USE", "item 4", "item 8", "every 15 minutes", "Trip status", "`NEEDS_PHONE` row",
+                     "country code"):
             self.assertIn(text, steps["X16"])
         for text in ("OK XT CODES FOLLOW-UPS", "X15 result", "Check Intake Rows", "Decide Code Writes"):
             self.assertIn(text, steps["X17"])
-        for text in (NP_INVALID, NOTE_SHEET_END, NOTE_DATES, "`phone_shared`", "wherever it sits in the sheet"):
+        for text in (NP_INVALID, NP_ABSENT, NOTE_SHEET_END, NOTE_DATES, "`phone_shared`", "wherever it sits in the sheet",
+                     "INT-AUT512-002", "foreign member numbers is merged"):
             self.assertIn(text, runbook)
+        self.assertNotIn("If they have only a foreign number", runbook)
+        self.assertNotIn("Singapore mobile", "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES))
         self.assertNotIn("comes back until 23:59 that day", runbook)
         notes = "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES)
         self.assertIn("cancelled with its code", notes)
