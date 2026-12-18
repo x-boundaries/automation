@@ -9,8 +9,8 @@ One email when any scheduled job fails silently. A read-only checker on the serv
 - Installer: [`scripts/install_daily_health_task.ps1`](../scripts/install_daily_health_task.ps1) (dry run by default).
 - n8n workflow: [`n8n-workflows/xb_daily_health.workflow.json`](../n8n-workflows/xb_daily_health.workflow.json) (live name `XB Daily Health`).
 - Sender: [`n8n-workflows/ops_alert_email.workflow.json`](../n8n-workflows/ops_alert_email.workflow.json), system `HEALTH`, key `daily_health`.
-- VM did-it-run wrapper (#325 row 3): [`directlocal/xb_task_run_status.py`](../directlocal/xb_task_run_status.py), used by the member sync, member core, member tags and XT till status tasks when installed with `-StatusDir`.
-- Off-PC heartbeat (#325 row 5): [`n8n-workflows/xb_heartbeat.workflow.json`](../n8n-workflows/xb_heartbeat.workflow.json) (live name `XB Heartbeat`) and the owner's Apps Script [`apps-script/xb_heartbeat_watch/`](../apps-script/xb_heartbeat_watch/).
+- VM did-it-run wrapper: [`directlocal/xb_task_run_status.py`](../directlocal/xb_task_run_status.py), used by the member sync, member core, member tags and XT till status tasks when installed with `-StatusDir`.
+- Off-PC heartbeat: [`n8n-workflows/xb_heartbeat.workflow.json`](../n8n-workflows/xb_heartbeat.workflow.json) (live name `XB Heartbeat`) and the owner's Apps Script [`apps-script/xb_heartbeat_watch/`](../apps-script/xb_heartbeat_watch/).
 - Tests: [`tests/test_xb_daily_health.py`](../tests/test_xb_daily_health.py), [`tests/test_xb_daily_health_workflow.py`](../tests/test_xb_daily_health_workflow.py), [`tests/test_task_run_status.py`](../tests/test_task_run_status.py), [`tests/test_task_run_status_ps.py`](../tests/test_task_run_status_ps.py) and [`tests/test_xb_heartbeat_workflow.py`](../tests/test_xb_heartbeat_workflow.py) (offline, fake data).
 
 Building this changes nothing live. Every live step (section "Live steps") needs its own owner OK.
@@ -121,7 +121,7 @@ Python never sends email itself: that would copy a credential out of n8n.
 | `checker` | Health checker | checker: yesterday's POST; n8n dead-man | `on` |
 | `drive_folder` | Drive folder | checker: the Drive report folder is reachable | `on` |
 
-The member jobs (sync, member core, tags) and the XT till status tool are judged here from their did-it-run files (#325 row 3, section "VM did-it-run files" below). The member-sync daily summary stays out of the health check: the owner took it out on 6 Dec 2026 (it had FAILed every morning since the VM's summary post stopped after 1 Dec). See "Member-sync summary taken out" below.
+The member jobs (sync, member core, tags) and the XT till status tool are judged here from their did-it-run files (section "VM did-it-run files" below). The member-sync daily summary stays out of the health check: the owner took it out on 6 Dec 2026 (it had FAILed every morning since the VM's summary post stopped after 1 Dec). See "Member-sync summary taken out" below.
 
 **Go-live line.** Every go-live checklist gets one more line: "set `expected: on` for `<job id>` in the daily health settings". When a new server task is registered in `\XB\`, either give it a job or add its name to `known_tasks`; otherwise it shows as WARN `unknown_task`.
 
@@ -179,7 +179,7 @@ A planned stop that lasts past 07:30 goes into `pauses` in the settings file:
 1. **Monday heartbeat.** Every Monday the 07:30 run sends an email even when all is well. Its OK row names the jobs watched, its small print the jobs not watched, and its `Checks this week` row how many of the last 7 daily checks ran (from `xb_health_runs`). If Monday already has a WARN or FAIL, that email is the heartbeat and carries the same week row.
 2. **Dead-man, 08:15.** No `check` row for today in `xb_health_runs`: `[XB health] FAIL 1 jobs <date>`. It covers a dead checker task, a sleeping PC or a broken webhook while n8n is up.
 3. **Gmail or the sender down for a short while:** the 08:15 retry, then the next-morning line ("How it works", items 6 and 7). A failed real-time alert shows the next morning as `alert_email_failed`.
-4. **Off-PC heartbeat (#325 row 5, owner decision INT-AUT325-001).** Every email leaves through one n8n workflow (`XB Ops Alert Email`), one Gmail credential, n8n and the server PC; if any of these **stays** broken, nothing on the PC can say so. So `XB Heartbeat` sends one small `[XB heartbeat] OK <YYYY-MM-DD>` email every day at 07:00 SGT, and a Google Apps Script in the owner's own account (outside the PC) checks at about 09:00 SGT that one arrived in the last 25 hours. It files the heartbeats away (label `XB heartbeat`, archived, read), so the owner never sees them, and emails the owner `[XB heartbeat watch] MISSING: no heartbeat from the server PC` when none came. So a dead PC, a stopped n8n or a broken sender is seen the same morning instead of on the next Monday. Live steps HB1-HB3 below; until HB3 is done the old blind spot stands (only the missing Monday `[XB health]` email shows it, up to 7 days).
+4. **Off-PC heartbeat (owner decision INT-AUT325-001).** Every email leaves through one n8n workflow (`XB Ops Alert Email`), one Gmail credential, n8n and the server PC; if any of these **stays** broken, nothing on the PC can say so. So `XB Heartbeat` sends one small `[XB heartbeat] OK <YYYY-MM-DD>` email every day at 07:00 SGT, and a Google Apps Script in the owner's own account (outside the PC) checks at about 09:00 SGT that one arrived in the last 25 hours. It files the heartbeats away (label `XB heartbeat`, archived, read), so the owner never sees them, and emails the owner `[XB heartbeat watch] MISSING: no heartbeat from the server PC` when none came. So a dead PC, a stopped n8n or a broken sender is seen the same morning instead of on the next Monday. Live steps HB1-HB3 below; until HB3 is done the old blind spot stands (only the missing Monday `[XB health]` email shows it, up to 7 days).
 5. **VM down:** the stock and AR/AP exports go stale: FAIL lines plus the "AC2 VM or Google Drive sync looks down" line, all sent from the server.
 
 ## Event (checker to n8n)
@@ -444,7 +444,7 @@ The event changes again (**18** jobs), and the settings gain `ap_poster_folder`,
 
 What the owner sees afterwards: nothing on a normal day, and nothing for a daytime seat refusal that the night retry clears; on Mondays "AP poster" is one of the OK jobs. A problem gives one row in the 07:30 email, for example `AP poster | FAIL | 22 Dec | AutoCount refused the login at the night retry (1 night(s)): licence full, or AutoCount left open overnight` or `AP poster | WARN | 22 Dec | Its STOP file is on, so it posts nothing`, repeated every morning until fixed. No supplier, invoice number or amount is ever in the email.
 
-### VM did-it-run files, n8n backup age, manual runs and the Drive retry (#325 rows 1-4)
+### VM did-it-run files, n8n backup age, manual runs and the Drive retry
 
 - **Row 1, manual runs:** `run --no-send` writes `health_<date>.manual.json`. The 07:30 record `health_<date>.json` is never overwritten by a test run, and only 07:30 records are read back. Checker only; no live step.
 - **Row 2, Drive start-up race:** one 60-second retry when a Drive read an `on` job needs is missing ("How it works", item 2). Checker only; no live step.
@@ -468,7 +468,7 @@ The event changes again (**22** jobs) and the settings gain five folder keys and
 
 What the owner sees afterwards: nothing on a normal day; on Mondays the switched-on jobs are among the OK jobs. A problem gives one row in the 07:30 email, for example `Member sync | FAIL | 22 Dec | No new run for 30 h (last 21 Dec 01:10)` or `n8n backup | WARN | 22 Dec | The newest n8n backup is 3 days old (made 19 Dec 03:03)`, repeated every morning until fixed. No member data, path or file name is ever in the email.
 
-### Off-PC heartbeat (#325 row 5)
+### Off-PC heartbeat
 
 Owner decision INT-AUT325-001 (19 Dec 2026): n8n sends one small daily heartbeat email, and a Google Apps Script in the owner's account checks each morning that it arrived and emails the owner if not ("Who watches the watcher", item 4).
 

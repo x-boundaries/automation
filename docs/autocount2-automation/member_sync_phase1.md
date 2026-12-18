@@ -1944,7 +1944,7 @@ end, `IgnoreNew`, `PT10M`, `LeastPrivilege`, logon `Password`, action
 (the sync through its errors-only alert wrapper: "Error alerts" below).
 It never replaces an existing task.
 
-**Did-it-run file for the daily health check (#325 row 3).** Add `-StatusDir "<Drive status folder>"` to the installer and the task runs `directlocal\xb_task_run_status.py member_sync` instead: the same tool, config and exit code, and after every run a codes-only `last_run_status.json` (job, finish time, mode, result, exit code, one closed code; no member data) in that folder. The folder must exist and may not be a drive root or inside a `state_root` of the config. Without `-StatusDir` the dry run says the health check cannot see the task. An installed `\XB\XB-MemberSync` is moved over at daily health step HG3a; then step HG4 switches its health row on ([daily health check](../daily_health_check.md)). `-StatusDir` is for the main task only: `-Probe` refuses it.
+**Did-it-run file for the daily health check.** Add `-StatusDir "<Drive status folder>"` to the installer and the task runs `directlocal\xb_task_run_status.py member_sync` instead: the same tool, config and exit code, and after every run a codes-only `last_run_status.json` (job, finish time, mode, result, exit code, one closed code; no member data) in that folder. The folder must exist and may not be a drive root or inside a `state_root` of the config. Without `-StatusDir` the dry run says the health check cannot see the task. An installed `\XB\XB-MemberSync` is moved over at daily health step HG3a; then step HG4 switches its health row on ([daily health check](../daily_health_check.md)). `-StatusDir` is for the main task only: `-Probe` refuses it.
 
 ### Hypercare alerts that need action
 

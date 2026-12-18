@@ -187,7 +187,7 @@ Privacy: outputs carry codes, counts, keyed refs (`c-` customer, `m-` member, 20
 
 ### 7.3 Did-it-run file for the daily health check
 
-**Did-it-run file for the daily health check (#325 row 3).** Add `-StatusDir "<Drive status folder>"` to `install_member_tags_task.ps1` and the task runs `directlocal\xb_task_run_status.py member_tags --mode <mode>` instead: the same tool, config, mode and exit code, and after every run a codes-only `last_run_status.json` (job, finish time, mode, result, exit code, one closed code; no member or traveller data) in that folder. The folder must exist and may not be a drive root or inside a `state_root` of the config. Without `-StatusDir` the dry run says the health check cannot see the task. An installed `\XB\XB-MemberTags` is moved over at daily health step HG3c; then step HG4 switches its health row on ([daily health check](../daily_health_check.md)).
+**Did-it-run file for the daily health check.** Add `-StatusDir "<Drive status folder>"` to `install_member_tags_task.ps1` and the task runs `directlocal\xb_task_run_status.py member_tags --mode <mode>` instead: the same tool, config, mode and exit code, and after every run a codes-only `last_run_status.json` (job, finish time, mode, result, exit code, one closed code; no member or traveller data) in that folder. The folder must exist and may not be a drive root or inside a `state_root` of the config. Without `-StatusDir` the dry run says the health check cannot see the task. An installed `\XB\XB-MemberTags` is moved over at daily health step HG3c; then step HG4 switches its health row on ([daily health check](../daily_health_check.md)).
 
 ## 8. Flow interaction
 

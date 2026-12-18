@@ -1,6 +1,6 @@
 # XB heartbeat watch (Apps Script)
 
-The off-PC check of the server PC (#325 row 5, owner decision INT-AUT325-001 on #325).
+The off-PC check of the server PC (owner decision INT-AUT325-001, 19 Dec 2026).
 
 - **What it is for:** n8n on the server PC sends one small email every day at 07:00 SGT, subject `[XB heartbeat] OK <YYYY-MM-DD>` (workflow `XB Heartbeat`, [n8n-workflows/xb_heartbeat.workflow.json](../../n8n-workflows/xb_heartbeat.workflow.json), sent through `XB Ops Alert Email`). If the server PC is off, n8n has stopped or the sender is broken, nothing on the PC can say so. This script runs in Google's cloud, in the owner's own account, so it still works when the PC is down.
 - **What starts it:** a daily time trigger at about 09:00 SGT (made by `installDailyTrigger`).
