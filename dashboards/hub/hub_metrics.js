@@ -36,6 +36,10 @@
  *
  * Filters (owner, 9 Dec 2026): list filters are multi-select with "All" first and as the default.
  * selection(picked, options) turns a list of picks into the values to use; "All" means no filter.
+ *
+ * Seasons (owner, 18 Dec 2026, #292): FW = Aug-Jan and SS = Feb-Jul, each named by the year it starts
+ * (26FW = Aug 2026 to Jan 2027, so January stays in the previous year's FW). seasonList(model) lists the
+ * seasons with sales in the item days file, newest first, clamped to the file's days ("to date" while running).
  */
 (function (root, factory) {
   "use strict";
