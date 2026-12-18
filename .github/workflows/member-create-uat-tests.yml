@@ -306,6 +306,8 @@ on:
       - "dashboards/ap_approvals/approval_page.html"
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"
+      # The page's column lists must equal the shared Sheet contract (#197 v2): a header change there reruns it.
+      - "n8n-workflows/shared/xb_ap_approvals.js"
   workflow_dispatch:
 
 jobs:

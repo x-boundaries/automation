@@ -2,8 +2,9 @@
  *
  * Loaded before the page inside each test iframe, after a line that sets window.__AP_SCENARIO. It stands in for
  * the claude.ai host: a fake window.claude.use("mcp") whose callTool answers Google Drive search_files and Google
- * Sheets get_values / update_values from the scenario below (update_values really changes the fake Sheet, so the
- * page's read-back sees it), and an in-memory localStorage per frame. Then it drives the page (clicks, typing) and
+ * Sheets get_values / update_values from the scenario below, on the Approvals, Suppliers and Lists tabs
+ * (update_values really changes the fake Sheet, null cells are skipped as the real tool does, so the page's
+ * read-back sees it), and an in-memory localStorage per frame. Then it drives the page (clicks, typing) and
  * leaves what it saw in window.__ap_result, with window.__ap_done = true.
  */
 (function () {
@@ -11,7 +12,12 @@
   var SCN = window.__AP_SCENARIO;
   var MIME = "application/vnd.google-apps.spreadsheet";
   var HEAD = ["row_id", "supplier", "invoice_no", "invoice_date", "due_date", "total", "check_result", "pdf_link",
-    "check_note_link", "approve", "undo", "status", "status_at", "ac2_doc_no", "note"];
+    "check_note_link", "approve", "undo", "status", "status_at", "ac2_doc_no", "note",
+    "creditor_code", "account_code", "tax_code", "check_flags"];
+  var SUP_HEAD = ["source", "match_value", "supplier_label", "handling", "creditor_code", "account_code", "tax_code",
+    "nontax_code", "note"];
+  var LIST_HEAD = ["creditor_code", "creditor_name", "creditor_active", "account_code", "account_name", "account_type",
+    "account_active", "tax_code", "tax_rate", "tax_description", "as_at"];
   var ONE = "FAKEsheetONE0000000000000000000000000001";
   var TWO = "FAKEsheetTWO0000000000000000000000000002";
   var PICK = "FAKEsheetPICK000000000000000000000000003";
@@ -20,7 +26,8 @@
     var r = {
       row_id: id, supplier: supplier, invoice_no: inv, invoice_date: "2026-12-01", due_date: "2026-12-31", total: total,
       check_result: "MATCH", pdf_link: "https://drive.example.com/file/" + id, check_note_link: "https://drive.example.com/note/" + id,
-      approve: false, undo: false, status: status, status_at: "2026-12-09T10:15:00+08:00", ac2_doc_no: "", note: ""
+      approve: false, undo: false, status: status, status_at: "2026-12-09T10:15:00+08:00", ac2_doc_no: "", note: "",
+      creditor_code: "", account_code: "", tax_code: "", check_flags: ""
     };
     Object.keys(extra || {}).forEach(function (k) { r[k] = extra[k]; });
     return HEAD.map(function (h) { return r[h]; });
@@ -36,6 +43,40 @@
       row("consign-fake-007", "Example Gear Co", "EX-0998", "77.00", "HELD", { note: "The poster held this: the supplier code is not in AutoCount. Add it, then clear and tick Approve again." }),
       row("consign-fake-008", "Sample Outdoor Pte Ltd", "SO-2101", "15.00", "DRY_RUN", { note: "Dry run only: nothing was posted." })
     ];
+  }
+  // v2 (#197): bills of known payables, the supplier table and the AutoCount lists. Fake codes only.
+  function bill(id, supplier, inv, total, status, extra) {
+    var e = { check_result: "READ", check_note_link: "" };
+    Object.keys(extra || {}).forEach(function (k) { e[k] = extra[k]; });
+    return row(id, supplier, inv, total, status, e);
+  }
+  var NO_MAPPING = "No matching supplier (no_mapping): no supplier-table row for source energygrid (registration number on the"
+    + " bill EX-REG-0001, sent by billing@example.com). Add one on the approval page (Add to supplier table) or in the Suppliers tab.";
+  var NO_CREDITOR = "No matching supplier (creditor_missing): the supplier table sends this bill to creditor 400-E002, which is"
+    + " not an active AutoCount creditor. Ask accounts to create it in AutoCount; it appears in the list within about an hour.";
+  function billRows() {
+    return [HEAD.slice(),
+      bill("energygrid-fake00000001", "Example Power Pte Ltd", "EB-0001", "109.00", "NO_SUPPLIER", { note: NO_MAPPING, check_flags: "scanned" }),
+      bill("simba-fake000000000002", "Example Freight Pte Ltd", "SF-0002", "54.50", "NO_SUPPLIER", { note: NO_CREDITOR }),
+      bill("courier-fake0000000003", "Example Courier", "EC-0003", "21.80", "WAITING",
+        { creditor_code: "400-E003", account_code: "6100-000", tax_code: "TX-9", check_flags: "sums_off,gst_off" }),
+      row("consign-fake-004", "Example Gear Co", "EX-1004", "250.00", "WAITING"),
+      bill("town_council-fake00005", "Example Town Council", "TC-0005", "80.00", "WAITING",
+        { creditor_code: "400-E002", account_code: "6100-000", tax_code: "TX-9" })
+    ];
+  }
+  function supRows() {
+    return [SUP_HEAD.slice(),
+      ["courier", "", "Example Courier", "post", "400-E003", "6100-000", "TX-9", "NR-0", ""],
+      ["simba", "", "Example Freight", "post", "400-E002", "6100-000", "TX-9", "", "kept by accounts"],
+      ["consignment", "", "Example Consignor", "consignment", "400-C001", "", "", "", ""]];
+  }
+  function listRows() {
+    return [LIST_HEAD.slice(),
+      ["400-C001", "Example Consignor", "TRUE", "6100-000", "Utilities", "EX", "TRUE", "NR-0", "0", "No GST", "2026-12-09T09:45:00+08:00"],
+      ["400-E001", "Example Power Pte Ltd", "TRUE", "6200-000", "Freight", "EX", "TRUE", "TX-9", "9", "Purchases with GST", ""],
+      ["400-E002", "Example Freight Pte Ltd", "FALSE", "6300-000", "Old account", "EX", "FALSE", "", "", "", ""],
+      ["400-E003", "Example Courier", "TRUE", "", "", "", "", "", "", "", ""]];
   }
   function file(id, title, mime) { return { id: id, title: title, mimeType: mime || MIME, modifiedTime: "2026-12-09T08:47:00.000Z" }; }
 
@@ -56,8 +97,17 @@
     driveerr: { drive: "needs_reauth", sheets: {} },
     nomcp: { nomcp: true },
     demo: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
-    empty: { drive: [[file(ONE, "AP approvals")]], sheets: {} }
+    empty: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
+    bills: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
+    addsup: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["addSupFirst"] },
+    addclash: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["addClash"] },
+    setcode: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["setAccount", "approveCourier"] },
+    raced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["raceAccount", "approveCourier"] },
+    supraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["editSupRaced"] },
+    notabs: { drive: [[file(ONE, "AP approvals")]], sheets: {}, noTabs: true, steps: ["approveFirst"] }
   };
+  ["bills", "addsup", "addclash", "setcode", "raced", "supraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
+  S.notabs.sheets[ONE] = demoRows();
   S.one.sheets[ONE] = demoRows();
   S.demo.sheets[ONE] = demoRows();
   S.approve.sheets[ONE] = demoRows();
@@ -74,6 +124,12 @@
   ];
 
   var scn = S[SCN] || {};
+  // Every Sheet gets a Suppliers and a Lists tab unless the scenario says they are missing.
+  var tabs = {};
+  Object.keys(scn.sheets || {}).forEach(function (id) {
+    tabs[id] = { Approvals: scn.sheets[id] };
+    if (!scn.noTabs) { tabs[id].Suppliers = supRows(); tabs[id].Lists = listRows(); }
+  });
   var calls = [];
   var store = {};
   if (scn.store) store["xb-ap-approvals-pick"] = JSON.stringify({ sheetId: scn.store });
@@ -99,16 +155,21 @@
         return later({ payload: out });
       }
       if (server === "Google Sheets" && tool === "get_values") {
-        var vals = scn.sheets[input.spreadsheetId];
-        if (!vals || input.range !== "'Approvals'") return Promise.reject({ code: "tool_error" });
+        var t = /^'(Approvals|Suppliers|Lists)'$/.exec(input.range);
+        var vals = t && tabs[input.spreadsheetId] && tabs[input.spreadsheetId][t[1]];
+        if (!vals) return Promise.reject({ code: "tool_error" });
         return later({ payload: { values: JSON.parse(JSON.stringify(vals)) } });
       }
       if (server === "Google Sheets" && tool === "update_values") {
-        var m = /^'Approvals'!([A-Z]+)(\d+)$/.exec(input.range);
-        var target = scn.sheets[input.spreadsheetId];
-        if (!m || !target) return Promise.reject({ code: "tool_error" });
-        target[Number(m[2]) - 1][colIndex(m[1])] = input.values[0][0];
-        return later({ payload: { updatedCells: 1 } });
+        // One row: 'Tab'!J2 or 'Tab'!A5:H5. Null cells are skipped, as the real tool does.
+        var m = /^'(Approvals|Suppliers)'!([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/.exec(input.range);
+        var target = m && tabs[input.spreadsheetId] && tabs[input.spreadsheetId][m[1]];
+        if (!target || (m[5] && m[5] !== m[3]) || input.values.length !== 1) return Promise.reject({ code: "tool_error" });
+        var r = Number(m[3]) - 1, c0 = colIndex(m[2]), c1 = m[4] ? colIndex(m[4]) : c0;
+        if (input.values[0].length !== c1 - c0 + 1) return Promise.reject({ code: "tool_error" });
+        while (target.length <= r) target.push([]);
+        input.values[0].forEach(function (v, i) { if (v !== null) target[r][c0 + i] = v; });
+        return later({ payload: { updatedCells: input.values[0].filter(function (v) { return v !== null; }).length } });
       }
       return Promise.reject({ code: "not_in_manifest" });
     }
@@ -128,9 +189,35 @@
   }
   function q(sel) { var n = document.querySelector(sel); if (!n) throw new Error("missing " + sel); return n; }
   function typeInto(sel, text) { var n = q(sel); n.value = text; n.dispatchEvent(new Event("input", { bubbles: true })); }
+  function choose(sel, value) { var n = q(sel); n.value = value; n.dispatchEvent(new Event("change", { bubbles: true })); }
+  // Someone else changes the Sheet after the page has read it.
+  function poke(tab, rowNo, header, colName, value) { tabs[ONE][tab][rowNo - 1][header.indexOf(colName)] = value; }
   var STEPS = {
     approveFirst: async function () { q("[data-approve]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
     undoFirst: async function () { q("[data-undo]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
+    addSupFirst: async function () {
+      q("[data-addsup]").click(); await sleep(20);
+      window.__ap_form = { source: q("#supSource").value, match: q("#supMatch").value, label: q("#supLabel").value };
+      choose("#supCreditor", "400-E001"); choose("#supAccount", "6100-000"); choose("#supTax", "TX-9");
+      q("#supSave").click(); await sleep(20); await settle();
+    },
+    addClash: async function () {
+      q("#supAddBtn").click(); await sleep(20);
+      choose("#supSource", "courier"); typeInto("#supLabel", "Second Courier");
+      choose("#supCreditor", "400-E001"); choose("#supAccount", "6200-000"); choose("#supTax", "TX-9");
+      q("#supSave").click(); await sleep(20); await settle();
+    },
+    setAccount: async function () { choose("[data-code=account_code][data-row=courier-fake0000000003]", "6200-000"); await sleep(20); await settle(); },
+    raceAccount: async function () { poke("Approvals", 4, HEAD, "account_code", "6200-000"); },
+    approveCourier: async function () {
+      q("[data-approve=courier-fake0000000003]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle();
+    },
+    editSupRaced: async function () {
+      q("[data-editsup='2']").click(); await sleep(20);
+      poke("Suppliers", 2, SUP_HEAD, "supplier_label", "Changed By Someone");
+      choose("#supAccount", "6200-000");
+      q("#supSave").click(); await sleep(20); await settle();
+    },
     pickGood: async function () {
       q("#pageMsg button.link").click(); await sleep(20);
       typeInto("#pickInput", "https://docs.google.com/spreadsheets/d/" + PICK + "/edit#gid=0");
@@ -157,7 +244,19 @@
       msgKind: (document.querySelector("#pageMsg .msg") || { className: "" }).className,
       work: vis("#work"),
       wait: text("#waitBody"), posted: text("#postedBody"), other: text("#otherBody"),
-      counts: ["cWaiting", "cTicked", "cPosted", "cAttention"].map(function (id) { return text("#" + id); }),
+      noSup: vis("#noSupSection") ? text("#noSupBody") : null, sup: text("#supBody"),
+      tablesMsg: vis("#tablesMsg") ? text("#tablesMsg") : "",
+      counts: ["cWaiting", "cNoSup", "cTicked", "cPosted", "cAttention"].map(function (id) { return text("#" + id); }),
+      approveIds: Array.prototype.map.call(document.querySelectorAll("[data-approve]"), function (b) {
+        return [b.getAttribute("data-approve"), b.disabled]; }),
+      addSupIds: Array.prototype.map.call(document.querySelectorAll("[data-addsup]"), function (b) { return b.getAttribute("data-addsup"); }),
+      editSupRows: Array.prototype.map.call(document.querySelectorAll("[data-editsup]"), function (b) { return b.getAttribute("data-editsup"); }),
+      selects: Array.prototype.map.call(document.querySelectorAll("[data-code]"), function (s) {
+        return { row: s.getAttribute("data-row"), code: s.getAttribute("data-code"), value: s.value,
+          options: Array.prototype.map.call(s.options, function (o) { return o.value; }) }; }),
+      flagChips: Array.prototype.map.call(document.querySelectorAll(".flags .chip.crit"), function (c) { return c.textContent; }),
+      form: window.__ap_form || null,
+      tabs: JSON.parse(JSON.stringify(tabs[ONE] || {})),
       approveAll: vis("#approveAllBtn") ? text("#approveAllBtn") : null,
       sheetLine: text("#sheetLine"),
       sheetLink: vis("#sheetLink") ? document.querySelector("#sheetLink").getAttribute("href") : null,
@@ -180,7 +279,8 @@
         actionWidths: Array.prototype.map.call(document.querySelectorAll("[data-approve]"), function (b) { return Math.round(b.getBoundingClientRect().width); }),
         reloadRight: Math.round(q("#refreshBtn").getBoundingClientRect().right),
         shellRight: Math.round(q(".controls").getBoundingClientRect().right),
-        firstSection: (document.querySelector("#work section h2") || { textContent: "" }).textContent
+        firstSection: (Array.prototype.find.call(document.querySelectorAll("#work section"), function (n) { return !n.hidden; })
+          || { querySelector: function () { return { textContent: "" }; } }).querySelector("h2").textContent
       }
     };
   }

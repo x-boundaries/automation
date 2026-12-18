@@ -5,13 +5,19 @@
 // Offline helpers only: no network, no secret, no business data.
 
 // ==== BEGIN xb_ap_approvals.js block "sheet" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====
-// The `AP approvals` Sheet: one row per checked invoice. Columns are found by their header name in row 1, so a
+// The `AP approvals` Sheet: one row per invoice or bill. Columns are found by their header name in row 1, so a
 // moved column still works; a missing or doubled header stops the run (AP_SHEET_COLUMNS). Rows are matched by
-// row_id, never by position. approve and undo are the only cells people tick; the last four are automation-only.
+// row_id, never by position. approve and undo are the only cells people tick. v2 (#197) adds four columns: the
+// three AutoCount codes of a bill (filled from the supplier table; people may change them while the row is
+// WAITING) and the reader's check flags. Consignment rows leave them empty.
 const AP_HEADERS = ['row_id', 'supplier', 'invoice_no', 'invoice_date', 'due_date', 'total', 'check_result', 'pdf_link',
-  'check_note_link', 'approve', 'undo', 'status', 'status_at', 'ac2_doc_no', 'note'];
+  'check_note_link', 'approve', 'undo', 'status', 'status_at', 'ac2_doc_no', 'note',
+  'creditor_code', 'account_code', 'tax_code', 'check_flags'];
 const AP_AUTOMATION_COLUMNS = ['status', 'status_at', 'ac2_doc_no', 'note'];
-const AP_STATUSES = ['WAITING', 'APPROVED', 'UNDO_REQUESTED', 'DRY_RUN', 'HELD', 'POSTED', 'CANCELLED'];
+const AP_CODE_COLUMNS = ['creditor_code', 'account_code', 'tax_code'];
+// NO_SUPPLIER: a bill whose supplier has no supplier-table row, or whose mapped creditor is not an active AutoCount
+// creditor (the reason starts the note). It can never be approved; Sync moves it to WAITING once both match.
+const AP_STATUSES = ['WAITING', 'APPROVED', 'UNDO_REQUESTED', 'DRY_RUN', 'HELD', 'POSTED', 'CANCELLED', 'NO_SUPPLIER'];
 const AP_ROW_ID_RE = /^[a-z0-9][a-z0-9_-]{7,63}$/;
 const AP_MAX_ROWS = 2000;
 // A HELD row's note starts 'Held (<codes>)' when the poster tries the approval again on every run (its result says
@@ -72,6 +78,7 @@ function apReadSheet(values) {
     row.status_at = String(get('status_at')).trim();
     row.ac2_doc_no = String(get('ac2_doc_no')).trim();
     row.note = String(get('note')).trim();
+    for (const name of [...AP_CODE_COLUMNS, 'check_flags']) row[name] = String(get(name)).trim();
     rows.push(row);
   });
   const counts = {};
@@ -80,6 +87,170 @@ function apReadSheet(values) {
   return { col, rows, invalid, duplicates, letter: (name) => apColumnLetter(col[name]) };
 }
 // ==== END xb_ap_approvals.js block "sheet" ====
+
+// ==== BEGIN xb_ap_approvals.js block "supplier" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====
+// The supplier table (#197 v2). Two more tabs of the `AP approvals` Sheet, both read by header name:
+// - `Suppliers` (people edit it, on the approval page or in the Sheet): which AutoCount creditor, expense account
+//   and tax codes the bills of one source (and, optionally, one sender address or registration number) go to.
+// - `Lists` (written only by AP Approvals - Refresh Lists, hourly): the AutoCount creditors, accounts and purchase
+//   tax codes the drop-downs offer, and the time they were read.
+// A bill's supplier comes from its source and this table, never from what the reader read off the PDF. A bill
+// with no table row, or whose creditor is not an active AutoCount creditor, is NO_SUPPLIER and never posts. Two
+// rows that both match one bill (or a damaged row among them) stop: nothing is guessed.
+const AP_SUPPLIER_HEADERS = ['source', 'match_value', 'supplier_label', 'handling', 'creditor_code', 'account_code',
+  'tax_code', 'nontax_code', 'note'];
+const AP_LISTS_HEADERS = ['creditor_code', 'creditor_name', 'creditor_active', 'account_code', 'account_name',
+  'account_type', 'account_active', 'tax_code', 'tax_rate', 'tax_description', 'as_at'];
+// The intakes that write bill rows (kind expense_ap). ap_inbox is the AP inbox Drive folder where accounts drop an
+// unlocked PDF or a scan of a bill that never comes by email (owner, INT-AUT197-004): its table rows must name the
+// registration number printed on the bill (match_value), because that folder holds many suppliers' bills.
+const AP_BILL_SOURCES = ['energygrid', 'simba', 'courier', 'town_council', 'ap_inbox'];
+const AP_MATCH_REQUIRED = ['ap_inbox'];
+// consignment rows document the existing Brimag/Hermes PI path (handling consignment); bills use handling post.
+const AP_SUPPLIER_SOURCES = [...AP_BILL_SOURCES, 'consignment'];
+const AP_HANDLINGS = ['post', 'consignment'];
+// An AutoCount code: printable ASCII, no leading or trailing space, at most 24 characters.
+const AP_CODE_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,22}[\x21-\x7E])?$/;
+const AP_LABEL_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,58}[\x21-\x7E])?$/;
+const AP_MATCH_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,98}[\x21-\x7E])?$/;
+// The reader's check flags (plan section 3.3), shown in red on the page. Add Row works out sums_off and gst_off
+// itself as well, so a reader can never hide them.
+const AP_BILL_FLAGS = ['sums_off', 'gst_off', 'not_in_pdf', 'scanned', 'supplier_mismatch', 'date_odd', 'total_jump'];
+const apCell = (value) => (value === undefined || value === null ? '' : value === true ? 'TRUE' : value === false ? 'FALSE'
+  : String(value).trim());
+// A match value or a bill's sender or registration number, compared without case or spaces.
+const apMatchKey = (value) => String(value === undefined || value === null ? '' : value).toLowerCase().replace(/\s+/g, '');
+// Rows of one tab read by header name: { col, rows: [{ row_number, <header>: trimmed text }] }. A missing or doubled
+// header throws `<code>: <name>`; rows with every cell empty are left out.
+function apReadTable(values, headers, code) {
+  if (!Array.isArray(values) || values.length === 0 || !Array.isArray(values[0])) throw new Error(code + ': no header row');
+  const header = values[0].map((h) => apCell(h));
+  const col = {};
+  for (const name of headers) {
+    const at = header.indexOf(name);
+    if (at < 0 || header.indexOf(name, at + 1) >= 0) throw new Error(code + ': ' + name);
+    col[name] = at;
+  }
+  if (values.length - 1 > AP_MAX_ROWS) throw new Error(code + ': too many rows');
+  const rows = [];
+  values.slice(1).forEach((cells, index) => {
+    const row = { row_number: index + 2 };
+    for (const name of headers) row[name] = apCell(Array.isArray(cells) ? cells[col[name]] : '');
+    if (headers.some((name) => row[name] !== '')) rows.push(row);
+  });
+  return { col, rows };
+}
+// The Suppliers tab. Each row gets `problem`: '' when it is usable, else what is wrong with it (a damaged row that
+// a bill would match stops that bill: AP_SUPPLIERS_INVALID).
+function apReadSuppliers(values) {
+  const table = apReadTable(values, AP_SUPPLIER_HEADERS, 'AP_SUPPLIERS_COLUMNS');
+  for (const row of table.rows) {
+    const post = row.handling === 'post';
+    row.problem = !AP_SUPPLIER_SOURCES.includes(row.source) ? 'source'
+      : !AP_HANDLINGS.includes(row.handling) || (row.source === 'consignment') !== (row.handling === 'consignment') ? 'handling'
+        : !(row.match_value === '' || AP_MATCH_RE.test(row.match_value)) ? 'match_value'
+          : AP_MATCH_REQUIRED.includes(row.source) && row.match_value === '' ? 'match_value'
+            : !AP_LABEL_RE.test(row.supplier_label) ? 'supplier_label'
+              : !AP_CODE_RE.test(row.creditor_code) ? 'creditor_code'
+                : !(post ? AP_CODE_RE.test(row.account_code) : row.account_code === '' || AP_CODE_RE.test(row.account_code)) ? 'account_code'
+                  : !(post ? AP_CODE_RE.test(row.tax_code) : row.tax_code === '' || AP_CODE_RE.test(row.tax_code)) ? 'tax_code'
+                    : !(row.nontax_code === '' || AP_CODE_RE.test(row.nontax_code)) ? 'nontax_code' : '';
+  }
+  return table;
+}
+// The Lists tab: { creditors, accounts, taxes: { <code>: {...} }, as_at }. A code listed twice keeps its first row.
+function apReadLists(values) {
+  const table = apReadTable(values, AP_LISTS_HEADERS, 'AP_LISTS_COLUMNS');
+  // No prototype: a code such as `constructor` is never "found" by `in`.
+  const lists = { creditors: Object.create(null), accounts: Object.create(null), taxes: Object.create(null), as_at: '' };
+  const active = (text) => text.toUpperCase() === 'TRUE';
+  for (const row of table.rows) {
+    if (AP_CODE_RE.test(row.creditor_code) && !(row.creditor_code in lists.creditors)) {
+      lists.creditors[row.creditor_code] = { name: row.creditor_name, active: active(row.creditor_active) };
+    }
+    if (AP_CODE_RE.test(row.account_code) && !(row.account_code in lists.accounts)) {
+      lists.accounts[row.account_code] = { name: row.account_name, type: row.account_type, active: active(row.account_active) };
+    }
+    if (AP_CODE_RE.test(row.tax_code) && !(row.tax_code in lists.taxes)) {
+      lists.taxes[row.tax_code] = { rate: row.tax_rate, description: row.tax_description };
+    }
+    if (lists.as_at === '' && row.as_at !== '') lists.as_at = row.as_at;
+  }
+  return lists;
+}
+// The supplier-table rows a bill matches: same source, and an empty match_value or one equal (without case or
+// spaces) to the bill's sender address or registration number. bill: { source, sender, reg_no }.
+// { outcome: 'none' | 'one' | 'many' | 'invalid', row }.
+function apFindSupplier(suppliers, bill) {
+  const sender = apMatchKey(bill.sender);
+  const regNo = apMatchKey(bill.reg_no);
+  const hits = suppliers.rows.filter((row) => {
+    if (row.source !== bill.source) return false;
+    const key = apMatchKey(row.match_value);
+    return key === '' || (sender !== '' && key === sender) || (regNo !== '' && key === regNo);
+  });
+  if (hits.some((row) => row.problem !== '' || row.handling !== 'post')) return { outcome: 'invalid', row: null };
+  if (hits.length > 1) return { outcome: 'many', row: null };
+  return hits.length === 1 ? { outcome: 'one', row: hits[0] } : { outcome: 'none', row: null };
+}
+// Where a bill goes: { status: 'WAITING', row, codes } with the table's defaults, { status: 'NO_SUPPLIER', reason,
+// row } (no_mapping, or creditor_missing: the creditor is not in the Lists tab or not active), or { error } with a
+// fixed code (AP_SUPPLIER_AMBIGUOUS, AP_SUPPLIERS_INVALID) when the table itself must be fixed first.
+function apResolveBill(suppliers, lists, bill) {
+  const found = apFindSupplier(suppliers, bill);
+  if (found.outcome === 'many') return { error: 'AP_SUPPLIER_AMBIGUOUS' };
+  if (found.outcome === 'invalid') return { error: 'AP_SUPPLIERS_INVALID' };
+  if (found.outcome === 'none') return { status: 'NO_SUPPLIER', reason: 'no_mapping', row: null };
+  const creditor = lists.creditors[found.row.creditor_code];
+  if (!creditor || !creditor.active) return { status: 'NO_SUPPLIER', reason: 'creditor_missing', row: found.row };
+  return { status: 'WAITING', row: found.row, codes: { creditor_code: found.row.creditor_code,
+    account_code: found.row.account_code, tax_code: found.row.tax_code } };
+}
+const AP_NOTE_NO_SUPPLIER = 'No matching supplier (';
+// The note of a NO_SUPPLIER row: the reason first (Sync and Daily Notices read it back), then what to do.
+function apNoSupplierNote(reason, bill, row, ticked) {
+  const seen = [bill.reg_no ? 'registration number on the bill ' + bill.reg_no : '', bill.sender ? 'sent by ' + bill.sender : '']
+    .filter(Boolean).join(', ');
+  const text = reason === 'creditor_missing'
+    ? AP_NOTE_NO_SUPPLIER + 'creditor_missing): the supplier table sends this bill to creditor ' + (row ? row.creditor_code : '?')
+      + ', which is not an active AutoCount creditor. Ask accounts to create it in AutoCount; it appears in the list within'
+      + ' about an hour.'
+    : AP_NOTE_NO_SUPPLIER + 'no_mapping): no supplier-table row for source ' + bill.source + (seen ? ' (' + seen + ')' : '')
+      + '. Add one on the approval page (Add to supplier table) or in the Suppliers tab.';
+  return text + (ticked ? ' Approve does nothing until then: clear it.' : '');
+}
+// 'no_mapping' or 'creditor_missing' from a NO_SUPPLIER row's note, or '' when it starts with neither.
+function apNoSupplierReason(note) {
+  const m = /^No matching supplier \((no_mapping|creditor_missing)\)/.exec(String(note));
+  return m ? m[1] : '';
+}
+// The codes Sync writes into an approved bill at the tick: the row's three codes as they are at that moment, and
+// the supplier table's nontax_code when the bill has lines without GST. { codes } or { problem: plain words }.
+function apTickCodes(row, suppliers, lists, payload) {
+  const found = apFindSupplier(suppliers, payload);
+  if (found.outcome !== 'one') return { problem: 'the supplier table no longer has exactly one usable row for this bill' };
+  const creditor = lists.creditors[row.creditor_code];
+  if (!creditor || !creditor.active) return { problem: 'creditor_code ' + (row.creditor_code || '(empty)') + ' is not an active AutoCount creditor' };
+  const account = lists.accounts[row.account_code];
+  if (!account || !account.active) return { problem: 'account_code ' + (row.account_code || '(empty)') + ' is not an active AutoCount account' };
+  const taxed = payload.lines.some((line) => line.taxable === true);
+  const untaxed = payload.lines.some((line) => line.taxable === false);
+  if (taxed && !(row.tax_code in lists.taxes)) return { problem: 'tax_code ' + (row.tax_code || '(empty)') + ' is not an AutoCount purchase tax code' };
+  const nontax = untaxed ? found.row.nontax_code : '';
+  if (untaxed && !(nontax in lists.taxes)) {
+    return { problem: 'this bill has lines without GST and the supplier table has no usable nontax_code for it' };
+  }
+  return { codes: { creditor_code: row.creditor_code, account_code: row.account_code, tax_code: taxed ? row.tax_code : '',
+    nontax_code: nontax } };
+}
+// The values.batchGet answer of the Approvals, Suppliers and Lists tabs (in that order): three `values` arrays.
+function apBatchValues(answer, code) {
+  const ranges = answer && answer.statusCode === 200 && answer.body && Array.isArray(answer.body.valueRanges)
+    ? answer.body.valueRanges : null;
+  if (!ranges || ranges.length !== 3) throw new Error(code + ': HTTP ' + (answer && answer.statusCode));
+  return ranges.map((range) => (range && Array.isArray(range.values) ? range.values : []));
+}
+// ==== END xb_ap_approvals.js block "supplier" ====
 
 // ==== BEGIN xb_ap_approvals.js block "hash" (generated: edit n8n-workflows/shared/xb_ap_approvals.js, then run n8n-workflows/scripts/generate_ap_approvals_code.py) ====
 // SHA-256 in plain JavaScript (n8n Code nodes have no crypto module), and the canonical JSON of the AP poster's
@@ -141,13 +312,17 @@ const apNowSgt = (ms) => new Date((ms === undefined ? Date.now() : ms) + 8 * 360
 // (apNoticeProblem). So the columns, status words and wording are fixed, an invoice number shows its last 3
 // characters only, and no amount or free text can pass: the amounts are on the approval page and in the Sheet.
 // facts: { kind: 'AP_APPROVE' or 'AP_POSTED', day: 'YYYY-MM-DD' (Singapore), time: 'HH:MM', page: '' or the
-//   approval page link, counts: { WAITING } or { POSTED, HELD, NOT_POSTED, CANCELLED, DRY_RUN },
-//   entries: up to 20 of { supplier, invoice, dated, state, detail } }
+//   approval page link, counts: { WAITING } or { WAITING, NO_SUPPLIER } (NO_SUPPLIER at least 1: with none, the
+//   notice is exactly the v1 one) or { POSTED, HELD, NOT_POSTED, CANCELLED, DRY_RUN },
+//   entries: up to 20 of { supplier, invoice, dated, state, detail } (AP_APPROVE: NO_SUPPLIER rows first) }
 //   supplier  a name matching AP_NOTICE_NAME_RE, or 'Unknown supplier'
 //   invoice   '...' and the last 1-3 letters or digits of the invoice number, or 'no number'
 //   dated     the invoice date day-first ('5 Nov 2026', apDayFirst), or 'unknown'
 //   detail    POSTED: the AutoCount document number or ''; HELD and NOT_POSTED: the poster's reason codes, or '' when
-//             the row's note was edited by hand; DRY_RUN: 'post' or 'hold'; otherwise ''
+//             the row's note was edited by hand; DRY_RUN: 'post' or 'hold'; NO_SUPPLIER: 'no_mapping',
+//             'creditor_missing' or '' (note edited by hand); otherwise ''
+// A NO_SUPPLIER row shows the CHECK badge (the badge words are one closed set for every notice) with a grey line
+// that starts "No matching supplier".
 const AP_NOTICE_MAX_ENTRIES = 20;
 const AP_NOTICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 &.'-]{0,39}$/;
 // A claude.ai page with a path of at most 80 characters, so the Next line (at most 200) always has room for it.
@@ -160,6 +335,7 @@ const AP_NOTICE_SEE_NOTE = 'see the note in the Sheet';
 // plain word (green posted, amber held, red not posted, grey cancelled and dry run).
 const AP_NOTICE_STATES = {
   WAITING: { word: 'WAITING', tone: 'none' },
+  NO_SUPPLIER: { word: 'CHECK', tone: 'none' },
   POSTED: { word: 'Posted', tone: 'pos' },
   HELD: { word: 'Held', tone: 'warn' },
   NOT_POSTED: { word: 'Not posted', tone: 'neg' },
@@ -167,6 +343,12 @@ const AP_NOTICE_STATES = {
   DRY_RUN: { word: 'Dry run', tone: 'muted' },
 };
 const AP_NOTICE_POSTED_STATES = ['POSTED', 'HELD', 'NOT_POSTED', 'CANCELLED', 'DRY_RUN'];
+const AP_NOTICE_APPROVE_STATES = ['WAITING', 'NO_SUPPLIER'];
+const AP_NOTICE_NO_SUPPLIER_SUB = {
+  no_mapping: 'No matching supplier: add a supplier-table row on the approval page',
+  creditor_missing: 'No matching supplier: the creditor is not in AutoCount yet (ask accounts)',
+  '': 'No matching supplier: see the note in the Sheet',
+};
 const AP_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const AP_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 // 'YYYY-MM-DD' (a real calendar date) -> '5 Nov 2026'; anything else -> 'unknown'.
@@ -190,8 +372,9 @@ function apNoticeRow(entry) {
     ? 'Tried again tonight by itself, no action needed (' : 'Tried again by itself (') + reason + ')';
   if (entry.state === 'NOT_POSTED') sub = 'Fix the cause, clear Approve and tick it again (' + reason + ')';
   if (entry.state === 'DRY_RUN') sub = 'Would ' + entry.detail;
+  if (entry.state === 'NO_SUPPLIER') sub = AP_NOTICE_NO_SUPPLIER_SUB[entry.detail];
   if (sub !== '') row.sub = sub;
-  if (entry.state !== 'WAITING') row.tones = ['none', 'none', 'none', state.tone];
+  if (!AP_NOTICE_APPROVE_STATES.includes(entry.state)) row.tones = ['none', 'none', 'none', state.tone];
   return row;
 }
 // One request for XB Accounts Notice Email: { kind, ref, short, lines, report }. `lines` is the text-only
@@ -199,20 +382,23 @@ function apNoticeRow(entry) {
 function apNoticeRequest(facts) {
   const approve = facts.kind === 'AP_APPROVE';
   const c = facts.counts;
-  const total = approve ? c.WAITING : AP_NOTICE_POSTED_STATES.reduce((sum, state) => sum + c[state], 0);
-  const short = approve ? c.WAITING + ' waiting' : c.POSTED + ' posted, ' + c.HELD + ' held, ' + c.NOT_POSTED
-    + ' not posted, ' + c.CANCELLED + ' cancelled, ' + c.DRY_RUN + ' dry run';
+  const none = approve && c.NO_SUPPLIER > 0 ? c.NO_SUPPLIER : 0;
+  const total = approve ? c.WAITING + none : AP_NOTICE_POSTED_STATES.reduce((sum, state) => sum + c[state], 0);
+  const short = approve ? c.WAITING + ' waiting' + (none ? ', ' + none + ' no supplier' : '') : c.POSTED + ' posted, '
+    + c.HELD + ' held, ' + c.NOT_POSTED + ' not posted, ' + c.CANCELLED + ' cancelled, ' + c.DRY_RUN + ' dry run';
   const rows = facts.entries.map(apNoticeRow);
   const more = total > AP_NOTICE_MAX_ENTRIES ? 'And ' + (total - AP_NOTICE_MAX_ENTRIES) + ' more' : '';
   const where = facts.page !== '' ? 'on the approval page or in the "AP approvals" Sheet: ' + facts.page
     : 'in the "AP approvals" Sheet (Google Drive, Shared with me).';
   const weekday = AP_WEEKDAYS[new Date(facts.day + 'T00:00:00Z').getUTCDay()];
   const report = {
-    title: approve ? total + (total === 1 ? ' invoice' : ' invoices') + ' to approve' : 'Invoice posting, last 24 hours',
+    title: !approve ? 'Invoice posting, last 24 hours' : none ? c.WAITING + ' to approve, ' + none + ' with no matching supplier'
+      : total + (total === 1 ? ' invoice' : ' invoices') + ' to approve',
     status: approve || c.POSTED + c.HELD + c.NOT_POSTED > 0 ? 'TO DO' : 'INFO',
     period: weekday + ' ' + apDayFirst(facts.day) + ', ' + facts.time + ' SGT',
-    headline: approve ? 'Nothing posts into AutoCount until someone ticks Approve. Totals and PDFs are in the Sheet.'
-      : 'In the last 24 hours: ' + short + '.',
+    headline: !approve ? 'In the last 24 hours: ' + short + '.'
+      : 'Nothing posts into AutoCount until someone ticks Approve. Totals and PDFs are in the Sheet.' + (none
+        ? ' A bill with no matching supplier needs a supplier-table row and its creditor in AutoCount first.' : ''),
     kpis: [],
     sections: [{
       heading: '',
@@ -239,9 +425,9 @@ function apNoticeFacts(request) {
   if (!ref || apDayFirst(ref[1]) === 'unknown') return { problem: 'NOTICE_REF' };
   let counts;
   if (approve) {
-    const m = /^(\d{1,4}) waiting$/.exec(request.short);
+    const m = /^(\d{1,4}) waiting(?:, ([1-9]\d{0,3}) no supplier)?$/.exec(request.short);
     if (!m) return { problem: 'NOTICE_SHORT' };
-    counts = { WAITING: Number(m[1]) };
+    counts = m[2] ? { WAITING: Number(m[1]), NO_SUPPLIER: Number(m[2]) } : { WAITING: Number(m[1]) };
   } else {
     const m = /^(\d{1,4}) posted, (\d{1,4}) held, (\d{1,4}) not posted, (\d{1,4}) cancelled, (\d{1,4}) dry run$/
       .exec(request.short);
@@ -258,10 +444,11 @@ function apNoticeFacts(request) {
   const entries = [];
   for (const row of report.sections[0].rows.slice(0, AP_NOTICE_MAX_ENTRIES)) {
     const [supplier, invoice, dated, word] = row.cells;
+    // CHECK is NO_SUPPLIER: the only state with that word.
     const state = Object.keys(AP_NOTICE_STATES).find((name) => AP_NOTICE_STATES[name].word === word);
     // The muted "And <n> more" row has no status word: it is not an entry, and the rebuild checks it.
     if (!state && row.style === 'muted') break;
-    if (!state || (state === 'WAITING') !== approve) return { problem: 'NOTICE_REPORT_VALUE' };
+    if (!state || AP_NOTICE_APPROVE_STATES.includes(state) !== approve) return { problem: 'NOTICE_REPORT_VALUE' };
     const date = /^(\d{1,2}) ([A-Z][a-z]{2}) (20\d{2})$/.exec(dated);
     const iso = date && AP_MONTHS.includes(date[2]) ? date[3] + '-' + String(AP_MONTHS.indexOf(date[2]) + 1).padStart(2, '0')
       + '-' + date[1].padStart(2, '0') : '';
@@ -274,9 +461,14 @@ function apNoticeFacts(request) {
     if (state === 'POSTED' && sub !== '') detail = sub.slice('AutoCount '.length);
     if (state === 'HELD' || state === 'NOT_POSTED') detail = inner === AP_NOTICE_SEE_NOTE ? '' : String(inner);
     if (state === 'DRY_RUN') detail = sub.slice('Would '.length);
+    if (state === 'NO_SUPPLIER') {
+      const known = Object.keys(AP_NOTICE_NO_SUPPLIER_SUB).find((key) => AP_NOTICE_NO_SUPPLIER_SUB[key] === sub);
+      detail = known === undefined ? null : known;
+    }
     const codesOk = detail === '' || (AP_NOTICE_CODES_RE.test(detail) && detail.length <= AP_NOTICE_MAX_CODES);
     const detailOk = {
       WAITING: detail === '',
+      NO_SUPPLIER: detail !== null,
       POSTED: detail === '' || AP_NOTICE_DOC_NO_RE.test(detail),
       HELD: codesOk,
       NOT_POSTED: codesOk,
@@ -289,6 +481,7 @@ function apNoticeFacts(request) {
   // As many entries as the counts say (at most 20), and no state more often than its count (exactly as often
   // when all are listed).
   if (entries.length !== Math.min(total, AP_NOTICE_MAX_ENTRIES)) return { problem: 'NOTICE_REPORT_VALUE' };
+  if (entries.some((entry) => !(entry.state in counts))) return { problem: 'NOTICE_REPORT_VALUE' };
   const listed = (state) => entries.filter((entry) => entry.state === state).length;
   if (Object.keys(counts).some((state) => listed(state) > counts[state]
     || (total <= AP_NOTICE_MAX_ENTRIES && listed(state) !== counts[state]))) return { problem: 'NOTICE_REPORT_VALUE' };

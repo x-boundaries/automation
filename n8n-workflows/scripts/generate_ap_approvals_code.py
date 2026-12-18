@@ -22,20 +22,24 @@ SOURCE = ROOT / "n8n-workflows" / "shared" / "xb_ap_approvals.js"
 # workflow file -> {Code node name: [block names, in the order they appear in the node]}
 TARGETS = {
     "ap_approvals_add_row.workflow.json": {
-        "Validate Row Request": ["hash"],
-        "Find Existing Row": ["sheet"],
+        "Validate Row Request": ["sheet", "hash", "supplier"],
+        "Find Existing Row": ["sheet", "supplier"],
         "Compare Pending File": ["hash"],
     },
     "ap_approvals_save_queue_file.workflow.json": {
         "Validate Save Request": ["hash"],
     },
     "ap_approvals_sync.workflow.json": {
-        "Plan Sync": ["sheet"],
-        "Decide Changes": ["sheet", "hash"],
+        "Plan Sync": ["sheet", "supplier"],
+        "Decide Changes": ["sheet", "hash", "supplier"],
         "Check Sheet Updated": ["sheet"],
     },
     "ap_approvals_daily_notices.workflow.json": {
-        "Build Daily Notices": ["sheet", "notice"],
+        "Build Daily Notices": ["sheet", "supplier", "notice"],
+    },
+    # The supplier table's Lists tab (#197 v2).
+    "ap_approvals_refresh_lists.workflow.json": {
+        "Build Lists Update": ["sheet", "hash", "supplier"],
     },
     # The sender checks each daily notice by rebuilding it with the same "notice" block (email tables E4).
     "accounts_notice_email.workflow.json": {

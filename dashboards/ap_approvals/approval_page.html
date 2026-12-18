@@ -6,8 +6,9 @@
 <style>
 /* AP approvals page (#117, runbook docs/ap_approvals.md). Finds the `AP approvals` Sheet by itself through the viewer's
    own Google Drive connector (exact title, spreadsheets only; zero or several matches stop with a plain message),
-   reads its `Approvals` tab through the viewer's own Google Sheets connector and writes only the approve or undo cell
-   of one row. No Sheet id and no invoice data are kept in this file.
+   reads its `Approvals`, `Suppliers` and `Lists` tabs through the viewer's own Google Sheets connector and writes
+   only the approve or undo cell of one row, one AutoCount code cell of a waiting bill, or the cells of one
+   supplier-table row (#197 v2). No Sheet id and no invoice data are kept in this file.
    Layout follows the XB Performance Hub: a navy band card, controls on the right with Reload last, white cards on
    sand. Waiting invoices first, each with one big Approve button; posted and held rows plainly labelled. */
 /* Colours and fonts from the private XB brand guide (Drive). Change them there first. */
@@ -116,7 +117,7 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
 .msg .next { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 4px; }
 
 /* Count tiles */
-.strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.strip { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
 .tile { background: var(--xb-surface); border: 1px solid var(--xb-line); border-radius: var(--xb-radius-card); padding: 14px 16px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .tile .n { font: 600 28px/1.2 var(--xb-font-num); font-variant-numeric: tabular-nums; }
 .tile .l { font-size: 13px; color: var(--xb-muted); }
@@ -174,6 +175,22 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   .dialog .btns button { flex: 1 1 auto; }
 }
 @media (prefers-reduced-motion: no-preference) { button { transition: border-color 0.15s, opacity 0.15s; } }
+
+/* v2 (#197): bills, the supplier table and the AutoCount code drop-downs. */
+.tile.crit { border-color: var(--xb-crit); }
+select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid var(--xb-line-strong); border-radius: var(--xb-radius-control);
+  background: var(--xb-surface); color: var(--xb-ink); width: 100%; min-width: 0; max-width: 100%; }
+.codes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 12px; margin-top: 6px; max-width: 640px; }
+.codes label { margin-bottom: 2px; }
+.flags { display: flex; flex-wrap: wrap; gap: 6px; }
+.sup-row .who .ref { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.sup-row .chip, .flags .chip { white-space: normal; }
+.form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
+.form .wide { grid-column: 1 / -1; }
+.form .help { font-size: 12px; color: var(--xb-muted); margin-top: 4px; }
+@media (max-width: 640px) {
+  .codes, .form { grid-template-columns: minmax(0, 1fr); }
+}
 </style>
 
 <div class="shell">
@@ -190,7 +207,7 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   </header>
 
   <div class="controls">
-    <p class="lead">Approve consignment invoices that were checked as MATCH. Your tick goes into the AP approvals Sheet under your name; the automation posts it into AutoCount within about 15 minutes.</p>
+    <p class="lead">Approve supplier bills and consignment invoices. Your tick goes into the AP approvals Sheet under your name; the automation posts it into AutoCount within about 15 minutes.</p>
     <div class="right">
       <button id="refreshBtn" type="button">Reload</button>
     </div>
@@ -199,19 +216,27 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   <div id="pageMsg" hidden></div>
 
   <div id="work" class="work" hidden>
+    <div id="tablesMsg" hidden></div>
     <div class="strip" aria-label="Counts by status">
       <div class="tile lead"><span class="n" id="cWaiting">-</span><span class="l">Waiting for approval</span></div>
+      <div class="tile crit"><span class="n" id="cNoSup">-</span><span class="l">No matching supplier</span></div>
       <div class="tile"><span class="n" id="cTicked">-</span><span class="l">Approved, not picked up yet</span></div>
       <div class="tile"><span class="n" id="cPosted">-</span><span class="l">Posted into AutoCount</span></div>
       <div class="tile"><span class="n" id="cAttention">-</span><span class="l">Held or dry run</span></div>
     </div>
+
+    <section class="card" id="noSupSection" aria-labelledby="noSupTitle" hidden>
+      <div class="card-head"><div class="title"><h2 id="noSupTitle">No matching supplier</h2><span class="count" id="noSupCount"></span></div></div>
+      <p class="hint">These bills cannot be approved yet. Add a supplier-table row for each (or ask accounts to create the creditor in AutoCount); the bill moves to Waiting at the next sync, within about 15 minutes.</p>
+      <div id="noSupBody" class="list"></div>
+    </section>
 
     <section class="card" aria-labelledby="waitTitle">
       <div class="card-head">
         <div class="title"><h2 id="waitTitle">Waiting for approval</h2><span class="count" id="waitCount"></span></div>
         <button id="approveAllBtn" class="quiet" type="button" hidden>Approve all waiting</button>
       </div>
-      <p class="hint">Each invoice was checked as MATCH against our sales report. Open the invoice and the check note before you approve.</p>
+      <p class="hint">Open the bill before you approve. A bill posts with the creditor, account and tax code shown on it: change them here first if they are wrong. Red chips are what the reader found odd. Consignment invoices were checked as MATCH against our sales report.</p>
       <div id="waitBody" class="list"></div>
     </section>
 
@@ -225,6 +250,16 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
       <div class="card-head"><div class="title"><h2 id="otherTitle">Held and other invoices</h2><span class="count" id="otherCount"></span></div></div>
       <p class="hint">Approved, held, dry run, undo asked and cancelled rows. Each note says what to do next; act on them in the Sheet.</p>
       <div id="otherBody" class="list"></div>
+    </section>
+
+    <section class="card" aria-labelledby="supTitle">
+      <div class="card-head">
+        <div class="title"><h2 id="supTitle">Supplier table</h2><span class="count" id="supCount"></span></div>
+        <button id="supAddBtn" class="quiet" type="button">Add a supplier row</button>
+      </div>
+      <p class="hint">Which AutoCount creditor, account and tax code each kind of bill posts to. A row with no match value takes every bill of its source; give the registration number or sender address when one source has several suppliers. The creditor must already exist in AutoCount (accounts create it there).</p>
+      <p class="hint" id="listsAt"></p>
+      <div id="supBody" class="list"></div>
     </section>
   </div>
 
@@ -242,6 +277,28 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
       <button id="dlgCancel" class="quiet" type="button">Cancel</button>
       <button id="dlgOk" type="button">Confirm</button>
     </div>
+  </div>
+</div>
+
+<div id="supOverlay" class="overlay" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="supFormTitle">
+    <h2 id="supFormTitle">Supplier-table row</h2>
+    <p id="supFormIntro" class="hint"></p>
+    <form id="supForm" class="form">
+      <div><label for="supSource">Source</label><select id="supSource"></select></div>
+      <div><label for="supMatch">Match value</label><input id="supMatch" type="text" autocomplete="off" spellcheck="false">
+        <p class="help">Registration number or sender address on the bill. Empty: every bill of this source (not allowed for the AP inbox).</p></div>
+      <div class="wide"><label for="supLabel">Supplier name shown in the Sheet</label><input id="supLabel" type="text" autocomplete="off"></div>
+      <div><label for="supCreditor">AutoCount creditor</label><select id="supCreditor"></select></div>
+      <div><label for="supAccount">Expense account</label><select id="supAccount"></select></div>
+      <div><label for="supTax">Tax code (lines with GST)</label><select id="supTax"></select></div>
+      <div><label for="supNontax">Tax code (lines without GST)</label><select id="supNontax"></select></div>
+      <p id="supErr" class="field-err wide" role="alert" hidden></p>
+      <div class="btns wide">
+        <button id="supCancel" class="quiet" type="button">Cancel</button>
+        <button id="supSave" type="submit">Save to the supplier table</button>
+      </div>
+    </form>
   </div>
 </div>
 
@@ -267,15 +324,37 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   'use strict';
   const DRIVE = 'Google Drive';
   const SHEETS = 'Google Sheets';
-  // The Sheet's exact title and its tab are fixed here; the runbook (docs/ap_approvals.md) creates them so.
+  // The Sheet's exact title and its tabs are fixed here; the runbook (docs/ap_approvals.md) creates them so.
   const SHEET_TITLE = 'AP approvals';
   const TAB = 'Approvals';
+  const SUP_TAB = 'Suppliers';
+  const LIST_TAB = 'Lists';
   const SHEET_MIME = 'application/vnd.google-apps.spreadsheet';
   const FIND_QUERY = "title = '" + SHEET_TITLE + "' and mimeType = '" + SHEET_MIME + "' and trashed = false";
   const FIND_MAX_PAGES = 5;
-  // Same columns as AP_HEADERS in n8n-workflows/shared/xb_ap_approvals.js (a test keeps them equal).
+  // Same columns as AP_HEADERS, AP_SUPPLIER_HEADERS and AP_LISTS_HEADERS in n8n-workflows/shared/xb_ap_approvals.js
+  // (a test keeps them equal).
   const HEADERS = ['row_id', 'supplier', 'invoice_no', 'invoice_date', 'due_date', 'total', 'check_result', 'pdf_link',
-    'check_note_link', 'approve', 'undo', 'status', 'status_at', 'ac2_doc_no', 'note'];
+    'check_note_link', 'approve', 'undo', 'status', 'status_at', 'ac2_doc_no', 'note',
+    'creditor_code', 'account_code', 'tax_code', 'check_flags'];
+  const SUP_HEADERS = ['source', 'match_value', 'supplier_label', 'handling', 'creditor_code', 'account_code', 'tax_code',
+    'nontax_code', 'note'];
+  const LIST_HEADERS = ['creditor_code', 'creditor_name', 'creditor_active', 'account_code', 'account_name',
+    'account_type', 'account_active', 'tax_code', 'tax_rate', 'tax_description', 'as_at'];
+  // The bill sources of the invoice reader (AP_BILL_SOURCES); a bill's row id starts with its source.
+  const BILL_SOURCES = ['energygrid', 'simba', 'courier', 'town_council', 'ap_inbox'];
+  const SOURCE_NAMES = { energygrid: 'Electricity (EnergyGrid)', simba: 'SIMBA', courier: 'Courier', town_council: 'Town Council',
+    ap_inbox: 'AP inbox folder', consignment: 'Consignment' };
+  const MATCH_REQUIRED = ['ap_inbox'];
+  const CODES = ['creditor_code', 'account_code', 'tax_code'];
+  const CODE_NAMES = { creditor_code: 'Creditor', account_code: 'Account', tax_code: 'Tax code' };
+  const FLAG_WORDS = { sums_off: 'Sums do not add up', gst_off: 'GST is not 9%', not_in_pdf: 'Not found in the PDF',
+    scanned: 'Scanned bill', supplier_mismatch: 'Supplier name differs', date_odd: 'Odd date', total_jump: 'Total much higher than usual' };
+  const CODE_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,22}[\x21-\x7E])?$/;
+  const LABEL_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,58}[\x21-\x7E])?$/;
+  const MATCH_RE = /^[\x21-\x7E](?:[\x20-\x7E]{0,98}[\x21-\x7E])?$/;
+  // Typed text that a Sheet would read as a formula is refused.
+  const FORMULA_RE = /^[=+@]/;
   const ROW_ID_RE = /^[a-z0-9][a-z0-9_-]{7,63}$/;
   const SHEET_ID_RE = /^[A-Za-z0-9_-]{20,100}$/;
   const STORE_KEY = 'xb-ap-approvals-pick';
@@ -285,7 +364,8 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   let mcp = null;            // resolved connector namespace, or null
   let mcpReady = null;       // promise of the above
   // source: 'drive' (found by its exact title) or 'pick' (chosen by hand in this browser).
-  const state = { source: 'drive', sheetId: '', rows: [], col: null, busy: false, stopped: '' };
+  // sup and lists are null when their tab could not be read (tablesErr says why): bills then cannot be changed here.
+  const state = { source: 'drive', sheetId: '', rows: [], col: null, sup: null, lists: null, tablesErr: '', busy: false, stopped: '' };
 
   // ---------- small helpers (every value from the Sheet or Drive is set as text, never markup) ----------
   function el(tag, attrs, children) {
@@ -305,6 +385,8 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   }
   function setPhase(p) { document.documentElement.setAttribute('data-ap-state', p); }
   function ticked(v) { return v === true || String(v).trim().toUpperCase() === 'TRUE'; }
+  function cell(v) { return v === undefined || v === null ? '' : String(v).trim(); }
+  function matchKey(v) { return cell(v).toLowerCase().replace(/\s+/g, ''); }
   function money(v) {
     const n = Number(String(v).replace(/[^0-9.\-]/g, ''));
     if (String(v).trim() === '' || !Number.isFinite(n)) return { n: null, text: String(v) };
@@ -332,7 +414,7 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
     while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); }
     return s;
   }
-  function tabRange(cells) { return "'" + TAB.replace(/'/g, "''") + "'" + (cells ? '!' + cells : ''); }
+  function tabRange(tab, cells) { return "'" + tab.replace(/'/g, "''") + "'" + (cells ? '!' + cells : ''); }
   function sheetUrl(id) { return 'https://docs.google.com/spreadsheets/d/' + id + '/edit'; }
   function sheetIdFrom(text) {
     const t = String(text || '').trim();
@@ -355,15 +437,18 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
 
   // ---------- messages ----------
   // parts: { title, detail, code, list: [nodes or strings], next: [nodes] }
-  function showMsg(kind, parts) {
-    const box = $('pageMsg');
-    box.replaceChildren(el('div', { class: 'msg ' + (kind || ''), role: kind === 'crit' ? 'alert' : 'status' }, [
+  function msgBox(kind, parts) {
+    return el('div', { class: 'msg ' + (kind || ''), role: kind === 'crit' ? 'alert' : 'status' }, [
       el('strong', { text: parts.title }),
       parts.detail ? el('span', { text: parts.detail }) : null,
       parts.list && parts.list.length ? el('ul', null, parts.list.map((x) => el('li', null, [x]))) : null,
       parts.next && parts.next.length ? el('div', { class: 'next' }, parts.next) : null,
       parts.code ? el('span', { class: 'code', text: parts.code }) : null,
-    ]));
+    ]);
+  }
+  function showMsg(kind, parts) {
+    const box = $('pageMsg');
+    box.replaceChildren(msgBox(kind, parts));
     box.hidden = false;
   }
   function clearMsg() { $('pageMsg').hidden = true; $('pageMsg').replaceChildren(); }
@@ -383,7 +468,7 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
       approval_required: ['This needs your approval.', 'Select Reload and allow ' + svc + ' when claude.ai asks.'],
       tool_error: [svc + ' refused the request.', svc === DRIVE ? 'Select Reload. If it keeps failing, tick the boxes in the Sheet itself.'
         : 'Check that the Sheet is shared with you as an editor and still has its Approvals tab.'],
-      server_unavailable: [svc + ' did not answer in time.', 'Select Reload in a minute. A tick that was being written may or may not have landed: Reload shows which.'],
+      server_unavailable: [svc + ' did not answer in time.', 'Select Reload in a minute. A change that was being written may or may not have landed: Reload shows which.'],
       held_export: ['Connectors cannot run on this copy of the page.', (err && err.message) || 'Open the page on claude.ai, or tick the boxes in the Sheet itself.'],
       response_too_large: ['The Sheet is too large to read here.', 'Archive old finished rows to another tab, then select Reload.'],
       not_granted: ['This view cannot use connectors.', 'Open the page on claude.ai, or tick the boxes in the Sheet itself.'],
@@ -438,21 +523,29 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
     }
     return { files: found, more: true };
   }
-  async function readSheet() {
-    const p = await call(SHEETS, 'get_values', { spreadsheetId: state.sheetId, range: tabRange('') });
+  async function readTab(tab) {
+    const p = await call(SHEETS, 'get_values', { spreadsheetId: state.sheetId, range: tabRange(tab, '') });
     if (!p || !Array.isArray(p.values)) throw { code: 'tool_error', svc: SHEETS };
     return p.values;
   }
-  function parse(values) {
-    if (!values.length) throw { sheet: 'The Approvals tab is empty: row 1 must hold the column names.' };
+  function readSheet() { return readTab(TAB); }
+  async function writeCells(tab, range, values) {
+    await call(SHEETS, 'update_values', { spreadsheetId: state.sheetId, range: tabRange(tab, range), values });
+  }
+  function headerCols(values, names, tab) {
+    if (!values.length) throw { sheet: 'The ' + tab + ' tab is empty: row 1 must hold the column names.' };
     const header = values[0].map((h) => String(h == null ? '' : h).trim());
     const col = {};
-    for (const name of HEADERS) {
+    for (const name of names) {
       const at = header.indexOf(name);
-      if (at < 0) throw { sheet: 'Column "' + name + '" is missing from row 1 of the Approvals tab.' };
-      if (header.indexOf(name, at + 1) >= 0) throw { sheet: 'Column "' + name + '" appears twice in row 1 of the Approvals tab.' };
+      if (at < 0) throw { sheet: 'Column "' + name + '" is missing from row 1 of the ' + tab + ' tab.' };
+      if (header.indexOf(name, at + 1) >= 0) throw { sheet: 'Column "' + name + '" appears twice in row 1 of the ' + tab + ' tab.' };
       col[name] = at;
     }
+    return col;
+  }
+  function parse(values) {
+    const col = headerCols(values, HEADERS, TAB);
     const rows = [];
     values.slice(1).forEach((cells, i) => {
       const get = (n) => { const v = Array.isArray(cells) ? cells[col[n]] : ''; return v == null ? '' : v; };
@@ -464,6 +557,10 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
       r.approve = ticked(get('approve'));
       r.undo = ticked(get('undo'));
       r.status = String(get('status')).trim().toUpperCase();
+      for (const n of CODES) r[n] = cell(get(n));
+      r.source = BILL_SOURCES.find((s) => id.startsWith(s + '-')) || '';
+      r.bill = r.source !== '';
+      r.flags = cell(get('check_flags')).split(',').map((f) => f.trim()).filter(Boolean);
       rows.push(r);
     });
     const count = {};
@@ -471,11 +568,78 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
     rows.forEach((r) => { r.duplicate = count[r.row_id] > 1; });
     return { col, rows };
   }
+  // The Suppliers tab: every non-empty row with its Sheet row number, its cells and what is wrong with it ('' = usable).
+  function parseSuppliers(values) {
+    const col = headerCols(values, SUP_HEADERS, SUP_TAB);
+    const rows = [];
+    let last = 1;
+    values.slice(1).forEach((cells, i) => {
+      const r = { row_number: i + 2 };
+      for (const n of SUP_HEADERS) r[n] = cell(Array.isArray(cells) ? cells[col[n]] : '');
+      if (Array.isArray(cells) && cells.some((v) => cell(v) !== '')) last = i + 2;
+      if (!SUP_HEADERS.some((n) => r[n] !== '')) return;
+      const post = r.handling === 'post';
+      r.problem = !(BILL_SOURCES.includes(r.source) || r.source === 'consignment') ? 'unknown source'
+        : (r.source === 'consignment') !== (r.handling === 'consignment') || !['post', 'consignment'].includes(r.handling) ? 'handling'
+          : MATCH_REQUIRED.includes(r.source) && r.match_value === '' ? 'no match value'
+            : !LABEL_RE.test(r.supplier_label) ? 'supplier name'
+              : !CODE_RE.test(r.creditor_code) ? 'creditor code'
+                : post && !CODE_RE.test(r.account_code) ? 'account code'
+                  : post && !CODE_RE.test(r.tax_code) ? 'tax code' : '';
+      rows.push(r);
+    });
+    return { col, rows, next: last + 1, width: Math.max(...Object.values(col)) + 1 };
+  }
+  // The Lists tab (written hourly by AP Approvals - Refresh Lists from the AutoCount exports).
+  function parseLists(values) {
+    const col = headerCols(values, LIST_HEADERS, LIST_TAB);
+    const lists = { creditors: [], accounts: [], taxes: [], creditor: Object.create(null), account: Object.create(null),
+      tax: Object.create(null), as_at: '' };
+    values.slice(1).forEach((cells) => {
+      const get = (n) => cell(Array.isArray(cells) ? cells[col[n]] : '');
+      const add = (kind, code, item) => {
+        if (!CODE_RE.test(code) || code in lists[kind]) return;
+        lists[kind][code] = item;
+        lists[kind === 'tax' ? 'taxes' : kind + 's'].push(item);
+      };
+      add('creditor', get('creditor_code'), { code: get('creditor_code'), name: get('creditor_name'), active: get('creditor_active').toUpperCase() === 'TRUE' });
+      add('account', get('account_code'), { code: get('account_code'), name: get('account_name'), active: get('account_active').toUpperCase() === 'TRUE' });
+      add('tax', get('tax_code'), { code: get('tax_code'), name: get('tax_description'), active: true });
+      if (!lists.as_at && get('as_at')) lists.as_at = get('as_at');
+    });
+    return lists;
+  }
+  // The supplier-table rows a bill matches (same rule as apFindSupplier in xb_ap_approvals.js).
+  function supplierHits(sup, source, refs) {
+    const keys = refs.map(matchKey).filter(Boolean);
+    return sup.rows.filter((s) => s.source === source && (matchKey(s.match_value) === '' || keys.includes(matchKey(s.match_value))));
+  }
+  // What a NO_SUPPLIER note says (the note is written by Add Row and Sync): reason, registration number, sender, creditor.
+  function noSupplierFacts(r) {
+    const note = String(r.note || '');
+    const reason = (/^No matching supplier \((no_mapping|creditor_missing)\)/.exec(note) || [])[1] || '';
+    const reg = (/registration number on the bill ([A-Z0-9-]{5,20})/.exec(note) || [])[1] || '';
+    const sender = (/sent by ([^\s,()]+@[^\s,()]+)/.exec(note) || [])[1] || '';
+    const creditor = (/sends this bill to creditor (\S+?),/.exec(note) || [])[1] || '';
+    return { reason, reg, sender: sender.replace(/\.$/, ''), creditor };
+  }
+  // A code's problem against the Lists tab, or ''.
+  function codeProblem(name, value) {
+    const l = state.lists;
+    if (!l) return '';
+    if (value === '') return CODE_NAMES[name] + ' is empty';
+    const item = name === 'creditor_code' ? l.creditor[value] : name === 'account_code' ? l.account[value] : l.tax[value];
+    if (!item) return CODE_NAMES[name] + ' ' + value + ' is not in the AutoCount list';
+    if (!item.active) return CODE_NAMES[name] + ' ' + value + ' is not active in AutoCount';
+    return '';
+  }
+  function billProblems(r) { return r.bill ? CODES.map((n) => codeProblem(n, r[n])).filter(Boolean) : []; }
 
   // ---------- rendering ----------
   const STATUS = {
     WAITING: ['Waiting', 'info'], APPROVED: ['Approved', 'info'], UNDO_REQUESTED: ['Undo asked', 'warn'],
     DRY_RUN: ['Dry run', 'warn'], HELD: ['Held', 'crit'], POSTED: ['Posted', 'good'], CANCELLED: ['Cancelled', 'info'],
+    NO_SUPPLIER: ['No matching supplier', 'crit'],
   };
   function chip(text, kind) { return el('span', { class: 'chip ' + kind, text }); }
   function statusChip(r) { const s = STATUS[r.status]; return s ? chip(s[0], s[1]) : chip(r.status || 'No status', 'crit'); }
@@ -485,11 +649,13 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
     return el('div', { class: 'who' }, [
       el('div', { class: 'sup', text: r.supplier || 'Unknown supplier' }),
       el('div', { class: 'ref', text: ref.join(' · ') }),
-      el('div', { class: 'tags' }, (extra || []).concat([safeLink(r.pdf_link, 'Invoice PDF'), safeLink(r.check_note_link, 'Check note')])),
+      el('div', { class: 'tags' }, (extra || []).concat([safeLink(r.pdf_link, r.bill ? 'Bill PDF' : 'Invoice PDF'), safeLink(r.check_note_link, 'Check note')])),
+      r.flags && r.flags.length ? el('div', { class: 'flags' }, r.flags.map((f) => chip(FLAG_WORDS[f] || f, 'crit'))) : null,
     ]);
   }
   function amount(r) { return el('div', { class: 'amt' }, [el('span', { class: 'v', text: money(r.total).text || '-' }), el('span', { class: 'k', text: 'Total' })]); }
   function checkChip(r) {
+    if (r.bill) return chip(SOURCE_NAMES[r.source] + ' bill', 'info');
     const c = String(r.check_result || '').trim().toUpperCase();
     return c === 'MATCH' ? chip('Checked: match', 'good') : chip('Check: ' + (c || 'none'), 'crit');
   }
@@ -497,33 +663,92 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   function usable(r) { return r.valid && !r.duplicate; }
   function groups() {
     const rows = state.rows;
+    const noSup = rows.filter((r) => usable(r) && r.status === 'NO_SUPPLIER');
     const waiting = rows.filter((r) => usable(r) && r.status === 'WAITING' && !r.approve && !r.undo);
     const tickedRows = rows.filter((r) => usable(r) && r.status === 'WAITING' && (r.approve || r.undo));
     const posted = rows.filter((r) => usable(r) && r.status === 'POSTED');
-    const other = rows.filter((r) => !waiting.includes(r) && !tickedRows.includes(r) && !posted.includes(r));
-    return { waiting, tickedRows, posted, other };
+    const other = rows.filter((r) => !noSup.includes(r) && !waiting.includes(r) && !tickedRows.includes(r) && !posted.includes(r));
+    // Approve all takes only rows that can be approved as they stand (bills with good codes).
+    const approvable = waiting.filter((r) => !billProblems(r).length && (!r.bill || state.lists));
+    return { noSup, waiting, tickedRows, posted, other, approvable };
+  }
+  function optionsFor(name) {
+    const l = state.lists;
+    const items = name === 'creditor_code' ? l.creditors : name === 'account_code' ? l.accounts : l.taxes;
+    return items.filter((x) => x.active).map((x) => [x.code, x.code + (x.name ? ' · ' + x.name : '')]);
+  }
+  function select(id, name, value, attrs, blank) {
+    const opts = optionsFor(name);
+    if (value !== '' && !opts.some((o) => o[0] === value)) opts.unshift([value, value + ' (not usable)']);
+    if (value === '' || blank) opts.unshift(['', blank || '(choose)']);
+    const s = el('select', Object.assign({ id }, attrs || {}), opts.map(([v, t]) => {
+      const o = el('option', { value: v, text: t });
+      if (v === value) o.selected = true;
+      return o;
+    }));
+    s.value = value;
+    return s;
+  }
+  function codeBlock(r) {
+    if (!state.lists) return el('p', { class: 'note', text: 'Codes: ' + CODES.map((n) => r[n] || '-').join(' · ') });
+    return el('div', { class: 'codes' }, CODES.map((n) => {
+      const id = 'code-' + n + '-' + r.row_number;
+      return el('div', null, [el('label', { for: id, text: CODE_NAMES[n] }),
+        select(id, n, r[n], { 'data-code': n, 'data-row': r.row_id })]);
+    }));
   }
   function render() {
-    const { waiting, tickedRows, posted, other } = groups();
+    const { noSup, waiting, tickedRows, posted, other, approvable } = groups();
     $('cWaiting').textContent = String(waiting.length);
+    $('cNoSup').textContent = String(noSup.length);
     $('cTicked').textContent = String(tickedRows.filter((r) => r.approve && !r.undo).length);
     $('cPosted').textContent = String(posted.length);
     $('cAttention').textContent = String(state.rows.filter((r) => r.status === 'HELD' || r.status === 'DRY_RUN').length);
 
-    const waitItems = waiting.map((r) => item([who(r, [checkChip(r)]), amount(r), el('div', { class: 'act' }, [
-      el('button', { type: 'button', class: 'big', 'data-approve': r.row_id, 'aria-label': 'Approve ' + labelOf(r), text: 'Approve' })])]))
-      .concat(tickedRows.map((r) => {
-        const shown = r.approve && r.undo ? [chip('Both boxes ticked', 'crit'), 'Clear Undo in the Sheet.']
-          : r.approve ? [chip('Approved', 'good'), 'Waiting for the next sync, within about 15 minutes.']
-            : [chip('Undo ticked', 'warn'), 'Undo does nothing on a waiting invoice: clear it in the Sheet.'];
-        return item([who(r, [checkChip(r)]), amount(r), el('div', { class: 'act' }, [shown[0], el('span', { class: 'sub', text: shown[1] })])]);
-      }));
-    $('waitBody').replaceChildren(...(waitItems.length ? waitItems : [el('p', { class: 'empty', text: 'No invoice is waiting for approval. New ones appear here after the consignment check marks them MATCH.' })]));
+    const tm = $('tablesMsg');
+    if (state.tablesErr) {
+      tm.replaceChildren(msgBox('warn', { title: 'The supplier table or the AutoCount lists could not be read.',
+        detail: state.tablesErr + ' Consignment invoices can still be approved; bills cannot be changed or approved here until this is fixed.' }));
+      tm.hidden = false;
+    } else { tm.hidden = true; tm.replaceChildren(); }
+
+    const noSupItems = noSup.map((r) => {
+      const f = noSupplierFacts(r);
+      const acts = [];
+      if (r.approve || r.undo) acts.push(chip('Box ticked', 'crit'), el('span', { class: 'sub', text: 'A tick here does nothing: clear it in the Sheet.' }));
+      if (state.sup && f.reason !== 'creditor_missing') {
+        acts.push(el('button', { type: 'button', class: 'big', 'data-addsup': r.row_id, text: 'Add to supplier table' }));
+      } else if (state.sup && f.reason === 'creditor_missing') {
+        const hits = supplierHits(state.sup, r.source, [f.reg, f.sender]);
+        if (hits.length === 1) acts.push(el('button', { type: 'button', class: 'quiet big', 'data-editsup': String(hits[0].row_number), text: 'Change the creditor' }));
+        acts.push(el('span', { class: 'sub', text: 'Or ask accounts to create creditor ' + (f.creditor || '?') + ' in AutoCount.' }));
+      }
+      return item([el('div', { class: 'who' }, [who(r, [checkChip(r), chip('No matching supplier', 'crit')]),
+        el('p', { class: 'note', text: r.note || '' })]), amount(r), el('div', { class: 'act' }, acts)]);
+    });
+    $('noSupBody').replaceChildren(...noSupItems);
+    $('noSupSection').hidden = !noSupItems.length;
+    $('noSupCount').textContent = noSupItems.length ? String(noSupItems.length) : '';
+
+    const waitItems = waiting.map((r) => {
+      const problems = billProblems(r);
+      const blocked = r.bill && (!state.lists || problems.length);
+      const act = el('div', { class: 'act' }, [
+        el('button', { type: 'button', class: 'big', 'data-approve': r.row_id, 'aria-label': 'Approve ' + labelOf(r), text: 'Approve' }),
+        blocked ? el('span', { class: 'sub', text: problems.length ? 'Fix first: ' + problems.join('; ') + '.' : 'The AutoCount lists could not be read.' }) : null]);
+      if (blocked) act.firstChild.setAttribute('data-blocked', '1');
+      return item([el('div', { class: 'who' }, [who(r, [checkChip(r)]), r.bill ? codeBlock(r) : null]), amount(r), act]);
+    }).concat(tickedRows.map((r) => {
+      const shown = r.approve && r.undo ? [chip('Both boxes ticked', 'crit'), 'Clear Undo in the Sheet.']
+        : r.approve ? [chip('Approved', 'good'), r.note && r.note.startsWith('Not sent for posting') ? r.note : 'Waiting for the next sync, within about 15 minutes.']
+          : [chip('Undo ticked', 'warn'), 'Undo does nothing on a waiting invoice: clear it in the Sheet.'];
+      return item([who(r, [checkChip(r)]), amount(r), el('div', { class: 'act' }, [shown[0], el('span', { class: 'sub', text: shown[1] })])]);
+    }));
+    $('waitBody').replaceChildren(...(waitItems.length ? waitItems : [el('p', { class: 'empty', text: 'Nothing is waiting for approval. New bills appear here after the reader files them; consignment invoices after the check marks them MATCH.' })]));
     $('waitCount').textContent = waitItems.length ? String(waitItems.length) : '';
     const all = $('approveAllBtn');
-    all.hidden = waiting.length < 2;
-    all.disabled = state.busy;
-    all.textContent = 'Approve all ' + waiting.length;
+    all.hidden = approvable.length < 2;
+    all.textContent = 'Approve all ' + approvable.length;
 
     const postItems = posted.map((r) => {
       const meta = el('span', { class: 'note', text: 'AutoCount PI ' + (r.ac2_doc_no || '-') + (r.status_at ? ' · posted ' + stamp(r.status_at) : '') });
@@ -544,7 +769,29 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
     $('otherBody').replaceChildren(...(otherItems.length ? otherItems : [el('p', { class: 'empty', text: 'No other invoices.' })]));
     $('otherCount').textContent = other.length ? String(other.length) : '';
 
-    document.querySelectorAll('[data-approve],[data-undo]').forEach((b) => { b.disabled = state.busy; });
+    const supRows = state.sup ? state.sup.rows : [];
+    const supItems = supRows.map((s) => {
+      const codes = 'Creditor ' + (s.creditor_code || '-') + ' · account ' + (s.account_code || '-') + ' · tax ' + (s.tax_code || '-')
+        + (s.nontax_code ? ' · no GST ' + s.nontax_code : '');
+      const tags = [chip(SOURCE_NAMES[s.source] || s.source || 'No source', 'info'),
+        el('span', { class: 'note', text: s.match_value ? 'Matches ' + s.match_value : 'Every bill of this source' })];
+      if (s.problem) tags.push(chip('Fix: ' + s.problem, 'crit'));
+      const cp = s.handling === 'post' ? codeProblem('creditor_code', s.creditor_code) : '';
+      if (cp) tags.push(chip(cp, 'warn'));
+      const act = s.handling === 'post'
+        ? el('div', { class: 'act' }, [el('button', { type: 'button', class: 'quiet', 'data-editsup': String(s.row_number), text: 'Edit' })])
+        : el('div', { class: 'act' }, [el('span', { class: 'sub', text: 'Edit in the Sheet' })]);
+      return item([el('div', { class: 'who' }, [el('div', { class: 'sup', text: s.supplier_label || 'No name' }),
+        el('div', { class: 'ref', text: codes }), el('div', { class: 'tags' }, tags)]), act], 'two sup-row');
+    });
+    $('supBody').replaceChildren(...(supItems.length ? supItems
+      : [el('p', { class: 'empty', text: state.sup ? 'The supplier table is empty.' : 'The supplier table could not be read.' })]));
+    $('supCount').textContent = supItems.length ? String(supItems.length) : '';
+    $('supAddBtn').hidden = !state.sup || !state.lists;
+    $('listsAt').textContent = state.lists ? 'AutoCount lists as at ' + (state.lists.as_at ? stamp(state.lists.as_at) : 'unknown') + '.' : '';
+
+    document.querySelectorAll('[data-approve],[data-undo],[data-addsup],[data-editsup],[data-code],#approveAllBtn,#supAddBtn')
+      .forEach((b) => { b.disabled = state.busy || b.getAttribute('data-blocked') === '1'; });
     $('refreshBtn').disabled = state.busy;
   }
 
@@ -556,13 +803,27 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
       : state.sheetId ? 'Sheet "' + SHEET_TITLE + '", found in your Google Drive' : 'Sheet "' + SHEET_TITLE + '"';
   }
   function stop(kind, parts) {
-    state.rows = []; state.col = null; state.stopped = parts.title;
+    state.rows = []; state.col = null; state.sup = null; state.lists = null; state.stopped = parts.title;
     $('work').hidden = true;
     $('readAt').textContent = 'Not read';
     showSheetMeta();
     showMsg(kind, parts);
     setPhase('stopped');
     return false;
+  }
+  // The Suppliers and Lists tabs. A missing tab or a bad header leaves the approvals readable (consignment invoices
+  // keep working) and says what is wrong; any other error stops the load like the Approvals tab.
+  async function readTables() {
+    state.sup = null; state.lists = null; state.tablesErr = '';
+    const errs = [];
+    for (const [tab, parser, key] of [[SUP_TAB, parseSuppliers, 'sup'], [LIST_TAB, parseLists, 'lists']]) {
+      try { state[key] = parser(await readTab(tab)); } catch (err) {
+        if (err && err.sheet) errs.push(err.sheet);
+        else if (err && err.code === 'tool_error') errs.push('The ' + tab + ' tab is missing or cannot be read.');
+        else throw err;
+      }
+    }
+    state.tablesErr = errs.join(' ');
   }
 
   async function load(quiet) {
@@ -602,6 +863,7 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
       }
       if (!quiet) showMsg('', { title: 'Reading the Sheet…' });
       const parsed = parse(await readSheet());
+      await readTables();
       state.rows = parsed.rows; state.col = parsed.col;
       $('readAt').textContent = 'Read at ' + new Date().toLocaleTimeString('en-SG', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Singapore' }) + ' SGT';
       if (!quiet) clearMsg();
@@ -623,14 +885,29 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
     }
   }
 
-  // ---------- writing one box per row: re-read, check, write, read back ----------
-  async function tick(kind, expected, btn) {
+  // ---------- every write: re-read, check nothing changed underneath, write, read back, then Reload ----------
+  async function guarded(work) {
     state.busy = true; setPhase('busy'); render();
+    let out = null, failed = null;
+    try { out = await work(); } catch (err) { failed = err || {}; }
+    state.busy = false;
+    const reread = await load(true);
+    const again = reread ? [] : ['The Sheet could not be read again afterwards: ' + state.stopped];
+    if (failed) {
+      if (failed.sheet) { showMsg('crit', { title: 'The Sheet does not have the expected layout.', detail: failed.sheet + ' Nothing was written.', list: again }); return; }
+      const t = errorText(failed, failed.svc || SHEETS);
+      showMsg('crit', { title: t.title, detail: t.detail + ' Reload shows whether anything was written.', code: t.code, list: again });
+      return;
+    }
+    showMsg(again.length ? 'crit' : out.kind, { title: out.title, detail: out.detail, list: (out.list || []).concat(again) });
+  }
+
+  // One box (approve or undo) per row.
+  function tick(kind, expected, btn) {
     if (btn) btn.textContent = kind === 'approve' ? 'Approving…' : 'Asking for undo…';
-    const done = [], refused = [], unsure = [];
-    const colName = kind === 'approve' ? 'approve' : 'undo';
-    let failed = null;
-    try {
+    return guarded(async () => {
+      const done = [], refused = [], unsure = [];
+      const colName = kind === 'approve' ? 'approve' : 'undo';
       const fresh = parse(await readSheet());
       const letter = colLetter(fresh.col[colName]);
       const plan = [];
@@ -641,11 +918,10 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
         if (kind === 'approve' && (r.status !== 'WAITING' || r.approve || r.undo)) { refused.push([want.label, 'it is no longer waiting (now ' + (r.status || 'no status') + ')']); continue; }
         if (kind === 'undo' && (r.status !== 'POSTED' || r.undo)) { refused.push([want.label, 'it is no longer posted (now ' + (r.status || 'no status') + ')']); continue; }
         if (money(r.total).n !== want.total_n) { refused.push([want.label, 'its total changed since you looked']); continue; }
+        if (kind === 'approve' && CODES.some((n) => r[n] !== want.codes[n])) { refused.push([want.label, 'its AutoCount codes changed since you looked']); continue; }
         plan.push({ want, row_number: r.row_number });
       }
-      for (const p of plan) {
-        await call(SHEETS, 'update_values', { spreadsheetId: state.sheetId, range: tabRange(letter + p.row_number), values: [[true]] });
-      }
+      for (const p of plan) await writeCells(TAB, letter + p.row_number, [[true]]);
       if (plan.length) {
         const after = parse(await readSheet());
         for (const p of plan) {
@@ -655,25 +931,75 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
           else unsure.push('The tick for ' + p.want.label + ' (Sheet row ' + p.row_number + ') was not read back. Open the Sheet and check that row.');
         }
       }
-    } catch (err) {
-      failed = err || {};
-    }
-    state.busy = false;
-    const reread = await load(true);
-    const again = reread ? [] : ['The Sheet could not be read again afterwards: ' + state.stopped];
-    if (failed) {
-      if (failed.sheet) { showMsg('crit', { title: 'The Sheet does not have the expected layout.', detail: failed.sheet, list: again }); return; }
-      const t = errorText(failed, failed.svc || SHEETS);
-      showMsg('crit', { title: t.title, detail: t.detail + ' Reload shows whether any box was ticked.', code: t.code, list: again });
-      return;
-    }
-    const verb = kind === 'approve' ? 'Approved' : 'Undo asked for';
-    const list = [];
-    if (done.length) list.push(verb + ': ' + done.join('; ') + '. The automation picks this up within about 15 minutes.');
-    refused.forEach(([label, why]) => list.push('Not ticked: ' + label + ', because ' + why + '.'));
-    unsure.forEach((line) => list.push(line));
-    const title = unsure.length ? 'Check the Sheet now.' : done.length ? verb + ' ' + done.length + ' invoice' + (done.length === 1 ? '' : 's') + '.' : 'Nothing was ticked.';
-    showMsg(unsure.length || again.length ? 'crit' : refused.length ? (done.length ? 'warn' : 'crit') : 'good', { title, list: list.concat(again) });
+      const verb = kind === 'approve' ? 'Approved' : 'Undo asked for';
+      const list = [];
+      if (done.length) list.push(verb + ': ' + done.join('; ') + '. The automation picks this up within about 15 minutes.');
+      refused.forEach(([label, why]) => list.push('Not ticked: ' + label + ', because ' + why + '.'));
+      unsure.forEach((line) => list.push(line));
+      const title = unsure.length ? 'Check the Sheet now.' : done.length ? verb + ' ' + done.length + ' invoice' + (done.length === 1 ? '' : 's') + '.' : 'Nothing was ticked.';
+      return { kind: unsure.length ? 'crit' : refused.length ? (done.length ? 'warn' : 'crit') : 'good', title, list };
+    });
+  }
+
+  // One AutoCount code cell of a waiting bill.
+  function setCode(rowId, name, value, seen) {
+    return guarded(async () => {
+      const fresh = parse(await readSheet());
+      const hits = fresh.rows.filter((r) => r.row_id === rowId);
+      const r = hits[0];
+      const label = r ? labelOf(r) : 'this bill';
+      const refuse = (why) => ({ kind: 'crit', title: 'Nothing was changed.', detail: 'Not changed: ' + label + ', because ' + why + '.' });
+      if (hits.length !== 1 || !r.valid || !r.bill) return refuse('the row is missing or doubled in the Sheet');
+      if (r.status !== 'WAITING' || r.approve || r.undo) return refuse('it is no longer waiting with both boxes clear');
+      if (r[name] !== seen) return refuse('its ' + CODE_NAMES[name].toLowerCase() + ' changed in the Sheet since you looked (now ' + (r[name] || 'empty') + ')');
+      if (value !== '' && !CODE_RE.test(value)) return refuse('that code is not valid');
+      await writeCells(TAB, colLetter(fresh.col[name]) + r.row_number, [[value]]);
+      const after = parse(await readSheet()).rows.find((x) => x.row_number === r.row_number);
+      if (!after || after.row_id !== rowId || after[name] !== value) {
+        return { kind: 'crit', title: 'Check the Sheet now.', detail: 'The ' + CODE_NAMES[name].toLowerCase() + ' of ' + label + ' (Sheet row ' + r.row_number + ') did not read back as ' + value + '. Open the Sheet and check that row.' };
+      }
+      return { kind: 'good', title: CODE_NAMES[name] + ' changed to ' + value + '.', detail: label + ' now posts with ' + CODE_NAMES[name].toLowerCase() + ' ' + value + ' once approved.' };
+    });
+  }
+
+  // One supplier-table row: added under the last row, or an existing row changed. Two rows that match the same bills
+  // would stop those bills (AP_SUPPLIER_AMBIGUOUS), so the page refuses them.
+  function conflict(rows, keep, v) {
+    return rows.find((s) => s.row_number !== keep && s.source === v.source
+      && (matchKey(s.match_value) === '' || matchKey(v.match_value) === '' || matchKey(s.match_value) === matchKey(v.match_value)));
+  }
+  function saveSupplier(rowNumber, seen, v) {
+    return guarded(async () => {
+      const fresh = parseSuppliers(await readTab(SUP_TAB));
+      const refuse = (why) => ({ kind: 'crit', title: 'The supplier table was not changed.', detail: why });
+      let target = fresh.next;
+      if (rowNumber) {
+        const now = fresh.rows.find((s) => s.row_number === rowNumber);
+        if (!now || SUP_HEADERS.some((n) => now[n] !== seen[n])) {
+          return refuse('Supplier-table row ' + rowNumber + ' was changed in the Sheet since you opened it. Look at it again and redo your change.');
+        }
+        target = rowNumber;
+      }
+      const other = conflict(fresh.rows, rowNumber || 0, v);
+      if (other) return refuse('Row ' + other.row_number + ' (' + (other.supplier_label || 'no name') + ') already matches these bills. Two matching rows stop the bills: change or clear that row instead.');
+      const cells = Object.assign({}, v, { handling: 'post' });
+      const idx = Object.keys(cells).map((n) => fresh.col[n]);
+      const from = Math.min(...idx), to = Math.max(...idx);
+      // Only the supplier-table cells are written: null leaves every other cell (note, a person's own columns) alone.
+      const values = [];
+      for (let c = from; c <= to; c++) {
+        const name = Object.keys(cells).find((n) => fresh.col[n] === c);
+        values.push(name ? cells[name] : null);
+      }
+      await writeCells(SUP_TAB, colLetter(from) + target + ':' + colLetter(to) + target, [values]);
+      const after = parseSuppliers(await readTab(SUP_TAB)).rows.find((s) => s.row_number === target);
+      if (!after || Object.keys(cells).some((n) => after[n] !== cells[n])) {
+        return { kind: 'crit', title: 'Check the Sheet now.', detail: 'Supplier-table row ' + target + ' did not read back as saved (a code with leading zeros needs the column formatted as plain text). Open the Suppliers tab and check that row.' };
+      }
+      return { kind: 'good', title: (rowNumber ? 'Supplier-table row ' + target + ' changed.' : 'Added to the supplier table.'),
+        detail: v.supplier_label + ': creditor ' + v.creditor_code + ', account ' + v.account_code + ', tax ' + v.tax_code
+          + '. Matching bills move to Waiting at the next sync, within about 15 minutes.' };
+    });
   }
 
   // ---------- dialogs ----------
@@ -691,6 +1017,45 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   }
   $('dlgCancel').addEventListener('click', () => closeDialog('overlay'));
   $('overlay').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDialog('overlay'); });
+
+  // The supplier-table form. seen: the row's cells when it was opened (edit), or null (add).
+  let supEdit = { rowNumber: 0, seen: null };
+  function fillSelect(id, name, value, blank) { $(id).replaceWith(select(id, name, value, null, blank)); }
+  function openSupplier(pre, rowNumber, seen) {
+    supEdit = { rowNumber: rowNumber || 0, seen: seen || null };
+    $('supFormTitle').textContent = rowNumber ? 'Change supplier-table row ' + rowNumber : 'Add to the supplier table';
+    $('supFormIntro').textContent = pre.intro || '';
+    $('supSource').replaceChildren(...BILL_SOURCES.map((s) => { const o = el('option', { value: s, text: SOURCE_NAMES[s] }); if (s === pre.source) o.selected = true; return o; }));
+    $('supSource').value = pre.source || BILL_SOURCES[0];
+    $('supMatch').value = pre.match_value || '';
+    $('supLabel').value = pre.supplier_label || '';
+    fillSelect('supCreditor', 'creditor_code', pre.creditor_code || '');
+    fillSelect('supAccount', 'account_code', pre.account_code || '');
+    fillSelect('supTax', 'tax_code', pre.tax_code || '');
+    fillSelect('supNontax', 'tax_code', pre.nontax_code || '', '(none: every line has GST)');
+    $('supErr').hidden = true;
+    openDialog('supOverlay', 'supLabel');
+  }
+  function supFormValues() {
+    const v = { source: $('supSource').value, match_value: $('supMatch').value.trim(), supplier_label: $('supLabel').value.trim(),
+      creditor_code: $('supCreditor').value, account_code: $('supAccount').value, tax_code: $('supTax').value, nontax_code: $('supNontax').value };
+    const bad = !BILL_SOURCES.includes(v.source) ? 'Choose a source.'
+      : MATCH_REQUIRED.includes(v.source) && !v.match_value ? 'An AP inbox row needs the registration number printed on the bill.'
+        : v.match_value && (!MATCH_RE.test(v.match_value) || FORMULA_RE.test(v.match_value)) ? 'The match value is not valid (plain letters, digits, - . @ only, not starting with = + @).'
+          : !LABEL_RE.test(v.supplier_label) || FORMULA_RE.test(v.supplier_label) ? 'Give the supplier a name of 2 to 60 characters, not starting with = + @.'
+            : CODES.map((n) => codeProblem(n, v[n])).find(Boolean) || (v.nontax_code && codeProblem('tax_code', v.nontax_code)) || '';
+    return { v, bad };
+  }
+  $('supCancel').addEventListener('click', () => closeDialog('supOverlay'));
+  $('supOverlay').addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDialog('supOverlay'); });
+  $('supForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const { v, bad } = supFormValues();
+    if (bad) { $('supErr').textContent = bad; $('supErr').hidden = false; return; }
+    closeDialog('supOverlay');
+    saveSupplier(supEdit.rowNumber, supEdit.seen, v);
+  });
+  $('supAddBtn').addEventListener('click', () => { if (!state.busy) openSupplier({ source: BILL_SOURCES[0] }); });
 
   function openPick() {
     $('pickInput').value = '';
@@ -716,25 +1081,50 @@ label { font-size: 13px; color: var(--xb-muted); display: block; margin-bottom: 
   });
 
   function labelOf(r) { return (r.supplier || 'Unknown supplier') + ' invoice ' + (r.invoice_no || '-') + ', ' + money(r.total).text; }
-  function expect(r) { return { row_id: r.row_id, total_n: money(r.total).n, label: labelOf(r) }; }
+  function expect(r) {
+    return { row_id: r.row_id, total_n: money(r.total).n, label: labelOf(r),
+      codes: Object.fromEntries(CODES.map((n) => [n, r[n]])) };
+  }
 
   document.addEventListener('click', (e) => {
     const a = e.target.closest('[data-approve]');
     const u = e.target.closest('[data-undo]');
+    const add = e.target.closest('[data-addsup]');
+    const edit = e.target.closest('[data-editsup]');
     if (state.busy) return;
     if (a) {
       const r = state.rows.find((x) => x.row_id === a.getAttribute('data-approve'));
-      if (r) ask('Approve this invoice?', 'It will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.', [labelOf(r)], 'Approve', () => tick('approve', [expect(r)], a));
+      if (!r || r.status !== 'WAITING' || (r.bill && (!state.lists || billProblems(r).length))) return;
+      const items = [labelOf(r)].concat(r.bill ? ['Creditor ' + r.creditor_code + ', account ' + r.account_code + ', tax code ' + r.tax_code] : []);
+      ask('Approve this invoice?', 'It will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.', items, 'Approve', () => tick('approve', [expect(r)], a));
     } else if (u) {
       const r = state.rows.find((x) => x.row_id === u.getAttribute('data-undo'));
       if (r) ask('Cancel this Purchase Invoice?', 'The poster cancels PI ' + (r.ac2_doc_no || '-') + ' in AutoCount on its next run. AutoCount keeps the supplier invoice number on the cancelled PI, so it cannot be posted again under the same number: accounts then key it in by hand.', [labelOf(r)], 'Ask for undo', () => tick('undo', [expect(r)], u), true);
+    } else if (add && state.sup && state.lists) {
+      const r = state.rows.find((x) => x.row_id === add.getAttribute('data-addsup'));
+      if (!r) return;
+      const f = noSupplierFacts(r);
+      openSupplier({ source: r.source, match_value: f.reg || f.sender, supplier_label: String(r.supplier || '').slice(0, 60),
+        intro: 'For ' + labelOf(r) + '. Check the bill: the creditor must be the supplier that sent it.' });
+    } else if (edit && state.sup && state.lists) {
+      const s = state.sup.rows.find((x) => String(x.row_number) === edit.getAttribute('data-editsup'));
+      if (s && s.handling === 'post') openSupplier(Object.assign({ intro: 'Changes apply to bills read from now on and to bills still without a supplier. Bills already waiting keep their codes: change those on the bill.' }, s), s.row_number,
+        Object.fromEntries(SUP_HEADERS.map((n) => [n, s[n]])));
     }
   });
+  document.addEventListener('change', (e) => {
+    const s = e.target.closest('[data-code]');
+    if (!s || state.busy) return;
+    const r = state.rows.find((x) => x.row_id === s.getAttribute('data-row'));
+    const name = s.getAttribute('data-code');
+    if (!r || !CODES.includes(name) || s.value === r[name]) return;
+    setCode(r.row_id, name, s.value, r[name]);
+  });
   $('approveAllBtn').addEventListener('click', () => {
-    const waiting = groups().waiting;
-    if (!waiting.length || state.busy) return;
-    ask('Approve ' + waiting.length + ' invoice' + (waiting.length === 1 ? '' : 's') + '?', 'Each one will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.',
-      waiting.map(labelOf), 'Approve all', () => tick('approve', waiting.map(expect), $('approveAllBtn')));
+    const list = groups().approvable;
+    if (!list.length || state.busy) return;
+    ask('Approve ' + list.length + ' invoice' + (list.length === 1 ? '' : 's') + '?', 'Each one will be posted into AutoCount as a Purchase Invoice on the poster\'s next run.',
+      list.map(labelOf), 'Approve all', () => tick('approve', list.map(expect), $('approveAllBtn')));
   });
   $('refreshBtn').addEventListener('click', () => { if (!state.busy) load(false); });
 
