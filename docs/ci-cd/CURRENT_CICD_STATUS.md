@@ -82,7 +82,9 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   targeted module that contributes no test fails the leg. Each leg ends with a
   `seconds per module` line, the input for the next rebalance. Unsplit it took
   about 23-32 min on hosted Windows (Dec 2026); the legs are split by those
-  per-module seconds to about 400 s of test time each.
+  per-module seconds to about 7.5 min of test time each. The AP poster bridge
+  module (each test starts Windows PowerShell 5.1; 5-9 min in all) is split by
+  test across legs 1 and 2.
   `tests/test_member_gateway_ci.py` proves the skip list equals those jobs'
   module lists, the matrix equals the runner's legs, and the targeted jobs plus
   the four legs run every accepted test exactly once.

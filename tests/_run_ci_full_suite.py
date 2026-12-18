@@ -138,29 +138,67 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
     ),
 }
 # Legs of the member-gateway workflow's full-offline-regression matrix (CI speed-up, owner 18 Dec):
-# whole modules of the suite left after the targeted modules, legs 1-3 named, leg 4 (rest)
-# taking every other module, so a new module always runs. Split by hosted Windows per-module
-# seconds (each leg's log ends with them): about 400 s of test time per leg in Dec 2026.
+# the suite left after the targeted modules, legs 1-3 named, leg 4 (rest) taking every other
+# test, so a new module always runs. Split by hosted Windows per-module seconds (each leg's log
+# ends with them), about 7.5 min of test time per leg in Dec 2026. The AP poster bridge module
+# (each test starts Windows PowerShell 5.1; 5-9 min in all) is split by test across legs 1 and 2.
+_AP_BRIDGE = "test_autocount_ap_poster_bridge_ps.BridgeTests."
 FULL_OFFLINE_SHARDS = (
     (
-        "test_autocount_ap_poster_bridge_ps",
-        "test_member_create_uat_approval",
-        "test_xt_till_status",
-    ),
-    (
         "test_ac2_member_expiry_capability_probe",
-        "test_autocount_arap_tracking",
-        "test_member_lookup_gate5a_manual_result_mapping",
-        "test_member_sync",
+        "test_autocount_ap_poster_installer_ps",
+        *(
+            _AP_BRIDGE + name
+            for name in (
+                "test_a_refused_login_answers_the_login_failure_code_at_bridge_login_before_any_claim",
+                "test_an_autocount_refusal_carries_fixed_hint_names_never_its_message",
+                "test_assembly_load_failure_names_the_call_and_assembly_only",
+                "test_cancel_by_command_route",
+                "test_cancel_by_document_route_checks_the_marker",
+                "test_existing_claim_exits_3_without_save",
+                "test_no_marker_column_stops_before_any_transfer",
+                "test_post_maps_parameters_by_name_checks_lines_then_saves",
+                "test_probe_reports_dependencies_that_will_not_load",
+                "test_real_transfer_preview_runs_a_posts_steps_up_to_the_check_and_never_saves",
+                "test_transfer_preview_shows_the_rows_and_the_check_without_a_claim",
+                "test_transfer_that_changes_the_header_stops_before_save",
+                "test_unknown_transfer_overload_is_never_called",
+                "test_vendor_save_error_is_a_code_and_type_name_only",
+            )
+        ),
     ),
     (
+        "test_member_sync",
+        "test_town_council_notice_intake_workflow",
+        "test_xt_trip_discount_codes_workflow",
+        *(
+            _AP_BRIDGE + name
+            for name in (
+                "test_a_transfer_mismatch_names_the_field_and_plan_line_or_the_row_counts",
+                "test_an_empty_detail_cell_is_a_mismatch_not_an_unnamed_failure",
+                "test_an_error_that_is_not_a_code_names_its_step_type_and_line",
+                "test_cancel_refused_is_a_code",
+                "test_gate_refusals",
+                "test_marker_lost_in_the_master_row_stops_before_save",
+                "test_probe_resolves_the_real_overloads_and_reports_them",
+                "test_probe_without_a_master_table_is_not_supported",
+                "test_probe_without_autocount_reports_missing_assembly",
+                "test_real_mode_book_and_switch_refusals_before_stdin",
+                "test_real_session_posts_through_redirects_and_a_missing_optional_assembly",
+                "test_session_smoke_reaches_create_and_finds_the_post_calls_without_writing",
+                "test_wrong_transferred_qty_stops_before_save",
+            )
+        ),
+    ),
+    (
+        "test_autocount_ap_poster",
         "test_autocount_stock_balance_hourly",
         "test_member_benefits",
+        "test_member_create_uat_approval",
         "test_member_tags",
         "test_mirror_main_to_drive",
         "test_pii_guard",
         "test_xb_pinned_clone_ps",
-        "test_xt_trip_discount_codes_workflow",
     ),
 )
 SHARD_FLAG = "--shard"
