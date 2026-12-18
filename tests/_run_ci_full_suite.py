@@ -139,33 +139,25 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
 }
 # Legs of the member-gateway workflow's full-offline-regression matrix (CI speed-up, owner 18 Dec):
 # whole modules of the suite left after the targeted modules, legs 1-3 named, leg 4 (rest)
-# taking every other module, so a new module always runs. Dealt slowest first into the
-# lightest leg by measured per-module times; each leg's log ends with its per-module seconds.
+# taking every other module, so a new module always runs. Split by hosted Windows per-module
+# seconds (each leg's log ends with them): about 400 s of test time per leg in Dec 2026.
 FULL_OFFLINE_SHARDS = (
     (
+        "test_autocount_ap_poster_bridge_ps",
+        "test_member_create_uat_approval",
+        "test_xt_till_status",
+    ),
+    (
         "test_ac2_member_expiry_capability_probe",
-        "test_ap_approvals_workflows",
-        "test_member_directlocal",
+        "test_autocount_arap_tracking",
+        "test_member_lookup_gate5a_manual_result_mapping",
+        "test_member_sync",
+    ),
+    (
+        "test_autocount_stock_balance_hourly",
+        "test_member_benefits",
         "test_member_tags",
         "test_mirror_main_to_drive",
-        "test_ops_alert_email_workflow",
-    ),
-    (
-        "test_autocount_ap_poster_bridge_ps",
-        "test_autocount_arap_aging",
-        "test_autocount_sales_extract",
-        "test_autocount_stock_balance_hourly",
-        "test_consignment_invoice_check_workflow",
-        "test_member_lookup_gate4_failed_attempt_recovery",
-        "test_member_sync",
-        "test_xb_daily_health_workflow",
-    ),
-    (
-        "test_autocount_arap_tracking",
-        "test_member_benefits",
-        "test_member_create_uat_approval",
-        "test_member_lookup_gate4_real_queue_lookup",
-        "test_member_lookup_shared_folder_handoff",
         "test_pii_guard",
         "test_xb_pinned_clone_ps",
         "test_xt_trip_discount_codes_workflow",

@@ -68,7 +68,8 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   runner's legs and that the legs run every test of the job's modules exactly
   once. Measured on hosted Windows before the split (Dec 2026): about 7-9.5 min,
   5.5-9 min and 6.5-13.5 min per job. Split by measured per-test times, the
-  legs hold about 4.4/4.4, 4.7/2.9 and 5.7/5.7 min of test time.
+  legs hold about 4.4/4.4, 2.9/2.8 (re-split after three main runs showed
+  5-6.5 min against 2-4.5 min) and 5.7/5.7 min of test time.
 - `full-offline-regression` runs in parallel with the targeted jobs as a four-leg
   `fail-fast: false` matrix (`leg: [1, 2, 3, 4]`, CI speed-up). Each leg runs
   `tests/_run_ci_full_suite.py --full-offline-leg <leg>`, which skips only the
@@ -79,7 +80,9 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   test, so a new module always runs. Modules run only by the ubuntu jobs stay in
   the Windows legs. A stale selector, a test two legs select, an empty leg or a
   targeted module that contributes no test fails the leg. Each leg ends with a
-  `seconds per module` line, the input for the next rebalance.
+  `seconds per module` line, the input for the next rebalance. Unsplit it took
+  about 23-32 min on hosted Windows (Dec 2026); the legs are split by those
+  per-module seconds to about 400 s of test time each.
   `tests/test_member_gateway_ci.py` proves the skip list equals those jobs'
   module lists, the matrix equals the runner's legs, and the targeted jobs plus
   the four legs run every accepted test exactly once.
