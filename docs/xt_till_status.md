@@ -274,6 +274,10 @@ Exit codes: 0 ok, 3 alerts, a stop (or a hold) or a capped run (`moves_capped` c
 
 Agent UAT on the Shopify test store and a staff test receipt before L4. Owner UAT: none in S1 (nothing changes at the till). S2 owner UAT after S2-L4: at the till, a traveller with a live code shows `TREKKERS`; after the trip ends it shows `GUEST`.
 
+## Did-it-run file for the daily health check (#325)
+
+**Did-it-run file for the daily health check (#325 row 3).** Add `-StatusDir "<Drive status folder>"` to `install_xt_till_status_task.ps1` and the task runs `directlocal\xb_task_run_status.py xt_till_status --mode <mode>` instead: the same tool, config, mode and exit code, and after every run a codes-only `last_run_status.json` (job, finish time, mode, result, exit code, one closed code; no member or traveller data) in that folder. The folder must exist and may not be a drive root or inside a `state_root` of the config. Without `-StatusDir` the dry run says the health check cannot see the task. An installed `\XB\XB-XtTillStatus` is moved over at daily health step HG3d; then step HG4 switches its health row on ([daily health check](daily_health_check.md)).
+
 ## V-XT0 facts (read-only check on the VM, 1 Dec 2026)
 
 | # | Fact | Result | What the tool does |

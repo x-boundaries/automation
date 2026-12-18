@@ -1211,6 +1211,63 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertIsNone(plan["held_outcome"])
         self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
 
+    # ---- off-PC heartbeat (#325 row 5) ---- #
+    def heartbeat(self, **overrides):
+        value = {"system": "HEALTH", "severity": "INFO", "key": "heartbeat", "short": "OK 2026-12-21",
+                 "lines": ["n8n is running on the server PC (Mon 21 Dec 2026, 07:00 SGT).",
+                           "This email is for the off-PC check only: an Apps Script files it away."]}
+        value.update(overrides)
+        return value
+
+    def test_heartbeat_is_accepted_only_in_its_closed_form(self):
+        (out,) = self.validate(self.heartbeat())
+        self.assertEqual(out, {"valid": True, **self.heartbeat()})
+        bad = {
+            # HEALTH's second reserved key, and only with HEALTH.
+            "OPS_ALERT_KEY": [request(key="heartbeat", short="OK 2026-12-21", severity="INFO"),
+                              request(system="KIT-RETAG", key="heartbeat", short="OK 2026-12-21", severity="INFO")],
+            "OPS_ALERT_SHORT": [self.heartbeat(short=s) for s in (
+                "OK", "OK 2026-12-2", "FAIL 2026-12-21", "OK 1 jobs 2026-12-21", "ok 2026-12-21", "OK  2026-12-21",
+                "OK 2026-12-21 x", "OK_2026-12-21")],
+            "OPS_ALERT_SEVERITY": [self.heartbeat(severity="WARN"), self.heartbeat(severity="ERROR")],
+            # Lines only: a heartbeat carries no report.
+            "OPS_ALERT_REPORT_TYPE": [self.heartbeat(report=brief())],
+            "OPS_ALERT_LINES": [self.heartbeat(lines=[])],
+            "OPS_ALERT_OTHER_SYSTEM": [self.heartbeat(lines=["AC2-STOCK is fine"])],
+        }
+        for reason, bodies in bad.items():
+            for body, out in zip(bodies, self.validate(*bodies)):
+                with self.subTest(reason=reason, short=body["short"], key=body["key"]):
+                    self.assertEqual(out, {"valid": False, "reason": reason})
+        # The daily health shape is not a heartbeat, and a heartbeat short is not a daily health short.
+        (out,) = self.validate(self.health(short="OK 2026-12-21", severity="INFO"))
+        self.assertEqual(out, {"valid": False, "reason": "OPS_ALERT_SHORT"})
+
+    def test_heartbeat_subject_and_footer(self):
+        plan = self.decide([], {"valid": True, **self.heartbeat()})
+        self.assertIsNone(plan["held_outcome"])
+        # The exact subject apps-script/xb_heartbeat_watch/Code.js searches for.
+        self.assertEqual(plan["mail"]["subject"], "[XB heartbeat] OK 2026-12-21")
+        self.assertIsNone(plan["mail"]["report"])
+        self.assertEqual(plan["mail_row"], {"system": "HEALTH", "key": "heartbeat", "severity": "INFO",
+                                            "folded_count": 0, "code": "", "sent_at": "2026-11-06T06:30:00.000Z"})
+        self.assertTrue(plan["mail"]["text"].endswith("\n--\nHEALTH | Off-PC heartbeat | XB automation: never folded"),
+                        plan["mail"]["text"])
+        script = (ROOT / "apps-script" / "xb_heartbeat_watch" / "Code.js").read_text(encoding="utf-8")
+        self.assertIn("const SUBJECT_TAG = '[XB heartbeat]';", script)
+
+    def test_heartbeat_is_never_folded_never_held_and_never_counted(self):
+        same = [row(m, system="HEALTH", key="heartbeat") for m in (1, 5, 30)]
+        flood = [row(m, system="HEALTH", key="k%d" % m) for m in range(1, 12)]
+        for rows in (same, flood, flood + [row(3, system="HEALTH", key="alert_flood")]):
+            plan = self.decide(rows, {"valid": True, **self.heartbeat()})
+            self.assertIsNone(plan["held_outcome"])
+            self.assertEqual(plan["mail"]["subject"], "[XB heartbeat] OK 2026-12-21")
+        # Heartbeat rows are their own system and never push another system's alerts into a flood.
+        plan = self.decide([row(m, system="HEALTH", key="heartbeat") for m in range(1, 12)])
+        self.assertIsNone(plan["held_outcome"])
+        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+
     # ---- table-first report input (email tables E1) ---- #
     def test_a_report_request_is_accepted_and_its_lines_may_be_empty(self):
         for body in (request(report=brief()), request(report=brief(), lines=[]),

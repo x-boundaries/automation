@@ -1,0 +1,10 @@
+{
+  "schema": "xb.directlocal.task_run.status.v1",
+  "job": "member_tags",
+  "finished_at": "2026-12-21T09:11:42+08:00",
+  "mode": "observe",
+  "result": "completed",
+  "exit": 0,
+  "refusal_code": null,
+  "run_stopped": null
+}
