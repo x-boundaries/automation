@@ -248,6 +248,41 @@
     if (to < from) throw fail("month_not_in_data", ym);
     return { month: ym, from: from, to: to, startsLate: from > monthStart(ym), partial: to < monthEnd(ym) };
   }
+  // ---- Seasons (#292, owner 18 Dec 2026): FW = Aug to Jan, SS = Feb to Jul, each named by the year it starts
+  // (26FW = Aug 2026 to Jan 2027). January belongs to the FW that started the August before.
+  function seasonOf(ym) {
+    checkMonth(ym);
+    var y = +ym.slice(0, 4), m = +ym.slice(5, 7);
+    var half = m >= 2 && m <= 7 ? "SS" : "FW", start = half === "SS" ? y : m === 1 ? y - 1 : y;
+    var first = start + (half === "SS" ? "-02" : "-08");
+    return { key: String(start).slice(2) + half, half: half, startYear: start, firstMonth: first, lastMonth: addMonths(first, 5) };
+  }
+  /* seasonList(model) -> the seasons the item days file holds sales in, newest first. A season is listed once
+   * any of its days in the file has an item line or a voucher / fee on no item, so a new season appears with its
+   * first sales. Each: { key, short, label, from, to (ISO days, clamped to the file), firstMonth, lastMonth,
+   * toDate (the file ends before the season does), startsLate (the file starts after it began), emptyMonths
+   * (months of the season in the file with nothing in them) }. A season's figures are the from-to period's. */
+  function seasonList(model) {
+    var busy = {};
+    model.rows.forEach(function (r) { busy[monthOf(r.day)] = true; });
+    model.unallocated.forEach(function (u) { busy[u.month] = true; });
+    var out = [], seen = {};
+    model.months.slice().reverse().forEach(function (ym) {
+      var s = seasonOf(ym);
+      if (seen[s.key]) return;
+      seen[s.key] = true;
+      var covered = model.months.filter(function (m) { return m >= s.firstMonth && m <= s.lastMonth; });
+      if (!covered.some(function (m) { return busy[m]; })) return;
+      var from = Math.max(monthStart(s.firstMonth), model.dataFrom), to = Math.min(monthEnd(s.lastMonth), model.dataTo);
+      var toDate = to < monthEnd(s.lastMonth), late = from > monthStart(s.firstMonth);
+      var short = s.key + (toDate ? " to date" : "");
+      out.push({ key: s.key, short: short,
+        label: short + " (" + (late ? dayLabel(from) : monthLabel(s.firstMonth)) + " to " + (toDate ? dayLabel(to) : monthLabel(s.lastMonth)) + ")",
+        from: dayIso(from), to: dayIso(to), firstMonth: s.firstMonth, lastMonth: s.lastMonth, toDate: toDate, startsLate: late,
+        emptyMonths: covered.filter(function (m) { return !busy[m]; }) });
+    });
+    return out;
+  }
   // Vouchers and fees on no item are dated by month only, so they belong to a period only when it holds
   // the whole of each of its months that the file has (the current month counts up to data_to).
   function holdsWholeMonths(model, from, to) {
@@ -1536,7 +1571,7 @@
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
-    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals,
+    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
