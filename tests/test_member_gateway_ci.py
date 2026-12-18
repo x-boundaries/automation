@@ -13,9 +13,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/member-gateway-tests.yml"
 FULL_SUITE_RUNNER = ROOT / "tests/_run_ci_full_suite.py"
-FULL_SUITE_COMMAND = "python tests/_run_ci_full_suite.py --skip-member-gateway-targeted"
 ANNOTATED_RUNNER = ROOT / "tests/_ci_annotated_unittest.py"
 MATRIX_LEG = chr(36) + "{{ matrix.leg }}"
+FULL_SUITE_COMMAND = "python tests/_run_ci_full_suite.py --full-offline-leg " + MATRIX_LEG
 
 
 def _load_full_suite_runner():
@@ -46,10 +46,261 @@ def _targeted_test_steps(runner):
     return {job: {step: "run: " + _leg_command(job)} for job, step in names.items()}
 
 
-def _matrix_block(runner, job):
-    """Exact matrix of a targeted job: the runner's legs, no include, exclude or limit."""
-    legs = ", ".join(str(leg) for leg in runner.member_gateway_legs(job))
-    return "    runs-on: windows-latest\n    strategy:\n      fail-fast: false\n      matrix:\n        leg: [%s]\n    steps:\n" % legs
+def _legs(legs):
+    return ", ".join(str(leg) for leg in legs)
+
+
+def _matrix_block(legs):
+    """Exact matrix of a sharded job: the runner's legs, no include, exclude or limit."""
+    return "    runs-on: windows-latest\n    strategy:\n      fail-fast: false\n      matrix:\n        leg: [%s]\n    steps:\n" % _legs(legs)
+
+
+# The whole workflow file, pinned (#211 row 4, PR 529 G2 L1): a step or job condition, an
+# env or defaults block, a comment or a quoted key anywhere in the file fails the guard, not
+# only inside the parts a job parser reads. Three things are filled in from outside this text:
+# @PATHS@, the trigger path list (the same list under pull_request and push, one quoted path
+# or comment per line); @actions/NAME@, each action's full commit SHA and version comment as
+# the live file has them (one pin per action, so a Dependabot SHA bump passes); and
+# @LEGS:JOB@, each matrix's legs as tests/_run_ci_full_suite.py names them. Any other change
+# to the workflow is a change to this text too.
+PINNED_WORKFLOW = """\
+name: member-gateway-tests
+
+on:
+  pull_request:
+    paths:
+@PATHS@  push:
+    branches:
+      - "main"
+    paths:
+@PATHS@  # Weekly run of every job on main, so tests outside the path filters cannot
+  # rot unnoticed. 14:17 UTC Sunday is 22:17 SGT Sunday; minute 17 avoids the
+  # top-of-hour peak when GitHub delays scheduled runs.
+  schedule:
+    - cron: "17 14 * * 0"
+  workflow_dispatch:
+
+# A new push to a pull request cancels that pull request's older run; pushes to main,
+# the weekly run and manual runs each get their own group (run_id) and are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.event.action != 'edited' }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHONPATH: member_gateway/src
+
+jobs:
+  gateway-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: @actions/checkout@
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: @actions/setup-python@
+        with:
+          python-version: "3.12"
+      - name: Install pinned Shopify protected-payload AEAD (PyCA cryptography)
+        shell: bash
+        run: python -m pip install --quiet "cryptography==46.0.7"
+      - name: Compile and run gateway contracts
+        shell: bash
+        run: |
+          python -m compileall -q member_gateway/src member_gateway/tests
+          python -m unittest discover -s member_gateway/tests -p "test_*.py" -v
+      - name: Run offline repository/static/privacy checks
+        shell: bash
+        run: |
+          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_sync_forms_watch tests.test_member_type_move tests.test_member_benefits tests.test_member_removals tests.test_member_removals_status tests.test_member_tags tests.test_xt_till_status tests.test_xt_till_moves -v
+      - name: Check whitespace
+        shell: bash
+        run: git diff --check HEAD^ HEAD
+
+  # Each targeted Windows job below runs as two parallel legs (#211): tests/_run_ci_full_suite.py
+  # names each leg's tests, the last leg takes the rest, and tests/test_member_gateway_ci.py
+  # proves the legs run every test of the job's modules exactly once.
+  powershell-static:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [@LEGS:powershell-static@]
+    steps:
+      - uses: @actions/checkout@
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: @actions/setup-python@
+        with:
+          python-version: "3.12"
+      - name: DirectLocal state-root ACL diagnostic (sanitised classes; never fails)
+        shell: pwsh
+        run: python tests/directlocal_acl_ci_diagnostic.py
+      - name: Run worker and adapter offline behavioral tests
+        shell: pwsh
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard powershell-static ${{ matrix.leg }}
+
+  powershell-worker-tooling:
+    # The worker tooling module is the largest single module, so it runs in its own
+    # parallel job instead of serially inside powershell-static (#211).
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [@LEGS:powershell-worker-tooling@]
+    steps:
+      - uses: @actions/checkout@
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: @actions/setup-python@
+        with:
+          python-version: "3.12"
+      - name: Run worker tooling offline tests
+        shell: pwsh
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard powershell-worker-tooling ${{ matrix.leg }}
+
+  bounded-import-security:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [@LEGS:bounded-import-security@]
+    steps:
+      - uses: @actions/checkout@
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: @actions/setup-python@
+        with:
+          python-version: "3.12"
+      - name: Run bounded import security regressions
+        shell: pwsh
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard bounded-import-security ${{ matrix.leg }}
+
+  n8n-offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: @actions/checkout@
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: @actions/setup-node@
+        with:
+          node-version: "20"
+      - name: Validate repository n8n exports offline
+        shell: bash
+        run: node n8n-workflows/scripts/validate-n8n-workflows.cjs
+      - uses: @actions/setup-python@
+        with:
+          python-version: "3.12"
+      - name: Validate inactive export shape
+        shell: bash
+        run: python -m unittest tests.test_member_gateway_n8n -v
+
+  existing-member-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: @actions/checkout@
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: @actions/setup-python@
+        with:
+          python-version: "3.12"
+      - name: Run relevant synthetic member regression tests
+        shell: bash
+        run: |
+          python -m unittest             tests.test_member_intake_validate             tests.test_member_intake_decision_review             tests.test_member_create_uat_contract             tests.test_member_create_uat_result_precheck             tests.test_member_create_uat_n8n_mapping             tests.test_member_intake_n8n_dry_run_docs
+
+  # Runs in parallel with the targeted jobs, as four legs. Each leg skips only the modules
+  # that the windows-latest powershell-static, powershell-worker-tooling and
+  # bounded-import-security legs run on the same asserted exact head;
+  # tests/_run_ci_full_suite.py names legs 1-3, leg 4 takes the rest, and
+  # tests/test_member_gateway_ci.py proves every accepted test runs exactly once.
+  full-offline-regression:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [@LEGS:full-offline-regression@]
+    steps:
+      - uses: @actions/checkout@
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          test "${ACTUAL_SHA}" = "${EXPECTED_SHA}"
+      - uses: @actions/setup-python@
+        with:
+          python-version: "3.12"
+      - name: Install tzdata (Windows Python has no system zoneinfo database)
+        shell: pwsh
+        run: python -m pip install --quiet tzdata
+      - name: Run repository offline suite
+        shell: bash
+        run: python tests/_run_ci_full_suite.py --full-offline-leg ${{ matrix.leg }}
+"""
+PATH_LINE = re.compile(r'      - "[A-Za-z0-9_./*-]+"|      # [ -~]*')
+USES_LINE = re.compile(r"(?m)^[ \t-]*uses:[ \t]*(.*?)[ \t]*$")
+ACTION_PIN = re.compile(r"(actions/(?:checkout|setup-python|setup-node))@[0-9a-f]{40} # v[0-9]+(?:\.[0-9]+)*")
 
 
 def _fake_tests(*test_ids):
@@ -74,7 +325,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         line = "        run: " + self.CRYPTO_COMMAND
         self.assertEqual(text.count(self.CRYPTO_COMMAND), 1)
         self.assertEqual(job.count(line), 1)
-        self.assertLess(job.index("      - uses: actions/setup-python@v7"), job.index(line))
+        self.assertLess(job.index("      - uses: actions/setup-python@"), job.index(line))
         self.assertLess(job.index(line), job.index("python -m unittest discover -s member_gateway/tests"))
 
     def setUp(self):
@@ -84,7 +335,7 @@ class MemberGatewayCiTests(unittest.TestCase):
         job = text.split("  full-offline-regression:", 1)[1]
         command_line = re.compile(r"(?m)^[ \t]*run:[ \t]*" + re.escape(self.TZDATA_COMMAND) + r"[ \t]*$")
         self.assertEqual(command_line.findall(job), ["        run: " + self.TZDATA_COMMAND])
-        setup_index = job.index("      - uses: actions/setup-python@v7")
+        setup_index = job.index("      - uses: actions/setup-python@")
         install_index = job.index("        run: " + self.TZDATA_COMMAND)
         suite_index = job.index("run: python tests/_run_ci_full_suite.py")
         self.assertLess(setup_index, install_index)
@@ -174,10 +425,16 @@ class MemberGatewayCiTests(unittest.TestCase):
             # and its matrix lists exactly the runner's legs.
             self.assertEqual(re.findall(r"\btests\.test_\w+", job), [], name)
             self.assertEqual(job.count("strategy:"), 1, name)
-            self.assertIn(_matrix_block(runner, name), job, name)
+            self.assertIn(_matrix_block(runner.member_gateway_legs(name)), job, name)
             self.assertEqual(job.count("matrix.leg"), 1, name)
             for word in ("include", "exclude", "max-parallel", "fail-fast: true"):
                 self.assertNotIn(word, job, name)
+        # The full suite's legs: the runner's legs, one leg command, no include, exclude or limit.
+        self.assertEqual(full.count("strategy:"), 1)
+        self.assertIn(_matrix_block(runner.full_offline_legs()), full)
+        self.assertEqual(full.count("matrix.leg"), 1)
+        for word in ("include", "exclude", "max-parallel", "fail-fast: true"):
+            self.assertNotIn(word, full)
         self.assertEqual(len(runner.MEMBER_GATEWAY_TARGETED_MODULES), sum(map(len, runner.MEMBER_GATEWAY_TARGETED_JOBS.values())))
         self.assertEqual(set(_targeted_test_steps(runner)), set(runner.MEMBER_GATEWAY_TARGETED_JOBS))
         for name, steps in _targeted_test_steps(runner).items():
@@ -244,7 +501,12 @@ class MemberGatewayCiTests(unittest.TestCase):
             self.text.replace(ps_job, ps_job.replace("      fail-fast: false\n", "      fail-fast: false\n      max-parallel: 1\n", 1), 1),
             self.text.replace(ps_job, ps_job.replace("      fail-fast: false\n", "      fail-fast: true\n", 1), 1),
             self.text.replace(tooling_job, tooling_job.replace("    strategy:\n      fail-fast: false\n      matrix:\n" + legs, "", 1), 1),
-            self.text.replace(FULL_SUITE_COMMAND, "python tests/_run_ci_full_suite.py --skip-member-gateway-targeted --extra", 1),
+            self.text.replace(FULL_SUITE_COMMAND, FULL_SUITE_COMMAND + " --extra", 1),
+            # The full suite's legs: a dropped leg, every leg running one leg, or the unsplit suite.
+            self.text.replace("        leg: [1, 2, 3, 4]\n", "        leg: [1, 2, 3]\n", 1),
+            self.text.replace(FULL_SUITE_COMMAND, FULL_SUITE_COMMAND.replace(MATRIX_LEG, "4"), 1),
+            self.text.replace(FULL_SUITE_COMMAND, "python tests/_run_ci_full_suite.py", 1),
+            self.text.replace("        leg: [1, 2, 3, 4]\n", "        leg: [1, 2, 3, 4]\n        exclude:\n          - leg: 4\n", 1),
         ):
             self.assertNotEqual(mutated, self.text)
             with self.assertRaises(AssertionError):
@@ -253,6 +515,87 @@ class MemberGatewayCiTests(unittest.TestCase):
         third = {"powershell-worker-tooling": (*runner.MEMBER_GATEWAY_TARGETED_SHARDS["powershell-worker-tooling"], ("x.Y",))}
         with mock.patch.dict(runner.MEMBER_GATEWAY_TARGETED_SHARDS, third), self.assertRaises(AssertionError):
             self._assert_parallel_full_suite_skips_only_targeted_windows_modules(self.text, runner)
+        with mock.patch.object(runner, "FULL_OFFLINE_SHARDS", (*runner.FULL_OFFLINE_SHARDS, ("x.Y",))), self.assertRaises(AssertionError):
+            self._assert_parallel_full_suite_skips_only_targeted_windows_modules(self.text, runner)
+
+    def _expected_workflow(self, text, runner):
+        """PINNED_WORKFLOW filled in with the live path list and action pins and the runner's legs."""
+        pr_head, push_head = "\n  pull_request:\n    paths:\n", "\n  push:\n"
+        self.assertEqual(text.count(pr_head), 1)
+        self.assertEqual(text.count(push_head), 1)
+        paths = text.split(pr_head, 1)[1].split(push_head, 1)[0] + "\n"
+        for line in paths.splitlines():
+            self.assertIsNotNone(PATH_LINE.fullmatch(line), line)
+        pins = {}
+        for value in USES_LINE.findall(text):
+            match = ACTION_PIN.fullmatch(value)
+            self.assertIsNotNone(match, value)
+            pins.setdefault(match.group(1), set()).add(value)
+        expected = PINNED_WORKFLOW.replace("@PATHS@", paths)
+        for action, values in pins.items():
+            # One pin per action: a Dependabot bump moves every use of an action together.
+            self.assertEqual(len(values), 1, action)
+            expected = expected.replace("@%s@" % action, values.pop())
+        for job in runner.MEMBER_GATEWAY_TARGETED_SHARDS:
+            expected = expected.replace("@LEGS:%s@" % job, _legs(runner.member_gateway_legs(job)))
+        return expected.replace("@LEGS:full-offline-regression@", _legs(runner.full_offline_legs()))
+
+    def _assert_whole_workflow_pinned(self, text, runner):
+        self.assertEqual(text, self._expected_workflow(text, runner))
+
+    def test_whole_workflow_file_is_pinned(self):
+        self._assert_whole_workflow_pinned(self.text, _load_full_suite_runner())
+
+    def test_whole_workflow_pin_rejects_drift_outside_jobs_and_steps(self):
+        runner = _load_full_suite_runner()
+        exact_head = "      - name: Assert literal exact-head checkout\n"
+        checkout = USES_LINE.findall(self.text)[0]
+        self.assertTrue(checkout.startswith("actions/checkout@"), checkout)
+        sha = checkout.split("@", 1)[1].split(" ", 1)[0]
+        other_sha = ("0" if sha[0] != "0" else "1") + sha[1:]
+        for mutated in (
+            # PR 529 G2 L1: a step-level condition on the exact-head step, a job env above
+            # runs-on, and a workflow-wide defaults block.
+            self.text.replace(exact_head, exact_head + "        if: ${{ false }}\n", 1),
+            self.text.replace("  powershell-static:\n    runs-on:", "  powershell-static:\n    env:\n      PYTHONWARNINGS: ignore\n    runs-on:", 1),
+            self.text.replace("\njobs:\n", "\ndefaults:\n  run:\n    shell: bash\n\njobs:\n", 1),
+            # A comment, a quoted key, a timeout, a wider permission, a changed env or checkout.
+            self.text.replace("  full-offline-regression:\n", "  # extra note\n  full-offline-regression:\n", 1),
+            self.text.replace("    runs-on: ubuntu-latest\n", '    "runs-on": ubuntu-latest\n', 1),
+            self.text.replace("  bounded-import-security:\n", "  bounded-import-security:\n    timeout-minutes: 1\n", 1),
+            self.text.replace("permissions:\n  contents: read\n", "permissions:\n  contents: write\n", 1),
+            self.text.replace("  PYTHONPATH: member_gateway/src\n", "  PYTHONPATH: member_gateway/src\n  PYTHONDONTWRITEBYTECODE: 1\n", 1),
+            self.text.replace("          fetch-depth: 0\n", "          fetch-depth: 1\n", 1),
+            # Concurrency that cancels main runs, or no concurrency at all.
+            self.text.replace("github.event.pull_request.number || github.run_id", "github.ref", 1),
+            self.text.replace("  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.event.action != 'edited' }}\n", "  cancel-in-progress: true\n", 1),
+            # A trigger path in one list only, or a non-path line among the paths.
+            self.text.replace('    paths:\n      - "member_gateway/**"\n', '    paths:\n      - "member_gateway/**"\n      - "extra/x.py"\n', 1),
+            self.text.replace('    paths:\n      - "member_gateway/**"\n', '    paths:\n      - "member_gateway/**"\n    branches-ignore:\n      - "x"\n', 1),
+            # Action pins: a tag, a short SHA, another owner, or one use bumped alone.
+            self.text.replace(checkout, "actions/checkout@v7", 1),
+            self.text.replace(checkout, checkout.replace(sha, sha[:12]), 1),
+            self.text.replace(checkout, checkout.replace("actions/checkout@", "someone/checkout@"), 1),
+            self.text.replace(checkout, checkout.replace(sha, other_sha), 1),
+            # The full suite's legs.
+            self.text.replace("        leg: [1, 2, 3, 4]\n", "        leg: [1, 2, 3]\n", 1),
+            self.text.replace(FULL_SUITE_COMMAND, FULL_SUITE_COMMAND + " || true", 1),
+        ):
+            self.assertNotEqual(mutated, self.text)
+            with self.assertRaises(AssertionError):
+                self._assert_whole_workflow_pinned(mutated, runner)
+        # The runner's legs and the pinned matrix must agree.
+        with mock.patch.object(runner, "FULL_OFFLINE_SHARDS", (*runner.FULL_OFFLINE_SHARDS, ("x.Y",))), self.assertRaises(AssertionError):
+            self._assert_whole_workflow_pinned(self.text, runner)
+        # Free only where it must be: a Dependabot bump of every use of one action, or a new
+        # trigger path or comment in both lists, still passes.
+        for allowed in (
+            self.text.replace(checkout, checkout.replace(sha, other_sha).rsplit(" # ", 1)[0] + " # v7.9.9"),
+            self.text.replace('      - "member_gateway/**"\n', '      - "member_gateway/**"\n      - "scripts/new_member_tool.py"\n'),
+            self.text.replace('      - "member_gateway/**"\n', '      - "member_gateway/**"\n      # A note on the next path.\n'),
+        ):
+            self.assertNotEqual(allowed, self.text)
+            self._assert_whole_workflow_pinned(allowed, runner)
 
     def test_shard_union_equals_accepted_original_test_set(self):
         runner = _load_full_suite_runner()
@@ -283,6 +626,15 @@ class MemberGatewayCiTests(unittest.TestCase):
         self.assertEqual(kept_ids & targeted_ids, set())
         self.assertEqual(kept_ids | targeted_ids, accepted_ids)
         self.assertEqual({test.id() for test in skipped}, targeted_ids)
+        # The full suite's legs run every remaining test exactly once: none in no leg, none in two.
+        self.assertEqual(len(kept_ids), len(kept))
+        ran = []
+        for leg in runner.full_offline_legs():
+            selected, problems = runner.leg_tests(kept, runner.FULL_OFFLINE_SHARDS, leg, "full-offline-regression")
+            self.assertEqual(problems, [], leg)
+            self.assertTrue(selected, leg)
+            ran.extend(test.id() for test in selected)
+        self.assertEqual(sorted(ran), sorted(kept_ids))
 
     def test_leg_selection_sends_unnamed_tests_to_rest_and_fails_closed(self):
         runner = _load_full_suite_runner()
@@ -370,35 +722,74 @@ class MemberGatewayCiTests(unittest.TestCase):
     def test_full_suite_runner_fails_closed_on_unknown_argument_or_missing_module(self):
         runner = _load_full_suite_runner()
         trivial = unittest.TestSuite([unittest.FunctionTestCase(lambda: None)])
+        flag = runner.FULL_OFFLINE_LEG_FLAG
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(runner.main(["--skip-everything"]), 2)
+            # The unsplit flag is gone: it would run every leg's tests in one job.
+            for argv in (["--skip-everything"], ["--skip-member-gateway-targeted"], [flag], [flag, "0"], [flag, "rest"], [flag, "1", "2"]):
+                self.assertEqual(runner.main(argv), 2, argv)
+            self.assertEqual(runner.main([flag, str(runner.full_offline_legs()[-1] + 1)]), 2)
             with mock.patch.object(runner.unittest.TestLoader, "discover", return_value=trivial):
                 self.assertEqual(runner.main([]), 0)
-                self.assertEqual(runner.main([runner.SKIP_MEMBER_GATEWAY_TARGETED_FLAG]), 2)
+                # No targeted module and no named-leg module contributed a test.
+                self.assertEqual(runner.main([flag, str(runner.full_offline_legs()[-1])]), 2)
 
-    def test_full_suite_runner_reports_targeted_import_failure_and_still_fails_closed(self):
+    def _run_fake_full_offline_leg(self, files, shards, leg):
+        """(exit code, stdout, stderr) of one full-offline leg over fake test modules in a temp folder."""
         runner = _load_full_suite_runner()
         stdout, stderr = io.StringIO(), io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "test_xb211_fake_targeted.py").write_text('raise ImportError("xb211 targeted import boom")\n', encoding="utf-8")
-            Path(tmp, "test_xb211_fake_remainder.py").write_text(
-                "import unittest\n\n\nclass Remainder(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
-                encoding="utf-8",
-            )
+            for name, body in files.items():
+                Path(tmp, name + ".py").write_text(body, encoding="utf-8")
             saved_path = list(sys.path)
             try:
                 with mock.patch.object(runner, "TESTS_DIR", Path(tmp)), mock.patch.object(
                     runner, "MEMBER_GATEWAY_TARGETED_MODULES", frozenset({"test_xb211_fake_targeted"})
-                ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    self.assertEqual(runner.main([runner.SKIP_MEMBER_GATEWAY_TARGETED_FLAG]), 2)
+                ), mock.patch.object(runner, "FULL_OFFLINE_SHARDS", shards), contextlib.redirect_stdout(
+                    stdout
+                ), contextlib.redirect_stderr(stderr):
+                    code = runner.main([runner.FULL_OFFLINE_LEG_FLAG, str(leg)])
             finally:
                 sys.path[:] = saved_path
-                for module in ("test_xb211_fake_targeted", "test_xb211_fake_remainder"):
-                    sys.modules.pop(module, None)
-        self.assertIn("xb211 targeted import boom", stdout.getvalue())
-        self.assertIn("failing closed", stdout.getvalue())
+                for name in files:
+                    sys.modules.pop(name, None)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_full_offline_leg_runs_only_its_tests_and_fails_closed(self):
+        case = "import unittest\n\n\nclass Case(unittest.TestCase):\n    def test_%s(self):\n        %s\n"
+        files = {
+            "test_xb211_fake_targeted": case % ("targeted", "pass"),
+            "test_xb211_fake_a": case % ("a", "pass"),
+            "test_xb211_fake_b": case % ("b", "self.fail('xb211 rest leg failure')"),
+        }
+        shards = (("test_xb211_fake_a",),)
+        code, stdout, stderr = self._run_fake_full_offline_leg(files, shards, 1)
+        self.assertEqual(code, 0, stdout)
+        self.assertIn("leg 1 of 2 runs 1 of 2 test(s) in 1 module(s)", stdout)
+        self.assertIn("skipped 1 test(s) in 1 module(s)", stdout)
+        self.assertIn("Ran 1 test", stderr)
+        self.assertIn('seconds per module, slowest first: {"test_xb211_fake_a": ', stdout)
+        # The rest leg runs every other test, and its failure fails the leg.
+        code, stdout, stderr = self._run_fake_full_offline_leg(files, shards, 2)
+        self.assertEqual(code, 1)
+        self.assertIn("leg 2 of 2 (rest) runs 1 of 2", stdout)
+        self.assertIn("xb211 rest leg failure", stderr)
+        # A stale selector fails closed after the leg has run, so the log stays useful.
+        code, stdout, stderr = self._run_fake_full_offline_leg(files, (("test_xb211_fake_gone",),), 2)
+        self.assertEqual(code, 2)
+        self.assertIn("Ran 2 tests", stderr)
+        self.assertIn("failing closed", stdout)
+
+    def test_full_suite_runner_reports_targeted_import_failure_and_still_fails_closed(self):
+        files = {
+            "test_xb211_fake_targeted": 'raise ImportError("xb211 targeted import boom")\n',
+            "test_xb211_fake_remainder": "import unittest\n\n\nclass Remainder(unittest.TestCase):\n    def test_ok(self):\n        pass\n",
+        }
+        code, stdout, stderr = self._run_fake_full_offline_leg(files, (), 1)
+        self.assertEqual(code, 2)
+        self.assertIn("xb211 targeted import boom", stdout)
+        self.assertIn("failing closed", stdout)
         # The remainder (and the failed import itself) still ran before failing closed.
-        self.assertIn("Ran 2 tests", stderr.getvalue())
+        self.assertIn("Ran 2 tests", stderr)
 
     def test_bounded_import_files_are_narrowly_triggered(self):
         for required_path in (
