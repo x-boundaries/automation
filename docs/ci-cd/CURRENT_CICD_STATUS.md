@@ -68,14 +68,14 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   loads the job's modules and keeps that leg's tests:
   `MEMBER_GATEWAY_TARGETED_SHARDS` in `tests/_run_ci_full_suite.py` names leg 1
   (whole modules for `powershell-static`, the slowest worker-deployment test and
-  two mid-size ones for `powershell-worker-tooling`, the 20 slowest forms-importer
+  five mid-size ones for `powershell-worker-tooling`, the 20 slowest forms-importer
   tests for `bounded-import-security`) and leg 2 takes the rest, so a new test or class
   always runs. A stale selector, a test two legs select or an empty leg fails
   the leg. `tests/test_member_gateway_ci.py` proves the matrix equals the
   runner's legs and that the legs run every test of the job's modules exactly
   once. Measured on hosted Windows before the split (Dec 2026): about 7-9.5 min,
   5.5-9 min and 6.5-13.5 min per job. Split by measured per-test times, the
-  legs hold about 4.4/4.4, 2.9/2.8 (re-split after three main runs showed
+  legs hold about 4.4/4.4, 4/4 (re-split after three main runs showed
   5-6.5 min against 2-4.5 min) and 5.7/5.7 min of test time.
 - `full-offline-regression` runs in parallel with the targeted jobs as a four-leg
   `fail-fast: false` matrix (`leg: [1, 2, 3, 4]`, CI speed-up). Each leg runs

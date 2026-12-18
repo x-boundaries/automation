@@ -95,8 +95,9 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
             "test_member_removals_ps",
         ),
     ),
-    # The slowest test (about 3.5 min) and two mid-size ones; the other leg (rest) holds the
-    # second-slowest test (NativeAstResultConsistencyTests, about 2 min) and everything else.
+    # The slowest test (about 3-3.5 min) and five mid-size ones; the other leg (rest) holds the
+    # second-slowest test (NativeAstResultConsistencyTests, about 2-3 min), the hosted
+    # task-boundary class (about 2 min of class setup) and everything else.
     "powershell-worker-tooling": (
         tuple(
             "test_member_gateway_worker_deployment.MemberGatewayWorkerDeploymentTests." + name
@@ -104,6 +105,9 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
                 "test_g2_identity_operator_context_matrix",
                 "test_g2_indirect_mutation_matrix",
                 "test_autocount_probe_binds_member_command_to_invoicing",
+                "test_g2_collection_and_method_matrix",
+                "test_g3_native_relationship_context_matrix_and_regressions",
+                "test_g2_positive_controls",
             )
         ),
     ),
