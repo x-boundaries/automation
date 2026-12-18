@@ -2209,6 +2209,36 @@ class TypeMoveLedgerCheckConfigTests(Base):
         self.assertEqual(self.book.saves, 0)
         self.assertEqual([p.name for p in self.move_root.iterdir() if p.name.endswith(("-wal", "-shm"))], [])
 
+    def test_live_book_write_config_refuses_a_test_book_ledger(self):
+        """PR 519 G2 L1: the other direction, through the tool. A live-book
+        write config whose type-move root holds the test book's ledger is
+        refused by check-config and by apply at the lock, with no AutoCount
+        save. This fails if either call site checks the ledger against a
+        fixed book instead of ``config.autocount_book``. Positive control:
+        the live book's ledger there, the same config passes check-config
+        and the same apply saves."""
+        init_type_move_ledger(self.move_root)  # the test book's ledger
+        write = {**LIVE_BOOK_AC2, "benefits_write_enabled": True, "type_move_state_root": str(self.move_root)}
+        code, out, _ = self.run_main("check-config", cfg=write)
+        self.assertEqual((code, out), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        self.assertEqual(self.run_main("init", cfg=write)[1]["status"], "initialised")
+        self.guest_with_order(1)
+        code, out, _ = self.run_main("apply", cfg=write)
+        self.assertEqual((code, out), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        self.assertEqual(self.book.saves, 0)
+        for item in self.move_root.iterdir():
+            item.unlink()
+        init_type_move_ledger(self.move_root, sync.LIVE_BOOK)
+        code, out, _ = self.run_main("check-config", cfg=write)
+        self.assertEqual((code, out["status"], out["autocount_book"]), (0, "ok", sync.LIVE_BOOK))
+        code, out, _ = self.run_main("apply", cfg=write)
+        self.assertEqual((code, out["status"], self.book.saves), (0, "ok", 1))
+
+
+# The live book's AutoCount settings a live write config must state (fake
+# data only: the constant target name; no test ever logs in).
+LIVE_BOOK_AC2 = {"autocount_book": sync.LIVE_BOOK, "ac2_credential_target": sync.LIVE_CREDENTIAL_TARGET, "ac2_login_mode": "owner_shared"}
+
 
 # --------------------------------------------------------------------------
 # #268 slice A: the gift card rule (owner, 10 Nov 2026). Buying a gift card

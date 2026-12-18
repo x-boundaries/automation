@@ -1925,6 +1925,33 @@ class CliTests(Base):
         self.assertEqual(self.main("check-config", "--config", path), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
         self.assertEqual([p.name for p in move_root.iterdir() if p.name.endswith(("-wal", "-shm"))], [])
 
+    def test_live_book_check_config_refuses_a_test_book_type_move_ledger(self):
+        """PR 519 G2 L1: the other direction, through the tool. A live-book
+        config with the AutoCount switch on whose type-move root holds the
+        test book's ledger is refused. This fails if check-config checks the
+        ledger against a fixed book instead of ``config.autocount_book``.
+        Positive control: the live book's ledger there, the same config is
+        ok."""
+        move_root = self.temp / "type move"
+        move_root.mkdir()
+
+        def init_move_ledger(book: str) -> None:
+            for item in move_root.iterdir():
+                item.unlink()
+            ledger = tm.MoveLedger(move_root)
+            try:
+                ledger.init_meta(book)
+            finally:
+                ledger.close()
+
+        init_move_ledger(xb_member_sync.TEST_BOOK)
+        path = str(self.write_config(ac2_write_enabled=True, type_move_state_root=str(move_root), autocount_book=xb_member_sync.LIVE_BOOK,
+                                     ac2_credential_target=xb_member_sync.LIVE_CREDENTIAL_TARGET, ac2_login_mode="owner_shared"))
+        self.assertEqual(self.main("check-config", "--config", path), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        init_move_ledger(xb_member_sync.LIVE_BOOK)
+        code, out = self.main("check-config", "--config", path)
+        self.assertEqual((code, out["status"], out["autocount_book"], out["s2_switches"]["ac2_write_enabled"]), (0, "ok", xb_member_sync.LIVE_BOOK, True))
+
     def test_check_config_without_the_ac2_switch_is_unchanged(self):
         absent = self.temp / "absent"
         path = str(self.write_config(shopify_write_enabled=True, tag_write_enabled=True, type_move_state_root=str(absent)))

@@ -1345,9 +1345,9 @@ class DigestTests(Base):
 # --------------------------------------------------------------------------
 
 class CliTests(Base):
-    def write_configs(self, **overrides) -> Path:
+    def write_configs(self, *, core: dict | None = None, **overrides) -> Path:
         core_path = self.temp / "member_benefits.json"
-        core_path.write_text(json.dumps(core_config_value(self.core_root, self.sync_root)), encoding="utf-8")
+        core_path.write_text(json.dumps({**core_config_value(self.core_root, self.sync_root), **(core or {})}), encoding="utf-8")
         value = json.loads((ROOT / "config" / "member_removals.example.json").read_text(encoding="utf-8"))
         value.update(state_root=str(self.root), member_core_config=str(core_path))
         value.update(overrides)
@@ -1484,6 +1484,39 @@ class CliTests(Base):
         code, out = self.cli(*restore, factory=self.factory())
         self.assertEqual((code, json.loads(out)["counts"]), (0, {"restored": 1}))
         self.assertEqual((self.book.members[no]["MemberType"], self.book.saves[-1][0]), ("MEMBER", "restore"))
+
+    def test_live_book_config_refuses_a_test_book_type_move_ledger(self):
+        """PR 519 G2 L1: the other direction, through the tool. A live-book
+        config (member core config on the live book too) whose type-move root
+        holds the test book's ledger is refused by check-config and by
+        ``scheduled --apply`` at the lock, with no AutoCount save. This fails
+        if either call site checks the ledger against a fixed book instead of
+        ``config.autocount_book``. Positive control: the live book's ledger
+        there, the same config passes check-config and the same run expires
+        the member."""
+        live_ac2 = {"autocount_book": sync.LIVE_BOOK, "ac2_credential_target": sync.LIVE_CREDENTIAL_TARGET, "ac2_login_mode": "owner_shared"}
+        core_root = self.temp / "core live"
+        core_root.mkdir()
+        core = {**live_ac2, "state_root": str(core_root)}
+        CoreLedger(core_root, mb.parse_config({**core_config_value(core_root, self.sync_root), **core}))
+        move_root = self.temp / "type move"
+        move_root.mkdir()
+        init_type_move_ledger(move_root)  # the test book's ledger
+        path = self.write_configs(core=core, expire_write_enabled=True, type_move_state_root=str(move_root), **live_ac2)
+        code, out = self.cli("check-config", "--config", str(path))
+        self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        no = self.book.add(1)
+        self.cli("init", "--config", str(path))
+        code, out = self.cli("scheduled", "--config", str(path), "--apply", factory=self.factory())
+        self.assertEqual((code, json.loads(out)), (2, {"status": "refused", "code": "type_move_ledger_binding_mismatch"}))
+        self.assertEqual((self.book.members[no]["MemberType"], self.book.saves), ("MEMBER", []))
+        for item in move_root.iterdir():
+            item.unlink()
+        init_type_move_ledger(move_root, sync.LIVE_BOOK)
+        code, out = self.cli("check-config", "--config", str(path))
+        self.assertEqual((code, json.loads(out)["status"], json.loads(out)["autocount_book"]), (0, "ok", sync.LIVE_BOOK))
+        code, out = self.cli("scheduled", "--config", str(path), "--apply", factory=self.factory())
+        self.assertEqual((code, self.book.members[no]["MemberType"], len(self.book.saves)), (0, "GUEST", 1))
 
     def test_check_config_refuses_a_type_move_ledger_for_the_other_book(self):
         """PR 516 G2 L2: a type-move ledger set up for the live book under a
