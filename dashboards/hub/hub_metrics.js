@@ -408,12 +408,33 @@
         feeLines: lines(m.fee_items, "fees", "fee"), discountLines: lines(m.discount_items, "discounts", "voucher"),
         brands: rowsOf(m.brands, "brand"), items: rowsOf(m.items, "item_code"),
         issues: { noFee: count("no_fee_orders"), unallocated: count("unallocated") },
-        held: Object.keys(m.held_orders || {}).map(function (p) { var h = m.held_orders[p] || {}; return { platform: p, orders: Array.isArray(h.orders) ? h.orders.length : 0, text: str(h.text) }; })
+        held: Object.keys(m.held_orders || {}).map(function (p) { var h = m.held_orders[p] || {}; return { platform: p, stored: h.stored !== false, orders: Array.isArray(h.orders) ? h.orders.length : 0, text: str(h.text) }; })
       };
     });
     // The writer sorts months; the latest month (target pace's as-of day) relies on that, so check it.
     months.forEach(function (m, i) { if (i && m.month <= months[i - 1].month) throw fail("feed_inconsistent", "feed months are not in order at " + m.month); });
     return { asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, platforms: platforms, months: months };
+  }
+  /* dataChecks(feedMonth, platform): the one rule for the Hub's marketplace data checks (#292), so the Sales &
+   * margin summary's "To check" and the Data issues view agree. feedMonth is one month of parseMarginFeed;
+   * platform is "all" (or empty) or one platform. Needs a check: a platform month restated after it was final,
+   * held orders, invoices with products but no fees, vouchers or fees on no item (the last three are Home's data
+   * check). A held-orders check the feed could not store (no pending-orders file) is never clear: it is listed
+   * in `unconfirmed` with the feed's own text and is not counted. toCheck = restated platforms + platforms with
+   * held orders + 1 for any no-fee invoice + 1 for any unallocated line (one per item the Data issues view lists). */
+  function dataChecks(m, platform) {
+    if (!m || !m.issues || !m.status || !Array.isArray(m.held)) throw fail("feed_month", "no feed month to check");
+    var on = function (p) { return !platform || platform === "all" || p === platform; };
+    var restated = Object.keys(m.status).filter(function (p) { return on(p) && m.status[p].restated > 0; });
+    var held = m.held.filter(function (h) { return on(h.platform); });
+    var heldWith = held.filter(function (h) { return h.stored && h.orders > 0; });
+    var noFee = m.issues.noFee.filter(function (r) { return on(str(r.platform)); }).length;
+    var unallocated = m.issues.unallocated.filter(function (r) { return on(str(r.platform)); }).length;
+    return {
+      restated: restated, heldOrders: heldWith.reduce(function (n, h) { return n + h.orders; }, 0), noFee: noFee, unallocated: unallocated,
+      unconfirmed: held.filter(function (h) { return !h.stored; }).map(function (h) { return { platform: h.platform, text: h.text }; }),
+      toCheck: restated.length + heldWith.length + (noFee ? 1 : 0) + (unallocated ? 1 : 0)
+    };
   }
   function feedMonth(feed, ym) {
     var m = feed.months.filter(function (x) { return x.month === ym; })[0];
@@ -1575,7 +1596,7 @@
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
-    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList,
+    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
