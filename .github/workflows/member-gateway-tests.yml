@@ -61,6 +61,12 @@ on:
       - "tests/test_member_removals_ps.py"
       - "tests/test_member_removals_status.py"
       - "tests/fixtures/member_removals_status.fake.fixture"
+      # The #268 write-proof writer reads the four write tools' ledgers read only: its tests build
+      # those ledgers from each tool's own schema, so a change to a tool runs them too.
+      - "directlocal/xb_write_proof_status.py"
+      - "tests/test_write_proof_status.py"
+      - "tests/fixtures/write_proof_status.fake.fixture"
+      - "config/write_proof_status.example.json"
       # The removals status wrapper and XT till status import the stock exporter's Drive-safe writer.
       - "scripts/autocount_stock_balance_hourly.py"
       - "scripts/ac2_member_removals.ps1"
@@ -209,6 +215,12 @@ on:
       - "tests/test_member_removals_ps.py"
       - "tests/test_member_removals_status.py"
       - "tests/fixtures/member_removals_status.fake.fixture"
+      # The #268 write-proof writer reads the four write tools' ledgers read only: its tests build
+      # those ledgers from each tool's own schema, so a change to a tool runs them too.
+      - "directlocal/xb_write_proof_status.py"
+      - "tests/test_write_proof_status.py"
+      - "tests/fixtures/write_proof_status.fake.fixture"
+      - "config/write_proof_status.example.json"
       # The removals status wrapper and XT till status import the stock exporter's Drive-safe writer.
       - "scripts/autocount_stock_balance_hourly.py"
       - "scripts/ac2_member_removals.ps1"
@@ -338,7 +350,7 @@ jobs:
       - name: Run offline repository/static/privacy checks
         shell: bash
         run: |
-          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_sync_forms_watch tests.test_member_type_move tests.test_member_benefits tests.test_member_removals tests.test_member_removals_status tests.test_member_tags tests.test_xt_till_status tests.test_xt_till_moves -v
+          python -m unittest tests.test_member_gateway_n8n tests.test_member_gateway_ci tests.test_member_gateway_privacy tests.test_member_gateway_worker_static tests.test_member_directlocal tests.test_member_directlocal_realcore tests.test_member_directlocal_poller tests.test_member_sync tests.test_member_sync_forms_watch tests.test_member_type_move tests.test_member_benefits tests.test_member_removals tests.test_member_removals_status tests.test_write_proof_status tests.test_member_tags tests.test_xt_till_status tests.test_xt_till_moves -v
       - name: Check whitespace
         shell: bash
         run: git diff --check HEAD^ HEAD

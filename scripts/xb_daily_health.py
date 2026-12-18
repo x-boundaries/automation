@@ -15,6 +15,9 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 - the AP poster's codes-only ``last_run_status.json`` (#117 AUTOPOST), written by each 15-minute run of its VM task
   into its own Drive-synced folder (no row id, supplier, invoice number, amount or path in it);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
+- when the settings have a ``proof`` block (#268 not-yet-proven list): the codes-only ``write_proof_status.json``
+  that the VM proof writer ``directlocal/xb_write_proof_status.py`` puts into its own Drive-synced folder every hour
+  (each write tool's read-back writes as counts, kinds and times; no member data);
 - its own records of the last 14 days (``health_<date>.json``).
 
 It judges each job OK, WARN or FAIL by the rules in ``docs/daily_health_check.md``, writes
@@ -268,6 +271,8 @@ SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_fol
                  "thresholds", "pauses", "send"}
 FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
                "courier_folder", "ap_poster_folder", "mirror_log_dir")
+# Optional settings blocks: without them the checker behaves exactly as before.
+OPTIONAL_SETTINGS_KEYS = {"proof"}
 TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker")
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 PAUSE_KEYS = {"job", "until", "reason_code"}
@@ -305,7 +310,7 @@ def parse_settings(raw: Any, now: datetime) -> dict[str, Any]:
 
     _require(isinstance(raw, dict), "settings_not_object")
     keys = set(raw) - {"_comment"}
-    _require(keys == SETTINGS_KEYS, "settings_keys")
+    _require(SETTINGS_KEYS <= keys <= SETTINGS_KEYS | OPTIONAL_SETTINGS_KEYS, "settings_keys")
     _require(raw["schema"] == SETTINGS_SCHEMA, "settings_schema")
     settings: dict[str, Any] = {key: _absolute(raw[key], "settings_%s_invalid" % key) for key in FOLDER_KEYS}
 
@@ -377,6 +382,7 @@ def parse_settings(raw: Any, now: datetime) -> dict[str, Any]:
     _require(isinstance(timeout, int) and not isinstance(timeout, bool) and 5 <= timeout <= 10,
              "settings_send_timeout_invalid")
     settings["send"] = dict(send)
+    settings["proof"] = WriteProof.parse(raw["proof"], now) if "proof" in raw else None
     return settings
 
 
@@ -476,6 +482,8 @@ def observe(settings: Mapping[str, Any], *, task_reader: Callable[[str], list[di
         "mirror_status": json_reader(Path(settings["mirror_log_dir"]) / STATUS_FILE),
         "drive_root_ok": bool(is_dir(settings["drive_root"])),
         **{job.obs_key: job.read(settings, json_reader) for job in STATUS_FILE_JOBS},
+        **({"proof_status": json_reader(Path(settings["proof"]["folder"]) / PROOF_FILE)}
+           if settings.get("proof") else {}),
     }
 
 
@@ -963,6 +971,240 @@ STATUS_FILE_JOBS = (
 )
 
 
+# --------------------------------------------------------------------------------------------- #
+# The not-yet-proven list (#268, owner decision INT-AUT268-B4-DAILY, 18 Dec 2026)
+# --------------------------------------------------------------------------------------------- #
+
+PROOF_FILE = "write_proof_status.json"
+PROOF_SCHEMA = "xb.directlocal.write_proof.status.v1"
+# The write tools and their kinds, in email order: the VM proof writer's closed lists
+# (directlocal/xb_write_proof_status.py TOOLS; pinned by tests/test_xb_daily_health.py).
+PROOF_KINDS: dict[str, tuple[str, ...]] = {
+    "member_core": ("upgrade", "extend"),
+    "member_tags": ("add", "remove"),
+    "member_removals": ("expire", "revoke", "restore"),
+    "xt_till": ("limit_lowered", "limit_raised", "closed", "undo"),
+}
+PROOF_TOOLS = tuple(PROOF_KINDS)
+PROOF_TOOL_READS = ("ok", "not_configured", "config_unreadable", "ledger_missing", "ledger_unreadable",
+                    "ledger_not_recognised")
+# Why a tool's proof cannot be read here: the whole file (missing, stale, not the contract), one of the writer's
+# per-tool codes, or a ledger of the AutoCount test book (its writes are never proof).
+PROOF_FILE_READS = ("file_missing", "file_stale", "file_invalid")
+PROOF_READS = ("ok",) + PROOF_FILE_READS + PROOF_TOOL_READS[1:] + ("test_book",)
+PROOF_MAX_TIMES = 20  # the writer keeps the newest 20 times per kind, so a rule asks for at most 20
+PROOF_MAX_RULES = 6
+PROOF_STALE_HOURS = (6, 2, 72)  # default, low, high: the writer runs hourly
+CHECK_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+PROOF_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+PROOF_WRITTEN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+# Default proof rules per tool (owner, 18 Dec 2026). A rule is either real read-back writes, {"kinds": [...],
+# "min": n} (any of the kinds counts), or a hand check, {"check": code}, met only once the settings list it in the
+# tool's checks_done (a step no ledger records, for example the tags runbook's T5 segment size check). A writes
+# rule counts the writes at or after the tool's ``proof_from`` minute (default: its ``switched_on``; both null:
+# every write).
+PROOF_DEFAULT_RULES: dict[str, list[dict[str, Any]]] = {
+    "member_core": [{"kinds": ["upgrade", "extend"], "min": 3}],
+    "member_tags": [{"kinds": ["add"], "min": 1}, {"check": "tags_t4_normal_cap"},
+                    {"check": "tags_t5_segment_check"}, {"kinds": ["remove"], "min": 1}],
+    "member_removals": [{"kinds": ["expire"], "min": 1}, {"kinds": ["revoke"], "min": 1}],
+    "xt_till": [{"kinds": ["limit_lowered"], "min": 1}],
+}
+PROOF_TOOL_KEYS = {"switched_on", "proof_from", "rules", "checks_done"}
+
+
+class WriteProof:
+    """The not-yet-proven list: each switched-on write tool whose proof is not met yet, from the VM proof
+    writer's codes-only file. Default-deny: a file that is missing, older than ``stale_hours`` or not exactly the
+    writer's contract makes every listed tool "can't read" (``file_*``); a tool the writer could not read, or a
+    test-book ledger, is "can't read" with its own code. A tool is never dropped as proven unless its own
+    ledger was read now and every rule is met. Pure: no I/O (``observe`` reads the file)."""
+
+    @staticmethod
+    def _rule(rule: Any, tool: str) -> dict[str, Any]:
+        _require(isinstance(rule, dict), "settings_proof_rule_invalid")
+        if set(rule) == {"check"}:
+            _require(isinstance(rule["check"], str) and CHECK_RE.fullmatch(rule["check"]) is not None
+                     and DIGITS_RE.search(rule["check"]) is None, "settings_proof_rule_invalid")
+            return {"check": rule["check"]}
+        _require(set(rule) == {"kinds", "min"}, "settings_proof_rule_invalid")
+        kinds = rule["kinds"]
+        _require(isinstance(kinds, list) and kinds and len(set(kinds)) == len(kinds)
+                 and all(kind in PROOF_KINDS[tool] for kind in kinds), "settings_proof_rule_invalid")
+        _require(is_whole(rule["min"], 1, PROOF_MAX_TIMES), "settings_proof_rule_invalid")
+        return {"kinds": [kind for kind in PROOF_KINDS[tool] if kind in kinds], "min": rule["min"]}
+
+    @staticmethod
+    def _minute(value: Any, now: datetime) -> str | None:
+        """A Singapore minute, never after this check (a later date would put a future day in the event, which
+        the n8n workflow refuses as a whole: no email at all)."""
+
+        if value is None:
+            return None
+        _require(isinstance(value, str) and UNTIL_RE.fullmatch(value) is not None, "settings_proof_time_invalid")
+        try:
+            at = datetime.strptime(value, "%Y-%m-%dT%H:%M").replace(tzinfo=SGT)
+        except ValueError:
+            raise SettingsError("settings_proof_time_invalid") from None
+        _require(at <= now, "settings_proof_time_invalid")
+        return value
+
+    @classmethod
+    def parse(cls, raw: Any, now: datetime) -> dict[str, Any]:
+        _require(isinstance(raw, dict) and set(raw) == {"folder", "stale_hours", "tools"}, "settings_proof_keys")
+        folder = _absolute(raw["folder"], "settings_proof_folder_invalid")
+        _, low, high = PROOF_STALE_HOURS
+        _require(is_whole(raw["stale_hours"], low, high), "settings_proof_stale_hours_invalid")
+        tools = raw["tools"]
+        _require(isinstance(tools, dict) and tools and set(tools) <= set(PROOF_TOOLS), "settings_proof_tools_invalid")
+        parsed = {}
+        for tool in PROOF_TOOLS:
+            if tool not in tools:
+                continue
+            entry = tools[tool]
+            _require(isinstance(entry, dict) and set(entry) == PROOF_TOOL_KEYS, "settings_proof_tool_keys")
+            rules = entry["rules"]
+            if rules is None:
+                rules = PROOF_DEFAULT_RULES[tool]
+            _require(isinstance(rules, list) and 1 <= len(rules) <= PROOF_MAX_RULES, "settings_proof_rule_invalid")
+            rules = [cls._rule(rule, tool) for rule in rules]
+            checks = [rule["check"] for rule in rules if "check" in rule]
+            _require(len(set(checks)) == len(checks), "settings_proof_rule_invalid")
+            done = entry["checks_done"]
+            _require(isinstance(done, list) and len(set(done)) == len(done) and all(c in checks for c in done),
+                     "settings_proof_checks_done_invalid")
+            switched_on = cls._minute(entry["switched_on"], now)
+            proof_from = cls._minute(entry["proof_from"], now)
+            parsed[tool] = {"switched_on": switched_on, "proof_from": proof_from or switched_on, "rules": rules,
+                            "checks_done": list(done)}
+        return {"folder": folder, "stale_hours": raw["stale_hours"], "tools": parsed}
+
+    # ---- the writer's file (a copy of its check_status: tests pin both to the shared fixture) ---- #
+
+    @staticmethod
+    def _valid_kind(block: Any) -> bool:
+        if not (isinstance(block, dict) and list(block) == ["count", "first_at", "times"]):
+            return False
+        count, first, times = block["count"], block["first_at"], block["times"]
+        if not (is_whole(count, 0, 10 ** 6) and isinstance(times, list) and len(times) == min(count, PROOF_MAX_TIMES)):
+            return False
+        if not (all(isinstance(t, str) and PROOF_TIME_RE.fullmatch(t) for t in times)
+                and times == sorted(times, reverse=True)):
+            return False
+        if (first is None) != (count == 0):
+            return False
+        return first is None or (isinstance(first, str) and PROOF_TIME_RE.fullmatch(first) is not None
+                                 and first <= times[-1])
+
+    @classmethod
+    def valid(cls, status: Any) -> bool:
+        if not (isinstance(status, dict) and list(status) == ["schema", "written_at", "tools"]
+                and status["schema"] == PROOF_SCHEMA):
+            return False
+        if not (isinstance(status["written_at"], str) and PROOF_WRITTEN_RE.fullmatch(status["written_at"])):
+            return False
+        tools = status["tools"]
+        if not (isinstance(tools, dict) and list(tools) == list(PROOF_TOOLS)):
+            return False
+        for tool, entry in tools.items():
+            if not (isinstance(entry, dict) and list(entry) == ["read", "book", "write_switch", "actions"]
+                    and entry["read"] in PROOF_TOOL_READS):
+                return False
+            if entry["read"] != "ok":
+                if not (entry["book"] is None and entry["write_switch"] is None and entry["actions"] is None):
+                    return False
+                continue
+            if entry["book"] not in ("live", "test") or not (entry["write_switch"] is None
+                                                             or isinstance(entry["write_switch"], bool)):
+                return False
+            actions = entry["actions"]
+            if not (isinstance(actions, dict) and list(actions) == list(PROOF_KINDS[tool])
+                    and all(cls._valid_kind(block) for block in actions.values())):
+                return False
+        return True
+
+    # ---- judging ---- #
+
+    @staticmethod
+    def _needs(rules: list[dict[str, Any]], have_of: Callable[[dict[str, Any]], int | None],
+               done: list[str]) -> list[dict[str, Any]]:
+        needs = []
+        for rule in rules:
+            if "check" in rule:
+                if rule["check"] not in done:
+                    needs.append({"check": rule["check"]})
+                continue
+            have = have_of(rule)
+            if have is None or have < rule["min"]:
+                needs.append({"kinds": list(rule["kinds"]), "min": rule["min"], "have": have})
+        return needs
+
+    @staticmethod
+    def _days(today: date, since: str | None) -> int | None:
+        if since is None:
+            return None
+        return max(0, (today - date.fromisoformat(since)).days)
+
+    @classmethod
+    def judge(cls, proof: Mapping[str, Any], status: Any, now: datetime) -> list[dict[str, Any]]:
+        """The event's ``proof`` list: one entry per listed tool that is not proven, in PROOF_TOOLS order."""
+
+        today = now.date()
+        if status is None:
+            file_read = "file_missing"
+        elif not cls.valid(status):
+            file_read = "file_invalid"
+        else:
+            written = parse_time(status["written_at"])
+            age = None if written is None else (now - written).total_seconds()
+            file_read = "file_stale" if age is None or age > proof["stale_hours"] * 3600 or age < -3600 else None
+            # A write dated after today (a wrong VM clock) is not proof, and a future day would make the n8n
+            # workflow refuse the whole event: the file is not trusted at all.
+            if file_read is None and any(
+                    time[:10] > today.isoformat() for entry in status["tools"].values() if entry["actions"]
+                    for block in entry["actions"].values() for time in block["times"] + [block["first_at"] or ""]):
+                file_read = "file_invalid"
+        listed = []
+        for tool, rules in proof["tools"].items():
+            on_day = rules["switched_on"][:10] if rules["switched_on"] else None
+            entry = {"tool": tool, "read": "ok", "since": on_day, "days": cls._days(today, on_day),
+                     "last_kind": None, "last_at": None, "needs": []}
+            tool_status = None if file_read else status["tools"][tool]
+            read = file_read or tool_status["read"]
+            if read == "ok" and tool_status["book"] != "live":
+                read = "test_book"
+            if read != "ok":
+                entry["read"] = read
+                entry["needs"] = cls._needs(rules["rules"], lambda rule: None, rules["checks_done"])
+                listed.append(entry)
+                continue
+            actions = tool_status["actions"]
+            frm = rules["proof_from"]
+
+            def have_of(rule: dict[str, Any]) -> int:
+                if frm is None:
+                    return sum(actions[kind]["count"] for kind in rule["kinds"])
+                return sum(len([t for t in actions[kind]["times"] if t >= frm]) for kind in rule["kinds"])
+
+            any_action = any(block["count"] for block in actions.values())
+            if not (tool_status["write_switch"] is True or any_action or rules["switched_on"]):
+                continue  # not switched on: nothing to prove yet
+            needs = cls._needs(rules["rules"], have_of, rules["checks_done"])
+            if not needs:
+                continue  # proven: it leaves the list
+            newest = max(((block["times"][0], kind) for kind, block in actions.items() if block["times"]),
+                         default=None)
+            firsts = [block["first_at"] for block in actions.values() if block["first_at"]]
+            if entry["since"] is None and firsts:
+                entry["since"] = min(firsts)[:10]
+                entry["days"] = cls._days(today, entry["since"])
+            if newest:
+                entry["last_at"], entry["last_kind"] = newest[0][:10], newest[1]
+            entry["needs"] = needs
+            listed.append(entry)
+        return listed
+
+
 def _find_task(tasks: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
     for task in tasks:
         if task["name"].casefold() == name.casefold():
@@ -1094,8 +1336,12 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
             and arap["age_min"] is not None and min(stock["age_min"], arap["age_min"]) > limits["stock_fail_age"] \
             and abs(stock["age_min"] - arap["age_min"]) <= limits["vm_down_similar_age"]:
         notes.append("vm_or_drive_down")
-    return {"schema": EVENT_SCHEMA, "date": today.isoformat(), "checked_at": now.strftime("%Y-%m-%dT%H:%M+08:00"),
-            "jobs": jobs, "notes": notes}
+    event = {"schema": EVENT_SCHEMA, "date": today.isoformat(), "checked_at": now.strftime("%Y-%m-%dT%H:%M+08:00"),
+             "jobs": jobs, "notes": notes}
+    if settings.get("proof"):
+        # INFO only: the list never changes a job's verdict (a tool's own problems are its own job's row).
+        event["proof"] = WriteProof.judge(settings["proof"], obs.get("proof_status"), now)
+    return event
 
 
 def worst(event: Mapping[str, Any]) -> str:

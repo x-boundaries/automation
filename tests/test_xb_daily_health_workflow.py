@@ -26,8 +26,8 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_daily_health as health  # noqa: E402
 from test_xb_daily_health import (MISSING, POSTER_REASON_STATUS, courier_judge, courier_status,  # noqa: E402
-                                  healthy_obs, poster_failed, poster_judge, poster_status, record, removals_judge,
-                                  removals_on, removals_status, settings)
+                                  healthy_obs, poster_failed, poster_judge, poster_status, proof_raw, proof_status,
+                                  record, removals_judge, removals_on, removals_status, settings, unread)
 
 WORKFLOW = ROOT / "n8n-workflows" / "xb_daily_health.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -584,6 +584,180 @@ class ValidateTests(unittest.TestCase):
         (results,) = run_cases([{"workflow": str(WORKFLOW), "node": VALIDATE, "now_ms": NOW_MS,
                                  "items": [{"body": base}, {"body": base}]}])
         self.assertEqual(results["out"][0]["json"], {"valid": False, "reason": "HEALTH_ITEM_COUNT"})
+
+
+# The not-yet-proven list (#268): a check morning with three switched-on write tools, dated in November so the
+# event's dates stay on or before its check day.
+NOV_PROOF = {"member_core": {"switched_on": "2026-11-18T23:07", "proof_from": None},
+             "xt_till": {"switched_on": "2026-11-18T22:27", "proof_from": "2026-11-18T22:28"}}
+
+
+def nov_proof_status(**tools):
+    base = {"member_core": {"actions": {"upgrade": ["2026-11-18T23:07"]}},
+            "member_tags": {"actions": {"add": ["2026-11-10T10:0%d" % n for n in range(10)]}},
+            "xt_till": {"actions": {"limit_lowered": ["2026-11-18T22:27"]}}}
+    for tool, changes in tools.items():
+        base[tool] = dict(base.get(tool, {}), **changes)
+    return proof_status(written_at="2026-11-19T07:25:03+08:00", **base)
+
+
+def proof_check_event(status, obs=None, **tools):
+    obs = dict(obs or healthy_obs(), proof_status=status)
+    merged = {tool: dict(NOV_PROOF.get(tool, {}), **tools.get(tool, {})) for tool in set(NOV_PROOF) | set(tools)}
+    return health.judge(settings(proof=proof_raw(**merged)), obs, {}, NOW)
+
+
+PROOF_LABEL = {"member_core": "Member core", "member_tags": "Member tags", "member_removals": "Member removals",
+               "xt_till": "XT till limits"}
+
+
+def proof_rows(plan):
+    return [row for row in table_rows(plan) if row[0].startswith("Not yet proven: ")]
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
+class WriteProofEmailTests(unittest.TestCase):
+    def test_events_with_the_list_are_accepted_as_made(self):
+        events = [proof_check_event(nov_proof_status()), proof_check_event(None),
+                  proof_check_event(nov_proof_status(member_core={"book": "test"})),
+                  proof_check_event(nov_proof_status(member_core={"actions": {"upgrade": [
+                      "2026-11-18T23:07", "2026-11-18T23:22", "2026-11-18T23:37"]}}))]
+        self.assertEqual([len(e["proof"]) for e in events], [3, 4, 3, 2])
+        for event, out in zip(events, validate(*events)):
+            self.assertIs(out["valid"], True, out)
+            self.assertEqual(out["event"], event)
+
+    def test_the_list_departs_from_the_contract_is_rejected(self):
+        base = proof_check_event(nov_proof_status())
+
+        def changed(mutate):
+            event = json.loads(json.dumps(base))
+            mutate(event)
+            return event
+
+        bad = [
+            changed(lambda e: e.update(proof={})),
+            changed(lambda e: e["proof"].append(dict(e["proof"][0]))),               # a tool twice
+            changed(lambda e: e["proof"].reverse()),                                  # out of order
+            changed(lambda e: e["proof"][0].update(tool="member_sync")),
+            changed(lambda e: e["proof"][0].update(read="proven")),
+            changed(lambda e: e["proof"][0].update(note="free text")),
+            changed(lambda e: e["proof"][0].update(needs=[])),
+            changed(lambda e: e["proof"][0]["needs"][0].update(have=3)),              # met: never listed
+            changed(lambda e: e["proof"][0]["needs"][0].update(kinds=["add"])),       # not a core kind
+            changed(lambda e: e["proof"][0]["needs"][0].update(min=21)),
+            changed(lambda e: e["proof"][1]["needs"][0].update(check="Check T5 by hand")),
+            changed(lambda e: e["proof"][1]["needs"][0].update(check="member_6590001234")),
+            changed(lambda e: e["proof"][0].update(read="file_missing")),             # unread with a count and a last
+            changed(lambda e: e["proof"][0].update(last_at="2026-11-20")),            # after the check day
+            changed(lambda e: e["proof"][0].update(last_kind="add")),
+            changed(lambda e: e["proof"][0].update(days=None)),
+            changed(lambda e: e["proof"][0].update(since="18 Nov")),
+        ]
+        for body, out in zip(bad, validate(*bad)):
+            with self.subTest(body=json.dumps(body.get("proof"))[:160]):
+                self.assertEqual(out, {"valid": False, "reason": "HEALTH_PROOF"})
+
+    def test_ok_weekday_with_the_list_is_sent_with_info_rows(self):
+        plan = judge_plan(proof_check_event(nov_proof_status()))
+        self.assertIs(plan["send"], True)
+        self.assertEqual((plan["row"]["verdict"], plan["mail"]["severity"]), ("OK", "INFO"))
+        report = plan["mail"]["report"]
+        self.assertEqual(report["title"], "All 12 jobs OK, 3 write tools not yet proven, Thu 19 Nov")
+        self.assertEqual(report["headline"], "All 12 watched jobs are OK. Not yet proven: Member core, Member tags, "
+                                             "XT till limits.")
+        self.assertNotIn("next", report)  # nothing for the owner to forward on an OK day
+        rows = proof_rows(plan)
+        self.assertEqual([row[:3] for row in rows], [["Not yet proven: Member core", "INFO", "18 Nov"],
+                                                    ["Not yet proven: Member tags", "INFO", "10 Nov"],
+                                                    ["Not yet proven: XT till limits", "INFO", "18 Nov"]])
+        self.assertEqual(rows[0][3], "Still needs 3 real upgrades or extends (1 so far); last real write upgrade on "
+                                     "18 Nov; day 1 since switch-on")
+        self.assertEqual(job_lines(plan, "Not yet proven: Member tags"), [
+            "- Not yet proven: Member tags | INFO | 10 Nov | Still needs the T4 normal cap step, the T5 segment size "
+            "check, 1 real tag removal (0 so far); last real write tag add on 10 Nov; day 9 since switch-on"])
+        self.assertEqual(rows[2][3], "Still needs 1 real lowered limit (0 so far); last real write lowered limit on "
+                                     "18 Nov; day 1 since switch-on")
+        checked, decided = through_sender(plan)
+        self.assertIs(checked["valid"], True, checked)
+        render_code, text, html = rendered(decided)
+        self.assertEqual(render_code, None) if render_code is None else self.assertNotEqual(render_code, "render_failed")
+        self.assertIn("Not yet proven: Member core", text)
+        self.assertIn("Not yet proven: Member core", html)
+
+    def test_every_kind_and_read_code_has_its_words(self):
+        # A kind or read code without words would break the whole email (the broken-check FAIL instead).
+        for tool, kinds in health.PROOF_KINDS.items():
+            for kind in kinds:
+                with self.subTest(tool=tool, kind=kind):
+                    actions = {other: [] for other in kinds}
+                    actions[kind] = ["2026-11-18T23:30"]
+                    status = nov_proof_status(**{tool: {"write_switch": True, "actions": actions}})
+                    event = proof_check_event(status, **{tool: {"switched_on": "2026-11-18T23:00",
+                                                                "rules": [{"kinds": [kind], "min": 2}]}})
+                    entry = next(e for e in event["proof"] if e["tool"] == tool)
+                    self.assertEqual(entry["last_kind"], kind)
+                    plan = judge_plan(event)
+                    row = next(r for r in proof_rows(plan) if r[0].endswith(PROOF_LABEL[tool]))
+                    self.assertIn("last real write ", row[3])
+                    self.assertNotIn("undefined", row[3])
+        base = nov_proof_status()
+        for code in sorted(health.PROOF_READS):
+            with self.subTest(code=code):
+                if code in health.PROOF_FILE_READS:
+                    continue
+                if code == "test_book":
+                    status = nov_proof_status(member_core={"book": "test"})
+                else:
+                    status = nov_proof_status(member_core=unread(base["tools"]["member_core"], code))
+                row = proof_rows(judge_plan(proof_check_event(status)))[0]
+                self.assertTrue(row[3].startswith("Can't read its proof: "), row)
+                self.assertNotIn("undefined", row[3])
+        for status, code in ((None, "file_missing"), (dict(base, written_at="2026-11-18T07:25:03+08:00"), "file_stale"),
+                             (dict(base, schema="x"), "file_invalid")):
+            row = proof_rows(judge_plan(proof_check_event(status)))[0]
+            self.assertNotIn("undefined", row[3], code)
+
+    def test_cant_read_never_says_proven(self):
+        plan = judge_plan(proof_check_event(None))
+        rows = proof_rows(plan)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(job_lines(plan, "Not yet proven: Member core"), [
+            "- Not yet proven: Member core | INFO | 18 Nov | Can't read its proof: the proof file from the VM is "
+            "missing; still needs 3 real upgrades or extends; day 1 since switch-on"])
+        self.assertLessEqual(len(rows[0][3]), 120)
+        self.assertEqual(rows[2][2], "-")  # removals: no switch-on date set
+        self.assertIs(plan["send"], True)
+        plan = judge_plan(proof_check_event(nov_proof_status(member_core={"book": "test"})))
+        self.assertIn("its ledger is for the AutoCount test book", proof_rows(plan)[0][3])
+
+    def test_a_proven_tool_leaves_and_an_empty_list_sends_nothing_on_an_ok_weekday(self):
+        status = nov_proof_status(member_core={"actions": {"upgrade": ["2026-11-18T23:07", "2026-11-18T23:22",
+                                                                       "2026-11-18T23:37"]}})
+        plan = judge_plan(proof_check_event(status))
+        self.assertEqual([row[0] for row in proof_rows(plan)], ["Not yet proven: Member tags",
+                                                                "Not yet proven: XT till limits"])
+        event = proof_check_event(status, member_tags={"checks_done": ["tags_t4_normal_cap", "tags_t5_segment_check"],
+                                                       "rules": [{"kinds": ["add"], "min": 1},
+                                                                 {"check": "tags_t4_normal_cap"},
+                                                                 {"check": "tags_t5_segment_check"}]},
+                                  xt_till={"proof_from": None})
+        self.assertEqual(event["proof"], [])
+        plan = judge_plan(event)
+        self.assertEqual((proof_rows(plan), plan["send"]), ([], False))
+        self.assertEqual(plan["mail"]["report"]["title"], "All 12 jobs OK, Thu 19 Nov")
+
+    def test_problem_day_keeps_its_rows_first_and_the_list_after(self):
+        obs = healthy_obs()
+        obs["drive_root_ok"] = False
+        plan = judge_plan(proof_check_event(nov_proof_status(), obs=obs))
+        statuses = [row[1] for row in table_rows(plan)]
+        self.assertEqual(statuses[0], "FAIL")
+        self.assertEqual(statuses[-3:], ["INFO", "INFO", "INFO"])
+        self.assertEqual(plan["mail"]["report"]["title"],
+                         "1 of 12 jobs needs a look, 3 write tools not yet proven, Thu 19 Nov")
+        self.assertEqual(plan["row"]["verdict"], "FAIL")
+        self.assertEqual(plan["mail"]["report"]["next"], FORWARD)
 
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
