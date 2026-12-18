@@ -111,7 +111,7 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   dispatch, so modules outside the path filters still get a full run.
   `tests/test_member_gateway_ci.py` pins the path entries and the single cron.
 - The member-create-uat workflow runs the Windows full suite as the same ten
-  legs (#211 row 7): `powershell-static`, `powershell-worker-tooling` and
+  legs (CI speed-up): `powershell-static`, `powershell-worker-tooling` and
   `bounded-import-security` (two legs each, through
   `tests/_ci_annotated_unittest.py --member-gateway-shard <job> <leg>`) and
   `full-offline-regression` (four legs, through
@@ -121,6 +121,8 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   `rest`) and the runner's `--shard` flag are gone. Before (8 runs, 17-18 Dec):
   `rest` took 1630-2277 s (27-38 min), `bounded-import` 432-831 s,
   `mg-deployment` 329-634 s, `focused` 249-414 s, against the 720 s job budget.
+  After (first run, 18 Dec): legs 234-573 s, slowest `full-offline-regression`
+  leg 4; `ubuntu-focused` 293 s.
   The workflow has read-only top-level permissions, full-SHA action pins and the
   member-gateway concurrency group. `tests/test_member_create_uat_ci.py` pins
   the whole file the same way (only the path list, one SHA per action and the
