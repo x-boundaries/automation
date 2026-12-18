@@ -2569,7 +2569,9 @@ class XtTravellerPhoneTests(XtBase):
                  "12345", "0" + m + "8", "+65" + mobile(2345678, "1"), "65" + mobile(2345678, "1"),
                  "+" + " ".join(["44", "20", "7946", "0000"]), "44" + "1234567890", "+0" + "123456789", m[:7], "abc",
                  "+65 " + m[:4] + " " + m[4:] + " ext 2", "".join(chr(0xFF10 + int(d)) for d in m), "1" * 41, "", "   ",
-                 "+" + "4420794", "+" + "4" * 16, "4" * 16, "+" + m, "1" + m, m + "1", "+1 " + m[:3] + " " + m[3:]]
+                 "+" + "4420794", "+" + "4" * 16, "4" * 16, "+" + m, "1" + m, m + "1", "+1 " + m[:3] + " " + m[3:],
+                 # #512 rows 16 and 17: bare 9 and 15 digits, 65 + 7 digits, and a "(0)" trunk digit, with and without +
+                 "4" * 15, "65" + m[:7], "+44 (0)" + m, "44 (0)" + m, "+65 (0)" + m]
         numbers = [int(m), int("65" + m), 12345, int(m) + 0.5, -int(m), True, int("44" + m), int("1" + m)]
         values = texts + numbers
         # One traveller's codes (one email): a number on two travellers' codes is not copied (#512 row 5), and these
@@ -2862,6 +2864,12 @@ FOREIGN = "+" + " ".join(["44", "20", "7946", "0000"])  # a UK drama-range numbe
 FOREIGN_NO = "44" + "2079460000"
 NP_SHARED = "Same mobile as row %d. Each traveller needs their own mobile number."
 NP_COLUMN = "The Phone (WhatsApp) column is missing or doubled. Tell XB."
+# The How to use tab's NEEDS_PHONE row, word for word (runbook step X16; #512 row 14).
+HOW_TO_USE_NP_MEANING = ('"No code yet: the traveller\'s own mobile number is missing, is not a valid mobile number, or is '
+                         'already on another traveller\'s row. The Message says which."')
+HOW_TO_USE_NP_WHO = ('"Consultant types the traveller\'s own mobile in Phone (WhatsApp), as WhatsApp shows it: for a foreign '
+                     'number, + and the country code first (for example +44). Never the lead\'s number on another '
+                     'traveller\'s row. The code follows within about 15 minutes. If the Message says Tell XB, tell XB."')
 
 
 class XtNeedsPhoneTests(XtBase):
@@ -3897,6 +3905,55 @@ class XtFollowUpRowsTests(XtBase):
         shared = self.gate(bmade(1, FOREIGN), bmade(2, FOREIGN_NO))
         self.assertEqual((self.phone_rows(shared), shared["summary"]["phone_shared"]), ([], 2))
 
+    DONE_NOTE = ("DONE", "Code made. Send it to the traveller.")
+
+    def made_and_copied(self, values):
+        """Each value as a ticked row's WhatsApp cell through a whole live-layout run (Check Intake Rows to the sheet
+        write), then as a made row's cell in the next run: the status written per row and the code phone per row."""
+        trail = self.full_run(sheet(*[self.todo(i + 1, v) for i, v in enumerate(values)], header=BOTH_HEADERS),
+                              self.shopify_of({}), run=self.live_run())
+        self.assertTrue(trail["to_update"], "the run writes the sheet")
+        done = trail["written"]["updates"] if "written" in trail else trail["check"]["decided"]  # no lookup: no writes
+        statuses = {u["row"]: (u["status"], u["message"]) for u in done}
+        later = self.gate(*[bmade(i + 1, v) for i, v in enumerate(values)])
+        return statuses, dict(self.phone_rows(later))
+
+    @staticmethod
+    def member_sync_number(value):
+        import sys
+        sys.path.insert(0, str(ROOT / "directlocal"))
+        import xb_member_sync
+        return xb_member_sync.phone_member_no(value)
+
+    # #512 row 16 (PR 526 G2 L4): without +, 9-15 digits not starting 0 or 65 are a full foreign number, exactly as in
+    # the member sync's phone_member_no (owner INT-AUT512-002). So a Singapore mobile typed with one extra digit, or a
+    # foreign mobile typed without its +, gets a code, and the code phone is those digits. Not flagged (G1 rows-b,
+    # 18 Dec 2026), the same as the member sync: the How to use tab asks for the + on a foreign number instead.
+    def test_a_bare_9_to_15_digit_value_is_a_foreign_number_as_in_the_member_sync(self):
+        typo = mobile(9) + "1"  # a Singapore mobile with one extra digit
+        no_plus = "1" + "202" + "555" + "0123"  # a North American number without its +, built at run time
+        longest = "4" * 15
+        good = [typo, no_plus, longest]
+        bad = ["0" + mobile(4), "65" + mobile(5)[:7], "4" * 16]  # starts 0, starts 65 (not a Singapore 65 + 8), 16 long
+        statuses, copied = self.made_and_copied(good + bad)
+        self.assertEqual(statuses, {2: self.DONE_NOTE, 3: self.DONE_NOTE, 4: self.DONE_NOTE, 5: ("NEEDS_PHONE", NP_INVALID),
+                                    6: ("NEEDS_PHONE", NP_INVALID), 7: ("NEEDS_PHONE", NP_INVALID)})
+        self.assertEqual(copied, {2: typo, 3: no_plus, 4: longest, 5: "", 6: "", 7: ""})
+        for i, value in enumerate(good + bad):
+            self.assertEqual(copied[i + 2], self.member_sync_number(value)[0] or "", value)
+
+    # #512 row 17 (PR 526 G2 L5): a "(0)" trunk digit is kept, exactly as in the member sync's phone_member_no (the
+    # brackets go, the 0 stays), so the code phone is the same member number the member sync makes from the same text,
+    # not the number without the trunk 0.
+    def test_a_trunk_zero_in_brackets_is_kept_as_in_the_member_sync(self):
+        trunk = ["+" + " ".join(["44", "(0)20", "7946", "0000"]), " ".join(["44", "(0)20", "7946", "0000"]),
+                 "+44(0)" + "2079460000"]
+        kept = "44" + "0" + "2079460000"
+        for value in trunk:  # one run each: the three are one number (one traveller)
+            self.assertEqual(self.made_and_copied([value]), ({2: self.DONE_NOTE}, {2: kept}), value)
+            self.assertEqual(self.member_sync_number(value), (kept, "ok"), value)
+        self.assertNotEqual(kept, FOREIGN_NO)
+
     # #512 row 8 (PR 513 G2d L6)
     def test_a_cancelled_row_holding_its_ended_code_blocks_the_same_mobile_anywhere_in_the_sheet(self):
         # Its ended code keeps the number on Shopify and the till tool reads ended codes too, so a new traveller with
@@ -4038,6 +4095,30 @@ class XtFollowUpRowsTests(XtBase):
         fixed = self.trip_decide([tmade(1, message=NOTE_SHEET_END)], shop)
         self.assertEqual([(u["row"], u["message"]) for u in fixed["updates"]], [(2, "")])
 
+    # #512 rows 14 and 15 (PR 526 G2 L1 and L2): the X16 sheet edit and the X17 dry run carry the X10-pattern checks.
+    def test_x16_and_x17_carry_the_backup_compare_and_dry_run_checks(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        steps = {line.split("|")[1].strip(): line for line in runbook.splitlines() if re.match(r"\| X1[0-9] \|", line)}
+        x16, x17 = steps["X16"], steps["X17"]
+        # L1 (a) the whole tab saved to the private mailbox first; (b) the stop check covers the NEEDS_PHONE row;
+        # (c) the whole tab compared after; (d) the NEEDS_PHONE words given exactly; (e) with or after X17.
+        for text in ("read every cell of the tab", "mailbox/512/", "x16-how-to-use-before.md", "pushed and read back",
+                     "no `NEEDS_PHONE` row or more than one", "found exactly once", "compare the two cell by cell",
+                     "x16-how-to-use-after.md", "only with X17 or after it", "never before"):
+            self.assertIn(text, x16)
+        for words in (HOW_TO_USE_NP_MEANING, HOW_TO_USE_NP_WHO, '"runs every morning at 10:00"',
+                      '"runs every 15 minutes from 9 am to 9:45 pm"', '"To stop or change a code that is already made, '
+                      'tell XB."'):
+            self.assertIn(words, x16)
+        self.assertNotIn("at any time", x16)
+        self.assertIn("A rollback of X17 rolls X16 back too", x16)
+        # L2: would-CREATE rows, would-SET phone and trip_notes reported, a first-run read-back, and the rollback says
+        # made codes stay while the X15 rule clears their foreign code phone.
+        for text in ("`would CREATE`", "`phone_sets`", "`would SET traveller phone`", "`trip_notes`",
+                     "After the first scheduled run", "read the statuses", "Codes made after X17 stay",
+                     "`would CLEAR traveller phone`", "Roll X16 back too", "`code_changes` 0"):
+            self.assertIn(text, x17)
+
     # #512 row 7 (PR 513 G2 L5), #355 rows 9 and 10 (X11-X15 live L1, L2), and the docs of the rows above
     def test_runbook_live_steps_and_docs_for_the_follow_up_rows(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
@@ -4055,8 +4136,9 @@ class XtFollowUpRowsTests(XtBase):
         for text in ("OK XT CODES FOLLOW-UPS", "X15 result", "Check Intake Rows", "Decide Code Writes"):
             self.assertIn(text, steps["X17"])
         for text in (NP_INVALID, NP_ABSENT, NOTE_SHEET_END, NOTE_DATES, "`phone_shared`", "wherever it sits in the sheet",
-                     "INT-AUT512-002", "foreign member numbers is merged"):
+                     "INT-AUT512-002", "its own step XP-L1"):
             self.assertIn(text, runbook)
+        self.assertNotIn("foreign member numbers is merged", runbook)  # the till tool's update merged (PR 525)
         self.assertNotIn("If they have only a foreign number", runbook)
         self.assertNotIn("Singapore mobile", "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES))
         self.assertNotIn("comes back until 23:59 that day", runbook)
