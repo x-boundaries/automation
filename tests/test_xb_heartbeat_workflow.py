@@ -141,7 +141,7 @@ class HeartbeatThroughSenderTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to run the Apps Script tests")
 class HeartbeatWatchScriptTests(unittest.TestCase):
     def test_apps_script_tests_pass(self):
-        done = subprocess.run([shutil.which("node"), "--test", str(SCRIPT_DIR / "tests")], capture_output=True, text=True,
+        done = subprocess.run([shutil.which("node"), "--test", str(SCRIPT_DIR / "tests" / "heartbeat_watch.test.cjs")], capture_output=True, text=True,
                               encoding="utf-8", timeout=120, cwd=ROOT)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertRegex(done.stdout, r"pass [1-9]")

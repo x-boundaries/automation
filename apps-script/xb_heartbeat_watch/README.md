@@ -26,4 +26,4 @@ To stop it: in the project, open **Triggers** (the clock icon) and delete the `c
 
 ## Tests
 
-`node --test apps-script/xb_heartbeat_watch/tests/` runs the script on a fake mailbox (no Google account). `tests/test_xb_heartbeat_workflow.py` runs the same tests in the repository suite and checks that the subject the sender writes is the one this script watches.
+`node --test apps-script/xb_heartbeat_watch/tests/heartbeat_watch.test.cjs` runs the script on a fake mailbox (no Google account). `tests/test_xb_heartbeat_workflow.py` runs the same tests in the repository suite and checks that the subject the sender writes is the one this script watches.
