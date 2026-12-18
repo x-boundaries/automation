@@ -158,6 +158,14 @@ class EscapingTests(unittest.TestCase):
             self.assertLessEqual(len(n), 31)
             self.assertFalse(re.search(r"[\[\]:*?/\\]", n))
 
+    def test_a_name_cut_to_31_characters_never_ends_with_an_apostrophe(self):
+        # Excel refuses a sheet name that ends with an apostrophe; the cut to 31 characters can land on one.
+        (got,) = run(("sheetNames", [["Marketplace fees for the selle's shop", "x" * 29 + " ' tail", "y" * 30 + "'s"]]))
+        self.assertEqual(got, ["Marketplace fees for the selle", "x" * 29, "y" * 30])
+        for n in got:
+            self.assertLessEqual(len(n), 31)
+            self.assertFalse(n.endswith("'") or n.endswith(" "), n)
+
     def test_bad_input_is_refused(self):
         self.assertEqual(build({"sheets": []}), {"error": "xlsx_empty"})
         self.assertEqual(build({"sheets": [{"name": "A", "columns": [{"label": "x"}], "rows": [[{"t": "n", "v": 1, "fmt": "0.000"}]]}]}), {"error": "xlsx_format"})

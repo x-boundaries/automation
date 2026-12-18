@@ -59,7 +59,7 @@
       var base = String(n == null ? "" : n).replace(/[\[\]:*?\/\\\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().replace(/^'+|'+$/g, "").trim();
       if (!base) base = "Sheet";
       if (base.toLowerCase() === "history") base = "History 1";
-      base = base.slice(0, 31).trim();
+      base = base.slice(0, 31).replace(/[\s']+$/, "");   // the cut can land on an apostrophe (G2 PR 533 L1)
       var name = base, k = 2;
       while (used[name.toLowerCase()]) { var tail = " " + k++; name = base.slice(0, 31 - tail.length).trim() + tail; }
       used[name.toLowerCase()] = 1;

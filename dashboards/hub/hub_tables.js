@@ -9,6 +9,8 @@
  * fraction, "pts"), dates as days (2026-11-02, 1 Oct 2026, a month as its first day: 2026-11, Nov 2026, a week
  * range by its first day), the rest as text in natural order (A2 before A10, case ignored). Blanks (n/a, no %,
  * none, Gap, empty) sort last both ways. Ties keep the page's own order, and pinned rows (totals) stay last.
+ * A cell whose words are not one value (the running month "1 Dec 2026 to 18 Dec 2026") carries the value it
+ * sorts by from the page (data-v, cellValue's sortAs) and exports as its words.
  */
 (function (root, factory) {
   "use strict";
@@ -47,12 +49,22 @@
     return null;
   }
 
-  /* cellValue(text): what one cell's text holds. Returns { kind: "num" | "date" | "text" | "blank", sort, value,
-   * fmt, text }: sort is the key rows are ordered by (null for a blank), value what a sheet cell gets, fmt its
-   * Excel number format (null: written as text). A change cell "+S$123.00 ▲ 12.0%" holds its first figure;
+  /* cellValue(text, sortAs): what one cell's text holds. Returns { kind: "num" | "date" | "text" | "blank", sort,
+   * value, fmt, text }: sort is the key rows are ordered by (null for a blank), value what a sheet cell gets, fmt
+   * its Excel number format (null: written as text). A change cell "+S$123.00 ▲ 12.0%" holds its first figure;
    * "99+" (weeks of cover capped) sorts as 100 and exports as its text; a week range sorts by its first day and
-   * exports as its text. */
-  function cellValue(raw) {
+   * exports as its text.
+   * sortAs (optional, the page's data-v) is the number or date a cell sorts by when its words are not one, such
+   * as the running month "1 Dec 2026 to 18 Dec 2026" carrying "2026-12". The cell then takes its kind and sort
+   * from sortAs, and exports typed only when its words read as the same value, else as its words. A sortAs that
+   * is not a number or a date is refused (sort_value), so a page mistake fails loudly instead of sorting as text. */
+  function cellValue(raw, sortAs) {
+    if (sortAs != null && String(sortAs).trim() !== "") {
+      var given = cellValue(sortAs), own = cellValue(raw);
+      if (given.kind !== "num" && given.kind !== "date") throw fail("sort_value", "a cell's sort value is not a number or a date");
+      var same = own.kind === given.kind && own.sort === given.sort && typeof own.value === "number";
+      return { kind: given.kind, sort: given.sort, value: same ? own.value : own.text, fmt: same ? own.fmt : null, text: own.text };
+    }
     var text = String(raw == null ? "" : raw).replace(/\s+/g, " ").trim();
     var out = function (kind, sort, value, fmt) { return { kind: kind, sort: sort, value: value, fmt: fmt, text: text }; };
     if (BLANK[text.toLowerCase()]) return out("blank", null, text, null);
@@ -103,13 +115,16 @@
   /* nextDir(current, col): a click on a column title sorts it ascending, a second click descending, then back. */
   function nextDir(current, col) { return current && current.col === col && current.dir === 1 ? -1 : 1; }
 
-  /* sheet({name, columns: [{label, num}], rows: [[text]]}): a table as it shows on screen, as typed cells for
-   * XBHubXlsx.build. A number column writes numbers with their format; a date column writes days; text stays text.
-   * A blank keeps its words (n/a, Gap) as text; an empty cell is left empty. */
+  /* sheet({name, columns: [{label, num}], rows: [[text or {text, v}]]}): a table as it shows on screen, as typed
+   * cells for XBHubXlsx.build. A cell is its words, or {text, v} when the page gives it a sort value (cellValue's
+   * sortAs). A number column writes numbers with their format; a date column writes days; text stays text. A blank
+   * keeps its words (n/a, Gap) as text; an empty cell is left empty. */
   function sheet(spec) {
     var cols = spec.columns || [], rows = spec.rows || [];
     rows.forEach(function (r) { if (!Array.isArray(r) || r.length !== cols.length) throw fail("sheet_shape", "a row does not match the columns"); });
-    var parsed = rows.map(function (r) { return r.map(cellValue); });
+    var parsed = rows.map(function (r) {
+      return r.map(function (c) { return c !== null && typeof c === "object" ? cellValue(c.text, c.v) : cellValue(c); });
+    });
     var kinds = cols.map(function (c, j) { return columnKind(!!c.num, parsed.map(function (r) { return r[j]; })); });
     return {
       name: String(spec.name || ""),

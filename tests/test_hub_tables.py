@@ -131,6 +131,68 @@ class SortOrderTests(unittest.TestCase):
         self.assertEqual(got, [1, -1, 1, 1])
 
 
+class PageSortValueTests(unittest.TestCase):
+    """A cell whose words are not one number or date can carry the value it sorts by (the page's data-v).
+
+    The Trend table "Sales and margin by month" labels the running month as a day range ("1 Dec 2026 to 18 Dec
+    2026"); its row carries the month ("2026-12") so the Month column still sorts as dates (G2 PR 533 M1).
+    """
+
+    # The labels come from the real metrics module over its own fake fixture, then go through the same calls the
+    # page's table kit makes on a click: cellValue(words, data-v) per row, columnKind, sortOrder.
+    LABELS_DRIVER = r"""
+const H = require(process.argv[1]), T = require(process.argv[2]), fs = require('fs');
+const main = JSON.parse(fs.readFileSync(process.argv[3], 'utf8')).main;
+const model = H.parseItemDays(main.item_days), feed = H.parseMarginFeed(main.feed);
+const rows = model.months.map((ym) => ({ month: ym, label: H.homeTiles(model, feed, { month: ym }).label }));
+const cells = rows.map((r) => T.cellValue(r.label, r.month));
+const kind = T.columnKind(false, cells), pins = rows.map(() => false);
+process.stdout.write(JSON.stringify({ rows: rows, kind: kind, asc: T.sortOrder(cells, pins, 1, kind), desc: T.sortOrder(cells, pins, -1, kind),
+  sheet: T.sheet({ name: 'Trend', columns: [{ label: 'Month' }], rows: rows.map((r) => [{ text: r.label, v: r.month }]) }).rows }));
+"""
+
+    def test_a_running_month_from_the_metrics_module_sorts_as_a_date(self):
+        proc = subprocess.run(["node", "-e", self.LABELS_DRIVER, str(ROOT / "dashboards" / "hub" / "hub_metrics.js"), str(MODULE),
+                               str(ROOT / "tests" / "fixtures" / "hub_metrics.fake.fixture")],
+                              capture_output=True, text=True, timeout=120, encoding="utf-8")
+        if proc.returncode != 0:
+            raise AssertionError("node failed: " + proc.stderr[-2000:])
+        got = json.loads(proc.stdout)
+        labels = [r["label"] for r in got["rows"]]
+        self.assertEqual(labels, ["Oct 2026", "1 Nov 2026 to 10 Nov 2026"])   # Nov is the running month in the fixture
+        self.assertEqual(got["kind"], "date")
+        self.assertEqual([labels[i] for i in got["asc"]], ["Oct 2026", "1 Nov 2026 to 10 Nov 2026"])
+        self.assertEqual([labels[i] for i in got["desc"]], ["1 Nov 2026 to 10 Nov 2026", "Oct 2026"])
+        # Export: a whole month is an Excel date; the running month keeps its words.
+        self.assertEqual(got["sheet"], [[{"t": "d", "v": day("2026-10-01"), "fmt": "mmm yyyy"}], [{"t": "s", "v": "1 Nov 2026 to 10 Nov 2026"}]])
+
+    def test_six_months_with_the_latest_running_sort_by_month_both_ways(self):
+        months = ["2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"]
+        labels = ["Jul 2026", "Aug 2026", "Sep 2026", "Oct 2026", "Nov 2026", "1 Dec 2026 to 18 Dec 2026"]
+        newest = list(range(5, -1, -1))   # the page lists the newest month first
+        cells = run(*[("cellValue", [labels[i], months[i]]) for i in newest])
+        (kind,) = run(("columnKind", [False, cells]))
+        self.assertEqual(kind, "date")
+        self.assertEqual(cells[0]["sort"], day("2026-12-01"))
+        asc, desc = run(("sortOrder", [cells, [False] * 6, 1, kind]), ("sortOrder", [cells, [False] * 6, -1, kind]))
+        self.assertEqual([labels[newest[i]] for i in asc], labels)
+        self.assertEqual([labels[newest[i]] for i in desc], labels[::-1])
+
+    def test_the_sort_value_decides_the_kind_and_the_words_decide_the_export(self):
+        got = run(("cellValue", ["1 Dec 2026 to 18 Dec 2026", "2026-12"]), ("cellValue", ["Nov 2026", "2026-11"]),
+                  ("cellValue", ["S$1,234.50 (est.)", "1234.5"]), ("cellValue", ["Nov 2026", None]), ("cellValue", ["Nov 2026", ""]))
+        self.assertEqual([(g["kind"], g["sort"], g["value"], g["fmt"], g["text"]) for g in got], [
+            ("date", day("2026-12-01"), "1 Dec 2026 to 18 Dec 2026", None, "1 Dec 2026 to 18 Dec 2026"),
+            ("date", day("2026-11-01"), day("2026-11-01"), "mmm yyyy", "Nov 2026"),
+            ("num", 1234.5, "S$1,234.50 (est.)", None, "S$1,234.50 (est.)"),
+            ("date", day("2026-11-01"), day("2026-11-01"), "mmm yyyy", "Nov 2026"),
+            ("date", day("2026-11-01"), day("2026-11-01"), "mmm yyyy", "Nov 2026")])
+
+    def test_a_sort_value_that_is_not_a_number_or_date_is_refused(self):
+        got = run(("cellValue", ["Dec 2026", "December-ish"]), ("cellValue", ["Dec 2026", "n/a"]))
+        self.assertEqual(got, [{"error": "sort_value"}, {"error": "sort_value"}])
+
+
 class SheetTests(unittest.TestCase):
     def test_a_table_on_screen_becomes_typed_cells(self):
         spec = {"name": "Trend", "columns": [{"label": "Month"}, {"label": "Net sales", "num": True}, {"label": "Code"}, {"label": "Change", "num": True}],
