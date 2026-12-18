@@ -19,9 +19,9 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   `existing-member-regression`, and `full-offline-regression`; no PostgreSQL
   service container is introduced. `powershell-worker-tooling` runs only
   `tests.test_member_gateway_worker_deployment`, the largest single module, in
-  parallel with `powershell-static` (#211).
+  parallel with `powershell-static` (CI speed-up).
 - `powershell-static`, `powershell-worker-tooling` and `bounded-import-security`
-  each run as a two-leg `fail-fast: false` matrix (`leg: [1, 2]`, #211, owner
+  each run as a two-leg `fail-fast: false` matrix (`leg: [1, 2]`, CI speed-up, owner
   18 Dec). Each leg runs
   `tests/_ci_annotated_unittest.py --member-gateway-shard <job> <leg>`, which
   loads the job's modules and keeps that leg's tests:
@@ -35,7 +35,7 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   once. Measured on hosted Windows before the split (Dec 2026): about 7-9.5 min,
   5.5-9 min and 6.5-13.5 min per job. Split by measured per-test times, the
   legs hold about 4.4/4.4, 4.7/2.9 and 5.7/5.7 min of test time.
-- `full-offline-regression` runs in parallel with the targeted jobs (#211). It
+- `full-offline-regression` runs in parallel with the targeted jobs (CI speed-up). It
   runs `tests/_run_ci_full_suite.py --skip-member-gateway-targeted`, which
   skips only the whole modules that the windows-latest `powershell-static`,
   `powershell-worker-tooling` and `bounded-import-security` jobs run on the
@@ -44,12 +44,12 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   the skip list equals those jobs' module lists and that the targeted shard
   plus the remainder equals the accepted test set.
 - `tests/_run_ci_full_suite.py` is in both member-gateway path filters, so a
-  runner change triggers the workflow (#211). The workflow also runs every job
+  runner change triggers the workflow (CI speed-up). The workflow also runs every job
   weekly on main (`cron: "17 14 * * 0"`, Sunday 22:17 SGT) and on manual
   dispatch, so modules outside the path filters still get a full run.
   `tests/test_member_gateway_ci.py` pins the path entries and the single cron.
 - The member-create-uat workflow's `windows-full-suite` job is a four-leg
-  `fail-fast: false` matrix (#211): `focused`, `mg-deployment`,
+  `fail-fast: false` matrix (CI speed-up): `focused`, `mg-deployment`,
   `bounded-import` and `rest`, each running
   `tests/_run_ci_full_suite.py --shard <leg>` on the same asserted exact head.
   `rest` is the complement of the named whole-module groups, so new modules
@@ -66,7 +66,7 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   protected-payload AEAD); it is the only permitted install besides tzdata.
   The real-PostgreSQL migration tests remain local-only and skip in hosted CI.
 
-- Personal-data guard (#211 CI hygiene) adds `.github/workflows/pii-guard.yml`.
+- Personal-data guard (CI hygiene) adds `.github/workflows/pii-guard.yml`.
   It runs on every pull request with no path filter, checks out the literal
   head with full history and runs `scripts/pii_guard.py --range
   "${BASE_SHA}..${HEAD_SHA}"`, scanning each commit in the range (merge commits
