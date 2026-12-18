@@ -1,4 +1,4 @@
-# Write proof file for the daily health email (#268)
+# Write proof file for the daily health email
 
 The daily health email lists each switched-on write tool whose real-use proof is not met yet ("Not yet proven", owner, 18 Dec 2026, INT-AUT268-B4-DAILY). The proof lives in the tools' own SQLite ledgers on the AC2 VM, which the server PC cannot read. This small read-only job on the VM reads those ledgers once an hour and writes one codes-only file, `write_proof_status.json`, into a Drive-synced folder. The daily health check on the server PC reads that file at 07:30 and judges the proof itself ([daily health check](../daily_health_check.md#not-yet-proven-list)). No chat needs to run for any of it.
 

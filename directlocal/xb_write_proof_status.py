@@ -40,7 +40,7 @@ import re
 import sqlite3
 import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Mapping
 
 HERE = Path(__file__).resolve().parent
@@ -131,8 +131,11 @@ def _require(condition: bool, code: str) -> None:
 # --------------------------------------------------------------------------------------------
 
 def _absolute(value: Any) -> bool:
-    return isinstance(value, str) and value != "" and "REPLACE" not in value and Path(value).is_absolute() \
-        and not value.startswith("\\\\") and ".." not in Path(value).parts
+    """A local absolute path. Windows rules apply on any host, so the settings check the same everywhere."""
+    if not isinstance(value, str) or value == "" or "REPLACE" in value or value.startswith(("\\\\", "//")):
+        return False
+    path = PureWindowsPath(value) if PureWindowsPath(value).is_absolute() else Path(value)
+    return path.is_absolute() and ".." not in path.parts
 
 
 def parse_settings(raw: Any) -> dict[str, Any]:

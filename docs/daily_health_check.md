@@ -432,7 +432,7 @@ What the owner sees afterwards: nothing on a normal day, and nothing for a dayti
 
 ### Not yet proven list
 
-Owner, 18 Dec 2026 (INT-AUT268-B4-DAILY, #268): while a write tool is switched on but its real-use proof is not met, the 07:30 email lists it every morning, with the proof still needed, its last real write and the days since switch-on. A tool leaves the list once its proof is met. The proof comes from the tools' own ledgers on the AC2 VM, which this PC cannot read: the VM job `\XB\XB-WriteProof` reads them read only every hour and writes the codes-only `write_proof_status.json` into a Drive-synced folder ([write proof runbook](autocount2-automation/write_proof_status_runbook.md)). The checker reads that file (the `proof` settings block) and judges each tool. No chat needs to run.
+Owner, 18 Dec 2026 (INT-AUT268-B4-DAILY, member discount): while a write tool is switched on but its real-use proof is not met, the 07:30 email lists it every morning, with the proof still needed, its last real write and the days since switch-on. A tool leaves the list once its proof is met. The proof comes from the tools' own ledgers on the AC2 VM, which this PC cannot read: the VM job `\XB\XB-WriteProof` reads them read only every hour and writes the codes-only `write_proof_status.json` into a Drive-synced folder ([write proof runbook](autocount2-automation/write_proof_status_runbook.md)). The checker reads that file (the `proof` settings block) and judges each tool. No chat needs to run.
 
 - **Switched on:** a tool is listed when its write switch is on, or when it has a real write, or when the settings give it a `switched_on` minute.
 - **Default proof** (each tool's `rules: null`; a list of rules in the settings replaces the defaults):
