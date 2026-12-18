@@ -305,6 +305,11 @@ def made(n, phone, customer=None, status="DONE", ends=None, code=None):
                 created="20 Nov 2026 10:00", ends=serial(2027, 5, 1) if ends is None else ends)
 
 
+def one_traveller(cells):
+    """A made() row of one and the same traveller (one email), so its number may be on several of their codes."""
+    return cells[:3] + ["one@example.com"] + cells[4:]
+
+
 def phone_node(n, number=None, owners=None, ends="2027-05-01T15:59:59Z", typename="DiscountCodeBasic"):
     """A made code as the phone check reads it, with its xb_xt.traveller_phone metafield (None = not set)."""
     node = code_node(n, owners=owners or (7000 + n,), uses=1, limit=3, ends=ends, typename=typename)
@@ -2023,7 +2028,7 @@ NP_END = ("  const yearOn = plusYear(deposit);\n  const later = num(yearOn) >= n
           "  const endMs = Date.UTC(end.y, end.m - 1, end.d, 15, 59, 59); // 23:59:59 SGT\n")
 NP_CHECK_PAIRS = [
     ("// 3b. No new code without the traveller's own mobile (#512): NEEDS_PHONE when the phone cell is blank, not a\n"
-     "//    Singapore mobile or already on another traveller's row, or the phone header is missing (section 3b).\n", ""),
+     "//    valid mobile or already on another traveller's row, or the phone header is missing (section 3b).\n", ""),
     (NP_END + "  // 3b (#512): a row past its end date gets no new code, so it is not held for a phone.\n"
      "  const needsPhone = endMs < now ? '' : phoneProblemOf(r);\n"
      "  if (!r.email) { update(r, 'NEEDS_EMAIL', \"Add this traveller's own email.\" + (needsPhone ? ' ' + needsPhone : '')); "
@@ -2553,8 +2558,8 @@ class XtTravellerPhoneTests(XtBase):
 
     def test_the_sheet_phone_follows_the_member_sync_phone_rule(self):
         # Shared vectors with directlocal/xb_member_sync.phone_member_no (the till's MemberNo rule): the same text gives
-        # the same Singapore member number, and only that. A Sheets cell holding a whole number (UNFORMATTED_VALUE)
-        # reads as its digits.
+        # the same member number, Singapore or foreign (owner INT-AUT512-002, 18 Dec 2026), and anything the rule calls
+        # invalid stays invalid. A Sheets cell holding a whole number (UNFORMATTED_VALUE) reads as its digits.
         import sys
         sys.path.insert(0, str(ROOT / "directlocal"))
         import xb_member_sync
@@ -2563,10 +2568,13 @@ class XtTravellerPhoneTests(XtBase):
                  ".".join("65" + m), mobile(1234567, "8"), mobile(1234567, "3"), mobile(1234567, "6"), mobile(1234567, "7"),
                  "12345", "0" + m + "8", "+65" + mobile(2345678, "1"), "65" + mobile(2345678, "1"),
                  "+" + " ".join(["44", "20", "7946", "0000"]), "44" + "1234567890", "+0" + "123456789", m[:7], "abc",
-                 "+65 " + m[:4] + " " + m[4:] + " ext 2", "".join(chr(0xFF10 + int(d)) for d in m), "1" * 41, "", "   "]
-        numbers = [int(m), int("65" + m), 12345, int(m) + 0.5, -int(m), True]
+                 "+65 " + m[:4] + " " + m[4:] + " ext 2", "".join(chr(0xFF10 + int(d)) for d in m), "1" * 41, "", "   ",
+                 "+" + "4420794", "+" + "4" * 16, "4" * 16, "+" + m, "1" + m, m + "1", "+1 " + m[:3] + " " + m[3:]]
+        numbers = [int(m), int("65" + m), 12345, int(m) + 0.5, -int(m), True, int("44" + m), int("1" + m)]
         values = texts + numbers
-        rows = [made(i + 1, v) for i, v in enumerate(values)]
+        # One traveller's codes (one email): a number on two travellers' codes is not copied (#512 row 5), and these
+        # vectors check the number rule only.
+        rows = [one_traveller(made(i + 1, v)) for i, v in enumerate(values)]
         out = self.phone_check(*rows)
         got = {c["row"]: c["number"] for c in self.checks(out)}
 
@@ -2577,34 +2585,34 @@ class XtTravellerPhoneTests(XtBase):
                 return xb_member_sync.phone_member_no(str(int(value))) if value >= 0 else (None, "invalid")
             return xb_member_sync.phone_member_no(value)
 
-        def expected(value):
-            # The S2 contract (Controller, 15 Dec 2026): only the Singapore member number, 65 + 8 digits, is written;
-            # a number the member rule keeps as international is not written and counts as invalid.
-            digits, state = member_rule(value)
-            return (digits, state) if not digits or SG_MEMBER_NO.fullmatch(digits) else (None, "invalid")
-        want = {i + 2: expected(v) for i, v in enumerate(values)}
+        want = {i + 2: member_rule(v) for i, v in enumerate(values)}
+        self.assertTrue(any(d and not SG_MEMBER_NO.fullmatch(d) for d, _ in want.values()), "foreign vectors")
         self.assertEqual(got, {r: (digits or "") for r, (digits, _) in want.items()})
         self.assertEqual(out["summary"]["phone_invalid"], sum(1 for _, s in want.values() if s == "invalid"))
         self.assertEqual(out["summary"]["phone_codes"], len(values))
         self.assertEqual(got[2], member_no(1234567))
         self.assertEqual(got[len(texts) + 2], member_no(1234567), "a number cell")
+        self.assertEqual(got[texts.index("+" + " ".join(["44", "20", "7946", "0000"])) + 2], "44" + "2079460000")
 
-    def test_only_the_singapore_member_number_is_written(self):
-        # The S2 contract (Controller, 15 Dec 2026; S2 parse_code_phone): the metafield value is exactly 65 + 8 digits,
-        # no +, spaces or dashes. Anything that cannot be put in that form is never written, and is counted.
+    def test_the_member_number_is_written_singapore_or_foreign(self):
+        # Owner INT-AUT512-002 (18 Dec 2026; till tool parse_code_phone in PR 525): the metafield value is the member
+        # number the member sync's rule gives: 65 + 8 digits for Singapore, the full digits with the country code for a
+        # foreign number, no +, spaces or dashes. Anything the rule calls invalid is never written, and is counted.
         m = mobile(7654321)
         good = {"+65 " + m[:4] + " " + m[4:]: "65" + m, m: "65" + m, "+65-" + m[:4] + "-" + m[4:]: "65" + m,
-                "65 " + m: "65" + m, mobile(7654321, "8"): member_no(7654321, "8")}
-        bad = ["+" + " ".join(["44", "20", "7946", "0000"]), "44" + "1234567890", "+" + m, "1" + m, m[:7], m + "1",
-               mobile(7654321, "1"), mobile(7654321, "7"), "+65" + m[:7], "65" + m + "1", "+65 " + m + " ext", "call me"]
+                "65 " + m: "65" + m, mobile(7654321, "8"): member_no(7654321, "8"),
+                "+" + " ".join(["44", "20", "7946", "0000"]): "44" + "2079460000", "44" + "1234567890": "44" + "1234567890",
+                "+" + m: m, "1" + m: "1" + m, m + "1": m + "1"}
+        bad = [m[:7], "+" + "4420794", mobile(7654321, "1"), mobile(7654321, "7"), "+65" + m[:7], "65" + m + "1",
+               "+65 " + m + " ext", "call me", "0" + m, "+0" + m]
         values = list(good) + bad
-        out = self.phone_check(*[made(i + 1, v) for i, v in enumerate(values)])
+        out = self.phone_check(*[one_traveller(made(i + 1, v)) for i, v in enumerate(values)])  # one email: #512 row 5
         got = {c["row"]: c["number"] for c in self.checks(out)}
         self.assertEqual(got, {i + 2: good.get(v, "") for i, v in enumerate(values)})
         for number in got.values():
-            self.assertTrue(number == "" or SG_MEMBER_NO.fullmatch(number), number)
+            self.assertTrue(number == "" or re.fullmatch(r"[1-9][0-9]{7,14}", number), number)
         self.assertEqual(out["summary"]["phone_invalid"], len(bad))
-        # Through Decide Code Writes: a number that is not the Singapore form is not written; a code that already
+        # Through Decide Code Writes: a number the rule calls invalid is not written; a code that already
         # holds a value for that row has it removed (the sheet no longer gives a number the till can use).
         nodes = {"XT-INV%06d" % (i + 1): phone_node(i + 1) for i in range(len(values))}
         nodes["XT-INV%06d" % len(values)] = phone_node(len(values), member_no(1111111, "8"))
@@ -2846,15 +2854,19 @@ class XtTravellerPhoneTests(XtBase):
 
 
 # #512 (owner, INT-AUT355-003 and INT-AUT512-001, 17 Dec 2026): no new code without the traveller's own mobile number.
-NP_ABSENT = "Add this traveller's own Singapore mobile number in Phone (WhatsApp)."
-NP_INVALID = "Phone (WhatsApp) is not a Singapore mobile number. Add this traveller's own."
+# Owner INT-AUT512-002 (18 Dec 2026): a foreign mobile counts the same as a Singapore one.
+NP_ABSENT = "Add this traveller's own mobile number in Phone (WhatsApp)."
+NP_INVALID = ("Phone (WhatsApp) is not a valid mobile number. Add this traveller's own, with the country code if it is "
+              "not a Singapore number.")
+FOREIGN = "+" + " ".join(["44", "20", "7946", "0000"])  # a UK drama-range number, built at run time
+FOREIGN_NO = "44" + "2079460000"
 NP_SHARED = "Same mobile as row %d. Each traveller needs their own mobile number."
 NP_COLUMN = "The Phone (WhatsApp) column is missing or doubled. Tell XB."
 
 
 class XtNeedsPhoneTests(XtBase):
-    """#512: the shop tills find a traveller only by mobile number, so a ticked row with no valid Singapore mobile of its
-    own gets no Shopify lookup, account or code: it waits as NEEDS_PHONE (not final, checked again every run) until the
+    """#512: the shop tills find a traveller only by mobile number, so a ticked row with no valid mobile of its
+    own (Singapore or foreign, owner INT-AUT512-002) gets no Shopify lookup, account or code: it waits as NEEDS_PHONE (not final, checked again every run) until the
     consultant types the traveller's own mobile. Owner Q1 A: a number already on another traveller's row (another email)
     makes the later row NEEDS_PHONE. Q2 A: a missing or doubled phone header holds every new code and emails
     phone_header_missing. Q3 A: codes already made are not touched. The phone role '' switches the rule off. Every phone
@@ -2901,10 +2913,11 @@ class XtNeedsPhoneTests(XtBase):
                          ("dry_run", [], [{"row": 2, "status": "NEEDS_PHONE", "message": NP_ABSENT}]))
 
     # T2
-    def test_a_phone_that_is_not_a_singapore_mobile_waits_as_needs_phone(self):
+    def test_a_phone_that_is_not_a_valid_mobile_waits_as_needs_phone(self):
+        # Invalid by the member sync's rule: a foreign number of 7 digits, a wrong length or first digit, text.
         m = mobile(1234567)
-        bad = ["+" + " ".join(["44", "20", "7946", "0000"]), m[:7], m + "1", "65" + mobile(1234567, "1"),
-               mobile(1234567, "7"), "+" + m, "call me", 12345, int(m) + 0.5, True]
+        bad = ["+" + "4420794", m[:7], "65" + mobile(1234567, "1"), mobile(1234567, "7"), "0" + m, "+0" + m,
+               "65" + m + "1", "call me", 12345, int(m) + 0.5, True]
         out = self.gate(*[self.todo(i, v) for i, v in enumerate(bad)])
         self.assertEqual(self.statuses(out), {i + 2: ("NEEDS_PHONE", NP_INVALID) for i in range(len(bad))})
         self.assertEqual(self.row_lookups(out), [])
@@ -2913,7 +2926,7 @@ class XtNeedsPhoneTests(XtBase):
     def test_every_valid_form_gets_its_code_as_today(self):
         forms = [mobile(1), mobile(2)[:4] + " " + mobile(2)[4:], "+65 " + mobile(3)[:4] + " " + mobile(3)[4:],
                  "65" + mobile(4), "+65" + mobile(5, "8"), "(65) " + mobile(6, "6")[:4] + "-" + mobile(6, "6")[4:],
-                 int(mobile(7)), int("65" + mobile(8, "3"))]
+                 int(mobile(7)), int("65" + mobile(8, "3")), FOREIGN, "44" + mobile(9), "+1 " + mobile(10)]
         rows = [self.todo(i, v) for i, v in enumerate(forms)] + [self.todo(50, "")]
         trail = self.full_run(sheet(*rows, header=PHONE_HEADERS), self.shopify, run=self.run_of())
         self.assertEqual([l["row"] for l in self.row_lookups(trail["check"])], list(range(2, 2 + len(forms))))
@@ -3391,12 +3404,15 @@ class XtTripChangeCancelTests(XtBase):
         self.assertEqual([p["status"] for p in dry["plan"] if str(p["status"]).startswith("would")], [])
         # A code with no end date, or with an end changed by hand in Shopify (even by one second), is not this
         # automation's either.
-        for ends in (None, "2027-12-31T15:59:59Z", "2027-11-03T15:59:58Z", "2027-11-03T16:00:00Z"):
+        # (#355 row 6, 18 Dec 2026: a Shopify end at 23:59:59 SGT of another day than the row's end-date cell has the
+        # form this automation writes, so the row's note names the sheet instead; still nothing is written.)
+        for ends, note in ((None, NOTE_OUTSIDE), ("2027-12-31T15:59:59Z", NOTE_SHEET_END),
+                           ("2027-11-03T15:59:58Z", NOTE_OUTSIDE), ("2027-11-03T16:00:00Z", NOTE_OUTSIDE)):
             with self.subTest(ends=ends):
                 decided = self.decide_trip(self.run_check(tmade(1, departure=serial(2028, 1, 10))),
                                            {"XT-INV000001": trip_node(1, ends=ends)})
                 self.assertEqual(self.ends_writes(decided), [])
-                self.assertEqual([(u["row"], u["message"]) for u in decided["updates"]], [(2, NOTE_OUTSIDE)])
+                self.assertEqual([(u["row"], u["message"]) for u in decided["updates"]], [(2, note)])
         # Put right by hand (the end the row shows again): the note is cleared.
         decided = self.decide_trip(self.run_check(tmade(1, message=NOTE_OUTSIDE)), {"XT-INV000001": trip_node(1)})
         self.assertEqual([(u["row"], u.get("note_only"), u["message"]) for u in decided["updates"]], [(2, True, "")])
@@ -3688,3 +3704,365 @@ class XtTripChangeCancelTests(XtBase):
             self.assertIn(text, stickies)
         self.assertIn("Trip status", README.read_text(encoding="utf-8"))
         self.assertIn("Trip status", ROOT_README.read_text(encoding="utf-8"))
+
+
+# ---- follow-up rows (18 Dec 2026): #512 rows 4-9 (PR 513 G2) and #355 rows 4-6, 9, 10 (PR 509 G2, X11-X15 live) ---- #
+# The live sheet has both the WhatsApp and the Trip status columns (BOTH_HEADERS, the live layout since X11-X15).
+BOTH_HEADERS = PHONE_HEADERS[:TRIP_AT + 1] + [TRIP_STATUS] + PHONE_HEADERS[TRIP_AT + 1:]
+NOTE_SHEET_END = ("Code end date not changed: the sheet's end date for this code is blank or not the one in Shopify "
+                  "(edited by hand, or not written back). Tell XB.")
+LAST_DAY = {"deposit": serial(2025, 11, 24), "departure": serial(2026, 5, 1)}  # rule end: 24 Nov 2026, today
+CLOSED_LAST_DAY = "2026-11-24T01:00:00Z"  # the till closed the code at 09:00 SGT on its last day, before this run
+RULE_SHOPIFY = "2027-11-03T15:59:59Z"  # RULE_END's end as Shopify returns it
+
+
+def brow(phone="", tstatus="", customer="", message="", **kw):
+    """One fake row for BOTH_HEADERS: `row()` with the WhatsApp, Trip status, customer ID and Message cells set."""
+    cells = row(**kw)
+    cells += [""] * (len(HEADERS) - len(cells))
+    cells[CUSTOMER_AT] = customer
+    cells[MESSAGE_AT] = message
+    cells.insert(TRIP_AT, tstatus)
+    cells.insert(4, phone)
+    while cells and cells[-1] == "":
+        cells.pop()
+    return cells
+
+
+def bmade(n, phone, tstatus="", status="DONE", code=None, ends=None, email=None, message="", **kw):
+    """A row made by an earlier run, for BOTH_HEADERS (invoice INV-<n>, customer 7000 + n, end date the rule's)."""
+    return brow(phone, tstatus, str(7000 + n), message, invoice="INV-%06d" % n, email=email or "made%d@example.com" % n,
+                status=status, code=code or "XT-INV%06d" % n, created="20 Nov 2026 10:00",
+                ends=RULE_END if ends is None else ends, **kw)
+
+
+def bcancelled(n, phone, tstatus="Cancelled", **kw):
+    """A row whose code an earlier run ended and that still holds it: CANCELLED, code cell `CANCELLED <code>`."""
+    kw.setdefault("message", ended_note("24 Nov 2026 10:00"))
+    return bmade(n, phone, tstatus, status="CANCELLED", code="CANCELLED XT-INV%06d" % n, ends=TODAY, **kw)
+
+
+def sheet_after(trail, cells):
+    """`cells` with what the run's sheet write put in each cell (found by its column letter)."""
+    for d in (trail.get("built") or {}).get("body", {}).get("data", []):
+        column = re.match(r"[A-Z]+", d["range"].split("!")[1]).group(0)
+        index = sum((ord(ch) - 64) * 26 ** k for k, ch in enumerate(reversed(column))) - 1
+        cells += [""] * (index + 1 - len(cells))
+        cells[index] = d["values"][0][0]
+    return cells
+
+
+class XtFollowUpRowsTests(XtBase):
+    def live_run(self, **kw):
+        return settings(SHEET_LAYOUT=layout(phone=PHONE, trip_status=TRIP_STATUS), **kw)
+
+    def gate(self, *rows, header=BOTH_HEADERS, **kw):
+        return self.check(sheet(*rows, header=header), self.live_run(**kw))
+
+    def trip_run(self, **kw):
+        return settings(SHEET_LAYOUT=layout(trip_status=TRIP_STATUS), **kw)
+
+    def trip_gate(self, *rows, **kw):
+        return self.check(sheet(*rows, header=TRIP_HEADERS), self.trip_run(**kw))
+
+    def trip_decide(self, rows, nodes, **kw):
+        base = self.trip_gate(*rows, **kw)
+        return self.decide(base, [trip_answer(l, nodes) for l in base["lookups"]])
+
+    def todo(self, n, phone, tstatus="", **kw):
+        """A row ticked Ready and still to do: invoice INV-000<100+n>, its own email t<n>@example.com."""
+        kw.setdefault("email", "t%d@example.com" % n)
+        kw.setdefault("invoice", "INV-%06d" % (100 + n))
+        return brow(phone, tstatus, **kw)
+
+    @staticmethod
+    def statuses(out):
+        return {d["row"]: (d["status"], d["message"]) for d in out["decided"]}
+
+    @staticmethod
+    def of_kind(out, kind):
+        return [l for l in out["lookups"] if l.get("kind") == kind]
+
+    @staticmethod
+    def row_lookups(out):
+        return [l["row"] for l in out["lookups"] if l.get("kind") not in ("phone", "trip")]
+
+    def phone_rows(self, out):
+        return [(c["row"], c["number"]) for item in self.of_kind(out, "phone") for c in item["checks"]]
+
+    def trip_rows(self, out):
+        return [(c["row"], c["want"]) for item in self.of_kind(out, "trip") for c in item["checks"]]
+
+    @staticmethod
+    def shopify_of(nodes):
+        def answer_of(l):
+            if l.get("kind") == "phone":
+                return phone_answer(l, nodes)
+            if l.get("kind") == "trip":
+                return trip_answer(l, nodes)
+            return answer(customer(7000 + l["row"], l["email"]))
+        return answer_of
+
+    @staticmethod
+    def ends_writes(decided):
+        return [w for w in decided["writes"] if w["kind"] == "ends"]
+
+    # #512 row 4 (PR 513 G2 L2)
+    def test_needs_phone_comes_after_check_email_and_before_the_shopify_lookup(self):
+        # A row with no phone (or a bad one) and the same email as an earlier row on the same trip is CHECK_EMAIL: the
+        # email is fixed first, then the mobile is checked. A row with a bad field is CHECK_ROW. Neither is looked up.
+        same = "same@example.com"
+        rows = [self.todo(1, mobile(1), email=same), self.todo(2, "", email=same), self.todo(3, "12345", email=same),
+                self.todo(4, "", invoice=""), self.todo(5, "")]
+        out = self.gate(*rows)
+        same_email = "Same email as row 2 on the same trip. Each traveller needs their own email."
+        self.assertEqual(self.statuses(out), {3: ("CHECK_EMAIL", same_email), 4: ("CHECK_EMAIL", same_email),
+                                              5: ("CHECK_ROW", "Check: Invoice no. (deposit)."),
+                                              6: ("NEEDS_PHONE", NP_ABSENT)})
+        self.assertEqual(self.row_lookups(out), [2])
+        # Through the real path: the sheet gets those statuses; Shopify is asked only for row 2.
+        asked = []
+
+        def shopify(l):
+            asked.append(l["row"])
+            return self.shopify_of({})(l)
+        trail = self.full_run(sheet(*rows, header=BOTH_HEADERS), shopify, run=self.live_run())
+        self.assertEqual(asked, [2])
+        self.assertEqual({u["row"]: u["status"] for u in trail["written"]["updates"]},
+                         {2: "DONE", 3: "CHECK_EMAIL", 4: "CHECK_EMAIL", 5: "CHECK_ROW", 6: "NEEDS_PHONE"})
+
+    # #512 row 5 (PR 513 G2 L3)
+    def test_the_phone_copy_skips_a_number_shared_with_another_made_row(self):
+        # One number on two travellers' codes makes the till tool match nobody on it, so neither code gets it (and
+        # whatever each code holds stays). The same email (one person, two trips) keeps the same number. A cancelled
+        # row still holding its ended code counts; a row still to do does not (it waits as NEEDS_PHONE instead).
+        lead = mobile(1)
+        rows = [bmade(1, lead), bmade(2, "+65 " + lead[:4] + " " + lead[4:]), bmade(3, mobile(3)),
+                bmade(4, mobile(3), email="made3@example.com", trip="Other Trip"), bcancelled(5, mobile(5)),
+                bmade(6, mobile(5)), bmade(7, mobile(7)), self.todo(8, mobile(7))]
+        out = self.gate(*rows)
+        self.assertEqual(self.phone_rows(out), [(4, member_no(3)), (5, member_no(3)), (8, member_no(7))])
+        self.assertEqual(out["summary"]["phone_shared"], 3)
+        self.assertEqual(self.statuses(out), {9: ("NEEDS_PHONE", NP_SHARED % 8)})
+        nodes = {"XT-INV%06d" % n: phone_node(n, member_no(1) if n < 3 else None, ends=RULE_SHOPIFY)
+                 for n in range(1, 8)}
+        decided = self.decide(out, [self.shopify_of(nodes)(l) for l in out["lookups"]])
+        self.assertEqual([(w["row"], w["op"]) for w in decided["writes"] if w["kind"] == "phone"],
+                         [(4, "set"), (5, "set"), (8, "set")])
+        # The dry run shows the count.
+        dry = self.gate(*rows, DRY_RUN=True)
+        self.assertEqual(dry["summary"]["phone_shared"], 3)
+        # Once the consultant gives each traveller their own number, both are copied again.
+        fixed = self.gate(bmade(1, lead), bmade(2, mobile(2)))
+        self.assertEqual((self.phone_rows(fixed), fixed["summary"]["phone_shared"]),
+                         ([(2, member_no(1)), (3, member_no(2))], 0))
+
+    # #512 row 6 (PR 513 G2 L4; owner INT-AUT512-002, 18 Dec 2026)
+    def test_the_needs_phone_messages_ask_for_a_valid_mobile_with_its_country_code(self):
+        short = "+" + "4420794"
+        out = self.gate(self.todo(1, short), self.todo(2, "call me", email=""), self.todo(3, ""),
+                        self.todo(4, "", email=""))
+        self.assertEqual(self.statuses(out), {
+            2: ("NEEDS_PHONE", "Phone (WhatsApp) is not a valid mobile number. Add this traveller's own, with the "
+                               "country code if it is not a Singapore number."),
+            3: ("NEEDS_EMAIL", "Add this traveller's own email. " + NP_INVALID),
+            4: ("NEEDS_PHONE", "Add this traveller's own mobile number in Phone (WhatsApp)."),
+            5: ("NEEDS_EMAIL", "Add this traveller's own email. " + NP_ABSENT)})
+        for _, message in self.statuses(out).values():
+            self.assertNotIn("tell XB", message)
+            self.assertNotIn("Singapore mobile", message)
+
+    # Owner INT-AUT512-002 (18 Dec 2026): a traveller's own foreign mobile gets a code, the same as a Singapore one.
+    def test_a_foreign_mobile_gets_its_code_and_its_member_number_on_the_code(self):
+        rows = [self.todo(1, FOREIGN), self.todo(2, "44" + mobile(9)), self.todo(3, "+" + "4420794")]
+        trail = self.full_run(sheet(*rows, header=BOTH_HEADERS), self.shopify_of({}), run=self.live_run())
+        self.assertEqual(self.row_lookups(trail["check"]), [2, 3], "the Shopify lookup, as for a Singapore number")
+        self.assertEqual({u["row"]: u["status"] for u in trail["written"]["updates"]},
+                         {2: "DONE", 3: "DONE", 4: "NEEDS_PHONE"})
+        self.assertEqual([(w["kind"], w["code"]) for w in trail["decide"]["writes"]],
+                         [("create", "XT-INV000101"), ("create", "XT-INV000102")])
+        # The run after: the made codes get the member number the rule gives (full digits, country code, no +).
+        later = self.gate(bmade(1, FOREIGN), bmade(2, "44" + mobile(9)))
+        self.assertEqual(self.phone_rows(later), [(2, FOREIGN_NO), (3, "44" + mobile(9))])
+        nodes = {"XT-INV%06d" % n: phone_node(n) for n in (1, 2)}
+        decided = self.decide(later, [self.shopify_of(nodes)(l) for l in later["lookups"]])
+        self.assertEqual(sorted(w["variables"]["metafields"][0]["value"] for w in decided["writes"]
+                                if w["kind"] == "phone" and w["op"] == "set"), sorted([FOREIGN_NO, "44" + mobile(9)]))
+
+    def test_one_foreign_number_is_never_two_travellers(self):
+        # The same foreign number written two ways is one number: the later traveller waits, the made code is shared.
+        out = self.gate(bmade(1, FOREIGN), self.todo(2, FOREIGN_NO), self.todo(3, " ".join(["44", "20", "7946", "0000"])))
+        self.assertEqual(self.statuses(out), {3: ("NEEDS_PHONE", NP_SHARED % 2), 4: ("NEEDS_PHONE", NP_SHARED % 2)})
+        self.assertEqual(self.row_lookups(out), [])
+        shared = self.gate(bmade(1, FOREIGN), bmade(2, FOREIGN_NO))
+        self.assertEqual((self.phone_rows(shared), shared["summary"]["phone_shared"]), ([], 2))
+
+    # #512 row 8 (PR 513 G2d L6)
+    def test_a_cancelled_row_holding_its_ended_code_blocks_the_same_mobile_anywhere_in_the_sheet(self):
+        # Its ended code keeps the number on Shopify and the till tool reads ended codes too, so a new traveller with
+        # that number would match nobody. Below the new row (after a sort or an insert) it still holds the number.
+        m = mobile(5)
+        out = self.gate(self.todo(1, m), bcancelled(5, m))
+        self.assertEqual(self.statuses(out), {2: ("NEEDS_PHONE", NP_SHARED % 3)})
+        self.assertEqual(self.row_lookups(out), [])
+        # With the Trip status role off the cancelled row still holds its code (it is never made again).
+        off = self.check(sheet(self.todo(1, m), bcancelled(5, m), header=BOTH_HEADERS),
+                         settings(SHEET_LAYOUT=layout(phone=PHONE)))
+        self.assertEqual(self.statuses(off), {2: ("NEEDS_PHONE", NP_SHARED % 3)})
+        # Controls: a cancelled row that never had a code holds no number, and the same person (same email) may
+        # keep their number on a new trip.
+        codeless = self.todo(9, m, tstatus="Cancelled", status="CANCELLED", message=NOTE_NO_CODE)
+        out = self.gate(self.todo(1, m), codeless)
+        self.assertEqual((self.statuses(out), self.row_lookups(out)), ({}, [2]))
+        out = self.gate(self.todo(1, m, email="made5@example.com", trip="Other Trip"), bcancelled(5, m))
+        self.assertEqual((self.statuses(out), self.row_lookups(out)), ({}, [2]))
+
+    # #512 row 9 (PR 513 G2d L7)
+    def test_the_live_layout_with_both_the_phone_and_trip_status_columns(self):
+        rows = [self.todo(1, "", tstatus="Cancelled"),  # P1: cancel wins, no code either way
+                self.todo(2, "", status="CANCELLED", message=NOTE_NO_CODE),  # P2: Cancelled cleared, still no mobile
+                self.todo(3, "", tstatus="Postponed"),  # P3: an unknown Trip status
+                self.todo(4, mobile(4)),  # P7: a normal row
+                bmade(5, mobile(5), departure=serial(2028, 1, 10))]  # a made row whose trip moved
+        out = self.gate(*rows)
+        self.assertEqual(self.statuses(out), {2: ("CANCELLED", NOTE_NO_CODE), 3: ("NEEDS_PHONE", NP_ABSENT),
+                                              4: ("CHECK_ROW", CHECK_TRIP)})
+        self.assertEqual((self.row_lookups(out), self.phone_rows(out), self.trip_rows(out)),
+                         ([5], [(6, member_no(5))], [(6, "rule")]))
+        self.assertEqual(out["problems"], [])
+        # P6: the phone header missing holds new rows and emails, while the trip checks still go out.
+        header = BOTH_HEADERS[:4] + BOTH_HEADERS[5:]
+        missing = self.gate(*[r[:4] + r[5:] for r in rows], header=header)
+        self.assertEqual(self.statuses(missing), {2: ("CANCELLED", NOTE_NO_CODE), 3: ("NEEDS_PHONE", NP_COLUMN),
+                                                  4: ("CHECK_ROW", CHECK_TRIP), 5: ("NEEDS_PHONE", NP_COLUMN)})
+        self.assertEqual((self.row_lookups(missing), self.phone_rows(missing), self.trip_rows(missing)),
+                         ([], [], [(6, "rule")]))
+        self.assertEqual(missing["problems"], [{"code": "phone_header_missing"}])
+        # The whole run: a code for P7, the made row's phone copied and its end date moved, every row written.
+        nodes = {"XT-INV000005": phone_node(5, None, ends=RULE_SHOPIFY)}
+        trail = self.full_run(sheet(*rows, header=BOTH_HEADERS), self.shopify_of(nodes), run=self.live_run())
+        self.assertEqual(sorted((w["row"], w["kind"]) for w in trail["decide"]["writes"]),
+                         [(5, "create"), (6, "ends"), (6, "phone")])
+        updates = {u["row"]: (u.get("status"), u["message"]) for u in trail["written"]["updates"]}
+        self.assertEqual(updates, {2: ("CANCELLED", NOTE_NO_CODE), 3: ("NEEDS_PHONE", NP_ABSENT),
+                                   4: ("CHECK_ROW", CHECK_TRIP), 5: ("DONE", "Code made. Send it to the traveller."),
+                                   6: ("DONE", "End date changed to 10 Jan 2028 to follow the trip dates.")})
+        self.assertEqual(trail["final"]["problems"], [])
+
+    # #355 row 4 (PR 509 G2 L3)
+    def test_a_year_typo_in_both_dates_never_ends_a_live_code(self):
+        # Deposit 3 Nov 2025 and departure 1 May 2026 (both a year early): the rule end, 3 Nov 2026, is already past,
+        # so moving the live code there would end it. The row asks for the dates to be checked; nothing is written.
+        typo = {"deposit": serial(2025, 11, 3), "departure": serial(2026, 5, 1)}
+        shop = {"XT-INV000001": trip_node(1)}
+
+        def no_write(write):
+            self.fail("a date typo got a Shopify write: %s" % write["op"])
+        trail = self.full_run(sheet(tmade(1, **typo), header=TRIP_HEADERS), lambda l: trip_answer(l, shop),
+                              run=self.trip_run(), write_results=no_write)
+        self.assertEqual(trail["decide"]["writes"], [])
+        self.assertEqual([(u["row"], u.get("note_only"), u["message"]) for u in trail["decide"]["updates"]],
+                         [(2, True, NOTE_DATES)])
+        self.assertEqual(trail["decide"]["summary"]["code_changes"], 0)
+        dry = self.trip_decide([tmade(1, **typo)], shop, DRY_RUN=True)
+        self.assertEqual([p for p in dry["plan"] if str(p["status"]).startswith("would")], [])
+        # Not written again while it stands; cleared once the dates are put right.
+        self.assertEqual(self.trip_decide([tmade(1, message=NOTE_DATES, **typo)], shop)["updates"], [])
+        fixed = self.trip_decide([tmade(1, message=NOTE_DATES)], shop)
+        self.assertEqual([(u["row"], u["message"]) for u in fixed["updates"]], [(2, "")])
+        # Control: a move to an earlier end that is still ahead is written (the end of today included).
+        for departure in (serial(2027, 5, 1), serial(2026, 11, 24)):
+            with self.subTest(departure=departure):
+                decided = self.trip_decide([tmade(1, deposit=serial(2025, 11, 3), departure=departure)], shop)
+                self.assertEqual([w["op"] for w in self.ends_writes(decided)], ["move"])
+
+    # #355 row 5 (PR 509 G2 recheck L1)
+    def test_a_code_the_till_closed_on_its_last_day_never_reopens_after_cancel_and_clear(self):
+        # The till closed the code at 09:00 on its last day (the row's end-date day). Cancelled that day, the row is
+        # marked with both end-date cells cleared, so no later run reads that end as this automation's own: clearing
+        # Cancelled the same day, and a later date move, never bring the used-up code back.
+        shop = {"XT-INV000001": trip_node(1, ends=CLOSED_LAST_DAY)}
+
+        def no_write(write):
+            self.fail("a till-closed code got a Shopify write: %s" % write["op"])
+        cells = tmade(1, ends=TODAY, **LAST_DAY)
+        steps = (("cancelled", TRIP_STATUS, "Cancelled", ended_note("24 Nov 2026 09:00")),
+                 ("cleared the same day", TRIP_STATUS, "", NOTE_OUTSIDE),
+                 ("dates moved later", "Departure date", serial(2027, 3, 1), NOTE_OUTSIDE),
+                 ("cancelled again", TRIP_STATUS, "Cancelled", ""),  # the standing note is cleared, as for any cancel
+                 ("cleared again", TRIP_STATUS, "", NOTE_OUTSIDE))
+        for step, column, value, message in steps:
+            with self.subTest(step=step):
+                cells[TRIP_HEADERS.index(column)] = value
+                trail = self.full_run(sheet(cells, header=TRIP_HEADERS), lambda l: trip_answer(l, shop),
+                                      run=self.trip_run(), write_results=no_write)
+                self.assertEqual(trail["decide"]["writes"], [])
+                cells = sheet_after(trail, cells)
+                self.assertEqual([cells[TRIP_HEADERS.index(name)] for name in
+                                  ("Message", "Shopify end date (SGT)", "Code valid until", "Discount code")],
+                                 [message, "", "", "CANCELLED XT-INV000001"])
+        self.assertEqual(shop["XT-INV000001"]["codeDiscount"]["endsAt"], CLOSED_LAST_DAY)
+        # Control: a code ended outside the automation on another day keeps the row's end-date cells (they can never
+        # match that end).
+        other_day = self.trip_decide([tmade(1, "Cancelled")], {"XT-INV000001": trip_node(1, ends=TILL_CLOSED)})
+        (update,) = other_day["updates"]
+        self.assertEqual((update["roles"], update["ends_serial"]), (["status", "code", "message"], RULE_END))
+
+    # #355 row 6 (PR 509 G2 recheck L3)
+    def test_the_outside_end_note_names_the_sheet_when_the_sheet_is_the_cause(self):
+        later = {"departure": serial(2028, 1, 10)}
+        cases = {
+            "end-date cell blank": (tmade(1, ends="", **later), RULE_SHOPIFY, NOTE_SHEET_END),
+            "end-date cell edited by hand": (tmade(1, ends=serial(2027, 5, 1), **later), RULE_SHOPIFY, NOTE_SHEET_END),
+            "a move not written back, then another date edit": (
+                tmade(1, departure=serial(2028, 2, 1)), "2028-01-10T15:59:59Z", NOTE_SHEET_END),
+            "closed at the till": (tmade(1, **later), TILL_CLOSED, NOTE_OUTSIDE),
+            "no end date in Shopify": (tmade(1, **later), None, NOTE_OUTSIDE),
+            "one second off in Shopify": (tmade(1, **later), "2027-11-03T15:59:58Z", NOTE_OUTSIDE),
+            "a cancelled row whose code was closed outside": (
+                tcancelled(1, "", ends="", message=ended_note("24 Nov 2026 09:00")), CLOSED_LAST_DAY, NOTE_OUTSIDE),
+            "a cancelled row whose code was then given a 23:59:59 end by hand": (
+                tcancelled(1, "", ends="", message=ended_note("24 Nov 2026 09:00"), **later), RULE_SHOPIFY, NOTE_OUTSIDE),
+        }
+        for case, (one, ends, note) in cases.items():
+            with self.subTest(case=case):
+                decided = self.trip_decide([one], {"XT-INV000001": trip_node(1, ends=ends)})
+                self.assertEqual(self.ends_writes(decided), [])
+                self.assertEqual([(u["row"], u.get("note_only"), u["message"]) for u in decided["updates"]],
+                                 [(2, True, note)])
+        # A standing sheet note is not written again, holds back the "Code ... stays" note, and is cleared once the
+        # row is right again.
+        shop = {"XT-INV000001": trip_node(1)}
+        self.assertEqual(self.trip_decide([tmade(1, ends="", message=NOTE_SHEET_END, **later)], shop)["updates"], [])
+        self.assertEqual(self.trip_gate(tmade(5, code="XT-INV000099", message=NOTE_SHEET_END))["decided"], [])
+        fixed = self.trip_decide([tmade(1, message=NOTE_SHEET_END)], shop)
+        self.assertEqual([(u["row"], u["message"]) for u in fixed["updates"]], [(2, "")])
+
+    # #512 row 7 (PR 513 G2 L5), #355 rows 9 and 10 (X11-X15 live L1, L2), and the docs of the rows above
+    def test_runbook_live_steps_and_docs_for_the_follow_up_rows(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        steps = {line.split("|")[1].strip(): line for line in runbook.splitlines() if re.match(r"\| X1[0-9] \|", line)}
+        self.assertIn("the three notes", steps["X12"])
+        self.assertNotIn("four notes", runbook)
+        # Drift baselines in either go-live order (both went live on 17 Dec 2026, X12 first).
+        self.assertIn("X15 result if X15 went live first", steps["X12"])
+        self.assertIn("X12 result", steps["X15"])
+        self.assertIn("X10 result if X15 goes live first", steps["X15"])
+        # The How to use text change is a live step with its own OK, never an edit outside one.
+        for text in ("OK XT SHEET HOW TO USE", "item 4", "item 8", "every 15 minutes", "Trip status", "`NEEDS_PHONE` row",
+                     "country code"):
+            self.assertIn(text, steps["X16"])
+        for text in ("OK XT CODES FOLLOW-UPS", "X15 result", "Check Intake Rows", "Decide Code Writes"):
+            self.assertIn(text, steps["X17"])
+        for text in (NP_INVALID, NP_ABSENT, NOTE_SHEET_END, NOTE_DATES, "`phone_shared`", "wherever it sits in the sheet",
+                     "INT-AUT512-002", "foreign member numbers is merged"):
+            self.assertIn(text, runbook)
+        self.assertNotIn("If they have only a foreign number", runbook)
+        self.assertNotIn("Singapore mobile", "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES))
+        self.assertNotIn("comes back until 23:59 that day", runbook)
+        notes = "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES)
+        self.assertIn("cancelled with its code", notes)
+        root = ROOT_README.read_text(encoding="utf-8")
+        (xt_row,) = [line for line in root.splitlines() if line.startswith("| XT trip discount codes")]
+        self.assertNotIn("Built, not live yet", xt_row)
+        self.assertIn("live since 17 Dec 2026", xt_row)

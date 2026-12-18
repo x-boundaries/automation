@@ -20,6 +20,13 @@ that ``MEMBER_GATEWAY_TARGETED_JOBS`` equals those jobs' module lists and that t
 targeted shard plus the remainder is exactly the accepted test set. Without the flag
 the behaviour is unchanged.
 
+Each of those targeted jobs is itself a matrix of legs. ``MEMBER_GATEWAY_TARGETED_SHARDS``
+names each job's legs and ``member_gateway_leg_tests`` picks one leg's tests; the job's
+last leg (``rest``) takes every test no named leg selects. The legs run through
+``tests/_ci_annotated_unittest.py --member-gateway-shard JOB LEG``, and
+``tests/test_member_gateway_ci.py`` proves the legs equal the matrix and run every test
+of the job's modules exactly once.
+
 With ``--shard NAME`` (used only by the member-create-uat workflow's
 ``windows-full-suite`` matrix legs) the accepted set is split into whole-module
 shards: the named groups in ``CREATE_UAT_SHARD_GROUPS`` plus ``rest``, the complement
@@ -66,6 +73,55 @@ MEMBER_GATEWAY_TARGETED_JOBS = {
 MEMBER_GATEWAY_TARGETED_MODULES = frozenset(
     module for modules in MEMBER_GATEWAY_TARGETED_JOBS.values() for module in modules
 )
+# Matrix legs of those targeted jobs (#211, owner 18 Dec: about two legs each, near 5-7 min).
+# Each job lists its named legs; a leg is a tuple of selectors (a module, ``module.Class`` or
+# ``module.Class.test``) within the job's modules. The job's last leg is ``rest``: every test
+# of the job's modules that no named leg selects, so a new test or class always runs.
+# Split by measured hosted Windows times (docs/ci-cd/CURRENT_CICD_STATUS.md has the numbers).
+_BOUNDED_FORMS = "test_member_gateway_bounded_import_security.MemberGatewayBoundedImportSecurityTests."
+MEMBER_GATEWAY_TARGETED_SHARDS = {
+    "powershell-static": (
+        (
+            "test_directlocal_bridge_ps",
+            "test_member_directlocal_realcore",
+            "test_directlocal_code_custody_ps",
+            "test_member_sync_bridge_ps",
+            "test_member_benefits_ps",
+            "test_member_removals_ps",
+        ),
+    ),
+    # The other leg (rest) holds NativeAstResultConsistencyTests and the smaller classes.
+    "powershell-worker-tooling": (("test_member_gateway_worker_deployment.MemberGatewayWorkerDeploymentTests",),),
+    # The 20 slowest forms-importer tests; rest is the other forms-importer tests plus the
+    # whole welcome-email module (its class subclasses the forms class under its own module).
+    "bounded-import-security": (
+        tuple(
+            _BOUNDED_FORMS + name
+            for name in (
+                "test_container_permission_model_and_cleanup_finality",
+                "test_deleted_plan_receipt_empty_orphan_corrupt_and_extra_material_fail_closed",
+                "test_testonly_dispatch_is_synthetic_and_fixture_modes_fail_closed",
+                "test_cursor_v2_shape_and_cutover_binding_fail_closed",
+                "test_cursor_identity_cutover_and_preimage_mismatch_block_before_dispatch",
+                "test_partial_create_missing_evidence_fails_and_valid_partial_create_does_not_replay",
+                "test_endpoint_and_credential_relationships_fail_closed",
+                "test_reviewed_gateway_origin_is_canonical_manifest_authority",
+                "test_interrupted_dispatch_persists_pending_marker_and_reconciles_without_replay",
+                "test_ambiguous_dispatch_reconciles_to_exact_target_without_replay",
+                "test_pre_dispatch_failure_can_retry_only_after_fresh_evidence",
+                "test_absent_preimage_has_complete_metadata_receipt_and_no_replay",
+                "test_completion_claims_are_typed_and_bound_to_immutable_plan",
+                "test_completed_operation_is_noop_only_for_exact_target",
+                "test_existing_target_capture_apply_and_completed_retry_are_no_replay",
+                "test_partial_retry_rederives_changed_preparation_inputs_and_rejects_them",
+                "test_completed_noop_retry_rederives_changed_preparation_inputs_and_rejects_them",
+                "test_cursor_digest_and_state_version_references_block_before_dispatch",
+                "test_ambiguous_dispatch_does_not_replay_when_target_is_still_preimage",
+                "test_private_tokens_and_response_ids_never_reach_evidence_or_output",
+            )
+        ),
+    ),
+}
 SHARD_FLAG = "--shard"
 # Named whole-module groups of the windows-full-suite matrix in member-create-uat-tests.yml.
 CREATE_UAT_SHARD_GROUPS = {
@@ -110,6 +166,46 @@ def partition(tests, skip_modules):
     for test in tests:
         (skipped if module_name(test) in skip_modules else kept).append(test)
     return kept, skipped
+
+
+def member_gateway_legs(job):
+    """Leg numbers of one targeted job's matrix: its named legs, then ``rest``."""
+    return tuple(range(1, len(MEMBER_GATEWAY_TARGETED_SHARDS[job]) + 2))
+
+
+def _selects(selector, test_id):
+    return test_id == selector or test_id.startswith(selector + ".")
+
+
+def member_gateway_leg_tests(tests, job, leg):
+    """(selected tests, problems) for one leg of a targeted job's matrix.
+
+    ``tests`` are the job's loaded tests (ids with or without the ``tests.`` prefix). A
+    test goes to the one named leg that selects it, else to ``rest`` (the last leg), so
+    the legs together run each test exactly once. A test that two named legs select, a
+    selector that matches no test, or an empty leg is a problem: the caller fails closed.
+    """
+    named = MEMBER_GATEWAY_TARGETED_SHARDS[job]
+    rest = len(named) + 1
+    selected, problems, used = [], [], set()
+    for test in tests:
+        test_id = test.id().removeprefix("tests.")
+        owners = []
+        for number, selectors in enumerate(named, 1):
+            hits = [selector for selector in selectors if _selects(selector, test_id)]
+            used.update(hits)
+            if hits:
+                owners.append(number)
+        if len(owners) > 1:
+            problems.append(f"{test_id} is selected by more than one leg: {owners}")
+        if (owners[0] if owners else rest) == leg:
+            selected.append(test)
+    unmatched = sorted(selector for selectors in named for selector in selectors if selector not in used)
+    if unmatched:
+        problems.append(f"selector(s) matching no test: {unmatched}")
+    if not selected:
+        problems.append(f"leg {leg} of {job} selects no test")
+    return selected, problems
 
 
 def shard_tests(tests, shard):
