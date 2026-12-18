@@ -1,0 +1,8 @@
+{
+  "schema": "ci-checkup/v1",
+  "status_doc": "docs/ci-cd/CURRENT_CICD_STATUS.md",
+  "budgets": {
+    "job_seconds": 600,
+    "unsharded_test_job_seconds": 600
+  }
+}

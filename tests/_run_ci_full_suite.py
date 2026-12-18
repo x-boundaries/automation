@@ -12,13 +12,15 @@ and export paths and fails on a skipped test; no real Docker engine or n8n insta
 used there or here. Every other test, including all create-UAT tests and the
 repository static guardrails, runs here.
 
-With ``--skip-member-gateway-targeted`` (used only by the member-gateway workflow's
-``full-offline-regression`` job, which runs in parallel with the targeted jobs) the
+With ``--full-offline-leg N`` (used only by the member-gateway workflow's
+``full-offline-regression`` matrix, which runs in parallel with the targeted jobs) the
 modules that workflow's targeted windows-latest jobs already run on the same asserted
-exact head are skipped as whole modules. ``tests/test_member_gateway_ci.py`` proves
-that ``MEMBER_GATEWAY_TARGETED_JOBS`` equals those jobs' module lists and that the
-targeted shard plus the remainder is exactly the accepted test set. Without the flag
-the behaviour is unchanged.
+exact head are skipped as whole modules, and the rest is split into legs:
+``FULL_OFFLINE_SHARDS`` names legs 1 to 3 and the last leg (``rest``) takes every
+other test, so a new module always runs. ``tests/test_member_gateway_ci.py`` proves
+that ``MEMBER_GATEWAY_TARGETED_JOBS`` equals those jobs' module lists, that the
+matrix equals the legs, and that the targeted jobs plus the full-offline legs run
+every accepted test exactly once. Without arguments the whole accepted set runs.
 
 Each of those targeted jobs is itself a matrix of legs. ``MEMBER_GATEWAY_TARGETED_SHARDS``
 names each job's legs and ``member_gateway_leg_tests`` picks one leg's tests; the job's
@@ -36,13 +38,16 @@ closed. ``tests/test_member_create_uat_ci.py`` proves the matrix legs equal
 ``CREATE_UAT_SHARDS`` and that the shards partition the accepted set test by test.
 """
 
+import json
 import sys
+import time
 import unittest
+from collections import defaultdict
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
 EXCLUDED_MODULES = {"test_import_n8n_workflows_live_dry_run"}
-SKIP_MEMBER_GATEWAY_TARGETED_FLAG = "--skip-member-gateway-targeted"
+FULL_OFFLINE_LEG_FLAG = "--full-offline-leg"
 # Module lists of the windows-latest targeted jobs in member-gateway-tests.yml.
 MEMBER_GATEWAY_TARGETED_JOBS = {
     "powershell-static": (
@@ -90,8 +95,18 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
             "test_member_removals_ps",
         ),
     ),
-    # The other leg (rest) holds NativeAstResultConsistencyTests and the smaller classes.
-    "powershell-worker-tooling": (("test_member_gateway_worker_deployment.MemberGatewayWorkerDeploymentTests",),),
+    # The slowest test (about 3.5 min) and two mid-size ones; the other leg (rest) holds the
+    # second-slowest test (NativeAstResultConsistencyTests, about 2 min) and everything else.
+    "powershell-worker-tooling": (
+        tuple(
+            "test_member_gateway_worker_deployment.MemberGatewayWorkerDeploymentTests." + name
+            for name in (
+                "test_g2_identity_operator_context_matrix",
+                "test_g2_indirect_mutation_matrix",
+                "test_autocount_probe_binds_member_command_to_invoicing",
+            )
+        ),
+    ),
     # The 20 slowest forms-importer tests; rest is the other forms-importer tests plus the
     # whole welcome-email module (its class subclasses the forms class under its own module).
     "bounded-import-security": (
@@ -122,6 +137,40 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
         ),
     ),
 }
+# Legs of the member-gateway workflow's full-offline-regression matrix (CI speed-up, owner 18 Dec):
+# whole modules of the suite left after the targeted modules, legs 1-3 named, leg 4 (rest)
+# taking every other module, so a new module always runs. Dealt slowest first into the
+# lightest leg by measured per-module times; each leg's log ends with its per-module seconds.
+FULL_OFFLINE_SHARDS = (
+    (
+        "test_ac2_member_expiry_capability_probe",
+        "test_ap_approvals_workflows",
+        "test_member_directlocal",
+        "test_member_tags",
+        "test_mirror_main_to_drive",
+        "test_ops_alert_email_workflow",
+    ),
+    (
+        "test_autocount_ap_poster_bridge_ps",
+        "test_autocount_arap_aging",
+        "test_autocount_sales_extract",
+        "test_autocount_stock_balance_hourly",
+        "test_consignment_invoice_check_workflow",
+        "test_member_lookup_gate4_failed_attempt_recovery",
+        "test_member_sync",
+        "test_xb_daily_health_workflow",
+    ),
+    (
+        "test_autocount_arap_tracking",
+        "test_member_benefits",
+        "test_member_create_uat_approval",
+        "test_member_lookup_gate4_real_queue_lookup",
+        "test_member_lookup_shared_folder_handoff",
+        "test_pii_guard",
+        "test_xb_pinned_clone_ps",
+        "test_xt_trip_discount_codes_workflow",
+    ),
+)
 SHARD_FLAG = "--shard"
 # Named whole-module groups of the windows-full-suite matrix in member-create-uat-tests.yml.
 CREATE_UAT_SHARD_GROUPS = {
@@ -173,19 +222,28 @@ def member_gateway_legs(job):
     return tuple(range(1, len(MEMBER_GATEWAY_TARGETED_SHARDS[job]) + 2))
 
 
+def full_offline_legs():
+    """Leg numbers of the full-offline-regression matrix: its named legs, then ``rest``."""
+    return tuple(range(1, len(FULL_OFFLINE_SHARDS) + 2))
+
+
 def _selects(selector, test_id):
     return test_id == selector or test_id.startswith(selector + ".")
 
 
 def member_gateway_leg_tests(tests, job, leg):
-    """(selected tests, problems) for one leg of a targeted job's matrix.
+    """(selected tests, problems) for one leg of a targeted job's matrix (see ``leg_tests``)."""
+    return leg_tests(tests, MEMBER_GATEWAY_TARGETED_SHARDS[job], leg, job)
 
-    ``tests`` are the job's loaded tests (ids with or without the ``tests.`` prefix). A
-    test goes to the one named leg that selects it, else to ``rest`` (the last leg), so
-    the legs together run each test exactly once. A test that two named legs select, a
+
+def leg_tests(tests, named, leg, label):
+    """(selected tests, problems) for one leg of a matrix whose named legs are ``named``.
+
+    ``tests`` are the loaded tests (ids with or without the ``tests.`` prefix). A test
+    goes to the one named leg that selects it, else to ``rest`` (the last leg), so the
+    legs together run each test exactly once. A test that two named legs select, a
     selector that matches no test, or an empty leg is a problem: the caller fails closed.
     """
-    named = MEMBER_GATEWAY_TARGETED_SHARDS[job]
     rest = len(named) + 1
     selected, problems, used = [], [], set()
     for test in tests:
@@ -204,7 +262,7 @@ def member_gateway_leg_tests(tests, job, leg):
     if unmatched:
         problems.append(f"selector(s) matching no test: {unmatched}")
     if not selected:
-        problems.append(f"leg {leg} of {job} selects no test")
+        problems.append(f"leg {leg} of {label} selects no test")
     return selected, problems
 
 
@@ -245,35 +303,74 @@ def run_shard(argv):
     return 0 if result.wasSuccessful() else 1
 
 
+class _TimedResult(unittest.TextTestResult):
+    """Text result that also adds up each test's seconds by top-level module."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.module_seconds = defaultdict(float)
+
+    def startTest(self, test):
+        self._started = time.perf_counter()
+        super().startTest(test)
+
+    def stopTest(self, test):
+        super().stopTest(test)
+        self.module_seconds[module_name(test)] += time.perf_counter() - self._started
+
+
+def run_full_offline_leg(argv):
+    legs = full_offline_legs()
+    if len(argv) != 2 or argv[1] not in {str(leg) for leg in legs}:
+        print(f"CI suite: {FULL_OFFLINE_LEG_FLAG} takes exactly one of {list(legs)}; got {argv[1:]}")
+        return 2
+    leg = int(argv[1])
+    loader = unittest.TestLoader()
+    all_tests = list(_flatten(loader.discover(str(TESTS_DIR))))
+    tests = accepted_tests(all_tests)
+    print(f"CI suite: excluded {len(all_tests) - len(tests)} environment-gated test(s) from {sorted(EXCLUDED_MODULES)}")
+    kept, skipped = partition(tests, MEMBER_GATEWAY_TARGETED_MODULES)
+    # A targeted module that contributes no test (import failure or drifted list) fails
+    # closed, after the leg has run so that log stays useful.
+    missing = sorted(MEMBER_GATEWAY_TARGETED_MODULES - {module_name(test) for test in skipped})
+    if missing:
+        print(f"CI suite: targeted module(s) contributed no test and will fail this run: {missing}")
+        for error in loader.errors:
+            print(error)
+    print(
+        f"CI suite: skipped {len(skipped)} test(s) in {len(MEMBER_GATEWAY_TARGETED_MODULES) - len(missing)} module(s) "
+        f"already run by the member-gateway targeted Windows jobs on this exact head"
+    )
+    selected, problems = leg_tests(kept, FULL_OFFLINE_SHARDS, leg, "full-offline-regression")
+    print(
+        f"CI suite: full-offline-regression leg {leg} of {legs[-1]}{' (rest)' if leg == legs[-1] else ''} runs "
+        f"{len(selected)} of {len(kept)} test(s) in {len({module_name(test) for test in selected})} module(s); "
+        f"the other legs run the rest on this exact head",
+        flush=True,
+    )
+    result = unittest.TextTestRunner(verbosity=1, resultclass=_TimedResult).run(unittest.TestSuite(selected))
+    # Per-module seconds, so the legs can be rebalanced from this log (CI status doc).
+    seconds = sorted(result.module_seconds.items(), key=lambda item: -item[1])
+    print("CI suite: seconds per module, slowest first: " + json.dumps({name: round(value, 1) for name, value in seconds}))
+    if missing or problems:
+        print(f"CI suite: failing closed; full-offline-regression leg {leg}: {problems + missing}")
+        return 2
+    return 0 if result.wasSuccessful() else 1
+
+
 def main(argv):
     if argv[:1] == [SHARD_FLAG]:
         return run_shard(argv)
-    unknown = [arg for arg in argv if arg != SKIP_MEMBER_GATEWAY_TARGETED_FLAG]
-    if unknown:
-        print(f"CI suite: unknown argument(s) {unknown}")
+    if argv[:1] == [FULL_OFFLINE_LEG_FLAG]:
+        return run_full_offline_leg(argv)
+    if argv:
+        print(f"CI suite: unknown argument(s) {argv}")
         return 2
     loader = unittest.TestLoader()
     all_tests = list(_flatten(loader.discover(str(TESTS_DIR))))
     tests = accepted_tests(all_tests)
     print(f"CI suite: excluded {len(all_tests) - len(tests)} environment-gated test(s) from {sorted(EXCLUDED_MODULES)}")
-    skip_modules = MEMBER_GATEWAY_TARGETED_MODULES if SKIP_MEMBER_GATEWAY_TARGETED_FLAG in argv else frozenset()
-    kept, skipped = partition(tests, skip_modules)
-    # A skip-listed module that contributes no test (import failure or drifted list)
-    # fails closed, after the remainder has run so that log stays useful.
-    missing = sorted(skip_modules - {module_name(test) for test in skipped})
-    if missing:
-        print(f"CI suite: targeted module(s) contributed no test and will fail this run: {missing}")
-        for error in loader.errors:
-            print(error)
-    if skip_modules:
-        print(
-            f"CI suite: skipped {len(skipped)} test(s) in {len(skip_modules) - len(missing)} module(s) already run by "
-            f"the member-gateway targeted Windows jobs on this exact head: {sorted(set(skip_modules) - set(missing))}"
-        )
-    result = unittest.TextTestRunner(verbosity=1).run(unittest.TestSuite(kept))
-    if missing:
-        print(f"CI suite: failing closed; targeted module(s) contributed no test: {missing}")
-        return 2
+    result = unittest.TextTestRunner(verbosity=1).run(unittest.TestSuite(tests))
     return 0 if result.wasSuccessful() else 1
 
 
