@@ -4169,6 +4169,17 @@ class XtFollowUpRowsTests(XtBase):
                      "items 4 and 8 stay", "`code_changes` 0"):
             self.assertIn(text, x17)
         self.assertNotIn("Roll X16 back too", x17)
+        # PR 542 G2 L1: the X17-driven put-back of the NEEDS_PHONE row is checked against X16's after-copy in both
+        # rollback cells (the last column), after the put-back: only those two cells may differ.
+        after_check = ("read every cell of the tab again and compare with X16's after-copy",
+                       "only those two cells differ, each holding its before-copy words exactly",
+                       "any other difference is put back from the after-copy at once and reported")
+        for step, put_back in ((x16, "A rollback of X17 puts back only"), (x17, "If X16 ran, put back only")):
+            rollback = step.rstrip().rstrip("|").split("|")[-1]
+            self.assertIn(put_back, rollback)
+            for text in after_check:
+                self.assertIn(text, rollback)
+                self.assertLess(rollback.index(put_back), rollback.index(text))
 
     # #512 row 7 (PR 513 G2 L5), #355 rows 9 and 10 (X11-X15 live L1, L2), and the docs of the rows above
     def test_runbook_live_steps_and_docs_for_the_follow_up_rows(self):
