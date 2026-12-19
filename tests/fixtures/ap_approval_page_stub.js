@@ -71,6 +71,13 @@
       ["simba", "", "Example Freight", "post", "400-E002", "6100-000", "TX-9", "", "kept by accounts"],
       ["consignment", "", "Example Consignor", "consignment", "400-C001", "", "", "", ""]];
   }
+  // Rows damaged by hand in the Sheet that Add Row and Sync refuse (apReadSuppliers): the page must flag them too.
+  function badSupRows() {
+    return supRows().concat([
+      ["town_council", "", "Bad No GST Code", "post", "400-E001", "6100-000", "TX-9", "NR-0-MUCH-TOO-LONG-FOR-AUTOCOUNT", ""],
+      ["ap_inbox", "EX-REG-\u00e90001", "Bad Match Value", "post", "400-E001", "6100-000", "TX-9", "", ""],
+      ["consignment", "", "Bad Consignor Account", "consignment", "400-C002", "6100-000-MUCH-TOO-LONG-FOR-AUTOCOUNT", "", "", ""]]);
+  }
   function listRows() {
     return [LIST_HEAD.slice(),
       ["400-C001", "Example Consignor", "TRUE", "6100-000", "Utilities", "EX", "TRUE", "NR-0", "0", "No GST", "2026-12-09T09:45:00+08:00"],
@@ -104,9 +111,10 @@
     setcode: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["setAccount", "approveCourier"] },
     raced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["raceAccount", "approveCourier"] },
     supraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["editSupRaced"] },
-    notabs: { drive: [[file(ONE, "AP approvals")]], sheets: {}, noTabs: true, steps: ["approveFirst"] }
+    notabs: { drive: [[file(ONE, "AP approvals")]], sheets: {}, noTabs: true, steps: ["approveFirst"] },
+    supbad: { drive: [[file(ONE, "AP approvals")]], sheets: {}, badSup: true }
   };
-  ["bills", "addsup", "addclash", "setcode", "raced", "supraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
+  ["bills", "supbad", "addsup", "addclash", "setcode", "raced", "supraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
   S.notabs.sheets[ONE] = demoRows();
   S.one.sheets[ONE] = demoRows();
   S.demo.sheets[ONE] = demoRows();
@@ -128,7 +136,7 @@
   var tabs = {};
   Object.keys(scn.sheets || {}).forEach(function (id) {
     tabs[id] = { Approvals: scn.sheets[id] };
-    if (!scn.noTabs) { tabs[id].Suppliers = supRows(); tabs[id].Lists = listRows(); }
+    if (!scn.noTabs) { tabs[id].Suppliers = scn.badSup ? badSupRows() : supRows(); tabs[id].Lists = listRows(); }
   });
   var calls = [];
   var store = {};

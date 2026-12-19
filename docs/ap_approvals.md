@@ -106,7 +106,8 @@ AutoCount):
 
 A bill matches the rows of its source whose `match_value` equals its registration number or sender, or is empty.
 Exactly one matching row: the bill gets its codes. None: `NO_SUPPLIER (no_mapping)`. Two or more: nothing is
-written and the alert `AP_SUPPLIER_AMBIGUOUS` names the rows; a damaged row a bill would match gives
+written and the alert `AP_SUPPLIER_AMBIGUOUS` gives the bill's row id, last 3 characters only (it does not name the
+supplier-table rows: look for the rows of that source that match the bill); a damaged row a bill would match gives
 `AP_SUPPLIERS_INVALID`. Format the code columns as plain text here too.
 
 `Lists` (written every hour at :45 by AP Approvals - Refresh Lists, never by people): `creditor_code`,
@@ -117,8 +118,11 @@ the AR/AP export folder (`ac2_folder_id`): `ap_parties_latest.csv` (code, name, 
 exactly one of each. The AutoCount side writes them (the AutoCount list export, plan slice R1). A creditor counts as active only when
 `creditor_active` is `TRUE`.
 
-The `Lists` tab is what Add Row, Sync and the page check codes against. If it cannot be read or its header is wrong,
-bills stop (no bill row is added or approved; alert `AP_LISTS_COLUMNS`) while consignment rows carry on.
+The `Lists` tab is what Add Row, Sync and the page check codes against. If its header is wrong, bills stop (no bill
+row is added or approved; alert `AP_LISTS_COLUMNS`) while consignment rows carry on. But Add Row and Sync read the
+`Approvals`, `Suppliers` and `Lists` tabs in one batch, so a missing or renamed `Suppliers` or `Lists` tab stops them
+for every row, consignment included, with the alert `AP_SHEET_READ_FAILED`: put the tab back under its exact name.
+(The page is different: it still approves consignment invoices without those tabs.)
 
 ## The queue files (the contract with the AutoCount AP poster)
 
@@ -133,9 +137,8 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   `MATCH`, `lines` (`item_code` = our AutoCount item code from our sales report, `description`, `qty`, `unit_cost`
   before GST), `subtotal`, `tax`, `total`, `pdf_sha256`, `drive_link`. Every amount and quantity is an exact decimal
   string. `payload_sha256` is SHA-256 of the canonical JSON (keys sorted, no whitespace).
-- `pending/<row_id>.json` for a bill (v2): `{ schema: "xb.ap_posting.pending.v2", row_id, created_at, kind:
-  "expense_ap", payload, payload_sha256 }`. The payload is the reader's bill request less its routing fields:
-  `source`, `sender`, `reg_no`, `printed_supplier`, `invoice_no`, `invoice_date`, `due_date`, `currency` `SGD`,
+- `pending/<row_id>.json` for a bill (v2): `{ schema: "xb.ap_posting.pending.v2", row_id, created_at, payload,
+  payload_sha256 }`. The payload is the reader's bill request less its routing fields: `kind` `expense_ap`, `source`, `sender`, `reg_no`, `printed_supplier`, `invoice_no`, `invoice_date`, `due_date`, `currency` `SGD`,
   `lines` (`description`, `amount`, `taxable`), `subtotal`, `tax`, `total`, `pdf_sha256`, `check_flags` and the
   Drive links. The codes are not in it: they live in the row until the tick.
 - `approved/<row_id>.json` (Sync, on Approve): `{ schema: "xb.ap_posting.approved.v1", row_id, approved_at, payload,
@@ -144,7 +147,10 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   payload_sha256 }`: the stored payload unchanged, and the codes as they are in the row at the tick (plus the
   supplier table's `nontax_code`). A tick whose codes are not usable (not in the `Lists` tab, not active, or the
   supplier table no longer has exactly one row for the bill) writes nothing: the row stays `WAITING` with the note
-  `Not sent for posting: <problem>. ...`; fix the code and tick again. A new tick on a row back at `WAITING` (after a `Not posted` hold)
+  `Not sent for posting: <problem>. ...`. Approve stays ticked, and the bill is sent at the next sync once the problem
+  is fixed, with no new tick (clear Approve in the Sheet to stop it). The page cannot change a ticked row, so a code of
+  the row is fixed in the Sheet (or added or reactivated in AutoCount); a supplier-table problem is fixed on the page's
+  supplier table or in the `Suppliers` tab. A new tick on a row back at `WAITING` (after a `Not posted` hold)
   writes a new `approved_at` (the poster posts each approval at most once).
 - `undo/<row_id>.json` (Sync, on Undo of a `POSTED` row): `{ schema: "xb.ap_posting.undo.v1", row_id, requested_at }`.
 - `results/<row_id>.json` (the poster): `status`, `ac2_doc_no`, `reason`, `at` and so on, plus the key of what it
@@ -161,7 +167,7 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
 
 Add Row refuses (answer `rejected`, nothing written) what the poster would refuse. For a bill (v2, input `kind`
 `expense_ap`): an unknown key, kind, source or currency, a bad sender, registration number or printed supplier name,
-an unknown flag, more than 100 lines, a line without `description`, `amount` or `taxable`, lines that do not add up,
+an unknown flag, more than 50 lines, a line without `description`, `amount` or `taxable`, lines that do not add up,
 or links that are not Drive links. For a consignment invoice: an unknown key, a bad supplier
 name or invoice number, more than 100 lines, a quantity or cost with more than 4 decimals, lines that do not add up
 to the subtotal within S$0.05, or a subtotal plus tax that is not the total within S$0.01.
@@ -244,7 +250,7 @@ the next run that works acts on them.
 | --- | --- | --- |
 | `AP_SETTINGS_INVALID` | an id in Approval Settings is missing or still a placeholder, or (Daily Notices) `page_url` is not a claude.ai link with a path of at most 80 characters | fill in Approval Settings |
 | `AP_SHEET_COLUMNS` | a header in row 1 is missing, renamed or doubled | restore the header text |
-| `AP_SHEET_READ_FAILED`, `AP_SHEET_WRITE_FAILED` | the Sheets API refused (sharing, credential) | check the Sheet is owned by or shared to digital@ and the credential works |
+| `AP_SHEET_READ_FAILED`, `AP_SHEET_WRITE_FAILED` | the Sheets API refused (sharing, credential), or (v2) the `Suppliers` or `Lists` tab is missing or renamed, which stops every row | check the Sheet is owned by or shared to digital@ and the credential works, and that both tabs are there under their exact names |
 | `AP_SHEET_DUPLICATE_ROW` | two rows have the same `row_id` | delete the extra row (keep the one with the ticks) |
 | `AP_ROW_ID_INVALID`, `AP_ROW_STATUS_UNKNOWN` | a `row_id` or `status` cell was edited by hand | restore it from version history |
 | `AP_SHEET_TARGET_NOT_EMPTY` | the row under the last row has someone's text | clear that row or move the text |

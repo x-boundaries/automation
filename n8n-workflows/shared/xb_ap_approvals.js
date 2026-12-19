@@ -225,20 +225,22 @@ function apNoSupplierReason(note) {
   return m ? m[1] : '';
 }
 // The codes Sync writes into an approved bill at the tick: the row's three codes as they are at that moment, and
-// the supplier table's nontax_code when the bill has lines without GST. { codes } or { problem: plain words }.
+// the supplier table's nontax_code when the bill has lines without GST. { codes }, or { problem: plain words, where }
+// with where 'table' (fixed in the supplier table, on the page or in the Sheet) or 'row' (a code of this row: the
+// page refuses to change a ticked row, so it is fixed in the Sheet or by accounts in AutoCount).
 function apTickCodes(row, suppliers, lists, payload) {
   const found = apFindSupplier(suppliers, payload);
-  if (found.outcome !== 'one') return { problem: 'the supplier table no longer has exactly one usable row for this bill' };
+  if (found.outcome !== 'one') return { problem: 'the supplier table no longer has exactly one usable row for this bill', where: 'table' };
   const creditor = lists.creditors[row.creditor_code];
-  if (!creditor || !creditor.active) return { problem: 'creditor_code ' + (row.creditor_code || '(empty)') + ' is not an active AutoCount creditor' };
+  if (!creditor || !creditor.active) return { problem: 'creditor_code ' + (row.creditor_code || '(empty)') + ' is not an active AutoCount creditor', where: 'row' };
   const account = lists.accounts[row.account_code];
-  if (!account || !account.active) return { problem: 'account_code ' + (row.account_code || '(empty)') + ' is not an active AutoCount account' };
+  if (!account || !account.active) return { problem: 'account_code ' + (row.account_code || '(empty)') + ' is not an active AutoCount account', where: 'row' };
   const taxed = payload.lines.some((line) => line.taxable === true);
   const untaxed = payload.lines.some((line) => line.taxable === false);
-  if (taxed && !(row.tax_code in lists.taxes)) return { problem: 'tax_code ' + (row.tax_code || '(empty)') + ' is not an AutoCount purchase tax code' };
+  if (taxed && !(row.tax_code in lists.taxes)) return { problem: 'tax_code ' + (row.tax_code || '(empty)') + ' is not an AutoCount purchase tax code', where: 'row' };
   const nontax = untaxed ? found.row.nontax_code : '';
   if (untaxed && !(nontax in lists.taxes)) {
-    return { problem: 'this bill has lines without GST and the supplier table has no usable nontax_code for it' };
+    return { problem: 'this bill has lines without GST and the supplier table has no usable nontax_code for it', where: 'table' };
   }
   return { codes: { creditor_code: row.creditor_code, account_code: row.account_code, tax_code: taxed ? row.tax_code : '',
     nontax_code: nontax } };

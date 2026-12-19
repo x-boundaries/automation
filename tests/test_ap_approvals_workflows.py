@@ -1806,9 +1806,24 @@ class BillSyncTests(unittest.TestCase):
                 update = sync.update(row_id)
                 self.assertEqual("WAITING", update["status"])
                 self.assertTrue(update["note"].startswith("Not sent for posting: " + problem + ". "), update["note"])
+                # The page refuses code changes on a ticked row, so the note sends people to the Sheet or AutoCount.
+                self.assertIn("The approval page cannot change a ticked row: fix the code in this row in the Sheet", update["note"])
+                self.assertIn("clear Approve in the Sheet to stop", update["note"])
+                self.assertNotIn("Fix it on the approval page", update["note"])
         twin = self.round(bill_row(row_id, approve=True), pending, suppliers=[POWER, dict(POWER, supplier_label="Twin")])
         self.assertEqual([], twin.writes)
         self.assertIn("no longer has exactly one usable row", twin.update(row_id)["note"])
+        self.assertIn("Fix the supplier table, on the approval page (Supplier table) or in the Suppliers tab", twin.update(row_id)["note"])
+
+    def test_a_missing_nontax_code_is_not_sent_and_points_at_the_supplier_table(self) -> None:
+        row_id, pending = bill_pending(lines=[{"description": "Deposit", "amount": "100.00", "taxable": False}],
+                                       tax="0.00", total="100.00")
+        sync = self.round(bill_row(row_id, approve=True), pending, suppliers=[dict(POWER, nontax_code="")])
+        self.assertEqual([], sync.writes)
+        note = sync.update(row_id)["note"]
+        self.assertTrue(note.startswith("Not sent for posting: this bill has lines without GST and the supplier table has no"
+                                        " usable nontax_code for it. Fix the supplier table, on the approval page"), note)
+        self.assertNotIn("cannot change a ticked row", note)
 
     def test_two_matching_supplier_rows_alert_and_write_nothing(self) -> None:
         row_id, pending = bill_pending()

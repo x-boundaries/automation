@@ -47,7 +47,7 @@ FRAMES = [
     ("undo", 1400), ("layout", 1400), ("pick", 1400), ("pickbad", 1400), ("pickstored", 1400), ("driveerr", 1400),
     ("nomcp", 1400), ("empty", 1400), ("demo", 1400), ("demo", 375), ("several", 375),
     ("bills", 1400), ("bills", 375), ("addsup", 1400), ("addclash", 1400), ("setcode", 1400), ("raced", 1400),
-    ("supraced", 1400), ("notabs", 1400),
+    ("supraced", 1400), ("notabs", 1400), ("supbad", 1400),
 ]
 READS = [{"spreadsheetId": ONE, "range": "'Approvals'"}, {"spreadsheetId": ONE, "range": "'Suppliers'"},
          {"spreadsheetId": ONE, "range": "'Lists'"}]
@@ -412,6 +412,19 @@ class PageInChrome(unittest.TestCase):
         self.assertEqual(self.calls("supraced", tool="update_values"), [])
         self.assertIn("Supplier-table row 2 was changed in the Sheet since you opened it.", s["msg"])
         self.assertEqual(s["tabs"]["Suppliers"][1], ["courier", "", "Changed By Someone", *SUP_ROW_2[3:]])
+
+    def test_supplier_rows_the_workflows_refuse_are_flagged_on_the_page(self):
+        # Same checks as apReadSuppliers: a row Add Row and Sync refuse (AP_SUPPLIERS_INVALID) never looks usable.
+        r = self.r[("supbad", 1400)]
+        self.assertEqual(r["phase"], "ready")
+        sup = r["sup"].upper()  # chips are shown in capitals
+        for label, problem in (("Bad No GST Code", "Fix: no-GST tax code"), ("Bad Match Value", "Fix: match value"),
+                               ("Bad Consignor Account", "Fix: account code")):
+            with self.subTest(label):
+                at = sup.index(label.upper())
+                self.assertIn(problem.upper(), sup[at:sup.find(" EDIT", at)])
+        self.assertEqual(sup.count("FIX: "), 3)  # the three good rows stay clean
+        self.assertEqual(self.calls("supbad", tool="update_values"), [])
 
     def test_without_the_new_tabs_consignment_still_works(self):
         r = self.r[("notabs", 1400)]

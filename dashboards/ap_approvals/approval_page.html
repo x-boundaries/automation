@@ -578,14 +578,19 @@ select { font: inherit; min-height: 44px; padding: 8px 10px; border: 1px solid v
       for (const n of SUP_HEADERS) r[n] = cell(Array.isArray(cells) ? cells[col[n]] : '');
       if (Array.isArray(cells) && cells.some((v) => cell(v) !== '')) last = i + 2;
       if (!SUP_HEADERS.some((n) => r[n] !== '')) return;
+      // The same checks, in the same order, as apReadSuppliers in xb_ap_approvals.js: a row Add Row and Sync refuse
+      // (AP_SUPPLIERS_INVALID) is never shown as usable here.
       const post = r.handling === 'post';
+      const optional = (v) => v === '' || CODE_RE.test(v);
       r.problem = !(BILL_SOURCES.includes(r.source) || r.source === 'consignment') ? 'unknown source'
         : (r.source === 'consignment') !== (r.handling === 'consignment') || !['post', 'consignment'].includes(r.handling) ? 'handling'
-          : MATCH_REQUIRED.includes(r.source) && r.match_value === '' ? 'no match value'
-            : !LABEL_RE.test(r.supplier_label) ? 'supplier name'
-              : !CODE_RE.test(r.creditor_code) ? 'creditor code'
-                : post && !CODE_RE.test(r.account_code) ? 'account code'
-                  : post && !CODE_RE.test(r.tax_code) ? 'tax code' : '';
+          : !(r.match_value === '' || MATCH_RE.test(r.match_value)) ? 'match value'
+            : MATCH_REQUIRED.includes(r.source) && r.match_value === '' ? 'no match value'
+              : !LABEL_RE.test(r.supplier_label) ? 'supplier name'
+                : !CODE_RE.test(r.creditor_code) ? 'creditor code'
+                  : !(post ? CODE_RE.test(r.account_code) : optional(r.account_code)) ? 'account code'
+                    : !(post ? CODE_RE.test(r.tax_code) : optional(r.tax_code)) ? 'tax code'
+                      : !optional(r.nontax_code) ? 'no-GST tax code' : '';
       rows.push(r);
     });
     return { col, rows, next: last + 1, width: Math.max(...Object.values(col)) + 1 };
