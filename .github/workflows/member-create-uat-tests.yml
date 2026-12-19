@@ -5,8 +5,8 @@ name: member-create-uat-tests
 # Windows is the authoritative target: the laptop development machine, the physical
 # host, and the AutoCount VM are all Windows, and the runner's exclusive-create
 # locking and PowerShell behaviour are Windows-oriented. Windows therefore runs the
-# full repository suite, as parallel shards, plus a PowerShell parse check on every
-# shard. Ubuntu runs only the portable
+# full repository suite, as parallel legs, plus a PowerShell parse check on every
+# leg. Ubuntu runs only the portable
 # focused create-UAT tests (pure Python plus the platform-neutral PowerShell library
 # via pwsh) to prove cross-platform correctness of the portable components. No CI job
 # contacts AutoCount, n8n, Google, or any live environment; the runner's AutoCount
@@ -40,6 +40,8 @@ on:
       - "tests/test_ac2_member_lookup_bridge_worker.py"
       - "tests/test_member_lookup_gate4a_manual_handoff.py"
       - "tests/_run_ci_full_suite.py"
+      # The leg runner the targeted Windows legs call.
+      - "tests/_ci_annotated_unittest.py"
       # Safety documents that the focused tests read and assert; a docs-only change to
       # any of these must still trigger this workflow so the instructions cannot regress.
       - "docs/autocount2-automation/member_expiry_capability_probe_runbook.md"
@@ -90,14 +92,14 @@ on:
       - "config/autocount_stock_balance_hourly.example.json"
       - "docs/autocount2-automation/stock_balance_hourly_runbook.md"
       - "sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql"
-      # AC2 AR/AP aging export (#321). The Windows job's full-repository suite (`rest` shard)
+      # AC2 AR/AP aging export (#321). The Windows job's full-repository suite
       # exercises tests/test_autocount_arap_aging.py, including the A2 installer's parse check and
       # its Windows PowerShell 5.1 -DryRun tests, so a pull request confined to the exporter, its
       # test, fake feed fixture, installer, example settings, runbook or live-check SQL must still
       # trigger this workflow. Exact entries, not globs.
       - "scripts/autocount_arap_aging.py"
       - "tests/test_autocount_arap_aging.py"
-      # Its tracker files and weekly summary (#321 tracking) and their offline test (`rest` shard).
+      # Its tracker files and weekly summary (#321 tracking) and their offline test (Windows suite).
       - "scripts/autocount_arap_tracking.py"
       - "tests/test_autocount_arap_tracking.py"
       - "tests/fixtures/arap_dashboard_feed.fake.fixture"
@@ -105,11 +107,11 @@ on:
       - "config/autocount_arap_aging.example.json"
       - "docs/autocount2-automation/arap_aging_runbook.md"
       - "sql/autocount2/arap_aging_live_check.readonly.template.sql"
-      # Its nightly buying-analysis builders (#292 S2) and their offline test (`rest` shard).
+      # Its nightly buying-analysis builders (#292 S2) and their offline test (Windows suite).
       - "scripts/autocount_stock_analysis.py"
       - "tests/test_autocount_stock_analysis.py"
       # The one-off AC1 sales history build for the Buying tab (#292), its offline test
-      # (`rest` shard) and its runbook. Exact entries, not globs.
+      # (Windows suite) and its runbook. Exact entries, not globs.
       - "scripts/ac1_sales_history_build.py"
       - "tests/test_ac1_sales_history_build.py"
       - "docs/autocount2-automation/ac1_sales_history_runbook.md"
@@ -119,34 +121,34 @@ on:
       - "tests/test_ac2_stock_alert_workflow.py"
       - "n8n-workflows/README.md"
       # The shared ops alert email sub-workflow that the alert workflow calls (#288), its offline
-      # contract test (run by the Windows job's full-repository suite, `rest` shard) and the
+      # contract test (run by the Windows job's full-repository suite) and the
       # Data Table schema doc that test reads. Exact entries, not globs.
       - "n8n-workflows/ops_alert_email.workflow.json"
       - "tests/test_ops_alert_email_workflow.py"
       - "docs/ops_alert_email_log.md"
       # The courier statement downloader's sign-in alert workflow (system COURIER) and its offline
-      # contract test (`rest` shard), which also reads the README entry. Exact entries.
+      # contract test (Windows suite), which also reads the README entry. Exact entries.
       - "n8n-workflows/courier_statement_alert.workflow.json"
       - "tests/test_courier_statement_alert_workflow.py"
       # The AR/AP aging export's error-alert n8n workflow (#321 A3) and its offline contract test
-      # (`rest` shard), which also reads the README entry and the ARAP runbook. Exact entries.
+      # (Windows suite), which also reads the README entry and the ARAP runbook. Exact entries.
       - "n8n-workflows/ac2_arap_alert.workflow.json"
       - "tests/test_ac2_arap_alert_workflow.py"
-      # The weekly summary n8n workflow (#321 tracking) and its offline contract test (`rest` shard).
+      # The weekly summary n8n workflow (#321 tracking) and its offline contract test (Windows suite).
       - "n8n-workflows/ac2_arap_weekly_summary.workflow.json"
       - "tests/test_ac2_arap_weekly_summary_workflow.py"
-      # The shared accounts notice email sub-workflow (#321 B1), its offline contract test (`rest`
-      # shard) and its runbook, which that test reads. Exact entries, not globs.
+      # The shared accounts notice email sub-workflow (#321 B1), its offline contract test (Windows
+      # suite) and its runbook, which that test reads. Exact entries, not globs.
       - "n8n-workflows/accounts_notice_email.workflow.json"
       - "tests/test_accounts_notice_email_workflow.py"
       - "docs/accounts_notice_email.md"
       # The shared email renderer (one source, generated into the senders' Code nodes), its
-      # generator and its offline test (`rest` shard). Exact entries, not globs.
+      # generator and its offline test (Windows suite). Exact entries, not globs.
       - "n8n-workflows/shared/xb_email_render.js"
       - "n8n-workflows/scripts/generate_email_render.py"
       - "tests/test_xb_email_render.py"
       # The AP due reminder n8n workflow (AR/AP accounts notices B3a) and its offline contract test
-      # (`rest` shard), which also reads the README entry and the ARAP runbook. Exact entries.
+      # (Windows suite), which also reads the README entry and the ARAP runbook. Exact entries.
       - "n8n-workflows/accounts_reminder.workflow.json"
       - "tests/test_accounts_reminder_workflow.py"
       # Weekly read-only Drive mirror of main (#273). The Windows job's full-repository suite
@@ -159,7 +161,7 @@ on:
       - "config/mirror_main_to_drive.example.json"
       - "tests/test_mirror_main_to_drive.py"
       - "docs/drive_mirror_runbook.md"
-      # Daily health check (#325 H1). The Windows job's full-repository suite (`rest` shard)
+      # Daily health check (#325 H1). The Windows job's full-repository suite
       # exercises tests/test_xb_daily_health.py (including the installer's Windows PowerShell 5.1
       # -DryRun tests) and tests/test_xb_daily_health_workflow.py (the n8n export and the golden
       # email through the shared sender above), so a pull request confined to the checker, its
@@ -200,11 +202,11 @@ on:
       - "autocount-ap-poster/xb_ap_poster.py"
       - "tests/fixtures/ap_poster_status.fake.fixture"
       # Repo-wide n8n export guards (#288 T2 no Telegram, #332 T4 Always Output Data on a multi-output
-      # node). Both run in the same full-repository suite (`rest` shard). Exact entries, not globs.
+      # node). Both run in the same full-repository suite. Exact entries, not globs.
       - "tests/test_no_telegram_nodes.py"
       - "tests/test_n8n3_always_output_data_guard.py"
       # Monthly in-store member discount check (#268). The Windows job's full-repository suite
-      # (`rest` shard) exercises tests/test_member_pos_exceptions.py (including the installer's
+      # (Windows suite) exercises tests/test_member_pos_exceptions.py (including the installer's
       # Windows PowerShell 5.1 -DryRun test) and tests/test_member_pos_exceptions_alert_workflow.py
       # (the n8n export through the shared sender above), so a pull request confined to the check,
       # its installer, example settings, runbook, workflow export or tests must still trigger this
@@ -216,7 +218,7 @@ on:
       - "n8n-workflows/member_pos_exceptions_alert.workflow.json"
       - "tests/test_member_pos_exceptions.py"
       - "tests/test_member_pos_exceptions_alert_workflow.py"
-      # XT till status (#355 S1). The `rest` shard runs its tool, installer (-DryRun under Windows
+      # XT till status (#355 S1). The Windows suite runs its tool, installer (-DryRun under Windows
       # PowerShell 5.1) and alert workflow tests. Exact entries, not globs.
       - "directlocal/xb_xt_till_status.py"
       - "scripts/install_xt_till_status_task.ps1"
@@ -233,7 +235,7 @@ on:
       - "scripts/ac2_xt_till_status_bridge.ps1"
       - "tests/test_xt_till_moves.py"
       - "tests/test_xt_till_moves_ps.py"
-      # Sales margin builder (#246 S1). The Windows job's full-repository suite (`rest` shard)
+      # Sales margin builder (#246 S1). The Windows job's full-repository suite
       # exercises tests/test_sales_margin_build.py and tests/test_sales_margin_item_days.py (#246
       # S3b-1; offline, fake fixture, temp folders only) and tests/test_sales_margin_desk_top_sellers.py
       # (#246 S3b-2; the finance page's top-sellers logic run under Node, fake data), so a pull
@@ -250,7 +252,7 @@ on:
       - "tests/test_sales_margin_item_days.py"
       - "tests/test_sales_margin_desk_top_sellers.py"
       - "dashboards/sales_margin_desk/top_sellers.js"
-      # Hub buying tools (#246 L3): Node runs the module over a fake fixture in the `rest` shard.
+      # Hub buying tools (#246 L3): Node runs the module over a fake fixture in the Windows suite.
       - "dashboards/sales_margin_desk/buying_tools.js"
       - "tests/test_sales_margin_desk_buying_tools.py"
       # Its forecast, stock-by-size and adjustment-rule tests (#246 Hub H4; Node, the real stock writer, fake data).
@@ -258,7 +260,7 @@ on:
       - "tests/fixtures/buying_tools.fake.fixture"
       - "docs/autocount2-automation/sales_margin_runbook.md"
       # Shared dashboard top section, Ask Claude panel shell and preload splash (#246 Hub L1), and the
-      # script that inlines shared parts into the private page sources. The `rest` shard runs
+      # script that inlines shared parts into the private page sources. The Windows suite runs
       # tests/test_xb_dash_top.py (Node plus headless Chrome on the runner image, fake data) and
       # tests/test_dashboard_embed.py (temp folders only). Exact entries, not globs.
       - "dashboards/shared/xb_dash_top.js"
@@ -267,7 +269,7 @@ on:
       - "tests/fixtures/xb_dash_top_harness.html"
       - "tests/test_xb_dash_top.py"
       - "tests/test_dashboard_embed.py"
-      # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite (`rest` shard)
+      # Nightly AC2 sales extract (#246 S2). The Windows job's full-repository suite
       # exercises tests/test_autocount_sales_extract.py (fake SQL source, the real builder, temp
       # folders only; the installer's Windows PowerShell 5.1 -DryRun) and
       # tests/test_ac2_sales_alert_workflow.py (the n8n export through the shared sender), so a pull
@@ -280,7 +282,7 @@ on:
       - "n8n-workflows/ac2_sales_alert.workflow.json"
       - "tests/test_autocount_sales_extract.py"
       - "tests/test_ac2_sales_alert_workflow.py"
-      # Weekly sales by channel (#246 SW1). The Windows job's full-repository suite (`rest` shard)
+      # Weekly sales by channel (#246 SW1). The Windows job's full-repository suite
       # exercises tests/test_sales_weekly.py (fake extract lines through the real S2 builder, temp
       # folders only, fake poster; the installer's Windows PowerShell 5.1 -DryRun), so a pull request
       # confined to the script, its installer, example settings, runbook or tests must still trigger
@@ -290,50 +292,61 @@ on:
       - "config/sales_weekly.example.json"
       - "docs/sales_weekly.md"
       - "tests/test_sales_weekly.py"
-      # The weekly sales send workflow (#246 SW2) and its offline contract test (`rest` shard), which
+      # The weekly sales send workflow (#246 SW2) and its offline contract test (Windows suite), which
       # runs the task's real events through it and reads its README entry and runbooks. Exact entries.
       - "n8n-workflows/sales_weekly_send.workflow.json"
       - "tests/test_sales_weekly_send_workflow.py"
-      # Shared Ask Claude engine for the dashboards (#246 Hub L2). The `rest` shard runs
+      # Shared Ask Claude engine for the dashboards (#246 Hub L2). The Windows suite runs
       # tests/test_xb_ask.py (Node over fake pages, fake tools and a scripted fake Claude). Exact entries.
       - "dashboards/shared/xb_ask.js"
       - "tests/test_xb_ask.py"
       - "tests/fixtures/xb_ask_rules.fake.md"
-      # Performance Hub metrics (#246 Hub H1). The `rest` shard runs tests/test_hub_metrics.py (Node over
+      # Performance Hub metrics (#246 Hub H1). The Windows suite runs tests/test_hub_metrics.py (Node over
       # a fake fixture, the real sales builder's fake output and the L3 buying tools). Exact entries.
       - "dashboards/hub/hub_metrics.js"
       - "tests/test_hub_metrics.py"
       - "tests/fixtures/hub_metrics.fake.fixture"
       # Hub AC1 money history and the feed's .gz choice (#246 Hub H5): Node over the real AC1 builder's
-      # output from fake workbooks, in the `rest` shard. Exact entry.
+      # output from fake workbooks, in the Windows suite. Exact entry.
       - "tests/test_hub_ac1_money.py"
-      # Hub Report mode (#246 Hub H3): the report PDF writer; the `rest` shard runs tests/test_hub_report.py
+      # Hub Report mode (#246 Hub H3): the report PDF writer; the Windows suite runs tests/test_hub_report.py
       # (Node over the same fake fixture). Exact entries.
       - "dashboards/hub/hub_pdf.js"
       - "tests/test_hub_report.py"
-      # AP approvals page (#117). The `rest` shard runs tests/test_ap_approval_page.py (the real page in headless
+      # AP approvals page (#117). The Windows suite runs tests/test_ap_approval_page.py (the real page in headless
       # Chrome on the runner image behind fake Google Drive and Sheets connectors, fake rows). Exact entries.
       - "dashboards/ap_approvals/approval_page.html"
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"
   workflow_dispatch:
 
+# A new push to a pull request cancels that pull request's older run; manual runs each get
+# their own group (run_id) and are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.event.action != 'edited' }}
+
+permissions:
+  contents: read
+
 jobs:
-  # The full repository suite runs as four parallel whole-module shards on the same
-  # asserted exact head (#211). `rest` is the complement of the named groups in
-  # tests/_run_ci_full_suite.py, and tests/test_member_create_uat_ci.py proves the
-  # legs equal the runner's shards and partition the accepted set test by test.
-  windows-full-suite:
+  # The full repository suite runs on Windows as ten parallel legs on the same asserted exact
+  # head (#211), split exactly as the member-gateway workflow's Windows jobs are:
+  # tests/_run_ci_full_suite.py names every leg (each targeted job's last leg and
+  # full-offline-regression's leg 4 take the rest, so a new test or module always runs),
+  # tests/test_member_gateway_ci.py proves the legs together run every accepted test exactly
+  # once, and tests/test_member_create_uat_ci.py pins this whole file to those legs.
+  powershell-static:
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [focused, mg-deployment, bounded-import, rest]
+        leg: [1, 2]
     steps:
       # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
       # tree under test is exactly the reviewed commit. On workflow_dispatch the pull_request
       # context is empty and this falls back to github.sha.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Assert literal exact-head checkout
@@ -348,7 +361,7 @@ jobs:
             echo "checked-out commit is not the literal event head"
             exit 1
           fi
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install tzdata (Windows Python has no system zoneinfo database)
@@ -376,17 +389,21 @@ jobs:
             }
           }
           if ($failed) { exit 1 }
-      - name: Full repository test suite shard (excludes the Docker/n8n live-import module)
+      - name: Full repository test suite leg (powershell-static modules)
         shell: pwsh
-        # The n8n live-import dry-run module needs a Docker/n8n environment absent on
-        # stock CI; it and the complete suite are validated locally on the dev/VM host.
-        run: python tests/_run_ci_full_suite.py --shard ${{ matrix.shard }}
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard powershell-static ${{ matrix.leg }}
 
-  ubuntu-focused:
-    runs-on: ubuntu-latest
+  powershell-worker-tooling:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2]
     steps:
-      # Same literal-head binding as the Windows job: never the merge ref.
-      - uses: actions/checkout@v7
+      # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
+      # tree under test is exactly the reviewed commit. On workflow_dispatch the pull_request
+      # context is empty and this falls back to github.sha.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Assert literal exact-head checkout
@@ -401,7 +418,172 @@ jobs:
             echo "checked-out commit is not the literal event head"
             exit 1
           fi
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install tzdata (Windows Python has no system zoneinfo database)
+        shell: pwsh
+        run: python -m pip install --quiet tzdata
+      - name: PowerShell parse check (no execution)
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/ac2_member_create_uat_runner.ps1",
+            "scripts/member_create_uat_runner_lib.ps1",
+            "scripts/ac2_member_expiry_capability_probe.ps1",
+            "scripts/member_expiry_capability_probe_lib.ps1"
+          )
+          $failed = $false
+          foreach ($f in $files) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs) | Out-Null
+            if (@($errs).Count -gt 0) {
+              Write-Host "Parse errors in $f"
+              $errs | ForEach-Object { Write-Host $_.Message }
+              $failed = $true
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Full repository test suite leg (worker deployment module)
+        shell: pwsh
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard powershell-worker-tooling ${{ matrix.leg }}
+
+  bounded-import-security:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2]
+    steps:
+      # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
+      # tree under test is exactly the reviewed commit. On workflow_dispatch the pull_request
+      # context is empty and this falls back to github.sha.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "expected: ${EXPECTED_SHA}"
+          echo "actual:   ${ACTUAL_SHA}"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "checked-out commit is not the literal event head"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install tzdata (Windows Python has no system zoneinfo database)
+        shell: pwsh
+        run: python -m pip install --quiet tzdata
+      - name: PowerShell parse check (no execution)
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/ac2_member_create_uat_runner.ps1",
+            "scripts/member_create_uat_runner_lib.ps1",
+            "scripts/ac2_member_expiry_capability_probe.ps1",
+            "scripts/member_expiry_capability_probe_lib.ps1"
+          )
+          $failed = $false
+          foreach ($f in $files) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs) | Out-Null
+            if (@($errs).Count -gt 0) {
+              Write-Host "Parse errors in $f"
+              $errs | ForEach-Object { Write-Host $_.Message }
+              $failed = $true
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Full repository test suite leg (bounded import security modules)
+        shell: pwsh
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard bounded-import-security ${{ matrix.leg }}
+
+  full-offline-regression:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2, 3, 4]
+    steps:
+      # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
+      # tree under test is exactly the reviewed commit. On workflow_dispatch the pull_request
+      # context is empty and this falls back to github.sha.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "expected: ${EXPECTED_SHA}"
+          echo "actual:   ${ACTUAL_SHA}"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "checked-out commit is not the literal event head"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install tzdata (Windows Python has no system zoneinfo database)
+        shell: pwsh
+        run: python -m pip install --quiet tzdata
+      - name: PowerShell parse check (no execution)
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/ac2_member_create_uat_runner.ps1",
+            "scripts/member_create_uat_runner_lib.ps1",
+            "scripts/ac2_member_expiry_capability_probe.ps1",
+            "scripts/member_expiry_capability_probe_lib.ps1"
+          )
+          $failed = $false
+          foreach ($f in $files) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs) | Out-Null
+            if (@($errs).Count -gt 0) {
+              Write-Host "Parse errors in $f"
+              $errs | ForEach-Object { Write-Host $_.Message }
+              $failed = $true
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Full repository test suite leg (every other module; excludes the Docker/n8n live-import module)
+        shell: pwsh
+        run: python tests/_run_ci_full_suite.py --full-offline-leg ${{ matrix.leg }}
+
+  ubuntu-focused:
+    runs-on: ubuntu-latest
+    steps:
+      # Same literal-head binding as the Windows jobs: never the merge ref.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "expected: ${EXPECTED_SHA}"
+          echo "actual:   ${ACTUAL_SHA}"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "checked-out commit is not the literal event head"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: PowerShell parse check (no execution)
