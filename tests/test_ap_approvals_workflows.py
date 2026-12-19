@@ -40,14 +40,22 @@ ADD = WF / "ap_approvals_add_row.workflow.json"
 SAVE = WF / "ap_approvals_save_queue_file.workflow.json"
 SYNC = WF / "ap_approvals_sync.workflow.json"
 NOTICES = WF / "ap_approvals_daily_notices.workflow.json"
+LISTS = WF / "ap_approvals_refresh_lists.workflow.json"
 CONSIGN = WF / "consignment_invoice_check.workflow.json"
 ACCOUNTS = WF / "accounts_notice_email.workflow.json"
 OPS = WF / "ops_alert_email.workflow.json"
 GENERATOR = WF / "scripts" / "generate_ap_approvals_code.py"
-NEW_EXPORTS = (ADD, SAVE, SYNC, NOTICES)
+NEW_EXPORTS = (ADD, SAVE, SYNC, NOTICES, LISTS)
 
 HEADERS = ["row_id", "supplier", "invoice_no", "invoice_date", "due_date", "total", "check_result", "pdf_link",
-           "check_note_link", "approve", "undo", "status", "status_at", "ac2_doc_no", "note"]
+           "check_note_link", "approve", "undo", "status", "status_at", "ac2_doc_no", "note",
+           "creditor_code", "account_code", "tax_code", "check_flags"]
+V1_HEADERS = HEADERS[:15]
+CODES = ["creditor_code", "account_code", "tax_code"]
+SUPPLIER_HEADERS = ["source", "match_value", "supplier_label", "handling", "creditor_code", "account_code", "tax_code",
+                    "nontax_code", "note"]
+LISTS_HEADERS = ["creditor_code", "creditor_name", "creditor_active", "account_code", "account_name", "account_type",
+                 "account_active", "tax_code", "tax_rate", "tax_description", "as_at"]
 AUTOMATION = ["status", "status_at", "ac2_doc_no", "note"]
 SHEET_ID = "SHEET_ID_EXAMPLE_0001"
 FOLDERS = {"pending": "FOLDER_PENDING_0001", "approved": "FOLDER_APPROVED_001", "undo": "FOLDER_UNDO_000001",
@@ -202,7 +210,8 @@ def row_request(**overrides) -> dict:
     return request
 
 
-ADD_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", "pending_folder_id": FOLDERS["pending"]}
+ADD_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", "suppliers_tab": "Suppliers", "lists_tab": "Lists",
+                "pending_folder_id": FOLDERS["pending"]}
 
 
 def validate_row(request: dict, settings: dict | None = None) -> dict:
@@ -225,9 +234,25 @@ def sheet_row(row_id: str, status: str = "WAITING", status_at: str | None = None
            "pdf_link": "https://drive.google.com/file/d/" + PDF_ID + "/view",
            "check_note_link": "https://drive.google.com/file/d/" + NOTE_ID + "/view",
            "approve": approve, "undo": undo, "status": status, "status_at": status_at or sgt(NOW_MS - 60 * MINUTE),
-           "ac2_doc_no": ac2_doc_no, "note": note}
+           "ac2_doc_no": ac2_doc_no, "note": note, "creditor_code": "", "account_code": "", "tax_code": "",
+           "check_flags": ""}
     row.update(cells)
     return row
+
+
+def table(headers: list[str], rows: list[dict]) -> list[list]:
+    return [list(headers)] + [[row.get(name, "") for name in headers] for row in rows]
+
+
+def batch(rows: list[dict], headers: list[str] = HEADERS, suppliers: list[dict] | None = None,
+          lists: list[dict] | None = None, tab_values: dict | None = None) -> dict:
+    """A Sheets values.batchGet answer of the Approvals, Suppliers and Lists tabs (Add Row and Sync read all three).
+    tab_values replaces a tab's raw values (a damaged header)."""
+    raw = tab_values or {}
+    return {"statusCode": 200, "body": {"spreadsheetId": SHEET_ID, "valueRanges": [
+        {"range": "'Approvals'!A1:Z1000", "values": sheet(rows, headers)["body"]["values"]},
+        {"range": "'Suppliers'!A1:Z1000", "values": raw.get("Suppliers", table(SUPPLIER_HEADERS, suppliers or []))},
+        {"range": "'Lists'!A1:Z1000", "values": raw.get("Lists", table(LISTS_HEADERS, lists or []))}]}}
 
 
 class GeneratedCodeTests(unittest.TestCase):
@@ -247,7 +272,7 @@ class GeneratedCodeTests(unittest.TestCase):
 
 
 class ExportShapeTests(unittest.TestCase):
-    LAST_STEPS = {"Compare Pending File", "Check Row Added", "Check File Saved", "Check Notices Sent"}
+    LAST_STEPS = {"Compare Pending File", "Check Row Added", "Check File Saved", "Check Notices Sent", "Check Lists Written"}
 
     def setUp(self) -> None:
         self.workflows = {path: json.loads(path.read_text(encoding="utf-8")) for path in NEW_EXPORTS}
@@ -277,15 +302,18 @@ class ExportShapeTests(unittest.TestCase):
     def test_settings_are_placeholders(self) -> None:
         values = {path: {a["name"]: a["value"] for a in self.nodes(w)["Approval Settings"]["parameters"]["assignments"]["assignments"]}
                   for path, w in self.workflows.items() if path != SAVE}
-        self.assertEqual({"spreadsheet_id": "REPLACE_WITH_AP_APPROVALS_SPREADSHEET_ID", "sheet_tab": "Approvals",
+        tabs = {"suppliers_tab": "Suppliers", "lists_tab": "Lists"}
+        self.assertEqual({"spreadsheet_id": "REPLACE_WITH_AP_APPROVALS_SPREADSHEET_ID", "sheet_tab": "Approvals", **tabs,
                           "pending_folder_id": "REPLACE_WITH_AP_PENDING_FOLDER_ID"}, values[ADD])
-        self.assertEqual({"spreadsheet_id": "REPLACE_WITH_AP_APPROVALS_SPREADSHEET_ID", "sheet_tab": "Approvals",
+        self.assertEqual({"spreadsheet_id": "REPLACE_WITH_AP_APPROVALS_SPREADSHEET_ID", "sheet_tab": "Approvals", **tabs,
                           "pending_folder_id": "REPLACE_WITH_AP_PENDING_FOLDER_ID",
                           "approved_folder_id": "REPLACE_WITH_AP_APPROVED_FOLDER_ID",
                           "undo_folder_id": "REPLACE_WITH_AP_UNDO_FOLDER_ID",
                           "results_folder_id": "REPLACE_WITH_AP_RESULTS_FOLDER_ID"}, values[SYNC])
         self.assertEqual({"spreadsheet_id": "REPLACE_WITH_AP_APPROVALS_SPREADSHEET_ID", "sheet_tab": "Approvals",
                           "page_url": "REPLACE_WITH_AP_APPROVALS_PAGE_URL"}, values[NOTICES])
+        self.assertEqual({"spreadsheet_id": "REPLACE_WITH_AP_APPROVALS_SPREADSHEET_ID", "lists_tab": "Lists",
+                          "ac2_folder_id": "REPLACE_WITH_AC2_ARAP_LATEST_FOLDER_ID"}, values[LISTS])
         calls = {(path.name, n["name"]): n["parameters"]["workflowId"]["value"] for path, w in self.workflows.items()
                  for n in w["nodes"] if n["type"] == "n8n-nodes-base.executeWorkflow"}
         self.assertEqual({
@@ -294,6 +322,7 @@ class ExportShapeTests(unittest.TestCase):
             ("ap_approvals_sync.workflow.json", "Send Ops Alert"): "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
             ("ap_approvals_daily_notices.workflow.json", "Send Accounts Notice"): "REPLACE_WITH_ACCOUNTS_NOTICE_EMAIL_WORKFLOW_ID",
             ("ap_approvals_daily_notices.workflow.json", "Send Ops Alert"): "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+            ("ap_approvals_refresh_lists.workflow.json", "Send Ops Alert"): "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
         }, calls)
 
     def test_every_failure_reaches_the_failure_path(self) -> None:
@@ -322,6 +351,7 @@ class ExportShapeTests(unittest.TestCase):
             SAVE: {("GET", "drive"), ("POST", "drive"), ("PATCH", "upload")},
             SYNC: {("GET", "sheets"), ("POST", "sheets"), ("GET", "drive")},
             NOTICES: {("GET", "sheets")},
+            LISTS: {("GET", "sheets"), ("PUT", "sheets"), ("GET", "drive")},
         }
         prefixes = {"sheets": "https://sheets.googleapis.com/v4/spreadsheets/",
                     "drive": "https://www.googleapis.com/drive/v3/files",
@@ -350,6 +380,9 @@ class ExportShapeTests(unittest.TestCase):
         self.assertEqual({"rule": {"interval": [{"field": "minutes", "minutesInterval": 15}]}}, sync)
         notices = self.nodes(self.workflows[NOTICES])["Every Day At 9am"]["parameters"]
         self.assertEqual({"rule": {"interval": [{"field": "days", "triggerAtHour": 9}]}}, notices)
+        # Hourly at :45, after the AR/AP export's hourly run (section 3.1 of the #197 plan: "refreshed hourly").
+        lists = self.nodes(self.workflows[LISTS])["Every Hour At 45"]["parameters"]
+        self.assertEqual({"rule": {"interval": [{"field": "hours", "triggerAtMinute": 45}]}}, lists)
 
 
 class AddRowTests(unittest.TestCase):
@@ -427,19 +460,20 @@ class AddRowTests(unittest.TestCase):
 
     def test_a_new_row_goes_under_the_last_row_in_header_order(self) -> None:
         req = self.valid()
-        moved = ["note", *HEADERS[:-1], "my own column"]  # columns moved and one added by a person
-        answer = sheet([sheet_row("consign-aaaaaaaaaaaa0001"), sheet_row("consign-aaaaaaaaaaaa0002")], moved)
+        rest = [h for h in HEADERS if h != "note"]
+        moved = ["note", *rest, "my own column"]  # columns moved and one added by a person
+        answer = batch([sheet_row("consign-aaaaaaaaaaaa0001"), sheet_row("consign-aaaaaaaaaaaa0002")], moved)
         (found,) = out(ADD, "Find Existing Row", [answer], {"Validate Row Request": [req]})
         self.assertFalse(found["row_exists"])
         self.assertEqual(4, found["target_row"])
-        # The write covers the approval columns only: the person's own column (P) is never written.
-        self.assertEqual("'Approvals'!A4:O4", found["target_range"])
+        # The write covers the approval columns only: the person's own column (T) is never written.
+        self.assertEqual("'Approvals'!A4:S4", found["target_range"])
         self.assertEqual("", found["row_values"][0])  # note
-        self.assertEqual([req["sheet_row"][h] for h in HEADERS[:-1]], found["row_values"][1:])
+        self.assertEqual([req["sheet_row"][h] for h in rest], found["row_values"][1:])
 
     def test_the_same_invoice_again_finds_its_row(self) -> None:
         req = self.valid()
-        (found,) = out(ADD, "Find Existing Row", [sheet([sheet_row(req["row_id"])])], {"Validate Row Request": [req]})
+        (found,) = out(ADD, "Find Existing Row", [batch([sheet_row(req["row_id"])])], {"Validate Row Request": [req]})
         self.assertTrue(found["row_exists"])
         self.assertEqual("name = '" + req["row_id"] + ".json' and '" + FOLDERS["pending"] + "' in parents and trashed = false",
                          found["drive_query"])
@@ -447,10 +481,9 @@ class AddRowTests(unittest.TestCase):
     def test_sheet_problems_stop_before_any_write(self) -> None:
         req = self.valid()
         cases = {
-            "AP_SHEET_DUPLICATE_ROW": sheet([sheet_row(req["row_id"]), sheet_row(req["row_id"])]),
-            "AP_SHEET_COLUMNS": sheet([], [h for h in HEADERS if h != "undo"]),
-            "AP_SHEET_TARGET_NOT_EMPTY": {"statusCode": 200, "body": {"values": [HEADERS, [*sheet(
-                [sheet_row("consign-aaaaaaaaaaaa0001")])["body"]["values"][1]], ["", "someone typed here"]]}},
+            "AP_SHEET_DUPLICATE_ROW": batch([sheet_row(req["row_id"]), sheet_row(req["row_id"])]),
+            "AP_SHEET_COLUMNS": batch([], [h for h in HEADERS if h != "undo"]),
+            "AP_SHEET_TARGET_NOT_EMPTY": batch([sheet_row("consign-aaaaaaaaaaaa0001"), {"row_id": "", "supplier": "someone typed here"}]),
             "AP_SHEET_READ_FAILED": {"statusCode": 403, "body": {}},
         }
         for code, answer in cases.items():
@@ -459,7 +492,7 @@ class AddRowTests(unittest.TestCase):
 
     def test_an_existing_row_is_never_changed(self) -> None:
         req = self.valid()
-        found = out(ADD, "Find Existing Row", [sheet([sheet_row(req["row_id"])])], {"Validate Row Request": [req]})[0]
+        found = out(ADD, "Find Existing Row", [batch([sheet_row(req["row_id"])])], {"Validate Row Request": [req]})[0]
         same = json.loads(req["pending_content"])
         changed = json.loads(json.dumps(same))
         changed["payload"]["total"] = "999.00"
@@ -477,7 +510,7 @@ class AddRowTests(unittest.TestCase):
 
     def test_the_row_is_written_only_after_the_pending_file_is_saved(self) -> None:
         req = self.valid()
-        found = out(ADD, "Find Existing Row", [sheet([])], {"Validate Row Request": [req]})[0]
+        found = out(ADD, "Find Existing Row", [batch([])], {"Validate Row Request": [req]})[0]
         refs = {"Find Existing Row": [found]}
         for answer in ({"outcome": "failed", "reason": "AP_DRIVE_VERIFY_FAILED", "file_id": ""},
                        {"outcome": "rejected", "reason": "AP_SAVE_CONTENT", "file_id": ""}):
@@ -487,8 +520,8 @@ class AddRowTests(unittest.TestCase):
 
     def test_the_new_row_must_read_back_exactly(self) -> None:
         req = self.valid()
-        found = out(ADD, "Find Existing Row", [sheet([])], {"Validate Row Request": [req]})[0]
-        put = {"statusCode": 200, "body": {"updatedRows": 1, "updatedCells": 15}}
+        found = out(ADD, "Find Existing Row", [batch([])], {"Validate Row Request": [req]})[0]
+        put = {"statusCode": 200, "body": {"updatedRows": 1, "updatedCells": 19}}
         refs = {"Find Existing Row": [found], "Write Approval Row": [put]}
         cells = list(found["row_values"])
         while cells and cells[-1] == "":
@@ -551,7 +584,8 @@ class SaveQueueFileTests(unittest.TestCase):
 
 
 # ------------------------------------------------------------------------------------------------ Sync
-SYNC_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", **{k + "_folder_id": v for k, v in FOLDERS.items()}}
+SYNC_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", "suppliers_tab": "Suppliers", "lists_tab": "Lists",
+                 **{k + "_folder_id": v for k, v in FOLDERS.items()}}
 
 
 def queue_file(kind: str, row_id: str, modified_ms: int, file_id: str | None = None) -> dict:
@@ -606,10 +640,12 @@ class SyncRound:
     unless told otherwise), Build Sheet Update."""
 
     def __init__(self, rows: list[dict], files: list[dict], contents: dict, headers: list[str] = HEADERS,
-                 saved: bool = True, now_ms: int = NOW_MS) -> None:
+                 saved: bool = True, now_ms: int = NOW_MS, suppliers: list[dict] | None = None,
+                 lists: list[dict] | None = None, tab_values: dict | None = None) -> None:
         self.answer = sheet(rows, headers)
         listing = {"statusCode": 200, "body": {"files": files}}
-        refs = {"Approval Settings": [SYNC_SETTINGS], "Read Approval Sheet": [self.answer]}
+        refs = {"Approval Settings": [SYNC_SETTINGS],
+                "Read Approval Sheet": [batch(rows, headers, suppliers, lists, tab_values)]}
         (self.plan,) = out(SYNC, "Plan Sync", [listing], refs, now_ms)
         downloads = out(SYNC, "One Item Per Download", [self.plan], now_ms=now_ms)
         answers = [{"statusCode": 200, "body": json.dumps(contents[d["file_id"]])} if d.get("file_id") in contents
@@ -1029,7 +1065,7 @@ class SyncTests(unittest.TestCase):
 
     def test_only_automation_cells_are_written_wherever_the_columns_are(self) -> None:
         moved = ["approve", "undo", "note", "row_id", "supplier", "invoice_no", "invoice_date", "due_date", "total",
-                 "check_result", "pdf_link", "check_note_link", "ac2_doc_no", "status", "status_at"]
+                 "check_result", "pdf_link", "check_note_link", "ac2_doc_no", "status", "status_at", *HEADERS[15:]]
         rows = [sheet_row("consign-0123456789ab0001"),
                 sheet_row(self.ROW.replace("0001", "0002"), status="HELD", note="Not posted (ac2_refused_other): x")]
         sync = SyncRound(rows, [], {}, headers=moved)
@@ -1052,7 +1088,7 @@ class SyncTests(unittest.TestCase):
     def test_settings_and_reads_must_be_real(self) -> None:
         listing = {"statusCode": 200, "body": {"files": []}}
         refs = {"Approval Settings": [dict(SYNC_SETTINGS, undo_folder_id=FOLDERS["approved"])],
-                "Read Approval Sheet": [sheet([])]}
+                "Read Approval Sheet": [batch([])]}
         self.assertTrue(error(SYNC, "Plan Sync", [listing], refs).startswith("AP_SETTINGS_INVALID"))
         refs["Approval Settings"] = [SYNC_SETTINGS]
         many = {"statusCode": 200, "body": {"files": [], "nextPageToken": "more"}}
@@ -1506,6 +1542,461 @@ class ConsignmentApprovalRowTests(unittest.TestCase):
         self.assertIn("AP approval row not added for Gmail message(s) ending ...5f6 (AP_ROW_TOTAL).", alert["lines"])
         accepted = run(OPS, "Validate Alert Request", [dict(alert, system="CONSIGN-INV")])
         self.assertTrue(accepted["ok"], accepted)
+
+
+# ------------------------------------------------------------------------------------------------ v2 bills (#197)
+# Plan r2 of #197, slice R2: one bill of a known payable goes through the supplier table (Suppliers tab) and the
+# AutoCount lists (Lists tab). Fake data only: example.com senders, made-up codes and registration numbers.
+REG_NO = "EX-REG-0001"
+POWER = {"source": "energygrid", "match_value": "", "supplier_label": "Example Power", "handling": "post",
+         "creditor_code": "400-E001", "account_code": "6100-000", "tax_code": "TX-9", "nontax_code": "NR-0", "note": ""}
+LIST_ROWS = [
+    {"creditor_code": "400-E001", "creditor_name": "Example Power Pte Ltd", "creditor_active": "TRUE",
+     "account_code": "6100-000", "account_name": "Utilities", "account_type": "EX", "account_active": "TRUE",
+     "tax_code": "TX-9", "tax_rate": "9", "tax_description": "Purchases with GST", "as_at": "2026-12-01T11:45:00+08:00"},
+    {"creditor_code": "400-E002", "creditor_name": "Example Closed Pte Ltd", "creditor_active": "FALSE",
+     "account_code": "6200-000", "account_name": "Repairs", "account_type": "EX", "account_active": "TRUE",
+     "tax_code": "NR-0", "tax_rate": "0", "tax_description": "Not GST registered"},
+    {"account_code": "6300-000", "account_name": "Old account", "account_type": "EX", "account_active": "FALSE"},
+]
+
+
+def bill_request(**overrides) -> dict:
+    request = {"kind": "expense_ap", "source": "energygrid", "sender": "billing@example.com", "reg_no": REG_NO,
+               "printed_supplier": "Example Power Pte Ltd", "invoice_no": "EB-0001", "invoice_date": "2026-11-05",
+               "due_date": "2026-11-26", "currency": "SGD",
+               "lines": [{"description": "Electricity Nov 2026", "amount": "100.00", "taxable": True}],
+               "subtotal": "100.00", "tax": "9.00", "total": "109.00", "check_flags": [],
+               "pdf_sha256": PDF_SHA, "pdf_file_id": PDF_ID, "check_note_file_id": ""}
+    request.update(overrides)
+    return request
+
+
+def bill_valid(**overrides) -> dict:
+    return out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS],
+                                                 "When Called By Another Workflow": [bill_request(**overrides)]})[0]
+
+
+def bill_find(suppliers: list[dict], lists: list[dict] = LIST_ROWS, **overrides) -> dict:
+    valid = bill_valid(**overrides)
+    return out(ADD, "Find Existing Row", [batch([], suppliers=suppliers, lists=lists)], {"Validate Row Request": [valid]})[0]
+
+
+def bill_pending(**overrides) -> tuple[str, dict]:
+    valid = bill_valid(**overrides)
+    return valid["row_id"], json.loads(valid["pending_content"])
+
+
+def bill_row(row_id: str, status: str = "WAITING", codes: tuple = ("400-E001", "6100-000", "TX-9"), **cells) -> dict:
+    row = sheet_row(row_id, status=status, supplier="Example Power", invoice_no="EB-0001", total="109.00",
+                    check_result="READ", check_note_link="", creditor_code=codes[0], account_code=codes[1],
+                    tax_code=codes[2])
+    row.update(cells)
+    return row
+
+
+class BillRowTests(unittest.TestCase):
+    """R2 acceptance on Add Row: a bill becomes NO_SUPPLIER or WAITING from the supplier table, never approved."""
+
+    def test_a_bill_carries_its_lines_flags_and_a_v2_pending_file(self) -> None:
+        valid = bill_valid()
+        self.assertTrue(valid["valid"], valid)
+        self.assertEqual(("expense_ap", "xb.ap_posting.pending.v2"), (valid["kind"], valid["pending_schema"]))
+        pending = json.loads(valid["pending_content"])
+        self.assertEqual("xb.ap_posting.pending.v2", pending["schema"])
+        self.assertEqual(canonical_sha(pending["payload"]), pending["payload_sha256"])
+        self.assertEqual({"kind": "expense_ap", "source": "energygrid", "sender": "billing@example.com", "reg_no": REG_NO,
+                          "printed_supplier": "Example Power Pte Ltd", "invoice_no": "EB-0001", "invoice_date": "2026-11-05",
+                          "due_date": "2026-11-26", "currency": "SGD",
+                          "lines": [{"description": "Electricity Nov 2026", "amount": "100.00", "taxable": True}],
+                          "subtotal": "100.00", "tax": "9.00", "total": "109.00", "check_flags": [],
+                          "pdf_sha256": PDF_SHA, "drive_link": "https://drive.google.com/file/d/" + PDF_ID + "/view"},
+                         pending["payload"])
+        self.assertRegex(valid["row_id"], r"^energygrid-[0-9a-f]{16}$")
+        self.assertEqual(HEADERS, list(valid["sheet_row"]))
+        self.assertEqual({"source": "energygrid", "sender": "billing@example.com", "reg_no": REG_NO}, valid["bill"])
+        self.assertEqual(("", "READ", ""), (valid["sheet_row"]["check_note_link"], valid["sheet_row"]["check_result"],
+                                            valid["sheet_row"]["check_flags"]))
+
+    def test_the_same_bill_gets_the_same_row_whoever_sent_it(self) -> None:
+        first = bill_valid()["row_id"]
+        self.assertEqual(first, bill_valid(sender="other@example.com", reg_no=" ex-reg-0001 ")["row_id"])
+        self.assertEqual(first, bill_valid(invoice_no="eb-0001")["row_id"])
+        self.assertNotEqual(first, bill_valid(invoice_no="EB-0002")["row_id"])
+        self.assertNotEqual(first, bill_valid(source="simba")["row_id"])
+        # No registration number: the sender is the supplier reference.
+        self.assertNotEqual(bill_valid(reg_no="")["row_id"], bill_valid(reg_no="", sender="other@example.com")["row_id"])
+
+    def test_sums_and_gst_that_do_not_add_up_are_flagged_not_refused(self) -> None:
+        cases = {
+            "sums_off": {"total": "110.00"},
+            "gst_off": {"tax": "7.00", "total": "107.00"},
+            "sums_off,gst_off": {"tax": "7.00"},
+        }
+        for want, overrides in cases.items():
+            with self.subTest(want):
+                valid = bill_valid(**overrides)
+                self.assertTrue(valid["valid"], valid)
+                self.assertEqual(want, valid["sheet_row"]["check_flags"])
+                self.assertEqual(want.split(","), json.loads(valid["pending_content"])["payload"]["check_flags"])
+        # GST only on taxable lines, rounded half up: 9% of 50.05 = 4.5045 -> 4.50. The reader's own flags are kept.
+        mixed = bill_valid(lines=[{"description": "Power", "amount": "50.05", "taxable": True},
+                                  {"description": "Deposit", "amount": "20.00", "taxable": False}],
+                           subtotal="70.05", tax="4.50", total="74.55", check_flags=["scanned"])
+        self.assertEqual("scanned", mixed["sheet_row"]["check_flags"])
+
+    def test_bad_bill_requests_are_rejected_with_a_fixed_code(self) -> None:
+        cases = {
+            "AP_ROW_KEYS": dict(bill_request(), extra="x"),
+            "AP_ROW_KIND": bill_request(kind="consignment_pi"),
+            "AP_ROW_SOURCE": bill_request(source="shopify"),
+            "AP_ROW_CURRENCY": bill_request(currency="USD"),
+            "AP_ROW_SENDER": bill_request(sender="not an address"),
+            "AP_ROW_REG_NO": bill_request(reg_no="no!"),
+            "AP_ROW_SUPPLIER": bill_request(printed_supplier="x" * 81),
+            "AP_ROW_FLAGS": bill_request(check_flags=["made_up"]),
+            "AP_ROW_LINES": bill_request(lines=[{"description": "x", "amount": "1.00"}]),
+            "AP_ROW_LINKS": bill_request(check_note_file_id="bad id"),
+        }
+        for reason, request in cases.items():
+            with self.subTest(reason):
+                (item,) = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS],
+                                                                "When Called By Another Workflow": [request]})
+                self.assertEqual({"valid": False, "reason": reason}, item)
+
+    def test_a_bill_with_no_mapping_becomes_no_supplier(self) -> None:
+        found = bill_find([dict(POWER, source="simba")])
+        row = found["sheet_row"]
+        self.assertFalse(found["row_exists"])
+        self.assertEqual(("NO_SUPPLIER", "Example Power Pte Ltd", "", "", "", "READ"),
+                         (row["status"], row["supplier"], row["creditor_code"], row["account_code"], row["tax_code"],
+                          row["check_result"]))
+        self.assertEqual("No matching supplier (no_mapping): no supplier-table row for source energygrid (registration"
+                         " number on the bill " + REG_NO + ", sent by billing@example.com). Add one on the approval page"
+                         " (Add to supplier table) or in the Suppliers tab.", row["note"])
+        self.assertEqual([row[h] for h in HEADERS], found["row_values"])
+
+    def test_a_mapping_with_a_known_creditor_waits_with_the_table_defaults(self) -> None:
+        found = bill_find([POWER, dict(POWER, source="simba", creditor_code="400-E002")])
+        row = found["sheet_row"]
+        self.assertEqual(("WAITING", "Example Power", "400-E001", "6100-000", "TX-9", ""),
+                         (row["status"], row["supplier"], row["creditor_code"], row["account_code"], row["tax_code"], row["note"]))
+        self.assertEqual("6100-000", found["row_values"][HEADERS.index("account_code")])
+
+    def test_a_creditor_not_in_autocount_yet_is_no_supplier(self) -> None:
+        for code in ("400-E002", "400-E999"):  # inactive, and not listed at all
+            with self.subTest(code):
+                row = bill_find([dict(POWER, creditor_code=code)])["sheet_row"]
+                self.assertEqual("NO_SUPPLIER", row["status"])
+                self.assertTrue(row["note"].startswith("No matching supplier (creditor_missing): the supplier table sends this"
+                                                       " bill to creditor " + code + ", "), row["note"])
+
+    def test_two_matching_supplier_rows_or_a_damaged_one_write_nothing(self) -> None:
+        refs = {"Validate Row Request": [bill_valid()]}
+        cases = {
+            "AP_SUPPLIER_AMBIGUOUS": [POWER, dict(POWER, match_value=REG_NO.lower(), supplier_label="Example Power 2")],
+            "AP_SUPPLIERS_INVALID": [dict(POWER, account_code="")],
+        }
+        for code, suppliers in cases.items():
+            with self.subTest(code):
+                message = error(ADD, "Find Existing Row", [batch([], suppliers=suppliers, lists=LIST_ROWS)], refs)
+                self.assertTrue(message.startswith(code), message)
+        # Rows of the same source that name another sender do not match; case and spaces do not count.
+        (one,) = out(ADD, "Find Existing Row", [batch([], suppliers=[dict(POWER, match_value="other@example.com"),
+                                                                     dict(POWER, match_value="BILLING@example.com ")],
+                                                      lists=LIST_ROWS)], refs)
+        self.assertEqual("WAITING", one["sheet_row"]["status"])
+
+    def test_an_ap_inbox_row_must_name_the_registration_number(self) -> None:
+        inbox = dict(POWER, source="ap_inbox", supplier_label="Example Landlord")
+        self.assertTrue(error(ADD, "Find Existing Row", [batch([], suppliers=[inbox], lists=LIST_ROWS)],
+                              {"Validate Row Request": [bill_valid(source="ap_inbox", sender="")]})
+                        .startswith("AP_SUPPLIERS_INVALID"))
+        row = bill_find([dict(inbox, match_value=REG_NO)], source="ap_inbox", sender="")["sheet_row"]
+        self.assertEqual(("WAITING", "Example Landlord"), (row["status"], row["supplier"]))
+        other = bill_find([dict(inbox, match_value="EX-REG-0002")], source="ap_inbox", sender="")["sheet_row"]
+        self.assertEqual("NO_SUPPLIER", other["status"])
+
+    def test_a_consignment_request_is_unchanged(self) -> None:
+        (valid,) = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS],
+                                                         "When Called By Another Workflow": [row_request()]})
+        pending = json.loads(valid["pending_content"])
+        self.assertEqual(("consignment_pi", "xb.ap_posting.pending.v1", None), (valid["kind"], pending["schema"], valid["bill"]))
+        self.assertEqual(["check_result", "creditor_name", "currency", "drive_link", "due_date", "invoice_date", "invoice_no",
+                          "lines", "pdf_sha256", "subtotal", "supplier", "tax", "total"], sorted(pending["payload"]))
+        # The supplier table is not consulted: an empty or a two-row table changes nothing for a consignment invoice.
+        for suppliers in ([], [POWER, POWER]):
+            (found,) = out(ADD, "Find Existing Row", [batch([], suppliers=suppliers, lists=[])], {"Validate Row Request": [valid]})
+            self.assertEqual(("WAITING", SUPPLIER, "", "", "", "", ""),
+                             tuple(found["sheet_row"][k] for k in ("status", "supplier", "note", *CODES, "check_flags")))
+
+
+class BillSyncTests(unittest.TestCase):
+    """R2 acceptance on Sync: NO_SUPPLIER is never approved, a mapping moves it to WAITING, a tick writes approved v2
+    with the codes the row holds."""
+
+    def round(self, row: dict, pending: dict, suppliers=(POWER,), lists=LIST_ROWS, **kw) -> SyncRound:
+        files = [queue_file("pending", row["row_id"], NOW_MS - 90 * MINUTE)]
+        return SyncRound([row], files, {files[0]["id"]: pending}, suppliers=list(suppliers), lists=list(lists), **kw)
+
+    def test_a_tick_on_no_supplier_is_refused_and_writes_nothing(self) -> None:
+        row_id, pending = bill_pending()
+        sync = self.round(bill_row(row_id, status="NO_SUPPLIER", codes=("", "", ""), approve=True,
+                                   note="No matching supplier (no_mapping): old text"), pending, suppliers=[])
+        self.assertEqual([], sync.writes)
+        update = sync.update(row_id)
+        self.assertEqual("NO_SUPPLIER", update["status"])
+        self.assertTrue(update["note"].startswith("No matching supplier (no_mapping): no supplier-table row"), update)
+        self.assertTrue(update["note"].endswith("Approve does nothing until then: clear it."), update)
+        self.assertEqual([], sync.codes())
+
+    def test_a_new_mapping_moves_the_row_to_waiting_with_the_defaults(self) -> None:
+        row_id, pending = bill_pending()
+        row = bill_row(row_id, status="NO_SUPPLIER", codes=("", "", ""), supplier="Example Power Pte Ltd",
+                       note="No matching supplier (no_mapping): x")
+        sync = self.round(row, pending)
+        self.assertEqual([], sync.writes)
+        self.assertEqual({"status": "WAITING", "status_at": sgt(NOW_MS), "ac2_doc_no": "",
+                          "note": "Supplier found: check the codes, then tick Approve.", "supplier": "Example Power",
+                          "creditor_code": "400-E001", "account_code": "6100-000", "tax_code": "TX-9"}, sync.update(row_id))
+        letters = sorted(d["range"].split("!")[1].rstrip("0123456789") for d in sync.built["body"]["data"])
+        self.assertEqual(["B", "L", "M", "N", "O", "P", "Q", "R"], letters)  # supplier, the automation columns, the codes
+        # A box ticked before the mapping: the row stays NO_SUPPLIER until both boxes are clear.
+        ticked = self.round(dict(row, approve=True), pending)
+        self.assertEqual([], ticked.writes)
+        self.assertEqual("NO_SUPPLIER", ticked.update(row_id)["status"])
+        self.assertTrue(ticked.update(row_id)["note"].startswith("Supplier found (Example Power), but a box is ticked"))
+
+    def test_changing_the_account_then_ticking_writes_approved_v2_with_it(self) -> None:
+        row_id, pending = bill_pending()
+        sync = self.round(bill_row(row_id, codes=("400-E001", "6200-000", "TX-9"), approve=True), pending)
+        (write,) = sync.writes
+        self.assertEqual(("approved", FOLDERS["approved"], row_id + ".json"), (write["kind"], write["folder_id"], write["file_name"]))
+        self.assertEqual({"schema": "xb.ap_posting.approved.v2", "row_id": row_id, "approved_at": sgt(NOW_MS),
+                          "kind": "expense_ap",
+                          "codes": {"creditor_code": "400-E001", "account_code": "6200-000", "tax_code": "TX-9", "nontax_code": ""},
+                          "payload": pending["payload"], "payload_sha256": pending["payload_sha256"]},
+                         json.loads(write["content"]))
+        self.assertEqual("APPROVED", sync.update(row_id)["status"])
+
+    def test_lines_without_gst_carry_the_tables_nontax_code(self) -> None:
+        row_id, pending = bill_pending(lines=[{"description": "Power", "amount": "100.00", "taxable": True},
+                                              {"description": "Deposit", "amount": "20.00", "taxable": False}],
+                                       subtotal="120.00", total="129.00")
+        (write,) = self.round(bill_row(row_id, approve=True), pending).writes
+        self.assertEqual({"creditor_code": "400-E001", "account_code": "6100-000", "tax_code": "TX-9", "nontax_code": "NR-0"},
+                         json.loads(write["content"])["codes"])
+        row_id, pending = bill_pending(lines=[{"description": "Deposit", "amount": "100.00", "taxable": False}],
+                                       tax="0.00", total="100.00")
+        (write,) = self.round(bill_row(row_id, approve=True), pending).writes
+        self.assertEqual({"creditor_code": "400-E001", "account_code": "6100-000", "tax_code": "", "nontax_code": "NR-0"},
+                         json.loads(write["content"])["codes"])
+
+    def test_a_code_autocount_does_not_have_is_not_sent(self) -> None:
+        row_id, pending = bill_pending()
+        cases = {
+            ("400-E002", "6100-000", "TX-9"): "creditor_code 400-E002 is not an active AutoCount creditor",
+            ("400-E001", "6300-000", "TX-9"): "account_code 6300-000 is not an active AutoCount account",
+            ("400-E001", "6100-000", "ZZ"): "tax_code ZZ is not an AutoCount purchase tax code",
+        }
+        for codes, problem in cases.items():
+            with self.subTest(problem):
+                sync = self.round(bill_row(row_id, codes=codes, approve=True), pending)
+                self.assertEqual([], sync.writes)
+                update = sync.update(row_id)
+                self.assertEqual("WAITING", update["status"])
+                self.assertTrue(update["note"].startswith("Not sent for posting: " + problem + ". "), update["note"])
+                # The page refuses code changes on a ticked row, so the note sends people to the Sheet or AutoCount.
+                self.assertIn("The approval page cannot change a ticked row: fix the code in this row in the Sheet", update["note"])
+                self.assertIn("clear Approve in the Sheet to stop", update["note"])
+                self.assertNotIn("Fix it on the approval page", update["note"])
+        twin = self.round(bill_row(row_id, approve=True), pending, suppliers=[POWER, dict(POWER, supplier_label="Twin")])
+        self.assertEqual([], twin.writes)
+        self.assertIn("no longer has exactly one usable row", twin.update(row_id)["note"])
+        self.assertIn("Fix the supplier table, on the approval page (Supplier table) or in the Suppliers tab", twin.update(row_id)["note"])
+
+    def test_a_missing_nontax_code_is_not_sent_and_points_at_the_supplier_table(self) -> None:
+        row_id, pending = bill_pending(lines=[{"description": "Deposit", "amount": "100.00", "taxable": False}],
+                                       tax="0.00", total="100.00")
+        sync = self.round(bill_row(row_id, approve=True), pending, suppliers=[dict(POWER, nontax_code="")])
+        self.assertEqual([], sync.writes)
+        note = sync.update(row_id)["note"]
+        self.assertTrue(note.startswith("Not sent for posting: this bill has lines without GST and the supplier table has no"
+                                        " usable nontax_code for it. Fix the supplier table, on the approval page"), note)
+        self.assertNotIn("cannot change a ticked row", note)
+
+    def test_two_matching_supplier_rows_alert_and_write_nothing(self) -> None:
+        row_id, pending = bill_pending()
+        row = bill_row(row_id, status="NO_SUPPLIER", codes=("", "", ""), note="No matching supplier (no_mapping): x")
+        sync = self.round(row, pending, suppliers=[POWER, dict(POWER, match_value=REG_NO)])
+        self.assertEqual([], sync.writes)
+        self.assertIsNone(sync.update(row_id))
+        self.assertEqual(["AP_SUPPLIER_AMBIGUOUS"], sync.codes())  # a problem: the run alerts (Build Error Alert)
+
+    def test_a_damaged_lists_tab_stops_bills_but_not_consignment(self) -> None:
+        row_id, pending = bill_pending()
+        consign_id = "consign-0123456789ab0001"
+        files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE), queue_file("pending", consign_id, NOW_MS - 90 * MINUTE)]
+        sync = SyncRound([bill_row(row_id, approve=True), sheet_row(consign_id, approve=True)], files,
+                         {files[0]["id"]: pending, files[1]["id"]: pending_for(consign_id)}, suppliers=[POWER],
+                         tab_values={"Lists": [["code", "name"]]})
+        self.assertEqual([consign_id], [w["row_id"] for w in sync.writes])
+        self.assertEqual("xb.ap_posting.approved.v1", json.loads(sync.writes[0]["content"])["schema"])
+        self.assertEqual("WAITING", sync.update(row_id)["status"])
+        self.assertTrue(sync.update(row_id)["note"].startswith("Not sent for posting: the supplier table or the AutoCount lists"))
+        self.assertEqual(["AP_LISTS_COLUMNS"], sync.codes())
+
+    def test_a_consignment_tick_still_writes_approved_v1(self) -> None:
+        row_id = "consign-0123456789ab0001"
+        files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE)]
+        sync = SyncRound([sheet_row(row_id, approve=True)], files, {files[0]["id"]: pending_for(row_id)}, suppliers=[], lists=[])
+        (write,) = sync.writes
+        approved = json.loads(write["content"])
+        self.assertEqual({"schema", "row_id", "approved_at", "payload", "payload_sha256"}, set(approved))
+        assert_poster_accepts_approved(self, approved)
+
+
+class NoSupplierNoticeTests(unittest.TestCase):
+    def build(self, rows: list[dict]) -> dict:
+        (approve,) = out(NOTICES, "Build Daily Notices", [sheet(rows)], {"Approval Settings": [NOTICE_SETTINGS]})
+        return approve
+
+    def test_no_supplier_rows_come_first_with_the_check_badge(self) -> None:
+        approve = self.build([sheet_row("consign-0123456789ab0001"),
+                              bill_row("energygrid-0123456789ab0002", status="NO_SUPPLIER", invoice_no="EB-0002",
+                                       note="No matching supplier (no_mapping): x"),
+                              bill_row("simba-0123456789ab0003", status="NO_SUPPLIER", supplier="Example Courier",
+                                       invoice_no="SB-0003", note="No matching supplier (creditor_missing): x")])
+        self.assertEqual("1 waiting, 2 no supplier", approve["short"])
+        self.assertEqual("1 to approve, 2 with no matching supplier", approve["report"]["title"])
+        self.assertEqual([
+            {"cells": ["Example Power", "...002", "5 Nov 2026", "CHECK"],
+             "sub": "No matching supplier: add a supplier-table row on the approval page"},
+            {"cells": ["Example Courier", "...003", "5 Nov 2026", "CHECK"],
+             "sub": "No matching supplier: the creditor is not in AutoCount yet (ask accounts)"},
+            {"cells": ["Example Consignor", "...001", "5 Nov 2026", "WAITING"]}],
+            [{k: r[k] for k in ("cells", "sub") if k in r} for r in approve["report"]["sections"][0]["rows"]])
+        accepted = notice_accepted(approve)
+        self.assertTrue(accepted["valid"], accepted)
+        self.assertEqual(approve["report"], accepted["report"])
+
+    def test_without_no_supplier_rows_the_notice_is_the_v1_one(self) -> None:
+        approve = self.build([sheet_row("consign-0123456789ab0001")])
+        self.assertEqual(("1 waiting", "1 invoice to approve"), (approve["short"], approve["report"]["title"]))
+
+    def test_a_changed_count_is_refused(self) -> None:
+        approve = self.build([sheet_row("consign-0123456789ab0001"),
+                              bill_row("energygrid-0123456789ab0002", status="NO_SUPPLIER",
+                                       note="No matching supplier (no_mapping): x")])
+        self.assertTrue(notice_accepted(approve)["valid"])
+        forged = json.loads(json.dumps(approve))
+        forged["short"] = "1 waiting, 3 no supplier"
+        self.assertFalse(notice_accepted(forged)["valid"])
+
+
+# ------------------------------------------------------------------------------------------------ Refresh Lists
+LISTS_SETTINGS = {"spreadsheet_id": SHEET_ID, "lists_tab": "Lists", "ac2_folder_id": "FOLDER_AC2_ARAP_001"}
+LIST_FILES = ["ap_parties_latest.csv", "ac2_accounts_latest.csv", "ac2_tax_codes_latest.csv"]
+CSV = {
+    "ap_parties_latest.csv": "\ufeffcode,name,active,extra\r\n400-E002,\"Example Closed, Pte Ltd\",0,x\r\n"
+                             "400-E001,Example Power,True,y\r\n",
+    "ac2_accounts_latest.csv": "code,name,type,active\n6100-000,Utilities,EX,yes\n'-900,Odd code,EX,no\n",
+    "ac2_tax_codes_latest.csv": "code,rate,description\nTX-9,9,\"Purchases, GST \"\"standard\"\"\"\n",
+}
+
+
+class RefreshListsTests(unittest.TestCase):
+    """The Lists tab the page drop-downs, Add Row and Sync read: AutoCount creditors, accounts and purchase tax codes
+    from the AC2 exports, written in full every hour and read back."""
+
+    def listing(self, names=LIST_FILES, folder="FOLDER_AC2_ARAP_001") -> dict:
+        return {"statusCode": 200, "body": {"files": [
+            {"id": "FILE_LIST_%04d" % index, "name": name, "parents": [folder],
+             "modifiedTime": iso_z(NOW_MS - (index + 1) * 10 * MINUTE)} for index, name in enumerate(names)]}}
+
+    def picked(self) -> list[dict]:
+        return out(LISTS, "Pick AC2 Files", [self.listing()], {"Approval Settings": [LISTS_SETTINGS]})
+
+    def refs(self, current: dict | None = None) -> dict:
+        return {"Approval Settings": [LISTS_SETTINGS], "Pick AC2 Files": self.picked(),
+                "Read Lists Tab": [current or {"statusCode": 200, "body": {}}]}
+
+    def build(self, csv: dict = CSV, current: dict | None = None) -> dict:
+        refs = self.refs(current)
+        answers = [{"statusCode": 200, "body": csv[p["name"]]} for p in refs["Pick AC2 Files"]]
+        return out(LISTS, "Build Lists Update", answers, refs)[0]
+
+    def test_the_three_files_are_picked_by_exact_name(self) -> None:
+        self.assertEqual(LIST_FILES, [p["name"] for p in self.picked()])
+        settings = {"Approval Settings": [LISTS_SETTINGS]}
+        cases = {
+            "AP_LISTS_FILE_MISSING": self.listing(LIST_FILES[:2]),
+            "AP_LISTS_FILE_DUPLICATE": self.listing([*LIST_FILES, LIST_FILES[0]]),
+            "AP_DRIVE_SEARCH_FAILED": {"statusCode": 200, "body": {"files": [], "nextPageToken": "more"}},
+        }
+        for code, listing in cases.items():
+            with self.subTest(code):
+                self.assertTrue(error(LISTS, "Pick AC2 Files", [listing], settings).startswith(code))
+        self.assertTrue(error(LISTS, "Pick AC2 Files", [self.listing(folder="FOLDER_OTHER_00001")], settings)
+                        .startswith("AP_LISTS_FILE_MISSING"))
+        placeholder = {"Approval Settings": [dict(LISTS_SETTINGS, ac2_folder_id="REPLACE_WITH_AC2_ARAP_LATEST_FOLDER_ID!")]}
+        self.assertTrue(error(LISTS, "Pick AC2 Files", [self.listing()], placeholder).startswith("AP_SETTINGS_INVALID"))
+
+    def test_the_lists_tab_is_written_in_full_sorted_and_read_by_name(self) -> None:
+        built = self.build()
+        oldest = sgt(NOW_MS - 30 * MINUTE)
+        self.assertEqual("'Lists'!A1:K3", built["range"])
+        self.assertEqual({"creditors": 2, "accounts": 2, "tax_codes": 1}, built["counts"])
+        self.assertEqual(oldest, built["as_at"])
+        self.assertEqual([LISTS_HEADERS,
+                          ["400-E001", "Example Power", "TRUE", "-900", "Odd code", "EX", "FALSE", "TX-9", "9",
+                           'Purchases, GST "standard"', oldest],
+                          ["400-E002", "Example Closed, Pte Ltd", "FALSE", "6100-000", "Utilities", "EX", "TRUE", "", "", "", ""]],
+                         built["values"])
+        # What Add Row reads from that tab: 400-E001 is active, so a mapped bill waits; 400-E002 is not.
+        tab = [dict(zip(LISTS_HEADERS, cells)) for cells in built["values"][1:]]
+        self.assertEqual("WAITING", bill_find([POWER], lists=tab)["sheet_row"]["status"])
+        self.assertEqual("NO_SUPPLIER", bill_find([dict(POWER, creditor_code="400-E002")], lists=tab)["sheet_row"]["status"])
+
+    def test_old_rows_below_the_new_lists_are_blanked(self) -> None:
+        old = [LISTS_HEADERS] + [["C%02d" % i] + [""] * 10 for i in range(5)]
+        built = self.build(current={"statusCode": 200, "body": {"values": old}})
+        self.assertEqual("'Lists'!A1:K6", built["range"])
+        self.assertEqual([[""] * 11] * 3, built["values"][3:])
+        refs = self.refs({"statusCode": 200, "body": {"values": [["code", "name"]]}})
+        answers = [{"statusCode": 200, "body": CSV[p["name"]]} for p in refs["Pick AC2 Files"]]
+        self.assertTrue(error(LISTS, "Build Lists Update", answers, refs).startswith("AP_LISTS_COLUMNS"))
+
+    def test_an_unreadable_file_stops_the_run(self) -> None:
+        cases = {
+            "missing column": {"ac2_accounts_latest.csv": "code,name,active\n6100-000,Utilities,yes\n"},
+            "odd active word": {"ap_parties_latest.csv": "code,name,active\n400-E001,Example Power,maybe\n"},
+            "code twice": {"ac2_tax_codes_latest.csv": "code,rate,description\nTX-9,9,a\nTX-9,9,b\n"},
+            "open quote": {"ac2_tax_codes_latest.csv": "code,rate,description\nTX-9,9,\"open\n"},
+        }
+        refs = self.refs()
+        for label, change in cases.items():
+            with self.subTest(label):
+                csv = dict(CSV, **change)
+                answers = [{"statusCode": 200, "body": csv[p["name"]]} for p in refs["Pick AC2 Files"]]
+                self.assertTrue(error(LISTS, "Build Lists Update", answers, refs).startswith("AP_LISTS_FILE_INVALID"))
+        failed = [{"statusCode": 200, "body": CSV[p["name"]]} for p in refs["Pick AC2 Files"][:2]] + [{"statusCode": 404, "body": ""}]
+        self.assertTrue(error(LISTS, "Build Lists Update", failed, refs).startswith("AP_DRIVE_DOWNLOAD_FAILED"))
+
+    def test_every_cell_must_read_back(self) -> None:
+        built = self.build()
+        refs = {"Build Lists Update": [built], "Write Lists Tab": [{"statusCode": 200, "body": {"updatedCells": 33}}]}
+        back = [list(r) for r in built["values"]]
+        while back[-1] and back[-1][-1] == "":
+            back[-1].pop()  # the Sheets API leaves out empty cells at the end of a row
+        self.assertEqual([{"outcome": "written", "counts": built["counts"], "as_at": built["as_at"]}],
+                         out(LISTS, "Check Lists Written", [{"statusCode": 200, "body": {"values": back}}], refs))
+        back[1][0] = "400-E009"
+        self.assertTrue(error(LISTS, "Check Lists Written", [{"statusCode": 200, "body": {"values": back}}], refs)
+                        .startswith("AP_LISTS_NOT_READ_BACK"))
+        refs["Write Lists Tab"] = [{"statusCode": 403, "body": {}}]
+        self.assertTrue(error(LISTS, "Check Lists Written", [{"statusCode": 200, "body": {"values": back}}], refs)
+                        .startswith("AP_SHEET_WRITE_FAILED"))
 
 
 if __name__ == "__main__":
