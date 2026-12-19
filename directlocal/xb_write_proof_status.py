@@ -7,8 +7,12 @@ the four write tools it:
 2. opens the tool's ledger in its state root **read only**: SQLite ``mode=ro`` and ``PRAGMA query_only=ON``, no
    lock file of any tool (not its own, not the shared type move lock) and never a copy. A ledger of another
    version or another tool is not read (``ledger_not_recognised``);
-3. counts the writes the tool itself settled as ``DONE`` (each tool sets ``DONE`` only after it read the record
-   back), by kind, with the time of each (the newest MAX_TIMES only).
+3. counts the writes the tool itself settled as ``DONE`` and that still stand, by kind, with the time of each
+   (the newest MAX_TIMES only). Member core and member removals set ``DONE`` only after reading the AutoCount
+   record back; member tags and XT set it on Shopify's own reply to the write showing the new tag or limit (a
+   separate read only settles a write whose reply was unclear). A write the tool later put back (a removal
+   with a ``DONE`` restore, an XT limit with a later ``DONE`` undo on the same code) does not stand and is not
+   counted; the restore or undo counts as its own kind.
 
 It then writes one ``write_proof_status.json`` into the status folder (a Drive-synced folder that reaches the
 server PC), in place, never by a rename (the exporters' ``publish_verified``, as the removals status wrapper
@@ -90,22 +94,28 @@ TOOLS: dict[str, ToolSpec] = {
         "member_tags.sqlite3", (1,), "xb268_member_tags", ("tags_write_enabled",), ("add", "remove"),
         "SELECT op, updated_at FROM tag_writes WHERE state = 'DONE'"),
     # Member removals (#268 E): an expire or a revoke to GUEST, and an undo (restore), each DONE after its
-    # read-back (a CHECK of the ledger).
+    # read-back (a CHECK of the ledger). Only a standing removal counts: one with a DONE restore was put back
+    # (the ledger's own undo_list view rule, written out here so no view of the tool is relied on).
     "member_removals": ToolSpec(
         "member_removals.sqlite3", (2,), "xb268_member_removals", ("expire_write_enabled", "revoke_write_enabled"),
         ("expire", "revoke", "restore"),
-        "SELECT kind, updated_at FROM removals WHERE state = 'DONE' "
+        "SELECT r.kind, r.updated_at FROM removals r WHERE r.state = 'DONE' "
+        "AND NOT EXISTS (SELECT 1 FROM restores s WHERE s.removal_id = r.removal_id AND s.state = 'DONE') "
         "UNION ALL SELECT 'restore', updated_at FROM restores WHERE state = 'DONE'"),
     # XT till status (#355): a code's Shopify use limit lowered or raised, a code closed, or a limit put back by
     # undo-shopify. A limit with no earlier value was 3 (the tool's own rule). A limit set to the same value
-    # is no kind and is not counted.
+    # is no kind and is not counted. Only a standing limit counts: undo-shopify puts a code back to the limit
+    # the tool first found, so a later DONE undo_limit on the same code (by rowid, the tool's own write order)
+    # undoes every earlier limit write on it. A close stands (undo never reopens a code).
     "xt_till": ToolSpec(
         "xt_till_status.sqlite3", (1, 2), "xb355_xt_till_status", ("shopify_write_enabled",),
         ("limit_lowered", "limit_raised", "closed", "undo"),
-        "SELECT CASE WHEN op = 'close' THEN 'closed' WHEN op = 'undo_limit' THEN 'undo' "
-        "WHEN value_after < COALESCE(value_before, 3) THEN 'limit_lowered' "
-        "WHEN value_after > COALESCE(value_before, 3) THEN 'limit_raised' ELSE 'limit_same' END, updated_at "
-        "FROM code_writes WHERE state = 'DONE'"),
+        "SELECT CASE WHEN w.op = 'close' THEN 'closed' WHEN w.op = 'undo_limit' THEN 'undo' "
+        "WHEN w.value_after < COALESCE(w.value_before, 3) THEN 'limit_lowered' "
+        "WHEN w.value_after > COALESCE(w.value_before, 3) THEN 'limit_raised' ELSE 'limit_same' END, w.updated_at "
+        "FROM code_writes w WHERE w.state = 'DONE' "
+        "AND NOT (w.op = 'limit' AND EXISTS (SELECT 1 FROM code_writes u WHERE u.code_gid = w.code_gid "
+        "AND u.op = 'undo_limit' AND u.state = 'DONE' AND u.rowid > w.rowid))"),
 }
 TOOL_IDS = tuple(TOOLS)
 STATUS_KEYS = ("schema", "written_at", "tools")

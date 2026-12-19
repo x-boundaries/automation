@@ -146,23 +146,29 @@ class Ledgers:
         conn.commit()
         conn.close()
 
-    def restore(self, n: int, removal_n: int, at: str) -> None:
+    def restore(self, n: int, removal_n: int, at: str, state: str = "DONE") -> None:
         conn = self._conn("member_removals")
         conn.execute("INSERT INTO restores(restore_id, removal_id, run_id, member_no, from_type, to_type,"
                      " expected_last_modified_local, expected_expiry_local, salt, state, created_at, updated_at,"
                      " deadline_at) VALUES (?, ?, 'run-2', ?, 'GUEST', 'MEMBER', '2026-12-19T01:00:00.000',"
                      " '2026-11-30T00:00:00', 'salt', 'INTENT', ?, ?, ?)",
                      ("rs-%d" % n, "rm-%d" % removal_n, MEMBER_NO, utc(at), utc(at), utc(at)))
-        conn.execute("UPDATE restores SET state = 'DONE', post_last_modified_local = '2026-12-19T02:00:00.000',"
-                     " updated_at = ? WHERE restore_id = ?", (utc(at), "rs-%d" % n))
+        if state == "DONE":
+            conn.execute("UPDATE restores SET state = 'DONE', post_last_modified_local = '2026-12-19T02:00:00.000',"
+                         " updated_at = ? WHERE restore_id = ?", (utc(at), "rs-%d" % n))
+        elif state != "INTENT":
+            conn.execute("UPDATE restores SET state = ?, updated_at = ? WHERE restore_id = ?",
+                         (state, utc(at), "rs-%d" % n))
         conn.commit()
         conn.close()
 
-    def code_write(self, n: int, op: str, before, after, at: str, state: str = "DONE") -> None:
+    def code_write(self, n: int, op: str, before, after, at: str, state: str = "DONE", code: int | None = None) -> None:
+        """One code write, on fake code ``code`` (default: its own code ``n``)."""
         conn = self._conn("xt_till")
+        code = n if code is None else code
         conn.execute("INSERT INTO code_writes(write_id, run_id, code_gid, code_name, op, value_before, value_after,"
                      " in_store, online, state, created_at, updated_at) VALUES (?, 'run-1', ?, ?, ?, ?, ?, 1, 0,"
-                     " 'INTENT', ?, ?)", ("c-%d" % n, CODE_GID + str(n), CODE_NAME + str(n), op, before, after,
+                     " 'INTENT', ?, ?)", ("c-%d" % n, CODE_GID + str(code), CODE_NAME + str(code), op, before, after,
                                           utc(at), utc(at)))
         if state != "INTENT":
             conn.execute("UPDATE code_writes SET state = ?, updated_at = ? WHERE write_id = ?", (state, utc(at), "c-%d" % n))
@@ -243,11 +249,71 @@ class ProofFileTests(unittest.TestCase):
         self.assertEqual(tools["member_tags"]["actions"]["remove"]["count"], 0)
         self.assertIsNone(tools["member_tags"]["actions"]["remove"]["first_at"])
         self.assertEqual(tools["member_tags"]["write_switch"], False)
+        # The one expiry was put back by its restore, so it is not a standing write (see the M1 tests below).
         self.assertEqual({k: v["count"] for k, v in tools["member_removals"]["actions"].items()},
-                         {"expire": 1, "revoke": 0, "restore": 1})
+                         {"expire": 0, "revoke": 0, "restore": 1})
         self.assertEqual({k: v["count"] for k, v in tools["xt_till"]["actions"].items()},
                          {"limit_lowered": 2, "limit_raised": 1, "closed": 1, "undo": 1})
         self.assertEqual(tools["xt_till"]["actions"]["limit_lowered"]["times"], ["2026-12-18T23:27", "2026-12-18T22:27"])
+
+    def test_a_removal_put_back_by_restore_is_not_proof(self):
+        # G2 M1 (PR 536): an expiry or a revoke that `restore` put back (a DONE restore of that removal, the
+        # ledger's own undo_list rule) is not a standing write, so it never counts as proof. A restore that is not
+        # DONE puts nothing back. The restore still counts as its own kind.
+        self.ledgers.removal(1, "expire", "2026-12-19T01:00")
+        self.ledgers.restore(1, 1, "2026-12-19T02:00")
+        self.ledgers.removal(2, "revoke", "2026-12-19T01:05")
+        self.ledgers.restore(2, 2, "2026-12-19T02:05")
+        self.ledgers.removal(3, "expire", "2026-12-19T03:00")  # stands
+        self.ledgers.removal(4, "revoke", "2026-12-19T03:05")
+        self.ledgers.restore(4, 4, "2026-12-19T04:00", state="UNCERTAIN")  # unclear: puts nothing back
+        _, _, status = run_proof(self.ledgers)
+        proof.check_status(status)
+        actions = status["tools"]["member_removals"]["actions"]
+        self.assertEqual({k: v["count"] for k, v in actions.items()}, {"expire": 1, "revoke": 1, "restore": 2})
+        self.assertEqual(actions["expire"]["times"], ["2026-12-19T03:00"])
+        self.assertEqual(actions["revoke"]["times"], ["2026-12-19T03:05"])
+
+    def test_an_xt_limit_put_back_by_undo_is_not_proof(self):
+        # G2 M1 (PR 536): undo-shopify puts a code's limit back to the one the tool first found, so every earlier
+        # limit write on that code (lowered or raised) is undone by a later DONE undo_limit. A limit written after
+        # the undo, writes on other codes and a close (undo never reopens a code) still stand; an unclear undo
+        # puts nothing back.
+        self.ledgers.code_write(1, "limit", 3, 1, "2026-12-19T01:00", code=1)
+        self.ledgers.code_write(2, "limit", 1, 2, "2026-12-19T01:30", code=1)
+        self.ledgers.code_write(3, "undo_limit", 2, 3, "2026-12-19T02:00", code=1)
+        self.ledgers.code_write(4, "limit", 3, 2, "2026-12-19T03:00", code=1)  # after the undo: stands
+        self.ledgers.code_write(5, "limit", 3, 2, "2026-12-19T01:10", code=2)  # another code: stands
+        self.ledgers.code_write(6, "limit", 3, 2, "2026-12-19T01:20", code=3)
+        self.ledgers.code_write(7, "undo_limit", 2, 3, "2026-12-19T02:10", code=3, state="UNCERTAIN")
+        self.ledgers.code_write(8, "close", 2, None, "2026-12-19T01:40", code=4)
+        _, _, status = run_proof(self.ledgers)
+        proof.check_status(status)
+        actions = status["tools"]["xt_till"]["actions"]
+        self.assertEqual({k: v["count"] for k, v in actions.items()},
+                         {"limit_lowered": 3, "limit_raised": 0, "closed": 1, "undo": 1})
+        self.assertEqual(actions["limit_lowered"]["times"], ["2026-12-19T03:00", "2026-12-19T01:20", "2026-12-19T01:10"])
+
+    def test_an_undone_write_alone_leaves_the_tool_on_the_list(self):
+        # G2 M1 end to end: the writer's file, judged by the daily health check with the example's proof rules,
+        # keeps a tool listed when its only qualifying write was put back.
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import xb_daily_health as health
+
+        self.ledgers.code_write(1, "limit", 3, 2, "2026-12-19T01:00", code=1)
+        self.ledgers.code_write(2, "undo_limit", 2, 3, "2026-12-19T02:00", code=1)
+        self.ledgers.removal(1, "expire", "2026-12-19T01:00")
+        self.ledgers.restore(1, 1, "2026-12-19T02:00")
+        self.ledgers.removal(2, "revoke", "2026-12-19T01:05")
+        _, _, status = run_proof(self.ledgers)
+        now = NOW.astimezone(health.SGT)
+        rules = {"xt_till": {"switched_on": "2026-12-18T00:00", "proof_from": None, "rules": None, "checks_done": []},
+                 "member_removals": {"switched_on": "2026-12-18T00:00", "proof_from": None, "rules": None,
+                                     "checks_done": []}}
+        parsed = health.WriteProof.parse({"folder": str(self.base / "drive"), "stale_hours": 6, "tools": rules}, now)
+        listed = {entry["tool"]: entry for entry in health.WriteProof.judge(parsed, status, now)}
+        self.assertEqual(listed["xt_till"]["needs"], [{"kinds": ["limit_lowered"], "min": 1, "have": 0}])
+        self.assertEqual(listed["member_removals"]["needs"], [{"kinds": ["expire"], "min": 1, "have": 0}])
 
     def test_no_member_customer_order_or_code_value_reaches_the_file(self):
         self.ledgers.core_write(1, "upgrade", "2026-12-18T23:07")

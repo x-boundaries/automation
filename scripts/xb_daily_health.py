@@ -1000,7 +1000,8 @@ PROOF_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
 PROOF_WRITTEN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
 # Default proof rules per tool (owner, 18 Dec 2026). A rule is either real read-back writes, {"kinds": [...],
 # "min": n} (any of the kinds counts), or a hand check, {"check": code}, met only once the settings list it in the
-# tool's checks_done (a step no ledger records, for example the tags runbook's T5 segment size check). A writes
+# tool's checks_done (a step no ledger records, for example the tags runbook's T5 segment size check). Each tool
+# needs at least one writes rule (hand checks alone are refused: see WriteProof.parse). A writes
 # rule counts the writes at or after the tool's ``proof_from`` minute (default: its ``switched_on``; both null:
 # every write).
 PROOF_DEFAULT_RULES: dict[str, list[dict[str, Any]]] = {
@@ -1068,6 +1069,9 @@ class WriteProof:
                 rules = PROOF_DEFAULT_RULES[tool]
             _require(isinstance(rules, list) and 1 <= len(rules) <= PROOF_MAX_RULES, "settings_proof_rule_invalid")
             rules = [cls._rule(rule, tool) for rule in rules]
+            # At least one writes rule: a tool of hand checks only, all done, would be listed with no needs when
+            # the proof file cannot be read, and the n8n workflow refuses that event (HEALTH_PROOF): no email.
+            _require(any("kinds" in rule for rule in rules), "settings_proof_rule_invalid")
             checks = [rule["check"] for rule in rules if "check" in rule]
             _require(len(set(checks)) == len(checks), "settings_proof_rule_invalid")
             done = entry["checks_done"]

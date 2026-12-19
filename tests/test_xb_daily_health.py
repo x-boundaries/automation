@@ -2420,6 +2420,10 @@ class WriteProofTests(unittest.TestCase):
         bad("settings_proof_rule_invalid", tool={"rules": [{"check": "Check T5"}]})
         bad("settings_proof_rule_invalid", tool={"rules": [{"check": "member_6590001234"}]})
         bad("settings_proof_rule_invalid", tool={"rules": [{"check": "a"}, {"check": "a"}]})
+        # G2 L1 (PR 536): hand checks only, done or not, are refused (no needs left when the file is unread).
+        bad("settings_proof_rule_invalid", tool={"rules": [{"check": "seven_clean_days"}],
+                                                 "checks_done": ["seven_clean_days"]})
+        bad("settings_proof_rule_invalid", tool={"rules": [{"check": "seven_clean_days"}]})
         bad("settings_proof_checks_done_invalid", tool={"checks_done": ["tags_t5_segment_check"]})
         raw = raw_settings("C:\\fake-root", proof=proof_raw())
         raw["proof"]["extra"] = 1

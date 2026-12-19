@@ -627,6 +627,24 @@ class WriteProofEmailTests(unittest.TestCase):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
 
+    def test_an_unread_file_with_every_hand_check_done_still_sends(self):
+        # G2 L1 (PR 536): every tool keeps at least one writes rule, so with every hand check done and the proof
+        # file unreadable each listed tool still has a need, and the n8n workflow accepts the event.
+        done = {"rules": [{"kinds": ["add"], "min": 1}, {"check": "tags_t4_normal_cap"},
+                          {"check": "seven_clean_days"}],
+                "checks_done": ["tags_t4_normal_cap", "seven_clean_days"]}
+        for status in (None, dict(nov_proof_status(), schema="x")):
+            event = proof_check_event(status, member_tags=done)
+            entry = next(e for e in event["proof"] if e["tool"] == "member_tags")
+            self.assertEqual(entry["needs"], [{"kinds": ["add"], "min": 1, "have": None}])
+            (out,) = validate(event)
+            self.assertIs(out["valid"], True, out)
+            self.assertIs(judge_plan(event)["send"], True)
+        with self.assertRaises(health.SettingsError) as caught:
+            proof_check_event(None, member_tags={"rules": [{"check": "seven_clean_days"}],
+                                                 "checks_done": ["seven_clean_days"]})
+        self.assertEqual(caught.exception.code, "settings_proof_rule_invalid")
+
     def test_the_list_departs_from_the_contract_is_rejected(self):
         base = proof_check_event(nov_proof_status())
 
@@ -730,6 +748,56 @@ class WriteProofEmailTests(unittest.TestCase):
         self.assertIs(plan["send"], True)
         plan = judge_plan(proof_check_event(nov_proof_status(member_core={"book": "test"})))
         self.assertIn("its ledger is for the AutoCount test book", proof_rows(plan)[0][3])
+
+    def test_the_list_sends_monday_to_friday_and_a_weekend_only_on_a_problem(self):
+        # Owner INT-AUT268-006 (19 Dec 2026): while the list is not empty the email goes out Monday to Friday
+        # (the Singapore day) even when all is OK; on Saturday and Sunday only on a problem (a WARN or FAIL, or
+        # yesterday's email not sent). The rows ride on every email that is sent.
+        def on_day(event, day):
+            moved = json.loads(json.dumps(event).replace("2026-11-19", day))
+            at = datetime.fromisoformat(day + "T07:30:00+08:00")
+            return moved, int(at.timestamp() * 1000)
+
+        thursday = proof_check_event(nov_proof_status())
+        cases = {"2026-11-20": True, "2026-11-21": False, "2026-11-22": False, "2026-11-23": True,
+                 "2026-11-24": True, "2026-11-25": True}
+        for day, sends in cases.items():
+            with self.subTest(day=day):
+                event, now_ms = on_day(thursday, day)
+                plan = judge_plan(event, now_ms=now_ms)
+                self.assertEqual(plan["row"]["verdict"], "OK")
+                self.assertIs(plan["send"], sends)
+                self.assertEqual(len(proof_rows(plan)), 3)
+        # An empty list keeps the old rule: Monday only.
+        proven = nov_proof_status(member_core={"actions": {"upgrade": ["2026-11-18T23:07", "2026-11-18T23:22",
+                                                                       "2026-11-18T23:37"]}})
+        empty = proof_check_event(proven, member_tags={"checks_done": ["tags_t4_normal_cap", "tags_t5_segment_check"],
+                                                       "rules": [{"kinds": ["add"], "min": 1},
+                                                                 {"check": "tags_t4_normal_cap"},
+                                                                 {"check": "tags_t5_segment_check"}]},
+                                  xt_till={"proof_from": None})
+        self.assertEqual(empty["proof"], [])
+        for day, sends in (("2026-11-20", False), ("2026-11-21", False), ("2026-11-23", True)):
+            with self.subTest(day=day, list="empty"):
+                event, now_ms = on_day(empty, day)
+                self.assertIs(judge_plan(event, now_ms=now_ms)["send"], sends)
+        # A weekend problem day sends, with the rows after the problem rows.
+        obs = healthy_obs()
+        obs["drive_root_ok"] = False
+        event, now_ms = on_day(proof_check_event(nov_proof_status(), obs=obs), "2026-11-21")
+        plan = judge_plan(event, now_ms=now_ms)
+        self.assertEqual((plan["row"]["verdict"], plan["send"]), ("FAIL", True))
+        self.assertEqual(len(proof_rows(plan)), 3)
+        # A weekend after a day whose email was not sent also sends.
+        event, now_ms = on_day(thursday, "2026-11-22")
+        runs = [{"date": "2026-11-21", "kind": "check", "verdict": "OK", "email": "send_failed", "fail_jobs": "",
+                 "warn_jobs": ""}]
+        plan = judge_plan(event, judge_reads(runs=runs), now_ms=now_ms)
+        self.assertIs(plan["send"], True)
+        # Can't-read rows alone are not a problem: an OK Sunday with every tool unread stays silent.
+        event, now_ms = on_day(proof_check_event(None), "2026-11-22")
+        plan = judge_plan(event, now_ms=now_ms)
+        self.assertEqual((plan["row"]["verdict"], plan["send"], len(proof_rows(plan))), ("OK", False, 4))
 
     def test_a_proven_tool_leaves_and_an_empty_list_sends_nothing_on_an_ok_weekday(self):
         status = nov_proof_status(member_core={"actions": {"upgrade": ["2026-11-18T23:07", "2026-11-18T23:22",
