@@ -421,19 +421,26 @@
    * held orders, invoices with products but no fees, vouchers or fees on no item (the last three are Home's data
    * check). A held-orders check the feed could not store (no pending-orders file) is never clear: it is listed
    * in `unconfirmed` with the feed's own text and is not counted. toCheck = restated platforms + platforms with
-   * held orders + 1 for any no-fee invoice + 1 for any unallocated line (one per item the Data issues view lists). */
+   * held orders + 1 for any no-fee invoice + 1 for any unallocated line (one per item the Data issues view lists).
+   * openOn = the one platform with an open check, else "all" (both or none): where the summary's "To check" link
+   * opens Data issues, so the check it points at is on screen. */
   function dataChecks(m, platform) {
     if (!m || !m.issues || !m.status || !Array.isArray(m.held)) throw fail("feed_month", "no feed month to check");
     var on = function (p) { return !platform || platform === "all" || p === platform; };
     var restated = Object.keys(m.status).filter(function (p) { return on(p) && m.status[p].restated > 0; });
     var held = m.held.filter(function (h) { return on(h.platform); });
     var heldWith = held.filter(function (h) { return h.stored && h.orders > 0; });
-    var noFee = m.issues.noFee.filter(function (r) { return on(str(r.platform)); }).length;
-    var unallocated = m.issues.unallocated.filter(function (r) { return on(str(r.platform)); }).length;
+    var noFeeRows = m.issues.noFee.filter(function (r) { return on(str(r.platform)); });
+    var unallocatedRows = m.issues.unallocated.filter(function (r) { return on(str(r.platform)); });
+    var noFee = noFeeRows.length, unallocated = unallocatedRows.length, open = {};
+    restated.concat(heldWith.map(function (h) { return h.platform; }), noFeeRows.concat(unallocatedRows).map(function (r) { return str(r.platform); }))
+      .forEach(function (p) { open[p] = 1; });
+    var openList = Object.keys(open);
     return {
       restated: restated, heldOrders: heldWith.reduce(function (n, h) { return n + h.orders; }, 0), noFee: noFee, unallocated: unallocated,
       unconfirmed: held.filter(function (h) { return !h.stored; }).map(function (h) { return { platform: h.platform, text: h.text }; }),
-      toCheck: restated.length + heldWith.length + (noFee ? 1 : 0) + (unallocated ? 1 : 0)
+      toCheck: restated.length + heldWith.length + (noFee ? 1 : 0) + (unallocated ? 1 : 0),
+      openOn: openList.length === 1 ? openList[0] : "all"
     };
   }
   function feedMonth(feed, ym) {

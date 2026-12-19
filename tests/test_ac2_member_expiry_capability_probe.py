@@ -12772,7 +12772,9 @@ class ExpiryProbeRunbookAndCiTests(unittest.TestCase):
     def test_both_jobs_check_out_the_literal_exact_head(self):
         self.assertEqual(checkout_head_binding_problems(self.workflow), [])
         blocks = workflow_job_blocks(self.workflow)
-        self.assertEqual(sorted(blocks), ["ubuntu-focused", "windows-full-suite"])
+        # The Ubuntu focused job and the Windows full-suite legs (#211: four leg jobs).
+        self.assertEqual(sorted(blocks), ["bounded-import-security", "full-offline-regression", "powershell-static",
+                                          "powershell-worker-tooling", "ubuntu-focused"])
 
     def test_checkout_ref_resolves_pr_head_for_pull_request_and_github_sha_otherwise(self):
         for job, block in workflow_job_blocks(self.workflow).items():
