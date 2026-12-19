@@ -2073,6 +2073,12 @@ CC_CHECK_PAIRS = [
     ("lookups.length, ...phoneSummary, ...tripSummary } } }];", "lookups.length, ...phoneSummary } } }];"),
     ("...phoneSummary,\n    ...tripSummary } } }];", "...phoneSummary } } }];"),
 ]
+# #355 row 13 (PR 525 G2 L7, 18 Dec 2026): Decide Code Writes changes only its code-phone pattern, so a short foreign
+# number written with its + (Check Intake Rows codePhoneOf) is set, not cleared.
+ROW13_DECIDE_PAIRS = [
+    ("const NUMBER_RE = /^\\+?[0-9]{8,15}$/; // the digits, or + and 8 digits for a short foreign number (codePhoneOf, #355 row 13)",
+     "const NUMBER_RE = /^[0-9]{8,15}$/;"),
+]
 CC_DECIDE_PAIRS = [
     ("// Change or cancel (#355, owner 16 Dec 2026): List Lookups also carries the trip checks of made and cancelled codes\n"
      "// (Check Intake Rows 4d); end-date-only writes follow the Trip status column and the dates (the block below).\n", ''),
@@ -2520,7 +2526,7 @@ class XtFrequentRunTests(XtBase):
         for (start, end), pinned in DECIDE_PARTS.items():
             part = decide[decide.index(start):decide.index(end)]
             self.assertEqual(fingerprint(worded(part, 1)), pinned, start)
-        before = {DECIDE: without_cc(decide, CC_DECIDE_PAIRS, (CC_BLOCK,)),
+        before = {DECIDE: without_s1(without_cc(decide, CC_DECIDE_PAIRS, (CC_BLOCK,)), ROW13_DECIDE_PAIRS),
                   BUILD_ALERT: without_s1(without_cc(self.nodes[BUILD_ALERT]["parameters"]["jsCode"], CC_ALERT_PAIRS),
                                           NP_ALERT_PAIRS)}
         for name, pinned in BEFORE_CC.items():
@@ -2589,7 +2595,12 @@ class XtTravellerPhoneTests(XtBase):
 
         want = {i + 2: member_rule(v) for i, v in enumerate(values)}
         self.assertTrue(any(d and not SG_MEMBER_NO.fullmatch(d) for d, _ in want.values()), "foreign vectors")
-        self.assertEqual(got, {r: (digits or "") for r, (digits, _) in want.items()})
+        # The value written reads back, by the same rule (the till tool's reader), as the member number; it is that
+        # number itself except for a foreign number of 8 digits in all, which keeps its + (#355 row 13).
+        self.assertEqual({r: xb_member_sync.phone_member_no(n)[0] or "" for r, n in got.items()},
+                         {r: (digits or "") for r, (digits, _) in want.items()})
+        self.assertEqual(got, {r: ("+" + d if d and len(d) == 8 else (d or "")) for r, (d, _) in want.items()})
+        self.assertIn("+" + m, got.values())
         self.assertEqual(out["summary"]["phone_invalid"], sum(1 for _, s in want.values() if s == "invalid"))
         self.assertEqual(out["summary"]["phone_codes"], len(values))
         self.assertEqual(got[2], member_no(1234567))
@@ -2600,11 +2611,12 @@ class XtTravellerPhoneTests(XtBase):
         # Owner INT-AUT512-002 (18 Dec 2026; till tool parse_code_phone in PR 525): the metafield value is the member
         # number the member sync's rule gives: 65 + 8 digits for Singapore, the full digits with the country code for a
         # foreign number, no +, spaces or dashes. Anything the rule calls invalid is never written, and is counted.
+        # #355 row 13: a foreign number of 8 digits in all keeps its + (its 8 digits alone read as Singapore).
         m = mobile(7654321)
         good = {"+65 " + m[:4] + " " + m[4:]: "65" + m, m: "65" + m, "+65-" + m[:4] + "-" + m[4:]: "65" + m,
                 "65 " + m: "65" + m, mobile(7654321, "8"): member_no(7654321, "8"),
                 "+" + " ".join(["44", "20", "7946", "0000"]): "44" + "2079460000", "44" + "1234567890": "44" + "1234567890",
-                "+" + m: m, "1" + m: "1" + m, m + "1": m + "1"}
+                "+" + m: "+" + m, "1" + m: "1" + m, m + "1": m + "1"}
         bad = [m[:7], "+" + "4420794", mobile(7654321, "1"), mobile(7654321, "7"), "+65" + m[:7], "65" + m + "1",
                "+65 " + m + " ext", "call me", "0" + m, "+0" + m]
         values = list(good) + bad
@@ -2612,7 +2624,7 @@ class XtTravellerPhoneTests(XtBase):
         got = {c["row"]: c["number"] for c in self.checks(out)}
         self.assertEqual(got, {i + 2: good.get(v, "") for i, v in enumerate(values)})
         for number in got.values():
-            self.assertTrue(number == "" or re.fullmatch(r"[1-9][0-9]{7,14}", number), number)
+            self.assertTrue(number == "" or re.fullmatch(r"[1-9][0-9]{8,14}|\+[1-9][0-9]{7}", number), number)
         self.assertEqual(out["summary"]["phone_invalid"], len(bad))
         # Through Decide Code Writes: a number the rule calls invalid is not written; a code that already
         # holds a value for that row has it removed (the sheet no longer gives a number the till can use).
@@ -3952,6 +3964,38 @@ class XtFollowUpRowsTests(XtBase):
         for value in trunk:  # one run each: the three are one number (one traveller)
             self.assertEqual(self.made_and_copied([value]), ({2: self.DONE_NOTE}, {2: kept}), value)
             self.assertEqual(self.member_sync_number(value), (kept, "ok"), value)
+
+    # #355 row 13 (PR 525 G2 L7): "+" and 8 digits in all is a foreign member number by the rule (owner
+    # INT-AUT512-002), but its 8 digits alone read back at the till as a Singapore number (65 put in front) or as no
+    # number. So that code phone keeps its +, and the till tool reads it as the same foreign number. Every other number
+    # is written as its digits, as before (codes already holding them are not rewritten).
+    def test_an_8_digit_foreign_number_keeps_its_plus_so_the_till_reads_it_back_the_same(self):
+        looks_sg = "+" + mobile(4)  # 8 digits starting 9: alone they read as the Singapore member number 65 + them
+        short = "+" + "500" + "1" * 5  # 8 digits starting 5: alone they read as no number
+        plain = [FOREIGN, mobile(5), "+65 " + mobile(6), "1" + mobile(7), "+" + "1" + mobile(8)]  # 9+ digits or Singapore
+        values = [looks_sg, short] + plain
+        statuses, copied = self.made_and_copied(values)
+        self.assertEqual(statuses, {i + 2: self.DONE_NOTE for i in range(len(values))}, "each gets its code")
+        self.assertEqual(copied[2], "+" + mobile(4))
+        self.assertEqual(copied[3], "+" + "500" + "1" * 5)
+        for i, value in enumerate(values):
+            want = self.member_sync_number(value)[0]
+            self.assertEqual(self.member_sync_number(copied[i + 2]), (want, "ok"), value)  # the till reads the same number
+            if i >= 2:
+                self.assertEqual(copied[i + 2], want, "no + where the digits read back the same")
+        self.assertNotEqual(self.member_sync_number(mobile(4))[0], self.member_sync_number(looks_sg)[0])
+        # Decide Code Writes writes the value with its +, compare-and-set; a code that already holds it is not rewritten.
+        rows = [bmade(i + 1, v) for i, v in enumerate(values)]
+        later = self.gate(*rows)
+        nodes = {"XT-INV%06d" % (i + 1): phone_node(i + 1) for i in range(len(values))}
+        nodes["XT-INV000002"] = phone_node(2, "+" + "500" + "1" * 5)
+        decided = self.decide(later, [self.shopify_of(nodes)(l) for l in later["lookups"]])
+        sets = {w["row"]: w["variables"]["metafields"][0]["value"] for w in decided["writes"] if w["kind"] == "phone"}
+        self.assertEqual([w["op"] for w in decided["writes"] if w["kind"] == "phone"], ["set"] * (len(values) - 1))
+        self.assertEqual(sets, {r: copied[r] for r in copied if r != 3})
+        # Check Code Writes takes Shopify's echo of the value with its +.
+        phone = [w for w in decided["writes"] if w["kind"] == "phone"]
+        self.assertEqual(self.check_writes({**decided, "writes": phone}, [phone_ok(w) for w in phone])["problems"], [])
 
     # #512 row 8 (PR 513 G2d L6)
     def test_a_cancelled_row_holding_its_ended_code_blocks_the_same_mobile_anywhere_in_the_sheet(self):
