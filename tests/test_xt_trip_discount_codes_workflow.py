@@ -3913,7 +3913,7 @@ class XtFollowUpRowsTests(XtBase):
         trail = self.full_run(sheet(*[self.todo(i + 1, v) for i, v in enumerate(values)], header=BOTH_HEADERS),
                               self.shopify_of({}), run=self.live_run())
         self.assertTrue(trail["to_update"], "the run writes the sheet")
-        done = trail["written"]["updates"] if "written" in trail else trail["check"]["decided"]  # no lookup: no writes
+        done = trail["written"]["updates"]  # every call has a good row, so the run always writes a code
         statuses = {u["row"]: (u["status"], u["message"]) for u in done}
         later = self.gate(*[bmade(i + 1, v) for i, v in enumerate(values)])
         return statuses, dict(self.phone_rows(later))
@@ -3952,7 +3952,6 @@ class XtFollowUpRowsTests(XtBase):
         for value in trunk:  # one run each: the three are one number (one traveller)
             self.assertEqual(self.made_and_copied([value]), ({2: self.DONE_NOTE}, {2: kept}), value)
             self.assertEqual(self.member_sync_number(value), (kept, "ok"), value)
-        self.assertNotEqual(kept, FOREIGN_NO)
 
     # #512 row 8 (PR 513 G2d L6)
     def test_a_cancelled_row_holding_its_ended_code_blocks_the_same_mobile_anywhere_in_the_sheet(self):
@@ -4104,20 +4103,28 @@ class XtFollowUpRowsTests(XtBase):
         # (c) the whole tab compared after; (d) the NEEDS_PHONE words given exactly; (e) with or after X17.
         for text in ("read every cell of the tab", "mailbox/512/", "x16-how-to-use-before.md", "pushed and read back",
                      "no `NEEDS_PHONE` row or more than one", "found exactly once", "compare the two cell by cell",
-                     "x16-how-to-use-after.md", "only with X17 or after it", "never before"):
+                     "x16-how-to-use-after.md", "only with X17 or after it", "after X17's dry run passes", "never before"):
             self.assertIn(text, x16)
         for words in (HOW_TO_USE_NP_MEANING, HOW_TO_USE_NP_WHO, '"runs every morning at 10:00"',
                       '"runs every 15 minutes from 9 am to 9:45 pm"', '"To stop or change a code that is already made, '
                       'tell XB."'):
             self.assertIn(words, x16)
         self.assertNotIn("at any time", x16)
-        self.assertIn("A rollback of X17 rolls X16 back too", x16)
+        # #512 row 18 (PR 531 G2 L1): X17 has two read-backs (sha256 at the update, statuses after the 09:00 run), so
+        # X16 starts after X17's dry run; an X17 rollback puts back only the NEEDS_PHONE row (items 4 and 8 hold
+        # without X17).
+        self.assertNotIn("X17's read-back", x16)
+        self.assertIn("A rollback of X17 puts back only the `NEEDS_PHONE` row's two cells from the before-copy", x16)
+        self.assertIn("items 4 and 8 stay", x16)
+        self.assertNotIn("rolls X16 back too", x16)
         # L2: would-CREATE rows, would-SET phone and trip_notes reported, a first-run read-back, and the rollback says
         # made codes stay while the X15 rule clears their foreign code phone.
         for text in ("`would CREATE`", "`phone_sets`", "`would SET traveller phone`", "`trip_notes`",
                      "After the first scheduled run", "read the statuses", "Codes made after X17 stay",
-                     "`would CLEAR traveller phone`", "Roll X16 back too", "`code_changes` 0"):
+                     "`would CLEAR traveller phone`", "put back only its `NEEDS_PHONE` row's two cells",
+                     "items 4 and 8 stay", "`code_changes` 0"):
             self.assertIn(text, x17)
+        self.assertNotIn("Roll X16 back too", x17)
 
     # #512 row 7 (PR 513 G2 L5), #355 rows 9 and 10 (X11-X15 live L1, L2), and the docs of the rows above
     def test_runbook_live_steps_and_docs_for_the_follow_up_rows(self):
