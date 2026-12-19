@@ -191,6 +191,23 @@ on:
       # tested against, so a change to either side runs the checker tests too.
       - "autocount-ap-poster/xb_ap_poster.py"
       - "tests/fixtures/ap_poster_status.fake.fixture"
+      # #325 rows 3 and 5: the VM did-it-run wrapper the four member and XT jobs read (its tests pin the
+      # checker's copy of that contract to the shared fixture, and dry-run the four installers under
+      # Windows PowerShell 5.1), and the off-PC heartbeat (its n8n export through the shared sender
+      # above, and the Apps Script tests under node). Exact entries, not globs.
+      - "directlocal/xb_task_run_status.py"
+      - "scripts/xb_task_run_status_dir.ps1"
+      - "scripts/install_member_sync_task.ps1"
+      - "scripts/install_member_benefits_task.ps1"
+      - "scripts/install_member_tags_task.ps1"
+      - "tests/test_task_run_status.py"
+      - "tests/test_task_run_status_ps.py"
+      - "tests/fixtures/task_run_status.fake.fixture"
+      - "n8n-workflows/xb_heartbeat.workflow.json"
+      - "tests/test_xb_heartbeat_workflow.py"
+      - "apps-script/xb_heartbeat_watch/Code.js"
+      - "apps-script/xb_heartbeat_watch/README.md"
+      - "apps-script/xb_heartbeat_watch/tests/heartbeat_watch.test.cjs"
       # Repo-wide n8n export guards (#288 T2 no Telegram, #332 T4 Always Output Data on a multi-output
       # node). Both run in the same full-repository suite. Exact entries, not globs.
       - "tests/test_no_telegram_nodes.py"

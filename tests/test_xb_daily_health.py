@@ -36,6 +36,7 @@ REMOVALS_FIXTURE = ROOT / "tests" / "fixtures" / "member_removals_status.fake.fi
 COURIER_FIXTURE = ROOT / "tests" / "fixtures" / "courier_statements_status.fake.fixture"
 COURIER_PACKAGE = ROOT / "courier-statement-downloader"
 POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "ap_poster_status.fake.fixture"
+TASK_RUN_FIXTURE = ROOT / "tests" / "fixtures" / "task_run_status.fake.fixture"
 SGT = health.SGT
 NOW = datetime(2026, 11, 19, 7, 30, tzinfo=SGT)  # a Thursday
 SECRET = "FAKE-HEALTH-SECRET-0001"
@@ -48,7 +49,12 @@ def raw_settings(tmp, **overrides):
                stock_folder=str(Path(tmp) / "drive" / "stock"), arap_folder=str(Path(tmp) / "drive" / "arap"),
                sales_folder=str(Path(tmp) / "drive" / "sales"), removals_folder=str(Path(tmp) / "drive" / "removals"),
                courier_folder=str(Path(tmp) / "courier" / "state"),
-               ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"), mirror_log_dir=str(Path(tmp) / "mirror"))
+               ap_poster_folder=str(Path(tmp) / "drive" / "ap_poster"), mirror_log_dir=str(Path(tmp) / "mirror"),
+               member_sync_folder=str(Path(tmp) / "drive" / "member_sync"),
+               member_core_folder=str(Path(tmp) / "drive" / "member_core"),
+               member_tags_folder=str(Path(tmp) / "drive" / "member_tags"),
+               xt_till_status_folder=str(Path(tmp) / "drive" / "xt_till_status"),
+               n8n_backup_folder=str(Path(tmp) / "n8n_backups"))
     raw["tasks"] = {"energygrid_daily_bills": "Example Bills Task", "energygrid_retention": "Example Retention Task",
                     "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth"}
     raw["send"] = dict(raw["send"], webhook_url="http://127.0.0.1:5678/webhook/test-health-path-0001",
@@ -92,7 +98,21 @@ def healthy_obs():
         "courier_statements_status": courier_status(),
         # The AP poster's status file after its 07:20 run (the shared fixture as a clean run, no hold).
         "ap_poster_status": poster_status(),
+        # #325 row 3: the VM jobs' did-it-run files (the shared fixture): the member sync and member core after
+        # their 07:15 runs, the member tags after its 06:11 run, the XT till status after last night's 22:20 run.
+        "member_sync_status": task_run_status("member_sync", "2026-11-19T07:15:40+08:00", mode="run"),
+        "member_core_status": task_run_status("member_core", "2026-11-19T07:16:02+08:00"),
+        "member_tags_status": task_run_status("member_tags", "2026-11-19T06:11:42+08:00"),
+        "xt_till_status_status": task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00"),
+        # #325 row 4: the newest n8n backup zip, written at 03:03 by the backup task.
+        "n8n_backup_newest": datetime(2026, 11, 19, 3, 3, tzinfo=SGT),
     }
+
+
+def task_run_status(job, finished_at, **changes):
+    """The shared did-it-run fixture (the VM task-run wrapper's exact contract) for one job."""
+
+    return dict(json.loads(TASK_RUN_FIXTURE.read_text(encoding="utf-8")), job=job, finished_at=finished_at, **changes)
 
 
 def courier_status(**changes):
@@ -198,7 +218,7 @@ class SettingsTests(unittest.TestCase):
         self.assertNotIn("member_sync_summary", health.JOBS)
         self.assertNotIn("member_sync_summary", health.N8N_JOBS)
         self.assertNotIn("member_sync_summary", health.REASONS)
-        self.assertEqual(health.N8N_JOBS, ("member_tags", "n8n_workflows", "simba_intake"))
+        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake"))
         legacy = raw_settings("C:\\fake-root")
         legacy["expected"]["member_sync_summary"] = "on"
         with self.assertRaises(health.SettingsError) as caught:
@@ -220,20 +240,21 @@ class RuleTests(unittest.TestCase):
         event = judge()
         # 18 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
         # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2), plus the courier
-        # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3).
+        # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3), plus the member sync, member core
+        # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4): 22 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
-            "member_tags", "member_removals", "ac2_stock_export", "stock_alert_route", "arap_export", "arap_alert_route",
-            "ac2_sales_export", "sales_alert_route", "ap_poster", "energygrid_daily_bills", "energygrid_retention",
-            "courier_statements", "drive_mirror", "n8n_workflows", "simba_intake", "server_tasks", "checker",
-            "drive_folder"])
+            "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
+            "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route", "ap_poster",
+            "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
+            "n8n_workflows", "simba_intake", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
         self.assertEqual([e["job"] for e in event["jobs"]], list(health.JOBS))
         self.assertEqual(event["notes"], [])
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
-                if e["job"] in ("member_tags", "member_removals", "simba_intake", "sales_alert_route",
-                                "courier_statements", "ap_poster"):
+                if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
+                                "simba_intake", "sales_alert_route", "courier_statements", "ap_poster", "n8n_backup"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -424,7 +445,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 18)
+        self.assertEqual(len(jobs), 22)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -2177,6 +2198,254 @@ class InstallerPowerShell51Tests(unittest.TestCase):
                 self.assertNotEqual(code, 0, out)
                 self.assertIn("TaskPath must look like", out)
                 self.assertNotIn("Dry run:", out)
+
+
+# --------------------------------------------------------------------------------------------- #
+# #325 rows 1-4 (whole-system review, 19 Dec 2026)
+# --------------------------------------------------------------------------------------------- #
+
+sys.path.insert(0, str(ROOT / "directlocal"))
+import xb_task_run_status as task_run  # noqa: E402  (the VM wrapper: its contract is pinned against the checker's)
+
+VM_JOBS = ("member_sync", "member_core", "member_tags", "xt_till_status")
+
+
+class GapsRunTests(unittest.TestCase):
+    """Rows 1 and 2: a test run keeps the 07:30 record, and one bounded retry covers the Drive start-up race."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.settings = health.parse_settings(raw_settings(self.tmp), NOW)
+        self.sleeps = []
+        self.records = Path(self.tmp) / "records"
+
+    def run_check(self, observer, now=NOW, no_send=False):
+        return health.run(self.settings, now, no_send=no_send, observer=observer, cred_reader=lambda t: SECRET,
+                          poster=lambda url, headers, body, timeout: 200, sleeper=self.sleeps.append)
+
+    def test_a_test_run_after_0730_never_overwrites_the_real_record(self):
+        """The 18 Dec 2026 case: the 07:30 run found the Drive folder unreadable (FAIL); a `run --no-send` at
+        08:06 judged all OK and overwrote that morning's record, so the FAIL was gone from the history."""
+        down = dict(healthy_obs(), drive_root_ok=False)
+        self.run_check(lambda s: down)
+        real = self.records / "health_2026-11-19.json"
+        before = real.read_bytes()
+        self.assertEqual(json.loads(before)["send_status"], "posted")
+        self.run_check(lambda s: healthy_obs(), now=NOW + timedelta(minutes=36), no_send=True)
+        self.assertEqual(real.read_bytes(), before)
+        self.assertEqual(health.worst(json.loads(before)["event"]), "FAIL")
+        manual = json.loads((self.records / "health_2026-11-19.manual.json").read_text(encoding="utf-8"))
+        self.assertEqual(manual["send_status"], "not_sent")
+        self.assertEqual(entry(manual["event"], "drive_folder")["verdict"], "OK")
+        # The test run's own file is never read back as a day's record (Since, yesterday's send).
+        self.assertEqual(set(health.read_records(self.records, date(2026, 11, 20))), {"2026-11-19"})
+        self.assertEqual(health.read_records(self.records, date(2026, 11, 20))["2026-11-19"]["send_status"], "posted")
+
+    def test_a_test_run_on_a_day_without_a_real_record_still_writes_only_its_own_file(self):
+        self.run_check(lambda s: healthy_obs(), no_send=True)
+        self.assertEqual(sorted(p.name for p in self.records.iterdir()), ["health_2026-11-19.manual.json"])
+
+    def test_the_drive_start_up_race_is_read_again_once(self):
+        """18 Dec 2026: Google Drive's helper started 3 s after the checker, so the Drive folder and every
+        Drive status file read as missing for a moment."""
+        calls = []
+
+        def observer(s):
+            calls.append(1)
+            if len(calls) == 1:
+                obs = dict(healthy_obs(), drive_root_ok=False)
+                for key in ("stock_status", "stock_manifest", "arap_status", "arap_manifest", "sales_status",
+                            "sales_manifest"):
+                    obs[key] = None
+                return obs
+            return healthy_obs()
+
+        result = self.run_check(observer)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.sleeps, [health.DRIVE_RETRY_SECONDS])
+        self.assertEqual(health.worst(result["event"]), "OK")
+
+    def test_the_retry_is_bounded_to_one(self):
+        calls = []
+
+        def observer(s):
+            calls.append(1)
+            return dict(healthy_obs(), drive_root_ok=False, stock_status=None)
+
+        result = self.run_check(observer)
+        self.assertEqual((len(calls), self.sleeps), (2, [health.DRIVE_RETRY_SECONDS]))
+        self.assertEqual(entry(result["event"], "drive_folder")["reasons"], ["folder_missing"])
+        self.assertEqual(entry(result["event"], "ac2_stock_export")["reasons"], ["status_missing"])
+        self.assertLessEqual(health.DRIVE_RETRY_SECONDS, 90)  # two reads still fit the task's PT5M limit
+
+    def test_no_retry_when_drive_reads_are_fine_or_only_unwatched_files_are_missing(self):
+        calls = []
+
+        def observer(s):
+            calls.append(1)
+            # Every job here but these is on: member removals is not installed (its folder may not exist yet), and
+            # the courier folder and the mirror log are local, not Drive.
+            return dict(healthy_obs(), member_removals_status=None, courier_statements_status=None, mirror_status=None,
+                        ap_poster_status=None, member_sync_status=None)
+
+        self.run_check(observer)
+        self.assertEqual((len(calls), self.sleeps), (1, []))
+
+    def test_a_missing_drive_file_of_a_watched_vm_job_is_read_again(self):
+        self.settings["expected"]["member_sync"] = "on"
+        calls = []
+
+        def observer(s):
+            calls.append(1)
+            return dict(healthy_obs(), member_sync_status=None) if len(calls) == 1 else healthy_obs()
+
+        result = self.run_check(observer)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(entry(result["event"], "member_sync")["verdict"], "OK")
+
+
+def vm_judge(job, status, now=NOW, expected="on", records=None, **thresholds):
+    raw = raw_settings("C:\\fake-root")
+    raw["expected"][job] = expected
+    raw["thresholds"].update(thresholds)
+    obs = dict(healthy_obs(), **{job + "_status": status})
+    return entry(health.judge(health.parse_settings(raw, now), obs, records or {}, now), job)
+
+
+class VmJobRunTests(unittest.TestCase):
+    """Row 3: did-it-run checks for the member sync, member core, member tags and XT till status."""
+
+    def test_the_four_vm_jobs_are_checker_jobs_and_member_tags_left_the_switched_off_summary(self):
+        for job in VM_JOBS:
+            self.assertIn(job, health.JOBS)
+            self.assertNotIn(job, health.N8N_JOBS)
+        self.assertEqual(health.N8N_JOBS, ("n8n_workflows", "simba_intake"))
+        example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        for job in VM_JOBS:
+            self.assertEqual(example["expected"][job], "not_installed")
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        self.assertNotIn("the #288 summary (its own email); OK when `on`", runbook)
+
+    def test_a_fresh_file_is_ok_for_each_job(self):
+        for job in VM_JOBS:
+            with self.subTest(job=job):
+                e = vm_judge(job, healthy_obs()[job + "_status"])
+                self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
+                self.assertIsInstance(e["age_min"], int)
+
+    def test_the_xt_till_status_morning_gap_is_normal(self):
+        """XT till status runs hourly 10:20 to 22:20, so at 07:30 a healthy file is about 9 h old."""
+        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00"))
+        self.assertEqual(e["verdict"], "OK")
+        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T19:20:09+08:00"))
+        self.assertEqual(e["reasons"], ["last_run_old"])
+
+    def test_stale_files_warn_then_fail(self):
+        cases = {
+            "member_sync": ("2026-11-19T06:20:00+08:00", "2026-11-18T05:00:00+08:00"),
+            "member_core": ("2026-11-19T06:20:00+08:00", "2026-11-18T05:00:00+08:00"),
+            "member_tags": ("2026-11-19T01:00:00+08:00", "2026-11-18T05:00:00+08:00"),
+            "xt_till_status": ("2026-11-18T19:00:00+08:00", "2026-11-18T05:00:00+08:00"),
+        }
+        for job, (old, too_old) in cases.items():
+            with self.subTest(job=job):
+                mode = "run" if job == "member_sync" else "observe"
+                e = vm_judge(job, task_run_status(job, old, mode=mode))
+                self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["last_run_old"]))
+                e = vm_judge(job, task_run_status(job, too_old, mode=mode))
+                self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["last_run_too_old"]))
+
+    def test_missing_or_foreign_files_are_status_missing(self):
+        good = healthy_obs()["member_tags_status"]
+        for bad in (None, {}, dict(good, job="member_core"), dict(good, schema="x"), dict(good, extra=1),
+                    dict(good, exit=2), dict(good, result="refused"), dict(good, mode="run"),
+                    dict(good, finished_at="2026-11-19 06:11:42"), dict(good, refusal_code="writer_busy"),
+                    dict(good, result="refused", exit=2, refusal_code="member 12345678")):
+            with self.subTest(bad=bad):
+                e = vm_judge("member_tags", bad)
+                self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["status_missing"]))
+
+    def test_the_last_run_result(self):
+        e = vm_judge("member_core", task_run_status("member_core", "2026-11-19T07:16:02+08:00", result="refused", exit=2,
+                                                     refusal_code="benefits_config_invalid"))
+        self.assertEqual((e["verdict"], e["reasons"], e["detail"]), ("WARN", ["last_run_refused"], None))
+        for result, code in (("crashed", 1), ("stopped_at_limit", 1), ("no_answer", 0), ("not_started", 1)):
+            with self.subTest(result=result):
+                e = vm_judge("member_core", task_run_status("member_core", "2026-11-19T07:16:02+08:00", result=result,
+                                                             exit=code))
+                self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["last_run_failed"]))
+        e = vm_judge("member_tags", task_run_status("member_tags", "2026-11-19T06:11:42+08:00",
+                                                     result="completed_with_alerts", exit=3, run_stopped="writer_busy"))
+        self.assertEqual(e["verdict"], "OK")
+        # G2 r1 L1 on PR 541: an XT till run that found the run before still holding the ledger did nothing and
+        # exited 0 (#508); it is not a failed run. Only the XT till job says busy, and only with exit 0.
+        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00", result="busy"))
+        self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
+        for job, exit_code in (("member_core", 0), ("xt_till_status", 3)):
+            with self.subTest(job=job, exit=exit_code):
+                e = vm_judge(job, task_run_status(job, "2026-11-19T07:16:02+08:00", result="busy", exit=exit_code))
+                self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["status_missing"]))
+
+    def test_not_installed_jobs_are_not_judged(self):
+        e = vm_judge("member_sync", None, expected="not_installed")
+        self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
+
+    def test_the_checker_and_the_wrapper_share_one_contract(self):
+        fixture = json.loads(TASK_RUN_FIXTURE.read_text(encoding="utf-8"))
+        task_run.check_status(fixture)
+        rules = health.TaskRunRules("member_tags")
+        self.assertTrue(rules.valid(fixture))
+        self.assertEqual(health.TaskRunRules.keys, task_run.STATUS_KEYS)
+        self.assertEqual(health.TaskRunRules.schema, task_run.STATUS_SCHEMA)
+        self.assertEqual(health.TaskRunRules.results, task_run.RESULTS)
+        self.assertEqual(health.TaskRunRules.busy_jobs, tuple(j for j in VM_JOBS if task_run.JOBS[j].busy))
+        self.assertEqual({job: health.TaskRunRules.modes[job] for job in VM_JOBS},
+                         {job: task_run.JOBS[job].modes for job in VM_JOBS})
+        hostile = [dict(fixture, exit=True), dict(fixture, exit=2), dict(fixture, mode="apply", job="member_sync"),
+                   dict(fixture, run_stopped="1234x"), dict(fixture, result="completed", run_stopped=["x"])]
+        for bad in hostile:
+            with self.subTest(bad=bad):
+                self.assertFalse(rules.valid(bad))
+                with self.assertRaises(task_run.removals.StatusError):
+                    task_run.check_status(bad)
+
+
+class N8nBackupTests(unittest.TestCase):
+    """Row 4: WARN when the newest n8n backup zip is older than 26 h."""
+
+    def judge(self, newest, expected="on"):
+        raw = raw_settings("C:\\fake-root")
+        raw["expected"]["n8n_backup"] = expected
+        obs = dict(healthy_obs(), n8n_backup_newest=newest)
+        return entry(health.judge(health.parse_settings(raw, NOW), obs, {}, NOW), "n8n_backup")
+
+    def test_age_rules(self):
+        e = self.judge(datetime(2026, 11, 19, 3, 3, tzinfo=SGT))
+        self.assertEqual((e["verdict"], e["reasons"], e["age_min"]), ("OK", [], 267))
+        e = self.judge(datetime(2026, 11, 18, 5, 29, tzinfo=SGT))
+        self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["backup_old"]))
+        e = self.judge(None)
+        self.assertEqual((e["verdict"], e["reasons"], e["age_min"]), ("WARN", ["backup_missing"], None))
+        self.assertEqual(health.THRESHOLDS["n8n_backup_warn_age"][0], 26 * 60)
+        self.assertEqual(set(health.REASONS["n8n_backup"].values()) - {health.FAIL}, {health.WARN})
+        self.assertEqual(self.judge(None, expected="not_installed")["verdict"], "NA")
+
+    def test_the_reader_lists_zip_names_only(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.assertIsNone(health.newest_zip_time(tmp / "missing"))
+        self.assertIsNone(health.newest_zip_time(tmp))
+        for name, stamp in (("n8n-backup-1.zip", 1700000000), ("n8n-backup-2.ZIP", 1700003600),
+                            ("notes.txt", 1700090000)):
+            (tmp / name).write_bytes(b"fake")
+            os.utime(tmp / name, (stamp, stamp))
+        (tmp / "folder.zip").mkdir()
+        os.utime(tmp / "folder.zip", (1700099999, 1700099999))
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700003600, SGT))
+        obs = health.observe(health.parse_settings(raw_settings(str(tmp), n8n_backup_folder=str(tmp)), NOW),
+                             task_reader=lambda p: [], json_reader=lambda p: None, is_dir=lambda p: True)
+        self.assertEqual(obs["n8n_backup_newest"], datetime.fromtimestamp(1700003600, SGT))
 
 
 if __name__ == "__main__":

@@ -33,6 +33,13 @@ Behaviour:
 - RepoRoot must be a pinned clone, C:\XB\golive\automation-<purpose>-<sha7> at a detached HEAD
   with no changed tracked files (scripts\xb_pinned_clone.ps1). Registering from any other folder
   is refused; the dry run says so. See docs/autocount2-automation/vm_pinned_clones_runbook.md.
+- -StatusDir (#325): the Drive-synced folder that gets a codes-only last_run_status.json after every run,
+  so the daily health check on the server PC can see whether this task still runs (main task only;
+  refused with -Probe). With it the task runs
+  directlocal\xb_task_run_status.py member_sync (the same tool, config and exit code, through the wrapper).
+  The folder must exist and may not be a drive root or inside a state root of the config
+  (scripts\xb_task_run_status_dir.ps1). Without it the task runs the tool directly, as before, and the
+  dry run says the health check cannot see it.
 - The printed XML is exactly the XML that -Register registers (Register-ScheduledTask -Xml).
   No password or secret is in it; the Windows password is typed into the Get-Credential
   prompt and goes straight to Task Scheduler. Do not run this inside a transcript.
@@ -62,6 +69,7 @@ param(
     [string]$TaskPath = "\XB\",
     [string]$RepoRoot = "",
     [switch]$Probe,
+    [string]$StatusDir = "",
     [switch]$Register
 )
 
@@ -78,6 +86,9 @@ if ($Probe -and $PSBoundParameters.ContainsKey("IntervalMinutes")) {
 }
 if ([string]::IsNullOrEmpty($TaskName)) {
     $TaskName = $(if ($Probe) { "XB-MemberSync-Probe" } else { $MainTaskName })
+}
+if ($Probe -and -not [string]::IsNullOrEmpty($StatusDir)) {
+    throw "-StatusDir is for the main task only; the probe writes its own probe status."
 }
 if ($Probe -and [string]::Equals($TaskName.Trim(), $MainTaskName, [StringComparison]::OrdinalIgnoreCase)) {
     throw "-Probe never replaces or touches the main task $MainTaskName; use the default name XB-MemberSync-Probe."
@@ -105,6 +116,7 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 }
 # #117: the task must run from a pinned clone, never a shared checkout that something updates.
 . (Join-Path $PSScriptRoot "xb_pinned_clone.ps1")
+. (Join-Path $PSScriptRoot "xb_task_run_status_dir.ps1")
 $pinProblem = Get-XbPinnedCloneProblem -RepoRoot $RepoRoot
 $scriptPath = Join-Path $RepoRoot "directlocal\xb_member_sync.py"
 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
@@ -134,6 +146,17 @@ if (-not [string]::Equals([string]$summary.status, "ok", [StringComparison]::Ord
 }
 $book = [string]$summary.autocount_book
 
+# #325 row 3: with -StatusDir the task runs through the did-it-run wrapper (a codes-only status file for the
+# daily health check). The folder is checked against every state root of the config.
+$statusFolder = ""
+if (-not [string]::IsNullOrEmpty($StatusDir)) {
+    $statusFolder = Resolve-XbTaskRunStatusDir -StatusDir $StatusDir -ConfigPath $ConfigPath
+    $statusWrapperPath = Join-Path $RepoRoot "directlocal\xb_task_run_status.py"
+    if (-not (Test-Path -LiteralPath $statusWrapperPath -PathType Leaf)) {
+        throw "Task-run status wrapper not found under the repository root."
+    }
+}
+
 $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
 if ($null -ne $existing) {
     throw "Refusing: a scheduled task with this name already exists in $TaskPath. It is never replaced by this installer."
@@ -158,6 +181,10 @@ else {
     $startWhenAvailable = "true"
     $arguments = "`"$alertScriptPath`" run --config `"$ConfigPath`" --direction both"
     $description = "#155 member sync, both directions, every $IntervalMinutes minutes (book $book). Create switches live in the config; see member_sync_phase1.md Go-live."
+    if ($statusFolder) {
+        $arguments = "`"$statusWrapperPath`" member_sync --config `"$ConfigPath`" --status-dir `"$statusFolder`""
+        $description += " Through the did-it-run status wrapper (last_run_status.json for the daily health check)."
+    }
 }
 $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -221,6 +248,7 @@ if (-not $Register) {
     }
     else {
         Write-Host "Book $book; every $IntervalMinutes minutes, no end; IgnoreNew; $timeLimit limit; LeastPrivilege; LogonType Password."
+        Write-Host $(if ($statusFolder) { "Status file: last_run_status.json in the status folder (did-it-run check for the daily health)." } else { "No -StatusDir: no status file, so the daily health check cannot see whether this task runs." })
     }
     Write-Host (Format-XbPinnedCloneLine $pinProblem)
     Write-Host "Task XML:"

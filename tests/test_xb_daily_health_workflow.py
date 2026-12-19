@@ -677,21 +677,21 @@ class JudgeTests(unittest.TestCase):
         # then become counts, and the rule is always whole.
         plan = judge_plan(golden_inputs())
         self.assertEqual(plan["mail"]["report"]["notes"], [GOLDEN_NOTE])
-        self.assertIn("Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), AP poster (not live yet), Courier statements (not live yet), SIMBA intake (not live yet).", plan["mail"]["lines"])
+        self.assertIn(NOT_LIVE_LINE, plan["mail"]["lines"])
         pauses = [{"job": "drive_mirror", "until": "2026-11-20T18:00", "reason_code": "sitting"}]
         (note,) = judge_plan(checker_event(pauses=pauses))["mail"]["report"]["notes"]
-        # Six jobs not live yet (#117 AUTOPOST S3 added the AP poster): the paused name stays, the others are counted.
-        self.assertEqual(note, "Paused: Drive mirror. Not watched: 6 jobs. " + RULE)
+        # Ten jobs not live yet (#325 added four VM jobs and the n8n backup): the paused name stays, the others are counted.
+        self.assertEqual(note, "Paused: Drive mirror. Not watched: 10 jobs. " + RULE)
         many = [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                 for job in ("drive_mirror", "arap_export", "energygrid_retention", "ac2_sales_export")]
         plan = judge_plan(checker_event(pauses=many))
         (note,) = plan["mail"]["report"]["notes"]
         self.assertEqual(note, "Paused: AR/AP export, AC2 nightly sales export, EnergyGrid retention, Drive mirror. "
-                               "Not watched: 6 jobs. " + RULE)
+                               "Not watched: 10 jobs. " + RULE)
         more = many + [{"job": job, "until": "2026-11-20T18:00", "reason_code": "maintenance"}
                        for job in ("ac2_stock_export", "stock_alert_route", "arap_alert_route")]
         (counted,) = judge_plan(checker_event(pauses=more))["mail"]["report"]["notes"]
-        self.assertEqual(counted, "Paused: 7 jobs. Not watched: 6 jobs. " + RULE)
+        self.assertEqual(counted, "Paused: 7 jobs. Not watched: 10 jobs. " + RULE)
         # The fallback lines keep the full detail, in watch order.
         self.assertIn("Paused: AR/AP export until 20 Nov 18:00 (maintenance); AC2 nightly sales export until 20 Nov "
                       "18:00 (maintenance); EnergyGrid retention until 20 Nov 18:00 (maintenance); Drive mirror until "
@@ -732,7 +732,7 @@ class JudgeTests(unittest.TestCase):
                                                                      ["Checks this week", "INFO", "-"]])
         self.assertEqual(job_lines(plan, "Checks this week"),
                          ["- Checks this week | INFO | - | 7 of 7 daily checks ran; 1 send failure(s)"])
-        self.assertIn("Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), AP poster (not live yet), Courier statements (not live yet), SIMBA intake (not live yet).",
+        self.assertIn(NOT_LIVE_LINE,
                       plan["mail"]["lines"])
         self.assertEqual(plan["mail"]["lines"][-1], RULE)
         checked, decided = through_sender(plan)
@@ -753,14 +753,15 @@ class JudgeTests(unittest.TestCase):
             self.assertNotIn(gone, text, gone)
         plan = judge_plan(checker_event(), judge_reads())
         self.assertEqual((plan["row"]["verdict"], plan["row"]["fail_jobs"], plan["row"]["warn_jobs"]), ("OK", "", ""))
-        self.assertNotIn("ember sync", "\n".join(plan["mail"]["lines"]))
+        # #325 row 3: "Member sync" is now the VM task's did-it-run job; the daily summary stays gone.
+        self.assertNotIn("summary", "\n".join(plan["mail"]["lines"]))
         # The other n8n-judged jobs are still reported.
         workflows = [dict(w, active=False) if w["id"] == "wfStockAlert01" else w for w in WORKFLOWS_ALL]
         plan = judge_plan(checker_event(), judge_reads(workflows=workflows))
         self.assertEqual(plan["row"]["fail_jobs"], "n8n_workflows")
         self.assertTrue(job_lines(plan, "n8n workflows")[0].startswith("- n8n workflows | FAIL | 19 Nov | Inactive: "
                                                                        "stock alert"), plan["mail"]["lines"])
-        self.assertNotIn("ember sync", json.dumps(plan["mail"]["report"]))
+        self.assertNotIn("summary", json.dumps(plan["mail"]["report"]))
         # An event that still carries the job (a checker from before this change) is refused, not half-read.
         event = checker_event()
         event["jobs"].insert(0, {"job": "member_sync_summary", "state": "on", "verdict": "N8N", "reasons": [],
@@ -1451,7 +1452,7 @@ REMOVALS_FAIL_SENTENCE = ("The last run was refused (removal_uncertain_unresolve
 REMOVALS_OK_JOBS = ("Member removals, AC2 hourly stock export, Stock alert route, AR/AP export, AR/AP alert route, AC2 "
                     "nightly sales export, EnergyGrid daily bills, EnergyGrid retention, Drive mirror, n8n workflows, "
                     "Server task list, Health checker, Drive folder")
-REMOVALS_NOTE = "Not watched: Member tags, Sales alert route, AP poster, Courier statements, SIMBA intake. " + RULE
+REMOVALS_NOTE = "Not watched: 9 jobs. " + RULE
 
 
 def monday_obs():
@@ -1484,7 +1485,7 @@ class MemberRemovalsEmailTests(unittest.TestCase):
             finished_at="2026-11-18T01:00:00+08:00", result="refused", exit=2, refusal_code="removal_held_rows_present",
             open__held=1, alerts_24h__revoke_link_voided=1, alerts_24h__unknown=1, alerts_24h__removal_surge=1),
             pauses=[{"job": "member_removals", "until": "2026-11-18T18:00", "reason_code": "vm_work"}]))
-        self.assertEqual(len(events[0]["jobs"]), 18)
+        self.assertEqual(len(events[0]["jobs"]), 22)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -1645,7 +1646,7 @@ COURIER_FAIL_RECORDS = {d: record(d, {"courier_statements": "FAIL"}) for d in ("
 COURIER_FAIL_SENTENCE = ("The last run stopped without filing (ll_layout_drift); last month's statement is still not "
                          "filed after the 12th")
 COURIER_SIGN_IN_SENTENCE = "The courier portal needs the owner to sign in again (the bot stopped visiting)"
-COURIER_NOTE = "Not watched: Member tags, Member removals, Sales alert route, AP poster, SIMBA intake. " + RULE
+COURIER_NOTE = "Not watched: 9 jobs. " + RULE
 
 
 @unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code nodes")
@@ -1664,7 +1665,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
             finished_at="2026-11-16T09:31:07+08:00", code="LL_GUARD_BLOCKED", action="download", exit=30,
             last_filed_month=None, missed_months=120),
             pauses=[{"job": "courier_statements", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
-        self.assertEqual(len(events[0]["jobs"]), 18)
+        self.assertEqual(len(events[0]["jobs"]), 22)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -1775,8 +1776,7 @@ class CourierStatementsEmailTests(unittest.TestCase):
 POSTER_FAIL_RECORDS = {d: record(d, {"ap_poster": "FAIL"}) for d in ("2026-11-17", "2026-11-18")}
 POSTER_NIGHT_SENTENCE = ("AutoCount refused the login at the night retry (2 night(s)): licence full, or AutoCount left "
                          "open overnight")
-POSTER_NOTE = ("Not watched: Member tags, Member removals, Sales alert route, Courier statements, SIMBA intake. "
-               + RULE)
+POSTER_NOTE = "Not watched: 9 jobs. " + RULE
 # The fixed sentence of each AP poster reason (G0 plan 4.4; #117 AUTOPOST S3), as the owner reads it.
 POSTER_SENTENCES = {
     "status_missing": "Its status file is missing or unreadable",
@@ -1814,7 +1814,7 @@ class ApPosterEmailTests(unittest.TestCase):
             attention__undo_failed=1, attention__bridge_timeout=1,
             login_hold={"since": "2026-10-01", "night_failures": 10 ** 6}),
             pauses=[{"job": "ap_poster", "until": "2026-11-18T18:00", "reason_code": "maintenance"}]))
-        self.assertEqual(len(events[0]["jobs"]), 18)
+        self.assertEqual(len(events[0]["jobs"]), 22)
         for event, out in zip(events, validate(*events)):
             self.assertIs(out["valid"], True, out)
             self.assertEqual(out["event"], event)
@@ -2169,10 +2169,13 @@ class OwnerNextTests(unittest.TestCase):
             self.assertIn("| `%s` |" % job, section)
 
 
+# #325 rows 3 and 4: ten jobs are not live in the example settings, so the note counts them and the text
+# fallback names them all, in watch order (with their "(not live yet)" detail the line would pass 300 characters).
+NOT_LIVE_LINE = ("Not watched: Member sync, Member core, Member tags, Member removals, XT till status, Sales alert "
+                 "route, AP poster, Courier statements, n8n backup, SIMBA intake.")
 GOLDEN_OK_JOBS = ("Stock alert route, AR/AP export, AR/AP alert route, AC2 nightly sales export, EnergyGrid daily bills, "
                   "EnergyGrid retention, n8n workflows, Server task list, Health checker, Drive folder")
-GOLDEN_NOTE = ("Not watched: Member tags, Member removals, Sales alert route, AP poster, Courier statements, "
-               "SIMBA intake. " + RULE)
+GOLDEN_NOTE = "Not watched: 10 jobs. " + RULE
 GOLDEN_REPORT = {
     "title": "2 of 12 jobs need a look, Thu 19 Nov",
     "status": "FAIL",
@@ -2219,7 +2222,7 @@ GOLDEN_TEXT = "\n".join([
     "",
     "Next: Forward this email to Claude.",
     "",
-    "Not watched: Member tags (not live yet), Member removals (not live yet), Sales alert route (not live yet), AP poster (not live yet), Courier statements (not live yet), SIMBA intake (not live yet).",
+    NOT_LIVE_LINE,
     RULE,
     "",
     "--",
