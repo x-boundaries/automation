@@ -12,10 +12,10 @@ and export paths and fails on a skipped test; no real Docker engine or n8n insta
 used there or here. Every other test, including all create-UAT tests and the
 repository static guardrails, runs here.
 
-With ``--full-offline-leg N`` (used only by the member-gateway workflow's
-``full-offline-regression`` matrix, which runs in parallel with the targeted jobs) the
-modules that workflow's targeted windows-latest jobs already run on the same asserted
-exact head are skipped as whole modules, and the rest is split into legs:
+With ``--full-offline-leg N`` (used by the ``full-offline-regression`` matrix of the
+member-gateway and member-create-uat workflows, which runs in parallel with the targeted
+jobs) the modules the targeted windows-latest jobs of that workflow already run on the
+same asserted exact head are skipped as whole modules, and the rest is split into legs:
 ``FULL_OFFLINE_SHARDS`` names legs 1 to 3 and the last leg (``rest``) takes every
 other test, so a new module always runs. ``tests/test_member_gateway_ci.py`` proves
 that ``MEMBER_GATEWAY_TARGETED_JOBS`` equals those jobs' module lists, that the
@@ -29,13 +29,9 @@ last leg (``rest``) takes every test no named leg selects. The legs run through
 ``tests/test_member_gateway_ci.py`` proves the legs equal the matrix and run every test
 of the job's modules exactly once.
 
-With ``--shard NAME`` (used only by the member-create-uat workflow's
-``windows-full-suite`` matrix legs) the accepted set is split into whole-module
-shards: the named groups in ``CREATE_UAT_SHARD_GROUPS`` plus ``rest``, the complement
-of every named group, so a new module lands in ``rest`` automatically. An unknown
-shard, a second argument, or a named-group module that contributes no test fails
-closed. ``tests/test_member_create_uat_ci.py`` proves the matrix legs equal
-``CREATE_UAT_SHARDS`` and that the shards partition the accepted set test by test.
+The member-create-uat workflow runs the same targeted jobs and full-offline legs, so its
+Windows legs together are the whole accepted set too; ``tests/test_member_create_uat_ci.py``
+pins that workflow to these legs.
 """
 
 import json
@@ -205,24 +201,6 @@ FULL_OFFLINE_SHARDS = (
         "test_xb_pinned_clone_ps",
     ),
 )
-SHARD_FLAG = "--shard"
-# Named whole-module groups of the windows-full-suite matrix in member-create-uat-tests.yml.
-CREATE_UAT_SHARD_GROUPS = {
-    "focused": (
-        "test_member_create_uat_contract",
-        "test_member_create_uat_approval",
-        "test_member_create_uat_result_precheck",
-        "test_member_create_uat_runner_ps",
-        "test_ac2_member_expiry_capability_probe",
-    ),
-    "mg-deployment": ("test_member_gateway_worker_deployment",),
-    "bounded-import": (
-        "test_member_gateway_bounded_import_security",
-        "test_member_welcome_email_bounded_import_security",
-    ),
-}
-REST_SHARD = "rest"
-CREATE_UAT_SHARDS = (*CREATE_UAT_SHARD_GROUPS, REST_SHARD)
 
 
 def _flatten(suite):
@@ -300,43 +278,6 @@ def leg_tests(tests, named, leg, label):
     return selected, problems
 
 
-def shard_tests(tests, shard):
-    """(selected tests, modules the shard must contribute) for one create-UAT shard."""
-    if shard == REST_SHARD:
-        named = frozenset(module for modules in CREATE_UAT_SHARD_GROUPS.values() for module in modules)
-        return partition(tests, named)[0], frozenset()
-    modules = frozenset(CREATE_UAT_SHARD_GROUPS[shard])
-    return partition(tests, modules)[1], modules
-
-
-def run_shard(argv):
-    if len(argv) != 2 or argv[1] not in CREATE_UAT_SHARDS:
-        print(f"CI suite: {SHARD_FLAG} takes exactly one of {list(CREATE_UAT_SHARDS)}; got {argv[1:]}")
-        return 2
-    shard = argv[1]
-    loader = unittest.TestLoader()
-    all_tests = list(_flatten(loader.discover(str(TESTS_DIR))))
-    tests = accepted_tests(all_tests)
-    print(f"CI suite: excluded {len(all_tests) - len(tests)} environment-gated test(s) from {sorted(EXCLUDED_MODULES)}")
-    selected, required = shard_tests(tests, shard)
-    # A group module that contributes no test (import failure or drifted list), or an
-    # empty shard, fails closed after the shard has run so that log stays useful.
-    missing = sorted(required - {module_name(test) for test in selected})
-    if missing:
-        print(f"CI suite: shard module(s) contributed no test and will fail this run: {missing}")
-        for error in loader.errors:
-            print(error)
-    print(
-        f"CI suite: shard {shard!r} runs {len(selected)} of {len(tests)} accepted test(s) in "
-        f"{len({module_name(test) for test in selected})} module(s); the other shards run the rest on this exact head"
-    )
-    result = unittest.TextTestRunner(verbosity=1).run(unittest.TestSuite(selected))
-    if missing or not selected:
-        print(f"CI suite: failing closed; shard {shard!r} is empty or missing module(s): {missing}")
-        return 2
-    return 0 if result.wasSuccessful() else 1
-
-
 class _TimedResult(unittest.TextTestResult):
     """Text result that also adds up each test's seconds by top-level module."""
 
@@ -373,7 +314,7 @@ def run_full_offline_leg(argv):
             print(error)
     print(
         f"CI suite: skipped {len(skipped)} test(s) in {len(MEMBER_GATEWAY_TARGETED_MODULES) - len(missing)} module(s) "
-        f"already run by the member-gateway targeted Windows jobs on this exact head"
+        f"already run by this workflow's targeted Windows jobs on this exact head"
     )
     selected, problems = leg_tests(kept, FULL_OFFLINE_SHARDS, leg, "full-offline-regression")
     print(
@@ -393,8 +334,6 @@ def run_full_offline_leg(argv):
 
 
 def main(argv):
-    if argv[:1] == [SHARD_FLAG]:
-        return run_shard(argv)
     if argv[:1] == [FULL_OFFLINE_LEG_FLAG]:
         return run_full_offline_leg(argv)
     if argv:
