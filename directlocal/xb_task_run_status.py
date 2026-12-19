@@ -7,8 +7,11 @@ file leaves one closed ``last_run_status.json`` in a Drive-synced folder after e
 health check on the server PC reads it and WARNs when it grows old (``docs/daily_health_check.md``).
 
 It reuses the member removals status pattern (``xb_member_removals_status.py``): the same child run,
-the same reading of the tool's answer (``judge_run``) and the same Drive-safe in-place writer
-(``StatusFolder``). Usage (the installers build this exact argument list)::
+the same result codes and the same Drive-safe in-place writer (``StatusFolder``). Each job's answer is
+read by that tool's own output contract (``judge_run`` below; JOBS names the words): the member sync
+says ``completed`` or ``completed_with_alerts``, the member core, member tags and XT till status say
+``ok``, and only the XT till status says ``busy`` (exit 0: the run of the hour before still held its
+ledger, so nothing was done, #508). Usage (the installers build this exact argument list)::
 
     xb_task_run_status.py <job> --config <live config> --status-dir <folder> [--mode observe|apply]
 
@@ -29,7 +32,7 @@ and must not be inside any ``*state_root`` folder named in the config (the priva
 The status file (schema ``xb.directlocal.task_run.status.v1``; the shared example is
 ``tests/fixtures/task_run_status.fake.fixture``) holds, in this order: ``schema``, ``job``,
 ``finished_at`` (Singapore time, ISO 8601 with offset), ``mode`` (``run`` for the member sync, else
-``observe`` or ``apply``), ``result`` (one of the removals wrapper's RESULTS), ``exit``,
+``observe`` or ``apply``), ``result`` (one of RESULTS: the removals wrapper's, plus ``busy``), ``exit``,
 ``refusal_code`` (the closed code of a refused run, else null) and ``run_stopped`` (the run's own
 stop code, else null). Closed codes only: never a MemberNo, a name, a phone, a customer reference or
 a path.
@@ -56,20 +59,29 @@ import xb_member_removals_status as removals  # noqa: E402  (the shared pattern:
 
 STATUS_SCHEMA = "xb.directlocal.task_run.status.v1"
 STATUS_KEYS = ("schema", "job", "finished_at", "mode", "result", "exit", "refusal_code", "run_stopped")
+# The removals wrapper's results, plus "busy": an XT till status run that found the run before still holding
+# its ledger and did nothing (exit 0). It is not a failed run; the next hourly run tries again.
+RESULTS = (*removals.RESULTS, "busy")
 STATE_ROOT_SUFFIX = "state_root"
 WRITE_STATUSES = ("written", "status_dir_invalid", "write_failed", "internal_error")
 
 
 class Job:
-    """One VM job: the script it runs (a sibling file), the modes it takes and how long a run may take.
-    ``timeout`` leaves 30 to 60 seconds before the task's own ExecutionTimeLimit for the status write."""
+    """One VM job: the script it runs (a sibling file), the modes it takes, how long a run may take and the
+    tool's own words in its last JSON line. ``timeout`` leaves 30 to 60 seconds before the task's own
+    ExecutionTimeLimit for the status write. ``completed`` holds the ``status`` values of a finished run (exit
+    0 or 3), ``busy`` those of a run that found the run before still going (exit 0 only); any other word is
+    no answer (default-deny)."""
 
-    def __init__(self, name: str, script: str, modes: tuple[str, ...], timeout: int, task_limit: int) -> None:
+    def __init__(self, name: str, script: str, modes: tuple[str, ...], timeout: int, task_limit: int, *,
+                 completed: tuple[str, ...] = ("ok",), busy: tuple[str, ...] = ()) -> None:
         self.name = name
         self.script = HERE / script
         self.modes = modes
         self.timeout = timeout
         self.task_limit = task_limit
+        self.completed = completed
+        self.busy = busy
 
     def argv(self, python: str, mode: str, config: str) -> list[str]:
         if mode == "run":  # the member sync: through its errors-only alert wrapper, as the task ran it before
@@ -80,14 +92,31 @@ class Job:
 JOBS: dict[str, Job] = {
     # \XB\XB-MemberSync, every 15 min, PT10M. Its alert wrapper stops the sync at 520 s and then reads a
     # digest (30 s) and posts (at most 20 s), so this child gets 570 s; the write fits before 600 s.
-    "member_sync": Job("member_sync", "xb_member_sync_alert.py", ("run",), 570, 600),
+    # The alert wrapper passes the sync's run summary through: "completed" or "completed_with_alerts".
+    "member_sync": Job("member_sync", "xb_member_sync_alert.py", ("run",), 570, 600,
+                       completed=("completed", "completed_with_alerts")),
     # \XB\XB-MemberBenefits (the member core), every 15 min, PT10M.
     "member_core": Job("member_core", "xb_member_benefits.py", ("observe", "apply"), 560, 600),
     # \XB\XB-MemberTags, every 1 to 4 h, PT20M.
     "member_tags": Job("member_tags", "xb_member_tags.py", ("observe", "apply"), 1140, 1200),
-    # \XB\XB-XtTillStatus, hourly 10:20 to 22:20, PT15M.
-    "xt_till_status": Job("xt_till_status", "xb_xt_till_status.py", ("observe", "apply"), 840, 900),
+    # \XB\XB-XtTillStatus, hourly 10:20 to 22:20, PT15M. It prints "busy" (exit 0) when the run of the hour
+    # before still holds the ledger (#508).
+    "xt_till_status": Job("xt_till_status", "xb_xt_till_status.py", ("observe", "apply"), 840, 900, busy=("busy",)),
 }
+
+
+def judge_run(job: Job, exit_code: int | None, answer: Any, *, started: bool = True) -> dict[str, Any]:
+    """{result, exit, refusal_code, run_stopped} of one run, reading the answer by the job's own words. The
+    removals reader judges everything else alike (refused, crashed, stopped at the limit, not started)."""
+
+    status = answer.get("status") if isinstance(answer, dict) else None
+    if started and exit_code == 0 and status in job.busy:
+        return {"result": "busy", "exit": 0, "refusal_code": None, "run_stopped": None}
+    if exit_code in (0, 3):
+        # The removals reader's word for a finished run is "ok"; give it only this tool's own finished words.
+        finished = status in job.completed
+        answer = {"status": "ok", "stopped": answer.get("stopped")} if finished else None
+    return removals.judge_run(exit_code, answer, started=started)
 
 
 def check_status(status: Any) -> None:
@@ -100,7 +129,8 @@ def check_status(status: Any) -> None:
     require(isinstance(status["finished_at"], str) and removals.FINISHED_RE.fullmatch(status["finished_at"]) is not None,
             "status_finished_at_invalid")
     require(status["mode"] in JOBS[status["job"]].modes, "status_mode_invalid")
-    require(status["result"] in removals.RESULTS, "status_result_invalid")
+    require(status["result"] in RESULTS, "status_result_invalid")
+    require(status["result"] != "busy" or (JOBS[status["job"]].busy and status["exit"] == 0), "status_result_invalid")
     exit_code = status["exit"]
     require(isinstance(exit_code, int) and not isinstance(exit_code, bool)
             and removals.EXIT_CODE_MIN <= exit_code <= removals.EXIT_CODE_MAX, "status_exit_invalid")
@@ -187,7 +217,7 @@ class TaskRunStatus:
             started, exit_code, out, err = False, None, "", ""
         self.stdout.write(out)
         self.stderr.write(err)
-        judged = removals.judge_run(exit_code, removals.last_json(out), started=started)
+        judged = judge_run(job, exit_code, removals.last_json(out), started=started)
         try:
             status = build_status(job=job_name, finished=self.clock(), mode=mode, run=judged)
             self.folder_factory(status_dir, config).write(status)

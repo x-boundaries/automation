@@ -6,15 +6,21 @@ prove: each job runs exactly its own tool with the task's arguments; the child's
 through; a refusal, a crash, a stop at the time limit and a child that cannot start are reported; the file is
 written in place through the removals wrapper's Drive-safe writer, with closed codes only; a folder inside any
 state root, an unreadable config or a failed write never changes the exit code; and the shared fixture is exactly
-what the writer produces. ``RealChildTests`` runs the real member tags tool as a child process.
+what the writer produces. ``RealResultLineTests`` reads the result lines the four real tools print (each
+tool's own engine and CLI, through its own test harness; the member sync through its real alert wrapper) and
+checks the wrapper records each by that tool's own contract, and that the daily health check reads the file as
+intended. ``RealChildTests`` runs the real member tags tool as a child process.
 
 No AutoCount, Shopify, network or scheduled task. Fake data only.
 """
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -28,6 +34,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "directlocal"))
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tests"))
 
 import xb_task_run_status as tr  # noqa: E402
 
@@ -35,6 +42,109 @@ FIXTURE = ROOT / "tests" / "fixtures" / "task_run_status.fake.fixture"
 WRAPPER = ROOT / "directlocal" / "xb_task_run_status.py"
 FINISHED = datetime(2026, 12, 21, 1, 11, 42, tzinfo=timezone.utc)  # 09:11:42 Singapore
 FORBIDDEN_RE = re.compile(r"[0-9]{4}|[\\/]|@")
+
+
+# -- The real result lines of the four jobs ------------------------------------------------------------------
+# Each is (exit code, stdout, stderr) exactly as the wrapper's child gives them, made by the tool's own engine
+# and printer through that tool's own test harness (fake Shopify and AutoCount, fake data). The member sync's
+# line goes through the real errors-only alert wrapper, which is the child the member sync task runs.
+
+def _harness(module, name: str):
+    """A tool's own test harness class, set up outside a test run (its cleanups run in ``_closing``)."""
+
+    case = getattr(module, name)()
+    case.setUp()
+    return case
+
+
+@contextlib.contextmanager
+def _closing(case):
+    try:
+        yield case
+    finally:
+        case.tearDown()
+        case.doCleanups()
+
+
+def _member_sync_line(scenario: str) -> tuple[int, str, str]:
+    import test_member_sync as tms
+    import xb_member_sync as sync
+    import xb_member_sync_alert as alert
+
+    with _closing(_harness(tms, "ChangeLogCursorTests")) as case:
+        direction, overrides = "both", {}
+        if scenario == "alerts":  # a ChangeLog row the sync cannot read: counted, skipped, alert raised
+            case.initialise()
+            case.ac2.changelog += [(1, case.member_xml(57)), (2, "<Member Name=" + chr(34) + "x"), (3, case.member_xml(58))]
+            direction, overrides = "ac2_to_shopify", {"shopify_create_enabled": False}
+        engine = case.engine(**overrides)
+        run_out = io.StringIO()
+        with contextlib.redirect_stdout(run_out):
+            result = engine.run(direction=direction)
+            sync._emit(result)
+        run_code = 3 if result["alerts"] else 0  # the sync's own exit rule (xb_member_sync.main, command run)
+        digest_out = io.StringIO()
+        with contextlib.redirect_stdout(digest_out):
+            sync._emit(sync.ledger_digest(case.temp, hours=alert.DIGEST_HOURS, now=case.now, config=engine.config))
+
+        def runner(argv, timeout):
+            return (run_code, run_out.getvalue(), "") if argv[2] == "run" else (0, digest_out.getvalue(), "")
+
+        out, err = io.StringIO(), io.StringIO()
+        code = alert.run(str(case.temp / "no_settings" / "member_sync.json"), "both", now=lambda: case.now,
+                         runner=runner, stdout=out, stderr=err)
+        return code, out.getvalue(), err.getvalue()
+
+
+def _member_core_line() -> tuple[int, str, str]:
+    import test_member_benefits as tmb
+
+    with _closing(_harness(tmb, "CliTests")) as case:
+        case.run_main("init")
+        code, _, text = case.run_main("observe")
+        return code, text, ""
+
+
+def _member_tags_line() -> tuple[int, str, str]:
+    import test_member_tags as tmt
+
+    with _closing(_harness(tmt, "CliTests")) as case:
+        with contextlib.redirect_stdout(io.StringIO()):
+            case.run_main("init")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = case.run_main("observe")
+        return code, out.getvalue(), ""
+
+
+def _xt_till_line(scenario: str) -> tuple[int, str, str]:
+    import test_xt_till_status as txt
+    import xb_xt_till_status as xt
+
+    with _closing(_harness(txt, "CliTests")) as case:
+        path = str(case.write_config())
+        case.main("init", "--config", path)
+        holder = xt.XtLedger(case.root, clock=lambda: case.now) if scenario == "busy" else None
+        try:
+            code, answer = case.main("observe", "--config", path, factory=case.factory)
+        finally:
+            if holder is not None:
+                holder.close()
+        return code, json.dumps(answer, sort_keys=True, separators=(",", ":")) + "\n", ""
+
+
+@functools.lru_cache(maxsize=None)
+def real_runs() -> dict[str, tuple[str, str, tuple[int, str, str]]]:
+    """{case: (job, mode, (exit, stdout, stderr))} from the real tools."""
+
+    return {
+        "member_sync_clean": ("member_sync", "run", _member_sync_line("clean")),
+        "member_sync_alerts": ("member_sync", "run", _member_sync_line("alerts")),
+        "member_core_clean": ("member_core", "observe", _member_core_line()),
+        "member_tags_clean": ("member_tags", "observe", _member_tags_line()),
+        "xt_till_status_clean": ("xt_till_status", "observe", _xt_till_line("clean")),
+        "xt_till_status_busy": ("xt_till_status", "observe", _xt_till_line("busy")),
+    }
 
 
 class FakeFolder:
@@ -49,7 +159,7 @@ class FakeFolder:
 
 
 class WrapperTests(unittest.TestCase):
-    def make(self, answer=(0, '{"status": "ok", "alerts": [], "stopped": null}\n', "err line\n"), error=None):
+    def make(self, answer, error=None):
         self.calls, self.written = [], []
         self.out, self.err = io.StringIO(), io.StringIO()
 
@@ -75,7 +185,7 @@ class WrapperTests(unittest.TestCase):
         }
         for (job, mode), expected in cases.items():
             with self.subTest(job=job):
-                wrapper = self.make()
+                wrapper = self.make(real_runs()[job + "_clean"][2])
                 self.assertEqual(wrapper.run(job, "C:\\cfg.json", mode=mode, status_dir="C:\\status"), 0)
                 (argv, timeout), = self.calls
                 self.assertEqual(argv[0], "C:\\Python\\python.exe")
@@ -140,8 +250,9 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual(self.status_line(), line)
 
     def test_the_fixture_is_what_the_writer_builds(self):
+        code, out, _ = real_runs()["member_tags_clean"][2]
         built = tr.build_status(job="member_tags", finished=FINISHED, mode="observe",
-                                run=tr.removals.judge_run(0, {"status": "ok"}))
+                                run=tr.judge_run(tr.JOBS["member_tags"], code, tr.removals.last_json(out)))
         self.assertEqual(built, json.loads(FIXTURE.read_text(encoding="utf-8")))
         self.assertEqual(list(built), list(tr.STATUS_KEYS))
 
@@ -165,6 +276,69 @@ class WrapperTests(unittest.TestCase):
                     tr.main(argv)
                 self.assertEqual(caught.exception.code, 2)
 
+
+class RealResultLineTests(unittest.TestCase):
+    """Each job's answer is read by that tool's own output contract (G2 r1 M1, L1 on PR 541): the real lines the
+    four tools print, through the wrapper, then through the daily health check's reader for that job."""
+
+    EXPECTED = {
+        # The member sync says completed / completed_with_alerts (never "ok"), passed through its alert wrapper.
+        "member_sync_clean": ("completed", 0),
+        "member_sync_alerts": ("completed_with_alerts", 3),
+        "member_core_clean": ("completed", 0),
+        "member_tags_clean": ("completed", 0),
+        "xt_till_status_clean": ("completed", 0),
+        # The XT till run found the run of the hour before still holding the ledger: nothing done, exit 0 (#508).
+        "xt_till_status_busy": ("busy", 0),
+    }
+
+    def test_each_real_result_line_is_recorded_by_its_tool_contract(self):
+        import xb_daily_health as health
+
+        self.assertEqual(set(real_runs()), set(self.EXPECTED))
+        for case, (job, mode, answer) in real_runs().items():
+            with self.subTest(case=case):
+                out, err, written = io.StringIO(), io.StringIO(), []
+                wrapper = tr.TaskRunStatus(runner=lambda argv, timeout: answer, clock=lambda: FINISHED, stdout=out,
+                                           stderr=err, folder_factory=lambda f, c: FakeFolder(f, c, written))
+                code = wrapper.run(job, "C:\\cfg.json", mode=mode, status_dir="C:\\s")
+                result, exit_code = self.EXPECTED[case]
+                self.assertEqual((code, answer[0]), (exit_code, exit_code))  # the tool's exit, passed through
+                self.assertEqual(out.getvalue(), answer[1])
+                (status,) = written
+                self.assertEqual((status["result"], status["exit"], status["refusal_code"]), (result, exit_code, None))
+                rules = health.TaskRunRules(job)
+                self.assertTrue(rules.valid(status), status)
+                self.assertEqual(rules.reasons(status, FINISHED), ([], {}))  # OK: not a refused or failed run
+
+    def test_a_job_reads_only_its_own_words(self):
+        """Default-deny per tool: another tool's word for a finished run, or a busy answer from a job that never
+        says busy (or with another exit code), is no answer."""
+        cases = [
+            ("member_sync", "run", (0, '{"status": "ok"}\n', "")),
+            ("member_sync", "run", (0, '{"status": "busy", "code": "ledger_locked_by_another_owner"}\n', "")),
+            ("member_tags", "observe", (0, '{"status": "completed"}\n', "")),
+            ("member_core", "observe", (3, '{"status": "completed_with_alerts"}\n', "")),
+            ("member_tags", "observe", (0, '{"status": "busy", "code": "ledger_locked_by_another_owner"}\n', "")),
+            ("xt_till_status", "observe", (3, '{"status": "busy", "code": "ledger_locked_by_another_owner"}\n', "")),
+        ]
+        for job, mode, answer in cases:
+            with self.subTest(job=job, answer=answer):
+                written = []
+                wrapper = tr.TaskRunStatus(runner=lambda argv, timeout: answer, clock=lambda: FINISHED,
+                                           stdout=io.StringIO(), stderr=io.StringIO(),
+                                           folder_factory=lambda f, c: FakeFolder(f, c, written))
+                self.assertEqual(wrapper.run(job, "C:\\cfg.json", mode=mode, status_dir="C:\\s"), answer[0])
+                self.assertEqual(written[0]["result"], "no_answer")
+
+    def test_busy_is_only_an_xt_till_run_that_exited_0(self):
+        good = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        busy = dict(good, job="xt_till_status", result="busy")
+        tr.check_status(busy)
+        for bad in (dict(busy, job="member_tags"), dict(busy, exit=3), dict(busy, run_stopped="writer_busy"),
+                    dict(busy, job="member_sync", mode="run")):
+            with self.subTest(bad=bad), self.assertRaises(tr.removals.StatusError):
+                tr.check_status(bad)
 
 
 class FolderTests(unittest.TestCase):

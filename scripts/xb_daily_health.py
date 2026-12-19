@@ -1017,13 +1017,16 @@ class TaskRunRules:
     the wrapper's own tests also check). Default-deny: a file that is not exactly that shape, or names another job,
     is ``status_missing``. Only the job, the result code and the exit code are read. The reader adds the age
     reasons; this adds the last run's result. A refused or crashed run already sends that job's own error email,
-    so both are WARN here (they repeat each morning only while the last run still ends that way)."""
+    so both are WARN here (they repeat each morning only while the last run still ends that way). ``busy`` (XT till
+    status only, exit 0) is a run that found the run of the hour before still holding its ledger and did nothing;
+    the next run tries again, so it is not a failed run (OK)."""
 
     schema = "xb.directlocal.task_run.status.v1"
     keys = ("schema", "job", "finished_at", "mode", "result", "exit", "refusal_code", "run_stopped")
     results = ("completed", "completed_with_alerts", "refused", "stopped_at_limit", "no_answer", "crashed",
-               "not_started")
+               "not_started", "busy")
     failed = ("stopped_at_limit", "no_answer", "crashed", "not_started")
+    busy_jobs = ("xt_till_status",)
     modes = {"member_sync": ("run",), "member_core": ("observe", "apply"), "member_tags": ("observe", "apply"),
              "xt_till_status": ("observe", "apply")}
     finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
@@ -1043,6 +1046,8 @@ class TaskRunRules:
         if status["mode"] not in self.modes[self.job] or status["result"] not in self.results:
             return False
         if not is_whole(status["exit"], self.exit_min, self.exit_max):
+            return False
+        if status["result"] == "busy" and (self.job not in self.busy_jobs or status["exit"] != 0):
             return False
         refused = status["result"] == "refused"
         if (status["exit"] == 2) != refused or (status["refusal_code"] is not None) != refused:

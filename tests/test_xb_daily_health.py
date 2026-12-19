@@ -2378,6 +2378,14 @@ class VmJobRunTests(unittest.TestCase):
         e = vm_judge("member_tags", task_run_status("member_tags", "2026-11-19T06:11:42+08:00",
                                                      result="completed_with_alerts", exit=3, run_stopped="writer_busy"))
         self.assertEqual(e["verdict"], "OK")
+        # G2 r1 L1 on PR 541: an XT till run that found the run before still holding the ledger did nothing and
+        # exited 0 (#508); it is not a failed run. Only the XT till job says busy, and only with exit 0.
+        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00", result="busy"))
+        self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
+        for job, exit_code in (("member_core", 0), ("xt_till_status", 3)):
+            with self.subTest(job=job, exit=exit_code):
+                e = vm_judge(job, task_run_status(job, "2026-11-19T07:16:02+08:00", result="busy", exit=exit_code))
+                self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["status_missing"]))
 
     def test_not_installed_jobs_are_not_judged(self):
         e = vm_judge("member_sync", None, expected="not_installed")
@@ -2390,7 +2398,8 @@ class VmJobRunTests(unittest.TestCase):
         self.assertTrue(rules.valid(fixture))
         self.assertEqual(health.TaskRunRules.keys, task_run.STATUS_KEYS)
         self.assertEqual(health.TaskRunRules.schema, task_run.STATUS_SCHEMA)
-        self.assertEqual(set(health.TaskRunRules.results), set(task_run.removals.RESULTS))
+        self.assertEqual(health.TaskRunRules.results, task_run.RESULTS)
+        self.assertEqual(health.TaskRunRules.busy_jobs, tuple(j for j in VM_JOBS if task_run.JOBS[j].busy))
         self.assertEqual({job: health.TaskRunRules.modes[job] for job in VM_JOBS},
                          {job: task_run.JOBS[job].modes for job in VM_JOBS})
         hostile = [dict(fixture, exit=True), dict(fixture, exit=2), dict(fixture, mode="apply", job="member_sync"),
