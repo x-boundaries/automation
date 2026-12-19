@@ -1811,6 +1811,39 @@ class CodePhoneG2Round1Tests(Base):
                          (1, 1, 1))
         self.assertNotIn("match_source:code_phone", counts)
 
+    def test_p4e_foreign_code_phone_is_looked_up_in_its_one_form_only(self):
+        """#355 row 11 (PR 525 G2 L3): a foreign code phone is read from
+        AutoCount in its one member-number form only. No Singapore form is
+        made from it, even when its last 8 digits look like a Singapore
+        mobile: the Singapore members holding those digits (8-digit or 65
+        form) are never read, so their receipts never count for this code."""
+        foreign = "852" + local(1)  # fake, built in code; its last 8 digits are local(1)
+        self.shopify.add(make_code(1, code_phone=foreign))
+        for member_no in (foreign, local(1), sg(1)):
+            self.book.members[member_no] = "GUEST"
+        self.book.receipt(foreign, date(2026, 11, 20))
+        self.book.receipt(local(1), date(2026, 11, 21))
+        self.book.receipt(sg(1), date(2026, 11, 22))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual({numbers for numbers, _start, _end in self.book.calls}, {(foreign,)})
+        self.assertEqual((counts.get("till_status:matched"), counts.get("match_source:code_phone"), counts.get("in_store_uses")),
+                         (1, 1, 1))
+
+    def test_p4f_8_digit_foreign_code_phone_keeps_its_plus_and_one_form(self):
+        """#355 row 13 (PR 525 G2 L7), the till side: the codes workflow
+        writes a foreign number of 8 digits in all with its ``+`` (its 8
+        digits alone would read as Singapore). The reader takes it as that
+        foreign number, looked up in its one form, never as 65 + the digits."""
+        written = "+" + local(3)
+        self.assertEqual(xt.parse_code_phone({"metafield": {"value": written}}), (local(3), False))
+        self.assertEqual(xt.parse_code_phone({"metafield": {"value": local(3)}}), (sg(3), False), "8 digits alone are Singapore")
+        self.shopify.add(make_code(1, code_phone=xt.parse_code_phone({"metafield": {"value": written}})[0]))
+        self.book.members[sg(3)] = "GUEST"
+        self.book.receipt(sg(3), date(2026, 11, 20))
+        counts = self.run_engine(code_phone_enabled=True)["counts"]
+        self.assertEqual({numbers for numbers, _start, _end in self.book.calls}, {(local(3),)})
+        self.assertEqual((counts.get("match_source:code_phone"), counts.get("in_store_uses", 0)), (1, 0), "65 + the digits is not read")
+
     def test_p4d_two_different_foreign_code_phones_on_one_customer_conflict(self):
         """The conflict rule holds for foreign numbers too."""
         self.shopify.add(make_code(1, customer_n=5, code_phone="44" + "7" * 10))
