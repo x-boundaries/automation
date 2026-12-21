@@ -178,6 +178,16 @@ on:
       # checker's copy of that contract to the wrapper and to the shared fixture.
       - "directlocal/xb_member_removals_status.py"
       - "tests/fixtures/member_removals_status.fake.fixture"
+      # The "Not yet proven" list (#268) reads the file of the VM write-proof writer: its tests pin the
+      # checker's copy of that contract to the writer and to the shared fixture; the installer's
+      # Windows PowerShell 5.1 dry-run tests run in the same suite.
+      - "directlocal/xb_write_proof_status.py"
+      - "tests/test_write_proof_status.py"
+      - "tests/fixtures/write_proof_status.fake.fixture"
+      - "config/write_proof_status.example.json"
+      - "scripts/install_write_proof_task.ps1"
+      - "tests/test_write_proof_installer_ps.py"
+      - "docs/autocount2-automation/write_proof_status_runbook.md"
       # The courier statements job (#342 S2) reads the status file the courier downloader's daily run
       # writes: its tests pin the checker's copy of that contract (codes, exits, keys) to the downloader
       # and to the shared fixture, and run the real daily run against a fake portal.
@@ -308,6 +318,8 @@ on:
       - "dashboards/ap_approvals/approval_page.html"
       - "tests/test_ap_approval_page.py"
       - "tests/fixtures/ap_approval_page_stub.js"
+      # The page's column lists must equal the shared Sheet contract (#197 v2): a header change there reruns it.
+      - "n8n-workflows/shared/xb_ap_approvals.js"
   workflow_dispatch:
 
 # A new push to a pull request cancels that pull request's older run; manual runs each get

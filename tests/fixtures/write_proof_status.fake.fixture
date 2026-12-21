@@ -1,0 +1,45 @@
+{
+  "schema": "xb.directlocal.write_proof.status.v1",
+  "written_at": "2026-12-19T07:25:03+08:00",
+  "tools": {
+    "member_core": {
+      "read": "ok",
+      "book": "live",
+      "write_switch": true,
+      "actions": {
+        "upgrade": {"count": 1, "first_at": "2026-12-18T23:07", "times": ["2026-12-18T23:07"]},
+        "extend": {"count": 0, "first_at": null, "times": []}
+      }
+    },
+    "member_tags": {
+      "read": "ok",
+      "book": "live",
+      "write_switch": false,
+      "actions": {
+        "add": {"count": 10, "first_at": "2026-12-10T10:00", "times": ["2026-12-10T10:09", "2026-12-10T10:08", "2026-12-10T10:07", "2026-12-10T10:06", "2026-12-10T10:05", "2026-12-10T10:04", "2026-12-10T10:03", "2026-12-10T10:02", "2026-12-10T10:01", "2026-12-10T10:00"]},
+        "remove": {"count": 0, "first_at": null, "times": []}
+      }
+    },
+    "member_removals": {
+      "read": "ok",
+      "book": "live",
+      "write_switch": false,
+      "actions": {
+        "expire": {"count": 0, "first_at": null, "times": []},
+        "revoke": {"count": 0, "first_at": null, "times": []},
+        "restore": {"count": 0, "first_at": null, "times": []}
+      }
+    },
+    "xt_till": {
+      "read": "ok",
+      "book": "live",
+      "write_switch": true,
+      "actions": {
+        "limit_lowered": {"count": 1, "first_at": "2026-12-18T22:27", "times": ["2026-12-18T22:27"]},
+        "limit_raised": {"count": 0, "first_at": null, "times": []},
+        "closed": {"count": 0, "first_at": null, "times": []},
+        "undo": {"count": 0, "first_at": null, "times": []}
+      }
+    }
+  }
+}
