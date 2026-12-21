@@ -1,16 +1,19 @@
 # AP approvals (approve before posting into AutoCount)
 
-A consignment invoice that the consignment invoice check filed as `MATCH` gets one row in a private Google Sheet,
-`AP approvals`. A person approves it there (or on the approval page); only then does the AutoCount AP poster on the
+A consignment invoice that the consignment invoice check filed as `MATCH`, and (from v2) a supplier bill of a
+known payable that the invoice reader filed, gets one row in a private Google Sheet, `AP approvals`. A person approves it there (or on the approval page); only then does the AutoCount AP poster on the
 AutoCount server key it as a Purchase Invoice. The poster's answer comes back into the same row. Nothing is ever
 posted without a tick, and this lane never touches AutoCount itself.
 
-Status: **built, off**. Four inactive n8n exports, a change to the consignment check (switched off by its
+Status: **built, off**. Five inactive n8n exports (v2 adds `AP Approvals - Refresh Lists` and the bill rows; its
+own live steps are under [v2: supplier bills](#v2-supplier-bills)), a change to the consignment check (switched off by its
 `approval_rows` setting) and two new kinds in `XB Accounts Notice Email`. Every live step below needs its own owner
 OK. The AutoCount AP poster is a separate lane (`autocount-ap-poster/`, its own switch-on holds).
 
 ```text
 consignment check (MATCH) --> AP Approvals - Add Row --> Sheet row WAITING + pending/<row_id>.json
+invoice reader (bill, v2)  --> AP Approvals - Add Row --> supplier table --> row WAITING (codes filled) or NO_SUPPLIER
+every hour at :45         --> AP Approvals - Refresh Lists --> Lists tab (AutoCount creditors, accounts, tax codes)
 person ticks Approve      --> AP Approvals - Sync (every 15 min) --> approved/<row_id>.json, row APPROVED
 AutoCount AP poster       --> results/<row_id>.json --> Sync copies it into the row: POSTED / HELD / CANCELLED / DRY_RUN
 person ticks Undo (POSTED) --> Sync --> undo/<row_id>.json, row UNDO_REQUESTED --> poster cancels the PI
@@ -25,8 +28,9 @@ every day 09:00           --> AP Approvals - Daily Notices --> accounts: what wa
 | `n8n-workflows/ap_approvals_save_queue_file.workflow.json` | AP Approvals - Save Queue File | called by Add Row and Sync | creates or replaces one queue file by name in its folder, reads it back (name, folder, size, SHA-256) |
 | `n8n-workflows/ap_approvals_sync.workflow.json` | AP Approvals - Sync Ticks And Results | every 15 minutes, or by hand | turns ticks into queue files and the poster's results into row statuses |
 | `n8n-workflows/ap_approvals_daily_notices.workflow.json` | AP Approvals - Daily Notices | every day at 09:00, or by hand | sends `AP_APPROVE` and `AP_POSTED` through `XB Accounts Notice Email` |
+| `n8n-workflows/ap_approvals_refresh_lists.workflow.json` | AP Approvals - Refresh Lists | every hour at :45, or by hand | copies the AutoCount creditors, GL accounts and tax codes from the AR/AP export folder into the `Lists` tab (read back) |
 
-All four use the Google Drive OAuth2 credential of the intake account (digital@) for Drive and for the Sheets API
+All five use the Google Drive OAuth2 credential of the intake account (digital@) for Drive and for the Sheets API
 (the Drive scope covers the Sheet's values; no separate Sheets credential). Errors go through `XB Ops Alert Email`
 under the consignment check's system `CONSIGN-INV`, with keys starting `ap_approvals:`. The shared Sheet and hash
 code lives in `n8n-workflows/shared/xb_ap_approvals.js`; `python n8n-workflows/scripts/generate_ap_approvals_code.py`
@@ -34,34 +38,41 @@ copies it into the Code nodes (edit the shared file, never a node).
 
 ## The Sheet `AP approvals`
 
-One spreadsheet owned by digital@, one tab named `Approvals`. Row 1 holds these headers (exact text, any order:
+One spreadsheet owned by digital@ with three tabs: `Approvals` (below), `Suppliers` and `Lists` (v2, see
+[The Suppliers and Lists tabs](#the-suppliers-and-lists-tabs)). The `Approvals` tab: Row 1 holds these headers (exact text, any order:
 columns are found by header name, so a moved column still works; a missing or doubled header stops the run):
 
 | Column | Who writes it | What it holds |
 | --- | --- | --- |
-| `row_id` | automation | `consign-` + 16 hex characters of SHA-256 of the intake key: the same invoice always gets the same row. Never edit it. |
+| `row_id` | automation | `consign-` + 16 hex characters of SHA-256 of the intake key: the same invoice always gets the same row. A bill (v2): its source (`energygrid`, `simba`, `courier`, `town_council`, `ap_inbox`) + `-` + 16 hex characters of SHA-256 of source, registration number (or sender when none) and the invoice number in capitals. Never edit it. |
 | `supplier` | automation | the supplier name from the consignment supplier table |
 | `invoice_no`, `invoice_date`, `due_date` | automation | from the invoice (`due_date` may be empty) |
 | `total` | automation | the invoice total, a decimal string such as `318.50` |
-| `check_result` | automation | always `MATCH` |
+| `check_result` | automation | `MATCH` (consignment); a bill: what the reader found |
 | `pdf_link`, `check_note_link` | automation | Drive links to the filed invoice PDF and the check note |
 | `approve` | people | checkbox: tick to approve this invoice for posting |
 | `undo` | people | checkbox: tick on a `POSTED` row to cancel its PI |
-| `status` | automation | `WAITING`, `APPROVED`, `UNDO_REQUESTED`, `DRY_RUN`, `HELD`, `POSTED`, `CANCELLED` |
+| `status` | automation | `WAITING`, `APPROVED`, `UNDO_REQUESTED`, `DRY_RUN`, `HELD`, `POSTED`, `CANCELLED`, `NO_SUPPLIER` (v2, bills only) |
 | `status_at` | automation | when the status was last set (`YYYY-MM-DDTHH:MM:SS+08:00`) |
 | `ac2_doc_no` | automation | the AutoCount PI number once posted |
 | `note` | automation | what happened, in plain words, and what to do next |
+| `creditor_code`, `account_code`, `tax_code` (v2) | automation, then people | a bill's AutoCount creditor, expense account and tax code, filled from the supplier table when the row is added. People may change them while the row is `WAITING` with both boxes clear (on the approval page or in the Sheet); the approval takes them as they are at the tick. Empty on consignment rows. |
+| `check_flags` (v2) | automation | what the reader found odd on a bill, comma-separated: `sums_off`, `gst_off`, `not_in_pdf`, `scanned`, `supplier_mismatch`, `date_odd`, `total_jump` |
 
 The item lines (our item codes, quantities, unit costs) stay out of the Sheet: they are in the pending file.
 Rows are matched by `row_id`, never by position. The protected columns stop staff from sorting the Sheet: use a
 filter view (Data, Filter views) to sort or filter for yourself. People may add their own columns to the right; the
-automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the ticks.
+automation writes only `status`, `status_at`, `ac2_doc_no` and `note` (and, on a bill moving from `NO_SUPPLIER` to
+`WAITING`, `supplier` and the three codes), never the ticks. Format the three code columns as plain text (Format >
+Number > Plain text), so a code such as `0100-000` keeps its leading zero.
 
 ### What each status means and what to do
 
 | Status | Meaning | What a person does |
 | --- | --- | --- |
-| `WAITING` | checked as MATCH, not approved yet | open the PDF and check note, then tick **Approve** |
+| `WAITING` | checked as MATCH, or a bill with a supplier, not approved yet | open the PDF and check note (a bill: its codes and red flags), then tick **Approve** |
+| `NO_SUPPLIER`, note `No matching supplier (no_mapping)` | a bill no supplier-table row matches; it cannot be approved, and a tick on it does nothing | add a supplier-table row (approval page: **Add to supplier table**). The next sync (within 15 minutes) moves the row to `WAITING` with the codes filled, if both boxes are clear |
+| `NO_SUPPLIER`, note `No matching supplier (creditor_missing)` | the supplier table sends the bill to a creditor that is not an active AutoCount creditor | ask accounts to create the creditor in AutoCount (it reaches the `Lists` tab within about an hour), or point the supplier-table row at the right creditor. Then as above |
 | `APPROVED` | the approved file is written; the poster picks it up on its next run | nothing (unticking Approve does not withdraw it) |
 | `DRY_RUN` | the poster is in dry run: it says whether it would post or hold; nothing was posted | nothing; read the note |
 | `HELD`, note `Held (...)` | a check failed before AutoCount was called (reason codes in the note); the poster keeps the approval and checks it again on every run | fix the cause (for example the supplier or item mapping in AutoCount): the poster then posts it by itself and the row turns `POSTED`. Ticking again changes nothing. To drop a held invoice for good, ask the automation owner |
@@ -74,6 +85,44 @@ automation writes only `status`, `status_at`, `ac2_doc_no` and `note`, never the
 A `POSTED` row whose undo was refused keeps `POSTED` with the note `Undo refused (<reason>)`: clear **Undo**, wait
 until the note is back to `Posted into AutoCount.` (the next sync), then tick it again to retry. A box cleared and
 ticked again between two syncs counts as never cleared. Ticking both boxes, or **Undo** on a row that is not posted, only sets a note.
+
+## The Suppliers and Lists tabs
+
+v2 (owner decisions INT-AUT197-002 and -004). Each tab's row 1 holds its headers (exact text, any order).
+
+`Suppliers` (the supplier table: which AutoCount creditor, account and tax code each kind of bill posts to; anyone
+who can approve may edit it, on the approval page or in the Sheet; accounts create the creditors themselves in
+AutoCount):
+
+| Column | What it holds |
+| --- | --- |
+| `source` | `energygrid`, `simba`, `courier`, `town_council`, `ap_inbox` (the AP inbox Drive folder), or `consignment` |
+| `match_value` | the registration number printed on the bill, or the sender address; compared without case or spaces. Empty: every bill of that source. An `ap_inbox` row must have one |
+| `supplier_label` | the supplier name written into the Sheet row (2 to 60 characters) |
+| `handling` | `post` for bills; `consignment` on the `consignment` rows, which only document the consignment path (they never change a consignment row) |
+| `creditor_code`, `account_code`, `tax_code` | the AutoCount codes a bill gets when its row is added (`tax_code` for lines with GST) |
+| `nontax_code` | the tax code for lines without GST. Optional, but a bill with such a line is not sent for posting until its row has one (note `Not sent for posting: ...`) |
+| `note` | for people; never read |
+
+A bill matches the rows of its source whose `match_value` equals its registration number or sender, or is empty.
+Exactly one matching row: the bill gets its codes. None: `NO_SUPPLIER (no_mapping)`. Two or more: nothing is
+written and the alert `AP_SUPPLIER_AMBIGUOUS` gives the bill's row id, last 3 characters only (it does not name the
+supplier-table rows: look for the rows of that source that match the bill); a damaged row a bill would match gives
+`AP_SUPPLIERS_INVALID`. Format the code columns as plain text here too.
+
+`Lists` (written every hour at :45 by AP Approvals - Refresh Lists, never by people): `creditor_code`,
+`creditor_name`, `creditor_active`, `account_code`, `account_name`, `account_type`, `account_active`, `tax_code`,
+`tax_rate`, `tax_description`, `as_at`. The three lists sit side by side, one code per row, from three CSV files in
+the AR/AP export folder (`ac2_folder_id`): `ap_parties_latest.csv` (code, name, active), `ac2_accounts_latest.csv`
+(code, name, type, active) and `ac2_tax_codes_latest.csv` (code, rate, description), each found by exact name,
+exactly one of each. The AutoCount side writes them (the AutoCount list export, plan slice R1). A creditor counts as active only when
+`creditor_active` is `TRUE`.
+
+The `Lists` tab is what Add Row, Sync and the page check codes against. If its header is wrong, bills stop (no bill
+row is added or approved; alert `AP_LISTS_COLUMNS`) while consignment rows carry on. But Add Row and Sync read the
+`Approvals`, `Suppliers` and `Lists` tabs in one batch, so a missing or renamed `Suppliers` or `Lists` tab stops them
+for every row, consignment included, with the alert `AP_SHEET_READ_FAILED`: put the tab back under its exact name.
+(The page is different: it still approves consignment invoices without those tabs.)
 
 ## The queue files (the contract with the AutoCount AP poster)
 
@@ -88,8 +137,20 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   `MATCH`, `lines` (`item_code` = our AutoCount item code from our sales report, `description`, `qty`, `unit_cost`
   before GST), `subtotal`, `tax`, `total`, `pdf_sha256`, `drive_link`. Every amount and quantity is an exact decimal
   string. `payload_sha256` is SHA-256 of the canonical JSON (keys sorted, no whitespace).
+- `pending/<row_id>.json` for a bill (v2): `{ schema: "xb.ap_posting.pending.v2", row_id, created_at, payload,
+  payload_sha256 }`. The payload is the reader's bill request less its routing fields: `kind` `expense_ap`, `source`, `sender`, `reg_no`, `printed_supplier`, `invoice_no`, `invoice_date`, `due_date`, `currency` `SGD`,
+  `lines` (`description`, `amount`, `taxable`), `subtotal`, `tax`, `total`, `pdf_sha256`, `check_flags` and the
+  Drive links. The codes are not in it: they live in the row until the tick.
 - `approved/<row_id>.json` (Sync, on Approve): `{ schema: "xb.ap_posting.approved.v1", row_id, approved_at, payload,
-  payload_sha256 }`, the stored payload unchanged. A new tick on a row back at `WAITING` (after a `Not posted` hold)
+  payload_sha256 }`, the stored payload unchanged. For a bill (v2): `{ schema: "xb.ap_posting.approved.v2", row_id,
+  approved_at, kind: "expense_ap", codes: { creditor_code, account_code, tax_code, nontax_code }, payload,
+  payload_sha256 }`: the stored payload unchanged, and the codes as they are in the row at the tick (plus the
+  supplier table's `nontax_code`). A tick whose codes are not usable (not in the `Lists` tab, not active, or the
+  supplier table no longer has exactly one row for the bill) writes nothing: the row stays `WAITING` with the note
+  `Not sent for posting: <problem>. ...`. Approve stays ticked, and the bill is sent at the next sync once the problem
+  is fixed, with no new tick (clear Approve in the Sheet to stop it). The page cannot change a ticked row, so a code of
+  the row is fixed in the Sheet (or added or reactivated in AutoCount); a supplier-table problem is fixed on the page's
+  supplier table or in the `Suppliers` tab. A new tick on a row back at `WAITING` (after a `Not posted` hold)
   writes a new `approved_at` (the poster posts each approval at most once).
 - `undo/<row_id>.json` (Sync, on Undo of a `POSTED` row): `{ schema: "xb.ap_posting.undo.v1", row_id, requested_at }`.
 - `results/<row_id>.json` (the poster): `status`, `ac2_doc_no`, `reason`, `at` and so on, plus the key of what it
@@ -104,7 +165,10 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
   take approval answers; `UNDO_REQUESTED`, `POSTED` and `CANCELLED` rows take undo answers. A new PI for a
   `CANCELLED` or `WAITING` row is never copied: alert `AP_RESULT_POSTED_AFTER_UNDO`.
 
-Add Row refuses (answer `rejected`, nothing written) what the poster would refuse: an unknown key, a bad supplier
+Add Row refuses (answer `rejected`, nothing written) what the poster would refuse. For a bill (v2, input `kind`
+`expense_ap`): an unknown key, kind, source or currency, a bad sender, registration number or printed supplier name,
+an unknown flag, more than 50 lines, a line without `description`, `amount` or `taxable`, lines that do not add up,
+or links that are not Drive links. For a consignment invoice: an unknown key, a bad supplier
 name or invoice number, more than 100 lines, a quantity or cost with more than 4 decimals, lines that do not add up
 to the subtotal within S$0.05, or a subtotal plus tax that is not the total within S$0.01.
 
@@ -114,8 +178,11 @@ Through `XB Accounts Notice Email` (the closed contract: docs/accounts_notice_em
 notice is one table-first email: a status word, one top line, one table **Supplier / Invoice / Dated / Status** (up to
 20 rows, then "And <n> more"), and a Next line that names the approval page (with its link) and the Sheet.
 
-- `AP_APPROVE`, every day at 09:00 when rows are `WAITING`: title "<n> invoices to approve", status TO DO, one row per
-  waiting invoice with a `WAITING` badge. Ref `apapprove:<date>`, so one per day.
+- `AP_APPROVE`, every day at 09:00 when rows are `WAITING` or `NO_SUPPLIER`: title "<n> invoices to approve", status
+  TO DO, one row per waiting invoice with a `WAITING` badge, and (v2) one per `NO_SUPPLIER` bill with a `CHECK` badge
+  and the line "No matching supplier: add a supplier-table row on the approval page" (or "...: the creditor is not in
+  AutoCount yet (ask accounts)"). The top line counts both ("3 waiting, 1 no supplier"). Ref `apapprove:<date>`, so
+  one per day.
 - `AP_POSTED`, every day at 09:00 when the poster answered in the last 24 hours: title "Invoice posting, last 24
   hours", the counts as the top line, one row per answer: Posted (green, with the AutoCount number under the
   supplier), Held (amber: "Tried again by itself (<reason codes>)", or "Tried again tonight by itself, no action needed
@@ -134,8 +201,8 @@ refuses anything that is not identical, so the notice email and Daily Notices mu
 A private claude.ai artifact (source `dashboards/ap_approvals/approval_page.html`; a copy is kept in the private
 mailbox).
 It finds the Sheet by itself: the viewer's own Google Drive connector (`search_files`) looks for spreadsheets titled
-exactly `AP approvals` that the viewer can see, and the page reads only the fixed tab `Approvals`. Exactly one match
-is read, after its row 1 is checked against the 15 headers; none, or more than one (each listed with a link), stops
+exactly `AP approvals` that the viewer can see, and the page reads only the fixed tabs `Approvals`, `Suppliers` and
+`Lists`. Exactly one match is read, after its row 1 is checked against the 19 headers; none, or more than one (each listed with a link), stops
 with a plain message and reads nothing, so the page never guesses between copies. Keep one spreadsheet with that
 exact title and share it with each approver (editor). A small **Use a different Sheet** link at the foot (also in
 those messages) lets a viewer pick one Sheet by its link; that choice is kept in that browser only, the band says
@@ -152,6 +219,27 @@ viewer's Google Drive connector (tool `search_files`), Google Sheets connector (
 `update_values`) and edit access to the Sheet. Offline tests: `tests/test_ap_approval_page.py` (the real page in
 headless Chrome behind fake connectors, fake rows only).
 
+v2 adds, for bills:
+
+- A **No matching supplier** section first (and a red count tile): `NO_SUPPLIER` bills, with no Approve button.
+  `no_mapping`: **Add to supplier table** opens a form filled from the bill (source, the registration number or
+  sender from the note, the supplier name); the creditor, account and tax codes are chosen from the `Lists` tab
+  (active codes only). `creditor_missing`: **Change the creditor** on its one matching supplier-table row, or ask
+  accounts to create it.
+- On each waiting bill: three drop-downs (creditor, account, tax code). A change re-reads the row and writes that one
+  cell only while the row is `WAITING` with both boxes clear and the cell is unchanged since the page read it. A
+  code that is not in the list or not active is shown as "(not usable)" and blocks Approve. The reader's flags show
+  as red chips.
+- Approve on a bill also refuses when any of its three codes changed since the page read it ("its AutoCount codes
+  changed since you looked"). **Approve all** leaves out bills whose codes are not usable.
+- A **Supplier table** section lists every row (with what is wrong with it), with **Edit** on `post` rows and **Add
+  a supplier row**. Saving re-reads the tab and refuses when the edited row changed since the form opened, or when
+  another row of the same source would match the same bills (that would stop them: `AP_SUPPLIER_AMBIGUOUS`). It
+  writes only that row's supplier-table cells (other cells untouched), under the last row for an add, then reads
+  them back. Text starting with `=`, `+` or `@` is refused.
+- If the `Suppliers` or `Lists` tab cannot be read, the page says so, bills cannot be changed or approved there, and
+  consignment invoices still can.
+
 ## When it stops
 
 Every failure sends one `XB Ops Alert Email` (system `CONSIGN-INV`, key `ap_approvals:<code>`, row ids by their
@@ -162,7 +250,7 @@ the next run that works acts on them.
 | --- | --- | --- |
 | `AP_SETTINGS_INVALID` | an id in Approval Settings is missing or still a placeholder, or (Daily Notices) `page_url` is not a claude.ai link with a path of at most 80 characters | fill in Approval Settings |
 | `AP_SHEET_COLUMNS` | a header in row 1 is missing, renamed or doubled | restore the header text |
-| `AP_SHEET_READ_FAILED`, `AP_SHEET_WRITE_FAILED` | the Sheets API refused (sharing, credential) | check the Sheet is owned by or shared to digital@ and the credential works |
+| `AP_SHEET_READ_FAILED`, `AP_SHEET_WRITE_FAILED` | the Sheets API refused (sharing, credential), or (v2) the `Suppliers` or `Lists` tab is missing or renamed, which stops every row | check the Sheet is owned by or shared to digital@ and the credential works, and that both tabs are there under their exact names |
 | `AP_SHEET_DUPLICATE_ROW` | two rows have the same `row_id` | delete the extra row (keep the one with the ticks) |
 | `AP_ROW_ID_INVALID`, `AP_ROW_STATUS_UNKNOWN` | a `row_id` or `status` cell was edited by hand | restore it from version history |
 | `AP_SHEET_TARGET_NOT_EMPTY` | the row under the last row has someone's text | clear that row or move the text |
@@ -175,6 +263,12 @@ the next run that works acts on them.
 | `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand); nothing was copied | check that PI in AutoCount and the poster version; the alert repeats every run until the next answer arrives |
 | `AP_RESULT_POSTED_AFTER_UNDO` | the poster posted a new PI for a row that was cancelled | check that PI in AutoCount and cancel it there if it is not wanted; tell the automation owner (the poster should never do this) |
 | `AP_NOTICE_FAILED` | `XB Accounts Notice Email` did not send | check that workflow; tomorrow's run sends again |
+| `AP_SUPPLIER_AMBIGUOUS` (v2) | two or more supplier-table rows match one bill; nothing was written for it | change or clear the extra row (give each a different `match_value`) |
+| `AP_SUPPLIERS_INVALID` (v2) | a supplier-table row a bill would match is damaged (unknown source or handling, a bad code, an `ap_inbox` row without `match_value`) | fix that row; the page lists it with "Fix: ..." |
+| `AP_SUPPLIERS_COLUMNS`, `AP_LISTS_COLUMNS` (v2) | a header in row 1 of the `Suppliers` or `Lists` tab is missing, renamed or doubled; bills stop, consignment rows carry on | restore the header text |
+| `AP_LISTS_FILE_MISSING`, `AP_LISTS_FILE_DUPLICATE` (v2, Refresh Lists) | an AutoCount list file is not in the AR/AP export folder, or is there twice | check the AutoCount list export (the AutoCount list export); the `Lists` tab keeps its last good copy |
+| `AP_LISTS_FILE_INVALID`, `AP_LISTS_TOO_LONG` (v2, Refresh Lists) | a list file has the wrong columns, a bad code, or more rows than the tab may hold | check the AutoCount list export; nothing was written |
+| `AP_LISTS_NOT_READ_BACK` (v2, Refresh Lists) | the `Lists` tab did not read back as written | check the tab's protection (only digital@ edits it); the next hour writes it again |
 
 ### Approval row problems (from the consignment check)
 
@@ -193,7 +287,9 @@ Running the email again files nothing twice, sends no second notice, and adds th
 
 ## Settings (in n8n only)
 
-- **Approval Settings** in each workflow: `spreadsheet_id`, `sheet_tab` (`Approvals`), the folder ids
+- **Approval Settings** in each workflow: `spreadsheet_id`, `sheet_tab` (`Approvals`), (v2, Add Row and Sync)
+  `suppliers_tab` (`Suppliers`) and `lists_tab` (`Lists`), (Refresh Lists) `lists_tab` and `ac2_folder_id` (the AR/AP
+  export folder, `REPLACE_WITH_AC2_ARAP_LATEST_FOLDER_ID`), the folder ids
   (`pending_folder_id`; Sync also `approved_folder_id`, `undo_folder_id`, `results_folder_id`), and for Daily Notices
   `page_url` (the approval page link, `https://claude.ai/` and a path of at most 80 characters, so it fits the
   notices' Next line; or empty).
@@ -253,6 +349,38 @@ Running the email again files nothing twice, sends no second notice, and adds th
    accounts@ with the director and the accounts lead in cc. accounts@ files them under `Automation/Notices` (its
    Gmail filter).
 
+### v2: supplier bills
+
+Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 bill row until every reader of it
+(the page, the poster, Sync, Daily Notices and the notice email) reads v2, and the v2 writers fire only on an
+`expense_ap` request, which only the reader (R5) sends. Each step needs its own owner OK through the Controller.
+
+1. **"OK AP approvals v2 sheet"**: as digital@, add the four new headers (`creditor_code`, `account_code`,
+   `tax_code`, `check_flags`) to the right of `note` in `Approvals`; add the tabs `Suppliers` and `Lists` with their
+   headers; format every code column as plain text; protect `Lists` and the new `check_flags` column so only
+   digital@ edits them (leave the three code columns and `Suppliers` editable by approvers). Add the known payables
+   to `Suppliers` with accounts (`handling` `post`), and the `consignment` rows (`handling` `consignment`). Read back
+   the headers and protections. Safe on its own: v1 readers find columns by name and ignore the extra columns and
+   tabs.
+2. **The poster (R4)**: its own switch-on steps; it must accept `xb.ap_posting.approved.v2` before any bill can be
+   ticked.
+3. **"OK AP approvals v2 page"**: republish the approval page from the merged source to the same link; open it as
+   digital@ and check it reads all three tabs.
+4. **"OK AP approvals v2 workflows"**, in this order, each backed up first and read back after (private values,
+   bindings and published state kept; Code nodes match the export):
+   1. import AP Approvals - Refresh Lists inactive (after the AutoCount list export, R1, writes its files); fill in
+      its Approval Settings; bind the credential; set its error alert workflow id; run it once by hand and read
+      back the `Lists` tab; then activate it;
+   2. update `XB Accounts Notice Email` and AP Approvals - Daily Notices together, back to back and not around
+      09:00 (the notice check now knows `NO_SUPPLIER`);
+   3. update AP Approvals - Add Row (re-publish it; add `suppliers_tab` and `lists_tab` to its settings);
+   4. update AP Approvals - Sync Ticks And Results (same settings).
+5. **The reader (R5)** last: its own switch-on, which is the first time an `expense_ap` request is sent.
+
+Rollback for v2: deactivate Refresh Lists, and stop the reader (R5) from calling Add Row. Bill rows already in the
+Sheet stay; the v1 copies of Add Row, Sync, Daily Notices and the notice email (the step 4 backups) do not know
+`NO_SUPPLIER` or approved v2, so re-apply them only after the bill rows are finished.
+
 ### Rollback
 
 - Stop: deactivate Sync and Daily Notices, and set `approval_rows` to `false`. Ticks then wait; nothing new is
@@ -271,5 +399,10 @@ invalid row, moved columns, a row moved during the write, every result status, r
 undo they answer (a re-held approval, a retried undo, a posting after an undo), re-arming, the undo flow, the daily
 notices (one table each, rebuilt and compared by the real `XB Accounts Notice Email` validator, bad shapes refused,
 both parts rendered by the real Render Email) and the alerts through the real `XB Ops Alert Email`
-validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. `.github/workflows/ap-approvals-tests.yml`
+validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. v2: bill rows (no mapping gives `NO_SUPPLIER`, a
+tick on it is refused and writes no file; a mapping gives `WAITING` with the codes; a changed account at the tick goes
+into approved v2; two matching rows alert and write nothing; consignment unchanged), the supplier table moving a row
+from `NO_SUPPLIER` to `WAITING`, the `NO_SUPPLIER` notice rows, and Refresh Lists. The page tests add the bill
+sections in headless Chrome: add a mapping, change a code then approve, a row changed under the page refused, a
+`NO_SUPPLIER` bill with no Approve, missing tabs. `.github/workflows/ap-approvals-tests.yml`
 runs it with the validator and the shared-code drift check.
