@@ -3,7 +3,7 @@ name: ap-approvals-tests
 on:
   pull_request:
     paths:
-      # AP approvals (#117 G1-AP1): the four inactive exports, their shared code and its generator, the focused
+      # AP approvals (#117 G1-AP1, #197 v2): the five inactive exports, their shared code and its generator, the focused
       # offline test, the runbook, and the exports and test whose real Code nodes that test also runs (the
       # consignment invoice check that adds the rows, XB Accounts Notice Email that checks the notices, XB Ops
       # Alert Email that checks the alerts), the AutoCount AP poster and its offline harness (the real poster's result
@@ -13,6 +13,7 @@ on:
       - "n8n-workflows/ap_approvals_save_queue_file.workflow.json"
       - "n8n-workflows/ap_approvals_sync.workflow.json"
       - "n8n-workflows/ap_approvals_daily_notices.workflow.json"
+      - "n8n-workflows/ap_approvals_refresh_lists.workflow.json"
       - "n8n-workflows/shared/xb_ap_approvals.js"
       - "n8n-workflows/scripts/generate_ap_approvals_code.py"
       - "tests/test_ap_approvals_workflows.py"

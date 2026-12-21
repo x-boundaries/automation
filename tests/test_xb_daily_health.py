@@ -37,6 +37,8 @@ COURIER_FIXTURE = ROOT / "tests" / "fixtures" / "courier_statements_status.fake.
 COURIER_PACKAGE = ROOT / "courier-statement-downloader"
 POSTER_FIXTURE = ROOT / "tests" / "fixtures" / "ap_poster_status.fake.fixture"
 TASK_RUN_FIXTURE = ROOT / "tests" / "fixtures" / "task_run_status.fake.fixture"
+PROOF_FIXTURE = ROOT / "tests" / "fixtures" / "write_proof_status.fake.fixture"
+PROOF_WRITER = ROOT / "directlocal" / "xb_write_proof_status.py"
 SGT = health.SGT
 NOW = datetime(2026, 11, 19, 7, 30, tzinfo=SGT)  # a Thursday
 SECRET = "FAKE-HEALTH-SECRET-0001"
@@ -59,6 +61,8 @@ def raw_settings(tmp, **overrides):
                     "drive_mirror": "XB Drive Mirror of main (weekly)", "checker": "XB-DailyHealth"}
     raw["send"] = dict(raw["send"], webhook_url="http://127.0.0.1:5678/webhook/test-health-path-0001",
                        secret_credential_target="XB test health target")
+    # The optional proof block (#268) only where a test passes one: the other tests keep the event as before.
+    raw.pop("proof")
     raw.update(overrides)
     return raw
 
@@ -153,7 +157,7 @@ def judge(obs=None, records=None, now=NOW, **overrides):
 class SettingsTests(unittest.TestCase):
     def test_example_is_complete_but_refused_until_its_placeholders_are_set(self):
         raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
-        self.assertEqual(set(raw) - {"_comment"}, health.SETTINGS_KEYS)
+        self.assertEqual(set(raw) - {"_comment"}, health.SETTINGS_KEYS | health.OPTIONAL_SETTINGS_KEYS)
         self.assertEqual(set(raw["expected"]), set(health.JOBS))
         self.assertEqual(set(raw["thresholds"]), set(health.THRESHOLDS))
         for name, value in raw["thresholds"].items():
@@ -2446,6 +2450,312 @@ class N8nBackupTests(unittest.TestCase):
         obs = health.observe(health.parse_settings(raw_settings(str(tmp), n8n_backup_folder=str(tmp)), NOW),
                              task_reader=lambda p: [], json_reader=lambda p: None, is_dir=lambda p: True)
         self.assertEqual(obs["n8n_backup_newest"], datetime.fromtimestamp(1700003600, SGT))
+
+
+# --------------------------------------------------------------------------------------------- #
+# The not-yet-proven list (#268, owner decision INT-AUT268-B4-DAILY)
+# --------------------------------------------------------------------------------------------- #
+
+PROOF_NOW = datetime(2026, 12, 19, 7, 30, tzinfo=SGT)  # the first morning after the 18 Dec switch-ons
+
+
+def proof_raw(tmp="C:\\fake-root", stale_hours=6, **tools):
+    """The example's proof block with a fake folder; ``tools`` replaces whole tool entries (None drops one)."""
+
+    raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))["proof"]
+    raw = dict(raw, folder=str(Path(tmp) / "drive" / "write_proof"), stale_hours=stale_hours)
+    for tool, entry in tools.items():
+        if entry is None:
+            raw["tools"].pop(tool)
+        else:
+            raw["tools"][tool] = dict(raw["tools"][tool], **entry)
+    return raw
+
+
+def proof_status(written_at="2026-12-19T07:25:03+08:00", **tools):
+    """The shared fixture (the VM writer's contract), with ``tools`` entries changed: a dict of top-level keys,
+    plus ``actions`` given as {kind: [SGT minutes]} (newest first is not needed)."""
+
+    status = json.loads(PROOF_FIXTURE.read_text(encoding="utf-8"))
+    status["written_at"] = written_at
+    for tool, changes in tools.items():
+        changes = dict(changes)
+        actions = changes.get("actions")
+        if isinstance(actions, dict):
+            changes.pop("actions")
+        status["tools"][tool].update(changes)
+        if isinstance(actions, dict):
+            for kind, times in actions.items():
+                times = sorted(times, reverse=True)
+                status["tools"][tool]["actions"][kind] = {"count": len(times), "first_at": times[-1] if times else None,
+                                                          "times": times[:20]}
+    return status
+
+
+def unread(tool_status, code):
+    return dict(tool_status, read=code, book=None, write_switch=None, actions=None)
+
+
+def proof_settings(raw_proof, tmp="C:\\fake-root", now=PROOF_NOW):
+    return health.parse_settings(raw_settings(tmp, proof=raw_proof), now)
+
+
+def proof_event(status, now=PROOF_NOW, **tools):
+    obs = dict(healthy_obs(), proof_status=status)
+    return health.judge(proof_settings(proof_raw(**tools)), obs, {}, now)
+
+
+def listed(event):
+    return {entry["tool"]: entry for entry in event["proof"]}
+
+
+class WriteProofTests(unittest.TestCase):
+    def test_no_real_action_part_way_and_proven(self):
+        # Fixture: member core 1 upgrade (of 3) since 18 Dec 23:07, tags 10 adds (pilot) with no switch-on date,
+        # removals switch off and nothing done, XT 1 lowered limit at its 22:27 switch-on.
+        status = proof_status(xt_till={"actions": {"limit_lowered": []}})
+        event = proof_event(status)  # the example's proof_from: the minute after the read-back
+        entries = listed(event)
+        self.assertEqual(list(entries), ["member_core", "member_tags", "xt_till"])  # removals: not switched on
+        # Part-way: 1 of 3.
+        self.assertEqual(entries["member_core"], {
+            "tool": "member_core", "read": "ok", "since": "2026-12-18", "days": 1, "last_kind": "upgrade",
+            "last_at": "2026-12-18", "needs": [{"kinds": ["upgrade", "extend"], "min": 3, "have": 1}]})
+        # No real action yet, switch on.
+        self.assertEqual(entries["xt_till"]["needs"], [{"kinds": ["limit_lowered"], "min": 1, "have": 0}])
+        self.assertEqual((entries["xt_till"]["last_kind"], entries["xt_till"]["last_at"]), (None, None))
+        # Tags: adds met; T4, T5 hand checks and a real removal still needed; since the first pilot add.
+        self.assertEqual(entries["member_tags"]["needs"], [{"check": "tags_t4_normal_cap"},
+                                                           {"check": "tags_t5_segment_check"},
+                                                           {"kinds": ["remove"], "min": 1, "have": 0}])
+        self.assertEqual((entries["member_tags"]["since"], entries["member_tags"]["days"]), ("2026-12-10", 9))
+        self.assertEqual(entries["member_tags"]["last_kind"], "add")
+        # Proven: 3 core writes after the switch-on, a later lowered limit: both leave the list.
+        status = proof_status(member_core={"actions": {"upgrade": ["2026-12-18T23:07", "2026-12-19T00:15"],
+                                                       "extend": ["2026-12-19T01:00"]}},
+                              xt_till={"actions": {"limit_lowered": ["2026-12-18T22:27", "2026-12-19T00:27"]}})
+        self.assertEqual(list(listed(proof_event(status))), ["member_tags"])
+
+    def test_proof_counts_only_after_its_start(self):
+        # XT: the 22:27 read-back write is the switch-on itself, not the further lowered limit the owner asked for,
+        # so proof_from is the minute after it.
+        status = proof_status()
+        # Without proof_from, counted from the switch-on minute itself.
+        self.assertNotIn("xt_till", listed(proof_event(status, xt_till={"proof_from": None})))
+        event = proof_event(status)  # the example's proof_from: the minute after the read-back
+        self.assertEqual(listed(event)["xt_till"]["needs"], [{"kinds": ["limit_lowered"], "min": 1, "have": 0}])
+        self.assertEqual(listed(event)["xt_till"]["last_at"], "2026-12-18")
+        # Core: a write before the switch-on (an earlier hand pilot) is not counted toward its 3.
+        status = proof_status(member_core={"actions": {"upgrade": ["2026-12-18T20:00", "2026-12-18T23:30",
+                                                                   "2026-12-19T00:30"]}})
+        self.assertEqual(listed(proof_event(status))["member_core"]["needs"][0]["have"], 2)
+
+    def test_hand_checks_leave_only_when_the_settings_record_them(self):
+        status = proof_status(member_tags={"actions": {"remove": ["2026-12-15T10:00"]}})
+        entries = listed(proof_event(status))
+        self.assertEqual(entries["member_tags"]["needs"], [{"check": "tags_t4_normal_cap"},
+                                                           {"check": "tags_t5_segment_check"}])
+        event = proof_event(status, member_tags={"checks_done": ["tags_t4_normal_cap", "tags_t5_segment_check"]})
+        self.assertNotIn("member_tags", listed(event))
+
+    def test_missing_proof_file_lists_every_tool_as_cant_read(self):
+        event = proof_event(None)
+        entries = listed(event)
+        self.assertEqual(list(entries), list(health.PROOF_TOOLS))
+        for entry in entries.values():
+            self.assertEqual(entry["read"], "file_missing")
+            self.assertEqual((entry["last_kind"], entry["last_at"]), (None, None))
+            self.assertTrue(entry["needs"])
+            self.assertTrue(all(need.get("have", None) is None for need in entry["needs"]))
+        self.assertEqual(entries["member_core"]["since"], "2026-12-18")
+
+    def test_stale_and_invalid_files_are_cant_read_never_proven(self):
+        proven = proof_status(member_core={"actions": {"upgrade": ["2026-12-18T23:10", "2026-12-18T23:20",
+                                                                   "2026-12-18T23:30"]}})
+        stale = dict(proven, written_at="2026-12-19T01:25:03+08:00")  # 6 h 05 min old
+        self.assertEqual(listed(proof_event(stale))["member_core"]["read"], "file_stale")
+        self.assertNotIn("member_core", listed(proof_event(dict(proven, written_at="2026-12-19T01:31:00+08:00"))))
+        future = dict(proven, written_at="2026-12-19T09:31:00+08:00")
+        self.assertEqual(listed(proof_event(future))["member_core"]["read"], "file_stale")
+        for broken in (dict(proven, schema="xb.other"), dict(proven, extra=1), {"tools": {}},
+                       proof_status(member_core={"read": "proven"}), proof_status(member_core={"book": "other"}),
+                       "not a dict"):
+            entries = listed(proof_event(broken))
+            self.assertEqual({entry["read"] for entry in entries.values()}, {"file_invalid"}, broken)
+            self.assertIn("member_core", entries)
+        self.assertEqual(listed(proof_event(stale, stale_hours=12)), {
+            tool: entry for tool, entry in listed(proof_event(stale, stale_hours=12)).items()})
+        self.assertNotIn("member_core", listed(proof_event(stale, stale_hours=12)))
+
+    def test_a_write_dated_after_the_check_day_makes_the_file_untrusted(self):
+        # A wrong VM clock: never proof, and a future day in the event would make n8n refuse the whole email.
+        status = proof_status(member_core={"actions": {"upgrade": ["2026-12-18T23:07", "2026-12-19T09:00",
+                                                                   "2026-12-20T09:00"]}})
+        entries = listed(proof_event(status))
+        self.assertEqual({entry["read"] for entry in entries.values()}, {"file_invalid"})
+        self.assertEqual(list(entries), list(health.PROOF_TOOLS))
+
+    def test_a_switch_on_after_the_check_is_refused(self):
+        with self.assertRaises(health.SettingsError) as caught:
+            health.parse_settings(raw_settings("C:\\fake-root", proof=proof_raw(
+                member_tags={"switched_on": "2026-12-19T07:31"})), PROOF_NOW)
+        self.assertEqual(caught.exception.code, "settings_proof_time_invalid")
+        health.parse_settings(raw_settings("C:\\fake-root", proof=proof_raw(
+            member_tags={"switched_on": "2026-12-19T07:30"})), PROOF_NOW)
+
+    def test_a_tool_the_writer_could_not_read_is_cant_read(self):
+        base = proof_status()
+        for code in ("ledger_missing", "ledger_unreadable", "ledger_not_recognised", "config_unreadable",
+                     "not_configured"):
+            status = proof_status(member_removals=unread(base["tools"]["member_removals"], code))
+            entry = listed(proof_event(status))["member_removals"]
+            self.assertEqual(entry["read"], code)
+            self.assertEqual(entry["needs"], [{"kinds": ["expire"], "min": 1, "have": None},
+                                              {"kinds": ["revoke"], "min": 1, "have": None}])
+            self.assertEqual((entry["since"], entry["days"]), (None, None))
+
+    def test_a_test_book_ledger_is_never_proof(self):
+        status = proof_status(member_core={"book": "test", "actions": {"upgrade": ["2026-12-19T00:01",
+                                                                                   "2026-12-19T00:02",
+                                                                                   "2026-12-19T00:03"]}})
+        entry = listed(proof_event(status))["member_core"]
+        self.assertEqual(entry["read"], "test_book")
+        self.assertEqual(entry["needs"][0]["have"], None)
+
+    def test_switched_on_by_the_write_switch_alone(self):
+        status = proof_status(member_removals={"write_switch": True})
+        entry = listed(proof_event(status))["member_removals"]
+        self.assertEqual((entry["since"], entry["days"], entry["last_kind"]), (None, None, None))
+        self.assertEqual([need["have"] for need in entry["needs"]], [0, 0])
+
+    def test_a_tool_not_in_the_settings_is_never_listed(self):
+        event = proof_event(None, member_tags=None, member_removals=None)
+        self.assertEqual(list(listed(event)), ["member_core", "xt_till"])
+
+    def test_config_rules_replace_the_defaults(self):
+        status = proof_status()
+        event = proof_event(status, member_core={"rules": [{"kinds": ["upgrade"], "min": 1}]},
+                            xt_till={"proof_from": None, "rules": [{"kinds": ["limit_lowered", "closed"], "min": 2}]})
+        # Core: its 1 upgrade at the switch-on minute meets a rule of 1; XT: 1 of 2.
+        entries = listed(event)
+        self.assertNotIn("member_core", entries)
+        self.assertEqual(entries["xt_till"]["needs"], [{"kinds": ["limit_lowered", "closed"], "min": 2, "have": 1}])
+
+    def test_the_list_never_changes_a_verdict(self):
+        plain = judge(now=PROOF_NOW)
+        with_proof = proof_event(None)
+        self.assertNotIn("proof", plain)
+        self.assertEqual(plain["jobs"], with_proof["jobs"])
+        self.assertEqual(health.worst(plain), health.worst(with_proof))
+
+    def test_observe_reads_the_file_from_the_proof_folder_only_when_configured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "drive" / "write_proof"
+            folder.mkdir(parents=True)
+            (folder / health.PROOF_FILE).write_text(json.dumps(proof_status()), encoding="utf-8")
+            parsed = proof_settings(proof_raw(tmp), tmp)
+            obs = health.observe(parsed, task_reader=lambda path: [])
+            self.assertEqual(obs["proof_status"], proof_status())
+            self.assertNotIn("proof_status", health.observe(settings(tmp), task_reader=lambda path: []))
+
+    def test_proof_settings_refusals(self):
+        def bad(code, **changes):
+            raw = proof_raw()
+            for key, value in changes.items():
+                if key == "tool":
+                    raw["tools"]["member_core"] = dict(raw["tools"]["member_core"], **value)
+                elif key == "tools":
+                    raw["tools"] = value
+                else:
+                    raw[key] = value
+            with self.subTest(code=code, changes=changes):
+                with self.assertRaises(health.SettingsError) as caught:
+                    proof_settings(raw)
+                self.assertEqual(caught.exception.code, code)
+
+        bad("settings_proof_folder_invalid", folder="G:\\My Drive\\REPLACE-WITH-WRITE-PROOF-FOLDER")
+        bad("settings_proof_folder_invalid", folder="relative\\folder")
+        bad("settings_proof_stale_hours_invalid", stale_hours=1)
+        bad("settings_proof_stale_hours_invalid", stale_hours=73)
+        bad("settings_proof_tools_invalid", tools={})
+        bad("settings_proof_tools_invalid", tools={"member_sync": {}})
+        bad("settings_proof_tool_keys", tool={"extra": 1})
+        bad("settings_proof_time_invalid", tool={"switched_on": "2026-12-18 23:07"})
+        bad("settings_proof_time_invalid", tool={"proof_from": "2026-02-30T10:00"})
+        bad("settings_proof_rule_invalid", tool={"rules": []})
+        bad("settings_proof_rule_invalid", tool={"rules": [{"kinds": ["add"], "min": 1}]})  # not a core kind
+        bad("settings_proof_rule_invalid", tool={"rules": [{"kinds": ["upgrade"], "min": 21}]})
+        bad("settings_proof_rule_invalid", tool={"rules": [{"kinds": ["upgrade"], "min": 0}]})
+        bad("settings_proof_rule_invalid", tool={"rules": [{"check": "Check T5"}]})
+        bad("settings_proof_rule_invalid", tool={"rules": [{"check": "member_6590001234"}]})
+        bad("settings_proof_rule_invalid", tool={"rules": [{"check": "a"}, {"check": "a"}]})
+        # G2 L1 (PR 536): hand checks only, done or not, are refused (no needs left when the file is unread).
+        bad("settings_proof_rule_invalid", tool={"rules": [{"check": "seven_clean_days"}],
+                                                 "checks_done": ["seven_clean_days"]})
+        bad("settings_proof_rule_invalid", tool={"rules": [{"check": "seven_clean_days"}]})
+        bad("settings_proof_checks_done_invalid", tool={"checks_done": ["tags_t5_segment_check"]})
+        raw = raw_settings("C:\\fake-root", proof=proof_raw())
+        raw["proof"]["extra"] = 1
+        with self.assertRaises(health.SettingsError) as caught:
+            health.parse_settings(raw, NOW)
+        self.assertEqual(caught.exception.code, "settings_proof_keys")
+
+    def test_settings_without_proof_behave_as_before(self):
+        self.assertIsNone(settings()["proof"])
+        self.assertNotIn("proof", judge())
+
+    def test_event_proof_holds_codes_and_numbers_only(self):
+        event = proof_event(proof_status())
+        text = json.dumps(event["proof"])
+        without_dates = re.sub(r"\d{4}-\d{2}-\d{2}", "", text)
+        self.assertIsNone(re.search(r"\d{4}", without_dates))
+        self.assertIsNone(EMAIL_RE.search(text))
+
+
+class WriteProofContractTests(unittest.TestCase):
+    """The checker's copy of the VM writer's contract, pinned to the writer and the shared fixture."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / "directlocal"))
+        import xb_write_proof_status as writer
+        cls.writer = writer
+
+    def test_kinds_reads_and_names_match_the_writer(self):
+        self.assertEqual(health.PROOF_KINDS, {tool: spec.kinds for tool, spec in self.writer.TOOLS.items()})
+        self.assertEqual(health.PROOF_TOOL_READS, self.writer.READ_CODES)
+        self.assertEqual((health.PROOF_FILE, health.PROOF_SCHEMA), (self.writer.STATUS_NAME, self.writer.STATUS_SCHEMA))
+        self.assertEqual(health.PROOF_MAX_TIMES, self.writer.MAX_TIMES)
+        for rules in health.PROOF_DEFAULT_RULES.values():
+            for rule in rules:
+                self.assertLessEqual(rule.get("min", 1), self.writer.MAX_TIMES)
+
+    def test_both_sides_accept_the_fixture_and_refuse_the_same_shapes(self):
+        good = proof_status()
+        self.writer.check_status(good)
+        self.assertTrue(health.WriteProof.valid(good))
+        broken = []
+        for change in (lambda s: s.update(extra=1), lambda s: s.update(schema="x"),
+                       lambda s: s.update(written_at="2026-12-19T07:25:03Z"),
+                       lambda s: s["tools"].pop("xt_till"),
+                       lambda s: s["tools"]["member_core"].update(read="proven"),
+                       lambda s: s["tools"]["member_core"].update(book="other"),
+                       lambda s: s["tools"]["member_core"].update(write_switch="yes"),
+                       lambda s: s["tools"]["member_core"]["actions"].update(member_no={"count": 0, "first_at": None,
+                                                                                         "times": []}),
+                       lambda s: s["tools"]["member_core"]["actions"]["upgrade"].update(count=2),
+                       lambda s: s["tools"]["member_core"]["actions"]["upgrade"].update(first_at=None),
+                       lambda s: s["tools"]["member_core"]["actions"]["upgrade"].update(times=["18 Dec"]),
+                       lambda s: s["tools"]["member_tags"]["actions"]["add"]["times"].reverse(),
+                       lambda s: s["tools"]["member_removals"].update(read="ledger_missing")):
+            status = copy.deepcopy(good)
+            change(status)
+            broken.append(status)
+        for status in broken:
+            with self.subTest(status=status):
+                self.assertFalse(health.WriteProof.valid(status))
+                with self.assertRaises(self.writer.ProofError):
+                    self.writer.check_status(status)
 
 
 if __name__ == "__main__":

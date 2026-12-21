@@ -82,6 +82,16 @@
     "n8n_backup_warn_age": 1560
   },
   "pauses": [],
+  "proof": {
+    "folder": "G:\\My Drive\\REPLACE-WITH-REPORT-FOLDER\\REPLACE-WITH-WRITE-PROOF-FOLDER",
+    "stale_hours": 6,
+    "tools": {
+      "member_core": {"switched_on": "2026-12-18T23:07", "proof_from": null, "rules": null, "checks_done": []},
+      "member_tags": {"switched_on": null, "proof_from": null, "rules": null, "checks_done": []},
+      "member_removals": {"switched_on": null, "proof_from": null, "rules": null, "checks_done": []},
+      "xt_till": {"switched_on": "2026-12-18T22:27", "proof_from": "2026-12-18T22:28", "rules": null, "checks_done": []}
+    }
+  },
   "send": {
     "enabled": true,
     "webhook_url": "http://127.0.0.1:5678/webhook/REPLACE-WITH-PRIVATE-PATH",
