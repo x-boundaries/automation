@@ -1,7 +1,7 @@
 name: n8n-export-guards
 
 # Repo-wide n8n export guards (#334 G2 L2, #288 T2, #332 T4). The two guards also run in the
-# member-create-uat-tests `rest` shard, but that workflow triggers on listed paths only, so a pull
+# windows-full-suite legs, but that workflow triggers on listed paths only, so a pull
 # request that adds or changes an n8n export without touching a listed file skipped them. This job
 # runs both guards on any change under n8n-workflows/. Offline: files only, fake data only; no
 # secret, credential or live system is used. tests/test_n8n_export_guards_ci.py pins this file.

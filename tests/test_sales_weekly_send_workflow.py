@@ -341,7 +341,8 @@ class SalesWeeklySendCodeTests(tsw.Base):
             posted.append(json.loads(body))
             return 200
 
-        run = sw.SalesWeeklyRun(self.f.settings(), tsw.NOW, poster=poster, cred_reader=lambda target: "FAKE-SECRET")
+        run = sw.SalesWeeklyRun(self.f.settings(channel_emails=True), tsw.NOW, poster=poster,
+                                cred_reader=lambda target: "FAKE-SECRET")
         code, summary = run.run()
         self.assertEqual((code, summary["outcome"], summary["sent"]), (sw.EXIT_OK, "send", list(sw.KINDS)))
         return posted
@@ -535,7 +536,8 @@ class SalesWeeklySendCodeTests(tsw.Base):
     def test_the_task_marks_a_report_sent_only_on_a_2xx_answer(self):
         # The task's side of the contract (scripts/sales_weekly.py post): 503, 502 and 422 mean try again.
         statuses = iter([200, 503, 502, 422, 200])
-        run = sw.SalesWeeklyRun(self.f.settings(), tsw.NOW, poster=lambda *a: next(statuses), cred_reader=lambda t: "FAKE")
+        run = sw.SalesWeeklyRun(self.f.settings(channel_emails=True), tsw.NOW, poster=lambda *a: next(statuses),
+                                cred_reader=lambda t: "FAKE")
         code, summary = run.run()
         self.assertEqual(code, sw.EXIT_POST_FAILED)
         self.assertEqual(summary["sent"], [sw.KINDS[0], sw.KINDS[4]])
