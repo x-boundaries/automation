@@ -12,6 +12,9 @@
  *   - finance/sales_margin_feed.json(.gz) xb.ac2.sales_margin_feed v1: the marketplace month figures per
  *     platform (Shopee, Lazada), month status, fee lines, brands and items, data issues. Money in SGD.
  *     feedSource(latest_manifest) picks the .gz when the manifest lists it (with its sha256), else the .json.
+ *   - finance/<YYYY-MM>/Mkp Margin|Mkp Expenses ... .xlsx: the finance team's two workbooks per month.
+ *     financeWorkbooks(latest_manifest, feed, parsed feed, month) offers them only by the names the feed
+ *     gives for that month and only when the manifest lists each path with its sha256 (#292 row 18).
  *   - finance/ac1_sales_monthly_money.json.gz  xb.ac1.sales_monthly_money v1 (#246 Hub H5): the one-off AC1
  *     sales and cost history per item and month (Feb 2023 to Jul 2026). parseAc1Money ties it to the cent;
  *     ac1History and ac1BesideAc2 show it as its own series, never added to AC2 figures.
@@ -1598,6 +1601,55 @@
     return { name: FEED_JSON, gz: false, sha256: null };
   }
 
+  /* financeWorkbooks(manifest, raw, feed, ym) -> the finance team's two workbooks for one month (#292 row 18,
+   * INT-AUT292-005), for the Monthly report's Finance workbooks button. Never a guessed name: the feed's
+   * months[].workbooks names each file (the builder's own record) and the finance folder's latest_manifest.json
+   * must list it at "<YYYY-MM>/<name>" with a sha256, which the page checks on the bytes it reads.
+   * manifest: latest_manifest.json (null when the folder has none); raw: the margin feed as read; feed:
+   * parseMarginFeed(raw), for the month's Final or Provisional words.
+   * Returns { month, label, final, statusText, files: [{ key, title, name, folder, path, sha256 }], missing, note }.
+   * missing is null when both files are listed, else "no_month" (no sales that month, so no workbooks),
+   * "not_built" (the feed names no workbooks) or "not_listed" (last night's build list does not hold them); note
+   * says it in plain words. */
+  var WORKBOOKS = [{ key: "margin", title: "Mkp Margin" }, { key: "expenses", title: "Mkp Expenses" }];
+  function financeWorkbooks(manifest, raw, feed, ym) {
+    checkMonth(ym);
+    var label = monthLabel(ym), out = { month: ym, label: label, final: false, statusText: "", files: [], missing: null, note: "" };
+    var rm = (raw && Array.isArray(raw.months) ? raw.months : []).filter(function (m) { return m && m.month === ym; })[0];
+    var fm = feed && Array.isArray(feed.months) ? feed.months.filter(function (m) { return m.month === ym; })[0] : null;
+    if (!rm || !fm) {
+      out.missing = "no_month";
+      out.note = "There are no finance workbooks for " + label + ": the nightly job writes them only for months with sales in AutoCount.";
+      return out;
+    }
+    var open = feed.platforms.filter(function (p) { return fm.status[p].state !== "final"; });
+    out.final = !open.length;
+    out.statusText = out.final ? "Final: every platform is final, so these figures will not change." :
+      "Provisional: the figures can still change. Not final yet: " + open.map(function (p) {
+        var why = fm.status[p].reasons.join("; ");
+        return p + (why ? " (" + why + ")" : "");
+      }).join("; ") + ".";
+    var names = rm.workbooks && typeof rm.workbooks === "object" ? rm.workbooks : null;
+    var fin = manifest && typeof manifest === "object" && manifest.outputs && typeof manifest.outputs === "object" &&
+      manifest.outputs.finance && typeof manifest.outputs.finance === "object" ? manifest.outputs.finance : null;
+    var files = [], unlisted = false, unnamed = !names;
+    WORKBOOKS.forEach(function (w) {
+      var name = names ? str(names[w.key]) : "";
+      if (!/^[^\/\\]+\.xlsx$/.test(name)) { unnamed = true; return; }
+      var path = ym + "/" + name, sha = fin && has(fin, path) && typeof fin[path] === "string" ? fin[path].toLowerCase() : "";
+      if (!/^[0-9a-f]{64}$/.test(sha)) { unlisted = true; return; }
+      files.push({ key: w.key, title: w.title, name: name, folder: ym, path: path, sha256: sha });
+    });
+    if (unnamed) {
+      out.missing = "not_built";
+      out.note = "The sales feed names no finance workbooks for " + label + ", so none are offered. Tell the owner if this stays after the next nightly run.";
+    } else if (unlisted) {
+      out.missing = "not_listed";
+      out.note = "The finance workbooks for " + label + " are not in last night's build list (latest_manifest.json), so they are not offered. Press Reload after the next nightly run; tell the owner if this stays.";
+    } else out.files = files;
+    return out;
+  }
+
   return {
     ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
@@ -1607,7 +1659,7 @@
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
-    parseAc1Money: parseAc1Money, ac1History: ac1History, ac1BesideAc2: ac1BesideAc2, feedSource: feedSource,
+    parseAc1Money: parseAc1Money, ac1History: ac1History, ac1BesideAc2: ac1BesideAc2, feedSource: feedSource, financeWorkbooks: financeWorkbooks,
     reportTables: reportTables, reportSnapshot: reportSnapshot, parseSnapshot: parseSnapshot, reportDiff: reportDiff, diffLines: diffLines,
     reportEmail: reportEmail, saveHoldText: saveHoldText,
     formatCents: formatCents, formatPct: formatPct, formatUnits: formatUnits, moneyDeltaText: moneyDeltaText, costDeltaText: costDeltaText
