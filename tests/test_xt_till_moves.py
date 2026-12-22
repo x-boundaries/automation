@@ -697,6 +697,61 @@ class MoveTests(TripBase):
         self.assertEqual((self.book.members[staff_made], self.book.members[moved]), (XT, "GUEST"))
         self.assertEqual([s["member_no"] for s in self.ac2.saves], [moved, moved])
 
+class MembershipEndTests(TripBase):
+    """#355 row 21: a membership ends (the record's type goes to GUEST) while
+    the trip code is live or after it. Whole runs, with every write switch on."""
+
+    def on(self, n: int, member_type: str | None = None) -> dict:
+        """One ``apply`` run at noon Singapore time, ``n`` days after ``TODAY``."""
+        if member_type is not None:
+            self.book.members[sg(1)] = member_type
+        self.now = NOW + timedelta(days=n)
+        self.book.clock = (self.now + timedelta(hours=8)).replace(tzinfo=None)
+        self.ac2.server_now = self.book.clock.strftime("%Y-%m-%dT%H:%M:%S")
+        self.book.sync = [{"Location": o, "LastSyncTime": self.book.clock - timedelta(minutes=10)} for o in ("OUT01", "OUT02")]
+        return self.run_trip(shopify_write_enabled=True)
+
+    def sale(self, n: int) -> None:
+        self.book.receipt(sg(1), TODAY + timedelta(days=n))
+
+    def test_member_to_guest_to_trekkers_counts_three_uses_then_closes_and_goes_back_to_guest(self):
+        code, member_no = self.traveller(1, member_type="MEMBER")
+        self.on(0)
+        self.sale(2)
+        self.assertEqual(self.on(5)["counts"]["in_store_uses"], 0)
+        self.assertEqual((self.ac2.saves, self.shopify.writes), ([], []))
+        seen = []
+        for n, member_type in ((6, "GUEST"), (7, None), (8, None)):  # the removals tool set GUEST before the shops opened on day 6
+            self.sale(n)
+            result = self.on(n, member_type)
+            self.assertEqual(result["alerts"], [])
+            seen.append((result["counts"]["in_store_uses"], self.book.members[member_no]))
+        self.assertEqual(seen, [(1, XT), (2, XT), (3, "GUEST")])
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2), ("limit", code.gid, 1), ("close", code.gid, None)])
+        self.assertEqual([(s["from_type"], s["to_type"]) for s in self.ac2.saves], [("GUEST", XT), (XT, "GUEST")])
+        after = self.on(9)
+        self.assertEqual((after["alerts"], len(self.shopify.writes), len(self.ac2.saves)), ([], 3, 2))
+
+    def test_a_membership_end_after_the_code_closed_or_ended_changes_nothing(self):
+        """Closure matrix, "Code reaches 3 uses or ends": the record stays
+        MEMBER while it is one, then GUEST; the code is never touched again."""
+        for case in ("closed at 3 uses", "past its end day"):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                self.traveller(1, **({"online": 2} if case == "closed at 3 uses" else {"ends": TODAY + timedelta(days=2)}))
+                self.sale(0)
+                self.on(0)
+                self.on(1, "MEMBER")
+                self.on(4)
+                self.assertEqual(self.book.members[sg(1)], "MEMBER")
+                writes, saves = list(self.shopify.writes), len(self.ac2.saves)
+                self.sale(5)
+                for n in (5, 6):
+                    self.assertEqual(self.on(n, "GUEST")["alerts"], [])
+                self.assertEqual((self.book.members[sg(1)], self.shopify.writes, len(self.ac2.saves)), ("GUEST", writes, saves))
+
+
 class QuietCapTests(TripBase):
     """INT-AUT355-004 (#355): ``moves_capped`` is always counted, but alerted
     (emailed) only when the capped backlog is higher than the run before, two
