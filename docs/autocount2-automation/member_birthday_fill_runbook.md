@@ -10,7 +10,7 @@ It is a one-off, run by hand on the AutoCount VM. It has no schedule. Nothing in
 - **Writes** one thing: the English month name into `membership.birthday_month`, and only when that field does not exist.
 - **Never changes a month that is there.** Every write carries `compareDigest: null`, so Shopify itself refuses it when any value exists, also one typed after the tool read the field.
 - **Never writes to AutoCount.** Its AutoCount client can start one operation, the member read.
-- **Never fills the same customer twice.** If a filled month is later undone, or cleared by a person, it stays empty (`held_filled_before`).
+- **Never fills the same customer twice.** If a filled month is later undone, or cleared by a person, it stays empty (`held_filled_before`). The one exception is a lost answer, see section 7.
 - **Never prints** a name, phone, email, customer ID, month or birth date. Output has codes, counts, keyed refs (`c-...`) and member numbers masked to the last 3 characters.
 
 ## 2. Which customers get a month
