@@ -56,10 +56,12 @@
   function sheetNames(names) {
     var used = {};
     return names.map(function (n) {
-      var base = String(n == null ? "" : n).replace(/[\[\]:*?\/\\\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().replace(/^'+|'+$/g, "").trim();
+      // Spaces and apostrophes go from both ends before and after the cut to 31 characters (the cut can land on
+      // one: G2 PR 533 L1); the empty and History rules come last, so no strip can undo them (G2 PR 533 r2 L4).
+      var ends = /^[\s']+|[\s']+$/g;
+      var base = String(n == null ? "" : n).replace(/[\[\]:*?\/\\\u0000-\u001f]/g, " ").replace(/\s+/g, " ").replace(ends, "").slice(0, 31).replace(ends, "");
       if (!base) base = "Sheet";
       if (base.toLowerCase() === "history") base = "History 1";
-      base = base.slice(0, 31).replace(/[\s']+$/, "");   // the cut can land on an apostrophe (G2 PR 533 L1)
       var name = base, k = 2;
       while (used[name.toLowerCase()]) { var tail = " " + k++; name = base.slice(0, 31 - tail.length).trim() + tail; }
       used[name.toLowerCase()] = 1;
