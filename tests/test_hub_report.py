@@ -13,10 +13,13 @@ No Google Drive, Claude, artifact storage or network access. A missing Node runt
 """
 
 import copy
+import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -47,6 +50,7 @@ process.stdin.on('end', () => {
         case 'diff': { const d = H.reportDiff(c.sent, c.now); return { diff: d, lines: H.diffLines(d) }; }
         case 'email': return H.reportEmail(c.view, c.opts);
         case 'hold': return { text: H.saveHoldText(c.view || view()) };
+        case 'workbooks': return H.financeWorkbooks(c.manifest, c.feed, c.feed ? H.parseMarginFeed(c.feed) : null, c.month);
         case 'delta': return { money: c.cents.map(H.moneyDeltaText), cost: c.cents.map(H.costDeltaText) };
         case 'tiles': {
           const model = H.parseItemDays(c.itemDays), feed = H.parseMarginFeed(c.feed);
@@ -255,6 +259,134 @@ class SaveHoldTests(ReportCase):
         v = self.view(feed=feed)
         self.assertTrue(v["allFinal"])
         self.assertEqual(self.call(fn="hold", view=v)["text"], "")
+
+
+MARGIN_OCT = "Mkp Margin Oct 26 - with totals.xlsx"
+EXPENSES_OCT = "Mkp Expenses Oct 26 - with platform.xlsx"
+
+
+class FinanceWorkbooksTests(ReportCase):
+    """#292 row 18 (owner, 22 Dec 2026, INT-AUT292-005): the Monthly report offers the finance team's two workbooks
+    for the chosen month. The files are found only by the names the feed records and the paths and sha256 the finance
+    folder's latest_manifest.json lists, never by a guessed name; a month without them gets a plain sentence, and the
+    month says whether it is Final or Provisional."""
+
+    def feed(self, workbooks=True):
+        feed = copy.deepcopy(self.main["feed"])
+        if workbooks:
+            for m in feed["months"]:
+                short = {"2026-10": "Oct 26", "2026-11": "Nov 26"}[m["month"]]
+                m["workbooks"] = {"margin": "Mkp Margin %s - with totals.xlsx" % short, "expenses": "Mkp Expenses %s - with platform.xlsx" % short}
+        return feed
+
+    def manifest(self, **finance):
+        base = {"sales_margin_feed.json": "a" * 64, "2026-10/" + MARGIN_OCT: "B" * 64, "2026-10/" + EXPENSES_OCT: "c" * 64}
+        base.update(finance)
+        return {"status": "success", "outputs": {"finance": {k: v for k, v in base.items() if v is not None}, "sales": {}}}
+
+    def test_both_files_come_from_the_manifest_paths_with_their_sha256(self):
+        out = self.call(fn="workbooks", manifest=self.manifest(), feed=self.feed(), month="2026-10")
+        self.assertIsNone(out["missing"])
+        self.assertEqual(out["note"], "")
+        self.assertEqual(out["files"], [
+            {"key": "margin", "title": "Mkp Margin", "name": MARGIN_OCT, "folder": "2026-10", "path": "2026-10/" + MARGIN_OCT, "sha256": "b" * 64},
+            {"key": "expenses", "title": "Mkp Expenses", "name": EXPENSES_OCT, "folder": "2026-10", "path": "2026-10/" + EXPENSES_OCT, "sha256": "c" * 64}])
+        self.assertEqual(out["label"], "Oct 2026")
+
+    def test_a_provisional_month_says_so_with_each_platform_and_its_reason(self):
+        out = self.call(fn="workbooks", manifest=self.manifest(), feed=self.feed(), month="2026-10")
+        self.assertFalse(out["final"])
+        self.assertEqual(out["statusText"], "Provisional: the figures can still change. Not final yet: Lazada (Final from 5 Dec 2026 (re-save window)).")
+
+    def test_a_final_month_says_final(self):
+        feed = self.feed()
+        m = [x for x in feed["months"] if x["month"] == "2026-10"][0]
+        m["status"]["Lazada"] = dict(m["status"]["Lazada"], state="final", final_since="2026-12-08", reason="Final", reasons=[])
+        out = self.call(fn="workbooks", manifest=self.manifest(), feed=feed, month="2026-10")
+        self.assertTrue(out["final"])
+        self.assertEqual(out["statusText"], "Final: every platform is final, so these figures will not change.")
+        self.assertEqual(len(out["files"]), 2)
+
+    def test_a_month_the_manifest_does_not_list_is_not_offered(self):
+        cases = {
+            "no manifest": None,
+            "margin not listed": self.manifest(**{"2026-10/" + MARGIN_OCT: None}),
+            "expenses listed without a sha256": self.manifest(**{"2026-10/" + EXPENSES_OCT: "not-a-hash"}),
+            "listed in another month's folder": self.manifest(**{"2026-10/" + MARGIN_OCT: None, "2026-11/" + MARGIN_OCT: "d" * 64}),
+            "listed at the folder root": self.manifest(**{"2026-10/" + MARGIN_OCT: None, MARGIN_OCT: "d" * 64}),
+        }
+        for why, manifest in cases.items():
+            out = self.call(fn="workbooks", manifest=manifest, feed=self.feed(), month="2026-10")
+            self.assertEqual(out["missing"], "not_listed", why)
+            self.assertEqual(out["files"], [], why)
+            self.assertEqual(out["note"], "The finance workbooks for Oct 2026 are not in last night's build list (latest_manifest.json), so they are not "
+                                          "offered. Press Reload after the next nightly run; tell the owner if this stays.", why)
+            self.assertFalse(out["final"], why)
+            self.assertTrue(out["statusText"].startswith("Provisional: "), why)
+
+    def test_names_come_only_from_the_feed_never_guessed(self):
+        # A feed from before the workbooks field, or one naming something that is not a plain .xlsx file name, gets no
+        # file even when the manifest lists the usual names.
+        for why, workbooks in (("no field", None), ("a path, not a name", {"margin": "../" + MARGIN_OCT, "expenses": EXPENSES_OCT}),
+                               ("not a workbook", {"margin": "sales_margin_feed.json", "expenses": EXPENSES_OCT}),
+                               ("one name missing", {"margin": MARGIN_OCT})):
+            feed = self.feed(workbooks=False)
+            if workbooks is not None:
+                [x for x in feed["months"] if x["month"] == "2026-10"][0]["workbooks"] = workbooks
+            out = self.call(fn="workbooks", manifest=self.manifest(), feed=feed, month="2026-10")
+            self.assertEqual(out["missing"], "not_built", why)
+            self.assertEqual(out["files"], [], why)
+            self.assertEqual(out["note"], "The sales feed names no finance workbooks for Oct 2026, so none are offered. "
+                                          "Tell the owner if this stays after the next nightly run.", why)
+
+    def test_a_month_with_no_sales_has_no_workbooks(self):
+        out = self.call(fn="workbooks", manifest=self.manifest(), feed=self.feed(), month="2026-09")
+        self.assertEqual(out["missing"], "no_month")
+        self.assertEqual(out["files"], [])
+        self.assertEqual(out["note"], "There are no finance workbooks for Sep 2026: the nightly job writes them only for months with sales in AutoCount.")
+
+    def test_a_bad_month_is_refused(self):
+        self.assertEqual(self.error(fn="workbooks", manifest=self.manifest(), feed=self.feed(), month="2026-13"), "month")
+
+
+class FinanceWorkbooksRealExtractTests(unittest.TestCase):
+    """End to end: the real nightly extract (fake source, the real builder as a child process) delivers the finance
+    folder; financeWorkbooks over the delivered latest_manifest.json and feed points at files that are in that folder,
+    at those paths, with those exact bytes."""
+
+    @classmethod
+    def setUpClass(cls):
+        import test_autocount_sales_extract as X  # the extract's own fake source and settings
+        cls.tmp = Path(tempfile.mkdtemp(prefix="hub_workbooks_"))
+        (cls.tmp / "finance").mkdir()
+        (cls.tmp / "sales").mkdir()
+        settings = X.settings_for(cls.tmp, finance_delivery_root=str(cls.tmp / "finance"), sales_delivery_root=str(cls.tmp / "sales"))
+        result = X.run(settings, X.FakeSource())
+        assert result["status"] == "success", result
+        cls.finance = X.tree(cls.tmp / "finance")
+        cls.sha = {k: hashlib.sha256(v).hexdigest() for k, v in cls.finance.items()}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_every_month_points_at_the_delivered_files(self):
+        manifest = json.loads(self.finance["latest_manifest.json"])
+        feed = json.loads(self.finance["sales_margin_feed.json"])
+        months = [m["month"] for m in feed["months"]]
+        self.assertEqual(months, ["2026-10", "2026-11"])
+        out = run_node([{"fn": "workbooks", "manifest": manifest, "feed": feed, "month": ym} for ym in months])
+        for ym, o in zip(months, out):
+            self.assertNotIn("error", o, ym)
+            self.assertIsNone(o["missing"], ym)
+            self.assertEqual([f["key"] for f in o["files"]], ["margin", "expenses"], ym)
+            for f in o["files"]:
+                self.assertIn(f["path"], self.finance, ym)
+                self.assertEqual(f["sha256"], self.sha[f["path"]], ym)
+                self.assertEqual(f["path"], f["folder"] + "/" + f["name"])
+                self.assertTrue(f["name"].startswith(f["title"] + " "), f["name"])
+        self.assertEqual(out[0]["files"][0]["name"], MARGIN_OCT)
+        self.assertEqual(out[0]["files"][1]["name"], EXPENSES_OCT)
 
 
 class SnapshotTests(ReportCase):

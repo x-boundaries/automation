@@ -188,6 +188,17 @@ process.stdout.write(JSON.stringify({ rows: rows, kind: kind, asc: T.sortOrder(c
             ("date", day("2026-11-01"), day("2026-11-01"), "mmm yyyy", "Nov 2026"),
             ("date", day("2026-11-01"), day("2026-11-01"), "mmm yyyy", "Nov 2026")])
 
+    def test_words_and_sort_value_that_name_different_values_export_the_words(self):
+        # G2 PR 533 r2 L5 (#292 row 13): words that read as one month or number while the sort value names another of
+        # the same kind. The cell sorts by the sort value and exports its words as text, never the words' own value.
+        got = run(("cellValue", ["Nov 2026", "2026-12"]), ("cellValue", ["S$10.00", "12"]))
+        self.assertEqual([(g["kind"], g["sort"], g["value"], g["fmt"], g["text"]) for g in got], [
+            ("date", day("2026-12-01"), "Nov 2026", None, "Nov 2026"),
+            ("num", 12, "S$10.00", None, "S$10.00")])
+        (sheet,) = run(("sheet", [{"name": "Mixed", "columns": [{"label": "Month"}, {"label": "Amount", "num": True}],
+                                   "rows": [[{"text": "Nov 2026", "v": "2026-12"}, {"text": "S$10.00", "v": "12"}]]}]))
+        self.assertEqual(sheet["rows"], [[{"t": "s", "v": "Nov 2026"}, {"t": "s", "v": "S$10.00"}]])
+
     def test_a_sort_value_that_is_not_a_number_or_date_is_refused(self):
         got = run(("cellValue", ["Dec 2026", "December-ish"]), ("cellValue", ["Dec 2026", "n/a"]))
         self.assertEqual(got, [{"error": "sort_value"}, {"error": "sort_value"}])
