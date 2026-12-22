@@ -34,8 +34,8 @@ Job-time budgets are in `.github/ci-checkup.json`: 12 minutes per job (hosted
 Windows runners vary up to about 2x from run to run), and a test job with no
 matrix that reaches 10 minutes gets shards.
 
-Last CI check-up: 22 Dec 2026, on the windows-full-suite change (#211 rows 6,
-8 and 9). The path filters on both pull request triggers stay: none of their jobs
+Last CI check-up: 22 Dec 2026, on the windows-full-suite change (CI speed-up:
+one run of the Windows legs, a fifth full-offline leg). The path filters on both pull request triggers stay: none of their jobs
 is a required check, so a pull request that skips them never waits on them. The
 other test workflows still use tag-pinned actions and have no concurrency group;
 they are left for their own change.
@@ -58,12 +58,12 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
 - Production activation is disabled in the committed example configuration.
 - The hosted jobs are `gateway-tests`, `n8n-offline` and
   `existing-member-regression`, all on Ubuntu; no PostgreSQL service container is
-  introduced. Its Windows jobs moved to `windows-full-suite.yml` (#211 row 8, below).
+  introduced. Its Windows jobs moved to `windows-full-suite.yml` (below).
 
 ## Windows full suite workflow
 
 `.github/workflows/windows-full-suite.yml` runs the repository's whole offline
-suite on Windows. Until #211 rows 8 and 9 both member workflows ran the same ten
+suite on Windows. Until 22 Dec 2026 both member workflows ran the same ten
 Windows legs, so a pull request touching both member areas ran them twice (20
 jobs, the Free plan's limit; legs waited up to 13.6 min) and the two workflows
 reported the same ten check names. Now only this workflow runs them.
@@ -105,7 +105,7 @@ reported the same ten check names. Now only this workflow runs them.
   test, so a new module always runs. Modules run only by the ubuntu jobs stay in
   the Windows legs. A stale selector, a test two legs select, an empty leg or a
   targeted module that contributes no test fails the leg. Each leg ends with a
-  `seconds per module` line, the input for the next rebalance; since #211 row 6
+  `seconds per module` line, the input for the next rebalance; since 22 Dec 2026
   each module's seconds include its class and module setup and teardown, so they
   add up to the leg's whole test run. Unsplit it took about 23-32 min on hosted
   Windows (Dec 2026). Four legs took 6-10.8 min a job over six main runs (18-21
@@ -128,7 +128,7 @@ reported the same ten check names. Now only this workflow runs them.
 - Every action is pinned to a full commit SHA with its version in a comment. A
   concurrency group cancels a pull request's older run when a new commit is
   pushed; main pushes, the weekly run and manual runs are never cancelled.
-- History: before #211 row 8 the member-create-uat workflow ran the same ten
+- History: before 22 Dec 2026 the member-create-uat workflow ran the same ten
   legs. Its old four whole-module shards (`focused`, `mg-deployment`,
   `bounded-import`, `rest`) and the runner's `--shard` flag were removed on
   18 Dec; before that (8 runs, 17-18 Dec) `rest` took 1630-2277 s (27-38 min)
