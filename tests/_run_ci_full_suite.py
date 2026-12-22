@@ -174,11 +174,14 @@ FULL_OFFLINE_SHARDS = (
         "test_member_sync",
         "test_autocount_ap_poster_installer_ps",
     ),
-    # About 174 s of AP bridge tests, then 88 + 63 + 41 s.
+    # About 174 s of AP bridge tests, then 88 + 63 + 41 s, then two modules whose class setup
+    # made the rest leg the slowest on the first five-leg run (about 35 + 16 s with setup).
     (
         "test_autocount_stock_balance_hourly",
         "test_member_create_uat_approval",
         "test_pii_guard",
+        "test_xt_till_moves",
+        "test_write_proof_status",
         *(
             _AP_BRIDGE + name
             for name in (
