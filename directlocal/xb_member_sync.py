@@ -4356,6 +4356,8 @@ class SyncEngine:
                     else:
                         self._ac2_done(key, "SKIPPED", "shopify_customer_linked_to_other_member")
                         self.summary.alert("shopify_customer_linked_to_other_member", ref, member_no=member.member_no)
+                elif self._held_by_open_write(customer.gid, member, key, ref):
+                    pass
                 else:
                     with self.ledger.tx() as conn:
                         self.ledger.add_link(conn, customer.gid, member.member_no, "matched", "shopify_phone_and_name_match")
@@ -4400,11 +4402,8 @@ class SyncEngine:
                     shopify_full_name(found.first_name, found.last_name), member.name):
                 self._ac2_done(key, "SKIPPED", "ac2_email_on_other_customer")
                 self.summary.count("ac2_email_on_other_customer", ref)
-            elif self.ledger.open_write_for_customer(found.gid) is not None:
-                # Fix round 1 (G2 LATER 2): a write for that customer may
-                # still land; never linked meanwhile (a count, not an alert).
-                self._ac2_done(key, "SKIPPED", "ac2_customer_held_by_open_write")
-                self.summary.count("ac2_customer_held_by_open_write", ref)
+            elif self._held_by_open_write(found.gid, member, key, ref):
+                pass
             else:
                 with self.ledger.tx() as conn:
                     self.ledger.add_link(conn, found.gid, member.member_no, "matched", "linked_existing_shopify_customer_by_email")
@@ -4422,6 +4421,20 @@ class SyncEngine:
             self.summary.count("ac2_phone_shared_in_ac2", ref)
             return
         self._create_in_shopify(member, digits, email, key, ref)
+
+    def _held_by_open_write(self, gid: str, member: Ac2Member, key: str, ref: str) -> bool:
+        """Every AutoCount -> Shopify link to an existing customer: never
+        while a Shopify -> AC2 write for that customer may still land (INTENT
+        or UNCERTAIN). The row is SKIPPED with an alert, not only a count
+        (PR 550 fix round 1, G2 M1; the email path was a count since Fix round
+        1 G2 LATER 2): if the write lands, AutoCount holds two members for one
+        person, one of them linked to nobody."""
+
+        if self.ledger.open_write_for_customer(gid) is None:
+            return False
+        self._ac2_done(key, "SKIPPED", "ac2_customer_held_by_open_write")
+        self.summary.alert("ac2_customer_held_by_open_write", ref, member_no=member.member_no)
+        return True
 
     def _s6_email_shared(self, member: Ac2Member, email: str, key: str, ref: str) -> bool:
         """BF2a: another AutoCount member holds this email (an email-only
@@ -4448,6 +4461,8 @@ class SyncEngine:
             code = "possible_duplicate_member" if link["origin"] == "created_in_ac2" else "shopify_customer_linked_to_other_member"
             self._ac2_done(key, "SKIPPED", code)
             self.summary.alert(code, ref, member_no=member.member_no)
+            return
+        if self._held_by_open_write(customer.gid, member, key, ref):
             return
         # The phone search returns no sign-up fields: read the customer.
         full = self.shopify.customer(customer.gid, self.config.birthday_month_metafield) or customer

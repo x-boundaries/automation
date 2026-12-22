@@ -2254,6 +2254,35 @@ class OneDayMatchWindowTests(SyncTestCase):
         row = self.ledger.conn.execute("SELECT state, code FROM ac2_pending WHERE member_no = ?", (member_no,)).fetchone()
         return None if row is None else row[:]
 
+    def test_an_open_create_for_the_sign_up_holds_the_other_number_form(self):
+        # PR 550 fix round 1 (G2 M1): the sync's 06:05 create for the sign-up
+        # is UNCERTAIN (not landed); staff key the other number form 22 hours
+        # after the sign-up. Never linked while that create may still land
+        # (it would leave both forms in AutoCount, one an orphan): an alert.
+        self.now = T0 - timedelta(days=2)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        self.now = T0 + timedelta(hours=1)
+        self.shopify.add(customer(47))
+        self.run_sync("shopify_to_ac2")  # waiting for staff
+        real = self.ac2.create_member
+
+        def uncertain(member_no, payload, *, write_id):  # sent, outcome unknown, not landed
+            self.ac2.creates.append((member_no, dict(payload)))
+            return "WRITE_OUTCOME_UNCERTAIN", "writer_timeout"
+
+        self.ac2.create_member = uncertain
+        self.now = T0 + timedelta(hours=20, minutes=5)
+        self.run_sync("shopify_to_ac2")
+        self.ac2.create_member = real
+        self.assertIsNotNone(self.ledger.open_write_for_customer(gid(47)))
+        self.staff(local(47), T0 + timedelta(hours=22), log=True)
+        self.now = T0 + timedelta(hours=23)
+        result = self.run_sync("both")
+        self.assertEqual(self.links(), {}, "linked while the sync's own create for this sign-up may still land")
+        self.assertEqual(self.ac2_pending(local(47)), ("SKIPPED", "ac2_customer_held_by_open_write"))
+        self.assertIn("ac2_customer_held_by_open_write", result["alerts"])
+        self.assertEqual(self.shopify.created, [])
+
     def test_default_is_one_day_and_the_range_is_1_to_1440(self):
         self.assertEqual(make_config().memberno_link_window_minutes, 1440)
         self.assertEqual(sync._BOUNDS["memberno_link_window_minutes"], (1, 1440))
@@ -7402,14 +7431,29 @@ class Bf2Fix1OpenWriteTests(Bf2TestCase):
         self.bf2(apply=True)
         self.assertEqual(set(self.link_rows()), {"BF2H01", "BF2H02"})  # linked once the write is closed
 
-    def test_s6_email_path_holds_without_an_alert(self):
+    def test_s6_email_path_holds_with_an_alert(self):
+        # PR 550 fix round 1 (G2 M1): was a count. If the open create lands,
+        # AutoCount holds two members for one person, so an operator must look.
         self.run_sync("ac2_to_shopify")
         self.shopify.add(customer(5, phone=None, email=em(5), tags=()))
         self.open_write(5, "UNCERTAIN")  # an INTENT would be a crashed run's, with its own alert
         self.ac2.add(ac2m("TILLH5", email=em(5)), log=True)
         result = self.run_sync("ac2_to_shopify")
         self.assertEqual(self.ledger.conn.execute("SELECT state, code FROM ac2_pending").fetchone()[:], ("SKIPPED", "ac2_customer_held_by_open_write"))
-        self.assertEqual((result["counts"]["ac2_customer_held_by_open_write"], result["alerts"], self.link_rows(), self.shopify.created), (1, [], {}, []))
+        self.assertEqual((result["counts"]["ac2_customer_held_by_open_write"], result["alerts"], self.link_rows(), self.shopify.created),
+                         (1, ["ac2_customer_held_by_open_write"], {}, []))
+
+    def test_phone_and_name_path_holds_with_an_alert(self):
+        # PR 550 fix round 1 (G2 M1, sibling): a member under another number
+        # (a till number) with the sign-up's phone and name is never linked
+        # while the sync's own create for that sign-up may still land.
+        self.run_sync("ac2_to_shopify")
+        self.shopify.add(customer(6, tags=()))
+        self.open_write(6, "UNCERTAIN")
+        self.ac2.add(ac2m("TILLH6", phone=local(6)), log=True)
+        result = self.run_sync("ac2_to_shopify")
+        self.assertEqual(self.ledger.conn.execute("SELECT state, code FROM ac2_pending").fetchone()[:], ("SKIPPED", "ac2_customer_held_by_open_write"))
+        self.assertEqual((result["alerts"], self.link_rows(), self.shopify.created), (["ac2_customer_held_by_open_write"], {}, []))
 
 
 class Bf2BridgeRowTests(unittest.TestCase):

@@ -416,11 +416,12 @@ against Shopify split and whole (stayed separate).
      member: the existing alerts `shopify_customer_linked_to_other_member` /
      `possible_duplicate_member`; a Shopify -> AC2 write for that customer
      still open (INTENT or UNCERTAIN): never linked meanwhile
-     (`ac2_customer_held_by_open_write`);
+     (`ac2_customer_held_by_open_write`, an alert: see below);
    - the decline marker (`XB-NO-SHOPIFY` in Note, or a row that does not
      say): not created (`ac2_member_declined_not_created`);
    - otherwise `customerCreate` (below), tag `ac2-member` only.
-   Every new code is a count, never an alert. With `shopify_create_enabled`
+   Every new code is a count, never an alert, except
+   `ac2_customer_held_by_open_write`. With `shopify_create_enabled`
    false only a real create candidate stays `PENDING would_create`; the
    others end `SKIPPED` with their code (ledger rows only).
 9. **#155 BF2b, S6 lines.**
@@ -906,6 +907,14 @@ largest value allowed), either way, in both directions.
 - Both forms of one number in AutoCount (`65` + 8 digits and the 8 digits)
   are still a conflict: alert `memberno_conflict`, no link, no create, on
   both sides.
+- No AutoCount member is linked to an existing Shopify customer while the
+  sync's own create for that customer may still land (INTENT or UNCERTAIN):
+  by phone and time, by phone and name, or by email, the AutoCount row ends
+  `SKIPPED` with the alert `ac2_customer_held_by_open_write` (emailed as an
+  unexpected alert). Otherwise a create that lands late would leave both
+  number forms in AutoCount, one of them linked to nobody, with no conflict
+  alert. The operator checks whether the create landed and links or fixes by
+  hand.
 - A sign-up with no AutoCount record is created at 06:00 the next morning
   anyway (or at once with the immediate path), so the wider window does not
   hold anyone up.
@@ -1075,8 +1084,9 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
   `link_pair_undo_not_hand_link`, `link_pair_open_write`.
 - After an undo the sync itself keeps both sides held: it never links
   either again, never creates a member for the customer and never decides
-  the pair again. The missed-match case opens again (the owner can then
-  reply NOT SAME). Only another explicit `link-pair` links the pair again
+  the pair again. If the pair had a missed-match case, it opens again (the
+  owner can then reply NOT SAME); a pair skipped before cases were kept has
+  none, so its undo opens no case and sends no email. Only another explicit `link-pair` links the pair again
   (skip code `link_undone`), at most once more; that link can be undone too.
 - **What an undo does not take back** (listed in its output as
   `not_taken_back`): anything a tool already did from the link in its own
@@ -1101,8 +1111,8 @@ December 2026 are named only in the private mailbox: `<CUSTOMER_REF_1>` with
 | Step | What | Check | Rollback |
 |---|---|---|---|
 | P1 | Repin every member tool the VM runs to the merged commit (the usual repin): the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool and the member core where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
-| P2 | `link-undo-readers-ready --config <live> --apply` | Without `--apply` it now shows `readers_ready` true; `link_undos.sqlite3` exists in the state root | None needed: the file only enables `link-pair`; never repin a member tool below this commit afterwards |
-| P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `digest --hours 1` shows `links` up by the number of pairs | `link-pair --undo ... --apply` for that pair: `result` `undone`, `digest` `link_undos.undos` up by 1; then hand-check the `not_taken_back` list |
+| P2 | `link-undo-readers-ready --config <live> --apply`. Before P3, `check-config` on the live config must show `member_core_state_root_set: true`; if not, set `member_core_state_root` to the member core's state root first (a dated config backup, that line only), or every `link-pair` refuses `link_pair_member_core_unset` | Without `--apply` it now shows `readers_ready` true; `link_undos.sqlite3` exists in the state root; `check-config` shows `member_core_state_root_set: true` | None needed for the mark: the file only enables `link-pair`; never repin a member tool below this commit afterwards. For a config change, put the backup back |
+| P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `digest --hours 1` shows `links` up by the number of pairs | `link-pair --undo ... --apply` for that pair: `result` `undone`, `digest` `link_undos.undos` up by 1; then hand-check the `not_taken_back` list. The two pairs of 22 December 2026 were skipped before missed-match cases were kept, so their undo opens no case and sends no email: record the undo in the mailbox by hand |
 | P4 | Read back the next day | The daily check sees no alert for either pair; the tags tool and the member core treat both members as linked | As P3 |
 
 ### Initial link: existing customers first (round 7c, one-off)
