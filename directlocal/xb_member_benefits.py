@@ -14,18 +14,22 @@ What one run does (``observe`` or ``apply``)
    ``read_orders``). Bounded pages, backoff on 429, and the watermark moves
    only after a clean read of every page; the overlap is replay-safe.
 2. Records each order as one ``receipts`` row (forever; replay updates the
-   same row): the before-discount line total incl. GST (gift-card purchase
-   lines count, shipping does not), minus refunded and removed units, minus
-   the amount paid by gift card, never below zero (config).
+   same row): the line total after every discount, incl. GST (gift-card
+   purchase lines count, shipping does not), minus refunded and removed
+   units, minus the amount paid by gift card, never below zero (config;
+   owner decision INT-AUT268-009, 22 Dec 2026: the S$300 is net).
 3. Decides per receipt: the customer carries the #155 sign-up marker (tag
    ``member-mg`` and the ``membership.start_date`` metafield time) and the
    order's Singapore date is on or after the sign-up date (or the same
    Singapore day, config). It finds the AC2 member through the #155 ledger's
    links (read only, never copied) or the tool's own claim links.
 4. Reads that AC2 member and decides: ``GUEST`` -> ``MEMBER`` with
-   ``ExpiryDate`` = order date + 24 months (``would_upgrade``), or a later
-   ``ExpiryDate`` for a ``MEMBER`` (``would_extend``). ``Default``, held and
-   every other type are counted and never written.
+   ``ExpiryDate`` = order date + 24 months (``would_upgrade``). A ``MEMBER``
+   still valid on the order date is left as it is
+   (``membership_still_valid``); one whose ``ExpiryDate`` is blank, a
+   placeholder or already past on the order date gets order date + 24
+   months (``would_extend``; owner decision INT-AUT268-011, 22 Dec 2026).
+   ``Default``, held and every other type are counted and never written.
 5. ``apply`` only (switch ``benefits_write_enabled``, per-run cap): one
    ``SaveMember`` per decision through profile ``benefit_p1`` of the #268
    write path (``ac2_member_benefits_bridge.ps1``): INTENT before the child,
@@ -59,6 +63,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Iterable, Iterator, Mapping
 
@@ -106,12 +111,17 @@ REGISTRATION_TAG = sync.REGISTRATION_TAG  # the #155 sign-up marker
 REQUIRED_SCOPES = frozenset({"read_customers", "read_orders"})
 CURRENCY = "SGD"
 EXPIRY_MONTHS = 24
+# An ExpiryDate before this day is a placeholder (2000-01-01, 1753-01-01),
+# never a real end date: as member removals' and the tags tool's EXPIRY_FLOOR
+# (pinned equal by a test).
+EXPIRY_FLOOR = date(2020, 1, 1)
 # Page sizes of ORDERS_QUERY. Shopify refuses a query whose requested cost is
 # over 1,000 points before it runs (shopify.dev, rate limits). On the strict
 # reading (every selected object counted once for each row of every connection
 # and list above it) the query costs
-#     2 + 5 x (11 + 6 x 20 + 3 x 3 + 3 x 10) = 852 points
-# (slice B1: + 1 per order for the transactionsCount object),
+#     2 + 5 x (13 + 6 x 20 + 3 x 3 + 3 x 10) = 862 points
+# (slice B1: + 1 per order for the transactionsCount object; INT-AUT268-009:
+# + 2 per order for subtotalPriceSet),
 # under the 900 this tool allows itself. The sum is written out line by line
 # in the runbook (section 9) and pinned by OrdersQueryCostTests: work it out
 # again before changing a size or the query text.
@@ -191,10 +201,16 @@ MEMBER_NO_UNSUPPORTED = "member_no_unsupported"
 # removed customer is the other positive fact (checked apart).
 CLAIM_SETTLE_POSITIVE_STATES = frozenset({"void", "below_threshold"})
 # Slice B1: the version of the amount rule (goods_amount, gift_card_paid,
-# qualifying_amount, qualifies, money_refund_unattributed and the order
+# qualifying_amount, qualifies, money_refund_unattributed, line_net, kept_cents,
+# discounts_reconciled, refunded_unit_cents and the order
 # parsing of amounts). Any change to one of them raises it; it is part of the
 # rule fingerprint kept in the ledger (BenefitsConfig.rule_fingerprint).
-AMOUNT_RULE_VERSION = 2  # 2: slice B1 (M1 transactionsCount, M3 unknown kind, M4 gateway trimmed)
+AMOUNT_RULE_VERSION = 3  # 2: slice B1 (M1 transactionsCount, M3 unknown kind, M4 gateway trimmed); 3: net of discounts (INT-AUT268-009)
+# INT-AUT268-009: the lines' discount allocations do not add up to the order's
+# subtotal (a discount Shopify did not allocate to the lines, a discount over a
+# line, an edited order Shopify totals another way, or no subtotal read). Never
+# guessed: the receipt is amount_unverifiable with this code and one alert.
+DISCOUNTS_UNRECONCILED = "discounts_unreconciled"
 
 _LOCAL_STORED_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}$")
 _NEW_EXPIRY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T00:00:00$")
@@ -209,12 +225,13 @@ _GATEWAY_RE = re.compile(r"^[a-z0-9_]{1,64}$")  # a gateway name as a plain code
 SAVE_SKIP_CODES = frozenset({"member_not_found", "type_not_in_scope_now", "type_changed_since_read", "changed_since_read", "expiry_not_later_now"})
 BENEFIT_CHILD_CODES = frozenset({
     "benefit_request_invalid", "benefit_type_not_allowed", "benefit_expiry_not_later", "benefit_scan_failed", "benefit_member_read_failed",
+    "benefit_member_still_valid",
     # type move helpers reused by the child
     "member_no_invalid",
 })
 CHILD_ERROR_CODES = dl.BRIDGE_CHILD_ERROR_CODES | BENEFIT_CHILD_CODES
 REFUSALS_BEFORE_CLAIM = frozenset({"member_type_unknown", "production_book_not_authorised", "benefit_type_not_allowed",
-                                   "benefit_request_invalid", "benefit_expiry_not_later"})
+                                   "benefit_request_invalid", "benefit_expiry_not_later", "benefit_member_still_valid"})
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -231,7 +248,9 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     # The rule (owner 10 Nov 2026 and the Controller brief). The owner may
     # still adjust these before go-live; see the runbook.
     "qualify_threshold_cents": 30_000,
-    "amount_before_discounts": True,
+    # Only false (owner, 22 Dec 2026, INT-AUT268-009): the S$300 is what the
+    # customer pays for the goods after every discount.
+    "amount_before_discounts": False,
     "amount_include_tax": True,  # only true: line prices are read incl. GST (Order.taxesIncluded)
     "amount_exclude_shipping": True,
     # Owner, 10 Nov 2026: buying a gift card counts towards the S$300; the
@@ -272,6 +291,7 @@ _BOUNDS = {
     "http_timeout_seconds": (5, 60),
 }
 _ONLY_TRUE = ("amount_include_tax", "amount_count_sale_items")
+_ONLY_FALSE = ("amount_before_discounts",)
 
 
 @dataclass(frozen=True)
@@ -388,6 +408,10 @@ def parse_config(value: Any) -> BenefitsConfig:
     for key in _ONLY_TRUE:
         if not flags[key]:
             # Not computable from an order today; see the runbook.
+            raise dl.DirectLocalError(f"benefits_config_{key}_unsupported")
+    for key in _ONLY_FALSE:
+        if flags[key]:
+            # The owner's rule is net of discounts (INT-AUT268-009); see the runbook.
             raise dl.DirectLocalError(f"benefits_config_{key}_unsupported")
     gateways = merged["gift_card_gateways"]
     if (not isinstance(gateways, list) or not 1 <= len(gateways) <= MAX_GIFT_CARD_GATEWAYS
@@ -515,6 +539,28 @@ def stored_expiry(value: Any) -> tuple[datetime | None, bool]:
         return None, False
 
 
+def valid_on(expiry_local: str | None, day: date) -> bool:
+    """INT-AUT268-011: the membership is still valid on ``day`` (valid through
+    its expiry day, as member removals reads it). False for NULL, a
+    placeholder before ``EXPIRY_FLOOR`` and an unreadable value (the callers
+    hold or refuse those first)."""
+
+    current, readable = stored_expiry(expiry_local)
+    if not readable or current is None:
+        return False
+    return current.date() >= EXPIRY_FLOOR and current.date() >= day
+
+
+def earliest_order_day(new_local: str) -> date:
+    """The earliest order date whose new ``ExpiryDate`` (order date + 24
+    months) is ``new_local``: 24 months back, the same day (28 Feb two years
+    on comes from 28 or 29 Feb). What the write boundary, which sees only the
+    new date, takes as the order date."""
+
+    new = datetime.strptime(new_local, "%Y-%m-%dT%H:%M:%S").date()
+    return add_months(new, -EXPIRY_MONTHS)
+
+
 def is_later(new_local: str, expected_local: str | None) -> bool:
     """Strictly later than the current ExpiryDate (NULL: anything is later)."""
 
@@ -585,32 +631,68 @@ class Order:
     refunded_cents: int | None
     payments: tuple[Payment, ...]
     payments_complete: bool
+    subtotal_cents: int | None = None  # Order.subtotalPriceSet: the lines after discounts, before returns (None: not read)
 
     def __repr__(self) -> str:
         return "Order()"
 
 
+def line_net(line: OrderLine) -> int:
+    """INT-AUT268-009: what the line's units cost after every discount: the
+    before-discount price of every unit ordered (refunded and removed ones
+    included) minus every discount allocated to the line (line and order
+    level, code or automatic; Shopify allocates in whole cents)."""
+
+    return line.unit_cents * line.quantity - line.discount_cents
+
+
+def kept_cents(lines: Iterable[OrderLine]) -> int:
+    """The after-discount value of the units still on the order
+    (``currentQuantity``): each line's exact share of ``line_net``, added up,
+    then rounded down to the cent once, on the total (G2 M1: never per line,
+    so goods kept worth exactly S$300.00 read S$300.00; never rounded in the
+    customer's favour)."""
+
+    exact = sum((Fraction(line_net(line) * line.current_quantity, line.quantity) for line in lines if line.quantity), Fraction(0))
+    return math.floor(exact)
+
+
+def discounts_reconciled(order: Order) -> bool:
+    """The lines after their discount allocations add up to the order's
+    ``subtotalPriceSet`` exactly and no line is discounted below zero. Every
+    line counts here, whatever the config: this checks that Shopify allocated
+    every goods discount to a line. shopify.dev does not say whether the
+    subtotal holds gift-card purchase lines (G2 M2), so both are accepted:
+    all lines, or the lines other than gift cards when no gift-card line
+    carries a discount (Shopify does not discount gift cards)."""
+
+    if order.subtotal_cents is None or any(line_net(line) < 0 for line in order.lines):
+        return False
+    if sum(line_net(line) for line in order.lines) == order.subtotal_cents:
+        return True
+    cards = [line for line in order.lines if line.is_gift_card]
+    return (bool(cards) and not any(line.discount_cents for line in cards)
+            and sum(line_net(line) for line in order.lines if not line.is_gift_card) == order.subtotal_cents)
+
+
 def goods_amount(order: Order, config: BenefitsConfig) -> tuple[int, int] | None:
-    """``(gross, kept)`` cents of the goods, or None when the order cannot be
-    measured (taxes not included in its prices, a currency other than SGD,
-    or more lines than one page). Gift-card purchase lines count (config).
-    ``kept`` takes off refunded and removed units
-    (``LineItem.currentQuantity``), so a refund seen before the upgrade is
-    netted off; a money-only refund with no line is not."""
+    """``(gross, kept)`` cents of the goods after every discount, or None when
+    the order cannot be measured (taxes not included in its prices, a
+    currency other than SGD, more lines than one page, or discounts that do
+    not reconcile with the subtotal). Gift-card purchase lines count
+    (config). ``gross`` is every unit ordered; ``kept`` takes off refunded and
+    removed units (``LineItem.currentQuantity``, ``kept_cents``), so a refund
+    seen before the upgrade is netted off; a money-only refund with no line
+    is not."""
 
     if order.currency != CURRENCY or not order.lines_complete or (not config.amount_exclude_shipping and not order.shipping_complete):
         return None
     if config.amount_include_tax and not order.taxes_included:
         return None
-    gross = net = 0
-    for line in order.lines:
-        if config.amount_exclude_gift_cards and line.is_gift_card:
-            continue
-        line_gross = line.unit_cents * line.quantity
-        if not config.amount_before_discounts:
-            line_gross -= line.discount_cents
-        gross += line_gross
-        net += line_gross * line.current_quantity // line.quantity if line.quantity else 0
+    if not discounts_reconciled(order):
+        return None
+    counted = [line for line in order.lines if not (config.amount_exclude_gift_cards and line.is_gift_card)]
+    gross, net = sum(line_net(line) for line in counted), kept_cents(counted)
     if not config.amount_exclude_shipping:
         shipping = sum(order.shipping_cents)
         gross += shipping
@@ -669,22 +751,28 @@ def qualifies(net_cents: int, config: BenefitsConfig) -> bool:
 
 
 def refunded_unit_cents(order: Order) -> int:
-    """The before-discount value of every refunded or removed unit
-    (``quantity - currentQuantity``), gift-card lines included."""
+    """The after-discount value of every refunded or removed unit
+    (``quantity - currentQuantity``), gift-card lines included: the lines'
+    ``line_net`` less ``kept_cents`` (so it takes the part of a cent that
+    ``kept_cents`` rounds down)."""
 
-    return sum(line.unit_cents * (line.quantity - line.current_quantity) for line in order.lines)
+    return sum(line_net(line) for line in order.lines) - kept_cents(order.lines)
 
 
 def money_refund_unattributed(order: Order) -> bool:
     """G2 B1: a refund by money that no refunded or removed unit explains:
     the order is fully refunded (``REFUNDED``), or ``totalRefundedSet`` is
-    more than the value of its refunded or removed units. Such money can be
-    an amount-only refund, a shipping refund or an adjustment, so it is never
-    netted: before the decision the receipt is held, after it one alert."""
+    more than the after-discount value of its refunded or removed units, plus
+    one cent a refunded or removed unit of a line that carries a discount
+    (Shopify rounds each refunded unit's share of a discount to the cent; a
+    line with no discount has nothing to round, G2 L2). Such money can be an amount-only
+    refund, a shipping refund or an adjustment, so it is never netted: before
+    the decision the receipt is held, after it one alert."""
 
     if order.financial_status == "REFUNDED":
         return True
-    return order.refunded_cents is not None and order.refunded_cents > refunded_unit_cents(order)
+    rounding = sum(line.quantity - line.current_quantity for line in order.lines if line.discount_cents)
+    return order.refunded_cents is not None and order.refunded_cents > refunded_unit_cents(order) + rounding
 
 
 def signup_status(customer: Customer | None, order: Order, config: BenefitsConfig) -> str:
@@ -753,21 +841,27 @@ def decide(member: MemberRead, order_day: date, traveller_type: str | None = Non
     if not readable:
         return Verdict("hold", "expiry_unreadable")
     new = new_expiry_local(order_day)
-    later = is_later(new, member.expiry_local)
     if member.member_type != MEMBER:  # GUEST or the traveller type
-        if not later:
+        if not is_later(new, member.expiry_local):
             return Verdict("hold", "guest_expiry_already_later")
         return Verdict("upgrade", "would_upgrade", new)
-    if later:
-        return Verdict("extend", "would_extend", new)
-    return Verdict("no_change", "expiry_already_later")
+    # INT-AUT268-011: S$300 spent while the membership is valid changes nothing.
+    if valid_on(member.expiry_local, order_day):
+        return Verdict("no_change", "membership_still_valid")
+    if valid_on(member.expiry_local, earliest_order_day(new)):
+        # An order on 29 Feb after an end date of 28 Feb: the write boundary
+        # (which sees only the new date) would read it as still valid. A
+        # person renews it by hand.
+        return Verdict("hold", "renewal_leap_day")
+    return Verdict("extend", "would_extend", new)
 
 
 def check_save_payload(payload: Mapping[str, Any], traveller_type: str | None = None) -> None:
     """Python's copy of the child's write-boundary rules, run before the
     INTENT row: to MEMBER only, from GUEST or (slice S3) the configured
     traveller type (upgrade) or MEMBER (extend) only, ExpiryDate strictly
-    later."""
+    later; an extend only of a membership no longer valid on the order date
+    (INT-AUT268-011; ``earliest_order_day``)."""
 
     keys = {"kind", "member_no", "from_type", "to_type", "expected_last_modified_local", "expected_expiry_local", "new_expiry_local", "salt"}
     if set(payload) != keys or payload["kind"] not in FROM_TYPE_BY_KIND:
@@ -779,6 +873,8 @@ def check_save_payload(payload: Mapping[str, Any], traveller_type: str | None = 
         raise dl.DirectLocalError("benefit_payload_invalid")
     if not is_later(payload["new_expiry_local"], payload["expected_expiry_local"]):
         raise dl.DirectLocalError("benefit_expiry_not_later")
+    if payload["kind"] == "extend" and valid_on(payload["expected_expiry_local"], earliest_order_day(payload["new_expiry_local"])):
+        raise dl.DirectLocalError("benefit_member_still_valid")
     if not isinstance(payload["member_no"], str) or not dl.MEMBER_NO_RE.fullmatch(payload["member_no"]):
         raise dl.DirectLocalError("benefit_payload_invalid")
 
@@ -1244,6 +1340,7 @@ ORDERS_QUERY = """query XbMemberBenefitsOrders($first: Int!, $after: String, $se
     nodes {
       id createdAt updatedAt cancelledAt test displayFinancialStatus taxesIncluded currencyCode
       totalRefundedSet { """ + _MONEY + """ }
+      subtotalPriceSet { """ + _MONEY + """ }
       customer { """ + _CUSTOMER_FIELDS + """ }
       lineItems(first: """ + str(SHOPIFY_LINE_PAGE) + """) {
         pageInfo { hasNextPage }
@@ -1322,6 +1419,12 @@ def order_from_node(node: Any) -> Order:
     currencies: set[str | None] = {node.get("currencyCode")}
     refunded, refund_currency = _money(node.get("totalRefundedSet"))
     currencies.add(refund_currency)
+    # Order.subtotalPriceSet may be null: then the order's discounts cannot be
+    # reconciled (discounts_unreconciled), never a failed read of the page.
+    subtotal = None
+    if node.get("subtotalPriceSet") is not None:
+        subtotal, subtotal_currency = _money(node.get("subtotalPriceSet"))
+        currencies.add(subtotal_currency)
     items = node.get("lineItems")
     _shape(isinstance(items, dict) and isinstance(items.get("nodes"), list) and isinstance(items.get("pageInfo"), dict))
     lines = []
@@ -1364,6 +1467,7 @@ def order_from_node(node: Any) -> Order:
         customer=customer, lines=tuple(lines), lines_complete=items["pageInfo"].get("hasNextPage") is False,
         shipping_cents=tuple(shipping_cents), shipping_complete=shipping["pageInfo"].get("hasNextPage") is False, refunded_cents=refunded,
         payments=tuple(payments), payments_complete=payments_complete(node.get("transactionsCount"), len(payments)),
+        subtotal_cents=subtotal,
     )
 
 
@@ -1727,7 +1831,7 @@ class RunSummary:
     saves: int = 0
     stopped: str | None = None
     # Shopify's requested cost of the orders query on this run, in whole
-    # points (to compare with the calculated 852); None when none was reported.
+    # points (to compare with the calculated 862); None when none was reported.
     orders_query_cost: int | None = None
 
     def count(self, code: str, ref: str | None = None, member_no: str | None = None) -> None:
@@ -2003,6 +2107,14 @@ class BenefitsEngine:
                 # (the owner checks the upgrade went to the right member).
                 if self.ledger.review_once("moved:" + order.gid, ORDER_CUSTOMER_CHANGED):
                     summary.alert(ORDER_CUSTOMER_CHANGED, ref, existing["member_no"])
+            if (existing["state"] == "applied" and goods_amount(order, self.config) is None
+                    and self.ledger.review_once("unmeasurable:" + order.gid, "order_amount_unverifiable")):
+                # G2 L1: the goods behind an upgrade can no longer be measured
+                # (an edit moved the subtotal, a null subtotal, ...): its basis
+                # cannot be checked any more, so a person looks, once. Payments
+                # not readable yet (a pending one) settle by themselves and
+                # stay silent (PR #300 P43/P52).
+                summary.alert("order_amount_unverifiable", ref, existing["member_no"])
             # G2 B1: a refund by units below the threshold, a cancellation, or
             # any refund by money that no unit explains (incl. REFUNDED).
             dropped = order.cancelled or (net is not None and not qualifies(net, self.config)) or money_refund_unattributed(order)
@@ -2067,6 +2179,8 @@ class BenefitsEngine:
                 return "amount_unverifiable", "taxes_not_included"
             goods = goods_amount(order, self.config)
             if goods is None:
+                if order.currency == CURRENCY and order.lines_complete and not discounts_reconciled(order):
+                    return "amount_unverifiable", DISCOUNTS_UNRECONCILED
                 return "amount_unverifiable", "currency_or_lines"
             if not qualifies(goods[1], self.config):
                 # Slice B2 (B2-7): the goods kept are below the threshold and a
@@ -2370,7 +2484,7 @@ class BenefitsEngine:
             return False
         if verdict.action == "no_change":
             self.ledger.update_receipt(order_gid, state="no_change", code=verdict.code, **common)
-            summary.count("expiry_already_later", ref, member_no)
+            summary.count(verdict.code, ref, member_no)
             return False
         if not apply:
             self.ledger.update_receipt(order_gid, state="ready", observed=verdict.code, observed_at=dl.ts(self.now()), **common)

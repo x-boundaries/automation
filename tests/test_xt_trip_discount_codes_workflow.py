@@ -4313,6 +4313,52 @@ class XtFollowUpRowsTests(XtBase):
         owner = runbook[runbook.index("## For the owner"):runbook.index("**In-store uses:**")]
         self.assertIn("a problem that lasts is emailed again at about midnight each day", owner)
 
+    # #355 row 20, PR 544 G2 round 2. L5: the running-execution check names the one query that can see a run of this
+    # workflow (n8n's default list hides running ones, and the export saves no run, errors included). L6: while the
+    # live cron is still `*/15 9-21 * * *`, a night resume starts no run until 09:00, so the run proof waits for the
+    # next cron start and X17 itself runs in the day. L7: an X17 rollback after X18 is one pause over both PUTs, then
+    # one resume with its run proof (X18's rollback must not resume in between).
+    def test_live_update_pause_query_night_cron_and_one_pause_rollback(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        steps = {line.split("|")[1].strip(): line for line in runbook.splitlines() if re.match(r"\| X1[0-9] \|", line)}
+        pause = runbook[runbook.index("**Live-update pause"):runbook.index("Agent UAT after X6")]
+        numbered = dict(re.findall(r"^(\d)\. (.*)$", pause, re.M))
+        query = "`GET /api/v1/executions?workflowId=<id>&status=running`"
+        # L5: the query in steps 3 and 6, and why only it can see a run.
+        for step in ("3", "6"):
+            self.assertIn(query, numbered[step])
+        self.assertIn("no run of this workflow is saved, errors included", numbered["3"])
+        settings = self.workflow["settings"]
+        self.assertEqual((settings["saveDataErrorExecution"], settings["saveDataSuccessExecution"],
+                          settings["saveManualExecutions"]), ("none", "none", False))
+        self.assertNotIn("the same local-API execution list as step 3's check", runbook)
+        # L6: the proof waits for the next start of the live cron; X17 runs in the day.
+        resume = numbered["6"]
+        for text in ("while the live cron is still `*/15 9-21 * * *`", "X17, its rollback and X18's rollback",
+                     "starts no run until 09:00", "the proof waits for the next cron start"):
+            self.assertIn(text, resume)
+        self.assertLess(resume.index("prove a run starts"), resume.index("the proof waits for the next cron start"))
+        # PR 553 G2 L1: the night boundary is the last cron start, 21:45, everywhere (never 22:00), and X17's proof
+        # comes at the next cron start, which is within 15 minutes only between 09:00 and 21:45.
+        self.assertIn("a resume after 21:45 SGT", resume)
+        self.assertNotIn("22:00", resume)
+        self.assertIn("X17's proof comes at the next cron start (within 15 minutes only between 09:00 and 21:45)", resume)
+        self.assertNotIn("follows within 15 minutes", resume)
+        x18_rollback = steps["X18"].rstrip().rstrip("|").split("|")[-1]
+        self.assertIn("between 21:45 and 09:00 SGT the restored cron starts no run", x18_rollback)
+        self.assertNotIn("22:00", x18_rollback)
+        x17_cells = steps["X17"].rstrip().rstrip("|").split("|")
+        self.assertIn("X17 runs in the day", x17_cells[3])
+        self.assertNotIn("outside 09:00-21:50 SGT", steps["X17"])
+        # L7: one pause, both PUTs, then one resume with its run proof, in that order.
+        rollback = x17_cells[-1]
+        marks = ("one live-update pause covers both PUTs", "If X18 already ran, roll X18 back first",
+                 "without its resume", "PUT X17's backup", "then one resume with its run proof (pause step 6")
+        for mark in marks:
+            self.assertIn(mark, rollback)
+        self.assertEqual([rollback.index(m) for m in marks], sorted(rollback.index(m) for m in marks))
+        self.assertIn("the proof waits for the 09:00 start", rollback)
+
     # #512 row 7 (PR 513 G2 L5), #355 rows 9 and 10 (X11-X15 live L1, L2), and the docs of the rows above
     def test_runbook_live_steps_and_docs_for_the_follow_up_rows(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")

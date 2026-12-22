@@ -7,7 +7,9 @@
 # Upgrade only (owner scope 10 Nov 2026, Controller brief):
 #   - The only target type is MEMBER. kind "upgrade" moves GUEST (or, #355
 #     slice S3, the traveller type) -> MEMBER and sets ExpiryDate; kind
-#     "extend" keeps a MEMBER a MEMBER and moves its ExpiryDate later. No
+#     "extend" keeps a MEMBER a MEMBER and moves its ExpiryDate later, only
+#     when that date is blank, a placeholder or already past on the order
+#     date (INT-AUT268-011: a valid membership is never extended). No
 #     other move exists: never to GUEST, never Default, never an upgrade from
 #     MEMBER or Default. The traveller type is a setting of the XT till status
 #     tool: here it is any type code of its shape (Test-XbMbUpgradeSource);
@@ -40,6 +42,8 @@ $script:XbMbUnchangedExclusions = @("MemberType", "ExpiryDate", "LastModified", 
 $script:XbMbNewExpiryPattern = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T00:00:00\z'
 $script:XbMbLastModifiedPattern = '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}\z'
 $script:XbMbSaltPattern = '\A[0-9a-f]{32}\z'
+# An ExpiryDate before this day is a placeholder (as the Python tools' EXPIRY_FLOOR).
+$script:XbMbExpiryFloor = [datetime]::new(2020, 1, 1)
 # One line of printable ASCII; "?" only as a placeholder. Pinned by
 # tests/test_member_benefits_ps.py.
 $script:XbMbSqlText = [ordered]@{
@@ -144,6 +148,12 @@ function Assert-XbMbSaveRequest {
     if ($null -ne $Request.expected_expiry_local) {
         $old = ConvertFrom-XbMbStoredTime -Text $Request.expected_expiry_local
         if ($new -le $old) { throw "benefit_expiry_not_later" }
+        # INT-AUT268-011: an extend only of a membership no longer valid on
+        # the order date. The child sees only the new date: the earliest
+        # order date that gives it is 24 months back, the same day.
+        if ([string]$Request.kind -ceq "extend" -and $old.Date -ge $script:XbMbExpiryFloor -and $old.Date -ge $new.Date.AddMonths(-24)) {
+            throw "benefit_member_still_valid"
+        }
     }
 }
 
