@@ -1,7 +1,10 @@
 """#268 write-proof task installer under Windows PowerShell 5.1.
 
 Dry-run behaviour only (the default: no -Register). Nothing is registered: Register-ScheduledTask is
-never reached and no stand-in is used (PS 5.1 module-shadow pitfall). Fake data only.
+never reached and never stood in for (PS 5.1 module-shadow pitfall). The one stand-in is a read: the
+"already exists" test answers Get-ScheduledTask, the first ScheduledTasks command the installer calls, so
+no module has loaded to replace it; if one did, the real read finds no such task and the test fails loudly.
+Fake data only.
 """
 
 from __future__ import annotations
@@ -91,6 +94,46 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(dry, source.index("$credential = Get-Credential"))
         self.assertLess(dry, source.index("Register-ScheduledTask -TaskName"))
         self.assertEqual(source.count("Register-ScheduledTask -TaskName"), 1)
+
+    def run_with_existing_task(self, existing: str, task_name: str):
+        """The installer run from a wrapper whose Get-ScheduledTask stand-in reports one task, ``existing``
+        in \\XB\\, as already there (a read only: nothing is registered or changed)."""
+
+        def quoted(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'"
+
+        wrapper = self.temp / "existing_task_wrapper.ps1"
+        wrapper.write_text("\n".join([
+            "function Get-ScheduledTask {",
+            "    [CmdletBinding()] param([string]$TaskName, [string]$TaskPath)",
+            "    if ($TaskName -ceq " + quoted(existing) + " -and $TaskPath -ceq '\\XB\\') {",
+            "        return [pscustomobject]@{ TaskName = $TaskName; TaskPath = $TaskPath }",
+            "    }",
+            "    return $null",
+            "}",
+            "& " + quoted(str(INSTALLER)) + " -UserId 'EXAMPLE-PC\\example-user' -SettingsPath " + quoted(str(self.settings))
+            + " -PythonExe " + quoted(sys.executable) + " -TaskName " + quoted(task_name),
+            "exit $LASTEXITCODE",
+        ]), encoding="utf-8")
+        command = [shutil.which("powershell"), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                   "-File", str(wrapper)]
+        proc = subprocess.run(command, capture_output=True, timeout=180, check=False)
+        return proc.returncode, proc.stdout.decode("utf-8", "replace") + proc.stderr.decode("utf-8", "replace")
+
+    def test_an_existing_task_is_never_replaced(self):
+        # #268 row 18 (PR 536 G2 L5): a task of that name already in \XB\ stops the installer before any
+        # task XML or credential prompt, in a dry run too. Another name goes on to the dry run, so the refusal
+        # comes from the found task, not from the wrapper.
+        code, out = self.run_with_existing_task(TEST_TASK, TEST_TASK)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("Refusing: a scheduled task with this name already exists in \\XB\\. It is never replaced by this "
+                      "installer.", out)
+        self.assertNotIn("Task XML:", out)
+        self.assertNotIn("Dry run", out)
+        code, out = self.run_with_existing_task(TEST_TASK + "-other", TEST_TASK)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing was registered.", out)
+        self.assertEqual(list(self.status_dir.iterdir()), [])
 
     def test_disabled_and_offset(self):
         code, out = self.run_installer("-Disabled", "-OffsetMinutes", "33")

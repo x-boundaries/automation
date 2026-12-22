@@ -15,10 +15,11 @@ manifest, and every channel's weekly and monthly totals against the S2 feed, to 
 check fails, no report is built for anyone: the week is "held" and, on the last attempt (from
 12:00 on the Monday after the week), ONE held event is posted so n8n raises one operations alert.
 
-When every check passes it builds five tier 2 `report` notices (Shopify, MG POS, JBM POS,
-Marketplace, then the All-channels summary) and posts each, one POST per notice, as an
-`xb.sales_weekly.v1` event to the loopback n8n webhook (Header Auth secret from Windows Credential
-Manager). Python never sends email; n8n hands each notice to the shared accounts notice sender.
+When every check passes it builds one tier 2 `report` notice, All channels (with the optional setting
+`channel_emails` true: Shopify, MG POS, JBM POS and Marketplace first, then All channels), and posts
+each, one POST per notice, as an `xb.sales_weekly.v1` event to the loopback n8n webhook (Header Auth
+secret from Windows Credential Manager). Python never sends email; n8n hands each notice to the
+shared accounts notice sender.
 A notice whose POST fails is retried on the next run; notices already accepted are not resent.
 
 Commands:
@@ -92,6 +93,8 @@ KIND_JBM = "SALES_WEEKLY_JBM"
 KIND_MARKETPLACE = "SALES_WEEKLY_MARKETPLACE"
 KIND_ALL = "SALES_WEEKLY_ALL"
 KINDS = (KIND_SHOPIFY, KIND_MG, KIND_JBM, KIND_MARKETPLACE, KIND_ALL)
+# What a run builds and sends unless the `channel_emails` setting is true (owner decision INT-AUT292-010).
+DEFAULT_KINDS = (KIND_ALL,)
 
 # Hold codes (closed list; the n8n send workflow checks them).
 HOLD_FILES_MISSING = "files_missing"
@@ -126,6 +129,8 @@ STATE_WEEKS_KEPT = 12
 
 SETTINGS_KEYS = {"schema", "finance_folder", "sales_folder", "record_dir", "max_data_age_hours",
                  "final_attempt_hour", "shopify_adjustment_item_codes", "send"}
+# Optional, so a settings file written before the key existed stays valid. Missing means false.
+OPTIONAL_SETTINGS_KEYS = {"channel_emails"}
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 # Loopback only: the request carries the webhook secret, so it must never leave this PC.
 WEBHOOK_RE = re.compile(r"^http://(127\.0\.0\.1|localhost):[0-9]{2,5}/webhook/[A-Za-z0-9_-]{8,128}$")
@@ -161,7 +166,7 @@ def _folder(value, code):
 def parse_settings(raw):
     """Check every value; raise SettingsError with a closed code on the first problem."""
     _require(isinstance(raw, dict), "settings_not_object")
-    _require(set(raw) - {"_comment"} == SETTINGS_KEYS, "settings_keys")
+    _require(set(raw) - {"_comment"} - OPTIONAL_SETTINGS_KEYS == SETTINGS_KEYS, "settings_keys")
     _require(raw["schema"] == SETTINGS_SCHEMA, "settings_schema")
     s = {key: _folder(raw[key], "settings_%s_invalid" % key) for key in ("finance_folder", "sales_folder", "record_dir")}
     # The record holds the full reports (business figures): never inside the (public) repository clone.
@@ -175,6 +180,9 @@ def parse_settings(raw):
              and all(isinstance(c, str) and ITEM_CODE_RE.fullmatch(c) and PLACEHOLDER not in c for c in codes),
              "settings_shopify_adjustment_item_codes_invalid")
     s["shopify_adjustment_item_codes"] = tuple(codes)
+    channel_emails = raw.get("channel_emails", False)
+    _require(isinstance(channel_emails, bool), "settings_channel_emails_invalid")
+    s["kinds"] = KINDS if channel_emails else DEFAULT_KINDS
     send = raw["send"]
     _require(isinstance(send, dict) and set(send) == SEND_KEYS, "settings_send_keys")
     _require(isinstance(send["enabled"], bool), "settings_send_enabled")
@@ -308,6 +316,12 @@ def day_label(d):
 
 def short_day(d):
     return "{} {}".format(d.day, d.strftime("%b"))
+
+
+def range_label(start, end):
+    """A date range for a column head: "14-20 Dec", or "30 Nov-6 Dec" across two months."""
+    first = str(start.day) if (start.year, start.month) == (end.year, end.month) else short_day(start)
+    return "%s-%s" % (first, short_day(end))
 
 
 def ordinal(n):
@@ -605,7 +619,7 @@ def read_snapshot(settings, now):
 
 
 # --------------------------------------------------------------------------------------------- #
-# Report building (pure): five tier 2 `report` notices
+# Report building (pure): one tier 2 `report` notice per kind
 # --------------------------------------------------------------------------------------------- #
 
 def _col(label, align="right"):
@@ -1022,6 +1036,19 @@ STORES = ("mg_pos", "jbm_pos")
 ONLINE = ("shopify", "marketplace")
 
 
+def _month_to_date_section(ctx):
+    """The month the week ends in, from its 1st to that Sunday. There is no target source yet, so both
+    target columns show "-" (owner decision INT-AUT292-010)."""
+    month, first, last, partial = ctx.months()[-1]
+    nets = [figures(ctx.lines(c, p), first, last)["net"] for _, c, p in ALL_ROWS]
+    rows = [{"cells": [label, money(net), "-", "-"]} for (label, _, _), net in zip(ALL_ROWS, nets)]
+    rows.append({"cells": ["Total", money(sum(nets, ZERO)), "-", "-"], "style": "total"})
+    name = month_bounds(month)[0].strftime("%b")
+    to_date = "%s to %s" % (name, ordinal(last.day)) if partial else "%s %s" % (name, month[:4])
+    return _table("Month to date by channel", [_col("Channel", "left"), _col(to_date), _col("%s target" % name),
+                                               _col("Of target")], rows)
+
+
 def build_all(ctx):
     this = {label: ctx.week(c, platform=p)["net"] for label, c, p in ALL_ROWS}
     prior = {label: ctx.prior(c, platform=p)["net"] for label, c, p in ALL_ROWS}
@@ -1073,6 +1100,14 @@ def build_all(ctx):
     ]
     headline = "All channels net sales %s, %s on the prior week." % (money_sgd(total), change_cell(total, prior_total))
     also = [x for x in (ctx.restated(KIND_ALL, prior_total),) if x]
+    # Two facts the Shopify and Marketplace emails tell: said here too, as those emails are normally off.
+    _, flagged = shopify_refund_rows(ctx)
+    if flagged:
+        also.append("%d Shopify order(s) may have a refund counted twice (credit note and invoice adjustment, "
+                    "same amount)." % len(flagged))
+    provisional = ctx.provisional([m for m, _, _, _ in ctx.months()])
+    if provisional:
+        also.append("Not final yet and may change: %s." % ", ".join(provisional))
     # All channels has no document count of its own: a week with net 0 but sales on both sides is not "no sales".
     documents = sum(ctx.week(c)["documents"] for c in CHANNELS)
     report = {
@@ -1082,14 +1117,16 @@ def build_all(ctx):
         "headline": headline,
         "kpis": kpis,
         "sections": [
-            _table("By channel", [_col("Channel", "left"), _col("This week"), _col("Prior week"), _col("Change")], rows),
+            _table("By channel", [_col("Channel", "left"), _col(range_label(ctx.start, ctx.end)),
+                                  _col(range_label(week_start(ctx.prior_end), ctx.prior_end)), _col("Change")], rows),
+            _month_to_date_section(ctx),
             _table("Last 8 weeks", [_col("Week to", "left"), _col("Stores"), _col("Online"), _col("All")], trend_rows,
                    intro="Newest first; the bar shows All against the largest week."),
             _table("Month by month since %s" % month_bounds(ctx.months()[0][0])[0].strftime("%b %Y"),
                    [_col("Month", "left"), _col("Stores"), _col("Online"), _col("All")], month_rows),
             _table("Share of sales this week", [_col("Channel", "left"), _col("Share"), _col("Net (S$)")], share_rows),
         ] + _also(also),
-        "notes": [ctx.note("Ex-GST, AutoCount, all channels; each channel has its own email")],
+        "notes": [ctx.note("Ex-GST, AutoCount, all channels")],
     }
     return report, total
 
@@ -1113,19 +1150,21 @@ def report_lines(report):
     return [ascii_text(line, 300) for line in out][:40]
 
 
-def build_notices(snap, adjustment_codes, shown):
-    """[(kind, notice, net shown)] in sending order. Pure: no clock, no I/O."""
+BUILDERS = {
+    KIND_SHOPIFY: build_shopify,
+    KIND_MG: lambda ctx: build_store(ctx, KIND_MG, "mg_pos", "MG store"),
+    KIND_JBM: lambda ctx: build_store(ctx, KIND_JBM, "jbm_pos", "JBM store"),
+    KIND_MARKETPLACE: build_marketplace,
+    KIND_ALL: build_all,
+}
+
+
+def build_notices(snap, adjustment_codes, shown, kinds=DEFAULT_KINDS):
+    """[(kind, notice, net shown)] for `kinds`, in that (sending) order. Pure: no clock, no I/O."""
     ctx = ReportContext(snap, adjustment_codes, shown)
-    built = {
-        KIND_SHOPIFY: build_shopify(ctx),
-        KIND_MG: build_store(ctx, KIND_MG, "mg_pos", "MG store"),
-        KIND_JBM: build_store(ctx, KIND_JBM, "jbm_pos", "JBM store"),
-        KIND_MARKETPLACE: build_marketplace(ctx),
-        KIND_ALL: build_all(ctx),
-    }
     out = []
-    for kind in KINDS:
-        report, net = built[kind]
+    for kind in kinds:
+        report, net = BUILDERS[kind](ctx)
         # The subject tail is the report's title (decision 1A: the subject states the outcome), so the
         # sender's subject reads "[XB sales] Weekly sales <title>".
         notice = {"kind": kind, "ref": "week:%s" % snap.week_end.isoformat(), "short": report["title"],
@@ -1487,10 +1526,10 @@ class SalesWeeklyRun:
 
     # -- verdict ----------------------------------------------------------------------------
     def verdict(self, shown):
-        """(notices, hold): five checked notices, or None and the Hold."""
+        """(notices, hold): the checked notices of the kinds switched on, or None and the Hold."""
         try:
             snap = self.reader(self.settings, self.now)
-            built = build_notices(snap, self.settings["shopify_adjustment_item_codes"], shown)
+            built = build_notices(snap, self.settings["shopify_adjustment_item_codes"], shown, self.settings["kinds"])
         except Hold as hold:
             return None, hold
         for kind, notice, _ in built:
@@ -1529,7 +1568,7 @@ class SalesWeeklyRun:
                 return (EXIT_OK if result == "posted" else EXIT_POST_FAILED), summary
             return EXIT_OK, summary
         week = self.week_state(state)
-        if all(kind in week["sent"] for kind in KINDS):
+        if all(kind in week["sent"] for kind in self.settings["kinds"]):
             summary["outcome"] = "already_sent"
             return EXIT_OK, summary
 
