@@ -64,7 +64,8 @@ use the name (round 7). Therefore:
      digits for a Singapore number, or round 7c the same 8 digits without
      `65`; a foreign `+` number's full digits; MemberNo trimmed, any case) is
      linked when its `CreatedTime` and the **sign-up time** are at most
-     `memberno_link_window_minutes` (default 60; 10 until round 10) apart,
+     `memberno_link_window_minutes` (default 1440, 1 day, since #268 row 21;
+     60 from round 10; 10 before) apart,
      either way, the boundary included (`memberno_and_created_time_match`).
      `CreatedTime` is when staff open the New Member form, not when they
      save it (Owner UAT r4, below), so the window runs from form open. The sign-up time
@@ -86,9 +87,10 @@ use the name (round 7). Therefore:
      The alert `memberno_exists_outside_window` names the customer's ref
      and the MemberNo masked to its last 3 characters (`member_no_masked`);
      the pending row becomes `SKIPPED` with that code, so the alert is
-     raised once and the customer is not read again. An operator decides.
-     A missing or unreadable time on either side is treated the same way
-     (`created_time_missing`, alert).
+     raised once and the customer is not read again. An operator decides
+     (see "Sign-up match window of 1 day" below for how such a pair is
+     linked later). A missing or unreadable time on either side is treated
+     the same way (`created_time_missing`, alert).
    - **Name rule, only where still needed:** an AC2 record that holds the
      phone in another way (MobilePhone, or the 8 digits embedded in a longer
      MemberNo) and no record whose MemberNo is exactly the phone: linked when the name rule below
@@ -372,8 +374,9 @@ against Shopify split and whole (stayed separate).
    - otherwise the Shopify -> AC2 rule decides: `CreatedTime` within
      `memberno_link_window_minutes` of the customer's sign-up time
      (`registration_at`) links (`memberno_and_created_time_match`; inclusive:
-     at the default exactly 60:00 apart links and 60:00.001 does not, pinned
-     by tests on both sides, round 9 G2 L7, round 10 default); farther
+     at the default exactly 1 day apart links and 1 day and 1 minute does
+     not, #268 row 21; at a 60-minute setting exactly 60:00 links and
+     60:00.001 does not; pinned by tests on both sides, round 9 G2 L7); farther
      apart: alert `memberno_exists_outside_window`, no link, no create; a
      missing time: alert `created_time_missing`;
    - a sign-up whose `start_date` metafield is not readable yet is held
@@ -516,7 +519,7 @@ Unknown keys, at the top level or nested, are refused.
 | `http_timeout_seconds` | `30` | 5-60 |
 | `deferred_create_local_time` | `"06:00"` | Round 6: `HH:MM` (00:00-23:59) in Asia/Singapore on the day after sign-up; before it an unmatched sign-up waits for staff |
 | `ac2_create_member_type` | `"REGISTERED"` | Round 6: the AutoCount member type of a member the sync creates (1-20 of `A-Z a-z 0-9 _ -`, starting with a letter or digit). The test book type is `REGISTERED`. Production: `GUEST` since S5 went live (5 November 2026). The live book has three member types, `Default`, `GUEST` and `MEMBER`, all Level 1: website sign-ups the sync creates get `GUEST`; staff-keyed counter members are `MEMBER` (existing members stay on `Default` until #268). Owner Q1 and VM fact V2 first named `Default`, then the only type there. Go-live R7: the bridge checks the type exists in the book before every create (`member_type_unknown`, not written) |
-| `memberno_link_window_minutes` | `60` | Round 7: 1-60. The largest gap, either way, between AC2 `CreatedTime` (when the New Member form was opened) and the sign-up time (round 7c: `registration_at`) for a MemberNo link. Round 10 (Owner, after UAT r4): default 60, was 10 |
+| `memberno_link_window_minutes` | `1440` | 1-1440 (#268 row 21, owner INT-AUT268-007, 22 Dec 2026: 1 day; it was 1-60, default 60 from round 10 and 10 before). The largest gap, either way, between AC2 `CreatedTime` (when the New Member form was opened) and the sign-up time (round 7c: `registration_at`) for a MemberNo link. Why 1 day is safe: "Sign-up match window of 1 day" below. A version before #268 row 21 refuses a value above 60 (`sync_config_memberno_link_window_minutes_invalid`), so repin the VM clone before raising it |
 | `initial_link_enabled` | `false` | Round 7c: the Owner's gate for `initial-link --apply`; a dry run needs no gate |
 | `immediate_create_enabled` | `false` | #155 P1, "Immediate create (after S5)": an unmatched sign-up is created before the 06:00 cutoff, inside the window and under the caps. Needs `ac2_create_enabled` too. Off: today's rule, unchanged |
 | `immediate_create_window_local` | `"all_day"` | `"all_day"` (owner D1, also in the live example) or `"HH:MM-HH:MM"` in Asia/Singapore: start included, end excluded, a start after the end runs over midnight; start = end refused. Anything else, `All_Day` or `00:00-24:00` included, is `sync_config_immediate_create_window_local_invalid` |
@@ -834,8 +837,8 @@ The attended `ac2_directlocal_owner_console.ps1` path is unchanged.
 - `waiting_for_staff` in a run's counts is normal: a sign-up not yet matched
   to a staff-made member. It is linked as soon as staff key the member with
   MemberNo `65` + 8 digits or the 8 digits (round 7c) with the New Member
-  form opened within `memberno_link_window_minutes` (default 60, round 10)
-  of the sign-up (round 7), or
+  form opened within `memberno_link_window_minutes` (default 1440, 1 day,
+  #268 row 21) of the sign-up (round 7), or
   hold the phone otherwise with the same name (at least 2 matching words, no
   initials).
 - `created_after_wait` (alert): the sync created a member after the cutoff.
@@ -849,13 +852,18 @@ The attended `ac2_directlocal_owner_console.ps1` path is unchanged.
   member with this sign-up's phone as its MemberNo, created more than
   `memberno_link_window_minutes` before or after the sign-up (and the
   initial link did not link it: the customer was made after the cutover).
+  With the 1-day window this means the member was keyed more than a day
+  before or after the sign-up.
   `memberno_conflict` (round 7c): both `65` + 8 digits and the 8 digits are
   MemberNos in AC2. The
   summary's `refs` show the customer ref and `member_no_masked` (last 3
   characters). Nothing was linked or created, and the customer is not read
   again. Check in AutoCount whether that member is the same person (for
-  example a member keyed long after the sign-up); linking by hand is a later, separately approved
-  step. `created_time_missing` is handled the same way.
+  example a member keyed long after the sign-up; the owner's test: same
+  mobile number, else a different person). There is no command that links
+  such a pair today ("Sign-up match window of 1 day" below); linking by
+  hand is a later, separately approved step. `created_time_missing` is
+  handled the same way.
 - Round 8: `ac2_member_held_for_sign_up` (alert): staff keyed a member whose
   MemberNo is a sign-up's phone, but the sign-up time is not readable yet;
   usually the next run links it. `shopify_customer_linked_to_other_member`
@@ -880,6 +888,72 @@ The attended `ac2_directlocal_owner_console.ps1` path is unchanged.
   back before it cleared: check `shopify_pending_backlog` first.
 - The pending list is private ledger data; read it only on the VM (the
   read-only query style of the pre-flight step).
+
+### Sign-up match window of 1 day (#268 row 21)
+
+Owner decision INT-AUT268-007 (22 December 2026, on #268): staff sometimes
+key the member late (on 19 December a member keyed 131 minutes after the
+sign-up ended in `memberno_exists_outside_window`), so
+`memberno_link_window_minutes` is 1 day (1440, the new default and the
+largest value allowed), either way, in both directions.
+
+**Why 1 day is safe.**
+
+- Only the exact phone links by time: the AutoCount MemberNo must be the
+  sign-up's own phone (`65` + 8 digits, or the 8 digits). Name and email
+  play no part, and a member that only holds the phone in another way still
+  needs the name rule.
+- Both forms of one number in AutoCount (`65` + 8 digits and the 8 digits)
+  are still a conflict: alert `memberno_conflict`, no link, no create, on
+  both sides.
+- A sign-up with no AutoCount record is created at 06:00 the next morning
+  anyway (or at once with the immediate path), so the wider window does not
+  hold anyone up.
+
+**What the wider window does** (each pinned by `OneDayMatchWindowTests` in
+`tests/test_member_sync.py`):
+
+- Keyed late the same day, before the next-morning create: linked
+  (previously the alert). Up to 23 hours 59 minutes and exactly 1 day link,
+  either way; 1 day and 1 minute alerts and is never created.
+- The next-morning create is unchanged. In practice the after-side of the
+  window ends at the first run after 06:00, when the sync creates the member
+  with the phone MemberNo; staff can then no longer key that MemberNo, and
+  a later keying with the other form of the number is the conflict alert,
+  never a second link. The full day after the sign-up only counts while AC2
+  creates are off.
+- A member keyed up to 1 day before the sign-up (a walk-in who signs up
+  online the next day): linked. A member from longer before is still an
+  operator's call (alert); the owner's test there is whether the mobile
+  number matches.
+- Two sign-ups with the same phone (Shopify normally refuses a second
+  customer with a taken phone): at most one links; the other gets the alert
+  `member_linked_to_other_customer`, also when the member is the one the
+  sync created for the first sign-up. AutoCount -> Shopify links neither
+  (`shopify_phone_on_multiple_customers`).
+
+**Pairs already skipped.** A sign-up already `SKIPPED` with
+`memberno_exists_outside_window` (or `created_time_missing`) is not read
+again, and changing the setting does not reopen it (pinned by a test). No
+supported command links such a pair today: `initial-link` and
+`backfill-registrations` only take customers from before the cutover, and
+`backfill-members` (the member import, AutoCount -> Shopify) is a one-off
+sitting with its own owner OKs that links a MEMBER-type member by phone and
+name only. Such a pair stays with an operator; linking it by hand is a
+later, separately approved step.
+
+**Live step W1-W3 (VM, after this change is merged; the Controller sends
+it).** Offline from this repository; nothing here runs on merge.
+
+| Step | What | Check | Rollback |
+|---|---|---|---|
+| W1 | Repin the live task's VM clone to the merged commit (the usual repin). Leave the live config's `memberno_link_window_minutes` at 60 | `check-config` on the live config: `status` `ok`, `memberno_link_window_minutes` 60 (if the key is missing from the live config, it shows 1440: the window is then already 1 day, so record that and skip W2); the next scheduled run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit |
+| W2 | Copy the live config to a dated backup next to it, then set `"memberno_link_window_minutes": 1440` in the live config (no other change) | `check-config`: `status` `ok` and `memberno_link_window_minutes` 1440; comparing the config with the backup shows only that line changed; the next scheduled run ends `completed` or `completed_with_alerts`; `digest --hours 24` shows no refusal | Put the backup back (or set 60), then `check-config` shows 60. Links already made stay (a link is never removed); nothing was written to AutoCount or Shopify |
+| W3 | Watch: the daily check (INT-AUT268-B4) reads the next sign-ups | A member keyed later than 60 minutes but within a day links (`memberno_and_created_time_match`), no new `memberno_exists_outside_window` for such a gap; `memberno_conflict` and `member_linked_to_other_customer` still alert | As W2 |
+
+Never set a value above 60 before W1: the older code refuses it
+(`sync_config_memberno_link_window_minutes_invalid`), which stops every run
+and the daily summary's config check until it is put back.
 
 ### Initial link: existing customers first (round 7c, one-off)
 
@@ -1729,8 +1803,9 @@ Per UAT run, before any create switch goes on for good:
    `memberno_exists_outside_window` and `created_time_missing`. Key at least
    one member on the spot with MemberNo `65` + 8 digits (it must link, with
    no AC2 write, whatever name staff typed) and check one where the times
-   are more than `memberno_link_window_minutes` apart (default 60 from
-   round 10; UAT r4 ran at 10; it must alert, never create). `CreatedTime`
+   are more than `memberno_link_window_minutes` apart (default 1440 from
+   #268 row 21, 60 from round 10; UAT r4 ran at 10; it must alert, never
+   create). `CreatedTime`
    is the time the New Member form was opened. Compare one
    member's `CreatedTime` with that customer's sign-up time
    (`registration_at`: the `createdAt` of the `membership.start_date`
@@ -2847,6 +2922,12 @@ Owner's user shown as creator of sync-created members. S1 adds the Owner
 session check; if the Owner's session is signed out, stop and switch to
 `dedicated`. No change to the bridge, book guard, live-book admission,
 ledger or installer.
+
+#268 row 21 (22 December 2026, owner INT-AUT268-007): the sign-up match
+window `memberno_link_window_minutes` default 60 -> 1440 (1 day) and range
+1-60 -> 1-1440, in both directions. Everything else unchanged: exact phone
+MemberNo only, both number forms a conflict, the next-morning create, the
+caps and the write switches.
 
 ## Open items
 

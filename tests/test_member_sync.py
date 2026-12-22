@@ -2056,8 +2056,8 @@ class MemberNoTimeWindowTests(SyncTestCase):
     the sign-up's phone MemberNo when AC2 CreatedTime (Singapore local time,
     no offset) and the sign-up time (round 7c: the start_date metafield's
     createdAt; the ``signup`` helper sets both) are at most
-    ``memberno_link_window_minutes`` (round 10: default 60, was 10) apart,
-    either way. Name is not used. The same MemberNo outside the window: no
+    ``memberno_link_window_minutes`` (round 10: default 60, was 10; #268 row
+    21: default 1440, 1 day) apart, either way. Name is not used. The same MemberNo outside the window: no
     link, no create, an alert. Only stored times are compared, so any run
     frequency works. Round 10 (Owner UAT r4): CreatedTime is when the New
     Member form opens, not when it is saved, so the window runs from form
@@ -2098,28 +2098,29 @@ class MemberNoTimeWindowTests(SyncTestCase):
         self.staff(61, T0 + timedelta(minutes=2), name=None)
         self.assert_linked(61, self.run_sync("shopify_to_ac2"))
 
-    def test_sixty_one_minutes_apart_alerts_and_never_creates(self):
-        self.now = T0 + timedelta(hours=2)
+    def test_more_than_a_day_apart_alerts_and_never_creates(self):
+        self.now = T0 + timedelta(days=1, hours=2)
         self.signup(62, T0)
-        self.staff(62, T0 + timedelta(minutes=61))
+        self.staff(62, T0 + timedelta(days=1, minutes=1))
         self.signup(63, T0)
-        self.staff(63, T0 - timedelta(minutes=61))
+        self.staff(63, T0 - timedelta(days=1, minutes=1))
         result = self.run_sync("shopify_to_ac2")
         self.assertEqual(result["counts"]["memberno_exists_outside_window"], 2)
         self.assertEqual((self.pending(62), self.pending(63)), (("SKIPPED", "memberno_exists_outside_window"),) * 2)
-        self.now = T0 + timedelta(days=2)  # long past the cutoff: still never created
+        self.now = T0 + timedelta(days=3)  # long past the cutoff: still never created
         result = self.run_sync("shopify_to_ac2")
         self.assertEqual((self.links(), self.ac2.creates, self.ac2.generator_calls), ({}, [], 0))
         self.assertEqual(result["alerts"], [])  # SKIPPED is final: alerted once, never re-read
         self.assertEqual((self.pending(62), self.pending(63)), (("SKIPPED", "memberno_exists_outside_window"),) * 2)
 
     def test_alert_shows_only_the_last_three_characters(self):
-        self.now = T0 + timedelta(hours=2)
+        self.now = T0 + timedelta(days=1, hours=2)
         self.signup(64, T0)
-        self.staff(64, T0 + timedelta(minutes=61))
+        self.staff(64, T0 + timedelta(days=1, minutes=1))
         self.assert_alerted(64, self.run_sync("shopify_to_ac2"))
 
-    def test_exactly_sixty_minutes_links_and_a_millisecond_more_does_not(self):
+    def test_at_a_60_minute_setting_exactly_60_links_and_a_millisecond_more_does_not(self):
+        # #268 row 21: 60 is the rollback value; the boundary rule holds there.
         self.now = T0 + timedelta(hours=2)
         for n, offset in ((65, timedelta(minutes=60)), (66, -timedelta(minutes=60))):
             self.signup(n, T0)
@@ -2128,14 +2129,14 @@ class MemberNoTimeWindowTests(SyncTestCase):
         self.staff(67, T0 + timedelta(minutes=60, milliseconds=1))
         self.signup(68, T0)
         self.staff(68, T0 - timedelta(minutes=60, milliseconds=1))
-        result = self.run_sync("shopify_to_ac2")
+        result = self.run_sync("shopify_to_ac2", memberno_link_window_minutes=60)
         self.assertEqual(self.links(), {gid(65): sg(65), gid(66): sg(66)})
         self.assertEqual(result["counts"]["memberno_and_created_time_match"], 2)
         self.assertEqual(result["counts"]["memberno_exists_outside_window"], 2)
         self.assertEqual(self.ac2.creates, [])
 
     def test_window_is_configurable_and_validated(self):
-        self.assertEqual(make_config().memberno_link_window_minutes, 60)
+        self.assertEqual(make_config().memberno_link_window_minutes, 1440)
         self.now = T0 + timedelta(hours=1)
         self.signup(69, T0)
         self.staff(69, T0 + timedelta(minutes=11))
@@ -2146,7 +2147,7 @@ class MemberNoTimeWindowTests(SyncTestCase):
         result = self.run_sync("shopify_to_ac2", memberno_link_window_minutes=15)
         self.assertEqual(self.links(), {gid(59): sg(59)})
         self.assertEqual(result["counts"]["memberno_and_created_time_match"], 1)
-        for bad in (0, 61, "10", True, None, 10.5):
+        for bad in (0, 1441, "10", True, None, 10.5):
             with self.subTest(bad=bad), self.assertRaises(dl.DirectLocalError) as caught:
                 make_config(memberno_link_window_minutes=bad)
             self.assertEqual(caught.exception.code, "sync_config_memberno_link_window_minutes_invalid")
@@ -2230,6 +2231,200 @@ class MemberNoTimeWindowTests(SyncTestCase):
         self.assertEqual([c[0] for c in self.ac2.creates], [sync.fallback_member_no(sg(78), "Mary Ann", "Lee")])
 
 
+class OneDayMatchWindowTests(SyncTestCase):
+    """#268 row 21 (owner INT-AUT268-007, 22 Dec 2026): staff sometimes key
+    the member late, so ``memberno_link_window_minutes`` defaults to 1440 (1
+    day; it was 60) and accepts 1 to 1440. Still exact phone MemberNo only,
+    either way, the boundary included, in both directions. Sign-up T0 is
+    10:00 Singapore time, so its next-morning cutoff is 06:00 the next day
+    (T0 + 20 hours)."""
+
+    def signup(self, n: int, at: datetime = T0) -> sync.ShopifyCustomer:
+        return self.shopify.add(replace(customer(n, registered=at), created_at=at))
+
+    def staff(self, member_no: str, at: datetime, *, log: bool = False) -> None:
+        # Typed by staff; deliberately not the sign-up's name (name not used).
+        self.ac2.add(sync.Ac2Member(member_no, "SOMEONE ELSE", None, created_at=at), log=log)
+
+    def shopify_pending(self, n: int):
+        row = self.ledger.conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (gid(n),)).fetchone()
+        return None if row is None else row[:]
+
+    def ac2_pending(self, member_no: str):
+        row = self.ledger.conn.execute("SELECT state, code FROM ac2_pending WHERE member_no = ?", (member_no,)).fetchone()
+        return None if row is None else row[:]
+
+    def test_default_is_one_day_and_the_range_is_1_to_1440(self):
+        self.assertEqual(make_config().memberno_link_window_minutes, 1440)
+        self.assertEqual(sync._BOUNDS["memberno_link_window_minutes"], (1, 1440))
+        for good in (1, 60, 1440):
+            self.assertEqual(make_config(memberno_link_window_minutes=good).memberno_link_window_minutes, good)
+        for bad in (0, 1441, 10080):
+            with self.subTest(bad=bad), self.assertRaises(dl.DirectLocalError) as caught:
+                make_config(memberno_link_window_minutes=bad)
+            self.assertEqual(caught.exception.code, "sync_config_memberno_link_window_minutes_invalid")
+
+    def test_shopify_side_links_up_to_one_day_either_way_and_not_a_minute_more(self):
+        offsets = {
+            40: timedelta(hours=23, minutes=59), 41: -timedelta(hours=23, minutes=59),
+            42: timedelta(days=1), 43: -timedelta(days=1),
+            44: timedelta(days=1, minutes=1), 45: -timedelta(days=1, minutes=1),
+        }
+        for n, offset in offsets.items():
+            self.signup(n)
+            self.staff(sg(n), T0 + offset)
+        self.now = T0 + timedelta(days=1, hours=1)  # after the latest keying
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.links(), {gid(n): sg(n) for n in (40, 41, 42, 43)})
+        self.assertEqual((self.ac2.creates, self.ac2.generator_calls), ([], 0))
+        self.assertEqual(result["counts"]["memberno_and_created_time_match"], 4)
+        self.assertEqual(result["counts"]["memberno_exists_outside_window"], 2)
+        self.assertEqual((self.shopify_pending(44), self.shopify_pending(45)), (("SKIPPED", "memberno_exists_outside_window"),) * 2)
+        flagged = sorted(r["member_no_masked"] for r in result["refs"] if r["code"] == "memberno_exists_outside_window")
+        self.assertEqual(flagged, sorted("*******" + sg(n)[-3:] for n in (44, 45)))
+        self.assert_no_pii(result)
+        self.now = T0 + timedelta(days=3)  # later runs: still never created, never alerted again
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((self.ac2.creates, self.ac2.generator_calls, result["alerts"]), ([], 0, []))
+
+    def test_ac2_side_links_up_to_one_day_either_way_and_not_a_minute_more(self):
+        self.now = T0 - timedelta(days=2)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        offsets = {
+            50: timedelta(hours=23, minutes=59), 51: -timedelta(hours=23, minutes=59),
+            52: timedelta(days=1), 53: -timedelta(days=1),
+            54: timedelta(days=1, minutes=1), 55: -timedelta(days=1, minutes=1),
+        }
+        for n, offset in offsets.items():
+            self.signup(n)
+            self.staff(sg(n), T0 + offset, log=True)
+        self.now = T0 + timedelta(days=1, hours=1)
+        result = self.run_sync("ac2_to_shopify")
+        self.assertEqual(self.links(), {gid(n): sg(n) for n in (50, 51, 52, 53)})
+        self.assertEqual(self.shopify.created, [])
+        self.assertEqual(result["counts"]["memberno_and_created_time_match"], 4)
+        self.assertEqual([self.ac2_pending(sg(n)) for n in (50, 51, 52, 53)], [("DONE", "memberno_and_created_time_match")] * 4)
+        self.assertEqual((self.ac2_pending(sg(54)), self.ac2_pending(sg(55))), (("SKIPPED", "memberno_exists_outside_window"),) * 2)
+        self.assertIn("memberno_exists_outside_window", result["alerts"])
+        self.assert_no_pii(result)
+
+    def test_member_keyed_late_the_same_evening_links_instead_of_alerting(self):
+        # The 19 Dec 2026 case: staff keyed the member 131 minutes after the
+        # sign-up, well before the next-morning cutoff. Before row 21 this was
+        # the memberno_exists_outside_window alert.
+        self.now = T0 + timedelta(minutes=30)
+        self.signup(46)
+        self.assertEqual(self.run_sync("shopify_to_ac2")["counts"]["waiting_for_staff"], 1)
+        self.staff(sg(46), T0 + timedelta(minutes=131))
+        self.now = T0 + timedelta(hours=3)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((self.links(), self.ac2.creates, result["alerts"]), ({gid(46): sg(46)}, [], []))
+        self.assertEqual(self.shopify_pending(46), ("DONE", "memberno_and_created_time_match"))
+
+    def test_next_morning_create_is_unchanged_and_a_later_keying_is_never_linked(self):
+        # No member by the 06:00 cutoff: the sync creates it (phone MemberNo).
+        # Staff keying the same person later the same day (the 8 digits, as
+        # the 65 form is taken) is inside one day of the sign-up, but both
+        # forms of the number are then in AutoCount: the conflict alert, no
+        # second link, no Shopify create.
+        self.now = T0 - timedelta(days=2)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        self.now = T0 + timedelta(hours=1)
+        self.signup(47)
+        self.assertEqual(self.run_sync("shopify_to_ac2")["counts"]["waiting_for_staff"], 1)
+        self.now = T0 + timedelta(hours=20, minutes=5)  # just after 06:00 the next morning
+        self.assertGreater(self.now, sync.deferred_create_cutoff(T0, "06:00"))
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual([c[0] for c in self.ac2.creates], [sg(47)])
+        self.assertIn("created_after_wait", result["alerts"])
+        self.assertEqual(self.links(), {gid(47): sg(47)})
+        self.staff(local(47), T0 + timedelta(hours=22), log=True)
+        self.now = T0 + timedelta(hours=23)
+        result = self.run_sync("both")
+        self.assertEqual(self.links(), {gid(47): sg(47)})
+        self.assertEqual((len(self.ac2.creates), self.shopify.created), (1, []))
+        self.assertIn("memberno_conflict", result["alerts"])
+        self.assertEqual(self.ac2_pending(local(47)), ("SKIPPED", "memberno_conflict"))
+
+    def test_member_made_the_day_before_the_sign_up_links_and_an_older_one_still_alerts(self):
+        # A walk-in keyed yesterday who signs up online today: linked. A
+        # member from two days earlier is still an operator's call
+        # (INT-AUT268-007: an older member is not linked by this rule).
+        self.now = T0 + timedelta(hours=1)
+        self.signup(48)
+        self.staff(sg(48), T0 - timedelta(hours=23))
+        self.signup(49)
+        self.staff(sg(49), T0 - timedelta(days=2))
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.links(), {gid(48): sg(48)})
+        self.assertEqual((self.ac2.creates, self.ac2.generator_calls), ([], 0))
+        self.assertEqual(self.shopify_pending(49), ("SKIPPED", "memberno_exists_outside_window"))
+        self.assertIn("memberno_exists_outside_window", result["alerts"])
+
+    def test_two_sign_ups_for_one_phone_never_both_link_to_one_member(self):
+        # Two Shopify sign-ups with the same phone 3 hours apart, one staff
+        # member keyed in between: one link, and the other sign-up alerts
+        # (never a second, silent link to the same member). AutoCount ->
+        # Shopify sees two customers on the phone and links neither.
+        twin = self.shopify.add(replace(customer(56, registered=T0 + timedelta(hours=3)), gid=gid(57), created_at=T0 + timedelta(hours=3)))
+        self.signup(56)
+        self.staff(sg(56), T0 + timedelta(hours=2))
+        self.now = T0 + timedelta(hours=4)
+        result = self.run_sync("shopify_to_ac2")
+        links = self.links()
+        self.assertEqual(list(links.values()), [sg(56)])
+        self.assertIn(next(iter(links)), (gid(56), twin.gid))
+        other = gid(57) if gid(56) in links else gid(56)
+        self.assertIn("member_linked_to_other_customer", result["alerts"])
+        self.assertEqual(self.ledger.conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (other,)).fetchone()[:],
+                         ("SKIPPED", "member_linked_to_other_customer"))
+        self.assertEqual(self.ac2.creates, [])
+
+    def test_two_sign_ups_for_one_phone_on_the_ac2_side_link_neither(self):
+        self.now = T0 - timedelta(days=2)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        self.shopify.add(replace(customer(58, registered=T0 + timedelta(hours=3)), gid=gid(59), created_at=T0 + timedelta(hours=3)))
+        self.signup(58)
+        self.staff(sg(58), T0 + timedelta(hours=2), log=True)
+        self.now = T0 + timedelta(hours=4)
+        result = self.run_sync("ac2_to_shopify")
+        self.assertEqual((self.links(), self.shopify.created), ({}, []))
+        self.assertEqual(result["counts"]["shopify_phone_on_multiple_customers"], 1)
+        self.assertEqual(self.ac2_pending(sg(58)), ("SKIPPED", "shopify_phone_on_multiple_customers"))
+
+    def test_a_second_sign_up_within_a_day_of_the_sync_create_alerts(self):
+        # The sync created the member for the first sign-up at the cutoff; a
+        # second sign-up with the same phone a few hours later is inside one
+        # day of that create, but the member is already linked: an alert.
+        self.now = T0 + timedelta(hours=20, minutes=5)
+        self.signup(60)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.links(), {gid(60): sg(60)})
+        # AutoCount stamps the created record's CreatedTime (the fake leaves it empty).
+        self.ac2.members = [replace(m, created_at=self.now) if m.member_no == sg(60) else m for m in self.ac2.members]
+        self.shopify.add(replace(customer(60, registered=T0 + timedelta(hours=23)), gid=gid(61), created_at=T0 + timedelta(hours=23)))
+        self.now = T0 + timedelta(hours=23, minutes=30)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.links(), {gid(60): sg(60)})
+        self.assertIn("member_linked_to_other_customer", result["alerts"])
+        self.assertEqual(self.shopify_pending(61), ("SKIPPED", "member_linked_to_other_customer"))
+        self.assertEqual(len(self.ac2.creates), 1)
+
+    def test_a_pair_already_skipped_is_not_read_again_after_the_window_grows(self):
+        # Changing the setting does not reopen a pair SKIPPED under the old
+        # window: the customer is not read again (operator route, docs).
+        self.now = T0 + timedelta(hours=3)
+        self.signup(62)
+        self.staff(sg(62), T0 + timedelta(minutes=131))
+        first = self.run_sync("shopify_to_ac2", memberno_link_window_minutes=60)
+        self.assertIn("memberno_exists_outside_window", first["alerts"])
+        self.assertEqual(self.shopify_pending(62), ("SKIPPED", "memberno_exists_outside_window"))
+        self.now = T0 + timedelta(hours=4)
+        second = self.run_sync("shopify_to_ac2")
+        self.assertEqual((self.links(), second["alerts"]), ({}, []))
+        self.assertEqual(self.shopify_pending(62), ("SKIPPED", "memberno_exists_outside_window"))
+
+
 class Ac2CreatedTimeTests(unittest.TestCase):
     """VM fact (G0, 22 Oct 2026): dbo.Member.CreatedTime is a datetime in
     Singapore local time with no offset, millisecond precision. The bridge
@@ -2286,11 +2481,11 @@ class SignUpTimeWindowTests(SyncTestCase):
         self.assertEqual(result["counts"]["memberno_and_created_time_match"], 1)
 
     def test_customer_created_at_alone_never_links(self):
-        # Account made at T0, sign-up (start_date metafield) 90 minutes later:
-        # staff keyed the member at T0 + 1 min, 89 minutes before the sign-up
-        # (round 10: outside the default 60-minute window).
-        self.now = T0 + timedelta(hours=2)
-        self.shopify.add(replace(customer(81, registered=T0 + timedelta(minutes=90)), created_at=T0))
+        # Account made at T0, sign-up (start_date metafield) 2 days later:
+        # staff keyed the member at T0 + 1 min, near the account's createdAt
+        # but outside the default 1-day window of the sign-up (#268 row 21).
+        self.now = T0 + timedelta(days=2, hours=1)
+        self.shopify.add(replace(customer(81, registered=T0 + timedelta(days=2)), created_at=T0))
         self.staff(sg(81), T0 + timedelta(minutes=1))
         result = self.run_sync("shopify_to_ac2")
         self.assertEqual((self.links(), self.ac2.creates), ({}, []))
@@ -2301,7 +2496,7 @@ class SignUpTimeWindowTests(SyncTestCase):
         self.shopify.add(customer(82))
         self.staff(local(82), T0 - timedelta(minutes=3))
         self.shopify.add(customer(83))
-        self.staff(local(83), T0 - timedelta(minutes=61))
+        self.staff(local(83), T0 - timedelta(days=1, minutes=1))
         result = self.run_sync("shopify_to_ac2")
         self.assertEqual(self.links(), {gid(82): local(82)})
         self.assertEqual(self.ac2.creates, [])
@@ -2324,9 +2519,9 @@ class SignUpTimeWindowTests(SyncTestCase):
         other = "60" + "1" + "2000" + "0002"  # a second fake foreign number
         self.now = T0 + timedelta(hours=1)
         self.shopify.add(customer(85, phone=plus(FOREIGN_DIGITS)))
-        self.staff(FOREIGN_DIGITS, T0 + timedelta(minutes=60))
+        self.staff(FOREIGN_DIGITS, T0 + timedelta(days=1))
         self.shopify.add(customer(86, phone=plus(other)))
-        self.staff(other, T0 - timedelta(minutes=60, seconds=1))
+        self.staff(other, T0 - timedelta(days=1, seconds=1))
         result = self.run_sync("shopify_to_ac2")
         self.assertEqual(self.links(), {gid(85): FOREIGN_DIGITS})
         self.assertEqual(self.ac2.creates, [])
@@ -2544,7 +2739,7 @@ class StaffMemberBeforeSignUpLinkTests(SyncTestCase):
 
     def test_outside_the_window_alerts_and_never_creates(self):
         self.sign_up(93)
-        self.staff(sg(93), T0 - timedelta(minutes=61))
+        self.staff(sg(93), T0 - timedelta(days=1, minutes=1))
         result = self.run_sync("ac2_to_shopify")
         self.assertEqual((self.links(), self.shopify.created), ({}, []))
         self.assertIn("memberno_exists_outside_window", result["alerts"])
@@ -2993,14 +3188,15 @@ class Ac2SideMatchesShopifySideTests(SyncTestCase):
         self.assertIn("ac2_member_hold_stuck", self.run_sync("ac2_to_shopify", max_pending_rechecks_per_run=3)["alerts"])
         self.assertEqual(self.shopify.created, [])
 
-    def test_ac2_side_exactly_sixty_minutes_links_and_a_millisecond_more_does_not(self):
+    def test_ac2_side_at_a_60_minute_setting_exactly_60_links_and_a_millisecond_more_does_not(self):
+        # #268 row 21: 60 is the rollback value; the boundary rule holds there.
         self.now = T0 + timedelta(hours=2)
         cases = ((80, timedelta(minutes=60)), (81, -timedelta(minutes=60)),
                  (82, timedelta(minutes=60, milliseconds=1)), (83, -timedelta(minutes=60, milliseconds=1)))
         for n, offset in cases:
             self.sign_up(n)
             self.staff(sg(n), T0 + offset)
-        result = self.run_sync("ac2_to_shopify")
+        result = self.run_sync("ac2_to_shopify", memberno_link_window_minutes=60)
         self.assertEqual(self.links(), {gid(80): sg(80), gid(81): sg(81)})
         self.assertEqual(result["counts"]["memberno_and_created_time_match"], 2)
         self.assertEqual(result["counts"]["memberno_exists_outside_window"], 2)
@@ -3365,7 +3561,7 @@ class GoLiveMatrixTests(GoLiveTestCase):
 
     def test_row_D2_one_millisecond_outside_the_window_alerts_never_creates(self):
         self.signup(12)
-        self.ac2.add(sync.Ac2Member(sg(12), "STAFF TYPED", None, created_at=T0 + timedelta(minutes=60, milliseconds=1)))
+        self.ac2.add(sync.Ac2Member(sg(12), "STAFF TYPED", None, created_at=T0 + timedelta(days=1, milliseconds=1)))
         result = self.run_sync("shopify_to_ac2")
         self.assertEqual((self.links(), self.ac2.creates), ({}, []))
         self.assertIn("memberno_exists_outside_window", result["alerts"])
@@ -3508,7 +3704,7 @@ class GoLiveMatrixTests(GoLiveTestCase):
             self.ledger.set_watermark(conn, "initial_link_completed_at", dl.ts(CUTOVER))
         self.signup(20, phone=None)
         self.signup(22)
-        self.ac2.add(sync.Ac2Member(sg(22), "STAFF TYPED", None, created_at=T0 + timedelta(hours=3)))
+        self.ac2.add(sync.Ac2Member(sg(22), "STAFF TYPED", None, created_at=T0 + timedelta(days=1, hours=3)))
         self.run_sync("shopify_to_ac2", ac2_create_enabled=False)
         self.run_sync("shopify_to_ac2", ac2_create_enabled=False)
         self.ledger.close()

@@ -254,8 +254,11 @@ _CONFIG_DEFAULTS: dict[str, Any] = {
     # membership.start_date metafield's createdAt) are at most this many
     # minutes apart (either way). Round 10 (Owner UAT r4, 24 Oct 2026):
     # CreatedTime is when staff OPEN the New Member form, not when they save
-    # it, so the window runs from form open; default 60 (was 10).
-    "memberno_link_window_minutes": 60,
+    # it, so the window runs from form open; default 60 (was 10). #268 row 21
+    # (owner INT-AUT268-007, 22 Dec 2026): staff sometimes key the member
+    # late, so the default is 1 day (1440) and the cap 1440. Still the exact
+    # phone MemberNo only; both number forms stay a conflict.
+    "memberno_link_window_minutes": 1440,
     # Round 7c (Owner): the one-off initial link (CLI ``initial-link``) is a
     # dry run unless ``--apply`` is given AND this is on.
     "initial_link_enabled": False,
@@ -352,7 +355,7 @@ _BOUNDS = {
     "max_pending_rechecks_per_run": (1, 500),
     "shopify_max_pages": (1, 40),
     "http_timeout_seconds": (5, 60),
-    "memberno_link_window_minutes": (1, 60),
+    "memberno_link_window_minutes": (1, 1440),
     "max_creates_per_hour": (1, 30),
     "max_creates_per_day": (1, 720),
     "probe_max_wakes_per_day": (1, 240),
@@ -985,7 +988,7 @@ def member_no_forms(phone_digits: str | None) -> set[str]:
     return {phone_digits} | ({local} if local else set())
 
 
-def decide_shopify_to_ac2(customer: ShopifyCustomer, phone_digits: str | None, candidates: Iterable[Ac2Member], window: timedelta = timedelta(minutes=60),
+def decide_shopify_to_ac2(customer: ShopifyCustomer, phone_digits: str | None, candidates: Iterable[Ac2Member], window: timedelta = timedelta(days=1),
                           signed_up: datetime | None = None) -> Decision:
     """The no-review-queue rules for one Shopify registration. ``candidates``
     are AC2 rows found by phone. Email is never consulted.
