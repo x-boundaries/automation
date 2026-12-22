@@ -166,6 +166,25 @@ class EscapingTests(unittest.TestCase):
             self.assertLessEqual(len(n), 31)
             self.assertFalse(n.endswith("'") or n.endswith(" "), n)
 
+    def test_odd_titles_still_follow_every_sheet_name_rule(self):
+        # G2 PR 533 r2 L4 (#292 row 12): the empty, History and apostrophe rules hold after every strip and cut.
+        odd = ["History ' '", "' ' '", "' 'abc", "'' ' x", " ' ", "History", "'History'"]
+        (got,) = run(("sheetNames", [odd]))
+        self.assertEqual(got, ["History 1", "Sheet", "abc", "x", "Sheet 2", "History 1 2", "History 1 3"])
+        for n in got:
+            self.assertTrue(n, got)
+            self.assertLessEqual(len(n), 31)
+            self.assertNotEqual(n.lower(), "history", got)
+            self.assertFalse(n[0] in "' " or n[-1] in "' ", n)
+
+    def test_long_title_is_stripped_before_the_cut(self):
+        # G2 PR 551 L3 (#292 row 19): quotes and spaces at the start go before the 31-character cut, so a long
+        # title keeps 31 characters of words, not fewer.
+        words = "Top sellers by brand for October 2026 and November"
+        (got,) = run(("sheetNames", [["'' " + words, " ' " + words]]))
+        self.assertEqual(got, [words[:31], words[:29] + " 2"])
+        self.assertEqual(len(got[0]), 31)
+
     def test_bad_input_is_refused(self):
         self.assertEqual(build({"sheets": []}), {"error": "xlsx_empty"})
         self.assertEqual(build({"sheets": [{"name": "A", "columns": [{"label": "x"}], "rows": [[{"t": "n", "v": 1, "fmt": "0.000"}]]}]}), {"error": "xlsx_format"})
