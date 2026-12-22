@@ -262,6 +262,8 @@ The status file never changes the run: the run goes first, and the poster then w
 
 ## Bridge
 
+The login, the DLL pins, the fence and deadline gate and the error codes are in `ac2_bridge_common.ps1`, which the [item probe](../docs/autocount2-automation/item_create_runbook.md)'s bridge loads too: a change there needs both test suites.
+
 [ac2_ap_poster_bridge.ps1](ac2_ap_poster_bridge.ps1) is the only code that calls the AutoCount SDK, one operation per process (`probe`, `post`, `cancel`, `smoke`, `preview`). It logs in through the reviewed member-gateway adapter (`scripts/ac2_member_gateway_autocount_adapter.ps1`, unchanged). Calls into the SDK are matched by parameter name, and an overload is called only when its parameters take exactly the values the bridge supplies (an unknown or missing parameter, or a supplied value left unused, rules it out). On AutoCount 2.2.29.41 this picks:
 - `PartialTransfer(TransferFrom.PurchaseConsignment, PC document number, item code, PC line UOM, quantity, FOC 0, PC line key)`;
 - `CancelDocument(document key, user)`, or else `Edit(document key)` then the document's own `CancelDocument(user)` and `Save()`.
