@@ -1,4 +1,4 @@
-# Birthday month fill runbook (#268 slice S2)
+# Birthday month fill runbook: empty Shopify birthday months from AutoCount
 
 Tool: `directlocal/xb_member_birthday_fill.py`. It fills an **empty** Shopify birthday month (`membership.birthday_month`) from the birth date in AutoCount, for customers already linked to an active member.
 
