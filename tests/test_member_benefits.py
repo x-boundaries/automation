@@ -628,11 +628,16 @@ class RuleTests(Base):
             (dict(member_type="GUEST", expiry_local=None), "upgrade", "would_upgrade"),
             (dict(member_type="GUEST", expiry_local="2025-01-31T00:00:00.000"), "upgrade", "would_upgrade"),
             (dict(member_type="GUEST", expiry_local="2029-01-01T00:00:00.000"), "hold", "guest_expiry_already_later"),
-            (dict(member_type="MEMBER", expiry_local="2028-01-31T00:00:00.000"), "extend", "would_extend"),
+            # INT-AUT268-011: a MEMBER still valid on the order day is never extended; a blank, placeholder or past date is.
+            (dict(member_type="MEMBER", expiry_local="2028-01-31T00:00:00.000"), "no_change", "membership_still_valid"),
+            (dict(member_type="MEMBER", expiry_local="2026-11-18T00:00:00.000"), "no_change", "membership_still_valid"),
+            (dict(member_type="MEMBER", expiry_local="2026-11-17T00:00:00.000"), "extend", "would_extend"),
+            (dict(member_type="MEMBER", expiry_local="2020-01-01T00:00:00.000"), "extend", "would_extend"),
+            (dict(member_type="MEMBER", expiry_local="2019-12-31T00:00:00.000"), "extend", "would_extend"),
             (dict(member_type="MEMBER", expiry_local="2000-01-01T00:00:00.000"), "extend", "would_extend"),
             (dict(member_type="MEMBER", expiry_local=None), "extend", "would_extend"),
-            (dict(member_type="MEMBER", expiry_local=NEW_EXPIRY + ".000"), "no_change", "expiry_already_later"),
-            (dict(member_type="MEMBER", expiry_local="2029-01-01T00:00:00.000"), "no_change", "expiry_already_later"),
+            (dict(member_type="MEMBER", expiry_local=NEW_EXPIRY + ".000"), "no_change", "membership_still_valid"),
+            (dict(member_type="MEMBER", expiry_local="2029-01-01T00:00:00.000"), "no_change", "membership_still_valid"),
             (dict(member_type="Default", expiry_local=None), "not_in_scope", "member_not_in_scope"),
             (dict(member_type="VIP", expiry_local=None), "not_in_scope", "member_not_in_scope"),
             (dict(member_type="GUEST", expiry_local=None, is_active="F"), "hold", "member_inactive"),
@@ -651,12 +656,18 @@ class RuleTests(Base):
         good = {"kind": "upgrade", "member_no": sg(1), "from_type": "GUEST", "to_type": "MEMBER", "expected_last_modified_local": LM,
                 "expected_expiry_local": None, "new_expiry_local": NEW_EXPIRY, "salt": "a" * 32}
         bm.check_save_payload(good)
-        bm.check_save_payload({**good, "kind": "extend", "from_type": "MEMBER", "expected_expiry_local": "2028-01-31T00:00:00.000"})
+        for expired in (None, "2026-11-17T00:00:00.000", "2000-01-01T00:00:00.000", "2019-12-31T00:00:00.000"):
+            bm.check_save_payload({**good, "kind": "extend", "from_type": "MEMBER", "expected_expiry_local": expired})
         cases = {
             "benefit_type_not_allowed": [{"to_type": "GUEST"}, {"to_type": "Default"}, {"to_type": "member"}, {"from_type": "Default"},
                                          {"from_type": "MEMBER"}, {"kind": "extend", "from_type": "GUEST"}],
             "benefit_expiry_not_later": [{"expected_expiry_local": "2029-01-01T00:00:00.000"}, {"expected_expiry_local": NEW_EXPIRY + ".000"},
                                          {"expected_expiry_local": "garbage"}],
+            # INT-AUT268-011: an extend of a MEMBER still valid on the order day (new expiry - 24 months).
+            "benefit_member_still_valid": [{"kind": "extend", "from_type": "MEMBER", "expected_expiry_local": "2028-01-31T00:00:00.000"},
+                                           {"kind": "extend", "from_type": "MEMBER", "expected_expiry_local": "2026-11-18T00:00:00.000"},
+                                           {"kind": "extend", "from_type": "MEMBER", "expected_expiry_local": "2020-01-01T00:00:00.000",
+                                            "new_expiry_local": "2022-01-01T00:00:00"}],
             "benefit_payload_invalid": [{"kind": "downgrade"}, {"new_expiry_local": "2028-11-18T10:00:00"}, {"member_no": "bad no"}],
         }
         for code, changes in cases.items():
@@ -785,15 +796,32 @@ class ClosureRowTests(Base):
         engine.run(apply=True)
         self.assertEqual(self.receipt(1)["state"], "applied")
 
-    def test_q08_member_with_a_legacy_expiry_moves_only_later(self):
+    def test_q08_a_member_still_valid_on_the_order_day_is_never_extended(self):
+        # INT-AUT268-011 (owner, 22 Dec 2026): S$300 spent while the membership is valid changes nothing;
+        # an end date already past on the order day (or blank, or a placeholder) gets the order day + 24 months.
         self.guest_with_order(1, member=fake_member(sg(1), member_type="MEMBER", expiry="2028-01-31T00:00:00.000"))
-        self.guest_with_order(2, member=fake_member(sg(2), member_type="MEMBER", expiry="2029-01-31T00:00:00.000"))
-        self.engine().run(apply=True)
-        self.assertEqual(self.book.members[sg(1)]["expiry"], NEW_EXPIRY + ".000")
-        self.assertEqual((self.receipt(1)["state"], self.receipt(1)["code"]), ("applied", "extend"))
-        self.assertEqual(self.book.members[sg(2)]["expiry"], "2029-01-31T00:00:00.000")
-        self.assertEqual(self.receipt(2)["state"], "no_change")
-        self.assertEqual(self.book.saves, 1)
+        self.guest_with_order(2, member=fake_member(sg(2), member_type="MEMBER", expiry="2026-11-18T00:00:00.000"))
+        self.guest_with_order(3, member=fake_member(sg(3), member_type="MEMBER", expiry="2026-11-17T00:00:00.000"))
+        out = self.engine().run(apply=True)
+        self.assertEqual(self.book.members[sg(1)]["expiry"], "2028-01-31T00:00:00.000")
+        self.assertEqual(self.book.members[sg(2)]["expiry"], "2026-11-18T00:00:00.000")  # valid through its expiry day
+        self.assertEqual(self.book.members[sg(3)]["expiry"], NEW_EXPIRY + ".000")
+        self.assertEqual([(self.receipt(n)["state"], self.receipt(n)["code"]) for n in (1, 2, 3)],
+                         [("no_change", "membership_still_valid"), ("no_change", "membership_still_valid"), ("applied", "extend")])
+        self.assertEqual((self.book.saves, out["counts"]["membership_still_valid"], out["alerts"]), (1, 2, []))
+
+    def test_q08c_the_placeholder_floor_is_the_removals_and_tags_one(self):
+        import xb_member_removals as mr
+        import xb_member_tags as mt
+        self.assertEqual({bm.EXPIRY_FLOOR, mr.EXPIRY_FLOOR, mt.EXPIRY_FLOOR}, {date(2020, 1, 1)})
+
+    def test_q08b_a_leap_day_order_after_a_28_february_end_date_is_held_for_a_person(self):
+        # The write boundary only sees the new end date (order day + 24 months), and 28 and 29 Feb both give 28 Feb:
+        # an end date of 28 Feb read on a 29 Feb order is held (a person renews it), never written.
+        read = bm.MemberRead(True, member_type="MEMBER", is_active="T", last_modified_local=LM, expiry_local="2028-02-28T00:00:00.000")
+        self.assertEqual((bm.decide(read, date(2028, 2, 29)).action, bm.decide(read, date(2028, 2, 29)).code), ("hold", "renewal_leap_day"))
+        self.assertEqual(bm.decide(read, date(2028, 2, 28)).code, "membership_still_valid")
+        self.assertEqual(bm.decide(read, date(2028, 3, 1)).action, "extend")
 
     def test_q09_refund_leaving_the_basis_at_300_is_recorded_only(self):
         # A unit refund (one of four units) that leaves the basis at S$300
@@ -989,7 +1017,7 @@ class ClosureRowTests(Base):
         self.assertEqual(self.book.saves, 0)
 
     def test_q26_existing_member_signing_up_with_the_same_mobile_is_claim_linked(self):
-        self.guest_with_order(1, linked=False, member=fake_member(sg(1), member_type="MEMBER", expiry="2028-01-31T00:00:00.000", name="Fake Member 1"))
+        self.guest_with_order(1, linked=False, member=fake_member(sg(1), member_type="MEMBER", expiry="2026-01-31T00:00:00.000", name="Fake Member 1"))
         engine = self.engine()
         out = engine.run(apply=True)
         claim = self.ledger.claim_for_gid(customer_gid(1))
@@ -1031,7 +1059,7 @@ class ClosureRowTests(Base):
 
     def test_q33_switch_off_reports_would_counts_and_writes_nothing(self):
         self.guest_with_order(1)
-        self.guest_with_order(2, member=fake_member(sg(2), member_type="MEMBER", expiry="2028-01-31T00:00:00.000"))
+        self.guest_with_order(2, member=fake_member(sg(2), member_type="MEMBER", expiry="2026-01-31T00:00:00.000"))  # expired: INT-AUT268-011
         engine = self.engine(benefits_write_enabled=False)
         self.assertEqual(self.code(lambda: engine.run(apply=True)), "benefits_write_disabled")
         out = engine.run(apply=False)
@@ -5113,14 +5141,16 @@ class B2NoReinitGuardTests(unittest.TestCase):
     SCHEMA_SHA256 = "d3b3d82f7f679f10480e3171ab271f0479f5609519f06eb4310e2f439779db96"
     AMOUNT_FUNCTIONS = ("goods_amount", "gift_card_paid", "qualifying_amount", "qualifies", "money_refund_unattributed")
     # INT-AUT268-009: was 67f7f494...0a672d and sha256:964788c0...c08463 (before discounts, rule version 2).
-    AMOUNT_SOURCE_SHA256 = "f1d88f02a441ea1354ac0a552404ec3854d3f829da45cd6cdad6e261437602d4"
+    # PR 554 fix round 1 (G2 M1, L2): was f1d88f02...37602d4.
+    AMOUNT_SOURCE_SHA256 = "3499d896f353430170c0b3714f766999cdeac6e1fbf6e237f8df531171e39b98"
     EXAMPLE_FINGERPRINT = "sha256:ae64941420397e9aa56ddb1640de8a99f0deda63be7e7548e113e185147cecb9"
     # B2 fix round 1 (G2 L2): the refunded-unit value and the order amount parsing.
     MORE_SOURCES = {
         # INT-AUT268-009: was 9bebeca6...79061a and d4ef8532...58c670; the line helpers are new.
-        ("refunded_unit_cents",): "cfbeae28e8f7b53a944834f28af7be729a405721d7c030276fa1dfd14b6ba9a1",
+        # PR 554 fix round 1 (G2 M1, M2): was cfbeae28...ba9a1 and ad27cc35...3ea380b (line_kept, rounded per line).
+        ("refunded_unit_cents",): "e14ced5c3d16a3e3ff2452a887d01173b8f05edf5440c836e786a71bd5377967",
         ("order_from_node", "_money", "_payment_cents", "payments_complete"): "9869a10e3f3c26a989c0c706621c1327c3ce9c4ba2fd33a0af51c6ca98977453",
-        ("line_net", "line_kept", "discounts_reconciled"): "ad27cc354b57a4ec65b04af8b372e3b348ed7e5432a6924cc710bef493ea380b",
+        ("line_net", "kept_cents", "discounts_reconciled"): "f16d003155b256ad554c6c114a8522d5d6193858e70ccfd337bd965f07c2d8d6",
     }
 
     def test_b2_schema_amount_rule_and_fingerprint_are_unchanged_since_a6e7142(self):
@@ -5597,7 +5627,8 @@ class TravellerTypeS3Tests(Base):
             (dict(member_type="OTHERX", expiry_local=None), TRAVELLER, ("not_in_scope", "member_not_in_scope")),
             (dict(member_type="Default", expiry_local=None), TRAVELLER, ("not_in_scope", "member_not_in_scope")),
             (dict(member_type="GUEST", expiry_local=None), TRAVELLER, ("upgrade", "would_upgrade")),
-            (dict(member_type="MEMBER", expiry_local="2028-01-31T00:00:00.000"), TRAVELLER, ("extend", "would_extend")),
+            (dict(member_type="MEMBER", expiry_local="2026-01-31T00:00:00.000"), TRAVELLER, ("extend", "would_extend")),
+            (dict(member_type="MEMBER", expiry_local="2028-01-31T00:00:00.000"), TRAVELLER, ("no_change", "membership_still_valid")),
         ]
         for spec, traveller, expected in cases:
             with self.subTest(spec=spec, traveller=traveller):
@@ -5843,9 +5874,57 @@ class NetAmountTests(Base):
         self.engine().run(apply=False)
         self.assertEqual(self.states(1, 2), [("ready", None, 30000), ("below_threshold", None, 29999)])
 
-    def test_shipping_and_its_discount_stay_out(self):
-        # A free-shipping code is a shipping line allocation: the goods amount does not see it.
-        self.assertEqual(self.amount((("300.00", 1, 1, False, ()),), shipping=("15.00",)), (30000, 30000))
+    def test_goods_kept_worth_exactly_300_qualify(self):
+        # G2 M1: 3 x S$75.01 less S$0.02 and 3 x S$75.00 less S$0.01 (S$450.00 net), one unit refunded on each (S$150.00 back):
+        # the goods kept are worth exactly S$300.00. Rounded once, on the total, never per line.
+        lines = (("75.01", 3, 2, False, ("0.02",)), ("75.00", 3, 2, False, ("0.01",)))
+        order = bm.order_from_node(order_node(1, lines=lines, status="PARTIALLY_REFUNDED", refunded="150.00"))
+        self.assertEqual(bm.qualifying_amount(order, self.cfg()), (45000, 30000))
+        self.assertEqual(bm.refunded_unit_cents(order), 15000)
+        self.assertFalse(bm.money_refund_unattributed(order))
+
+    def test_after_the_upgrade_kept_goods_worth_exactly_300_are_no_refund_basis(self):
+        lines = (("75.01", 3, 3, False, ("0.02",)), ("75.00", 3, 3, False, ("0.01",)))
+        self.guest_with_order(1, lines=lines)
+        self.engine().run(apply=True)
+        self.shopify.add(order_node(1, lines=(("75.01", 3, 2, False, ("0.02",)), ("75.00", 3, 2, False, ("0.01",))),
+                                    status="PARTIALLY_REFUNDED", refunded="150.00", updated="2026-11-18T03:30:00Z"))
+        self.advance(minutes=15)
+        out = self.engine().run(apply=False)
+        self.assertEqual((out["alerts"], self.receipt(1)["net_cents"]), ([], 30000))
+
+    def test_money_above_an_undiscounted_unit_is_still_unattributed(self):
+        # G2 L2: the one cent a refunded unit is allowed only where a discount was spread over the units.
+        order = bm.order_from_node(order_node(1, lines=(("100.00", 4, 3, False, ()),), status="PARTIALLY_REFUNDED", refunded="100.01"))
+        self.assertTrue(bm.money_refund_unattributed(order))
+        order = bm.order_from_node(order_node(1, lines=(("100.00", 4, 3, False, ()),), status="PARTIALLY_REFUNDED", refunded="100.00"))
+        self.assertFalse(bm.money_refund_unattributed(order))
+
+    def test_a_gift_card_purchase_counts_whether_or_not_shopify_puts_it_in_the_subtotal(self):
+        # G2 M2: shopify.dev does not say whether Order.subtotalPriceSet holds gift card purchase lines. Both forms are
+        # accepted; buying a gift card still counts (owner, 10 Nov 2026). A gift card line is never discounted.
+        lines = (("100.00", 1, 1, False, ("10.00",)), ("250.00", 1, 1, True, ()))
+        with_cards, without = self.amount(lines), self.amount(lines, subtotal="90.00")
+        self.assertEqual((with_cards, without), ((34000, 34000), (34000, 34000)))
+        self.assertIsNone(self.amount(lines, subtotal="89.99"))
+        self.assertIsNone(self.amount((("100.00", 1, 1, False, ()), ("250.00", 1, 1, True, ("5.00",))), subtotal="100.00"))
+        self.guest_with_order(1, lines=(("300.00", 1, 1, True, ()),), subtotal="0.00")
+        self.guest_with_order(2, lines=(("300.00", 1, 1, True, ()),))
+        self.engine().run(apply=False)
+        self.assertEqual(self.states(1, 2), [("ready", None, 30000), ("ready", None, 30000)])
+
+    def test_an_applied_receipt_whose_order_can_no_longer_be_measured_alerts_once(self):
+        # G2 L1: an edit removes a unit and the subtotal follows the edit; the lines no longer add up.
+        self.guest_with_order(1, lines=(("100.00", 4, 4, False, ("60.00",)),))
+        self.engine().run(apply=True)
+        self.assertEqual(self.receipt(1)["state"], "applied")
+        for minutes, updated in ((15, "2026-11-18T03:30:00Z"), (30, "2026-11-18T03:45:00Z")):
+            self.shopify.add(order_node(1, lines=(("100.00", 4, 3, False, ("60.00",)),), subtotal="255.00", updated=updated))
+            self.advance(minutes=minutes)
+            out = self.engine().run(apply=False)
+            with self.subTest(minutes=minutes):
+                self.assertEqual(out["alerts"], ["order_amount_unverifiable"] if minutes == 15 else [])
+                self.assertEqual((self.receipt(1)["state"], self.receipt(1)["net_cents"]), ("applied", 34000))
 
     def test_the_before_discount_setting_is_gone_and_the_rule_version_moved(self):
         self.assertFalse(self.cfg().amount_before_discounts)
