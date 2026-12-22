@@ -1,7 +1,7 @@
 'use strict';
 // Tests for the XB heartbeat watch (apps-script/xb_heartbeat_watch/Code.js) on a fake mailbox.
 // Run: node --test apps-script/xb_heartbeat_watch/tests/
-// Fake data only: the account address is owner@example.com, every message is invented.
+// Fake data only: the account is owner@example.com, the heartbeat sender n8n@example.com, every message is invented.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -13,9 +13,11 @@ const CODE = fs.readFileSync(path.join(__dirname, '..', 'Code.js'), 'utf8');
 const HOUR = 60 * 60 * 1000;
 // Mon 21 Dec 2026, 09:05 SGT (01:05 UTC): the daily run.
 const NOW = Date.UTC(2026, 11, 21, 1, 5);
+const SENDER = 'n8n@example.com';
+const FROM = 'XB Automation <n8n@example.com>';
 
-// One fake account: threads of messages, labels, sent mail and project triggers.
-function world(threads, triggers = []) {
+// One fake account: threads of messages, labels, sent mail, project triggers and the script's settings.
+function world(threads, triggers = [], properties = { HEARTBEAT_SENDER: SENDER }) {
   const sent = [];
   const labels = {};
   const created = [];
@@ -23,7 +25,9 @@ function world(threads, triggers = []) {
   const searches = [];
   const fakeThreads = threads.map((messages, index) => ({
     index, labels: [], read: false, archived: false,
-    getMessages: () => messages.map((m) => ({ getSubject: () => m.subject, getDate: () => new Date(m.at) })),
+    getMessages: () => messages.map((m) => ({
+      getSubject: () => m.subject, getDate: () => new Date(m.at), getFrom: () => ('from' in m ? m.from : FROM),
+    })),
     addLabel(label) { this.labels.push(label.name); },
     markRead() { this.read = true; },
     moveToArchive() { this.archived = true; },
@@ -48,6 +52,9 @@ function world(threads, triggers = []) {
       search: (query, start, max) => { searches.push({ query, start, max }); return fakeThreads; },
       getUserLabelByName: (name) => labels[name] || null,
       createLabel: (name) => { labels[name] = { name }; return labels[name]; },
+    },
+    PropertiesService: {
+      getScriptProperties: () => ({ getProperty: (name) => (name in properties ? properties[name] : null) }),
     },
     MailApp: { sendEmail: (to, subject, body) => sent.push({ to, subject, body }) },
     Session: { getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' }) },
@@ -137,6 +144,60 @@ test('installDailyTrigger leaves exactly one daily trigger at 09:00 SGT', () => 
   w.sandbox.installDailyTrigger();
   assert.deepEqual(w.deleted, ['old-1', 'old-2']);
   assert.deepEqual(w.created, [{ handler: 'checkHeartbeat', hour: 9, days: 1, zone: 'Asia/Singapore' }]);
+});
+
+test('a heartbeat subject from any other sender does not count, is not filed away, and the email says so', () => {
+  const others = [
+    'Someone <someone@example.org>',
+    'someone@example.org',
+    '"n8n@example.com" <someone@example.org>', // the expected address only as the shown name
+    'n8n@example.com <someone@example.org>',
+    '"XB <n8n@example.com>" <someone@example.org>',
+    'someone@example.org, n8n@example.com', // more than one sender
+    '<someone@example.org>, <n8n@example.com>',
+    'XB Automation <xn8n@example.com>',
+    'XB Automation <n8n@example.com.test>',
+    '',
+  ];
+  for (const from of others) {
+    const w = world([[{ ...beat(2), from }]]);
+    assert.equal(w.sandbox.checkHeartbeat(), 'missing', from);
+    assert.equal(w.sent.length, 1, from);
+    assert.match(w.sent[0].body, /1 email with the heartbeat subject came from another sender and was not counted\./, from);
+    assert.match(w.sent[0].body, /HEARTBEAT_SENDER/, from);
+    assert.deepEqual([w.threads[0].labels, w.threads[0].read, w.threads[0].archived], [[], false, false], from);
+  }
+});
+
+test('the expected sender counts with or without a shown name, in any letter case', () => {
+  for (const from of ['n8n@example.com', '<n8n@example.com>', 'XB Automation <N8N@Example.com>',
+    '"XB, Automation" <n8n@example.com>']) {
+    const w = world([[{ ...beat(2), from }]], [], { HEARTBEAT_SENDER: '  N8n@example.com ' });
+    assert.equal(w.sandbox.checkHeartbeat(), 'ok', from);
+    assert.deepEqual(w.sent, [], from);
+    assert.equal(w.threads[0].archived, true, from);
+  }
+});
+
+test('a thread with a heartbeat and a lookalike from another sender counts but is left in place', () => {
+  const w = world([[beat(2), { ...beat(1), from: 'someone@example.org' }]]);
+  assert.equal(w.sandbox.checkHeartbeat(), 'ok');
+  assert.equal(w.threads[0].archived, false);
+});
+
+test('without a usable sender setting the check emails NOT SET UP and no trigger is made', () => {
+  for (const properties of [{}, { HEARTBEAT_SENDER: '' }, { HEARTBEAT_SENDER: 'not an address' },
+    { HEARTBEAT_SENDER: 'a@example.com, b@example.com' }]) {
+    const w = world([[beat(2)]], [{ handler: 'checkHeartbeat', id: 'old-1' }], properties);
+    assert.equal(w.sandbox.checkHeartbeat(), 'not_set_up');
+    assert.equal(w.sent.length, 1);
+    assert.equal(w.sent[0].to, 'owner@example.com');
+    assert.equal(w.sent[0].subject, '[XB heartbeat watch] NOT SET UP: the heartbeat sender is missing');
+    assert.match(w.sent[0].body, /HEARTBEAT_SENDER/);
+    assert.equal(w.threads[0].archived, false);
+    assert.throws(() => w.sandbox.installDailyTrigger(), /HEARTBEAT_SENDER/);
+    assert.deepEqual([w.deleted, w.created], [[], []]);
+  }
 });
 
 test('the script holds no address and no other system code', () => {
