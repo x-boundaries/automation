@@ -151,6 +151,9 @@ class FakeFolder:
     def __init__(self, folder, config, written, error=None):
         self.written, self.error = written, error
 
+    def last(self):
+        return self.written[-1] if self.written else None
+
     def write(self, status):
         tr.check_status(status)
         if self.error:
@@ -199,11 +202,14 @@ class WrapperTests(unittest.TestCase):
         limits = {"member_sync": 600, "member_core": 600, "member_tags": 1200, "xt_till_status": 900}
         self.assertEqual({job: j.task_limit for job, j in tr.JOBS.items()}, limits)
         for job, j in tr.JOBS.items():
-            self.assertLessEqual(j.timeout, j.task_limit - 30, job)
-        # The member sync's own alert wrapper stops the sync at 520 s, then reads a digest and posts.
+            self.assertLessEqual(j.timeout, j.task_limit - (15 if job == "member_sync" else 30), job)
+        # The member sync's own alert wrapper stops the sync at 520 s, then reads a digest and posts; or it also
+        # reads the missed matches and posts twice, only when that ends TASK_MARGIN_SECONDS before the task limit.
+        # Row 6: the stop comes at least 15 s after the latest end of both, so it never cuts off a due email.
         import xb_member_sync_alert as alert
-        self.assertGreaterEqual(tr.JOBS["member_sync"].timeout,
-                                alert.RUN_TIMEOUT_SECONDS + alert.DIGEST_TIMEOUT_SECONDS + alert.SEND_TIMEOUT_MAX)
+        latest_end = max(alert.RUN_TIMEOUT_SECONDS + alert.DIGEST_TIMEOUT_SECONDS + alert.SEND_TIMEOUT_MAX,
+                         alert.TASK_LIMIT_SECONDS - alert.TASK_MARGIN_SECONDS)
+        self.assertGreaterEqual(tr.JOBS["member_sync"].timeout, latest_end + 15)
         # Each installer's ExecutionTimeLimit is the task limit used here.
         installers = {"member_sync": "install_member_sync_task.ps1", "member_core": "install_member_benefits_task.ps1",
                       "member_tags": "install_member_tags_task.ps1", "xt_till_status": "install_xt_till_status_task.ps1"}
@@ -261,7 +267,7 @@ class WrapperTests(unittest.TestCase):
         bad = [dict(good, job="member_removals"), dict(good, mode="run"), dict(good, job="member_sync"),
                dict(good, result="refused"), dict(good, exit=2), dict(good, refusal_code="x"),
                dict(good, result="crashed", run_stopped="x"), dict(good, finished_at="2026-12-21T09:11:42Z"),
-               {k: good[k] for k in reversed(list(good))}, dict(good, extra=None), dict(good, exit=False)]
+               dict(good, busy_since="2026-12-21T09:11:42+08:00"), {k: good[k] for k in reversed(list(good))}, dict(good, extra=None), dict(good, exit=False)]
         for status in bad:
             with self.subTest(status=status):
                 with self.assertRaises(tr.removals.StatusError):
@@ -288,7 +294,7 @@ class RealResultLineTests(unittest.TestCase):
         "member_core_clean": ("completed", 0),
         "member_tags_clean": ("completed", 0),
         "xt_till_status_clean": ("completed", 0),
-        # The XT till run found the run of the hour before still holding the ledger: nothing done, exit 0 (#508).
+        # The XT till run found another command holding the ledger: nothing done, exit 0 (#508).
         "xt_till_status_busy": ("busy", 0),
     }
 
@@ -333,12 +339,58 @@ class RealResultLineTests(unittest.TestCase):
 
     def test_busy_is_only_an_xt_till_run_that_exited_0(self):
         good = json.loads(FIXTURE.read_text(encoding="utf-8"))
-        busy = dict(good, job="xt_till_status", result="busy")
+        busy = dict(good, job="xt_till_status", result="busy", busy_since="2026-12-21T08:20:05+08:00")
         tr.check_status(busy)
         for bad in (dict(busy, job="member_tags"), dict(busy, exit=3), dict(busy, run_stopped="writer_busy"),
-                    dict(busy, job="member_sync", mode="run")):
+                    dict(busy, job="member_sync", mode="run"), dict(busy, busy_since=None),
+                    dict(busy, busy_since="2026-12-21T09:11:43+08:00"), dict(busy, busy_since="yesterday")):
             with self.subTest(bad=bad), self.assertRaises(tr.removals.StatusError):
                 tr.check_status(bad)
+
+
+class BusySinceTests(unittest.TestCase):
+    """Row 8: the wrapper notes since when every XT till run found the ledger held, in the real status folder."""
+
+    BUSY = (0, '{"status": "busy", "code": "ledger_locked_by_another_owner"}\n', "")
+    CLEAN = (0, '{"status": "ok"}\n', "")
+
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp(prefix="xb-task-run-busy-"))
+        self.addCleanup(shutil.rmtree, self.temp, True)
+        self.status_dir = self.temp / "status"
+        self.status_dir.mkdir()
+        self.target = self.status_dir / "last_run_status.json"
+        self.config = self.temp / "xt.json"
+        self.config.write_text(json.dumps({"state_root": str(self.temp / "state")}), encoding="utf-8")
+
+    def run_at(self, hour, answer, day=21):
+        err = io.StringIO()
+        clock = datetime(2026, 12, day, hour, 20, 5, tzinfo=tr.removals.SGT)
+        wrapper = tr.TaskRunStatus(runner=lambda argv, timeout: answer, clock=lambda: clock, stdout=io.StringIO(), stderr=err)
+        self.assertEqual(wrapper.run("xt_till_status", str(self.config), mode="observe", status_dir=str(self.status_dir)),
+                         answer[0])
+        self.assertEqual(json.loads(err.getvalue().splitlines()[-1]), {"task_run_status": "written"})
+        return json.loads(self.target.read_text(encoding="utf-8"))["busy_since"]
+
+    def test_busy_runs_in_a_row_keep_the_first_time_and_any_other_run_clears_it(self):
+        self.assertIsNone(self.run_at(10, self.CLEAN))
+        first = "2026-12-21T11:20:05+08:00"
+        self.assertEqual([self.run_at(hour, self.BUSY) for hour in (11, 12, 22)], [first] * 3)
+        self.assertEqual(self.run_at(10, self.BUSY, day=22), first)  # overnight too: no run got through
+        self.assertIsNone(self.run_at(11, self.CLEAN, day=22))
+        self.assertEqual(self.run_at(12, self.BUSY, day=22), "2026-12-22T12:20:05+08:00")
+
+    def test_an_unusable_last_file_starts_the_count_again(self):
+        good = {**json.loads(FIXTURE.read_text(encoding="utf-8")), "job": "xt_till_status", "result": "busy",
+                "finished_at": "2026-12-21T11:20:05+08:00", "busy_since": "2026-12-21T09:20:05+08:00"}
+        self.target.write_text(json.dumps(good), encoding="utf-8")
+        self.assertEqual(self.run_at(12, self.BUSY), good["busy_since"])
+        later = dict(good, finished_at="2026-12-21T15:20:05+08:00", busy_since="2026-12-21T14:20:05+08:00")
+        for text in ("", "not json", "[]", json.dumps(dict(good, extra=1)), json.dumps(dict(good, busy_since=None)),
+                     json.dumps(later)):  # the last one is ahead of this run's clock
+            with self.subTest(text=text):
+                self.target.write_text(text, encoding="utf-8")
+                self.assertEqual(self.run_at(12, self.BUSY), "2026-12-21T12:20:05+08:00")
 
 
 class FolderTests(unittest.TestCase):

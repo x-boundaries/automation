@@ -1170,7 +1170,7 @@ class PurchasingSettingsTests(unittest.TestCase):
     def test_digest_is_unchanged_while_purchasing_is_off(self):
         config = cfg()
         # The settings as they were before both optional blocks existed (#292 S4, #246 L8-A).
-        legacy = {k: v for k, v in config.items() if k not in ("purchasing", "adjustments")}
+        legacy = {k: v for k, v in config.items() if k not in ("purchasing", "adjustments", "consignment")}
         raw = json.dumps(legacy, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
         self.assertEqual(an.settings_digest(config), hashlib.sha256(raw).hexdigest())
         self.assertNotEqual(an.settings_digest(cfg(purchasing={"enabled": True})), an.settings_digest(config))
@@ -1413,7 +1413,7 @@ class AdjustQueryContractTests(unittest.TestCase):
         self.assertEqual(params[:2], ["X'; DROP TABLE DBO.ITEM; --%", "%FAKE STAFF%"])
 
     def test_like_wildcards_in_settings_are_literal(self):
-        self.assertEqual(an._like_literal(" take_100% [x]!"), "TAKE!_100!% ![X]!!")
+        self.assertEqual(an.like_literal(" take_100% [x]!"), "TAKE!_100!% ![X]!!")
 
 
 # SQLite stand-ins for the three tables the adjustment read touches. Descriptions hold a fake name

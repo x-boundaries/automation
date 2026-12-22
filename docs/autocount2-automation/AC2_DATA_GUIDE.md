@@ -4,7 +4,7 @@ For people, and for their Claude Code or other AI agents. Point your agent at th
 
 A copy of this guide lives at the top of the Drive `Automation/Report` folder as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
 
-**Status (2 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026; the first nightly run is 3 Dec 2026 (see [section 7](#7-sales-and-margin)).
+**Status (2 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026; the first nightly run is 3 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet.
 
 Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Example Vendor`). This repository is public: never add real figures, names, codes or folder IDs to it.
 
@@ -28,6 +28,7 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 | [Daily close](#2-daily-close-history-245) (#245) | same, `daily/<YYYY-MM>/` | Once a day, just after midnight | `stock_close_<YYYY-MM-DD>.csv` | Stock at the end of any day since 1 Aug 2026 |
 | [Buying analysis](#3-buying-analysis-files-292) (#292) | same, top level | Nightly, just after midnight | `analysis_*.json.gz`, `analysis_manifest.json` | Units sold by item, outlet, day and channel; stock-outs; placement gaps; size mix; slow sellers |
 | [Purchasing file](#4-purchasing-file-292) (#292) | same, top level | Nightly, with the buying files, **only if switched on** | `analysis_purchasing.json.gz` | Open PO units, goods received, vendor lead days |
+| [Consignment and stock issue months](#consignment-and-stock-issue-months) | same, top level | Nightly, with the buying files; each closed month is written once. **Only if switched on** | `consignment_<YYYY-MM>.json.gz`, `consignment_mtd.json.gz`, `stock_issues_<YYYY-MM>.json.gz` | Units sold and issued per consignment vendor and item; items with no clear vendor; stock issues by reason |
 | [AC1 sales history](#5-ac1-sales-history-one-off-292) (#292) | same, top level | One-off; republished by hand | `ac1_sales_monthly.json.gz` | Units sold per item per month before AC2 go-live |
 | [AC1 money history](#ac1-money-history) (Performance Hub) | `AC2 Sales Margin - finance (cost)`, top level | One-off; copied in by hand with the owner's OK (first on 15 Dec 2026) | `ac1_sales_monthly_money.json.gz` | Sales, cost and margin per item per month, Feb 2023 to Jul 2026 |
 | [AR/AP aging](#6-arap-aging-321) (#321) | `AC2 ARAP Aging (latest)` | Every hour at :30 | `ar_*_latest.csv`, `ap_*_latest.csv`, `arap_dashboard_feed.json.gz` | Who owes what, how overdue, what is due to suppliers |
@@ -188,6 +189,31 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **No supplier ETA exists in AutoCount**, and no PO status: "open" is computed from line quantities; `stale` is the warning.
 - **Live figures move.** A goods receipt keyed today changes `transferred` and `open` for older PO months in tomorrow's file.
 - Lead days count only GR lines copied from a PO (`linked`); lines with 0 or fewer days are counted apart (`le0_lines`) and left out of the spread.
+
+### Consignment and stock issue months
+
+**Answers:** how many units of a consignment vendor's goods were sold, and how many left on stock issues, in a month; which consignment items have no clear vendor; what was issued from stock in a month, where and why.
+
+**Where:** `consignment_<YYYY-MM>.json.gz` and `stock_issues_<YYYY-MM>.json.gz` (one of each per closed month, from December 2026) and `consignment_mtd.json.gz` (the running month), in the same folder.
+
+**Status: built, not switched on yet.** Check `analysis_manifest.json`: use a file only if its `files` list names it and its `consignment` block says `status: published`. `closed_months` lists the months that are final. If the block says `failed`, the closed months it lists are still good; there is no fresh running month.
+
+**Contents:** `vendors` (names), `items` (see `item_fields`), then rows with their own field lists:
+
+- `rows` (`vendor, item, sold, returned, issued, late_sold, late_issued, adjusted_out, qty`): `qty` = `sold + issued + late_sold + late_issued`;
+- `to_fix` (the same units, with `reason` and `pc_vendors` in place of the vendor): units with no clear vendor;
+- `late`: which earlier month each late unit is from, with a minus and a plus when a sale moved between two closed months; `vendor_changed`: items that moved to another vendor;
+- stock issue file: `rows` (`item, location, reason, docs, units`) and `reason_docs` (documents per reason).
+
+**Traps:**
+
+- **Sold and issued are two different things.** Always show them apart. A vendor's own report shows one combined quantity and does not mention stock issues.
+- **Always say how many units are on the to-fix list.** They are in no vendor's total, so a vendor's figure can be too low until AutoCount is fixed.
+- **A closed month never changes.** Documents keyed, changed or removed later are in a later month as late units, however old their own month is. To see everything that belongs to one month, add the later files' `late` rows for it.
+- **`consignment_mtd.json.gz` is not for invoicing.** It stops at `through_day` and changes every night.
+- **`returned` is already taken off `sold`**, and `adjusted_out` is not in `qty`: never subtract or add them again.
+- An item with sales in a normal item group is not in this file, even when a vendor calls it consignment.
+- Units and vendor names only: no price, cost, amount, document number or issue text.
 
 ## 5. AC1 sales history (one-off, #292)
 
@@ -368,6 +394,8 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 | 22 | What was the Shopee margin after fees in Oct 2026, and is it final? | `sales_margin_feed.json` (F) | `months[]` with `month` = `2026-10`: `platforms.Shopee.margin_after_fees` (and `sales`, `fees`); `status.Shopee.state` and `reason`. |
 | 23 | Which brands made the most margin last month? | `sales_margin_feed.json` (F) | That month's `brands[]`: sort by `net_profit` (or `profit_after_fees` for the marketplace); say if the month is provisional. |
 | 24 | What were sales and margin for brand `EXAMPLEBRAND` in 2024? | `ac1_sales_monthly_money.json.gz` (F) | Rows whose item's `item_type` is that brand and whose `month` is in 2024: sum `subtotal` and `cost`; margin = (subtotal - cost) / subtotal. Report `gaps` (Dec 2024 is missing) and the label "AC1 history (channel mix unconfirmed)". |
+| 25 | How many units did `Example Vendor` sell on consignment in Dec 2026? | `consignment_2026-12.json.gz` (S), if published | `rows` for that vendor: `sold` and `issued` apart, late units named, then `qty`. Add how many units are on `to_fix`. |
+| 26 | What was issued from stock in Dec 2026, and why? | `stock_issues_2026-12.json.gz` (S), if published | `rows` by `reason` and `location`: sum `units`. Documents from `reason_docs`; never add up the rows' `docs`. |
 
 ## Traps at a glance
 
@@ -380,6 +408,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 - [ ] Days in stock from `zero_intervals_ex_adjust` when present (stock-take write-offs and corrections out left out), with a large `adjust_units` called out.
 - [ ] AC1 history (units and money) kept as its own series; gaps are not zero; AC1 money only from folder F.
 - [ ] Buying analysis used only if `analysis_status` is not `disabled` and `analysis_manifest.json` exists; purchasing only if that manifest lists it.
+- [ ] Consignment: file listed in that manifest; closed month, not month to date, for anything sent out; sold and issued shown apart; to-fix units stated.
 - [ ] An unmatched customer's sales count as `wholesale` (the default channel), not `other`.
 - [ ] AP figures: `ap_payments_recorded` false = every supplier invoice reads unpaid. Purchase Invoices with `RefNo2` `AUTO-...` come from the AP poster, not a person.
 - [ ] AR/AP buckets are 30-day steps, not AutoCount's calendar months; credits kept apart. For AutoCount-style ageing, use the by-month rule (credits netted, per currency) with `as_at_local` as today.
