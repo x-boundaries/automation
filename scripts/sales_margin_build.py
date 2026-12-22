@@ -622,19 +622,23 @@ class SalesMarginBuild:
         }
 
     def _location_views(self):
+        """Sales by channel for each overlay view (one stock location). Fees are marketplace fees: a
+        fee-coded line on another channel (today Shopify shipping) is that channel's other charges, never
+        its fees and never sales, the same as the per-item file (#520 PR 524 G2 L4)."""
         out = []
         for v in self.settings.views:
             if v.group != "overlay":
                 continue
             months = defaultdict(lambda: defaultdict(lambda: {"sales": model.ZERO, "discounts": model.ZERO,
-                                                              "fees": model.ZERO, "units": model.ZERO,
-                                                              "documents": set()}))
+                                                              "fees": model.ZERO, "other_charges": model.ZERO,
+                                                              "units": model.ZERO, "documents": set()}))
             for l in self.members.get(v.name, []):
                 kind = self.kinds[l.seq]
-                b = months[l.month][self.channel[l.seq]]
+                channel = self.channel[l.seq]
+                b = months[l.month][channel]
                 b["documents"].add(l.doc_no)
                 if kind == "fee":
-                    b["fees"] += l.subtotal
+                    b["fees" if channel == self.market_channel else "other_charges"] += l.subtotal
                 else:
                     b["sales"] += l.subtotal
                     if kind == "discount":
@@ -643,8 +647,8 @@ class SalesMarginBuild:
                         b["units"] += l.qty
             out.append({"name": v.name, "label": v.label, "months": [
                 {"month": m, "by_channel": {c: {"sales": money(b["sales"]), "discounts": money(b["discounts"]),
-                                                "fees": money(b["fees"]), "units": float(b["units"]),
-                                                "documents": len(b["documents"])}
+                                                "fees": money(b["fees"]), "other_charges": money(b["other_charges"]),
+                                                "units": float(b["units"]), "documents": len(b["documents"])}
                                             for c, b in sorted(months[m].items())}}
                 for m in sorted(months)]})
         return out
