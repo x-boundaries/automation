@@ -456,6 +456,11 @@ What the owner sees afterwards: nothing on a normal day, and nothing for a dayti
 
 The event changes again (**22** jobs) and the settings gain five folder keys and four `expected` keys, so the checker, its settings and the n8n workflow change **in one sitting**, between 08:15 and the next 07:30 (`HEALTH_JOBS` 400 or `settings_keys` / `settings_expected_keys` exit 2 otherwise, and the 08:15 dead-man mails a FAIL). Only `Validate Health Event`, `Judge And Build Email` and `Decide Dead-Man` change (and the `WATCH` list gains the `off-PC heartbeat` entry, `bind_later`). **Until HG1 is done, no other step updates the live `XB Daily Health` from `main`**: the export wants 22 jobs while the live checker sends 18. A step that only binds its own `WATCH` ID in that window edits that one entry in place, or waits for HG1.
 
+**HG1 and HW1 share one export.** Once the task-run status change is merged, the export on `main` carries both the 22 jobs (HG1) and the not-yet-proven list (HW1).
+
+- **HW1 first:** it takes the export and the clone at e28bab7 (the merge that added the not-yet-proven list), never a later `main`, because a later export wants 22 jobs while the live checker still sends 18. HG1's drift check then compares against e28bab7, not HP1's commit.
+- **HG1 first:** it also installs the list's workflow code and checker, so HW1 counts as done by HG1's read-back, with no second re-import. HW2 follows as written.
+
 **Order.** HG1 runs after HP1 (the live workflow takes 18 jobs); if HC1 or HP1 is not done yet, do them first as written. A live `"member_tags": "on"` must become `not_installed` at HG1: with no status file it would FAIL `status_missing` every morning. HG3 re-registers each VM task through the wrapper; the installers refuse to replace a task, so each HG3 sitting backs the task up, unregisters it and registers it again with `-StatusDir` (a task that is not installed yet just gets `-StatusDir` at its own install step). HG4 switches a job `on` only once its file is visible on this PC.
 
 | # | Step | OK words | Rollback |
