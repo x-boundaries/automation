@@ -33,7 +33,7 @@
   "http_timeout_seconds": 30,
   "deferred_create_local_time": "06:00",
   "ac2_create_member_type": "Default",
-  "memberno_link_window_minutes": 60,
+  "memberno_link_window_minutes": 1440,
   "initial_link_enabled": false,
   "immediate_create_enabled": false,
   "immediate_create_window_local": "all_day",

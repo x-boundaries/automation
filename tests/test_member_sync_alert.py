@@ -32,8 +32,9 @@ LOGIN_REJECTED = xb_directlocal.bridge_failure_code(b'{"error":"autocount_login_
 SQL_FAILED = xb_directlocal.bridge_failure_code(b'{"error":"autocount_sql_connection_failed"}\n', 1)
 BRIDGE_CRASHED = xb_directlocal.bridge_failure_code(b"", 0xE0434352)
 # The run alerts G2 found silent under the first design (Controller, 7 Dec 2026: default-deny).
+# #268 row 23: created_time_missing left this list; its pair is a missed-match case (MissedMatchTests).
 NAMED_UNEXPECTED = ("changelog_id_reset_detected", "changelog_row_unparsed", "member_linked_to_other_customer",
-                    "shopify_customer_linked_to_other_member", "ac2_member_hold_stuck", "created_time_missing")
+                    "shopify_customer_linked_to_other_member", "ac2_member_hold_stuck", "missed_match_unrecorded")
 
 
 def refused(code):
@@ -50,20 +51,36 @@ def digest(unfinished=0, uncertain=0):
             "alert_refs": {"x": [CANARY]}}
 
 
-class FakeRunner:
-    """Answers the run and the digest children; records every argv."""
+def missed(*cases, open_count=None):
+    """What ``xb_member_sync.py missed-matches`` prints (#268 row 23)."""
 
-    def __init__(self, run_code=0, run_answer=None, run_text=None, digest_code=0, digest_answer=None):
+    return {"status": "ok", "open_count": len(cases) if open_count is None else open_count, "open": list(cases),
+            "dismissed": 0, "closed_by_link": 0}
+
+
+def case(n, code="memberno_exists_outside_window", member_created_day="2026-12-05", names_match=True):
+    return {"case_ref": "c-%020x" % n, "member_ref": "m-%020x" % (n + 1000), "customer_masked": "***%03d" % n,
+            "member_no_masked": "*******%03d" % n, "code": code, "signed_up_day": "2026-12-03",
+            "member_created_day": member_created_day, "names_match": names_match, "found_day": "2026-12-06"}
+
+
+class FakeRunner:
+    """Answers the run, digest and missed-matches children; records every argv."""
+
+    def __init__(self, run_code=0, run_answer=None, run_text=None, digest_code=0, digest_answer=None, missed_code=0, missed_answer=None):
         self.calls = []
-        self.run_code, self.digest_code = run_code, digest_code
+        self.run_code, self.digest_code, self.missed_code = run_code, digest_code, missed_code
         self.run_text = run_text if run_text is not None else (
             "progress " + CANARY + "\n" + json.dumps(run_answer if run_answer is not None else completed()) + "\n")
         self.digest_answer = digest_answer if digest_answer is not None else digest()
+        self.missed_answer = missed_answer if missed_answer is not None else missed()
 
     def __call__(self, argv, timeout):
         self.calls.append((list(argv), timeout))
         if argv[2] == "run":
             return self.run_code, self.run_text, "child stderr " + CANARY + "\n"
+        if argv[2] == "missed-matches":
+            return self.missed_code, json.dumps(self.missed_answer) + "\n", ""
         return self.digest_code, json.dumps(self.digest_answer) + "\n", ""
 
     def commands(self):
@@ -106,11 +123,11 @@ class WrapperTestCase(unittest.TestCase):
         self.secrets.append(target)
         return SECRET
 
-    def go(self, runner, poster=None, now=DAY1, cred_reader=None):
+    def go(self, runner, poster=None, now=DAY1, cred_reader=None, clock=None):
         out, err = io.StringIO(), io.StringIO()
         poster = poster if poster is not None else FakePoster()
         code = alert.run(str(self.config), "both", now=lambda: now, runner=runner, cred_reader=cred_reader or self.cred_reader,
-                         poster=poster, stdout=out, stderr=err)
+                         poster=poster, stdout=out, stderr=err, clock=clock)
         status = json.loads(err.getvalue().splitlines()[-1])
         return code, status, out.getvalue(), err.getvalue(), poster
 
@@ -151,10 +168,10 @@ class JudgeTests(unittest.TestCase):
         for code in NAMED_UNEXPECTED + ("a_code_added_later",):
             answer = completed("completed_with_alerts", [code, "waiting_for_staff", "memberno_conflict"])
             self.assertEqual(alert.judge_run(3, answer), {"alert_unexpected": [code]}, code)
-        mixed = completed("completed_with_alerts", ["possible_duplicate_member", "created_time_missing", "changelog_row_unparsed",
-                                                    "created_time_missing", "Bad Code", 7, "create_rate_capped"])
+        mixed = completed("completed_with_alerts", ["possible_duplicate_member", "ac2_member_hold_stuck", "changelog_row_unparsed",
+                                                    "ac2_member_hold_stuck", "Bad Code", 7, "create_rate_capped"])
         self.assertEqual(alert.judge_run(3, mixed), {"possible_duplicate_member": None, "alert_unexpected": [
-            "changelog_row_unparsed", "created_time_missing", alert.UNREADABLE_ALERT]})
+            "ac2_member_hold_stuck", "changelog_row_unparsed", alert.UNREADABLE_ALERT]})
         for code in NAMED_UNEXPECTED:
             self.assertFalse(alert.is_staff_or_own(code), code)
 
@@ -187,13 +204,16 @@ class RunTests(WrapperTestCase):
         self.assertTrue(err.startswith("child stderr " + CANARY + "\n"))
         self.assertEqual(poster.posts, [])
         self.assertEqual(self.secrets, [])
-        (run_argv, run_timeout), (digest_argv, digest_timeout) = runner.calls
+        (run_argv, run_timeout), (digest_argv, digest_timeout), (missed_argv, missed_timeout) = runner.calls
         self.assertEqual(run_argv[0], sys.executable)
         self.assertEqual(Path(run_argv[1]), ROOT / "directlocal" / "xb_member_sync.py")
         self.assertEqual(run_argv[2:], ["run", "--config", str(self.config), "--direction", "both"])
         self.assertEqual(digest_argv[2:], ["digest", "--config", str(self.config), "--hours", "1"])
-        self.assertEqual((run_timeout, digest_timeout), (alert.RUN_TIMEOUT_SECONDS, alert.DIGEST_TIMEOUT_SECONDS))
+        self.assertEqual(missed_argv[2:], ["missed-matches", "--config", str(self.config)])  # #268 row 23: read-only
+        self.assertEqual((run_timeout, digest_timeout, missed_timeout),
+                         (alert.RUN_TIMEOUT_SECONDS, alert.DIGEST_TIMEOUT_SECONDS, alert.MISSED_TIMEOUT_SECONDS))
         self.assertFalse((self.out_dir / alert.STATE_NAME).exists())
+        self.assertFalse((self.out_dir / alert.MISSED_STATE_NAME).exists())  # no open case: nothing written
 
     def test_staff_alerts_keep_exit_3_and_send_nothing(self):
         runner = FakeRunner(3, completed("completed_with_alerts", ["waiting_for_staff"]))
@@ -245,16 +265,16 @@ class RunTests(WrapperTestCase):
 
     def test_unexpected_alerts_are_sent_once_per_code_per_day_five_at_a_time(self):
         many = ["zz_new_%d" % i for i in range(7)]
-        runner = FakeRunner(3, completed("completed_with_alerts", ["created_time_missing"] + many + ["waiting_for_staff"]))
+        runner = FakeRunner(3, completed("completed_with_alerts", ["ac2_member_hold_stuck"] + many + ["waiting_for_staff"]))
         _code, status, *_rest, poster = self.go(runner)
         (post,) = poster.posts
         self.assertEqual((status["codes"], post["body"]["codes"]), (["alert_unexpected"], ["alert_unexpected"]))
-        self.assertEqual(post["body"]["unexpected_alerts"], ["created_time_missing"] + many[:4])
+        self.assertEqual(post["body"]["unexpected_alerts"], ["ac2_member_hold_stuck"] + many[:4])
         _code, status, *_rest, poster = self.go(runner, now=DAY1_LATER)  # the rest go out at the next run
         self.assertEqual(poster.posts[0]["body"]["unexpected_alerts"], many[4:])
         _code, status, *_rest, poster = self.go(runner, now=DAY1_LATER)
         self.assertEqual((status["member_sync_error_alert"], poster.posts), ("already_sent_today", []))
-        later = FakeRunner(3, completed("completed_with_alerts", ["created_time_missing", "changelog_id_reset_detected"]))
+        later = FakeRunner(3, completed("completed_with_alerts", ["ac2_member_hold_stuck", "changelog_id_reset_detected"]))
         _code, status, *_rest, poster = self.go(later, now=DAY1_LATER)
         self.assertEqual(poster.posts[0]["body"]["unexpected_alerts"], ["changelog_id_reset_detected"])
 
@@ -470,6 +490,137 @@ class EndToEndTests(WrapperTestCase):
         self.assertEqual(json.loads(done.stdout.splitlines()[-1]), {"code": "sync_config_keys_invalid", "status": "refused"})
         self.assertEqual(json.loads(done.stderr.splitlines()[-1]),
                          {"member_sync_error_alert": "disabled", "http_status": None, "codes": ["sync_refused"]})
+
+
+TUE = datetime(2026, 12, 8, 10, 0, tzinfo=SGT)
+TUE_LATER = datetime(2026, 12, 8, 22, 0, tzinfo=SGT)
+WED = datetime(2026, 12, 9, 10, 0, tzinfo=SGT)
+MON = datetime(2026, 12, 14, 8, 5, tzinfo=SGT)
+MON_LATER = datetime(2026, 12, 14, 16, 0, tzinfo=SGT)
+
+
+class MissedMatchTests(WrapperTestCase):
+    """#268 row 23 (owner INT-AUT268-008, 22 Dec 2026): open missed matches go to the owner through
+    the same webhook, once on the day each is found and again every Monday until linked or
+    dismissed. No open case, no email. The error alert route is unchanged beside it."""
+
+    def missed_posts(self, poster):
+        return [post["body"] for post in poster.posts if post["body"]["schema"] == alert.MISSED_EVENT_SCHEMA]
+
+    def missed_status(self, err):
+        return json.loads(err.splitlines()[-2])
+
+    def test_a_new_case_is_sent_once_and_reminded_on_monday_until_it_closes(self):
+        runner = FakeRunner(3, completed("completed_with_alerts", ["memberno_exists_outside_window"]), missed_answer=missed(case(1)))
+        code, status, _out, err, poster = self.go(runner, now=TUE)
+        self.assertEqual((code, status["codes"]), (3, []))  # no error email: the case goes the missed-match route
+        (body,) = self.missed_posts(poster)
+        self.assertEqual(body, {"schema": alert.MISSED_EVENT_SCHEMA, "event": alert.MISSED_EVENT_NAME, "kind": "new",
+                                "run_day_local": "2026-12-08", "run_time_local": "10:00", "open_count": 1, "more": 0, "cases": [case(1)]})
+        self.assertEqual(poster.posts[0]["headers"]["X-Fake-Alert-Token"], SECRET)
+        self.assertEqual(self.missed_status(err), {"member_sync_missed_match": "sent", "http_status": 200, "open_cases": 1})
+        for when in (TUE_LATER, WED):  # sent once: the same day and the next days stay quiet
+            _c, _s, _o, err, poster = self.go(runner, now=when)
+            self.assertEqual((poster.posts, self.missed_status(err)["member_sync_missed_match"]), ([], "none"))
+        runner.missed_answer = missed(case(1), case(2))
+        _c, _s, _o, _e, poster = self.go(runner, now=WED)
+        self.assertEqual([c["case_ref"] for b in self.missed_posts(poster) for c in b["cases"]], [case(2)["case_ref"]])  # only the new one
+        _c, _s, _o, _e, poster = self.go(runner, now=MON)
+        (body,) = self.missed_posts(poster)
+        self.assertEqual((body["kind"], [c["case_ref"] for c in body["cases"]]), ("monday", [case(1)["case_ref"], case(2)["case_ref"]]))
+        _c, _s, _o, _e, poster = self.go(runner, now=MON_LATER)
+        self.assertEqual(poster.posts, [])  # one reminder per Monday
+        runner.missed_answer = missed(case(2))  # case 1 linked or dismissed
+        self.go(runner, now=MON_LATER)
+        state = json.loads((self.out_dir / alert.MISSED_STATE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((state["announced"], state["monday"]), ([case(2)["case_ref"]], "2026-12-14"))
+        runner.missed_answer = missed()
+        _c, _s, _o, err, poster = self.go(runner, now=datetime(2026, 12, 21, 8, 5, tzinfo=SGT))  # a Monday with no open case
+        self.assertEqual((poster.posts, self.missed_status(err)["member_sync_missed_match"]), ([], "none"))
+
+    def test_no_open_case_no_email_and_no_state(self):
+        _c, _s, _o, err, poster = self.go(FakeRunner(), now=MON)
+        self.assertEqual((poster.posts, self.missed_status(err)), ([], {"member_sync_missed_match": "none", "http_status": None, "open_cases": 0}))
+        self.assertFalse((self.out_dir / alert.MISSED_STATE_NAME).exists())
+
+    def test_ten_cases_per_email_the_rest_at_the_next_run(self):
+        runner = FakeRunner(missed_answer=missed(*[case(n) for n in range(1, 13)]))
+        _c, _s, _o, _e, poster = self.go(runner, now=TUE)
+        (body,) = self.missed_posts(poster)
+        self.assertEqual((len(body["cases"]), body["more"], body["open_count"]), (10, 2, 12))
+        _c, _s, _o, _e, poster = self.go(runner, now=TUE_LATER)
+        (body,) = self.missed_posts(poster)
+        self.assertEqual(([c["case_ref"] for c in body["cases"]], body["more"]), ([case(11)["case_ref"], case(12)["case_ref"]], 0))
+
+    def test_a_failed_send_is_tried_again_and_off_sends_nothing(self):
+        runner = FakeRunner(missed_answer=missed(case(1)))
+        for answer in (500, 400, OSError("network")):
+            _c, _s, _o, err, poster = self.go(runner, poster=FakePoster(answer), now=TUE)
+            self.assertEqual(self.missed_status(err)["member_sync_missed_match"], "send_failed")
+        _c, _s, _o, err, _p = self.go(runner, now=TUE, cred_reader=lambda target: (_ for _ in ()).throw(OSError("no secret")))
+        self.assertEqual(self.missed_status(err)["member_sync_missed_match"], "secret_unavailable")
+        self.write_settings(enabled=False)
+        _c, _s, _o, err, poster = self.go(runner, now=TUE)
+        self.assertEqual((poster.posts, self.missed_status(err)["member_sync_missed_match"]), ([], "disabled"))
+        self.write_settings()
+        _c, _s, _o, _e, poster = self.go(runner, now=TUE)
+        self.assertEqual(len(self.missed_posts(poster)), 1)
+
+    def test_a_list_that_does_not_answer_or_fit_is_an_error_alert(self):
+        leaky = dict(case(1), name="Alpha Tester")
+        full_number = dict(case(1), member_no_masked="65" + "8000" + "0001")  # a whole (fake) number, never masked
+        gid = dict(case(1), case_ref="gid://shopify/Customer/700001")
+        for code, answer in ((2, {"status": "refused", "code": "sync_ledger_missing"}), (0, {"status": "ok"}), (0, missed(leaky)),
+                             (0, missed(full_number)), (0, missed(gid)), (0, missed(case(1), case(1))), (0, missed(case(1), open_count=0)),
+                             (0, missed(dict(case(1), code="memberno_and_created_time_match"))), (0, missed(dict(case(1), names_match="yes")))):
+            with self.subTest(answer=answer):
+                tmp_state = self.out_dir / alert.STATE_NAME
+                tmp_state.unlink(missing_ok=True)
+                _c, status, _o, err, poster = self.go(FakeRunner(missed_code=code, missed_answer=answer), now=TUE)
+                self.assertEqual(status["codes"], ["missed_matches_failed"])
+                self.assertEqual([p["body"]["schema"] for p in poster.posts], [alert.EVENT_SCHEMA])
+                self.assertNotIn("Alpha", json.dumps(poster.posts))
+
+    def test_not_read_after_a_run_that_did_not_complete_or_without_time(self):
+        for runner in (FakeRunner(2, run_text=json.dumps({"status": "refused", "code": "x"}) + "\n"), FakeRunner(None)):
+            _c, _s, _o, err, _p = self.go(runner, now=TUE)
+            self.assertNotIn("missed-matches", runner.commands())
+            self.assertEqual(self.missed_status(err)["member_sync_missed_match"], "skipped_not_completed")
+        ticks = iter([0.0, 536.0])  # started, then after the digest: no room for the read and two POSTs
+        runner = FakeRunner(missed_answer=missed(case(1)))
+        _c, _s, _o, err, poster = self.go(runner, now=TUE, clock=lambda: next(ticks))
+        self.assertEqual((runner.commands(), poster.posts), (["run", "digest"], []))
+        self.assertEqual(self.missed_status(err)["member_sync_missed_match"], "skipped_no_time")
+        ticks = iter([0.0, 535.0])
+        _c, _s, _o, _e, poster = self.go(runner, now=TUE, clock=lambda: next(ticks))
+        self.assertEqual(len(self.missed_posts(poster)), 1)
+
+    def test_the_task_limit_holds_with_the_read_and_both_posts(self):
+        latest_digest_end = alert.RUN_TIMEOUT_SECONDS + alert.DIGEST_TIMEOUT_SECONDS
+        self.assertLess(alert.RUN_TIMEOUT_SECONDS + alert.DIGEST_TIMEOUT_SECONDS + alert.SEND_TIMEOUT_MAX, 600)  # no read: as before
+        budget = alert.TASK_LIMIT_SECONDS - alert.TASK_MARGIN_SECONDS - alert.MISSED_TIMEOUT_SECONDS - 2 * alert.SEND_TIMEOUT_MAX
+        self.assertLess(budget, latest_digest_end)  # a slow run skips the read rather than run past the limit
+        self.assertGreater(budget, 0)
+
+    def test_both_routes_in_one_run_and_no_member_data_beyond_the_case(self):
+        runner = FakeRunner(3, completed("completed_with_alerts", ["possible_duplicate_member", "created_time_missing"]),
+                            missed_answer=missed(case(1, code="created_time_missing", member_created_day=None, names_match=False)))
+        _c, status, _o, _e, poster = self.go(runner, now=TUE)
+        self.assertEqual(status["codes"], ["possible_duplicate_member"])  # created_time_missing is not an unexpected alert any more
+        self.assertEqual([p["body"]["schema"] for p in poster.posts], [alert.EVENT_SCHEMA, alert.MISSED_EVENT_SCHEMA])
+        text = json.dumps(poster.posts[1]["body"])
+        self.assertNotIn(CANARY, text)
+        self.assertEqual(set(poster.posts[1]["body"]["cases"][0]), set(alert.MISSED_CASE_KEYS))
+
+    def test_a_missed_match_bug_never_changes_the_exit(self):
+        runner = FakeRunner(3, completed("completed_with_alerts", ["memberno_conflict"]), missed_answer=missed(case(1)))
+        original = alert.build_missed_event
+        alert.build_missed_event = lambda *a, **k: 1 / 0
+        try:
+            code, _s, _o, err, _p = self.go(runner, now=TUE)
+        finally:
+            alert.build_missed_event = original
+        self.assertEqual((code, self.missed_status(err)["member_sync_missed_match"]), (3, "internal_error"))
 
 
 if __name__ == "__main__":

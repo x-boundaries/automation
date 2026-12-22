@@ -1,8 +1,10 @@
 # Weekly sales by channel
 
-Five weekly sales emails, built every Monday from the nightly AC2 sales files: **All channels**, **Shopify**, **MG POS**, **JBM POS** and **Marketplace** (Shopee and Lazada). Each is a tier 2 staff report for the shared accounts notice sender. Until the owner switches a channel on, every email goes to the operations inbox only.
+One weekly sales email, **All channels**, built every Monday from the nightly AC2 sales files. It is a tier 2 staff report for the shared accounts notice sender. Until the owner switches it to staff, it goes to the operations inbox only.
 
-Status: slice SW1 (this page's script, installer and reconciliation) is merged and its task registered (disabled, install step W1). SW2 (the n8n send workflow **Sales Weekly - Send Report** and the five sales kinds in the accounts notice sender) is **live in test mode**: both workflows were imported and published at step W2, and the first send by hand went to the operations inbox at step W3. The task itself is still disabled. SW3 (the daily health check watching the task) comes next.
+Four more emails, **Shopify**, **MG POS**, **JBM POS** and **Marketplace** (Shopee and Lazada), are built in but off (owner decision, 22 Dec 2026). The setting [`channel_emails`](#the-four-channel-emails-off-by-default) turns all four back on.
+
+Status: slice SW1 (this page's script, installer and reconciliation) is merged and its task runs every Monday (enabled at step W4, 7 Dec 2026). SW2 (the n8n send workflow **Sales Weekly - Send Report** and the five sales kinds in the accounts notice sender) is **live in test mode**: both workflows were imported and published at step W2, and the first send by hand went to the operations inbox at step W3. The single All channels email replaces the five emails once the task runs from a clone with that change. SW3 (the daily health check watching the task) comes next.
 
 ## What it does
 
@@ -41,7 +43,7 @@ A held week posts **one** held event, and only from the final attempt (12:00 on 
 | `held_channel` | `null` on send; else `mg_pos`, `jbm_pos`, `shopify`, `marketplace`, `other`, `files`, `state` or `report` |
 | `notices` | `send`: exactly one `{kind, ref, short, lines, report}`; `held`: empty |
 
-Kinds, in sending order (the summary last, so it sits on top in the inbox): `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`. `ref` is `week:<week end>`, so the sender's `<kind>:<ref>` duplicate rule holds each email once. A kind is marked sent only after a 2xx answer; a failed POST (no answer, non-2xx, no secret) is retried on the next run and the kinds already accepted are not resent. The SW2 webhook answers 2xx only when the sender accepted that notice (sent, or held as a duplicate); see below.
+A run sends one kind, `SALES_WEEKLY_ALL`. With `channel_emails` on it sends five, in this order (the summary last, so it sits on top in the inbox): `SALES_WEEKLY_SHOPIFY`, `SALES_WEEKLY_MG`, `SALES_WEEKLY_JBM`, `SALES_WEEKLY_MARKETPLACE`, `SALES_WEEKLY_ALL`. `ref` is `week:<week end>`, so the sender's `<kind>:<ref>` duplicate rule holds each email once. A kind is marked sent only after a 2xx answer; a failed POST (no answer, non-2xx, no secret) is retried on the next run and the kinds already accepted are not resent. The SW2 webhook answers 2xx only when the sender accepted that notice (sent, or held as a duplicate); see below.
 
 ## The n8n side: Sales Weekly - Send Report
 
@@ -70,21 +72,35 @@ Placeholders, set only in the local import copy or the n8n editor: `REPLACE_WITH
 
 All money is ex-GST Singapore dollars, written `S$12,341` (tiles and the subject) or `S$12,341.50`, the sign in front (`-S$420.00`); table columns are headed `S$` or `Net (S$)`. Item names are folded to printable ASCII and cut to 60 characters. No cost or margin is read into any output; no document number, customer, outlet or location code appears. Shopify order names appear only in the Shopify email's refund table.
 
+### All channels
+
+- **KPI tiles:** All channels, Stores, Online, Online share.
+- **By channel:** MG POS, JBM POS, Shopify, Shopee, Lazada, Other / wholesale and **Total**, for the two weeks and the change. The week columns are headed with their dates, for example `14-20 Dec` and `7-13 Dec`, or `30 Nov-6 Dec` across two months.
+- **Month to date by channel:** the same rows from the 1st of the month the week ends in to that Sunday, for example `Dec to 20th` (`Jan 2027` when the Sunday is the month's last day). A week across two months counts only the new month's days here. **Target** (`Dec target`) and **Of target** show `-` until there is a target source.
+- **Last 8 weeks** and **Month by month** as Stores / Online / All, then **Share of sales this week**.
+
+### The four channel emails (off by default)
+
+To turn them on, set `"channel_emails": true` in the settings file: the next run sends all four as well as All channels (if All channels already went that week, only the four). To turn them off, set it to `false` or take the key out. `check` prints the kinds a run would send.
+
+The key is refused (`settings_keys`) by a clone from before it existed, so take it out before moving the task back to one.
+
 | Email | This week against last week | KPI tiles | Channel section |
 |---|---|---|---|
 | Shopify | Gross sales; Discounts; Adjustments on invoices (when not 0); Other invoice lines (when not 0); Refunds (credit notes); **Net sales**; Shipping; **Net receipts**; Orders; Average order | Net sales, Orders, Average order, Refunds | Refunds and adjustments this week (Order, Date, Type, S$), up to 24 rows plus "and N more". A row is flagged "also adjusted on invoice" when the order has an invoice adjustment and a credit note for the same amount |
 | MG POS | Sales before returns; Returns; Other adjustments (when not 0); **Net sales**; Receipts; Average sale; Units; Days with no sale | Net sales, Receipts, Average sale, Units | Top brands |
 | JBM POS | as MG | Net sales, Receipts, Average sale, Days with a sale | Top brands, or "No JBM store sales this week" |
 | Marketplace | Sales before vouchers; Vouchers and discounts; Returns (credit notes); **Net sales**; Platform fees; After fees; Orders; Average order | Net sales, Orders, Average order, Platform fees | By platform (Shopee, Lazada, Total) |
-| All channels | By channel: MG POS, JBM POS, Shopify, Shopee, Lazada, Other / wholesale, **Total** | All channels, Stores, Online, Online share | Last 8 weeks and months as Stores / Online / All; share of sales |
 
 Every channel email also has: the last 8 weeks (newest first, bar against the largest week), month by month since the data starts (the current month as "Dec (to 6th)") and the top 8 items (from the feed).
+
+### Every email
 
 Every email is table-first (the shared sender's E1 layout):
 
 - **Title and subject:** the outcome with the week's date, for example `Shopify week to 6 Dec: S$12,341 net sales, +8.1%`, or `JBM store week to 6 Dec: no sales`. The change is left out when there is no base. The same text is the notice's `short`, so the subject is `[XB sales] Weekly sales <title>`.
 - **Status badge:** `INFO` (a weekly report needs no action).
-- **Also this week:** a short list shown only when one of these applies: last week's figure was restated (below), Shopify rows flagged "also adjusted on invoice", or marketplace months still provisional. Figures already in the tiles and tables are not repeated in words.
+- **Also this week:** a short list shown only when one of these applies: last week's figure was restated (below), Shopify orders whose refund may be counted twice ("also adjusted on invoice", below), or marketplace months still provisional. The All channels email carries all three; it names every provisional month in its month table. Figures already in the tiles and tables are not repeated in words.
 - **One note** in the small print: the basis, when S2 read AutoCount and `Definitions: sales_weekly.md` (this page), for example `Ex-GST, AutoCount till receipts, as read at 02:41 on Mon 7 Dec. Definitions: sales_weekly.md`.
 
 ### Definitions
@@ -98,6 +114,7 @@ Every email is table-first (the shared sender's E1 layout):
 | Shopify: Gross / Discounts / Adjustments / Other invoice lines / Refunds | Invoice product lines with quantity above 0 / invoice discount lines not in `shopify_adjustment_item_codes` / those that are / invoice product lines with quantity 0 or below / all credit-note lines |
 | Shipping (Shopify), Platform fees (marketplace) | The channel's fee lines; never sales |
 | Change | (this - prior) / prior, 1 decimal. Prior 0 and this above 0: "new"; otherwise no base: "-". Two negative figures compare by size. KPI pills: `+ new`, `= flat` (within 1%) |
+| Month to date | Net sales dated from the 1st of the month the week ends in to that Sunday; the Total equals that month's row in Month by month |
 | Prior week | From the same (today's) files, so late documents count in both weeks |
 | Restated | When last week's figure for that email differs by S$1.00 or more from what was sent last week (state file), one line under "Also this week" says so |
 | Stores: returns and exchanges | Net sales are after till discounts and returns. A return counts on the day it is processed; an exchange shows the returned item under Returns and the new item under Sales |
@@ -112,8 +129,9 @@ Every email is table-first (the shared sender's E1 layout):
 
 1. **Shopify scope (owner decided, 7 Dec 2026):** all Shopify orders (the Shopify customer account at any stock location, including HQ-booked ones); most orders should be booked at the XB01 Shopify location.
 2. **Other / wholesale (owner decided, 7 Dec 2026):** a summary row in the All-channels email only, no email of its own.
-3. **Suspected double-counted refunds (default):** flagged (refund table rows and a bullet), never corrected; figures stay equal to AutoCount.
+3. **Suspected double-counted refunds (default):** flagged (a bullet, and refund table rows in the Shopify email), never corrected; figures stay equal to AutoCount.
 4. **Shopify reconciliation (default):** an offline command run by hand during the two test weeks and then on request; nothing runs it on a schedule.
+5. **One email (owner decided, 22 Dec 2026):** only All channels is sent; the four channel emails are switched off, not deleted. Target cells show `-` until targets exist.
 
 ## Shopify reconciliation (offline, private)
 
@@ -137,6 +155,7 @@ Copy `config/sales_weekly.example.json` to a file **outside the clone** and fill
 | `max_data_age_hours` | 6-72 (30) |
 | `final_attempt_hour` | 9-23 (12): from this hour on the Monday after the week, a held week is alerted |
 | `shopify_adjustment_item_codes` | 1-10 item codes of the Shopify invoice adjustment line (the real code only in the local file) |
+| `channel_emails` | Optional: `true` also sends the four channel emails; `false` or no key sends All channels only |
 | `send` | `enabled` (false in the example; switched on at step W3); `webhook_url` must be `http://127.0.0.1:<port>/webhook/<path>` (or `localhost`); `auth_header_name`; `secret_credential_target` (a generic Windows credential, read with CredRead, never printed); `timeout_seconds` 5-30 |
 
 ## Commands and exit codes
@@ -144,7 +163,7 @@ Copy `config/sales_weekly.example.json` to a file **outside the clone** and fill
 | Command | Does |
 |---|---|
 | `check-settings --config F` | Validates the settings file only |
-| `check --config F [--write-event FILE]` | Reads and checks, prints the verdict and the five kinds (no figures). Posts and records nothing. `--write-event` writes the built event with the reports to a private file outside the clone (for agent UAT and renderer checks) |
+| `check --config F [--write-event FILE]` | Reads and checks, prints the verdict and the kinds a run would send (no figures). Posts and records nothing. `--write-event` writes the built event with the reports to a private file outside the clone (for agent UAT and renderer checks) |
 | `run --config F` | The scheduled run |
 | `recon ...` | The reconciliation above |
 
@@ -156,14 +175,16 @@ The state and record files are written to a temporary file, then moved into plac
 
 Preconditions: this slice and SW2 merged; the tier 2 email renderer merged; `XB Ops Alert Email` live.
 
-1. **W1 "OK sales weekly W1":** pinned clone `C:\XB\golive\automation-sales-weekly-<sha7>` at the merge commit; settings file outside the clone; create the Header Auth secret in Credential Manager (compared by hash only, never printed); `install_sales_weekly_task.ps1 -DryRun`, then register (created disabled); `sales_weekly.py check` prints `send` with five kinds; add `XB-SalesWeekly` to the daily health `known_tasks`.
+1. **W1 "OK sales weekly W1":** pinned clone `C:\XB\golive\automation-sales-weekly-<sha7>` at the merge commit; settings file outside the clone; create the Header Auth secret in Credential Manager (compared by hash only, never printed); `install_sales_weekly_task.ps1 -DryRun`, then register (created disabled); `sales_weekly.py check` prints `send` with `SALES_WEEKLY_ALL` only; add `XB-SalesWeekly` to the daily health `known_tasks`.
 2. **W2 "OK sales weekly W2":** the n8n side, through the local API `http://127.0.0.1:5678/api/v1` from import copies under `.tmp/`.
    - `XB Accounts Notice Email` from this version of the file: if it is not live yet, its own live steps 1 and 2 ([accounts_notice_email.md](accounts_notice_email.md)); if it is, back it up and update it, keeping its settings and adding `live_kinds` (empty, or the accounts kinds already in real mode, so they stay real), `sales_lead` and `owner` (placeholders), then publish and read back.
    - `Sales Weekly - Send Report`: fill the four placeholders, import inactive, bind the Header Auth credential, read back (inactive, MCP off, both save-data settings `none`), publish, and wait until the webhook answers (n8n registers it a moment after publishing).
    - Set the task's `send.webhook_url` to `http://127.0.0.1:5678/webhook/<path>` in the settings file; `check-settings` passes. `send.enabled` stays false.
-3. **W3 "OK sales weekly W3":** switch `send.enabled` on and do one `run` by hand: five `[XB sales TEST] Weekly sales ...` emails to the operations inbox (the owner's address) only, no Cc, in the staff report layout (Show original: a `text/plain` and a `text/html` part); five `ACCOUNTS-TEST` `sent` rows and no `SALES-WEEKLY` row; the run's summary lists the five kinds as sent, and a second `run` says `already_sent`. Then the reconciliation for the same week, run from a clone at or after the SW2 merge commit (the W1 pin `d65e7b2` has the old R6 rule; repin the task to the SW2 merge at W2, or use a second pinned clone).
+3. **W3 "OK sales weekly W3":** switch `send.enabled` on and do one `run` by hand: one `[XB sales TEST] Weekly sales All channels ...` email to the operations inbox (the owner's address) only, no Cc, in the staff report layout (Show original: a `text/plain` and a `text/html` part); one `ACCOUNTS-TEST` `sent` row and no `SALES-WEEKLY` row; the run's summary lists `SALES_WEEKLY_ALL` as sent, and a second `run` says `already_sent`. Then the reconciliation for the same week, run from a clone at or after the SW2 merge commit (the W1 pin `d65e7b2` has the old R6 rule; repin the task to the SW2 merge at W2, or use a second pinned clone).
 4. **W4 "OK sales weekly W4":** enable the task; two Mondays in test mode, reconciliation after each (from the same SW2-or-later clone as W3).
-5. **W5 "OK sales weekly live <channel>":** one channel at a time: add its kind to the sender's `live_kinds` (with `test_mode` false and `director`, `sales_lead`, `owner` filled). Each real email goes to DIRECTOR and SALES_LEAD, cc OWNER, subject `[XB sales] Weekly sales <title>`, for example `[XB sales] Weekly sales MG store week to 6 Dec: S$12,341 net sales, +8.1%`.
+5. **W5 "OK sales weekly live <kind>":** one kind at a time (`SALES_WEEKLY_ALL` first): add it to the sender's `live_kinds` (with `test_mode` false and `director`, `sales_lead`, `owner` filled). Each real email goes to DIRECTOR and SALES_LEAD, cc OWNER, subject `[XB sales] Weekly sales <title>`, for example `[XB sales] Weekly sales All channels week to 6 Dec: S$12,341 net sales, +8.1%`.
+
+**Moving the task to a new version (repin):** before Monday 09:00, make a pinned clone `C:\XB\golive\automation-sales-weekly-<sha7>` at the merge commit, then run `scripts\xb_repoint_task_clone.ps1 -TaskName XB-SalesWeekly -NewRepoRoot <clone> -BackupDir <private backup folder>`, first as it is (a dry run), then with `-Apply`. Then `sales_weekly.py check --config <settings file> --write-event <private file>` from the new clone prints `send` and `SALES_WEEKLY_ALL` only. The settings file needs no change. **Undo:** the same script back to the old clone, with no `channel_emails` key in the settings file; the state file works both ways. A clone from before the one-email change sends the four channel emails again, also for a week whose All channels email already went if it runs that week.
 
 Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'XB-SalesWeekly'`); nothing else depends on it. A sales kind back to test: take it out of `live_kinds`. Stop the n8n side: unpublish `Sales Weekly - Send Report` (the task's POSTs then fail and retry; nothing reaches anyone).
 
@@ -172,7 +193,7 @@ Rollback: disable the task (`Disable-ScheduledTask -TaskPath '\XB\' -TaskName 'X
 | You see | Means | Do |
 |---|---|---|
 | An `[XB alert] AC2-SALES` email with key `sales_weekly_held:<code>` | No weekly email went out: see [A held week](#a-held-week) | Fix the cause, then run the task by hand once |
-| Some emails arrived, others not | A POST failed for those kinds | The next hourly run retries them; or run by hand |
+| Some emails arrived, others not (only with `channel_emails` on) | A POST failed for those kinds | The next hourly run retries them; or run by hand |
 | `held` `unreadable` / `state` | The state file is damaged | Look at `sales_weekly_state.json` in the record folder; fix or move it aside (the sender's duplicate rule still stops a resend) |
 | `tie_out` with a channel | The CSV and the feed disagree for that channel | Usually a Drive sync caught mid-way: wait for the next S2 run; if it repeats, check the S2 run status |
 | The daily health email counts a failed alert email and the log has a `SALES-WEEKLY` row | n8n could not hand a report to a sender (code `call_failed`: a sender unpublished; `rejected`: a contract bug) | Publish the sender again, or report the code to the automation programme; the task retries hourly until 12:00, then run it by hand |

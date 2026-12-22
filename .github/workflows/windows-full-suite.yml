@@ -1,0 +1,749 @@
+name: windows-full-suite
+
+# The repository's whole offline test suite on Windows, as eleven parallel legs on one asserted
+# exact head (#211). It runs when member-gateway-tests or member-create-uat-tests would run: its
+# pull request paths are both of their path lists, so a pull request that touches both member
+# areas runs these legs once, and only this workflow reports their check names (#211 rows 8
+# and 9). Main pushes on the member-gateway paths, a weekly run and manual runs cover main, as
+# member-gateway-tests did. No job contacts AutoCount, n8n, Google or any live system.
+#
+# tests/_run_ci_full_suite.py names every leg (each targeted job's last leg and
+# full-offline-regression's last leg take the rest, so a new test or module always runs), and
+# tests/test_windows_full_suite_ci.py pins this whole file, checks its path lists against the
+# two member workflows and proves the legs run every accepted test exactly once.
+
+on:
+  pull_request:
+    paths:
+      # This workflow and its guard, then every member-gateway-tests path, then the
+      # member-create-uat-tests paths that list does not name. Those two files say why each
+      # path is there; tests/test_windows_full_suite_ci.py fails when this list drifts from them.
+      - ".github/workflows/windows-full-suite.yml"
+      - "tests/test_windows_full_suite_ci.py"
+      - "member_gateway/**"
+      - "schemas/member_gateway_source_event.v1.schema.json"
+      - "schemas/member_gateway_job.v1.schema.json"
+      - "schemas/member_gateway_job.v2.schema.json"
+      - "schemas/member_gateway_job.v3.schema.json"
+      - "schemas/member_gateway_shopify_operator_status.v1.schema.json"
+      - "schemas/member_gateway_shopify_reconcile_claim.v1.schema.json"
+      - "schemas/member_gateway_shopify_legacy_precheck.v1.schema.json"
+      - "config/member_shopify_m1.production.example.json"
+      - "tests/test_member_gateway_shopify_ps.py"
+      - "schemas/member_gateway_result.v1.schema.json"
+      - "schemas/member_gateway_error.v1.schema.json"
+      - "schemas/member_gateway_source_cursor.v1.schema.json"
+      - "schemas/member_gateway_source_cursor.v2.schema.json"
+      - "schemas/member_gateway_source_rejection.v1.schema.json"
+      - "schemas/member_gateway_welcome_email_job.v1.schema.json"
+      - "schemas/member_gateway_welcome_email_result.v1.schema.json"
+      - "schemas/member_gateway_operator_status.v1.schema.json"
+      - "schemas/member_gateway_operator_reconciliation.v1.schema.json"
+      - "config/ac2_member_gateway_worker.production.example.json"
+      - "config/member_gateway.production.example.json"
+      - "config/member_forms_gateway_bounded_import.v2.template.json"
+      - "config/member_welcome_email_bounded_import.v1.template.json"
+      - "scripts/ac2_member_gateway_worker.ps1"
+      - "scripts/ac2_member_gateway_worker_lib.ps1"
+      - "scripts/ac2_member_gateway_autocount_adapter.ps1"
+      - "scripts/install_ac2_member_gateway_worker.ps1"
+      - "scripts/launch_ac2_member_gateway_worker.ps1"
+      - "scripts/test_ac2_member_gateway_autocount_dependencies.ps1"
+      - "scripts/ac2_directlocal_member_bridge.ps1"
+      - "scripts/ac2_member_sync_member.ps1"
+      - "scripts/directlocal_connector_hook.py"
+      - "config/directlocal_claude_settings.template.json"
+      - "tests/test_directlocal_bridge_ps.py"
+      - "tests/test_member_directlocal.py"
+      - "tests/test_member_directlocal_poller.py"
+      - "tests/test_member_sync.py"
+      - "tests/test_member_sync_forms_watch.py"
+      - "tests/test_member_sync_bridge_ps.py"
+      - "tests/test_member_type_move.py"
+      - "tests/test_member_type_move_ps.py"
+      - "scripts/ac2_member_type_move.ps1"
+      - "scripts/ac2_member_type_move_bridge.ps1"
+      - "config/member_type_move.example.json"
+      - "config/member_type_move.live.example.json"
+      - "docs/autocount2-automation/member_type_move_runbook.md"
+      - "tests/test_member_benefits.py"
+      - "tests/test_member_benefits_ps.py"
+      - "scripts/ac2_member_benefits.ps1"
+      - "scripts/ac2_member_benefits_bridge.ps1"
+      - "scripts/install_member_benefits_task.ps1"
+      - "config/member_benefits.example.json"
+      - "config/member_benefits.live.example.json"
+      - "docs/autocount2-automation/member_benefits_runbook.md"
+      - "tests/test_member_removals.py"
+      - "tests/test_member_removals_ps.py"
+      - "tests/test_member_removals_status.py"
+      - "tests/fixtures/member_removals_status.fake.fixture"
+      - "directlocal/xb_write_proof_status.py"
+      - "tests/test_write_proof_status.py"
+      - "tests/fixtures/write_proof_status.fake.fixture"
+      - "config/write_proof_status.example.json"
+      - "scripts/autocount_stock_balance_hourly.py"
+      - "scripts/ac2_member_removals.ps1"
+      - "scripts/ac2_member_removals_bridge.ps1"
+      - "scripts/install_member_removals_task.ps1"
+      - "config/member_removals.example.json"
+      - "config/member_removals.live.example.json"
+      - "docs/autocount2-automation/member_removals_runbook.md"
+      - "directlocal/xb_member_tags.py"
+      - "tests/test_member_tags.py"
+      - "tests/test_member_tags_ps.py"
+      - "scripts/install_member_tags_task.ps1"
+      - "config/member_tags.example.json"
+      - "config/member_tags.live.example.json"
+      - "docs/autocount2-automation/member_tags_runbook.md"
+      - "tests/test_xt_till_status.py"
+      - "tests/test_xt_till_status_ps.py"
+      - "scripts/install_xt_till_status_task.ps1"
+      - "config/xt_till_status.example.json"
+      - "config/xt_till_status.live.example.json"
+      - "docs/xt_till_status.md"
+      - "tests/test_xt_till_moves.py"
+      - "tests/test_xt_till_moves_ps.py"
+      - "scripts/ac2_xt_till_status.ps1"
+      - "scripts/ac2_xt_till_status_bridge.ps1"
+      - "config/member_sync.example.json"
+      - "config/member_sync.live.example.json"
+      - "scripts/install_member_sync_task.ps1"
+      - "docs/autocount2-automation/member_sync_phase1.md"
+      - "tests/test_member_sync_daily_summary.py"
+      - "tests/test_member_sync_daily_summary_workflow.py"
+      - "scripts/install_member_sync_summary_task.ps1"
+      - "config/member_sync_daily_summary.example.json"
+      - "n8n-workflows/member_sync_daily_summary.workflow.json"
+      - "tests/test_member_sync_alert.py"
+      - "tests/test_member_sync_error_alert_workflow.py"
+      - "config/member_sync_error_alert.example.json"
+      - "n8n-workflows/member_sync_error_alert.workflow.json"
+      - "scripts/xb_task_run_status_dir.ps1"
+      - "tests/test_task_run_status.py"
+      - "tests/test_task_run_status_ps.py"
+      - "tests/fixtures/task_run_status.fake.fixture"
+      - "config/directlocal_shopify_poller.example.json"
+      - "config/directlocal_shopify_poller.task.template.xml"
+      - "docs/autocount2-automation/member_directlocal_shopify_poller.md"
+      - "directlocal/**"
+      - "scripts/ac2_directlocal_e7_testbook_create.ps1"
+      - "scripts/ac2_directlocal_e7_isolation_check.py"
+      - "scripts/ac2_directlocal_e7_owner_console.ps1"
+      - "tests/test_directlocal_e7_testbook_ps.py"
+      - "scripts/ac2_directlocal_book_guard.ps1"
+      - "scripts/ac2_directlocal_owner_console.ps1"
+      - "scripts/ac2_directlocal_code_custody.ps1"
+      - "tests/test_directlocal_code_custody_ps.py"
+      - "tests/test_member_directlocal_realcore.py"
+      - "tests/test_directlocal_realbridge_ps.py"
+      - "tests/directlocal_acl_ci_diagnostic.py"
+      - "tests/_ci_annotated_unittest.py"
+      - "tests/_run_ci_full_suite.py"
+      - "docs/autocount2-automation/member_directlocal_contract.md"
+      - "docs/autocount2-automation/member_directlocal_uat_runbook.md"
+      - "tests/test_member_gateway_worker_static.py"
+      - "tests/test_member_gateway_n8n.py"
+      - "tests/test_member_gateway_ci.py"
+      - "tests/test_member_gateway_worker_deployment.py"
+      - "tests/test_member_gateway_bounded_import_security.py"
+      - "tests/test_member_welcome_email_bounded_import_security.py"
+      - "tests/test_member_gateway_privacy.py"
+      - "tests/test_member_gateway_adapter_ps.py"
+      - "tests/test_member_gateway_worker_cycle_ps.py"
+      - "tests/fixtures/member_forms_google_v1.fixture"
+      - "docs/autocount2-automation/member_gateway_production_contract.md"
+      - "docs/autocount2-automation/member_gateway_production_runbook.md"
+      - "docs/ci-cd/CURRENT_CICD_STATUS.md"
+      - "n8n-workflows/member_forms_gateway_ingest.workflow.json"
+      - "n8n-workflows/member_welcome_email_outbox.workflow.json"
+      - "n8n-workflows/README.md"
+      - "n8n-workflows/scripts/README.md"
+      - "n8n-workflow-policy.json"
+      - "n8n-workflows/scripts/import-member-forms-gateway-bounded.ps1"
+      - "n8n-workflows/scripts/import-member-welcome-email-bounded.ps1"
+      - "member_gateway/migrations/0003_writer_termination_quarantine.sql"
+      - "member_gateway/migrations/0004_forms_ingest_cursor.sql"
+      - "member_gateway/migrations/0005_member_vertical_slice.sql"
+      - "member_gateway/migrations/0006_shopify_member_m1.sql"
+      - ".github/workflows/member-gateway-tests.yml"
+      - "scripts/member_create_uat_*.py"
+      - "scripts/ac2_member_create_uat_runner.ps1"
+      - "scripts/member_create_uat_runner_lib.ps1"
+      - "scripts/ac2_member_expiry_capability_probe.ps1"
+      - "scripts/member_expiry_capability_probe_lib.ps1"
+      - "scripts/member_lookup_shared_folder_handoff.py"
+      - "scripts/member_lookup_gate4_real_queue_lookup.py"
+      - "scripts/ac2_member_lookup_bridge_worker.py"
+      - "scripts/member_lookup_gate3c_local_bridge_runtime.py"
+      - "scripts/member_lookup_gate4a_queue_precheck.py"
+      - "schemas/member_create_uat_package.schema.json"
+      - "config/member_create_uat_business_confirmation*.json"
+      - "n8n-workflows/member_create_uat_result_mapping.workflow.json"
+      - "tests/test_member_create_uat_*.py"
+      - "tests/test_ac2_member_expiry_capability_probe.py"
+      - "tests/test_member_lookup_shared_folder_handoff.py"
+      - "tests/_create_uat_fixtures.py"
+      - "tests/test_member_lookup_gate4_real_queue_lookup.py"
+      - "tests/test_ac2_member_lookup_bridge_worker.py"
+      - "tests/test_member_lookup_gate4a_manual_handoff.py"
+      - "docs/autocount2-automation/member_expiry_capability_probe_runbook.md"
+      - "docs/autocount2-automation/member_create_uat_runbook.md"
+      - "docs/autocount2-automation/member_intake_shared_folder_lookup_bridge_runbook.md"
+      - "README.md"
+      - ".github/workflows/member-create-uat-tests.yml"
+      - ".gitignore"
+      - "docs/autocount2-automation/migration_preflight_manifest_runbook.md"
+      - "schemas/autocount_migration_execution_context_evidence.schema.json"
+      - "schemas/autocount_migration_preflight_manifest.schema.json"
+      - "schemas/autocount_migration_routing_evidence.schema.json"
+      - "scripts/autocount_migration_preflight.py"
+      - "scripts/autocount_migration_preflight_contract.py"
+      - "tests/test_autocount_migration_preflight.py"
+      - "scripts/autocount_readonly_login_validate.py"
+      - "tests/test_autocount_readonly_login_validate.py"
+      - "scripts/autocount_stock_extract.py"
+      - "tests/test_autocount_stock_extract.py"
+      - "docs/autocount_stock_extraction.md"
+      - "tests/test_autocount_stock_balance_hourly.py"
+      - "scripts/install_autocount_stock_balance_hourly_task.ps1"
+      - "config/autocount_stock_balance_hourly.example.json"
+      - "docs/autocount2-automation/stock_balance_hourly_runbook.md"
+      - "sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql"
+      - "scripts/autocount_arap_aging.py"
+      - "tests/test_autocount_arap_aging.py"
+      - "scripts/autocount_arap_tracking.py"
+      - "tests/test_autocount_arap_tracking.py"
+      - "tests/fixtures/arap_dashboard_feed.fake.fixture"
+      - "scripts/install_autocount_arap_aging_task.ps1"
+      - "config/autocount_arap_aging.example.json"
+      - "docs/autocount2-automation/arap_aging_runbook.md"
+      - "sql/autocount2/arap_aging_live_check.readonly.template.sql"
+      - "scripts/autocount_stock_analysis.py"
+      - "tests/test_autocount_stock_analysis.py"
+      - "scripts/ac1_sales_history_build.py"
+      - "tests/test_ac1_sales_history_build.py"
+      - "docs/autocount2-automation/ac1_sales_history_runbook.md"
+      - "n8n-workflows/ac2_stock_alert.workflow.json"
+      - "tests/test_ac2_stock_alert_workflow.py"
+      - "n8n-workflows/ops_alert_email.workflow.json"
+      - "tests/test_ops_alert_email_workflow.py"
+      - "docs/ops_alert_email_log.md"
+      - "n8n-workflows/courier_statement_alert.workflow.json"
+      - "tests/test_courier_statement_alert_workflow.py"
+      - "n8n-workflows/ac2_arap_alert.workflow.json"
+      - "tests/test_ac2_arap_alert_workflow.py"
+      - "n8n-workflows/ac2_arap_weekly_summary.workflow.json"
+      - "tests/test_ac2_arap_weekly_summary_workflow.py"
+      - "n8n-workflows/accounts_notice_email.workflow.json"
+      - "tests/test_accounts_notice_email_workflow.py"
+      - "docs/accounts_notice_email.md"
+      - "n8n-workflows/shared/xb_email_render.js"
+      - "n8n-workflows/scripts/generate_email_render.py"
+      - "tests/test_xb_email_render.py"
+      - "n8n-workflows/accounts_reminder.workflow.json"
+      - "tests/test_accounts_reminder_workflow.py"
+      - "scripts/mirror_main_to_drive.py"
+      - "scripts/install_mirror_main_to_drive_task.ps1"
+      - "config/mirror_main_to_drive.example.json"
+      - "tests/test_mirror_main_to_drive.py"
+      - "docs/drive_mirror_runbook.md"
+      - "scripts/xb_daily_health.py"
+      - "scripts/install_daily_health_task.ps1"
+      - "config/daily_health.example.json"
+      - "docs/daily_health_check.md"
+      - "n8n-workflows/xb_daily_health.workflow.json"
+      - "tests/test_xb_daily_health.py"
+      - "tests/test_xb_daily_health_workflow.py"
+      - "directlocal/xb_member_removals_status.py"
+      - "scripts/install_write_proof_task.ps1"
+      - "tests/test_write_proof_installer_ps.py"
+      - "docs/autocount2-automation/write_proof_status_runbook.md"
+      - "courier-statement-downloader/courier_statement_downloader/errors.py"
+      - "courier-statement-downloader/courier_statement_downloader/files.py"
+      - "courier-statement-downloader/courier_statement_downloader/run.py"
+      - "courier-statement-downloader/courier_statement_downloader/status.py"
+      - "tests/fixtures/courier_statements_status.fake.fixture"
+      - "autocount-ap-poster/xb_ap_poster.py"
+      - "tests/fixtures/ap_poster_status.fake.fixture"
+      - "directlocal/xb_task_run_status.py"
+      - "n8n-workflows/xb_heartbeat.workflow.json"
+      - "tests/test_xb_heartbeat_workflow.py"
+      - "apps-script/xb_heartbeat_watch/Code.js"
+      - "apps-script/xb_heartbeat_watch/README.md"
+      - "apps-script/xb_heartbeat_watch/tests/heartbeat_watch.test.cjs"
+      - "tests/test_no_telegram_nodes.py"
+      - "tests/test_n8n3_always_output_data_guard.py"
+      - "scripts/xb_member_pos_exceptions.py"
+      - "scripts/install_member_pos_exceptions_task.ps1"
+      - "config/member_pos_exceptions.example.json"
+      - "docs/autocount2-automation/member_pos_exceptions_runbook.md"
+      - "n8n-workflows/member_pos_exceptions_alert.workflow.json"
+      - "tests/test_member_pos_exceptions.py"
+      - "tests/test_member_pos_exceptions_alert_workflow.py"
+      - "directlocal/xb_xt_till_status.py"
+      - "n8n-workflows/xt_till_status_alert.workflow.json"
+      - "tests/test_xt_till_status_alert_workflow.py"
+      - "directlocal/xb_xt_till_moves.py"
+      - "scripts/sales_margin_build.py"
+      - "scripts/sales_margin_model.py"
+      - "scripts/sales_margin_outputs.py"
+      - "scripts/sales_margin_xlsx.py"
+      - "config/sales_margin.example.json"
+      - "tests/fixtures/sales_margin_lines.fake.fixture"
+      - "tests/test_sales_margin_build.py"
+      - "tests/test_sales_margin_item_days.py"
+      - "tests/test_sales_margin_desk_top_sellers.py"
+      - "dashboards/sales_margin_desk/top_sellers.js"
+      - "dashboards/sales_margin_desk/buying_tools.js"
+      - "tests/test_sales_margin_desk_buying_tools.py"
+      - "tests/test_buying_tools_forecast.py"
+      - "tests/fixtures/buying_tools.fake.fixture"
+      - "docs/autocount2-automation/sales_margin_runbook.md"
+      - "dashboards/shared/xb_dash_top.js"
+      - "dashboards/shared/xb_dash_top.css"
+      - "scripts/dashboard_embed.py"
+      - "tests/fixtures/xb_dash_top_harness.html"
+      - "tests/test_xb_dash_top.py"
+      - "tests/test_dashboard_embed.py"
+      - "scripts/autocount_sales_extract.py"
+      - "scripts/install_autocount_sales_extract_task.ps1"
+      - "config/autocount_sales_extract.example.json"
+      - "docs/autocount2-automation/sales_extract_runbook.md"
+      - "n8n-workflows/ac2_sales_alert.workflow.json"
+      - "tests/test_autocount_sales_extract.py"
+      - "tests/test_ac2_sales_alert_workflow.py"
+      - "scripts/sales_weekly.py"
+      - "scripts/install_sales_weekly_task.ps1"
+      - "config/sales_weekly.example.json"
+      - "docs/sales_weekly.md"
+      - "tests/test_sales_weekly.py"
+      - "n8n-workflows/sales_weekly_send.workflow.json"
+      - "tests/test_sales_weekly_send_workflow.py"
+      - "dashboards/shared/xb_ask.js"
+      - "tests/test_xb_ask.py"
+      - "tests/fixtures/xb_ask_rules.fake.md"
+      - "dashboards/hub/hub_metrics.js"
+      - "tests/test_hub_metrics.py"
+      - "tests/fixtures/hub_metrics.fake.fixture"
+      - "tests/test_hub_ac1_money.py"
+      - "dashboards/hub/hub_pdf.js"
+      - "tests/test_hub_report.py"
+      - "dashboards/ap_approvals/approval_page.html"
+      - "tests/test_ap_approval_page.py"
+      - "tests/fixtures/ap_approval_page_stub.js"
+      - "n8n-workflows/shared/xb_ap_approvals.js"
+  push:
+    branches:
+      - "main"
+    paths:
+      # This workflow and its guard, then every member-gateway-tests path, as before the move.
+      - ".github/workflows/windows-full-suite.yml"
+      - "tests/test_windows_full_suite_ci.py"
+      - "member_gateway/**"
+      - "schemas/member_gateway_source_event.v1.schema.json"
+      - "schemas/member_gateway_job.v1.schema.json"
+      - "schemas/member_gateway_job.v2.schema.json"
+      - "schemas/member_gateway_job.v3.schema.json"
+      - "schemas/member_gateway_shopify_operator_status.v1.schema.json"
+      - "schemas/member_gateway_shopify_reconcile_claim.v1.schema.json"
+      - "schemas/member_gateway_shopify_legacy_precheck.v1.schema.json"
+      - "config/member_shopify_m1.production.example.json"
+      - "tests/test_member_gateway_shopify_ps.py"
+      - "schemas/member_gateway_result.v1.schema.json"
+      - "schemas/member_gateway_error.v1.schema.json"
+      - "schemas/member_gateway_source_cursor.v1.schema.json"
+      - "schemas/member_gateway_source_cursor.v2.schema.json"
+      - "schemas/member_gateway_source_rejection.v1.schema.json"
+      - "schemas/member_gateway_welcome_email_job.v1.schema.json"
+      - "schemas/member_gateway_welcome_email_result.v1.schema.json"
+      - "schemas/member_gateway_operator_status.v1.schema.json"
+      - "schemas/member_gateway_operator_reconciliation.v1.schema.json"
+      - "config/ac2_member_gateway_worker.production.example.json"
+      - "config/member_gateway.production.example.json"
+      - "config/member_forms_gateway_bounded_import.v2.template.json"
+      - "config/member_welcome_email_bounded_import.v1.template.json"
+      - "scripts/ac2_member_gateway_worker.ps1"
+      - "scripts/ac2_member_gateway_worker_lib.ps1"
+      - "scripts/ac2_member_gateway_autocount_adapter.ps1"
+      - "scripts/install_ac2_member_gateway_worker.ps1"
+      - "scripts/launch_ac2_member_gateway_worker.ps1"
+      - "scripts/test_ac2_member_gateway_autocount_dependencies.ps1"
+      - "scripts/ac2_directlocal_member_bridge.ps1"
+      - "scripts/ac2_member_sync_member.ps1"
+      - "scripts/directlocal_connector_hook.py"
+      - "config/directlocal_claude_settings.template.json"
+      - "tests/test_directlocal_bridge_ps.py"
+      - "tests/test_member_directlocal.py"
+      - "tests/test_member_directlocal_poller.py"
+      - "tests/test_member_sync.py"
+      - "tests/test_member_sync_forms_watch.py"
+      - "tests/test_member_sync_bridge_ps.py"
+      - "tests/test_member_type_move.py"
+      - "tests/test_member_type_move_ps.py"
+      - "scripts/ac2_member_type_move.ps1"
+      - "scripts/ac2_member_type_move_bridge.ps1"
+      - "config/member_type_move.example.json"
+      - "config/member_type_move.live.example.json"
+      - "docs/autocount2-automation/member_type_move_runbook.md"
+      - "tests/test_member_benefits.py"
+      - "tests/test_member_benefits_ps.py"
+      - "scripts/ac2_member_benefits.ps1"
+      - "scripts/ac2_member_benefits_bridge.ps1"
+      - "scripts/install_member_benefits_task.ps1"
+      - "config/member_benefits.example.json"
+      - "config/member_benefits.live.example.json"
+      - "docs/autocount2-automation/member_benefits_runbook.md"
+      - "tests/test_member_removals.py"
+      - "tests/test_member_removals_ps.py"
+      - "tests/test_member_removals_status.py"
+      - "tests/fixtures/member_removals_status.fake.fixture"
+      - "directlocal/xb_write_proof_status.py"
+      - "tests/test_write_proof_status.py"
+      - "tests/fixtures/write_proof_status.fake.fixture"
+      - "config/write_proof_status.example.json"
+      - "scripts/autocount_stock_balance_hourly.py"
+      - "scripts/ac2_member_removals.ps1"
+      - "scripts/ac2_member_removals_bridge.ps1"
+      - "scripts/install_member_removals_task.ps1"
+      - "config/member_removals.example.json"
+      - "config/member_removals.live.example.json"
+      - "docs/autocount2-automation/member_removals_runbook.md"
+      - "directlocal/xb_member_tags.py"
+      - "tests/test_member_tags.py"
+      - "tests/test_member_tags_ps.py"
+      - "scripts/install_member_tags_task.ps1"
+      - "config/member_tags.example.json"
+      - "config/member_tags.live.example.json"
+      - "docs/autocount2-automation/member_tags_runbook.md"
+      - "tests/test_xt_till_status.py"
+      - "tests/test_xt_till_status_ps.py"
+      - "scripts/install_xt_till_status_task.ps1"
+      - "config/xt_till_status.example.json"
+      - "config/xt_till_status.live.example.json"
+      - "docs/xt_till_status.md"
+      - "tests/test_xt_till_moves.py"
+      - "tests/test_xt_till_moves_ps.py"
+      - "scripts/ac2_xt_till_status.ps1"
+      - "scripts/ac2_xt_till_status_bridge.ps1"
+      - "config/member_sync.example.json"
+      - "config/member_sync.live.example.json"
+      - "scripts/install_member_sync_task.ps1"
+      - "docs/autocount2-automation/member_sync_phase1.md"
+      - "tests/test_member_sync_daily_summary.py"
+      - "tests/test_member_sync_daily_summary_workflow.py"
+      - "scripts/install_member_sync_summary_task.ps1"
+      - "config/member_sync_daily_summary.example.json"
+      - "n8n-workflows/member_sync_daily_summary.workflow.json"
+      - "tests/test_member_sync_alert.py"
+      - "tests/test_member_sync_error_alert_workflow.py"
+      - "config/member_sync_error_alert.example.json"
+      - "n8n-workflows/member_sync_error_alert.workflow.json"
+      - "scripts/xb_task_run_status_dir.ps1"
+      - "tests/test_task_run_status.py"
+      - "tests/test_task_run_status_ps.py"
+      - "tests/fixtures/task_run_status.fake.fixture"
+      - "config/directlocal_shopify_poller.example.json"
+      - "config/directlocal_shopify_poller.task.template.xml"
+      - "docs/autocount2-automation/member_directlocal_shopify_poller.md"
+      - "directlocal/**"
+      - "scripts/ac2_directlocal_e7_testbook_create.ps1"
+      - "scripts/ac2_directlocal_e7_isolation_check.py"
+      - "scripts/ac2_directlocal_e7_owner_console.ps1"
+      - "tests/test_directlocal_e7_testbook_ps.py"
+      - "scripts/ac2_directlocal_book_guard.ps1"
+      - "scripts/ac2_directlocal_owner_console.ps1"
+      - "scripts/ac2_directlocal_code_custody.ps1"
+      - "tests/test_directlocal_code_custody_ps.py"
+      - "tests/test_member_directlocal_realcore.py"
+      - "tests/test_directlocal_realbridge_ps.py"
+      - "tests/directlocal_acl_ci_diagnostic.py"
+      - "tests/_ci_annotated_unittest.py"
+      - "tests/_run_ci_full_suite.py"
+      - "docs/autocount2-automation/member_directlocal_contract.md"
+      - "docs/autocount2-automation/member_directlocal_uat_runbook.md"
+      - "tests/test_member_gateway_worker_static.py"
+      - "tests/test_member_gateway_n8n.py"
+      - "tests/test_member_gateway_ci.py"
+      - "tests/test_member_gateway_worker_deployment.py"
+      - "tests/test_member_gateway_bounded_import_security.py"
+      - "tests/test_member_welcome_email_bounded_import_security.py"
+      - "tests/test_member_gateway_privacy.py"
+      - "tests/test_member_gateway_adapter_ps.py"
+      - "tests/test_member_gateway_worker_cycle_ps.py"
+      - "tests/fixtures/member_forms_google_v1.fixture"
+      - "docs/autocount2-automation/member_gateway_production_contract.md"
+      - "docs/autocount2-automation/member_gateway_production_runbook.md"
+      - "docs/ci-cd/CURRENT_CICD_STATUS.md"
+      - "n8n-workflows/member_forms_gateway_ingest.workflow.json"
+      - "n8n-workflows/member_welcome_email_outbox.workflow.json"
+      - "n8n-workflows/README.md"
+      - "n8n-workflows/scripts/README.md"
+      - "n8n-workflow-policy.json"
+      - "n8n-workflows/scripts/import-member-forms-gateway-bounded.ps1"
+      - "n8n-workflows/scripts/import-member-welcome-email-bounded.ps1"
+      - "member_gateway/migrations/0003_writer_termination_quarantine.sql"
+      - "member_gateway/migrations/0004_forms_ingest_cursor.sql"
+      - "member_gateway/migrations/0005_member_vertical_slice.sql"
+      - "member_gateway/migrations/0006_shopify_member_m1.sql"
+      - ".github/workflows/member-gateway-tests.yml"
+  # Weekly run of every leg on main, so tests outside the path filters cannot rot
+  # unnoticed. 14:17 UTC Sunday is 22:17 SGT Sunday; minute 17 avoids the top-of-hour peak
+  # when GitHub delays scheduled runs.
+  schedule:
+    - cron: "17 14 * * 0"
+  workflow_dispatch:
+
+# A new push to a pull request cancels that pull request's older run; pushes to main,
+# the weekly run and manual runs each get their own group (run_id) and are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ startsWith(github.event_name, 'pull_request') && github.event.action != 'edited' }}
+
+permissions:
+  contents: read
+
+env:
+  PYTHONPATH: member_gateway/src
+
+jobs:
+  # Each targeted job runs its modules as two legs; full-offline-regression runs every other
+  # module as five legs, in parallel with them, and skips only the targeted jobs' modules.
+  powershell-static:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2]
+    steps:
+      # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
+      # tree under test is exactly the reviewed commit. Pushes, the weekly run and manual runs
+      # have no pull_request context and fall back to github.sha.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "expected: ${EXPECTED_SHA}"
+          echo "actual:   ${ACTUAL_SHA}"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "checked-out commit is not the literal event head"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install tzdata (Windows Python has no system zoneinfo database)
+        shell: pwsh
+        run: python -m pip install --quiet tzdata
+      - name: PowerShell parse check (no execution)
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/ac2_member_create_uat_runner.ps1",
+            "scripts/member_create_uat_runner_lib.ps1",
+            "scripts/ac2_member_expiry_capability_probe.ps1",
+            "scripts/member_expiry_capability_probe_lib.ps1"
+          )
+          $failed = $false
+          foreach ($f in $files) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs) | Out-Null
+            if (@($errs).Count -gt 0) {
+              Write-Host "Parse errors in $f"
+              $errs | ForEach-Object { Write-Host $_.Message }
+              $failed = $true
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: DirectLocal state-root ACL diagnostic (sanitised classes; never fails)
+        shell: pwsh
+        run: python tests/directlocal_acl_ci_diagnostic.py
+      - name: Run worker and adapter offline behavioral tests
+        shell: pwsh
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard powershell-static ${{ matrix.leg }}
+
+  powershell-worker-tooling:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2]
+    steps:
+      # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
+      # tree under test is exactly the reviewed commit. Pushes, the weekly run and manual runs
+      # have no pull_request context and fall back to github.sha.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "expected: ${EXPECTED_SHA}"
+          echo "actual:   ${ACTUAL_SHA}"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "checked-out commit is not the literal event head"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install tzdata (Windows Python has no system zoneinfo database)
+        shell: pwsh
+        run: python -m pip install --quiet tzdata
+      - name: PowerShell parse check (no execution)
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/ac2_member_create_uat_runner.ps1",
+            "scripts/member_create_uat_runner_lib.ps1",
+            "scripts/ac2_member_expiry_capability_probe.ps1",
+            "scripts/member_expiry_capability_probe_lib.ps1"
+          )
+          $failed = $false
+          foreach ($f in $files) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs) | Out-Null
+            if (@($errs).Count -gt 0) {
+              Write-Host "Parse errors in $f"
+              $errs | ForEach-Object { Write-Host $_.Message }
+              $failed = $true
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Run worker tooling offline tests
+        shell: pwsh
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard powershell-worker-tooling ${{ matrix.leg }}
+
+  bounded-import-security:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2]
+    steps:
+      # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
+      # tree under test is exactly the reviewed commit. Pushes, the weekly run and manual runs
+      # have no pull_request context and fall back to github.sha.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "expected: ${EXPECTED_SHA}"
+          echo "actual:   ${ACTUAL_SHA}"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "checked-out commit is not the literal event head"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install tzdata (Windows Python has no system zoneinfo database)
+        shell: pwsh
+        run: python -m pip install --quiet tzdata
+      - name: PowerShell parse check (no execution)
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/ac2_member_create_uat_runner.ps1",
+            "scripts/member_create_uat_runner_lib.ps1",
+            "scripts/ac2_member_expiry_capability_probe.ps1",
+            "scripts/member_expiry_capability_probe_lib.ps1"
+          )
+          $failed = $false
+          foreach ($f in $files) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs) | Out-Null
+            if (@($errs).Count -gt 0) {
+              Write-Host "Parse errors in $f"
+              $errs | ForEach-Object { Write-Host $_.Message }
+              $failed = $true
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Run bounded import security regressions
+        shell: pwsh
+        run: python tests/_ci_annotated_unittest.py --member-gateway-shard bounded-import-security ${{ matrix.leg }}
+
+  full-offline-regression:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [1, 2, 3, 4, 5]
+    steps:
+      # Check out the LITERAL head commit, never the synthetic pull-request merge ref, so the
+      # tree under test is exactly the reviewed commit. Pushes, the weekly run and manual runs
+      # have no pull_request context and fall back to github.sha.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Assert literal exact-head checkout
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "expected: ${EXPECTED_SHA}"
+          echo "actual:   ${ACTUAL_SHA}"
+          if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
+            echo "checked-out commit is not the literal event head"
+            exit 1
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install tzdata (Windows Python has no system zoneinfo database)
+        shell: pwsh
+        run: python -m pip install --quiet tzdata
+      - name: PowerShell parse check (no execution)
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/ac2_member_create_uat_runner.ps1",
+            "scripts/member_create_uat_runner_lib.ps1",
+            "scripts/ac2_member_expiry_capability_probe.ps1",
+            "scripts/member_expiry_capability_probe_lib.ps1"
+          )
+          $failed = $false
+          foreach ($f in $files) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$null, [ref]$errs) | Out-Null
+            if (@($errs).Count -gt 0) {
+              Write-Host "Parse errors in $f"
+              $errs | ForEach-Object { Write-Host $_.Message }
+              $failed = $true
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+      - name: Run repository offline suite leg (every other module but the n8n live-import dry run)
+        shell: pwsh
+        run: python tests/_run_ci_full_suite.py --full-offline-leg ${{ matrix.leg }}

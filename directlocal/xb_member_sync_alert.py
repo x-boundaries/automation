@@ -14,7 +14,15 @@ with the same arguments (``run --config <live config> --direction both``). It:
    event to the n8n workflow ``Member Sync - Error Alert``, which emails it through the shared
    ``XB Ops Alert Email`` sub-workflow (system MEMBER-SYNC). Each problem is sent at most once
    per Singapore day (``member_sync_error_alert_state.json`` in its own output folder);
-5. exits with the sync's own exit code (1 when the run had to be stopped), so the task's last
+5. #268 row 23 (owner INT-AUT268-008, 22 Dec 2026): after a completed run, when the task's time
+   allows, reads the open missed matches (``xb_member_sync.py missed-matches``, read-only) and
+   POSTs one closed ``xb.member_sync.missed_match.v1`` event to the same webhook for the cases
+   not sent before (once, on the day each is found), and on Mondays one reminder of every open
+   case (``member_sync_missed_match_state.json`` in the same output folder). No open case, no
+   email. A missed match is a sign-up and an AutoCount member with the same phone MemberNo that
+   the sync did not link: the owner replies LINK (``link-pair``) or NOT SAME
+   (``dismiss-missed-match``);
+6. exits with the sync's own exit code (1 when the run had to be stopped), so the task's last
    result means what it meant before.
 
 Errors only: a clean run, and a run whose only alerts are staff matters (the closed list
@@ -42,6 +50,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -65,6 +74,11 @@ RUN_TIMEOUT_SECONDS = 520
 DIGEST_TIMEOUT_SECONDS = 30
 SEND_TIMEOUT_MAX = 20
 DIGEST_HOURS = 1
+# #268 row 23: the missed-match read and its POST run only when they still fit inside the task
+# limit, with a margin; a run too long for them leaves the cases for the next run (15 minutes on).
+TASK_LIMIT_SECONDS = 600
+TASK_MARGIN_SECONDS = 10
+MISSED_TIMEOUT_SECONDS = 15
 EXIT_STOPPED = 1  # the run was stopped by RUN_TIMEOUT_SECONDS (the task's own "operator must look")
 
 # Emailed problems, in email order. Owner, 6 Dec 2026: errors to fix only, codes only, at most
@@ -81,6 +95,7 @@ ALERT_CODES = (
     "shopify_write",              # a Shopify create while creates are off, or an uncertain one
     "alert_unexpected",           # any run alert that is not a staff matter (default-deny), with its code
     "digest_failed",              # the digest after a completed run refused or did not answer
+    "missed_matches_failed",      # #268 row 23: the missed-match list after a completed run refused or did not answer
 )
 # Run alerts emailed under their own code (above).
 OWN_CODE_ALERTS = ("possible_duplicate_member", "member_type_unknown")
@@ -91,6 +106,9 @@ STAFF_ALERTS = (
     "shopify_pending_backlog", "ac2_pending_would_create_backlog", "customer_held_by_open_write", "create_rate_capped",
 )
 STAFF_ALERT_PREFIXES = ("memberno_",)
+# #268 row 23: run alerts whose pair the sync keeps as a missed-match case, emailed by the
+# missed-match route below (the ``memberno_`` ones above are kept there too).
+MISSED_MATCH_ALERTS = ("created_time_missing",)
 UNEXPECTED_MAX = 5  # codes per email; the rest go out at the next run (they are not marked sent)
 SHOPIFY_CREATED = "shopify_customer_created"
 SHOPIFY_UNCERTAIN = "shopify_create_uncertain"
@@ -233,7 +251,7 @@ def _count(value: Any) -> int:
 def is_staff_or_own(alert: Any) -> bool:
     """A staff matter (never emailed) or an alert emailed under its own code."""
 
-    return isinstance(alert, str) and (alert in STAFF_ALERTS or alert in OWN_CODE_ALERTS
+    return isinstance(alert, str) and (alert in STAFF_ALERTS or alert in OWN_CODE_ALERTS or alert in MISSED_MATCH_ALERTS
                                        or alert.startswith(STAFF_ALERT_PREFIXES))
 
 
@@ -390,6 +408,201 @@ def write_state(out_dir: Path, day: str, sent: list[str], last: Mapping[str, Any
 
 
 # --------------------------------------------------------------------------------------------
+# #268 row 23: missed matches (owner INT-AUT268-008, 22 Dec 2026)
+# --------------------------------------------------------------------------------------------
+
+MISSED_STATE_NAME = "member_sync_missed_match_state.json"
+MISSED_STATE_SCHEMA = "xb.member_sync.missed_match.state.v1"
+MISSED_EVENT_SCHEMA = "xb.member_sync.missed_match.v1"
+MISSED_EVENT_NAME = "member_sync_missed_match"
+MISSED_EVENT_KEYS = ("schema", "event", "kind", "run_day_local", "run_time_local", "open_count", "more", "cases")
+MISSED_KINDS = ("new", "monday")
+# One case as ``xb_member_sync.py missed-matches`` prints it, and as the event carries it.
+MISSED_CASE_KEYS = ("case_ref", "member_ref", "customer_masked", "member_no_masked", "code", "signed_up_day",
+                    "member_created_day", "names_match", "found_day")
+MISSED_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict")
+MISSED_CASES_MAX = 10  # cases per email; the rest are counted (``more``) and go out at the next run
+MISSED_ANNOUNCED_MAX = 5000
+REF_RE = {"case_ref": re.compile(r"^c-[0-9a-f]{20}$"), "member_ref": re.compile(r"^m-[0-9a-f]{20}$")}
+MASKED_RE = {"customer_masked": re.compile(r"^\*{3,}[0-9]{3}$"), "member_no_masked": re.compile(r"^\*{3,17}[0-9A-Za-z]{3}$")}
+DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+MISSED_STATUSES = ("none", "sent", "send_failed", "secret_unavailable", "disabled", "settings_missing", "settings_refused",
+                   "output_dir_invalid", "state_write_failed", "internal_error", "skipped_not_completed", "skipped_no_time")
+
+
+def check_case(case: Any) -> bool:
+    """The closed case shape: keyed refs, masked numbers, days, a yes or no. Never a name, phone,
+    email, customer GID or full MemberNo."""
+
+    if not isinstance(case, dict) or list(case) != list(MISSED_CASE_KEYS):
+        return False
+    return (all(isinstance(case[k], str) and REF_RE[k].fullmatch(case[k]) for k in REF_RE)
+            and all(isinstance(case[k], str) and MASKED_RE[k].fullmatch(case[k]) for k in MASKED_RE)
+            and case["code"] in MISSED_CODES and isinstance(case["names_match"], bool)
+            and isinstance(case["found_day"], str) and DAY_RE.fullmatch(case["found_day"]) is not None
+            and all(case[k] is None or (isinstance(case[k], str) and DAY_RE.fullmatch(case[k]) is not None)
+                    for k in ("signed_up_day", "member_created_day")))
+
+
+def judge_missed_matches(answer: Any) -> dict[str, Any] | None:
+    """The open cases from ``missed-matches`` ({"open_count", "cases"}), or None when the list did
+    not answer or does not fit the closed shape (then ``missed_matches_failed`` is emailed)."""
+
+    if not isinstance(answer, dict) or answer.get("status") != "ok" or not isinstance(answer.get("open"), list):
+        return None
+    cases = [{key: case.get(key) for key in MISSED_CASE_KEYS} if isinstance(case, dict) else None for case in answer["open"]]
+    if not all(isinstance(case, dict) and set(case_raw) == set(MISSED_CASE_KEYS) and check_case(case)
+               for case, case_raw in zip(cases, answer["open"])):
+        return None
+    count = answer.get("open_count")
+    if not isinstance(count, int) or isinstance(count, bool) or not len(cases) <= count <= COUNT_MAX:
+        return None
+    if len({case["case_ref"] for case in cases}) != len(cases):
+        return None
+    return {"open_count": count, "cases": cases}
+
+
+def build_missed_event(kind: str, cases: list[dict[str, Any]], *, more: int, open_count: int, now: datetime) -> dict[str, Any]:
+    local = now.astimezone(SGT)
+    event = {"schema": MISSED_EVENT_SCHEMA, "event": MISSED_EVENT_NAME, "kind": kind,
+             "run_day_local": local.strftime("%Y-%m-%d"), "run_time_local": local.strftime("%H:%M"),
+             "open_count": open_count, "more": more, "cases": [dict(case) for case in cases]}
+    check_missed_event(event)
+    return event
+
+
+def check_missed_event(event: Mapping[str, Any]) -> None:
+    """The same closed contract the n8n workflow checks, before anything is sent."""
+
+    _require(list(event) == list(MISSED_EVENT_KEYS), "missed_event_keys_invalid")
+    _require(event["schema"] == MISSED_EVENT_SCHEMA and event["event"] == MISSED_EVENT_NAME, "missed_event_schema_invalid")
+    _require(event["kind"] in MISSED_KINDS, "missed_event_kind_invalid")
+    _require(isinstance(event["run_day_local"], str) and DAY_RE.fullmatch(event["run_day_local"]) is not None, "missed_event_day_invalid")
+    _require(isinstance(event["run_time_local"], str) and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", event["run_time_local"]) is not None,
+             "missed_event_time_invalid")
+    cases = event["cases"]
+    _require(isinstance(cases, list) and 1 <= len(cases) <= MISSED_CASES_MAX and all(check_case(c) for c in cases)
+             and len({c["case_ref"] for c in cases}) == len(cases), "missed_event_cases_invalid")
+    for key in ("open_count", "more"):
+        _require(isinstance(event[key], int) and not isinstance(event[key], bool) and 0 <= event[key] <= COUNT_MAX,
+                 "missed_event_%s_invalid" % key)
+    _require(len(cases) + event["more"] <= event["open_count"], "missed_event_more_invalid")
+
+
+def read_missed_state(out_dir: Path) -> dict[str, Any]:
+    try:
+        state = json.loads((out_dir / MISSED_STATE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = None
+    if not isinstance(state, dict) or state.get("schema") != MISSED_STATE_SCHEMA:
+        return {"announced": [], "monday": None}
+    announced = state.get("announced")
+    monday = state.get("monday")
+    return {"announced": [r for r in announced if isinstance(r, str)] if isinstance(announced, list) else [],
+            "monday": monday if isinstance(monday, str) and DAY_RE.fullmatch(monday) else None}
+
+
+def write_missed_state(out_dir: Path, announced: list[str], monday: str | None, last: Mapping[str, Any]) -> None:
+    """Temp file then replace, inside the output folder only (as the error alert's state)."""
+
+    target = out_dir / MISSED_STATE_NAME
+    temp = target.with_name(target.name + ".tmp")
+    state = {"schema": MISSED_STATE_SCHEMA, "announced": sorted(set(announced))[-MISSED_ANNOUNCED_MAX:], "monday": monday,
+             "last": dict(last)}
+    try:
+        temp.unlink(missing_ok=True)
+        with open(temp, "x", encoding="utf-8") as handle:
+            json.dump(state, handle, indent=2, sort_keys=True)
+        os.replace(temp, target)
+    except OSError:
+        raise AlertError("state_write_failed") from None
+
+
+def post_event(send: Mapping[str, Any], event: Mapping[str, Any], cred_reader: Callable[[str], str] | None,
+               poster: Callable[[str, Mapping[str, str], bytes, int], int] | None) -> tuple[str, int | None]:
+    """One POST of a checked event: ("sent", 200) only on n8n's "sent" answer."""
+
+    if cred_reader is None or poster is None:
+        import xb_member_sync_daily_summary as summary  # the summary's reviewed POST and secret reader
+
+        cred_reader = cred_reader or summary.read_credential_secret
+        poster = poster or summary.post_event
+    try:
+        secret = cred_reader(send["secret_credential_target"])
+    except Exception:  # noqa: BLE001 - any credential failure is the same closed outcome
+        return "secret_unavailable", None
+    body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT, send["auth_header_name"]: secret}
+    try:
+        status = poster(send["webhook_url"], headers, body, send["timeout_seconds"])
+    except Exception:  # noqa: BLE001 - network, TLS or timeout: no answer from n8n
+        status = None
+    finally:
+        secret = ""
+        headers.clear()
+    http_status = status if isinstance(status, int) and not isinstance(status, bool) else None
+    return ("sent" if http_status == 200 else "send_failed"), http_status
+
+
+def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: datetime,
+                     cred_reader: Callable[[str], str] | None = None,
+                     poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None) -> tuple[str, int | None]:
+    """(status, HTTP status). Never raises. New cases go out once (on the day each is found); on a
+    Monday one reminder lists every open case, once that day. A case leaves the state when it is no
+    longer open (linked or dismissed). No open case, no email."""
+
+    out_dir: Path | None = None
+    local = now.astimezone(SGT)
+    day = local.strftime("%Y-%m-%d")
+    cases = list(open_cases["cases"]) if isinstance(open_cases, Mapping) else []
+    refs = {case["case_ref"] for case in cases}
+    state = {"announced": [], "monday": None}
+
+    def finish(result: str, http_status: int | None = None, announced: list[str] | None = None,
+               monday: str | None = None) -> tuple[str, int | None]:
+        if out_dir is None:
+            return result, http_status
+        last = {"at": local.strftime("%Y-%m-%dT%H:%M"), "status": result, "http_status": http_status, "open_cases": len(cases)}
+        try:
+            write_missed_state(out_dir, [r for r in state["announced"] if r in refs] + (announced or []), monday or state["monday"], last)
+        except AlertError:
+            return "state_write_failed", http_status
+        return result, http_status
+
+    try:
+        if not cases:
+            return "none", None
+        try:
+            settings = load_settings(sync_config)
+        except AlertError as exc:
+            return ("settings_missing" if exc.code == "settings_missing" else "settings_refused"), None
+        try:
+            out_dir = check_output_dir(settings, sync_config)
+        except AlertError:
+            return "output_dir_invalid", None
+        state = read_missed_state(out_dir)
+        new = [case for case in cases if case["case_ref"] not in state["announced"]]
+        monday = local.weekday() == 0 and state["monday"] != day
+        if not new and not monday:
+            return finish("none")
+        if not settings["send"]["enabled"]:
+            return finish("disabled")
+        pool = cases if monday else new
+        listed = pool[:MISSED_CASES_MAX]
+        event = build_missed_event("monday" if monday else "new", listed, more=len(pool) - len(listed),
+                                   open_count=max(len(cases), int(open_cases["open_count"])), now=now)
+        result, http_status = post_event(settings["send"], event, cred_reader, poster)
+        if result == "sent":
+            return finish("sent", http_status, [case["case_ref"] for case in listed], day if monday else None)
+        return finish(result, http_status)
+    except Exception:  # noqa: BLE001 - a missed-match bug must never change the sync's result
+        try:
+            return finish("internal_error")
+        except Exception:  # noqa: BLE001
+            return "internal_error", None
+
+
+# --------------------------------------------------------------------------------------------
 # The run
 # --------------------------------------------------------------------------------------------
 
@@ -436,28 +649,10 @@ def alert_after_run(problems: Mapping[str, Any], sync_config: str, *, now: datet
         if not send["enabled"]:
             return finish("disabled")
         event = build_event(new, now)
-        if cred_reader is None or poster is None:
-            import xb_member_sync_daily_summary as summary  # the summary's reviewed POST and secret reader
-
-            cred_reader = cred_reader or summary.read_credential_secret
-            poster = poster or summary.post_event
-        try:
-            secret = cred_reader(send["secret_credential_target"])
-        except Exception:  # noqa: BLE001 - any credential failure is the same closed outcome
-            return finish("secret_unavailable")
-        body = json.dumps(event, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT, send["auth_header_name"]: secret}
-        try:
-            status = poster(send["webhook_url"], headers, body, send["timeout_seconds"])
-        except Exception:  # noqa: BLE001 - network, TLS or timeout: no answer from n8n
-            status = None
-        finally:
-            secret = ""
-            headers.clear()
-        http_status = status if isinstance(status, int) and not isinstance(status, bool) else None
-        if http_status == 200:  # only n8n's "sent" answer marks the problems sent; 400, 500, 502 or none do not
+        result, http_status = post_event(send, event, cred_reader, poster)
+        if result == "sent":  # only n8n's "sent" answer marks the problems sent; 400, 500, 502 or none do not
             return finish("sent", http_status, [key for code, detail in new.items() for key in dedupe_keys(code, detail)])
-        return finish("send_failed", http_status)
+        return finish(result, http_status)
     except Exception:  # noqa: BLE001 - an alert bug must never change the sync's result
         try:
             return finish("internal_error")
@@ -469,9 +664,11 @@ def run(sync_config: str, direction: str, *, now: Callable[[], datetime] | None 
         runner: Callable[[list[str], int], tuple[int | None, str, str]] | None = None,
         cred_reader: Callable[[str], str] | None = None,
         poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None,
-        stdout: Any = None, stderr: Any = None) -> int:
+        stdout: Any = None, stderr: Any = None, clock: Callable[[], float] | None = None) -> int:
     runner = runner or run_child
     now = now or (lambda: datetime.now(timezone.utc))
+    clock = clock or time.monotonic
+    started = clock()
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
     argv = [sys.executable, str(SYNC_SCRIPT), "run", "--config", sync_config, "--direction", direction]
@@ -490,7 +687,26 @@ def run(sync_config: str, direction: str, *, now: Callable[[], datetime] | None 
         except (OSError, subprocess.SubprocessError, ValueError):
             digest_code, digest_out = None, ""
         problems.update(judge_digest(last_json(digest_out) if digest_code == 0 else None))
+    cases: dict[str, Any] | None = None
+    missed: tuple[str, int | None] = ("skipped_not_completed", None)
+    if completed:
+        # Room for this read, the error POST and the missed-match POST before the task limit?
+        if clock() - started + MISSED_TIMEOUT_SECONDS + 2 * SEND_TIMEOUT_MAX <= TASK_LIMIT_SECONDS - TASK_MARGIN_SECONDS:
+            try:
+                missed_code, missed_out, _ = runner([sys.executable, str(SYNC_SCRIPT), "missed-matches", "--config", sync_config],
+                                                    MISSED_TIMEOUT_SECONDS)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                missed_code, missed_out = None, ""
+            cases = judge_missed_matches(last_json(missed_out) if missed_code == 0 else None)
+            if cases is None:
+                problems["missed_matches_failed"] = None
+        else:
+            missed = ("skipped_no_time", None)
     status, http_status = alert_after_run(problems, sync_config, now=now(), cred_reader=cred_reader, poster=poster)
+    if cases is not None:
+        missed = missed_after_run(cases, sync_config, now=now(), cred_reader=cred_reader, poster=poster)
+    stderr.write(json.dumps({"member_sync_missed_match": missed[0], "http_status": missed[1],
+                             "open_cases": cases["open_count"] if cases is not None else None}, sort_keys=True, separators=(",", ":")) + "\n")
     line = {"member_sync_error_alert": status, "http_status": http_status, "codes": [c for c in ALERT_CODES if c in problems]}
     stderr.write(json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n")
     return EXIT_STOPPED if exit_code is None else exit_code

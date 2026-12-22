@@ -294,6 +294,21 @@ class ProofFileTests(unittest.TestCase):
                          {"limit_lowered": 3, "limit_raised": 0, "closed": 1, "undo": 1})
         self.assertEqual(actions["limit_lowered"]["times"], ["2026-12-19T03:00", "2026-12-19T01:20", "2026-12-19T01:10"])
 
+    def test_a_close_and_an_earlier_undo_on_one_code_still_count_after_a_later_undo(self):
+        # #268 row 19 (PR 536 G2r2 L6): a later DONE undo_limit on a code puts back only its limit writes. The
+        # close on that code (undo never reopens a code) and the earlier undo still stand and still count.
+        self.ledgers.code_write(1, "limit", 3, 2, "2026-12-19T01:00", code=1)
+        self.ledgers.code_write(2, "close", 2, None, "2026-12-19T01:30", code=1)
+        self.ledgers.code_write(3, "undo_limit", 2, 3, "2026-12-19T02:00", code=1)
+        self.ledgers.code_write(4, "undo_limit", 3, 3, "2026-12-19T03:00", code=1)
+        _, _, status = run_proof(self.ledgers)
+        proof.check_status(status)
+        actions = status["tools"]["xt_till"]["actions"]
+        self.assertEqual({k: v["count"] for k, v in actions.items()},
+                         {"limit_lowered": 0, "limit_raised": 0, "closed": 1, "undo": 2})
+        self.assertEqual(actions["closed"]["times"], ["2026-12-19T01:30"])
+        self.assertEqual(actions["undo"]["times"], ["2026-12-19T03:00", "2026-12-19T02:00"])
+
     def test_an_undone_write_alone_leaves_the_tool_on_the_list(self):
         # G2 M1 end to end: the writer's file, judged by the daily health check with the example's proof rules,
         # keeps a tool listed when its only qualifying write was put back.

@@ -12,26 +12,26 @@ and export paths and fails on a skipped test; no real Docker engine or n8n insta
 used there or here. Every other test, including all create-UAT tests and the
 repository static guardrails, runs here.
 
-With ``--full-offline-leg N`` (used by the ``full-offline-regression`` matrix of the
-member-gateway and member-create-uat workflows, which runs in parallel with the targeted
-jobs) the modules the targeted windows-latest jobs of that workflow already run on the
-same asserted exact head are skipped as whole modules, and the rest is split into legs:
-``FULL_OFFLINE_SHARDS`` names legs 1 to 3 and the last leg (``rest``) takes every
-other test, so a new module always runs. ``tests/test_member_gateway_ci.py`` proves
-that ``MEMBER_GATEWAY_TARGETED_JOBS`` equals those jobs' module lists, that the
-matrix equals the legs, and that the targeted jobs plus the full-offline legs run
-every accepted test exactly once. Without arguments the whole accepted set runs.
+The Windows legs live in one workflow, ``.github/workflows/windows-full-suite.yml``,
+which runs when the member-gateway or the member-create-uat workflow would (#211 row 8),
+so a pull request that touches both runs them once.
+
+With ``--full-offline-leg N`` (used by that workflow's ``full-offline-regression``
+matrix, which runs in parallel with the targeted jobs) the modules the targeted
+windows-latest jobs of that workflow already run on the same asserted exact head are
+skipped as whole modules, and the rest is split into legs: ``FULL_OFFLINE_SHARDS``
+names legs 1 to 4 and the last leg (``rest``) takes every other test, so a new module
+always runs. ``tests/test_windows_full_suite_ci.py`` pins that workflow to these legs
+and proves, test by test against a plain discover, that the targeted jobs plus the
+full-offline legs run every accepted test exactly once; ``tests/test_member_gateway_ci.py``
+checks the leg selection itself. Without arguments the whole accepted set runs.
 
 Each of those targeted jobs is itself a matrix of legs. ``MEMBER_GATEWAY_TARGETED_SHARDS``
 names each job's legs and ``member_gateway_leg_tests`` picks one leg's tests; the job's
 last leg (``rest``) takes every test no named leg selects. The legs run through
 ``tests/_ci_annotated_unittest.py --member-gateway-shard JOB LEG``, and
-``tests/test_member_gateway_ci.py`` proves the legs equal the matrix and run every test
-of the job's modules exactly once.
-
-The member-create-uat workflow runs the same targeted jobs and full-offline legs, so its
-Windows legs together are the whole accepted set too; ``tests/test_member_create_uat_ci.py``
-pins that workflow to these legs.
+``tests/test_member_gateway_ci.py`` proves the legs run every test of the job's modules
+exactly once.
 """
 
 import json
@@ -44,7 +44,7 @@ from pathlib import Path
 TESTS_DIR = Path(__file__).resolve().parent
 EXCLUDED_MODULES = {"test_import_n8n_workflows_live_dry_run"}
 FULL_OFFLINE_LEG_FLAG = "--full-offline-leg"
-# Module lists of the windows-latest targeted jobs in member-gateway-tests.yml.
+# Module lists of the windows-latest targeted jobs in windows-full-suite.yml.
 MEMBER_GATEWAY_TARGETED_JOBS = {
     "powershell-static": (
         "test_member_gateway_worker_static",
@@ -137,16 +137,51 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
         ),
     ),
 }
-# Legs of the member-gateway workflow's full-offline-regression matrix (CI speed-up, owner 18 Dec):
-# the suite left after the targeted modules, legs 1-3 named, leg 4 (rest) taking every other
-# test, so a new module always runs. Split by hosted Windows per-module seconds (each leg's log
-# ends with them), about 7.5 min of test time per leg in Dec 2026. The AP poster bridge module
-# (each test starts Windows PowerShell 5.1; 5-9 min in all) is split by test across legs 1 and 2.
+# Legs of the windows-full-suite workflow's full-offline-regression matrix (CI speed-up, owner
+# 18 Dec): the suite left after the targeted modules, legs 1-4 named, leg 5 (rest) taking every
+# other test, so a new module always runs. Split by hosted Windows per-module seconds (each leg's
+# log ends with them): six main runs on 18-21 Dec put the four old legs at 6-10.8 min a job and
+# about 30.5 min of test time in all, so a fifth leg holds about 6.1 min of test time per leg
+# (#211 row 6). The AP poster bridge module (each test starts Windows PowerShell 5.1; about
+# 8 min in all) is split by test across legs 1 and 3.
 _AP_BRIDGE = "test_autocount_ap_poster_bridge_ps.BridgeTests."
 FULL_OFFLINE_SHARDS = (
+    # About 313 s of AP bridge tests and 52 s of member tags.
+    (
+        "test_member_tags",
+        *(
+            _AP_BRIDGE + name
+            for name in (
+                "test_a_transfer_mismatch_names_the_field_and_plan_line_or_the_row_counts",
+                "test_an_empty_detail_cell_is_a_mismatch_not_an_unnamed_failure",
+                "test_an_error_that_is_not_a_code_names_its_step_type_and_line",
+                "test_cancel_refused_is_a_code",
+                "test_gate_refusals",
+                "test_marker_lost_in_the_master_row_stops_before_save",
+                "test_probe_resolves_the_real_overloads_and_reports_them",
+                "test_probe_without_a_master_table_is_not_supported",
+                "test_probe_without_autocount_reports_missing_assembly",
+                "test_real_mode_book_and_switch_refusals_before_stdin",
+                "test_real_session_posts_through_redirects_and_a_missing_optional_assembly",
+                "test_session_smoke_reaches_create_and_finds_the_post_calls_without_writing",
+                "test_wrong_transferred_qty_stops_before_save",
+            )
+        ),
+    ),
+    # About 242 + 105 + 18 s.
     (
         "test_ac2_member_expiry_capability_probe",
+        "test_member_sync",
         "test_autocount_ap_poster_installer_ps",
+    ),
+    # About 174 s of AP bridge tests, then 88 + 63 + 41 s, then two modules whose class setup
+    # made the rest leg the slowest on the first five-leg run (about 35 + 16 s with setup).
+    (
+        "test_autocount_stock_balance_hourly",
+        "test_member_create_uat_approval",
+        "test_pii_guard",
+        "test_xt_till_moves",
+        "test_write_proof_status",
         *(
             _AP_BRIDGE + name
             for name in (
@@ -167,38 +202,19 @@ FULL_OFFLINE_SHARDS = (
             )
         ),
     ),
+    # About 362 s: mid-size modules, five of them the slowest of the old rest leg.
     (
-        "test_member_sync",
-        "test_town_council_notice_intake_workflow",
         "test_xt_trip_discount_codes_workflow",
-        *(
-            _AP_BRIDGE + name
-            for name in (
-                "test_a_transfer_mismatch_names_the_field_and_plan_line_or_the_row_counts",
-                "test_an_empty_detail_cell_is_a_mismatch_not_an_unnamed_failure",
-                "test_an_error_that_is_not_a_code_names_its_step_type_and_line",
-                "test_cancel_refused_is_a_code",
-                "test_gate_refusals",
-                "test_marker_lost_in_the_master_row_stops_before_save",
-                "test_probe_resolves_the_real_overloads_and_reports_them",
-                "test_probe_without_a_master_table_is_not_supported",
-                "test_probe_without_autocount_reports_missing_assembly",
-                "test_real_mode_book_and_switch_refusals_before_stdin",
-                "test_real_session_posts_through_redirects_and_a_missing_optional_assembly",
-                "test_session_smoke_reaches_create_and_finds_the_post_calls_without_writing",
-                "test_wrong_transferred_qty_stops_before_save",
-            )
-        ),
-    ),
-    (
-        "test_autocount_ap_poster",
-        "test_autocount_stock_balance_hourly",
         "test_member_benefits",
-        "test_member_create_uat_approval",
-        "test_member_tags",
         "test_mirror_main_to_drive",
-        "test_pii_guard",
+        "test_xb_daily_health_workflow",
         "test_xb_pinned_clone_ps",
+        "test_autocount_arap_aging",
+        "test_ap_approvals_workflows",
+        "test_autocount_arap_tracking",
+        "test_ops_alert_email_workflow",
+        "test_town_council_notice_intake_workflow",
+        "test_autocount_ap_poster",
     ),
 )
 
@@ -279,19 +295,39 @@ def leg_tests(tests, named, leg, label):
 
 
 class _TimedResult(unittest.TextTestResult):
-    """Text result that also adds up each test's seconds by top-level module."""
+    """Text result that also adds up each module's seconds, class and module fixtures included.
+
+    Each test is charged the time since the previous test ended, so a class's ``setUpClass``
+    (and ``setUpModule``) counts toward the module of the test that follows it; the time after
+    the last test (its ``tearDownClass``) goes to that test's module. The module seconds thus
+    add up to the leg's whole test run, the numbers the legs are rebalanced from (#211 row 6).
+    """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.module_seconds = defaultdict(float)
+        self._mark = None
+        self._last_module = None
 
-    def startTest(self, test):
-        self._started = time.perf_counter()
-        super().startTest(test)
+    def _charge(self, module):
+        now = time.perf_counter()
+        if self._mark is not None and module is not None:
+            self.module_seconds[module] += now - self._mark
+        self._mark = now
+
+    def startTestRun(self):
+        super().startTestRun()
+        self._mark = time.perf_counter()
 
     def stopTest(self, test):
         super().stopTest(test)
-        self.module_seconds[module_name(test)] += time.perf_counter() - self._started
+        self._last_module = module_name(test)
+        self._charge(self._last_module)
+
+    def stopTestRun(self):
+        # The fixtures that run after the last test (its tearDownClass and tearDownModule).
+        self._charge(self._last_module)
+        super().stopTestRun()
 
 
 def run_full_offline_leg(argv):
