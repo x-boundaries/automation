@@ -5,13 +5,14 @@ It only reads the files it is given (standard library only, no network).
 
 Files it reads:
 
-- Shopee "Income released" workbook (sheet `Income`): one `Order` row per order and refund; the
-  `Sku` rows repeat the same money per product and are skipped.
+- Shopee "Income released" workbook. Sheet `Income`: one `Order` row per order and refund; the
+  `Sku` rows repeat the same money per product and are skipped. Sheet `Adjustment`: what Shopee
+  takes back or charges after the payout. It is not on `Income`, so both are read.
 - Lazada income report, as downloaded (`;` or `,` CSV, or the Income Overview workbook), or the
   workbook finance joins them into. All have one row per fee.
 
-Files may overlap: the same row in two files counts once. A fee name or amount column this module
-does not know stops the read, because an unknown charge must be classified by a person, not guessed.
+Files may overlap: the same row in two files counts once. A fee name, amount column, adjustment or
+Shopee sheet this module does not know stops the read, because an unknown charge must be classified by a person, not guessed.
 """
 
 import csv
@@ -31,6 +32,7 @@ AFFILIATE = "affiliate fee"
 REBATE = "LazCoins rebate"
 BOOST = "Product 360 Boost"
 RETURN_SHIPPING = "return shipping"
+HANDLING = "return handling fee"
 CORRECTION = "fee correction or claim"
 OTHER = "other charge"
 
@@ -40,6 +42,7 @@ CUSTOMER_SHIPPING = "Shipping Fee (Paid By Customer)"
 REBATE_REVERSAL = "Reversal of Seller Virtual Credit-LazCoins Discount Rebate"
 SHOPEE_PRICE = "Product Price"
 SHOPEE_REFUND = "Refund Amount"
+SHOPEE_LATER_REFUND = "Refund after the payout"
 
 SHOPEE_COLUMNS = {
     SHOPEE_PRICE: SALE,
@@ -65,6 +68,19 @@ SHOPEE_COLUMNS = {
 }
 SHOPEE_TOTAL = "Total Released Amount (S$)"
 SHOPEE_AFTER_AMOUNTS = "Username (Buyer)"
+# Every sheet of the workbook. The first two only repeat or split money that is on `Income`.
+SHOPEE_SHEETS = ("Summary", "Service Fee Details", "Income", "Adjustment")
+ADJUSTMENT_COLUMNS = (
+    "Sequence No.", "Adjustment Complete Date", "Adjustment Type | Description", "Adjustment Reason", "Adjustment Amount",
+    "Linked Order No.",
+)
+ADJUSTMENT_WITH_REASON = "Return Refund Adjustment/Compensation"  # one type for several things; the reason tells which
+SHOPEE_ADJUSTMENTS = {
+    ("Return Refund Adjustment After Order Completed", ""): (SHOPEE_LATER_REFUND, RETURN),
+    (ADJUSTMENT_WITH_REASON, "(MP) Deduction (Return Refund)"): (SHOPEE_LATER_REFUND, RETURN),
+    (ADJUSTMENT_WITH_REASON, "(MP) Returns Quality Check Handling Fee"): ("Returns Quality Check Handling Fee", HANDLING),
+    ("BD Marketing", ""): ("BD Marketing", OTHER),
+}
 
 LAZADA_FEES = {
     ITEM_SOLD: SALE,
@@ -292,10 +308,11 @@ def _workbook_rows(path, pick):
 def read_shopee(paths):
     """Read one or more Shopee income workbooks into a Statement."""
     payouts = {}  # (order, refund id, payout day) -> (created, amounts by name)
+    adjustments = Counter()
     for path in paths:
         name = Path(path).name
         header = None
-        for n, cells in enumerate(_workbook_rows(path, lambda b: "Income" if "Income" in b.sheets else None), 1):
+        for n, cells in enumerate(_workbook_rows(path, _shopee_sheet("Income")), 1):
             if n < 3:
                 continue
             if header is None:
@@ -317,13 +334,62 @@ def read_shopee(paths):
                 raise StatementError(f"{where}: this order has two different payouts for the same day")
         if header is None:
             raise StatementError(f"{name}: the Income sheet is empty")
+        adjustments |= _shopee_adjustments(path)
     orders = {}
     for (number, _, paid), (created, amounts) in sorted(payouts.items()):
         order = orders.setdefault(number, Order("Shopee", number, created))
         order.lines.extend(Amount(paid, c, SHOPEE_COLUMNS[c], v) for c, v in amounts.items() if v)
         if not any(amounts.values()):
             order.lines.append(Amount(paid, SHOPEE_PRICE, SALE, 0))
+    for (day, name, kind, cents, number), count in sorted(adjustments.items()):
+        if number not in orders:
+            orders[number] = Order("Shopee", number, _shopee_day(number))
+        orders[number].lines.extend([Amount(day, name, kind, cents)] * count)
     return _statement("Shopee", orders)
+
+
+def _shopee_sheet(wanted):
+    """Pick one sheet, and stop when the workbook lacks it or has one that could hold money nobody reads."""
+    def pick(book):
+        if wanted not in book.sheets:
+            raise StatementError(f"no {wanted} sheet; this is not a complete Shopee income workbook")
+        unknown = [s for s in book.sheets if s not in SHOPEE_SHEETS]
+        if unknown:
+            raise StatementError(f"unknown Shopee sheets {unknown}; find out what they hold before the next run")
+        return wanted
+    return pick
+
+
+def _shopee_adjustments(path):
+    """Count each row of the Adjustment sheet: (day, name, kind, cents, order number) -> how often."""
+    name = Path(path).name
+    header, total, found = None, None, Counter()
+    for n, cells in enumerate(_workbook_rows(path, _shopee_sheet("Adjustment")), 1):
+        if header is None:
+            columns = {text.strip(): i for i, text in cells.items()}
+            header = columns if all(c in columns for c in ADJUSTMENT_COLUMNS) else None
+            continue
+        number, day, kind, reason, amount, order = (cells.get(header[c], "").strip() for c in ADJUSTMENT_COLUMNS)
+        where = f"{name}, Adjustment row {n}"
+        if number == "Total Amount":
+            total = to_cents(amount, where)
+        elif any(text.strip() for text in cells.values()):
+            what = SHOPEE_ADJUSTMENTS.get((kind, reason.split(" for order ")[0] if kind == ADJUSTMENT_WITH_REASON else ""))
+            if what is None or not order:
+                shown = reason.replace(order, "..") if order else reason
+                raise StatementError(f"{where}: unknown adjustment {kind!r}, {shown!r}; classify it before the next run")
+            found[(to_day(day, where), *what, to_cents(amount, where), _identifier(order))] += 1
+    if header is None or total != sum(key[3] * count for key, count in found.items()):
+        raise StatementError(f"{name}: the Adjustment sheet does not add up to its own total")
+    return found
+
+
+def _shopee_day(number):
+    """An order that has an adjustment but no sale in these files: its number starts with its date (YYMMDD)."""
+    try:
+        return date.fromisoformat(f"20{number[:2]}-{number[2:4]}-{number[4:6]}")
+    except ValueError:
+        raise StatementError("the Adjustment sheet has an order that is on no Income sheet and has no date in its number") from None
 
 
 def _shopee_header(cells, name):
