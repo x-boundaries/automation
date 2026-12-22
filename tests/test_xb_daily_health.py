@@ -93,7 +93,11 @@ def healthy_obs():
                          "finished_at": "2026-11-19T02:40:11.192742+08:00", "as_of_local": "2026-11-19T02:40:02",
                          "delivery_status": "handed_to_drive_sync_folder", "alert_status": "disabled"},
         "sales_manifest": {"status": "success", "started_at": "2026-11-19T02:40:01.990825+08:00",
-                           "as_of_local": "2026-11-19T02:40:02"},
+                           "as_of_local": "2026-11-19T02:40:02",
+                           # #520 row 11a: when each SiteGiant channel's newest invoice was created.
+                           "data_checks": {"channel_last_invoice": {
+                               "shopee": "2026-11-18T22:10:00", "lazada": "2026-11-18T15:00:00",
+                               "shopify": "2026-11-18T19:45:00"}}},
         "mirror_status": {"status": "ok"},
         "drive_root_ok": True,
         # The member removals wrapper's status file after the 07:10 hourly run (the R1 shared fixture).
@@ -245,11 +249,12 @@ class RuleTests(unittest.TestCase):
         # 18 jobs: every job but the member-sync daily summary (owner, 6 Dec 2026), plus the nightly sales
         # extract and its alert route (#246 L8-D), plus the member removals task (#268 R2), plus the courier
         # statement downloader (#342 S2), plus the AP poster (#117 AUTOPOST S3), plus the member sync, member core
-        # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4): 22 jobs.
+        # and XT till status did-it-run checks and the n8n backup age (#325 rows 3 and 4), plus the SiteGiant
+        # orders into AutoCount (#520 row 11a): 23 jobs.
         self.assertEqual([e["job"] for e in event["jobs"]], [
             "member_sync", "member_core", "member_tags", "member_removals", "xt_till_status", "ac2_stock_export",
-            "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route", "ap_poster",
-            "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
+            "stock_alert_route", "arap_export", "arap_alert_route", "ac2_sales_export", "sales_alert_route",
+            "sitegiant_orders", "ap_poster", "energygrid_daily_bills", "energygrid_retention", "courier_statements", "drive_mirror", "n8n_backup",
             "n8n_workflows", "simba_intake", "server_tasks", "checker", "drive_folder"])
         self.assertEqual(event["schema"], "xb.daily_health.v1")
         self.assertEqual((event["date"], event["checked_at"]), ("2026-11-19", "2026-11-19T07:30+08:00"))
@@ -258,7 +263,8 @@ class RuleTests(unittest.TestCase):
         for e in event["jobs"]:
             with self.subTest(job=e["job"]):
                 if e["job"] in ("member_sync", "member_core", "member_tags", "member_removals", "xt_till_status",
-                                "simba_intake", "sales_alert_route", "courier_statements", "ap_poster", "n8n_backup"):
+                                "simba_intake", "sales_alert_route", "sitegiant_orders", "courier_statements", "ap_poster",
+                                "n8n_backup"):
                     self.assertEqual((e["state"], e["verdict"]), ("not_installed", "NA"))
                 elif e["job"] == "n8n_workflows":
                     self.assertEqual((e["state"], e["verdict"]), ("on", "N8N"))
@@ -449,7 +455,7 @@ class RuleTests(unittest.TestCase):
 
     def test_job_list_puts_the_arap_route_right_after_the_arap_export(self):
         jobs = list(health.JOBS)
-        self.assertEqual(len(jobs), 22)
+        self.assertEqual(len(jobs), 23)
         self.assertEqual(jobs.index("arap_alert_route"), jobs.index("arap_export") + 1)
         self.assertEqual(health.REASONS["arap_alert_route"], health.REASONS["stock_alert_route"])
 
@@ -583,6 +589,159 @@ def sales_judge(now=NOW, expected=None, **changes):
 
 def problems(event):
     return [(e["job"], e["verdict"], e["reasons"]) for e in event["jobs"] if e["verdict"] in ("WARN", "FAIL")]
+
+
+CHANNEL_TIMES = {"shopee": "2026-11-18T22:10:00", "lazada": "2026-11-18T15:00:00", "shopify": "2026-11-18T19:45:00"}
+
+
+def quiet_judge(now=NOW, thresholds=None, pauses=None, expected="on", block=CHANNEL_TIMES, as_of="2026-11-19T02:40:02",
+                records=None, **times):
+    """The event with the SiteGiant job `expected`, the sales read at `as_of` and channel times changed by name.
+    ``block=None`` leaves the manifest without the channel times (an export before this change)."""
+
+    raw = raw_settings("C:\\fake-root", pauses=pauses or [])
+    raw["expected"]["sitegiant_orders"] = expected
+    raw["thresholds"].update(thresholds or {})
+    obs = healthy_obs()
+    obs["sales_manifest"] = {"as_of_local": as_of, "data_checks": (
+        {} if block is None else {"channel_last_invoice": dict(block, **times)})}
+    return health.judge(health.parse_settings(raw, now), obs, records or {}, now)
+
+
+def replay_quiet_days(channel, days, first_day, limit=None):
+    """Replay a channel's daily arrivals (one count per day from ``first_day``) through the real rule: every night's
+    02:40 read, judged at 07:30, with the hardest case for a false alarm (the last day that had an invoice had
+    only one, at 00:00). Returns the mornings that warn. The day before ``first_day`` counts as one with an invoice."""
+
+    last, warned = datetime.combine(first_day - timedelta(days=1), datetime.min.time()), []
+    for offset in range(1, len(days) + 1):
+        if days[offset - 1]:
+            last = datetime.combine(first_day + timedelta(days=offset - 1), datetime.min.time())
+        read = datetime.combine(first_day + timedelta(days=offset), datetime.min.time()) + timedelta(hours=2, minutes=40)
+        fresh = {name: read.isoformat() for name in CHANNEL_TIMES}
+        event = quiet_judge(now=(read + timedelta(hours=4, minutes=50)).replace(tzinfo=SGT), as_of=read.isoformat(),
+                            block=dict(fresh, **{channel: last.isoformat()}),
+                            thresholds={channel + "_quiet_age": limit} if limit else None)
+        if entry(event, "sitegiant_orders")["reasons"]:
+            warned.append(read.date())
+    return warned
+
+
+class SiteGiantOrdersTests(unittest.TestCase):
+    """#520 row 11a: SiteGiant posts Shopee, Lazada and Shopify orders into AutoCount; one channel going quiet is a
+    WARN, judged on when its newest invoice was created, measured at the time of the night read."""
+
+    def job(self, **changes):
+        return entry(quiet_judge(**changes), "sitegiant_orders")
+
+    def test_a_normal_night_is_ok_and_checked(self):
+        event = quiet_judge()
+        self.assertEqual((entry(event, "sitegiant_orders")["verdict"], event["quiet_channels"]), ("OK", []))
+        self.assertEqual(problems(event), [])
+
+    def test_one_quiet_channel_warns_with_its_hours_and_date(self):
+        # Read 19 Nov 02:40:02. Lazada's newest invoice was created 97 h before it; its limit is 96 h.
+        event = quiet_judge(lazada="2026-11-15T01:40:00")
+        self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["lazada_quiet"])])
+        self.assertEqual(event["quiet_channels"], [{"channel": "lazada", "hours": 97, "last_on": "2026-11-15"}])
+        self.assertEqual(entry(event, "sitegiant_orders")["since"], "2026-11-19")
+
+    def test_each_limit_is_more_than_not_at_least(self):
+        read = datetime(2026, 11, 19, 2, 40, 2)
+        for channel, hours in (("shopee", 48), ("lazada", 96), ("shopify", 72)):
+            self.assertEqual(health.THRESHOLDS[channel + "_quiet_age"][0], hours * 60, channel)
+            at = (read - timedelta(hours=hours)).isoformat()
+            over = (read - timedelta(hours=hours, seconds=1)).isoformat()
+            self.assertEqual(self.job(**{channel: at})["reasons"], [], channel)
+            self.assertEqual(self.job(**{channel: over})["reasons"], [channel + "_quiet"], channel)
+
+    def test_the_age_is_measured_at_the_read_not_at_the_check(self):
+        # 47 h before the read, 52 h before the 07:30 check: the invoices of the morning are not read yet.
+        self.assertEqual(self.job(shopee="2026-11-17T03:40:02")["reasons"], [])
+
+    def test_all_channels_quiet_is_one_job_with_every_channel(self):
+        old = "2026-11-10T09:00:00"
+        event = quiet_judge(shopee=old, lazada=old, shopify=old)
+        self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["shopee_quiet", "lazada_quiet", "shopify_quiet"])])
+        self.assertEqual([q["channel"] for q in event["quiet_channels"]], ["shopee", "lazada", "shopify"])
+
+    def test_old_or_missing_sales_data_is_the_exports_problem_only(self):
+        old = "2026-11-10T09:00:00"
+        event = quiet_judge(as_of="2026-11-18T01:30:00", shopee=old)  # 30 h old
+        self.assertEqual(problems(event), [("ac2_sales_export", "WARN", ["data_old"])])
+        self.assertIsNone(event["quiet_channels"])  # not checked, and the event says so
+        event = quiet_judge(as_of=None, shopee=old)
+        self.assertEqual(problems(event), [("ac2_sales_export", "FAIL", ["data_missing"])])
+        self.assertIsNone(event["quiet_channels"])
+        obs = dict(healthy_obs(), sales_manifest=None)
+        on = dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], sitegiant_orders="on")
+        self.assertIsNone(health.judge(settings(expected=on), obs, {}, NOW)["quiet_channels"])
+
+    def test_missing_channel_times_warn(self):
+        self.assertEqual(self.job(block=None)["reasons"], ["channel_dates_missing"])  # the VM clone is not repinned
+        for value in (None, "", "not a time", 20261118):
+            event = quiet_judge(shopify=value)
+            self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["channel_dates_missing"])], value)
+            self.assertEqual(event["quiet_channels"], [])
+        event = quiet_judge(shopify=None, shopee="2026-11-10T09:00:00")
+        self.assertEqual(entry(event, "sitegiant_orders")["reasons"], ["shopee_quiet", "channel_dates_missing"])
+        for block in ([], "x", {"shopee": CHANNEL_TIMES["shopee"]}):
+            obs = healthy_obs()
+            obs["sales_manifest"]["data_checks"] = {"channel_last_invoice": block}
+            on = dict(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"], sitegiant_orders="on")
+            event = health.judge(settings(expected=on), obs, {}, NOW)
+            self.assertEqual(entry(event, "sitegiant_orders")["reasons"], ["channel_dates_missing"], block)
+
+    def test_not_installed_and_paused_are_not_judged(self):
+        old = "2026-11-10T09:00:00"
+        event = quiet_judge(expected="not_installed", shopee=old)
+        e = entry(event, "sitegiant_orders")
+        self.assertEqual((e["state"], e["verdict"], event["quiet_channels"]), ("not_installed", "NA", None))
+        pause = {"job": "sitegiant_orders", "until": "2026-11-22T07:30", "reason_code": "maintenance"}
+        event = quiet_judge(pauses=[pause], shopee=old)
+        self.assertEqual((entry(event, "sitegiant_orders")["state"], event["quiet_channels"]), ("paused", None))
+        event = quiet_judge(pauses=[dict(pause, until="2026-11-18T07:30")], shopee=old)
+        self.assertEqual(problems(event), [("sitegiant_orders", "FAIL", ["pause_expired", "shopee_quiet"])])
+        self.assertEqual([q["channel"] for q in event["quiet_channels"]], ["shopee"])
+
+    def test_settings_need_the_job_and_limits_in_range(self):
+        def refused(mutate):
+            raw = raw_settings("C:\\fake-root")
+            mutate(raw)
+            with self.assertRaises(health.SettingsError) as caught:
+                health.parse_settings(raw, NOW)
+            return caught.exception.code
+
+        self.assertEqual(refused(lambda r: r["expected"].pop("sitegiant_orders")), "settings_expected_keys")
+        for hours in (12, 300):
+            self.assertEqual(refused(lambda r: r["thresholds"].update(lazada_quiet_age=hours * 60)),
+                             "settings_threshold_invalid", hours)
+        self.assertEqual(json.loads(EXAMPLE.read_text(encoding="utf-8"))["expected"]["sitegiant_orders"],
+                         "not_installed")
+
+    def test_normal_gaps_never_warn_over_sixty_days(self):
+        """Fake days (1 = some invoices, 0 = none) with the same longest gaps as the read-only 60-day check of
+        22 Dec 2026: Shopee has an invoice every day, Shopify misses single days, Lazada up to 2 days in a row."""
+
+        first = date(2026, 9, 1)
+        shopee = [1] * 60
+        shopify = [0 if day in (9, 30, 48) else 1 for day in range(60)]
+        lazada = [0 if day in (5, 6, 14, 20, 21, 27, 36, 43, 50, 57) else 1 for day in range(60)]
+        for channel, days in (("shopee", shopee), ("shopify", shopify), ("lazada", lazada)):
+            self.assertEqual(replay_quiet_days(channel, days, first), [], channel)
+        # One 48 h limit for all, the first idea, would cry wolf on both.
+        for channel, days in (("shopify", shopify), ("lazada", lazada)):
+            self.assertNotEqual(replay_quiet_days(channel, days, first, limit=48 * 60), [], channel)
+
+    def test_a_channel_that_stops_warns_within_days(self):
+        # Invoices up to 9 Sep, then none: the first morning each channel warns when its last invoice came at 00:00
+        # (one morning later when it came late that day), and every morning after it.
+        first = date(2026, 9, 1)
+        for channel, morning in (("shopee", date(2026, 9, 11)), ("shopify", date(2026, 9, 12)),
+                                 ("lazada", date(2026, 9, 13))):
+            warned = replay_quiet_days(channel, [1] * 9 + [0] * 8, first)
+            self.assertEqual(warned[0], morning, channel)
+            self.assertEqual(len(warned), (date(2026, 9, 19) - morning).days, channel)
 
 
 class SalesExportTests(unittest.TestCase):
@@ -1749,7 +1908,7 @@ class PauseTests(unittest.TestCase):
 
 
 class PrivacyTests(unittest.TestCase):
-    EVENT_KEYS = {"schema", "date", "checked_at", "jobs", "notes"}
+    EVENT_KEYS = {"schema", "date", "checked_at", "jobs", "notes", "quiet_channels"}
     ENTRY_KEYS = {"job", "state", "verdict", "reasons", "since", "until", "pause_reason", "age_min", "exit", "count",
                   "detail"}
 
