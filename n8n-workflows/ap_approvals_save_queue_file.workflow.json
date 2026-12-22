@@ -136,7 +136,7 @@
             },
             {
               "name": "fields",
-              "value": "nextPageToken,files(id,name)"
+              "value": "nextPageToken,incompleteSearch,files(id,name)"
             },
             {
               "name": "pageSize",
@@ -145,6 +145,18 @@
             {
               "name": "spaces",
               "value": "drive"
+            },
+            {
+              "name": "corpora",
+              "value": "allDrives"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "true"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
             }
           ]
         },
@@ -176,7 +188,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// The Drive search for this file name in its folder: none = create the file, one = replace its content, more than\n// one = stop (AP_QUEUE_FILE_DUPLICATE: a person moves the extra copy out of the folder; see docs/ap_approvals.md).\nconst req = $('Validate Save Request').first().json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken) {\n  throw new Error('AP_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nconst files = answer.body.files.filter((f) => f && f.name === req.file_name && typeof f.id === 'string');\nif (files.length > 1) throw new Error('AP_QUEUE_FILE_DUPLICATE');\nreturn [{ json: Object.assign({}, req, { file_id: files.length === 1 ? files[0].id : null }) }];\n"
+        "jsCode": "// The Drive search for this file name in its folder: none = create the file, one = replace its content, more than\n// one = stop (AP_QUEUE_FILE_DUPLICATE: a person moves the extra copy out of the folder; see docs/ap_approvals.md).\nconst req = $('Validate Save Request').first().json;\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken) {\n  throw new Error('AP_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\n// Google did not look everywhere, so a file it did not list may still be there: stop, create and read nothing.\nif (answer.body.incompleteSearch === true) throw new Error('AP_DRIVE_SEARCH_INCOMPLETE');\nconst files = answer.body.files.filter((f) => f && f.name === req.file_name && typeof f.id === 'string');\nif (files.length > 1) throw new Error('AP_QUEUE_FILE_DUPLICATE');\nreturn [{ json: Object.assign({}, req, { file_id: files.length === 1 ? files[0].id : null }) }];\n"
       },
       "onError": "continueErrorOutput"
     },
@@ -233,6 +245,10 @@
             {
               "name": "fields",
               "value": "id"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
             }
           ]
         },
@@ -296,6 +312,10 @@
             {
               "name": "fields",
               "value": "id"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
             }
           ]
         },
@@ -341,6 +361,10 @@
             {
               "name": "fields",
               "value": "id,name,parents,size,trashed,sha256Checksum"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
             }
           ]
         },
@@ -421,7 +445,7 @@
         -460
       ],
       "parameters": {
-        "content": "## AP Approvals - Save Queue File\nSaves one small JSON file of the AP posting queue in its private Drive folder (pending/, approved/ or undo/).\n\n**Starts:** called by AP Approvals - Add Row and AP Approvals - Sync Ticks And Results. Never on its own.\n**Input:** `{ folder_id, file_name, content }` (closed). The name is `<row_id>.json`; the content is printable ASCII JSON.\n**Does:** finds the file by name in the folder; creates it, or replaces its content; reads it back (name, folder, size, SHA-256).\n**Answers:** `{ outcome: saved | rejected | failed, reason, file_id }`. Only `saved` means the file is stored as sent.\n**Stops:** two files with the same name (AP_QUEUE_FILE_DUPLICATE): move the older one out of the folder.\nContract: docs/ap_approvals.md.",
+        "content": "## AP Approvals - Save Queue File\nSaves one small JSON file of the AP posting queue in its private Drive folder (pending/, approved/ or undo/).\n\n**Starts:** called by AP Approvals - Add Row and AP Approvals - Sync Ticks And Results. Never on its own.\n**Input:** `{ folder_id, file_name, content }` (closed). The name is `<row_id>.json`; the content is printable ASCII JSON.\n**Does:** finds the file by name in the folder; creates it, or replaces its content; reads it back (name, folder, size, SHA-256).\n**Answers:** `{ outcome: saved | rejected | failed, reason, file_id }`. Only `saved` means the file is stored as sent.\nThe folder may be in My Drive or a shared drive.\n**Stops:** two files with the same name (AP_QUEUE_FILE_DUPLICATE): move the older one out of the folder; an incomplete Google search (AP_DRIVE_SEARCH_INCOMPLETE): nothing is saved or changed.\nContract: docs/ap_approvals.md.",
         "height": 400,
         "width": 640
       }

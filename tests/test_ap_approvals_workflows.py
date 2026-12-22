@@ -375,6 +375,32 @@ class ExportShapeTests(unittest.TestCase):
                 self.assertEqual(allowed[path], seen)
         self.assertNotIn("DELETE", json.dumps(list(self.workflows.values())))
 
+    def test_every_drive_call_includes_shared_drives(self) -> None:
+        # The queue folders and the AR/AP export folder may be in a shared drive (#538): without these flags Google
+        # leaves their files out of a search and answers 404 for them everywhere else.
+        searches = {(ADD, "Look For Pending File"), (SAVE, "Find File By Name"), (SYNC, "List Queue Files"),
+                    (LISTS, "Find AC2 Files")}
+        others = {(ADD, "Download Pending File"), (SAVE, "Create Empty File"), (SAVE, "Write File Content"),
+                  (SAVE, "Read File Back"), (SYNC, "Download Queue File"), (LISTS, "Download AC2 File")}
+        seen = set()
+        for path, workflow in self.workflows.items():
+            for node in workflow["nodes"]:
+                params = node["parameters"]
+                if node["type"] != "n8n-nodes-base.httpRequest" or "/drive/v3/files" not in params["url"]:
+                    continue
+                seen.add((path, node["name"]))
+                pairs = [(q["name"], q["value"]) for q in params["queryParameters"]["parameters"]]
+                query = dict(pairs)
+                with self.subTest(path.name + ": " + node["name"]):
+                    self.assertEqual(len(pairs), len(query), "a parameter is sent twice")
+                    self.assertEqual("true", query.get("supportsAllDrives"))
+                    is_search = (path, node["name"]) in searches
+                    self.assertEqual("true" if is_search else None, query.get("includeItemsFromAllDrives"))
+                    self.assertEqual("allDrives" if is_search else None, query.get("corpora"))
+                    if is_search:
+                        self.assertTrue(query["fields"].startswith("nextPageToken,incompleteSearch,files("), query["fields"])
+        self.assertEqual(searches | others, seen)
+
     def test_schedules(self) -> None:
         sync = self.nodes(self.workflows[SYNC])["Every 15 Minutes"]["parameters"]
         self.assertEqual({"rule": {"interval": [{"field": "minutes", "minutesInterval": 15}]}}, sync)
@@ -1997,6 +2023,232 @@ class RefreshListsTests(unittest.TestCase):
         refs["Write Lists Tab"] = [{"statusCode": 403, "body": {}}]
         self.assertTrue(error(LISTS, "Check Lists Written", [{"statusCode": 200, "body": {"values": back}}], refs)
                         .startswith("AP_SHEET_WRITE_FAILED"))
+
+
+# ------------------------------------------------------------------------------------------------ Shared drives (#538)
+EXPRESSIONS = r"""
+const [path] = process.argv.slice(2);
+const c = JSON.parse(require('fs').readFileSync(path, 'utf8'));
+const $ = (name) => {
+  if (!(name in c.refs)) throw new Error('node not executed: ' + name);
+  return { first: () => c.refs[name][0], all: () => c.refs[name] };
+};
+const run = (text) => new Function('$json', '$', '$execution', 'return (' + text + ');')(c.item, $, { id: '101' });
+process.stdout.write(JSON.stringify(c.values.map((value) => {
+  if (typeof value !== 'string' || !value.startsWith('=')) return value;
+  const whole = /^=\{\{([\s\S]*)\}\}$/.exec(value);
+  if (!whole) throw new Error('unsupported expression: ' + value);
+  const result = run(whole[1]);
+  return result === undefined ? null : result;
+})));
+"""
+
+
+def evaluate(values: list, item: dict, refs: dict) -> list:
+    """The committed n8n expressions (`={{ ... }}`) with $json, $('Node') and $execution, run by Node."""
+    with tempfile.TemporaryDirectory() as temp:
+        script, case = Path(temp) / "expressions.js", Path(temp) / "case.json"
+        script.write_text(EXPRESSIONS, encoding="utf-8")
+        case.write_text(json.dumps({"values": values, "item": item,
+                                    "refs": {k: [j(i) for i in v] for k, v in refs.items()}}), encoding="utf-8")
+        done = subprocess.run([shutil.which("node") or "node", str(script), str(case)], capture_output=True, text=True,
+                              timeout=60, check=False)
+    if done.returncode != 0:
+        raise AssertionError(done.stderr[-2000:])
+    return json.loads(done.stdout)
+
+
+class FakeDrive:
+    """Google Drive as these workflows see it (Drive API v3). An item in a shared drive is left out of a search
+    that does not ask for all drives, and is 404 for any other call without supportsAllDrives=true."""
+
+    FILES = "https://www.googleapis.com/drive/v3/files"
+    UPLOAD = "https://www.googleapis.com/upload/drive/v3/files/"
+
+    def __init__(self, folders: dict[str, bool], incomplete: bool = False) -> None:
+        self.folders = folders  # folder id -> is it in a shared drive
+        self.incomplete = incomplete
+        self.files: dict[str, dict] = {}
+        self.calls: list[tuple[str, str]] = []
+
+    def add(self, file_id: str, name: str, folder: str, content: str = "", modified_ms: int = NOW_MS) -> None:
+        self.files[file_id] = {"id": file_id, "name": name, "parents": [folder], "content": content, "trashed": False,
+                               "modifiedTime": iso_z(modified_ms)}
+
+    def named(self, name: str) -> list[dict]:
+        return [f for f in self.files.values() if f["name"] == name]
+
+    def writes(self) -> list[tuple[str, str]]:
+        return [call for call in self.calls if call[0] != "GET"]
+
+    def request(self, method: str, url: str, query: dict, body) -> dict:
+        self.calls.append((method, url))
+        all_drives = query.get("supportsAllDrives") == "true"
+        missing = {"statusCode": 404, "body": {"error": {"code": 404}}}
+        if method == "GET" and url == self.FILES:
+            return self.search(query)
+        if method == "POST" and url == self.FILES:
+            wanted = json.loads(body)
+            if self.folders[wanted["parents"][0]] and not all_drives:
+                return missing
+            file_id = "FILE_NEW_%05d" % (len(self.files) + 1)
+            self.add(file_id, wanted["name"], wanted["parents"][0])
+            return {"statusCode": 200, "body": {"id": file_id}}
+        file = self.files.get(url.rsplit("/", 1)[1])
+        if file is None or (self.folders[file["parents"][0]] and not all_drives):
+            return missing
+        if method == "PATCH" and url.startswith(self.UPLOAD):
+            file["content"] = body
+            return {"statusCode": 200, "body": {"id": file["id"]}}
+        assert method == "GET", method
+        if query.get("alt") == "media":
+            return {"statusCode": 200, "body": file["content"]}
+        content = file["content"].encode("utf-8")
+        return {"statusCode": 200, "body": {**{k: file[k] for k in ("id", "name", "parents", "trashed")},
+                                            "size": str(len(content)), "sha256Checksum": hashlib.sha256(content).hexdigest()}}
+
+    def search(self, query: dict) -> dict:
+        every_drive = (query.get("corpora"), query.get("includeItemsFromAllDrives"), query.get("supportsAllDrives")) \
+            == ("allDrives", "true", "true")
+        folders = re.findall(r"'([^']+)' in parents", query["q"])
+        names = re.findall(r"name = '([^']+)'", query["q"])
+        assert folders and "trashed = false" in query["q"], query["q"]
+        found = [{k: f[k] for k in ("id", "name", "parents", "modifiedTime")} for f in self.files.values()
+                 if f["parents"][0] in folders and (not names or f["name"] in names)
+                 and (every_drive or not self.folders[f["parents"][0]])]
+        body = {"files": found}
+        if "incompleteSearch" in query["fields"]:
+            body["incompleteSearch"] = self.incomplete
+        return {"statusCode": 200, "body": body}
+
+
+def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: FakeDrive) -> tuple[str, list[dict]]:
+    """Runs the committed workflow from one node along its own connections: Code nodes, IF and Set nodes and their
+    expressions for real, Drive calls against the fake Drive. Stops at the end of a branch, or before a node that
+    would leave Drive (a Sheets call or another workflow). Returns that node's name and its items."""
+    workflow = json.loads(path.read_text(encoding="utf-8"))
+    nodes = {node["name"]: node for node in workflow["nodes"]}
+    refs, name = dict(refs), start
+    while True:
+        node = nodes[name]
+        params, kind, branch = node["parameters"], node["type"].rsplit(".", 1)[1], 0
+        if kind == "code":
+            result = run(path, name, items, refs)
+            # An error leaves through the node's error output as { error: <message> }.
+            items = [i["json"] for i in result["output"]] if result["ok"] else [{"error": result["error"]}]
+            branch = 0 if result["ok"] else 1
+        elif kind == "if":
+            (condition,) = params["conditions"]["conditions"]
+            branch = 0 if evaluate([condition["leftValue"]], items[0], refs) == [True] else 1
+        elif kind == "set":
+            fields = params["assignments"]["assignments"]
+            items = [dict(zip([f["name"] for f in fields], evaluate([f["value"] for f in fields], items[0], refs)))]
+        elif kind == "httpRequest" and "/drive/v3/files" in params["url"]:
+            sent = params["queryParameters"]["parameters"]
+            answers = []
+            for item in items:
+                url, body, *values = evaluate([params["url"], params.get("jsonBody", params.get("body")),
+                                               *(q["value"] for q in sent)], item, refs)
+                answers.append(drive.request(params["method"], url, dict(zip([q["name"] for q in sent], values)), body))
+            items = answers
+        else:
+            return name, items
+        refs[name] = items
+        outputs = workflow["connections"].get(name, {"main": []})["main"]
+        following = outputs[branch] if branch < len(outputs) else []
+        if not following:
+            return name, items
+        (link,) = following
+        name = link["node"]
+
+
+class SharedDriveTests(unittest.TestCase):
+    """The queue folders and the AR/AP export folder in a shared drive (#538), and in My Drive as before."""
+
+    ROW = "consign-0123456789abcdef"
+
+    def save(self, drive: FakeDrive, content: str) -> tuple[str, list[dict]]:
+        request = {"folder_id": FOLDERS["pending"], "file_name": self.ROW + ".json", "content": content}
+        return run_branch(SAVE, "Validate Save Request", [request], {"When Called By Another Workflow": [request]}, drive)
+
+    def add_again(self, drive: FakeDrive) -> tuple[str, list[dict]]:
+        """The same invoice again: its row is in the Sheet, so Add Row looks for its pending file."""
+        request = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS],
+                                                        "When Called By Another Workflow": [row_request()]})[0]
+        found = out(ADD, "Find Existing Row", [batch([sheet_row(request["row_id"])])], {"Validate Row Request": [request]})
+        drive.add("FILE_PENDING_01", request["pending_name"], FOLDERS["pending"], request["pending_content"])
+        return run_branch(ADD, "Look For Pending File", found, {"Find Existing Row": found}, drive)
+
+    def refresh(self, drive: FakeDrive) -> tuple[str, list[dict]]:
+        for index, name in enumerate(LIST_FILES):
+            drive.add("FILE_LIST_%04d" % index, name, LISTS_SETTINGS["ac2_folder_id"], CSV[name])
+        return run_branch(LISTS, "Find AC2 Files", [{}], {"Approval Settings": [LISTS_SETTINGS],
+                                                          "Read Lists Tab": [{"statusCode": 200, "body": {}}]}, drive)
+
+    def sync(self, drive: FakeDrive) -> tuple[str, list[dict]]:
+        drive.add("FILE_PENDING_01", self.ROW + ".json", FOLDERS["pending"], json.dumps(pending_for(self.ROW)))
+        return run_branch(SYNC, "List Queue Files", [{}], {
+            "Approval Settings": [SYNC_SETTINGS], "Read Approval Sheet": [batch([sheet_row(self.ROW, approve=True)])]}, drive)
+
+    @staticmethod
+    def drive(shared: bool, incomplete: bool = False) -> FakeDrive:
+        return FakeDrive({**{f: shared for f in FOLDERS.values()}, LISTS_SETTINGS["ac2_folder_id"]: shared}, incomplete)
+
+    def test_a_queue_file_is_created_once_then_updated_in_place(self) -> None:
+        for shared in (True, False):
+            with self.subTest(shared_drive=shared):
+                drive = self.drive(shared)
+                first = self.save(drive, '{"a":1}\n')
+                (made,) = drive.named(self.ROW + ".json")
+                saved = ("Check File Saved", [{"outcome": "saved", "reason": "", "file_id": made["id"]}])
+                self.assertEqual(saved, first)
+                self.assertEqual(saved, self.save(drive, '{"a":2}\n'))
+                (file,) = drive.named(self.ROW + ".json")  # still one file, with the new content
+                self.assertEqual((made["id"], '{"a":2}\n'), (file["id"], file["content"]))
+                self.assertEqual(["POST", "PATCH", "PATCH"], [method for method, _ in drive.writes()])
+
+    def test_add_row_finds_the_pending_file_of_a_row_already_there(self) -> None:
+        for shared in (True, False):
+            with self.subTest(shared_drive=shared):
+                step, (answer,) = self.add_again(self.drive(shared))
+                self.assertEqual(("Compare Pending File", "exists", ""), (step, answer["outcome"], answer["reason"]))
+
+    def test_refresh_lists_reads_the_export_folder(self) -> None:
+        for shared in (True, False):
+            with self.subTest(shared_drive=shared):
+                step, (built,) = self.refresh(self.drive(shared))
+                self.assertEqual("Write Lists Tab", step)
+                self.assertEqual({"creditors": 2, "accounts": 2, "tax_codes": 1}, built["counts"])
+
+    def test_sync_reads_the_queue_folders(self) -> None:
+        for shared in (True, False):
+            with self.subTest(shared_drive=shared):
+                step, (write,) = self.sync(self.drive(shared))
+                self.assertEqual("Save Queue File", step)
+                self.assertEqual((FOLDERS["approved"], self.ROW + ".json"), (write["folder_id"], write["file_name"]))
+
+    def test_an_incomplete_search_stops_and_creates_nothing(self) -> None:
+        # Google did not look everywhere: "not found" is then no proof, so nothing may be created, updated or read on.
+        code = "AP_DRIVE_SEARCH_INCOMPLETE"
+        for shared in (True, False):
+            with self.subTest(shared_drive=shared):
+                for label, call in (("save", lambda d: self.save(d, '{"a":1}\n')), ("add row", self.add_again)):
+                    drive = self.drive(shared, incomplete=True)
+                    step, (answer,) = call(drive)
+                    self.assertEqual(("Return Failed", "failed", code), (step, answer["outcome"], answer["reason"]), label)
+                    self.assertEqual([("GET", FakeDrive.FILES)], drive.calls, label)
+                for label, call in (("refresh lists", self.refresh), ("sync", self.sync)):
+                    drive = self.drive(shared, incomplete=True)
+                    step, (item,) = call(drive)
+                    self.assertEqual(("Send Ops Alert", "ap_approvals:" + code.lower()), (step, item["alert"]["key"]), label)
+                    self.assertEqual([("GET", FakeDrive.FILES)], drive.calls, label)
+
+    def test_an_incomplete_search_stops_even_when_a_file_was_found(self) -> None:
+        drive = self.drive(True, incomplete=True)
+        drive.add("FILE_PENDING_01", self.ROW + ".json", FOLDERS["pending"], "{}")
+        step, (answer,) = self.save(drive, '{"a":1}\n')
+        self.assertEqual(("Return Failed", "AP_DRIVE_SEARCH_INCOMPLETE"), (step, answer["reason"]))
+        self.assertEqual([], drive.writes())
 
 
 if __name__ == "__main__":

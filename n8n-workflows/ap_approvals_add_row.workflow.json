@@ -307,7 +307,7 @@
             },
             {
               "name": "fields",
-              "value": "nextPageToken,files(id,name)"
+              "value": "nextPageToken,incompleteSearch,files(id,name)"
             },
             {
               "name": "pageSize",
@@ -316,6 +316,18 @@
             {
               "name": "spaces",
               "value": "drive"
+            },
+            {
+              "name": "corpora",
+              "value": "allDrives"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "true"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
             }
           ]
         },
@@ -347,7 +359,7 @@
         -220
       ],
       "parameters": {
-        "jsCode": "// The row is already in the Sheet, so its pending file must be in the pending folder: exactly one.\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken) {\n  throw new Error('AP_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nconst req = $('Find Existing Row').first().json;\nconst files = answer.body.files.filter((f) => f && f.name === req.pending_name && typeof f.id === 'string');\nif (files.length === 0) throw new Error('AP_PENDING_MISSING');\nif (files.length > 1) throw new Error('AP_QUEUE_FILE_DUPLICATE');\nreturn [{ json: { file_id: files[0].id } }];\n"
+        "jsCode": "// The row is already in the Sheet, so its pending file must be in the pending folder: exactly one.\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken) {\n  throw new Error('AP_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\n// Google did not look everywhere, so a file it did not list may still be there: stop, create and read nothing.\nif (answer.body.incompleteSearch === true) throw new Error('AP_DRIVE_SEARCH_INCOMPLETE');\nconst req = $('Find Existing Row').first().json;\nconst files = answer.body.files.filter((f) => f && f.name === req.pending_name && typeof f.id === 'string');\nif (files.length === 0) throw new Error('AP_PENDING_MISSING');\nif (files.length > 1) throw new Error('AP_QUEUE_FILE_DUPLICATE');\nreturn [{ json: { file_id: files[0].id } }];\n"
       },
       "onError": "continueErrorOutput"
     },
@@ -371,6 +383,10 @@
             {
               "name": "alt",
               "value": "media"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
             }
           ]
         },
@@ -639,7 +655,7 @@
         -560
       ],
       "parameters": {
-        "content": "## AP Approvals - Add Row\nAdds one checked invoice to the `AP approvals` Sheet, so a person can approve it for posting into AutoCount.\n\n**Starts:** called by the consignment invoice check for each invoice it filed as MATCH (when its approval_rows setting is on).\n**Input:** closed: supplier, invoice number and dates, amounts and our item lines as exact decimal strings, PDF SHA-256, Drive file ids.\n**Does:** checks the request against the AutoCount poster's own rules; saves the posting payload as pending/<row_id>.json\n(read back), then writes the row (status WAITING, boxes clear) under the last row and reads it back.\nThe same invoice again: no second row (`exists`); changed data: `held` AP_ROW_PAYLOAD_CHANGED, nothing changed.\n**Answers:** `{ outcome: added | exists | held | rejected | failed, reason, row_id }`. Never posts anything.\nSheet layout, failures and recovery: docs/ap_approvals.md.",
+        "content": "## AP Approvals - Add Row\nAdds one checked invoice to the `AP approvals` Sheet, so a person can approve it for posting into AutoCount.\n\n**Starts:** called by the consignment invoice check for each invoice it filed as MATCH (when its approval_rows setting is on).\n**Input:** closed: supplier, invoice number and dates, amounts and our item lines as exact decimal strings, PDF SHA-256, Drive file ids.\n**Does:** checks the request against the AutoCount poster's own rules; saves the posting payload as pending/<row_id>.json\n(read back), then writes the row (status WAITING, boxes clear) under the last row and reads it back.\nThe same invoice again: no second row (`exists`); changed data: `held` AP_ROW_PAYLOAD_CHANGED, nothing changed.\n**Answers:** `{ outcome: added | exists | held | rejected | failed, reason, row_id }`. Never posts anything.\nThe pending folder may be in My Drive or a shared drive. An incomplete Google search stops with AP_DRIVE_SEARCH_INCOMPLETE.\nSheet layout, failures and recovery: docs/ap_approvals.md.",
         "height": 420,
         "width": 700
       }
