@@ -15,6 +15,11 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 - the AP poster's codes-only ``last_run_status.json`` (#117 AUTOPOST), written by each 15-minute run of its VM task
   into its own Drive-synced folder (no row id, supplier, invoice number, amount or path in it);
 - the weekly Drive mirror's ``last_run_status.json`` in its local log folder;
+- the "did it run?" ``last_run_status.json`` of the member sync, member core, member tags and XT till status tasks
+  (#325 row 3), each written by the VM wrapper ``directlocal/xb_task_run_status.py`` into its own Drive-synced folder
+  after every run (the job, its result code and exit code only);
+- the modification time of the newest ``*.zip`` in the n8n backup folder on this PC (#325 row 4; names and times
+  only, no zip is opened);
 - when the settings have a ``proof`` block (#268 not-yet-proven list): the codes-only ``write_proof_status.json``
   that the VM proof writer ``directlocal/xb_write_proof_status.py`` puts into its own Drive-synced folder every hour
   (each write tool's read-back writes as counts, kinds and times; no member data);
@@ -37,6 +42,10 @@ Commands::
 
 ``run`` always exits 0, also when the POST fails (the record says ``failed`` and the next day's
 check reports ``previous_send_failed``). Only broken settings exit 2, with a reason code on stdout.
+``run --no-send`` (a test run by hand) writes its own ``health_<date>.manual.json`` and never the day's
+``health_<date>.json``, so a test run can never replace the 07:30 result (#325 row 1). When a Drive read that a
+watched job needs comes back missing, the checker waits DRIVE_RETRY_SECONDS and reads everything once more
+(#325 row 2: Google Drive for desktop can still be starting at 07:30).
 """
 
 from __future__ import annotations
@@ -49,6 +58,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -67,8 +77,11 @@ EXIT_SETTINGS = 2
 # Every job the health check knows, in email order. The n8n workflow holds the same list.
 # The member-sync daily summary is not watched (owner, 6 Dec 2026: taken out of the health check).
 JOBS = (
+    "member_sync",
+    "member_core",
     "member_tags",
     "member_removals",
+    "xt_till_status",
     "ac2_stock_export",
     "stock_alert_route",
     "arap_export",
@@ -80,14 +93,16 @@ JOBS = (
     "energygrid_retention",
     "courier_statements",
     "drive_mirror",
+    "n8n_backup",
     "n8n_workflows",
     "simba_intake",
     "server_tasks",
     "checker",
     "drive_folder",
 )
-# Judged inside n8n (the checker cannot see them): the event marks them "N8N".
-N8N_JOBS = ("member_tags", "n8n_workflows", "simba_intake")
+# Judged inside n8n (the checker cannot see them): the event marks them "N8N". Member tags left this list in #325
+# row 3: it was "judged" by the member-sync daily summary, which the owner switched off on 6 Dec 2026.
+N8N_JOBS = ("n8n_workflows", "simba_intake")
 EXPECTED_VALUES = ("on", "off", "not_installed")
 PAUSE_REASONS = ("sitting", "maintenance", "vm_work", "owner_request")
 PAUSE_MAX_DAYS = 7
@@ -167,6 +182,13 @@ REASONS: dict[str, dict[str, str]] = {
         "pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "run_stopped": FAIL,
         "statement_missing": FAIL, "last_run_old": WARN, "sign_in_needed": WARN, "months_missed": WARN,
     },
+    # #325 row 3: the VM jobs' did-it-run files (see TaskRunRules below). Their own error emails cover a run that
+    # starts and fails; these catch a task that stopped running (disabled, stuck, VM clock, wrapper broken).
+    **{job: {"pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "last_run_old": WARN,
+             "last_run_refused": WARN, "last_run_failed": WARN}
+       for job in ("member_sync", "member_core", "member_tags", "xt_till_status")},
+    # #325 row 4: the newest n8n backup zip on this PC (WARN only, by the row).
+    "n8n_backup": {"pause_expired": FAIL, "backup_missing": WARN, "backup_old": WARN},
     "server_tasks": {"pause_expired": FAIL, "task_query_failed": WARN, "unknown_task": WARN},
     "checker": {"pause_expired": FAIL, "previous_send_failed": WARN},
     "drive_folder": {"pause_expired": FAIL, "folder_missing": FAIL},
@@ -215,6 +237,20 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # 45 min (three runs missed) is a WARN, over 2 h a FAIL.
     "ap_poster_warn_age": (45, 5, 600),
     "ap_poster_fail_age": (120, 15, 1440),
+    # #325 row 3. The member sync and the member core run every 15 minutes: no new file for over 1 h (four runs)
+    # is a WARN. The member tags run every 1 to 4 h (its installer's -IntervalMinutes): over 6 h. The XT till
+    # status runs hourly 10:20 to 22:20, so at 07:30 a healthy file is about 9 h old: over 11 h means the last
+    # evening runs are missing. Every one of them: over 26 h (a whole day) is a FAIL.
+    "member_sync_warn_age": (60, 20, 1440),
+    "member_sync_fail_age": (26 * 60, 120, 7 * 1440),
+    "member_core_warn_age": (60, 20, 1440),
+    "member_core_fail_age": (26 * 60, 120, 7 * 1440),
+    "member_tags_warn_age": (360, 60, 1440),
+    "member_tags_fail_age": (26 * 60, 120, 7 * 1440),
+    "xt_till_warn_age": (660, 60, 1440),
+    "xt_till_fail_age": (26 * 60, 120, 7 * 1440),
+    # #325 row 4: the n8n backup runs nightly; its newest zip over 26 h old is a WARN.
+    "n8n_backup_warn_age": (26 * 60, 60, 7 * 1440),
 }
 WARN_FAIL_PAIRS = (
     ("stock_warn_age", "stock_fail_age"), ("stock_warn_run_seconds", "stock_fail_run_seconds"),
@@ -222,8 +258,13 @@ WARN_FAIL_PAIRS = (
     ("energygrid_bills_warn_age", "energygrid_bills_fail_age"),
     ("energygrid_retention_warn_age", "energygrid_retention_fail_age"), ("mirror_warn_age", "mirror_fail_age"),
     ("removals_warn_age", "removals_fail_age"), ("courier_warn_age", "courier_fail_age"),
-    ("ap_poster_warn_age", "ap_poster_fail_age"),
+    ("ap_poster_warn_age", "ap_poster_fail_age"), ("member_sync_warn_age", "member_sync_fail_age"),
+    ("member_core_warn_age", "member_core_fail_age"), ("member_tags_warn_age", "member_tags_fail_age"),
+    ("xt_till_warn_age", "xt_till_fail_age"),
 )
+# #325 row 2: the wait before the one re-read when a Drive read that a watched job needs came back missing (Google
+# Drive for desktop still starting at 07:30, 18 Dec 2026). Two reads and this wait fit the task's PT5M limit.
+DRIVE_RETRY_SECONDS = 60
 
 # Task Scheduler result codes that are a state, not a failed run.
 TASK_INFO_RESULTS = (
@@ -267,10 +308,12 @@ AGE_MAX = 1000000
 COUNT_MAX = 10000
 
 SETTINGS_KEYS = {"schema", "record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder",
-                 "removals_folder", "courier_folder", "ap_poster_folder", "mirror_log_dir", "task_path", "tasks", "known_tasks", "expected",
-                 "thresholds", "pauses", "send"}
+                 "removals_folder", "courier_folder", "ap_poster_folder", "mirror_log_dir", "member_sync_folder",
+                 "member_core_folder", "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder", "task_path",
+                 "tasks", "known_tasks", "expected", "thresholds", "pauses", "send"}
 FOLDER_KEYS = ("record_dir", "drive_root", "stock_folder", "arap_folder", "sales_folder", "removals_folder",
-               "courier_folder", "ap_poster_folder", "mirror_log_dir")
+               "courier_folder", "ap_poster_folder", "mirror_log_dir", "member_sync_folder", "member_core_folder",
+               "member_tags_folder", "xt_till_status_folder", "n8n_backup_folder")
 # Optional settings blocks: without them the checker behaves exactly as before.
 OPTIONAL_SETTINGS_KEYS = {"proof"}
 TASK_KEYS = ("energygrid_daily_bills", "energygrid_retention", "drive_mirror", "checker")
@@ -467,9 +510,30 @@ def read_json_file(path: Path) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def newest_zip_time(folder: str | Path) -> datetime | None:
+    """The modification time of the newest ``*.zip`` file directly in ``folder`` (#325 row 4), or None when the
+    folder cannot be listed or holds none. Names and times only: no file is opened."""
+
+    newest = None
+    try:
+        with os.scandir(folder) as entries:
+            for item in entries:
+                try:
+                    if not (item.name.lower().endswith(".zip") and item.is_file(follow_symlinks=False)):
+                        continue
+                    stamp = item.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                newest = stamp if newest is None else max(newest, stamp)
+    except OSError:
+        return None
+    return None if newest is None else datetime.fromtimestamp(newest, SGT)
+
+
 def observe(settings: Mapping[str, Any], *, task_reader: Callable[[str], list[dict[str, Any]] | None] = read_tasks,
             json_reader: Callable[[Path], dict[str, Any] | None] = read_json_file,
-            is_dir: Callable[[str], bool] = os.path.isdir) -> dict[str, Any]:
+            is_dir: Callable[[str], bool] = os.path.isdir,
+            zip_reader: Callable[[str], datetime | None] = newest_zip_time) -> dict[str, Any]:
     stock, arap, sales = Path(settings["stock_folder"]), Path(settings["arap_folder"]), Path(settings["sales_folder"])
     return {
         "tasks": task_reader(settings["task_path"]),
@@ -481,10 +545,36 @@ def observe(settings: Mapping[str, Any], *, task_reader: Callable[[str], list[di
         "sales_manifest": json_reader(sales / MANIFEST_FILE),
         "mirror_status": json_reader(Path(settings["mirror_log_dir"]) / STATUS_FILE),
         "drive_root_ok": bool(is_dir(settings["drive_root"])),
+        "n8n_backup_newest": zip_reader(settings["n8n_backup_folder"]),
         **{job.obs_key: job.read(settings, json_reader) for job in STATUS_FILE_JOBS},
         **({"proof_status": json_reader(Path(settings["proof"]["folder"]) / PROOF_FILE)}
            if settings.get("proof") else {}),
     }
+
+
+# The reads that come through Google Drive for desktop, by the job that needs each (#325 row 2). The courier
+# folder, the mirror log and the n8n backup folder are local to this PC, so a missing one is never retried.
+DRIVE_READS = {"drive_folder": "drive_root_ok", "ac2_stock_export": "stock_status", "arap_export": "arap_status",
+               "ac2_sales_export": "sales_status"}
+
+
+def drive_read_missing(settings: Mapping[str, Any], obs: Mapping[str, Any]) -> bool:
+    """A Drive read that a watched (``on``) job needs came back missing."""
+
+    reads = dict(DRIVE_READS, **{job.job: job.obs_key for job in STATUS_FILE_JOBS if job.drive})
+    return any(settings["expected"][job] == "on" and not obs[key] for job, key in reads.items())
+
+
+def observe_with_retry(settings: Mapping[str, Any], observer: Callable[..., dict[str, Any]],
+                       sleeper: Callable[[float], None]) -> dict[str, Any]:
+    """One bounded retry (#325 row 2): when a Drive read a watched job needs is missing, wait DRIVE_RETRY_SECONDS
+    and read everything once more; the second reading is judged, whatever it holds."""
+
+    obs = observer(settings)
+    if drive_read_missing(settings, obs):
+        sleeper(DRIVE_RETRY_SECONDS)
+        obs = observer(settings)
+    return obs
 
 
 def read_records(record_dir: str | Path, today: date,
@@ -928,6 +1018,61 @@ class ApPosterRules:
         return reasons, {"count": count}
 
 
+class TaskRunRules:
+    """The closed did-it-run file of one VM job (#325 row 3): the member sync, member core, member tags or XT till
+    status task on the AC2 VM, written by ``directlocal/xb_task_run_status.py`` after every run (schema
+    ``xb.directlocal.task_run.status.v1``; shared fake example ``tests/fixtures/task_run_status.fake.fixture``, which
+    the wrapper's own tests also check). Default-deny: a file that is not exactly that shape, or names another job,
+    is ``status_missing``. Only the job, the result code and the exit code are read. The reader adds the age
+    reasons; this adds the last run's result. A refused or crashed run already sends that job's own error email,
+    so both are WARN here (they repeat each morning only while the last run still ends that way). ``busy`` (XT till
+    status only, exit 0) is a run that found the run of the hour before still holding its ledger and did nothing;
+    the next run tries again, so it is not a failed run (OK)."""
+
+    schema = "xb.directlocal.task_run.status.v1"
+    keys = ("schema", "job", "finished_at", "mode", "result", "exit", "refusal_code", "run_stopped")
+    results = ("completed", "completed_with_alerts", "refused", "stopped_at_limit", "no_answer", "crashed",
+               "not_started", "busy")
+    failed = ("stopped_at_limit", "no_answer", "crashed", "not_started")
+    busy_jobs = ("xt_till_status",)
+    modes = {"member_sync": ("run",), "member_core": ("observe", "apply"), "member_tags": ("observe", "apply"),
+             "xt_till_status": ("observe", "apply")}
+    finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
+    exit_min, exit_max = -(2 ** 31), 2 ** 32 - 1
+
+    def __init__(self, job: str) -> None:
+        self.job = job
+
+    def valid(self, status: Any) -> bool:
+        """Exactly the VM wrapper's contract (its check_status) for this job, else False."""
+
+        if not (isinstance(status, dict) and list(status) == list(self.keys) and status["schema"] == self.schema
+                and status["job"] == self.job):
+            return False
+        if not (isinstance(status["finished_at"], str) and self.finished_re.fullmatch(status["finished_at"])):
+            return False
+        if status["mode"] not in self.modes[self.job] or status["result"] not in self.results:
+            return False
+        if not is_whole(status["exit"], self.exit_min, self.exit_max):
+            return False
+        if status["result"] == "busy" and (self.job not in self.busy_jobs or status["exit"] != 0):
+            return False
+        refused = status["result"] == "refused"
+        if (status["exit"] == 2) != refused or (status["refusal_code"] is not None) != refused:
+            return False
+        if refused and not is_detail_code(status["refusal_code"]):
+            return False
+        stopped = status["run_stopped"]
+        return stopped is None or (status["result"] in ("completed", "completed_with_alerts") and is_detail_code(stopped))
+
+    def reasons(self, status: Mapping[str, Any], now: datetime) -> tuple[list[str], dict[str, Any]]:
+        if status["result"] == "refused":
+            return ["last_run_refused"], {}
+        if status["result"] in self.failed:
+            return ["last_run_failed"], {}
+        return [], {}
+
+
 class StatusFileJob:
     """A job judged from one closed, codes-only ``last_run_status.json`` that a VM task writes into its own
     Drive-synced folder (settings key ``folder_key``). The reader owns what every such job shares: the file is
@@ -937,8 +1082,10 @@ class StatusFileJob:
     the VM (member removals) or local on this PC (courier statements). A later job of this kind (for example
     the member sync) is one more entry in STATUS_FILE_JOBS with its own rules object."""
 
-    def __init__(self, job: str, folder_key: str, warn_key: str, fail_key: str, rules: Any) -> None:
+    def __init__(self, job: str, folder_key: str, warn_key: str, fail_key: str, rules: Any, *,
+                 drive: bool = True) -> None:
         self.job = job
+        self.drive = drive  # the folder comes through Google Drive for desktop (#325 row 2: one re-read)
         self.folder_key = folder_key
         self.warn_key = warn_key
         self.fail_key = fail_key
@@ -966,9 +1113,27 @@ STATUS_FILE_JOBS = (
     StatusFileJob("member_removals", "removals_folder", "removals_warn_age", "removals_fail_age",
                   MemberRemovalsRules()),
     StatusFileJob("courier_statements", "courier_folder", "courier_warn_age", "courier_fail_age",
-                  CourierStatementsRules()),
+                  CourierStatementsRules(), drive=False),
     StatusFileJob("ap_poster", "ap_poster_folder", "ap_poster_warn_age", "ap_poster_fail_age", ApPosterRules()),
+    # #325 row 3: the VM jobs' did-it-run files.
+    StatusFileJob("member_sync", "member_sync_folder", "member_sync_warn_age", "member_sync_fail_age",
+                  TaskRunRules("member_sync")),
+    StatusFileJob("member_core", "member_core_folder", "member_core_warn_age", "member_core_fail_age",
+                  TaskRunRules("member_core")),
+    StatusFileJob("member_tags", "member_tags_folder", "member_tags_warn_age", "member_tags_fail_age",
+                  TaskRunRules("member_tags")),
+    StatusFileJob("xt_till_status", "xt_till_status_folder", "xt_till_warn_age", "xt_till_fail_age",
+                  TaskRunRules("xt_till_status")),
 )
+
+
+def judge_n8n_backup(newest: datetime | None, now: datetime, limits: Mapping[str, int]) -> dict[str, Any]:
+    """The newest n8n backup zip on this PC (#325 row 4): missing or over 26 h old is a WARN."""
+
+    if newest is None:
+        return _judged("n8n_backup", ["backup_missing"])
+    age = age_minutes(newest, now)
+    return _judged("n8n_backup", ["backup_old"] if age > limits["n8n_backup_warn_age"] else [], age=age)
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -1307,6 +1472,7 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
         "server_tasks": judge_server_tasks(tasks, settings),
         "checker": judge_checker(records, today),
         "drive_folder": _judged("drive_folder", [] if obs["drive_root_ok"] else ["folder_missing"]),
+        "n8n_backup": judge_n8n_backup(obs["n8n_backup_newest"], now, limits),
         **{job.job: job.judge(obs[job.obs_key], now, limits) for job in STATUS_FILE_JOBS},
     }
     jobs = []
@@ -1447,10 +1613,16 @@ def send_event(event: Mapping[str, Any], send: Mapping[str, Any], *, cred_reader
     return "failed", status, "http_status"
 
 
-def write_record(record_dir: str | Path, record: Mapping[str, Any]) -> Path:
+def record_name(day: str, *, manual: bool) -> str:
+    """The day's record, or a test run's own file (#325 row 1: never the day's record, which read_records reads)."""
+
+    return ("health_%s.manual.json" if manual else "health_%s.json") % day
+
+
+def write_record(record_dir: str | Path, record: Mapping[str, Any], *, manual: bool = False) -> Path:
     folder = Path(record_dir)
     folder.mkdir(parents=True, exist_ok=True)
-    target = folder / ("health_%s.json" % record["date"])
+    target = folder / record_name(record["date"], manual=manual)
     handle, temp = tempfile.mkstemp(prefix=".health_", suffix=".tmp", dir=str(folder))
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
@@ -1469,10 +1641,11 @@ def write_record(record_dir: str | Path, record: Mapping[str, Any]) -> Path:
 def run(settings: Mapping[str, Any], now: datetime, *, no_send: bool, observer: Callable[..., dict[str, Any]] = observe,
         record_reader: Callable[..., dict[str, dict[str, Any]]] = read_records,
         cred_reader: Callable[[str], str] = read_credential_secret,
-        poster: Callable[[str, Mapping[str, str], bytes, int], int] = post_event) -> dict[str, Any]:
+        poster: Callable[[str, Mapping[str, str], bytes, int], int] = post_event,
+        sleeper: Callable[[float], None] = time.sleep) -> dict[str, Any]:
     now = now.astimezone(SGT)
     records = record_reader(settings["record_dir"], now.date())
-    event = judge(settings, observer(settings), records, now)
+    event = judge(settings, observe_with_retry(settings, observer, sleeper), records, now)
     if no_send:
         send_status, http_status, send_error = "not_sent", None, None
     elif not settings["send"]["enabled"]:
@@ -1482,7 +1655,8 @@ def run(settings: Mapping[str, Any], now: datetime, *, no_send: bool, observer: 
                                                           poster=poster)
     record = {"schema": RECORD_SCHEMA, "date": event["date"], "checked_at": event["checked_at"], "event": event,
               "send_status": send_status, "http_status": http_status, "send_error": send_error}
-    write_record(settings["record_dir"], record)
+    # A test run (--no-send) writes its own file: it never replaces the 07:30 record (#325 row 1, 18 Dec 2026).
+    write_record(settings["record_dir"], record, manual=no_send)
     return record
 
 
@@ -1497,7 +1671,8 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None, **hooks:
     parser = argparse.ArgumentParser(description="Read-only daily health checker (#325).")
     parser.add_argument("command", choices=("check-settings", "run"))
     parser.add_argument("--config", required=True)
-    parser.add_argument("--no-send", action="store_true", help="judge and write the record, but do not POST")
+    parser.add_argument("--no-send", action="store_true",
+                        help="a test run: judge and write health_<date>.manual.json (never the day's record); no POST")
     args = parser.parse_args(argv)
     now = (now or datetime.now(SGT)).astimezone(SGT)
     try:

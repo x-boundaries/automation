@@ -333,8 +333,14 @@ class StatusFolder:
         _require(root is None or not (resolved == root or root in resolved.parents), "status_dir_invalid")
         return resolved
 
-    def write(self, status: Mapping[str, Any]) -> None:
+    def check_contract(self, status: Mapping[str, Any]) -> None:
+        """The status-file contract this folder writes (#325: the generic task-run wrapper reuses this
+        writer with its own contract)."""
+
         check_status(status)
+
+    def write(self, status: Mapping[str, Any]) -> None:
+        self.check_contract(status)
         folder = self.check()
         writer = drive_writer()
         target = folder / STATUS_NAME
