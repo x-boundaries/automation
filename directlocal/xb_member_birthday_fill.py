@@ -71,8 +71,6 @@ MONTH_NAMES = mt.MONTH_NAMES
 API_VERSION = "2026-10"
 SCOPE_SET = "read_write"  # of mt.SCOPE_SETS: exactly read_customers and write_customers
 
-# A birth date before this day is an AutoCount placeholder (1753-01-01, 1900-01-01).
-DOB_FLOOR = date(1901, 1, 1)
 # An unanswered write may still land for a while: until it is this old, "not
 # there" settles nothing. Also how far a field's created time may be from our
 # send for it to be ours (the VM clock and Shopify's differ a little).
@@ -233,20 +231,19 @@ def member_code(members: list[sync.Ac2Member], today: date) -> str:
     return "member_not_found" if verdict is None else verdict[1]
 
 
-def fill_month(dob: Any, today: date) -> tuple[str | None, str]:
-    """``(month name, "ok")``, or ``(None, code)``. The placeholder rule is
-    checked here, whether or not ``birthday_metafield_value`` has one too."""
+def fill_month(dob: Any) -> tuple[str | None, str]:
+    """``(month name, "ok")``, or ``(None, code)``. The sync's
+    ``birthday_metafield_value`` alone decides which dates are placeholders;
+    a real date it gives no month for is counted as one."""
 
     if dob is None or (isinstance(dob, str) and not dob.strip()):
         return None, "dob_missing"
     try:
-        day = date.fromisoformat(dob) if isinstance(dob, str) and sync.DATE_RE.fullmatch(dob) else None
+        real = isinstance(dob, str) and sync.DATE_RE.fullmatch(dob) and date.fromisoformat(dob)
     except ValueError:
-        day = None
-    if day is None:
+        real = None
+    if not real:
         return None, "dob_unreadable"
-    if day < DOB_FLOOR or day > today:
-        return None, "dob_placeholder"
     month = sync.birthday_metafield_value(dob, FIELD_TYPE)
     return (month, "ok") if month in MONTH_NAMES else (None, "dob_placeholder")
 
@@ -794,7 +791,7 @@ class FillEngine:
         verdict = member_code(members, today)
         if verdict != "member_active":
             return verdict, None
-        month, code = fill_month(members[0].dob, today)
+        month, code = fill_month(members[0].dob)
         if month is None:
             return code, None
         if filled:  # undone, or cleared by a person since: never put back

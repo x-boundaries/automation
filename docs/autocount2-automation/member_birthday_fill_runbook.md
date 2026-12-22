@@ -19,7 +19,7 @@ All of these must be true:
 
 1. The customer has exactly one clean link to one AutoCount member, by the same rule as the member tags tool.
 2. That member is type `MEMBER`, active, and not past the expiry date (Singapore date).
-3. The birth date is real. A date before 1 January 1901 or after today is an AutoCount placeholder and counts as no date.
+3. AutoCount has a birth date. A date before 1 January 1901 is an AutoCount placeholder and counts as no date. Only the month matters, so a date in the future (a wrong year typed by staff) still gives its month. The member sync decides this in one shared rule (`birthday_metafield_value`), and this tool only uses it.
 4. The field does not exist in Shopify.
 
 | State | Dry run | `run --apply` | `undo --apply` |

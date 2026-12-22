@@ -355,9 +355,10 @@ class StateTableTests(Base):
         self.nothing_sent()
         self.assertEqual(self.value(gid), "June")
 
-    # Row 3: no date or a placeholder.
+    # Row 3: no date or a placeholder. A date in the future is neither: the
+    # year is a typing mistake and only the month matters (owner, 22 Dec 2026).
     BAD_DATES = {"dob_missing": (None, "", "   "), "dob_unreadable": ("1990-02-31", "20/05/1990", "1990-5-2", "1990-05-20T00:00:00"),
-                 "dob_placeholder": ("1753-01-01", "1900-01-01", "1900-12-31", "2026-12-10", "2027-01-01", "9999-12-31")}
+                 "dob_placeholder": ("1753-01-01", "1900-01-01", "1900-12-31")}
 
     def test_no_date_dry_run_counts(self):
         n = 0
@@ -768,10 +769,17 @@ class GuardTests(Base):
         self.assertEqual(self.undo(run="run-" + "0" * 32)["counts"], {"undo_nothing_to_do": 1})
 
     def test_real_months(self):
-        expected = {"1990-05-20": "May", "2000-03-01": "March", "2000-01-01": "January", "1901-01-01": "January", "2026-12-09": "December",
-                    "1988-02-29": "February"}
+        expected = {"1990-05-20": "May", "2000-03-01": "March", "2000-01-01": "January", "1901-01-01": "January", "1988-02-29": "February"}
         gids = {self.member(n, dob): month for n, (dob, month) in enumerate(expected.items(), 1)}
         self.run_tool(apply=True)
+        self.assertEqual({gid: self.value(gid) for gid in gids}, gids)
+
+    def test_a_birth_date_in_the_future_gives_its_month(self):
+        """Staff typed the wrong year; the month is still the member's."""
+        expected = {"2026-12-09": "December", "2026-12-10": "December", "2027-03-05": "March", "2062-08-17": "August"}
+        gids = {self.member(n, dob): month for n, (dob, month) in enumerate(expected.items(), 1)}
+        self.assertEqual(self.run_tool()["counts"], {"linked_customers": 4, "would_fill": 4})
+        self.assertEqual(self.run_tool(apply=True)["counts"]["filled"], 4)
         self.assertEqual({gid: self.value(gid) for gid in gids}, gids)
 
     def test_every_linked_customer_is_in_exactly_one_class(self):
@@ -788,16 +796,20 @@ class GuardTests(Base):
 # Dates, client, bridge, ledger, config, CLI
 # --------------------------------------------------------------------------
 
-class DateGuardTests(unittest.TestCase):
-    def test_the_guard_is_this_tools_own(self):
-        """Safe whether or not the shared function has its own placeholder guard."""
-        today = datetime(2026, 12, 9).date()
+class DateRuleTests(unittest.TestCase):
+    def test_the_shared_rule_decides(self):
+        """One rule for every tool: what ``birthday_metafield_value`` gives is
+        the month, and what it refuses is a placeholder. No second copy."""
         with mock.patch.object(sync, "birthday_metafield_value", lambda dob, kind: "January"):
-            for dob in ("1753-01-01", "1900-01-01", "1900-12-31", "2026-12-10"):
-                self.assertEqual(bf.fill_month(dob, today), (None, "dob_placeholder"))
-            self.assertEqual(bf.fill_month("1901-01-01", today), ("January", "ok"))
+            for dob in ("1753-01-01", "1990-05-20", "2062-08-17"):
+                self.assertEqual(bf.fill_month(dob), ("January", "ok"))
         with mock.patch.object(sync, "birthday_metafield_value", lambda dob, kind: None):
-            self.assertEqual(bf.fill_month("1990-05-20", today), (None, "dob_placeholder"))
+            self.assertEqual(bf.fill_month("1990-05-20"), (None, "dob_placeholder"))
+
+    def test_the_shared_rule_has_its_placeholder_guard(self):
+        """This tool has no guard of its own, so it must never ship without the shared one."""
+        self.assertEqual([sync.birthday_metafield_value(dob, FIELD_TYPE) for dob in ("1753-01-01", "1900-01-01", "1900-12-31", "1901-01-01")],
+                         [None, None, None, "January"])
 
 
 class ClientTests(Base):
