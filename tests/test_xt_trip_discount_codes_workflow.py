@@ -4338,6 +4338,15 @@ class XtFollowUpRowsTests(XtBase):
                      "starts no run until 09:00", "the proof waits for the next cron start"):
             self.assertIn(text, resume)
         self.assertLess(resume.index("prove a run starts"), resume.index("the proof waits for the next cron start"))
+        # PR 553 G2 L1: the night boundary is the last cron start, 21:45, everywhere (never 22:00), and X17's proof
+        # comes at the next cron start, which is within 15 minutes only between 09:00 and 21:45.
+        self.assertIn("a resume after 21:45 SGT", resume)
+        self.assertNotIn("22:00", resume)
+        self.assertIn("X17's proof comes at the next cron start (within 15 minutes only between 09:00 and 21:45)", resume)
+        self.assertNotIn("follows within 15 minutes", resume)
+        x18_rollback = steps["X18"].rstrip().rstrip("|").split("|")[-1]
+        self.assertIn("between 21:45 and 09:00 SGT the restored cron starts no run", x18_rollback)
+        self.assertNotIn("22:00", x18_rollback)
         x17_cells = steps["X17"].rstrip().rstrip("|").split("|")
         self.assertIn("X17 runs in the day", x17_cells[3])
         self.assertNotIn("outside 09:00-21:50 SGT", steps["X17"])
