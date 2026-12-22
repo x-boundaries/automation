@@ -109,6 +109,11 @@ on:
       - "tests/test_member_sync_error_alert_workflow.py"
       - "config/member_sync_error_alert.example.json"
       - "n8n-workflows/member_sync_error_alert.workflow.json"
+      # #325 row 3: the VM did-it-run status wrapper for the member and XT tasks (directlocal/** also matches the wrapper).
+      - "scripts/xb_task_run_status_dir.ps1"
+      - "tests/test_task_run_status.py"
+      - "tests/test_task_run_status_ps.py"
+      - "tests/fixtures/task_run_status.fake.fixture"
       - "config/directlocal_shopify_poller.example.json"
       - "config/directlocal_shopify_poller.task.template.xml"
       - "docs/autocount2-automation/member_directlocal_shopify_poller.md"
@@ -263,6 +268,11 @@ on:
       - "tests/test_member_sync_error_alert_workflow.py"
       - "config/member_sync_error_alert.example.json"
       - "n8n-workflows/member_sync_error_alert.workflow.json"
+      # #325 row 3: the VM did-it-run status wrapper for the member and XT tasks (directlocal/** also matches the wrapper).
+      - "scripts/xb_task_run_status_dir.ps1"
+      - "tests/test_task_run_status.py"
+      - "tests/test_task_run_status_ps.py"
+      - "tests/fixtures/task_run_status.fake.fixture"
       - "config/directlocal_shopify_poller.example.json"
       - "config/directlocal_shopify_poller.task.template.xml"
       - "docs/autocount2-automation/member_directlocal_shopify_poller.md"

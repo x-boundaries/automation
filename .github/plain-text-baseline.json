@@ -486,13 +486,13 @@
       "file": "docs/daily_health_check.md",
       "rule": "number-reference",
       "fingerprint": "b187a97207eac0d0c27dc891436744e208267773505d6a4b4da65019ae10be2b",
-      "count": 12
+      "count": 8
     },
     {
       "file": "docs/daily_health_check.md",
       "rule": "number-reference",
       "fingerprint": "cc8a4e958e731a756400c00de8e5ebd66790f7d2d84e8d9502811de6e7da4b55",
-      "count": 2
+      "count": 1
     },
     {
       "file": "docs/data_policy.md",

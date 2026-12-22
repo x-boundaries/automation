@@ -60,7 +60,7 @@ UNEXPECTED = "Build Unexpected Alert"
 SEND = "Send XT Alert"
 STOP = "End Run As Failed"
 ONCE = "Unexpected Alert Once A Day"
-TRIGGER = "Every 15 Min 09:00-21:45 SGT"
+TRIGGER = "Every 15 Min"
 SYSTEM = "XT-CODES"
 OTHER_SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "HEALTH", "KIT-RETAG", "MEMBER-POS", "XT-TILL")
 
@@ -660,7 +660,7 @@ class XtShapeTests(XtBase):
         # Owner, 8 Dec 2026: every 15 minutes, the daily brake, once-a-day emails, and the new live-update gate.
         for text in ("every 15 minutes from 09:00 to 21:45 SGT", "OK XT CODES EVERY 15 MIN", "| X9 |",
                      "outside 09:00-21:50 SGT", "`daily_limit`", "`xtDay`", "never send `staticData`",
-                     "Daily limit of 30 travellers reached; tried again tomorrow from 09:00."):
+                     "Daily limit of 30 travellers reached; tried again from midnight."):
             self.assertIn(text, runbook)
         self.assertNotIn("Each morning at 10 am", runbook)
         self.assertNotIn("no static data", runbook)
@@ -681,7 +681,7 @@ class XtShapeTests(XtBase):
         for text in ("every 15 minutes", "`xtDay`", "at most once a Singapore day", "Unexpected Alert Once A Day"):
             self.assertIn(text, stickies)
         self.assertNotIn("daily 10:00", stickies)
-        self.assertIn("`Every 15 Min 09:00-21:45 SGT` (Schedule, cron `*/15 9-21 * * *`", readme)
+        self.assertIn("`Every 15 Min` (Schedule, cron `*/15 * * * *`", readme)  # owner INT-AUT355-006
         self.assertIn("Every 15 minutes from 09:00 to 21:45 SGT", ROOT_README.read_text(encoding="utf-8"))
         # G2 M1: the runbook names the written columns of the agreed layout, and the X6 rollback never touches the
         # consultant's own columns; G2 L3: X6 stops when any other row is ticked Ready.
@@ -1019,7 +1019,7 @@ class XtDecideTests(XtBase):
         out = run(31)
         self.assertEqual([w["row"] for w in out["writes"]], list(range(2, 32)))
         self.assertEqual([(u["row"], u["status"], u["message"]) for u in out["updates"]],
-                         [(32, "HELD", "Daily limit of 30 travellers reached; tried again tomorrow from 09:00.")])
+                         [(32, "HELD", "Daily limit of 30 travellers reached; tried again from midnight.")])
         self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 1))
         # The run ceiling: a record listing 35 code names as counted today (all free retries) still lets 30 go.
         out = run(35, ["XT-INV%06d" % (i + 1) for i in range(35)])
@@ -2079,6 +2079,29 @@ ROW13_DECIDE_PAIRS = [
     ("const NUMBER_RE = /^\\+?[0-9]{8,15}$/; // the digits, or + and 8 digits for a short foreign number (codePhoneOf, #355 row 13)",
      "const NUMBER_RE = /^[0-9]{8,15}$/;"),
 ]
+# #355 rows 18 and 15 (owner INT-AUT355-006, 19 Dec 2026; PR 534 G2 L2): around the clock, and Decide Code Writes'
+# code-phone pattern takes + only with 8 digits. The three Code nodes change only by these (new, old) pairs; undone
+# first, they give main's code (9e0a8b4) back.
+CLOCK_DAY_COMMENT = (
+    "// The day record (owner, 8 Dec 2026: runs every 15 minutes; around the clock, owner INT-AUT355-006), in the "
+    "workflow's static data under\n",
+    "// The day record (owner, 8 Dec 2026: runs every 15 minutes, 09:00-21:45 SGT), in the workflow's static data under\n")
+CLOCK_DECIDE_PAIRS = [
+    CLOCK_DAY_COMMENT,
+    ("// (from midnight SGT) or the account brake", "// (from 09:00 the next day) or the account brake"),
+    ("checked again at every run (every 15 minutes).'", "checked again at every run (every 15 minutes, 09:00-21:45).'"),
+    ("' travellers reached; tried again from midnight.'", "' travellers reached; tried again tomorrow from 09:00.'"),
+    ("const NUMBER_RE = /^(?:\\+[0-9]{8}|[0-9]{8,15})$/; // the digits, or + and 8 digits for a short foreign number "
+     "(codePhoneOf, #355 rows 13 and 15)",
+     "const NUMBER_RE = /^\\+?[0-9]{8,15}$/; // the digits, or + and 8 digits for a short foreign number (codePhoneOf, "
+     "#355 row 13)"),
+]
+CLOCK_ALERT_PAIRS = [
+    CLOCK_DAY_COMMENT,
+    ("'No more codes today (the safe side); rows go from midnight'",
+     "'No more codes today (the safe side); rows go from 09:00 tomorrow'"),
+]
+CLOCK_ONCE = {ONCE: "ed3c3fc15f8465da"}  # its whole code on main (9e0a8b4), before CLOCK_DAY_COMMENT
 CC_DECIDE_PAIRS = [
     ("// Change or cancel (#355, owner 16 Dec 2026): List Lookups also carries the trip checks of made and cancelled codes\n"
      "// (Check Intake Rows 4d); end-date-only writes follow the Trip status column and the dates (the block below).\n", ''),
@@ -2177,20 +2200,25 @@ class XtFrequentRunTests(XtBase):
         return self.static.get("xtDay")
 
     # ---- the trigger ---- #
-    def test_trigger_runs_every_15_minutes_from_0900_to_2145_sgt(self):
+    def test_trigger_runs_every_15_minutes_around_the_clock(self):
+        # Owner INT-AUT355-006 (19 Dec 2026): every 15 minutes, 24 hours a day (was 09:00-21:45 SGT, cron
+        # `*/15 9-21 * * *`). With no hour free of runs, live updates pause the workflow first (runbook).
         node = self.nodes[TRIGGER]
         self.assertEqual(node["type"], "n8n-nodes-base.scheduleTrigger")
         self.assertEqual(node["parameters"], {"rule": {"interval": [{"field": "cronExpression",
-                                                                     "expression": "*/15 9-21 * * *"}]}})
+                                                                     "expression": "*/15 * * * *"}]}})
         self.assertEqual(self.workflow["settings"]["timezone"], "Asia/Singapore")
         minute, hour, dom, month, dow = node["parameters"]["rule"]["interval"][0]["expression"].split()
-        self.assertEqual((dom, month, dow), ("*", "*", "*"))
-        step = int(minute.split("/")[1])
-        low, high = (int(h) for h in hour.split("-"))
-        times = ["%02d:%02d" % (h, m) for h in range(low, high + 1) for m in range(0, 60, step)]
-        self.assertEqual((len(times), times[0], times[-1]), (52, "09:00", "21:45"))
-        # The live-update write gate (runbook) is outside 09:00-21:50 SGT: every run starts inside it.
-        self.assertTrue(all("09:00" <= t <= "21:50" for t in times))
+        self.assertEqual((minute, hour, dom, month, dow), ("*/15", "*", "*", "*", "*"))
+        times = ["%02d:%02d" % (h, m) for h in range(24) for m in range(0, 60, int(minute.split("/")[1]))]
+        self.assertEqual((len(times), times[0], times[-1]), (96, "00:00", "23:45"))
+        # The trigger node changed only by its name and cron (main 9e0a8b4); no hour window is left in the export.
+        before = dict(copy.deepcopy({k: v for k, v in node.items() if k != "position"}), name="Every 15 Min 09:00-21:45 SGT")
+        before["parameters"]["rule"]["interval"][0]["expression"] = "*/15 9-21 * * *"
+        self.assertEqual(fingerprint(before), "1d453e27074fbe97")
+        export = WORKFLOW.read_text(encoding="utf-8")
+        for text in ("09:00-21:45", "9-21", "21:45", "from 09:00", "09:00 tomorrow", "09:00 the next day"):
+            self.assertNotIn(text, export)
 
     def test_the_trigger_is_renamed_everywhere(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -2214,7 +2242,7 @@ class XtFrequentRunTests(XtBase):
         held = [u for u in out["updates"] if u["status"] == "HELD"]
         self.assertEqual([u["row"] for u in held], [12, 13, 14, 15, 16])
         self.assertEqual({u["message"] for u in held},
-                         {"Daily limit of 30 travellers reached; tried again tomorrow from 09:00."})
+                         {"Daily limit of 30 travellers reached; tried again from midnight."})
         self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 5))
         self.assertEqual((out["summary"]["day_used"], out["summary"]["day_held"]), (20, 5))
         self.assertEqual(self.day()["used"], 30)
@@ -2263,7 +2291,7 @@ class XtFrequentRunTests(XtBase):
         self.assertEqual([w["code"] for w in out["writes"]], ["XT-INV%06d" % i for i in range(1, 31)])
         held = [u for u in out["updates"] if u["status"] == "HELD"]
         self.assertEqual([u["row"] for u in held], list(range(32, 47)))
-        self.assertEqual({u["message"] for u in held}, {"Daily limit of 30 travellers reached; tried again tomorrow from 09:00."})
+        self.assertEqual({u["message"] for u in held}, {"Daily limit of 30 travellers reached; tried again from midnight."})
         self.assertEqual((out["problems"], out["summary"]["day_held"]), ([], 15))
         # Later runs today make nothing more.
         self.now_ms += 15 * 60 * 1000
@@ -2522,13 +2550,18 @@ class XtFrequentRunTests(XtBase):
             elif name == CHECK_WRITES:
                 code = without_s1(without_cc(code, CC_WRITES_PAIRS, (CC_BLOCK,)), S1_WRITES_PAIRS)
             self.assertEqual(fingerprint(worded(code, 1)), pinned, name)
-        decide = self.nodes[DECIDE]["parameters"]["jsCode"]
+        # Around the clock (#355 rows 18 and 15) changed Decide Code Writes, Build Error Alert and Unexpected Alert
+        # Once A Day only by the CLOCK pairs: undone first, everything below holds as before.
+        decide = without_s1(self.nodes[DECIDE]["parameters"]["jsCode"], CLOCK_DECIDE_PAIRS)
+        alert = without_s1(self.nodes[BUILD_ALERT]["parameters"]["jsCode"], CLOCK_ALERT_PAIRS)
+        for name, pinned in CLOCK_ONCE.items():
+            self.assertEqual(fingerprint(without_s1(self.nodes[name]["parameters"]["jsCode"], [CLOCK_DAY_COMMENT])),
+                             pinned, name)
         for (start, end), pinned in DECIDE_PARTS.items():
             part = decide[decide.index(start):decide.index(end)]
             self.assertEqual(fingerprint(worded(part, 1)), pinned, start)
         before = {DECIDE: without_s1(without_cc(decide, CC_DECIDE_PAIRS, (CC_BLOCK,)), ROW13_DECIDE_PAIRS),
-                  BUILD_ALERT: without_s1(without_cc(self.nodes[BUILD_ALERT]["parameters"]["jsCode"], CC_ALERT_PAIRS),
-                                          NP_ALERT_PAIRS)}
+                  BUILD_ALERT: without_s1(without_cc(alert, CC_ALERT_PAIRS), NP_ALERT_PAIRS)}
         for name, pinned in BEFORE_CC.items():
             self.assertEqual(fingerprint(before[name]), pinned, name)
 
@@ -3997,6 +4030,29 @@ class XtFollowUpRowsTests(XtBase):
         phone = [w for w in decided["writes"] if w["kind"] == "phone"]
         self.assertEqual(self.check_writes({**decided, "writes": phone}, [phone_ok(w) for w in phone])["problems"], [])
 
+    # #355 row 15 (PR 534 G2 L2): Check Intake Rows writes a + only before a foreign number of 8 digits in all
+    # (codePhoneOf). Decide Code Writes' own pattern now takes exactly that or plain digits, so a + with 9 to 15
+    # digits, which nothing upstream makes, never reaches a code. The check items are edited by hand below because
+    # Check Intake Rows cannot produce that value: this tests Decide's last guard on its own input.
+    def test_decide_takes_a_plus_only_before_8_digits(self):
+        values = [FOREIGN, "+" + mobile(4), "+" + "1" + mobile(8)]
+        later = self.gate(*[bmade(i + 1, v) for i, v in enumerate(values)])
+        numbers = {c["row"]: c["number"] for item in later["lookups"] if item.get("kind") == "phone" for c in item["checks"]}
+        self.assertEqual(numbers, {2: "442079460000", 3: "+" + mobile(4), 4: "1" + mobile(8)})
+        for item in later["lookups"]:
+            for c in item.get("checks", []) if item.get("kind") == "phone" else []:
+                if c["row"] in (2, 4):
+                    c["number"] = "+" + c["number"]  # + with 12 and 9 digits
+        nodes = {"XT-INV%06d" % (i + 1): phone_node(i + 1) for i in range(len(values))}
+        nodes["XT-INV000001"] = phone_node(1, "442079460000")  # row 2's code holds its number from an earlier run
+        nodes["XT-INV000002"] = phone_node(2, "1" + mobile(8))  # row 3's code holds an old value
+        decided = self.decide(later, [self.shopify_of(nodes)(l) for l in later["lookups"]])
+        writes = sorted((w["row"], w["op"], w["number"]) for w in decided["writes"] if w["kind"] == "phone")
+        # Row 2's code holds its old value: a + with 12 digits is no number for Decide, so it is cleared, never set.
+        # Row 3's + and 8 digits is set over the old value. Row 4's code holds nothing: nothing is set.
+        self.assertEqual(writes, [(2, "clear", ""), (3, "set", "+" + mobile(4))])
+        self.assertEqual(decided["summary"]["phone_skipped"], 0)
+
     # #512 row 8 (PR 513 G2d L6)
     def test_a_cancelled_row_holding_its_ended_code_blocks_the_same_mobile_anywhere_in_the_sheet(self):
         # Its ended code keeps the number on Shopify and the till tool reads ended codes too, so a new traveller with
@@ -4147,16 +4203,16 @@ class XtFollowUpRowsTests(XtBase):
         # (c) the whole tab compared after; (d) the NEEDS_PHONE words given exactly; (e) with or after X17.
         for text in ("read every cell of the tab", "mailbox/512/", "x16-how-to-use-before.md", "pushed and read back",
                      "no `NEEDS_PHONE` row or more than one", "found exactly once", "compare the two cell by cell",
-                     "x16-how-to-use-after.md", "only with X17 or after it", "after X17's dry run passes", "never before"):
+                     "x16-how-to-use-after.md", "only after X17 and X18", "never before"):
             self.assertIn(text, x16)
         for words in (HOW_TO_USE_NP_MEANING, HOW_TO_USE_NP_WHO, '"runs every morning at 10:00"',
-                      '"runs every 15 minutes from 9 am to 9:45 pm"', '"To stop or change a code that is already made, '
-                      'tell XB."'):
+                      '"To stop or change a code that is already made, tell XB."'):
             self.assertIn(words, x16)
+        # #355 row 9 (X11-X15 live L1) with owner INT-AUT355-006: item 4 gives the real run time once X18 is live.
+        self.assertIn('In item 4, "runs every morning at 10:00" becomes "runs every 15 minutes, day and night"', x16)
         self.assertNotIn("at any time", x16)
-        # #512 row 18 (PR 531 G2 L1): X17 has two read-backs (sha256 at the update, statuses after the 09:00 run), so
-        # X16 starts after X17's dry run; an X17 rollback puts back only the NEEDS_PHONE row (items 4 and 8 hold
-        # without X17).
+        # #512 row 18 (PR 531 G2 L1): an X17 rollback puts back only the NEEDS_PHONE row (items 4 and 8 hold without
+        # X17). X16 itself starts only after X18 (#355 row 18), not after X17's dry run.
         self.assertNotIn("X17's read-back", x16)
         self.assertIn("A rollback of X17 puts back only the `NEEDS_PHONE` row's two cells from the before-copy", x16)
         self.assertIn("items 4 and 8 stay", x16)
@@ -4180,6 +4236,82 @@ class XtFollowUpRowsTests(XtBase):
             for text in after_check:
                 self.assertIn(text, rollback)
                 self.assertLess(rollback.index(put_back), rollback.index(text))
+            # #355 row 18 (PR 544 merge with PR 542): an X17 rollback after X18 rolls X18 back first, which puts item 4
+            # back, so the after-copy compare allows item 4's cell too instead of undoing X18's rollback.
+            self.assertIn("and item 4's cell, if X18's rollback put it back first", rollback)
+        self.assertNotIn("after X17's dry run passes", x16)
+
+    # #355 row 18 (owner INT-AUT355-006, 19 Dec 2026): X18 takes the export live inside a live-update pause, which
+    # replaces the off-hours window for every later live write (none is left once runs go around the clock).
+    def test_runbook_x18_and_the_live_update_pause(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        steps = {line.split("|")[1].strip(): line for line in runbook.splitlines() if re.match(r"\| X1[0-9] \|", line)}
+        x18 = steps["X18"]
+        for text in ('"OK XT CODES 24 HOURS"', "X17 is done", "inside one live-update pause", "drift check against the X17 "
+                     "result", "`Every 15 Min`", "`*/15 * * * *`", "`Decide Code Writes`", "`Build Error Alert`",
+                     "`Unexpected Alert Once A Day`", "never send `staticData`", "read back by sha256",
+                     "`code_changes` 0", '"tried again from midnight."', "`node:Every 15 Min`", "`*/15 9-21 * * *` again",
+                     "Inside a live-update pause"):
+            self.assertIn(text, x18)
+        self.assertNotIn("09:00-21:50", x18)
+        self.assertIn("inside a live-update pause", steps["X17"])
+        self.assertIn("needs no live-update pause", steps["X16"])
+        pause = runbook[runbook.index("**Live-update pause"):runbook.index("Agent UAT after X6")]
+        for text in ("Not between 07:00 and 08:30 SGT", "deactivate", "`active` false", "skipped, not made up",
+                     "no running execution", "30 minutes", "activate the workflow", "`active` true", "`xtDay`", "`xtHeld`",
+                     "durable floor", "under 15 minutes", "rollback runs inside a pause",
+                     "that check is what protects the X9 writes"):
+            self.assertIn(text, pause)
+        self.assertIn("Owner UAT after X18", runbook)
+        self.assertIn("up to 96 times", runbook)
+        for doc in (runbook, README.read_text(encoding="utf-8"), ROOT_README.read_text(encoding="utf-8")):
+            self.assertIn("X18", doc)
+        self.assertIn("day and night", "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES))
+
+    # #355 row 18, PR 544 G2 round 1. M1: an `active` true read-back does not show the trigger registered again (a
+    # failed registration still reads active, and the daily health check reads only active or missing), so the resume
+    # must see a real run start, with one retry, then roll back. L1: the static-data note is taken with no run in
+    # flight. L2: X17 is pinned to the follow-ups export and its rollback rolls X18 back first. L3: the owner is told a
+    # lasting problem is emailed again at about midnight.
+    def test_live_update_pause_proves_the_resume_and_pins_x17(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        steps = {line.split("|")[1].strip(): line for line in runbook.splitlines() if re.match(r"\| X1[0-9] \|", line)}
+        pause = runbook[runbook.index("**Live-update pause"):runbook.index("Agent UAT after X6")]
+        numbered = dict(re.findall(r"^(\d)\. (.*)$", pause, re.M))
+        self.assertEqual(sorted(numbered), list("1234567"))
+        resume = numbered["6"]
+        # M1: a run start seen at the next quarter-hour, in this order: activate, read back, run proof, retry, rollback.
+        for text in ("does not prove the trigger is registered", "next quarter-hour start", "about 2 minutes",
+                     "an execution of the workflow that started at or after that quarter-hour",
+                     "deactivate and activate once more", "Still none: roll the step back", "report it to the Controller"):
+            self.assertIn(text, resume)
+        marks = ("activate the workflow", "read back `active` true and the trigger's cron", "prove a run starts",
+                 "once more", "roll the step back")
+        self.assertEqual([resume.index(m) for m in marks], sorted(resume.index(m) for m in marks))
+        x18_cells = steps["X18"].rstrip().rstrip("|").split("|")
+        self.assertIn("see the first run start at the next quarter-hour (pause step 6)", x18_cells[3])
+        self.assertIn("with its run proof (pause step 6", x18_cells[-1])
+        # L1: noted after the wait (no run in flight), compared before the activate, no self-contradicting clause.
+        self.assertIn("no running execution", numbered["3"])
+        self.assertIn("Only now, with no run in flight, note", numbered["4"])
+        for key in ("`xtDay`", "`xtHeld`"):
+            self.assertIn(key, numbered["4"])
+            self.assertNotIn(key, numbered["2"])
+        self.assertIn("must equal the step 4 note", resume)
+        self.assertLess(resume.index("must equal the step 4 note"), resume.index("activate the workflow"))
+        self.assertNotIn("Before the pause, note", pause)
+        self.assertNotIn("changed only by the step's manual run", runbook)
+        # L2: X17 from the follow-ups export only, no `active` true inside a pause, X18 rolled back before X17.
+        x17_cells = steps["X17"].rstrip().rstrip("|").split("|")
+        for text in ("main's merge 9e0a8b4", "never a later export", "inside a live-update pause"):
+            self.assertIn(text, x17_cells[3])
+        self.assertNotIn("`active` true", steps["X17"])
+        rollback = x17_cells[-1]
+        self.assertIn("Inside a live-update pause", rollback)
+        self.assertLess(rollback.index("If X18 already ran, roll X18 back first"), rollback.index("PUT X17's backup"))
+        # L3: the daily repeat of a lasting problem moves to about midnight.
+        owner = runbook[runbook.index("## For the owner"):runbook.index("**In-store uses:**")]
+        self.assertIn("a problem that lasts is emailed again at about midnight each day", owner)
 
     # #512 row 7 (PR 513 G2 L5), #355 rows 9 and 10 (X11-X15 live L1, L2), and the docs of the rows above
     def test_runbook_live_steps_and_docs_for_the_follow_up_rows(self):
