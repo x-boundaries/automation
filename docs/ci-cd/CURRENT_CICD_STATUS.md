@@ -14,6 +14,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `courier-statement-downloader-tests.yml` | Pull request (paths), manual | Courier statement downloader on Windows: unit, synthetic browser and set-up script tests, sign-in alert contract |
 | `dependency-auto-merge.yml` | Pull request | Toolkit template: turns on auto-merge for Dependabot patch and minor updates when the binding allows it |
 | `energygrid-bill-downloader-tests.yml` | Pull request (paths), manual | EnergyGrid bill downloader on Windows, five legs |
+| `marketplace-match-tests.yml` | Pull request (paths), manual | Marketplace statement reader and AutoCount match, made-up data |
 | `member-create-uat-tests.yml` | Pull request (paths), manual | Member creation UAT: Ubuntu focused tests |
 | `member-gateway-tests.yml` | Pull request and main push (paths), weekly, manual | Member gateway, DirectLocal and member-sync tests on Ubuntu |
 | `n8n-export-guards.yml` | Pull request (paths), manual | Repo-wide n8n export guards and the live-import helper's offline dry run |

@@ -1249,6 +1249,10 @@ IMPORT_MEMBER_EXPIRY_READABLE_FROM = "2020-01-01"
 IMPORT_EXPIRY_TYPE = "MEMBER"
 IMPORT_REFUSED_EMAIL_DOMAINS_MAX = 20
 _IMPORT_DOMAIN_RE = re.compile(r"^[a-z0-9.-]{3,253}$")
+# #268 row 41: a birth date before this is AutoCount's placeholder
+# (1753-01-01, 1900-01-01), never a birthday. 2000-01-01 is kept: the sync
+# itself writes 2000-MM-01 for a sign-up's birthday month.
+DOB_PLACEHOLDER_BEFORE = "1901-01-01"
 # C1: the only marketing state an imported customer may have.
 IMPORT_CONSENT_STATE = "NOT_SUBSCRIBED"
 
@@ -1343,13 +1347,23 @@ def shopify_name_issue(name: Any) -> bool:
             or bool(_CONTROL_RE.search(name)))
 
 
+def dob_placeholder(dob: Any) -> bool:
+    """#268 row 41: a DOB that is a date but nobody's birthday: before
+    ``DOB_PLACEHOLDER_BEFORE`` (AutoCount's 1753-01-01 and 1900-01-01). No
+    other year is judged, a future one included: only the month matters
+    (owner, 22 Dec 2026)."""
+
+    return isinstance(dob, str) and bool(DATE_RE.fullmatch(dob[:10])) and dob[:10] < DOB_PLACEHOLDER_BEFORE
+
+
 def birthday_metafield_value(dob: Any, field_type: str) -> str | None:
     """The birthday month metafield value from AutoCount's DOB
     (``YYYY-MM-DD``): the English month NAME for ``single_line_text_field``
     (the store's choice list), the number for ``number_integer``; None when
-    there is no usable month."""
+    there is no usable month or the date is a placeholder
+    (``dob_placeholder``)."""
 
-    if not isinstance(dob, str) or not DATE_RE.fullmatch(dob[:10]):
+    if not isinstance(dob, str) or not DATE_RE.fullmatch(dob[:10]) or dob_placeholder(dob):
         return None
     month = int(dob[5:7])
     if not 1 <= month <= 12:
@@ -1438,7 +1452,7 @@ class Bf2Index:
     def _phone_candidates(member: Ac2Member) -> set[str]:
         """Every phone ``_phone_hit`` could match for this member: its
         MobilePhone, its MemberNo as a phone, and every Singapore 8 digits
-        inside its MemberNo (each checked again with ``_phone_hit``)."""
+        inside its MemberNo (each checked again in ``phone_shared``)."""
 
         found = {phone_member_no(member.mobile_phone)[0]}
         key = member_no_key(member.member_no)
@@ -1446,6 +1460,7 @@ class Bf2Index:
             found.add(key)
             if _SG_LOCAL_RE.fullmatch(key):
                 found.add("65" + key)
+        found.add(_import_phone(member))  # a "+" MemberNo, which _phone_hit does not read
         found |= {"65" + window for window in _SG_WINDOW_RE.findall(member.member_no)}
         found.discard(None)
         return found
@@ -1454,7 +1469,15 @@ class Bf2Index:
         """Another member (another MemberNo key) holds this phone."""
 
         own = member_no_key(member.member_no)
-        return any(member_no_key(self.ordered[p].member_no) != own and _phone_hit(self.ordered[p], digits) for p in self._by_phone.get(digits, ()))
+        others = (self.ordered[p] for p in self._by_phone.get(digits, ()))
+        return any(member_no_key(other.member_no) != own and (_phone_hit(other, digits) or _import_phone(other) == digits) for other in others)
+
+    def number_extended(self, member: Ac2Member, digits: str) -> bool:
+        """#268 row 41: the phone read from a foreign MemberNo is another
+        member's phone with a digit 2-9 added (how staff key a second person
+        on one number), so it is nobody's phone."""
+
+        return _ac2_phone(member) is None and digits[-1] in "23456789" and self.phone_shared(member, digits[:-1])
 
 
 def _bf2_customer_rules(member: Ac2Member, found: ShopifyCustomer, ctx: Bf2Context) -> Bf2Decision | None:
@@ -1484,7 +1507,7 @@ def decide_ac2_to_shopify(member: Ac2Member, phone_customers: list[ShopifyCustom
     member's (empty without a usable phone). ``email_customer``: the one
     customer holding the member's email, or None."""
 
-    digits = _ac2_phone(member)
+    digits = _import_phone(member)
     email = usable_email(member.email_address)
     if len(phone_customers) > 1:
         return Bf2Decision("HOLD", "bf2_phone_on_multiple_customers")  # B1
@@ -3482,7 +3505,7 @@ class SyncEngine:
             return "bf2_member_expiry_unreadable"
         if scope is not None:
             return scope  # A4
-        digits = _ac2_phone(member)
+        digits = _import_phone(member)
         email = email_key(member.email_address)
         if digits is None and email is None:
             return "bf2_no_contact"  # A5
@@ -3490,7 +3513,7 @@ class SyncEngine:
             return "bf2_email_shared_in_ac2"  # A6
         if len(index.by_key.get(key, ())) > 1 or (digits is not None and len({k for k in member_no_forms(digits) if k in index.by_key}) > 1):
             return "bf2_memberno_conflict"  # A8 (checked before A7, which it is a case of)
-        if digits is not None and index.phone_shared(member, digits):
+        if digits is not None and (index.phone_shared(member, digits) or index.number_extended(member, digits)):
             return "bf2_phone_shared_in_ac2"  # A7
         if shopify_name_issue(member.name):
             return "bf2_no_name"  # A9
@@ -3512,7 +3535,7 @@ class SyncEngine:
         email = usable_email(member.email_address)
         if email is None:
             return None
-        digest = self.ledger.customer_identity_digest((member.name or "").strip(), email, _ac2_phone(member))
+        digest = self.ledger.customer_identity_digest((member.name or "").strip(), email, _import_phone(member))
         row = self.ledger.conn.execute(
             "SELECT code FROM writes WHERE member_no_key = ? AND direction = 'ac2_to_shopify' AND state = 'REJECTED' AND intent_digest = ? "
             "ORDER BY created_at DESC LIMIT 1", (member_no_key(member.member_no), digest)).fetchone()
@@ -3557,7 +3580,7 @@ class SyncEngine:
         then stays before this member)."""
 
         key = member_no_key(member.member_no)
-        digits = _ac2_phone(member)
+        digits = _import_phone(member)
         email = usable_email(member.email_address)
 
         def linked(gid: str) -> bool:
@@ -3590,6 +3613,7 @@ class SyncEngine:
             return "done"
         if not apply:
             self._bf2_count("bf2_would_create", member, "would_create")
+            self._bf2_count_placeholder_dob(member)
             return "done"
         if not self.config.shopify_create_enabled:
             return "shopify_create_disabled"  # refused before any login too
@@ -3601,6 +3625,7 @@ class SyncEngine:
         outcome = self._create_in_shopify(member, digits, email, key, ref, backfill=True)
         if outcome == "created":
             self._bf2_count("bf2_created", member, "create")
+            self._bf2_count_placeholder_dob(member)
             issue = self._bf2_consent_issue(self.ledger.link_for_member(member.member_no)["customer_gid"], phone_sent=digits is not None)
             if issue is not None:
                 # #268 PR-A C1: the customer exists and is linked (it is on the
@@ -3620,6 +3645,13 @@ class SyncEngine:
             return "backfill_max_reached"
         self._bf2_count("bf2_no_name", member)  # "invalid": nothing sent (the prechecks make this unreachable)
         return "done"
+
+    def _bf2_count_placeholder_dob(self, member: Ac2Member) -> None:
+        """#268 row 41: a member created (or to be) without a birthday month
+        because the DOB is a placeholder. A count beside the outcome, no ref."""
+
+        if dob_placeholder(member.dob):
+            self.summary.count("bf2_dob_placeholder")
 
     def _bf2_consent_issue(self, gid: str, *, phone_sent: bool) -> str | None:
         """#268 PR-A C1 (design 2.2): one read of the new customer's email
@@ -3719,8 +3751,10 @@ class SyncEngine:
                     # The identity digest matched, so the found phone is the one sent.
                     self._bf2_settled.append((found.gid, ref, members[0].member_no, phone_member_no(found.phone)[0] is not None))
             return
-        if not hmac.compare_digest(self.ledger.customer_identity_digest((members[0].name or "").strip(), email, _ac2_phone(members[0])),
-                                   row["intent_digest"]):
+        # Either phone rule: the INTENT is the live run's or an import call's
+        # (#268 row 41), and each settles the other's rows.
+        if not any(hmac.compare_digest(self.ledger.customer_identity_digest((members[0].name or "").strip(), email, digits), row["intent_digest"])
+                   for digits in (_ac2_phone(members[0]), _import_phone(members[0]))):
             # BF2b (G2 LATER 6): the member's name, email or phone changed
             # since the INTENT, so "not found by the current email" proves
             # nothing (the create may have landed under the old email): never
@@ -4599,6 +4633,25 @@ def _ac2_phone(member: Ac2Member) -> str | None:
         number = member.member_no.strip()
         if _SG_MEMBER_NO_RE.fullmatch(number):
             digits = number if len(number) == 10 else "65" + number
+    return digits
+
+
+# A foreign number in full: "+" and 9-15 digits, or 10-15 digits alone. 9
+# digits alone are not read: till generator numbers and Singapore numbers
+# with one digit too many look the same. Digits only, so a number with
+# "-1", letters or spaces after it is never one longer number.
+_FOREIGN_MEMBER_NO_RE = re.compile(r"\+[0-9]{9,15}|[0-9]{10,15}")
+
+
+def _import_phone(member: Ac2Member) -> str | None:
+    """#268 row 41: the member's phone in ``backfill-members`` only: the live
+    run's (``_ac2_phone``), else a MemberNo that is a number in full with its
+    country code, under the one number rule (``phone_member_no``)."""
+
+    digits = _ac2_phone(member)
+    number = member.member_no.strip()
+    if digits is None and _FOREIGN_MEMBER_NO_RE.fullmatch(number):
+        digits = phone_member_no(number)[0]
     return digits
 
 
