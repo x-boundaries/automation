@@ -1347,25 +1347,23 @@ def shopify_name_issue(name: Any) -> bool:
             or bool(_CONTROL_RE.search(name)))
 
 
-def dob_placeholder(dob: Any, today: str | None = None) -> bool:
+def dob_placeholder(dob: Any) -> bool:
     """#268 row 41: a DOB that is a date but nobody's birthday: before
-    ``DOB_PLACEHOLDER_BEFORE`` (AutoCount's 1753-01-01 and 1900-01-01) or
-    after ``today`` (``YYYY-MM-DD``, Singapore; the clock's
-    date when not given)."""
+    ``DOB_PLACEHOLDER_BEFORE`` (AutoCount's 1753-01-01 and 1900-01-01). No
+    other year is judged, a future one included: only the month matters
+    (owner, 22 Dec 2026)."""
 
-    if not isinstance(dob, str) or not DATE_RE.fullmatch(dob[:10]):
-        return False
-    return not DOB_PLACEHOLDER_BEFORE <= dob[:10] <= (today or datetime.now(SGT).strftime("%Y-%m-%d"))
+    return isinstance(dob, str) and bool(DATE_RE.fullmatch(dob[:10])) and dob[:10] < DOB_PLACEHOLDER_BEFORE
 
 
-def birthday_metafield_value(dob: Any, field_type: str, today: str | None = None) -> str | None:
+def birthday_metafield_value(dob: Any, field_type: str) -> str | None:
     """The birthday month metafield value from AutoCount's DOB
     (``YYYY-MM-DD``): the English month NAME for ``single_line_text_field``
     (the store's choice list), the number for ``number_integer``; None when
     there is no usable month or the date is a placeholder
     (``dob_placeholder``)."""
 
-    if not isinstance(dob, str) or not DATE_RE.fullmatch(dob[:10]) or dob_placeholder(dob, today):
+    if not isinstance(dob, str) or not DATE_RE.fullmatch(dob[:10]) or dob_placeholder(dob):
         return None
     month = int(dob[5:7])
     if not 1 <= month <= 12:
@@ -1374,7 +1372,7 @@ def birthday_metafield_value(dob: Any, field_type: str, today: str | None = None
 
 
 def build_customer_input(*, name: str, email: str, phone_digits: str | None, member_no: str, dob: Any, tags: Iterable[str],
-                         member_no_field: Mapping[str, str], birthday_field: Mapping[str, str], today: str | None = None) -> dict[str, Any]:
+                         member_no_field: Mapping[str, str], birthday_field: Mapping[str, str]) -> dict[str, Any]:
     """The one ``CustomerInput`` the sync sends (design 2.4): ``firstName``
     (the whole AutoCount Name), ``email`` (required), ``phone`` only when
     the member has a usable phone, ``tags`` and ``metafields`` (MemberNo,
@@ -1387,7 +1385,7 @@ def build_customer_input(*, name: str, email: str, phone_digits: str | None, mem
     if phone_digits is not None:
         customer_input["phone"] = e164(phone_digits)
     metafields = [{"namespace": member_no_field["namespace"], "key": member_no_field["key"], "type": member_no_field["type"], "value": member_no.strip()}]
-    value = birthday_metafield_value(dob, birthday_field["type"], today)
+    value = birthday_metafield_value(dob, birthday_field["type"])
     if value is not None:
         metafields.append({"namespace": birthday_field["namespace"], "key": birthday_field["key"], "type": birthday_field["type"], "value": value})
     customer_input["metafields"] = metafields
@@ -3652,7 +3650,7 @@ class SyncEngine:
         """#268 row 41: a member created (or to be) without a birthday month
         because the DOB is a placeholder. A count beside the outcome, no ref."""
 
-        if dob_placeholder(member.dob, self._today_sgt()):
+        if dob_placeholder(member.dob):
             self.summary.count("bf2_dob_placeholder")
 
     def _bf2_consent_issue(self, gid: str, *, phone_sent: bool) -> str | None:
@@ -4591,7 +4589,6 @@ class SyncEngine:
         customer_input = build_customer_input(
             name=name, email=email, phone_digits=digits, member_no=member.member_no, dob=member.dob, tags=tags,
             member_no_field=self.config.ac2_member_no_metafield, birthday_field=self.config.birthday_month_metafield,
-            today=self._today_sgt(),
         )
         # INTENT before the send, with the identity a settle read must find.
         write_id = self._intent("ac2_to_shopify", member.member_no, None, self.ledger.customer_identity_digest(name, email, digits))

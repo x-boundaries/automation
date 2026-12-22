@@ -9666,8 +9666,9 @@ class ImportCleanTableTests(ImportTestCase):
 
 class ImportBirthDateGuardTests(ImportTestCase):
     """#268 row 41: AutoCount's placeholder birth dates (1753-01-01,
-    1900-01-01) and a date in the future give no birthday month and are
-    counted; every other date gives its month as before."""
+    1900-01-01) give no birthday month and are counted; every other date
+    gives its month, whatever the year (owner, 22 Dec 2026: only the month
+    matters)."""
 
     TEXT = Bf2CreateInputTests.TEXT
 
@@ -9679,22 +9680,22 @@ class ImportBirthDateGuardTests(ImportTestCase):
     def call(self, **kwargs) -> dict:
         return self.import_call(birthday_month_metafield=self.TEXT, **kwargs)
 
-    def test_a_placeholder_or_future_birth_date_is_created_without_a_month_and_counted(self):
-        tomorrow = (self.now.astimezone(SGT_TZ) + timedelta(days=1)).strftime("%Y-%m-%d")
-        dates = ("1753-01-01", "1900-01-01", "1900-12-31", tomorrow, f"{self.now.year + 1}-01-01")
-        for n, dob in enumerate(dates, 1):
+    def test_a_placeholder_birth_date_is_created_without_a_month_and_counted(self):
+        for n, dob in enumerate(("1753-01-01", "1900-01-01", "1900-12-31"), 1):
             self.add(f"IMPB{n:02d}", phone=plus(sg(n)), email=em(n), dob=dob)
         dry = self.call()
-        self.assertEqual((dry["counts"]["bf2_would_create"], dry["counts"]["bf2_dob_placeholder"]), (5, 5))
+        self.assertEqual((dry["counts"]["bf2_would_create"], dry["counts"]["bf2_dob_placeholder"]), (3, 3))
         self.assertEqual(self.shopify.created, [])
         result = self.call(apply=True)
-        self.assertEqual(self.months(), {em(n): None for n in range(1, 6)})
-        self.assertEqual((result["counts"]["bf2_created"], result["counts"]["bf2_dob_placeholder"]), (5, 5))
+        self.assertEqual(self.months(), {em(n): None for n in range(1, 4)})
+        self.assertEqual((result["counts"]["bf2_created"], result["counts"]["bf2_dob_placeholder"]), (3, 3))
         self.assert_private(result)
 
     def test_a_real_birth_date_keeps_its_month_and_is_not_counted(self):
-        # 2000-01-01 stays January: the sync itself writes 2000-MM-01.
-        cases = {"1990-05-20": "May", "2000-03-01": "March", "2000-01-01": "January", "1901-01-01": "January", self.today(): "October"}
+        # 2000-01-01 stays January: the sync itself writes 2000-MM-01. A year
+        # in the future is a typing slip; the month still counts.
+        cases = {"1990-05-20": "May", "2000-03-01": "March", "2000-01-01": "January", "1901-01-01": "January",
+                 f"{self.now.year + 2}-11-15": "November"}
         for n, dob in enumerate(cases, 1):
             self.add(f"IMPB{n:02d}", phone=plus(sg(n)), email=em(n), dob=dob)
         for result in (self.call(), self.call(apply=True)):
@@ -9711,23 +9712,15 @@ class ImportBirthDateGuardTests(ImportTestCase):
             self.assertEqual(result["counts"].get("bf2_dob_placeholder", 0), result["counts"].get("bf2_would_create", 0))
         self.assertEqual(result["stopped"], "bf2_create_rejected")
 
-    def test_the_shared_month_rule_reads_the_singapore_date(self):
-        # 23:30 UTC on 30 June is already 1 July in Singapore.
-        value = lambda dob, **kwargs: sync.birthday_metafield_value(dob, "single_line_text_field", **kwargs)
-        self.assertEqual((value("2026-07-01", today="2026-07-01"), value("2026-07-02", today="2026-07-01")), ("July", None))
-        self.now = datetime(2027, 6, 30, 23, 30, tzinfo=timezone.utc)
-        self.add("IMPB01", phone=plus(sg(1)), email=em(1), dob="2027-07-01")
-        self.add("IMPB02", phone=plus(sg(2)), email=em(2), dob="2027-07-02")
-        self.assertEqual(self.call(apply=True)["counts"]["bf2_dob_placeholder"], 1)
-        self.assertEqual(self.months(), {em(1): "July", em(2): None})
-
-    def test_without_a_given_date_the_shared_month_rule_still_refuses(self):
-        # The birthday fill tool calls it with two arguments.
-        for dob in ("1753-01-01", "1900-01-01", "2999-01-01"):
-            for kind in ("single_line_text_field", "number_integer"):
-                with self.subTest(dob=dob, kind=kind):
-                    self.assertIsNone(sync.birthday_metafield_value(dob, kind))
-        self.assertEqual(sync.birthday_metafield_value("2000-01-01", "number_integer"), "1")
+    def test_the_shared_month_rule(self):
+        # The birthday fill tool calls it too.
+        for dob, name, number in (("1753-01-01", None, None), ("1900-01-01", None, None), ("1900-12-31", None, None), ("1901-01-01", "January", "1"),
+                                  ("2000-01-01", "January", "1"), ("2999-02-15", "February", "2")):
+            with self.subTest(dob=dob):
+                self.assertEqual((sync.birthday_metafield_value(dob, "single_line_text_field"), sync.birthday_metafield_value(dob, "number_integer")),
+                                 (name, number))
+                self.assertEqual(sync.dob_placeholder(dob), name is None)
+        self.assertFalse(sync.dob_placeholder(None))  # an empty box: no month, not a placeholder date
 
 
 class ImportForeignMemberNoTests(ImportTestCase):

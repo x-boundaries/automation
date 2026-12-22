@@ -464,7 +464,7 @@ trimmed; refused before the send without one), `phone` (E.164, only when the
 member has a usable phone), the tags (`ac2-member`, plus `ac2-backfill` in
 the backfill only) and the metafields: `custom.ac2_member_no` holding the
 AC2 MemberNo (Owner round 2, Q2), plus the birthday month when AC2 has a real
-DOB (a date before 1901-01-01 or in the future gives none).
+DOB (a date before 1901-01-01 is a placeholder and gives none).
 #155 BF2a: the birthday month is the English month NAME (`January` ..
 `December`, the store's choice list) when the configured type is
 `single_line_text_field` (live: `membership.birthday_month`), the number for
@@ -1571,11 +1571,13 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
 **Birth date and foreign number guard (22 Dec 2026)**
 
 - **Birth date.** 1753-01-01 and 1900-01-01 are placeholders, not
-  birthdays. A birth date before 1901-01-01, or after today (Singapore), gives
+  birthdays. A birth date before 1901-01-01 gives
   the new customer **no** birthday month, so nobody gets a birthday benefit in
   January by mistake. The customer is still created. Each one is counted as
   `bf2_dob_placeholder`, in a dry run too (a count only; no name or number).
-  2000-01-01 still gives January: the sync itself writes `2000-MM-01`.
+  2000-01-01 still gives January: the sync itself writes `2000-MM-01`. No
+  other year is checked: only the month matters (owner, 22 Dec 2026), so a
+  birth date typed with a year in the future still gives its month.
 - **Foreign mobile kept only in the member number.** When MobilePhone gives no
   phone, the import also reads these member numbers as the phone, looks for
   that customer in Shopify, and sends the number with `+`:
