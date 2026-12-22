@@ -28,6 +28,7 @@ import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -117,10 +118,16 @@ def card(amount: str, **fields) -> dict:
     return tx(amount, gateway="shopify_payments", **fields)
 
 
+def line_subtotal(lines) -> str:
+    """The lines' total after every discount allocation, as a Shopify amount."""
+    total = sum(Decimal(unit) * quantity - sum((Decimal(d) for d in discounts), Decimal(0)) for unit, quantity, _c, _g, discounts in lines)
+    return f"{Decimal(total):.2f}"
+
+
 def order_node(n: int, *, customer: dict | None | str = "default", lines=(("300.00", 1, 1, False, ()),), shipping=("15.00",),
                created: str = ORDER_AT, updated: str | None = None, status: str = "PAID", test: bool = False, cancelled: str | None = None,
                taxes: bool = True, currency: str = "SGD", refunded: str = "0.00", more_lines: bool = False, transactions=(),
-               tx_count="exact") -> dict:
+               tx_count="exact", subtotal: str | None = "auto") -> dict:
     nodes = []
     for index, (unit, quantity, current, gift, discounts) in enumerate(lines):
         nodes.append({"id": f"gid://shopify/LineItem/{9000 + n * 10 + index}", "quantity": quantity, "currentQuantity": current, "isGiftCard": gift,
@@ -129,6 +136,8 @@ def order_node(n: int, *, customer: dict | None | str = "default", lines=(("300.
     return {
         "id": order_gid(n), "createdAt": created, "updatedAt": updated or created, "cancelledAt": cancelled, "test": test,
         "displayFinancialStatus": status, "taxesIncluded": taxes, "currencyCode": currency, "totalRefundedSet": money(refunded),
+        # INT-AUT268-009: Order.subtotalPriceSet, by default the lines after their discount allocations (as Shopify adds them up).
+        "subtotalPriceSet": {"shopMoney": {"amount": line_subtotal(lines) if subtotal == "auto" else subtotal, "currencyCode": currency}},
         "customer": customer_node(n) if customer == "default" else customer,
         "lineItems": {"pageInfo": {"hasNextPage": more_lines}, "nodes": nodes},
         "shippingLines": {"pageInfo": {"hasNextPage": False}, "nodes": [{"originalPriceSet": money(s)} for s in shipping]},
@@ -579,8 +588,7 @@ class RuleTests(Base):
             # (name, lines, shipping, config, expected (gross, net) or None)
             ("exactly_300", (("300.00", 1, 1, False, ()),), ("15.00",), {}, (30000, 30000)),
             ("299_99", (("299.99", 1, 1, False, ()),), (), {}, (29999, 29999)),
-            ("before_discounts", (("300.00", 1, 1, False, ("17.00",)),), (), {}, (30000, 30000)),
-            ("after_discounts_option", (("300.00", 1, 1, False, ("17.00",)),), (), {"amount_before_discounts": False}, (28300, 28300)),
+            ("after_discounts", (("300.00", 1, 1, False, ("17.00",)),), (), {}, (28300, 28300)),  # INT-AUT268-009
             ("shipping_excluded", (("295.00", 1, 1, False, ()),), ("15.00",), {}, (29500, 29500)),
             ("shipping_included_option", (("295.00", 1, 1, False, ()),), ("15.00",), {"amount_exclude_shipping": False}, (31000, 31000)),
             ("gift_card_excluded_option", (("250.00", 1, 1, False, ()), ("100.00", 1, 1, True, ())), (), {"amount_exclude_gift_cards": True}, (25000, 25000)),
@@ -697,10 +705,11 @@ class ClosureRowTests(Base):
         self.assertEqual(self.receipt(1)["state"], "below_threshold")
         self.assertEqual((self.book.reads, self.book.saves), (0, 0))
 
-    def test_q03_300_before_discounts_qualifies_though_less_was_paid(self):
+    def test_q03_300_before_discounts_does_not_qualify_when_less_was_paid(self):
+        # INT-AUT268-009 (owner, 22 Dec 2026): the S$300 is after discounts (was: before discounts, 6 Nov 2026).
         self.guest_with_order(1, lines=(("300.00", 1, 1, False, ("17.00",)),))
         self.engine().run(apply=True)
-        self.assertEqual(self.receipt(1)["state"], "applied")
+        self.assertEqual((self.receipt(1)["state"], self.receipt(1)["net_cents"], self.book.saves), ("below_threshold", 28300, 0))
 
     def test_q04_shipping_never_counts(self):
         self.guest_with_order(1, lines=(("295.00", 1, 1, False, ()),), shipping=("15.00",))
@@ -1756,7 +1765,8 @@ class ConfigTests(Base):
                 cfg = bm.parse_config(example_config(name)) if "live" in name else bm.load_config(ROOT / "config" / name)
                 self.assertFalse(cfg.benefits_write_enabled)
                 self.assertEqual((cfg.max_upgrades_per_run, cfg.qualify_threshold_cents, cfg.shopify.api_version), (3, 30000, "2026-10"))
-                self.assertTrue(cfg.amount_before_discounts and cfg.amount_exclude_shipping and cfg.same_day_signup_counts)
+                self.assertTrue(cfg.amount_exclude_shipping and cfg.same_day_signup_counts)
+                self.assertIs(cfg.amount_before_discounts, False)  # INT-AUT268-009
                 self.assertIs(cfg.amount_exclude_gift_cards, False)
                 self.assertEqual(cfg.gift_card_gateways, ("gift_card",))
 
@@ -2270,7 +2280,7 @@ class GiftCardRuleTests(Base):
         cases = [
             # (name, lines, transactions, gift card paid, (gross, qualifying), qualifies)
             ("gift_card_300_bought_and_paid_by_card", (("300.00", 1, 1, True, ()),), (card("300.00"),), 0, (30000, 30000), True),
-            ("goods_500_with_a_17_code_paid_by_card", (("500.00", 1, 1, False, ("17.00",)),), (card("483.00"),), 0, (50000, 50000), True),
+            ("goods_500_with_a_17_code_paid_by_card", (("500.00", 1, 1, False, ("17.00",)),), (card("483.00"),), 0, (48300, 48300), True),
             ("goods_400_with_150_by_gift_card", (("400.00", 1, 1, False, ()),), (tx("150.00"), card("250.00")), 15000, (40000, 25000), False),
             ("goods_500_with_200_by_gift_card", (("500.00", 1, 1, False, ()),), (tx("200.00"), card("300.00")), 20000, (50000, 30000), True),
             ("goods_320_all_by_gift_card", (("320.00", 1, 1, False, ()),), (tx("320.00"),), 32000, (32000, 0), False),
@@ -2399,7 +2409,7 @@ class GiftCardRuleTests(Base):
         orders = {
             # n: (lines, transactions, order status, refunded, state, gift card cents, net cents)
             1: ((("300.00", 1, 1, True, ()),), (card("300.00"),), "PAID", "0.00", "applied", 0, 30000),
-            2: ((("500.00", 1, 1, False, ("17.00",)),), (card("483.00"),), "PAID", "0.00", "applied", 0, 50000),
+            2: ((("500.00", 1, 1, False, ("17.00",)),), (card("483.00"),), "PAID", "0.00", "applied", 0, 48300),
             3: ((("400.00", 1, 1, False, ()),), (tx("150.00"), card("250.00")), "PAID", "0.00", "below_threshold", 15000, 25000),
             4: ((("500.00", 1, 1, False, ()),), (tx("200.00"), card("300.00")), "PAID", "0.00", "applied", 20000, 30000),
             5: ((("320.00", 1, 1, False, ()),), (tx("320.00"),), "PAID", "0.00", "below_threshold", 32000, 0),
@@ -2597,10 +2607,10 @@ class AmountReadingTests(Base):
         self.assertEqual(self.measured((tx("150.00", gateway="gift card"), card("250.00")))[1], 0)  # a space inside is another name
 
     def test_m5_the_amount_rule_version_is_in_the_fingerprint(self):
-        self.assertEqual(bm.AMOUNT_RULE_VERSION, 2)
+        self.assertEqual(bm.AMOUNT_RULE_VERSION, 3)  # 3: INT-AUT268-009, net of discounts
         cfg = self.cfg()
         now = cfg.rule_fingerprint()
-        with mock.patch.object(bm, "AMOUNT_RULE_VERSION", 3):
+        with mock.patch.object(bm, "AMOUNT_RULE_VERSION", 4):
             self.assertNotEqual(cfg.rule_fingerprint(), now)
         self.assertEqual(cfg.rule_fingerprint(), now)
         source = (ROOT / "directlocal" / "xb_member_benefits.py").read_text(encoding="utf-8")
@@ -2613,11 +2623,11 @@ class RuleFingerprintTests(Base):
     changed since init, before anything is read or recorded."""
 
     run_main = CliTests.run_main
-    # Each of the eight inputs, changed alone (two of them cannot be set in a
+    # Each of the eight inputs, changed alone (three of them cannot be set in a
     # config file today, so the config object is changed directly).
     CHANGES = {
         "qualify_threshold_cents": {"qualify_threshold_cents": 35_000},
-        "amount_before_discounts": {"amount_before_discounts": False},
+        "amount_before_discounts": {"amount_before_discounts": True},  # only false in a config file since INT-AUT268-009
         "amount_include_tax": {"amount_include_tax": False},
         "amount_exclude_shipping": {"amount_exclude_shipping": False},
         "amount_exclude_gift_cards": {"amount_exclude_gift_cards": True},
@@ -2875,7 +2885,7 @@ class OrdersQueryCostTests(Base):
     run_main = CliTests.run_main
     SHOPIFY_LIMIT = 1000  # shopify.dev: a single query may not exceed 1,000 points
     CEILING = 900  # this tool's own ceiling on the strict reading
-    STRICT_COST = 852  # slice B1: 847 + 5 (transactionsCount); work it out again (runbook section 9) before changing a page size or the query text
+    STRICT_COST = 862  # slice B1: 847 + 5 (transactionsCount); INT-AUT268-009: + 10 (subtotalPriceSet); work it out again (runbook section 9) before changing a page size or the query text
 
     def real_client(self, responses) -> tuple[bm.BenefitsShopifyClient, FakeTransport]:
         transport = FakeTransport(responses)
@@ -2908,6 +2918,7 @@ class OrdersQueryCostTests(Base):
         # Line by line, as the runbook (section 9). One order row:
         self.assertEqual({field[0]: strict_cost([field], page) for field in order_row if field[2] is not None},
                          {"totalRefundedSet": 2,     # MoneyBag + MoneyV2
+                          "subtotalPriceSet": 2,     # INT-AUT268-009: MoneyBag + MoneyV2
                           "customer": 3,             # Customer + CustomerPhoneNumber + Metafield
                           "lineItems": 122,          # connection 1 + pageInfo 1 + 20 x 6
                           "shippingLines": 11,       # connection 1 + pageInfo 1 + 3 x 3
@@ -2918,16 +2929,17 @@ class OrdersQueryCostTests(Base):
         ((_, _, shipping_row),) = [child for child in by_name["shippingLines"][2] if child[0] == "nodes"]
         self.assertEqual((1 + strict_cost(line_row, page), 1 + strict_cost(shipping_row, page), 1 + strict_cost(by_name["transactions"][2], page)),
                          (6, 3, 3))  # LineItem + price 2 + one discount allocation 3; ShippingLine + price 2; OrderTransaction + amount 2
-        self.assertEqual(1 + strict_cost(order_row, page), 170)  # the Order itself + 2 + 3 + 122 + 11 + 30 + 1
+        self.assertEqual(1 + strict_cost(order_row, page), 172)  # the Order itself + 2 + 2 + 3 + 122 + 11 + 30 + 1
         total = strict_cost(parse_selection(bm.ORDERS_QUERY), page)
-        self.assertEqual(total, 2 + 5 * 170)  # the orders connection + its pageInfo + 5 order rows
+        self.assertEqual(total, 2 + 5 * 172)  # the orders connection + its pageInfo + 5 order rows
         self.assertEqual(total, self.STRICT_COST)
         self.assertLessEqual(total, self.CEILING)
         self.assertLess(self.CEILING, self.SHOPIFY_LIMIT)
         # The same sum for the sizes of PR #300 (10 orders, 50 lines, 5 shipping lines, 25 transactions).
         before = bm.ORDERS_QUERY.replace("lineItems(first: 20)", "lineItems(first: 50)").replace(
             "shippingLines(first: 3)", "shippingLines(first: 5)").replace("transactions(first: 10)", "transactions(first: 25)").replace(
-            "transactionsCount { count precision }", "")  # slice B1: the query of PR #300 had no transactionsCount
+            "transactionsCount { count precision }", "").replace(  # slice B1: the query of PR #300 had no transactionsCount
+            'subtotalPriceSet { shopMoney { amount currencyCode } }', "")  # nor subtotalPriceSet (INT-AUT268-009)
         self.assertEqual(strict_cost(parse_selection(before), 10), 4002)
         # The two small reads of this tool.
         self.assertEqual((strict_cost(parse_selection(bm.CUSTOMER_QUERY), page), strict_cost(parse_selection(bm.PHONE_LOOKUP_QUERY), page)), (3, 12))
@@ -5091,24 +5103,30 @@ class B2NoReinitGuardTests(unittest.TestCase):
     """Slice B2 pass bar 2 (G0 1): the VM never needs a re-init for B2. The
     ledger schema, its version, the amount rule (its version and the source
     of the five amount functions) and the example config's rule fingerprint
-    are the values at main a6e7142 (slice B1 + C1)."""
+    are the values at main a6e7142 (slice B1 + C1), except the amount rule:
+    INT-AUT268-009 (net of discounts) changed it on purpose, with a new start
+    of the member core (runbook section 7, "Net rule new start"). Any other
+    change to these values still needs its own new start."""
 
     # #355 slice S3 changed one line on purpose: the writes table's upgrade
     # CHECK (WRITES_CHECK_V2 -> WRITES_CHECK_S3). Was d3b426a7...2e3e60.
     SCHEMA_SHA256 = "d3b3d82f7f679f10480e3171ab271f0479f5609519f06eb4310e2f439779db96"
     AMOUNT_FUNCTIONS = ("goods_amount", "gift_card_paid", "qualifying_amount", "qualifies", "money_refund_unattributed")
-    AMOUNT_SOURCE_SHA256 = "67f7f494a268f8314d908151f4472ffa4e7318eedc5c4e0582786131440a672d"
-    EXAMPLE_FINGERPRINT = "sha256:964788c0b03682173413a8cc7e290a5f4126ad1ba70d0ae061e92c6e66c08463"
+    # INT-AUT268-009: was 67f7f494...0a672d and sha256:964788c0...c08463 (before discounts, rule version 2).
+    AMOUNT_SOURCE_SHA256 = "f1d88f02a441ea1354ac0a552404ec3854d3f829da45cd6cdad6e261437602d4"
+    EXAMPLE_FINGERPRINT = "sha256:ae64941420397e9aa56ddb1640de8a99f0deda63be7e7548e113e185147cecb9"
     # B2 fix round 1 (G2 L2): the refunded-unit value and the order amount parsing.
     MORE_SOURCES = {
-        ("refunded_unit_cents",): "9bebeca606e55d96269f21343f7fe7c54ac7f190eb77965976c6e13e2679061a",
-        ("order_from_node", "_money", "_payment_cents", "payments_complete"): "d4ef8532c73a124a80e45229a3eea32e46f88e27ae1a3f9db1c417715258c670",
+        # INT-AUT268-009: was 9bebeca6...79061a and d4ef8532...58c670; the line helpers are new.
+        ("refunded_unit_cents",): "cfbeae28e8f7b53a944834f28af7be729a405721d7c030276fa1dfd14b6ba9a1",
+        ("order_from_node", "_money", "_payment_cents", "payments_complete"): "9869a10e3f3c26a989c0c706621c1327c3ce9c4ba2fd33a0af51c6ca98977453",
+        ("line_net", "line_kept", "discounts_reconciled"): "ad27cc354b57a4ec65b04af8b372e3b348ed7e5432a6924cc710bef493ea380b",
     }
 
     def test_b2_schema_amount_rule_and_fingerprint_are_unchanged_since_a6e7142(self):
         import inspect
 
-        self.assertEqual((bm.SCHEMA_VERSION, bm.AMOUNT_RULE_VERSION), (2, 2))
+        self.assertEqual((bm.SCHEMA_VERSION, bm.AMOUNT_RULE_VERSION), (2, 3))
         self.assertEqual(hashlib.sha256(bm.LEDGER_SCHEMA.encode("utf-8")).hexdigest(), self.SCHEMA_SHA256)
         source = "".join(inspect.getsource(getattr(bm, name)) for name in self.AMOUNT_FUNCTIONS)
         self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(), self.AMOUNT_SOURCE_SHA256)
@@ -5716,6 +5734,151 @@ class TravellerTypeS3Tests(Base):
     def test_no_traveller_type_name_is_written_in_the_member_core_code(self):
         for path in (ROOT / "directlocal" / "xb_member_benefits.py", ROOT / "scripts" / "ac2_member_benefits.ps1"):
             self.assertNotIn("TREKKERS", path.read_text(encoding="utf-8"), path.name)
+
+
+
+class NetAmountTests(Base):
+    """INT-AUT268-009 (owner, 22 Dec 2026): the S$300 is what the customer
+    pays for the goods after every discount (line and order level, code or
+    automatic; the trip code included). Unchanged: one order, S$300.00 or
+    more, GST included, shipping left out, gift-card payments left out,
+    refunded or removed units off, never below zero."""
+
+    def amount(self, lines, **order) -> tuple[int, int] | None:
+        return bm.qualifying_amount(bm.order_from_node(order_node(1, lines=lines, shipping=order.pop("shipping", ("15.00",)), **order)), self.cfg())
+
+    def states(self, *numbers) -> list:
+        return [(self.receipt(n)["state"], self.receipt(n)["code"], self.receipt(n)["net_cents"]) for n in numbers]
+
+    def test_300_before_a_discount_and_under_300_after_does_not_qualify(self):
+        lines = (("300.00", 1, 1, False, ("17.00",)),)
+        self.assertEqual(self.amount(lines), (28300, 28300))
+        self.guest_with_order(1, lines=lines)
+        out = self.engine().run(apply=False)
+        self.assertEqual(self.states(1), [("below_threshold", None, 28300)])
+        self.assertIsNone(out["counts"].get("would_upgrade"))
+
+    def test_exactly_300_net_qualifies_and_299_99_net_does_not(self):
+        self.assertEqual(self.amount((("352.95", 1, 1, False, ("52.95",)),)), (30000, 30000))
+        self.assertEqual(self.amount((("352.94", 1, 1, False, ("52.95",)),)), (29999, 29999))
+        self.guest_with_order(1, lines=(("352.95", 1, 1, False, ("52.95",)),))
+        self.guest_with_order(2, lines=(("352.94", 1, 1, False, ("52.95",)),))
+        out = self.engine().run(apply=False)
+        self.assertEqual(self.states(1, 2), [("ready", None, 30000), ("below_threshold", None, 29999)])
+        self.assertEqual(out["counts"]["would_upgrade"], 1)
+
+    def test_a_trip_code_order_counts_after_its_15_percent(self):
+        # 15% off: S$353.00 -> S$300.05 (qualifies); S$352.00 -> S$299.20 (does not); two lines S$200 + S$153 -> S$300.05.
+        over, under = (("353.00", 1, 1, False, ("52.95",)),), (("352.00", 1, 1, False, ("52.80",)),)
+        two_lines = (("200.00", 1, 1, False, ("30.00",)), ("153.00", 1, 1, False, ("22.95",)))
+        self.assertEqual([self.amount(v) for v in (over, under, two_lines)], [(30005, 30005), (29920, 29920), (30005, 30005)])
+        self.guest_with_order(1, lines=over)
+        self.guest_with_order(2, lines=under)
+        self.guest_with_order(3, lines=two_lines)
+        out = self.engine().run(apply=False)
+        self.assertEqual(self.states(1, 2, 3), [("ready", None, 30005), ("below_threshold", None, 29920), ("ready", None, 30005)])
+        self.assertEqual(out["counts"]["would_upgrade"], 2)
+
+    def test_an_order_level_discount_spread_over_the_lines_comes_off(self):
+        # S$60.00 off the order, allocated by Shopify as S$33.33 + S$26.67 (whole cents, adding up to the discount).
+        spread = (("200.00", 1, 1, False, ("33.33",)), ("160.00", 1, 1, False, ("26.67",)))
+        one_cent_more = (("200.00", 1, 1, False, ("33.33",)), ("160.00", 1, 1, False, ("26.68",)))
+        both = (("200.00", 1, 1, False, ("10.00", "33.33")), ("160.00", 1, 1, False, ("26.67",)))  # a line code and the order discount
+        self.assertEqual([self.amount(v) for v in (spread, one_cent_more, both)], [(30000, 30000), (29999, 29999), (29000, 29000)])
+
+    def test_an_order_whose_line_discounts_do_not_add_up_to_its_subtotal_is_not_measured(self):
+        # A discount that reached the subtotal but not the lines (never guessed): held for a person, one alert.
+        missing = (("200.00", 1, 1, False, ()), ("160.00", 1, 1, False, ()))
+        self.assertIsNone(self.amount(missing, subtotal="300.00"))
+        self.assertIsNone(self.amount((("300.00", 1, 1, False, ("300.01",)),), subtotal="-0.01"))  # a discount over the line
+        self.assertIsNone(self.amount(missing, subtotal=None))  # no subtotal read
+        self.guest_with_order(1, lines=missing, subtotal="300.00")
+        self.guest_with_order(2, lines=(("400.00", 1, 1, False, ()),), currency="USD")
+        out = self.engine().run(apply=False)
+        self.assertEqual(self.states(1, 2), [("amount_unverifiable", bm.DISCOUNTS_UNRECONCILED, None), ("amount_unverifiable", "currency_or_lines", None)])
+        self.assertEqual((out["alerts"], out["counts"]["order_amount_unverifiable"]), (["order_amount_unverifiable"], 2))
+
+    def test_a_refund_that_takes_a_net_order_below_300(self):
+        # 4 x S$100.00 with 15% off (S$340.00 net); one unit refunded (S$85.00): S$255.00 kept. Before the discount it was S$300.00.
+        lines = (("100.00", 4, 3, False, ("60.00",)),)
+        order = bm.order_from_node(order_node(1, lines=lines, status="PARTIALLY_REFUNDED", refunded="85.00"))
+        self.assertEqual(bm.qualifying_amount(order, self.cfg()), (34000, 25500))
+        self.assertEqual(bm.refunded_unit_cents(order), 8500)
+        self.assertFalse(bm.money_refund_unattributed(order))
+        self.guest_with_order(1, lines=lines, status="PARTIALLY_REFUNDED", refunded="85.00")
+        self.engine().run(apply=False)
+        self.assertEqual(self.states(1), [("below_threshold", None, 25500)])
+
+    def test_a_refund_after_the_net_decision_alerts_on_its_basis(self):
+        lines = (("100.00", 4, 4, False, ("60.00",)),)  # S$340.00 net
+        self.guest_with_order(1, lines=lines)
+        self.engine().run(apply=True)
+        self.assertEqual(self.receipt(1)["state"], "applied")
+        self.shopify.add(order_node(1, lines=(("100.00", 4, 3, False, ("60.00",)),), status="PARTIALLY_REFUNDED", refunded="85.00",
+                                    updated="2026-11-18T03:30:00Z"))
+        self.advance(minutes=15)
+        out = self.engine().run(apply=False)
+        self.assertEqual((out["alerts"], self.receipt(1)["net_cents"]), (["refund_on_basis"], 25500))
+
+    def test_a_discount_spread_over_units_rounds_on_the_safe_side(self):
+        # 3 x S$50.00 with S$50.00 off: S$100.00 net, S$33.333 a unit. Kept units round down; refunded units take the rest.
+        def measured(current, refunded):
+            order = bm.order_from_node(order_node(1, lines=(("50.00", 3, current, False, ("50.00",)),), refunded=refunded,
+                                                  status="PARTIALLY_REFUNDED"))
+            return bm.goods_amount(order, self.cfg()), bm.refunded_unit_cents(order), bm.money_refund_unattributed(order)
+        self.assertEqual(measured(2, "33.34"), ((10000, 6666), 3334, False))
+        self.assertEqual(measured(2, "33.35"), ((10000, 6666), 3334, False))  # Shopify rounds each refunded unit: 1 cent a unit allowed
+        self.assertEqual(measured(2, "33.36"), ((10000, 6666), 3334, True))
+        self.assertEqual(measured(1, "66.68"), ((10000, 3333), 6667, False))  # two refunds of S$33.34
+        self.assertEqual(measured(1, "66.70"), ((10000, 3333), 6667, True))
+        self.assertEqual(measured(0, "100.00"), ((10000, 0), 10000, False))
+
+    def test_a_gift_card_part_payment_comes_off_the_net_amount(self):
+        # S$400.00 with 15% off is S$340.00; S$40.00 by gift card leaves S$300.00; S$40.01 leaves S$299.99.
+        lines = (("400.00", 1, 1, False, ("60.00",)),)
+        self.assertEqual(self.amount(lines, transactions=(tx("40.00"), card("300.00"))), (34000, 30000))
+        self.assertEqual(self.amount(lines, transactions=(tx("40.01"), card("299.99"))), (34000, 29999))
+        self.guest_with_order(1, lines=lines, transactions=(tx("40.00"), card("300.00")))
+        self.guest_with_order(2, lines=lines, transactions=(tx("40.01"), card("299.99")))
+        self.engine().run(apply=False)
+        self.assertEqual(self.states(1, 2), [("ready", None, 30000), ("below_threshold", None, 29999)])
+
+    def test_shipping_and_its_discount_stay_out(self):
+        # A free-shipping code is a shipping line allocation: the goods amount does not see it.
+        self.assertEqual(self.amount((("300.00", 1, 1, False, ()),), shipping=("15.00",)), (30000, 30000))
+
+    def test_the_before_discount_setting_is_gone_and_the_rule_version_moved(self):
+        self.assertFalse(self.cfg().amount_before_discounts)
+        self.assertEqual(self.code(lambda: self.cfg(amount_before_discounts=True)), "benefits_config_amount_before_discounts_unsupported")
+        self.assertFalse(self.cfg(amount_before_discounts=False).amount_before_discounts)
+        self.assertEqual(bm.AMOUNT_RULE_VERSION, 3)
+        for name in ("member_benefits.example.json", "member_benefits.live.example.json"):
+            with self.subTest(name=name):
+                self.assertNotIn("amount_before_discounts", (ROOT / "config" / name).read_text(encoding="utf-8"))
+
+    def test_a_ledger_made_under_the_old_rule_is_never_used_again(self):
+        """No receipt measured before discounts turns into an upgrade: the old
+        ledger refuses observe and apply; a new start measures again."""
+        old = dataclasses.replace(self.cfg(), amount_before_discounts=True)
+        with mock.patch.object(bm, "AMOUNT_RULE_VERSION", 2):
+            old_fingerprint = old.rule_fingerprint()
+            self.ledger = bm.BenefitsLedger(self.root, clock=lambda: self.now)
+            self.addCleanup(self.ledger.close)
+            self.ledger.init_meta(old)
+        self.assertNotEqual(old_fingerprint, self.cfg().rule_fingerprint())
+        self.guest_with_order(1, lines=(("300.00", 1, 1, False, ("17.00",)),))
+        engine = self.engine()
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                self.assertEqual(self.code(lambda: engine.run(apply=apply)), "benefits_rule_settings_changed")
+        self.assertIsNone(self.receipt(1))
+        self.assertEqual((self.book.reads, self.book.saves), (0, 0))
+        # The new start (runbook): a fresh state folder (the old one moved aside), the same orders_start_utc.
+        self.root = self.temp / "state-new-start"
+        self.root.mkdir()
+        self.ledger = None
+        self.engine().run(apply=True)
+        self.assertEqual((self.states(1), self.book.saves), ([("below_threshold", None, 28300)], 0))
 
 
 if __name__ == "__main__":
