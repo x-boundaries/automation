@@ -637,7 +637,8 @@
       var rows = Object.keys(E.units).map(function (key) { return { key: key, label: E.labels[key], units: E.units[key] }; });
       if (by === "size") rows.sort(bySizeThenKey); else rows.sort(function (a, b) { return b.units - a.units || (a.key < b.key ? -1 : 1); });
       return {
-        season: E.season, source: E.source, complete: complete, months: months, rows: rows, total: E.total,
+        // firstMonth: what a table sorts the season by (#292 row 11), since "25FW" before "25SS" as text is wrong.
+        season: E.season, firstMonth: seasonMonths(E.season)[0], source: E.source, complete: complete, months: months, rows: rows, total: E.total,
         note: E.source === "AC1" ? "Before go-live; channel mix unknown; no stock-out correction possible." : "AC2 sales lines (" + channels.join(", ") + ")."
       };
     });

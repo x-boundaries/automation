@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 from scripts import autocount_stock_analysis as writer  # noqa: E402
 
 MODULE = ROOT / "dashboards" / "sales_margin_desk" / "buying_tools.js"
+TABLES = ROOT / "dashboards" / "hub" / "hub_tables.js"   # the Hub table kit, for the season sort (#292 row 11)
 FIXTURE = ROOT / "tests" / "fixtures" / "buying_tools.fake.fixture"
 
 # Node driver: reads {raw: {...}, calls: [...]} on stdin and answers one result per call.
@@ -54,6 +55,15 @@ process.stdin.on('end', () => {
       if (c.fn === 'po') return B.openPoBySize(po, index, c.opts || {});
       if (c.fn === 'split') return B.sizeSplit(model, ac1, index, c.noState ? null : state, c.opts || {});
       if (c.fn === 'season') return c.months.map(B.seasonOf);
+      if (c.fn === 'seasonSort') {
+        // The Buying page's "Units sold by season and size" Season column: words "<season> <source>", sort value the
+        // season's first month (data-v), sorted by the Hub table kit (#292 row 11). Rows go in newest first.
+        const T = require(process.argv[2]);
+        const rows = B.seasonHistory(model, ac1, index, c.opts || {}).seasons.slice().reverse();
+        const cells = rows.map((x) => T.cellValue(x.season + ' ' + x.source, x.firstMonth));
+        const kind = T.columnKind(false, cells), pins = rows.map(() => false), word = (i) => rows[i].season + ' ' + rows[i].source;
+        return { kind: kind, firstMonths: rows.map((x) => x.firstMonth), asc: T.sortOrder(cells, pins, 1, kind).map(word), desc: T.sortOrder(cells, pins, -1, kind).map(word) };
+      }
       return { error: 'unknown call' };
     } catch (e) { return { error: e.code || String(e.message) }; }
   });
@@ -69,7 +79,7 @@ def load_fixture():
 
 
 def run_node(raw, calls):
-    proc = subprocess.run(["node", "-e", DRIVER, str(MODULE)], input=json.dumps({"raw": raw, "calls": calls}),
+    proc = subprocess.run(["node", "-e", DRIVER, str(MODULE), str(TABLES)], input=json.dumps({"raw": raw, "calls": calls}),
                           capture_output=True, text=True, timeout=120, encoding="utf-8")
     if proc.returncode != 0:
         raise AssertionError("node failed: " + proc.stderr[-2000:])
@@ -517,6 +527,14 @@ class BuyingToolsTests(unittest.TestCase):
         self.assertEqual(self.call({"fn": "season", "months": ["2026-01", "2026-02", "2026-07", "2026-08", "2027-01"]})[0],
                          ["25FW", "26SS", "26SS", "26FW", "26FW"])
         self.assertIn("4 AC1 units are on items not in today's item list.", out["notes"])
+
+    def test_season_codes_sort_by_season_order_on_the_page(self):
+        # G2 PR 533 L2 (#292 row 11): 25SS (Feb-Jul 2025) comes before 25FW (Aug 2025-Jan 2026); as text 25FW sorted first.
+        out = self.call({"fn": "seasonSort", "opts": MARKET})[0]
+        self.assertEqual(out["firstMonths"], ["2026-08", "2026-02", "2025-08", "2025-02"])
+        self.assertEqual(out["kind"], "date")
+        self.assertEqual(out["asc"], ["25SS AC1", "25FW AC1", "26SS AC1", "26FW AC2"])
+        self.assertEqual(out["desc"], ["26FW AC2", "26SS AC1", "25FW AC1", "25SS AC1"])
 
     def test_season_history_says_what_a_filter_leaves_out(self):
         notes = [o["notes"] for o in self.call({"fn": "seasons", "opts": dict(MARKET, filter={"brand": "FAKEBRAND"})},
