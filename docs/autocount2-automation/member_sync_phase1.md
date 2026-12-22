@@ -64,7 +64,8 @@ use the name (round 7). Therefore:
      digits for a Singapore number, or round 7c the same 8 digits without
      `65`; a foreign `+` number's full digits; MemberNo trimmed, any case) is
      linked when its `CreatedTime` and the **sign-up time** are at most
-     `memberno_link_window_minutes` (default 60; 10 until round 10) apart,
+     `memberno_link_window_minutes` (default 1440, 1 day, since the owner's 22 Dec 2026 decision;
+     60 from round 10; 10 before) apart,
      either way, the boundary included (`memberno_and_created_time_match`).
      `CreatedTime` is when staff open the New Member form, not when they
      save it (Owner UAT r4, below), so the window runs from form open. The sign-up time
@@ -86,9 +87,10 @@ use the name (round 7). Therefore:
      The alert `memberno_exists_outside_window` names the customer's ref
      and the MemberNo masked to its last 3 characters (`member_no_masked`);
      the pending row becomes `SKIPPED` with that code, so the alert is
-     raised once and the customer is not read again. An operator decides.
-     A missing or unreadable time on either side is treated the same way
-     (`created_time_missing`, alert).
+     raised once and the customer is not read again. An operator decides
+     (see "Sign-up match window of 1 day" below for how such a pair is
+     linked later). A missing or unreadable time on either side is treated
+     the same way (`created_time_missing`, alert).
    - **Name rule, only where still needed:** an AC2 record that holds the
      phone in another way (MobilePhone, or the 8 digits embedded in a longer
      MemberNo) and no record whose MemberNo is exactly the phone: linked when the name rule below
@@ -372,8 +374,9 @@ against Shopify split and whole (stayed separate).
    - otherwise the Shopify -> AC2 rule decides: `CreatedTime` within
      `memberno_link_window_minutes` of the customer's sign-up time
      (`registration_at`) links (`memberno_and_created_time_match`; inclusive:
-     at the default exactly 60:00 apart links and 60:00.001 does not, pinned
-     by tests on both sides, round 9 G2 L7, round 10 default); farther
+     at the default exactly 1 day apart links and 1 day and 1 minute does
+     not; at a 60-minute setting exactly 60:00 links and
+     60:00.001 does not; pinned by tests on both sides, round 9 G2 L7); farther
      apart: alert `memberno_exists_outside_window`, no link, no create; a
      missing time: alert `created_time_missing`;
    - a sign-up whose `start_date` metafield is not readable yet is held
@@ -413,11 +416,12 @@ against Shopify split and whole (stayed separate).
      member: the existing alerts `shopify_customer_linked_to_other_member` /
      `possible_duplicate_member`; a Shopify -> AC2 write for that customer
      still open (INTENT or UNCERTAIN): never linked meanwhile
-     (`ac2_customer_held_by_open_write`);
+     (`ac2_customer_held_by_open_write`, an alert: see below);
    - the decline marker (`XB-NO-SHOPIFY` in Note, or a row that does not
      say): not created (`ac2_member_declined_not_created`);
    - otherwise `customerCreate` (below), tag `ac2-member` only.
-   Every new code is a count, never an alert. With `shopify_create_enabled`
+   Every new code is a count, never an alert, except
+   `ac2_customer_held_by_open_write`. With `shopify_create_enabled`
    false only a real create candidate stays `PENDING would_create`; the
    others end `SKIPPED` with their code (ledger rows only).
 9. **#155 BF2b, S6 lines.**
@@ -516,7 +520,7 @@ Unknown keys, at the top level or nested, are refused.
 | `http_timeout_seconds` | `30` | 5-60 |
 | `deferred_create_local_time` | `"06:00"` | Round 6: `HH:MM` (00:00-23:59) in Asia/Singapore on the day after sign-up; before it an unmatched sign-up waits for staff |
 | `ac2_create_member_type` | `"REGISTERED"` | Round 6: the AutoCount member type of a member the sync creates (1-20 of `A-Z a-z 0-9 _ -`, starting with a letter or digit). The test book type is `REGISTERED`. Production: `GUEST` since S5 went live (5 November 2026). The live book has three member types, `Default`, `GUEST` and `MEMBER`, all Level 1: website sign-ups the sync creates get `GUEST`; staff-keyed counter members are `MEMBER` (existing members stay on `Default` until #268). Owner Q1 and VM fact V2 first named `Default`, then the only type there. Go-live R7: the bridge checks the type exists in the book before every create (`member_type_unknown`, not written) |
-| `memberno_link_window_minutes` | `60` | Round 7: 1-60. The largest gap, either way, between AC2 `CreatedTime` (when the New Member form was opened) and the sign-up time (round 7c: `registration_at`) for a MemberNo link. Round 10 (Owner, after UAT r4): default 60, was 10 |
+| `memberno_link_window_minutes` | `1440` | 1-1440 (owner decision INT-AUT268-007, 22 Dec 2026: 1 day; it was 1-60, default 60 from round 10 and 10 before). The largest gap, either way, between AC2 `CreatedTime` (when the New Member form was opened) and the sign-up time (round 7c: `registration_at`) for a MemberNo link. Why 1 day is safe: "Sign-up match window of 1 day" below. A version before this change refuses a value above 60 (`sync_config_memberno_link_window_minutes_invalid`), so repin the VM clone before raising it |
 | `initial_link_enabled` | `false` | Round 7c: the Owner's gate for `initial-link --apply`; a dry run needs no gate |
 | `immediate_create_enabled` | `false` | #155 P1, "Immediate create (after S5)": an unmatched sign-up is created before the 06:00 cutoff, inside the window and under the caps. Needs `ac2_create_enabled` too. Off: today's rule, unchanged |
 | `immediate_create_window_local` | `"all_day"` | `"all_day"` (owner D1, also in the live example) or `"HH:MM-HH:MM"` in Asia/Singapore: start included, end excluded, a start after the end runs over midnight; start = end refused. Anything else, `All_Day` or `00:00-24:00` included, is `sync_config_immediate_create_window_local_invalid` |
@@ -834,8 +838,8 @@ The attended `ac2_directlocal_owner_console.ps1` path is unchanged.
 - `waiting_for_staff` in a run's counts is normal: a sign-up not yet matched
   to a staff-made member. It is linked as soon as staff key the member with
   MemberNo `65` + 8 digits or the 8 digits (round 7c) with the New Member
-  form opened within `memberno_link_window_minutes` (default 60, round 10)
-  of the sign-up (round 7), or
+  form opened within `memberno_link_window_minutes` (default 1440, 1 day,
+  since 22 Dec 2026) of the sign-up (round 7), or
   hold the phone otherwise with the same name (at least 2 matching words, no
   initials).
 - `created_after_wait` (alert): the sync created a member after the cutoff.
@@ -849,13 +853,18 @@ The attended `ac2_directlocal_owner_console.ps1` path is unchanged.
   member with this sign-up's phone as its MemberNo, created more than
   `memberno_link_window_minutes` before or after the sign-up (and the
   initial link did not link it: the customer was made after the cutover).
+  With the 1-day window this means the member was keyed more than a day
+  before or after the sign-up.
   `memberno_conflict` (round 7c): both `65` + 8 digits and the 8 digits are
   MemberNos in AC2. The
   summary's `refs` show the customer ref and `member_no_masked` (last 3
   characters). Nothing was linked or created, and the customer is not read
   again. Check in AutoCount whether that member is the same person (for
-  example a member keyed long after the sign-up); linking by hand is a later, separately approved
-  step. `created_time_missing` is handled the same way.
+  example a member keyed long after the sign-up; the owner's test: same
+  mobile number, else a different person). There is no command that links
+  such a pair today ("Sign-up match window of 1 day" below); linking by
+  hand is a later, separately approved step. `created_time_missing` is
+  handled the same way.
 - Round 8: `ac2_member_held_for_sign_up` (alert): staff keyed a member whose
   MemberNo is a sign-up's phone, but the sign-up time is not readable yet;
   usually the next run links it. `shopify_customer_linked_to_other_member`
@@ -880,6 +889,231 @@ The attended `ac2_directlocal_owner_console.ps1` path is unchanged.
   back before it cleared: check `shopify_pending_backlog` first.
 - The pending list is private ledger data; read it only on the VM (the
   read-only query style of the pre-flight step).
+
+### Sign-up match window of 1 day (owner, 22 Dec 2026)
+
+Owner decision INT-AUT268-007 (22 December 2026, member discount task): staff sometimes
+key the member late (on 19 December a member keyed 131 minutes after the
+sign-up ended in `memberno_exists_outside_window`), so
+`memberno_link_window_minutes` is 1 day (1440, the new default and the
+largest value allowed), either way, in both directions.
+
+**Why 1 day is safe.**
+
+- Only the exact phone links by time: the AutoCount MemberNo must be the
+  sign-up's own phone (`65` + 8 digits, or the 8 digits). Name and email
+  play no part, and a member that only holds the phone in another way still
+  needs the name rule.
+- Both forms of one number in AutoCount (`65` + 8 digits and the 8 digits)
+  are still a conflict: alert `memberno_conflict`, no link, no create, on
+  both sides.
+- No AutoCount member is linked to an existing Shopify customer while the
+  sync's own create for that customer may still land (INTENT or UNCERTAIN):
+  by phone and time, by phone and name, or by email, the AutoCount row ends
+  `SKIPPED` with the alert `ac2_customer_held_by_open_write` (emailed as an
+  unexpected alert). Otherwise a create that lands late would leave both
+  number forms in AutoCount, one of them linked to nobody, with no conflict
+  alert. The operator checks whether the create landed and links or fixes by
+  hand.
+- A sign-up with no AutoCount record is created at 06:00 the next morning
+  anyway (or at once with the immediate path), so the wider window does not
+  hold anyone up.
+
+**What the wider window does** (each pinned by `OneDayMatchWindowTests` in
+`tests/test_member_sync.py`):
+
+- Keyed late the same day, before the next-morning create: linked
+  (previously the alert). Up to 23 hours 59 minutes and exactly 1 day link,
+  either way; 1 day and 1 minute alerts and is never created.
+- The next-morning create is unchanged. In practice the after-side of the
+  window ends at the first run after 06:00, when the sync creates the member
+  with the phone MemberNo; staff can then no longer key that MemberNo, and
+  a later keying with the other form of the number is the conflict alert,
+  never a second link. The full day after the sign-up only counts while AC2
+  creates are off.
+- A member keyed up to 1 day before the sign-up (a walk-in who signs up
+  online the next day): linked. A member from longer before is still an
+  operator's call (alert); the owner's test there is whether the mobile
+  number matches.
+- Two sign-ups with the same phone (Shopify normally refuses a second
+  customer with a taken phone): at most one links; the other gets the alert
+  `member_linked_to_other_customer`, also when the member is the one the
+  sync created for the first sign-up. AutoCount -> Shopify links neither
+  (`shopify_phone_on_multiple_customers`).
+
+**Pairs already skipped.** A sign-up already `SKIPPED` with
+`memberno_exists_outside_window` (or `created_time_missing`) is not read
+again, and changing the setting does not reopen it (pinned by a test). Such
+a pair is linked on the owner's word with `link-pair` (next section), never
+by changing the setting or editing the ledger.
+
+**Live step W1-W3 (VM, after this change is merged; the Controller sends
+it).** Offline from this repository; nothing here runs on merge.
+
+| Step | What | Check | Rollback |
+|---|---|---|---|
+| W1 | Repin the live task's VM clone to the merged commit (the usual repin). Leave the live config's `memberno_link_window_minutes` at 60 | `check-config` on the live config: `status` `ok`, `memberno_link_window_minutes` 60 (if the key is missing from the live config, it shows 1440: the window is then already 1 day, so record that and skip W2); the next scheduled run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit |
+| W2 | Copy the live config to a dated backup next to it, then set `"memberno_link_window_minutes": 1440` in the live config (no other change) | `check-config`: `status` `ok` and `memberno_link_window_minutes` 1440; comparing the config with the backup shows only that line changed; the next scheduled run ends `completed` or `completed_with_alerts`; `digest --hours 24` shows no refusal | Put the backup back (or set 60), then `check-config` shows 60. Links already made stay (a link is never removed); nothing was written to AutoCount or Shopify |
+| W3 | Watch: the daily check (INT-AUT268-B4) reads the next sign-ups | A member keyed later than 60 minutes but within a day links (`memberno_and_created_time_match`), no new `memberno_exists_outside_window` for such a gap; `memberno_conflict` and `member_linked_to_other_customer` still alert | As W2 |
+
+Never set a value above 60 before W1: the older code refuses it
+(`sync_config_memberno_link_window_minutes_invalid`), which stops every run
+and the daily summary's config check until it is put back.
+
+### Missed matches (owner, 22 Dec 2026)
+
+Owner decision INT-AUT268-008 (22 December 2026, member discount task): when
+the sync finds the same mobile number on a sign-up and an AutoCount member
+but does not link them, the owner gets one email that day and a reminder
+every Monday until it is decided. No open case, no email.
+
+**What is a missed match.** A sign-up whose phone is exactly an AutoCount
+MemberNo (`65` + 8 digits, or the 8 digits) that the sync skipped with one
+of three codes, on either side:
+
+| Code | Means | What the owner replies |
+| --- | --- | --- |
+| `memberno_exists_outside_window` | the member was keyed more than the match window (1 day) before or after the sign-up | LINK (same person) or NOT SAME |
+| `created_time_missing` | the member has no CreatedTime (or the sign-up no start date) | LINK or NOT SAME |
+| `memberno_conflict` | both number forms are MemberNos in AutoCount | staff fix AutoCount first; or NOT SAME |
+
+An AutoCount-side `memberno_conflict` without a sign-up stays a run alert
+only (no case: there is no customer to pair with).
+
+**Where it is kept.** The sync keeps one case per sign-up in
+`missed_matches.sqlite3` beside its ledger (its own file: the ledger's
+version is unchanged, so readers on older commits are not affected). A case
+holds the customer, the MemberNo, the code, both times and whether the
+names partly match (the 2-word name rule, yes or no). Rows are never
+changed or deleted. A case is open until either side is linked (by
+`link-pair` or any other link) or the owner dismisses it. A case the sync
+cannot keep is the run alert `missed_match_unrecorded` (an error email:
+the skip itself is still recorded).
+
+**The email.** After a completed run, the error-alert wrapper reads
+`xb_member_sync.py missed-matches` (read-only) and POSTs the closed event
+`xb.member_sync.missed_match.v1` to the same webhook as the error alerts
+(`Member Sync - Error Alert`, which must have the updated export first).
+New cases go out once, on the day each is found (subject `[XB alert]
+Member sync: same mobile number, not linked`); every Monday one reminder
+lists every open case (`[XB alert] Member sync: missed matches still open
+(Monday reminder)`). Severity WARN, status TO DO. One row per pair: the
+masked member number and sign-up number (last 3 digits), the sign-up and
+member days, whether the names partly match, and what to reply with the
+pair's codes (`LINK c-... m-...` or `NOT SAME c-...`). At most 10 pairs per
+email; the rest are counted and go in the next email. Never a name, phone,
+email, customer ID or full MemberNo. The state
+(`member_sync_missed_match_state.json` in the alert's `output_dir`) keeps
+the cases already sent and the last Monday sent; only n8n's 200 answer
+counts as sent. The read and its POST run only when they still fit before
+the task's 10-minute limit; a long run leaves them for the next run. A list
+that cannot be read is the error alert `missed_matches_failed`.
+
+**Acting on a reply** (Claude, on the VM, from the owner's forwarded email):
+
+- LINK: `link-pair --customer-ref c-... --member-ref m-...` (dry run, then
+  `--apply`), below.
+- NOT SAME: `dismiss-missed-match --customer-ref c-...` (dry run, then
+  `--apply`): the case closes for good and `link-pair` refuses the pair.
+- `memberno_conflict`: staff remove or renumber the wrong member in
+  AutoCount first. `link-pair` takes only the two other codes, so a
+  conflict pair is linked after that fix only with the Controller's OK for
+  a follow-up.
+
+### Linking a skipped pair (`link-pair`, owner, 22 Dec 2026)
+
+`link-pair` links one named AutoCount member and one named Shopify customer
+that the sync skipped with `memberno_exists_outside_window` or
+`created_time_missing`, on the owner's word. It does exactly what a normal
+match does and nothing more: one link (origin `matched`, code
+`owner_link_after_skip`) under the ledger lock, and the skipped rows marked
+done. It reads Shopify and AutoCount only: no AutoCount write, no MemberType
+change, no Shopify write.
+
+```powershell
+python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-...
+python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... --apply
+```
+
+The refs are the keyed refs from the missed-match email, the digest or
+`missed-matches`. Dry run by default and at any time: it prints the refs,
+the masked numbers, the skip codes, both days and whether the names partly
+match. `--apply` works only after the undo readers-ready mark (below), takes
+the writer lock, adds the link and reads it back (`result` `linked`).
+Refusals, each with its own code (exit 2):
+
+| Code | Means |
+| --- | --- |
+| `link_pair_ref_invalid` | a ref is missing or not `c-`/`m-` + 20 hex |
+| `link_pair_undo_readers_not_ready` | `--apply` (or `--undo --apply`) before `link-undo-readers-ready` |
+| `link_pair_member_core_unset` | `member_core_state_root` is not set, so the member core's claim links cannot be checked |
+| `link_pair_customer_unknown` | no sign-up in this ledger, its cases or the member's phone search has this ref |
+| `link_pair_customer_not_found` | Shopify has no such customer now |
+| `link_pair_phone_missing` | the customer has no usable mobile number |
+| `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number |
+| `link_pair_memberno_conflict` | both number forms are MemberNos in AutoCount |
+| `link_pair_member_mismatch` | the member with that MemberNo is not the named member |
+| `link_pair_not_skipped` | the pair was not skipped with one of the two codes (nor undone before) |
+| `link_pair_undone_pair_differs` | the customer or the member had a hand link that was undone, with another partner: it is linked again only to that partner |
+| `link_pair_dismissed` | the owner said NOT SAME for this case |
+| `link_pair_customer_linked`, `link_pair_member_linked` | either side is already linked in this ledger |
+| `link_pair_claim_linked` | either side has an active claim link in the member core |
+| `link_pair_unlinked_by_staff` | staff unlinked this pair in the member core before |
+| `link_pair_open_write` | a write for either side may still land |
+| `link_pair_link_conflict` | the link cannot be added (for example a customer whose link was voided) |
+| `link_pair_read_back_failed` | the link was not read back as written |
+
+**Undo (owner decision INT-AUT268-008: a hand link can be undone).** A
+link row is never changed or deleted; an undo is its own record in
+`link_undos.sqlite3` beside the ledger, read by the one shared link reader,
+so every member tool (the digest, coverage, the missed-match list, the tags
+tool, the member core and the probe) treats both sides as unlinked from
+then on.
+
+```powershell
+python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-...
+python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... --apply
+```
+
+- Only `link-pair`'s own links (code `owner_link_after_skip`) are undone
+  this way. Dry run any time (`would_undo`); `--apply` only after the
+  readers-ready mark, under the writer lock, read back (`result` `undone`).
+  Refusals: `link_pair_ref_invalid`, `link_pair_member_core_unset`,
+  `link_pair_undo_readers_not_ready`, `link_pair_undo_link_unknown` (no
+  link, or already undone), `link_pair_member_mismatch`,
+  `link_pair_undo_not_hand_link`, `link_pair_open_write`.
+- After an undo the sync itself keeps both sides held: it never links
+  either again, never creates a member for the customer and never decides
+  the pair again. If the pair had a missed-match case, it opens again (the
+  owner can then reply NOT SAME); a pair skipped before cases were kept has
+  none, so its undo opens no case and sends no email. Only another explicit `link-pair` links the pair again
+  (skip code `link_undone`), at most once more; that link can be undone too.
+- **What an undo does not take back** (listed in its output as
+  `not_taken_back`): anything a tool already did from the link in its own
+  system, namely Shopify customer tags the tags tool set, a member discount
+  or claim in the member core, and any AutoCount change (MemberType). The
+  output's `seen` shows what the sync can see of those: whether the member
+  core holds a claim for either side, and the sync's own writes for either
+  side since the link. Check and reverse those by hand.
+
+**The readers-ready mark.** `link-undo-readers-ready --apply` makes the undo
+file. Tools on an older commit never read it and would still see an undone
+link, so the mark is set only after every member tool runs the merged
+commit; until then `link-pair --apply` and `--undo --apply` refuse, so no
+pair is ever linked while a wrong link could not be undone everywhere.
+`link-undo-readers-ready` without `--apply` shows whether it is set.
+
+**Live step P1-P4 (VM, owner-approved pairs; after this change is merged;
+the Controller sends it).** For each pair the owner approved (the two of 22
+December 2026 are named only in the private mailbox: `<CUSTOMER_REF_1>` with
+`<MEMBER_REF_1>`, `<CUSTOMER_REF_2>` with `<MEMBER_REF_2>`):
+
+| Step | What | Check | Rollback |
+|---|---|---|---|
+| P1 | Repin every member tool the VM runs to the merged commit (the usual repin): the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool and the member core where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
+| P2 | `link-undo-readers-ready --config <live> --apply`. Before P3, `check-config` on the live config must show `member_core_state_root_set: true`; if not, set `member_core_state_root` to the member core's state root first (a dated config backup, that line only), or every `link-pair` refuses `link_pair_member_core_unset` | Without `--apply` it now shows `readers_ready` true; `link_undos.sqlite3` exists in the state root; `check-config` shows `member_core_state_root_set: true` | None needed for the mark: the file only enables `link-pair`; never repin a member tool below this commit afterwards. For a config change, put the backup back |
+| P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `digest --hours 1` shows `links` up by the number of pairs | `link-pair --undo ... --apply` for that pair: `result` `undone`, `digest` `link_undos.undos` up by 1; then hand-check the `not_taken_back` list. The two pairs of 22 December 2026 were skipped before missed-match cases were kept, so their undo opens no case and sends no email: record the undo in the mailbox by hand |
+| P4 | Read back the next day | The daily check sees no alert for either pair; the tags tool and the member core treat both members as linked | As P3 |
 
 ### Initial link: existing customers first (round 7c, one-off)
 
@@ -1729,8 +1963,9 @@ Per UAT run, before any create switch goes on for good:
    `memberno_exists_outside_window` and `created_time_missing`. Key at least
    one member on the spot with MemberNo `65` + 8 digits (it must link, with
    no AC2 write, whatever name staff typed) and check one where the times
-   are more than `memberno_link_window_minutes` apart (default 60 from
-   round 10; UAT r4 ran at 10; it must alert, never create). `CreatedTime`
+   are more than `memberno_link_window_minutes` apart (default 1440 from
+   22 Dec 2026, 60 from round 10; UAT r4 ran at 10; it must alert, never
+   create). `CreatedTime`
    is the time the New Member form was opened. Compare one
    member's `CreatedTime` with that customer's sign-up time
    (`registration_at`: the `createdAt` of the `membership.start_date`
@@ -2006,7 +2241,10 @@ wrapper:
    (for example `[XB alert] Member sync refused to run`), one table row per
    code (the code as the row's small tag) and "Next: Forward this email to
    Claude."; the fold key stays `<first code>` (`+N` when there are more);
-5. exits with the sync's own exit code, so the task's last result means what
+5. after a completed run, when the task's time allows, reads the open missed
+   matches and emails the new ones once and every open one on Mondays
+   ("Missed matches" above);
+6. exits with the sync's own exit code, so the task's last result means what
    it meant before.
 
 | Code | Means | First look |
@@ -2020,15 +2258,18 @@ wrapper:
 | `possible_duplicate_member` | the alert of that name | "Hypercare alerts that need action" |
 | `member_type_unknown` | every create is refused until the type exists in the book | "Hypercare alerts that need action" |
 | `shopify_write` | a Shopify customer create while `shopify_create_enabled` is false, or an uncertain create | stop the sync first (off switch), then look |
-| `alert_unexpected` (with the alert codes) | a run alert that is not a staff matter (below), for example `changelog_id_reset_detected`, `changelog_row_unparsed`, `member_linked_to_other_customer`, `shopify_customer_linked_to_other_member`, `ac2_member_hold_stuck`, `created_time_missing`, or any code added to the sync later | the alert's row in "Hypercare alerts that need action" or the sync's code; `digest --hours 1` |
+| `alert_unexpected` (with the alert codes) | a run alert that is not a staff matter (below), for example `changelog_id_reset_detected`, `changelog_row_unparsed`, `member_linked_to_other_customer`, `shopify_customer_linked_to_other_member`, `ac2_member_hold_stuck`, `missed_match_unrecorded`, or any code added to the sync later | the alert's row in "Hypercare alerts that need action" or the sync's code; `digest --hours 1` |
 | `digest_failed` | the digest after a completed run refused or did not answer | run `digest --hours 1` by hand |
+| `missed_matches_failed` | the missed-match list after a completed run refused or did not answer (no missed-match email until fixed) | run `missed-matches` by hand |
 
 - Errors only: a clean run sends nothing, and so does a run whose only
   alerts are staff matters. The staff matters are a closed list:
   `waiting_for_staff`, `created_after_wait`, `no_phone_sign_up_needs_staff`,
   `max_writes_per_run_reached`, `shopify_pending_backlog`,
   `ac2_pending_would_create_backlog`, `customer_held_by_open_write`,
-  `create_rate_capped` and every `memberno_*` code. Every other alert is
+  `create_rate_capped` and every `memberno_*` code. `created_time_missing`
+  and the `memberno_*` codes with a sign-up are missed matches: their own
+  email, not an error ("Missed matches" above). Every other alert is
   emailed (`alert_unexpected`), so a new alert never goes silent. There is
   no heartbeat and no daily OK mail.
 - Once per problem per Singapore day: the same code is not sent again that
@@ -2668,7 +2909,18 @@ python directlocal\xb_member_sync.py probe --config <config>
 python directlocal\xb_member_sync.py backfill-registrations --config <config> [--apply] [--max N]
 python directlocal\xb_member_sync.py coverage --config <config>
 python directlocal\xb_member_sync.py backfill-members --config <config> [--apply] [--max N]
+python directlocal\xb_member_sync.py missed-matches --config <config>
+python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
+python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
+python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... [--apply]
+python directlocal\xb_member_sync.py link-undo-readers-ready --config <config> [--apply]
 ```
+
+`missed-matches`, `dismiss-missed-match` and `link-pair` (owner, 22 Dec
+2026) are described in "Missed matches" and "Linking a skipped pair" above.
+`missed-matches` is read-only like `digest` (no lock, no login) and exits 0,
+or 2 when refused; the others exit 0, or 2 when refused. `link-pair --undo`
+and `link-undo-readers-ready` need no login.
 
 `backfill-members` (#155 slice BF2a) is described in "Backfill of AutoCount
 members to Shopify" above. It exits 0, or 3 when an operator must look
@@ -2849,6 +3101,24 @@ Owner's user shown as creator of sync-created members. S1 adds the Owner
 session check; if the Owner's session is signed out, stop and switch to
 `dedicated`. No change to the bridge, book guard, live-book admission,
 ledger or installer.
+
+Sign-up match window (22 December 2026, owner INT-AUT268-007): the sign-up match
+window `memberno_link_window_minutes` default 60 -> 1440 (1 day) and range
+1-60 -> 1-1440, in both directions. Everything else unchanged: exact phone
+MemberNo only, both number forms a conflict, the next-morning create, the
+caps and the write switches.
+
+Missed matches and hand links (22 December 2026, owner INT-AUT268-008): a
+sign-up and an AutoCount member with the same phone MemberNo that the sync
+does not link become a missed-match case (own file beside the ledger), and
+the owner gets one email that day and a Monday reminder until it is linked
+or dismissed (`missed-matches`, `dismiss-missed-match`, the wrapper's
+missed-match route, the workflow's second event). `link-pair` links one
+owner-approved skipped pair, exactly as a normal match; no ledger hand edit.
+`link-pair --undo` undoes such a link through an undo record every reader
+honours (`link_undos.sqlite3`), only after `link-undo-readers-ready`.
+Unchanged: the match rules, the caps, the write switches and the ledger
+version.
 
 ## Open items
 
