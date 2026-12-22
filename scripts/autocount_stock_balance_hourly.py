@@ -78,6 +78,7 @@ from autocount_stock_extract import (  # noqa: E402 - reuse, the daily extractor
     sanitize_error,
 )
 from csv_safety import safe_csv_row  # noqa: E402
+import autocount_consignment_month as consignment_month  # noqa: E402 - #197 monthly consignment and stock issue units.
 import autocount_stock_analysis as analysis  # noqa: E402 - #292 S2 nightly buying-analysis files.
 
 JOB = "ac2_hourly_stock_balance"
@@ -780,7 +781,7 @@ def timezone_database_available():
 def settings_sha256(settings):
     """sha256 of the validated settings (manifest source.settings_sha256 and --dry-run-config).
 
-    #292 S4 (G2 L1), #246 L8-A: while analysis.purchasing or analysis.adjustments is off, its block
+    #292 S4 (G2 L1), #246 L8-A: while an optional block (analysis.OPTIONAL_BLOCKS) is off, that block
     (the default one included) is left out, the same rule as the analysis settings_digest. So
     pulling that code does not change the hash of settings that do not switch it on.
     """
@@ -1062,6 +1063,10 @@ class SqlServerSession:
 
     def read_analysis_adjustments(self, sql, params):
         """#246 L8-A: the adjustment read (autocount_stock_analysis.adjustments_query)."""
+        return self._fetch_dicts(sql, params)
+
+    def read_consignment(self, sql, params):
+        """#197 S1: one consignment or stock issue read (autocount_consignment_month.queries)."""
         return self._fetch_dicts(sql, params)
 
     def read_sync(self):
@@ -2488,7 +2493,17 @@ def published_adjustments_ok(root):
         return False
 
 
-def plan_analysis(archive_root, delivery_root, last_day, force, purchasing=False, adjustments=False):
+def published_consignment_ok(root):
+    """True when the analysis manifest in root carries a published consignment block (#197 S1)."""
+    try:
+        data = json.loads((Path(root) / analysis.MANIFEST_NAME).read_text(encoding="utf-8"))
+        return isinstance(data.get("consignment"), dict) and data["consignment"].get("status") == ANALYSIS_PUBLISHED
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def plan_analysis(archive_root, delivery_root, last_day, force, purchasing=False, adjustments=False,
+                  consignment=False):
     """(due, archive_day). Due on the first successful run after local midnight: when the archive
     or the Drive copy has no set for last_day yet. A failed build or publish is retried by the next
     run, the same self-healing rule as the daily close. --backfill always rebuilds.
@@ -2498,7 +2513,9 @@ def plan_analysis(archive_root, delivery_root, last_day, force, purchasing=False
     failed purchasing read or build is retried by the next run like any other analysis failure.
 
     #246 L8-A: likewise, with analysis.adjustments on the set is due while either copy's manifest
-    has no adjustments block, so the first run after switching it on adds the new fields."""
+    has no adjustments block, so the first run after switching it on adds the new fields.
+
+    #197 S1: with analysis.consignment on, its block follows the purchasing rule."""
     roots = [archive_root] + ([delivery_root] if delivery_root else [])
     days = [published_analysis_day(root) for root in roots]
     due = force or any(day is None or day < last_day.isoformat() for day in days)
@@ -2506,10 +2523,12 @@ def plan_analysis(archive_root, delivery_root, last_day, force, purchasing=False
         due = not all(published_purchasing_ok(root) for root in roots)
     if adjustments and not due:
         due = not all(published_adjustments_ok(root) for root in roots)
+    if consignment and not due:
+        due = not all(published_consignment_ok(root) for root in roots)
     return due, days[0]
 
 
-def read_analysis_rows(source, settings, environ, start, last_day):
+def read_analysis_rows(source, settings, environ, start, last_day, consignment=None):
     """The analysis read, on its own connection, after the hourly files are safe.
 
     Identity is checked again before the business read. It sits outside the hourly ChangeCount
@@ -2521,7 +2540,8 @@ def read_analysis_rows(source, settings, environ, start, last_day):
     read (the stock-state file needs it). With it off, adjust_rows is None. With analysis.purchasing
     on, the two purchasing reads follow on the same connection: purchasing is {"po_lines": rows,
     "gr_lines": rows}, or None when they failed (the buying files still build). With it off,
-    purchasing is None and nothing more is read.
+    purchasing is None and those reads are skipped. consignment is the night's ConsignmentRun
+    (#197 S1) or None: it reads last, keeps its own rows and never raises.
     """
     cfg = settings["analysis"]
     with source.open_session() as session:
@@ -2531,15 +2551,17 @@ def read_analysis_rows(source, settings, environ, start, last_day):
         if analysis.adjustments_enabled(cfg):
             adjust_rows = session.read_analysis_adjustments(
                 analysis.adjustments_query(cfg), analysis.adjustments_params(cfg, last_day))
-        if not analysis.purchasing_enabled(cfg):
-            return rows, None, adjust_rows
-        try:
-            purchasing = {
-                name: session.read_purchasing(sql, analysis.purchasing_params(last_day))
-                for name, sql in analysis.purchasing_queries().items()
-            }
-        except Exception:  # noqa: BLE001 - lock, SQL or column failure: purchasing only.
-            purchasing = None
+        purchasing = None
+        if analysis.purchasing_enabled(cfg):
+            try:
+                purchasing = {
+                    name: session.read_purchasing(sql, analysis.purchasing_params(last_day))
+                    for name, sql in analysis.purchasing_queries().items()
+                }
+            except Exception:  # noqa: BLE001 - lock, SQL or column failure: purchasing only.
+                purchasing = None
+        if consignment is not None:
+            consignment.read(session)
         return rows, purchasing, adjust_rows
 
 
@@ -2562,8 +2584,9 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
         return result
     began = monotonic()
     last_day = work["today"] - timedelta(days=1)
+    consignment_on = analysis.consignment_enabled(cfg)
     due, archive_day = plan_analysis(archive_root, delivery_root, last_day, force, analysis.purchasing_enabled(cfg),
-                                     analysis.adjustments_enabled(cfg))
+                                     analysis.adjustments_enabled(cfg), consignment_on)
     result["published_close_day"] = archive_day
     if not due:
         result["status"] = ANALYSIS_NOT_DUE
@@ -2576,15 +2599,25 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
     purchasing_on = analysis.purchasing_enabled(cfg)
     if purchasing_on:
         result["purchasing_status"] = ANALYSIS_FAILED
+    tag = run_id[:8]
+    consignment = None
+    if consignment_on:
+        # #197 S1: these keys exist only with consignment on, so the build history is unchanged while off.
+        result["consignment_status"] = ANALYSIS_FAILED
+        result["consignment_failure_class"] = consignment_month.FAILURE_READ
+        store = consignment_month.ClosedMonthStore(
+            archive_root, delivery_root, cfg["consignment"]["first_month"], publish_verified_set, replace_atomic, tag)
+        consignment = consignment_month.ConsignmentRun(cfg, store, last_day, gzip_json_bytes)
     try:
         rows, purchasing_rows, adjust_rows = read_analysis_rows(
-            source, settings, environ, analysis.window_from(first, last_day, cfg), last_day)
+            source, settings, environ, analysis.window_from(first, last_day, cfg), last_day, consignment)
     except Exception:  # noqa: BLE001 - identity, lock, SQL or credential failure: analysis only.
         result["failure_class"] = FAILURE_ANALYSIS_READ
         if purchasing_on:
             result["purchasing_failure_class"] = FAILURE_PURCHASING_READ
         return result
-    tag = run_id[:8]
+    if consignment_on:
+        result["consignment_failure_class"] = consignment_month.FAILURE_BUILD
     try:
         items = ledger["items"]
         rows_cfg = settings["rows"]
@@ -2639,6 +2672,14 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
                     purchasing = {"status": ANALYSIS_FAILED, "failure_class": FAILURE_PURCHASING_BUILD}
             parts = dict(parts, purchasing=purchasing)
             result["purchasing_failure_class"] = purchasing["failure_class"]
+        if consignment_on:
+            # #197 S1: closes and delivers every month that is due, then adds the month-to-date file to
+            # this set. Its failure is reported in its own block and never stops the buying files.
+            night = consignment.finish(items, header, written_at)
+            entries += night.entries
+            files += night.files
+            parts = dict(parts, consignment=night.block)
+            result["consignment_failure_class"] = night.block["failure_class"]
         manifest = analysis.manifest_payload(dict(header, built_at=written_at), files, parts)
         manifest_data = json_bytes(manifest)
         entries.append((analysis.MANIFEST_NAME, manifest_data))
@@ -2654,9 +2695,13 @@ def run_analysis(settings, source, environ, archive_root, delivery_root, work, r
         result["failure_class"] = FAILURE_ANALYSIS_PUBLISH
         if purchasing_on:
             result["purchasing_failure_class"] = FAILURE_ANALYSIS_PUBLISH
+        if consignment_on:
+            result["consignment_failure_class"] = FAILURE_ANALYSIS_PUBLISH
         return result
     if purchasing_on and result["purchasing_failure_class"] is None:
         result["purchasing_status"] = ANALYSIS_PUBLISHED
+    if consignment_on and result["consignment_failure_class"] is None:
+        result["consignment_status"] = ANALYSIS_PUBLISHED
     result.update(
         status=ANALYSIS_PUBLISHED,
         published_close_day=last_day.isoformat(),
@@ -2684,6 +2729,8 @@ def build_history_line(status, analysis_result, source, exit_code, recorded_at):
         "analysis_seconds": analysis_result["seconds"],
         "purchasing_status": analysis_result["purchasing_status"],
         "purchasing_failure_class": analysis_result["purchasing_failure_class"],
+        **{key: analysis_result[key] for key in ("consignment_status", "consignment_failure_class")
+           if key in analysis_result},
         "files": [{"name": f["name"], "sha256": f["sha256"], "bytes": f["bytes"]}
                   for f in analysis_result.get("files") or []],
         "manifest_sha256": analysis_result["manifest_sha256"],
@@ -3071,6 +3118,11 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
                      for name, sql in analysis.purchasing_queries().items()}
                     if analysis.purchasing_enabled(settings["analysis"]) else {}
                 ),
+                **(
+                    {"analysis_consignment_" + name: query_sha256(sql)
+                     for name, sql in consignment_month.query_texts(settings["analysis"]).items()}
+                    if analysis.consignment_enabled(settings["analysis"]) else {}
+                ),
             },
             "settings_sha256": settings_sha256(settings),
             "git_commit": git_commit(),
@@ -3347,6 +3399,10 @@ def run_hourly(settings, source=None, environ=None, clock=None, sleep=time.sleep
         # #292 S4: only with purchasing on, so the status file is unchanged while it is off.
         status["analysis_purchasing_status"] = analysis_result["purchasing_status"]
         status["analysis_purchasing_failure_class"] = analysis_result["purchasing_failure_class"]
+    if analysis.consignment_enabled(settings["analysis"]):
+        # #197 S1: the same rule for consignment. Null when this run built nothing.
+        status["analysis_consignment_status"] = analysis_result.get("consignment_status")
+        status["analysis_consignment_failure_class"] = analysis_result.get("consignment_failure_class")
     if settings["analysis"]["enabled"]:
         # #292: only with the analysis on. written / failed when this run attempted a build,
         # null otherwise. A failed history line or write never changes the run's status or exit code.
@@ -3884,6 +3940,8 @@ def main(argv=None, source=None, environ=None, clock=None, alert_transport=None,
             "message": manifest["message"],
             **({"analysis_purchasing_status": status["analysis_purchasing_status"]}
                if "analysis_purchasing_status" in status else {}),
+            **({"analysis_consignment_status": status["analysis_consignment_status"]}
+               if "analysis_consignment_status" in status else {}),
             **({"analysis_history_status": status["analysis_history_status"]}
                if "analysis_history_status" in status else {}),
         }
@@ -3906,6 +3964,9 @@ def run_exit_code(status):
         return EXIT_FAILED
     if status.get("analysis_purchasing_status") == ANALYSIS_FAILED:
         # #292 S4: a purchasing failure is visible too; the buying files were still published.
+        return EXIT_FAILED
+    if status.get("analysis_consignment_status") == ANALYSIS_FAILED:
+        # #197 S1: the same rule for a consignment failure.
         return EXIT_FAILED
     # alert_status and analysis_history_status are deliberately not read: neither the alert outcome
     # nor the local build history ever changes the exit code.

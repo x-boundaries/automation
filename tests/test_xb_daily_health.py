@@ -291,6 +291,9 @@ class RuleTests(unittest.TestCase):
               "analysis_purchasing_failure_class": "purchasing_read_failed"}, "WARN", ["analysis_failed"]),
             ({"analysis_failure_class": None, "analysis_purchasing_status": "failed",
               "analysis_purchasing_failure_class": "purchasing_build_failed"}, "WARN", ["analysis_failed"]),
+            # A consignment-only failure (#197): same rule.
+            ({"analysis_failure_class": None, "analysis_consignment_status": "failed",
+              "analysis_consignment_failure_class": "consignment_record_failed"}, "WARN", ["analysis_failed"]),
             # Both set: one reason, never two.
             ({"analysis_failure_class": "analysis_read_failed", "analysis_purchasing_status": "failed",
               "analysis_purchasing_failure_class": "purchasing_read_failed"}, "WARN", ["analysis_failed"]),
