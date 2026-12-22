@@ -9664,6 +9664,181 @@ class ImportCleanTableTests(ImportTestCase):
         self.assertEqual(sync.decide_ac2_to_shopify(member, [], None, ctx).code, "bf2_member_linked_elsewhere")
 
 
+class ImportBirthDateGuardTests(ImportTestCase):
+    """#268 row 41: AutoCount's placeholder birth dates (1753-01-01,
+    1900-01-01) and a date in the future give no birthday month and are
+    counted; every other date gives its month as before."""
+
+    TEXT = Bf2CreateInputTests.TEXT
+
+    def months(self) -> dict[str, str | None]:
+        """Each created customer's birthday month by email (None: no month sent)."""
+
+        return {c["email"]: next((m["value"] for m in c["metafields"] if m["key"] == self.TEXT["key"]), None) for c in self.shopify.created}
+
+    def call(self, **kwargs) -> dict:
+        return self.import_call(birthday_month_metafield=self.TEXT, **kwargs)
+
+    def test_a_placeholder_or_future_birth_date_is_created_without_a_month_and_counted(self):
+        tomorrow = (self.now.astimezone(SGT_TZ) + timedelta(days=1)).strftime("%Y-%m-%d")
+        dates = ("1753-01-01", "1900-01-01", "1900-12-31", tomorrow, f"{self.now.year + 1}-01-01")
+        for n, dob in enumerate(dates, 1):
+            self.add(f"IMPB{n:02d}", phone=plus(sg(n)), email=em(n), dob=dob)
+        dry = self.call()
+        self.assertEqual((dry["counts"]["bf2_would_create"], dry["counts"]["bf2_dob_placeholder"]), (5, 5))
+        self.assertEqual(self.shopify.created, [])
+        result = self.call(apply=True)
+        self.assertEqual(self.months(), {em(n): None for n in range(1, 6)})
+        self.assertEqual((result["counts"]["bf2_created"], result["counts"]["bf2_dob_placeholder"]), (5, 5))
+        self.assert_private(result)
+
+    def test_a_real_birth_date_keeps_its_month_and_is_not_counted(self):
+        # 2000-01-01 stays January: the sync itself writes 2000-MM-01.
+        cases = {"1990-05-20": "May", "2000-03-01": "March", "2000-01-01": "January", "1901-01-01": "January", self.today(): "October"}
+        for n, dob in enumerate(cases, 1):
+            self.add(f"IMPB{n:02d}", phone=plus(sg(n)), email=em(n), dob=dob)
+        for result in (self.call(), self.call(apply=True)):
+            self.assertNotIn("bf2_dob_placeholder", result["counts"])
+        self.assertEqual(self.months(), {em(n): month for n, month in enumerate(cases.values(), 1)})
+
+    def test_only_a_member_that_is_created_is_counted(self):
+        self.add("IMPB01", phone=plus(sg(1)), email=em(1), dob="1900-01-01")  # linked: no month is sent
+        self.shop(1, email=em(1))
+        self.add("IMPB02", phone=plus(sg(2)), email=None, dob="1900-01-01")  # phone only: never created
+        self.add("IMPB03", phone=plus(sg(3)), email=em(3), dob="1900-01-01")
+        self.shopify.create_mode = "rejected"
+        for result in (self.call(), self.call(apply=True)):
+            self.assertEqual(result["counts"].get("bf2_dob_placeholder", 0), result["counts"].get("bf2_would_create", 0))
+        self.assertEqual(result["stopped"], "bf2_create_rejected")
+
+    def test_the_shared_month_rule_reads_the_singapore_date(self):
+        # 23:30 UTC on 30 June is already 1 July in Singapore.
+        value = lambda dob, **kwargs: sync.birthday_metafield_value(dob, "single_line_text_field", **kwargs)
+        self.assertEqual((value("2026-07-01", today="2026-07-01"), value("2026-07-02", today="2026-07-01")), ("July", None))
+        self.now = datetime(2027, 6, 30, 23, 30, tzinfo=timezone.utc)
+        self.add("IMPB01", phone=plus(sg(1)), email=em(1), dob="2027-07-01")
+        self.add("IMPB02", phone=plus(sg(2)), email=em(2), dob="2027-07-02")
+        self.assertEqual(self.call(apply=True)["counts"]["bf2_dob_placeholder"], 1)
+        self.assertEqual(self.months(), {em(1): "July", em(2): None})
+
+    def test_without_a_given_date_the_shared_month_rule_still_refuses(self):
+        # The birthday fill tool calls it with two arguments.
+        for dob in ("1753-01-01", "1900-01-01", "2999-01-01"):
+            for kind in ("single_line_text_field", "number_integer"):
+                with self.subTest(dob=dob, kind=kind):
+                    self.assertIsNone(sync.birthday_metafield_value(dob, kind))
+        self.assertEqual(sync.birthday_metafield_value("2000-01-01", "number_integer"), "1")
+
+
+class ImportForeignMemberNoTests(ImportTestCase):
+    """#268 row 41 (owner, 18 Dec 2026: a foreign number is read in full): with
+    no usable MobilePhone, a member number that is a foreign mobile is the
+    member's phone, in the import only."""
+
+    OTHER_FOREIGN = "44" + "7700" + "900" + "123"  # a number reserved for fiction
+
+    def test_searched_and_sent_in_full(self):
+        for member_no, digits in ((FOREIGN_DIGITS, FOREIGN_DIGITS), (" " + FOREIGN_DIGITS + " ", FOREIGN_DIGITS), ("+" + FOREIGN_DIGITS, FOREIGN_DIGITS),
+                                  (self.OTHER_FOREIGN, self.OTHER_FOREIGN), ("+" + NINE_DIGITS, NINE_DIGITS), (plus(sg(1)), sg(1))):
+            with self.subTest(member_no_length=len(member_no), plus="+" in member_no):
+                self.fresh()
+                self.add(member_no, phone=None, email=em(1))
+                searched = []
+                real = self.shopify.find_by_phone
+                self.shopify.find_by_phone = lambda number: (searched.append(number), real(number))[1]
+                self.assertEqual(self.import_call()["counts"]["bf2_would_create"], 1)
+                self.assertEqual((searched, self.shopify.created), ([plus(digits)], []))
+                result = self.import_call(apply=True)
+                self.assertEqual([c["phone"] for c in self.shopify.created], [plus(digits)])
+                self.assertEqual(result["stopped"], None)  # the consent read-back knows a phone was sent
+                self.assertNotIn(digits, json.dumps(result))
+
+    def test_links_the_customer_who_holds_the_number(self):
+        self.add(FOREIGN_DIGITS, phone=None, email=None)
+        self.shopify.add(customer(1, phone=plus(FOREIGN_DIGITS), tags=()))
+        self.assertEqual(self.import_call(apply=True)["counts"]["bf2_linked"], 1)
+        self.assertEqual(self.link_rows(), {FOREIGN_DIGITS: (gid(1), "matched", "bf2_phone_and_name")})
+
+    def test_another_name_on_the_number_is_held(self):
+        self.add(FOREIGN_DIGITS, phone=None, email=em(1))
+        self.shopify.add(customer(1, first="Bravo", last="Other", phone=plus(FOREIGN_DIGITS), tags=()))
+        self.assertEqual(self.outcome(self.import_call(apply=True), FOREIGN_DIGITS), ["bf2_phone_other_name"])
+        self.assertEqual(self.shopify.created, [])
+
+    def test_a_number_that_is_not_a_phone_sends_no_phone(self):
+        for member_no in ("M0001", "12345", GENERATOR_LIKE, NINE_DIGITS, "0" + FOREIGN_DIGITS, sg(1) + "2", FOREIGN_DIGITS + "AT", FOREIGN_DIGITS[:-1] + "-1",
+                          "1" * 16, "+" + "12345", "+0" + FOREIGN_DIGITS):
+            with self.subTest(length=len(member_no), first=member_no[0]):
+                self.fresh()
+                self.add(member_no, phone=None, email=em(1))
+                self.assertEqual(self.import_call(apply=True)["counts"]["bf2_created"], 1)
+                self.assertNotIn("phone", self.shopify.created[0])
+
+    def test_mobile_phone_still_wins(self):
+        self.add(FOREIGN_DIGITS, phone=plus(sg(1)), email=em(1))
+        self.import_call(apply=True)
+        self.assertEqual([c["phone"] for c in self.shopify.created], [plus(sg(1))])
+
+    def test_a_number_two_members_hold_is_held_for_both(self):
+        for first, second in ((FOREIGN_DIGITS, "+" + FOREIGN_DIGITS), ("+" + FOREIGN_DIGITS, "IMPF02")):
+            with self.subTest(second_is_plus=second.startswith("+")):
+                self.fresh()
+                self.add(first, phone=None, email=em(1))
+                self.add(second, "Bravo Other", phone=plus(FOREIGN_DIGITS) if second == "IMPF02" else None, email=em(2))
+                result = self.import_call(apply=True)
+                self.assertEqual((result["counts"]["bf2_phone_shared_in_ac2"], self.shopify.created), (2, []))
+
+    def test_a_shared_number_with_a_digit_added_is_held_not_sent(self):
+        # Staff key a family member as the number + a digit 2-9; that is nobody's phone.
+        for holder, kwargs in ((FOREIGN_DIGITS, {}), ("+" + FOREIGN_DIGITS, {}), ("IMPF01", {"phone": plus(FOREIGN_DIGITS)})):
+            with self.subTest(holder_length=len(holder)):
+                self.fresh()
+                self.add(holder, email=em(1), **kwargs)
+                self.add(FOREIGN_DIGITS + "2", "Bravo Other", phone=None, email=em(2))
+                result = self.import_call(apply=True)
+                self.assertEqual(self.outcome(result, FOREIGN_DIGITS + "2"), ["bf2_phone_shared_in_ac2"])
+                self.assertEqual([c["phone"] for c in self.shopify.created], [plus(FOREIGN_DIGITS)])
+
+    def uncertain_create(self) -> None:
+        self.add(FOREIGN_DIGITS, phone=None, email=em(1))
+        self.shopify.create_mode = "uncertain"
+        self.assertEqual(self.import_call(apply=True)["stopped"], "bf2_create_uncertain")
+        self.shopify.create_mode = "ok"
+
+    def test_an_uncertain_create_settles_by_an_import_call_and_by_the_live_run(self):
+        for settle in (lambda: self.import_call(apply=True), lambda: self.run_sync("ac2_to_shopify")):
+            for landed, code in ((True, "uncertain_write_resolved_linked"), (False, "uncertain_write_settled_not_found")):
+                with self.subTest(code=code):
+                    self.fresh()
+                    self.uncertain_create()
+                    if landed:
+                        self.shopify.add(customer(1, first="Alpha Tester", last=None, phone=plus(FOREIGN_DIGITS), email=em(1), tags=()))
+                    self.now += timedelta(minutes=61)
+                    self.assertEqual(settle()["counts"].get(code), 1)
+
+    def test_an_uncertain_create_stays_open_after_the_phone_changed(self):
+        self.uncertain_create()
+        self.ac2.members[0] = replace(self.ac2.members[0], mobile_phone=plus(sg(2)))
+        self.now += timedelta(minutes=61)
+        self.assertEqual(self.import_call(apply=True)["counts"]["uncertain_write_identity_changed"], 1)
+
+    def test_a_refused_create_is_held_and_not_sent_again(self):
+        self.add(FOREIGN_DIGITS, phone=None, email=em(1))
+        self.shopify.create_mode = "rejected"
+        self.assertEqual(self.import_call(apply=True)["stopped"], "bf2_create_rejected")
+        self.shopify.create_mode = "ok"
+        self.assertEqual(self.outcome(self.import_call(apply=True), FOREIGN_DIGITS), ["bf2_create_rejected_held"])
+        self.assertEqual(self.shopify.created, [])
+
+    def test_the_live_run_still_reads_no_phone_from_a_foreign_member_number(self):
+        self.run_sync("ac2_to_shopify")
+        self.shopify.add(customer(1, phone=plus(FOREIGN_DIGITS), tags=()))
+        self.ac2.add(ac2m(FOREIGN_DIGITS, email=em(2)), log=True)
+        result = self.run_sync("ac2_to_shopify")
+        self.assertEqual((result["counts"]["shopify_customer_created"], self.links().get(gid(1))), (1, None))
+        self.assertNotIn("phone", self.shopify.created[0])
+
+
 class ImportRefusedDomainsConfigTests(unittest.TestCase):
     """H5's config reader is default-deny (design 5, I1b): a list of at most 20 lowercase domains, each
     ``^[a-z0-9.-]{3,253}$`` with a dot inside and no empty label; every other value is refused. The
