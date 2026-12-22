@@ -6,5 +6,6 @@
   "result": "completed",
   "exit": 0,
   "refusal_code": null,
-  "run_stopped": null
+  "run_stopped": null,
+  "busy_since": null
 }

@@ -586,12 +586,12 @@ class MissedMatchTests(WrapperTestCase):
             _c, _s, _o, err, _p = self.go(runner, now=TUE)
             self.assertNotIn("missed-matches", runner.commands())
             self.assertEqual(self.missed_status(err)["member_sync_missed_match"], "skipped_not_completed")
-        ticks = iter([0.0, 536.0])  # started, then after the digest: no room for the read and two POSTs
+        ticks = iter([0.0, 516.0])  # started, then after the digest: no room for the read and two POSTs
         runner = FakeRunner(missed_answer=missed(case(1)))
         _c, _s, _o, err, poster = self.go(runner, now=TUE, clock=lambda: next(ticks))
         self.assertEqual((runner.commands(), poster.posts), (["run", "digest"], []))
         self.assertEqual(self.missed_status(err)["member_sync_missed_match"], "skipped_no_time")
-        ticks = iter([0.0, 535.0])
+        ticks = iter([0.0, 515.0])
         _c, _s, _o, _e, poster = self.go(runner, now=TUE, clock=lambda: next(ticks))
         self.assertEqual(len(self.missed_posts(poster)), 1)
 

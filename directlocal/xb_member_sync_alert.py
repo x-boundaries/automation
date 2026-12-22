@@ -76,8 +76,10 @@ SEND_TIMEOUT_MAX = 20
 DIGEST_HOURS = 1
 # #268 row 23: the missed-match read and its POST run only when they still fit inside the task
 # limit, with a margin; a run too long for them leaves the cases for the next run (15 minutes on).
+# #325 row 6: the margin ends this path at 570 seconds too, 15 before the did-it-run wrapper
+# (xb_task_run_status.py) stops this file, so that stop never cuts off an email.
 TASK_LIMIT_SECONDS = 600
-TASK_MARGIN_SECONDS = 10
+TASK_MARGIN_SECONDS = 30
 MISSED_TIMEOUT_SECONDS = 15
 EXIT_STOPPED = 1  # the run was stopped by RUN_TIMEOUT_SECONDS (the task's own "operator must look")
 
