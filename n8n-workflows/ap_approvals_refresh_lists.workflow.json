@@ -140,7 +140,7 @@
             },
             {
               "name": "fields",
-              "value": "nextPageToken,files(id,name,parents,modifiedTime)"
+              "value": "nextPageToken,incompleteSearch,files(id,name,parents,modifiedTime)"
             },
             {
               "name": "pageSize",
@@ -149,6 +149,18 @@
             {
               "name": "spaces",
               "value": "drive"
+            },
+            {
+              "name": "corpora",
+              "value": "allDrives"
+            },
+            {
+              "name": "includeItemsFromAllDrives",
+              "value": "true"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
             }
           ]
         },
@@ -180,7 +192,7 @@
         0
       ],
       "parameters": {
-        "jsCode": "// Every hour at :45 (#197 v2): finds the three AutoCount list files in the AR/AP export folder by exact name,\n// exactly one of each (the AR/AP export rewrites them hourly at :30; the AC2 lists export puts its two next to\n// them). One item per file goes on to be downloaded. Nothing is written here.\n// - ap_parties_latest.csv     every AutoCount creditor: code, name, active\n// - ac2_accounts_latest.csv   every GL account: code, name, type, active\n// - ac2_tax_codes_latest.csv  every purchase tax code: code, rate, description\nconst ID_RE = /^[A-Za-z0-9_-]{10,100}$/;\nconst TAB_RE = /^[A-Za-z0-9 _-]{1,50}$/;\nconst NAMES = ['ap_parties_latest.csv', 'ac2_accounts_latest.csv', 'ac2_tax_codes_latest.csv'];\nconst settings = $('Approval Settings').first().json;\nif (typeof settings.spreadsheet_id !== 'string' || !ID_RE.test(settings.spreadsheet_id)\n  || typeof settings.lists_tab !== 'string' || !TAB_RE.test(settings.lists_tab)\n  || typeof settings.ac2_folder_id !== 'string' || !ID_RE.test(settings.ac2_folder_id)) {\n  throw new Error('AP_SETTINGS_INVALID: Approval Settings are missing or still placeholders');\n}\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken) {\n  throw new Error('AP_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\nreturn NAMES.map((name) => {\n  const found = answer.body.files.filter((f) => f && f.name === name && typeof f.id === 'string'\n    && Array.isArray(f.parents) && f.parents.includes(settings.ac2_folder_id));\n  if (found.length === 0) throw new Error('AP_LISTS_FILE_MISSING: ' + name);\n  if (found.length > 1) throw new Error('AP_LISTS_FILE_DUPLICATE: ' + name);\n  return { json: { name, file_id: found[0].id, modified: String(found[0].modifiedTime || '') } };\n});"
+        "jsCode": "// Every hour at :45 (#197 v2): finds the three AutoCount list files in the AR/AP export folder by exact name,\n// exactly one of each (the AR/AP export rewrites them hourly at :30; the AC2 lists export puts its two next to\n// them). One item per file goes on to be downloaded. Nothing is written here.\n// - ap_parties_latest.csv     every AutoCount creditor: code, name, active\n// - ac2_accounts_latest.csv   every GL account: code, name, type, active\n// - ac2_tax_codes_latest.csv  every purchase tax code: code, rate, description\nconst ID_RE = /^[A-Za-z0-9_-]{10,100}$/;\nconst TAB_RE = /^[A-Za-z0-9 _-]{1,50}$/;\nconst NAMES = ['ap_parties_latest.csv', 'ac2_accounts_latest.csv', 'ac2_tax_codes_latest.csv'];\nconst settings = $('Approval Settings').first().json;\nif (typeof settings.spreadsheet_id !== 'string' || !ID_RE.test(settings.spreadsheet_id)\n  || typeof settings.lists_tab !== 'string' || !TAB_RE.test(settings.lists_tab)\n  || typeof settings.ac2_folder_id !== 'string' || !ID_RE.test(settings.ac2_folder_id)) {\n  throw new Error('AP_SETTINGS_INVALID: Approval Settings are missing or still placeholders');\n}\nconst answer = $input.first().json;\nif (!answer || answer.statusCode !== 200 || !answer.body || !Array.isArray(answer.body.files) || answer.body.nextPageToken) {\n  throw new Error('AP_DRIVE_SEARCH_FAILED: HTTP ' + (answer && answer.statusCode));\n}\n// Google did not look everywhere, so a file it did not list may still be there: stop, create and read nothing.\nif (answer.body.incompleteSearch === true) throw new Error('AP_DRIVE_SEARCH_INCOMPLETE');\nreturn NAMES.map((name) => {\n  const found = answer.body.files.filter((f) => f && f.name === name && typeof f.id === 'string'\n    && Array.isArray(f.parents) && f.parents.includes(settings.ac2_folder_id));\n  if (found.length === 0) throw new Error('AP_LISTS_FILE_MISSING: ' + name);\n  if (found.length > 1) throw new Error('AP_LISTS_FILE_DUPLICATE: ' + name);\n  return { json: { name, file_id: found[0].id, modified: String(found[0].modifiedTime || '') } };\n});"
       },
       "onError": "continueErrorOutput"
     },
@@ -204,6 +216,10 @@
             {
               "name": "alt",
               "value": "media"
+            },
+            {
+              "name": "supportsAllDrives",
+              "value": "true"
             }
           ]
         },
@@ -482,7 +498,7 @@
         -560
       ],
       "parameters": {
-        "content": "## AP Approvals - Refresh Lists\nKeeps the `Lists` tab of the `AP approvals` Sheet in step with AutoCount, so the supplier table's drop-downs, Add Row and Sync know which creditors, accounts and purchase tax codes exist.\n\n**Starts:** every hour at :45 (Singapore time, after the AR/AP export at :30), or Run Once By Hand.\n**Reads:** `ap_parties_latest.csv`, `ac2_accounts_latest.csv` and `ac2_tax_codes_latest.csv` in the AR/AP export folder (exactly one of each), and the Lists tab.\n**Does:** writes the three lists (codes, names, active flags, types, rates) and their as-at time into the Lists tab, blanks rows that are no longer needed, and reads every cell back.\n**Never:** writes the Approvals or Suppliers tab, the queue folders or AutoCount.\n**Stops:** a missing, doubled or unreadable file, or a failed write -> one CONSIGN-INV alert (fixed code only), the last lists stay, the run ends as failed.\nDetails: docs/ap_approvals.md.",
+        "content": "## AP Approvals - Refresh Lists\nKeeps the `Lists` tab of the `AP approvals` Sheet in step with AutoCount, so the supplier table's drop-downs, Add Row and Sync know which creditors, accounts and purchase tax codes exist.\n\n**Starts:** every hour at :45 (Singapore time, after the AR/AP export at :30), or Run Once By Hand.\n**Reads:** `ap_parties_latest.csv`, `ac2_accounts_latest.csv` and `ac2_tax_codes_latest.csv` in the AR/AP export folder, in My Drive or a shared drive (exactly one of each), and the Lists tab.\n**Does:** writes the three lists (codes, names, active flags, types, rates) and their as-at time into the Lists tab, blanks rows that are no longer needed, and reads every cell back.\n**Never:** writes the Approvals or Suppliers tab, the queue folders or AutoCount.\n**Stops:** a missing, doubled or unreadable file, or a failed write -> one CONSIGN-INV alert (fixed code only), the last lists stay, the run ends as failed.\nDetails: docs/ap_approvals.md.",
         "height": 440,
         "width": 760
       }

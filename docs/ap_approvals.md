@@ -31,7 +31,9 @@ every day 09:00           --> AP Approvals - Daily Notices --> accounts: what wa
 | `n8n-workflows/ap_approvals_refresh_lists.workflow.json` | AP Approvals - Refresh Lists | every hour at :45, or by hand | copies the AutoCount creditors, GL accounts and tax codes from the AR/AP export folder into the `Lists` tab (read back) |
 
 All five use the Google Drive OAuth2 credential of the intake account (digital@) for Drive and for the Sheets API
-(the Drive scope covers the Sheet's values; no separate Sheets credential). Errors go through `XB Ops Alert Email`
+(the Drive scope covers the Sheet's values; no separate Sheets credential). Every Drive call includes shared drives, so
+the queue folders and the AR/AP export folder may be in My Drive or in a shared drive; only the folder ids in Approval
+Settings say which (the live copies: [Shared drives](#shared-drives-update-the-live-copies)). Errors go through `XB Ops Alert Email`
 under the consignment check's system `CONSIGN-INV`, with keys starting `ap_approvals:`. The shared Sheet and hash
 code lives in `n8n-workflows/shared/xb_ap_approvals.js`; `python n8n-workflows/scripts/generate_ap_approvals_code.py`
 copies it into the Code nodes (edit the shared file, never a node).
@@ -257,7 +259,8 @@ the next run that works acts on them.
 | `AP_SHEET_ROW_MOVED`, `AP_SHEET_WRITE_NOT_READ_BACK` | rows moved while the sync wrote, or the protection blocks digital@ | check those rows; the next run sets them again |
 | `AP_QUEUE_FILE_DUPLICATE` | two files with the same name in one queue folder | move the older one out of the folder |
 | `AP_QUEUE_TOO_MANY_FILES` | more than 1000 files in the queue folders | archive old files of finished rows (`POSTED` or `CANCELLED` long ago) into a subfolder |
-| `AP_DRIVE_*`, `AP_QUEUE_FILE_NOT_SAVED` | a Drive call or read-back failed | check Drive; the next run tries again |
+| `AP_DRIVE_SEARCH_INCOMPLETE` | Google answered a file search without looking in every drive, so "not found" proves nothing; the run stopped before it created, changed or copied any file | nothing at first: Sync and Refresh Lists try again on their next run; for a consignment invoice, run its email again. If it keeps coming, tell the automation owner |
+| `AP_DRIVE_*` (any other), `AP_QUEUE_FILE_NOT_SAVED` | a Drive call or read-back failed (for a folder just moved: a wrong folder id, or digital@ has no access to it) | check Drive and the folder ids; the next run tries again |
 | `AP_PENDING_MISSING`, `AP_PENDING_INVALID` | an approved row's stored invoice data is gone or damaged | delete that row (and any damaged pending file), then run its email again in the consignment check: the row and its pending file are added again |
 | `AP_RESULT_FILE_INVALID` | a result file from the poster could not be read | check the poster on the AutoCount server |
 | `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand); nothing was copied | check that PI in AutoCount and the poster version; the alert repeats every run until the next answer arrives |
@@ -328,10 +331,10 @@ Running the email again files nothing twice, sends no second notice, and adds th
       `live_kinds`); read back that the Code nodes and notes match the export and nothing else changed. The notice
       email is published, so `PUT` it and then `POST /workflows/<id>/activate`, and read back `active` true and
       `activeVersionId` equal to the new `versionId`: after a `PUT` alone, callers keep running the old version and
-      the first Daily Notices run fails with `AP_NOTICE_FAILED`. AP Approvals - Add Row and AP Approvals - Save Queue
-      File need no update: Save Queue File's export has not changed since step 2, and Add Row's differs only in the
-      shared `sheet` block's held-note helpers (`AP_NOTE_HELD`, `AP_NOTE_NOT_POSTED`, `apHeldNote`), which Add Row
-      never calls;
+      the first Daily Notices run fails with `AP_NOTICE_FAILED`. AP Approvals - Save Queue File and the Drive steps of
+      AP Approvals - Add Row have their own update, [Shared drives](#shared-drives-update-the-live-copies): do it before
+      this step if it has not been done. The rest of Add Row's newer export is v2 (its own steps below) and the
+      held-note helpers, which Add Row never calls;
    2. publish AP Approvals - Save Queue File, then AP Approvals - Add Row (skip any already published in step 2;
       both run only when called);
    3. activate Sync and Daily Notices;
@@ -381,6 +384,57 @@ Rollback for v2: deactivate Refresh Lists, and stop the reader (R5) from calling
 Sheet stay; the v1 copies of Add Row, Sync, Daily Notices and the notice email (the step 4 backups) do not know
 `NO_SUPPLIER` or approved v2, so re-apply them only after the bill rows are finished.
 
+### Shared drives: update the live copies
+
+The copies imported in step 2 do not tell Google to include shared drives. Google then leaves out the files of a folder
+in a shared drive and answers "not found" for them, so an invoice's queue file is missed or not saved. Do this step
+**before** any AP folder moves into a shared drive. It is safe to do early: for folders in My Drive nothing changes.
+
+Two workflows are live (published, run only when called): AP Approvals - Save Queue File and AP Approvals - Add Row.
+
+**Never import the whole Add Row export here:** it is v2 and reads the `Suppliers` and `Lists` tabs, so before the v2
+sheet step every row would stop with `AP_SHEET_READ_FAILED`. Replace only the steps in the table.
+
+| Workflow | Steps to take from the merged export |
+| --- | --- |
+| AP Approvals - Save Queue File | `Find File By Name`, `Decide Create Or Update`, `Create Empty File`, `Write File Content`, `Read File Back`, and the note `Start Here` |
+| AP Approvals - Add Row | `Look For Pending File`, `Pick Pending File`, `Download Pending File`, and the note `Start Here` |
+
+1. **Check first (read only).** `approval_rows` is `false` in the consignment check, Sync is off, the `pending/` folder
+   and the Sheet have no made-up row left from an earlier try. In both workflows the steps in the table match the merged
+   export except for this change (the shared-drive parameters, `incompleteSearch` and its stop, the note's text). Anything else that
+   differs: stop and report.
+2. **Back up.** Export both live workflows with the date in the file name, outside this repository.
+3. **Update** Save Queue File, then Add Row: replace the `parameters` of the steps in the table and nothing else. Keep
+   each step's id and credential, all settings, workflow ids and connections. Both are published, so `PUT` each one and
+   then `POST /workflows/<id>/activate`: after a `PUT` alone, callers keep running the old version.
+4. **Read back** each workflow: `active` is true, `activeVersionId` equals the new `versionId`, every step in the table
+   equals the merged export, and nothing else differs from the backup.
+5. **One made-up row.** Make a throwaway workflow with a manual trigger and one Execute Workflow step that calls Add Row
+   with made-up data (supplier `Example Consignor`, invoice number `TEST-SHARED-0001`, the other fields as in
+   `row_request()` of the test file). Never use a real invoice. Run it three times:
+
+   | Run | Do first | Must give |
+   | --- | --- | --- |
+   | 1 | - | `added`; one `WAITING` row; one file in `pending/` |
+   | 2 | - | `exists`; still one row and one file |
+   | 3 | delete the made-up row from the Sheet, leave its file | `added`; one row; still **one** file, with the **same file id** as in run 1 |
+
+   Run 3 proves that a file is updated in place and not doubled. Do not tick Approve.
+6. **Clean up.** Delete the made-up row, move its file to the bin (that file only, by its id), and archive the throwaway
+   workflow.
+
+The other AP workflows need no live step now. Sync is imported but off, and its copy is as old: update it (step 4.1 of
+the live steps) before it is switched on. Refresh Lists is not imported yet, and Daily Notices makes no Drive call.
+
+When the queue folders move into a shared drive: put the new folder ids in Approval Settings (Add Row and Sync), publish
+Add Row again, then repeat steps 5 and 6 there. A wrong or unreachable folder stops with an `AP_DRIVE_*` code; nothing
+is ever written to the old folder instead.
+
+**Undo:** `PUT` both backups and activate each again, Add Row first, then read back as in step 4. The old copies work only
+with folders in My Drive. If the queue folders have already moved, first check that no file waits in the new folders; the
+Add Row backup brings its old folder id back.
+
 ### Rollback
 
 - Stop: deactivate Sync and Daily Notices, and set `approval_rows` to `false`. Ticks then wait; nothing new is
@@ -404,5 +458,8 @@ tick on it is refused and writes no file; a mapping gives `WAITING` with the cod
 into approved v2; two matching rows alert and write nothing; consignment unchanged), the supplier table moving a row
 from `NO_SUPPLIER` to `WAITING`, the `NO_SUPPLIER` notice rows, and Refresh Lists. The page tests add the bill
 sections in headless Chrome: add a mapping, change a code then approve, a row changed under the page refused, a
-`NO_SUPPLIER` bill with no Approve, missing tabs. `.github/workflows/ap-approvals-tests.yml`
+`NO_SUPPLIER` bill with no Approve, missing tabs. Shared drives: every Drive call carries the shared-drive parameters, and
+the four workflows that call Drive run step by step against a fake Drive, with the folders in a shared drive and in My
+Drive (a queue file is created once and then updated in place; an incomplete search creates nothing and gives
+`AP_DRIVE_SEARCH_INCOMPLETE`). `.github/workflows/ap-approvals-tests.yml`
 runs it with the validator and the shared-code drift check.
