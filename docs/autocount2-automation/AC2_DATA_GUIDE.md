@@ -202,14 +202,14 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 - `rows` (`vendor, item, sold, returned, issued, late_sold, late_issued, adjusted_out, qty`): `qty` = `sold + issued + late_sold + late_issued`;
 - `to_fix` (the same units, with `reason` and `pc_vendors` in place of the vendor): units with no clear vendor;
-- `late`: which earlier month each late unit is from; `vendor_changed`: items that moved to another vendor;
+- `late`: which earlier month each late unit is from, with a minus and a plus when a sale moved between two closed months; `vendor_changed`: items that moved to another vendor;
 - stock issue file: `rows` (`item, location, reason, docs, units`) and `reason_docs` (documents per reason).
 
 **Traps:**
 
 - **Sold and issued are two different things.** Always show them apart. A vendor's own report shows one combined quantity and does not mention stock issues.
 - **Always say how many units are on the to-fix list.** They are in no vendor's total, so a vendor's figure can be too low until AutoCount is fixed.
-- **A closed month never changes.** Documents keyed late are in a later month as late units. To see everything that belongs to one month, add the later files' `late` rows for it.
+- **A closed month never changes.** Documents keyed, changed or removed later are in a later month as late units, however old their own month is. To see everything that belongs to one month, add the later files' `late` rows for it.
 - **`consignment_mtd.json.gz` is not for invoicing.** It stops at `through_day` and changes every night.
 - **`returned` is already taken off `sold`**, and `adjusted_out` is not in `qty`: never subtract or add them again.
 - An item with sales in a normal item group is not in this file, even when a vendor calls it consignment.

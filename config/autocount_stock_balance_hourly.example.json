@@ -125,7 +125,6 @@
       "enabled": false,
       "groups": ["CSGN"],
       "first_month": "2026-12",
-      "late_window_months": 3,
       "issue_reasons": [
         {"label": "Staff purchase", "markers": ["STAFF PURCHASE"]},
         {"label": "Exchange", "markers": ["EXCHANGE"]},

@@ -322,8 +322,7 @@ Channel ids are a closed set: `outlet`, `marketplace`, `shopify`, `wholesale`, `
 | `analysis.purchasing.stale_days` | `60` | A PO line is stale when it still has open units and its PO date is more than this many days before the close day (1-365). |
 | `analysis.consignment.enabled` | `false` | Adds the [consignment and stock issue month files](#consignment-and-stock-issue-month-files) (needs `analysis.enabled` too). Switched on only at VM proof step C4. While on, `SI` and `SA` may not be in `analysis.doc_types` as sales or returns. |
 | `analysis.consignment.groups` | `["CSGN"]` | The item groups that hold consignment items. |
-| `analysis.consignment.first_month` | `"2026-12"` | The first month counted. Never change it once a month has closed: the build then stops as `consignment_record_failed`. |
-| `analysis.consignment.late_window_months` | `3` | How many months after it closed a month is still counted again for late documents (0-12). |
+| `analysis.consignment.first_month` | `"2026-12"` | The first month counted (while the block is on it must be after the month of `golive_day`). Never change it once a month has closed: the build then stops as `consignment_record_failed`. |
 | `analysis.consignment.issue_reasons` | staff purchase, exchange, gift, missing item | Ordered rules: the first one with a marker in the issue description (any case) names the reason group. No match is `Other`; an empty description is `No reason`. |
 | `analysis.attributes.*` | see the script | `size_map`, `letter_order`, `blank_values`, `size_blank_values`, `size_prefix_class`, `size_unit_class`, `length_codes`, `footwear_cm_min`, `gender_map`, `kids_categories`, `size_class_by_category`. Extend the size map from the manifest's unrecognised list. |
 
@@ -407,13 +406,17 @@ Built by `scripts/autocount_consignment_month.py` for purchasing's monthly consi
 | `no_vendor` | In the consignment group, on no Purchase Consignment (or only on one with no creditor name). | Key the vendor's Purchase Consignment with the item. |
 | `two_vendors` | On the Purchase Consignments of two or more vendors. | Correct the wrong Purchase Consignment. |
 | `other_group` | On a Purchase Consignment, but its item group is not a consignment group. | Correct the item group, or the Purchase Consignment. |
-| `not_consignment` | Reported in an earlier month, but no longer in the group or on a Purchase Consignment. | Check why it changed. |
+| `not_consignment` | No longer in the group or on a Purchase Consignment, but a vendor was told about it earlier, and units of a month it was counted in were never told or have changed since. | Check why the item changed. If the change is wrong, undo it. If it is right, settle the units with the vendor by hand: the row stays. |
 
 **Closed months never change.** The first good build after a month ends writes that month once. Later builds never rewrite it, `--backfill` included. If the server missed a month end, the next build closes every missed month in order.
 
-- A document keyed or changed after its month closed is found by counting that month again for `late_window_months` more months. The difference (more or fewer units) goes into the month being built as late units.
-- Units on the to-fix list stay listed as late units, month after month, until AutoCount is fixed. Then they go to the vendor once. This has no time limit.
-- When an item's vendor changes, units already reported to the old vendor are not reported again. The file lists the item once under `vendor_changed`.
+- Every build counts every month since `first_month` again, so a document keyed, changed, re-dated or removed after its month closed is found however old the month is. The difference (more or fewer units) goes into the month being built as late units.
+- `late` lists every such difference. A sale moved from one closed month to another shows there as a minus and a plus; nothing more is owed, so the item may have no row of its own.
+- Units on the to-fix list stay listed as late units, month after month, until AutoCount is fixed. Then they go to the vendor once, or leave the list if the item turns out not to be consignment and no vendor was ever told about it.
+- **An item's vendor changes:** units already reported to the old vendor are not reported again. The file lists the item once under `vendor_changed`. A later correction to an old month (a return, a removed or late sale) goes to the **new** vendor, even when the old vendor was told about that month. Purchasing checks the item's `late` rows against `vendor_changed` and settles with the old vendor by hand.
+- **An item code is renamed in AutoCount:** the file sees a new item. Every unit reported under the old code goes to the vendor **again** under the new code as late units, and the same units show as a minus under the old code on the to-fix list (`not_consignment`). Purchasing takes the two together (they cancel out) before the report goes out. The minus row stays, so do not rename a consignment item without telling purchasing.
+- **An own-stock item becomes consignment later:** all its units since `first_month` go to the vendor as late units. Purchasing takes off the units sold before the change. This is a known gap, to be settled before the close on 1 February 2027.
+- If old documents are ever cleared out of the AutoCount book, switch this off first: the missing units would come out as a minus for every vendor.
 - Nothing before `first_month` is counted: those months were reported by hand.
 - An outlet that had not sent its last day's sales to AutoCount when the month closed shows them as late units in the next month.
 - The stock issue file has no late units. An issue keyed after the month closed is in no stock issue file; if it holds consignment items, their units still arrive in the next month file as `late_issued`.
@@ -656,6 +659,7 @@ Each step **needs owner OK**; run them in this order after the pull request is m
   - Stop if: the check fails or the hash differs.
   - Rollback: restore the backup at once (before the next :00 run).
 - **C4 switch on and first build.**
+  - Before: the folder that holds `archive_root` is in a backup that runs at least daily, and one file from that folder has been restored from it to another place and matches the original by `sha256`. `consignment_reported` will sit in that folder, and losing it stops new months. If there is no such backup, set one up first; do not switch on.
   - Do: set `analysis.consignment.enabled: true`, run `--dry-run-config`, then one supervised manual run (no `--backfill`). The set is due again until it holds a published `consignment` block.
   - Pass: every earlier status as before; `analysis_consignment_status: published`; `consignment_mtd.json.gz` in Drive, listed in the manifest with a matching `sha256`; `closed_months` empty; no `consignment_reported` folder yet; the whole run under 15 s.
   - Stop if: `analysis_consignment_status: failed`, a run over 15 s, or any other status changed.
@@ -667,7 +671,7 @@ Each step **needs owner OK**; run them in this order after the pull request is m
   - Rollback: as C4.
 - **C6 first closed month** (the first run after midnight on 1 January 2027).
   - Do: read `last_run_status.json` from the 00:00 and 01:00 runs, and run steps 12c and 12d.
-  - Pass: `closed_months` is `["2026-12"]`; both December files are in Drive with the hashes in the manifest; `consignment_reported\2026-12.json` is in the archive and not in Drive; the totals match 12c and 12d for December; the 01:00 run is `not_due`.
+  - Pass: `closed_months` is `["2026-12"]`; both December files are in Drive with the hashes in the manifest; `consignment_reported\2026-12.json` is in the archive and not in Drive, and is in the next backup; the totals match 12c and 12d for December; the 01:00 run is `not_due`.
   - Stop if: the status is `failed` (report the class) or a total differs. Tell purchasing not to use the file yet.
   - Rollback: see the two undo steps below.
 

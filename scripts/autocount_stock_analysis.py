@@ -158,15 +158,14 @@ DEFAULT_ANALYSIS = {
     },
     # #197 S1: monthly consignment and stock issue units (autocount_consignment_month.py). Off by
     # default; it needs analysis.enabled too. groups are the consignment ItemGroup codes. Nothing
-    # before first_month is ever counted (those months were reported by hand). A closed month is
-    # counted again for late_window_months more months, and the difference is reported as late units.
+    # before first_month is ever counted (those months were reported by hand). Every month since then is
+    # counted again at each build, and a change to a closed month is reported as late units.
     # issue_reasons group the free text of a stock issue: the first rule with a marker in the text
     # (any case) wins; ISSUE_NO_TEXT and ISSUE_OTHER are built in.
     "consignment": {
         "enabled": False,
         "groups": ["CSGN"],
         "first_month": "2026-12",
-        "late_window_months": 3,
         "issue_reasons": [
             {"label": "Staff purchase", "markers": ["STAFF PURCHASE"]},
             {"label": "Exchange", "markers": ["EXCHANGE"]},
@@ -497,9 +496,8 @@ def _validate_consignment(block, golive, sale_types):
     _codes(block["groups"], path + "groups")
     if not isinstance(block["first_month"], str) or not MONTH_RE.match(block["first_month"]):
         raise AnalysisSettingsError(path + "first_month must be a month as YYYY-MM")
-    if block["first_month"] <= golive.strftime("%Y-%m"):
+    if block["enabled"] and block["first_month"] <= golive.strftime("%Y-%m"):
         raise AnalysisSettingsError(path + "first_month must be after the month of analysis.golive_day")
-    _int(block["late_window_months"], path + "late_window_months", 0, 12)
     reasons = block["issue_reasons"]
     if not isinstance(reasons, list) or not 0 < len(reasons) <= MAX_ISSUE_REASONS:
         raise AnalysisSettingsError(path + "issue_reasons must be a list of 1 to %d rules" % MAX_ISSUE_REASONS)

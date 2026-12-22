@@ -19,9 +19,10 @@ units back, the same rule as the sales file; issued = units out on stock issues 
 are not cancelled. Transfers and adjustments never count (adjustments out are shown apart). A Purchase
 Consignment writes no stock row; it is only used to know an item's vendor.
 
-Each unit is reported to a vendor once. A closed month's file never changes: when a later build counts
-more or fewer units for an earlier month, the difference goes into the new month as late units. Units
-without a clear vendor stay on the to-fix list, month after month, until purchasing fixes AutoCount.
+Each unit is reported to a vendor once. A closed month's file never changes. Every build counts every
+month since first_month again, and when an earlier month now has more or fewer units than were reported,
+the difference goes into the new month as late units. Units without a clear vendor stay on the to-fix
+list, month after month, until purchasing fixes AutoCount.
 
 Privacy: no price, cost, amount, document number, creditor code, debtor or customer leaves SQL Server.
 The issue description is free text that holds staff names, so it is only compared inside SQL Server
@@ -187,12 +188,13 @@ def query_texts(cfg):
             "issue_docs": issue_docs_query(cfg)}
 
 
-def queries(cfg, start, last_day):
-    """[(name, sql, params)] of the night's reads: units dated start to last_day, both included."""
-    window = [start, last_day + timedelta(days=1)]
+def queries(cfg, units_start, issues_start, last_day):
+    """[(name, sql, params)] of the night's reads: rows dated from each start to last_day, both included."""
+    end = last_day + timedelta(days=1)
+    issues_window = [issues_start, end]
     markers = ["%" + analysis.like_literal(m) + "%" for r in cfg["consignment"]["issue_reasons"] for m in r["markers"]]
-    params = {"vendors": [], "units": unit_doc_types(cfg) + window, "issue_lines": markers + window,
-              "issue_docs": markers + window}
+    params = {"vendors": [], "units": unit_doc_types(cfg) + [units_start, end],
+              "issue_lines": markers + issues_window, "issue_docs": markers + issues_window}
     return [(name, sql, params[name]) for name, sql in query_texts(cfg).items()]
 
 
@@ -279,25 +281,28 @@ def empty_record():
     return {"counted": {}, "reported": {}, "vendors": {}}
 
 
-def late_months(cfg, month):
-    """The earlier months counted again for `month`: the late window, never before first_month."""
-    c = cfg["consignment"]
-    months = [add_months(month, -n) for n in range(c["late_window_months"], 0, -1)]
-    return [m for m in months if m >= c["first_month"]]
+def months_to_count(cfg, month):
+    """first_month to `month`. Every one is counted again each time: a change to a month of any age
+    must reach the vendor or the to-fix list, never be missed."""
+    months = [cfg["consignment"]["first_month"]]
+    while months[-1] < month:
+        months.append(add_months(months[-1], 1))
+    return months
 
 
 def build_month(cfg, month, units, scope, prior, header, closed):
     """(payload, record) of one month. Pure; `prior` is the record of the month before.
 
-    counted holds what the ledger says each month sold and issued, as last counted (a month outside
-    the late window keeps its last count). reported holds what vendors were already told. The
-    difference in an earlier month is late now: to the vendor, or to the to-fix list while the item
-    has no clear vendor, so it stays listed until it is fixed and is never reported twice.
+    counted holds what the ledger says each month sold and issued today. reported holds what vendors
+    were already told. The difference in an earlier month is late now: to the vendor, or to the to-fix
+    list while the item has no clear vendor, so it stays listed until it is fixed and is never reported
+    twice. An item that is no longer consignment keeps the months it was counted in only if a vendor
+    was told about it; with no vendor told, nothing is owed and nothing is left to fix.
     """
-    recounted = set(late_months(cfg, month)) | {month}
-    counted = {m: dict(v) for m, v in prior["counted"].items() if m not in recounted}
-    for m in recounted:
-        known = set(prior["counted"].get(m, ())) | set(prior["reported"].get(m, ()))
+    told_items = {code for v in prior["reported"].values() for code in v}
+    counted = {}
+    for m in months_to_count(cfg, month):
+        known = (set(prior["counted"].get(m, ())) | set(prior["reported"].get(m, ()))) & told_items
         counted[m] = {code: (u["sold"], u["issued"]) for code, u in units.get(m, {}).items()
                       if scope.is_consignment(code) or code in known}
     reported = {m: dict(v) for m, v in prior["reported"].items()}
@@ -340,7 +345,8 @@ def build_month(cfg, month, units, scope, prior, header, closed):
             last_vendor[code] = vendor
     rows.sort(key=lambda r: r[:2])
 
-    codes = sorted({r[1] for r in rows} | {f[0] for f in to_fix})
+    # A late item with no row of its own moved between two closed months: nothing more is owed, but it shows.
+    codes = sorted({r[1] for r in rows} | {f[0] for f in to_fix} | {c[0] for c in late})
     item_pos = {c: n for n, c in enumerate(codes)}
     vendor_pos = {v: n for n, v in enumerate(scope.vendors)}
 
@@ -360,7 +366,6 @@ def build_month(cfg, month, units, scope, prior, header, closed):
         "month": month,
         "month_closed": closed,
         "first_month": cfg["consignment"]["first_month"],
-        "late_window_months": cfg["consignment"]["late_window_months"],
         "rules": {
             "use": "closed month, never rewritten" if closed else "month to date, not for invoicing",
             "sold": "units out on sales documents, returns already taken off; can be negative",
@@ -381,8 +386,7 @@ def build_month(cfg, month, units, scope, prior, header, closed):
         "to_fix": [[item_pos[c], scope.problem(c), [vendor_pos[v] for v in scope.pc_vendors(c)]] + unit_values(u)
                    for c, u in to_fix],
         "late_fields": ["item", "vendor", "month", "sold", "issued"],
-        "late": [[item_pos[c], vendor_index(c), m, analysis.num(s), analysis.num(i)] for c, m, s, i in late
-                 if c in item_pos],
+        "late": [[item_pos[c], vendor_index(c), m, analysis.num(s), analysis.num(i)] for c, m, s, i in late],
         "vendor_changed_fields": ["item", "reported_vendor", "vendor", "units"],
         "vendor_changed": [[item_pos[c]] + rest for c, *rest in changed],
         "counts": counts,
@@ -508,6 +512,7 @@ class ClosedMonthStore:
                 raise RecordError("a published month has no record")
 
         def text(part):
+            # An item with no units in a month is left out: nothing was told about it.
             return {m: {code: [str(s), str(i)] for code, (s, i) in sorted(v.items()) if s or i}
                     for m, v in sorted(part.items())}
 
@@ -582,13 +587,13 @@ class ConsignmentRun:
         self.failure_class = self.failure_class or failure_class
 
     def read(self, session):
-        """The four SELECTs, from the first month that has to be counted again."""
+        """The four SELECTs: units since first_month, stock issues since the first month to build."""
         if self.failure_class or not self._active:
             return
         month = (self._due + [self._running])[0]
-        start = first_day((late_months(self._cfg, month) + [month])[0])
+        units_start = first_day(self._cfg["consignment"]["first_month"])
         try:
-            for name, sql, params in queries(self._cfg, start, self._last_day):
+            for name, sql, params in queries(self._cfg, units_start, first_day(month), self._last_day):
                 self._reads[name] = session.read_consignment(sql, params)
         except Exception:  # noqa: BLE001 - lock, SQL or column failure: consignment only.
             self._fail(FAILURE_READ)
