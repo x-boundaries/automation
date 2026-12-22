@@ -110,6 +110,9 @@ on:
       # Its nightly buying-analysis builders (#292 S2) and their offline test (Windows suite).
       - "scripts/autocount_stock_analysis.py"
       - "tests/test_autocount_stock_analysis.py"
+      # Its monthly consignment and stock issue units (#197) and their offline test (Windows suite).
+      - "scripts/autocount_consignment_month.py"
+      - "tests/test_autocount_consignment_month.py"
       # The one-off AC1 sales history build for the Buying tab (#292), its offline test
       # (Windows suite) and its runbook. Exact entries, not globs.
       - "scripts/ac1_sales_history_build.py"

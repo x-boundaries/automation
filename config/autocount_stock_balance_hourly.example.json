@@ -121,6 +121,18 @@
       "enabled": false,
       "stale_days": 60
     },
+    "consignment": {
+      "enabled": false,
+      "groups": ["CSGN"],
+      "first_month": "2026-12",
+      "late_window_months": 3,
+      "issue_reasons": [
+        {"label": "Staff purchase", "markers": ["STAFF PURCHASE"]},
+        {"label": "Exchange", "markers": ["EXCHANGE"]},
+        {"label": "Gift", "markers": ["GIFT", "BDAY", "BIRTHDAY"]},
+        {"label": "Missing item", "markers": ["MISSING"]}
+      ]
+    },
     "highlights": {
       "pool": "retail_network",
       "channels": ["outlet", "marketplace", "shopify"],

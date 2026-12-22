@@ -16,6 +16,9 @@ Files (all units only, latest-only, gzip with a fixed header time, one verified 
 * analysis_purchasing.json.gz    (#292 S4, analysis.purchasing.enabled, default off) PO lines,
                                  goods received, lead days, vendor labels and the ordered vs
                                  received size split; units only
+* consignment_*.json.gz, stock_issues_*.json.gz  (#197, analysis.consignment.enabled, default off)
+                                 monthly consignment and stock issue units, built by
+                                 autocount_consignment_month.py; only its settings live here
 * analysis_manifest.json         run, close day, file hashes, counts, settings digest, coverage
 
 Privacy contract: no cost, price or amount column, no document number, no debtor or creditor
@@ -82,6 +85,7 @@ GENDERS = ("M", "W", "U", "K")
 DOC_TYPE_RE = re.compile(r"\A[A-Z]{2,4}\Z")
 ID_RE = re.compile(r"\A[a-z][a-z0-9_]{0,39}\Z")
 DAY_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}\Z")
+MONTH_RE = re.compile(r"\A\d{4}-(0[1-9]|1[0-2])\Z")
 NUMERIC_SIZE_RE = re.compile(r"\A\d{1,3}(\.\d{1,2})?\Z")
 PAIR_SIZE_RE = re.compile(r"\A([A-Z0-9.]{1,6})-([A-Z0-9.]{1,6})\Z")
 # A letter prefix then a number (J8, US9.5) or a number then a unit (140CM, 0.5L, 21 OZ).
@@ -152,6 +156,24 @@ DEFAULT_ANALYSIS = {
         "stock_take_prefixes": ["POSTED FROM STOCK TAKE"],
         "staff_purchase_markers": ["STAFF PURCHASE"],
     },
+    # #197 S1: monthly consignment and stock issue units (autocount_consignment_month.py). Off by
+    # default; it needs analysis.enabled too. groups are the consignment ItemGroup codes. Nothing
+    # before first_month is ever counted (those months were reported by hand). A closed month is
+    # counted again for late_window_months more months, and the difference is reported as late units.
+    # issue_reasons group the free text of a stock issue: the first rule with a marker in the text
+    # (any case) wins; ISSUE_NO_TEXT and ISSUE_OTHER are built in.
+    "consignment": {
+        "enabled": False,
+        "groups": ["CSGN"],
+        "first_month": "2026-12",
+        "late_window_months": 3,
+        "issue_reasons": [
+            {"label": "Staff purchase", "markers": ["STAFF PURCHASE"]},
+            {"label": "Exchange", "markers": ["EXCHANGE"]},
+            {"label": "Gift", "markers": ["GIFT", "BDAY", "BIRTHDAY"]},
+            {"label": "Missing item", "markers": ["MISSING"]},
+        ],
+    },
     "attributes": {
         # Raw size (upper case, spaces collapsed) -> canonical size. Extend at VM proof.
         "size_map": {
@@ -184,7 +206,7 @@ DEFAULT_ANALYSIS = {
         "size_class_by_category": {},
     },
 }
-NESTED_CLOSED = ("doc_types", "placement", "highlights", "purchasing", "adjustments", "attributes")
+NESTED_CLOSED = ("doc_types", "placement", "highlights", "purchasing", "adjustments", "consignment", "attributes")
 
 # #246 L8-A. The stock adjustment DocType and its header table are fixed here (VM data check,
 # 8 Dec 2026: stock takes post as SA through an ADJ document; there is no stock-take DocType).
@@ -195,6 +217,11 @@ ADJUST_DIRECTIONS = ("out_only", "both")
 # stock-state walk sums every UOM of an item, so this never meets a real key's meaning.
 ADJUST_UOM = None
 LIKE_ESCAPE = "!"
+# #197 S1. The stock issue DocType (header table ISS) and the two reason groups no rule names.
+ISSUE_DOC_TYPE = "SI"
+ISSUE_OTHER = "Other"
+ISSUE_NO_TEXT = "No reason"
+MAX_ISSUE_REASONS = 20
 
 
 class AnalysisSettingsError(ValueError):
@@ -239,11 +266,11 @@ def as_day(value):
     raise ValueError("a row had no usable date")
 
 
-OPTIONAL_BLOCKS = ("purchasing", "adjustments")
+OPTIONAL_BLOCKS = ("purchasing", "adjustments", "consignment")
 
 
 def inert_blocks_removed(cfg):
-    """cfg without the optional blocks (purchasing, adjustments) that are switched off. Used for the
+    """cfg without the optional blocks (OPTIONAL_BLOCKS) that are switched off. Used for the
     analysis digest and the hourly settings hash, so pulling new code never changes either."""
     if not isinstance(cfg, dict):
         return cfg
@@ -254,7 +281,7 @@ def inert_blocks_removed(cfg):
 def settings_digest(cfg):
     """sha256 of the analysis settings. The digest is published; the values never are.
 
-    While analysis.purchasing (or analysis.adjustments) is off its block is left out, so the digest
+    While an optional block (OPTIONAL_BLOCKS) is off it is left out, so the digest
     of settings that do not use it is the same as before the block existed (off changes nothing).
     """
     cfg = inert_blocks_removed(cfg)
@@ -428,6 +455,8 @@ def validate_analysis(raw):
         if len({v.strip().upper() for v in adjust[key]}) != len(adjust[key]):
             raise AnalysisSettingsError("analysis.adjustments.%s has duplicates" % key)
 
+    _validate_consignment(cfg["consignment"], golive, sale_types)
+
     attrs = cfg["attributes"]
     size_map = attrs["size_map"]
     if not isinstance(size_map, dict) or not all(
@@ -459,6 +488,37 @@ def validate_analysis(raw):
         if hl["pool"] not in pools:
             raise AnalysisSettingsError("analysis.highlights.pool must be one of analysis.pools")
     return cfg
+
+
+def _validate_consignment(block, golive, sale_types):
+    path = "analysis.consignment."
+    if not isinstance(block["enabled"], bool):
+        raise AnalysisSettingsError(path + "enabled must be true or false")
+    _codes(block["groups"], path + "groups")
+    if not isinstance(block["first_month"], str) or not MONTH_RE.match(block["first_month"]):
+        raise AnalysisSettingsError(path + "first_month must be a month as YYYY-MM")
+    if block["first_month"] <= golive.strftime("%Y-%m"):
+        raise AnalysisSettingsError(path + "first_month must be after the month of analysis.golive_day")
+    _int(block["late_window_months"], path + "late_window_months", 0, 12)
+    reasons = block["issue_reasons"]
+    if not isinstance(reasons, list) or not 0 < len(reasons) <= MAX_ISSUE_REASONS:
+        raise AnalysisSettingsError(path + "issue_reasons must be a list of 1 to %d rules" % MAX_ISSUE_REASONS)
+    labels = {ISSUE_OTHER.upper(), ISSUE_NO_TEXT.upper()}
+    for n, rule in enumerate(reasons):
+        rule_path = "%sissue_reasons[%d]" % (path, n)
+        if not isinstance(rule, dict) or set(rule) != {"label", "markers"}:
+            raise AnalysisSettingsError(rule_path + " must have a label and markers")
+        label = rule["label"]
+        if not _code(label) or len(label) > 40 or label.strip().upper() in labels:
+            raise AnalysisSettingsError(rule_path + ".label must be a short label used once")
+        labels.add(label.strip().upper())
+        _codes(rule["markers"], rule_path + ".markers")
+    if block["enabled"] and sale_types & {ISSUE_DOC_TYPE, ADJUST_DOC_TYPE}:
+        raise AnalysisSettingsError("analysis.doc_types: stock issues and adjustments cannot be sales or returns")
+
+
+def consignment_enabled(cfg):
+    return bool(cfg["enabled"] and cfg["consignment"]["enabled"])
 
 
 def debtor_doc_types(cfg):
@@ -589,7 +649,7 @@ def adjustments_query(cfg):
     )
 
 
-def _like_literal(text):
+def like_literal(text):
     """Upper-case text with the LIKE wildcards escaped (escape character LIKE_ESCAPE)."""
     return re.sub(r"([%s%%_\[])" % re.escape(LIKE_ESCAPE), LIKE_ESCAPE + r"\1", text.strip().upper())
 
@@ -598,8 +658,8 @@ def adjustments_params(cfg, last_day):
     """Parameters in marker order: stock-take prefixes, staff-purchase markers, the day after
     golive_day, the next local midnight."""
     a = cfg["adjustments"]
-    params = [_like_literal(p) + "%" for p in a["stock_take_prefixes"]]
-    params += ["%" + _like_literal(m) + "%" for m in a["staff_purchase_markers"]]
+    params = [like_literal(p) + "%" for p in a["stock_take_prefixes"]]
+    params += ["%" + like_literal(m) + "%" for m in a["staff_purchase_markers"]]
     params += [date.fromisoformat(cfg["golive_day"]) + timedelta(days=1), last_day + timedelta(days=1)]
     return params
 

@@ -265,4 +265,73 @@ FROM (
 GROUP BY k.AdjustKind
 ORDER BY k.AdjustKind;
 
+-- 12. #197 S1 consignment and stock issue months. Run before setting analysis.consignment.enabled
+--     to true, and again after a month closes. Totals only: no item, creditor, document number or
+--     issue text comes back.
+--     12a. Columns the reads use: a NULL means the column is missing and the consignment read would
+--     fail as consignment_read_failed (the buying files still publish).
+SELECT
+    COL_LENGTH(N'dbo.PurchaseConsignment', N'DocKey') AS PCDocKeyLength,
+    COL_LENGTH(N'dbo.PurchaseConsignment', N'CreditorCode') AS PCCreditorCodeLength,
+    COL_LENGTH(N'dbo.PurchaseConsignment', N'CreditorName') AS PCCreditorNameLength,
+    COL_LENGTH(N'dbo.PurchaseConsignment', N'Cancelled') AS PCCancelledLength,
+    COL_LENGTH(N'dbo.PurchaseConsignmentDTL', N'DocKey') AS PCLineDocKeyLength,
+    COL_LENGTH(N'dbo.PurchaseConsignmentDTL', N'ItemCode') AS PCLineItemCodeLength,
+    COL_LENGTH(N'dbo.ISS', N'DocKey') AS ISSDocKeyLength,
+    COL_LENGTH(N'dbo.ISS', N'Description') AS ISSDescriptionLength,
+    COL_LENGTH(N'dbo.ISS', N'Cancelled') AS ISSCancelledLength,
+    COL_LENGTH(N'dbo.StockDTL', N'ItemCode') AS StockDTLItemCodeLength,
+    COL_LENGTH(N'dbo.StockDTL', N'Location') AS StockDTLLocationLength,
+    COL_LENGTH(N'dbo.StockDTL', N'DocDate') AS StockDTLDocDateLength,
+    COL_LENGTH(N'dbo.StockDTL', N'DocType') AS StockDTLDocTypeLength,
+    COL_LENGTH(N'dbo.StockDTL', N'DocKey') AS StockDTLDocKeyLength,
+    COL_LENGTH(N'dbo.StockDTL', N'Qty') AS StockDTLQtyLength;
+
+--     12b. The Cancelled values of both headers: T is cancelled, anything else is live.
+SELECT N'PurchaseConsignment' AS TableName, h.Cancelled, COUNT_BIG(*) AS Documents
+FROM dbo.PurchaseConsignment AS h
+GROUP BY h.Cancelled
+UNION ALL
+SELECT N'ISS', h.Cancelled, COUNT_BIG(*)
+FROM dbo.ISS AS h
+GROUP BY h.Cancelled;
+
+--     12c. Consignment units per month and DocType: items of the consignment group, or on a Purchase
+--     Consignment that is not cancelled. For one month, UnitsOut minus UnitsIn of OS, IV, DO and CN
+--     together is sold, and of SI is issued. Compare them with the month file's vendor rows plus its
+--     to_fix rows. Use the VM's groups, doc_types and exclude_item_codes if they differ.
+SELECT
+    CONVERT(char(7), d.DocDate, 126) AS StockMonth,
+    d.DocType,
+    COUNT_BIG(*) AS LedgerRows,
+    SUM(CASE WHEN d.Qty < 0 THEN 0 - d.Qty ELSE 0 END) AS UnitsOut,
+    SUM(CASE WHEN d.Qty > 0 THEN d.Qty ELSE 0 END) AS UnitsIn
+FROM dbo.StockDTL AS d
+LEFT JOIN dbo.ISS AS s ON d.DocType = N'SI' AND s.DocKey = d.DocKey
+LEFT JOIN dbo.Item AS i ON i.ItemCode = d.ItemCode
+WHERE d.DocType IN (N'OS', N'IV', N'DO', N'CN', N'SI', N'SA')
+    AND COALESCE(s.Cancelled, N'F') <> N'T'
+    AND d.DocDate >= '2026-12-01' AND d.DocDate < CAST(GETDATE() AS date)
+    AND d.ItemCode NOT IN (N'Default Item')
+    AND (i.ItemGroup IN (N'CSGN') OR EXISTS (
+        SELECT 1 FROM dbo.PurchaseConsignmentDTL AS l
+        JOIN dbo.PurchaseConsignment AS p ON p.DocKey = l.DocKey
+        WHERE l.ItemCode = d.ItemCode AND COALESCE(p.Cancelled, N'F') <> N'T'))
+GROUP BY CONVERT(char(7), d.DocDate, 126), d.DocType
+ORDER BY StockMonth, d.DocType;
+
+--     12d. Stock issues per month, every item: compare with the stock issue file's counts (documents
+--     and units).
+SELECT
+    CONVERT(char(7), d.DocDate, 126) AS IssueMonth,
+    COUNT(DISTINCT d.DocKey) AS Documents,
+    0 - SUM(d.Qty) AS Units
+FROM dbo.StockDTL AS d
+LEFT JOIN dbo.ISS AS s ON s.DocKey = d.DocKey
+WHERE d.DocType = N'SI'
+    AND COALESCE(s.Cancelled, N'F') <> N'T'
+    AND d.DocDate >= '2026-12-01' AND d.DocDate < CAST(GETDATE() AS date)
+GROUP BY CONVERT(char(7), d.DocDate, 126)
+ORDER BY IssueMonth;
+
 SET NOEXEC OFF;

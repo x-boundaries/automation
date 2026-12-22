@@ -1,0 +1,647 @@
+"""Monthly consignment and stock issue units for the AC2 stock export (#197 row 13, #292 row 22, S1).
+
+Used by scripts/autocount_stock_balance_hourly.py inside the nightly analysis build, only while
+analysis.consignment.enabled is on (default off). Units only.
+
+Files:
+
+* consignment_<YYYY-MM>.json.gz   one per closed month, built once and never rewritten: units sold and
+                                  units issued per vendor and item (kept apart), units of earlier
+                                  months keyed late, and the "to fix" list of units with no clear vendor
+* stock_issues_<YYYY-MM>.json.gz  one per closed month, built with it: issued units of every item per
+                                  location and reason group
+* consignment_mtd.json.gz         the running month, replaced nightly, not for invoicing
+* consignment_reported/<YYYY-MM>.json  the private record of what each closed month reported (server
+                                  only, never in Drive). It is what makes a month closed.
+
+How units are counted (VM data check, 22 Dec 2026): sold = units out on the sales DocTypes minus
+units back, the same rule as the sales file; issued = units out on stock issues (SI, header ISS) that
+are not cancelled. Transfers and adjustments never count (adjustments out are shown apart). A Purchase
+Consignment writes no stock row; it is only used to know an item's vendor.
+
+Each unit is reported to a vendor once. A closed month's file never changes: when a later build counts
+more or fewer units for an earlier month, the difference goes into the new month as late units. Units
+without a clear vendor stay on the to-fix list, month after month, until purchasing fixes AutoCount.
+
+Privacy: no price, cost, amount, document number, creditor code, debtor or customer leaves SQL Server.
+The issue description is free text that holds staff names, so it is only compared inside SQL Server
+(LIKE ?) and only the reason group comes back. Vendor names are shown, as in the purchasing file.
+"""
+
+import hashlib
+import json
+import re
+import sys
+from datetime import date, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import autocount_stock_analysis as analysis  # noqa: E402 - shared settings, helpers and DocType ids.
+
+MONTH_NAME = "consignment_%s.json.gz"
+ISSUES_NAME = "stock_issues_%s.json.gz"
+MTD_NAME = "consignment_mtd.json.gz"
+RECORD_DIR = "consignment_reported"
+MONTH_SCHEMA = "xb.ac2.consignment_month"
+ISSUES_SCHEMA = "xb.ac2.stock_issues_month"
+RECORD_SCHEMA = "xb.ac2.consignment_reported"
+SCHEMA_VERSION = 1
+RECORD_FILE_RE = re.compile(r"\A(\d{4}-\d{2})\.json\Z")
+
+PUBLISHED = "published"
+FAILED = "failed"
+FAILURE_READ = "consignment_read_failed"
+FAILURE_BUILD = "consignment_build_failed"
+FAILURE_RECORD = "consignment_record_failed"
+FAILURE_PUBLISH = "consignment_publish_failed"
+
+# Why units are on the to-fix list.
+NO_VENDOR = "no_vendor"
+TWO_VENDORS = "two_vendors"
+OTHER_GROUP = "other_group"
+NOT_CONSIGNMENT = "not_consignment"
+REASON_NO_TEXT, REASON_OTHER = -1, -2
+
+UNIT_FIELDS = ("sold", "returned", "issued", "late_sold", "late_issued", "adjusted_out", "qty")
+ITEM_FIELDS = ("code", "description", "desc2", "brand", "model", "group")
+ZERO = Decimal(0)
+
+
+class RecordError(ValueError):
+    """The private record is missing, damaged or out of order. Never repaired by a new count."""
+
+
+# ---------------------------------------------------------------------------------------------
+# Months ("YYYY-MM" text, which sorts in date order)
+# ---------------------------------------------------------------------------------------------
+
+
+def month_of(day):
+    return day.strftime("%Y-%m")
+
+
+def add_months(month, count):
+    index = int(month[:4]) * 12 + int(month[5:]) - 1 + count
+    return "%04d-%02d" % (index // 12, index % 12 + 1)
+
+
+def first_day(month):
+    return date(int(month[:4]), int(month[5:]), 1)
+
+
+# ---------------------------------------------------------------------------------------------
+# SQL: SELECT only, fixed text, every value a parameter
+# ---------------------------------------------------------------------------------------------
+
+# One row per item and creditor. The creditor code is grouped on but never selected. The label is the
+# largest name the creditor carries, as in the purchasing file, so one renamed creditor stays one
+# vendor; two creditors with the same name are one vendor.
+VENDORS_QUERY = (
+    "SELECT s.ItemCode, s.VendorName\n"
+    "FROM (\n"
+    "    SELECT l.ItemCode, h.CreditorCode, vn.VendorName\n"
+    "    FROM dbo.PurchaseConsignmentDTL AS l\n"
+    "    JOIN dbo.PurchaseConsignment AS h ON h.DocKey = l.DocKey\n"
+    "    LEFT JOIN (\n"
+    "        SELECT n.CreditorCode, MAX(n.CreditorName) AS VendorName\n"
+    "        FROM dbo.PurchaseConsignment AS n\n"
+    "        GROUP BY n.CreditorCode\n"
+    "    ) AS vn ON vn.CreditorCode = h.CreditorCode\n"
+    "    WHERE l.ItemCode IS NOT NULL AND COALESCE(h.Cancelled, N'F') <> N'T'\n"
+    ") AS s\n"
+    "GROUP BY s.ItemCode, s.CreditorCode, s.VendorName"
+)
+
+_ISSUE_HEADER = "    LEFT JOIN dbo.ISS AS h ON d.DocType = N'%s' AND h.DocKey = d.DocKey\n" % analysis.ISSUE_DOC_TYPE
+_LIVE_IN_WINDOW = "COALESCE(h.Cancelled, N'F') <> N'T' AND d.DocDate >= ? AND d.DocDate < ?\n"
+
+
+def unit_doc_types(cfg):
+    d = cfg["doc_types"]
+    return list(d["sales"]) + list(d["returns"]) + [analysis.ISSUE_DOC_TYPE, analysis.ADJUST_DOC_TYPE]
+
+
+def units_query(cfg):
+    """Ledger units per item, day and DocType."""
+    markers = ", ".join("?" for _ in unit_doc_types(cfg))
+    return (
+        "SELECT s.ItemCode, s.DocDay, s.DocType,\n"
+        "    SUM(s.Qty) AS Qty,\n"
+        "    SUM(CASE WHEN s.Qty > 0 THEN s.Qty ELSE 0 END) AS QtyIn,\n"
+        "    SUM(CASE WHEN s.Qty < 0 THEN 0 - s.Qty ELSE 0 END) AS QtyOut\n"
+        "FROM (\n"
+        "    SELECT d.ItemCode, CAST(d.DocDate AS date) AS DocDay, d.DocType, d.Qty\n"
+        "    FROM dbo.StockDTL AS d\n"
+        + _ISSUE_HEADER +
+        "    WHERE d.DocType IN (" + markers + ") AND " + _LIVE_IN_WINDOW +
+        ") AS s\n"
+        "GROUP BY s.ItemCode, s.DocDay, s.DocType"
+    )
+
+
+def _issue_source(cfg):
+    """Stock issue ledger rows with the reason group decided inside SQL Server."""
+    whens = []
+    for index, reason in enumerate(cfg["consignment"]["issue_reasons"]):
+        for _marker in reason["markers"]:
+            whens.append("WHEN UPPER(h.Description) LIKE ? ESCAPE N'%s' THEN %d" % (analysis.LIKE_ESCAPE, index))
+    return (
+        "FROM (\n"
+        "    SELECT d.ItemCode, d.Location, CAST(d.DocDate AS date) AS DocDay, d.DocKey, d.Qty,\n"
+        "        CASE WHEN h.Description IS NULL OR LTRIM(RTRIM(h.Description)) = N'' THEN %d\n"
+        "            %s ELSE %d END AS Reason\n"
+        "    FROM dbo.StockDTL AS d\n"
+        "%s"
+        "    WHERE d.DocType = N'%s' AND %s"
+        ") AS s\n"
+        % (REASON_NO_TEXT, " ".join(whens), REASON_OTHER, _ISSUE_HEADER, analysis.ISSUE_DOC_TYPE, _LIVE_IN_WINDOW)
+    )
+
+
+def issue_lines_query(cfg):
+    return (
+        "SELECT s.ItemCode, s.Location, s.DocDay, s.Reason,\n"
+        "    0 - SUM(s.Qty) AS Units,\n"
+        "    COUNT(DISTINCT s.DocKey) AS Docs\n"
+        + _issue_source(cfg) +
+        "GROUP BY s.ItemCode, s.Location, s.DocDay, s.Reason"
+    )
+
+
+def issue_docs_query(cfg):
+    """Documents per reason. A document has one day and one reason, so these add up to the month."""
+    return (
+        "SELECT s.DocDay, s.Reason, COUNT(DISTINCT s.DocKey) AS Docs\n"
+        + _issue_source(cfg) +
+        "GROUP BY s.DocDay, s.Reason"
+    )
+
+
+def query_texts(cfg):
+    """{name: sql} of the four reads in reading order. Their hashes go into the run manifest."""
+    return {"vendors": VENDORS_QUERY, "units": units_query(cfg), "issue_lines": issue_lines_query(cfg),
+            "issue_docs": issue_docs_query(cfg)}
+
+
+def queries(cfg, start, last_day):
+    """[(name, sql, params)] of the night's reads: units dated start to last_day, both included."""
+    window = [start, last_day + timedelta(days=1)]
+    markers = ["%" + analysis.like_literal(m) + "%" for r in cfg["consignment"]["issue_reasons"] for m in r["markers"]]
+    params = {"vendors": [], "units": unit_doc_types(cfg) + window, "issue_lines": markers + window,
+              "issue_docs": markers + window}
+    return [(name, sql, params[name]) for name, sql in query_texts(cfg).items()]
+
+
+# ---------------------------------------------------------------------------------------------
+# Pure counting
+# ---------------------------------------------------------------------------------------------
+
+
+class Scope:
+    """Which items are consignment, and whose. Built from the item master and the PC lines."""
+
+    def __init__(self, cfg, items, vendor_rows):
+        self._items = items
+        self._codes = {code.upper(): code for code in items}
+        self._groups = set(cfg["consignment"]["groups"])
+        self._excluded = analysis.excluded_codes(cfg)
+        self._names = {}
+        for r in vendor_rows:
+            self._names.setdefault(self.code(r["ItemCode"]), set()).add(analysis.clean(r["VendorName"]))
+        self.vendors = sorted({n for names in self._names.values() for n in names if n})
+
+    def code(self, raw):
+        """The item master's spelling of a code (SQL Server matches codes without regard to case)."""
+        text = analysis.clean(raw)
+        return self._codes.get(text.upper(), text)
+
+    def is_excluded(self, code):
+        return code.upper() in self._excluded
+
+    def item(self, code):
+        return self._items.get(code, {})
+
+    def in_group(self, code):
+        return analysis.group_of(self.item(code)) in self._groups
+
+    def is_consignment(self, code):
+        return self.in_group(code) or code in self._names
+
+    def pc_vendors(self, code):
+        return sorted(n for n in self._names.get(code, ()) if n)
+
+    def problem(self, code):
+        """Why the item's units cannot go to a vendor, or None when they can."""
+        names = self._names.get(code, set())
+        if not self.is_consignment(code):
+            return NOT_CONSIGNMENT
+        if len(names) > 1:
+            return TWO_VENDORS
+        if not self.pc_vendors(code):
+            return NO_VENDOR
+        return None if self.in_group(code) else OTHER_GROUP
+
+    def vendor(self, code):
+        return None if self.problem(code) else self.pc_vendors(code)[0]
+
+    def details(self, code):
+        item = self.item(code)
+        return [code, analysis.clean(item.get("ItemDescription")), analysis.clean(item.get("Desc2")),
+                analysis.clean(item.get("ItemBrand")), analysis.clean(item.get("ItemClass")), analysis.group_of(item)]
+
+
+def count_units(rows, cfg, scope, last_day):
+    """{month: {item: {sold, returned, issued, adjusted_out}}} from the units read, every item."""
+    out = {}
+    for r in rows:
+        code, day = scope.code(r["ItemCode"]), analysis.as_day(r["DocDay"])
+        if scope.is_excluded(code) or day > last_day:
+            continue
+        units = out.setdefault(month_of(day), {}).setdefault(
+            code, {"sold": ZERO, "returned": ZERO, "issued": ZERO, "adjusted_out": ZERO})
+        doc_type = analysis.clean(r["DocType"])
+        if doc_type == analysis.ISSUE_DOC_TYPE:
+            units["issued"] -= analysis.to_dec(r["Qty"])
+        elif doc_type == analysis.ADJUST_DOC_TYPE:
+            units["adjusted_out"] += analysis.to_dec(r["QtyOut"])
+        else:
+            units["sold"] -= analysis.to_dec(r["Qty"])
+            units["returned"] += analysis.to_dec(r["QtyIn"])
+    return out
+
+
+def empty_record():
+    """counted and reported: {month: {item: (sold, issued)}}; vendors: {item: vendor last reported to}."""
+    return {"counted": {}, "reported": {}, "vendors": {}}
+
+
+def late_months(cfg, month):
+    """The earlier months counted again for `month`: the late window, never before first_month."""
+    c = cfg["consignment"]
+    months = [add_months(month, -n) for n in range(c["late_window_months"], 0, -1)]
+    return [m for m in months if m >= c["first_month"]]
+
+
+def build_month(cfg, month, units, scope, prior, header, closed):
+    """(payload, record) of one month. Pure; `prior` is the record of the month before.
+
+    counted holds what the ledger says each month sold and issued, as last counted (a month outside
+    the late window keeps its last count). reported holds what vendors were already told. The
+    difference in an earlier month is late now: to the vendor, or to the to-fix list while the item
+    has no clear vendor, so it stays listed until it is fixed and is never reported twice.
+    """
+    recounted = set(late_months(cfg, month)) | {month}
+    counted = {m: dict(v) for m, v in prior["counted"].items() if m not in recounted}
+    for m in recounted:
+        known = set(prior["counted"].get(m, ())) | set(prior["reported"].get(m, ()))
+        counted[m] = {code: (u["sold"], u["issued"]) for code, u in units.get(m, {}).items()
+                      if scope.is_consignment(code) or code in known}
+    reported = {m: dict(v) for m, v in prior["reported"].items()}
+
+    acc = {}
+
+    def entry(code):
+        return acc.setdefault(code, dict.fromkeys(UNIT_FIELDS, ZERO))
+
+    for code, u in units.get(month, {}).items():
+        if scope.is_consignment(code):
+            entry(code).update(u)
+    late = []
+    for m in sorted(set(counted) | set(reported)):
+        for code in sorted(set(counted.get(m, ())) | set(reported.get(m, ()))):
+            now, told = counted.get(m, {}).get(code, (ZERO, ZERO)), reported.get(m, {}).get(code, (ZERO, ZERO))
+            if m != month and now != told:
+                sold, issued = now[0] - told[0], now[1] - told[1]
+                late.append((code, m, sold, issued))
+                entry(code)["late_sold"] += sold
+                entry(code)["late_issued"] += issued
+            if scope.vendor(code) is not None:
+                reported.setdefault(m, {})[code] = now
+
+    rows, to_fix, changed = [], [], []
+    last_vendor = dict(prior["vendors"])
+    for code, u in sorted(acc.items()):
+        u["qty"] = u["sold"] + u["issued"] + u["late_sold"] + u["late_issued"]
+        vendor = scope.vendor(code)
+        if vendor is None:
+            # Items whose only movement is a stock adjustment are not listed: nothing is owed for them.
+            if any(u[k] for k in UNIT_FIELDS if k != "adjusted_out"):
+                to_fix.append((code, u))
+        elif any(u.values()):
+            rows.append((vendor, code, u))
+            told_before = last_vendor.get(code)
+            if told_before not in (None, vendor):
+                already = sum((sum(v[code]) for v in prior["reported"].values() if code in v), ZERO)
+                changed.append([code, told_before, vendor, analysis.num(already)])
+            last_vendor[code] = vendor
+    rows.sort(key=lambda r: r[:2])
+
+    codes = sorted({r[1] for r in rows} | {f[0] for f in to_fix})
+    item_pos = {c: n for n, c in enumerate(codes)}
+    vendor_pos = {v: n for n, v in enumerate(scope.vendors)}
+
+    def unit_values(u):
+        return [analysis.num(u[k]) for k in UNIT_FIELDS]
+
+    def vendor_index(code):
+        return None if scope.vendor(code) is None else vendor_pos[scope.vendor(code)]
+
+    counts = {"rows": len(rows), "vendors_with_units": len({r[0] for r in rows}), "to_fix_items": len(to_fix),
+              "to_fix_units": analysis.num(sum((u["qty"] for _c, u in to_fix), ZERO))}
+    counts.update({k: analysis.num(sum((r[2][k] for r in rows), ZERO)) for k in UNIT_FIELDS})
+    payload = dict(header)
+    payload.update({
+        "schema": MONTH_SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "month": month,
+        "month_closed": closed,
+        "first_month": cfg["consignment"]["first_month"],
+        "late_window_months": cfg["consignment"]["late_window_months"],
+        "rules": {
+            "use": "closed month, never rewritten" if closed else "month to date, not for invoicing",
+            "sold": "units out on sales documents, returns already taken off; can be negative",
+            "returned": "units back, for information; already taken off sold",
+            "issued": "units out on stock issues that are not cancelled",
+            "late": "units of an earlier month found after that month was reported",
+            "adjusted_out": "units out on stock adjustments, for information; not in qty",
+            "qty": "sold + issued + late_sold + late_issued",
+            "vendor": "the one creditor on the item's Purchase Consignments; vendors lists every such creditor",
+            "to_fix": "units with no clear vendor, in no vendor's rows; earlier months stay listed until fixed",
+        },
+        "vendors": scope.vendors,
+        "item_fields": list(ITEM_FIELDS),
+        "items": [scope.details(c) for c in codes],
+        "fields": ["vendor", "item"] + list(UNIT_FIELDS),
+        "rows": [[vendor_pos[v], item_pos[c]] + unit_values(u) for v, c, u in rows],
+        "to_fix_fields": ["item", "reason", "pc_vendors"] + list(UNIT_FIELDS),
+        "to_fix": [[item_pos[c], scope.problem(c), [vendor_pos[v] for v in scope.pc_vendors(c)]] + unit_values(u)
+                   for c, u in to_fix],
+        "late_fields": ["item", "vendor", "month", "sold", "issued"],
+        "late": [[item_pos[c], vendor_index(c), m, analysis.num(s), analysis.num(i)] for c, m, s, i in late
+                 if c in item_pos],
+        "vendor_changed_fields": ["item", "reported_vendor", "vendor", "units"],
+        "vendor_changed": [[item_pos[c]] + rest for c, *rest in changed],
+        "counts": counts,
+    })
+    return payload, {"counted": counted, "reported": reported, "vendors": last_vendor}
+
+
+def build_issues(cfg, month, line_rows, doc_rows, scope, header):
+    """The stock issue payload of one month: every item, not only consignment. Pure."""
+    labels = [r["label"] for r in cfg["consignment"]["issue_reasons"]] + [analysis.ISSUE_OTHER, analysis.ISSUE_NO_TEXT]
+
+    def reason(value):
+        return len(labels) + int(value) if int(value) < 0 else int(value)
+
+    # REASON_OTHER (-2) and REASON_NO_TEXT (-1) index the two built-in labels from the end.
+    lines = {}
+    excluded = 0
+    for r in line_rows:
+        if month_of(analysis.as_day(r["DocDay"])) != month:
+            continue
+        code = scope.code(r["ItemCode"])
+        excluded += scope.is_excluded(code)
+        line = lines.setdefault((code, analysis.clean(r["Location"]), reason(r["Reason"])), [0, ZERO])
+        line[0] += int(r["Docs"])
+        line[1] += analysis.to_dec(r["Units"])
+    docs = {}
+    for r in doc_rows:
+        if month_of(analysis.as_day(r["DocDay"])) == month:
+            docs[reason(r["Reason"])] = docs.get(reason(r["Reason"]), 0) + int(r["Docs"])
+    codes = sorted({k[0] for k in lines})
+    locations = sorted({k[1] for k in lines})
+    item_pos = {c: n for n, c in enumerate(codes)}
+    loc_pos = {c: n for n, c in enumerate(locations)}
+    payload = dict(header)
+    payload.update({
+        "schema": ISSUES_SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "month": month,
+        "month_closed": True,
+        "rules": {
+            "units": "units out on stock issues that are not cancelled",
+            "reason": "a group found from words in the issue's description; the text itself is never written",
+            "docs": "documents with that item, location and reason; add up reason_docs for the month's documents",
+        },
+        "item_fields": list(ITEM_FIELDS) + ["vendor", "consignment"],
+        "items": [scope.details(c) + [scope.vendor(c), scope.is_consignment(c)] for c in codes],
+        "locations": locations,
+        "reasons": labels,
+        "fields": ["item", "location", "reason", "docs", "units"],
+        "rows": [[item_pos[c], loc_pos[loc], r, n, analysis.num(u)] for (c, loc, r), (n, u) in sorted(lines.items())],
+        "reason_docs_fields": ["reason", "docs"],
+        "reason_docs": [[r, n] for r, n in sorted(docs.items())],
+        "counts": {"rows": len(lines), "items": len(codes), "documents": sum(docs.values()),
+                   "units": analysis.num(sum((u for _n, u in lines.values()), ZERO)),
+                   "placeholder_item_rows": excluded},
+    })
+    return payload
+
+
+# ---------------------------------------------------------------------------------------------
+# Closed months on disk
+# ---------------------------------------------------------------------------------------------
+
+
+class ClosedMonthStore:
+    """Owns the closed months' files and the private record that says a month is closed.
+
+    Order of a close: both files in the archive, then the record, then Drive. Without the record the
+    month is not closed and the next run builds it again; with it the files are fixed, and a missing
+    or damaged copy is only ever replaced by the same bytes from the other folder.
+    """
+
+    def __init__(self, archive_root, delivery_root, first_month, publish, replace, tag):
+        self._archive = Path(archive_root)
+        self._roots = [self._archive] + ([Path(delivery_root)] if delivery_root else [])
+        self._first_month = first_month
+        self._publish = publish
+        self._replace = replace
+        self._tag = tag
+
+    def _record_path(self, month):
+        return self._archive / RECORD_DIR / (month + ".json")
+
+    def closed_months(self):
+        """The closed months, oldest first. Raises RecordError when one is missing in between."""
+        folder = self._archive / RECORD_DIR
+        names = [p.name for p in folder.iterdir()] if folder.is_dir() else []
+        months = sorted(m.group(1) for m in map(RECORD_FILE_RE.match, names) if m)
+        if months != [add_months(self._first_month, n) for n in range(len(months))]:
+            raise RecordError("the closed months do not follow on from first_month")
+        return months
+
+    def _load(self, month):
+        try:
+            raw = json.loads(self._record_path(month).read_text(encoding="utf-8"))
+            if raw["schema"] != RECORD_SCHEMA or raw["month"] != month or not raw["files"]:
+                raise ValueError("not this month's record")
+            for f in raw["files"]:
+                if f["name"] not in (MONTH_NAME % month, ISSUES_NAME % month):
+                    raise ValueError("unknown file name")
+                f["sha256"], f["bytes"], f["counts"]  # noqa: B018 - a missing key is a damaged record.
+            for part in ("counted", "reported"):
+                raw[part] = {m: {code: (Decimal(s), Decimal(i)) for code, (s, i) in v.items()}
+                             for m, v in raw[part].items()}
+            raw["vendors"] = dict(raw["vendors"])
+            return raw
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+            raise RecordError("a closed month's record cannot be read") from exc
+
+    def record(self, months):
+        """The record to build the next month on: the last closed month's, else an empty one."""
+        return self._load(months[-1]) if months else empty_record()
+
+    def files(self, months):
+        """The manifest entries of every closed month's files, oldest month first."""
+        return [f for month in months for f in self._load(month)["files"]]
+
+    def close(self, month, entries, files, record, header):
+        """Keep one month's files in the archive, then its record. Nothing goes to Drive here."""
+        for root in self._roots[1:]:
+            if any((root / name).exists() for name, _data in entries):
+                # Drive only ever gets a month after its record, so the record was lost.
+                raise RecordError("a published month has no record")
+
+        def text(part):
+            return {m: {code: [str(s), str(i)] for code, (s, i) in sorted(v.items()) if s or i}
+                    for m, v in sorted(part.items())}
+
+        body = dict(header, schema=RECORD_SCHEMA, schema_version=SCHEMA_VERSION, month=month, files=files,
+                    counted=text(record["counted"]), reported=text(record["reported"]), vendors=record["vendors"])
+        self._publish([(self._archive / name, data) for name, data in entries], self._tag)
+        path = self._record_path(month)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._replace(path, (json.dumps(body, sort_keys=True, indent=1) + "\n").encode("utf-8"), self._tag)
+
+    def deliver(self, files):
+        """Every folder holds every closed file with its recorded hash. Raises OSError when it cannot."""
+        for f in files:
+            bad, good = [], None
+            for root in self._roots:
+                path = root / f["name"]
+                data = path.read_bytes() if path.exists() else b""
+                if hashlib.sha256(data).hexdigest() == f["sha256"]:
+                    good = data
+                else:
+                    bad.append(path)
+            if bad and good is None:
+                raise OSError("no good copy of a closed month's file is left")
+            if bad:
+                self._publish([(path, good) for path in bad], self._tag)
+
+
+# ---------------------------------------------------------------------------------------------
+# One night
+# ---------------------------------------------------------------------------------------------
+
+
+class NightResult:
+    """What one night gives the analysis set: files to publish with it, manifest entries, status block."""
+
+    def __init__(self, block, entries, files):
+        self.block = block
+        self.entries = entries
+        self.files = files
+
+
+class ConsignmentRun:
+    """One night's consignment build: plan, read on the exporter's session, build, close, deliver.
+
+    Nothing here raises into the exporter: a failure is a class in the result, the buying files go
+    on, and the next hourly run tries again.
+    """
+
+    def __init__(self, cfg, store, last_day, encode):
+        self._cfg = cfg
+        self._store = store
+        self._last_day = last_day
+        self._encode = encode
+        self._reads = {}
+        self.failure_class = None
+        first = cfg["consignment"]["first_month"]
+        self._running = month_of(last_day + timedelta(days=1))
+        self._closed = []
+        try:
+            self._closed = store.closed_months()
+            self._prior = store.record(self._closed)
+        except (RecordError, OSError):
+            self._fail(FAILURE_RECORD)
+        self._due = []
+        month = add_months(self._closed[-1], 1) if self._closed else first
+        while month < self._running:
+            self._due.append(month)
+            month = add_months(month, 1)
+        self._active = self._running >= first
+
+    def _fail(self, failure_class):
+        self.failure_class = self.failure_class or failure_class
+
+    def read(self, session):
+        """The four SELECTs, from the first month that has to be counted again."""
+        if self.failure_class or not self._active:
+            return
+        month = (self._due + [self._running])[0]
+        start = first_day((late_months(self._cfg, month) + [month])[0])
+        try:
+            for name, sql, params in queries(self._cfg, start, self._last_day):
+                self._reads[name] = session.read_consignment(sql, params)
+        except Exception:  # noqa: BLE001 - lock, SQL or column failure: consignment only.
+            self._fail(FAILURE_READ)
+
+    def _payload_file(self, name, payload, schema):
+        data = self._encode(payload)
+        return (name, data), {"name": name, "schema": schema, "schema_version": SCHEMA_VERSION,
+                              "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data), "counts": payload["counts"]}
+
+    def _build(self, items, header):
+        """Close every due month, then build the running month's file."""
+        cfg, reads = self._cfg, self._reads
+        scope = Scope(cfg, items, reads["vendors"])
+        units = count_units(reads["units"], cfg, scope, self._last_day)
+        for month in self._due:
+            head = dict(header, through_day=(first_day(add_months(month, 1)) - timedelta(days=1)).isoformat())
+            payload, record = build_month(cfg, month, units, scope, self._prior, head, True)
+            issues = build_issues(cfg, month, reads["issue_lines"], reads["issue_docs"], scope, head)
+            made = [self._payload_file(MONTH_NAME % month, payload, MONTH_SCHEMA),
+                    self._payload_file(ISSUES_NAME % month, issues, ISSUES_SCHEMA)]
+            self._store.close(month, [m[0] for m in made], [m[1] for m in made], record, header)
+            self._closed.append(month)
+            self._prior = record
+        head = dict(header, through_day=self._last_day.isoformat())
+        payload, _record = build_month(cfg, self._running, units, scope, self._prior, head, False)
+        return self._payload_file(MTD_NAME, payload, MONTH_SCHEMA)
+
+    def finish(self, items, header, built_at):
+        """Build and close what is due, put every closed month in place, and report. Never raises."""
+        running = None
+        if self.failure_class is None and self._active:
+            try:
+                running = self._build(items, dict(header, built_at=built_at))
+            except RecordError:
+                self._fail(FAILURE_RECORD)
+            except OSError:
+                self._fail(FAILURE_PUBLISH)
+            except Exception:  # noqa: BLE001 - a builder bug must not stop the buying files.
+                self._fail(FAILURE_BUILD)
+        files = []
+        if self.failure_class != FAILURE_RECORD:
+            try:
+                closed_files = self._store.files(self._closed)
+                self._store.deliver(closed_files)
+                files = closed_files
+            except RecordError:
+                self._fail(FAILURE_RECORD)
+            except OSError:
+                self._fail(FAILURE_PUBLISH)
+        block = {"status": FAILED if self.failure_class else PUBLISHED, "failure_class": self.failure_class,
+                 "first_month": self._cfg["consignment"]["first_month"],
+                 "closed_months": self._closed if files else [], "month_to_date": None}
+        if running is None or self.failure_class:
+            return NightResult(block, [], files)
+        block["month_to_date"] = self._running
+        return NightResult(block, [running[0]], files + [running[1]])
