@@ -864,6 +864,45 @@ class SettingsGuardTest(TempDirCase):
         self.ok(settings=self.settings_with(lambda raw: raw["views"].insert(0, {"name": "future_shop", "match": "none"})))
 
 
+    def test_t4_outlet_only_filter_view_loads(self):
+        # #520 PR 524 G2 L2 (reviewer mutant R1): a view filtered by till outlet alone is a real filter.
+        raw = example_raw()
+        raw["views"].insert(2, {"name": "popup_pos", "label": "Pop-up store", "outlets": ["FAKE-OUTLET-POPUP"]})
+        view = next(v for v in model.load_settings(raw).views if v.name == "popup_pos")
+        self.assertEqual((view.group, view.match, view.outlets, view.doc_types), ("channel", "filter",
+                                                                                   ("FAKE-OUTLET-POPUP",), ()))
+        self.ok(settings=self.settings_with(lambda raw: raw["views"].insert(
+            2, {"name": "popup_pos", "outlets": ["FAKE-OUTLET-POPUP"]})))
+
+    def test_t4_overlay_view_before_the_marketplace_view_loads(self):
+        # #520 PR 524 G2 L2 (reviewer mutant R3): an overlay takes no line from a channel, so it may come
+        # before the marketplace view; the marketplace stays the first channel view with a filter.
+        raw = example_raw()
+        overlay = raw["views"].pop()
+        raw["views"].insert(0, overlay)
+        settings = model.load_settings(raw)
+        self.assertEqual([(v.name, v.group) for v in settings.views[:2]],
+                         [("marketplace_location", "overlay"), ("marketplace", "channel")])
+        run = self.ok(settings=self.settings_with(lambda raw: raw["views"].insert(0, raw["views"].pop())))
+        self.assertEqual(run.feed["location_views"][0]["name"], "marketplace_location")
+
+    def test_t4_rest_view_before_the_marketplace_view_loads(self):
+        # #520 PR 524 G2 L2 (reviewer mutant R6): the rest view takes only what no channel view matched, so
+        # its place in the list does not matter; it is not a filtered view.
+        def rest_first(raw):
+            rest = next(v for v in raw["views"] if v.get("match") == "rest")
+            raw["views"].remove(rest)
+            raw["views"].insert(0, rest)
+        raw = example_raw()
+        rest_first(raw)
+        settings = model.load_settings(raw)
+        self.assertEqual([(v.name, v.match) for v in settings.views[:2]], [("other", "rest"), ("marketplace", "filter")])
+        run = self.ok(settings=self.settings_with(rest_first))
+        base = BuildRun(Path(self.tmp) / "base")
+        self.assertEqual(run.month("2026-11")["whole"], base.month("2026-11")["whole"])
+        self.assertEqual(run.feed["stores"], base.feed["stores"])
+
+
 class ChannelRulesTest(TempDirCase):
     """How lines land in channels (L5, L11), checked on the example settings with the real model."""
 
@@ -961,6 +1000,28 @@ class FeeLinesOffTheMarketplaceTest(TempDirCase):
         self.assertEqual([(u["month"], u["discounts"], u["fees"], u.get("other_charges")) for u in shop],
                          [("2026-11", 0, 0, 917)])
         self.assertNotIn("ZF004", [i[0] for i in data["items"]])
+
+    def test_location_overlay_counts_shipping_as_other_charges_not_fees(self):
+        # #520 PR 524 G2 L4: a Shopify order shipped from the marketplace stock location. Its shipping line is
+        # in the location overlay as Shopify other charges: never Shopify fees, never sales. The overlay's
+        # marketplace fees do not move.
+        path = self.with_shopify_shipping()
+        header, rows = self.fixture_rows()
+        with open(path, newline="", encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        for r in rows:
+            if r["doc_no"] == "IV-2611-0301":
+                r["location"] = "FAKE-LOC-MKT"
+        run = self.ok(lines=[self.write_lines("shipping_mkt.csv", header, rows)])
+        base = BuildRun(Path(self.tmp) / "base")
+        nov = next(m for m in run.feed["location_views"][0]["months"] if m["month"] == "2026-11")
+        base_nov = next(m for m in base.feed["location_views"][0]["months"] if m["month"] == "2026-11")
+        shop = nov["by_channel"]["shopify"]
+        self.assertEqual((shop["sales"], shop["fees"], shop["documents"]), (95.0, 0.0, 1), "shipping is not a fee")
+        self.assertEqual(shop["other_charges"], 9.17)
+        self.assertEqual(nov["by_channel"]["marketplace"], base_nov["by_channel"]["marketplace"])
+        self.assertEqual(nov["by_channel"]["marketplace"]["other_charges"], 0.0)
+        self.assertNotIn("shopify", base_nov["by_channel"])
 
     def test_t11_unknown_fee_item_alone_on_a_shopify_document_stops(self):
         path = self.with_shopify_shipping(dict(doc_no="IV-2611-0302", item_code="ZF099", item_description="New charge",
