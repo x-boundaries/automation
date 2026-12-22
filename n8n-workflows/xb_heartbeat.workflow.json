@@ -1,0 +1,175 @@
+{
+  "id": "xbHeartbeat00001",
+  "name": "XB Heartbeat",
+  "active": false,
+  "nodes": [
+    {
+      "id": "00000000-0000-4000-8325-000000000501",
+      "name": "Every Day 07:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 7,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8325-000000000502",
+      "name": "Send Heartbeat",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        260,
+        300
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "value": "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID",
+          "mode": "id"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "system": "HEALTH",
+            "severity": "INFO",
+            "key": "heartbeat",
+            "short": "={{ 'OK ' + $now.setZone('Asia/Singapore').toFormat('yyyy-MM-dd') }}",
+            "lines": "={{ ['n8n is running on the server PC (' + $now.setZone('Asia/Singapore').toFormat('ccc d LLL yyyy, HH:mm') + ' SGT).', 'This email is for the off-PC check only: the Apps Script in this mailbox files it away each morning.'] }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "system",
+              "displayName": "system",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "severity",
+              "displayName": "severity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "key",
+              "displayName": "key",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "short",
+              "displayName": "short",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "lines",
+              "displayName": "lines",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "array",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "mode": "once",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8325-000000000503",
+      "name": "Start Here",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -200
+      ],
+      "parameters": {
+        "content": "# START HERE: XB Heartbeat\n\n- **What it is for:** the off-PC check of the server PC (#325 row 5, owner decision INT-AUT325-001). Every day at 07:00 SGT this workflow sends one small email, `[XB heartbeat] OK <YYYY-MM-DD>`, through **XB Ops Alert Email** (system `HEALTH`, key `heartbeat`).\n- **Who checks it:** a Google Apps Script in the owner's mailbox (`apps-script/xb_heartbeat_watch/`) runs at about 09:00 SGT, files the heartbeat away (label `XB heartbeat`, archived, read) and emails the owner only when no heartbeat came in the last 25 hours. So a dead server PC, a stopped n8n or a broken sender is seen even when nothing on the PC can send.\n- **Inputs:** none; the date and time come from the schedule (workflow time zone Asia/Singapore).\n- **Failure:** no error branch on purpose. If the call fails, no heartbeat arrives and the Apps Script tells the owner the next morning. The daily health check also lists this workflow (label `off-PC heartbeat`) and FAILs if it is inactive.\n- Fixed text only: no Code node, no HTTP Request, Gmail, Telegram or AI node, no credentials. Keep it inactive until the owner's OK (live step HB2 in docs/daily_health_check.md).",
+        "height": 460,
+        "width": 760
+      }
+    },
+    {
+      "id": "00000000-0000-4000-8325-000000000504",
+      "name": "Setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        760,
+        -200
+      ],
+      "parameters": {
+        "content": "# Setup (local import copy only)\n\n- Import inactive; activation is a separate owner OK. **XB Ops Alert Email** must already accept key `heartbeat` (re-imported first, live step HB1).\n\n## Required manual configuration:\n\n- **Send Heartbeat**\n  - `Workflow`: replace `REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID` with the XB Ops Alert Email workflow.\n\nThen set this workflow's live ID in **XB Daily Health** (`WATCH`, entry `off-PC heartbeat`).",
+        "height": 460,
+        "width": 520
+      }
+    }
+  ],
+  "connections": {
+    "Every Day 07:00": {
+      "main": [
+        [
+          {
+            "node": "Send Heartbeat",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": false,
+    "timezone": "Asia/Singapore",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "versionId": "00000000-0000-4000-8325-000000002000",
+  "sourceWorkflowId": null
+}
