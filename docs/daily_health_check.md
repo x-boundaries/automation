@@ -482,7 +482,7 @@ What the owner sees afterwards: nothing on a normal day; on Mondays the switched
 
 ### Marketplace orders (SiteGiant)
 
-SiteGiant posts the Shopee, Lazada and Shopify orders into AutoCount as invoices. When it stopped, nobody was told until someone missed the orders. The job `sitegiant_orders` warns when one of the three channels has had no new invoice for too long (#520 row 11a).
+SiteGiant posts the Shopee, Lazada and Shopify orders into AutoCount as invoices. When it stopped, nobody was told until someone missed the orders. The job `sitegiant_orders` warns when one of the three channels has had no new invoice for too long.
 
 - **What it measures:** when the channel's newest invoice was **created** in AutoCount. Not its document date (Lazada invoices arrive days after it) and not its last change (most of these invoices are changed again days later, which would hide a stop). The nightly sales extract reads the three times and puts them in its manifest: times only, no figure, order or customer.
 - **Limits:** each leaves room for that channel's longest normal gap, from a read-only check of 60 days on 22 Dec 2026. A new invoice came in every day for Shopee, with at most 1 empty day for Shopify and at most 2 empty days in a row for Lazada. At the 02:40 read those gaps are at most 27, 51 and 75 hours old, so the limits are 48, 72 and 96 hours. A real stop shows in the morning email 2 to 5 days after the last invoice.
