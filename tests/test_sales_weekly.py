@@ -237,15 +237,19 @@ class S2Folders:
         self.sales = self.root / "s2" / "sales"
         self.record = self.root / "record"
 
-    def settings(self, **send):
+    def settings(self, channel_emails=None, **send):
+        """The parsed settings. channel_emails None leaves the optional key out, as the live file does."""
         s = {"enabled": True, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
              "auth_header_name": "X-Fake-Auth", "secret_credential_target": "xb-fake-target", "timeout_seconds": 10}
         s.update(send)
-        return sw.parse_settings({
+        raw = {
             "schema": sw.SETTINGS_SCHEMA, "finance_folder": str(self.finance), "sales_folder": str(self.sales),
             "record_dir": str(self.record), "max_data_age_hours": 30, "final_attempt_hour": 12,
             "shopify_adjustment_item_codes": [ADJ], "send": s,
-        })
+        }
+        if channel_emails is not None:
+            raw["channel_emails"] = channel_emails
+        return sw.parse_settings(raw)
 
     def load(self, name):
         return json.loads((self.finance / name).read_text(encoding="utf-8"))
@@ -365,7 +369,8 @@ class Base(unittest.TestCase):
         self.assertEqual((ctx.exception.code, ctx.exception.channel), (code, channel))
 
     def notices(self, shown=None):
-        return {k: n for k, n, _ in sw.build_notices(self.snapshot(), (ADJ,), shown or {})}
+        """All five notices, the four channel ones included (the channel_emails setting on)."""
+        return {k: n for k, n, _ in sw.build_notices(self.snapshot(), (ADJ,), shown or {}, sw.KINDS)}
 
     # Independent sums straight from the fake extract rows (not from the code under test).
     def expected(self, debtor=None, outlet=None, start=WEEK_START, end=WEEK_END, fee=False):
@@ -526,7 +531,9 @@ class FiguresTests(Base):
                          and not r["item_code"].startswith("ZF"))
         self.assertEqual(parts, everything)
         self.assertEqual(row(table, "Other / wholesale")["cells"][3], "new")
-        self.assertEqual(len(report["sections"]), 4)
+        self.assertEqual([s["heading"] for s in report["sections"]],
+                         ["By channel", "Month to date by channel", "Last 8 weeks", "Month by month since Oct 2026",
+                          "Share of sales this week", sw.ALSO])
 
     def test_month_table_marks_the_part_month(self):
         report = self.notices()[sw.KIND_MG]["report"]
@@ -756,10 +763,12 @@ class FreshnessTests(Base):
                 self.assertEqual(ctx.exception.code, sw.HOLD_UNREADABLE)
 
     def test_all_good_sends(self):
-        summary, event = sw.SalesWeeklyRun(self.f.settings(), NOW).check()
-        self.assertEqual(summary["outcome"], "send")
-        self.assertEqual([n["kind"] for n in summary["notices"]], list(sw.KINDS))
-        self.assertEqual(len(event["notices"]), 5)
+        for channel_emails, kinds in ((None, [sw.KIND_ALL]), (True, list(sw.KINDS))):
+            with self.subTest(channel_emails=channel_emails):
+                summary, event = sw.SalesWeeklyRun(self.f.settings(channel_emails), NOW).check()
+                self.assertEqual(summary["outcome"], "send")
+                self.assertEqual([n["kind"] for n in summary["notices"]], kinds)
+                self.assertEqual([n["kind"] for n in event["notices"]], kinds)
 
 
 class RendererContractTests(Base):
@@ -913,9 +922,10 @@ class PrivacyTests(Base):
 
     def test_outputs_carry_no_private_field(self):
         poster = FakePoster()
-        job = sw.SalesWeeklyRun(self.f.settings(), NOW, poster=poster, cred_reader=fake_cred)
+        job = sw.SalesWeeklyRun(self.f.settings(channel_emails=True), NOW, poster=poster, cred_reader=fake_cred)
         code, summary = job.run()
         self.assertEqual(code, 0)
+        self.assertEqual(len(poster.calls), 5)
         texts = {"summary": json.dumps(summary), "events": json.dumps([c["event"] for c in poster.calls])}
         for path in self.f.record.iterdir():
             texts[path.name] = path.read_text(encoding="utf-8")
@@ -959,11 +969,160 @@ class PrivacyTests(Base):
         self.assertFalse(self.f.record.exists())  # check writes nothing
 
 
+class OneEmailTests(Base):
+    """INT-AUT292-010: only the All channels email goes out; one setting turns the four channel emails back on."""
+
+    def job(self, channel_emails=None, now=NOW, poster=None):
+        return sw.SalesWeeklyRun(self.f.settings(channel_emails), now, poster=poster or FakePoster(),
+                                 cred_reader=fake_cred)
+
+    def kinds(self, poster):
+        return [n["kind"] for c in poster.calls for n in c["event"]["notices"]]
+
+    def test_a_default_run_builds_and_posts_exactly_one_notice(self):
+        for channel_emails in (None, False):  # the live settings file has no such key; the example says false
+            with self.subTest(channel_emails=channel_emails):
+                shutil.rmtree(self.f.record, ignore_errors=True)
+                poster = FakePoster()
+                code, summary = self.job(channel_emails, poster=poster).run()
+                self.assertEqual((code, summary["outcome"], summary["sent"]), (0, "send", ["SALES_WEEKLY_ALL"]))
+                self.assertEqual(self.kinds(poster), ["SALES_WEEKLY_ALL"])
+                record = json.loads((self.f.record / "sales_weekly_2026-12-06.json").read_text(encoding="utf-8"))
+                self.assertEqual([n["kind"] for n in record["notices"]], ["SALES_WEEKLY_ALL"])
+                self.assertEqual(record["posts"], [{"post": "SALES_WEEKLY_ALL", "result": "posted"}])
+                again = FakePoster()
+                code, summary = self.job(channel_emails, datetime(2026, 12, 7, 10, 0), again).run()
+                self.assertEqual((code, summary["outcome"], again.calls), (0, "already_sent", []))
+
+    def test_the_setting_brings_the_four_channel_emails_back(self):
+        poster = FakePoster()
+        code, summary = self.job(True, poster=poster).run()
+        five = ["SALES_WEEKLY_SHOPIFY", "SALES_WEEKLY_MG", "SALES_WEEKLY_JBM", "SALES_WEEKLY_MARKETPLACE",
+                "SALES_WEEKLY_ALL"]
+        self.assertEqual((code, summary["sent"], self.kinds(poster)), (0, five, five))
+
+    def test_switched_on_after_the_all_email_went_sends_only_the_four(self):
+        self.job().run()
+        poster = FakePoster()
+        self.job(True, datetime(2026, 12, 7, 10, 0), poster).run()
+        self.assertEqual(self.kinds(poster), list(sw.KINDS[:4]))
+
+    def test_a_channel_only_fault_in_the_feed_does_not_hold_the_all_email(self):
+        # A top-item entry only the channel emails print: not read, so not a reason to hold, when they are off.
+        feed = self.f.load(sw.FEED_FILE)
+        feed["stores"]["weeks"][0]["views"]["mg_pos"]["top_items"][0]["units"] = "bad"
+        self.f.save(sw.FEED_FILE, feed)
+        self.assertEqual(self.job(True).check()[0]["hold_code"], sw.HOLD_UNREADABLE)
+        self.assertEqual(self.job().check()[0]["outcome"], "send")
+
+
+class AllChannelsLayoutTests(Base):
+    """INT-AUT292-009/010: the week columns show their dates, then a month-to-date table with a target column."""
+
+    CELLS = (("mg_pos", ""), ("jbm_pos", ""), ("shopify", ""), ("marketplace", "Shopee"), ("marketplace", "Lazada"),
+             ("other", ""))
+    LABELS = ["MG POS", "JBM POS", "Shopify", "Shopee", "Lazada", "Other / wholesale", "Total"]
+
+    def report(self, week_end, days, month_status=None):
+        """The All channels report for one sale of `amount` per channel on each day given as {day: amount}."""
+        lines = {c: [] for c in sw.CHANNELS}
+        for day, amount in days.items():
+            for channel, platform in self.CELLS:
+                lines[channel].append(sw.Line(day, "IV", "IV-%s-%s" % (day, platform), "", channel, platform, "ZP001",
+                                              "product", Decimal(1), Decimal(amount)))
+        snap = sw.Snapshot(datetime.combine(week_end + timedelta(days=1), datetime.min.time()).replace(hour=2, minute=40),
+                           week_end, date(2026, 8, 1), lines, [], month_status or {})
+        ((kind, notice, _),) = sw.build_notices(snap, (ADJ,), {})
+        self.assertEqual((kind, sw.notice_problem(notice)), (sw.KIND_ALL, ""))
+        return notice["report"]
+
+    def columns(self, report, heading):
+        return [c["label"] for c in section(report, heading)["columns"]]
+
+    def test_week_columns_show_their_real_dates(self):
+        for week_end, this, prior in (
+                (date(2026, 12, 20), "14-20 Dec", "7-13 Dec"),
+                (date(2026, 12, 6), "30 Nov-6 Dec", "23-29 Nov"),
+                (date(2027, 1, 3), "28 Dec-3 Jan", "21-27 Dec")):
+            with self.subTest(week_end=week_end):
+                report = self.report(week_end, {week_end: "10.00"})
+                self.assertEqual(self.columns(report, "By channel"), ["Channel", this, prior, "Change"])
+
+    def test_month_to_date_counts_only_the_month_the_week_ends_in(self):
+        cases = (
+            # The week to 6 Dec starts on 30 Nov: that day is in the week, never in December.
+            (date(2026, 12, 6), {date(2026, 11, 30): "1000.00", date(2026, 12, 1): "10.00", date(2026, 12, 6): "1.00"},
+             ["Channel", "Dec to 6th", "Dec target", "Of target"], "1,011.00", "11.00"),
+            # A week over the new year: only January's days.
+            (date(2027, 1, 3), {date(2026, 12, 31): "1000.00", date(2027, 1, 1): "10.00", date(2027, 1, 3): "1.00"},
+             ["Channel", "Jan to 3rd", "Jan target", "Of target"], "1,011.00", "11.00"),
+            # A month's earlier weeks count; a day after the Sunday (in Monday's files) does not.
+            (date(2026, 12, 20), {date(2026, 12, 1): "1000.00", date(2026, 12, 20): "11.00", date(2026, 12, 21): "5.00"},
+             ["Channel", "Dec to 20th", "Dec target", "Of target"], "11.00", "1,011.00"),
+            # The Sunday is the month's last day: the whole month, named as such.
+            (date(2027, 1, 31), {date(2027, 1, 1): "1000.00", date(2027, 1, 31): "11.00"},
+             ["Channel", "Jan 2027", "Jan target", "Of target"], "11.00", "1,011.00"),
+        )
+        for week_end, days, labels, week, month in cases:
+            with self.subTest(week_end=week_end):
+                report = self.report(week_end, days)
+                self.assertEqual(self.columns(report, "Month to date"), labels)
+                self.assertEqual(row(section(report, "By channel"), "MG POS")["cells"][1], week)
+                self.assertEqual(row(section(report, "Month to date"), "MG POS")["cells"][1], month)
+
+    def test_month_table_has_every_channel_a_total_and_a_dash_for_the_missing_target(self):
+        report = self.notices()[sw.KIND_ALL]["report"]
+        month = section(report, "Month to date")
+        self.assertEqual([r["cells"][0] for r in month["rows"]], self.LABELS)
+        self.assertEqual({tuple(r["cells"][2:]) for r in month["rows"]}, {("-", "-")})
+        self.assertEqual(month["rows"][-1]["style"], "total")
+        # From the fake extract rows, not the code under test: 1-6 Dec, so 30 Nov is left out.
+        first = date(2026, 12, 1)
+        figures = {"MG POS": self.expected(outlet="FAKE-OUTLET-MG", start=first),
+                   "JBM POS": self.expected(outlet="FAKE-OUTLET-JBM", start=first),
+                   "Shopify": self.expected(debtor="FAKE-DEBTOR-SHOPIFY", start=first),
+                   "Shopee": self.expected(debtor="FAKE-DEBTOR-SHOPEE", start=first),
+                   "Lazada": self.expected(debtor="FAKE-DEBTOR-LAZADA", start=first),
+                   "Other / wholesale": self.expected(debtor="FAKE-DEBTOR-TRADE", start=first),
+                   "Total": self.expected(start=first)}
+        self.assertEqual({r["cells"][0]: r["cells"][1] for r in month["rows"]}, {k: m(v) for k, v in figures.items()})
+        self.assertNotEqual(figures["Total"], self.expected())  # the week's total holds 30 Nov too
+        # The same figure as the current month's row further down.
+        self.assertEqual(month["rows"][-1]["cells"][1],
+                         row(section(report, "Month by month"), "Dec (to 6th)")["cells"][3])
+
+    def test_also_list_carries_the_double_count_and_the_provisional_months(self):
+        # Both facts used to be told only in the Shopify and Marketplace emails.
+        bullets = [r["cells"][0] for r in section(self.notices()[sw.KIND_ALL]["report"], sw.ALSO)["rows"]]
+        self.assertEqual(bullets, [
+            "1 Shopify order(s) may have a refund counted twice (credit note and invoice adjustment, same amount).",
+            "Not final yet and may change: Lazada Nov 2026, Shopee Nov 2026, Lazada Dec 2026, Shopee Dec 2026."])
+
+    def test_five_provisional_months_fit_one_bullet_uncut(self):
+        # The most the platforms' closing rules leave open at once: early January.
+        both = {"Lazada": "provisional", "Shopee": "provisional"}
+        status = {"2026-11": {"Lazada": "provisional", "Shopee": "final"}, "2026-12": both, "2027-01": both}
+        report = self.report(date(2027, 1, 3), {date(2027, 1, 3): "1.00"}, status)
+        ((bullet,),) = [r["cells"] for r in section(report, sw.ALSO)["rows"]]
+        self.assertEqual(bullet, "Not final yet and may change: Lazada Nov 2026, Lazada Dec 2026, Shopee Dec 2026, "
+                                 "Lazada Jan 2027, Shopee Jan 2027.")
+
+    def test_no_also_list_when_nothing_applies(self):
+        report = self.report(date(2026, 12, 20), {date(2026, 12, 20): "1.00"})
+        self.assertNotIn(sw.ALSO, [s["heading"] for s in report["sections"]])
+
+    def test_the_note_does_not_point_to_emails_that_are_off(self):
+        (note,) = self.notices()[sw.KIND_ALL]["report"]["notes"]
+        self.assertTrue(note.startswith("Ex-GST, AutoCount, all channels, as read at"), note)
+
+
 class RunTests(Base):
-    """T6, T7, T8, C5: sending, retries, holds, restated weeks, a run by hand."""
+    """T6, T7, T8, C5: sending, retries, holds, restated weeks, a run by hand. With the channel emails on,
+    so a run has several notices to order, retry and mark."""
 
     def job(self, now=NOW, poster=None, **kw):
-        return sw.SalesWeeklyRun(self.f.settings(**kw), now, poster=poster or FakePoster(), cred_reader=fake_cred)
+        return sw.SalesWeeklyRun(self.f.settings(channel_emails=True, **kw), now, poster=poster or FakePoster(),
+                                 cred_reader=fake_cred)
 
     def test_sends_five_notices_in_order_then_already_sent(self):
         poster = FakePoster()
@@ -997,7 +1156,7 @@ class RunTests(Base):
         def no_secret(target):
             raise sw.CredentialUnavailable()
         poster = FakePoster()
-        job = sw.SalesWeeklyRun(self.f.settings(), NOW, poster=poster, cred_reader=no_secret)
+        job = sw.SalesWeeklyRun(self.f.settings(channel_emails=True), NOW, poster=poster, cred_reader=no_secret)
         code, summary = job.run()
         self.assertEqual(code, sw.EXIT_POST_FAILED)
         self.assertEqual(poster.calls, [])
@@ -1083,7 +1242,7 @@ class RunTests(Base):
                           if c["event"]["notices"][0]["kind"] == sw.KIND_ALL)
         (note,) = everything["report"]["notes"]
         self.assertIn("as read at 02:40 on Mon 7 Dec", note)
-        (bullet,) = [r["cells"][0] for r in section(everything["report"], sw.ALSO)["rows"]]
+        bullet = section(everything["report"], sw.ALSO)["rows"][0]["cells"][0]
         self.assertTrue(bullet.startswith("Last week's figure was revised from S$1.00 to S$"), bullet)
         self.assertEqual(sw.report_problem(everything["report"]), "")
 
@@ -1179,7 +1338,7 @@ class AtomicWriteTests(Base):
             return real(src, dst)
 
         poster = FakePoster()
-        job = sw.SalesWeeklyRun(self.f.settings(), NOW, poster=poster, cred_reader=fake_cred)
+        job = sw.SalesWeeklyRun(self.f.settings(channel_emails=True), NOW, poster=poster, cred_reader=fake_cred)
         lock = mock.patch.object(sw.os, "replace", flaky)
         nap = mock.patch.object(sw, "_sleep", self.sleeps.append, create=True)
         with lock, nap:
@@ -1228,6 +1387,18 @@ class SettingsTests(unittest.TestCase):
         # G2 recheck N3: a copied example must never post until someone turns sending on.
         raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
         self.assertIs(raw["send"]["enabled"], False)
+
+    def test_channel_emails_setting_is_optional_off_by_default_and_a_plain_switch(self):
+        # Optional, so the live settings file (written before the key existed) stays valid after a repin.
+        self.assertIs(json.loads(EXAMPLE.read_text(encoding="utf-8"))["channel_emails"], False)
+        self.assertNotIn("channel_emails", self.raw())
+        for over, kinds in (({}, (sw.KIND_ALL,)), ({"channel_emails": False}, (sw.KIND_ALL,)),
+                            ({"channel_emails": True}, sw.KINDS)):
+            with self.subTest(over=over):
+                self.assertEqual(sw.parse_settings(self.raw(**over))["kinds"], kinds)
+        for bad in ("true", 1, None):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.code(self.raw(channel_emails=bad)), "settings_channel_emails_invalid")
 
     def test_record_dir_inside_the_repository_is_refused(self):
         # G2 round 1 L4: the record holds the full reports.
