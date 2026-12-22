@@ -10651,5 +10651,338 @@ class ImportLaterFixTests(LinkVoidTestCase):
                 self.assertEqual(self.outcome(result, "IML30"), [code])
 
 
+class MissedMatchTests(SyncTestCase):
+    """#268 row 23 (owner INT-AUT268-008, 22 Dec 2026): a sign-up and an AutoCount member with the
+    same phone MemberNo that the sync does not link (outside the window, no created time, both
+    number forms) become one missed-match case in its own file beside the ledger; ``missed-matches``
+    lists the open ones (read-only, masked) and ``dismiss-missed-match`` closes one for good."""
+
+    def signup(self, n: int, at: datetime = T0, **kwargs) -> sync.ShopifyCustomer:
+        return self.shopify.add(replace(customer(n, registered=at, **kwargs), created_at=at))
+
+    def staff(self, member_no: str, at: datetime | None, *, name="SOMEONE ELSE", log: bool = False) -> None:
+        self.ac2.add(sync.Ac2Member(member_no, name, None, created_at=at), log=log)
+
+    def report(self) -> dict:
+        return sync.missed_matches_report(self.temp, make_config())
+
+    def code(self, call) -> str:
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            call()
+        return caught.exception.code
+
+    def test_no_file_means_no_cases_and_the_ledger_version_never_changes(self):
+        self.assertEqual(self.report(), {"status": "ok", "open_count": 0, "open": [], "dismissed": 0, "closed_by_link": 0})
+        self.signup(1)
+        self.staff(sg(1), T0 + timedelta(days=2))
+        self.now = T0 + timedelta(days=3)
+        self.run_sync("shopify_to_ac2")
+        self.assertTrue((self.temp / sync.MISSED_MATCHES_FILE).is_file())
+        self.assertEqual(self.ledger.conn.execute("PRAGMA user_version").fetchone()[0], sync.SCHEMA_VERSION)
+        self.assertEqual(sorted(p.name for p in self.temp.iterdir() if p.name.startswith(sync.MISSED_MATCHES_FILE) and not p.name.endswith(("-wal", "-shm"))),
+                         [sync.MISSED_MATCHES_FILE])  # no temp file left behind
+
+    def test_a_shopify_side_skip_is_one_open_case_with_masked_numbers_days_and_the_name_rule(self):
+        self.signup(1, first="Ann", last="Lee")
+        self.staff(sg(1), T0 + timedelta(days=2), name="MARY ANN LEE")  # the 2-word rule: yes
+        self.signup(2)
+        self.staff(sg(2), T0 - timedelta(days=3))  # keyed before the sign-up, another name: no
+        self.now = T0 + timedelta(days=3)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual(sorted(a for a in result["alerts"]), ["memberno_exists_outside_window"])
+        report = self.report()
+        self.assertEqual(report["open_count"], 2)
+        by_ref = {case["case_ref"]: case for case in report["open"]}
+        self.assertEqual(by_ref[self.ledger.ref("c", gid(1))], {
+            "case_ref": self.ledger.ref("c", gid(1)), "member_ref": self.ledger.ref("m", sync.member_no_key(sg(1))),
+            "customer_masked": "***001", "member_no_masked": "*******" + sg(1)[-3:], "code": "memberno_exists_outside_window",
+            "signed_up_day": "2026-10-21", "member_created_day": "2026-10-23", "names_match": True, "found_day": "2026-10-24"})
+        self.assertEqual((by_ref[self.ledger.ref("c", gid(2))]["names_match"], by_ref[self.ledger.ref("c", gid(2))]["member_created_day"]),
+                         (False, "2026-10-18"))
+        self.assert_no_pii(report)
+        self.assertNotIn("gid://", json.dumps(report))
+        self.now = T0 + timedelta(days=4)  # SKIPPED rows are not read again: still one case each
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.ledger._missed_matches(create=False).execute("SELECT COUNT(*) FROM cases").fetchone()[0], 2)
+
+    def test_created_time_missing_and_both_number_forms_are_cases_too(self):
+        self.signup(3)
+        self.staff(sg(3), None)  # no CreatedTime
+        self.signup(4)
+        self.staff(sg(4), T0)
+        self.staff(local(4), T0)  # both forms of the phone: a conflict
+        self.now = T0 + timedelta(days=1)
+        self.run_sync("shopify_to_ac2")
+        cases = {case["case_ref"]: case for case in self.report()["open"]}
+        self.assertEqual((cases[self.ledger.ref("c", gid(3))]["code"], cases[self.ledger.ref("c", gid(3))]["member_created_day"]),
+                         ("created_time_missing", None))
+        self.assertEqual(cases[self.ledger.ref("c", gid(4))]["code"], "memberno_conflict")
+
+    def test_an_ac2_side_skip_is_a_case_with_the_customer_it_found(self):
+        self.now = T0 - timedelta(days=4)
+        self.run_sync("ac2_to_shopify")  # ChangeLog watermark
+        self.signup(5)
+        self.staff(sg(5), T0 + timedelta(days=2), log=True)
+        self.signup(6)
+        self.staff(sg(6), None, log=True)
+        self.now = T0 + timedelta(days=3)
+        self.run_sync("ac2_to_shopify")
+        cases = {case["case_ref"]: case for case in self.report()["open"]}
+        self.assertEqual(cases[self.ledger.ref("c", gid(5))]["code"], "memberno_exists_outside_window")
+        self.assertEqual(cases[self.ledger.ref("c", gid(5))]["member_ref"], self.ledger.ref("m", sync.member_no_key(sg(5))))
+        self.assertEqual(cases[self.ledger.ref("c", gid(6))]["code"], "created_time_missing")
+
+    def test_a_link_by_any_route_or_a_dismissal_closes_a_case(self):
+        for n in (7, 8, 9):
+            self.signup(n)
+            self.staff(sg(n), T0 + timedelta(days=2))
+        self.now = T0 + timedelta(days=3)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.report()["open_count"], 3)
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(7), sg(7), "matched", "test_link")  # the customer is linked
+            self.ledger.add_link(conn, gid(70), sg(8), "matched", "test_link")  # the member is linked to someone else
+        ref = self.ledger.ref("c", gid(9))
+        dry = self.ledger.dismiss_missed_match(ref, apply=False)
+        self.assertEqual((dry["mode"], dry["case"]["case_ref"]), ("dry_run", ref))
+        self.assertEqual(self.report()["open_count"], 1)  # a dry run changes nothing
+        applied = self.ledger.dismiss_missed_match(ref, apply=True)
+        self.assertEqual((applied["mode"], applied["dismissed"]), ("applied", True))
+        self.assertEqual(self.report(), {"status": "ok", "open_count": 0, "open": [], "dismissed": 1, "closed_by_link": 2})
+        self.assert_no_pii(applied)
+
+    def test_dismiss_refusals(self):
+        self.signup(10)
+        self.staff(sg(10), T0 + timedelta(days=2))
+        self.now = T0 + timedelta(days=3)
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match("c-" + "0" * 20, apply=True)), "missed_match_unknown")  # no file yet
+        self.run_sync("shopify_to_ac2")
+        ref = self.ledger.ref("c", gid(10))
+        for bad in ("nope", "m-" + "0" * 20, None, ref.upper()):
+            self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(bad, apply=True)), "missed_match_ref_invalid")
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match("c-" + "0" * 20, apply=True)), "missed_match_unknown")
+        self.ledger.dismiss_missed_match(ref, apply=True)
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(ref, apply=True)), "missed_match_already_dismissed")
+        self.signup(11)
+        self.staff(sg(11), T0 + timedelta(days=2))
+        self.run_sync("shopify_to_ac2")
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(11), sg(11), "matched", "test_link")
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(11)), apply=True)), "missed_match_already_linked")
+
+    def test_rows_are_never_changed_or_deleted(self):
+        self.signup(12)
+        self.staff(sg(12), T0 + timedelta(days=2))
+        self.now = T0 + timedelta(days=3)
+        self.run_sync("shopify_to_ac2")
+        self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(12)), apply=True)
+        conn = self.ledger._missed_matches(create=False)
+        for statement in ("UPDATE cases SET names_match = 1", "DELETE FROM cases", "UPDATE dismissals SET dismissed_at = 'x'",
+                          "DELETE FROM dismissals", "UPDATE meta SET sync_ledger_id = 'x'", "DELETE FROM meta"):
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.DatabaseError):
+                conn.execute(statement)
+
+    def test_a_file_from_another_ledger_is_refused(self):
+        self.signup(13)
+        self.staff(sg(13), T0 + timedelta(days=2))
+        self.now = T0 + timedelta(days=3)
+        self.run_sync("shopify_to_ac2")
+        self.ledger._mm_conn.close()
+        self.ledger._mm_conn = None
+        other = sqlite3.connect(self.temp / sync.MISSED_MATCHES_FILE, isolation_level=None)
+        other.execute("DROP TRIGGER meta_immutable")
+        other.execute("UPDATE meta SET sync_ledger_id = 'sync-other'")
+        other.close()
+        self.assertEqual(self.code(self.report), "missed_matches_binding_mismatch")
+        self.assertEqual(self.code(lambda: self.ledger.missed_match_case("c-" + "0" * 20)), "missed_matches_binding_mismatch")
+
+    def test_a_case_that_cannot_be_kept_is_an_alert_and_the_run_completes(self):
+        self.signup(14)
+        self.staff(sg(14), T0 + timedelta(days=2))
+        self.now = T0 + timedelta(days=3)
+        with mock.patch.object(self.ledger, "record_missed_match", side_effect=dl.DirectLocalError("missed_matches_unreadable")):
+            result = self.run_sync("shopify_to_ac2")
+        self.assertEqual(result["status"], "completed_with_alerts")
+        self.assertEqual(sorted(result["alerts"]), ["memberno_exists_outside_window", "missed_match_unrecorded"])
+        self.assertEqual(self.ledger.conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (gid(14),)).fetchone()[:],
+                         ("SKIPPED", "memberno_exists_outside_window"))
+
+
+class LinkPairTests(SyncTestCase):
+    """#268 row 22 (owner INT-AUT268-008, 22 Dec 2026): ``link-pair`` links one named member and one
+    named customer that the sync skipped outside the window (or without a created time), on the
+    owner's word, and nothing more: no AutoCount or Shopify write, the same one link a normal match
+    adds. Dry run first; every refusal has its own code."""
+
+    def setUp(self):
+        super().setUp()
+        self.claims = sync.ClaimLinks({}, {})
+        self.shopify.add(replace(customer(20, first="Ann", last="Lee"), created_at=T0))
+        self.ac2.add(sync.Ac2Member(sg(20), "ANN LEE", None, created_at=T0 + timedelta(days=2)))
+        self.now = T0 + timedelta(days=3)
+        self.run_sync("shopify_to_ac2")
+        self.cref, self.mref = self.ledger.ref("c", gid(20)), self.ledger.ref("m", sync.member_no_key(sg(20)))
+
+    def link(self, cref=None, mref=None, *, apply=False, claims="default"):
+        return sync.link_pair(self.ledger, make_config(), shopify=self.shopify, ac2=self.ac2,
+                              claims=self.claims if claims == "default" else claims,
+                              customer_ref=cref or self.cref, member_ref=mref or self.mref, apply=apply)
+
+    def code(self, **kwargs) -> str:
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            self.link(**kwargs)
+        return caught.exception.code
+
+    def test_dry_run_shows_the_pair_masked_and_writes_nothing(self):
+        result = self.link()
+        self.assertEqual(result, {
+            "status": "ok", "mode": "dry_run", "result": "would_link", "customer_ref": self.cref, "member_ref": self.mref,
+            "customer_masked": "***020", "member_no_masked": "*******" + sg(20)[-3:], "skip_codes": ["memberno_exists_outside_window"],
+            "signed_up_day": "2026-10-21", "member_created_day": "2026-10-23", "names_match": True})
+        self.assertEqual(self.links(), {})
+        self.assert_no_pii(result)
+        self.assertNotIn("gid://", json.dumps(result))
+
+    def test_apply_adds_the_one_normal_link_reads_it_back_and_closes_the_case(self):
+        result = self.link(apply=True)
+        self.assertEqual((result["mode"], result["result"]), ("apply", "linked"))
+        row = self.ledger.link_for_gid(gid(20))
+        self.assertEqual((row["member_no"], row["origin"], row["code"]), (sg(20), "matched", sync.LINK_PAIR_CODE))
+        self.assertEqual(self.ledger.conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (gid(20),)).fetchone()[:],
+                         ("DONE", sync.LINK_PAIR_CODE))
+        self.assertEqual((self.ac2.creates, self.shopify.created, self.ac2.generator_calls), ([], [], 0))  # never a write
+        self.assertEqual(self.ledger.conn.execute("SELECT COUNT(*) FROM writes").fetchone()[0], 0)
+        self.assertEqual(sync.missed_matches_report(self.temp, make_config())["closed_by_link"], 1)
+        self.assertEqual(self.code(apply=True), "link_pair_customer_linked")  # once only
+
+    def test_an_ac2_side_skip_whose_customer_this_ledger_never_registered_links_by_the_members_phone(self):
+        self.now = T0 - timedelta(days=4)
+        self.run_sync("ac2_to_shopify")
+        self.shopify.add(replace(customer(21), created_at=T0))
+        self.ac2.add(sync.Ac2Member(sg(21), "SOMEONE ELSE", None, created_at=T0 + timedelta(days=2)), log=True)
+        self.now = T0 + timedelta(days=3)
+        self.run_sync("ac2_to_shopify")
+        self.assertIsNone(self.ledger.conn.execute("SELECT 1 FROM shopify_pending WHERE customer_gid = ?", (gid(21),)).fetchone())
+        # Not in the case file either (as for a pair skipped before it existed).
+        self.ledger._missed_matches(create=False).execute("DROP TRIGGER cases_no_delete")
+        self.ledger._missed_matches(create=False).execute("DELETE FROM cases WHERE customer_gid = ?", (gid(21),))
+        cref, mref = self.ledger.ref("c", gid(21)), self.ledger.ref("m", sync.member_no_key(sg(21)))
+        result = self.link(cref, mref, apply=True)
+        self.assertEqual((result["result"], result["skip_codes"], result["names_match"]), ("linked", ["memberno_exists_outside_window"], False))
+        self.assertEqual(self.ledger.conn.execute("SELECT state, code FROM ac2_pending WHERE member_no_key = ?", (sync.member_no_key(sg(21)),)).fetchone()[:],
+                         ("DONE", sync.LINK_PAIR_CODE))
+
+    def test_a_created_time_missing_skip_is_linkable(self):
+        self.shopify.add(replace(customer(22), created_at=T0))
+        self.ac2.add(sync.Ac2Member(sg(22), "SOMEONE ELSE", None, created_at=None))
+        self.run_sync("shopify_to_ac2")
+        result = self.link(self.ledger.ref("c", gid(22)), self.ledger.ref("m", sync.member_no_key(sg(22))))
+        self.assertEqual((result["skip_codes"], result["member_created_day"]), (["created_time_missing"], None))
+
+    def test_refusals_each_with_its_own_code(self):
+        for cref, mref in (("nope", None), (None, "nope"), (self.mref, self.cref), (self.cref.upper(), None)):
+            self.assertEqual(self.code(cref=cref, mref=mref), "link_pair_ref_invalid")
+        self.assertEqual(self.code(claims=None), "link_pair_member_core_unset")
+        self.assertEqual(self.code(cref="c-" + "0" * 20), "link_pair_customer_unknown")
+        self.assertEqual(self.code(mref="m-" + "0" * 20), "link_pair_member_mismatch")
+        self.claims = sync.ClaimLinks({gid(20): "OTHER"}, {})
+        self.assertEqual(self.code(), "link_pair_claim_linked")
+        self.claims = sync.ClaimLinks({}, {sync.member_no_key(sg(20)): gid(99)})
+        self.assertEqual(self.code(), "link_pair_claim_linked")
+        self.claims = sync.ClaimLinks({}, {}, frozenset({(gid(20), sync.member_no_key(sg(20)))}))
+        self.assertEqual(self.code(), "link_pair_unlinked_by_staff")
+        self.claims = sync.ClaimLinks({}, {})
+        with self.ledger.tx() as conn:
+            conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
+                         "VALUES ('w-1', 'ac2_to_shopify', NULL, ?, ?, 'UNCERTAIN', NULL, 'x', 'x')", (sg(20), sync.member_no_key(sg(20))))
+        self.assertEqual(self.code(), "link_pair_open_write")
+        with self.ledger.tx() as conn:
+            conn.execute("UPDATE writes SET state = 'RESOLVED' WHERE write_id = 'w-1'")
+        self.ledger.dismiss_missed_match(self.cref, apply=True)
+        self.assertEqual(self.code(), "link_pair_dismissed")
+
+    def test_the_phone_must_still_be_exactly_one_member_number(self):
+        self.ac2.members[0] = replace(self.ac2.members[0], member_no="X" + sg(20))  # renumbered since the skip
+        self.assertEqual(self.code(), "link_pair_phone_not_member_no")
+        self.ac2.members[0] = replace(self.ac2.members[0], member_no=sg(20))
+        self.ac2.add(sync.Ac2Member(local(20), "ANN LEE", None, created_at=T0))  # both number forms now
+        self.assertEqual(self.code(), "link_pair_memberno_conflict")
+        self.ac2.members.pop()
+        self.shopify.customers[gid(20)] = replace(self.shopify.customers[gid(20)], phone=None)
+        self.assertEqual(self.code(), "link_pair_phone_missing")
+        del self.shopify.customers[gid(20)]
+        self.assertEqual(self.code(), "link_pair_customer_not_found")
+
+    def test_either_side_linked_elsewhere_is_refused(self):
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(71), sg(20), "matched", "test_link")
+        self.assertEqual(self.code(), "link_pair_member_linked")
+
+    def test_a_pair_skipped_for_another_reason_is_refused(self):
+        self.shopify.add(replace(customer(23), created_at=T0))
+        self.ac2.add(sync.Ac2Member(sg(23), "SOMEONE ELSE", None, created_at=T0))
+        self.ac2.add(sync.Ac2Member(local(23), "SOMEONE ELSE", None, created_at=T0))
+        self.run_sync("shopify_to_ac2")  # memberno_conflict
+        self.ac2.members.pop()  # staff fix AutoCount afterwards
+        self.assertEqual(self.code(cref=self.ledger.ref("c", gid(23)), mref=self.ledger.ref("m", sync.member_no_key(sg(23)))), "link_pair_not_skipped")
+
+
+class LinkPairCliTests(GoLiveTestCase):
+    """The two new ledger commands and ``missed-matches`` through ``main``: refusals before any
+    login or lock, and the read-only list needs no lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.private_root()
+        self.config = config_value(**{**LIVE_KEYS, "state_root": str(self.root)})
+        ledger = sync.SyncLedger(self.root, clock=lambda: self.now)
+        ledger.init_meta(autocount_book=PROD_BOOK, store_gid=STORE, shop_domain=DOMAIN)
+        ledger.record_missed_match(gid(30), sg(30), "memberno_exists_outside_window", signed_up=T0, member_created=T0 + timedelta(days=2),
+                                   names_match=False)
+        self.ref = ledger.ref("c", gid(30))
+        self.mref = ledger.ref("m", sync.member_no_key(sg(30)))
+        ledger.close()
+
+    def test_missed_matches_is_read_only_and_masked(self):
+        with mock.patch.object(sync, "SyncLedger", side_effect=AssertionError("lock")), \
+                mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")):
+            code, out = self.cli("missed-matches", config=self.config)
+        self.assertEqual((code, out["open_count"], out["open"][0]["case_ref"], out["open"][0]["member_no_masked"]),
+                         (0, 1, self.ref, "*******" + sg(30)[-3:]))
+        self.assertNotIn(sg(30), json.dumps(out))
+
+    def test_dismiss_through_main(self):
+        with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")):
+            self.assertEqual(self.cli("dismiss-missed-match", "--customer-ref", self.ref, config=self.config)[1]["mode"], "dry_run")
+            self.assertEqual(self.cli("dismiss-missed-match", "--customer-ref", self.ref, "--apply", config=self.config)[1]["dismissed"], True)
+            self.assertEqual(self.cli("dismiss-missed-match", "--customer-ref", self.ref, "--apply", config=self.config),
+                             (2, {"status": "refused", "code": "missed_match_already_dismissed"}))
+
+    def test_link_pair_refuses_before_any_login_or_lock(self):
+        with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")), \
+                mock.patch.object(sync, "SyncLedger", side_effect=AssertionError("lock")):
+            for args, code in ((["--customer-ref", self.ref], "link_pair_ref_invalid"),
+                               (["--member-ref", self.mref], "link_pair_ref_invalid"),
+                               (["--customer-ref", self.ref, "--member-ref", self.mref, "--apply"], "link_pair_member_core_unset")):
+                with self.subTest(code=code):
+                    self.assertEqual(self.cli("link-pair", *args, config=self.config), (2, {"status": "refused", "code": code}))
+
+    def test_link_pair_uses_reads_only(self):
+        engine = mock.MagicMock()
+        engine.shopify.create_enabled = True
+        seen = {}
+
+        def fake_link_pair(ledger, config, *, shopify, ac2, claims, customer_ref, member_ref, apply):
+            seen.update(create_enabled=shopify.create_enabled, claims=claims, refs=(customer_ref, member_ref), apply=apply)
+            return {"status": "ok", "mode": "dry_run"}
+
+        with mock.patch.object(sync, "build_real_engine", return_value=engine), \
+                mock.patch.object(sync, "load_claim_links", return_value=sync.ClaimLinks({}, {})), \
+                mock.patch.object(sync, "link_pair", side_effect=fake_link_pair):
+            self.assertEqual(self.cli("link-pair", "--customer-ref", self.ref, "--member-ref", self.mref, config=self.config),
+                             (0, {"status": "ok", "mode": "dry_run"}))
+        self.assertEqual((seen["create_enabled"], seen["refs"], seen["apply"]), (False, (self.ref, self.mref), False))
+
+
 if __name__ == "__main__":
     unittest.main()

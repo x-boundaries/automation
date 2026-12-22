@@ -934,13 +934,9 @@ largest value allowed), either way, in both directions.
 
 **Pairs already skipped.** A sign-up already `SKIPPED` with
 `memberno_exists_outside_window` (or `created_time_missing`) is not read
-again, and changing the setting does not reopen it (pinned by a test). No
-supported command links such a pair today: `initial-link` and
-`backfill-registrations` only take customers from before the cutover, and
-`backfill-members` (the member import, AutoCount -> Shopify) is a one-off
-sitting with its own owner OKs that links a MEMBER-type member by phone and
-name only. Such a pair stays with an operator; linking it by hand is a
-later, separately approved step.
+again, and changing the setting does not reopen it (pinned by a test). Such
+a pair is linked on the owner's word with `link-pair` (next section), never
+by changing the setting or editing the ledger.
 
 **Live step W1-W3 (VM, after this change is merged; the Controller sends
 it).** Offline from this repository; nothing here runs on merge.
@@ -954,6 +950,126 @@ it).** Offline from this repository; nothing here runs on merge.
 Never set a value above 60 before W1: the older code refuses it
 (`sync_config_memberno_link_window_minutes_invalid`), which stops every run
 and the daily summary's config check until it is put back.
+
+### Missed matches (owner, 22 Dec 2026)
+
+Owner decision INT-AUT268-008 (22 December 2026, member discount task): when
+the sync finds the same mobile number on a sign-up and an AutoCount member
+but does not link them, the owner gets one email that day and a reminder
+every Monday until it is decided. No open case, no email.
+
+**What is a missed match.** A sign-up whose phone is exactly an AutoCount
+MemberNo (`65` + 8 digits, or the 8 digits) that the sync skipped with one
+of three codes, on either side:
+
+| Code | Means | What the owner replies |
+| --- | --- | --- |
+| `memberno_exists_outside_window` | the member was keyed more than the match window (1 day) before or after the sign-up | LINK (same person) or NOT SAME |
+| `created_time_missing` | the member has no CreatedTime (or the sign-up no start date) | LINK or NOT SAME |
+| `memberno_conflict` | both number forms are MemberNos in AutoCount | staff fix AutoCount first; or NOT SAME |
+
+An AutoCount-side `memberno_conflict` without a sign-up stays a run alert
+only (no case: there is no customer to pair with).
+
+**Where it is kept.** The sync keeps one case per sign-up in
+`missed_matches.sqlite3` beside its ledger (its own file: the ledger's
+version is unchanged, so readers on older commits are not affected). A case
+holds the customer, the MemberNo, the code, both times and whether the
+names partly match (the 2-word name rule, yes or no). Rows are never
+changed or deleted. A case is open until either side is linked (by
+`link-pair` or any other link) or the owner dismisses it. A case the sync
+cannot keep is the run alert `missed_match_unrecorded` (an error email:
+the skip itself is still recorded).
+
+**The email.** After a completed run, the error-alert wrapper reads
+`xb_member_sync.py missed-matches` (read-only) and POSTs the closed event
+`xb.member_sync.missed_match.v1` to the same webhook as the error alerts
+(`Member Sync - Error Alert`, which must have the updated export first).
+New cases go out once, on the day each is found (subject `[XB alert]
+Member sync: same mobile number, not linked`); every Monday one reminder
+lists every open case (`[XB alert] Member sync: missed matches still open
+(Monday reminder)`). Severity WARN, status TO DO. One row per pair: the
+masked member number and sign-up number (last 3 digits), the sign-up and
+member days, whether the names partly match, and what to reply with the
+pair's codes (`LINK c-... m-...` or `NOT SAME c-...`). At most 10 pairs per
+email; the rest are counted and go in the next email. Never a name, phone,
+email, customer ID or full MemberNo. The state
+(`member_sync_missed_match_state.json` in the alert's `output_dir`) keeps
+the cases already sent and the last Monday sent; only n8n's 200 answer
+counts as sent. The read and its POST run only when they still fit before
+the task's 10-minute limit; a long run leaves them for the next run. A list
+that cannot be read is the error alert `missed_matches_failed`.
+
+**Acting on a reply** (Claude, on the VM, from the owner's forwarded email):
+
+- LINK: `link-pair --customer-ref c-... --member-ref m-...` (dry run, then
+  `--apply`), below.
+- NOT SAME: `dismiss-missed-match --customer-ref c-...` (dry run, then
+  `--apply`): the case closes for good and `link-pair` refuses the pair.
+- `memberno_conflict`: staff remove or renumber the wrong member in
+  AutoCount first. `link-pair` takes only the two other codes, so a
+  conflict pair is linked after that fix only with the Controller's OK for
+  a follow-up.
+
+### Linking a skipped pair (`link-pair`, owner, 22 Dec 2026)
+
+`link-pair` links one named AutoCount member and one named Shopify customer
+that the sync skipped with `memberno_exists_outside_window` or
+`created_time_missing`, on the owner's word. It does exactly what a normal
+match does and nothing more: one link (origin `matched`, code
+`owner_link_after_skip`) under the ledger lock, and the skipped rows marked
+done. It reads Shopify and AutoCount only: no AutoCount write, no MemberType
+change, no Shopify write.
+
+```powershell
+python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-...
+python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... --apply
+```
+
+The refs are the keyed refs from the missed-match email, the digest or
+`missed-matches`. Dry run by default: it prints the refs, the masked
+numbers, the skip codes, both days and whether the names partly match.
+`--apply` takes the writer lock, adds the link and reads it back
+(`result` `linked`). Refusals, each with its own code (exit 2):
+
+| Code | Means |
+| --- | --- |
+| `link_pair_ref_invalid` | a ref is missing or not `c-`/`m-` + 20 hex |
+| `link_pair_member_core_unset` | `member_core_state_root` is not set, so the member core's claim links cannot be checked |
+| `link_pair_customer_unknown` | no sign-up in this ledger, its cases or the member's phone search has this ref |
+| `link_pair_customer_not_found` | Shopify has no such customer now |
+| `link_pair_phone_missing` | the customer has no usable mobile number |
+| `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number |
+| `link_pair_memberno_conflict` | both number forms are MemberNos in AutoCount |
+| `link_pair_member_mismatch` | the member with that MemberNo is not the named member |
+| `link_pair_not_skipped` | the pair was not skipped with one of the two codes |
+| `link_pair_dismissed` | the owner said NOT SAME for this case |
+| `link_pair_customer_linked`, `link_pair_member_linked` | either side is already linked in this ledger |
+| `link_pair_claim_linked` | either side has an active claim link in the member core |
+| `link_pair_unlinked_by_staff` | staff unlinked this pair in the member core before |
+| `link_pair_open_write` | a write for either side may still land |
+| `link_pair_link_conflict` | the link cannot be added (for example a customer whose link was voided) |
+| `link_pair_read_back_failed` | the link was not read back as written |
+
+**Undo.** A sync link is never changed or removed by any tool, and
+`link-pair` has no undo command yet (an open decision for the Controller:
+an undo every member tool honours needs all of them repinned first). The
+undo of a hand link is therefore the backup taken in the step below, put
+back while the sync task is still off. Once the task has run again, the
+link stays like every other link.
+
+**Live step P1-P4 (VM, owner-approved pairs; after this change is merged
+and the live clone repinned; the Controller sends it).** For each pair the
+owner approved (the two of 22 December 2026 are named only in the private
+mailbox: `<CUSTOMER_REF_1>` with `<MEMBER_REF_1>`, `<CUSTOMER_REF_2>` with
+`<MEMBER_REF_2>`):
+
+| Step | What | Check | Undo |
+|---|---|---|---|
+| P1 | Disable `\XB\XB-MemberSync` (it never starts while disabled); wait until no run is in progress | Task Scheduler shows the task Disabled and not Running | Enable the task |
+| P2 | Copy `member_sync.sqlite3` and any `member_sync.sqlite3-wal` / `-shm` beside it in the live state root to a dated folder next to the state root | The copies exist with the same sizes | Delete the dated folder |
+| P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `status` shows the links count up by the number of pairs | While the task is still disabled: put the P2 copies back (replacing the ledger files), then the dry run shows `would_link` again and `status` shows the old links count |
+| P4 | Enable the task | The next scheduled run ends `completed` or `completed_with_alerts` with no new refusal code; `digest --hours 1` shows the run | From here the links stay (as every link); a change needs a new owner decision |
 
 ### Initial link: existing customers first (round 7c, one-off)
 
@@ -2079,7 +2195,10 @@ wrapper:
    (for example `[XB alert] Member sync refused to run`), one table row per
    code (the code as the row's small tag) and "Next: Forward this email to
    Claude."; the fold key stays `<first code>` (`+N` when there are more);
-5. exits with the sync's own exit code, so the task's last result means what
+5. after a completed run, when the task's time allows, reads the open missed
+   matches and emails the new ones once and every open one on Mondays
+   ("Missed matches" above);
+6. exits with the sync's own exit code, so the task's last result means what
    it meant before.
 
 | Code | Means | First look |
@@ -2093,15 +2212,18 @@ wrapper:
 | `possible_duplicate_member` | the alert of that name | "Hypercare alerts that need action" |
 | `member_type_unknown` | every create is refused until the type exists in the book | "Hypercare alerts that need action" |
 | `shopify_write` | a Shopify customer create while `shopify_create_enabled` is false, or an uncertain create | stop the sync first (off switch), then look |
-| `alert_unexpected` (with the alert codes) | a run alert that is not a staff matter (below), for example `changelog_id_reset_detected`, `changelog_row_unparsed`, `member_linked_to_other_customer`, `shopify_customer_linked_to_other_member`, `ac2_member_hold_stuck`, `created_time_missing`, or any code added to the sync later | the alert's row in "Hypercare alerts that need action" or the sync's code; `digest --hours 1` |
+| `alert_unexpected` (with the alert codes) | a run alert that is not a staff matter (below), for example `changelog_id_reset_detected`, `changelog_row_unparsed`, `member_linked_to_other_customer`, `shopify_customer_linked_to_other_member`, `ac2_member_hold_stuck`, `missed_match_unrecorded`, or any code added to the sync later | the alert's row in "Hypercare alerts that need action" or the sync's code; `digest --hours 1` |
 | `digest_failed` | the digest after a completed run refused or did not answer | run `digest --hours 1` by hand |
+| `missed_matches_failed` | the missed-match list after a completed run refused or did not answer (no missed-match email until fixed) | run `missed-matches` by hand |
 
 - Errors only: a clean run sends nothing, and so does a run whose only
   alerts are staff matters. The staff matters are a closed list:
   `waiting_for_staff`, `created_after_wait`, `no_phone_sign_up_needs_staff`,
   `max_writes_per_run_reached`, `shopify_pending_backlog`,
   `ac2_pending_would_create_backlog`, `customer_held_by_open_write`,
-  `create_rate_capped` and every `memberno_*` code. Every other alert is
+  `create_rate_capped` and every `memberno_*` code. `created_time_missing`
+  and the `memberno_*` codes with a sign-up are missed matches: their own
+  email, not an error ("Missed matches" above). Every other alert is
   emailed (`alert_unexpected`), so a new alert never goes silent. There is
   no heartbeat and no daily OK mail.
 - Once per problem per Singapore day: the same code is not sent again that
@@ -2741,7 +2863,15 @@ python directlocal\xb_member_sync.py probe --config <config>
 python directlocal\xb_member_sync.py backfill-registrations --config <config> [--apply] [--max N]
 python directlocal\xb_member_sync.py coverage --config <config>
 python directlocal\xb_member_sync.py backfill-members --config <config> [--apply] [--max N]
+python directlocal\xb_member_sync.py missed-matches --config <config>
+python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
+python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
 ```
+
+`missed-matches`, `dismiss-missed-match` and `link-pair` (owner, 22 Dec
+2026) are described in "Missed matches" and "Linking a skipped pair" above.
+`missed-matches` is read-only like `digest` (no lock, no login) and exits 0,
+or 2 when refused; the other two exit 0, or 2 when refused.
 
 `backfill-members` (#155 slice BF2a) is described in "Backfill of AutoCount
 members to Shopify" above. It exits 0, or 3 when an operator must look
@@ -2928,6 +3058,16 @@ window `memberno_link_window_minutes` default 60 -> 1440 (1 day) and range
 1-60 -> 1-1440, in both directions. Everything else unchanged: exact phone
 MemberNo only, both number forms a conflict, the next-morning create, the
 caps and the write switches.
+
+Missed matches and hand links (22 December 2026, owner INT-AUT268-008): a
+sign-up and an AutoCount member with the same phone MemberNo that the sync
+does not link become a missed-match case (own file beside the ledger), and
+the owner gets one email that day and a Monday reminder until it is linked
+or dismissed (`missed-matches`, `dismiss-missed-match`, the wrapper's
+missed-match route, the workflow's second event). `link-pair` links one
+owner-approved skipped pair, exactly as a normal match; no ledger hand edit.
+Unchanged: the match rules, the caps, the write switches and the ledger
+version.
 
 ## Open items
 

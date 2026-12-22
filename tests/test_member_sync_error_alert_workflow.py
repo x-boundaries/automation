@@ -161,7 +161,11 @@ class WorkflowShapeTests(unittest.TestCase):
         code = self.nodes[CODE_NODE]["parameters"]["jsCode"]
         self.assertIn("'%s'" % alert.EVENT_SCHEMA, code)
         self.assertIn("'%s'" % alert.EVENT_NAME, code)
-        for name, values in {"KEYS": alert.EVENT_KEYS, "CODES": alert.ALERT_CODES}.items():
+        self.assertIn("'%s'" % alert.MISSED_EVENT_SCHEMA, code)
+        self.assertIn("'%s'" % alert.MISSED_EVENT_NAME, code)
+        self.assertIn("const MM_CASES_MAX = %d;" % alert.MISSED_CASES_MAX, code)
+        for name, values in {"KEYS": alert.EVENT_KEYS, "CODES": alert.ALERT_CODES, "MM_KEYS": alert.MISSED_EVENT_KEYS,
+                             "MM_CASE_KEYS": alert.MISSED_CASE_KEYS, "MM_CODES": alert.MISSED_CODES}.items():
             line = next(line for line in code.splitlines() if line.startswith("const %s = [" % name))
             listed = json.loads(line.split("=", 1)[1].strip().rstrip(";").replace("'", '"'))
             self.assertEqual(listed, list(values), name)
@@ -284,6 +288,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             "shopify_write": "Member sync: unexpected Shopify customer create",
             "alert_unexpected": "Member sync raised an unexpected alert",
             "digest_failed": "Member sync run log not readable",
+            "missed_matches_failed": "Member sync missed-match list not readable",
         }
         self.assertEqual(set(subjects), set(alert.ALERT_CODES))
         cases = [event(code) for code in subjects] + [event("uncertain_writes", uncertain_writes=7),
@@ -366,6 +371,95 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
                 (item,) = result["out"]
                 self.assertEqual(item["json"]["valid"], False)
                 self.assertRegex(item["json"]["reason"], r"^MEMBER_SYNC_ALERT_[A-Z_]+$")
+                self.assertIsNone(result["sub"])
+
+
+def mm_case(n, code="memberno_exists_outside_window", member_created_day="2026-12-05", names_match=True):
+    """One missed-match case as ``xb_member_sync.py missed-matches`` prints it (#268 row 23; synthetic)."""
+
+    return {"case_ref": "c-%020x" % n, "member_ref": "m-%020x" % (n + 1000), "customer_masked": "***%03d" % n,
+            "member_no_masked": "*******%03d" % n, "code": code, "signed_up_day": "2026-12-03",
+            "member_created_day": member_created_day, "names_match": names_match, "found_day": "2026-12-06"}
+
+
+def mm_event(kind="new", cases=None, more=0, open_count=None):
+    cases = cases if cases is not None else [mm_case(1)]
+    return alert.build_missed_event(kind, cases, more=more, open_count=len(cases) + more if open_count is None else open_count, now=NOW)
+
+
+@unittest.skipUnless(shutil.which("node"), "a Node runtime is required to execute the committed Code node")
+class MissedMatchEmailTests(unittest.TestCase):
+    """#268 row 23 (owner INT-AUT268-008, 22 Dec 2026): the missed-match event, built by the real
+    wrapper, through the committed Code node and the shared sender."""
+
+    run_cases = WorkflowCodeExecutionTests.run_cases  # the same harness, without running those tests twice
+
+    def test_a_new_case_renders_a_decision_email_the_sender_accepts(self):
+        (result,) = self.run_cases([mm_event()])
+        self.assertTrue(result["ok"], result)
+        (item,) = result["out"]
+        j = item["json"]
+        self.assertEqual((j["valid"], j["severity"], j["key"], j["short"]),
+                         (True, "WARN", "missed_match_new:" + mm_case(1)["case_ref"], "missed_match_new:" + mm_case(1)["case_ref"]))
+        self.assertEqual((j["report"]["title"], j["report"]["status"]), ("Member sync: same mobile number, not linked", "TO DO"))
+        self.assertEqual(j["lines"], [
+            "- Member *******001, sign-up ***001 [memberno_exists_outside_window] | TO DO | Signed up 3 Dec 2026; member made 5 Dec 2026; "
+            "names partly match: yes | LINK %s %s or NOT SAME %s" % (mm_case(1)["case_ref"], mm_case(1)["member_ref"], mm_case(1)["case_ref"]),
+            "Next: Reply LINK (same person) or NOT SAME for each pair, with its codes, or forward this email to Claude."])
+        self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+        self.assertEqual(result["sub"]["subject"], "[XB alert] Member sync: same mobile number, not linked")
+        self.assertEqual(result["sub"]["render_code"], "")
+        html, text = mail_parts(result["sub"]["raw"])
+        for part in ("LINK " + mm_case(1)["case_ref"], "names partly match: yes", "Missed matches", "Dates and names"):
+            self.assertIn(part, html)
+            self.assertIn(part, text)
+
+    def test_monday_reminder_conflict_unknown_date_and_more(self):
+        cases = [mm_case(1), mm_case(2, code="memberno_conflict", names_match=False),
+                 mm_case(3, code="created_time_missing", member_created_day=None)]
+        (result,) = self.run_cases([mm_event("monday", cases, more=4)])
+        j = result["out"][0]["json"]
+        self.assertEqual((j["key"], j["report"]["title"]), ("missed_match_monday:2026-12-07", "Member sync: missed matches still open (Monday reminder)"))
+        self.assertTrue(j["report"]["headline"].startswith("7 open:"))
+        cells = [row["cells"] for row in j["report"]["sections"][0]["rows"]]
+        self.assertEqual(cells[1][3], "Two members have this mobile: fix AutoCount first, or NOT SAME " + mm_case(2)["case_ref"])
+        self.assertIn("member made unknown", cells[2][2])
+        self.assertEqual(j["report"]["notes"][1], "4 more open pairs are in the next email")
+        self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+        self.assertEqual(result["sub"]["subject"], "[XB alert] Member sync: missed matches still open (Monday reminder)")
+
+    def test_the_runbook_section_the_email_names_exists(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        for heading in ("### Missed matches", "### Linking a skipped pair"):
+            self.assertIn(heading, runbook)
+        readme = README.read_text(encoding="utf-8")
+        self.assertIn(alert.MISSED_EVENT_SCHEMA, readme)
+
+    def test_ten_cases_fit_the_sender(self):
+        (result,) = self.run_cases([mm_event(cases=[mm_case(n) for n in range(1, 11)], more=990)])
+        self.assertIs(result["sub"]["checked"]["valid"], True, result["sub"])
+        self.assertEqual(result["sub"]["render_code"], "")
+
+    def test_every_departure_from_the_missed_match_contract_is_rejected(self):
+        base = mm_event()
+        one = base["cases"][0]
+        bad_cases = [dict(one, name="Alpha Tester"), {k: v for k, v in one.items() if k != "found_day"},
+                     dict(one, case_ref="gid://shopify/Customer/700001"), dict(one, member_ref=one["case_ref"]),
+                     dict(one, member_no_masked="65" + "8000" + "0001"), dict(one, customer_masked="700001"),
+                     dict(one, code="memberno_and_created_time_match"), dict(one, names_match="yes"),
+                     dict(one, signed_up_day="3 Dec"), dict(one, found_day=None), dict(one, member_created_day="2026-13-01")]
+        cases = [{**base, "cases": [c]} for c in bad_cases] + [
+            {**base, "cases": []}, {**base, "cases": [one, one]}, {**base, "cases": [mm_case(n) for n in range(11)]},
+            {**base, "kind": "daily"}, {**base, "event": "member_sync_error_alert"}, {**base, "phone": "FAKE"},
+            {k: v for k, v in base.items() if k != "more"}, {**base, "more": -1}, {**base, "open_count": 0}, {**base, "more": 1},
+            {**base, "run_day_local": "2026-12-07T09:05"}, {**base, "run_time_local": "24:00"}, {**base, "open_count": "1"},
+        ]
+        for case, result in zip(cases, self.run_cases(cases)):
+            with self.subTest(case=str(case)[:120]):
+                self.assertTrue(result["ok"], result)
+                (item,) = result["out"]
+                self.assertEqual(item["json"]["valid"], False)
+                self.assertRegex(item["json"]["reason"], r"^MEMBER_SYNC_MISSED_[A-Z_]+$")
                 self.assertIsNone(result["sub"])
 
 
