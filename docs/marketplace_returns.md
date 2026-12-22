@@ -33,7 +33,7 @@ Statement files may overlap: the same line in two files counts once.
 | --- | --- |
 | `orders.csv` | Every order: invoice, credit note, result, both totals, the difference and what AutoCount is missing |
 | `returns_not_credited.csv` | Every refund without a credit note, with `Exact match` or `Held` and why it is held |
-| `fee_split.csv` | The fee split from the statement for Lazada orders whose fees were booked in one lump in August 2026 |
+| `fee_split.csv` | A fill-in for Lazada invoices of early August 2026, where AutoCount holds the vouchers, Flexi-Combo and LazCoins discount as one line. It gives the split from the statement, and the parts without GST add up to that line. AutoCount's August books are not changed |
 | `summary.json` | Counts and dates only |
 
 The first three hold real orders. Keep them in a private folder. The tool refuses to write inside this repository, which is public. The same input files always give the same output, byte for byte.
@@ -49,7 +49,8 @@ The first three hold real orders. Keep them in a private folder. The tool refuse
 | `return credited, fee refunds not booked` | The returned item is credited; the fees given back for it are not |
 | `credit note, return not on a statement yet` | AutoCount is ahead of the statement |
 | `affiliate fee not booked`, `affiliate fee refund not booked` | Charged or given back after the invoice was made |
-| `LazCoins rebate not booked`, `Product 360 Boost not booked` | Lazada lines that never reach AutoCount |
+| `LazCoins rebate not booked`, `Product 360 Boost not booked` | Lazada lines the plugin has no item code for. See "When the plugin starts booking a charge" |
+| `LazCoins rebate reversal not booked` | The plugin booked the rebate; the part Lazada took back later is missing |
 | `return shipping not booked`, `fee correction or claim not booked`, `fee refund not booked`, `other charge not booked` | As named |
 | `rounding between the invoice and its credit note` | One cent, only on orders with a credit note |
 | `not on a statement yet`, `not in AutoCount` | One side is missing |
@@ -73,11 +74,17 @@ Everything else is `Held`. The usual reasons:
 | Why held | What clears it |
 | --- | --- |
 | The invoice line is 0.01 away before GST | The nightly file has no price with GST, so the exact price cannot be shown. The live invoice, or a price with GST in the nightly file, settles it |
-| Fees booked in one lump in August | A separate OK for those orders |
+| Vouchers and LazCoins booked as one line in August | A separate OK for those orders |
 | The statement does not say which item came back | A person looks at the Shopee return |
 | The invoice has no fee lines (part return) | The credit note must also carry the fees Lazada kept |
 | Full Lazada return without a credit note | The plugin makes that credit note itself, some days later |
 | Fee lines gone, not on a statement yet | The next Shopee statement |
+
+## When the plugin starts booking a charge
+
+The plugin has no item code for the LazCoins rebate or Product 360 Boost, so AutoCount misses them. Someone may add a code later. Orders from then on must not be booked a second time.
+
+No setting has to change for that. If AutoCount equals the statement with the charge included, the charge is booked and is not reported as missing. This works for a new item code and for one another fee already uses. Each order is judged by itself, so old orders still show the charge as missing.
 
 ## When it stops
 

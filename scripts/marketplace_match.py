@@ -30,6 +30,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from itertools import combinations
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -50,6 +51,7 @@ NO_REASON = "no reason found"
 FEE_GONE = "fees no longer on the invoice"
 FEE_REFUND = "fee refund"
 AFFILIATE_REFUND = "affiliate fee refund"
+REBATE_REVERSAL = "LazCoins rebate reversal"
 ROUNDING = "rounding between the invoice and its credit note"
 
 EXACT, HELD = "Exact match", "Held"
@@ -61,7 +63,9 @@ GROUP_E = "E. Lazada part return, credit note is for another item"
 GROUP_L = "Lazada full return, no credit note"
 GROUP_NEW = "Shopee order that lost its fees, not on a statement yet"
 
-LUMP_NOTE = "Fees were booked in one lump in August 2026; the split from the statement is in fee_split.csv"
+LUMP_NOTE = "Vouchers and LazCoins were booked as one line in August 2026; "
+LUMP_FILLED = LUMP_NOTE + "fee_split.csv shows the split from the statement (a fill-in, AutoCount is unchanged)"
+LUMP_NO_SPLIT = LUMP_NOTE + "the statement does not add up to that line, so no split is shown"
 
 SALES_COLUMNS = (
     "doc_date", "doc_type", "doc_no", "mp_order_id", "channel", "platform", "item_code", "kind", "qty", "subtotal",
@@ -252,7 +256,7 @@ class Result:
     missing: Counter = field(default_factory=Counter)  # what AutoCount lacks: name -> cents with GST
     note: str = ""
     leftover: str = ""  # a small named rest that keeps a return from being an exact match
-    fee_split: list = field(default_factory=list)
+    fee_split: list = field(default_factory=list)  # (fee, cents with GST, cents without)
     missing_return: object = None
 
 
@@ -304,8 +308,36 @@ class Matcher:
                 missing[l.kind] += l.cents
         return missing
 
+    def _still_missing(self, order, total, missing, fits):
+        """Take out what the plugin already books itself, so that it is never booked twice.
+
+        A charge with no item code today can get one at any time, even a code already used for another
+        fee. So the total decides, not the code: what makes AutoCount fit the statement is booked.
+        Returns None when nothing fits.
+        """
+        booked_here = {
+            ms.REBATE: sum(l.cents for l in order.lines if l.kind == ms.REBATE and l.name != ms.REBATE_REVERSAL),
+            ms.BOOST: order.total(ms.BOOST),
+        }
+        kinds = [k for k, cents in booked_here.items() if cents]
+        for n in range(len(kinds), -1, -1):
+            for chosen in combinations(kinds, n):
+                left = Counter(missing)
+                for kind in chosen:
+                    left[kind] -= booked_here[kind]
+                if ms.REBATE in chosen:
+                    left[REBATE_REVERSAL] = left.pop(ms.REBATE)
+                if fits(total - self.ex(order.total() - sum(left.values()))):
+                    return left
+        return None
+
     def _finish(self, order, booked, missing, reason=None):
         """Name the order's reason, or say that none fits."""
+        for fits in (lambda rest: rest == 0, lambda rest: self._leftover(order, booked, rest)):
+            left = self._still_missing(order, booked.total(), missing, fits)
+            if left is not None:
+                missing = left
+                break
         missing = Counter({k: v for k, v in missing.items() if v})
         gap = booked.total() - self.ex(order.total())
         rest = booked.total() - self.ex(order.total() - sum(missing.values()))
@@ -336,8 +368,9 @@ class Matcher:
     def _credited_whole(self, order, booked, returned_all):
         """Invoice and credit note cancel out, so whatever the statement still shows was kept or is to come."""
         if not returned_all:
-            invoice = self.ex(order.total() - sum(self._unbooked(order, booked).values()))
-            reason = CREDIT_EARLY if booked.total("IV") == invoice else NO_REASON
+            fits = self._still_missing(
+                order, booked.total("IV"), self._unbooked(order, booked), lambda rest: rest == 0) is not None
+            reason = CREDIT_EARLY if fits else NO_REASON
             return Result(order.platform, order.number, booked, reason)
         kept = Counter()
         for l in order.lines:
@@ -442,7 +475,7 @@ class Matcher:
         if full:
             held.append("the plugin credits full Lazada returns itself, so wait for its credit note")
         if booked.has(self.settings.platforms["Lazada"]["lump_fee_code"]):
-            held.append("its fees were booked in one lump in August, and changing those orders needs its own OK")
+            held.append("its vouchers and LazCoins were booked as one line in August, and those orders need their own OK")
         if booked.bare:
             held.append("the invoice has no fee lines, so the fees Lazada kept are missing too")
         invoiced = booked.units("IV")
@@ -471,13 +504,17 @@ class Matcher:
 
     def _lump(self, order, booked, result):
         codes = self.settings.platforms["Lazada"]
-        if booked.has(codes["lump_fee_code"]) and booked.invoice_day <= codes["lump_fee_until"]:
-            result.note = "; ".join(filter(None, (LUMP_NOTE, result.note)))
-            split = Counter()
-            for l in order.lines:
-                if l.name not in (ms.ITEM_SOLD, ms.ITEM_RETURNED):
-                    split[l.name] += l.cents
-            result.fee_split = sorted((k, v) for k, v in split.items() if v)
+        if not booked.has(codes["lump_fee_code"]) or booked.invoice_day > codes["lump_fee_until"]:
+            return
+        line = sum(l.cents for l in booked.of("IV") if l.code == codes["lump_fee_code"])
+        split = {fee: sum(l.cents for l in order.named(fee)) for fee in sorted(ms.LUMP_FEES)}
+        split = {fee: cents for fee, cents in split.items() if cents}
+        filled = bool(split) and abs(self.ex(sum(split.values())) - line) <= 1  # AutoCount spreads a cent over its lines
+        if filled:
+            parts = {fee: self.ex(cents) for fee, cents in split.items()}
+            parts[max(parts, key=lambda fee: abs(parts[fee]))] += line - sum(parts.values())
+            result.fee_split = [(fee, split[fee], parts[fee]) for fee in split]
+        result.note = "; ".join(filter(None, (LUMP_FILLED if filled else LUMP_NO_SPLIT, result.note)))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -502,7 +539,7 @@ RETURN_COLUMNS = (
     "Platform", "Order number", "Invoice", "Invoice date", "Group", "Decision", "Why held", "Refund date", "Returned items",
     "Refund incl GST", "Refund ex GST", "Fees kept by the platform incl GST", "AutoCount minus statement",
 )
-SPLIT_COLUMNS = ("Order number", "Invoice", "Fee", "Amount incl GST")
+SPLIT_COLUMNS = ("Order number", "Invoice", "Fee", "Amount incl GST", "Amount ex GST")
 
 
 class Report:
@@ -525,7 +562,8 @@ class Report:
             "orders.csv": _csv(ORDER_COLUMNS, map(self._order_row, self.results)),
             "returns_not_credited.csv": _csv(RETURN_COLUMNS, map(self._return_row, listed)),
             "fee_split.csv": _csv(SPLIT_COLUMNS, (
-                (r.number, self._invoice(r), fee, _money(cents)) for r in self.results for fee, cents in r.fee_split)),
+                (r.number, self._invoice(r), fee, _money(cents), _money(without))
+                for r in self.results for fee, cents, without in r.fee_split)),
             "summary.json": (json.dumps(self.summary(), indent=2, sort_keys=True) + "\n").encode("utf-8"),
         }
 

@@ -50,7 +50,7 @@ SETTINGS = {
     "gst_percent": 9,
     "platforms": {
         "Shopee": {"refund_line_code": "ZF008", "affiliate_code": "ZF001", "bundle_code": "ZB002"},
-        "Lazada": {"affiliate_code": "ZF011", "customer_shipping_code": "ZF021", "lump_fee_code": "ZA003", "lump_fee_until": "2026-08-13"},
+        "Lazada": {"affiliate_code": "ZF011", "customer_shipping_code": "ZF021", "lump_fee_code": "ZA003", "lump_fee_until": "2026-08-10"},
     },
 }
 
@@ -495,6 +495,62 @@ class LazadaTest(Case):
         self.assertEqual((row["Result"], row["AutoCount minus statement"]), ("LazCoins rebate not booked", "-1.00"))
         self.assertEqual(row["Missing in AutoCount"], "LazCoins rebate +1.09")
 
+    REBATE = "Seller Virtual Credit-LazCoins Discount Rebate"
+
+    def test_rebate_the_plugin_books_itself_is_never_reported_as_missing(self):
+        # On its own line, or added to a fee code already in use: only the total can tell.
+        own, shared = self.ORDER, "900000000000002"
+        for number in (own, shared):
+            self.lazada_sale(number, [("1", "SKU-A", 10900)])
+            self.lazada_line(number, self.REBATE, 218)
+            self.lazada_line(number, "Product 360 Boost", -109)
+        self.lazada_invoice(own, "IV-L1", [("SKU-A", 10900)], extra=[("ZF030", 218), ("ZF031", -109)])
+        self.lazada_invoice(shared, "IV-L2", [("SKU-A", 10900)])
+        fee = next(r for r in self.sales if r[2] == "IV-L2" and r[9] == "ZF003")
+        fee[13] = ex(-545 + 218 - 109)
+        self.run_match()
+        for number in (own, shared):
+            row = self.order(number)
+            self.assertEqual((row["Result"], row["Missing in AutoCount"]), ("matches", ""))
+
+    def test_only_the_part_the_plugin_did_not_book_is_missing(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_line(self.ORDER, self.REBATE, 218)
+        self.lazada_line(self.ORDER, "Product 360 Boost", -109)
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)], extra=[("ZF030", 218)])
+        self.run_match()
+        row = self.order(self.ORDER)
+        self.assertEqual((row["Result"], row["Missing in AutoCount"]), ("Product 360 Boost not booked", "Product 360 Boost -1.09"))
+
+    def test_return_on_an_order_whose_rebate_the_plugin_booked_misses_only_the_reversal(self):
+        self.one_of_two(extra=[("ZF030", 436)])
+        self.lazada_line(self.ORDER, self.REBATE, 436)
+        self.lazada_line(self.ORDER, "Reversal of " + self.REBATE, -218, "2", "SKU-B", day="20 Sep 2026")
+        self.run_match()
+        row = self.order(self.ORDER)
+        self.assertEqual(row["Result"], "return not booked")
+        self.assertIn("LazCoins rebate reversal -2.18", row["Missing in AutoCount"])
+        self.assertNotIn("LazCoins rebate +", row["Missing in AutoCount"])
+        self.assertEqual(self.listed(self.ORDER)["Decision"], "Exact match")
+
+    def test_booked_rebate_is_seen_through_the_rounding_of_a_credit_note(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_line(self.ORDER, self.REBATE, 218)
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)], extra=[("ZF030", 218)])
+        self.sale_row("Lazada", self.ORDER, "IV-L1", "2026-09-01", "product", "SKU-C", 1, "50.01")
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-02", "product", "SKU-C", -1, "-50.00", "CN")
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "rounding between the invoice and its credit note")
+
+    def test_early_credit_note_on_an_order_whose_rebate_the_plugin_booked(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_line(self.ORDER, self.REBATE, 218)
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)], extra=[("ZF030", 218)])
+        for row in [r for r in self.sales if r[2] == "IV-L1"]:
+            self.sales.append([*row[:1], "CN", "CN-L1", *row[3:12], "-1.00", *[self.negate(v) for v in row[13:]]])
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "credit note, return not on a statement yet")
+
     def test_late_affiliate_fee_and_booked_affiliate_fee(self):
         for order, doc, extra in ((self.ORDER, "IV-L1", ()), ("900000000000002", "IV-L2", [("ZF011", -981)])):
             self.lazada_sale(order, [("1", "SKU-A", 10900)])
@@ -626,22 +682,62 @@ class LazadaTest(Case):
         self.assertEqual(listed["Decision"], "Held")
         self.assertIn("no fee lines", listed["Why held"])
 
-    def test_august_lump_shows_the_fee_split_and_its_return_is_held(self):
+    def august_order(self, number, doc, line):
+        """Two items, vouchers and LazCoins booked as one line (`line` cents, GST included), other fees as usual."""
+        self.lazada_sale(number, [("1", "SKU-A", 10900), ("2", "SKU-B", 21800)], created="05 Aug 2026")
+        self.lazada_line(number, "LazCoins Discount", -500, created="05 Aug 2026")
+        self.invoice("Lazada", number, doc, "2026-08-05", [("SKU-A", 1, 10900), ("SKU-B", 1, 21800)],
+                     [("ZF003", -545 - 1090), ("ZF002", -218 - 436), ("ZA003", line)])
+
+    def test_august_line_is_filled_in_from_the_statement_and_its_return_is_held(self):
         order, plain = self.ORDER, "900000000000002"
         for number, doc in ((order, "IV-L1"), (plain, "IV-L2")):
-            self.lazada_sale(number, [("1", "SKU-A", 10900), ("2", "SKU-B", 21800)], created="05 Aug 2026")
-            self.invoice("Lazada", number, doc, "2026-08-05", [("SKU-A", 1, 10900), ("SKU-B", 1, 21800)],
-                         [("ZA003", -(1090 + 2180) - (545 + 1090) - (218 + 436))])
+            self.august_order(number, doc, -1090 - 2180 - 500)
         self.lazada_return(order, "2", "SKU-B", 21800)
         self.run_match()
         self.assertEqual(self.order(plain)["Result"], "matches")
-        self.assertIn("one lump", self.order(plain)["Note"])
+        self.assertIn("fill-in", self.order(plain)["Note"])
         split = [r for r in self.table("fee_split.csv", key=None) if r["Order number"] == plain]
-        self.assertEqual([(r["Fee"], r["Amount incl GST"]) for r in split],
-                         [("Commission", "-16.35"), ("Payment Fee", "-6.54"), ("Promotional Charges Vouchers", "-32.70")])
+        # Only what the one line replaced: commission and payment fee have their own lines. The parts
+        # without GST (-30.00, -4.59) add up to the booked -34.59.
+        self.assertEqual([(r["Fee"], r["Amount incl GST"], r["Amount ex GST"]) for r in split],
+                         [("LazCoins Discount", "-5.00", "-4.59"), ("Promotional Charges Vouchers", "-32.70", "-30.00")])
         listed = self.listed(order)
         self.assertEqual(listed["Decision"], "Held")
         self.assertIn("August", listed["Why held"])
+
+    def test_august_split_takes_up_the_cent_of_rounding(self):
+        self.august_order(self.ORDER, "IV-L1", -1090 - 2180 - 500)
+        line = next(r for r in self.sales if r[9] == "ZA003")
+        other = next(r for r in self.sales if r[9] == "ZF003" and r[2] == "IV-L1")
+        line[13], other[13] = "-34.58", "-15.01"  # AutoCount spreads the cent; the document still ties
+        self.run_match()
+        split = self.table("fee_split.csv", key=None)
+        self.assertEqual([r["Amount ex GST"] for r in split], ["-4.59", "-29.99"])
+
+    def test_august_line_the_statement_cannot_split_is_left_empty(self):
+        self.august_order(self.ORDER, "IV-L1", -1090 - 2180 - 500)
+        line = next(r for r in self.sales if r[9] == "ZA003")
+        other = next(r for r in self.sales if r[9] == "ZF003" and r[2] == "IV-L1")
+        line[13], other[13] = "-30.00", "-19.59"
+        self.run_match()
+        self.assertEqual(self.table("fee_split.csv", key=None), [])
+        self.assertIn("does not add up", self.order(self.ORDER)["Note"])
+
+    def test_that_code_after_its_last_day_is_not_split(self):
+        self.august_order(self.ORDER, "IV-L1", -1090 - 2180 - 500)
+        for row in [r for r in self.sales if r[2] == "IV-L1"]:
+            row[0] = "2026-08-11"
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Note"], "")
+        self.assertEqual(self.table("fee_split.csv", key=None), [])
+
+    def test_august_line_with_nothing_on_the_statement_to_split(self):
+        self.lazada_line(self.ORDER, "Item Price Credit", 10900, created="05 Aug 2026")
+        self.invoice("Lazada", self.ORDER, "IV-L1", "2026-08-05", [("SKU-A", 1, 10900)], [("ZA003", 0)])
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "matches")
+        self.assertEqual(self.table("fee_split.csv", key=None), [])
 
     def test_orders_created_before_the_start_date_are_left_out(self):
         self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)], created="31 Jul 2026")

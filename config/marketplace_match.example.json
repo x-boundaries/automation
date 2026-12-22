@@ -5,14 +5,14 @@
     "refund_line_code: the item code the plugin uses when it books a Shopee part refund as a line on the invoice. An order that has it is never listed for a credit note.",
     "bundle_code: the item code of Shopee's bundle discount, which the statement counts inside the sale price.",
     "affiliate_code and customer_shipping_code: the item codes of the affiliate fee and of the shipping a customer paid.",
-    "lump_fee_code and lump_fee_until: Lazada fees booked as one amount in early August 2026."
+    "lump_fee_code and lump_fee_until: the one line that holds vouchers and LazCoins on Lazada invoices of early August 2026, and the last invoice date that has it."
   ],
   "created_from": "2026-08-01",
   "gst_percent": 9,
   "platforms": {
     "Shopee": {"refund_line_code": "ZF008", "affiliate_code": "ZF001", "bundle_code": "ZB002"},
     "Lazada": {
-      "affiliate_code": "ZF011", "customer_shipping_code": "ZF021", "lump_fee_code": "ZA003", "lump_fee_until": "2026-08-13"
+      "affiliate_code": "ZF011", "customer_shipping_code": "ZF021", "lump_fee_code": "ZA003", "lump_fee_until": "2026-08-10"
     }
   }
 }

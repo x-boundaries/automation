@@ -37,6 +37,7 @@ OTHER = "other charge"
 ITEM_SOLD = "Item Price Credit"
 ITEM_RETURNED = "Reversal Item Price"
 CUSTOMER_SHIPPING = "Shipping Fee (Paid By Customer)"
+REBATE_REVERSAL = "Reversal of Seller Virtual Credit-LazCoins Discount Rebate"
 SHOPEE_PRICE = "Product Price"
 SHOPEE_REFUND = "Refund Amount"
 
@@ -103,7 +104,7 @@ LAZADA_FEES = {
     "Sponsored Affiliates Refund": AFFILIATE,
     "Reversal of SVC-Sponsored Affiliate Rebate": AFFILIATE,
     "Seller Virtual Credit-LazCoins Discount Rebate": REBATE,
-    "Reversal of Seller Virtual Credit-LazCoins Discount Rebate": REBATE,
+    REBATE_REVERSAL: REBATE,
     "Product 360 Boost": BOOST,
     "Product 360 Boost Rebate": BOOST,
     "Customer Return Delivery Fee": RETURN_SHIPPING,
@@ -113,6 +114,8 @@ LAZADA_FEES = {
     "Lost Claim": CORRECTION,
     "Strategic Seller Program Participation Fee": OTHER,
 }
+# What AutoCount holds as one line on Lazada invoices of early August 2026.
+LUMP_FEES = ("Promotional Charges Vouchers", "Promotional Charges Flexi-Combo", "LazCoins Discount")
 # An affiliate fee that is given back after the invoice was made.
 AFFILIATE_REFUNDS = ("Sponsored Affiliates Refund", "Reversal of SVC-Sponsored Affiliate Rebate")
 
