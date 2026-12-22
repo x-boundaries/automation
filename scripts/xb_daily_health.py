@@ -18,7 +18,8 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 - the "did it run?" ``last_run_status.json`` of the member sync, member core, member tags and XT till status tasks
   (#325 row 3), each written by the VM wrapper ``directlocal/xb_task_run_status.py`` into its own Drive-synced folder
   after every run (the job, its result code and exit code only);
-- the modification time of the newest ``*.zip`` in the n8n backup folder on this PC (#325 row 4; names and times
+- the modification time of the newest ``*.zip`` in the n8n backup folder on this PC or in one of its dated
+  subfolders (#325 rows 4 and 10; names, sizes and times
   only, no zip is opened);
 - when the settings have a ``proof`` block (#268 not-yet-proven list): the codes-only ``write_proof_status.json``
   that the VM proof writer ``directlocal/xb_write_proof_status.py`` puts into its own Drive-synced folder every hour
@@ -191,7 +192,9 @@ REASONS: dict[str, dict[str, str]] = {
     # #325 row 3: the VM jobs' did-it-run files (see TaskRunRules below). Their own error emails cover a run that
     # starts and fails; these catch a task that stopped running (disabled, stuck, VM clock, wrapper broken).
     **{job: {"pause_expired": FAIL, "status_missing": FAIL, "last_run_too_old": FAIL, "last_run_old": WARN,
-             "last_run_refused": WARN, "last_run_failed": WARN}
+             "last_run_refused": WARN, "last_run_failed": WARN,
+             # #325 row 8: another command has held the XT till ledger for hours, so no run did anything.
+             **({"ledger_held": WARN} if job == "xt_till_status" else {})}
        for job in ("member_sync", "member_core", "member_tags", "xt_till_status")},
     # #325 row 4: the newest n8n backup zip on this PC (WARN only, by the row).
     "n8n_backup": {"pause_expired": FAIL, "backup_missing": WARN, "backup_old": WARN},
@@ -523,23 +526,29 @@ def read_json_file(path: Path) -> dict[str, Any] | None:
 
 
 def newest_zip_time(folder: str | Path) -> datetime | None:
-    """The modification time of the newest ``*.zip`` file directly in ``folder`` (#325 row 4), or None when the
-    folder cannot be listed or holds none. Names and times only: no file is opened."""
+    """The modification time of the newest ``*.zip`` file in ``folder`` or one level down (#325 rows 4 and 10: the
+    backup job puts each zip in its own dated subfolder), or None when the folder cannot be listed or holds none.
+    An empty file is not a backup. Names, sizes and times only: no file is opened."""
 
-    newest = None
-    try:
-        with os.scandir(folder) as entries:
-            for item in entries:
-                try:
-                    if not (item.name.lower().endswith(".zip") and item.is_file(follow_symlinks=False)):
+    def scan(path: str | Path, depth: int) -> list[float]:
+        stamps = []
+        try:
+            with os.scandir(path) as entries:
+                for item in entries:
+                    try:
+                        if item.is_dir(follow_symlinks=False):
+                            stamps += scan(item.path, depth - 1) if depth else []
+                        elif item.name.lower().endswith(".zip") and item.is_file(follow_symlinks=False):
+                            info = item.stat(follow_symlinks=False)
+                            stamps += [info.st_mtime] if info.st_size else []
+                    except OSError:
                         continue
-                    stamp = item.stat(follow_symlinks=False).st_mtime
-                except OSError:
-                    continue
-                newest = stamp if newest is None else max(newest, stamp)
-    except OSError:
-        return None
-    return None if newest is None else datetime.fromtimestamp(newest, SGT)
+        except OSError:
+            pass  # a folder that cannot be listed adds nothing: no zip found at all is a WARN
+        return stamps
+
+    stamps = scan(folder, 1)
+    return datetime.fromtimestamp(max(stamps), SGT) if stamps else None
 
 
 def observe(settings: Mapping[str, Any], *, task_reader: Callable[[str], list[dict[str, Any]] | None] = read_tasks,
@@ -688,10 +697,11 @@ def judge_export(job: str, status: Mapping[str, Any] | None, manifest: Mapping[s
     if prefix == "stock":
         if status.get("daily_close_status") == "failed":
             reasons.append("daily_close_failed")
-        # The analysis set failed, or only its purchasing block did: a purchasing read or build failure
-        # still publishes the buying files, so it leaves analysis_failure_class null (#292).
+        # The analysis set failed, or only its purchasing (#292) or consignment (#197) block did: such a
+        # failure still publishes the buying files, so it leaves analysis_failure_class null.
         if (status.get("analysis_failure_class") not in (None, "")
-                or status.get("analysis_purchasing_status") == "failed"):
+                or status.get("analysis_purchasing_status") == "failed"
+                or status.get("analysis_consignment_status") == "failed"):
             reasons.append("analysis_failed")
         if finished is not None and started is not None:
             seconds = (finished - started).total_seconds()
@@ -1071,15 +1081,17 @@ class TaskRunRules:
     is ``status_missing``. Only the job, the result code and the exit code are read. The reader adds the age
     reasons; this adds the last run's result. A refused or crashed run already sends that job's own error email,
     so both are WARN here (they repeat each morning only while the last run still ends that way). ``busy`` (XT till
-    status only, exit 0) is a run that found the run of the hour before still holding its ledger and did nothing;
-    the next run tries again, so it is not a failed run (OK)."""
+    status only, exit 0) is a run that found another command of the tool holding its ledger and did nothing (the
+    hourly run of the hour before is stopped long before the next one). The next run tries again, so it is not a
+    failed run (OK), until every run for about 3 hours was busy (``busy_since``): then ``ledger_held``."""
 
     schema = "xb.directlocal.task_run.status.v1"
-    keys = ("schema", "job", "finished_at", "mode", "result", "exit", "refusal_code", "run_stopped")
+    keys = ("schema", "job", "finished_at", "mode", "result", "exit", "refusal_code", "run_stopped", "busy_since")
     results = ("completed", "completed_with_alerts", "refused", "stopped_at_limit", "no_answer", "crashed",
                "not_started", "busy")
     failed = ("stopped_at_limit", "no_answer", "crashed", "not_started")
     busy_jobs = ("xt_till_status",)
+    held_warn_minutes = 170  # 3 h of hourly runs, less 10 min because no run ends at exactly the same minute
     modes = {"member_sync": ("run",), "member_core": ("observe", "apply"), "member_tags": ("observe", "apply"),
              "xt_till_status": ("observe", "apply")}
     finished_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+08:00$")
@@ -1102,6 +1114,12 @@ class TaskRunRules:
             return False
         if status["result"] == "busy" and (self.job not in self.busy_jobs or status["exit"] != 0):
             return False
+        since = status["busy_since"]
+        if (since is not None) != (status["result"] == "busy"):
+            return False
+        if since is not None and not (isinstance(since, str) and self.finished_re.fullmatch(since)
+                                      and parse_time(since) is not None and since <= status["finished_at"]):
+            return False
         refused = status["result"] == "refused"
         if (status["exit"] == 2) != refused or (status["refusal_code"] is not None) != refused:
             return False
@@ -1115,6 +1133,10 @@ class TaskRunRules:
             return ["last_run_refused"], {}
         if status["result"] in self.failed:
             return ["last_run_failed"], {}
+        if status["result"] == "busy":
+            held = age_minutes(parse_time(status["busy_since"]), parse_time(status["finished_at"]))
+            if held is not None and held >= self.held_warn_minutes:
+                return ["ledger_held"], {"count": min(round(held / 60), 9999)}  # whole hours; n8n takes up to 10000
         return [], {}
 
 

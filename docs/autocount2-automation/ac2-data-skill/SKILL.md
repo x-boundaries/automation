@@ -1,6 +1,6 @@
 ---
 name: ac2-data
-description: Use when asked about X-Boundaries stock levels, where an item is, negative or low stock, stock on a past day, units sold by item, outlet or channel, size mix, stock-outs, slow sellers, purchase orders, goods received, vendor lead times, AC1 sales history, what customers owe us and what we owe suppliers (AR/AP aging), or sales value by month, channel, store, item or brand and the marketplace margin before and after fees. Reads the AutoCount 2 (AC2) data files in Google Drive under My Drive/Automation/Report. Read-only.
+description: Use when asked about X-Boundaries stock levels, where an item is, negative or low stock, stock on a past day, units sold by item, outlet or channel, size mix, stock-outs, slow sellers, purchase orders, goods received, vendor lead times, consignment units per vendor, stock issues, AC1 sales history, what customers owe us and what we owe suppliers (AR/AP aging), or sales value by month, channel, store, item or brand and the marketplace margin before and after fees. Reads the AutoCount 2 (AC2) data files in Google Drive under My Drive/Automation/Report. Read-only.
 ---
 
 # AC2 data (stock, buying, purchasing, AR/AP, sales and margin)

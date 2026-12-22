@@ -221,6 +221,8 @@ on:
       - "sql/autocount2/arap_aging_live_check.readonly.template.sql"
       - "scripts/autocount_stock_analysis.py"
       - "tests/test_autocount_stock_analysis.py"
+      - "scripts/autocount_consignment_month.py"
+      - "tests/test_autocount_consignment_month.py"
       - "scripts/ac1_sales_history_build.py"
       - "tests/test_ac1_sales_history_build.py"
       - "docs/autocount2-automation/ac1_sales_history_runbook.md"
