@@ -7,7 +7,7 @@ Read-only. Once a day (task ``\\XB\\XB-DailyHealth``, 07:30 SGT) it reads:
 - the AC2 VM's status files that already reach this PC through Google Drive for desktop: the hourly
   stock export, the AR/AP aging export and the nightly sales extract (its finance folder), each a
   ``last_run_status.json`` + ``latest_manifest.json`` pair (from the sales manifest only its data time,
-  ``as_of_local``, is read: no figure leaves the file);
+  ``as_of_local``, and when each SiteGiant channel's newest invoice was created are read: no figure leaves the file);
 - the member removals task's codes-only ``last_run_status.json`` (#268), written by the VM wrapper
   ``directlocal/xb_member_removals_status.py`` into its own Drive-synced folder (no member data in it);
 - the courier statement downloader's codes-only ``last_run_status.json`` (#342), written by its daily run into
@@ -88,6 +88,7 @@ JOBS = (
     "arap_alert_route",
     "ac2_sales_export",
     "sales_alert_route",
+    "sitegiant_orders",
     "ap_poster",
     "energygrid_daily_bills",
     "energygrid_retention",
@@ -143,6 +144,11 @@ REASONS: dict[str, dict[str, str]] = {
     # The sales extract's own alert route (AC2-SALES), judged exactly like the stock alert route.
     "sales_alert_route": {
         "pause_expired": FAIL, "alert_send_failed": WARN, "alert_secret_unavailable": WARN, "alert_error": WARN,
+    },
+    # #520 row 11a: a sales channel SiteGiant posts into AutoCount went quiet (see SiteGiantOrders below).
+    "sitegiant_orders": {
+        "pause_expired": FAIL, "shopee_quiet": WARN, "lazada_quiet": WARN, "shopify_quiet": WARN,
+        "channel_dates_missing": WARN,
     },
     # #117 AUTOPOST S3: the AP poster's 15-minute task on the AC2 VM, judged from its codes-only status file (see
     # ApPosterRules below). A refused login by day waits for the night retry and heals by itself (no reason); a
@@ -219,6 +225,12 @@ THRESHOLDS: dict[str, tuple[int, int, int]] = {
     # over 51 h, two nights (FAIL).
     "sales_warn_age": (27 * 60, 60, 7 * 1440),
     "sales_fail_age": (51 * 60, 60, 7 * 1440),
+    # #520 row 11a: no new invoice for longer than this, at the time of the night read, means the channel is quiet.
+    # Each leaves room for the longest normal gap of the 60 days to 21 Dec 2026 (whole days with no new invoice:
+    # Shopee 0, Shopify 1, Lazada 2, which at the 02:40 read is at most 27, 51 and 75 h).
+    "shopee_quiet_age": (48 * 60, 1440, 10080),
+    "lazada_quiet_age": (96 * 60, 1440, 10080),
+    "shopify_quiet_age": (72 * 60, 1440, 10080),
     "energygrid_bills_warn_age": (26 * 60, 60, 7 * 1440),
     "energygrid_bills_fail_age": (50 * 60, 60, 7 * 1440),
     "energygrid_retention_warn_age": (26 * 60, 60, 7 * 1440),
@@ -727,6 +739,39 @@ def judge_sales_export(status: Mapping[str, Any] | None, manifest: Mapping[str, 
     if status.get("delivery_status") in SALES_DELIVERY_FAILURES:
         reasons.append("delivery_failed")
     return _judged(job, reasons, age=age)
+
+
+class SiteGiantOrders:
+    """SiteGiant posts the Shopee, Lazada and Shopify orders into AutoCount as invoices (#520 row 11a). Judged from
+    the sales manifest's ``data_checks.channel_last_invoice`` (when each channel's newest invoice was created): a
+    channel is quiet when that is longer before the night read (``as_of_local``) than its own limit. With no sales
+    data, or data older than ``sales_warn_age``, nothing is checked: ``ac2_sales_export`` already reports that."""
+
+    job = "sitegiant_orders"
+    channels = ("shopee", "lazada", "shopify")
+
+    @classmethod
+    def judge(cls, manifest: Mapping[str, Any] | None, now: datetime,
+              limits: Mapping[str, int]) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+        """The job's entry and the event's ``quiet_channels``: one item per quiet channel, None = not checked."""
+
+        manifest = manifest or {}
+        read_at = parse_time(manifest.get("as_of_local"))
+        age = age_minutes(read_at, now)
+        if age is None or age > limits["sales_warn_age"]:
+            return _judged(cls.job, []), None
+        checks = manifest.get("data_checks")
+        times = checks.get("channel_last_invoice") if isinstance(checks, dict) else None
+        reasons, quiet = [], []
+        for channel in cls.channels:
+            last = parse_time(times.get(channel)) if isinstance(times, dict) else None
+            if last is None:
+                reasons.append("channel_dates_missing")
+            elif read_at - last > timedelta(minutes=limits[channel + "_quiet_age"]):
+                reasons.append(channel + "_quiet")
+                quiet.append({"channel": channel, "hours": age_minutes(last, read_at) // 60,
+                              "last_on": last.astimezone(SGT).date().isoformat()})
+        return _judged(cls.job, reasons), quiet
 
 
 def judge_alert_route(job: str, status: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1454,6 +1499,7 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
     limits = settings["thresholds"]
     tasks = obs["tasks"]
     names = settings["tasks"]
+    sitegiant, quiet_channels = SiteGiantOrders.judge(obs["sales_manifest"], now, limits)
     judged = {
         "ac2_stock_export": judge_export("ac2_stock_export", obs["stock_status"], obs["stock_manifest"], now,
                                          limits, "stock"),
@@ -1462,6 +1508,7 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
         "arap_alert_route": judge_alert_route("arap_alert_route", obs["arap_status"]),
         "ac2_sales_export": judge_sales_export(obs["sales_status"], obs["sales_manifest"], now, limits),
         "sales_alert_route": judge_alert_route("sales_alert_route", obs["sales_status"]),
+        "sitegiant_orders": sitegiant,
         "energygrid_daily_bills": judge_task("energygrid_daily_bills", names["energygrid_daily_bills"], tasks, now,
                                              limits["energygrid_bills_warn_age"], limits["energygrid_bills_fail_age"]),
         "energygrid_retention": judge_task("energygrid_retention", names["energygrid_retention"], tasks, now,
@@ -1507,7 +1554,8 @@ def judge(settings: Mapping[str, Any], obs: Mapping[str, Any], records: Mapping[
             and abs(stock["age_min"] - arap["age_min"]) <= limits["vm_down_similar_age"]:
         notes.append("vm_or_drive_down")
     event = {"schema": EVENT_SCHEMA, "date": today.isoformat(), "checked_at": now.strftime("%Y-%m-%dT%H:%M+08:00"),
-             "jobs": jobs, "notes": notes}
+             "jobs": jobs, "notes": notes,
+             "quiet_channels": quiet_channels if by_job["sitegiant_orders"]["state"] == "on" else None}
     if settings.get("proof"):
         # INFO only: the list never changes a job's verdict (a tool's own problems are its own job's row).
         event["proof"] = WriteProof.judge(settings["proof"], obs.get("proof_status"), now)
