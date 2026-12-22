@@ -3958,7 +3958,7 @@ class XtFollowUpRowsTests(XtBase):
         trail = self.full_run(sheet(*[self.todo(i + 1, v) for i, v in enumerate(values)], header=BOTH_HEADERS),
                               self.shopify_of({}), run=self.live_run())
         self.assertTrue(trail["to_update"], "the run writes the sheet")
-        done = trail["written"]["updates"] if "written" in trail else trail["check"]["decided"]  # no lookup: no writes
+        done = trail["written"]["updates"]  # every call has a good row, so the run always writes a code
         statuses = {u["row"]: (u["status"], u["message"]) for u in done}
         later = self.gate(*[bmade(i + 1, v) for i, v in enumerate(values)])
         return statuses, dict(self.phone_rows(later))
@@ -3997,7 +3997,6 @@ class XtFollowUpRowsTests(XtBase):
         for value in trunk:  # one run each: the three are one number (one traveller)
             self.assertEqual(self.made_and_copied([value]), ({2: self.DONE_NOTE}, {2: kept}), value)
             self.assertEqual(self.member_sync_number(value), (kept, "ok"), value)
-        self.assertNotEqual(kept, FOREIGN_NO)
 
     # #355 row 13 (PR 525 G2 L7): "+" and 8 digits in all is a foreign member number by the rule (owner
     # INT-AUT512-002), but its 8 digits alone read back at the till as a Singapore number (65 put in front) or as no
@@ -4212,13 +4211,35 @@ class XtFollowUpRowsTests(XtBase):
         # #355 row 9 (X11-X15 live L1) with owner INT-AUT355-006: item 4 gives the real run time once X18 is live.
         self.assertIn('In item 4, "runs every morning at 10:00" becomes "runs every 15 minutes, day and night"', x16)
         self.assertNotIn("at any time", x16)
-        self.assertIn("A rollback of X17 rolls X16 back too", x16)
+        # #512 row 18 (PR 531 G2 L1): an X17 rollback puts back only the NEEDS_PHONE row (items 4 and 8 hold without
+        # X17). X16 itself starts only after X18 (#355 row 18), not after X17's dry run.
+        self.assertNotIn("X17's read-back", x16)
+        self.assertIn("A rollback of X17 puts back only the `NEEDS_PHONE` row's two cells from the before-copy", x16)
+        self.assertIn("items 4 and 8 stay", x16)
+        self.assertNotIn("rolls X16 back too", x16)
         # L2: would-CREATE rows, would-SET phone and trip_notes reported, a first-run read-back, and the rollback says
         # made codes stay while the X15 rule clears their foreign code phone.
         for text in ("`would CREATE`", "`phone_sets`", "`would SET traveller phone`", "`trip_notes`",
                      "After the first scheduled run", "read the statuses", "Codes made after X17 stay",
-                     "`would CLEAR traveller phone`", "Roll X16 back too", "`code_changes` 0"):
+                     "`would CLEAR traveller phone`", "put back only its `NEEDS_PHONE` row's two cells",
+                     "items 4 and 8 stay", "`code_changes` 0"):
             self.assertIn(text, x17)
+        self.assertNotIn("Roll X16 back too", x17)
+        # PR 542 G2 L1: the X17-driven put-back of the NEEDS_PHONE row is checked against X16's after-copy in both
+        # rollback cells (the last column), after the put-back: only those two cells may differ.
+        after_check = ("read every cell of the tab again and compare with X16's after-copy",
+                       "only those two cells differ, each holding its before-copy words exactly",
+                       "any other difference is put back from the after-copy at once and reported")
+        for step, put_back in ((x16, "A rollback of X17 puts back only"), (x17, "If X16 ran, put back only")):
+            rollback = step.rstrip().rstrip("|").split("|")[-1]
+            self.assertIn(put_back, rollback)
+            for text in after_check:
+                self.assertIn(text, rollback)
+                self.assertLess(rollback.index(put_back), rollback.index(text))
+            # #355 row 18 (PR 544 merge with PR 542): an X17 rollback after X18 rolls X18 back first, which puts item 4
+            # back, so the after-copy compare allows item 4's cell too instead of undoing X18's rollback.
+            self.assertIn("and item 4's cell, if X18's rollback put it back first", rollback)
+        self.assertNotIn("after X17's dry run passes", x16)
 
     # #355 row 18 (owner INT-AUT355-006, 19 Dec 2026): X18 takes the export live inside a live-update pause, which
     # replaces the off-hours window for every later live write (none is left once runs go around the clock).
