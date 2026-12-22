@@ -177,6 +177,14 @@ class EscapingTests(unittest.TestCase):
             self.assertNotEqual(n.lower(), "history", got)
             self.assertFalse(n[0] in "' " or n[-1] in "' ", n)
 
+    def test_long_title_is_stripped_before_the_cut(self):
+        # G2 PR 551 L3 (#292 row 19): quotes and spaces at the start go before the 31-character cut, so a long
+        # title keeps 31 characters of words, not fewer.
+        words = "Top sellers by brand for October 2026 and November"
+        (got,) = run(("sheetNames", [["'' " + words, " ' " + words]]))
+        self.assertEqual(got, [words[:31], words[:29] + " 2"])
+        self.assertEqual(len(got[0]), 31)
+
     def test_bad_input_is_refused(self):
         self.assertEqual(build({"sheets": []}), {"error": "xlsx_empty"})
         self.assertEqual(build({"sheets": [{"name": "A", "columns": [{"label": "x"}], "rows": [[{"t": "n", "v": 1, "fmt": "0.000"}]]}]}), {"error": "xlsx_format"})
