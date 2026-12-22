@@ -1,0 +1,11 @@
+{
+  "_comment": "Settings of directlocal/xb_write_proof_status.py on the AC2 VM (#268 not-yet-proven list). Copy to a private path outside the repo. status_dir: the Drive-synced folder the daily health check reads (its proof folder); never inside a tool's state root. tool_configs: each write tool's own live config (read only; null = not read, shown as not_configured). See docs/autocount2-automation/write_proof_status_runbook.md.",
+  "schema": "xb.directlocal.write_proof.settings.v1",
+  "status_dir": "C:\\path\\to\\drive\\write_proof_status",
+  "tool_configs": {
+    "member_core": "C:\\path\\to\\member_benefits.live.json",
+    "member_tags": "C:\\path\\to\\member_tags.live.json",
+    "member_removals": "C:\\path\\to\\member_removals.live.json",
+    "xt_till": "C:\\path\\to\\xt_till_status.live.json"
+  }
+}
