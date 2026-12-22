@@ -1027,14 +1027,16 @@ python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref 
 ```
 
 The refs are the keyed refs from the missed-match email, the digest or
-`missed-matches`. Dry run by default: it prints the refs, the masked
-numbers, the skip codes, both days and whether the names partly match.
-`--apply` takes the writer lock, adds the link and reads it back
-(`result` `linked`). Refusals, each with its own code (exit 2):
+`missed-matches`. Dry run by default and at any time: it prints the refs,
+the masked numbers, the skip codes, both days and whether the names partly
+match. `--apply` works only after the undo readers-ready mark (below), takes
+the writer lock, adds the link and reads it back (`result` `linked`).
+Refusals, each with its own code (exit 2):
 
 | Code | Means |
 | --- | --- |
 | `link_pair_ref_invalid` | a ref is missing or not `c-`/`m-` + 20 hex |
+| `link_pair_undo_readers_not_ready` | `--apply` (or `--undo --apply`) before `link-undo-readers-ready` |
 | `link_pair_member_core_unset` | `member_core_state_root` is not set, so the member core's claim links cannot be checked |
 | `link_pair_customer_unknown` | no sign-up in this ledger, its cases or the member's phone search has this ref |
 | `link_pair_customer_not_found` | Shopify has no such customer now |
@@ -1042,7 +1044,8 @@ numbers, the skip codes, both days and whether the names partly match.
 | `link_pair_phone_not_member_no` | no AutoCount MemberNo is exactly that mobile number |
 | `link_pair_memberno_conflict` | both number forms are MemberNos in AutoCount |
 | `link_pair_member_mismatch` | the member with that MemberNo is not the named member |
-| `link_pair_not_skipped` | the pair was not skipped with one of the two codes |
+| `link_pair_not_skipped` | the pair was not skipped with one of the two codes (nor undone before) |
+| `link_pair_undone_pair_differs` | the customer or the member had a hand link that was undone, with another partner: it is linked again only to that partner |
 | `link_pair_dismissed` | the owner said NOT SAME for this case |
 | `link_pair_customer_linked`, `link_pair_member_linked` | either side is already linked in this ledger |
 | `link_pair_claim_linked` | either side has an active claim link in the member core |
@@ -1051,25 +1054,56 @@ numbers, the skip codes, both days and whether the names partly match.
 | `link_pair_link_conflict` | the link cannot be added (for example a customer whose link was voided) |
 | `link_pair_read_back_failed` | the link was not read back as written |
 
-**Undo.** A sync link is never changed or removed by any tool, and
-`link-pair` has no undo command yet (an open decision for the Controller:
-an undo every member tool honours needs all of them repinned first). The
-undo of a hand link is therefore the backup taken in the step below, put
-back while the sync task is still off. Once the task has run again, the
-link stays like every other link.
+**Undo (owner decision INT-AUT268-008: a hand link can be undone).** A
+link row is never changed or deleted; an undo is its own record in
+`link_undos.sqlite3` beside the ledger, read by the one shared link reader,
+so every member tool (the digest, coverage, the missed-match list, the tags
+tool, the member core and the probe) treats both sides as unlinked from
+then on.
 
-**Live step P1-P4 (VM, owner-approved pairs; after this change is merged
-and the live clone repinned; the Controller sends it).** For each pair the
-owner approved (the two of 22 December 2026 are named only in the private
-mailbox: `<CUSTOMER_REF_1>` with `<MEMBER_REF_1>`, `<CUSTOMER_REF_2>` with
-`<MEMBER_REF_2>`):
+```powershell
+python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-...
+python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... --apply
+```
 
-| Step | What | Check | Undo |
+- Only `link-pair`'s own links (code `owner_link_after_skip`) are undone
+  this way. Dry run any time (`would_undo`); `--apply` only after the
+  readers-ready mark, under the writer lock, read back (`result` `undone`).
+  Refusals: `link_pair_ref_invalid`, `link_pair_member_core_unset`,
+  `link_pair_undo_readers_not_ready`, `link_pair_undo_link_unknown` (no
+  link, or already undone), `link_pair_member_mismatch`,
+  `link_pair_undo_not_hand_link`, `link_pair_open_write`.
+- After an undo the sync itself keeps both sides held: it never links
+  either again, never creates a member for the customer and never decides
+  the pair again. The missed-match case opens again (the owner can then
+  reply NOT SAME). Only another explicit `link-pair` links the pair again
+  (skip code `link_undone`), at most once more; that link can be undone too.
+- **What an undo does not take back** (listed in its output as
+  `not_taken_back`): anything a tool already did from the link in its own
+  system, namely Shopify customer tags the tags tool set, a member discount
+  or claim in the member core, and any AutoCount change (MemberType). The
+  output's `seen` shows what the sync can see of those: whether the member
+  core holds a claim for either side, and the sync's own writes for either
+  side since the link. Check and reverse those by hand.
+
+**The readers-ready mark.** `link-undo-readers-ready --apply` makes the undo
+file. Tools on an older commit never read it and would still see an undone
+link, so the mark is set only after every member tool runs the merged
+commit; until then `link-pair --apply` and `--undo --apply` refuse, so no
+pair is ever linked while a wrong link could not be undone everywhere.
+`link-undo-readers-ready` without `--apply` shows whether it is set.
+
+**Live step P1-P4 (VM, owner-approved pairs; after this change is merged;
+the Controller sends it).** For each pair the owner approved (the two of 22
+December 2026 are named only in the private mailbox: `<CUSTOMER_REF_1>` with
+`<MEMBER_REF_1>`, `<CUSTOMER_REF_2>` with `<MEMBER_REF_2>`):
+
+| Step | What | Check | Rollback |
 |---|---|---|---|
-| P1 | Disable `\XB\XB-MemberSync` (it never starts while disabled); wait until no run is in progress | Task Scheduler shows the task Disabled and not Running | Enable the task |
-| P2 | Copy `member_sync.sqlite3` and any `member_sync.sqlite3-wal` / `-shm` beside it in the live state root to a dated folder next to the state root | The copies exist with the same sizes | Delete the dated folder |
-| P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `status` shows the links count up by the number of pairs | While the task is still disabled: put the P2 copies back (replacing the ledger files), then the dry run shows `would_link` again and `status` shows the old links count |
-| P4 | Enable the task | The next scheduled run ends `completed` or `completed_with_alerts` with no new refusal code; `digest --hours 1` shows the run | From here the links stay (as every link); a change needs a new owner decision |
+| P1 | Repin every member tool the VM runs to the merged commit (the usual repin): the sync task and its alert wrapper (the probe and the digest run from the same clone), the daily summary if it is switched on again, and the tags tool and the member core where installed | Each task's action points at the merged commit's clone; the next sync run ends `completed` or `completed_with_alerts` with no new refusal code | Repin back to the previous commit (P2 not yet run) |
+| P2 | `link-undo-readers-ready --config <live> --apply` | Without `--apply` it now shows `readers_ready` true; `link_undos.sqlite3` exists in the state root | None needed: the file only enables `link-pair`; never repin a member tool below this commit afterwards |
+| P3 | `link-pair` dry run for each pair, then `--apply` for each | The dry run shows `would_link`, the expected masked numbers and skip codes; the apply shows `result` `linked`; `missed-matches` no longer lists the pair; `digest --hours 1` shows `links` up by the number of pairs | `link-pair --undo ... --apply` for that pair: `result` `undone`, `digest` `link_undos.undos` up by 1; then hand-check the `not_taken_back` list |
+| P4 | Read back the next day | The daily check sees no alert for either pair; the tags tool and the member core treat both members as linked | As P3 |
 
 ### Initial link: existing customers first (round 7c, one-off)
 
@@ -2868,12 +2902,15 @@ python directlocal\xb_member_sync.py backfill-members --config <config> [--apply
 python directlocal\xb_member_sync.py missed-matches --config <config>
 python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
+python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... [--apply]
+python directlocal\xb_member_sync.py link-undo-readers-ready --config <config> [--apply]
 ```
 
 `missed-matches`, `dismiss-missed-match` and `link-pair` (owner, 22 Dec
 2026) are described in "Missed matches" and "Linking a skipped pair" above.
 `missed-matches` is read-only like `digest` (no lock, no login) and exits 0,
-or 2 when refused; the other two exit 0, or 2 when refused.
+or 2 when refused; the others exit 0, or 2 when refused. `link-pair --undo`
+and `link-undo-readers-ready` need no login.
 
 `backfill-members` (#155 slice BF2a) is described in "Backfill of AutoCount
 members to Shopify" above. It exits 0, or 3 when an operator must look
@@ -3068,6 +3105,8 @@ the owner gets one email that day and a Monday reminder until it is linked
 or dismissed (`missed-matches`, `dismiss-missed-match`, the wrapper's
 missed-match route, the workflow's second event). `link-pair` links one
 owner-approved skipped pair, exactly as a normal match; no ledger hand edit.
+`link-pair --undo` undoes such a link through an undo record every reader
+honours (`link_undos.sqlite3`), only after `link-undo-readers-ready`.
 Unchanged: the match rules, the caps, the write switches and the ledger
 version.
 

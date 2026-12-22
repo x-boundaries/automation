@@ -10822,6 +10822,7 @@ class LinkPairTests(SyncTestCase):
         self.now = T0 + timedelta(days=3)
         self.run_sync("shopify_to_ac2")
         self.cref, self.mref = self.ledger.ref("c", gid(20)), self.ledger.ref("m", sync.member_no_key(sg(20)))
+        self.ledger.mark_undo_readers_ready()  # the VM step after the repin; LinkUndoTests covers before it
 
     def link(self, cref=None, mref=None, *, apply=False, claims="default"):
         return sync.link_pair(self.ledger, make_config(), shopify=self.shopify, ac2=self.ac2,
@@ -10939,6 +10940,190 @@ class LinkPairTests(SyncTestCase):
         self.assertEqual(self.code(cref=self.ledger.ref("c", gid(23)), mref=self.ledger.ref("m", sync.member_no_key(sg(23)))), "link_pair_not_skipped")
 
 
+class LinkUndoTests(SyncTestCase):
+    """#268 row 22 undo (Controller option A, 22 Dec 2026): ``link-pair --undo`` adds one undo record
+    that every reader honours. Apply and undo are refused until the undo readers-ready mark (set on
+    the VM once every member tool runs this code); dry runs work at any time. The sync itself keeps
+    both sides held, so an undone pair is linked again only by another explicit ``link-pair``."""
+
+    def setUp(self):
+        super().setUp()
+        self.claims = sync.ClaimLinks({}, {})
+        self.shopify.add(replace(customer(20, first="Ann", last="Lee"), created_at=T0))
+        self.ac2.add(sync.Ac2Member(sg(20), "ANN LEE", None, created_at=T0 + timedelta(days=2)))
+        self.now = T0 + timedelta(days=3)
+        self.run_sync("shopify_to_ac2")
+        self.cref, self.mref = self.ledger.ref("c", gid(20)), self.ledger.ref("m", sync.member_no_key(sg(20)))
+
+    def link(self, cref=None, mref=None, *, apply=False):
+        return sync.link_pair(self.ledger, make_config(), shopify=self.shopify, ac2=self.ac2, claims=self.claims,
+                              customer_ref=cref or self.cref, member_ref=mref or self.mref, apply=apply)
+
+    def undo(self, cref=None, mref=None, *, apply=False, claims="default"):
+        return sync.undo_link_pair(self.ledger, claims=self.claims if claims == "default" else claims,
+                                   customer_ref=cref or self.cref, member_ref=mref or self.mref, apply=apply)
+
+    def code(self, call) -> str:
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            call()
+        return caught.exception.code
+
+    def reader_links(self) -> dict[str, str]:
+        conn = sqlite3.connect((self.temp / sync.LEDGER_FILE).resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            return {row[0]: row[1] for row in sync.read_effective_links(conn, self.temp)}
+        finally:
+            conn.close()
+
+    def digest(self) -> dict:
+        return sync.ledger_digest(self.temp, hours=24, now=self.now, config=make_config())
+
+    def linked_and_undone(self) -> None:
+        self.ledger.mark_undo_readers_ready()
+        self.link(apply=True)
+        self.undo(apply=True)
+
+    def test_apply_and_undo_are_refused_before_the_mark_and_dry_runs_work(self):
+        self.assertEqual(self.link()["result"], "would_link")
+        self.assertEqual(self.code(lambda: self.link(apply=True)), "link_pair_undo_readers_not_ready")
+        self.assertEqual(self.links(), {})
+        with self.ledger.tx() as conn:  # a hand link made some other way still cannot be undone before the mark
+            self.ledger.add_link(conn, gid(20), sg(20), "matched", sync.LINK_PAIR_CODE)
+        self.assertEqual(self.undo()["result"], "would_undo")
+        self.assertEqual(self.code(lambda: self.undo(apply=True)), "link_pair_undo_readers_not_ready")
+        self.assertFalse((self.temp / sync.LINK_UNDOS_FILE).exists())
+        self.assertEqual(self.reader_links(), {gid(20): sg(20)})
+
+    def test_the_mark_is_made_once_and_bound_to_this_ledger(self):
+        self.assertIsNone(self.ledger.undo_readers_ready())
+        self.assertEqual(self.ledger.mark_undo_readers_ready(), {"status": "created"})
+        self.assertEqual(self.ledger.mark_undo_readers_ready(), {"status": "existing"})
+        self.assertEqual(self.ledger.undo_readers_ready()["reader_version"], sync.LINK_UNDO_READER_VERSION)
+        self.assertEqual(list(self.temp.glob("*.tmp")), [])
+
+    def test_undo_takes_the_link_out_of_every_reader_and_says_what_it_cannot_take_back(self):
+        self.ledger.mark_undo_readers_ready()
+        self.link(apply=True)
+        self.assertEqual((self.reader_links(), self.digest()["open"]["links"]), ({gid(20): sg(20)}, 1))
+        self.assertEqual(sync.missed_matches_report(self.temp, make_config())["open_count"], 0)
+        dry = self.undo()
+        self.assertEqual(dry, {"status": "ok", "mode": "dry_run", "result": "would_undo", "customer_ref": self.cref, "member_ref": self.mref,
+                               "customer_masked": "***020", "member_no_masked": "*******" + sg(20)[-3:], "linked_day": "2026-10-24",
+                               "not_taken_back": ["shopify_customer_tags", "member_discount", "autocount_member_type"],
+                               "seen": {"member_core_claim": False, "sync_writes_since_link": 0}})
+        self.assert_no_pii(dry)
+        result = self.undo(apply=True)
+        self.assertEqual((result["mode"], result["result"]), ("apply", "undone"))
+        self.assertEqual(self.reader_links(), {})
+        self.assertEqual((self.digest()["open"]["links"], self.digest()["link_undos"]), (0, {"undos": 1, "pair_relinks": 0}))
+        self.assertIsNone(self.ledger.reader_link_for(gid=gid(20)))
+        # The case is open again, so the owner can say NOT SAME.
+        self.assertEqual(sync.missed_matches_report(self.temp, make_config())["open_count"], 1)
+        self.assertEqual(self.ledger.dismiss_missed_match(self.cref, apply=True)["dismissed"], True)
+        # The ledger keeps its row; the sync's own view still holds the pair.
+        self.assertEqual(self.links(), {gid(20): sg(20)})
+        self.assertIsNotNone(self.ledger.link_for_gid(gid(20)))
+        self.assertEqual(self.code(lambda: self.undo(apply=True)), "link_pair_undo_link_unknown")
+
+    def test_undo_lists_a_claim_and_later_writes_for_a_hand_check(self):
+        self.ledger.mark_undo_readers_ready()
+        self.link(apply=True)
+        self.claims = sync.ClaimLinks({gid(20): sg(20)}, {})
+        with self.ledger.tx() as conn:
+            conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
+                         "VALUES ('w-9', 'ac2_to_shopify', ?, ?, ?, 'RESOLVED', NULL, ?, ?)",
+                         (gid(20), sg(20), sync.member_no_key(sg(20)), dl.ts(self.now + timedelta(hours=1)), dl.ts(self.now)))
+        self.assertEqual(self.undo()["seen"], {"member_core_claim": True, "sync_writes_since_link": 1})
+
+    def test_the_sync_never_links_or_creates_an_undone_pair_by_itself(self):
+        self.linked_and_undone()
+        # Now the member's time would match within the 1-day window if the pair were decided again.
+        self.ac2.members[0] = replace(self.ac2.members[0], created_at=T0 + timedelta(hours=1))
+        self.shopify.customers[gid(20)] = replace(self.shopify.customers[gid(20)], updated_at=self.now)
+        self.now += timedelta(days=1)
+        self.run_sync("both")
+        self.assertEqual((self.links(), self.ac2.creates, self.shopify.created), ({gid(20): sg(20)}, [], []))
+        self.assertEqual(self.reader_links(), {})
+        self.assertEqual(self.ledger.conn.execute("SELECT COUNT(*) FROM lu.pair_relinks").fetchone()[0], 0)
+        # Even read again from scratch (no pending rows), the sync's own view holds the pair.
+        with self.ledger.tx() as conn:
+            conn.execute("DELETE FROM shopify_pending WHERE customer_gid = ?", (gid(20),))
+            conn.execute("DELETE FROM ac2_pending WHERE member_no_key = ?", (sync.member_no_key(sg(20)),))
+        self.run_sync("both")
+        self.assertEqual((self.links(), self.ac2.creates, self.reader_links()), ({gid(20): sg(20)}, [], {}))
+
+    def test_an_undone_pair_links_again_only_by_link_pair_and_only_once(self):
+        self.linked_and_undone()
+        dry = self.link()
+        self.assertEqual(dry["skip_codes"], ["link_undone", "memberno_exists_outside_window"])
+        self.assertEqual(self.link(apply=True)["result"], "linked")
+        self.assertEqual(self.reader_links(), {gid(20): sg(20)})
+        self.assertEqual(self.digest()["link_undos"], {"undos": 1, "pair_relinks": 1})
+        self.assertEqual(self.undo(apply=True)["result"], "undone")  # the relink itself can be undone
+        self.assertEqual(self.reader_links(), {})
+        self.assertEqual(self.code(lambda: self.link(apply=True)), "link_pair_link_conflict")
+
+    def test_an_undone_side_is_linked_again_only_to_its_own_partner(self):
+        self.linked_and_undone()
+        self.shopify.add(replace(customer(24), phone=self.shopify.customers[gid(20)].phone, created_at=T0))
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.code(lambda: self.link(self.ledger.ref("c", gid(24)), self.mref)), "link_pair_undone_pair_differs")
+
+    def test_undo_refusals_each_with_its_own_code(self):
+        self.ledger.mark_undo_readers_ready()
+        self.link(apply=True)
+        self.assertEqual(self.code(lambda: self.undo(cref="nope")), "link_pair_ref_invalid")
+        self.assertEqual(self.code(lambda: self.undo(claims=None)), "link_pair_member_core_unset")
+        self.assertEqual(self.code(lambda: self.undo(cref="c-" + "0" * 20)), "link_pair_undo_link_unknown")
+        self.assertEqual(self.code(lambda: self.undo(mref="m-" + "0" * 20)), "link_pair_member_mismatch")
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(25), sg(25), "matched", "memberno_and_created_time_match")
+        self.assertEqual(self.code(lambda: self.undo(self.ledger.ref("c", gid(25)), self.ledger.ref("m", sync.member_no_key(sg(25))))),
+                         "link_pair_undo_not_hand_link")
+        with self.ledger.tx() as conn:
+            conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
+                         "VALUES ('w-1', 'ac2_to_shopify', NULL, ?, ?, 'UNCERTAIN', NULL, 'x', 'x')", (sg(20), sync.member_no_key(sg(20))))
+        self.assertEqual(self.code(lambda: self.undo(apply=True)), "link_pair_open_write")
+        self.assertEqual(self.reader_links()[gid(20)], sg(20))
+
+    def test_undo_records_are_never_changed_or_deleted(self):
+        self.linked_and_undone()
+        for statement in ("UPDATE lu.link_undos SET member_no = 'X'", "DELETE FROM lu.link_undos", "DELETE FROM lu.meta",
+                          "UPDATE lu.meta SET reader_version = 9"):
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.DatabaseError):
+                self.ledger.conn.execute(statement)
+
+    def test_the_probe_and_coverage_ignore_an_undone_link(self):
+        self.linked_and_undone()
+        probe = _probe_module()
+        with self.ledger.tx() as conn:
+            conn.execute("DELETE FROM shopify_pending WHERE customer_gid = ?", (gid(20),))  # known only by its link
+        conn = probe._open_read_only(self.temp, make_config())
+        try:
+            facts = probe.ledger_facts(conn, make_config(), [gid(20)], self.now, root=self.temp)
+        finally:
+            conn.close()
+        self.assertEqual(facts.known, frozenset())
+        coverage = sync.coverage_report(self.temp, make_config(), shopify=self.shopify, claims=None)
+        self.assertNotIn("linked", coverage["shopify"]["classes"])
+
+    def test_a_broken_or_foreign_undo_file_is_refused_by_every_reader(self):
+        self.linked_and_undone()
+        self.ledger.close()
+        path = self.temp / sync.LINK_UNDOS_FILE
+        good = path.read_bytes()
+        path.write_bytes(b"not a database" * 50)
+        self.assertEqual(self.code(self.reader_links), "link_undos_unreadable")
+        self.assertEqual(self.code(lambda: sync.SyncLedger(self.temp, check_custody=False)), "link_undos_unreadable")
+        path.write_bytes(good)
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA user_version=2")
+        conn.close()
+        self.assertEqual(self.code(self.reader_links), "link_undos_version_unknown")
+        path.write_bytes(good)
+        self.ledger = sync.SyncLedger(self.temp, clock=lambda: self.now, check_custody=False)
+
+
 class LinkPairCliTests(GoLiveTestCase):
     """The two new ledger commands and ``missed-matches`` through ``main``: refusals before any
     login or lock, and the read-only list needs no lock."""
@@ -10978,6 +11163,17 @@ class LinkPairCliTests(GoLiveTestCase):
                                (["--customer-ref", self.ref, "--member-ref", self.mref, "--apply"], "link_pair_member_core_unset")):
                 with self.subTest(code=code):
                     self.assertEqual(self.cli("link-pair", *args, config=self.config), (2, {"status": "refused", "code": code}))
+
+    def test_link_undo_readers_ready_and_undo_through_main_need_no_login(self):
+        with mock.patch.object(sync, "build_real_engine", side_effect=AssertionError("login")), \
+                mock.patch.object(sync, "load_claim_links", return_value=sync.ClaimLinks({}, {})):
+            self.assertEqual(self.cli("link-undo-readers-ready", config=self.config), (0, {"status": "ok", "mode": "dry_run", "readers_ready": False}))
+            self.assertEqual(self.cli("link-pair", "--customer-ref", self.ref, "--member-ref", self.mref, "--apply", config=self.config),
+                             (2, {"status": "refused", "code": "link_pair_undo_readers_not_ready"}))
+            self.assertEqual(self.cli("link-pair", "--undo", "--customer-ref", self.ref, "--member-ref", self.mref, config=self.config),
+                             (2, {"status": "refused", "code": "link_pair_undo_link_unknown"}))
+            self.assertEqual(self.cli("link-undo-readers-ready", "--apply", config=self.config), (0, {"status": "created"}))
+            self.assertEqual(self.cli("link-undo-readers-ready", config=self.config)[1]["readers_ready"], True)
 
     def test_link_pair_uses_reads_only(self):
         engine = mock.MagicMock()

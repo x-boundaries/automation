@@ -836,6 +836,25 @@ def make_voided_sync_ledger(root: Path, store: str, shop: str) -> Path:
     return root / sync.LINK_VOIDS_FILE
 
 
+def make_undone_sync_ledger(root: Path, store: str, shop: str) -> Path:
+    """#268 row 22 undo: a sync ledger (made by the sync's own code) where
+    customer 1 was hand-linked to sg(1) by link-pair and the owner undid it;
+    customer 2 is an ordinary link."""
+
+    ledger = sync.SyncLedger(root, check_custody=False)
+    try:
+        ledger.init_meta(autocount_book="AED_TESTINGAPI", store_gid=store, shop_domain=shop)
+        with ledger.tx() as conn:
+            ledger.add_link(conn, customer_gid(1), sg(1), "matched", sync.LINK_PAIR_CODE)
+            ledger.add_link(conn, customer_gid(2), sg(2), "matched", "test")
+        ledger.mark_undo_readers_ready()
+        sync.undo_link_pair(ledger, claims=sync.ClaimLinks({}, {}), customer_ref=ledger.ref("c", customer_gid(1)),
+                            member_ref=ledger.ref("m", sync.member_no_key(sg(1))), apply=True)
+    finally:
+        ledger.close()
+    return root / sync.LINK_UNDOS_FILE
+
+
 class LinkVoidInputTests(Base):
     """#268 PR-B (design 5): a voided import link is no basis (its customer was deleted), the member's
     new link is; the void sidecar is read mode=ro; with no sidecar the read is the links table."""
@@ -849,6 +868,15 @@ class LinkVoidInputTests(Base):
         links = self.links()
         self.assertEqual(sorted(links.basis), [customer_gid(2), customer_gid(3)])
         self.assertEqual(links.conflicts, {})
+        self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
+
+    def test_an_undone_hand_link_is_no_basis(self):
+        sidecar = make_undone_sync_ledger(self.sync_root, STORE_GID, SHOP)
+        self.private |= {customer_gid(1), customer_gid(2), sg(1), sg(2)}
+        self.make_core()
+        before = hashlib.sha256(sidecar.read_bytes()).hexdigest()
+        self.assertEqual(sorted(mt.read_sync_links(self.cfg())), [(customer_gid(2), sg(2))])
+        self.assertEqual(sorted(self.links().basis), [customer_gid(2)])
         self.assertEqual(hashlib.sha256(sidecar.read_bytes()).hexdigest(), before)
 
     def test_no_sidecar_reads_the_links_table_as_before(self):
