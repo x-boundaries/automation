@@ -64,7 +64,7 @@ use the name (round 7). Therefore:
      digits for a Singapore number, or round 7c the same 8 digits without
      `65`; a foreign `+` number's full digits; MemberNo trimmed, any case) is
      linked when its `CreatedTime` and the **sign-up time** are at most
-     `memberno_link_window_minutes` (default 1440, 1 day, since #268 row 21;
+     `memberno_link_window_minutes` (default 1440, 1 day, since the owner's 22 Dec 2026 decision;
      60 from round 10; 10 before) apart,
      either way, the boundary included (`memberno_and_created_time_match`).
      `CreatedTime` is when staff open the New Member form, not when they
@@ -375,7 +375,7 @@ against Shopify split and whole (stayed separate).
      `memberno_link_window_minutes` of the customer's sign-up time
      (`registration_at`) links (`memberno_and_created_time_match`; inclusive:
      at the default exactly 1 day apart links and 1 day and 1 minute does
-     not, #268 row 21; at a 60-minute setting exactly 60:00 links and
+     not; at a 60-minute setting exactly 60:00 links and
      60:00.001 does not; pinned by tests on both sides, round 9 G2 L7); farther
      apart: alert `memberno_exists_outside_window`, no link, no create; a
      missing time: alert `created_time_missing`;
@@ -519,7 +519,7 @@ Unknown keys, at the top level or nested, are refused.
 | `http_timeout_seconds` | `30` | 5-60 |
 | `deferred_create_local_time` | `"06:00"` | Round 6: `HH:MM` (00:00-23:59) in Asia/Singapore on the day after sign-up; before it an unmatched sign-up waits for staff |
 | `ac2_create_member_type` | `"REGISTERED"` | Round 6: the AutoCount member type of a member the sync creates (1-20 of `A-Z a-z 0-9 _ -`, starting with a letter or digit). The test book type is `REGISTERED`. Production: `GUEST` since S5 went live (5 November 2026). The live book has three member types, `Default`, `GUEST` and `MEMBER`, all Level 1: website sign-ups the sync creates get `GUEST`; staff-keyed counter members are `MEMBER` (existing members stay on `Default` until #268). Owner Q1 and VM fact V2 first named `Default`, then the only type there. Go-live R7: the bridge checks the type exists in the book before every create (`member_type_unknown`, not written) |
-| `memberno_link_window_minutes` | `1440` | 1-1440 (#268 row 21, owner INT-AUT268-007, 22 Dec 2026: 1 day; it was 1-60, default 60 from round 10 and 10 before). The largest gap, either way, between AC2 `CreatedTime` (when the New Member form was opened) and the sign-up time (round 7c: `registration_at`) for a MemberNo link. Why 1 day is safe: "Sign-up match window of 1 day" below. A version before #268 row 21 refuses a value above 60 (`sync_config_memberno_link_window_minutes_invalid`), so repin the VM clone before raising it |
+| `memberno_link_window_minutes` | `1440` | 1-1440 (owner decision INT-AUT268-007, 22 Dec 2026: 1 day; it was 1-60, default 60 from round 10 and 10 before). The largest gap, either way, between AC2 `CreatedTime` (when the New Member form was opened) and the sign-up time (round 7c: `registration_at`) for a MemberNo link. Why 1 day is safe: "Sign-up match window of 1 day" below. A version before this change refuses a value above 60 (`sync_config_memberno_link_window_minutes_invalid`), so repin the VM clone before raising it |
 | `initial_link_enabled` | `false` | Round 7c: the Owner's gate for `initial-link --apply`; a dry run needs no gate |
 | `immediate_create_enabled` | `false` | #155 P1, "Immediate create (after S5)": an unmatched sign-up is created before the 06:00 cutoff, inside the window and under the caps. Needs `ac2_create_enabled` too. Off: today's rule, unchanged |
 | `immediate_create_window_local` | `"all_day"` | `"all_day"` (owner D1, also in the live example) or `"HH:MM-HH:MM"` in Asia/Singapore: start included, end excluded, a start after the end runs over midnight; start = end refused. Anything else, `All_Day` or `00:00-24:00` included, is `sync_config_immediate_create_window_local_invalid` |
@@ -838,7 +838,7 @@ The attended `ac2_directlocal_owner_console.ps1` path is unchanged.
   to a staff-made member. It is linked as soon as staff key the member with
   MemberNo `65` + 8 digits or the 8 digits (round 7c) with the New Member
   form opened within `memberno_link_window_minutes` (default 1440, 1 day,
-  #268 row 21) of the sign-up (round 7), or
+  since 22 Dec 2026) of the sign-up (round 7), or
   hold the phone otherwise with the same name (at least 2 matching words, no
   initials).
 - `created_after_wait` (alert): the sync created a member after the cutoff.
@@ -889,9 +889,9 @@ The attended `ac2_directlocal_owner_console.ps1` path is unchanged.
 - The pending list is private ledger data; read it only on the VM (the
   read-only query style of the pre-flight step).
 
-### Sign-up match window of 1 day (#268 row 21)
+### Sign-up match window of 1 day (owner, 22 Dec 2026)
 
-Owner decision INT-AUT268-007 (22 December 2026, on #268): staff sometimes
+Owner decision INT-AUT268-007 (22 December 2026, member discount task): staff sometimes
 key the member late (on 19 December a member keyed 131 minutes after the
 sign-up ended in `memberno_exists_outside_window`), so
 `memberno_link_window_minutes` is 1 day (1440, the new default and the
@@ -1804,7 +1804,7 @@ Per UAT run, before any create switch goes on for good:
    one member on the spot with MemberNo `65` + 8 digits (it must link, with
    no AC2 write, whatever name staff typed) and check one where the times
    are more than `memberno_link_window_minutes` apart (default 1440 from
-   #268 row 21, 60 from round 10; UAT r4 ran at 10; it must alert, never
+   22 Dec 2026, 60 from round 10; UAT r4 ran at 10; it must alert, never
    create). `CreatedTime`
    is the time the New Member form was opened. Compare one
    member's `CreatedTime` with that customer's sign-up time
@@ -2923,7 +2923,7 @@ session check; if the Owner's session is signed out, stop and switch to
 `dedicated`. No change to the bridge, book guard, live-book admission,
 ledger or installer.
 
-#268 row 21 (22 December 2026, owner INT-AUT268-007): the sign-up match
+Sign-up match window (22 December 2026, owner INT-AUT268-007): the sign-up match
 window `memberno_link_window_minutes` default 60 -> 1440 (1 day) and range
 1-60 -> 1-1440, in both directions. Everything else unchanged: exact phone
 MemberNo only, both number forms a conflict, the next-morning create, the
