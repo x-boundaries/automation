@@ -1,0 +1,833 @@
+"""Offline tests for the marketplace match (scripts/marketplace_match.py) and its statement reader.
+
+Every order number, item code, fee code and price here is made up. The files are built in the same
+shape as the real exports: Shopee's income workbook, Lazada's income report (CSV and workbook) and
+the nightly AutoCount sales files.
+"""
+
+import contextlib
+import csv
+import io
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+
+import marketplace_match as mm  # noqa: E402
+import marketplace_statements as ms  # noqa: E402
+
+SALES_HEADER = [
+    "doc_date", "doc_type", "doc_no", "order_id", "mp_order_id", "channel", "platform", "location", "outlet",
+    "item_code", "item_description", "kind", "qty", "subtotal", "allocated_discount", "net_subtotal",
+]
+SHOPEE_AMOUNTS = [
+    "Total Released Amount (S$)", "Product Price", "Beverage Container Return Scheme (BCRS) Deposit",
+    "Refund Amount", "Shipping Fee Paid by Buyer", "Shipping Fee Charged by Logistic Provider",
+    "Shipping Rebate From Shopee", "Reverse Shipping Fee", "Shipping Fee Saver Program Savings",
+    "Return to Seller Fee", "Rebate Provided by Shopee", "Voucher Sponsored by Seller",
+    "Cofund Voucher Sponsored by Seller", "Coin Cashback Sponsored by Seller",
+    "Cofund Coin Cashback Sponsored by Seller", "Commission fee (Incl. GST)", "Service Fee (incl. GST)",
+    "Transaction Fee (Incl. Gst)", "AMS Commission Fee", "Shipping Fee Saver Program Fee",
+    "Ads Escrow Top Up Fee",
+]
+SHOPEE_HEADER = (
+    ["Sequence No.", "View By", "Order ID", "refund id", "Product ID", "Product Name", "Order Creation Date",
+     "Payout Completed Date", "Release Channel", "Order Type"] + SHOPEE_AMOUNTS + ["Username (Buyer)", "Lost Compensation"]
+)
+LAZADA_HEADER = [
+    "Statement Period", "Statement Number", "Transaction Date", "Fee Name", "Amount(Include Tax)", "VAT Amount",
+    "Release Status", "Release Date", "Comment", "Order Creation Date", "Order Number", "Order Line ID",
+    "Seller SKU", "Lazada SKU", "WHT Amount", "WHT included in Amount", "Order Status", "Product Name", "Short Code",
+]
+SETTINGS = {
+    "created_from": "2026-08-01",
+    "gst_percent": 9,
+    "platforms": {
+        "Shopee": {"refund_line_code": "ZF008", "affiliate_code": "ZF001", "bundle_code": "ZB002"},
+        "Lazada": {"affiliate_code": "ZF011", "customer_shipping_code": "ZF021", "lump_fee_code": "ZA003", "lump_fee_until": "2026-08-13"},
+    },
+}
+
+RETURN_LINES = {
+    "Item Price Credit": "Reversal Item Price",
+    "Commission": "Reversal Commission",
+    "Payment Fee": "Payment Fee Credit",
+    "Promotional Charges Vouchers": "Reversal Promotional Charges Vouchers",
+}
+
+
+def ex(cents):
+    """Ex-GST cents as text, the way AutoCount books an amount."""
+    value = ms.ex_gst(cents, 9)
+    sign = "-" if value < 0 else ""
+    return f"{sign}{abs(value) // 100}.{abs(value) % 100:02d}"
+
+
+def money(cents):
+    return f"{cents / 100:.2f}"
+
+
+def column(index):
+    letters = ""
+    while index:
+        index, rem = divmod(index - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def write_xlsx(path, sheets, shared=False):
+    """A small workbook. Text is inline (as Shopee writes it) or in the shared table (as Excel does)."""
+    texts = []
+    with zipfile.ZipFile(path, "w") as z:
+        names = "".join(
+            f'<sheet name="{escape(n)}" sheetId="{i}" r:id="rId{i}"/>' for i, n in enumerate(sheets, 1))
+        z.writestr("xl/workbook.xml", (
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f"<sheets>{names}</sheets></workbook>"))
+        rels = "".join(f'<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml"/>' for i in range(1, len(sheets) + 1))
+        z.writestr("xl/_rels/workbook.xml.rels", (
+            f'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>'))
+        for i, rows in enumerate(sheets.values(), 1):
+            out = []
+            for r, row in enumerate(rows, 1):
+                cells = []
+                for c, value in enumerate(row, 1):
+                    ref = f"{column(c)}{r}"
+                    if value is None:
+                        continue
+                    if isinstance(value, (int, float)):
+                        cells.append(f'<c r="{ref}"><v>{value}</v></c>')
+                    elif shared:
+                        if value not in texts:
+                            texts.append(value)
+                        cells.append(f'<c r="{ref}" t="s"><v>{texts.index(value)}</v></c>')
+                    else:
+                        cells.append(f'<c r="{ref}" t="inlineStr"><is><t>{escape(value)}</t></is></c>')
+                out.append(f'<row r="{r}">{"".join(cells)}</row>')
+            z.writestr(f"xl/worksheets/sheet{i}.xml", (
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(out)}</sheetData></worksheet>'))
+        if shared:
+            items = "".join(f"<si><t>{escape(t)}</t></si>" for t in texts)
+            z.writestr("xl/sharedStrings.xml", (
+                f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{items}</sst>'))
+
+
+class Case(unittest.TestCase):
+    """Builds statement and AutoCount files in a temp folder and runs the real command over them."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.shopee, self.lazada, self.sales = [], [], []
+        self.settings = json.loads(json.dumps(SETTINGS))
+        # A plain Shopee sale in December keeps the extract newer than every statement line.
+        self.invoice("Shopee", "2612FAKENEWEST", "IV-LAST", "2026-12-20", [("SKU-Z", 1, 1090)], [("ZF004", -109)])
+
+    # --- building blocks
+    def sale_row(self, platform, order, doc, day, kind, code, qty, subtotal, doc_type="IV"):
+        self.sales.append([
+            day, doc_type, doc, "1", order, "marketplace", platform, "FAKE-LOC", "", code, code, kind,
+            f"{qty:.2f}", subtotal, "0.00", subtotal])
+
+    def invoice(self, platform, order, doc, day, products, fees=(), doc_type="IV"):
+        sign = -1 if doc_type == "CN" else 1
+        for code, qty, cents in products:
+            self.sale_row(platform, order, doc, day, "product", code, sign * qty, ex(sign * cents), doc_type)
+        for code, cents in fees:
+            self.sale_row(platform, order, doc, day, "fee", code, sign, ex(sign * cents), doc_type)
+
+    def shopee_order(self, order, created="2026-09-01", paid="2026-09-05", refund_id="", **amounts):
+        """amounts in cents by short name: price, refund, ship, rsf, commission, ams, voucher."""
+        names = {
+            "price": "Product Price", "refund": "Refund Amount", "rsf": "Reverse Shipping Fee",
+            "ship": "Shipping Fee Charged by Logistic Provider", "commission": "Commission fee (Incl. GST)",
+            "ams": "AMS Commission Fee", "voucher": "Voucher Sponsored by Seller",
+        }
+        cells = {names[k]: v for k, v in amounts.items()}
+        cells["Total Released Amount (S$)"] = sum(cells.values())
+        row = [len(self.shopee) + 1, "Order", order, refund_id, "-", "-", created, paid, "Bank", "Normal"]
+        row += [cells.get(n, 0) / 100 for n in SHOPEE_AMOUNTS] + ["fake-buyer", "0.00"]
+        row[10 + SHOPEE_AMOUNTS.index("Shipping Fee Saver Program Fee")] = "0.00"  # text in the real file
+        self.shopee.append(row)
+        return row
+
+    def lazada_line(self, order, fee, cents, line="1", sku="SKU-A", day="05 Sep 2026", created="01 Sep 2026"):
+        self.lazada.append([
+            f"{day} - {day}", "FAKE-2026", day, fee, money(cents), "0", "Released to My Balance", day, "", created,
+            order, line, sku, "1_SGAMZ-1", "0", "NO", "Confirmed", "Fake jacket", "FAKE"])
+
+    def lazada_sale(self, order, units, created="01 Sep 2026"):
+        """units: (order line, sku, price in cents). Each unit pays commission, payment fee and a voucher."""
+        for line, sku, price in units:
+            for fee, cents in self.unit_lines(price).items():
+                self.lazada_line(order, fee, cents, line, sku, created=created)
+
+    @staticmethod
+    def unit_lines(price):
+        return {
+            "Item Price Credit": price, "Commission": -(price // 20), "Payment Fee": -(price // 50),
+            "Promotional Charges Vouchers": -(price // 10),
+        }
+
+    def lazada_return(self, order, line, sku, price, day="20 Sep 2026"):
+        for fee, cents in self.unit_lines(price).items():
+            self.lazada_line(order, RETURN_LINES[fee], -cents, line, sku, day=day)
+
+    def lazada_invoice(self, order, doc, units, day="2026-09-01", extra=()):
+        """One product line per SKU and one line per fee code, exact at document level."""
+        products, fees = {}, {"ZF003": 0, "ZF002": 0, "ZD003": 0}
+        for sku, price in units:
+            qty, cents = products.get(sku, (0, 0))
+            products[sku] = (qty + 1, cents + price)
+            lines = self.unit_lines(price)
+            fees["ZF003"] += lines["Commission"]
+            fees["ZF002"] += lines["Payment Fee"]
+            fees["ZD003"] += lines["Promotional Charges Vouchers"]
+        self.invoice("Lazada", order, doc, day, [(s, q, c) for s, (q, c) in products.items()],
+                     [*fees.items(), *extra])
+
+    # --- running
+    def files(self):
+        shopee = self.dir / "shopee.xlsx"
+        write_xlsx(shopee, {"Summary": [["Income Report"]], "Income": [["Order Info"], [""], SHOPEE_HEADER, *self.shopee]})
+        lazada = self.dir / "lazada.csv"
+        with open(lazada, "w", newline="", encoding="utf-8-sig") as fh:
+            csv.writer(fh, delimiter=";").writerows([LAZADA_HEADER, *self.lazada])
+        paths = []
+        months = sorted({r[0][:7] for r in self.sales} | {"2026-08", "2026-09", "2026-10", "2026-11", "2026-12"})
+        for month in months:
+            path = self.dir / f"sales_lines_{month}.csv"
+            with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+                w = csv.writer(fh)
+                w.writerow(SALES_HEADER)
+                w.writerows(r for r in self.sales if r[0][:7] == month)
+                w.writerow([f"{month}-28", "IV", f"IV-S{month}", "1", "S1", "shopify", "", "FAKE-LOC", "", "SKU-S", "x",
+                            "product", "1.00", "1.00", "0.00", "1.00"])
+            paths.append(path)
+        settings = self.dir / "settings.json"
+        settings.write_text(json.dumps(self.settings), encoding="utf-8")
+        return shopee, lazada, paths, settings
+
+    def run_match(self, out="out", expect=0, drop_months=()):
+        shopee, lazada, sales, settings = self.files()
+        sales = [p for p in sales if p.stem[-7:] not in drop_months]
+        argv = ["--settings", str(settings), "--out", str(self.dir / out), "--sales-lines", *map(str, sales)]
+        if self.shopee:
+            argv += ["--shopee", str(shopee)]
+        if self.lazada:
+            argv += ["--lazada", str(lazada)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = mm.main(argv)
+        self.stdout, self.stderr = stdout.getvalue(), stderr.getvalue()
+        self.assertEqual(code, expect, self.stdout + self.stderr)
+        self.out = self.dir / out
+
+    def table(self, name, key="Order number"):
+        with open(self.out / name, encoding="utf-8-sig", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        return {r[key]: r for r in rows} if key else rows
+
+    def order(self, number):
+        return self.table("orders.csv")[number]
+
+    def listed(self, number):
+        return self.table("returns_not_credited.csv").get(number)
+
+
+class ShopeeTest(Case):
+    def full_refund(self, order="2609FAKE000001", doc="IV-1", price=10900):
+        self.shopee_order(order, refund_id="R1", price=price, refund=-price, ship=-250, rsf=-300)
+        self.invoice("Shopee", order, doc, "2026-09-01", [("SKU-A", 1, price)])
+
+    def test_clean_order_matches(self):
+        self.shopee_order("2609FAKE000009", price=5450, ship=-218, commission=-327, voucher=-545)
+        self.invoice("Shopee", "2609FAKE000009", "IV-9", "2026-09-01", [("SKU-A", 1, 5450)],
+                     [("ZF010", -218), ("ZF005", -327), ("ZD001", -545)])
+        self.run_match()
+        row = self.order("2609FAKE000009")
+        self.assertEqual((row["Result"], row["AutoCount minus statement"], row["Missing in AutoCount"]), ("matches", "0.00", ""))
+        self.assertIsNone(self.listed("2609FAKE000009"))
+
+    def test_full_refund_with_a_bare_invoice_is_an_exact_match(self):
+        self.full_refund()
+        self.run_match()
+        row = self.order("2609FAKE000001")
+        self.assertEqual(row["Result"], "return not booked")
+        self.assertEqual(row["AutoCount minus statement"], "105.05")  # 100.00 on the invoice, payout -5.05 ex GST
+        listed = self.listed("2609FAKE000001")
+        self.assertEqual(listed["Decision"], "Exact match")
+        self.assertEqual(listed["Why held"], "")
+        self.assertEqual(listed["Group"], "A. Shopee full refund, nothing booked")
+        self.assertEqual((listed["Refund incl GST"], listed["Refund ex GST"]), ("109.00", "100.00"))
+        self.assertEqual(listed["Fees kept by the platform incl GST"], "5.50")
+
+    def test_one_cent_off_is_held_and_never_exact(self):
+        self.full_refund()
+        self.sales[-1][13] = "100.01"
+        self.run_match(expect=1)
+        self.assertEqual(self.order("2609FAKE000001")["Result"], "no reason found")
+        listed = self.listed("2609FAKE000001")
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("does not equal the refund to the cent", listed["Why held"])
+
+    def test_refund_already_booked_as_a_line_is_never_listed_for_a_credit_note(self):
+        self.shopee_order("2609FAKE000002", refund_id="R", price=10900, refund=-2180, ship=-218, rsf=-109)
+        self.invoice("Shopee", "2609FAKE000002", "IV-2", "2026-09-01", [("SKU-A", 5, 10900)],
+                     [("ZF008", -2180), ("ZF010", -218)])
+        self.run_match()
+        row = self.order("2609FAKE000002")
+        self.assertEqual(row["Result"], "refund already booked as a line")
+        self.assertEqual(row["AutoCount minus statement"], "1.00")
+        self.assertEqual(row["Missing in AutoCount"], "return shipping -1.09")
+        self.assertIsNone(self.listed("2609FAKE000002"))
+
+    def test_refund_line_on_a_full_refund_is_still_never_listed(self):
+        self.shopee_order("2609FAKE000003", refund_id="R", price=10900, refund=-10900, ship=-218)
+        self.invoice("Shopee", "2609FAKE000003", "IV-3", "2026-09-01", [("SKU-A", 1, 10900)],
+                     [("ZF008", -10900), ("ZF010", -218)])
+        self.run_match()
+        self.assertEqual(self.order("2609FAKE000003")["Result"], "refund already booked as a line")
+        self.assertIsNone(self.listed("2609FAKE000003"))
+
+    def test_part_refund_is_held_because_the_statement_names_no_item(self):
+        self.shopee_order("2609FAKE000004", refund_id="R", price=10900, refund=-5450, ship=-218)
+        self.invoice("Shopee", "2609FAKE000004", "IV-4", "2026-09-01", [("SKU-A", 1, 5450), ("SKU-B", 1, 5450)],
+                     [("ZF010", -218)])
+        self.run_match()
+        self.assertEqual(self.order("2609FAKE000004")["Result"], "return not booked")
+        listed = self.listed("2609FAKE000004")
+        self.assertEqual((listed["Decision"], listed["Group"]), ("Held", "C. Shopee part refund, nothing booked"))
+        self.assertIn("does not say which item", listed["Why held"])
+
+    def test_part_refund_names_the_fees_shopee_worked_out_again(self):
+        # After a part refund the statement shows smaller fees; the invoice still has the first ones.
+        self.shopee_order("2609FAKE000004", refund_id="R", price=10900, refund=-5450, ship=-218, voucher=-545)
+        self.invoice("Shopee", "2609FAKE000004", "IV-4", "2026-09-01", [("SKU-A", 1, 5450), ("SKU-B", 1, 6540)],
+                     [("ZF010", -218), ("ZD001", -1090)])
+        self.sale_row("Shopee", "2609FAKE000004", "IV-4", "2026-09-01", "discount", "ZB002", 1, ex(-1090))
+        self.run_match()
+        row = self.order("2609FAKE000004")
+        self.assertEqual((row["Result"], row["AutoCount minus statement"]), ("return not booked", "45.00"))
+        self.assertIn("worked out its fees and voucher again after the refund (-5.00 ex GST)", row["Note"])
+        self.assertEqual(self.listed("2609FAKE000004")["Decision"], "Held")
+
+    def test_part_refund_whose_sale_price_differs_has_no_reason(self):
+        self.shopee_order("2609FAKE000004", refund_id="R", price=10900, refund=-5450, ship=-218)
+        self.invoice("Shopee", "2609FAKE000004", "IV-4", "2026-09-01", [("SKU-A", 1, 10791)], [("ZF010", -218)])
+        self.run_match(expect=1)
+        self.assertEqual(self.order("2609FAKE000004")["Result"], "no reason found")
+
+    def test_full_refund_on_an_invoice_that_still_has_its_fees_is_held(self):
+        self.shopee_order("2609FAKE000005", refund_id="R", price=10900, refund=-10900, ship=-218)
+        self.invoice("Shopee", "2609FAKE000005", "IV-5", "2026-09-01", [("SKU-A", 1, 10900)], [("ZF010", -218)])
+        self.run_match()
+        listed = self.listed("2609FAKE000005")
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("still has its fee lines", listed["Why held"])
+
+    def test_two_invoices_for_one_order_are_held(self):
+        self.shopee_order("2609FAKE000006", refund_id="R", price=10900, refund=-10900, ship=-218)
+        self.invoice("Shopee", "2609FAKE000006", "IV-6", "2026-09-01", [("SKU-A", 1, 5450)])
+        self.invoice("Shopee", "2609FAKE000006", "IV-6B", "2026-09-02", [("SKU-B", 1, 5450)])
+        self.run_match()
+        listed = self.listed("2609FAKE000006")
+        self.assertEqual((listed["Decision"], listed["Invoice"]), ("Held", "IV-6, IV-6B"))
+        self.assertIn("more than one invoice", listed["Why held"])
+
+    def test_refund_with_its_credit_note_is_not_listed(self):
+        self.full_refund()
+        self.invoice("Shopee", "2609FAKE000001", "CN-1", "2026-09-20", [("SKU-A", 1, 10900)], doc_type="CN")
+        self.run_match()
+        row = self.order("2609FAKE000001")
+        self.assertEqual((row["Result"], row["Credit note"]), ("return credited, fees kept by the platform", "CN-1"))
+        self.assertIsNone(self.listed("2609FAKE000001"))
+
+    def test_late_affiliate_fee_is_the_reason(self):
+        self.shopee_order("2609FAKE000007", price=10900, ship=-218, ams=-545)
+        self.invoice("Shopee", "2609FAKE000007", "IV-7", "2026-09-01", [("SKU-A", 1, 10900)], [("ZF010", -218)])
+        self.run_match()
+        row = self.order("2609FAKE000007")
+        self.assertEqual((row["Result"], row["AutoCount minus statement"]), ("affiliate fee not booked", "5.00"))
+
+    def any_statement(self):
+        """One clean order, so the run has a Shopee statement."""
+        self.shopee_order("2609FAKE000011", price=1090)
+        self.invoice("Shopee", "2609FAKE000011", "IV-11", "2026-09-01", [("SKU-A", 1, 1090)], [("ZF010", 0)])
+
+    def test_cancelled_order_with_its_credit_note_matches_without_a_statement(self):
+        self.any_statement()
+        self.invoice("Shopee", "2609FAKE000008", "IV-8", "2026-09-01", [("SKU-A", 1, 10900)])
+        self.invoice("Shopee", "2609FAKE000008", "CN-8", "2026-09-02", [("SKU-A", 1, 10900)], doc_type="CN")
+        self.run_match()
+        self.assertEqual(self.order("2609FAKE000008")["Result"], "matches")
+
+    def test_order_without_a_statement_that_lost_its_fees_is_listed_and_held(self):
+        self.any_statement()
+        self.invoice("Shopee", "2612FAKE000001", "IV-N", "2026-12-01", [("SKU-A", 1, 10900)])
+        self.run_match()
+        self.assertEqual(self.order("2612FAKE000001")["Result"], "not on a statement yet")
+        listed = self.listed("2612FAKE000001")
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("looks like a full refund", listed["Why held"])
+        self.assertIsNone(self.listed("2612FAKENEWEST"))
+
+
+class LazadaTest(Case):
+    ORDER = "900000000000001"
+
+    def one_of_two(self, returned="B", **invoice):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900), ("2", "SKU-B", 21800)])
+        self.lazada_return(self.ORDER, "2", "SKU-" + returned, 21800)
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900), ("SKU-B", 21800)], **invoice)
+
+    def test_part_return_is_an_exact_match_for_the_returned_item_only(self):
+        self.one_of_two()
+        self.run_match()
+        row = self.order(self.ORDER)
+        self.assertEqual(row["Result"], "return not booked")
+        self.assertEqual(row["AutoCount minus statement"], "166.00")  # 200.00 less the 17% fees given back
+        listed = self.listed(self.ORDER)
+        self.assertEqual((listed["Decision"], listed["Why held"]), ("Exact match", ""))
+        self.assertEqual(listed["Group"], "D. Lazada part return, no credit note")
+        self.assertEqual((listed["Returned items"], listed["Refund incl GST"]), ("SKU-B x1", "218.00"))
+        self.assertEqual(listed["Refund date"], "2026-09-20")
+
+    def test_one_of_three_equal_units(self):
+        self.lazada_sale(self.ORDER, [(str(n), "SKU-A", 10900) for n in (1, 2, 3)])
+        self.lazada_return(self.ORDER, "2", "SKU-A", 10900)
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)] * 3)
+        self.run_match()
+        listed = self.listed(self.ORDER)
+        self.assertEqual((listed["Decision"], listed["Returned items"]), ("Exact match", "SKU-A x1"))
+
+    def test_credit_note_for_another_item_does_not_cover_the_return(self):
+        self.one_of_two()
+        # SKU-C was cancelled before delivery: invoiced and credited, never on the statement.
+        self.sale_row("Lazada", self.ORDER, "IV-L1", "2026-09-01", "product", "SKU-C", 1, "50.00")
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-02", "product", "SKU-C", -1, "-50.00", "CN")
+        self.run_match()
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Group"], "E. Lazada part return, credit note is for another item")
+        self.assertEqual((listed["Decision"], listed["Returned items"]), ("Exact match", "SKU-B x1"))
+
+    def test_credit_note_for_a_cancelled_unit_of_the_same_item_does_not_cover_the_return(self):
+        # Two SKU-B were invoiced: one was cancelled and credited, the other was delivered and came back.
+        self.one_of_two()
+        self.sale_row("Lazada", self.ORDER, "IV-L1", "2026-09-01", "product", "SKU-B", 1, ex(21800))
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-02", "product", "SKU-B", -1, ex(-21800), "CN")
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "return not booked")
+        self.assertEqual(self.listed(self.ORDER)["Returned items"], "SKU-B x1")
+
+    def test_part_return_with_its_own_credit_note_is_not_listed(self):
+        self.one_of_two()
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-21", "product", "SKU-B", -1, ex(-21800), "CN")
+        self.run_match()
+        row = self.order(self.ORDER)
+        self.assertEqual(row["Result"], "return credited, fee refunds not booked")
+        self.assertIsNone(self.listed(self.ORDER))
+
+    def test_full_return_with_its_credit_note(self):
+        units = [("SKU-A", 10900)]
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_return(self.ORDER, "1", "SKU-A", 10900)
+        self.lazada_line(self.ORDER, "Customer Return Delivery Fee", -327)
+        self.lazada_invoice(self.ORDER, "IV-L1", units)
+        for row in [r for r in self.sales if r[2] == "IV-L1"]:
+            self.sales.append([*row[:1], "CN", "CN-L1", *row[3:12], "-1.00", *[self.negate(v) for v in row[13:]]])
+        self.run_match()
+        row = self.order(self.ORDER)
+        self.assertEqual(row["Result"], "return credited, fees kept by the platform")
+        self.assertEqual(row["Missing in AutoCount"], "return shipping -3.27")
+        self.assertIsNone(self.listed(self.ORDER))
+
+    @staticmethod
+    def negate(text):
+        return text[1:] if text.startswith("-") else text if text == "0.00" else "-" + text
+
+    def test_credit_note_before_the_statement_shows_the_return(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)])
+        for row in [r for r in self.sales if r[2] == "IV-L1"]:
+            self.sales.append([*row[:1], "CN", "CN-L1", *row[3:12], "-1.00", *[self.negate(v) for v in row[13:]]])
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "credit note, return not on a statement yet")
+
+    def test_early_credit_note_whose_invoice_does_not_match_has_no_reason(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        for doc_type, sign in (("IV", 1), ("CN", -1)):
+            self.invoice("Lazada", self.ORDER, doc_type + "-L1", "2026-09-01", [("SKU-A", 1, 10900)], [("ZF003", -109)], doc_type)
+        self.run_match(expect=1)
+        self.assertEqual(self.order(self.ORDER)["Result"], "no reason found")
+
+    def test_credit_note_for_an_item_the_statement_still_shows_as_sold_has_no_reason(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900), ("2", "SKU-B", 21800)])
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900), ("SKU-B", 21800)])
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-21", "product", "SKU-B", -1, ex(-21800), "CN")
+        self.run_match(expect=1)
+        self.assertEqual(self.order(self.ORDER)["Result"], "no reason found")
+
+    def test_units_on_the_invoice_that_differ_from_the_statement_are_held(self):
+        self.one_of_two()
+        next(r for r in self.sales if r[2] == "IV-L1" and r[9] == "SKU-B")[12] = "2.00"
+        self.run_match()
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("the units of SKU-B on the invoice and the statement differ", listed["Why held"])
+
+    def test_rebate_with_no_mapping_is_the_reason_and_its_reversal_counts(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_line(self.ORDER, "Seller Virtual Credit-LazCoins Discount Rebate", 218)
+        self.lazada_line(self.ORDER, "Reversal of Seller Virtual Credit-LazCoins Discount Rebate", -109)
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)])
+        self.run_match()
+        row = self.order(self.ORDER)
+        self.assertEqual((row["Result"], row["AutoCount minus statement"]), ("LazCoins rebate not booked", "-1.00"))
+        self.assertEqual(row["Missing in AutoCount"], "LazCoins rebate +1.09")
+
+    def test_late_affiliate_fee_and_booked_affiliate_fee(self):
+        for order, doc, extra in ((self.ORDER, "IV-L1", ()), ("900000000000002", "IV-L2", [("ZF011", -981)])):
+            self.lazada_sale(order, [("1", "SKU-A", 10900)])
+            self.lazada_line(order, "Sponsored Affiliates", -1090)
+            self.lazada_line(order, "SVC-Sponsored Affiliate Rebate", 109)
+            self.lazada_invoice(order, doc, [("SKU-A", 10900)], extra=extra)
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "affiliate fee not booked")
+        self.assertEqual(self.order(self.ORDER)["AutoCount minus statement"], "9.00")
+        self.assertEqual(self.order("900000000000002")["Result"], "matches")
+
+    def test_affiliate_fee_given_back_after_it_was_booked(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_line(self.ORDER, "Sponsored Affiliates", -1090)
+        self.lazada_line(self.ORDER, "Sponsored Affiliates Refund", 1090)
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)], extra=[("ZF011", -1090)])
+        self.run_match()
+        row = self.order(self.ORDER)
+        self.assertEqual((row["Result"], row["AutoCount minus statement"]), ("affiliate fee refund not booked", "-10.00"))
+
+    def test_one_cent_between_an_invoice_and_its_part_credit_note_is_rounding_and_is_held(self):
+        # AutoCount rounds each document by itself, so two documents can be one cent off together.
+        self.one_of_two()
+        self.sale_row("Lazada", self.ORDER, "IV-L1", "2026-09-01", "product", "SKU-C", 1, "50.01")
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-02", "product", "SKU-C", -1, "-50.00", "CN")
+        self.run_match()
+        self.assertIn("0.01 ex GST of rounding", self.order(self.ORDER)["Note"])
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("rounding", listed["Why held"])
+
+    def test_one_cent_of_rounding_without_a_return_is_its_own_reason(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)])
+        self.sale_row("Lazada", self.ORDER, "IV-L1", "2026-09-01", "product", "SKU-C", 1, "50.01")
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-02", "product", "SKU-C", -1, "-50.00", "CN")
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "rounding between the invoice and its credit note")
+
+    def test_customer_shipping_left_from_a_cancelled_item_is_named_and_held(self):
+        # The credit note for a cancelled item takes back the item but not the shipping the customer paid for it.
+        self.one_of_two(extra=[("ZF021", 218)])
+        self.lazada_line(self.ORDER, "Shipping Fee (Paid By Customer)", 109)
+        self.sale_row("Lazada", self.ORDER, "IV-L1", "2026-09-01", "product", "SKU-C", 1, "50.00")
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-02", "product", "SKU-C", -1, "-50.00", "CN")
+        self.run_match()
+        row = self.order(self.ORDER)
+        self.assertEqual(row["Result"], "return not booked")
+        self.assertIn("1.00 ex GST of shipping paid by the customer for a cancelled item", row["Note"])
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("cancelled item", listed["Why held"])
+
+    def test_two_cents_between_an_invoice_and_its_part_credit_note_is_not_rounding(self):
+        self.one_of_two()
+        self.sale_row("Lazada", self.ORDER, "IV-L1", "2026-09-01", "product", "SKU-C", 1, "50.02")
+        self.sale_row("Lazada", self.ORDER, "CN-L1", "2026-09-02", "product", "SKU-C", -1, "-50.00", "CN")
+        self.run_match(expect=1)
+        self.assertEqual(self.order(self.ORDER)["Result"], "no reason found")
+
+    def test_gap_that_fits_no_rule_fails_the_run_and_names_the_order(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)], extra=[("ZF099", -777)])
+        self.run_match(expect=1)
+        self.assertEqual(self.order(self.ORDER)["Result"], "no reason found")
+        self.assertIn("Lazada ..0001", self.stdout)
+        self.assertNotIn(self.ORDER, self.stdout)
+        self.assertEqual(json.loads((self.out / "summary.json").read_text())["status"], "unexplained")
+
+    def test_unexplained_gap_on_a_returned_order_is_held(self):
+        self.one_of_two(extra=[("ZF099", -777)])
+        self.run_match(expect=1)
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("rest of the invoice does not match", listed["Why held"])
+
+    def test_returned_item_not_on_the_invoice_is_held(self):
+        self.one_of_two(returned="X")
+        self.run_match()
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("not on the invoice", listed["Why held"])
+
+    def test_refund_amount_that_differs_from_the_sale_is_held(self):
+        self.one_of_two()
+        row = next(r for r in self.lazada if r[3] == "Reversal Item Price")
+        row[4] = "-217.99"
+        self.run_match()
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("refund is not the price the item was sold at", listed["Why held"])
+
+    def test_full_return_without_its_credit_note_waits_for_the_plugin(self):
+        # Full Lazada returns are credited by the plugin some days later; ours would be the second one.
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.lazada_return(self.ORDER, "1", "SKU-A", 10900)
+        self.lazada_invoice(self.ORDER, "IV-L1", [("SKU-A", 10900)])
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "return not booked")
+        listed = self.listed(self.ORDER)
+        self.assertEqual((listed["Decision"], listed["Group"]), ("Held", "Lazada full return, no credit note"))
+        self.assertIn("credits full Lazada returns itself", listed["Why held"])
+
+    def test_an_item_refunded_twice_on_the_statement_is_held(self):
+        self.one_of_two()
+        self.lazada_return(self.ORDER, "2", "SKU-B", 21800, day="21 Sep 2026")
+        self.run_match()
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("refund is not the price the item was sold at", listed["Why held"])
+
+    def test_invoice_line_one_cent_off_is_held(self):
+        self.one_of_two()
+        for row in self.sales:
+            if row[2] == "IV-L1" and row[9] in ("SKU-A", "SKU-B"):  # total unchanged, a cent moved between lines
+                row[13] = {"SKU-A": "100.01", "SKU-B": "199.99"}[row[9]]
+        self.run_match()
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("0.01 away", listed["Why held"])
+
+    def test_part_return_on_an_invoice_without_fees_is_held(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 1090), ("2", "SKU-B", 21800)])
+        self.lazada_return(self.ORDER, "2", "SKU-B", 21800)
+        self.invoice("Lazada", self.ORDER, "IV-L1", "2026-09-01", [("SKU-A", 1, 1090), ("SKU-B", 1, 21800)])
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "return not booked")
+        listed = self.listed(self.ORDER)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("no fee lines", listed["Why held"])
+
+    def test_august_lump_shows_the_fee_split_and_its_return_is_held(self):
+        order, plain = self.ORDER, "900000000000002"
+        for number, doc in ((order, "IV-L1"), (plain, "IV-L2")):
+            self.lazada_sale(number, [("1", "SKU-A", 10900), ("2", "SKU-B", 21800)], created="05 Aug 2026")
+            self.invoice("Lazada", number, doc, "2026-08-05", [("SKU-A", 1, 10900), ("SKU-B", 1, 21800)],
+                         [("ZA003", -(1090 + 2180) - (545 + 1090) - (218 + 436))])
+        self.lazada_return(order, "2", "SKU-B", 21800)
+        self.run_match()
+        self.assertEqual(self.order(plain)["Result"], "matches")
+        self.assertIn("one lump", self.order(plain)["Note"])
+        split = [r for r in self.table("fee_split.csv", key=None) if r["Order number"] == plain]
+        self.assertEqual([(r["Fee"], r["Amount incl GST"]) for r in split],
+                         [("Commission", "-16.35"), ("Payment Fee", "-6.54"), ("Promotional Charges Vouchers", "-32.70")])
+        listed = self.listed(order)
+        self.assertEqual(listed["Decision"], "Held")
+        self.assertIn("August", listed["Why held"])
+
+    def test_orders_created_before_the_start_date_are_left_out(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)], created="31 Jul 2026")
+        self.run_match()
+        self.assertNotIn(self.ORDER, self.table("orders.csv"))
+        self.assertEqual(json.loads((self.out / "summary.json").read_text())["created_before_start"], 1)
+
+    def test_statement_order_missing_from_autocount_is_named(self):
+        self.lazada_sale(self.ORDER, [("1", "SKU-A", 10900)])
+        self.run_match()
+        self.assertEqual(self.order(self.ORDER)["Result"], "not in AutoCount")
+
+
+class OutputTest(Case):
+    def fill(self):
+        ShopeeTest.full_refund(self)
+        LazadaTest.one_of_two(self)
+
+    ORDER = LazadaTest.ORDER
+
+    def test_same_files_twice_give_the_same_bytes(self):
+        self.fill()
+        self.run_match("one")
+        first = {p.name: p.read_bytes() for p in self.out.iterdir()}
+        self.shopee.reverse()
+        self.lazada.reverse()
+        self.sales.reverse()
+        self.run_match("two")
+        self.assertEqual(first, {p.name: p.read_bytes() for p in self.out.iterdir()})
+        self.assertEqual(sorted(first), ["fee_split.csv", "orders.csv", "returns_not_credited.csv", "summary.json"])
+
+    def test_summary_holds_counts_only(self):
+        self.fill()
+        self.run_match()
+        summary = json.loads((self.out / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["returns_not_credited"], {"Exact match": 2, "Held": 0})
+        self.assertEqual(summary["results"]["return not booked"], 2)
+        self.assertEqual(summary["statement_ends"], {"Lazada": "2026-09-20", "Shopee": "2026-09-05"})
+        for text in ((self.out / "summary.json").read_text(encoding="utf-8"), self.stdout):
+            self.assertNotIn("2609FAKE000001", text)
+            self.assertNotIn(self.ORDER, text)
+
+    def test_refuses_to_write_inside_the_repository(self):
+        self.fill()
+        shopee, _, sales, settings = self.files()
+        target = REPO / "marketplace_match_test_output"
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = mm.main(["--settings", str(settings), "--out", str(target), "--shopee", str(shopee),
+                            "--sales-lines", *map(str, sales)])
+        self.assertEqual(code, 2)
+        self.assertIn("public repository", err.getvalue())
+        self.assertFalse(target.exists())
+
+    def test_missing_month_of_autocount_data_stops_the_run(self):
+        self.fill()
+        self.run_match(expect=2, drop_months=("2026-10",))
+        self.assertIn("2026-10", self.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_the_same_month_in_two_files_stops_the_run(self):
+        self.fill()
+        shopee, _, sales, settings = self.files()
+        copy = self.dir / "sales_lines_copy.csv"
+        copy.write_bytes(sales[1].read_bytes())
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = mm.main(["--settings", str(settings), "--out", str(self.dir / "out"), "--shopee", str(shopee),
+                            "--sales-lines", *map(str, sales), str(copy)])
+        self.assertEqual(code, 2)
+        self.assertIn("two sales files", err.getvalue())
+
+    def test_part_of_a_unit_or_cent_in_autocount_stops_the_run(self):
+        for cell, value in ((12, "0.50"), (13, "100.005")):
+            with self.subTest(value=value):
+                self.sales = self.sales[:1]
+                self.fill()
+                self.sales[-1][cell] = value
+                self.run_match(expect=2)
+                self.assertIn("part of a cent", self.stderr)
+
+    def test_autocount_data_older_than_the_statement_stops_the_run(self):
+        # A credit note made after the last extract would be missed and credited twice.
+        self.fill()
+        self.shopee_order("2609FAKE000010", paid="2026-12-29", price=1090)
+        self.run_match(expect=2)
+        self.assertIn("older than the statement", self.stderr)
+
+    def test_settings_must_be_complete_and_known(self):
+        self.fill()
+        for change in (lambda s: s.pop("gst_percent"), lambda s: s.update(extra=1),
+                       lambda s: s["platforms"]["Shopee"].update(refund_line_code=""),
+                       lambda s: s["platforms"].pop("Lazada")):
+            with self.subTest(change=change):
+                self.settings = json.loads(json.dumps(SETTINGS))
+                change(self.settings)
+                self.run_match(expect=2)
+
+    def test_example_settings_load(self):
+        raw = json.loads((REPO / "config" / "marketplace_match.example.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(mm.load_settings(raw).platforms), {"Shopee", "Lazada"})
+
+
+class StatementReaderTest(Case):
+    def test_overlapping_files_count_each_line_once_and_keep_true_repeats(self):
+        order = "900000000000001"
+        self.lazada_line(order, "Commission", -100, line="1")
+        self.lazada_line(order, "Commission", -100, line="1")  # the platform charged it twice
+        self.lazada_line(order, "Item Price Credit", 1090, line="1")
+        _, csv_path, _, _ = self.files()
+        book = self.dir / "overview.xlsx"
+        as_numbers = [[*r[:4], float(r[4]), *r[5:]] for r in self.lazada[:3]]
+        write_xlsx(book, {"Income Overview": [LAZADA_HEADER, *as_numbers]}, shared=True)
+        got = ms.read_lazada([csv_path, book])
+        self.assertEqual(sorted((l.name, l.cents) for l in got.orders[order].lines),
+                         [("Commission", -100), ("Commission", -100), ("Item Price Credit", 1090)])
+
+    def test_finance_consolidated_layout_reads_the_same(self):
+        book = self.dir / "consolidated.xlsx"
+        header = ["Month", "Transaction Date", "Fee Name", "Amount incl GST (S$)", "Order Number", "Order Line ID",
+                  "Order Creation Date", "Seller SKU", "Statement Number"]
+        write_xlsx(book, {"Summary": [["x"]], "Transactions": [
+            header, ["09.2026", 46270, "Item Price Credit", 10.9, "900000000000001", "1", 46266, "SKU-A", "S1"]]}, shared=True)
+        order = ms.read_lazada([book]).orders["900000000000001"]
+        self.assertEqual((order.created.isoformat(), order.last.isoformat()), ("2026-09-01", "2026-09-05"))
+        self.assertEqual(order.lines[0].cents, 1090)
+
+    def test_unknown_fee_name_stops(self):
+        self.lazada_line("900000000000001", "Brand New Fee", -100)
+        self.run_match(expect=2)
+        self.assertIn("Brand New Fee", self.stderr)
+
+    def test_fee_line_without_an_order_is_counted_not_dropped_silently(self):
+        self.lazada_line("", "Strategic Seller Program Participation Fee", -5000, line="", sku="", created="")
+        self.lazada_sale("900000000000001", [("1", "SKU-A", 10900)])
+        self.lazada_invoice("900000000000001", "IV-L1", [("SKU-A", 10900)])
+        self.run_match()
+        summary = json.loads((self.out / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["statement_lines_without_an_order"], 1)
+
+    def test_unknown_shopee_amount_column_stops(self):
+        path = self.dir / "s.xlsx"
+        self.shopee_order("2609FAKE000001", price=1090)
+        header = ["Mystery Fee" if h == "Ads Escrow Top Up Fee" else h for h in SHOPEE_HEADER]
+        write_xlsx(path, {"Income": [["a"], ["b"], header, *self.shopee]})
+        with self.assertRaisesRegex(ms.StatementError, "Mystery Fee"):
+            ms.read_shopee([path])
+
+    def test_shopee_columns_must_add_up_to_the_payout(self):
+        row = self.shopee_order("2609FAKE000001", price=1090)
+        row[10] = 10.91
+        self.run_match(expect=2)
+        self.assertIn("do not add up", self.stderr)
+
+    def test_shopee_overlap_is_read_once_and_a_changed_payout_stops(self):
+        first, second = self.dir / "a.xlsx", self.dir / "b.xlsx"
+        row = self.shopee_order("2609FAKE000001", price=1090)
+        sku_row = [2, "Sku", *row[2:]]  # the same money again, split per product
+        sku_row[10] = sku_row[11] = 5.45
+        write_xlsx(first, {"Income": [["a"], ["b"], SHOPEE_HEADER, row, sku_row, sku_row]})
+        write_xlsx(second, {"Income": [["a"], ["b"], SHOPEE_HEADER, [7, *row[1:]]]})
+        lines = ms.read_shopee([first, second]).orders["2609FAKE000001"].lines
+        self.assertEqual([(l.name, l.cents) for l in lines], [("Product Price", 1090)])
+        changed = list(row)
+        changed[10] = changed[11] = 21.8
+        write_xlsx(second, {"Income": [["a"], ["b"], SHOPEE_HEADER, changed]})
+        with self.assertRaisesRegex(ms.StatementError, "two different payouts"):
+            ms.read_shopee([first, second])
+
+    def test_amount_with_part_of_a_cent_stops(self):
+        self.lazada_line("900000000000001", "Commission", -100)
+        self.lazada[-1][4] = "-1.005"
+        self.run_match(expect=2)
+        self.assertIn("whole cents", self.stderr)
+
+    def test_a_file_that_is_not_an_export_stops(self):
+        path = self.dir / "junk.xlsx"
+        path.write_text("not a workbook", encoding="utf-8")
+        for reader in (ms.read_shopee, ms.read_lazada):
+            with self.assertRaises(ms.StatementError):
+                reader([path])
+
+
+class ExGstTest(unittest.TestCase):
+    def test_rounds_to_the_nearest_cent_on_both_signs(self):
+        self.assertEqual([ms.ex_gst(c, 9) for c in (10900, -10900, 100, -100, 6, 0)], [10000, -10000, 92, -92, 6, 0])
+
+
+if __name__ == "__main__":
+    unittest.main()
