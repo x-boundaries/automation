@@ -10855,6 +10855,18 @@ class LinkPairTests(SyncTestCase):
         self.assertEqual(sync.missed_matches_report(self.temp, make_config())["closed_by_link"], 1)
         self.assertEqual(self.code(apply=True), "link_pair_customer_linked")  # once only
 
+    def test_a_pair_skipped_before_cases_were_kept_links_from_its_skipped_rows(self):
+        # The live pairs were skipped by older code: SKIPPED rows, no case file entry.
+        self.shopify.add(replace(customer(21, first="Bo", last="Tan"), created_at=T0))
+        self.ac2.add(sync.Ac2Member(sg(21), "BO TAN", None, created_at=T0 + timedelta(days=2)))
+        with mock.patch.object(self.ledger, "record_missed_match"):
+            self.run_sync("shopify_to_ac2")
+        self.assertIsNone(self.ledger.missed_match_case(self.ledger.ref("c", gid(21))))
+        cref, mref = self.ledger.ref("c", gid(21)), self.ledger.ref("m", sync.member_no_key(sg(21)))
+        self.assertEqual(self.link(cref, mref)["skip_codes"], ["memberno_exists_outside_window"])
+        self.assertEqual(self.link(cref, mref, apply=True)["result"], "linked")
+        self.assertEqual(self.ledger.link_for_gid(gid(21))["member_no"], sg(21))
+
     def test_an_ac2_side_skip_whose_customer_this_ledger_never_registered_links_by_the_members_phone(self):
         self.now = T0 - timedelta(days=4)
         self.run_sync("ac2_to_shopify")
