@@ -14,8 +14,8 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `courier-statement-downloader-tests.yml` | Pull request (paths), manual | Courier statement downloader on Windows: unit, synthetic browser and set-up script tests, sign-in alert contract |
 | `dependency-auto-merge.yml` | Pull request | Toolkit template: turns on auto-merge for Dependabot patch and minor updates when the binding allows it |
 | `energygrid-bill-downloader-tests.yml` | Pull request (paths), manual | EnergyGrid bill downloader on Windows, five legs |
-| `member-create-uat-tests.yml` | Pull request (paths), manual | Member creation UAT: Ubuntu focused tests and the Windows full suite in the member-gateway workflow's ten legs |
-| `member-gateway-tests.yml` | Pull request and main push (paths), weekly, manual | Member gateway, DirectLocal and member-sync tests, plus the repository offline suite in four legs |
+| `member-create-uat-tests.yml` | Pull request (paths), manual | Member creation UAT: Ubuntu focused tests |
+| `member-gateway-tests.yml` | Pull request and main push (paths), weekly, manual | Member gateway, DirectLocal and member-sync tests on Ubuntu |
 | `n8n-export-guards.yml` | Pull request (paths), manual | Repo-wide n8n export guards and the live-import helper's offline dry run |
 | `personal-data-guard.yml` | Pull request, main push | Toolkit template: email addresses, phone numbers and WhatsApp links in what a change adds |
 | `personal-data-push.yml` | Push to other branches and tags | Toolkit template: the same scan for pushes outside main |
@@ -26,6 +26,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 | `toolkit-programme-sweep-gate.yml` | Schedule, issues, comments, pull request, manual | Toolkit template: starts the programme sweep only when there is work |
 | `toolkit-programme-sweep.yml` | Main push, schedule, manual | Toolkit template: the programme records refresh |
 | `town-council-notice-intake-tests.yml` | Pull request (paths), manual | Town council notice intake n8n Code-node contracts and export validation |
+| `windows-full-suite.yml` | Pull request (both member workflows' paths), main push (member-gateway paths), weekly, manual | The repository's whole offline suite on Windows in eleven legs |
 | `xb-kit-retagger-tests.yml` | Pull request (paths), manual | Kit re-tagger n8n Code-node contracts and export validation |
 | `xt-trip-discount-codes-tests.yml` | Pull request (paths), manual | XT trip discount codes and XT till status email contracts, intake sheet script tests, export validation |
 
@@ -33,8 +34,8 @@ Job-time budgets are in `.github/ci-checkup.json`: 12 minutes per job (hosted
 Windows runners vary up to about 2x from run to run), and a test job with no
 matrix that reaches 10 minutes gets shards.
 
-Last CI check-up: 18 Dec 2026, on the member-gateway and member-create-uat
-changes. The path filters on both pull request triggers stay: none of their jobs
+Last CI check-up: 22 Dec 2026, on the windows-full-suite change (#211 rows 6,
+8 and 9). The path filters on both pull request triggers stay: none of their jobs
 is a required check, so a pull request that skips them never waits on them. The
 other test workflows still use tag-pinned actions and have no concurrency group;
 they are left for their own change.
@@ -55,10 +56,27 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   Docker, credential, live Google, live n8n, live AutoCount, live PostgreSQL, or
   customer-data step.
 - Production activation is disabled in the committed example configuration.
-- The hosted jobs are `gateway-tests`, `powershell-static`,
-  `powershell-worker-tooling`, `bounded-import-security`, `n8n-offline`,
-  `existing-member-regression`, and `full-offline-regression`; no PostgreSQL
-  service container is introduced. `powershell-worker-tooling` runs only
+- The hosted jobs are `gateway-tests`, `n8n-offline` and
+  `existing-member-regression`, all on Ubuntu; no PostgreSQL service container is
+  introduced. Its Windows jobs moved to `windows-full-suite.yml` (#211 row 8, below).
+
+## Windows full suite workflow
+
+`.github/workflows/windows-full-suite.yml` runs the repository's whole offline
+suite on Windows. Until #211 rows 8 and 9 both member workflows ran the same ten
+Windows legs, so a pull request touching both member areas ran them twice (20
+jobs, the Free plan's limit; legs waited up to 13.6 min) and the two workflows
+reported the same ten check names. Now only this workflow runs them.
+
+- Its pull request paths are the member-gateway and member-create-uat path
+  lists together, plus its own file and guard, so it runs whenever either member
+  workflow would. Main pushes use the member-gateway paths, as before; it also
+  runs weekly (`cron: "17 14 * * 0"`, Sunday 22:17 SGT) and on manual dispatch.
+- Every leg checks out full history on the asserted literal head, installs
+  tzdata, runs the PowerShell parse check of the create-UAT scripts and runs with
+  `PYTHONPATH=member_gateway/src`: the union of the two old setups. The
+  `powershell-static` legs also run the DirectLocal ACL diagnostic.
+- `powershell-worker-tooling` runs only
   `tests.test_member_gateway_worker_deployment`, the largest single module, in
   parallel with `powershell-static` (CI speed-up).
 - `powershell-static`, `powershell-worker-tooling` and `bounded-import-security`
@@ -71,69 +89,68 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   five mid-size ones for `powershell-worker-tooling`, the 20 slowest forms-importer
   tests for `bounded-import-security`) and leg 2 takes the rest, so a new test or class
   always runs. A stale selector, a test two legs select or an empty leg fails
-  the leg. `tests/test_member_gateway_ci.py` proves the matrix equals the
-  runner's legs and that the legs run every test of the job's modules exactly
-  once. Measured on hosted Windows before the split (Dec 2026): about 7-9.5 min,
+  the leg. `tests/test_windows_full_suite_ci.py` proves the matrix equals the
+  runner's legs and `tests/test_member_gateway_ci.py` that the legs run every
+  test of the job's modules exactly once. Measured on hosted Windows before the split (Dec 2026): about 7-9.5 min,
   5.5-9 min and 6.5-13.5 min per job. Split by measured per-test times, the
   legs hold about 4.4/4.4, 4/4 (re-split after three main runs showed
   5-6.5 min against 2-4.5 min) and 5.7/5.7 min of test time.
-- `full-offline-regression` runs in parallel with the targeted jobs as a four-leg
-  `fail-fast: false` matrix (`leg: [1, 2, 3, 4]`, CI speed-up). Each leg runs
+- `full-offline-regression` runs in parallel with the targeted jobs as a five-leg
+  `fail-fast: false` matrix (`leg: [1, 2, 3, 4, 5]`, CI speed-up). Each leg runs
   `tests/_run_ci_full_suite.py --full-offline-leg <leg>`, which skips only the
   whole modules that the windows-latest `powershell-static`,
   `powershell-worker-tooling` and `bounded-import-security` jobs run on the same
   asserted exact head (same OS and Python), then keeps that leg's tests:
-  `FULL_OFFLINE_SHARDS` names legs 1 to 3 and leg 4 (`rest`) takes every other
+  `FULL_OFFLINE_SHARDS` names legs 1 to 4 and leg 5 (`rest`) takes every other
   test, so a new module always runs. Modules run only by the ubuntu jobs stay in
   the Windows legs. A stale selector, a test two legs select, an empty leg or a
   targeted module that contributes no test fails the leg. Each leg ends with a
-  `seconds per module` line, the input for the next rebalance. Unsplit it took
-  about 23-32 min on hosted Windows (Dec 2026); the legs are split by those
-  per-module seconds to about 7.5 min of test time each. The AP poster bridge
-  module (each test starts Windows PowerShell 5.1; 5-9 min in all) is split by
-  test across legs 1 and 2.
-  `tests/test_member_gateway_ci.py` proves the skip list equals those jobs'
-  module lists, the matrix equals the runner's legs, and the targeted jobs plus
-  the four legs run every accepted test exactly once.
-- `tests/test_member_gateway_ci.py` pins the whole workflow file, not job by
-  job: a condition, env or defaults block, comment or quoted key anywhere fails
-  it. Only the trigger path list (the same under pull request and push), each
-  action's full commit SHA and version comment (one per action, so a Dependabot
-  bump passes) and the matrix legs (from the runner) come from outside the
-  pinned text.
-- Every action in the workflow is pinned to a full commit SHA with its version
-  in a comment. A concurrency group cancels a pull request's older run when a
-  new commit is pushed; main pushes, the weekly run and manual runs are never
-  cancelled.
+  `seconds per module` line, the input for the next rebalance; since #211 row 6
+  each module's seconds include its class and module setup and teardown, so they
+  add up to the leg's whole test run. Unsplit it took about 23-32 min on hosted
+  Windows (Dec 2026). Four legs took 6-10.8 min a job over six main runs (18-21
+  Dec; about 30.5 min of test time in all), over the 5-7 min target, so a fifth
+  leg was added and the legs were re-split by those runs' per-module seconds to
+  about 6.1 min of test time each. The AP poster bridge module (each test starts
+  Windows PowerShell 5.1; about 8 min in all) is split by test across legs 1
+  and 3.
+  `tests/test_windows_full_suite_ci.py` proves the matrix equals the runner's
+  legs and, test by test against a plain discover, that the targeted jobs plus
+  the five legs run every accepted test exactly once.
+- `tests/test_windows_full_suite_ci.py` pins the whole file, not job by job: a
+  condition, env or defaults block, comment or quoted key anywhere fails it.
+  Only the two path lists, each action's full commit SHA and version comment
+  (one per action, so a Dependabot bump passes) and the matrix legs (from the
+  runner) come from outside the pinned text. The path lists are checked against
+  the two member workflows: a path added to either one and not here, a path of
+  neither, a duplicate or a broad wildcard fails. It also fails if either member
+  workflow runs a Windows leg again or shares a check name with this one.
+- Every action is pinned to a full commit SHA with its version in a comment. A
+  concurrency group cancels a pull request's older run when a new commit is
+  pushed; main pushes, the weekly run and manual runs are never cancelled.
+- History: before #211 row 8 the member-create-uat workflow ran the same ten
+  legs. Its old four whole-module shards (`focused`, `mg-deployment`,
+  `bounded-import`, `rest`) and the runner's `--shard` flag were removed on
+  18 Dec; before that (8 runs, 17-18 Dec) `rest` took 1630-2277 s (27-38 min)
+  against the 720 s job budget.
+
+## Member gateway and member-create-uat pins
+
+- `tests/test_member_gateway_ci.py` and `tests/test_member_create_uat_ci.py` pin
+  their whole workflow files the same way (only the path lists and one SHA per
+  action come from outside the pinned text) and reject a Windows leg added back.
+  The member-create-uat workflow keeps its full path list: windows-full-suite
+  reads it, so its notes on "the Windows job" mean those legs.
 - `tests/_run_ci_full_suite.py` is in both member-gateway path filters, so a
-  runner change triggers the workflow (CI speed-up). The workflow also runs every job
-  weekly on main (`cron: "17 14 * * 0"`, Sunday 22:17 SGT) and on manual
-  dispatch, so modules outside the path filters still get a full run.
-  `tests/test_member_gateway_ci.py` pins the path entries and the single cron.
-- The member-create-uat workflow runs the Windows full suite as the same ten
-  legs (CI speed-up): `powershell-static`, `powershell-worker-tooling` and
-  `bounded-import-security` (two legs each, through
-  `tests/_ci_annotated_unittest.py --member-gateway-shard <job> <leg>`) and
-  `full-offline-regression` (four legs, through
-  `tests/_run_ci_full_suite.py --full-offline-leg <leg>`), every leg on the same
-  asserted exact head with the PowerShell parse check. Its old four whole-module
-  shards (`windows-full-suite`: `focused`, `mg-deployment`, `bounded-import`,
-  `rest`) and the runner's `--shard` flag are gone. Before (8 runs, 17-18 Dec):
-  `rest` took 1630-2277 s (27-38 min), `bounded-import` 432-831 s,
-  `mg-deployment` 329-634 s, `focused` 249-414 s, against the 720 s job budget.
-  After (first run, 18 Dec): legs 234-573 s, slowest `full-offline-regression`
-  leg 4; `ubuntu-focused` 293 s.
-  The workflow has read-only top-level permissions, full-SHA action pins and the
-  member-gateway concurrency group. `tests/test_member_create_uat_ci.py` pins
-  the whole file the same way (only the path list, one SHA per action and the
-  runner's legs come from outside the pinned text), fails if the runner gains a
-  targeted job this workflow does not run, and proves test by test against a
-  plain discover that the ten legs run every accepted test exactly once.
+  runner change triggers the Ubuntu jobs and the Windows legs. member-gateway
+  also runs every job weekly on main (`cron: "17 14 * * 0"`) and on manual
+  dispatch; `tests/test_member_gateway_ci.py` pins the path entries and the
+  single cron.
 
 - Shopify M1 (#155 G3) adds the four Shopify schemas, the Shopify example
   config, migration 0006 and `tests/test_member_gateway_shopify_ps.py` to the
   path filters. `gateway-tests` installs exactly `cryptography==46.0.7` (the
-  protected-payload AEAD); it is the only permitted install besides tzdata.
+  protected-payload AEAD); it is that workflow's only install.
   The real-PostgreSQL migration tests remain local-only and skip in hosted CI.
 
 - Personal-data guard (CI hygiene) adds `.github/workflows/pii-guard.yml`.
@@ -157,7 +174,7 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
   `|| true`, `if:` conditions, path filters, a dropped or narrowed range and
   report-only or value-printing flags. Its seeded fuzz differential compares
   the scanner with `main`'s scanner from before #270 (`4a73583`, read from the
-  full-history checkout; the shallow full-suite shards skip it) on 1,000
+  full-history checkout, which the windows-full-suite legs also use) on 1,000
   generated inputs and fails if any input `main` flags or fails closed passes
   clean (#270). The tracked `.githooks/pre-commit` hook
   needs the one-time `git config core.hooksPath .githooks` per clone; see
@@ -166,8 +183,7 @@ workflow at `.github/workflows/member-gateway-tests.yml`.
 - n8n export guards (#334 G2 L2) add `.github/workflows/n8n-export-guards.yml`.
   The repo-wide guards `tests/test_no_telegram_nodes.py` (#288 T2) and
   `tests/test_n8n3_always_output_data_guard.py` (#332 T4) also run in the
-  member-create-uat-tests Windows legs, but that workflow triggers on listed
-  paths only. This job runs both on any pull request that changes
+  windows-full-suite legs, but that workflow triggers on listed paths only. This job runs both on any pull request that changes
   `n8n-workflows/**`, on the literal head, with no secret or live system.
   `tests/test_n8n_export_guards_ci.py` pins the trigger and the run line and
   rejects masked exits and conditions, any permission beyond `contents: read`
