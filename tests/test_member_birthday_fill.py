@@ -19,6 +19,7 @@ import ast
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import re
 import sqlite3
@@ -599,6 +600,59 @@ class RaceTests(Base):
         self.assertEqual(self.undo(apply=True)["counts"], {"undo_nothing_to_do": 1})
         self.assertEqual(self.value(gid), "May")
 
+    def saved_again(self, gid: str, *months: str, after: timedelta) -> None:
+        """A person saves the field, later, once per month given."""
+        for month in months:
+            self.now += after
+            self.shop.put(gid, month)
+        self.shop.mutations.clear()
+
+    def test_a_month_saved_again_after_an_unknown_answer_is_theirs(self):
+        """Our write landed but the answer was lost; then a person saved the
+        same month: changed and changed back, or once, minutes later."""
+        for n, (months, after) in enumerate(((("June", "May"), timedelta(hours=5)), (("May",), timedelta(minutes=2)),
+                                             (("May",), timedelta(seconds=1))), 1):
+            with self.subTest(months=months, after=after):
+                gid = self.member(n)
+                self.shop.script = ["timeout_applied"]
+                self.assertEqual(self.run_tool(apply=True)["stopped"], "write_uncertain")
+                self.saved_again(gid, *months, after=after)
+                self.assertEqual(self.engine().settle()["counts"], {"write_settled_not_written": 1})
+                self.assertEqual(self.states()[-1], ("fill", "NOT_WRITTEN", "other_value_found"))
+                self.assertEqual(self.undo(apply=True)["counts"], {"undo_nothing_to_do": 1})
+                self.assertEqual((self.value(gid), self.shop.mutations), ("May", []))
+
+    def test_a_month_saved_again_after_a_failed_read_back_is_theirs(self):
+        """Shopify's answer proved our write, so its times are kept, not the later ones."""
+        gid = self.member(1)
+        self.shop.fail_reads = {2: direct.ShopifyDirectError("shopify_access_denied")}
+        self.assertEqual(self.run_tool(apply=True)["stopped"], "write_uncertain")
+        self.saved_again(gid, "June", "May", after=timedelta(hours=1))
+        self.assertEqual(self.engine().settle()["counts"], {"write_settled_done": 1})
+        self.assertEqual(self.undo(apply=True)["counts"], {"undo_value_changed": 1})
+        self.assertEqual((self.value(gid), self.shop.mutations), ("May", []))
+
+    def test_a_month_a_person_took_over_and_cleared_is_never_put_back(self):
+        """The write may have been ours, so filling again could fill twice."""
+        for n, month in enumerate(("May", "June"), 1):
+            with self.subTest(month=month):
+                gid = self.member(n)
+                self.shop.script = ["timeout_applied"]
+                self.run_tool(apply=True)
+                self.saved_again(gid, month, after=timedelta(minutes=2))
+                self.engine().settle()
+                self.shop.fields[gid] = None
+                self.assertEqual(self.run_tool(apply=True)["counts"], {"linked_customers": n, "held_filled_before": n})
+                self.assertEqual(self.shop.mutations, [])
+
+    def test_another_month_typed_after_an_unapplied_write_is_not_ours(self):
+        gid = self.uncertain("timeout_unapplied")
+        self.now += timedelta(minutes=2)
+        self.shop.put(gid, "June")
+        self.assertEqual(self.engine().settle()["counts"], {"write_settled_not_written": 1})
+        self.assertEqual(self.states(), [("fill", "NOT_WRITTEN", "other_value_found")])
+        self.assertEqual((self.undo(apply=True)["counts"], self.value(gid)), ({"undo_nothing_to_do": 1}, "June"))
+
     def test_a_crash_after_the_send_leaves_an_open_row_that_is_settled_by_reading(self):
         self.member(1)
         self.shop.script = ["crash_applied"]
@@ -619,7 +673,15 @@ class RaceTests(Base):
                 self.assertEqual(result["stopped"], "write_uncertain")
                 self.assertEqual(self.states()[-1], ("fill", "UNCERTAIN", "read_back_failed"))
                 self.engine().settle()
-                self.assertEqual(self.states()[-1], ("fill", "DONE", "resolved_by_read"))
+                self.assertEqual(self.states()[-1], ("fill", "DONE", "proven_by_answer"))
+
+    def test_a_delete_answered_as_done_with_our_month_still_there_is_unknown(self):
+        gid = self.filled()
+        kept = dict(self.shop.fields[gid])
+        self.shop.after_mutation = lambda: self.shop.fields.__setitem__(gid, kept)
+        result = self.undo(apply=True)
+        self.assertEqual((result["stopped"], "undone" in result["counts"]), ("write_uncertain", False))
+        self.assertEqual(self.states()[-1], ("remove", "UNCERTAIN", "read_back_failed"))
 
     def test_an_unknown_undo_is_settled_by_reading(self):
         for mode, minutes, state in (("timeout_applied", 0, "DONE"), ("timeout_unapplied", 10, "NOT_WRITTEN")):
@@ -700,6 +762,33 @@ class GuardTests(Base):
         self.now += timedelta(minutes=60, seconds=1)
         self.assertEqual(self.run_tool(apply=True, max_writes_per_call=3, max_writes_per_hour=5)["counts"]["filled"], 2)
 
+    def test_the_hour_cap_covers_the_whole_hour(self):
+        caps = {"max_writes_per_call": 2, "max_writes_per_hour": 2}
+        for n in range(1, 4):
+            self.member(n)
+        self.assertEqual(self.run_tool(apply=True, **caps)["counts"]["filled"], 2)
+        self.now += timedelta(minutes=59)
+        result = self.run_tool(apply=True, **caps)["counts"]
+        self.assertEqual((result.get("filled"), result["not_sent_hour_cap"]), (None, 1))
+        self.now += timedelta(minutes=2)
+        self.assertEqual(self.run_tool(apply=True, **caps)["counts"]["filled"], 1)
+
+    def test_every_send_counts_in_the_hour_cap(self):
+        """A removal, a refused fill and an unknown one each use up one send."""
+        self.filled(1)
+        self.undo(apply=True)  # sends 1 and 2: a fill and its removal
+        self.member(2)
+        self.shop.script = ["user_error"]
+        self.run_tool(apply=True)  # send 3: refused
+        self.member(3)
+        self.shop.script = ["timeout_unapplied"]
+        self.run_tool(apply=True)  # send 4: unknown
+        self.assertEqual([state[:2] for state in self.states()],
+                         [("fill", "DONE"), ("remove", "DONE"), ("fill", "REJECTED"), ("fill", "UNCERTAIN")])
+        self.member(4)
+        self.assertEqual(self.run_tool(apply=True, max_writes_per_call=4, max_writes_per_hour=4)["counts"]["not_sent_hour_cap"], 1)
+        self.assertEqual(self.run_tool(apply=True, max_writes_per_call=5, max_writes_per_hour=5)["counts"]["filled"], 1)
+
     def test_undo_shares_the_caps(self):
         for n in range(1, 5):
             self.member(n)
@@ -768,6 +857,23 @@ class GuardTests(Base):
             self.assertEqual(self.code(lambda: self.undo(**selector)), "birthday_undo_selector_invalid")
         self.assertEqual(self.undo(run="run-" + "0" * 32)["counts"], {"undo_nothing_to_do": 1})
 
+    def test_a_customer_linked_to_another_member_since_is_not_undone(self):
+        gid = self.member(1, link="claim")
+        self.run_tool(apply=True)
+        self.shop.mutations.clear()
+        self.make_core([], unlinks=[1])
+        self.make_core([(1, sg(5))])
+        self.private.add(sg(5))
+        self.assertEqual(self.undo(apply=True)["counts"], {"undo_link_not_clean": 1})
+        self.assertEqual((self.value(gid), self.shop.mutations), ("May", []))
+
+    def test_the_expiry_day_is_the_singapore_day(self):
+        """00:30 on 9 Dec in Singapore is still 8 Dec in UTC."""
+        self.now = datetime(2026, 12, 8, 16, 30, tzinfo=timezone.utc)
+        self.member(1, expiry="2026-12-08")
+        self.member(2, expiry="2026-12-09")
+        self.assertEqual(self.run_tool()["counts"], {"linked_customers": 2, "member_expired": 1, "would_fill": 1})
+
     def test_real_months(self):
         expected = {"1990-05-20": "May", "2000-03-01": "March", "2000-01-01": "January", "1901-01-01": "January", "1988-02-29": "February"}
         gids = {self.member(n, dob): month for n, (dob, month) in enumerate(expected.items(), 1)}
@@ -828,6 +934,18 @@ class ClientTests(Base):
         self.assertEqual(self.code(lambda: self.client().set_month("gid://shopify/Order/1", "May")), "birthday_customer_gid_invalid")
         self.assertEqual(self.code(lambda: self.client().set_month(customer_gid(1), "may")), "birthday_month_invalid")
         self.assertEqual(self.shop.mutations, [])
+
+    def test_the_real_wiring_allows_a_mutation_only_with_its_command_apply_and_switch(self):
+        env = {"XB_SHOPIFY_IMPORT_CLIENT_ID": "a" * 32, "XB_SHOPIFY_IMPORT_CLIENT_SECRET": "b" * 32}
+        self.engine()
+        allowed = {("run", True, True, False): {bf.SET_MUTATION}, ("run", True, True, True): {bf.SET_MUTATION},
+                   ("undo", True, False, True): {bf.DELETE_MUTATION}, ("undo", True, True, True): {bf.DELETE_MUTATION}}
+        for case in itertools.product(("run", "undo", "settle"), (False, True), (False, True), (False, True)):
+            command, apply, fill, undo = case
+            with self.subTest(command=command, apply=apply, fill=fill, undo=undo):
+                config = self.cfg(fill_write_enabled=fill, undo_write_enabled=undo)
+                shopify = bf.build_real_engine(config, self.ledger, environ=env, command=command, apply=apply).shopify
+                self.assertEqual({q for q in (bf.SET_MUTATION, bf.DELETE_MUTATION) if shopify._query_allowed(q)}, allowed.get(case, set()))
 
     def test_the_session_must_be_this_store_with_exactly_the_import_apps_scopes(self):
         self.client().verify_session(store_gid=STORE_GID)

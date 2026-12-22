@@ -267,6 +267,7 @@ NODES_PAGE = 100
 
 DONE, REJECTED, NOT_WRITTEN, UNCERTAIN = mt.DONE, mt.REJECTED, mt.NOT_WRITTEN, mt.UNCERTAIN
 TYPED_MEANWHILE = "month_typed_meanwhile"
+OTHER_VALUE = "other_value_found"
 
 
 @dataclass(frozen=True)
@@ -561,8 +562,8 @@ class FillLedger:
     def set_outcome(self, write_id: str, state: str, code: str | None, seen: FieldReading | None = None) -> None:
         created, updated = (dl.ts(seen.created_at), dl.ts(seen.updated_at)) if seen is not None else (None, None)
         with self.tx() as conn:
-            conn.execute("UPDATE month_writes SET state = ?, code = ?, field_created_at = ?, field_updated_at = ?, updated_at = ? "
-                         "WHERE write_id = ?", (state, code, created, updated, dl.ts(self.now()), write_id))
+            conn.execute("UPDATE month_writes SET state = ?, code = ?, field_created_at = COALESCE(?, field_created_at), "
+                         "field_updated_at = COALESCE(?, field_updated_at), updated_at = ? WHERE write_id = ?", (state, code, created, updated, dl.ts(self.now()), write_id))
 
     def open_writes(self) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM month_writes WHERE state IN ('INTENT', 'UNCERTAIN') ORDER BY rowid").fetchall()
@@ -574,6 +575,13 @@ class FillLedger:
         """Customers with a fill in this state."""
 
         return {row[0] for row in self.conn.execute("SELECT customer_gid FROM month_writes WHERE op = 'fill' AND state = ?", (state,))}
+
+    def customers_filled(self) -> set[str]:
+        """Customers never to fill again: a fill landed, or may have before a
+        person saved the field (``other_value_found``)."""
+
+        return self.customers_with(DONE) | {row[0] for row in self.conn.execute(
+            "SELECT customer_gid FROM month_writes WHERE op = 'fill' AND code = ?", (OTHER_VALUE,))}
 
     def undoable(self) -> list[sqlite3.Row]:
         """Fills that landed, or may have, and were not removed since."""
@@ -699,15 +707,20 @@ class FillEngine:
             sent = dl.parse_ts(row["created_at"])
             may_land = self.ledger.now() - sent < SETTLE_AFTER
             seen = None
-            if reading is None:
+            if row["field_created_at"] is not None:
+                # Shopify's answer proved this fill and only our read back
+                # failed: the times of that answer stay the ones that are ours.
+                state, code = DONE, "proven_by_answer"
+            elif reading is None:
                 state, code = NOT_WRITTEN, "customer_not_found"
             elif row["op"] == "fill":
                 if not reading.exists:
                     state, code = (None if may_land else NOT_WRITTEN), "resolved_by_read"
-                elif reading.is_month(row["month"]) and abs(reading.created_at - sent) <= SETTLE_AFTER:
+                elif (reading.is_month(row["month"]) and abs(reading.created_at - sent) <= SETTLE_AFTER
+                      and reading.updated_at == reading.created_at):
                     state, code, seen = DONE, "resolved_by_read", reading
-                else:  # typed by someone else, or the same month at another time
-                    state, code = NOT_WRITTEN, "other_value_found"
+                else:  # typed by someone else, or saved again since: theirs
+                    state, code = NOT_WRITTEN, OTHER_VALUE
             elif reading.exists and is_ours(reading, self.ledger.fill_row(row["fill_id"])):
                 state, code = (None if may_land else NOT_WRITTEN), "resolved_by_read"
             else:
@@ -735,11 +748,12 @@ class FillEngine:
             if self.summary.stopped is not None:
                 return
 
-    def _record(self, write_id: str, plan: PlannedWrite, state: str, code: str | None) -> None:
+    def _record(self, write_id: str, plan: PlannedWrite, state: str, code: str | None, written: FieldReading | None = None) -> None:
         """An answer other than DONE: recorded, and the call stops, except
-        when Shopify kept a value typed after our read."""
+        when Shopify kept a value typed after our read. ``written``: the field
+        as Shopify's answer gave it, when only our read back failed."""
 
-        self.ledger.set_outcome(write_id, state, code)
+        self.ledger.set_outcome(write_id, state, code, written)
         if code == TYPED_MEANWHILE:
             self.summary.count(TYPED_MEANWHILE, self.ledger.ref("c", plan.gid), plan.member_no)
             return
@@ -759,7 +773,7 @@ class FillEngine:
         members = scan_members(self.ac2)
         today = mt.sg_today(self.ledger.now())
         readings = self.shopify.fields(links.basis)
-        filled, rejected = self.ledger.customers_with(DONE), self.ledger.customers_with(REJECTED)
+        filled, rejected = self.ledger.customers_filled(), self.ledger.customers_with(REJECTED)
         plans: list[PlannedWrite] = []
         customers = set(links.basis) | set(links.conflicts) | voided | still_open
         self.summary.counts["linked_customers"] = len(customers)
@@ -808,7 +822,7 @@ class FillEngine:
             return
         read, now = self._read_back(plan.gid)
         if not read:
-            self._record(write_id, plan, UNCERTAIN, "read_back_failed")
+            self._record(write_id, plan, UNCERTAIN, "read_back_failed", written)
             return
         ref = self.ledger.ref("c", plan.gid)
         if now != written:

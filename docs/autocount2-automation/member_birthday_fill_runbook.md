@@ -91,7 +91,7 @@ One private JSON file outside the repository. Replace `store_gid` and `shop_doma
 
 - **Stop:** create a file named `STOP` in the state folder. It is checked before each write. Remove it to go on.
 - **The tool stops itself** at the first `write_uncertain`, `read_back_mismatch` or `shopify_user_error`, or any failed read. Find out why before the next call.
-- **Unknown answer:** the tool never sends that write again on its own. The next `run --apply`, or `settle`, reads the field. If the month is there from that moment, it is recorded as ours. If it is not there after 10 minutes, it is recorded as not written, and a later run may fill it.
+- **Unknown answer:** the tool never sends that write again on its own. The next `run --apply`, or `settle`, reads the field. If the month was made at that moment and not saved again since, it is recorded as ours. If someone has saved the field since, also with the same month, it is theirs: `undo` leaves it alone, and the tool never fills that customer again. If the field is still empty after 10 minutes, the write is recorded as not written, and a later run may fill it.
 - **To undo:**
   1. Set `fill_write_enabled` to false and `undo_write_enabled` to true.
   2. Remove the `STOP` file, if there is one.
@@ -116,6 +116,8 @@ One private JSON file outside the repository. Replace `store_gid` and `shop_doma
 
 - The tool uses the VM's clock for "today" and for settling, and does not compare it with the AutoCount server's clock. Check the VM's date before step 3.
 - After an unknown answer, the same month first saved by someone else within 10 minutes of our send looks the same as ours, and is recorded as ours. Nothing changes in Shopify, but a later `undo` would remove it.
+- If our write landed without an answer and a person cleared the month before it was settled, the field looks as if we never wrote it, and a later run fills it. Run `settle` before anyone edits that customer.
+- After an unknown answer, a month counts as ours only if Shopify gives it the same created and updated time. If Shopify ever gave a new month two different times, `undo` would leave it alone and it would have to be cleared by hand.
 - A write that Shopify refused (`shopify_user_error`) is not tried again for that customer (`held_rejected`). Set that month by hand.
 - The ledger `member_birthday_fill.sqlite3` holds customer IDs, member numbers and the months written. It stays in the private state folder.
 
