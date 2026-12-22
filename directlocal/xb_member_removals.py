@@ -769,6 +769,9 @@ class CoreFacts:
     receipts_by_member: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # applied / no_change
     upgrade_writes: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # order_gid -> writes (kind upgrade)
     active_claims: set[tuple[str, str]] = field(default_factory=set)  # (customer_gid, member_no_key)
+    # INT-AUT268-009: the core ledger was made under the member core's current
+    # amount rule (its rule fingerprint), so its net_cents is today's amount.
+    amount_rule_match: bool = False
 
 
 def read_member_core(config: RemovalsConfig) -> CoreFacts:
@@ -785,10 +788,11 @@ def read_member_core(config: RemovalsConfig) -> CoreFacts:
     try:
         if conn.execute("PRAGMA user_version").fetchone()[0] not in MEMBER_CORE_LEDGER_VERSIONS:
             raise dl.DirectLocalError("member_core_ledger_version_unknown")
-        meta = conn.execute("SELECT tool, autocount_book, store_gid, shop_domain FROM meta WHERE id = 1").fetchone()
-        if meta is None or tuple(meta) != (MEMBER_CORE_TOOL, config.autocount_book, config.core.shopify.store_gid, config.core.shopify.shop_domain):
+        meta = conn.execute("SELECT tool, autocount_book, store_gid, shop_domain, rule_fingerprint FROM meta WHERE id = 1").fetchone()
+        if meta is None or tuple(meta)[:4] != (MEMBER_CORE_TOOL, config.autocount_book, config.core.shopify.store_gid, config.core.shopify.shop_domain):
             raise dl.DirectLocalError("member_core_ledger_binding_mismatch")
         facts = CoreFacts()
+        facts.amount_rule_match = meta[4] == config.core.rule_fingerprint()  # not a secret: a plain compare
         conn.execute("BEGIN")  # one read snapshot for every SELECT below
         try:
             for row in conn.execute("SELECT member_no FROM writes w WHERE w.state IN ('INTENT', 'UNCERTAIN') OR (w.state = 'HELD' AND NOT EXISTS "
@@ -1318,6 +1322,13 @@ class RemovalsEngine:
                 and isinstance(receipt["net_cents"], int) and receipt["net_cents"] >= self.config.qualify_threshold_cents)
 
     def _revoke(self, core: CoreFacts, links: mb.SyncLinks, summary: RunSummary, *, run_id: str, write: bool) -> None:
+        if not core.amount_rule_match:
+            # INT-AUT268-009: the core ledger's amounts were measured under another amount rule (before the member core's
+            # new start): none of its receipts is a revoke basis. Counted, not alerted: the member core itself refuses
+            # every run on that ledger (benefits_rule_settings_changed), which the health check already shows, and a new
+            # alert code would change this tool's closed status file. Expire is not affected.
+            summary.count("member_core_rule_changed")
+            return
         saves = 0
         for receipt in core.flagged:
             order_gid, member_no = receipt["order_gid"], receipt["member_no"]

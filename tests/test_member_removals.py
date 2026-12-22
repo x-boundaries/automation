@@ -16,6 +16,7 @@ docstring of the test that kills them.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
@@ -806,6 +807,26 @@ class RevokeTests(Base):
         row = self.removals()[0]
         self.assertEqual((row["kind"], row["order_gid"], row["core_write_id"]), ("revoke", order_gid(1), f"write-{1:032x}"))
         self.assertEqual(self.revoke(apply=True)["counts"]["revoke_recorded"], 1)  # never a second send
+
+    def test_v01b_a_member_core_ledger_measured_under_another_amount_rule_is_never_a_revoke_basis(self):
+        """INT-AUT268-009: the refund check uses the member core's amount; a
+        core ledger kept under another amount rule (the before-discount
+        rule) is not read for a revoke until the member core starts again.
+        Expire carries on."""
+        old_rule = dataclasses.replace(self.core_config, amount_before_discounts=True)
+        self.assertNotEqual(old_rule.rule_fingerprint(), self.core_config.rule_fingerprint())
+        shutil.rmtree(self.core_root)
+        self.core_root.mkdir()
+        self.core = CoreLedger(self.core_root, old_rule)
+        no = self.refund_case()
+        due = self.book.add(2)  # expired yesterday
+        result = self.revoke(apply=True)
+        # Counted, not alerted (the member core's own refusal on that ledger is the loud signal; the status file stays closed).
+        self.assertEqual((result["saves"], result["alerts"], result["counts"]), (0, [], {"member_core_rule_changed": 1}))
+        self.assertEqual(self.book.members[no]["MemberType"], "MEMBER")
+        self.assertEqual(self.book.saves, [])
+        expired = self.expire(apply=True)
+        self.assertEqual((expired["saves"], self.book.members[due]["MemberType"]), (1, "GUEST"))
 
     def test_v02_units_refunded_below_the_threshold(self):
         self.refund_case(status="PARTIALLY_REFUNDED", net=29_999)

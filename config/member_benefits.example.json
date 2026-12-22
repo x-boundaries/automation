@@ -18,7 +18,6 @@
   "max_upgrades_per_run": 3,
   "max_member_reads_per_run": 20,
   "qualify_threshold_cents": 30000,
-  "amount_before_discounts": true,
   "amount_include_tax": true,
   "amount_exclude_shipping": true,
   "amount_exclude_gift_cards": false,
