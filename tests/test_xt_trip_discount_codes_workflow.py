@@ -4247,6 +4247,51 @@ class XtFollowUpRowsTests(XtBase):
             self.assertIn("X18", doc)
         self.assertIn("day and night", "\n".join(self.nodes[n]["parameters"]["content"] for n in STICKIES))
 
+    # #355 row 18, PR 544 G2 round 1. M1: an `active` true read-back does not show the trigger registered again (a
+    # failed registration still reads active, and the daily health check reads only active or missing), so the resume
+    # must see a real run start, with one retry, then roll back. L1: the static-data note is taken with no run in
+    # flight. L2: X17 is pinned to the follow-ups export and its rollback rolls X18 back first. L3: the owner is told a
+    # lasting problem is emailed again at about midnight.
+    def test_live_update_pause_proves_the_resume_and_pins_x17(self):
+        runbook = RUNBOOK.read_text(encoding="utf-8")
+        steps = {line.split("|")[1].strip(): line for line in runbook.splitlines() if re.match(r"\| X1[0-9] \|", line)}
+        pause = runbook[runbook.index("**Live-update pause"):runbook.index("Agent UAT after X6")]
+        numbered = dict(re.findall(r"^(\d)\. (.*)$", pause, re.M))
+        self.assertEqual(sorted(numbered), list("1234567"))
+        resume = numbered["6"]
+        # M1: a run start seen at the next quarter-hour, in this order: activate, read back, run proof, retry, rollback.
+        for text in ("does not prove the trigger is registered", "next quarter-hour start", "about 2 minutes",
+                     "an execution of the workflow that started at or after that quarter-hour",
+                     "deactivate and activate once more", "Still none: roll the step back", "report it to the Controller"):
+            self.assertIn(text, resume)
+        marks = ("activate the workflow", "read back `active` true and the trigger's cron", "prove a run starts",
+                 "once more", "roll the step back")
+        self.assertEqual([resume.index(m) for m in marks], sorted(resume.index(m) for m in marks))
+        x18_cells = steps["X18"].rstrip().rstrip("|").split("|")
+        self.assertIn("see the first run start at the next quarter-hour (pause step 6)", x18_cells[3])
+        self.assertIn("with its run proof (pause step 6", x18_cells[-1])
+        # L1: noted after the wait (no run in flight), compared before the activate, no self-contradicting clause.
+        self.assertIn("no running execution", numbered["3"])
+        self.assertIn("Only now, with no run in flight, note", numbered["4"])
+        for key in ("`xtDay`", "`xtHeld`"):
+            self.assertIn(key, numbered["4"])
+            self.assertNotIn(key, numbered["2"])
+        self.assertIn("must equal the step 4 note", resume)
+        self.assertLess(resume.index("must equal the step 4 note"), resume.index("activate the workflow"))
+        self.assertNotIn("Before the pause, note", pause)
+        self.assertNotIn("changed only by the step's manual run", runbook)
+        # L2: X17 from the follow-ups export only, no `active` true inside a pause, X18 rolled back before X17.
+        x17_cells = steps["X17"].rstrip().rstrip("|").split("|")
+        for text in ("main's merge 9e0a8b4", "never a later export", "inside a live-update pause"):
+            self.assertIn(text, x17_cells[3])
+        self.assertNotIn("`active` true", steps["X17"])
+        rollback = x17_cells[-1]
+        self.assertIn("Inside a live-update pause", rollback)
+        self.assertLess(rollback.index("If X18 already ran, roll X18 back first"), rollback.index("PUT X17's backup"))
+        # L3: the daily repeat of a lasting problem moves to about midnight.
+        owner = runbook[runbook.index("## For the owner"):runbook.index("**In-store uses:**")]
+        self.assertIn("a problem that lasts is emailed again at about midnight each day", owner)
+
     # #512 row 7 (PR 513 G2 L5), #355 rows 9 and 10 (X11-X15 live L1, L2), and the docs of the rows above
     def test_runbook_live_steps_and_docs_for_the_follow_up_rows(self):
         runbook = RUNBOOK.read_text(encoding="utf-8")
