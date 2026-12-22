@@ -434,8 +434,9 @@ class BenefitsBridgeTests(unittest.TestCase):
         self.assertFalse((self.claims / f"{fence}.claim").exists())
 
     def test_extend_moves_only_the_expiry_later(self):
-        self.set_state(members=[member(1, member_type="MEMBER", expiry="2028-01-31T00:00:00.000")])
-        code, out, _, _ = self.save(1, payload(1, kind="extend", expected_expiry="2028-01-31T00:00:00.000"))
+        # INT-AUT268-011: only an end date already past on the order day (new expiry - 24 months) is extended.
+        self.set_state(members=[member(1, member_type="MEMBER", expiry="2026-11-17T00:00:00.000")])
+        code, out, _, _ = self.save(1, payload(1, kind="extend", expected_expiry="2026-11-17T00:00:00.000"))
         self.assertEqual((code, out["readback_expiry_match"], out["fields_unchanged"]), (0, True, True))
         self.assertEqual(self.fake()["written"], [["ExpiryDate"]])
         self.assertEqual(self.fake()["members"][0]["ExpiryDate"], NEW_EXPIRY + ".000")
@@ -458,6 +459,9 @@ class BenefitsBridgeTests(unittest.TestCase):
             # An earlier or equal ExpiryDate.
             (payload(2, kind="extend", expected_expiry="2029-01-31T00:00:00.000"), "benefit_expiry_not_later"),
             (payload(2, kind="extend", expected_expiry=NEW_EXPIRY + ".000"), "benefit_expiry_not_later"),
+            # INT-AUT268-011: a MEMBER still valid on the order day (new expiry - 24 months) is never extended.
+            (payload(2, kind="extend", expected_expiry="2028-01-31T00:00:00.000"), "benefit_member_still_valid"),
+            (payload(2, kind="extend", expected_expiry="2026-11-18T00:00:00.000"), "benefit_member_still_valid"),
             # Shape.
             (payload(1, kind="downgrade"), "benefit_request_invalid"),
             (payload(1, kind="Upgrade"), "benefit_request_invalid"),
