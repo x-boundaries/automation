@@ -1368,6 +1368,17 @@ class JudgeTests(unittest.TestCase):
         self.assertRegex(decided["mail"]["subject"], r"^\[XB health\] [0-9]+ of [0-9]+ jobs need a look, Thu 19 Nov$")
         self.assertEqual(rendered(decided)[0], "")
 
+    def test_a_long_held_xt_till_ledger_is_one_warn_row(self):
+        """#325 row 8: the checker's event for four busy XT till runs in a row passes the closed event check."""
+        expected = dict(settings()["expected"], xt_till_status="on")
+        obs = healthy_obs()
+        obs["xt_till_status_status"].update(result="busy", busy_since="2026-11-18T19:20:11+08:00")
+        event = checker_event(obs, expected=expected)
+        (out,) = validate(event)
+        self.assertIs(out["valid"], True, out)
+        self.assertEqual(job_lines(judge_plan(event), "XT till status"),
+                         ["- XT till status | WARN | 19 Nov | Another command has kept it from running for 3 h"])
+
     def test_every_reason_has_a_sentence_and_every_job_a_label(self):
         code = next(n for n in load()["nodes"] if n["name"] == JUDGE)["parameters"]["jsCode"]
         for job, reasons in health.REASONS.items():

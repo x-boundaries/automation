@@ -3444,7 +3444,7 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[XtConfig, X
         ledger = XtLedger(root, clock=clock)
     except dl.DirectLocalError as exc:
         if exc.code == "ledger_locked_by_another_owner":
-            _emit({"status": "busy", "code": exc.code})  # the hourly run of the hour before is still going
+            _emit({"status": "busy", "code": exc.code})  # another command of this tool holds the ledger
             return 3 if args.command in USE_COMMANDS else 0  # #508: nothing was added or removed: run it again
         _ledger_alert(config, root, clock, environ, transport, args.command)
         _emit({"status": "refused", "code": exc.code})

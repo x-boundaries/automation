@@ -2546,12 +2546,32 @@ class VmJobRunTests(unittest.TestCase):
         self.assertEqual(e["verdict"], "OK")
         # G2 r1 L1 on PR 541: an XT till run that found the run before still holding the ledger did nothing and
         # exited 0 (#508); it is not a failed run. Only the XT till job says busy, and only with exit 0.
-        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00", result="busy"))
+        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:21:09+08:00", result="busy",
+                                                       busy_since="2026-11-18T22:21:09+08:00"))
         self.assertEqual((e["verdict"], e["reasons"]), ("OK", []))
         for job, exit_code in (("member_core", 0), ("xt_till_status", 3)):
             with self.subTest(job=job, exit=exit_code):
-                e = vm_judge(job, task_run_status(job, "2026-11-19T07:16:02+08:00", result="busy", exit=exit_code))
+                e = vm_judge(job, task_run_status(job, "2026-11-19T07:16:02+08:00", result="busy", exit=exit_code,
+                                                  busy_since="2026-11-19T07:16:02+08:00"))
                 self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["status_missing"]))
+
+    def test_a_ledger_held_past_a_few_hours_warns(self):
+        """Row 8: every run since `busy_since` found the XT till ledger held by another command."""
+        def busy(since, finished="2026-11-18T22:20:09+08:00"):
+            e = vm_judge("xt_till_status", task_run_status("xt_till_status", finished, result="busy", busy_since=since))
+            return e["verdict"], e["reasons"], e["count"]
+
+        self.assertEqual(busy("2026-11-18T20:20:07+08:00"), ("OK", [], None))
+        # Four hourly runs in a row, a few seconds short of 3 h apart, count as 3 h.
+        self.assertEqual(busy("2026-11-18T19:20:11+08:00"), ("WARN", ["ledger_held"], 3))
+        self.assertEqual(busy("2026-11-18T10:20:07+08:00"), ("WARN", ["ledger_held"], 12))
+        self.assertEqual(busy("2020-01-01T10:20:07+08:00")[2], 9999)  # n8n accepts at most 10000
+        for bad in (None, "", 7, "2026-11-18T22:20:10+08:00", "2026-11-18 19:20:11", "2026-02-31T19:20:11+08:00"):
+            with self.subTest(busy_since=bad):
+                self.assertEqual(busy(bad)[1], ["status_missing"])
+        e = vm_judge("xt_till_status", task_run_status("xt_till_status", "2026-11-18T22:20:09+08:00",
+                                                       busy_since="2026-11-18T19:20:11+08:00"))
+        self.assertEqual(e["reasons"], ["status_missing"])  # only a busy run says since when
 
     def test_not_installed_jobs_are_not_judged(self):
         e = vm_judge("member_sync", None, expected="not_installed")
@@ -2612,6 +2632,36 @@ class N8nBackupTests(unittest.TestCase):
         obs = health.observe(health.parse_settings(raw_settings(str(tmp), n8n_backup_folder=str(tmp)), NOW),
                              task_reader=lambda p: [], json_reader=lambda p: None, is_dir=lambda p: True)
         self.assertEqual(obs["n8n_backup_newest"], datetime.fromtimestamp(1700003600, SGT))
+
+    def test_the_reader_looks_inside_the_dated_subfolders_of_the_backup_job(self):
+        """Row 10 (live step HG2, 22 Dec 2026): the backup job puts each zip in its own dated subfolder."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def write(path, stamp, data=b"fake"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            os.utime(path, (stamp, stamp))
+
+        def verdict():
+            now = datetime.fromtimestamp(1700100000, SGT)
+            raw = raw_settings(str(tmp), n8n_backup_folder=str(tmp))
+            raw["expected"]["n8n_backup"] = "on"
+            obs = dict(healthy_obs(), n8n_backup_newest=health.newest_zip_time(tmp))
+            e = entry(health.judge(health.parse_settings(raw, now), obs, {}, now), "n8n_backup")
+            return e["verdict"], e["reasons"]
+
+        (tmp / "n8n-production-20231116-0300").mkdir()  # a run that made its folder but no zip
+        self.assertEqual(verdict(), ("WARN", ["backup_missing"]))
+        write(tmp / "n8n-production-20231116-0300" / "n8n-production-20231116-0300.zip", 1700090000, b"")  # an empty zip
+        write(tmp / "n8n-production-20231116-0300" / "notes.txt", 1700090000)
+        write(tmp / "n8n-production-20231116-0300" / "deeper" / "other.zip", 1700090000)  # one level down only
+        self.assertEqual(verdict(), ("WARN", ["backup_missing"]))
+        write(tmp / "n8n-production-20231113-0300" / "n8n-production-20231113-0300.zip", 1700000000)
+        self.assertEqual(verdict(), ("WARN", ["backup_old"]))
+        write(tmp / "n8n-production-20231115-0300" / "n8n-production-20231115-0300.zip", 1700080000)
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700080000, SGT))
+        self.assertEqual(verdict(), ("OK", []))
 
 
 # --------------------------------------------------------------------------------------------- #
