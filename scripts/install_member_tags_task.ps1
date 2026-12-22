@@ -27,6 +27,12 @@ Behaviour:
 - RepoRoot must be a pinned clone, C:\XB\golive\automation-<purpose>-<sha7> at a detached HEAD
   with no changed tracked files (scripts\xb_pinned_clone.ps1). Registering from any other folder
   is refused; the dry run says so. See docs/autocount2-automation/vm_pinned_clones_runbook.md.
+- -StatusDir (#325): the Drive-synced folder that gets a codes-only last_run_status.json after every run,
+  so the daily health check on the server PC can see whether this task still runs. With it the task runs
+  directlocal\xb_task_run_status.py member_tags (the same tool, config, mode and exit code, through the wrapper).
+  The folder must exist and may not be a drive root or inside a state root of the config
+  (scripts\xb_task_run_status_dir.ps1). Without it the task runs the tool directly, as before, and the
+  dry run says the health check cannot see it.
 - The printed XML is exactly the XML that -Register registers. No password or secret is in it.
 
 Windows PowerShell 5.1 compatible. Dry run (the default):
@@ -47,6 +53,7 @@ param(
     [string]$TaskName = "XB-MemberTags",
     [string]$TaskPath = "\XB\",
     [string]$RepoRoot = "",
+    [string]$StatusDir = "",
     [switch]$Disabled,
     [switch]$Register
 )
@@ -81,6 +88,7 @@ if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
 }
 # #117: the task must run from a pinned clone, never a shared checkout that something updates.
 . (Join-Path $PSScriptRoot "xb_pinned_clone.ps1")
+. (Join-Path $PSScriptRoot "xb_task_run_status_dir.ps1")
 $pinProblem = Get-XbPinnedCloneProblem -RepoRoot $RepoRoot
 $scriptPath = Join-Path $RepoRoot "directlocal\xb_member_tags.py"
 if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
@@ -107,6 +115,17 @@ if ($Mode -ceq "apply" -and $summary.tags_write_enabled -ne $true) {
     throw "Mode apply needs tags_write_enabled true in the config (and the owner's OK for the tag step)."
 }
 
+# #325 row 3: with -StatusDir the task runs through the did-it-run wrapper (a codes-only status file for the
+# daily health check). The folder is checked against every state root of the config.
+$statusFolder = ""
+if (-not [string]::IsNullOrEmpty($StatusDir)) {
+    $statusFolder = Resolve-XbTaskRunStatusDir -StatusDir $StatusDir -ConfigPath $ConfigPath
+    $statusWrapperPath = Join-Path $RepoRoot "directlocal\xb_task_run_status.py"
+    if (-not (Test-Path -LiteralPath $statusWrapperPath -PathType Leaf)) {
+        throw "Task-run status wrapper not found under the repository root."
+    }
+}
+
 $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath $TaskPath -ErrorAction SilentlyContinue
 if ($null -ne $existing) {
     throw "Refusing: a scheduled task with this name already exists in $TaskPath. It is never replaced by this installer."
@@ -126,6 +145,10 @@ $startAt = (Get-Date).Date.AddMinutes(11).ToString("yyyy-MM-ddTHH:mm:ss", [Syste
 $enabled = $(if ($Disabled) { "false" } else { "true" })
 $arguments = "`"$scriptPath`" $Mode --config `"$ConfigPath`""
 $description = "#268 member tags ($Mode, book $book), every $IntervalMinutes minutes from 00:11. Write switch tags_write_enabled lives in the config; see member_tags_runbook.md."
+if ($statusFolder) {
+    $arguments = "`"$statusWrapperPath`" member_tags --config `"$ConfigPath`" --status-dir `"$statusFolder`" --mode $Mode"
+    $description += " Through the did-it-run status wrapper (last_run_status.json for the daily health check)."
+}
 $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -183,6 +206,7 @@ $taskXml = @"
 if (-not $Register) {
     Write-Host "Dry run (the default): would register $TaskPath$TaskName"
     Write-Host "Mode $Mode. Book $book; every $IntervalMinutes minutes ($interval) from 00:11, no end; IgnoreNew; PT20M limit; LeastPrivilege; LogonType Password; enabled $enabled."
+    Write-Host $(if ($statusFolder) { "Status file: last_run_status.json in the status folder (did-it-run check for the daily health)." } else { "No -StatusDir: no status file, so the daily health check cannot see whether this task runs." })
     Write-Host (Format-XbPinnedCloneLine $pinProblem)
     Write-Host "Task XML:"
     Write-Host $taskXml
