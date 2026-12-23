@@ -108,7 +108,7 @@ One Google Sheet named `Consignment Price List` in the private Drive folder `Rep
 ### What the check does with it
 
 - **Sales report:** the four headers above are the defaults, so the supplier row needs no `report_columns`. Headers you do set are used instead (`code`, `description`, `desc2`, `qty`). A cost column is never read.
-- **Which invoice line is which item:** by our item code, then our Description 2 (often the supplier's own code), then the description. Codes are compared without capitals, spaces, hyphens and dots. When one step fits several items, the next step chooses among those. Items that still cannot be told apart are compared together if they have the same price, and the note says so. If their prices differ, the line stays unmatched and the result is `MISMATCH`.
+- **Which invoice line is which item:** by our item code, then our Description 2 (often the supplier's own code), then the description. Codes are compared without capitals, spaces, hyphens and dots. When one step fits several items, the next step chooses among those. Items that still cannot be told apart are compared together if they have the same price, and the note says so. If their prices differ, the line stays unmatched and the result is `MISMATCH`. An item that some lines name clearly may not be billed for more units than we report, whatever the other lines say.
 - **What must agree:** the quantity of each item, the unit price of each invoice line within S$0.01 of the list, and the invoice subtotal within S$0.05 of our quantities at list prices. GST, dates and the other rules do not change.
 - **An item without a price for the month:** `CANNOT_CHECK`. The check note names the items.
 - **Where a list price goes:** only into the posting lines of an approval row, which go to the private queue file the AutoCount AP poster reads. It is never in the check note, an email, an alert or the `AP approvals` Sheet, because more people may open those. The note says "unit price differs from the price list" without the figure. As with everything a run reads, n8n keeps the data of a failed run, so that data can hold the list.
@@ -121,7 +121,7 @@ One Google Sheet named `Consignment Price List` in the private Drive folder `Rep
 
 - Any edit of the Sheet counts as a change, also one of another vendor. Without a change nothing new is filed.
 - A filed `MATCH` stays a `MATCH`, whatever happens to the list later.
-- An invoice number that was filed with two different PDFs stays a `MISMATCH`: a person decides which one counts.
+- An invoice number that was filed with two different PDFs stays a `MISMATCH`, also when a run stopped before its note was stored: a person decides which one counts.
 - The invoice email keeps its `Automation/Needs review` label after a new `MATCH`, because the check never removes labels. Take it off by hand.
 
 ## Accounts notice (the XB Accounts Notice Email sub-workflow)

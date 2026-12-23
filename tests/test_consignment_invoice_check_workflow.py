@@ -1217,6 +1217,36 @@ class PriceListMatchingTests(unittest.TestCase):
         self.assertEqual([(d["item"], d["problem"], d["report_qty"], d["invoice_qty"]) for d in c["diffs"]],
                          [("FAKE0301 + FAKE0302 Trail Tee S", "QTY_DIFFERS", 3, 4)])
 
+    def test_a_shared_line_never_hides_the_units_of_a_known_item(self) -> None:
+        def result(goods, lines) -> dict:
+            text = invoice_text([(code, desc, qty, 30.00) for code, desc, qty in lines])
+            return list_checked(text=text, rows=vendor_export(goods), sheet=price_sheet(price_rows(goods)))["json"]
+
+        def tees(*rows) -> list[tuple]:
+            return [("FAKE030" + str(i), "Trail Tee " + name, "TEE-1", qty, 30.00, "") for i, (name, qty) in enumerate(rows, 1)]
+
+        # Every bill has the right number of units and the right amount in all.
+        cases = {
+            "5 of S by our code, we report 3": (tees(("S", 3), ("M", 3)), [("FAKE0301", "Tee", 5), ("TEE1", "Tee", 1)],
+                                                ("FAKE0301 Trail Tee S", 3, 5)),
+            "the same on two lines": (tees(("S", 3), ("M", 3)), [("FAKE0301", "Tee", 3), ("FAKE0301", "Tee", 2), ("TEE1", "Tee", 1)],
+                                      ("FAKE0301 Trail Tee S", 3, 5)),
+            "5 that can only be the two S, we report 4": (tees(("S", 2), ("S", 2), ("M", 4)), [("TEE1", "Trail Tee S", 5), ("TEE1", "Tee", 3)],
+                                                          ("FAKE0301 + FAKE0302 Trail Tee S", 4, 5)),
+            "3 of S credited, 1 came back": (tees(("S", -1), ("M", 3)), [("FAKE0301", "Tee", -3), ("TEE1", "Tee", 5)],
+                                             ("FAKE0301 Trail Tee S", -1, -3)),
+        }
+        for name, (goods, lines, found) in cases.items():
+            with self.subTest(name):
+                c = result(goods, lines)
+                self.assertEqual((c["result"], c["reasons"]), ("MISMATCH", ["QTY_DIFFERS"]))
+                self.assertEqual([(d["item"], d["report_qty"], d["invoice_qty"]) for d in c["diffs"]], [found])
+        # As many as we report, or fewer with the rest on the shared line, is no difference.
+        for lines in ([("FAKE0301", "Tee", 3), ("TEE1", "Tee", 3)], [("FAKE0301", "Tee", 2), ("TEE1", "Tee", 4)]):
+            self.assertEqual(result(tees(("S", 3), ("M", 3)), lines)["result"], "MATCH", lines)
+        returned = [("FAKE0301", "Tee", -1), ("TEE1", "Tee", 3)]
+        self.assertEqual(result(tees(("S", -1), ("M", 3)), returned)["result"], "MATCH")
+
     def test_an_unknown_item_is_named_from_both_sides(self) -> None:
         c = list_checked(text=goods_invoice(changed(GOODS, 1, code="ZZ-99", desc="Something else")))["json"]
         self.assertEqual([(d["item"], d["problem"]) for d in c["diffs"]],
@@ -1318,6 +1348,29 @@ class PriceListFilingTests(unittest.TestCase):
             summary = note["json"]["summary"]
             self.assertEqual((summary["result"], summary["notice"]["ref"]), ("MISMATCH", self.REF + suffix))
             self.assertIn("already filed for this supplier with a different PDF", note_text(note))
+
+    def test_a_run_that_stopped_before_its_note_still_sees_the_other_pdf(self) -> None:
+        # Drive holds the PDF of the stopped run, but no check note for it.
+        first, second = list_checked(), list_checked(pdf=PDF_BYTES + b"another file")
+        filed_first, filed_second = ok(decide(first)), ok(decide(second, self.filed(ok(decide(first)))))
+        # The second PDF stopped; or the first one stopped, and is run again after the second came.
+        for name, check, stopped, other, suffix in (("second PDF", second, filed_second, filed_first, "-c2"),
+                                                    ("first PDF, run again later", first, filed_first, filed_second, "")):
+            with self.subTest(name):
+                (note,) = ok(decide(check, self.filed(stopped[:1], *other)))
+                summary = note["json"]["summary"]
+                self.assertEqual((summary["result"], summary["notice"]["kind"], summary["notice"]["ref"]),
+                                 ("MISMATCH", "CONSIGN_REVIEW", self.REF + suffix))
+                self.assertEqual(summary["stored_invoice_id"], "FIRST0")
+                self.assertIn("already filed for this supplier with a different PDF", note_text(note))
+        # Also when the check itself could not be done.
+        unpriced = list_checked(pdf=PDF_BYTES + b"another file", sheet=price_sheet([]))
+        (note,) = ok(decide(unpriced, self.filed(filed_second[:1], *filed_first)))
+        self.assertEqual(note["json"]["summary"]["result"], "CANNOT_CHECK")
+        self.assertIn("already filed for this supplier with a different PDF", note_text(note))
+        # One PDF alone: the stopped run is finished as a MATCH.
+        (note,) = ok(decide(first, self.filed(filed_first[:1])))
+        self.assertEqual((note["json"]["summary"]["result"], note["json"]["summary"]["notice"]["ref"]), ("MATCH", self.REF))
 
     def test_notices_fit_the_accounts_service(self) -> None:
         for check in (list_checked(), list_checked(sheet=price_sheet([])), list_checked(text=goods_invoice(changed(GOODS, 1, qty=5, price=26.05)))):
