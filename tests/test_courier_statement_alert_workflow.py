@@ -18,6 +18,9 @@ import unittest
 from datetime import date
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.email_subjects import alert_subject  # noqa: E402
 WORKFLOW = ROOT / "n8n-workflows" / "courier_statement_alert.workflow.json"
 TEMPLATE = ROOT / "n8n-workflows" / "xt_till_status_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -180,6 +183,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             self.assertEqual(j["key"], "sign_in:%s:2026-12-06" % body["reason"])
             report = j["report"]
             self.assertEqual((report["title"], report["status"]), ("Courier needs you to sign in again", "TO DO"))
+            self.assertEqual(alert_subject(SYSTEM, report["title"]), "[ Courier Statements ] Courier Needs You to Sign in Again")
             (section,) = report["sections"]
             (row,) = section["rows"]
             self.assertEqual(row["cells"][:2], ["Courier sign-in", "TO DO"])
