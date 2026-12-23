@@ -508,34 +508,31 @@ def check_missed_event(event: Mapping[str, Any]) -> None:
     _require(len(cases) + event["more"] <= event["open_count"], "missed_event_more_invalid")
 
 
-def announced_key(case: Mapping[str, Any]) -> str:
-    """What the state remembers of a sent case. A near number's case can be
-    replaced by the same-number case of the same sign-up (same case ref, other
-    instructions), so it is remembered apart and the new one is sent too."""
-
-    return case["case_ref"] + ("/near" if case["code"] == NEAR_NUMBER_CODE else "")
-
-
 def read_missed_state(out_dir: Path) -> dict[str, Any]:
     try:
         state = json.loads((out_dir / MISSED_STATE_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         state = None
     if not isinstance(state, dict) or state.get("schema") != MISSED_STATE_SCHEMA:
-        return {"announced": [], "monday": None}
+        return {"announced": [], "monday": None, "unanswered": None}
     announced = state.get("announced")
     monday = state.get("monday")
+    unanswered = state.get("unanswered")
+    if not (isinstance(unanswered, dict) and isinstance(unanswered.get("email"), str) and isinstance(unanswered.get("cases"), list)):
+        unanswered = None
     return {"announced": [r for r in announced if isinstance(r, str)] if isinstance(announced, list) else [],
-            "monday": monday if isinstance(monday, str) and DAY_RE.fullmatch(monday) else None}
+            "monday": monday if isinstance(monday, str) and DAY_RE.fullmatch(monday) else None, "unanswered": unanswered}
 
 
-def write_missed_state(out_dir: Path, announced: list[str], monday: str | None, last: Mapping[str, Any]) -> None:
-    """Temp file then replace, inside the output folder only (as the error alert's state)."""
+def write_missed_state(out_dir: Path, announced: list[str], monday: str | None, last: Mapping[str, Any],
+                       unanswered: Mapping[str, Any] | None = None) -> None:
+    """Temp file then replace, inside the output folder only (as the error alert's state).
+    ``unanswered``: the last email that got no 200 (which email, its case refs)."""
 
     target = out_dir / MISSED_STATE_NAME
     temp = target.with_name(target.name + ".tmp")
     state = {"schema": MISSED_STATE_SCHEMA, "announced": sorted(set(announced))[-MISSED_ANNOUNCED_MAX:], "monday": monday,
-             "last": dict(last)}
+             "last": dict(last), "unanswered": dict(unanswered) if unanswered else None}
     try:
         temp.unlink(missing_ok=True)
         with open(temp, "x", encoding="utf-8") as handle:
@@ -574,17 +571,19 @@ def post_event(send: Mapping[str, Any], event: Mapping[str, Any], cred_reader: C
 def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: datetime,
                      cred_reader: Callable[[str], str] | None = None,
                      poster: Callable[[str, Mapping[str, str], bytes, int], int] | None = None) -> tuple[str, int | None]:
-    """(status, HTTP status). Never raises. New cases go out once (on the day each is found, and
-    once more when the right number replaces a near number's case); on a
-    Monday one reminder lists every open case, once that day. A case leaves the state when it is no
-    longer open (linked or dismissed). No open case, no email."""
+    """(status, HTTP status). Never raises. New cases go out once, on the day each is found (the
+    right number that takes a near number's place is a new case); on a Monday one reminder lists
+    every open case, once that day. A case leaves the state when it is no longer open (linked or
+    dismissed). No open case, no email. #268 row 74: after a POST without a 200 the email may still
+    have gone out, and the sender answers 200 to a repeat within 60 minutes without mailing it. So
+    the retry carries the same cases only; a case found since goes in the next email."""
 
     out_dir: Path | None = None
     local = now.astimezone(SGT)
     day = local.strftime("%Y-%m-%d")
     cases = list(open_cases["cases"]) if isinstance(open_cases, Mapping) else []
-    keys = {announced_key(case) for case in cases}
-    state = {"announced": [], "monday": None}
+    keys = {case["case_ref"] for case in cases}
+    state: dict[str, Any] = {"announced": [], "monday": None, "unanswered": None}
 
     def finish(result: str, http_status: int | None = None, announced: list[str] | None = None,
                monday: str | None = None) -> tuple[str, int | None]:
@@ -592,7 +591,8 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
             return result, http_status
         last = {"at": local.strftime("%Y-%m-%dT%H:%M"), "status": result, "http_status": http_status, "open_cases": len(cases)}
         try:
-            write_missed_state(out_dir, [k for k in state["announced"] if k in keys] + (announced or []), monday or state["monday"], last)
+            write_missed_state(out_dir, [k for k in state["announced"] if k in keys] + (announced or []), monday or state["monday"], last,
+                               state["unanswered"])
         except AlertError:
             return "state_write_failed", http_status
         return result, http_status
@@ -609,19 +609,24 @@ def missed_after_run(open_cases: Mapping[str, Any], sync_config: str, *, now: da
         except AlertError:
             return "output_dir_invalid", None
         state = read_missed_state(out_dir)
-        new = [case for case in cases if announced_key(case) not in state["announced"]]
+        new = [case for case in cases if case["case_ref"] not in state["announced"]]
         monday = local.weekday() == 0 and state["monday"] != day
         if not new and not monday:
             return finish("none")
         if not settings["send"]["enabled"]:
             return finish("disabled")
-        pool = cases if monday else new
-        listed = pool[:MISSED_CASES_MAX]
+        pool, email = (cases, f"monday:{day}") if monday else (new, "new")
+        before = state["unanswered"]["cases"] if state["unanswered"] and state["unanswered"]["email"] == email else []
+        listed = [case for case in pool if case["case_ref"] in before] or pool[:MISSED_CASES_MAX]
         event = build_missed_event("monday" if monday else "new", listed, more=len(pool) - len(listed),
                                    open_count=max(len(cases), int(open_cases["open_count"])), now=now)
         result, http_status = post_event(settings["send"], event, cred_reader, poster)
+        refs = [case["case_ref"] for case in listed]
         if result == "sent":
-            return finish("sent", http_status, [announced_key(case) for case in listed], day if monday else None)
+            state["unanswered"] = None
+            return finish("sent", http_status, refs, day if monday else None)
+        if result == "send_failed":
+            state["unanswered"] = {"email": email, "cases": refs}
         return finish(result, http_status)
     except Exception:  # noqa: BLE001 - a missed-match bug must never change the sync's result
         try:

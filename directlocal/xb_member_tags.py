@@ -22,7 +22,8 @@ What one run does (``observe`` or ``apply``)
    ``{write_customers}`` or exactly ``{read_customers, write_customers}``).
 2. Reads two link ledgers read-only (SQLite ``mode=ro``, ``query_only``,
    never copied or written): the #155 sign-up sync's ``links`` and the #268
-   member core's active claim links, plus the member core's voided pairs.
+   member core's active claim links, plus the member core's voided pairs and
+   the pairs whose link in the sync was undone (``link-pair --undo``).
 3. Reads AutoCount read-only through the type move's guarded reads (scan of
    ``MEMBER``, ``GUEST`` and ``Default``: MemberNo, IsActive, ExpiryDate),
    plus a capped single read of a linked member found in no scan. The read
@@ -33,7 +34,8 @@ What one run does (``observe`` or ``apply``)
 5. Decides per customer (design 1.6): the tag goes on only for one clean link
    to an active ``MEMBER`` whose expiry is today or later (Singapore date); it
    comes off only on a positive fact (inactive, expired, not a ``MEMBER``, or
-   the customer's only link was voided by the member core). Everything else is
+   the customer's only link was voided by the member core or undone in the
+   sync). Everything else is
    left alone with an alert.
 6. ``apply`` only (switch ``tags_write_enabled``, per-run caps, volume guard,
    ``STOP`` file; for the birthday tag also ``bday_tag_enabled``, its own caps,
@@ -403,6 +405,26 @@ def read_sync_links(config: TagsConfig) -> list[tuple[str, str]]:
                        lambda conn: [(row[0], row[1]) for row in sync.read_effective_links(conn, root)])
 
 
+def read_undone_pairs(config: TagsConfig) -> list[tuple[str, str]]:
+    """#268 row 60: the pairs ``(customer_gid, member_no_key)`` whose link was
+    undone (``link-pair --undo``). No undo file: none."""
+
+    root = Path(config.member_sync_state_root)
+    return _read_input(root / SYNC_LEDGER_FILE, "sync_ledger", SYNC_LEDGER_VERSIONS, config, None, lambda conn: sync.read_undone_pairs(conn, root))
+
+
+def read_inputs(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
+    """``(sync_links, active_claims, voided_pairs)`` for a run. #268 row 60:
+    an undone pair counts as voided while its customer has no link, so
+    without a claim both tags come off, and the discount with them."""
+
+    undone = read_undone_pairs(config)  # before the links: a pair linked again in between is a link, never voided
+    sync_links = read_sync_links(config)
+    active, voided = read_member_core(config)
+    linked = {gid for gid, _ in sync_links}
+    return sync_links, active, voided + [pair for pair in undone if pair[0] not in linked]
+
+
 def read_member_core(config: TagsConfig) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """The member core v2 ledger: active claims ``(customer_gid, member_no)``
     and voided pairs ``(customer_gid, member_no_key)``."""
@@ -450,7 +472,8 @@ def read_member_core_traveller_type(config: Any) -> tuple[str | None, str | None
 class LinkSet:
     """``basis``: customer -> (MemberNo, ``sync155`` or ``claim``) for one
     clean link; ``conflicts``: customer -> conflict code (left alone);
-    ``voided``: customers that hold a pair the member core voided."""
+    ``voided``: customers that hold a pair the member core voided or whose
+    link in the sync was undone."""
 
     basis: dict[str, tuple[str, str]]
     conflicts: dict[str, str]
@@ -1268,7 +1291,7 @@ class TagsEngine:
         self.ledger = ledger
         self.shopify = shopify
         self.ac2 = ac2
-        self._inputs = inputs or (lambda: (read_sync_links(config), *read_member_core(config)))
+        self._inputs = inputs or (lambda: read_inputs(config))
         self.reads = 0
         self.month_now: str | None = None
         self.today: date | None = None
