@@ -39,7 +39,7 @@ import test_member_benefits as core  # noqa: E402
 import test_member_removals as removals  # noqa: E402
 
 SHOP_DOMAIN = "shop.example.com"
-BIRTHDAY = {"namespace": "membership", "key": "birthday_month"}
+MONTH_FIELD = {"namespace": "membership", "key": "birthday_month"}  # where Shopify keeps the month: a field name, no one's data
 LM = core.LM
 NO_CLAIMS = types.SimpleNamespace(by_gid={}, by_key={})  # the member core's claims, as the sync reads them
 
@@ -58,7 +58,7 @@ class EmailShopify(core.FakeShopify):
 
     def execute(self, query, variables):
         assert query == bm.CONTACT_QUERY and query in bm.READ_QUERIES
-        assert (variables["birthdayNamespace"], variables["birthdayKey"]) == (BIRTHDAY["namespace"], BIRTHDAY["key"])
+        assert (variables["birthdayNamespace"], variables["birthdayKey"]) == (MONTH_FIELD["namespace"], MONTH_FIELD["key"])
         self.calls.append(("contact", variables["id"]))
         if self.fail_contact:
             raise direct.ShopifyDirectError(self.fail_contact)
@@ -185,7 +185,7 @@ class Base(core.Base):
 
     # -- the world -----------------------------------------------------------------
     def settings(self, mode: str = "on", **changes) -> None:
-        value = {"schema": ef.SETTINGS_SCHEMA, "mode": mode, "shop_email_domains": [SHOP_DOMAIN], "birthday_month_metafield": BIRTHDAY, **changes}
+        value = {"schema": ef.SETTINGS_SCHEMA, "mode": mode, "shop_email_domains": [SHOP_DOMAIN], "birthday_month_metafield": MONTH_FIELD, **changes}
         (self.root / ef.SETTINGS_FILE).write_text(json.dumps(value), encoding="utf-8")
 
     def signed_up(self, n: int = 1, *, code: str = "older_member_phone_and_name", origin: str = "matched", online: str | None = "default",
@@ -887,14 +887,14 @@ class SwitchTests(Base):
         self.assertEqual(self.book.saves, 0)
 
     def test_settings_are_refused_never_guessed(self):
-        good = {"schema": ef.SETTINGS_SCHEMA, "mode": "on", "shop_email_domains": [SHOP_DOMAIN], "birthday_month_metafield": BIRTHDAY}
-        self.assertEqual(ef.parse_settings(good), ef.Settings("on", (SHOP_DOMAIN,), BIRTHDAY, 3))
+        good = {"schema": ef.SETTINGS_SCHEMA, "mode": "on", "shop_email_domains": [SHOP_DOMAIN], "birthday_month_metafield": MONTH_FIELD}
+        self.assertEqual(ef.parse_settings(good), ef.Settings("on", (SHOP_DOMAIN,), MONTH_FIELD, 3))
         bad = {
             "keys": [{**good, "extra": 1}, {k: v for k, v in good.items() if k != "birthday_month_metafield"}, [], None],
             "schema": [{**good, "schema": "v0"}],
             "mode": [{**good, "mode": value} for value in ("ON", True, None, ["on"])],
             "shop_email_domains": [{**good, "shop_email_domains": value} for value in ([], None, "example.com", ["Example.com"], [1])],
-            "birthday_month_metafield": [{**good, "birthday_month_metafield": value} for value in (None, {}, {**BIRTHDAY, "type": "x"},
+            "birthday_month_metafield": [{**good, "birthday_month_metafield": value} for value in (None, {}, {**MONTH_FIELD, "type": "x"},
                                                                                                {"namespace": "A b", "key": "x"})],
             "max_saves_per_run": [{**good, "max_saves_per_run": value} for value in (0, 11, "3", True, None)],
         }
@@ -926,12 +926,12 @@ class SwitchTests(Base):
     def test_the_contact_read_is_a_pinned_read_and_checks_its_shape(self):
         self.assertIn(bm.CONTACT_QUERY, bm.READ_QUERIES)
         self.assertNotIn("mutation", bm.CONTACT_QUERY)
-        self.assertIsNone(self.shopify.contact(core.customer_gid(9), BIRTHDAY))
+        self.assertIsNone(self.shopify.contact(core.customer_gid(9), MONTH_FIELD))
         self.shopify.contacts[core.customer_gid(9)] = {"firstName": 1, "lastName": None, "defaultEmailAddress": [], "birthday": None}
-        self.assertEqual(self.shopify.contact(core.customer_gid(9), BIRTHDAY), ef.Contact(None, None, None, None))
+        self.assertEqual(self.shopify.contact(core.customer_gid(9), MONTH_FIELD), ef.Contact(None, None, None, None))
         self.shopify.contacts[core.customer_gid(9)] = ["not a customer"]
         with self.assertRaises(direct.ShopifyDirectError):
-            self.shopify.contact(core.customer_gid(9), BIRTHDAY)
+            self.shopify.contact(core.customer_gid(9), MONTH_FIELD)
         self.shopify.contacts.clear()
         for value in (ef.Contact("Fake", "Member", email(1), None), ef.EmailRead(True, email_digest="x"), ef.Link("gid", "no", "o", "c", "t")):
             self.assertRegex(repr(value), r"^[A-Za-z]+\(\)$")
