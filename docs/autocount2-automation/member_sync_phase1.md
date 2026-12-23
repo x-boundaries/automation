@@ -170,7 +170,7 @@ instead; after it, every create also raises `created_after_wait`.
 | Round 7: that MemberNo exists, outside the window | No link, no create (pending `SKIPPED`); alert with the MemberNo masked to its last 3 characters | `memberno_exists_outside_window` |
 | XT till status slice S4 (only with `xt_state_root`): that MemberNo exists outside the window, and the XT till status tool created exactly that record for exactly this Shopify customer (its ledger, read only) | Link, no create, no alert. AutoCount -> Shopify applies the same rule when it finds the traveller's customer by phone (the record is out of scope while it is on the traveller type; the daily out-of-scope recheck decides it once it is `GUEST`) | `xt_created_record` |
 | Round 7: that MemberNo exists, but a time is missing or unreadable | No link, no create (pending `SKIPPED`); alert | `created_time_missing` |
-| #268 row 56: a MemberNo is the phone typed with a `+` in front (`+65` or a foreign number), no MemberNo has a number form above, and the name rule below does not match | Never a second member: decided by time exactly as the four rows above (link inside the window, else no link, no create and the alert). With a matching name it links whatever the time, as before. Only `+` and the digits: a `+` number typed with spaces or dashes is not found | the codes of the rows above |
+| A MemberNo is the phone typed with a `+` in front (`+65` or a foreign number), no MemberNo has a number form above, and the name rule below does not match | Never a second member: decided by time exactly as the four rows above (link inside the window, else no link, no create and the alert). With a matching name it links whatever the time, as before. Only `+` and the digits: a `+` number typed with spaces or dashes is not found | the codes of the rows above |
 | No MemberNo is the phone, but the phone is in AC2 otherwise (MobilePhone normalises to it, or the 8 digits are embedded in a longer MemberNo) and the name rule below matches | Link, no create | `phone_and_name_match` |
 | Several such records match the name | Skip (never guessed, never merged) | `phone_on_multiple_records` |
 | Phone matches that way, the name rule does not match (people sharing a phone) | Create with `<phone digits><FIRST+LAST letters A-Z>` truncated to 20 characters | `shared_phone_name_fallback` |
@@ -538,7 +538,7 @@ Unknown keys, at the top level or nested, are refused.
 | `backfill_members_max_per_hour` | `null` | #155 BF2b: 1-60 writes (all kinds, from the ledger) in any 60 minutes that a backfill call may reach before it stops (`backfill_hour_cap_reached`). `null`: 4 x `max_writes_per_run` (20), the BF2a cap. Set both in the backfill's own config copy for a sitting, with the daily summary's `backfill_members_window` declaring the same caps and dates (a backfill create outside a declared window, or over its caps, stops the next summary) |
 | `member_core_state_root` | `null` | #155 slice BF1: the member core's (#268) state root. When set, the backfill and `coverage` read its active claim links read-only (its ledger version must be 2, the one this module knows, else `member_core_ledger_version_unknown` before any decision; its meta must be the member core's, bound to the same book and store); a member is then linked if either ledger says so. A pair staff unlinked there is never linked by the backfill. `null`: not read, and the output says `"member_core_ledger": "not_configured"`. Must not be this sync's own `state_root` |
 | `xt_state_root` | `null` | XT till status slice S4: the XT till status tool's state root. When set, every sync run reads that tool's ledger once at its start, read-only (version 2, bound to the same book, store and domain), for the records it created, and links a traveller's sign-up to one (matching rules, `xt_created_record`). A ledger that cannot be read is counted (`xt_ledger_unreadable`) and the sync decides as before (the alert, an operator links by hand). Must differ from `state_root` and `member_core_state_root`. `check-config` adds `xt_state_root_set: true` only when set |
-| `member_tags_state_root` | `null` | #268 row 55: the member tags tool's state root. Used only by `import-sitting`, which takes that tool's lock there and writes nothing else. Only in the import's own config copy, never in the 15-minute task's live config. Must differ from the three roots above. `check-config` adds `member_tags_state_root_set: true` only when set |
+| `member_tags_state_root` | `null` | The member tags tool's state root. Used only by `import-sitting`, which takes that tool's lock there and writes nothing else. Only in the import's own config copy, never in the 15-minute task's live config. Must differ from the three roots above. `check-config` adds `member_tags_state_root_set: true` only when set |
 | `forms_watch_enabled` | `false` | #155 slice FH1: the forms watch (section "Forms watch" below): each run, after both directions, reads the copy records of customers tagged `xb-form-signup` and counts them. Reads only: no Shopify, AutoCount or n8n write, no new scope |
 | `forms_watch_since` | `null` | #155 FH1: a Singapore date `YYYY-MM-DD`, required when the watch is on (`sync_config_forms_watch_since_required`); records of customers updated before it are never read |
 | `forms_watch_max_pages` | `4` | #155 FH1: 1-20 pages of 50 customers per run; also bounds the K6 email reads (pages x 50 a run) |
@@ -1489,7 +1489,7 @@ phone for the probe (design 6.1).
 6. Resume the three tasks (S6 is live). Watch the next run, then
    `digest --hours 1` after about an hour.
 7. **Batches:** on the live book `backfill-members --apply` is refused
-   (`import_sitting_required`, #268 row 55): use `import-sitting` ("An import
+   (`import_sitting_required`): use `import-sitting` ("An import
    sitting" below), which holds the tasks itself. Stop file ready. Before the first sitting,
    declare the window in the daily summary settings
    (`backfill_members_window`: the sitting dates and the caps below) and set
@@ -1596,7 +1596,7 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   | 9 digits alone | none: till generator numbers and Singapore numbers with one digit too many look the same |
   | Letters, spaces or `-` in or after the number | none |
   | Another member's number with a digit 2-9 added | held for a person (`bf2_phone_shared_in_ac2`) |
-  | Another member's Singapore 8 digits with more digits added, however that member's own number is typed: with `65`, `+65` or `0065`, brackets, spaces, any dash, or words or digits after it (#268 row 58) | held for a person (`bf2_phone_shared_in_ac2`) |
+  | Another member's Singapore 8 digits with more digits added, however that member's own number is typed: with `65`, `+65` or `0065`, brackets, spaces, any dash, or words or digits after it | held for a person (`bf2_phone_shared_in_ac2`) |
 
   Foreign mobiles are valid member numbers (owner): a member number that reads
   as a full foreign number is never taken for a Singapore one, and is sent in full.
@@ -1695,8 +1695,8 @@ the member core's and the tags tool's roots, 200 members read a call
 task's config is never changed. Uninstalling the app at the end removes all
 write power.
 
-**An import sitting: the member tools are held by the import itself (#268
-row 55).** `import-sitting` runs the import's calls back to back. From before
+**An import sitting: the member tools are held by the import itself.**
+`import-sitting` runs the import's calls back to back. From before
 the first call until the end it holds the three tools that must not run in
 between: the member sync (`XB-MemberSync`), the member core
 (`XB-MemberBenefits`) and the member tags task (at :11 of the even hours; it
