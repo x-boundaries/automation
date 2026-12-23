@@ -720,6 +720,8 @@ class EmailFill:
     def _consider(self, link: Link, code: str, found: Sequence[sync.Ac2Member]) -> None:
         pair, member = link.pair, found[0] if len(found) == 1 else None
         doubt = member_doubt(member)
+        if doubt == "email_already_there" and self._ours_for_another_customer(pair, member.email_address):
+            doubt = "email_waits_for_take_back"
         if doubt is not None:
             self._mark(pair, link.member_no, "closed" if doubt == "email_already_there" else "open", doubt)
             return
@@ -754,6 +756,17 @@ class EmailFill:
             return
         self._save(pair, {"kind": "fill", "member_no": link.member_no, "email": email, "email_digest": email_fingerprint(salt, email),
                           "expected_last_modified_local": read.last_modified_local, "salt": salt}, "email_filled")
+
+    def _ours_for_another_customer(self, pair: Pair, email: str) -> bool:
+        """The email on this member is one this tool wrote for another
+        customer (a wrong link since put right) and has not taken back yet."""
+
+        for other, row in self._pairs().items():
+            if other[1] == pair[1] and row["state"] == "filled":
+                fill = self.c.record.landed_fill(other)
+                if email_fingerprint(fill["salt"], email) == fill["email_digest"]:
+                    return True
+        return False
 
     # -- the one save ------------------------------------------------------------------
     def _save(self, pair: Pair, payload: dict[str, Any], done_code: str) -> None:

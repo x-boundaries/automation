@@ -219,6 +219,18 @@ class Base(core.Base):
             conn.execute(f"INSERT INTO lu.pair_relinks({sync.LINK_COLUMNS}) VALUES (?, ?, ?, 'matched', ?, ?)",
                          (core.customer_gid(n), no, sync.member_no_key(no), sync.LINK_PAIR_CODE, dl.ts(self.now)))
 
+    def right_person(self, n: int) -> int:
+        """Customer n + 10 is who member n really is: the owner links them by
+        hand after the wrong link of customer n was undone."""
+
+        no, right = core.sg(n), n + 10
+        self.shopify.contacts[core.customer_gid(right)] = {
+            "firstName": "Fake", "lastName": "Rightful", "defaultEmailAddress": {"emailAddress": email(right)}, "birthday": None}
+        with self.sync_ledger.tx() as conn:
+            conn.execute(f"INSERT INTO lu.pair_relinks({sync.LINK_COLUMNS}) VALUES (?, ?, ?, 'matched', ?, ?)",
+                         (core.customer_gid(right), no, sync.member_no_key(no), sync.LINK_PAIR_CODE, dl.ts(self.now)))
+        return right
+
     def staff_types(self, no: str, value: str | None) -> None:
         self.book.members[no].update(email=value, last_modified="2026-11-25T10:00:00.500")
 
@@ -250,6 +262,10 @@ class Base(core.Base):
 
     def pair(self, n: int = 1) -> dict:
         return {"customer_ref": self.ledger.ref("c", core.customer_gid(n)), "member_last3": core.sg(n)[-3:]}
+
+    def pair_on(self, customer: int, no: str) -> dict:
+        self.engine()
+        return {"customer_ref": self.ledger.ref("c", core.customer_gid(customer)), "member_last3": no[-3:]}
 
     def undo_email(self, n: int = 1, *, apply: bool = True) -> dict:
         return self.engine().email_undo(**self.pair(n), everything=False, apply=apply)
@@ -564,6 +580,40 @@ class TakeBackTests(Base):
         self.assertEqual((self.email_of(no), result["counts"]["email_taken_back_before"]), (None, 1))
         self.assertEqual([kind for kind, _ in self.book.email_saves], ["fill", "take_back"])
 
+    def test_five_wrong_links_put_right_at_once_all_get_the_right_email(self):
+        """More take-backs than one run may save: the right person's pair
+        waits for the wrong email to go, instead of being closed by it."""
+
+        numbers = [self.signed_up(n) for n in range(1, 6)]
+        self.settings(max_saves_per_run=10)
+        self.run_apply()
+        self.assertEqual([self.email_of(no) for no in numbers], [email(n) for n in range(1, 6)])
+        for n in range(1, 6):
+            self.undo_link(n)
+            self.right_person(n)
+        self.settings(max_saves_per_run=3)
+        first = self.run_apply()
+        for _ in range(3):
+            self.later()
+            self.run_apply()
+        self.assertEqual([self.email_of(no) for no in numbers], [email(n + 10) for n in range(1, 6)])
+        self.assertEqual({self.pair_state(n + 10) for n in range(1, 6)}, {("filled", "email_filled")})
+        self.assertEqual(first["counts"]["email_waits_for_take_back"], 2)
+        self.assertEqual(len(self.book.email_saves), 15)  # five wrong, five taken back, five right
+
+    def test_only_our_own_email_on_the_record_is_waited_for(self):
+        """Staff typed over the wrong email: theirs closes the right pair,
+        though the wrong pair still counts as filled."""
+
+        no = self.filled()
+        self.undo_link(1)
+        right = self.right_person(1)
+        self.staff_types(no, "typed.by.staff@example.com")
+        self.settings("attended")
+        self.assertEqual(self.engine().email_fill(**self.pair_on(right, no), apply=True, max_members=1)["counts"], {"email_already_there": 1})
+        self.assertEqual((self.pair_state(1)[0], self.pair_state(right)[0]), ("filled", "closed"))
+        self.assertEqual(self.email_of(no), "typed.by.staff@example.com")
+
     def test_undone_and_linked_again_before_the_next_run_keeps_the_email(self):
         no = self.filled()
         self.undo_link(1)
@@ -666,6 +716,23 @@ class UnknownResultTests(Base):
         self.later()
         result = self.run_apply()
         self.assertEqual((result["counts"]["email_resolved_saved"], result["counts"]["upgraded"]), (1, 1))
+
+    def test_an_unknown_result_is_settled_also_under_stop(self):
+        """The runbook's way back to older code: settle first, ``STOP`` on."""
+
+        for by in ("apply", "email-fill"):
+            with self.subTest(by):
+                self.lost("lost_saved")
+                self.settings("attended")
+                (self.root / bm.STOP_FILE).touch()
+                self.later()
+                saves = list(self.book.email_saves)
+                result = self.run_apply() if by == "apply" else self.engine().email_fill(**self.pair(), apply=True, max_members=1)
+                self.assertEqual((result["counts"]["email_resolved_saved"], self.pair_state()[0]), (1, "filled"))
+                self.assertEqual((self.book.email_saves, self.book.saves), (saves, 0))
+            self.tearDown()
+            self.doCleanups()
+            self.setUp()
 
     def test_a_held_save_is_released_after_a_look(self):
         no = self.signed_up()
@@ -857,6 +924,32 @@ class SwitchTests(Base):
             self.doCleanups()
             self.setUp()
 
+    def test_a_stop_file_made_during_the_last_read_stops_the_save(self):
+        """``STOP`` appears after every earlier look, for a fill and for a
+        take-back: nothing is saved, and no save is put on record."""
+
+        no = self.signed_up()
+        self.settings()
+        read_member, stop = self.book.email_member, self.root / bm.STOP_FILE
+
+        def read_then_stop(member_no, salt):
+            read = read_member(member_no, salt)
+            stop.touch()
+            return read
+        for kind, before, after in (("fill", None, email(1)), ("take_back", email(1), None)):
+            with self.subTest(kind):
+                saves = list(self.book.email_saves)
+                self.book.email_member = read_then_stop
+                result = self.run_apply()
+                self.book.email_member = read_member
+                self.assertEqual((self.email_of(no), self.book.email_saves, result["stopped"]), (before, saves, "stop_file_present"))
+                self.assertEqual(self.record("SELECT COUNT(*) FROM writes WHERE kind = ?", kind), [(0,)])
+                stop.unlink()
+                self.run_apply()
+                self.assertEqual((self.email_of(no), self.book.email_saves), (after, [*saves, (kind, no)]))
+            if kind == "fill":
+                self.undo_link(1)
+
     def test_a_failed_read_lets_the_upgrades_run_and_ends_the_run_as_failed(self):
         for where, value, code in (("shopify.fail_contact", "shopify_graphql_error", "shopify_graphql_error"),
                                    ("book.fail_lookup", "bridge_read_timeout", "bridge_read_timeout"),
@@ -992,6 +1085,20 @@ class CommandTests(Base):
         self.assertEqual(self.main("email-undo", "--apply", *self.ref())[1]["counts"], {"email_taken_back": 1})
         self.assertIsNone(self.email_of(no))
         self.assertEqual(self.main("email-fill", "--apply", *self.ref())[1]["counts"], {"email_taken_back_before": 1})
+
+    def test_attended_fill_for_the_right_person_before_the_wrong_email_is_taken_back(self):
+        no = self.signed_up()
+        self.settings("attended")
+        self.main("email-fill", "--apply", *self.ref())
+        self.assertEqual(self.email_of(no), email(1))
+        self.undo_link(1)
+        right = (*self.ref(self.right_person(1))[:3], no[-3:])
+        early = [self.main("email-fill", *args, *right)[1]["counts"] for args in ((), ("--apply",))]  # the dry run says the same
+        self.assertEqual(self.email_of(no), email(1))
+        self.assertEqual(self.main("email-undo", "--apply", *self.ref())[1]["counts"], {"email_taken_back": 1})
+        self.main("email-fill", "--apply", *right)
+        self.assertEqual(self.email_of(no), email(11))
+        self.assertEqual(early, [{"email_waits_for_take_back": 1}] * 2)
 
     def test_undo_all_works_while_off_and_a_dry_run_says_what_it_would_do(self):
         numbers = [self.signed_up(n) for n in (1, 2, 3)]

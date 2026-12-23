@@ -103,7 +103,7 @@ python directlocal\xb_member_benefits.py release-held --config <config> --custom
 
 Exit codes: 0 ok, 3 completed with alerts (an operator looks), 2 refused (nothing written). A refused query to Shopify ends with one of `shopify_graphql_error`, `shopify_retry_budget_exhausted`, `shopify_query_cost_exceeds_bucket` or `shopify_access_denied`, with nothing read, recorded or moved. Output carries codes, counts, keyed refs (`o-`, `c-`, `m-`) and MemberNos masked to the last 3 characters only. `observe` and `apply` also print `orders_query_cost`: Shopify's requested cost of the orders query on that run, in whole points, or `null` (section 9).
 
-`apply` refuses while any write is `INTENT`/`UNCERTAIN` (`benefit_uncertain_unresolved`: run `resolve` after the writer deadline) or `HELD` and not released (`benefit_held_rows_present`: see "When a write is HELD" below). A `STOP` file in the state root stops writes before the next member: the S$300 saves and the email saves. A `STOP_UPGRADES` file there stops only the S$300 saves. A run that meets either ends with `stopped` `stop_file_present`; `status` shows them apart (`stop_file_present`, `stop_upgrades_file_present`). **Code from before the email step does not know `STOP_UPGRADES`: put `STOP` in place before any move back to it.**
+`apply` refuses while any write is `INTENT`/`UNCERTAIN` (`benefit_uncertain_unresolved`: run `resolve` after the writer deadline) or `HELD` and not released (`benefit_held_rows_present`: see "When a write is HELD" below). A `STOP` file in the state root stops writes before the next member: the S$300 saves and the email saves. A `STOP_UPGRADES` file there stops only the S$300 saves. A run that meets either ends with `stopped` `stop_file_present`; `status` shows them apart (`stop_file_present`, `stop_upgrades_file_present`). **Going back to code from before the email step: read "Going back to older code" in section 11 first, and put `STOP` in place before the move.**
 
 Refusal codes of slice B1 (exit 2, nothing recorded):
 
@@ -393,7 +393,7 @@ All of these are true in the same run, while the run holds the shared write lock
 
 1. The link is in use and nothing contradicts it.
 2. The AutoCount record exists, is active and is `MEMBER` or `GUEST`.
-3. Its email is blank (nothing, or only spaces). If an email is there, the pair is closed and never looked at again.
+3. Its email is blank (nothing, or only spaces). If an email is there, the pair is closed and never looked at again. One exception: an email this tool wrote for another customer (a wrong link since put right) is not a reason to close. The pair waits (`email_waits_for_take_back`) until that email is taken back.
 4. The online customer has a usable email: not a placeholder such as `na@...`, and not one of the shop's own domains.
 5. The two names have the same words (every word of the shorter one is in the longer one) and the birthday months do not differ. A link the owner made by hand (`link-pair`) skips this check.
 6. No other AutoCount member has that email.
@@ -401,7 +401,7 @@ All of these are true in the same run, while the run holds the shared write lock
 8. This tool did not upgrade that member for an order less than 60 days old. The email waits, because the refund undo of member removals needs a record nobody touched after the upgrade.
 9. Just before the save, the record is still the one that was read and its email is still blank.
 
-A pair that fails check 2, 4, 5, 6 or 8 is looked at again once a day.
+A pair that fails check 2, 4, 5, 6 or 8, or that waits for a take-back, is looked at again once a day. `email-fill` for one named pair looks at once.
 
 **Links covered:** older member linked by itself, hand link, a link inside the sign-up window, the first-link pass, an import linked by phone, and this tool's own claim links. **Not covered:** members matched by email (they have one), customers made in Shopify or members created in AutoCount from the other side, and travellers' own records.
 
@@ -445,6 +445,17 @@ Refusals: `email_fill_settings_missing`, `email_fill_mode_not_allowed`, `email_f
 - **Held** (`email_write_held`): our email is there but another column changed, the member is gone, or something was queued to go out. Every `apply` run refuses with `email_fill_held_rows_present`. Look at the member in AutoCount, then `release-held --customer-ref <c-ref> --member-last3 <3> --finding as_intended|not_as_intended`, dry run first. `as_intended`: AutoCount shows what the save meant (the email there after a fill, none after a take-back), and the pair goes on as if the save had landed. `not_as_intended` closes the pair.
 - **`email_fill_failed`**: a read for the step failed. The S$300 part of the run still ran, and the run ends as failed (exit 2). The next run tries again.
 
+### Going back to older code
+
+Code from before this step opens the state folder without an error, but it knows neither `STOP_UPGRADES` nor the email record. It never shows or settles an email save, and it makes S$300 upgrades as soon as `STOP` is gone.
+
+1. Put `STOP` in place.
+2. Still on this code, run `status`. If `email_fill` shows `uncertain_writes` or `held_writes` above 0, settle or release them first (above). An unclear save is settled by `email-fill --apply` for one named pair (mode `attended` or `on`) or by the next `apply` run; both settle also with `STOP` in place.
+3. Move back. If an unclear or held save could not be cleared first, keep `STOP` in place until this code is back.
+4. Remove `STOP` on the older code only when S$300 upgrades may run.
+
+Keep `member_email_fills.sqlite3` in the folder: the older code leaves it alone, and this code goes on from it.
+
 ### Things to know
 
 - **Refund undo and restore.** A take-back on an undone link, or an email staff typed, changes the record after an upgrade. Member removals then leaves a refund on that member for a person.
@@ -458,7 +469,7 @@ Before E7 the controller has an answer to: does AutoCount or a till email receip
 | Step | What | Good | Undo |
 |---|---|---|---|
 | E1 | Rehearse on the test book with fake people: a fill, a take-back, a save stopped half way, and staff with the record open | Only the email changed each time; the stopped save settles by itself; the open-record answer is written down | Test book only |
-| E2 | Move the member core to the merged commit, with `STOP` in place | One clean run; `status` shows `stop_upgrades_file_present` | Move back, with `STOP` in place |
+| E2 | Move the member core to the merged commit, with `STOP` in place | One clean run; `status` shows `stop_upgrades_file_present` | "Going back to older code" above |
 | E3 | Add `email_fill.json`, mode `attended`, with the shop's own domains | `check-config` shows it | Delete the file |
 | E4 | `email-fill` dry run | Counts per check and no error. This also proves the Shopify app may read emails. Send the counts to the controller | Nothing to undo |
 | E5 | Create `STOP_UPGRADES`, see it in `status`, **then** remove `STOP`. The task must be in `apply` mode with `benefits_write_enabled` true for the step to run; `STOP_UPGRADES` keeps the S$300 upgrades off | The next run makes no S$300 save | Put `STOP` back |
