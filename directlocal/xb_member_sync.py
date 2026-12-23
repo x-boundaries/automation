@@ -6670,7 +6670,7 @@ NEAR_NUMBER_WINDOW = timedelta(days=1)
 # systems, and the undo only removes the link from every tool's view. The two
 # customer tags, and with them the member and birthday discounts, do come off:
 # the tags tool reads the undo (``tags_and_discount`` in the undo's answer).
-LINK_UNDO_NOT_TAKEN_BACK = ("autocount_member_type",)
+LINK_UNDO_NOT_TAKEN_BACK = ("autocount_member_type", "autocount_member_email")
 _REF_RE = {kind: re.compile(r"%s-[0-9a-f]{%d}" % (kind, dl.MEMBER_REF_HEX)) for kind in ("c", "m")}
 
 

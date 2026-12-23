@@ -54,6 +54,12 @@ $script:XbDlTypeMoveProfile = "type_move_p1"
 # operation takes that profile, and these operations take no other profile.
 $script:XbDlBenefitOperations = @("benefit-scan", "benefit-member", "benefit-save")
 $script:XbDlBenefitProfile = "benefit_p1"
+# #268 row 57: the same entry point's email operations are admitted on the
+# live book only with benefit_e1 (EmailAddress only, over a blank, and its
+# take-back); no other operation takes that profile, and these operations
+# take no other profile.
+$script:XbDlBenefitEmailOperations = @("benefit-email-member", "benefit-email-save")
+$script:XbDlBenefitEmailProfile = "benefit_e1"
 # #268 slice E: the removals tool has its own entry point
 # (ac2_member_removals_bridge.ps1). Its removal operations are admitted on the
 # live book only with benefit_x1 (MEMBER -> GUEST only) and its undo only with
@@ -106,6 +112,11 @@ function Assert-XbDlAuthorisedBook {
     if (Test-XbDlOrdinalIn -Value $Operation -Set $script:XbDlBenefitOperations) {
         # #268 member core: always with benefit_p1; -ProfileNotYetRead never applies.
         if (-not [string]::Equals($PayloadProfile, $script:XbDlBenefitProfile, [StringComparison]::Ordinal)) { throw "production_book_not_authorised" }
+        return
+    }
+    if (Test-XbDlOrdinalIn -Value $Operation -Set $script:XbDlBenefitEmailOperations) {
+        # #268 row 57: always with benefit_e1; -ProfileNotYetRead never applies.
+        if (-not [string]::Equals($PayloadProfile, $script:XbDlBenefitEmailProfile, [StringComparison]::Ordinal)) { throw "production_book_not_authorised" }
         return
     }
     if (Test-XbDlOrdinalIn -Value $Operation -Set $script:XbDlRemovalOperations) {

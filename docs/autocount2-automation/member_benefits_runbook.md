@@ -1,6 +1,6 @@
 # #268 member core: S$300 online order -> AC2 `MEMBER` with a 2-year expiry, plus claim links
 
-Tool: `directlocal/xb_member_benefits.py` (working name, kept so later slices extend it), its AutoCount child `scripts/ac2_member_benefits_bridge.ps1` + `scripts/ac2_member_benefits.ps1` (profile `benefit_p1`), the task installer `scripts/install_member_benefits_task.ps1`, configs `config/member_benefits.example.json` (test book) and `config/member_benefits.live.example.json`. Tests: `tests/test_member_benefits.py`, `tests/test_member_benefits_ps.py`.
+Tool: `directlocal/xb_member_benefits.py` (working name, kept so later slices extend it), its AutoCount child `scripts/ac2_member_benefits_bridge.ps1` + `scripts/ac2_member_benefits.ps1` (profile `benefit_p1`), the task installer `scripts/install_member_benefits_task.ps1`, configs `config/member_benefits.example.json` (test book) and `config/member_benefits.live.example.json`. Tests: `tests/test_member_benefits.py`, `tests/test_member_benefits_ps.py`. The email step (section 11): `directlocal/xb_member_email_fill.py`, `scripts/ac2_member_email_fill.ps1` (profile `benefit_e1`), settings example `config/member_email_fill.example.json`, tests `tests/test_member_email_fill.py` and `tests/test_member_email_fill_ps.py`.
 
 **Default off.** Nothing runs on merge. External effects: none until the VM steps below, each with its own owner OK.
 
@@ -20,6 +20,8 @@ Every 15 minutes (about 7 minutes after `\XB\XB-MemberSync`) the tool:
    - `Default`, held, inactive or any other type -> counted, never written.
 6. **Observe** (the default): records and reports `would_upgrade` / `would_extend`; no AutoCount save is reachable. **Apply** (switch `benefits_write_enabled` on, at most `max_upgrades_per_run`, default 3): one `SaveMember` per decision through `benefit_p1`, with the #268 guard set (book guard, host pin, identity proof, lock, `STOP` file, `INTENT` / `DONE` / `NOT_WRITTEN` / `UNCERTAIN` / `HELD`, read-back of every column, exit 2 with nothing partial).
 
+**The sign-up's email (section 11, built, switched off).** When a member is linked to an online sign-up and the AutoCount record has no email, an `apply` run can write the sign-up's email there, and take it back when the link is undone. It runs before the S$300 upgrades of the same run. Without its settings file `email_fill.json` nothing of it runs.
+
 **Claim links (the owner's "auto linking").** An AC2 `MEMBER` or `GUEST` with no #155 link, **exactly one** Shopify customer whose phone gives that MemberNo under the #155 phone rule, and the #155 two-word name rule matches -> linked in this tool's ledger (`claim_links`). Anything else -> no link and one `claim_needs_review` alert per customer: two MemberNo forms of one phone in AC2, more than one customer on the phone (or more candidates than the search returns in one page), a name mismatch, or a link conflict. A customer never maps to two MemberNos across both ledgers (and the reverse); a conflict holds that member (`link_conflict`) and blocks any write for it. The #155 ledger is opened read-only (`mode=ro`, `query_only`) and never copied or written; its links are read through the sync's own reader, so when the member import's link void sidecar `link_voids.sqlite3` exists (also `mode=ro`), a voided import link is left out and the member's new link is used.
 
 **Claim outcomes settle the receipt.** A claim review (`claim_name_mismatch`, `claim_phone_not_unique`, `claim_link_conflict`, `claim_memberno_conflict`, `claim_pair_unlinked`), a member out of scope (`claim_member_not_in_scope`, for example still `Default`) or a customer with no phone (`claim_no_phone`, alert `qualified_member_no_phone`) puts the receipt in `held` with that code. It is not re-checked; it re-opens (back to `ready`) only when a #155 link or a claim link for that customer appears (for example after the B3 index), and only in a run whose orders read was complete (slice B2: a read that ended at the page cap counts `claim_reopen_deferred` and re-opens on the next complete read). An order 60 days old or older can never be read again (Shopify's `read_orders` window), so from that age a held claim receipt settles to `order_past_read_window` and a `waiting_member` receipt is held with that code, with one `receipt_past_read_window` alert each (slice B2; exactly 60 days settles). A genuine `waiting_member` receipt (no AC2 member yet) is re-checked at most once per `waiting_member_recheck_hours` (default 6), or at once when a link for the customer appears. Linked `ready` receipts are decided first, then other `ready` ones, then `waiting_member`. Reaching `max_member_reads_per_run` raises the alert `member_reads_capped`.
@@ -37,6 +39,7 @@ Every 15 minutes (about 7 minutes after `\XB\XB-MemberSync`) the tool:
 - POS receipts (in store stays manual by decision).
 - Refund revoke, the expiry job, any `MEMBER` -> `GUEST` move, an earlier `ExpiryDate`.
 - Any change to the #155 sync (code, ledger, task) or to the #268 type move (code and tests unchanged).
+- An email written over one that is already in AutoCount, or taken back after staff changed it (section 11).
 
 ### Upgrade only, enforced at the write boundary
 
@@ -85,6 +88,9 @@ python directlocal\xb_member_benefits.py release-held --config <config> --order-
 python directlocal\xb_member_benefits.py unlink      --config <config> --order-ref o-<20 hex> | --customer-ref c-<20 hex> --member-last3 <3> --reason wrong_person|customers_merged|member_renumbered|other [--accept-applied] [--apply]
 python directlocal\xb_member_benefits.py claim-links --config <config>   # read only: the active claim links
 python directlocal\xb_member_benefits.py held        --config <config> --code member_no_unsupported   # read only, VM screen only: full MemberNos
+python directlocal\xb_member_benefits.py email-fill  --config <config> [--customer-ref c-<20 hex> --member-last3 <3>] [--max 200] [--apply]   # section 11
+python directlocal\xb_member_benefits.py email-undo  --config <config> --customer-ref c-<20 hex> --member-last3 <3> | --all [--apply]   # section 11
+python directlocal\xb_member_benefits.py release-held --config <config> --customer-ref c-<20 hex> --member-last3 <3> --finding as_intended|not_as_intended [--apply]   # a HELD email save, section 11
 ```
 
 `release-held` and `unlink` change only this tool's ledger (no AutoCount save, no Shopify call; `release-held` makes one read-only AutoCount member read). Both are dry runs unless `--apply`, take the keyed ref the digest shows plus the last 3 characters of the MemberNo (never a full MemberNo, phone or name), and leave a `runs` row only with `--apply`.
@@ -97,7 +103,7 @@ python directlocal\xb_member_benefits.py held        --config <config> --code me
 
 Exit codes: 0 ok, 3 completed with alerts (an operator looks), 2 refused (nothing written). A refused query to Shopify ends with one of `shopify_graphql_error`, `shopify_retry_budget_exhausted`, `shopify_query_cost_exceeds_bucket` or `shopify_access_denied`, with nothing read, recorded or moved. Output carries codes, counts, keyed refs (`o-`, `c-`, `m-`) and MemberNos masked to the last 3 characters only. `observe` and `apply` also print `orders_query_cost`: Shopify's requested cost of the orders query on that run, in whole points, or `null` (section 9).
 
-`apply` refuses while any write is `INTENT`/`UNCERTAIN` (`benefit_uncertain_unresolved`: run `resolve` after the writer deadline) or `HELD` and not released (`benefit_held_rows_present`: see "When a write is HELD" below). A `STOP` file in the state root stops writes before the next member.
+`apply` refuses while any write is `INTENT`/`UNCERTAIN` (`benefit_uncertain_unresolved`: run `resolve` after the writer deadline) or `HELD` and not released (`benefit_held_rows_present`: see "When a write is HELD" below). A `STOP` file in the state root stops writes before the next member: the S$300 saves and the email saves. A `STOP_UPGRADES` file there stops only the S$300 saves. A run that meets either ends with `stopped` `stop_file_present`; `status` shows them apart (`stop_file_present`, `stop_upgrades_file_present`). **Going back to code from before the email step: read "Going back to older code" in section 11 first, and put `STOP` in place before the move.**
 
 Refusal codes of slice B1 (exit 2, nothing recorded):
 
@@ -376,3 +382,103 @@ Net rule (owner decision INT-AUT268-009, 22 Dec 2026; `AMOUNT_RULE_VERSION` 3, s
 - A refused open of a real (WAL) ledger made by older code leaves `-wal`/`-shm` side files next to it; keep them with the folder (the main file is left as it is; slice B2 test).
 - `orders_read_incomplete` can repeat every second run while a bulk update sits inside the 15-minute overlap on a quiet shop (alert noise; progress holds).
 - `refund_unattributed` also holds and alerts for a customer who never signed up (the refund is checked before the sign-up); review with the shadow-week noise.
+
+## 11. The sign-up's email in AutoCount
+
+Owner decision INT-AUT268-028 (23 Dec 2026): when a member is linked to an online sign-up and the AutoCount record has no email, the sign-up's email is written there. An email already there is never changed. **Built, switched off.**
+
+### When an email is written
+
+All of these are true in the same run, while the run holds the shared write lock:
+
+1. The link is in use and nothing contradicts it.
+2. The AutoCount record exists, is active and is `MEMBER` or `GUEST`.
+3. Its email is blank (nothing, or only spaces). If an email is there, the pair is closed and never looked at again. One exception: an email this tool wrote for another customer (a wrong link since put right) is not a reason to close. The pair waits (`email_waits_for_take_back`) until that email is taken back.
+4. The online customer has a usable email: not a placeholder such as `na@...`, and not one of the shop's own domains.
+5. The two names have the same words (every word of the shorter one is in the longer one) and the birthday months do not differ. A link the owner made by hand (`link-pair`) skips this check.
+6. No other AutoCount member has that email.
+7. This tool never wrote an email for this pair before.
+8. This tool did not upgrade that member for an order less than 60 days old. The email waits, because the refund undo of member removals needs a record nobody touched after the upgrade.
+9. Just before the save, the record is still the one that was read and its email is still blank.
+
+A pair that fails check 2, 4, 5, 6 or 8, or that waits for a take-back, is looked at again once a day. `email-fill` for one named pair looks at once.
+
+**Links covered:** older member linked by itself, hand link, a link inside the sign-up window, the first-link pass, an import linked by phone, and this tool's own claim links. **Not covered:** members matched by email (they have one), customers made in Shopify or members created in AutoCount from the other side, and travellers' own records.
+
+**Only `EmailAddress` is written.** The child reads every other column back and compares it. A written email carries **no marketing consent**: it says how to reach the member, not that they agreed to mailings.
+
+### Taking an email back
+
+- **By itself:** when a link is undone (`link-pair --undo`, an import link void, or this tool's `unlink`), the next `on` run clears the email it wrote. It needs the undo record itself: a link that is only missing takes nothing back.
+- **By hand:** `email-undo` for one pair, or `--all` (at most 50 a run). It works in every mode and keeps the link.
+- **Only its own email.** If staff changed or cleared it since, theirs stays.
+- **Once.** A pair whose email was taken back never gets one again, also when it is linked again. Staff type it.
+
+### Settings: `email_fill.json` in the member core's state folder
+
+It is a file of its own because member removals and the tags tool read the member core's config with their own copy of the code and refuse a key they do not know. Example: `config/member_email_fill.example.json`.
+
+| Key | Meaning |
+|---|---|
+| `schema` | `xb.directlocal.member_email_fill.settings.v1` |
+| `mode` | `off`: nothing is written by the step (same as no file). `attended`: only `email-fill --apply` for one named pair writes; the scheduled run writes nothing. `on`: the scheduled `apply` run writes |
+| `shop_email_domains` | The shop's own email domains, lower case, at least one |
+| `birthday_month_metafield` | `namespace` and `key` of the customer's birthday month (live: `membership`, `birthday_month`) |
+| `max_saves_per_run` | Optional: 1 to 10, default 3. Fills and take-backs together |
+
+An unreadable or wrong file refuses every `apply` run (`email_fill_settings_...`), S$300 upgrades included. Every write also needs `benefits_write_enabled` true, and a scheduled task installed with `-Mode apply`; an `observe` run never touches the step.
+
+The step keeps its own record `member_email_fills.sqlite3` in the same folder: the pair, its state and a salted fingerprint of the email, never the email. It is in the state folder's backup like the ledger. Without it the tool could not tell its own emails from staff's.
+
+### Commands
+
+- `email-fill` without `--apply` is a dry run over at most `--max` links: counts per check, and the `c-` refs of the pairs that `would_fill_email`. It needs the settings file, in any mode, and changes nothing.
+- `email-fill --customer-ref <c-ref> --member-last3 <3> --apply` writes one named pair (`attended` or `on`). Without a name it needs mode `on`.
+- `email-undo` as above. Dry run first.
+- `status` shows `email_fill`: the mode, pairs per state (`open`, `filled`, `taken_back`, `closed`) and unclear or held saves. `check-config` shows the settings in use. `digest` adds the step once it has a record.
+
+Refusals: `email_fill_settings_missing`, `email_fill_mode_not_allowed`, `email_fill_arguments_invalid`, `email_fill_max_invalid`, `email_fill_pair_not_linked`, `email_undo_not_ours` (this tool has no email of its own on that pair), `email_fill_uncertain_unresolved`, `email_fill_held_rows_present`, `email_fill_record_unreadable`, `email_fill_record_not_recognised`, `email_fill_record_binding_mismatch`.
+
+### When a save is unclear or held
+
+- **Unclear** (`email_write_uncertain`): the run ends. The next run after the time limit reads the record and settles it. A save is never sent a second time for the same decision. Until it is settled nothing else is written.
+- **Held** (`email_write_held`): our email is there but another column changed, the member is gone, or something was queued to go out. Every `apply` run refuses with `email_fill_held_rows_present`. Look at the member in AutoCount, then `release-held --customer-ref <c-ref> --member-last3 <3> --finding as_intended|not_as_intended`, dry run first. `as_intended`: AutoCount shows what the save meant (the email there after a fill, none after a take-back), and the pair goes on as if the save had landed. `not_as_intended` closes the pair.
+- **`email_fill_failed`**: a read for the step failed. The S$300 part of the run still ran, and the run ends as failed (exit 2). The next run tries again.
+
+### Going back to older code
+
+Code from before this step opens the state folder without an error, but it knows neither `STOP_UPGRADES` nor the email record. It never shows or settles an email save, and it makes S$300 upgrades as soon as `STOP` is gone.
+
+1. Put `STOP` in place.
+2. Still on this code, run `status`. If `email_fill` shows `uncertain_writes` or `held_writes` above 0, settle or release them first (above). An unclear save is settled by `email-fill --apply` for one named pair (mode `attended` or `on`) or by the next `apply` run; both settle also with `STOP` in place.
+3. Move back. If an unclear or held save could not be cleared first, keep `STOP` in place until this code is back.
+4. Remove `STOP` on the older code only when S$300 upgrades may run.
+
+Keep `member_email_fills.sqlite3` in the folder: the older code leaves it alone, and this code goes on from it.
+
+### Things to know
+
+- **Refund undo and restore.** A take-back on an undone link, or an email staff typed, changes the record after an upgrade. Member removals then leaves a refund on that member for a person.
+- **A member's screen left open in AutoCount** may save the old blank back over the email. Nothing is harmed, but the email is lost and is not written again.
+- **Links that no command can undo today:** links made inside the sign-up window or by the first-link pass. Use `email-undo` for their email.
+
+### Live steps
+
+Before E7 the controller has an answer to: does AutoCount or a till email receipts to members with an email, or do staff export the emails for mailings?
+
+| Step | What | Good | Undo |
+|---|---|---|---|
+| E1 | Rehearse on the test book with fake people: a fill, a take-back, a save stopped half way, and staff with the record open | Only the email changed each time; the stopped save settles by itself; the open-record answer is written down | Test book only |
+| E2 | Move the member core to the merged commit, with `STOP` in place | One clean run; `status` shows `stop_upgrades_file_present` | "Going back to older code" above |
+| E3 | Add `email_fill.json`, mode `attended`, with the shop's own domains | `check-config` shows it | Delete the file |
+| E4 | `email-fill` dry run | Counts per check and no error. This also proves the Shopify app may read emails. Send the counts to the controller | Nothing to undo |
+| E5 | Create `STOP_UPGRADES`, see it in `status`, **then** remove `STOP`. The task must be in `apply` mode with `benefits_write_enabled` true for the step to run; `STOP_UPGRADES` keeps the S$300 upgrades off | The next run makes no S$300 save | Put `STOP` back |
+| E6 | **First live write, on a test member (owner OK).** Staff key a test `GUEST` with a number the company holds and no email. Someone signs up online with that number, the same name and month, and an email that is not on the shop's domains. When linked: `email-fill --apply` for that pair. Look at it in AutoCount, and again after both tills synced. Then `email-undo --apply` for that pair | The email is there, then gone, and nothing else changed | `email-undo` for that pair; staff then remove the test records |
+| E7 | **Mode `on`, 3 a run (owner OK)** | The first 3 are read back right; the count of open pairs goes down; the runs stay well under the task's 10 minutes | Mode `off`, then `email-undo --all`, dry run first |
+| E8 | The next day, read the counts | No held or failed run; the emails are still there | As E7 |
+
+The take-back after `link-pair --undo` runs by itself only in mode `on`: check it on the test pair at E7 if a second test pair is wanted.
+
+### Tests
+
+`tests/test_member_email_fill.py`: `JourneyTests` (the five main journeys, one with the real member removals tool), `CheckTests` (each check and each kind of link), `TakeBackTests`, `UnknownResultTests`, `ClosureTests` (every state against every event), `SwitchTests`, `CommandTests`. `tests/test_member_email_fill_ps.py`: the AutoCount child and the book guard.

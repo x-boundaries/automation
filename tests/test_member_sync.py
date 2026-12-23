@@ -11751,7 +11751,7 @@ class LinkUndoTests(SyncTestCase):
         self.assertEqual(dry, {"status": "ok", "mode": "dry_run", "result": "would_undo", "customer_ref": self.cref, "member_ref": self.mref,
                                "customer_masked": "***020", "member_no_masked": "*******" + sg(20)[-3:], "linked_day": "2026-10-24",
                                "link_code": "owner_link_after_skip", "link_origin": "matched", "tags_and_discount": "come_off_at_next_tags_run",
-                               "not_taken_back": ["autocount_member_type"],
+                               "not_taken_back": ["autocount_member_type", "autocount_member_email"],
                                "seen": {"member_core_claim": False, "sync_writes_since_link": 0}})
         self.assert_no_pii(dry)
         result = self.undo(apply=True)
