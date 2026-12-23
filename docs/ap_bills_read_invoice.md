@@ -36,6 +36,8 @@ can read the same supplier files with it.
 | `file_name` | its name, used only to compare the invoice number |
 | `alert_on_failure` | send `false` only when the caller tries again and alerts by itself. Anything else means: send the alert |
 
+| `layout` | optional, Excel only: see [Layouts](#layouts-for-order-sheets-and-misleading-headings) |
+
 Send one file per call.
 
 ## What comes out: `xb.bill_read.v1`
@@ -49,10 +51,11 @@ quantities are text with a decimal point (`"1234.50"`). An empty text means "not
 | `reason` | why, when the outcome is not `read` (tables below) |
 | `file_id`, `sha256` | the file and its fingerprint |
 | `read_from` | `spreadsheet`, `text` (PDF with its own text) or `picture` (scan) |
-| `document_type` | `invoice`, `credit_note` or `other` |
+| `document_type` | `invoice`, `credit_note`, `order_confirmation` or `other`. For an Excel file, `order_confirmation` only when the layout says so |
 | `supplier_name`, `registration_no`, `invoice_no`, `invoice_date`, `due_date`, `currency` | the head of the invoice. Dates are `YYYY-MM-DD` |
 | `references` | order and confirmation numbers, `{label, value}` |
-| `lines` | `{no, supplier_item, barcode, description, colour, size, quantity, unit, unit_price, discount, amount}`. `discount` is money off the whole line. One item on two lines stays two lines |
+| `lines` | `{no, supplier_item, barcode, description, colour, size, quantity, unit, unit_price, discount, amount, order_ref}`. `discount` is money off the whole line. `order_ref` is the order number on that line. One item on two lines stays two lines |
+| `rows_without_quantity` | how many item rows of the Excel file were skipped because nothing was ordered (no quantity and no amount). The count is for the whole file |
 | `charges` | `{kind, description, amount}`, kind `freight`, `insurance`, `handling` or `other` |
 | `goods_total` | the sum of the line amounts, after line discounts |
 | `discount_total` | money off the whole invoice. `0.00` when the printed discount only repeats the line discounts |
@@ -68,7 +71,7 @@ Total check: goods - discount + charges + tax = total. Currencies are never conv
 
 | Code | Meaning |
 | --- | --- |
-| `line_sum_off` | a line is incomplete, quantity x price - discount is not its amount, the lines do not give the goods total, or a row could not be understood |
+| `line_sum_off` | a line is incomplete or names no item, quantity x price - discount is not its amount, or the lines do not give the goods total |
 | `total_off` | goods, discount, charges and tax do not give the total, or a PDF has no total |
 | `pieces_off` | the printed piece count differs from the lines |
 | `not_in_pdf` | a number, date or reference in the form is not in the PDF's own text. The AI may have made it up |
@@ -77,8 +80,9 @@ Total check: goods - discount + charges + tax = total. Currencies are never conv
 | `cut_off` | the AI's answer hit the length limit. It is never used in part, so the form is empty |
 | `headings_unknown` | the Excel headings are not known, or one heading stands twice with different numbers |
 
-Only in `problem_details`: `barcode_not_read` (a barcode was shortened or mistyped, so it is left empty) and
-`more_sheets` (only the first sheet of the Excel file was read).
+Only in `problem_details`: `barcode_not_read` (a barcode was shortened or mistyped, so it is left empty),
+`order_ref_unclear` (the line has two order numbers, so `order_ref` is empty; both are in `references`) and
+`more_sheets` (only the first sheet was read, and the layout names none).
 
 What the checks cannot see: a wrong description, colour, size or supplier name, and a wrong number that stands elsewhere
 in the PDF and still adds up. A scan has only the sums. A person still compares the form with the invoice.
@@ -87,7 +91,8 @@ in the PDF and still adds up. A scan has only the sums. A person still compares 
 
 | Reason | Meaning and what to do |
 | --- | --- |
-| `headings_unknown` | `problem_details` names the missing column. Add the supplier's heading to `XB_SHEET_HEADINGS` in the shared file, with a test |
+| `headings_unknown` | `problem_details` names the missing column. Correct the layout, or add the supplier's heading to `XB_SHEET_HEADINGS` in the shared file, with a test |
+| `sheet_not_found` | the layout names a sheet the file does not have |
 | `invoice_number_missing`, `no_lines`, `several_currencies` | the Excel file has lines without an invoice number, no lines, or two currencies in one invoice |
 | `file_locked_or_damaged` | open the file by hand and save a copy without the password |
 | `not_excel_or_pdf`, `file_too_big` (over 20 MB), `too_many_pages` (over 100) | use another copy of the invoice |
@@ -110,9 +115,37 @@ amount or file name. If the alert itself cannot be sent, the run fails, so it sh
 - By heading name, never by position. Extra columns and moved columns do no harm. The accepted headings are listed in
   `XB_SHEET_HEADINGS`.
 - By the stored value of the cell, not what Excel shows. A barcode shown as `4.58E+12` still has all its digits.
-- A barcode counts only when its check digit is right.
+- A barcode counts only when its check digit is right. When no heading names the barcodes, a `Sku` column or one without
+  a heading is used, but only if every value in it is a barcode.
 - The same heading twice (a second, empty currency block) is fine while the second one is empty, zero or equal.
-- A row with a quantity or amount but no item and no price is a total row, and is checked against the lines.
+- Every row with an amount comes back: as a line, as a charge (it has a name but no quantity, like a bank fee), or as a
+  total row that is checked against the lines. A line without a barcode keeps its item number and name.
+- A total row says "total", has no text, or holds the sum of the lines above it. Under it, a row with only a name and a
+  number (the order's value in two currencies) is a note and is skipped.
+
+### Layouts: for order sheets and misleading headings
+
+Some sheets have a `Unit` column that holds the price, or say `USD` above EUR prices. Then the caller sends `layout`:
+
+```json
+{
+  "document_type": "order_confirmation",
+  "sheet": "Sheet1",
+  "headings": { "unit_price": "Unit", "quantity": ["Qty", "Order Qty"], "order_ref": "SO No.", "discount": "" }
+}
+```
+
+- Every part is optional. Without `document_type` the file is an `invoice`; without `sheet` the first sheet is read.
+- A heading named here is the only one accepted for that field, and must be in the sheet. A list means any of them. `""`
+  means: do not read this field. Fields not named keep the built-in headings.
+- Field names: those of a line, plus `invoice_no`, `invoice_date`, `due_date` and `currency`.
+- A word in a heading, such as `(USD)`, is never taken as the currency. The currency comes from a currency column or
+  stays empty.
+- `order_confirmation` needs a quantity, a price, and a barcode or item number. It has no invoice number, and comes back
+  as one form: the caller splits it by `order_ref`. Without an amount column, `amount` and `goods_total` stay empty.
+- An `invoice` always needs its amounts, also with a layout.
+- A layout with a mistake in it gives `failed`, reason `reader`, and an alert.
+- For a PDF the layout is ignored: the AI reads the document type itself.
 
 ## How a PDF is read
 

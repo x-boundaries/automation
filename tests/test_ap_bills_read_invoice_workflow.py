@@ -43,9 +43,9 @@ XLSX_BYTES = b"PK\x03\x04 [Content_Types].xml xl/workbook.xml xl/worksheets/shee
 FORM_KEYS = {"file_id", "sha256", "read_from", "document_type", "supplier_name", "registration_no", "invoice_no",
              "invoice_date", "due_date", "currency", "references", "lines", "charges", "goods_total", "discount_total",
              "tax_amount", "total", "printed_pieces", "problems"}
-EXTRA_KEYS = {"schema", "outcome", "reason", "model", "printed", "problem_details"}
+EXTRA_KEYS = {"schema", "outcome", "reason", "model", "printed", "problem_details", "rows_without_quantity"}
 LINE_KEYS = {"no", "supplier_item", "barcode", "description", "colour", "size", "quantity", "unit", "unit_price",
-             "discount", "amount"}
+             "discount", "amount", "order_ref"}
 
 RUNNER = r"""
 const fs = require('fs');
@@ -137,7 +137,11 @@ async function run(c) {
       }
       if (p.operation !== 'xlsx' || node.typeVersion !== 1.2 || p.options.headerRow !== false || p.options.includeEmptyCells !== true) throw new Error('Excel settings not known');
       if (c.sheet === 'locked') throw new Error('File is password-protected');
-      const rows = c.sheet.map((row) => ({ json: { row } }));
+      // One sheet, or several by name: n8n reads the named one, or the first.
+      const sheets = Array.isArray(c.sheet) ? { INV: c.sheet } : c.sheet;
+      const name = value(p.options.sheetName, items[0]) || Object.keys(sheets)[0];
+      if (!sheets[name]) throw new Error('Spreadsheet does not contain sheet called "' + name + '"!');
+      const rows = sheets[name].map((row) => ({ json: { row } }));
       return [rows.length || !node.alwaysOutputData ? rows : [{ json: {} }]];
     },
     async executeWorkflow(node, items) {
@@ -248,15 +252,15 @@ def total_row(quantity="", amount="") -> list:
     return row
 
 
-def read_sheet(rows, name="INV#70001.XLSX", data=XLSX_BYTES, **case) -> dict:
-    return run_case(input=[{"file_id": FILE_ID, "file_name": name}], sheet=rows,
+def read_sheet(rows, name="INV#70001.XLSX", data=XLSX_BYTES, layout=None, **case) -> dict:
+    return run_case(input=[{"file_id": FILE_ID, "file_name": name, "layout": layout}], sheet=rows,
                     http={"Download File From Drive": [{"file": b64(data)}]}, **case)
 
 
 # PDF -----------------------------------------------------------------------------------------------------------------
 
 LINE = {"supplier_item": "", "barcode": "", "description": "", "colour": "", "size": "", "quantity": "", "unit": "ea",
-        "unit_price": "", "discount": "", "amount": ""}
+        "unit_price": "", "discount": "", "amount": "", "order_ref": ""}
 
 
 def line(item, quantity, price, amount, discount="", **other) -> dict:
@@ -267,8 +271,8 @@ def line(item, quantity, price, amount, discount="", **other) -> dict:
 # Subtotal 1,130.50 already holds the freight and the free stand; the printed discount repeats the line discounts.
 DRAFT = {
     "document_type": "invoice", "supplier_name": "Example Tools Inc", "registration_no": "", "invoice_no": "EXI70001",
-    "invoice_date": "2026-08-18", "invoice_date_printed": "8/18/2026", "due_date": "2026-10-02",
-    "due_date_printed": "10/2/2026", "currency": "USD", "several_invoices": False,
+    "invoice_date": "2026-09-16", "invoice_date_printed": "9/16/2026", "due_date": "2026-10-31",
+    "due_date_printed": "10/31/2026", "currency": "USD", "several_invoices": False,
     "references": [{"label": "Order No.", "value": "SO-900001"}, {"label": "Customer PO", "value": "PO:000009"}],
     "lines": [line("830001", "3.00", "136.50", "409.50", "0.00"), line("830002", "10.00", "27.10", "271.00", "0.00"),
               line("370001", "2.00", "100.00", "0.00", "-200.00")],
@@ -277,10 +281,10 @@ DRAFT = {
 }
 PAGE = """1 of 1Page
 SO-900001Order No.
-8/18/2026Invoice Date
+9/16/2026Invoice Date
 EXI70001Invoice No.
 Freight Terms Customer PO Payment Terms Due Date
-Ex Works PO:000009 Net 45 Days 10/2/2026
+Ex Works PO:000009 Net 45 Days 10/31/2026
 830001 EXAMPLE 830001 3.00 ea 136.50 0.00 409.50
 830002 EXAMPLE 830002 10.00 ea 27.10 0.00 271.00
 370001 EXAMPLE 370001 2.00 ea 100.00 -200.00 0.00
@@ -365,20 +369,20 @@ class ExcelTests(Case):
         self.assertEqual(hashlib.sha256(XLSX_BYTES).hexdigest(), form["sha256"])
         self.assertEqual({"no": 1, "supplier_item": "1100000", "barcode": str(CODE[0]), "description": "EXAMPLE JACKET M'S",
                           "colour": "RD", "size": "M", "quantity": "4", "unit": "PCS", "unit_price": "1500", "discount": "0",
-                          "amount": "6000"}, form["lines"][0])
+                          "amount": "6000", "order_ref": "11400"}, form["lines"][0])
         self.assertEqual([{"label": "SC#", "value": "11400"}], form["references"])
         self.assertEqual(("24000", "", "6", []), tuple(form[k] for k in ("goods_total", "total", "printed_pieces", "problems")))
 
     def test_the_stored_value_keeps_the_barcode_and_the_cents(self) -> None:
         # Rows recorded from n8n's own Excel library on a made-up workbook (the barcode cell is displayed as 2E+12).
         rows = [["JAN", "Invoice#", "Date", "Style#", "Name", "Color", "Size", "QTY.", "Unit", "Currency", "Unit Price", "Amount", "-"],
-                [2000000000015, 70001, "2026-11-02T00:00:00.000Z", 1100001, "EXAMPLE JACKET", "RD", "M", 4, "PCS", "USD", 136.56, 546.24, 0],
-                [2000000000022, 70001, "2026-11-02T00:00:00.000Z", 1100001, "EXAMPLE JACKET", "RD", "L", 3, "PCS", "USD", 9.1, 27.299999999999997, 0],
+                [2000000000015, 70001, "2026-11-05T00:00:00.000Z", 1100001, "EXAMPLE JACKET", "RD", "M", 4, "PCS", "USD", 131.35, 525.4, 0],
+                [2000000000022, 70001, "2026-11-05T00:00:00.000Z", 1100001, "EXAMPLE JACKET", "RD", "L", 3, "PCS", "USD", 9.1, 27.299999999999997, 0],
                 ["", "", "", "", "", "", "", 7, "", "", "", "", ""]]
         form = self.one(read_sheet(rows))
         self.assertEqual(["2000000000015", "2000000000022"], [entry["barcode"] for entry in form["lines"]])
-        self.assertEqual(["546.24", "27.30"], [entry["amount"] for entry in form["lines"]])
-        self.assertEqual(("2026-11-02", "573.54", []), (form["invoice_date"], form["goods_total"], form["problems"]))
+        self.assertEqual(["525.40", "27.30"], [entry["amount"] for entry in form["lines"]])
+        self.assertEqual(("2026-11-05", "552.70", []), (form["invoice_date"], form["goods_total"], form["problems"]))
 
     def test_moved_and_extra_columns_do_no_harm(self) -> None:
         plain = [SHEET_HEAD, sheet_row(0), sheet_row(1), total_row(8)]
@@ -422,16 +426,84 @@ class ExcelTests(Case):
         wrong = self.one(read_sheet(rows + [total_row(8, 12500)]))
         self.assertEqual((["total_off"], "12500", "12000"), (wrong["problems"], wrong["total"], wrong["goods_total"]))
 
-    def test_freight_and_a_row_nobody_understands(self) -> None:
+    def test_freight_and_a_quantity_nobody_understands(self) -> None:
         freight, odd = list(BLANK), sheet_row(2, quantity="four")
         freight[4], freight[11] = "FREIGHT CHARGE", 800
         form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), freight, total_row(4, 6800)]))
         self.assertEqual([{"kind": "freight", "description": "FREIGHT CHARGE", "amount": "800"}], form["charges"])
         self.assertEqual([], form["problems"])
         form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), odd]))
-        self.assertEqual((1, ["line_sum_off"]), (len(form["lines"]), form["problems"]))
-        self.assertIn(("line_sum_off", "row_not_read", 3), codes(form))
+        self.assertEqual((2, "", ["line_sum_off"]), (len(form["lines"]), form["lines"][1]["quantity"], form["problems"]))
+        self.assertIn(("line_sum_off", "quantity", 2), codes(form))
 
+    def test_an_amount_without_a_barcode_is_never_dropped(self) -> None:
+        def row(**cells):
+            out = list(BLANK)
+            for name, value in cells.items():
+                out[SHEET_HEAD.index({"code": "JAN", "invoice": "Invoice#", "style": "Style#", "name": "Name", "quantity": "QTY.",
+                                      "price": "Unit Price", "amount": "Amount", "currency": "Currency", "other": "Online "}[name])] = value
+            return out
+        expense = row(code=0, invoice=70001, style=555000, name="WORKING EXPENSE", quantity=1, price=4321, amount=4321)
+        for name, extra, lines, charges in (
+                ("a line without a barcode", expense, [("WORKING EXPENSE", "1", "4321")], []),
+                ("an amount and a name", row(name="WORKING EXPENSE", amount=700, currency="JPY"), [], [("other", "WORKING EXPENSE", "700")]),
+                ("an amount and words in another column", row(other="Bank fee", amount=700), [], [("other", "Bank fee", "700")]),
+                ("a price as well", row(name="Bank fee", price=700, amount=700), [], [("other", "Bank fee", "700")]),
+                ("money taken off", row(name="Goodwill", amount=-700), [], [("other", "Goodwill", "-700")])):
+            with self.subTest(name):
+                form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), extra]))
+                self.assertEqual(lines, [(e["description"], e["quantity"], e["amount"]) for e in form["lines"][1:]])
+                self.assertEqual(charges, [(c["kind"], c["description"], c["amount"]) for c in form["charges"]])
+                self.assertEqual([], form["problem_details"])
+        # An item with an amount but no quantity is an incomplete line, and a line nobody can name says so.
+        form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1, quantity="", amount=6000)]))
+        self.assertEqual((str(CODE[1]), "", "6000"), tuple(form["lines"][1][k] for k in ("barcode", "quantity", "amount")))
+        self.assertEqual({("line_sum_off", "quantity", 2)}, codes(form))
+        form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), row(invoice=70001, quantity=1, price=50, amount=50)]))
+        self.assertEqual((2, {("line_sum_off", "item", 2)}), (len(form["lines"]), codes(form)))
+
+    def test_total_rows_are_not_lines_or_charges(self) -> None:
+        def total(label, column, **cells):
+            out = total_row(8, 12000)
+            out[column] = label
+            for index, value in cells.items():
+                out[int(index[1:])] = value
+            return out
+        for name, last in (("no words", total("", 4)), ("only the currency", total("JPY", 9)), ("TOTAL", total("TOTAL", 0)),
+                           ("under the names", total("Grand Total", 4)), ("a figure under the price", total("Total", 4, c10=3000)),
+                           ("a word nobody listed", total("Summe", 16))):
+            with self.subTest(name):
+                form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1), last]))
+                self.assertEqual((2, [], "12000", "8", []), (len(form["lines"]), form["charges"], form["total"], form["printed_pieces"], form["problems"]))
+        # A wrong total stays a total, also when the row holds only the currency beside it.
+        wrong = total("JPY", SHEET_HEAD.index("Currency"), c11=12500)
+        form = self.one(read_sheet([SHEET_HEAD, sheet_row(0), sheet_row(1), wrong]))
+        self.assertEqual(([], ["total_off"]), (form["charges"], form["problems"]))
+        # A total row above the headings, as some of the supplier's files have it, is not a heading and not a line.
+        form = self.one(read_sheet([total_row(8, 12000), SHEET_HEAD, sheet_row(0), sheet_row(1)]))
+        self.assertEqual((2, []), (len(form["lines"]), form["problem_details"]))
+
+    def test_rows_without_a_quantity_are_counted(self) -> None:
+        rows = [SHEET_HEAD, sheet_row(0), *(sheet_row(i, quantity=q, amount=a) for i, q, a in ((1, "", ""), (2, 0, 0), (3, "-", ""), (4, "", 0)))]
+        form = self.one(read_sheet(rows + [["MEN'S"] + BLANK[1:]]))
+        self.assertEqual((1, 4, []), (len(form["lines"]), form["rows_without_quantity"], form["problem_details"]))
+        self.assertEqual(0, self.one(read_sheet(rows[:2]))["rows_without_quantity"])
+
+    def test_a_barcode_column_without_a_heading(self) -> None:
+        head = ["" if cell == "JAN" else cell for cell in SHEET_HEAD]
+        form = self.one(read_sheet([head, sheet_row(0), sheet_row(1), sheet_row(2, code=0)]))
+        self.assertEqual([str(CODE[0]), str(CODE[1]), ""], [entry["barcode"] for entry in form["lines"]])
+        # Other numbers in a column without a heading are not barcodes.
+        form = self.one(read_sheet([head, sheet_row(0, code=55555), sheet_row(1, code=55555)]))
+        self.assertEqual((["", ""], []), ([entry["barcode"] for entry in form["lines"]], form["problem_details"]))
+
+    def test_each_line_names_its_order(self) -> None:
+        head = [*SHEET_HEAD, "SC#", "SC#"]
+        form = self.one(read_sheet([head, [*sheet_row(0), 0, 0], [*sheet_row(1), 11400, 0], [*sheet_row(2), 11500, 0]]))
+        self.assertEqual(["11400", "11400", ""], [entry["order_ref"] for entry in form["lines"]])
+        self.assertEqual({("order_ref_unclear", "order_ref", 3)}, codes(form))
+        self.assertEqual(["11400", "11500"], [ref["value"] for ref in form["references"]])
+        self.assertEqual([], form["problems"])
     def test_three_invoices_in_one_file_give_three_forms(self) -> None:
         rows = [SHEET_HEAD, sheet_row(0, 70002), sheet_row(1, 70001), sheet_row(2, 70002), sheet_row(3, 70003), total_row(16)]
         forms = self.forms(read_sheet(rows, "INV#70001_70002_70003.XLSX"))
@@ -479,12 +551,91 @@ class ExcelTests(Case):
         self.assertEqual((200, "1200000", []), (len(first["lines"]), first["goods_total"], first["problems"]))
 
 
+class LayoutTests(Case):
+    """The caller names the headings of a sheet whose own headings mislead."""
+
+    # A staff order sheet: "Unit" holds the price, "Unit Price SGD" is another price, and there is no amount column.
+    STAFF = ["ITEMCODE", "Style#", "Name", "Color", "Size", "Qty", "Unit", "Unit Price SGD"]
+    STAFF_LAYOUT = {"document_type": "order_confirmation", "headings": {"barcode": "Itemcode", "unit_price": "Unit"}}
+
+    def staff(self, *rows, layout=None, name="SC99001_v4.xlsx"):
+        return read_sheet([self.STAFF, *rows], name, layout=layout or self.STAFF_LAYOUT)
+
+    def test_an_order_sheet_with_misleading_headings(self) -> None:
+        form = self.one(self.staff([CODE[0], 1100000, "EXAMPLE JACKET", "RD", "M", 4, 8000, 70.5],
+                                   ["", 1100001, "EXAMPLE CAP", "BK", "", 6, 650, 5.5], ["", "", "", "", "", 10, "", ""]))
+        self.assertEqual(("read", "order_confirmation", "", "", "", "10", []),
+                         tuple(form[k] for k in ("outcome", "document_type", "invoice_no", "goods_total", "total", "printed_pieces", "problems")))
+        self.assertEqual([(str(CODE[0]), "4", "8000.00", "", ""), ("", "6", "650.00", "", "")],
+                         [tuple(e[k] for k in ("barcode", "quantity", "unit_price", "unit", "amount")) for e in form["lines"]])
+        self.assertEqual([], form["problem_details"])
+
+    def test_notes_under_the_total_are_not_lines(self) -> None:
+        item = [CODE[0], 1100000, "EXAMPLE JACKET", "RD", "M", 4, 8000, 70.5]
+        notes = [["", "", "", "", "TOTAL", 4, "", ""], ["", "", "", "", "FOB JPY", 32000, "", ""], ["", "", "", "", "FOB SGD @120", 282.5, "", ""]]
+        form = self.one(self.staff(item, *notes))
+        self.assertEqual((1, "4", []), (len(form["lines"]), form["printed_pieces"], form["problem_details"]))
+        # Above the total such a row may be an order line, so it is kept and named.
+        form = self.one(self.staff(item, ["", "", "", "", "L", 2, "", ""]))
+        self.assertEqual((2, {("line_sum_off", "item", 2), ("line_sum_off", "unit_price", 2)}), (len(form["lines"]), codes(form)))
+
+    def test_without_the_layout_the_same_sheet_is_not_read(self) -> None:
+        form = self.one(read_sheet([self.STAFF, [CODE[0], 1100000, "EXAMPLE JACKET", "RD", "M", 4, 8000, 70.5]]))
+        self.assertEqual("headings_unknown", form["reason"])
+
+    def test_nine_orders_on_another_sheet(self) -> None:
+        head = ["SO No.", "PO Number", "GTIN", "Generic Article Number", "Open Confirmed Quantity", "Unit price", "Line Value (USD)"]
+        rows = [[1500001 + i // 2, 6001000 + i, CODE[i], "EX%03d" % i, 2, 10.5, 21] for i in range(18)]
+        layout = {"document_type": "order_confirmation", "sheet": "Sheet1", "headings": {
+            "order_ref": "SO No.", "quantity": ["Confirmed Quantity", "Open Confirmed Quantity"], "supplier_item": "Generic Article Number",
+            "amount": "Line Value (USD)"}}
+        sheets = {"Sheet2": [["Pivot"], ["Grand Total", 36]], "Sheet1": [head, *rows]}
+        form = self.one(read_sheet(sheets, "Order Confirmation.xlsx", XLSX_BYTES + b" xl/worksheets/sheet2.xml", layout))
+        self.assertEqual((18, 9, "378.00", []), (len(form["lines"]), len({e["order_ref"] for e in form["lines"]}), form["goods_total"], form["problem_details"]))
+        self.assertEqual("1500001", form["lines"][1]["order_ref"])
+        gone = self.one(read_sheet(sheets, layout={**layout, "sheet": "Sheet9"}))
+        self.assertEqual(("cannot_read", "sheet_not_found"), (gone["outcome"], gone["reason"]))
+
+    def test_an_order_form_with_unordered_rows(self) -> None:
+        head = ["XB", "ITEM NO", "DESCRIPTION", "UPC", "MSRP", "Partner Price", "TOTAL"]
+        rows = [["2", "900101", "TOOL", "020000000015", "$300.00", 151.25, 302.5]]
+        rows += [["", "9002%02d" % i, "TOOL", "", "$10.00", 5, 0] for i in range(7)]
+        form = self.one(read_sheet([["ORDER FORM"], head, *rows], "Order.xlsx", layout={"document_type": "order_confirmation", "headings": {
+            "quantity": "XB", "unit_price": "Partner Price", "amount": "TOTAL"}}))
+        self.assertEqual((1, 7, "020000000015", "302.50", []), (len(form["lines"]), form["rows_without_quantity"], form["lines"][0]["barcode"],
+                                                              form["goods_total"], form["problem_details"]))
+
+    def test_an_invoice_keeps_its_rules_with_a_layout(self) -> None:
+        head = ["Invoice No.", "Invoice Description", "UPC", "Qty", "Selling Price (USD)", "Unit Price (SGD)"]
+        layout = {"headings": {"description": "Invoice Description", "unit_price": "Selling Price (USD)", "amount": ""}}
+        rows = [[4417, "JACKET", CODE[0], 4, 30.25, 50], ["", "TOTAL", "", 4, 121, 200]]
+        # An invoice still needs its amounts: a layout cannot switch the sum check off.
+        self.assertIn(("headings_unknown", "amount", None), codes(self.one(read_sheet([head, *rows], layout=layout))))
+        order = self.one(read_sheet([head, *rows], layout={**layout, "document_type": "order_confirmation"}))
+        self.assertEqual((1, "4", "30.25", "", []), (len(order["lines"]), order["printed_pieces"], order["lines"][0]["unit_price"],
+                                                     order["currency"], order["problem_details"]))
+
+    def test_a_named_heading_must_be_there(self) -> None:
+        layout = {**self.STAFF_LAYOUT, "headings": {**self.STAFF_LAYOUT["headings"], "colour": "Colour name"}}
+        form = self.one(self.staff([CODE[0], 1100000, "X", "RD", "M", 4, 8000, 70.5], layout=layout))
+        self.assertEqual(("cannot_read", {("headings_unknown", "colour", None)}), (form["outcome"], codes(form)))
+
+    def test_a_wrong_layout_is_a_failure(self) -> None:
+        for layout in ({"headings": {"prise": "Unit"}}, {"headings": {"prise": ""}}, {"headings": {"unit_price": 5}}, {"document_type": "order"}, {"heading": {}},
+                       {"headings": ["Unit"]}, {"sheet": 2}, "staff", []):
+            with self.subTest(layout):
+                result = read_sheet([SHEET_HEAD, sheet_row(0)], layout=layout)
+                self.assertEqual(("failed", "reader"), tuple(self.one(result)[k] for k in ("outcome", "reason")))
+                self.assertEqual("ap_approvals:bill_reader_reader", result["alerts"][0]["sent"]["key"])
+        self.assertEqual("read", self.one(read_sheet([SHEET_HEAD, sheet_row(0)], layout={}))["outcome"])
+
+
 class PdfTests(Case):
     def test_a_clean_invoice_takes_one_call_to_the_cheaper_model(self) -> None:
         result = read_pdf(answer(DRAFT))
         form = self.one(result)
         self.assertEqual(["Download File From Drive", "Ask AI"], [call["node"] for call in result["http"]])
-        self.assertEqual(("read", "text", "EXI70001", "2026-08-18", "2026-10-02", "USD", []),
+        self.assertEqual(("read", "text", "EXI70001", "2026-09-16", "2026-10-31", "USD", []),
                          tuple(form[k] for k in ("outcome", "read_from", "invoice_no", "invoice_date", "due_date", "currency", "problems")))
         # Goods, freight, discount and tax stay apart; the repeated line discount is not taken off twice.
         self.assertEqual(("680.50", "0.00", "0.00", "930.50"),
@@ -557,18 +708,18 @@ class PdfTests(Case):
         self.assertEqual(("claude-haiku-5-5", "930.50"), (form["model"], form["total"]))
 
     def test_a_date_must_fit_what_is_printed(self) -> None:
-        for change in ({"invoice_date": "2026-08-19"}, {"invoice_date": "2026-18-08"},
-                       {"invoice_date": "2026-09-18", "invoice_date_printed": "9/18/2026"}):
+        for change in ({"invoice_date": "2026-09-17"}, {"invoice_date": "2026-16-09"},
+                       {"invoice_date": "2026-10-16", "invoice_date_printed": "10/16/2026"}):
             with self.subTest(change):
                 form = self.one(read_pdf(answer(draft(**change)), answer(draft(**change))))
                 self.assertEqual(("", ["not_in_pdf"]), (form["invoice_date"], form["problems"]))
-        page = PAGE.replace("8/18/2026", "18 Aug 2026")
-        self.assertEqual("2026-08-18", self.one(read_pdf(answer(draft(invoice_date_printed="18 Aug 2026")), pages=[page]))["invoice_date"])
+        page = PAGE.replace("9/16/2026", "16 Sep 2026")
+        self.assertEqual("2026-09-16", self.one(read_pdf(answer(draft(invoice_date_printed="16 Sep 2026")), pages=[page]))["invoice_date"])
 
     def two_hundred(self) -> tuple[dict, str]:
         lines = [line(str(500000 + i), "2", "10.%02d" % (i % 100), "%.2f" % (2 * (10 + (i % 100) / 100))) for i in range(200)]
         total = "%.2f" % sum(Decimal(entry["amount"]) for entry in lines)
-        page = "EXI70001 8/18/2026 10/2/2026 SO-900001 PO:000009 0.00\n" + "\n".join(
+        page = "EXI70001 9/16/2026 10/31/2026 SO-900001 PO:000009 0.00\n" + "\n".join(
             "%s EXAMPLE %s 2 ea %s %s" % (e["supplier_item"], e["supplier_item"], e["unit_price"], e["amount"]) for e in lines)
         return draft(lines=lines, charges=[], goods_total=total, discount_total="", total=total), page + "\nTotal " + total
 
@@ -605,17 +756,17 @@ class PdfTests(Case):
         self.assertEqual(["line_sum_off", "scan"], self.one(read_pdf(answer(misread), answer(misread), pages=[""]))["problems"])
 
     def test_percent_discounts_and_european_numbers(self) -> None:
-        lines = [line("107A001", "20", "56.00", "750.40", "33%"), line("107A002", "16", "34.90", "374.13", "33.0"),
-                 line("107A003", "10", "20.00", "108.00", "40+10%")]
-        page = ("FATTURA N.DOCUMENTO 729 DATA DOCUMENTO 03/11/2026\n107A001 20,00 56,00 33,0 750,40\n107A002 16,00 34,90 33,0 374,13\n"
-                "107A003 10,00 20,00 40+10 108,00\nNETTO MERCE IMPORTO SCONTI 1.232,53 645,87\nTOTALE 1.232,53 SCADENZE 28/02/2027")
+        lines = [line("900X001", "20", "47.00", "629.80", "33%"), line("900X002", "16", "31.30", "335.54", "33.0"),
+                 line("900X003", "10", "20.00", "108.00", "40+10%")]
+        page = ("FATTURA N.DOCUMENTO 4417 DATA DOCUMENTO 05/10/2026\n900X001 20,00 47,00 33,0 629,80\n900X002 16,00 31,30 33,0 335,54\n"
+                "900X003 10,00 20,00 40+10 108,00\nNETTO MERCE IMPORTO SCONTI 1.073,34 567,46\nTOTALE 1.073,34 SCADENZE 31/01/2027")
         form = self.one(read_pdf(answer(draft(
-            invoice_no="729", invoice_date="2026-11-03", invoice_date_printed="03/11/2026", due_date="2027-02-28",
-            due_date_printed="28/02/2027", currency="EUR", references=[], lines=lines, charges=[], goods_total="1232.53",
-            discount_total="645.87", tax_amount="", total="1232.53")), pages=[page], name="INVOICE 729 EXAMPLE.Pdf.pdf"))
+            invoice_no="4417", invoice_date="2026-10-05", invoice_date_printed="05/10/2026", due_date="2027-01-31",
+            due_date_printed="31/01/2027", currency="EUR", references=[], lines=lines, charges=[], goods_total="1073.34",
+            discount_total="567.46", tax_amount="", total="1073.34")), pages=[page], name="INVOICE 4417 EXAMPLE.Pdf.pdf"))
         self.assertEqual([], form["problem_details"])
-        self.assertEqual(["369.60", "184.27", "92.00"], [entry["discount"] for entry in form["lines"]])
-        self.assertEqual(("1232.53", "0.00", "2026-11-03"), (form["goods_total"], form["discount_total"], form["invoice_date"]))
+        self.assertEqual(["310.20", "165.26", "92.00"], [entry["discount"] for entry in form["lines"]])
+        self.assertEqual(("1073.34", "0.00", "2026-10-05"), (form["goods_total"], form["discount_total"], form["invoice_date"]))
 
     def test_an_invoice_discount_is_taken_off_and_tax_added(self) -> None:
         page = PAGE.replace("Total 930.50", "Total 991.88 100.00 61.38")
@@ -632,6 +783,17 @@ class PdfTests(Case):
         free = draft(lines=[DRAFT["lines"][2]], charges=[], goods_total="", total="0.00")
         self.assertEqual(("0.00", []), tuple(self.one(read_pdf(answer(free)))[k] for k in ("total", "problems")))
         self.assertEqual("other", self.one(read_pdf(answer(draft(document_type="other"))))["document_type"])
+
+    def test_an_order_confirmation(self) -> None:
+        lines = [{**entry, "order_ref": "SO-900001"} for entry in DRAFT["lines"]]
+        form = self.one(read_pdf(answer(draft(document_type="order_confirmation", invoice_no="", lines=lines))))
+        self.assertEqual(("order_confirmation", "", []), (form["document_type"], form["invoice_no"], form["problems"]))
+        self.assertEqual({"SO-900001"}, {entry["order_ref"] for entry in form["lines"]})
+        lines[0]["order_ref"] = "SO-900002"
+        form = self.one(read_pdf(answer(draft(lines=lines)), answer(draft(lines=lines))))
+        self.assertEqual({("not_in_pdf", "order_ref", 1)}, codes(form))
+        # Only an order confirmation may come without an invoice number.
+        self.assertIn(("not_in_pdf", "invoice_no", None), codes(self.one(read_pdf(answer(draft(invoice_no="")), answer(draft(invoice_no=""))))))
 
     def test_the_file_name(self) -> None:
         for name, differs in (("013700000-EXI70001.pdf", False), ("Oct 2026 - Example Tools.pdf", False), ("scan.pdf", False),
@@ -796,7 +958,7 @@ class ExportTests(unittest.TestCase):
         text = RUNBOOK.read_text(encoding="utf-8")
         for name in ("line_sum_off", "total_off", "pieces_off", "not_in_pdf", "file_name_differs", "scan", "cut_off", "headings_unknown",
                      "file_locked_or_damaged", "not_excel_or_pdf", "file_too_big", "too_many_pages", "several_invoices",
-                     "several_currencies", "invoice_number_missing", "no_lines", "ai_refused", "ai_unusable", "Ask AI",
+                     "several_currencies", "sheet_not_found", "order_ref_unclear", "rows_without_quantity", "order_confirmation", "invoice_number_missing", "no_lines", "ai_refused", "ai_unusable", "Ask AI",
                      "Ask Stronger AI", "Send Ops Alert", "Download File From Drive", "Reader Settings"):
             self.assertIn(name, text)
 
