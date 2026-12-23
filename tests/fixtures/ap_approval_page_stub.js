@@ -65,6 +65,24 @@
         { creditor_code: "400-E002", account_code: "6100-000", tax_code: "TX-9" })
     ];
   }
+  // A bill whose last tick the sync refused, still ticked and with its tick just cleared in the Sheet (#197 row 9), and
+  // one whose stored file could not be read once (its tick stands).
+  var USED = "Not sent for posting: tax_code ZZ is not an AutoCount purchase tax code. This tick is not used again: clear"
+    + " Approve in the Sheet and wait for this note to change (within about 15 minutes). Then approve again.";
+  var FILE_ONCE = "Not sent for posting: the stored invoice data is missing or damaged. The automation owner was alerted.";
+  function usedRows() {
+    var codes = { creditor_code: "400-E003", account_code: "6100-000", tax_code: "TX-9" };
+    var with_ = function (extra) { return Object.assign({}, codes, extra); };
+    return [HEAD.slice(),
+      bill("courier-fake0000000003", "Example Courier", "EC-0003", "21.80", "WAITING", with_({ note: USED })),
+      bill("courier-fake0000000006", "Example Courier", "EC-0006", "32.70", "WAITING", with_({ note: USED, approve: true })),
+      bill("courier-fake0000000007", "Example Courier", "EC-0007", "43.60", "WAITING", with_({ note: FILE_ONCE })),
+      bill("courier-fake0000000008", "Example Courier", "EC-0008", "54.50", "WAITING", with_({}))];
+  }
+  // One Example Power row that matches by sender (#197 row 7).
+  function crossSupRows() {
+    return supRows().concat([["energygrid", "billing@example.com", "Example Power", "post", "400-E001", "6100-000", "TX-9", "", ""]]);
+  }
   function supRows() {
     return [SUP_HEAD.slice(),
       ["courier", "", "Example Courier", "post", "400-E003", "6100-000", "TX-9", "NR-0", ""],
@@ -112,9 +130,18 @@
     raced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["raceAccount", "approveCourier"] },
     supraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["editSupRaced"] },
     notabs: { drive: [[file(ONE, "AP approvals")]], sheets: {}, noTabs: true, steps: ["approveFirst"] },
-    supbad: { drive: [[file(ONE, "AP approvals")]], sheets: {}, badSup: true }
+    supbad: { drive: [[file(ONE, "AP approvals")]], sheets: {}, badSup: true },
+    crosssame: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["crossSame"] },
+    crossother: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["crossOther"] },
+    crossyes: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["crossOther", "confirm"] },
+    crossraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, crossSup: true, steps: ["crossOther", "raceCross", "confirm"] },
+    usedtick: { drive: [[file(ONE, "AP approvals")]], sheets: {} },
+    usedraced: { drive: [[file(ONE, "AP approvals")]], sheets: {}, steps: ["raceUsed"] }
   };
   ["bills", "supbad", "addsup", "addclash", "setcode", "raced", "supraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
+  ["crosssame", "crossother", "crossyes", "crossraced"].forEach(function (k) { S[k].sheets[ONE] = billRows(); });
+  S.usedtick.sheets[ONE] = usedRows();
+  S.usedraced.sheets[ONE] = usedRows();
   S.notabs.sheets[ONE] = demoRows();
   S.one.sheets[ONE] = demoRows();
   S.demo.sheets[ONE] = demoRows();
@@ -136,7 +163,7 @@
   var tabs = {};
   Object.keys(scn.sheets || {}).forEach(function (id) {
     tabs[id] = { Approvals: scn.sheets[id] };
-    if (!scn.noTabs) { tabs[id].Suppliers = scn.badSup ? badSupRows() : supRows(); tabs[id].Lists = listRows(); }
+    if (!scn.noTabs) { tabs[id].Suppliers = scn.badSup ? badSupRows() : scn.crossSup ? crossSupRows() : supRows(); tabs[id].Lists = listRows(); }
   });
   var calls = [];
   var store = {};
@@ -200,7 +227,23 @@
   function choose(sel, value) { var n = q(sel); n.value = value; n.dispatchEvent(new Event("change", { bubbles: true })); }
   // Someone else changes the Sheet after the page has read it.
   function poke(tab, rowNo, header, colName, value) { tabs[ONE][tab][rowNo - 1][header.indexOf(colName)] = value; }
+  async function addPower(creditor) {
+    q("#supAddBtn").click(); await sleep(20);
+    choose("#supSource", "energygrid"); typeInto("#supMatch", "EX-REG-0001"); typeInto("#supLabel", "Example Power Two");
+    choose("#supCreditor", creditor); choose("#supAccount", "6100-000"); choose("#supTax", "TX-9");
+    q("#supSave").click(); await sleep(20); await settle();
+  }
   var STEPS = {
+    crossSame: async function () { await addPower("400-E001"); },
+    crossOther: async function () { await addPower("400-E003"); },
+    confirm: async function () { q("#dlgOk").click(); await sleep(20); await settle(); },
+    raceCross: async function () { poke("Suppliers", 5, SUP_HEAD, "match_value", "accounts@example.com"); },
+    raceUsed: async function () {
+      // The page offers Approve on the good bill; the sync refuses a tick on it before the person confirms.
+      q("[data-approve=courier-fake0000000008]").click(); await sleep(20);
+      poke("Approvals", 5, HEAD, "note", USED);
+      q("#dlgOk").click(); await sleep(20); await settle();
+    },
     approveFirst: async function () { q("[data-approve]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
     undoFirst: async function () { q("[data-undo]").click(); await sleep(20); q("#dlgOk").click(); await sleep(20); await settle(); },
     addSupFirst: async function () {
@@ -253,6 +296,7 @@
       work: vis("#work"),
       wait: text("#waitBody"), posted: text("#postedBody"), other: text("#otherBody"),
       noSup: vis("#noSupSection") ? text("#noSupBody") : null, sup: text("#supBody"),
+      dialog: vis("#overlay") ? text("#overlay") : null,
       tablesMsg: vis("#tablesMsg") ? text("#tablesMsg") : "",
       counts: ["cWaiting", "cNoSup", "cTicked", "cPosted", "cAttention"].map(function (id) { return text("#" + id); }),
       approveIds: Array.prototype.map.call(document.querySelectorAll("[data-approve]"), function (b) {

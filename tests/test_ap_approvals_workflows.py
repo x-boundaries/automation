@@ -1185,6 +1185,23 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(accepted["output"][0]["json"].get("valid", True), accepted)
         self.assertEqual([], out(SYNC, "Report Problems", [{"problems": []}]))
 
+    def test_the_alert_for_a_missing_or_damaged_stored_file_gives_advice_that_works(self) -> None:
+        """#538 row 21: Add Row changes nothing while the row is there, so running the email again is never the first
+        step, and a row that is approved or posted must stay."""
+        lines = {}
+        for code in ("AP_PENDING_MISSING", "AP_PENDING_INVALID"):
+            # Eleven rows: the longest list of row ids still fits the alert's line limit.
+            (alert,) = out(SYNC, "Report Problems", [{"problems": [{"code": code, "row": "...%03d" % n} for n in range(11)]}])
+            accepted = run(OPS, "Validate Alert Request", [dict(alert["alert"], system="CONSIGN-INV")])
+            self.assertTrue(accepted["output"][0]["json"]["valid"], accepted)
+            lines[code] = " ".join(alert["alert"]["lines"])
+            self.assertIn("running the email again changes nothing while the row is there", lines[code])
+        missing, invalid = lines["AP_PENDING_MISSING"], lines["AP_PENDING_INVALID"]
+        self.assertLess(missing.index("check the row status"), missing.index("Delete a row only when"))
+        self.assertIn("pending_folder_id", missing)
+        self.assertIn("approved or posted row must stay", missing)
+        self.assertIn("Delete nothing at first: after a passing Google error the next run", invalid)
+
     def test_only_automation_cells_are_written_wherever_the_columns_are(self) -> None:
         moved = ["approve", "undo", "note", "row_id", "supplier", "invoice_no", "invoice_date", "due_date", "total",
                  "check_result", "pdf_link", "check_note_link", "ac2_doc_no", "status", "status_at", *HEADERS[15:]]
@@ -1955,14 +1972,73 @@ class BillSyncTests(unittest.TestCase):
                 update = sync.update(row_id)
                 self.assertEqual("WAITING", update["status"])
                 self.assertTrue(update["note"].startswith("Not sent for posting: " + problem + ". "), update["note"])
-                # The page refuses code changes on a ticked row, so the note sends people to the Sheet or AutoCount.
-                self.assertIn("The approval page cannot change a ticked row: fix the code in this row in the Sheet", update["note"])
-                self.assertIn("clear Approve in the Sheet to stop", update["note"])
-                self.assertNotIn("Fix it on the approval page", update["note"])
+                # This tick is used up (#197 row 9): the note says to clear it, fix the code, then approve again.
+                self.assertIn("This tick is not used again: clear Approve in the Sheet and wait for this note to change",
+                              update["note"])
+                self.assertIn("fix the code of this row, on the approval page or in the Sheet", update["note"])
+                self.assertTrue(update["note"].endswith("Then approve again."), update["note"])
+                self.assertNotIn("sent at", update["note"])
         twin = self.round(bill_row(row_id, approve=True), pending, suppliers=[POWER, dict(POWER, supplier_label="Twin")])
         self.assertEqual([], twin.writes)
         self.assertIn("no longer has exactly one usable row", twin.update(row_id)["note"])
-        self.assertIn("Fix the supplier table, on the approval page (Supplier table) or in the Suppliers tab", twin.update(row_id)["note"])
+        self.assertIn("fix the supplier table, on the approval page (Supplier table) or in the Suppliers tab", twin.update(row_id)["note"])
+
+    def test_a_tick_left_on_after_not_sent_is_never_sent_later(self) -> None:
+        """#197 row 9: the first sync refuses the tick; once the cause is fixed, later syncs still send nothing."""
+        row_id, pending = bill_pending()
+        good = ("400-E001", "6100-000", "TX-9")
+        deposit = {"lines": [{"description": "Deposit", "amount": "100.00", "taxable": False}], "tax": "0.00", "total": "100.00"}
+        nontax_id, nontax = bill_pending(**deposit)
+        cases = {  # what was wrong at the first sync; the row and tables are right again at the next ones
+            "a code of the row": (bill_row(row_id, codes=("400-E001", "6100-000", "ZZ"), approve=True), pending, {}),
+            "the supplier table": (bill_row(nontax_id, approve=True), nontax, {"suppliers": [dict(POWER, nontax_code="")]}),
+            "a damaged Lists tab": (bill_row(row_id, approve=True), pending, {"tab_values": {"Lists": [["code", "name"]]}}),
+        }
+        for label, (row, stored, broken) in cases.items():
+            with self.subTest(label):
+                refused = self.round(row, stored, **broken).update(row["row_id"])
+                self.assertTrue(refused["note"].startswith("Not sent for posting: "), refused)
+                fixed = dict(row, creditor_code=good[0], account_code=good[1], tax_code=good[2], **refused)
+                # The same fixed row with a fresh tick is sent, so only the used-up tick holds it back below.
+                self.assertEqual(1, len(self.round(dict(fixed, note=""), stored).writes))
+                for ticks in ({}, {"undo": True}):  # Undo ticked as well must not wipe the refusal
+                    later = self.round(dict(fixed, **ticks), stored, now_ms=NOW_MS + 15 * MINUTE)
+                    self.assertEqual([], later.writes)
+                    self.assertIsNone(later.update(row["row_id"]))
+                    self.assertEqual([], later.codes())
+                # Approve cleared: the note changes and keeps the reason; a new tick then sends the bill.
+                cleared = self.round(dict(fixed, approve=False), stored, now_ms=NOW_MS + 30 * MINUTE).update(row["row_id"])
+                self.assertEqual("WAITING", cleared["status"])
+                reason = refused["note"][len("Not sent for posting: "):].split(". ")[0]
+                self.assertEqual("Ready to approve again (last tick not sent: " + reason
+                                 + "): tick Approve once the cause is fixed.", cleared["note"])
+                again = self.round(dict(fixed, **cleared), stored, now_ms=NOW_MS + 45 * MINUTE)
+                self.assertEqual(["approved"], [w["kind"] for w in again.writes])
+                self.assertEqual("APPROVED", again.update(row["row_id"])["status"])
+
+    def test_a_refused_tick_never_hides_a_damaged_tab_or_a_saved_approval(self) -> None:
+        row_id, pending = bill_pending()
+        damaged = {"tab_values": {"Lists": [["code", "name"]]}}
+        row = dict(bill_row(row_id, approve=True), **self.round(bill_row(row_id, approve=True), pending, **damaged).update(row_id))
+        still = self.round(row, pending, now_ms=NOW_MS + 15 * MINUTE, **damaged)
+        self.assertEqual(["AP_LISTS_COLUMNS"], still.codes())  # alerted on every run until the tab is restored
+        self.assertIsNone(still.update(row_id))
+        # An approved file newer than the row's status is in the poster's queue: the row must say APPROVED.
+        files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE), queue_file("approved", row_id, NOW_MS + 10 * MINUTE)]
+        sync = SyncRound([row], files, {files[0]["id"]: pending}, suppliers=[POWER], lists=LIST_ROWS, now_ms=NOW_MS + 15 * MINUTE)
+        self.assertEqual([], sync.writes)
+        self.assertEqual("APPROVED", sync.update(row_id)["status"])
+
+    def test_a_stored_file_that_could_not_be_read_once_still_goes_at_the_next_run(self) -> None:
+        """One passing Google error (docs/ap_approvals.md, AP_PENDING_INVALID): nothing for a person to fix, so the
+        same tick stands."""
+        row_id, pending = bill_pending()
+        files = [queue_file("pending", row_id, NOW_MS - 90 * MINUTE)]
+        failed = SyncRound([bill_row(row_id, approve=True)], files, {}, suppliers=[POWER], lists=LIST_ROWS)
+        self.assertEqual(["AP_PENDING_INVALID"], failed.codes())
+        row = dict(bill_row(row_id, approve=True), **failed.update(row_id))
+        self.assertTrue(row["note"].startswith("Not sent for posting: the stored invoice data"), row["note"])
+        self.assertEqual(1, len(self.round(row, pending, now_ms=NOW_MS + 15 * MINUTE).writes))
 
     def test_a_missing_nontax_code_is_not_sent_and_points_at_the_supplier_table(self) -> None:
         row_id, pending = bill_pending(lines=[{"description": "Deposit", "amount": "100.00", "taxable": False}],
@@ -1971,8 +2047,9 @@ class BillSyncTests(unittest.TestCase):
         self.assertEqual([], sync.writes)
         note = sync.update(row_id)["note"]
         self.assertTrue(note.startswith("Not sent for posting: this bill has lines without GST and the supplier table has no"
-                                        " usable nontax_code for it. Fix the supplier table, on the approval page"), note)
-        self.assertNotIn("cannot change a ticked row", note)
+                                        " usable nontax_code for it. "), note)
+        self.assertIn("fix the supplier table, on the approval page (Supplier table) or in the Suppliers tab", note)
+        self.assertNotIn("the code of this row", note)
 
     def test_two_matching_supplier_rows_alert_and_write_nothing(self) -> None:
         row_id, pending = bill_pending()
@@ -2146,6 +2223,35 @@ class RefreshListsTests(unittest.TestCase):
         refs["Write Lists Tab"] = [{"statusCode": 403, "body": {}}]
         self.assertTrue(error(LISTS, "Check Lists Written", [{"statusCode": 200, "body": {"values": back}}], refs)
                         .startswith("AP_SHEET_WRITE_FAILED"))
+
+    def check(self, now_ms: int, change: str = "") -> dict:
+        """Check Lists Written, `now_ms` after files whose oldest is 30 minutes older than NOW_MS."""
+        built = self.build()
+        back = [list(r) for r in built["values"]]
+        back[1][0] = change or back[1][0]
+        refs = {"Build Lists Update": [built], "Write Lists Tab": [{"statusCode": 200, "body": {}}]}
+        return run(LISTS, "Check Lists Written", [{"statusCode": 200, "body": {"values": back}}], refs, now_ms)
+
+    def test_old_list_files_are_written_then_alerted(self) -> None:
+        """#197 row 10: the exports are written every hour, so a file more than 3 hours old means they stopped."""
+        oldest = NOW_MS - 30 * MINUTE
+        self.assertTrue(self.check(oldest + 180 * MINUTE)["ok"])
+        stale = self.check(oldest + 180 * MINUTE + 1000)
+        self.assertFalse(stale["ok"], stale)
+        self.assertTrue(stale["error"].startswith("AP_LISTS_STALE"), stale)
+        # A tab that did not read back is the worse problem, and is named first.
+        self.assertTrue(self.check(oldest + 300 * MINUTE, change="400-E009")["error"].startswith("AP_LISTS_NOT_READ_BACK"))
+        step = next(n for n in json.loads(LISTS.read_text(encoding="utf-8"))["nodes"] if n["name"] == "Build Error Alert")
+        value = step["parameters"]["assignments"]["assignments"][0]["value"]
+        alert, other = (evaluate([value], {"error": code}, {})[0] for code in (stale["error"], "AP_LISTS_FILE_MISSING"))
+        accepted = run(OPS, "Validate Alert Request", [dict(alert, system="CONSIGN-INV")])
+        self.assertTrue(accepted["output"][0]["json"]["valid"], accepted)
+        self.assertIn("keeps its last lists", " ".join(other["lines"]))
+        text = " ".join(alert["lines"])
+        self.assertEqual("ap_approvals:ap_lists_stale", alert["key"])
+        self.assertIn("more than 3 hours old", text)
+        self.assertIn("were written", text)
+        self.assertNotIn("keeps its last lists", text)
 
 
 # ------------------------------------------------------------------------------------------------ Shared drives (#538)

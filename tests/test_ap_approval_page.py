@@ -48,6 +48,7 @@ FRAMES = [
     ("nomcp", 1400), ("empty", 1400), ("demo", 1400), ("demo", 375), ("several", 375),
     ("bills", 1400), ("bills", 375), ("addsup", 1400), ("addclash", 1400), ("setcode", 1400), ("raced", 1400),
     ("supraced", 1400), ("notabs", 1400), ("supbad", 1400),
+    ("crosssame", 1400), ("crossother", 1400), ("crossyes", 1400), ("crossraced", 1400), ("usedtick", 1400), ("usedraced", 1400),
 ]
 READS = [{"spreadsheetId": ONE, "range": "'Approvals'"}, {"spreadsheetId": ONE, "range": "'Suppliers'"},
          {"spreadsheetId": ONE, "range": "'Lists'"}]
@@ -393,6 +394,52 @@ class PageInChrome(unittest.TestCase):
         self.assertEqual(self.calls("addclash", tool="update_values"), [])
         self.assertIn("Row 2 (Example Courier) already matches these bills.", r["msg"])
         self.assertIn("crit", r["msgKind"])
+
+    def test_a_registration_row_for_a_supplier_already_matched_by_sender_is_refused(self):
+        # #197 row 7: a bill carries both its sender and its registration number, so the two rows would both match it.
+        r = self.r[("crosssame", 1400)]
+        self.assertEqual(self.calls("crosssame", tool="update_values"), [])
+        self.assertIn("The supplier table was not changed.", r["msg"])
+        self.assertIn("Row 5 (Example Power) already sends bills of this supplier (creditor 400-E001)", r["msg"])
+        self.assertIn("billing@example.com", r["msg"])
+        self.assertIn("crit", r["msgKind"])
+        self.assertIsNone(r["dialog"])
+
+    def test_a_sender_row_and_a_registration_row_of_two_suppliers_need_a_yes(self):
+        r = self.r[("crossother", 1400)]
+        self.assertEqual(self.calls("crossother", tool="update_values"), [])  # nothing saved before the yes
+        self.assertIn("Row 5 (Example Power): matches billing@example.com, creditor 400-E001", r["dialog"])
+        self.assertIn("Only save if they are two different suppliers", r["dialog"])
+        yes = self.r[("crossyes", 1400)]
+        self.assertEqual([w["input"] for w in self.calls("crossyes", tool="update_values")],
+                         [{"spreadsheetId": ONE, "range": "'Suppliers'!A6:H6", "values": [
+                             ["energygrid", "EX-REG-0001", "Example Power Two", "post", "400-E003", "6100-000", "TX-9", ""]]}])
+        self.assertIn("Added to the supplier table.", yes["msg"])
+        self.assertIsNone(yes["dialog"])
+        # The yes covers the rows it named: a row changed meanwhile is asked about again.
+        raced = self.r[("crossraced", 1400)]
+        self.assertEqual(self.calls("crossraced", tool="update_values"), [])
+        self.assertIn("matches accounts@example.com", raced["dialog"])
+
+    def test_a_bill_whose_tick_was_refused_cannot_be_approved_before_the_next_sync(self):
+        # #197 row 9: a tick set before the sync has seen the cleared box would never be sent.
+        r = self.r[("usedtick", 1400)]
+        self.assertEqual(dict(r["approveIds"]), {"courier-fake0000000003": True, "courier-fake0000000007": False,
+                                                 "courier-fake0000000008": False})
+        self.assertIn("The last tick was not sent. Approve opens after the next sync, within about 15 minutes.", r["wait"])
+        self.assertIn("NOT SENT Not sent for posting: tax_code ZZ", r["wait"])  # the ticked one is not called approved
+        self.assertEqual(r["approveAll"], "Approve all 2")
+        self.assertEqual(r["counts"][2], "0")
+        raced = self.r[("usedraced", 1400)]
+        self.assertEqual(self.calls("usedraced", tool="update_values"), [])
+        self.assertIn("its last tick was not sent", raced["msg"])
+
+    def test_the_page_knows_the_notes_the_sync_writes(self):
+        sync = (ROOT / "n8n-workflows" / "ap_approvals_sync.workflow.json").read_text(encoding="utf-8")
+        page = PAGE.read_text(encoding="utf-8")
+        for words in ("Not sent for posting: ", "This tick is not used again"):
+            self.assertIn("'" + words, sync)
+            self.assertIn("'" + words, page)
 
     def test_change_a_code_then_approve(self):
         r = self.r[("setcode", 1400)]
