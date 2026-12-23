@@ -2,16 +2,16 @@
 
 For people, and for their Claude Code or other AI agents. Point your agent at this file (or install it as a skill, see [Use it as a Claude Code skill](#use-it-as-a-claude-code-skill)) before you ask it about stock, sales, sales margin, buying, purchasing, or what customers owe us and what we owe suppliers.
 
-A copy of this guide lives at the top of the Drive `Automation/Report` folder as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
+A copy of this guide lives in the `Reports` folder of the company shared drive `Automation Source Data` as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
 
-**Status (2 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026; the first nightly run is 3 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet.
+**Status (23 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files are live since 2 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet.
 
 Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Example Vendor`). This repository is public: never add real figures, names, codes or folder IDs to it.
 
 ## Start here
 
 1. **The data is files in Google Drive**, written by scheduled jobs on the AutoCount 2 (AC2) server. Nothing here talks to AutoCount directly, and nothing here may write to AutoCount.
-2. **All of it is under `My Drive/Automation/Report`** in the owner's Drive, in four folders:
+2. **All of it is in the company shared drive `Automation Source Data`** (moved there from the owner's My Drive on 23 Dec 2026), in four folders under `Reports` and `Finance`:
    - `AC2 Stock Balance (daily)`: stock, sales units, buying analysis, purchasing units, and the one-off AC1 sales history (units);
    - `AC2 ARAP Aging (latest)`: what customers owe us (AR) and what we owe suppliers (AP);
    - `AC2 Sales Margin - finance (cost)`: sales with cost and margin, the finance team's monthly margin workbooks, the margin feed, and the one-off AC1 money history;
@@ -79,7 +79,7 @@ Full technical detail lives in the runbooks; this guide summarises them:
 
 **Answers:** how many units of an item are at each outlet or store right now; where an item can be found; which items are negative or low.
 
-**Where:** `My Drive/Automation/Report/AC2 Stock Balance (daily)`, top level.
+**Where:** `Reports/AC2 Stock Balance (daily)` in the shared drive, top level.
 
 **Updates:** every hour at :00, 24 hours a day. Each run reads AutoCount's own stored stock balance and proves it against the stock ledger before publishing. If they disagree, nothing new is published that hour.
 
@@ -261,7 +261,7 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 
 **Answers:** how much each customer owes us and how overdue; unapplied customer receipts and credit notes; how much we owe each supplier and when it falls due.
 
-**Where:** `My Drive/Automation/Report/AC2 ARAP Aging (latest)`.
+**Where:** `Finance/AC2 ARAP Aging (latest)` in the shared drive.
 
 **Updates:** every hour at :30. **Latest picture only:** no history, no daily files. "What did this customer owe last month?" cannot be answered from these files. The tracker files (when switched on) compare with one earlier week only: "then" is the snapshot named in `compared_with_as_at` (normally last Monday's first run); blank in the first week.
 
@@ -300,15 +300,15 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **Foreign currency.** SGD figures for foreign-currency documents use the rate stored on the document (`currency_rate`), not today's rate. For a foreign-currency supplier, quote `outstanding_doc` with its currency. On payment rows `currency_rate` is blank (that rate source is switched off as a guess source); their SGD figure comes from AutoCount's own SGD amount.
 - **Debit notes and deposits** are not exported until proven against AutoCount (they are switched off as "guess sources"). If any open ones exist, the manifest counts them under `guess_rows_skipped` and warns. None existed at the 18 Nov 2026 check.
 - `days_past_due` counts from the due date, or the document date when there is no due date.
-- **Purchase Invoices with `RefNo2` starting `AUTO-`** are made by the AutoCount AP poster from an approved consignment supplier invoice (built, off; nothing posts until the owner switches it on, and then only invoices dated from 1 Jan 2027). They are ordinary AP invoices for ageing. One that was undone is cancelled in AutoCount, not deleted, and is not in these files. See the [AP poster runbook](../../autocount-ap-poster/README.md).
+- **Purchase Invoices with `RefNo2` starting `AUTO-`** are made by the AutoCount AP poster from an approved consignment supplier invoice (installed in dry run; nothing posts until the owner switches it on, and then only invoices dated from 1 Jan 2027). They are ordinary AP invoices for ageing. One that was undone is cancelled in AutoCount, not deleted, and is not in these files. See the [AP poster runbook](../../autocount-ap-poster/README.md).
 
 ## 7. Sales and margin
 
 **Answers:** sales value by month, channel, store, platform, item and brand, after discounts; marketplace vouchers and fees per order; marketplace margin before and after platform fees (finance folder only); last week's sales per store against the week before and the same week last year.
 
-**Where:** two folders in `My Drive/Automation/Report`, written by the same nightly run:
+**Where:** two folders in the shared drive, `Finance/AC2 Sales Margin - finance (cost)` and `Reports/AC2 Sales - stores and channels (no cost)`, written by the same nightly run:
 
-- `AC2 Sales Margin - finance (cost)` (folder **F**): cost and margin. Owner-restricted: shared only with the people the owner names.
+- `AC2 Sales Margin - finance (cost)` (folder **F**): cost and margin. Confidential: who can open it is the owner's decision.
 - `AC2 Sales - stores and channels (no cost)` (folder **C**): the same sales without cost or margin.
 
 **Updates:** nightly at 02:40 SGT. Each night re-reads the current month, the previous month and every month that is not yet Final for a marketplace platform, and rebuilds those months' files; Final months are kept as they are. Data starts in **Aug 2026**. A night publishes only when every step passed, so a failed night leaves the previous files. A file whose content did not change is not rewritten, so a file's Drive modified time is **not** its data time.
@@ -419,7 +419,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 
 ## Access
 
-- All four folders are in the owner's **My Drive**. The owner shares them with the staff who need them; a staff member's agent can read only what is shared with that staff member's own Google account (the folders appear under "Shared with me", or as a shortcut the staff member adds to their own My Drive).
+- All four folders are in the company shared drive **Automation Source Data** (since 23 Dec 2026). The owner decides who can open which folder; a staff member's agent can read only what is shared with that staff member's own Google account (the folders appear under "Shared with me", or as a shortcut the staff member adds to their own My Drive).
 - If your agent cannot see a folder, ask the owner. Who gets access, and to which folder, is the **owner's decision**. The AR/AP folder holds customer and supplier names and amounts, and the finance sales folder holds cost and margin: both are more sensitive than the stock folder. Ask the owner; do not change sharing yourself, and never use "anyone with the link".
 
 ## Privacy
@@ -442,10 +442,10 @@ When this guide changes in the repository, copy the new version over the old one
 
 ## Out of scope
 
-- Member sync, member core (member benefits), member tags and member removals (#155, #268): they write to AutoCount and Shopify, not data extracts for reading. Member removals (slice E) is built and off.
+- Member sync, member core (member benefits), member tags and member removals (#155, #268): they write to AutoCount and Shopify, not data extracts for reading. All four are installed on the AC2 server; the member core is paused (23 Dec 2026).
 - The monthly in-store member discount check (#268, built, switched off): it reads till receipts (`dbo.Pos`, `dbo.PosDtl`, `dbo.PosTerminal`) and member types and record dates (created, last edited) read-only on the AC2 server and keeps its private monthly record there; nothing goes to Drive. Its email (system `MEMBER-POS`) carries counts and receipt numbers with member numbers masked. Facts it relies on: the member discount is keyed by hand on the receipt line as text (`PosDtl.Discount`, for example `15.00%`), member types carry no discount rule, and `Pos.Cancelled` `T` is a cancelled receipt. [Runbook](member_pos_exceptions_runbook.md).
-- XT till status (in-store uses of the XT trip codes, slice S1; live in observe since 8 Dec 2026, every write switch off, so today it only reads): hourly in shop hours it reads, read-only on the AC2 server, the member records (`dbo.Member`: MemberNo and MemberType only) of X-Trekkers travellers with a trip code, their till receipts (`dbo.Pos`, `dbo.PosDtl`: receipt key, ring time (`CreatedTime`: the day a receipt was rung; `DocDate` is the day the till's counter was opened and can lag it by days, so it is used only to find a receipt with no ring time), cancelled flag, the sign of the total and the line discount text; with the remark column set, only the `XT-INV` code in the receipt remark) and the till sync times (`dbo.SyncRegistration`). It writes nothing in AutoCount; it lowers the Shopify code's use limit by the in-store uses and closes the code at 3. Its private ledger stays on the AC2 server; nothing goes to Drive. [Runbook](../xt_till_status.md).
-- XT till status slice S2 (runs in observe, every write switch off; `TREKKERS` exists in AutoCount; with its AutoCount switch on it waits until the member core knows the type, member tools' slice S3; creates go on only once the sign-up sync's `xt_state_root` setting is live, slice S4): adds a member type `TREKKERS` (created by the owner in AutoCount). While a traveller's XT code is live their `dbo.Member` record moves from `GUEST` or `Default` to `TREKKERS`, and back to `GUEST` when the trip ends; only `MemberType` changes, and a `MEMBER` is never changed. A traveller with no record gets one by the member sign-up sync's create rules. Staff should not set or clear `TREKKERS` by hand; the tool notes such a change and leaves the record. Reports that count members by type see `TREKKERS` as a non-member type. From the member tools' slice S3 (once the member core's `xt_status_config` is set), the member core upgrades a `TREKKERS` record to `MEMBER` after a qualifying S$300 online order, exactly as it does a `GUEST`. A record the tool created is linked by the member sign-up sync to that traveller's Shopify customer (sync link code `xt_created_record`, slice S4), and the member daily summary counts those creates apart from staff's.
+- XT till status (in-store uses of the XT trip codes, slice S1; live since 8 Dec 2026, every write switch on since 18 Dec 2026): hourly in shop hours it reads, read-only on the AC2 server, the member records (`dbo.Member`: MemberNo and MemberType only) of X-Trekkers travellers with a trip code, their till receipts (`dbo.Pos`, `dbo.PosDtl`: receipt key, ring time (`CreatedTime`: the day a receipt was rung; `DocDate` is the day the till's counter was opened and can lag it by days, so it is used only to find a receipt with no ring time), cancelled flag, the sign of the total and the line discount text; with the remark column set, only the `XT-INV` code in the receipt remark) and the till sync times (`dbo.SyncRegistration`). This part writes nothing in AutoCount; it lowers the Shopify code's use limit by the in-store uses and closes the code at 3. Its private ledger stays on the AC2 server; nothing goes to Drive. [Runbook](../xt_till_status.md).
+- XT till status slice S2 (live since 16 Dec 2026): adds a member type `TREKKERS` (created by the owner in AutoCount). While a traveller's XT code is live their `dbo.Member` record moves from `GUEST` or `Default` to `TREKKERS`, and back to `GUEST` when the trip ends; only `MemberType` changes, and a `MEMBER` is never changed. A traveller with no record gets one by the member sign-up sync's create rules. Staff should not set or clear `TREKKERS` by hand; the tool notes such a change and leaves the record. Reports that count members by type see `TREKKERS` as a non-member type. From the member tools' slice S3 (once the member core's `xt_status_config` is set), the member core upgrades a `TREKKERS` record to `MEMBER` after a qualifying S$300 online order, exactly as it does a `GUEST`. A record the tool created is linked by the member sign-up sync to that traveller's Shopify customer (sync link code `xt_created_record`, slice S4), and the member daily summary counts those creates apart from staff's.
 - The daily health check (#325): it reads the stock and AR/AP `last_run_status.json` files above (and the finance folder's sales status file and the manifest's `as_of_local`; once its marketplace row is live, also `channel_last_invoice`) and emails the owner only when something needs a look; it holds no business data.
 - The error alert emails (#288): codes and counts only, no business data.
 - The Shopify kit re-tagger (#269), the read-only Drive mirror of this repository, EnergyGrid bills and SIMBA invoices: not AutoCount data.

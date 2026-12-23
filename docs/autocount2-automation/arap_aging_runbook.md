@@ -7,12 +7,16 @@ Issue: #321 (slice A1, offline build). Script: `scripts/autocount_arap_aging.py`
 `tests/fixtures/arap_dashboard_feed.fake.fixture` (JSON content; the repo allows no `*.json` file
 under `tests/`).
 
-Status: A1 (exporter) merged; its first VM run passed on 18 Nov 2026, with the Drive folder and
-`delivery_root` set. A2 (the Task Scheduler installer `scripts/install_autocount_arap_aging_task.ps1`,
-see "A2: hourly task") merged, and the task was registered on the VM on 18 Nov 2026. V3 passed
-(`reconciled_on` 2026-11-18). Error alerts (A3) are built offline, off by default; their live
-steps are in "A3: error alerts". The per-party tracker files and the weekly summary email are built
-offline, both off by default: see "Tracker and weekly summary". See "What happens next".
+**Status (23 Dec 2026):** live. The hourly task `\XB\AC2 ARAP Aging` runs on the AC2 server from the
+pinned clone `automation-arap-a67f552` and writes to `Finance/AC2 ARAP Aging (latest)` in the company
+shared drive `Automation Source Data` (moved there from the owner's My Drive on 23 Dec 2026).
+
+- **On:** the export (checked against AutoCount's own aging reports on 18 Nov 2026), the error emails,
+  the tracker files, and since 18 Dec 2026 the weekly summary and the daily AP due reminder.
+- **Who gets the two accounts emails:** only the owner's mailbox for now. Real recipients wait for the
+  AR clean-up and the owner's OK.
+- **"Built offline", "off by default" and "ships inactive" below** describe the code and the exports in
+  this repository, not the server. The live steps stay as the record.
 
 ## What it does
 
@@ -220,9 +224,10 @@ Delivery results (`delivery_status`): `not_configured`, `handed_to_drive_sync_fo
 ## Privacy
 
 - The CSVs and the feed hold customer and supplier names, codes and amounts (confidential financial
-  data). They live only in the VM archive folder and the owner's private Drive folder.
-- **Drive folder (A2): in the owner's My Drive, not shared with anyone.** Never "anyone with the
-  link". The tracker (B1) reads it through the owner's own Drive connector and is owner-only.
+  data). They live only in the VM archive folder and one Drive folder.
+- **Drive folder (A2): `Finance/AC2 ARAP Aging (latest)` in the company shared drive (since 23 Dec
+  2026).** Who can open it is the owner's decision; never "anyone with the link". The tracker (B1)
+  reads it through the owner's own Drive connector and is owner-only.
 - Console output, `latest_manifest.json` and `last_run_status.json` carry counts, hashes and flags
   only: no party names or codes, no document numbers, no amounts.
 - Never sent to an API, never committed. Alerts (A3) carry closed codes only (failure
@@ -407,8 +412,7 @@ for example `2026-11-19T14:00:00+08:00`), `alert_kind` (`new` or `repeat`), `sta
 `ap_payments_recorded` (`true`/`false` on success, `null` on a failed run). **No party name or code,
 document number, amount, count, path, message, host or login.**
 
-The email (table-first, email tables step E3a; live once the owner OKs the update after the E1 sender
-update) has the outcome as its subject: `[XB alert] AR/AP export failed`, `[XB alert] AR/AP export:
+The email (table-first, email tables step E3a; live since 14 Dec 2026) has the outcome as its subject: `[XB alert] AR/AP export failed`, `[XB alert] AR/AP export:
 Drive copy not updated`, `... AP payments now recorded`, or `... Drive copy not updated and AP payments
 now recorded`. No time, run id or reminder word, so repeats of one problem share one Gmail thread. The
 body is one table row per problem, a Next line and one small-print line with the codes. Before E3a goes
@@ -761,16 +765,14 @@ workflow backup. The step prompts are private (mailbox).
   compare side only. No code or settings changed.
 - **Open owner decision:** whether the exporter or the tracker should also give month buckets that
   match the menus. Not built; until then a V3 rerun compares buckets the same way.
-- **A3:** error alerts, built offline (above). Live steps E1-E6 each need the owner's OK.
-- **Tracking:** tracker files and the weekly summary, built offline, both off (above). T1 needs this
-  change merged, then a new pinned clone and a re-point ("Step T1"); W1-W4 wait for the AR clean-up.
-- **Accounts notices:** the supplier scope and the AP due reminder, built offline, both off
-  (above); live steps L1-L3.
+- **Done:** error alerts (A3, above) are live.
+- **Done:** the tracker files are live, and since 18 Dec 2026 the weekly summary and the AP due reminder
+  send real emails to the owner's mailbox only.
+- **Next:** the AR clean-up, then the owner names the real recipients of the two emails.
 - **Daily health (accounts notices H):** the daily health check WARNs on a tracker, summary or
   reminder failure code (`failed`, `error`, `delivery_failed`, `send_failed`, `secret_unavailable`,
-  `state_unreadable`) and on a day without a reminder (`ap_reminder_missed`), once its live step HA1
-  is done ([daily health check](../daily_health_check.md)). Until then, check `last_run_status.json`
-  after each T1, W or L step and each Monday after 10:00.
+  `state_unreadable`) and on a day without a reminder (`ap_reminder_missed`), live since 7 Dec 2026
+  ([daily health check](../daily_health_check.md)).
 
 ## Not in this slice
 

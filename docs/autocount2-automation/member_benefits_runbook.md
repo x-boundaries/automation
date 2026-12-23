@@ -2,7 +2,7 @@
 
 Tool: `directlocal/xb_member_benefits.py` (working name, kept so later slices extend it), its AutoCount child `scripts/ac2_member_benefits_bridge.ps1` + `scripts/ac2_member_benefits.ps1` (profile `benefit_p1`), the task installer `scripts/install_member_benefits_task.ps1`, configs `config/member_benefits.example.json` (test book) and `config/member_benefits.live.example.json`. Tests: `tests/test_member_benefits.py`, `tests/test_member_benefits_ps.py`.
 
-**Default off.** Nothing runs on merge. External effects: none until the VM steps below, each with its own owner OK.
+**Status (23 Dec 2026): installed, paused.** The task runs every 15 minutes on the AC2 server. AutoCount writes went on as a capped pilot (3 per run) on 18 Dec 2026; nobody has been upgraded yet. Its `STOP` file has been in place since 22 Dec 2026, so runs write nothing. The server's copy still counts the S$300 before discounts; the after-discount rule needs the new start in section 7 (NET). In this repository every switch is off by default and nothing runs on merge; each VM step below needs its own owner OK.
 
 ## 1. What it does, in plain words
 

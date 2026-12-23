@@ -2,7 +2,7 @@
 
 Tool: `directlocal/xb_member_removals.py`, its AutoCount child `scripts/ac2_member_removals_bridge.ps1` + `scripts/ac2_member_removals.ps1` (profiles `benefit_x1` and `benefit_x1r`), the status wrapper `directlocal/xb_member_removals_status.py` (what the task runs, section 5), the task installer `scripts/install_member_removals_task.ps1`, configs `config/member_removals.example.json` (test book) and `config/member_removals.live.example.json`. Tests: `tests/test_member_removals.py`, `tests/test_member_removals_ps.py`, `tests/test_member_removals_status.py`; the status file example `tests/fixtures/member_removals_status.fake.fixture`.
 
-**Status: built, off.** Nothing runs on merge. Every write switch defaults to `false` and observe is the default. The test-book rehearsal (X1) passed on 24 Nov 2026. External effects: none until the VM steps in section 6, each with its own owner OK.
+**Status (23 Dec 2026): expiry live, the rest off.** The task runs hourly at :40 on the AC2 server from a clone of `6b0d02c`, in `apply` since 22 Dec 2026 with `expire_write_enabled` on and at most 3 moves a run. Nobody is due yet (the first real date is in July 2027), so no real member has been moved. Refund revoke and restore are switched off. The test-book rehearsal (X1) passed on 24 Nov 2026. In this repository every write switch defaults to `false` and observe is the default; each VM step in section 6 needs its own owner OK.
 
 ## 1. What it does, in plain words
 

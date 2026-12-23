@@ -2,12 +2,19 @@
 
 **Cancelled (owner, 22 Nov 2026):** AutoCount -> Shopify creates (S6) and the backfill of AutoCount members to Shopify (BF2) will not go live. The sync stays one way, Shopify -> AutoCount; this code stays in the repository, switched off (`shopify_create_enabled` and `backfill_members_enabled` false, no `write_customers` scope). The S6 and BF2 text below is kept as the record of what was built.
 
-Status (2026-10-27): source and offline tests, draft PR, round 10 after
-Owner UAT r4 on the test book (23-24 October 2026, PASS). Nothing here has
-run against production AutoCount or Shopify. Every write
-switch is off by default, and so are ChangeLog reads (`changelog_xml_column`
-null); turning one on, any AutoCount login and any scheduling each need their
-own Owner approval. Go-live enablement (29 October 2026, Owner
+**Status (23 Dec 2026):** live on the AutoCount server, one way (Shopify -> AutoCount), every 15 minutes
+from a pinned clone at `509f121`.
+
+- **On:** links, `GUEST` creates in AutoCount (capped per run) and the error alert emails (since 8 Dec
+  2026).
+- **Off:** the daily summary, and creates in Shopify (cancelled, above).
+- **Built, not on the server yet:** the 1-day link window (the server still uses 60 minutes; step W1-W2),
+  the missed-match email and `link-pair`.
+- **History:** built from October 2026 and proven on the test book (owner UAT, 23-24 October 2026). In
+  the code every write switch is off by default, and so are ChangeLog reads (`changelog_xml_column`
+  null); turning one on, any AutoCount login and any scheduling each need their own owner approval.
+
+Go-live enablement (29 October 2026, Owner
 SCOPE-CONFIRMED on #155): the production book `AED_XBOUNDARIES` is admitted
 for this sync only (see "Go-live (production)" below); nothing in this
 repository turns it on. Every live step needs its own Owner OK. (#268 adds
@@ -2390,9 +2397,8 @@ wrapper:
 **Off (owner decision).** The VM task `\XB\XB-MemberSync-DailySummary` was disabled on
 6 Dec 2026 and the n8n workflow `Member Sync - Daily Summary` was deactivated on
 7 Dec 2026 (it stays in n8n, not archived). The daily health check no longer
-watches it. Member-sync errors will email through the errors-only member-sync
-error alert (`Member Sync - Error Alert`) once its live steps are done; until
-then no member-sync problem is emailed. Turning the summary back on needs the
+watches it. Member-sync errors email through the errors-only member-sync error alert
+(`Member Sync - Error Alert`), live since 8 Dec 2026. Turning the summary back on needs the
 owner's OK: activate the n8n workflow first, then re-enable the VM task, so the
 VM never posts into an inactive workflow. The rest of this section describes
 how it worked.

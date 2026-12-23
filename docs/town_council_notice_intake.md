@@ -2,7 +2,7 @@
 
 Export: [`n8n-workflows/town_council_notice_intake.workflow.json`](../n8n-workflows/town_council_notice_intake.workflow.json), live name `Town Council Notices - Email To Drive`.
 
-This repository copy is inactive. It is not imported, activated or run anywhere. Each live step below needs the owner's own OK.
+**Status (23 Dec 2026):** imported into n8n on 16 Dec 2026 and switched off; its mailbox login is not set up, so it files nothing. This repository copy is inactive. Each live step below needs the owner's own OK.
 
 ## What it does
 
