@@ -50,7 +50,7 @@ How it reads:
 | `scripts/install_autocount_stock_balance_hourly_task.ps1` | Task Scheduler installer. Not run by the build; step V7 only. |
 | `sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql` | Owner-run read-only live check (step V3). Aggregates only. |
 | `scripts/autocount_stock_analysis.py` | #292 S2: pure builders for the nightly analysis files, the analysis settings check, the size and gender normalisation and the SELECT-only analysis read. No I/O. |
-| `scripts/autocount_purchase_orders.py` | #292 row 20: the [hourly purchase order file](#hourly-purchase-order-file-292-row-20): its three fixed SELECTs, the builder and its small manifest. No I/O. |
+| `scripts/autocount_purchase_orders.py` | The [hourly purchase order file](#hourly-purchase-order-file): its three fixed SELECTs, the builder and its small manifest. No I/O. |
 | `scripts/autocount_consignment_month.py` | The monthly consignment and stock issue units: its SELECT-only reads, the counting rules, the closed months' files and their local record. |
 | `tests/test_autocount_consignment_month.py` | Offline tests of it: the real reads on an in-memory fake book, through to files in temp folders. |
 | `tests/test_autocount_stock_balance_hourly.py` | Offline tests with in-memory fakes and temp folders. |
@@ -141,7 +141,7 @@ Every business choice is a setting. The owner said answers may still change, so 
 | `alert.timeout_seconds` | `10` | One POST per run at most, 1 to 30 s. No retry inside the run. |
 | `alert.repeat_hours` | `24` | A problem that is still there is repeated after this many hours (1 to 168). |
 | `analysis.*` | off | #292 S2 nightly buying-analysis files and item attributes. See [Analysis settings](#analysis-settings). The example file holds fake codes only; the real channel, debtor, pool and placement values are filled in the VM's local settings file at VM proof step P1. |
-| `purchase_orders.enabled` | `false` | `true` publishes the [hourly purchase order file](#hourly-purchase-order-file-292-row-20) for the delivery tracker page. Off: nothing is read, and every file, status and the `settings_sha256` are as before. |
+| `purchase_orders.enabled` | `false` | `true` publishes the [hourly purchase order file](#hourly-purchase-order-file) for the delivery tracker page. Off: nothing is read, and every file, status and the `settings_sha256` are as before. |
 | `purchase_orders.recent_days` | `30` | Whole number, 1 to 366. How long an order received in full stays in that file with its items. |
 
 ## Outputs and folder layout
@@ -384,7 +384,7 @@ The analysis manifest gains a `purchasing` block (only while purchasing is on): 
 
 **Failure handling.** A purchasing read failure (`purchasing_read_failed`: a missing column, a lock or SQL error) or build failure (`purchasing_build_failed`) leaves the purchasing file **out of that night's set**: the buying files and the manifest still publish, the manifest's `purchasing.status` is `failed` with its class, `last_run_status.json` shows `analysis_purchasing_status: failed` and `analysis_purchasing_failure_class`, and the exit code is `1`. The old purchasing file may stay in the folder, but the new manifest does not list it, so the page does not read it. While purchasing is on, the set stays due until a purchasing block is published, so the next hourly run tries again (the same self-healing rule as the rest of the analysis set). A failure still in `last_run_status.json` at 07:30 shows as WARN `analysis_failed` for the AC2 stock export in the XB Daily Health email (`docs/daily_health_check.md`); the hourly AC2-STOCK alert has no purchasing condition yet (tracked in #288). With purchasing off, nothing is read, `last_run_status.json` has no purchasing fields, the manifest has no `purchasing` block and the analysis files are byte-for-byte what they were before this change.
 
-### Hourly purchase order file (#292 row 20)
+### Hourly purchase order file
 
 For the [delivery tracker page](../delivery_tracker.md). Off by default (`purchase_orders.enabled`). Unlike the purchasing file above it is written **every hour**, does not need the buying analysis, and holds the order key and order number, because people date single orders.
 
@@ -536,7 +536,7 @@ One exception: a run that fails only at its own manifest write (`write_failed` a
 | `feed_publish_failed` (in the manifest `feed`; `feed_status: failed`) | The feed could not be built, written to the archive, or delivered to Drive. The previous feed stays where it was not replaced (see [Dashboard feed](#dashboard-feed-schema-v1)). | Report the run reference. |
 | `analysis_read_failed`, `analysis_build_failed`, `analysis_publish_failed` (in `analysis_failure_class`; `status` stays `success`) | The nightly analysis set could not be read, built or published (see [Buying analysis files](#buying-analysis-files-292-s2)). The hourly files are published; the previous analysis set stays. | The next run retries. If it repeats, report the run reference. |
 | `consignment_read_failed`, `consignment_build_failed`, `consignment_record_failed`, `consignment_publish_failed` (in `analysis_consignment_failure_class`; `status` stays `success`) | The month files could not be read, built, matched to their record, or written. The buying files and the hourly files are published. | See [Consignment and stock issue month files](#consignment-and-stock-issue-month-files). |
-| `po_read_failed`, `po_build_failed`, `po_publish_failed` (in `po_failure_class`; `status` stays `success`) | The hourly purchase order file could not be read, built or written (see [Hourly purchase order file](#hourly-purchase-order-file-292-row-20)). The hourly files are published; the previous order file stays. | The next run retries. If it repeats, report the run reference. For `po_read_failed`, run step 13a of the live check. |
+| `po_read_failed`, `po_build_failed`, `po_publish_failed` (in `po_failure_class`; `status` stays `success`) | The hourly purchase order file could not be read, built or written (see [Hourly purchase order file](#hourly-purchase-order-file)). The hourly files are published; the previous order file stays. | The next run retries. If it repeats, report the run reference. For `po_read_failed`, run step 13a of the live check. |
 | `sync_read_failed` | SyncRegistration read failed (for example the wrong time column). | Check `source.sync_registration_time_column`. |
 | `source_error` | Connection or other read failure. | Check SQL Server and the driver. |
 | `write_failed` | The hourly CSV or manifest could not be written or re-read. | Check disk space and folder permissions. |
