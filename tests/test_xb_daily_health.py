@@ -695,6 +695,45 @@ class SiteGiantOrdersTests(unittest.TestCase):
             event = health.judge(settings(expected=on), obs, {}, NOW)
             self.assertEqual(entry(event, "sitegiant_orders")["reasons"], ["channel_dates_missing"], block)
 
+    def test_a_created_time_after_the_read_is_no_time(self):
+        """#520 row 16: a wrong clock must not hide a stopped channel. Up to an hour ahead of the read is clock drift."""
+
+        read = datetime(2026, 11, 19, 2, 40, 2)
+        for channel in CHANNEL_TIMES:
+            at = (read + timedelta(hours=1)).isoformat()
+            self.assertEqual(self.job(**{channel: at})["reasons"], [], channel)
+            for ahead in (timedelta(hours=1, seconds=1), timedelta(days=400)):
+                event = quiet_judge(**{channel: (read + ahead).isoformat()})
+                self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["channel_dates_missing"])], channel)
+                self.assertEqual(event["quiet_channels"], [])
+
+    def test_a_paused_or_off_sales_export_leaves_the_channels_unchecked(self):
+        """#520 row 15: nobody reads new invoices while the sales export is paused or off, so this job takes over the
+        export's state instead of staying OK (or going quiet) on old data."""
+
+        def judged(expected="on", pauses=(), **times):
+            raw = raw_settings("C:\\fake-root", pauses=list(pauses))
+            raw["expected"].update(ac2_sales_export=expected, sitegiant_orders="on")
+            obs = healthy_obs()
+            obs["sales_manifest"]["data_checks"]["channel_last_invoice"].update(times)
+            event = health.judge(health.parse_settings(raw, NOW), obs, {}, NOW)
+            e = entry(event, "sitegiant_orders")
+            self.assertEqual((e["reasons"], e["age_min"], e["since"]), ([], None, None))
+            self.assertIsNone(event["quiet_channels"])
+            return e["state"], e["verdict"], e["until"], e["pause_reason"]
+
+        pause = {"job": "ac2_sales_export", "until": "2026-11-22T07:30", "reason_code": "vm_work"}
+        for times in ({}, {"shopee": "2026-11-10T09:00:00"}):
+            self.assertEqual(judged(pauses=[pause], **times), ("paused", "NA", "2026-11-22T07:30", "vm_work"))
+            self.assertEqual(judged("off", **times), ("off", "NA", None, None))
+            self.assertEqual(judged("not_installed", **times), ("not_installed", "NA", None, None))
+        # The job's own pause is shown as its own.
+        own = {"job": "sitegiant_orders", "until": "2026-11-20T18:00", "reason_code": "owner_request"}
+        self.assertEqual(judged(pauses=[pause, own]), ("paused", "NA", "2026-11-20T18:00", "owner_request"))
+        # Once the export's pause has run out, the channels are checked again.
+        event = quiet_judge(pauses=[dict(pause, until="2026-11-19T07:00")], lazada="2026-11-10T09:00:00")
+        self.assertEqual(problems(event), [("sitegiant_orders", "WARN", ["lazada_quiet"])])
+
     def test_not_installed_and_paused_are_not_judged(self):
         old = "2026-11-10T09:00:00"
         event = quiet_judge(expected="not_installed", shopee=old)
@@ -953,6 +992,7 @@ class MemberRemovalsTests(unittest.TestCase):
             ("needs_person", removals_status(alerts_24h__revoke_needs_person=2), "WARN", 2, None),
             ("run_problems", removals_status(alerts_24h__clock_mismatch=1), "WARN", None, None),
             ("removal_surge", removals_status(alerts_24h__removal_surge=1), "WARN", None, None),
+            ("paused_by_stop_file", removals_status(run_stopped="stop_file_present"), "WARN", None, None),
         )
         for reason, status, verdict, count, detail in cases:
             with self.subTest(reason=reason):
@@ -998,9 +1038,16 @@ class MemberRemovalsTests(unittest.TestCase):
                                   ("crashed", 1), ("crashed", 4294967295), ("crashed", -1)):
             e = self.removals(removals_status(result=result, exit=exit_code))
             self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["run_crashed"]), (result, exit_code))
-        # The tool's own stop codes (STOP file, writer busy) are not judged here; writer_busy_again is.
-        for stopped in ("stop_file_present", "writer_busy", "uncertain:writer_timeout_exit_unconfirmed"):
+        # The tool's own stop codes (writer busy, an unclear write) are not judged here; writer_busy_again is.
+        for stopped in ("writer_busy", "uncertain:writer_timeout_exit_unconfirmed"):
             self.assertEqual(self.removals(removals_status(run_stopped=stopped))["verdict"], "OK", stopped)
+        # Except its STOP file (#325 row 13): the task runs but removes nobody until the file is gone.
+        e = self.removals(removals_status(run_stopped="stop_file_present"))
+        self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["paused_by_stop_file"]))
+        # Also when the 24-hour digest did not answer.
+        unread = dict.fromkeys(health.MemberRemovalsRules.blocks)
+        e = self.removals(removals_status(run_stopped="stop_file_present", digest_ok=False, **unread))
+        self.assertEqual(e["reasons"], ["run_problems", "paused_by_stop_file"])
         # Any well-formed refusal code goes out as the detail of run_refused, and only there.
         for code in ("member_core_ledger_missing", "removals_rule_settings_changed", "bridge_failed:login_timeout",
                      "unreadable_refusal"):
@@ -2555,6 +2602,21 @@ class VmJobRunTests(unittest.TestCase):
                                                   busy_since="2026-11-19T07:16:02+08:00"))
                 self.assertEqual((e["verdict"], e["reasons"]), ("FAIL", ["status_missing"]))
 
+    def test_a_run_ended_by_its_stop_file_shows_as_paused(self):
+        """#325 row 13: the tool finished (exit 0, or 3 with an alert) but wrote nothing, so it is not OK."""
+
+        for job in VM_JOBS:
+            good = healthy_obs()[job + "_status"]
+            for result, code in (("completed", 0), ("completed_with_alerts", 3)):
+                with self.subTest(job=job, result=result):
+                    e = vm_judge(job, dict(good, result=result, exit=code, run_stopped="stop_file_present"))
+                    self.assertEqual((e["verdict"], e["reasons"]), ("WARN", ["paused_by_stop_file"]))
+        # An old file still says so next to its age; any other stop code is the tool's own alert.
+        old = task_run_status("member_core", "2026-11-18T05:00:00+08:00", run_stopped="stop_file_present")
+        self.assertEqual(vm_judge("member_core", old)["reasons"], ["last_run_too_old", "paused_by_stop_file"])
+        other = task_run_status("member_core", "2026-11-19T07:16:02+08:00", run_stopped="write_uncertain")
+        self.assertEqual(vm_judge("member_core", other)["verdict"], "OK")
+
     def test_a_ledger_held_past_a_few_hours_warns(self):
         """Row 8: every run since `busy_since` found the XT till ledger held by another command."""
         def busy(since, finished="2026-11-18T22:20:09+08:00"):
@@ -2662,6 +2724,31 @@ class N8nBackupTests(unittest.TestCase):
         write(tmp / "n8n-production-20231115-0300" / "n8n-production-20231115-0300.zip", 1700080000)
         self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700080000, SGT))
         self.assertEqual(verdict(), ("OK", []))
+
+    def test_a_zip_left_by_a_run_that_failed_partway_is_not_a_backup(self):
+        """Row 11: the job deletes its source files only once the zip is complete, so a zip that still has them (or
+        anything else) beside it in its dated subfolder is a broken one, whatever its size."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def run_folder(day, stamp, *left_over):
+            folder = tmp / ("n8n-production-202311%s-0300" % day)
+            folder.mkdir()
+            for name in (folder.name + ".zip",) + left_over:
+                (folder / name).write_bytes(b"fake" * 30)
+                os.utime(folder / name, (stamp, stamp))
+            return folder
+
+        sources = ("backup.log", "database.sql", "restore-manifest.json")
+        broken = run_folder("16", 1700090000, *sources)
+        self.assertIsNone(health.newest_zip_time(tmp))
+        good = run_folder("15", 1700000000)
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700000000, SGT))  # the last good one
+        (good / "extra").mkdir()  # a folder beside the zip is a leftover too
+        self.assertIsNone(health.newest_zip_time(tmp))
+        for name in sources:
+            (broken / name).unlink()
+        self.assertEqual(health.newest_zip_time(tmp), datetime.fromtimestamp(1700090000, SGT))
 
 
 # --------------------------------------------------------------------------------------------- #

@@ -1,0 +1,161 @@
+# AutoCount item create: the test-book probe for the product sheet item sync
+
+Tool: `autocount-item-probe/xb_item_probe.py` and its AutoCount bridge `ac2_item_probe_bridge.ps1`. It builds on the [AP poster](../../autocount-ap-poster/README.md)'s settings, login, DLL pin and refusal code.
+
+**Status: built, never run against AutoCount.** Proven offline only, with fake data and stand-in DLLs. It works on the test book `AED_TESTINGAPI` and has no live switch. The item sync itself (product sheet to AutoCount) is not built; this probe answers the questions it depends on.
+
+## What it does
+
+`run --write` makes **one** fake stock item, named `XB PROBE FAKE ITEM` with a code like `XBPROBE-20270110100005`, through AutoCount's own API, then:
+
+1. reads the item and its unit back by SQL and compares every field;
+2. saves a second item with the same code but its own description and barcode, and records what AutoCount answers;
+3. deletes the item, or makes it inactive when AutoCount will not delete it;
+4. only if it was deleted: tries the same code again with a few fields only, adding fields until AutoCount accepts one, then deletes that one too. SQL shows what was really saved, and which values AutoCount fills in by itself.
+
+So there is never more than one fake item in the book. The master codes (group, type, brand, category, class) are taken from the test book itself, because AutoCount accepts no others; they are never shown.
+
+- **Who starts it:** a person or VM chat, by hand. Nothing runs on a schedule.
+- **What it writes:** the fake item, a result file in `<state_root>\results\`, and empty claim files in `<state_root>\claims\`.
+- **What it never does:** write by SQL, open another book, or touch an item whose code is not `XBPROBE-` and 14 digits.
+
+## Fields
+
+| Sheet column | Field | AutoCount column |
+| --- | --- | --- |
+| S to V | `ItemCode`, `Description`, `Desc2`, `ItemGroup` | the same names in `Item` |
+| W to Z | `ItemType`, `ItemBrand`, `ItemCategory`, `ItemClass` | the same names in `Item` |
+| AA, AB | `LeadTime`, `StockControl` | the same names in `Item` |
+| AC to AF | `UOM`, `Rate`, `Price`, `Cost` | the same names in `ItemUOM` |
+| AG to AI | `UDF_StockColour`, `UDF_StockSize`, `UDF_StockGender` | the same names in `Item` |
+| AJ | `UDF_UOM_AutoSync` | `ItemUOM.UDF_AutoSync` |
+| (not in the sheet) | `BarCode` | `ItemUOM.BarCode` |
+
+## What it refuses
+
+| Refusal | Code |
+| --- | --- |
+| a book other than `AED_TESTINGAPI` | `settings_book_not_allowed`; again in the bridge: `target_book_not_allowed`, `book_environment_mismatch`, `book_identity_mismatch` |
+| `sa` as the AutoCount user | `ac2_credential_sa_refused` |
+| `sa` as the SQL login | `sql_identity_sa_refused` |
+| AutoCount's `ADMIN` user | `ac2_user_refused` |
+| a user in the `ADMINS` group | `ac2_user_is_admins_member` |
+| no DLL hashes in the settings | `assembly_pins_required` |
+| a DLL that does not match its hash | `autocount_build_not_qualified` |
+| an item that does not hold the fake code just before a save | `item_not_ours` |
+| the fake code, or one of its two barcodes, is already in the book | `item_code_in_use` |
+| another run is going | `probe_already_running`, exit 4 |
+| no `--write` | not an error: it is a dry run |
+| a `STOP` file in the state folder | result `stopped`, exit 3 |
+| a user without the two rights | `ac2_right_missing:<right>` |
+| an active fake item from an earlier run | `probe_item_left_over`: run `cleanup --write` first |
+
+## VM steps
+
+Each step that changes something (marked **OK**) needs the owner's OK. Close AutoCount clients that are not needed: the login takes one licence seat for a few seconds per call. Start a few minutes away from the member sync times (:00, :15, :30, :45).
+
+1. **Clone (OK).** Make a pinned clone of the merged commit in `C:\XB\golive`, as in the [pinned clones runbook](vm_pinned_clones_runbook.md).
+2. **AutoCount user (OK).** On the test book only, use a user that is not in `ADMINS` and give it:
+   - `STK_ITEM_NEW` and `STK_ITEM_EDIT`, which the probe checks;
+   - the stock item delete right, if the test should prove deletion. The probe does not check it; without it the item ends inactive, the needed-fields part is skipped and the run exits 2.
+
+   If this is `AUTOPOST`, its rights then differ from the AP poster's `expected_rights` on the test book until step 9.
+3. **Credential (OK).** The person who knows the password stores it in Windows Credential Manager as a generic entry named `XB-AC2-ItemProbe-Test`, for the Windows account that runs the probe. Never put it in a file or a chat.
+4. **Settings.** Copy `autocount-item-probe\settings.example.json` to a private folder outside every clone. Fill in the two server names and a new, private `state_root`. Keep `book` as it is.
+   - If the reads use a Windows login that is a SQL Server administrator, the probe stops with `sql_identity_privileged`. Either use the read-only SQL login (`auth_mode` `sql_login`), or set `allow_privileged_identity` to `true` for this test.
+5. **Check the settings,** from the clone's folder:
+
+   ```powershell
+   python autocount-item-probe\xb_item_probe.py check-config --settings C:\example\item_probe.json
+   ```
+
+6. **Read the DLLs.** No login, no database:
+
+   ```powershell
+   python autocount-item-probe\xb_item_probe.py members --settings C:\example\item_probe.json
+   ```
+
+   - `supported` must be `true`. Copy the three `assembly_sha256` lines into `ac2.assembly_pins`.
+   - `fields` shows the member each field would use. `no_member` or `read_only` means that field needs another way: keep the `members` list for the report.
+7. **Dry run.** SQL reads only, no AutoCount login. It must say `"ok": true` with an empty `problems` list:
+
+   ```powershell
+   python autocount-item-probe\xb_item_probe.py run --settings C:\example\item_probe.json
+   ```
+
+8. **The test (OK).** Say to the owner: one fake item on the test book, deleted or made inactive at the end.
+
+   ```powershell
+   python autocount-item-probe\xb_item_probe.py run --write --settings C:\example\item_probe.json
+   ```
+
+9. **Finish.** `item_left` must be `none` or `inactive`. If it is anything else, do the clean-up below first: it needs the credential and both rights. Then take away the rights given in step 2 and remove the credential entry. Send the result file as the report: it holds codes, field names and the fake item code only.
+
+## Reading the result
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | every question has its answer, SQL agrees and nothing is left in the book (`ok` is `true`) |
+| 1 | bad settings, or `--write` with a command that never writes |
+| 2 | needs a look: a refusal, a question without a clear answer, or an item left behind (an inactive one too). A finished run with exit 2 is still a useful answer. A mistyped command line also exits 2, with usage text and no result |
+| 3 | stopped by the `STOP` file |
+| 4 | another run is going |
+
+**`item_left`** says what is in the book now: `none`, `inactive`, `active` (run `cleanup --write`), `unit_row` (the item is gone but its unit row is not) or `unknown`.
+
+- `unit_row`: `cleanup` lists the code under `unit_rows` and exits 2, but cannot remove it. Report it.
+- `unknown`: the run ended early, or AutoCount said it saved an item that SQL does not find under the fake code. Look with `cleanup`, then search the test book for the description `XB PROBE FAKE ITEM`: an item AutoCount gave another code is not in the `cleanup` list.
+
+**`saved` and `done`** are what SQL found, not what AutoCount said. `error` is a failure of the call, or `answer_and_book_differ` when AutoCount and SQL disagree; `refusal` is AutoCount saying no. The one exception is `saved` inside `tries`: that is AutoCount's own answer to each try.
+
+**`facts.fields`**, one entry per field:
+
+| `outcome` | Meaning for the item sync |
+| --- | --- |
+| `proved` | set through the API and read back the same. `set` names the member (`property:...` or `udf:...`). In a run where the needed-fields part was not `accepted`, AutoCount's own value could still be the same: do not rely on it for `UDF_UOM_AutoSync` |
+| `default` | AutoCount fills in the same value by itself, so the setter is not proved. Enough for `Rate` only |
+| `reads_back_different` | the API took the value and stored something else |
+| `not_set` | nothing took it. `set` says why: `no_member`, `read_only` or `refused` (with the refusal) |
+
+`not_proved` lists the fields that need another way. `defaults` shows what a new item gets for costing method, flags and units that the sheet does not carry.
+
+**`facts.duplicate`**, the second save with the same code. Its barcode and description are new, so a refusal can only be about the code:
+
+| `outcome` | Meaning |
+| --- | --- |
+| `refused` | AutoCount protects the code, says so, and the first item is unchanged; `refusal` holds the code to expect |
+| `refused_unclear` | the save was refused, but not clearly because of a duplicate: read `refusal` before relying on it |
+| `saved_over_the_first`, `saved_no_change`, `refused_but_changed` | AutoCount does **not** protect the code: the item sync must check by SQL before every save |
+| `second_item` | two items share a code: stop and report |
+| `no_answer` | the call failed; `error` says why |
+
+**Not known, and not tested:** whether AutoCount refuses a barcode that another item already has. That needs a second fake item, and this probe keeps to one.
+
+**`facts.required_fields`**, which fields a new item needs:
+
+| `outcome` | Meaning |
+| --- | --- |
+| `accepted` | `accepted_with` is the shortest of the four lists that AutoCount saved, and SQL found the item with those values. Each refused try shows its hints |
+| `all_tries_refused` | none of the four lists was enough. With the hint `duplicate`, AutoCount may be refusing the code of the deleted item instead |
+| `answer_and_book_differ` | AutoCount's answer and SQL disagree: do not use it |
+| `answer_incomplete`, `no_answer` | the call failed or answered only in part |
+| `not_tried` | skipped. `reason` `item_not_deleted`: the first item could not be deleted, and there is never a second one |
+
+A `refusal` holds a fixed code, the .NET exception name, the call, and `hints`: what AutoCount's message was about (for example `duplicate,item_code`). The message itself is never kept.
+
+## Undo and stop
+
+- **Before any clean-up:** the credential entry must be there, for the dry run too. With `--write`, the user also needs both rights from step 2. If step 9 removed them, put them back first.
+- **See what is left** (writes nothing): `cleanup --settings <path>`.
+- **Remove it (OK):** `cleanup --write --settings <path>` deletes every item whose code is `XBPROBE-` and 14 digits, or makes it inactive. It touches no other item. An item made inactive stays in the test book and does not block the next run.
+- **Stop:** create a file named `STOP` in the state folder. The run ends before its next AutoCount call, which can leave the fake item. The needed-fields part is one call with up to four tries, and `STOP` is not read between them. Afterwards delete `STOP`, run `cleanup` to see what is left, then `cleanup --write` (OK) to remove it.
+- **AutoCount refuses the login** (`ac2_login_refused`): no free licence seat, or a wrong password or inactive user. That call wrote nothing, but each call logs in again: check `item_left` for an item from an earlier call. Do not repeat it more than once; check the entry and the seats first.
+- **No answer** (`bridge_no_answer`): SQL still decides whether the item is there. Run `cleanup` to see, then `cleanup --write` (OK) if it lists one.
+
+## Tests
+
+```
+python -m unittest tests.test_autocount_item_probe tests.test_autocount_item_probe_bridge_ps
+```
+
+The second module needs Windows PowerShell 5.1: it runs the engine and the real bridge against small stand-in AutoCount DLLs it compiles itself. The stand-ins' user fields, barcode and refusals are assumptions; only a run on the test book proves them. CI: `autocount-item-probe-tests.yml`.

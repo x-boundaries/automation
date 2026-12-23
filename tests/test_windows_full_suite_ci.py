@@ -1,10 +1,12 @@
-"""Drift guards for the windows-full-suite workflow (#211 rows 6, 8 and 9).
+"""Drift guards for the windows-full-suite workflow (#211 rows 6, 8, 9 and 10).
 
 The repository's whole offline suite runs on Windows as legs in one workflow,
 .github/workflows/windows-full-suite.yml, which runs when member-gateway-tests or
 member-create-uat-tests would: its pull request paths are both of their lists, and its main
 push paths are member-gateway-tests' list. So a pull request that touches both member areas
-runs the legs once (row 8), and only this workflow reports the legs' check names (row 9).
+runs the legs once (row 8), and only this workflow reports the legs' check names (row 9):
+every other workflow file is read, and a pull request that touches any of them runs this
+workflow, so a new one cannot take a leg's name (row 10).
 
 The whole file is pinned the way tests/test_member_gateway_ci.py pins that workflow: only the
 two path lists (checked against the two member workflows here), each action's full commit SHA
@@ -28,10 +30,19 @@ LIVE_IMPORT_MODULE = "test_import_n8n_workflows_live_dry_run"
 FULL_OFFLINE_JOB = "full-offline-regression"
 # This workflow and its guard trigger it too; neither member workflow needs to name them.
 OWN_PATHS = (".github/workflows/windows-full-suite.yml", "tests/test_windows_full_suite_ci.py")
+# Pull requests only: every workflow file, for the check-name guard (row 10).
+WORKFLOW_FILES = (".github/workflows/*.yml", ".github/workflows/*.yaml")
+OWN_PR_PATHS = OWN_PATHS + WORKFLOW_FILES
 PATH_LINE = re.compile(r'      - "[A-Za-z0-9_./*-]+"|      # [ -~]*')
 PATH_ENTRY = re.compile(r'(?m)^      - "([^"]+)"$')
 USES_LINE = re.compile(r"(?m)^[ \t-]*uses:[ \t]*(.*?)[ \t]*$")
 ACTION_PIN = re.compile(r"(actions/(?:checkout|setup-python))@[0-9a-f]{40} # v[0-9]+(?:\.[0-9]+)*")
+# A workflow file's job lines, as job_labels reads them.
+JOBS_LINE = re.compile(r"jobs:[ ]*(?:#.*)?")
+JOB_LINE = re.compile(r"  ([A-Za-z_][A-Za-z0-9_-]*):[ ]*(?:#.*)?")
+JOB_KEY_LINE = re.compile(r"    ([a-z][a-z-]*):((?: .*)?)")
+NAME_VALUE = re.compile(r"""'([^']*)'(?: +#.*)?|"([^"\\]*)"(?: +#.*)?|([A-Za-z0-9$](?:(?! #)[^\t])*)(?: +#.*)?""")
+EXPRESSION = re.compile(r"\$\{\{.*\}\}")  # From the first ${{ to the last }}.
 BROAD_PATHS = ("**", "*", "scripts/**", "tests/**", "docs/**", "n8n-workflows/**", ".github/**")
 
 PR_HEAD = "\n  pull_request:\n    paths:\n"
@@ -97,7 +108,7 @@ def path_problems(text, gateway_text, create_uat_text):
     pr_block, push_block = trigger_blocks(text)
     gateway_pr, gateway_push = gateway_paths(gateway_text)
     for name, block, wanted in (
-        ("pull_request", pr_block, set(OWN_PATHS) | set(gateway_pr) | set(create_uat_paths(create_uat_text))),
+        ("pull_request", pr_block, set(OWN_PR_PATHS) | set(gateway_pr) | set(create_uat_paths(create_uat_text))),
         ("push", push_block, set(OWN_PATHS) | set(gateway_push)),
     ):
         for line in block.splitlines():
@@ -120,7 +131,7 @@ def path_problems(text, gateway_text, create_uat_text):
 def render_paths(gateway_text, create_uat_text):
     """The two path blocks as the workflow writes them: this workflow's own paths, then the lists in order."""
     gateway_pr, gateway_push = gateway_paths(gateway_text)
-    seen, union = set(OWN_PATHS), []
+    seen, union = set(OWN_PR_PATHS), []
     for path in gateway_pr + create_uat_paths(create_uat_text):
         if path not in seen:
             seen.add(path)
@@ -130,10 +141,11 @@ def render_paths(gateway_text, create_uat_text):
         return "".join('      - "%s"\n' % path for path in paths)
 
     pr = (
-        "      # This workflow and its guard, then every member-gateway-tests path, then the\n"
-        "      # member-create-uat-tests paths that list does not name. Those two files say why each\n"
-        "      # path is there; tests/test_windows_full_suite_ci.py fails when this list drifts from them.\n"
-        + lines(OWN_PATHS)
+        "      # This workflow and its guard, every workflow file (none may take a leg's check name),\n"
+        "      # then every member-gateway-tests path, then the member-create-uat-tests paths that list\n"
+        "      # does not name. Those two files say why each path is there;\n"
+        "      # tests/test_windows_full_suite_ci.py fails when this list drifts from them.\n"
+        + lines(OWN_PR_PATHS)
         + lines(union)
     )
     push = (
@@ -247,13 +259,16 @@ name: windows-full-suite
 # exact head (#211). It runs when member-gateway-tests or member-create-uat-tests would run: its
 # pull request paths are both of their path lists, so a pull request that touches both member
 # areas runs these legs once, and only this workflow reports their check names (#211 rows 8
-# and 9). Main pushes on the member-gateway paths, a weekly run and manual runs cover main, as
-# member-gateway-tests did. No job contacts AutoCount, n8n, Google or any live system.
+# and 9). A pull request that touches any workflow file runs it too, so none can take a leg's
+# check name (row 10). Main pushes on the member-gateway paths, a weekly run and manual runs
+# cover main, as member-gateway-tests did. No job contacts AutoCount, n8n, Google or any live
+# system.
 #
 # tests/_run_ci_full_suite.py names every leg (each targeted job's last leg and
 # full-offline-regression's last leg take the rest, so a new test or module always runs), and
 # tests/test_windows_full_suite_ci.py pins this whole file, checks its path lists against the
-# two member workflows and proves the legs run every accepted test exactly once.
+# two member workflows and its check names against every other workflow, and proves the legs run
+# every accepted test exactly once.
 
 on:
   pull_request:
@@ -303,9 +318,71 @@ def render_workflow(runner, pr_paths, push_paths, pins):
     return text
 
 
+def job_labels(text):
+    """([(job id, [its ``name:`` values])], problems) of one workflow file.
+
+    A small default-deny reader (hosted Windows Python has no YAML package): the block style every
+    workflow here uses, with job ids two spaces in and their keys four spaces in. Any other way to
+    write a job or its name (flow style, quoted keys, anchors, folded or escaped names, another
+    indent) is a problem, so a name it cannot read is never taken as harmless.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    starts = [number for number, line in enumerate(lines) if JOBS_LINE.fullmatch(line)]
+    if len(starts) != 1:
+        return [], ["expected one plain `jobs:` line, found %d" % len(starts)]
+    jobs, problems, naming = [], [], False
+    for line in lines[starts[0] + 1 :]:
+        if not line.strip() or line.lstrip(" ").startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 0:
+            break  # The next top-level key.
+        if indent > 4 and jobs and jobs[-1][2]:
+            if naming:
+                problems.append("a name over several lines: %r" % line)
+            continue
+        naming = False
+        job = JOB_LINE.fullmatch(line)
+        key = JOB_KEY_LINE.fullmatch(line)
+        if job:
+            jobs.append((job.group(1), [], []))
+        elif key and jobs:
+            jobs[-1][2].append(key.group(1))
+            if key.group(1) == "name":
+                naming = True
+                value = NAME_VALUE.fullmatch(key.group(2).strip())
+                if value:
+                    jobs[-1][1].append(next(part for part in value.groups() if part is not None).strip())
+                else:
+                    problems.append("a name this check cannot read: %r" % line)
+        elif not (line.startswith("    - ") and jobs and jobs[-1][2]):
+            problems.append("not a plain job line: %r" % line)
+    if not jobs:
+        problems.append("no job found")
+    problems += ["job %s has no plain keys" % job for job, _, keys in jobs if not keys]
+    return [(job, names) for job, names, _ in jobs], problems
+
+
 def job_names(text):
-    """Job ids of a workflow file (two-space keys under ``jobs:``)."""
-    return re.findall(r"(?m)^  ([A-Za-z0-9_-]+):$", text.split("\njobs:\n", 1)[1])
+    """Job ids of a workflow file."""
+    return [job for job, _ in job_labels(text)[0]]
+
+
+def check_name_problems(text, reserved):
+    """How another workflow could report one of the ``reserved`` check names.
+
+    GitHub names a check after the job's ``name:``, else its id, and adds a matrix job's values in
+    brackets, so ``reserved`` holds the Windows legs' names and their bare job ids. An expression in
+    a name can be any text. Letter case is ignored.
+    """
+    jobs, problems = job_labels(text)
+    for job, names in jobs:
+        for label in [job, *names]:
+            pattern = ".*".join(re.escape(part) for part in EXPRESSION.split(label))
+            hits = sorted(name for name in reserved if re.fullmatch(pattern, name, re.IGNORECASE))
+            if hits:
+                problems.append("job %s can report %s" % (job, hits))
+    return problems
 
 
 class WindowsFullSuiteCiTests(unittest.TestCase):
@@ -480,17 +557,89 @@ class WindowsFullSuiteCiTests(unittest.TestCase):
             self.assertNotIn("--member-gateway-shard", text, name)
             self.assertNotIn("--full-offline-leg", text, name)
             self.assertNotIn("matrix", text, name)
-        # Row 9: no check name of this workflow is also a check name of either member workflow,
-        # so a green run of one can never stand in for the other's check.
+
+    def _reserved_check_names(self):
+        """Every check name the Windows legs report, and each job's bare id."""
         runner = _load_full_suite_runner()
-        own = set()
-        for job in job_names(self.text):
-            own |= {"%s (%s)" % (job, leg) for leg in _job_legs(runner, job)}
-        self.assertEqual(len(own), sum(len(_job_legs(runner, job)) for job in WINDOWS_TEST_STEPS))
-        others = set(job_names(self.gateway)) | set(job_names(self.create_uat))
-        self.assertEqual(sorted(others), ["existing-member-regression", "gateway-tests", "n8n-offline", "ubuntu-focused"])
-        self.assertEqual(own & others, set())
-        self.assertEqual(set(job_names(self.text)) & others, set())
+        jobs = job_names(self.text)
+        self.assertEqual(jobs, list(WINDOWS_TEST_STEPS))
+        legs = {"%s (%s)" % (job, leg) for job in jobs for leg in _job_legs(runner, job)}
+        self.assertEqual(len(legs), sum(len(_job_legs(runner, job)) for job in jobs))
+        return legs | set(jobs)
+
+    def test_no_other_workflow_can_report_a_windows_leg_name(self):
+        # Rows 9 and 10: a green run of another workflow can never stand in for a Windows leg.
+        # Every workflow file is read, so a new one is covered the day it is added.
+        reserved = self._reserved_check_names()
+        files = sorted(path for path in WORKFLOW.parent.iterdir() if path.suffix.lower() in (".yml", ".yaml"))
+        self.assertIn(WORKFLOW, files)
+        self.assertIn(GATEWAY_WORKFLOW, files)
+        self.assertIn(CREATE_UAT_WORKFLOW, files)
+        problems = {
+            path.name: found
+            for path in files
+            if path != WORKFLOW and (found := check_name_problems(path.read_text(encoding="utf-8"), reserved))
+        }
+        self.assertEqual(problems, {})
+        # The check does see these names: this workflow's own file would fail it, once per job.
+        own = check_name_problems(self.text, reserved)
+        self.assertEqual(len(own), len(WINDOWS_TEST_STEPS), own)
+        # A pull request that adds or edits any workflow file runs this check.
+        self.assertLessEqual(set(WORKFLOW_FILES), set(_entries(trigger_blocks(self.text)[0])))
+
+    def test_check_name_guard_reads_every_way_to_take_a_leg_name(self):
+        reserved = self._reserved_check_names()
+        head = "name: other\n\non:\n  pull_request:\n\njobs:\n"
+        body = "    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+        for jobs in (
+            # The job id, with a matrix or alone, first or last, whatever its display name.
+            "  powershell-static:\n    strategy:\n      matrix:\n        leg: [1, 2]\n" + body,
+            "  safe:\n" + body + "  full-offline-regression:\n" + body,
+            "  PowerShell-Static: # note\n" + body,
+            # The display name: plain, quoted, after other keys, bare with a matrix, or an expression.
+            "  safe:\n    name: full-offline-regression (5)\n" + body,
+            "  safe:\n    name: 'full-offline-regression (5)' # note\n" + body,
+            '  safe:\n    name: "bounded-import-security (2)"\n' + body,
+            "  safe:\n" + body + "    name: powershell-worker-tooling (1)\n",
+            "  safe:\n    name: powershell-static\n" + body,
+            "  safe:\n    name: powershell-static (${{ matrix.leg }})\n" + body,
+            "  safe:\n    name: ${{ matrix.job }}\n" + body,
+            "  safe:\n    name: ${{ matrix.job }} (${{ matrix.leg }})\n" + body,
+            # Ways of writing a job or name the reader does not follow: refused, never skipped.
+            "  safe:\n    name: >-\n      powershell-static\n      (1)\n" + body,
+            "  safe:\n    name: powershell-static\n      (1)\n" + body,
+            "  safe:\n    name:\n      powershell-static (1)\n" + body,
+            '  safe:\n    name: "powershell\\x2dstatic (1)"\n' + body,
+            "  safe:\n    name: *leg\n" + body,
+            '  safe:\n    "name": powershell-static (1)\n' + body,
+            "  safe:\n    name: powershell-static (1)\t# note\n" + body,
+            "  safe:\n    name: ${{ matrix.job || '}}' }} (1)\n" + body,
+            "  safe:\n    name : powershell-static (1)\n" + body,
+            '  "powershell-static":\n' + body,
+            "  safe: {name: powershell-static (1), runs-on: ubuntu-latest}\n",
+            "  safe: *job\n",
+            "    powershell-static:\n      runs-on: ubuntu-latest\n",
+            " powershell-static:\n  runs-on: ubuntu-latest\n",
+            "  safe:\n      name: powershell-static (1)\n      runs-on: ubuntu-latest\n",
+            "",
+        ):
+            self.assertNotEqual(check_name_problems(head + jobs, reserved), [], jobs)
+        for text in (
+            head.replace("jobs:\n", "jobs: {powershell-static: {runs-on: ubuntu-latest}}\n"),
+            head.replace("jobs:\n", '"jobs":\n') + "  powershell-static:\n" + body,
+            head + "  safe:\n" + body + "jobs:\n  powershell-static:\n" + body,
+        ):
+            self.assertNotEqual(check_name_problems(text, reserved), [], text)
+        # Near names, and the same words outside a job's id or name, are free.
+        for jobs in (
+            "  offline:\n" + body,
+            "  powershell-static-2:\n    name: Static checks (${{ matrix.leg }})\n" + body,
+            "  safe:\n    name: full-offline-regression (6)\n" + body,
+            "  safe:\n    needs:\n    - offline\n" + body.replace("- run: echo ok", "- name: powershell-static (1)\n        run: echo ok"),
+            "  # powershell-static (1)\n  safe:\n    env:\n      name: powershell-static (1)\n" + body,
+        ):
+            self.assertEqual(check_name_problems(head + jobs, reserved), [], jobs)
+        self.assertEqual(check_name_problems((head + "  offline:\n" + body).replace("\n", "\r\n"), reserved), [])
 
     def test_windows_legs_run_every_accepted_test_exactly_once(self):
         runner = _load_full_suite_runner()

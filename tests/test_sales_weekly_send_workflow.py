@@ -1,4 +1,4 @@
-"""Offline contract of the inactive "Sales Weekly - Send Report" n8n workflow (#246 SW2).
+"""Offline contract of the inactive "Sales Reports - Send" n8n workflow (#246 SW2, #292).
 
 No n8n instance, Gmail account, Data Table or webhook is contacted. The committed Code nodes run in the
 local Node runtime. The events are the real ones the weekly sales task builds and POSTs
@@ -177,7 +177,7 @@ class SalesWeeklySendShapeTests(unittest.TestCase):
         cls.nodes = {n["name"]: n for n in cls.workflow["nodes"]}
 
     def test_inactive_hidden_saves_nothing_and_free_of_live_identity(self):
-        self.assertEqual(self.workflow["name"], "Sales Weekly - Send Report")
+        self.assertEqual(self.workflow["name"], "Sales Reports - Send")
         self.assertIs(self.workflow["active"], False)
         s = self.workflow["settings"]
         self.assertIs(s["availableInMCP"], False)
@@ -280,6 +280,8 @@ class SalesWeeklySendShapeTests(unittest.TestCase):
         self.assertEqual(sorted(re.findall(r"^  ([a-z_]+): '", code.split("const HELD_WHY = {")[1].split("};")[0],
                                            re.MULTILINE)), sorted(sw.HOLD_CODES))
         self.assertIn("body.schema !== '%s'" % sw.EVENT_SCHEMA, code)
+        self.assertIn("body.schema === '%s'" % sw.MONTHLY_EVENT_SCHEMA, code)
+        self.assertIn("const MONTHLY_KIND = '%s';" % sw.KIND_MONTHLY, code)
         for line in ("const MAX_LINES = 40;", "const MAX_BODY = 6000;", "const MAX_WEEK_AGE_DAYS = 8;",
                      "const MAX_EVENT_CHARS = 80000;"):
             self.assertIn(line, code)
@@ -299,12 +301,12 @@ class SalesWeeklySendShapeTests(unittest.TestCase):
             self.assertIn(text, notes)
         readme = README.read_text(encoding="utf-8")
         self.assertIn("### sales_weekly_send.workflow.json", readme)
-        self.assertIn("Sales Weekly - Send Report", ROOT_README.read_text(encoding="utf-8"))
+        self.assertIn("Sales Reports - Send", ROOT_README.read_text(encoding="utf-8"))
         runbook = RUNBOOK.read_text(encoding="utf-8")
-        for text in list(PLACEHOLDERS.values()) + ["Sales Weekly - Send Report", "A held week", "live_kinds",
+        for text in list(PLACEHOLDERS.values()) + ["Sales Reports - Send", "A held week", "A held month", "live_kinds",
                                                    "[XB sales TEST]", "SALES-WEEKLY"]:
             self.assertIn(text, runbook)
-        self.assertIn("Sales Weekly - Send Report", SENDER_RUNBOOK.read_text(encoding="utf-8"))
+        self.assertIn("Sales Reports - Send", SENDER_RUNBOOK.read_text(encoding="utf-8"))
         self.assertIn("`SALES-WEEKLY`", TABLE_DOC.read_text(encoding="utf-8"))
         for path in (README, RUNBOOK, SENDER_RUNBOOK, TABLE_DOC):
             emails = [e for e in EMAIL_RE.findall(path.read_text(encoding="utf-8"))
@@ -351,7 +353,101 @@ class SalesWeeklySendCodeTests(tsw.Base):
         run = sw.SalesWeeklyRun(self.f.settings(), tsw.NOW, run_id="sw-20261207T120000-abc123")
         return run.event("held", hold=sw.Hold(code, channel))
 
+    def monthly_event(self):
+        """What the task POSTs for November, after the weekly report, on the first Monday from the 3rd."""
+        posted = []
+        run = sw.SalesWeeklyRun(self.f.settings(monthly_from_day=3), tsw.NOW, cred_reader=lambda target: "FAKE-SECRET",
+                                poster=lambda url, headers, body, timeout: posted.append(json.loads(body)) or 200)
+        self.assertEqual(run.run()[0], sw.EXIT_OK)
+        self.assertEqual([e["schema"] for e in posted], [sw.EVENT_SCHEMA, sw.MONTHLY_EVENT_SCHEMA])
+        return posted[1]
+
+    def held_month(self, code, channel):
+        run = sw.SalesWeeklyRun(self.f.settings(), tsw.NOW, run_id="sw-20261207T120000-abc123", month="2026-11")
+        return run.event("held", hold=sw.Hold(code, channel), edition=run.editions[0])
+
     # ---- the real events ---- #
+    def test_the_real_monthly_event_becomes_one_sales_notice_in_test_mode(self):
+        event = self.monthly_event()
+        # The weekly kinds are live here: the monthly one still goes to the owner's inbox until it is listed too.
+        (r,) = self.check(event, settings=SENDER_LIVE, render=True)
+        notice = event["notices"][0]
+        self.assertEqual({k: v for k, v in r["out"][0]["json"].items() if k != "notice"},
+                         {"valid": True, "outcome": "send", "key": "SALES_MONTHLY_ALL:month:2026-11"})
+        self.assertEqual(r["call"], {k: notice[k] for k in ("kind", "ref", "short", "lines", "report")})
+        self.assertEqual((r["accepted"]["valid"], r["accepted"]["system"], r["accepted"]["to"]),
+                         (True, "ACCOUNTS-TEST", TEST_INBOX))
+        self.assertEqual(r["raw"]["render_code"], "")
+        msg = decode_raw(r["raw"]["raw"])
+        self.assertRegex(msg["Subject"], r"^\[XB sales TEST\] Monthly sales All channels Nov 2026: S\$[0-9,]+ net sales")
+        text, html = (part.get_content().replace("\r\n", "\n") for part in msg.iter_parts())
+        self.assertIn("\nINFO | Nov 2026 - S$ ex-GST - AutoCount - compared with Oct 2026\n", text)
+        for heading in ("By channel", "Against target", "Month by month since Oct 2026", "By brand"):
+            self.assertIn(heading, html)
+
+    def test_every_held_month_becomes_one_ops_alert_and_no_staff_email(self):
+        cases = list(zip(sw.HOLD_CODES, reversed(sw.HELD_CHANNELS)))
+        for (code, channel), r in zip(cases, self.check(*[self.held_month(*c) for c in cases])):
+            with self.subTest(code=code):
+                out = r["out"][0]["json"]
+                self.assertEqual((out["valid"], out["outcome"], out["key"]), (True, "held", "sales_monthly_held:" + code))
+                self.assertEqual((r["call"]["system"], r["call"]["key"]), ("AC2-SALES", "sales_monthly_held:" + code))
+                self.assertIs(r["accepted"]["valid"], True, r["accepted"])
+                lines = r["call"]["lines"]
+                self.assertTrue(lines[0].startswith("The monthly sales email for 2026-11 was not sent: "), lines[0])
+                self.assertIn("Code: %s | Part: %s | Run: sm-20261207T120000-abc123" % (code, channel), lines)
+                self.assertIn('docs/sales_weekly.md, "A held month"', "\n".join(lines))
+                self.assertNotIn("week ", " ".join(lines))
+
+    def test_a_monthly_event_outside_its_contract_is_rejected(self):
+        good = self.monthly_event()
+        (self.f.record / sw.STATE_FILE).unlink()  # as if nothing was sent, so the weekly events are built again
+        weekly = self.task_events()[-1]
+
+        def send(**over):
+            return dict(copy.deepcopy(good), **over)
+
+        def notice(**over):
+            e = copy.deepcopy(good)
+            e["notices"][0].update(over)
+            return e
+
+        both = send(week_end="2026-12-06")
+        cases = {
+            "SALES_KEYS": [both, {k: v for k, v in good.items() if k != "month"}, dict(weekly, schema=good["schema"]),
+                           dict(good, schema=weekly["schema"])],
+            "SALES_EVENT": [send(event="sales_weekly")],
+            "SALES_RUN_ID": [send(run_id=weekly["run_id"])],
+            "SALES_MONTH": [send(month="2026-13"), send(month="2026-1"), send(month="2026-11-30"), send(month=None),
+                            send(month="2026-11\n")],
+            "SALES_STALE": [send(month="2026-10"), send(month="2026-12"), send(month="2025-11")],
+            "SALES_KIND": [notice(kind="SALES_WEEKLY_ALL"), notice(kind="AP_DUE")],
+            "SALES_REF": [notice(ref="month:2026-10"), notice(ref="week:2026-12-06")],
+            "SALES_HOLD": [send(held_channel="brands")],
+            "SALES_NOTICES": [send(notices=[])],
+        }
+        weekly_with_monthly_kind = copy.deepcopy(weekly)
+        weekly_with_monthly_kind["notices"][0]["kind"] = "SALES_MONTHLY_ALL"
+        cases["SALES_KIND"].append(weekly_with_monthly_kind)
+        flat = [(reason, body) for reason, bodies in cases.items() for body in bodies]
+        for (reason, body), r in zip(flat, self.check(*[b for _, b in flat])):
+            with self.subTest(reason=reason, body=str(body)[:80]):
+                self.assertEqual(r["out"], [{"json": {"valid": False, "reason": reason}}])
+                self.assertIsNone(r["call"])
+
+    def test_the_month_just_closed_is_accepted_on_any_day_of_the_next(self):
+        # Singapore days: 1 Dec 00:30 SGT is still November in UTC, 1 Jan 00:30 SGT is still December.
+        good = self.monthly_event()
+        for utc, ok in (("2026-11-30T15:30:00Z", False), ("2026-11-30T16:30:00Z", True), ("2026-12-31T15:30:00Z", True),
+                        ("2026-12-31T16:30:00Z", False)):
+            (r,) = self.check(good, now_ms=int(datetime.fromisoformat(utc.replace("Z", "+00:00")).timestamp() * 1000))
+            with self.subTest(utc=utc):
+                self.assertEqual(r["out"][0]["json"]["valid"], ok, r["out"])
+        # December's report in January: the year turns too.
+        december = json.loads(json.dumps(good).replace('"2026-11"', '"2026-12"').replace("month:2026-11", "month:2026-12"))
+        (r,) = self.check(december, now_ms=int(datetime(2027, 1, 4, 1, 0, tzinfo=timezone.utc).timestamp() * 1000))
+        self.assertIs(r["out"][0]["json"]["valid"], True, r["out"])
+
     def test_each_real_report_event_becomes_one_sales_notice_in_test_mode(self):
         events = self.task_events()
         self.assertEqual([e["notices"][0]["kind"] for e in events], list(sw.KINDS))
@@ -389,7 +485,7 @@ class SalesWeeklySendCodeTests(tsw.Base):
         # rendered email has the INFO status, S$ amounts, one note in the small print and no "What happened".
         events = self.task_events()
         subject_re = re.compile(r"^\[XB sales TEST\] Weekly sales (Shopify|MG store|JBM store|Shopee and Lazada|"
-                                r"All channels) week to 6 Dec: (S\$[0-9,]+ net sales(, ([+-][0-9.]+%|new))?|no sales)$")
+                                r"All channels) week to 6 Dec: (S\$[0-9,]+ net sales(, ([+-][0-9.]+%|0\.0%|new))?|no sales)$")
         for event, r in zip(events, self.check(*events, render=True)):
             notice = event["notices"][0]
             with self.subTest(kind=notice["kind"]):
