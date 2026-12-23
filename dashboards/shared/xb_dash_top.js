@@ -1150,6 +1150,31 @@
     return soon;
   }
 
+  // One press belongs to the control it started on. Some presses here put another control in that place, or move
+  // focus: Stop comes where Send was, the window opens over the bubble, Ask Claude why moves to the filled box.
+  // The second press of a double click, or the repeats of a held Enter, then do nothing, so they never stop the
+  // question, close the window or send what nobody sent. The page's own double clicks and held keys are left
+  // alone: it acts only when the control pressed first, or the one that came, is in `root`.
+  function onePress(root) {
+    var clicked = null, held = null;
+    function control(t) { return (t.closest && t.closest("button, a[href], input, select, textarea, .xbt-chat-back")) || t; }
+    function stray(first, ev) {
+      var now = control(ev.target);
+      if (!first || first.el === now || !(first.ours || root.contains(now))) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+    }
+    function start(ev) { var el = control(ev.target); return { el: el, ours: root.contains(el) }; }
+    // detail counts the clicks of a double click: 1, then 2. A press from the keyboard counts 0.
+    function onMouse(ev) { if (ev.detail < 2) clicked = start(ev); else stray(clicked, ev); }
+    document.addEventListener("mousedown", onMouse, true);
+    document.addEventListener("click", onMouse, true);
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Enter") return;
+      if (ev.repeat) stray(held, ev); else held = start(ev);
+    }, true);
+  }
+
   // Ask Claude's bubble and chat window (#292 row 39, owner 23 Dec 2026).
   // host: where they are added, at the end, so they come last in the focus order (default document.body).
   //   Both use position: fixed, so no ancestor of host may set transform, filter or contain.
@@ -1175,6 +1200,7 @@
     docEl.setAttribute("data-xbt-ask", idp);
     (host || document.body).appendChild(wrap);
     var lookAgain = keepBubbleClear(fab);
+    onePress(wrap);
 
     function show(on) {
       open = on;
@@ -1212,9 +1238,10 @@
       if (cfg.onClose) cfg.onClose();
     }
     // While open: Esc closes it, and Tab stays inside, wherever focus is (a click on the window's own
-    // background leaves focus on the window, not on a control).
+    // background leaves focus on the window, not on a control). When the page locks itself, the window is
+    // hidden though still open: then every key belongs to the page, whose card offers Try again.
     function onKey(ev) {
-      if (ev.defaultPrevented || ev.isComposing) return;
+      if (ev.defaultPrevented || ev.isComposing || !panel.getClientRects().length) return;
       if (ev.key === "Escape") { ev.preventDefault(); doClose(); return; }
       if (ev.key !== "Tab") return;
       var list = focusables(panel), at = list.indexOf(document.activeElement);

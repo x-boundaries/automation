@@ -592,6 +592,17 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   function part(n) { return q('.xbt-chat [data-xbt="' + n + '"]'); }
   function press(n) { part(n).focus(); part(n).click(); }   // as a real press does
   function type(t) { part("input").value = t; part("input").dispatchEvent(new Event("input", { bubbles: true })); }
+  // What shows with the print rules in force (Chrome's own print view cannot be opened from a page).
+  function printed() {
+    var rules = [];
+    Array.prototype.forEach.call(document.styleSheets, function (s) {
+      Array.prototype.forEach.call(s.cssRules, function (r) { if (r.media && r.media.mediaText === "print") rules.push(r); });
+    });
+    rules.forEach(function (r) { r.media.mediaText = "all"; });
+    var got = { rules: rules.length, page: visible(q("#main")), bubble: visible(q(".xbt-fab")), chat: visible(q(".xbt-chat")), back: visible(q(".xbt-chat-back")) };
+    rules.forEach(function (r) { r.media.mediaText = "print"; });
+    return got;
+  }
   function atEnd() { var l = part("log"); return l.scrollHeight - l.scrollTop - l.clientHeight < 2; }
   // What is drawn at a point: the topmost element's part of the page.
   function topAt(x, y) {
@@ -628,6 +639,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     };
   }
   async function windowFlow(theme) {
+    var databases = [];
+    IDBFactory.prototype.open = function (n) { databases.push(n); throw new Error("no database is expected"); };
     var m = mountWindow(theme), ask = m.ask, w = window.innerWidth, h = window.innerHeight;
     out.pages = PAGES.map(function (p) { q('[data-xbt-tab="' + p.id + '"]').click(); return windowSnap(p.id); });
     q('[data-xbt-tab="home"]').click();
@@ -725,6 +738,13 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     type("moves on"); press("send"); m.answer("Example answer 3");
     out.movedOn = windowSnap("moved on");
     out.sent = m.log.sent;
+    // What a chat leaves in the browser: the viewer's Model and Reasoning choice, and nothing else.
+    part("model").value = "sonnet"; part("model").dispatchEvent(new Event("change", { bubbles: true }));
+    type("a draft being typed");
+    out.kept = { local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage), cookie: document.cookie, state: history.state, databases: databases };
+    type("");
+    // Printed, open or closed: the page prints and the chat does not. The print rules are switched on to look.
+    out.printed = printed(); press("close"); out.printedClosed = printed(); q(".xbt-fab").click();
     press("close");
     out.closed = windowSnap("closed by X");
     // The splash hides both until every file has loaded.
@@ -948,6 +968,51 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       s.ctl.lock({ key: "po", label: "Purchase orders", error: { code: "denied" } });
       out.steps.push({ label: "locked while open", bubbleShown: visible(q(".xbt-fab")), chatShown: visible(q(".xbt-chat")),
                        bodyMargin: getComputedStyle(document.body).marginRight });
+      // The card has the keyboard: the hidden window takes neither Tab nor Esc, and throws nothing.
+      var errors = [], retryBtn = q('#splash [data-xbt="retry"]');
+      window.addEventListener("error", function (e) { errors.push(e.message); e.preventDefault(); });
+      function taken(el, k, shift) {
+        var ev = new KeyboardEvent("keydown", { key: k, shiftKey: !!shift, bubbles: true, cancelable: true });
+        el.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      }
+      out.lockedKeys = { from: name(document.activeElement), tab: taken(document.activeElement, "Tab"), shiftTab: taken(retryBtn, "Tab", true), esc: taken(retryBtn, "Escape"),
+                         retryShown: visible(retryBtn), errors: errors, stillOpen: m.top.ask.isOpen() };
+    },
+    // One press belongs to the control it started on: what takes that control's place gets nothing from it.
+    "chat-press": async function () {
+      var m = mountWindow(), ask = m.ask, r = out.press = {};
+      // A real press: the browser counts the clicks of a double click in detail, whatever is under the second one.
+      function click(el, n) {
+        ["mousedown", "mouseup", "click"].forEach(function (t) { el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, detail: n })); });
+      }
+      // Enter held on el: each keydown goes to whatever has focus, and presses it when it is a button (the browser's own default).
+      function hold(el) {
+        el.focus();
+        for (var i = 0; i < 5; i++) {
+          var at = document.activeElement;
+          if (at.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: i > 0, bubbles: true, cancelable: true })) && at.tagName === "BUTTON") at.click();
+        }
+      }
+      function log() { return { open: ask.isOpen(), sent: m.log.sent.length, stops: m.log.stops, input: part("input").value }; }
+      var fab = q(".xbt-fab"), back = q(".xbt-chat-back"), why = q("#main [data-why]");
+      click(fab, 1); click(back, 2); r.bubbleTwice = log();
+      type("one question"); click(part("send"), 1); click(part("stop"), 2); r.sendTwice = log();
+      click(part("stop"), 1); r.stopOwnPress = log();
+      type("a draft"); click(part("stop"), 1); m.answer("", "Stopped."); click(part("send"), 2); r.stopTwice = log();
+      m.answer("Example"); type("held on Send"); hold(part("send")); r.sendHeld = log();
+      m.answer("", "No."); type(""); hold(part("retry")); r.retryHeld = log();
+      m.answer("Example"); type("held in the box"); hold(part("input")); r.boxHeld = log();
+      m.answer("Example"); hold(part("close")); r.closeHeld = log();
+      why = q("#main [data-why]"); hold(why); r.whyHeld = log();
+      ask.close(); type("a draft"); hold(fab); r.bubbleHeld = log();
+      // Closing with a double click presses nothing on the page underneath.
+      var under = 0; why.addEventListener("click", function () { under++; });
+      type(""); click(part("close"), 1); click(why, 2); r.closeTwice = log(); r.under = under;
+      // The page's own controls keep their double clicks, also when a redraw puts a new control there.
+      var a = document.createElement("button"), b = document.createElement("button"), got = 0;
+      q("#main").append(a, b); b.addEventListener("click", function () { got++; });
+      click(a, 1); click(b, 2); r.pageOwn = got;
     },
     multi: function () {
       var calls = [];
@@ -1184,6 +1249,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       case "top-dark": return scenarios["top-dark"];
       case "ask-waits": return scenarios["ask-waits"];
       case "chat-lock": return scenarios["chat-lock"];
+      case "chat-press": return scenarios["chat-press"];
       case "multi": return scenarios.multi;
       case "ask-states": return scenarios["ask-states"];
       case "splash-ok": return scenarios["splash-ok"];

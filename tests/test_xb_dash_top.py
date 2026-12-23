@@ -421,7 +421,7 @@ FRAMES = [
     ("top", 1400), ("top", 375), ("top-dark", 1400), ("ask-states", 1400),
     ("splash-ok", 1400), ("splash-slow", 1400), ("splash-unused", 1400), ("splash-fail", 1400), ("splash-fail", 375), ("splash-reload", 1400),
     ("top", 680), ("splash-lock", 1400), ("splash-retry-now", 1400),
-    ("top", 360), ("multi", 1400), ("multi", 375), ("chat-lock", 1400), ("ask-waits", 1400), ("ask-waits", 375),
+    ("top", 360), ("multi", 1400), ("multi", 375), ("chat-lock", 1400), ("chat-press", 1400), ("ask-waits", 1400), ("ask-waits", 375),
 ]
 RUNNER = """<!doctype html><meta charset="utf-8"><body style="margin:0"><pre id="out">pending</pre><script>
 var PAGE = %s, FRAMES = %s, frames = [];
@@ -740,6 +740,28 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertNotIn("xbt-locked", unlocked["htmlClass"])
         self.assertFalse(relocked["bubbleShown"] or relocked["chatShown"], "a locked page shows no chat")
         self.assertEqual(relocked["bodyMargin"], "0px", "and keeps no room for a hidden panel")
+
+    def test_a_locked_page_keeps_its_keys_when_the_chat_was_open(self):
+        keys = self.r[("chat-lock", 1400)]["lockedKeys"]
+        self.assertTrue(keys["retryShown"], "the card offers Try again")
+        self.assertEqual(keys["errors"], [])
+        self.assertEqual((keys["tab"], keys["shiftTab"], keys["esc"]), (False, False, False), "left to the browser, so Tab reaches Try again")
+        self.assertTrue(keys["stillOpen"], "Esc does nothing to a window nobody can see")
+
+    def test_one_press_never_reaches_the_control_that_takes_its_place(self):
+        r = self.r[("chat-press", 1400)]["press"]
+        self.assertTrue(r["bubbleTwice"]["open"], "a double click on the bubble does not close the window")
+        self.assertEqual((r["sendTwice"]["sent"], r["sendTwice"]["stops"]), (1, 0), "a double click on Send does not stop it")
+        self.assertEqual(r["stopOwnPress"]["stops"], 1, "a press of its own stops")
+        self.assertEqual((r["stopTwice"]["sent"], r["stopTwice"]["input"]), (1, "a draft"), "a double click on Stop does not send the draft")
+        self.assertEqual((r["sendHeld"]["sent"], r["sendHeld"]["stops"]), (2, 2), "Enter held on Send")
+        self.assertEqual((r["retryHeld"]["sent"], r["retryHeld"]["stops"]), (3, 2), "Enter held on Try again")
+        self.assertEqual((r["boxHeld"]["sent"], r["boxHeld"]["stops"]), (4, 2), "Enter held in the box sends once")
+        self.assertFalse(r["closeHeld"]["open"], "Enter held on the X does not open it again")
+        self.assertEqual((r["whyHeld"]["open"], r["whyHeld"]["sent"], r["whyHeld"]["input"]), (True, 4, WHY_Q), "Enter held on Ask Claude why never sends")
+        self.assertEqual((r["bubbleHeld"]["open"], r["bubbleHeld"]["sent"], r["bubbleHeld"]["input"]), (True, 4, "a draft"), "nor on the bubble")
+        self.assertEqual((r["closeTwice"]["open"], r["under"]), (False, 0), "a double click on the X presses nothing under it")
+        self.assertEqual(r["pageOwn"], 1, "the page's own double clicks are left alone")
 
     # ---- multi-select filter
     def test_multi_select_all_first_then_items_then_back_to_all(self):
@@ -1324,6 +1346,20 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
             self.assertFalse(r.get("error"), r.get("error"))
             self.assertEqual(r["opened"]["animation"] != "none", moves, name)
             self.assertEqual(any(float(t.strip().rstrip("s")) for t in r["opened"]["fabMoves"].split(",")), moves, name)
+
+    def test_no_chat_text_is_kept_in_the_browser(self):
+        for key in CHATS:
+            kept = self.s(key)["kept"]
+            self.assertEqual(set(kept["local"]), {"xb.dash.ask.pick"}, f"{key}: only the Model and Reasoning choice")
+            self.assertEqual(json.loads(kept["local"]["xb.dash.ask.pick"]), {"model": "sonnet", "effort": "high"}, key)
+            self.assertEqual((kept["session"], kept["cookie"], kept["state"], kept["databases"]), ({}, "", None, []), key)
+
+    def test_the_chat_does_not_print(self):
+        for key in CHATS:
+            for name in ("printed", "printedClosed"):
+                got = self.s(key)[name]
+                self.assertGreater(got.pop("rules"), 0, "the print rules were found")
+                self.assertEqual(got, {"page": True, "bubble": False, "chat": False, "back": False}, f"{key}: {name}")
 
     def test_the_page_behind_does_not_move_when_its_scroll_bar_goes(self):
         opened, closed = self.motion["moving"]["opened"], self.motion["moving"]["closed"]
