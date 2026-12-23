@@ -92,14 +92,12 @@ One rule (owner, 8 Dec 2026; plain words since 23 Dec 2026) for every output (fe
 
 | What AutoCount has | The brand reads | `brand_source` |
 | --- | --- | --- |
-| The placeholder item (`placeholder_item_codes`: an order line with no matched item) | `Unknown item`. It has no cost, so its margin reads too high; the Hub says so beside it | `none` |
-| A brand on the item, in the item list now (`--item-brands`) | That brand | `item_brand` |
-| Else a brand on any of the item's lines (the newest) | That brand | `item_brand` |
-| No brand, but the item name starts with a known code (`BRAND_CODES` in `scripts/sales_margin_model.py`, for example `IB_`) or with a brand AutoCount already uses | That brand's name as AutoCount spells it (`ICEBREAKER`) | `description` |
-| No brand, and another code before the first underscore | `<CODE> (brand missing in AutoCount)` | `description` |
-| No brand and no code | `Brand missing in AutoCount` | `none` |
+| The placeholder item (`placeholder_item_codes`): sales of a product code AutoCount does not know | `Product not matched in AutoCount`. It has no cost, so its margin reads too high; the Hub says so beside it | `none` |
+| Item Brand filled on the item's card now (`--item-brands`) | That brand | `item_brand` |
+| Else an Item Brand on any of the item's lines (the newest), for example an item that is no longer in the item list | That brand | `item_brand` |
+| No Item Brand | `Brand missing in AutoCount`, one group for all such items | `none` |
 
-An item has one brand for all months, and a brand has one row per platform: an item whose brand is filled in AutoCount and one whose brand is read from its name share the row (`brand_source` is then `item_brand`). A Final month's lines keep the brand they were read with, so without the item list an item that sold only in Final months would stay blank for good. Data checks can still list items to fix in AutoCount by `brand_source` on `items[]`.
+An item has one brand for all months. A Final month's lines keep the brand they were read with, so without the item list a brand filled in later would never reach them. The brand is never read from the item's name, nor from its Item Type, which is often the supplier. To list the items to fix in AutoCount, filter `items[]` on `brand_source` `none`.
 
 ## Allocation
 

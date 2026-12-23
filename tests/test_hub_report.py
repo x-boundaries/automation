@@ -225,27 +225,28 @@ class ReportTablesTests(ReportCase):
                 self.assertEqual(len(r["cells"]), len(t["columns"]) - 1, t["key"])
 
 
-class UnknownItemTests(ReportCase):
-    """#292: AutoCount's Default Item (an order line with no matched item) reads "Unknown item". It has no cost, so
-    its margin looks better than it is; a table that lists it says so, on screen and in the email and PDF alike."""
+class UnmatchedItemTests(ReportCase):
+    """#292: AutoCount's Default Item (sales of a product code AutoCount does not know) reads
+    "Product not matched in AutoCount". It has no cost, so its margin looks better than it is; a table that lists it
+    says so, on screen and in the email and PDF alike."""
 
-    NOTE = " Unknown item = AutoCount's Default Item, an order line with no matched item. Its cost is missing, so its margin reads too high."
+    NOTE = " Product not matched in AutoCount = AutoCount's Default Item: the order's product code is not in AutoCount. Its cost is missing, so its margin reads too high."
 
     def notes(self, view):
         return {t["key"]: t.get("note", "") for t in view["tables"]}
 
-    def test_only_a_table_that_lists_the_unknown_item_carries_the_note(self):
+    def test_only_a_table_that_lists_the_unmatched_item_carries_the_note(self):
         plain = self.notes(self.view())
-        self.assertFalse([k for k, n in plain.items() if "Unknown item" in n])
+        self.assertFalse([k for k, n in plain.items() if "Product not matched in AutoCount" in n])
         feed = copy.deepcopy(self.main["feed"])
         month = next(m for m in feed["months"] if m["month"] == "2026-10")
         best = max(month["items"], key=lambda i: i["profit_after_fees"])["brand"]
         for row in month["items"] + month["brands"]:
-            row["brand"] = "Unknown item" if row["brand"] == best else row["brand"]
+            row["brand"] = "Product not matched in AutoCount" if row["brand"] == best else row["brand"]
         view = self.view(feed=feed)
         notes = self.notes(view)
         self.assertEqual((notes["brands"], notes["items"]), (plain["brands"] + self.NOTE, plain["items"] + self.NOTE))
-        self.assertFalse([k for k, n in notes.items() if "Unknown item" in n and k not in ("brands", "items")])
+        self.assertFalse([k for k, n in notes.items() if "Product not matched in AutoCount" in n and k not in ("brands", "items")])
         self.assertIn(self.NOTE.strip(), self.call(fn="email", view=view, opts={})["plain"])
 
 

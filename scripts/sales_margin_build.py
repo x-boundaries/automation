@@ -405,9 +405,7 @@ class SalesMarginBuild:
                 agg["fees"] += r.fee_share
                 agg["late_fees"] += r.late_fee_share
                 agg["giveaway_lines"] += 1 if "giveaway" in r.flags else 0
-                # A brand row can hold items with the brand filled and items without: filled wins.
-                if agg.get("brand_source") != "item_brand":
-                    agg["brand_source"] = source
+                agg["brand_source"] = source
 
         def finish(agg):
             net = agg["gross"] + agg["discount"]

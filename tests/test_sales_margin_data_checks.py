@@ -102,20 +102,16 @@ class HubDataCompletenessTest(TempDirCase):
             run = self.build(settings=self.settings_with(lambda raw, c=change: c(raw["customer_groups"])))
             self.assertEqual((run.proc.returncode, run.result["failure_class"]), (2, "settings"), run.result)
 
-    def test_one_brand_rule_item_brand_first_then_labelled_description_prefix(self):
-        self.assertEqual(model.brand_label("MONTBELL", "MB_123_Tee"), ("MONTBELL", "item_brand"))
+    def test_one_brand_rule_the_item_brand_or_one_plain_missing_group(self):
+        self.assertEqual(model.brand_label("MONTBELL"), ("MONTBELL", "item_brand"))
         # G2 L3: one brand whatever case staff keyed it in.
-        self.assertEqual(model.brand_label(" Montbell ", "MB_123_Tee"), ("MONTBELL", "item_brand"))
-        # A known code gives AutoCount's own brand name, so the item joins that brand's row.
-        self.assertEqual(model.brand_label("  ", "IB_200_Leggings"), ("ICEBREAKER", "description"))
-        # A prefix that is itself a brand in AutoCount joins that brand too; any other says what is missing.
-        self.assertEqual(model.brand_label("", "Fakelight_Torch", {"FAKELIGHT"}), ("FAKELIGHT", "description"))
-        self.assertEqual(model.brand_label("", "Fakelight_Torch"), ("FAKELIGHT (brand missing in AutoCount)", "description"))
-        self.assertEqual(model.brand_label("", "Commission Fee"), ("Brand missing in AutoCount", "none"))
+        self.assertEqual(model.brand_label(" Montbell "), ("MONTBELL", "item_brand"))
+        for blank in ("", "  ", None):
+            self.assertEqual(model.brand_label(blank), ("Brand missing in AutoCount", "none"))
         header, rows = self.fixture_rows()
         for r in rows:
             if r["item_code"] == "ZP003":
-                r["item_brand"] = ""  # no AutoCount brand on any line: the prefix, labelled
+                r["item_brand"] = ""  # no AutoCount brand on any line: never a brand read from its name
             if r["item_code"] == "ZP001":
                 # Older lines carry an older or blank brand; the newest non-blank ItemBrand wins
                 # for every month, Final ones included.
@@ -125,19 +121,19 @@ class HubDataCompletenessTest(TempDirCase):
         self.assertEqual((oct_items[("Shopee", "ZP001")]["brand"], oct_items[("Shopee", "ZP001")]["brand_source"]),
                          ("FAKE-NEW-BRAND", "item_brand"))
         self.assertEqual((oct_items[("Shopee", "ZP003")]["brand"], oct_items[("Shopee", "ZP003")]["brand_source"]),
-                         ("YY (brand missing in AutoCount)", "description"))
+                         ("Brand missing in AutoCount", "none"))
         brands = {(b["platform"], b["brand"]): b for b in run.month("2026-10")["brands"]}
         # ZP001's October sale counts under its newest brand; ZZ is left with ZP002 only.
         self.assertEqual(brands[("Shopee", "FAKE-NEW-BRAND")]["gross"], 100.0)
         self.assertEqual(brands[("Shopee", "ZZ")]["gross"], 20.0)
-        self.assertEqual(brands[("Shopee", "YY (brand missing in AutoCount)")]["brand_source"], "description")
+        self.assertEqual(brands[("Shopee", "Brand missing in AutoCount")]["brand_source"], "none")
         # The same rule in the per-day file and the store figures.
         items = {i[0]: i for i in self.item_days(run)["items"]}
-        self.assertEqual((items["ZP001"][3], items["ZP003"][3]), ("FAKE-NEW-BRAND", "YY (brand missing in AutoCount)"))
+        self.assertEqual((items["ZP001"][3], items["ZP003"][3]), ("FAKE-NEW-BRAND", "Brand missing in AutoCount"))
         store_brands = {b["brand"] for m in run.feed["stores"]["months"] for v in m["views"].values()
                         for b in v["top_brands"]}
-        self.assertIn("YY (brand missing in AutoCount)", store_brands)
-        self.assertNotIn("YY", store_brands)
+        self.assertIn("Brand missing in AutoCount", store_brands)
+        self.assertFalse([b for b in store_brands if b.startswith("YY")])
 
     def brands_everywhere(self, run):
         """Every brand word of a build: the feed's items and brands, the per-day file, the store figures."""
@@ -166,15 +162,14 @@ class HubDataCompletenessTest(TempDirCase):
             rows_of = [(b["platform"], b["brand"]) for b in m["brands"]]
             self.assertEqual(len(rows_of), len(set(rows_of)))
         self.assertEqual({b for b in self.brands_everywhere(run) if b.startswith("IB") or "ICEB" in b.upper()}, {"ICEBREAKER"})
-        # Without the item list the known code gives the same one row, still marked as read from the description.
+        # Without the item list the item is in the one missing group. Only its brand moves, never a figure.
         without = self.other_build(lines=lines)
-        self.assertEqual(self.brands_everywhere(without), self.brands_everywhere(run))
+        self.assertEqual({(i["brand"], i["brand_source"]) for i in without.month("2026-10")["items"] if i["item_code"] == "ZP003"},
+                         {("Brand missing in AutoCount", "none")})
         for a, b in zip(without.feed["months"], run.feed["months"]):
-            strip = lambda rows: [{k: v for k, v in r.items() if k != "brand_source"} for r in rows]  # noqa: E731
-            self.assertEqual(strip(a["brands"]), strip(b["brands"]))
-        self.assertEqual({i["brand_source"] for i in without.month("2026-10")["items"] if i["item_code"] == "ZP003"}, {"description"})
-        # A brand row says item_brand as soon as one of its items has the brand in AutoCount.
-        self.assertEqual({b["brand_source"] for b in without.month("2026-10")["brands"] if b["brand"] == "ICEBREAKER"}, {"item_brand"})
+            strip = lambda rows: [{k: v for k, v in r.items() if not k.startswith("brand")} for r in rows]  # noqa: E731
+            self.assertEqual(strip(a["items"]), strip(b["items"]))
+            self.assertEqual((a["platforms"], a["whole"]), (b["platforms"], b["whole"]))
 
     def test_the_item_lists_brand_wins_over_an_older_one_on_the_lines(self):
         header, rows = self.fixture_rows()
@@ -193,7 +188,7 @@ class HubDataCompletenessTest(TempDirCase):
                 run = self.build("--item-brands", self.write("bad.json", body))
                 self.assertEqual((run.proc.returncode, run.result["failure_class"]), (2, "arguments"))
 
-    def test_the_placeholder_item_reads_unknown_item(self):
+    def test_the_placeholder_item_reads_product_not_matched(self):
         # AutoCount's Default Item: an order line with no matched item, so no brand and no cost.
         header, rows = self.fixture_rows()
         shopee = next(r for r in rows if r["doc_no"] == "IV-2610-0001" and r["item_code"] == "ZP001")
@@ -201,9 +196,9 @@ class HubDataCompletenessTest(TempDirCase):
                          doc_date="2026-11-03", item_code="Fake-Default-Item", item_description="Default Item",
                          subtotal="32.50", cost="0", last_modified="2026-11-03T10:00:00", item_brand="", item_category=""))
         run = self.ok(lines=(self.write_lines("lines.csv", header, rows),))
-        unknown = [b for b in run.month("2026-11")["brands"] if b["brand"] == "Unknown item"]
-        self.assertEqual([(b["platform"], b["gross"], b["cost"], b["brand_source"]) for b in unknown], [("Shopee", 32.5, 0.0, "none")])
-        self.assertIn("Unknown item", self.brands_everywhere(run))
+        unmatched = [b for b in run.month("2026-11")["brands"] if b["brand"] == "Product not matched in AutoCount"]
+        self.assertEqual([(b["platform"], b["gross"], b["cost"], b["brand_source"]) for b in unmatched], [("Shopee", 32.5, 0.0, "none")])
+        self.assertIn("Product not matched in AutoCount", self.brands_everywhere(run))
         self.assertNotIn("Brand missing in AutoCount", self.brands_everywhere(run))
 
     def test_gz_feed_is_the_same_bytes_as_the_json_feed(self):

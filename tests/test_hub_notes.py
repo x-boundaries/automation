@@ -33,7 +33,7 @@ EXPENSES = ("Total expenses = the fee lines in the expense table; costs are minu
             "Here: whole month (-20.01) + (-20.30) = -40.31.")
 BRANDS = ("Each brand's platforms added together; margin = profit after fees / sales. Here: "
           "DR. FAKE: net sales 60.00 + 60.00 = 120.00; DR. FAKE: margin 60.00 / 120.00 = 50.00%; "
-          "YY (brand missing in AutoCount): net sales 12.00 = 12.00; YY (brand missing in AutoCount): margin n/a (no sales).")
+          "YY (made up): net sales 12.00 = 12.00; YY (made up): margin n/a (no sales).")
 CHANNELS = ("Share = this group's net sales / all channels' net sales. Margin before fees = (net sales - cost) / net sales. "
             "Here: Esales (Shopee + Lazada): share 329.50 / 479.50 = 68.72%; no change shown (nothing to compare with); "
             "JBM store: share 0.00 / 479.50 = 0.00%. All channels = the sum of the rows above. Here: net sales 329.50 + 150.00 = 479.50.")
@@ -62,7 +62,7 @@ def words(text):
 
 def tight(text):
     # "ROW: sum; ROW: sum" is one group in the box: the row's name once, above its sums.
-    text = re.sub(r"(?<=; )(DR\. FAKE|YY \(brand missing in AutoCount\)): (?=margin)", "", text)
+    text = re.sub(r"(?<=; )(DR\. FAKE|YY \(made up\)): (?=margin)", "", text)
     return words(text).replace(" ", "")
 
 
@@ -110,7 +110,7 @@ class BoxTests(unittest.TestCase):
             {"name": "whole month", "sum": "74.50 / 150.00 = 49.67%."}]}])
         # The two lines of one brand come together under its name, also a name with a full stop in it.
         self.assertEqual([(g["label"], len(g["sums"])) for g in brands[-1]["groups"]],
-                         [("DR. FAKE", 2), ("YY (brand missing in AutoCount)", 2)])
+                         [("DR. FAKE", 2), ("YY (made up)", 2)])
         self.assertEqual([g["label"] for g in trend[-1]["groups"]], ["Oct 2026", "1 Nov 2026 to 21 Nov 2026"])
         self.assertEqual([b["type"] for b in run(("parse", [CHANNELS]))[0]], ["def", "def", "work", "def", "work"])
 

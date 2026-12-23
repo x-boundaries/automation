@@ -1140,7 +1140,7 @@ class ItemBrandTests(unittest.TestCase):
             if r["ItemCode"] == "ZP003":
                 r["ItemBrand"] = None
         self.assertEqual(run(self.settings, source)["status"], "success")
-        self.assertEqual(self.brands("2026-10"), {("ZP003", "YY (brand missing in AutoCount)", "description")})
+        self.assertEqual(self.brands("2026-10"), {("ZP003", "Brand missing in AutoCount", "none")})
         # Weeks later this run makes October Final; the next night keeps it, and the brand is in AutoCount.
         later = FakeSource(rows=source.rows, now=datetime(2027, 1, 20, 2, 40, tzinfo=SGT))
         self.assertEqual(run(self.settings, later)["status"], "success")

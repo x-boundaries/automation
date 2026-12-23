@@ -794,8 +794,8 @@
 
   // ---- Marketplace report (its old name, Monthly report, stays in the ids and saved copies): laid out like the finance lead's monthly Esales email.
   // The result is plain data, so H3 can keep it as the frozen sent copy and build the PDF and CSV from it.
-  var UNKNOWN_ITEM = "Unknown item";
-  var UNKNOWN_NOTE = UNKNOWN_ITEM + " = AutoCount's Default Item, an order line with no matched item. Its cost is missing, so its margin reads too high.";
+  var UNMATCHED_ITEM = "Product not matched in AutoCount";
+  var UNMATCHED_NOTE = UNMATCHED_ITEM + " = AutoCount's Default Item: the order's product code is not in AutoCount. Its cost is missing, so its margin reads too high.";
   function topBy(rows, key, n) {
     var by = {};
     rows.forEach(function (r) {
@@ -951,14 +951,14 @@
           cells: (units ? [formatUnits(x.units)] : [fc(x.netSale)]).concat([fc(x.profitAfterFees), fp(x.marginAfterFees)]), total: false };
       });
     };
-    // The builder's word for AutoCount's placeholder item (sales_margin_model.UNKNOWN_ITEM).
-    var unknown = function (list) {
-      return list.some(function (x) { return x.brand === UNKNOWN_ITEM; }) ? " " + UNKNOWN_NOTE : "";
+    // The builder's word for AutoCount's placeholder item (sales_margin_model.UNMATCHED_ITEM).
+    var unmatched = function (list) {
+      return list.some(function (x) { return x.brand === UNMATCHED_ITEM; }) ? " " + UNMATCHED_NOTE : "";
     };
-    tables.push({ key: "brands", title: "4. Top brands by margin after fees", note: ps.join(" + ") + ". The " + r.topBrands.length + " brands with the highest profit after fees." + unknown(r.topBrands),
+    tables.push({ key: "brands", title: "4. Top brands by margin after fees", note: ps.join(" + ") + ". The " + r.topBrands.length + " brands with the highest profit after fees." + unmatched(r.topBrands),
       columns: ["Brand", "Sales", "Profit after fees", "Margin after fees"], rows: topRows(r.topBrands, false),
       how: [joinHow("Each brand's platforms added together; margin = profit after fees / sales.", r.topBrands.map(function (x) { return { label: x.key, how: x.how }; }))] });
-    tables.push({ key: "items", title: "5. Top items by margin after fees", note: ps.join(" + ") + ". The " + r.topItems.length + " items with the highest profit after fees." + unknown(r.topItems),
+    tables.push({ key: "items", title: "5. Top items by margin after fees", note: ps.join(" + ") + ". The " + r.topItems.length + " items with the highest profit after fees." + unmatched(r.topItems),
       columns: ["Item", "Units", "Profit after fees", "Margin after fees"], rows: topRows(r.topItems, true),
       how: [joinHow("Each item's platforms added together; margin = profit after fees / sales.", r.topItems.map(function (x) { return { label: x.key, how: x.how }; }))] });
     return {
@@ -1698,7 +1698,7 @@
   }
 
   return {
-    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNKNOWN_ITEM: UNKNOWN_ITEM, UNKNOWN_NOTE: UNKNOWN_NOTE, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
+    ALL: ALL, NO_BUDGET: NO_BUDGET, NO_TARGET: NO_TARGET, UNMATCHED_ITEM: UNMATCHED_ITEM, UNMATCHED_NOTE: UNMATCHED_NOTE, DEFAULTS: DEFAULTS, SOURCE_LABELS: SOURCE_LABELS, FIXED_GROUPS: FIXED_GROUPS,
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
