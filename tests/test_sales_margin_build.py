@@ -226,10 +226,10 @@ class AllocationTest(TempDirCase):
         for rows in (self.oct["items"], self.oct["brands"], self.oct["orders"]):
             self.assertEqual({r["channel"] for r in rows}, {"marketplace"})
 
-    def test_brands_come_from_the_description_prefix(self):
-        brands = {(b["platform"], b["brand"]) for b in self.oct["brands"]}
-        self.assertIn(("Shopee", "ZZ"), brands)
-        self.assertIn(("Shopee", "YY"), brands)
+    def test_brands_come_from_the_items_autocount_brand(self):
+        brands = {(b["platform"], b["brand"], b["brand_source"]) for b in self.oct["brands"]}
+        self.assertIn(("Shopee", "ZZ", "item_brand"), brands)
+        self.assertIn(("Shopee", "YY", "item_brand"), brands)
 
 
 class PlatformFiguresTest(TempDirCase):
@@ -790,6 +790,7 @@ class FeedShapeTest(TempDirCase):
         self.assertEqual(feed["inputs"]["lines"][0]["name"], "sales_margin_lines.fake.fixture")
         self.assertEqual(feed["inputs"]["lines"][0]["rows"], 47)
         self.assertIsNone(feed["inputs"]["pending_orders"])
+        self.assertIsNone(feed["inputs"]["item_brands"])
         self.assertEqual(feed["data_from"], "2026-10-01")
         text = (run.out / "finance" / "sales_margin_feed.json").read_text(encoding="utf-8")
         self.assertNotIn("NaN", text)

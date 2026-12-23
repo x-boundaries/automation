@@ -50,10 +50,12 @@ FINAL_RULE_KEYS = {
 PENDING_KEYS = {"platform", "columns", "pending_error_prefix", "posted_status_values", "amount_basis"}
 PENDING_COLUMNS = ("mp_order_id", "order_date", "status", "posted_at", "error", "amount")
 CUSTOMER_GROUP_KEYS = {"channels", "groups", "default_group", "debtor_codes"}
-# A brand taken from the description prefix (ItemBrand blank) says so in its own text, so every
-# view (feed, workbooks, store files) shows it is a fallback (owner rule Q1 A, 8 Dec 2026).
-DESCRIPTION_BRAND_SUFFIX = " (from description)"
-NO_BRAND = "(no brand)"
+# The two words for a sale with no brand, each one plain group. A brand is never read from an item's name or from
+# its ItemType, which is often the supplier (#292).
+BRAND_MISSING = "Brand missing in AutoCount"
+# AutoCount's placeholder item (settings placeholder_item_codes): sales of a product code AutoCount does not
+# know, so it has no brand and no cost.
+UNMATCHED_ITEM = "Product not matched in AutoCount"
 
 
 class BuildError(Exception):
@@ -634,42 +636,31 @@ def check_credit_note_signs(lines, kinds):
         raise BuildError("credit_note_sign", f"credit notes with positive products: {wrong[:5]}")
 
 
-def brand_of(description):
-    """The item description's prefix before the first underscore (MB_, IB_ ...): the fallback
-    brand when the item has no AutoCount brand (see brand_label)."""
-    head, sep, _ = (description or "").partition("_")
-    return head.strip().upper() if sep and head.strip() else NO_BRAND
-
-
-def brand_label(item_brand, description):
-    """(brand, source): one brand rule for every output (owner, 8 Dec 2026, Q1 A).
-
-    The item's AutoCount Brand (ItemBrand) when it is filled; else the description prefix,
-    labelled "(from description)"; else "(no brand)". Source is item_brand, description or none.
-    Upper-cased like the prefix, so Montbell and MONTBELL stay one brand.
-    """
+def brand_label(item_brand):
+    """(brand, source): one brand rule for every output (owner, 8 and 23 Dec 2026). The item's AutoCount Brand
+    (ItemBrand), upper-cased so Montbell and MONTBELL stay one brand (source item_brand), else BRAND_MISSING
+    (source none)."""
     brand = (item_brand or "").strip().upper()
-    if brand:
-        return brand, "item_brand"
-    prefix = brand_of(description)
-    if prefix == NO_BRAND:
-        return NO_BRAND, "none"
-    return prefix + DESCRIPTION_BRAND_SUFFIX, "description"
+    return (brand, "item_brand") if brand else (BRAND_MISSING, "none")
 
 
-def item_brands(lines):
-    """{item code: (brand, source)} from each item's latest non-blank ItemBrand over all lines
-    (a Final month keeps the brand it was read with; the newest value wins for every month), else
-    its latest description's prefix."""
-    latest_brand, latest_line = {}, {}
+def item_brands(lines, placeholder_codes=(), item_list=None):
+    """{item code: (brand, source)}, one brand per item for every month.
+
+    The brand on the item's card now (`item_list`, {item code: ItemBrand}), else the newest non-blank ItemBrand
+    on its lines: a Final month's file keeps the brand it was read with, so an item sold only in Final months
+    needs the item list. A placeholder item is UNMATCHED_ITEM.
+    """
+    listed = {code.strip().upper(): brand for code, brand in (item_list or {}).items() if brand.strip()}
+    placeholders = {code.strip().upper() for code in placeholder_codes}
+    latest = {}
     for line in lines:
-        order = (line.doc_date, line.seq)
-        if line.item_code not in latest_line or order > latest_line[line.item_code][0]:
-            latest_line[line.item_code] = (order, line)
-        if line.item_brand.strip() and order > latest_brand.get(line.item_code, ((date.min, -1), ""))[0]:
-            latest_brand[line.item_code] = (order, line.item_brand)
-    return {code: brand_label(latest_brand.get(code, (None, ""))[1], line.item_description)
-            for code, (_, line) in latest_line.items()}
+        order = (line.doc_date, line.seq) if line.item_brand.strip() else (date.min, -1)
+        if order >= latest.get(line.item_code, ((date.min, -1), ""))[0]:
+            latest[line.item_code] = (order, line.item_brand)
+    return {code: (UNMATCHED_ITEM, "none") if code.strip().upper() in placeholders
+            else brand_label(listed.get(code.strip().upper()) or brand)
+            for code, (_, brand) in latest.items()}
 
 
 # ---------------------------------------------------------------------------------------------

@@ -20,7 +20,7 @@ Usage:
   python scripts/sales_margin_build.py --settings config/sales_margin.example.json \
       --lines lines_2026-10.csv --lines lines_2026-11.csv --out-dir out \
       [--as-of 2026-12-01T09:00:00] [--pending-orders unicart_status.csv] [--previous-feed feed.json]
-      [--changed-since-final changed.json]
+      [--changed-since-final changed.json] [--item-brands item_brands.json]
 
 Runbook: docs/autocount2-automation/sales_margin_runbook.md
 """
@@ -86,6 +86,7 @@ class SalesMarginBuild:
         # {month: {...}} from the extract: documents changed in AutoCount after a kept (Final)
         # month was last read. Shown, never acted on: re-reading needs an owner OK.
         self.changed_since_final = {}
+        self.item_list, self.item_list_input = {}, None
 
     # -- inputs ---------------------------------------------------------------------------
     def read_lines(self, paths):
@@ -123,6 +124,17 @@ class SalesMarginBuild:
             raise model.BuildError("arguments", "--changed-since-final must map months to objects")
         self.changed_since_final = data
 
+    def read_item_brands(self, path):
+        try:
+            body = Path(path).read_bytes()
+            data = json.loads(body.decode("utf-8"))
+        except (OSError, ValueError) as exc:
+            raise model.BuildError("arguments", f"cannot read --item-brands: {exc.__class__.__name__}")
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            raise model.BuildError("arguments", "--item-brands must map item codes to brands")
+        self.item_list = data
+        self.item_list_input = {"name": Path(path).name, "sha256": hashlib.sha256(body).hexdigest(), "rows": len(data)}
+
     # -- run ------------------------------------------------------------------------------
     def run(self):
         s = self.settings
@@ -139,7 +151,7 @@ class SalesMarginBuild:
                 raise model.BuildError("missing_order_id", f"{doc.doc_no}: marketplace document has no Order ID")
         self.allocation = model.allocate(self.docs)
         self._check_allocation_totals()
-        self.brands = model.item_brands(self.lines)
+        self.brands = model.item_brands(self.lines, s.placeholder_item_codes, self.item_list)
         self.groups, unmatched = {}, defaultdict(set)
         for l in self.lines:
             group, matched = model.customer_group_of(l, self.channel[l.seq], s)
@@ -175,7 +187,7 @@ class SalesMarginBuild:
             "as_of_local": self.as_of.isoformat(),
             "data_from": self.data_from.isoformat(),
             "settings_digest": s.digest,
-            "inputs": {"lines": self.inputs, "pending_orders": self.pending_input},
+            "inputs": {"lines": self.inputs, "pending_orders": self.pending_input, "item_brands": self.item_list_input},
             "platforms": s.platform_names,
             "months": month_entries,
             "stores": stores,
@@ -777,6 +789,7 @@ def parse_args(argv):
     ap.add_argument("--pending-orders", help="Unicart+ order status export (only when it is stored)")
     ap.add_argument("--previous-feed", help="the last published feed, to keep Final months Final")
     ap.add_argument("--changed-since-final", help="JSON {month: {...}}: documents changed after a kept month was read")
+    ap.add_argument("--item-brands", help="JSON {item code: brand} of AutoCount's item list now (filled brands only)")
     return ap.parse_args(argv)
 
 
@@ -801,6 +814,8 @@ def main(argv=None):
             build.read_pending(args.pending_orders)
         if args.changed_since_final:
             build.read_changed_since_final(args.changed_since_final)
+        if args.item_brands:
+            build.read_item_brands(args.item_brands)
         previous_feed = "not given"
         if args.previous_feed:
             # The first run has no published feed yet; say so instead of failing.
