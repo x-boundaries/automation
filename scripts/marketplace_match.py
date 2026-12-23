@@ -924,7 +924,8 @@ def run_sales(args):
     checksums = {path: hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in (*args.sitegiant_payments, *args.sitegiant_returns)}
     again = [Path(path).name for path, checksum in checksums.items() if checksum in reported.files]
     extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
-    comparer = marketplace_sales.Comparer(settings.gst_percent, settings.platforms["Shopee"]["refund_line_code"])
+    shopee = settings.platforms["Shopee"]
+    comparer = marketplace_sales.Comparer(settings.gst_percent, shopee["refund_line_code"], shopee["bundle_code"])
     sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS))
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
@@ -951,9 +952,10 @@ def _print_sales(sales, newest_return, read_on, again):
             print(f"  {orders:5d}  {reason}")
         for what, (orders, _) in sales.not_final(month, platform).items():
             print(f"         {orders} order{'' if orders == 1 else 's'} not final: {what}")
-        count = sales.not_listed.get((month, platform))
-        if count:
-            print(f"         {count} {platform} refund{' in the payment report is' if count == 1 else 's in the payment report are'} not on the return list")
+        orders = sales.not_listed.get((month, platform))
+        if orders:
+            many = "s in the payment report are" if len(orders) > 1 else " in the payment report is"
+            print(f"         {len(orders)} {platform} refund{many} not on the return list: {', '.join(orders)}")
         if sales.reported_before(month, platform) is None:
             print("         not reported before, so no late change can be shown")
     changes = Counter((month, platform) for month, platform, *_ in sales.late_changes())
@@ -964,6 +966,9 @@ def _print_sales(sales, newest_return, read_on, again):
     if again:
         same = "is the same file" if len(again) == 1 else "are the same files"
         print(f"  CHECK: {', '.join(again)} {same} as in the last run. Export again, or later changes are missed")
+    if sales.repeated:
+        many = "orders are twice in one payment file and count" if len(sales.repeated) > 1 else "order is twice in one payment file and counts"
+        print(f"  CHECK: {len(sales.repeated)} {many} once: {', '.join(f'{platform} ..{number[-4:]}' for platform, number in sales.repeated)}")
     for c in sales.failing:
         print(f"{c.reason[0].upper()}{c.reason[1:]}: {c.platform} ..{c.number[-4:]} ({', '.join(c.booked.documents('IV'))})")
 

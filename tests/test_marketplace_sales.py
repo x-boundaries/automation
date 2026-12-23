@@ -57,7 +57,7 @@ RETURN_HEADER = [
 SHOPEE_NAMES = {
     "refund": "Seller Return Refund (SGD)", "rebate": "Vouchers & Rebates (SGD)", "commission": "Commission Fee (SGD)",
     "service": "Service Fee (SGD)", "ams": "AMS Commission Fee (SGD)", "charge": "Shopee Shipping Charge (SGD)",
-    "paid_shipping": "Customer Paid Shipping (SGD)", "reverse": "Reverse Shipping Fee (SGD)", "adjustment": "Order Adjustment Amount (SGD)",
+    "paid_shipping": "Customer Paid Shipping (SGD)", "voucher": "Voucher From Seller (SGD)", "reverse": "Reverse Shipping Fee (SGD)", "adjustment": "Order Adjustment Amount (SGD)",
 }
 
 
@@ -100,7 +100,8 @@ class SalesCase(base.Case):
         self.payments["Lazada"].append(cells)
         return cells
 
-    def came_back(self, order, item, units=1, status="ACCEPTED", platform="Shopee", number="R1", day="2026-12-28"):
+    def came_back(self, order, item, units=1, status=None, platform="Shopee", number="R1", day="2026-12-28"):
+        status = status or {"Shopee": "ACCEPTED", "Lazada": "REFUND_SUCCESS"}[platform]
         self.returns.append({
             "Return SN": number, "Order ID": "1", "COID": order, "Channel": f"{platform}SG - Fake shop", "Total Refund Amount": "SGD 1.00",
             "Order Date": "2026-11-10 10:00:00", "Create Time": f"{day} 11:00:00", "Return Order Status": status, "iSKU": item,
@@ -275,7 +276,7 @@ class ReasonTest(SalesCase):
 
     def test_a_return_that_did_not_happen_changes_nothing(self):
         self.shopee_sold(self.ORDER, 10900)
-        self.came_back(self.ORDER, "SKU-A", status="REQUEST_CANCEL")
+        self.came_back(self.ORDER, "SKU-A", status="CLOSED")
         self.came_back(self.ORDER, "SKU-A", status="CANCELLED", number="R2")
         self.run_sales()
         self.assertEqual(self.result(self.ORDER), ("equal", "100.00", "0.00"))
@@ -296,7 +297,7 @@ class ReasonTest(SalesCase):
         self.run_sales()
         self.assertEqual(self.result(self.ORDER), ("platform rebate not in AutoCount", "106.28", "6.28"))
         self.assertEqual(self.result(self.LAZADA), ("return not booked", "51.00", "-49.00"))
-        self.assertEqual(self.sale(self.LAZADA)["Note"], "refund -50.00; rebate 1.00")
+        self.assertEqual(self.sale(self.LAZADA)["Note"], "refund -50.00; rebate 1.00; this refund has no return on the return list")
 
     def test_lazada_refund_in_the_report_is_not_taken_off_again_for_the_return_list(self):
         self.lazada_row(self.LAZADA, price=10900, back=-5450)
@@ -345,14 +346,6 @@ class ReasonTest(SalesCase):
             self.assertEqual(self.result(order), ("no amounts in SiteGiant's report and no invoice yet", "0.00", "0.00"))
             self.assertEqual(self.sale(order)["Note"], "SiteGiant status: Shipped")
         self.assertEqual(self.result("2611FAKE000002")[0], "equal")
-
-    def test_every_status_that_gives_the_sale_back_takes_it_off(self):
-        for n, status in enumerate(("ACCEPTED", "REFUND_SUCCESS", "BUYER_RETURN_ITEM")):
-            self.shopee_sold(f"2611FAKE00000{n}", 10900)
-            self.came_back(f"2611FAKE00000{n}", "SKU-A", status=status)
-        self.run_sales()
-        for n in range(3):
-            self.assertEqual(self.result(f"2611FAKE00000{n}"), ("return not booked", "0.00", "-100.00"))
 
     def test_the_same_item_returned_twice_counts_twice(self):
         for order, numbers in ((self.ORDER, ("R1", "R1")), ("2611FAKE000002", ("R1", "R2"))):  # two rows of one return, and two returns
@@ -457,10 +450,10 @@ class ReturnAfterCancelledItemTest(SalesCase):
         for platform in self.ORDERS:
             self.came_back(self.sold(platform), "SKU-B", platform=platform)
         self.run_sales()
-        for platform, order in self.ORDERS.items():
-            with self.subTest(platform=platform):
-                self.assertEqual(self.result(order), ("return not booked", "0.00", "-50.00"))
-                self.assertEqual(self.not_final(platform), {})  # all that was left came back: exact
+        self.assertEqual(self.result(self.ORDERS["Shopee"]), ("return not booked", "0.00", "-50.00"))
+        self.assertEqual(self.not_final("Shopee"), {})  # all that was left came back: exact
+        self.assertEqual(self.result(self.ORDERS["Lazada"]), (HalfShownReturnTest.MORE, "50.00", "0.00"))  # Lazada's report decides
+        self.assertEqual(self.not_final("Lazada"), {HalfShownReturnTest.MORE: ("still in", 1, "50.00")})
 
     def test_it_stays_right_once_that_return_is_credited_too(self):
         order = self.sold("Shopee")
@@ -596,20 +589,21 @@ class HalfShownReturnTest(SalesCase):
         self.run_sales(expect=1)
         self.assertEqual(self.result(self.ORDER)[0], "no reason found")
 
-    def test_a_started_return_of_a_part_is_taken_off_by_the_list(self):
+    def test_a_started_return_of_a_part_shows_the_price_of_that_part(self):
         self.sold([("SKU-A", 1, 6540), ("SKU-B", 1, 5450)], cofund=1090, cofund_back=-1090)  # the price of B is not taken back yet
         self.came_back(self.ORDER, "SKU-B", platform="Lazada")
         self.run_sales()
-        self.assertEqual(self.result(self.ORDER), ("return not booked", "54.55", "-55.45"))
-        self.assertEqual(list(self.not_final("Lazada")), [EstimateTest.WHAT])
+        self.assertEqual(self.result(self.ORDER), (self.MORE, "100.00", "-10.00"))
+        self.assertEqual(self.not_final("Lazada"), {self.MORE: ("still in", 1, "45.45")})
         self.assertNotIn("not on the return list", self.stdout)
 
-    def test_a_started_return_that_is_on_the_list_is_taken_off(self):
+    def test_a_started_return_that_is_on_the_list_stays_in_until_the_report_has_it(self):
         self.sold(voucher=-1090, voucher_back=1090)
         self.sale_row("Lazada", self.ORDER, "IV-1", "2026-11-10", "discount", "ZD003", 1, "-10.00")
         self.came_back(self.ORDER, "SKU-A", platform="Lazada")
         self.run_sales()
-        self.assertEqual(self.result(self.ORDER), ("return not booked", "0.00", "-90.00"))
+        self.assertEqual(self.result(self.ORDER), (self.MORE, "100.00", "10.00"))
+        self.assertEqual(self.not_final("Lazada"), {self.MORE: ("still in", 1, "100.00")})
 
     def test_a_second_return_the_report_does_not_show_is_named(self):
         self.sold([("SKU-A", 1, 5450), ("SKU-B", 1, 5450)], back=-5450)
@@ -687,6 +681,314 @@ class EstimateTest(SalesCase):
         self.assertEqual(self.sale("2611FAKE000001")["Note"], "the return is an estimate")
 
 
+class ReturnStatusTest(SalesCase):
+    """What each word on the return list means for the sale. Two items of 50.00 without GST; one is returned."""
+
+    SHOPEE, LAZADA = "2611FAKE000001", "900000000001"
+    UNDECIDED = "return not decided yet: still in net sales"
+
+    def sold(self, platform, status, item="SKU-B", **amounts):
+        order = getattr(self, platform.upper())
+        items = [("SKU-A", 1, 5450), ("SKU-B", 1, 5450)]
+        if platform == "Shopee":
+            self.shopee_row(order, 10900, **amounts)
+        else:
+            self.lazada_row(order, price=10900, **amounts)
+        self.invoice(platform, order, "IV-1", "2026-11-10", items)
+        self.came_back(order, item, platform=platform, status=status)
+        return order
+
+    def check(self, platform, status, result, not_final, **amounts):
+        with self.subTest(status=status, **amounts):
+            self.payments, self.sales, self.returns = {"Shopee": [], "Lazada": []}, [], []
+            order = self.sold(platform, status, **amounts)
+            self.run_sales(f"{status}{len(amounts)}")
+            self.assertEqual(self.result(order), result)
+            self.assertEqual(self.not_final(platform), not_final)
+            self.assertEqual(self.month_row(platform)["Orders not final"], str(len(not_final)))
+
+    def test_a_closed_rejected_or_cancelled_return_leaves_the_sale(self):
+        for platform, status in (("Shopee", "CLOSED"), ("Shopee", "CANCELLED"), ("Lazada", "REFUND_REJECT"), ("Lazada", "REQUEST_CANCEL")):
+            self.check(platform, status, ("equal", "100.00", "0.00"), {})
+
+    def test_an_undecided_return_leaves_the_sale_and_keeps_the_order_open(self):
+        still_in = {self.UNDECIDED: ("still in", 1, "50.00")}
+        for platform, status in (("Shopee", "PROCESSING"), ("Lazada", "SELLER_AGREE_RETURN"), ("Lazada", "BUYER_RETURN_ITEM")):
+            self.check(platform, status, ("equal", "100.00", "0.00"), still_in)
+            self.assertIn("a return is not decided yet, still in net sales 50.00", self.sale(getattr(self, platform.upper()))["Note"])
+            self.assertIn(f"1 order not final: {self.UNDECIDED}", self.stdout)
+
+    def test_lazadas_report_settles_a_return_whatever_the_list_says(self):
+        for status in ("REFUND_PENDING", "REFUND_SUCCESS", "BUYER_RETURN_ITEM", "SELLER_AGREE_RETURN"):
+            self.check("Lazada", status, ("return not booked", "50.00", "-50.00"), {}, back=-5450)
+
+    def test_lazadas_list_alone_takes_nothing_off(self):
+        for status in ("REFUND_PENDING", "REFUND_SUCCESS"):
+            self.check("Lazada", status, (HalfShownReturnTest.MORE, "100.00", "0.00"), {HalfShownReturnTest.MORE: ("still in", 1, "50.00")})
+
+    def test_an_accepted_shopee_return_counts_although_the_report_shows_no_refund(self):
+        self.check("Shopee", "ACCEPTED", ("return not booked", "50.00", "-50.00"), {EstimateTest.WHAT: ("taken out", 1, "50.00")})
+
+    def test_a_shopee_refund_does_not_say_which_return_it_was_for(self):
+        self.check("Shopee", "PROCESSING", ("return not booked", "50.00", "-50.00"), {self.UNDECIDED: ("still in", 1, "50.00")}, refund=-5450)
+
+    def test_when_nothing_is_left_of_the_sale_nothing_is_undecided(self):
+        self.check("Shopee", "PROCESSING", ("return not booked", "0.00", "-100.00"), {}, refund=-10900)
+        self.check("Lazada", "BUYER_RETURN_ITEM", ("return not booked", "0.00", "-100.00"), {}, back=-10900)
+
+    def test_a_rejected_return_does_not_cancel_the_next_one(self):
+        """The same item: rejected first, asked again, and the other item is given back."""
+        order = self.sold("Lazada", "REFUND_REJECT", back=-5450)
+        self.came_back(order, "SKU-B", platform="Lazada", status="BUYER_RETURN_ITEM", number="R2")
+        self.came_back(order, "SKU-A", platform="Lazada", number="R3")
+        self.run_sales()
+        self.assertEqual(self.result(order), ("return not booked", "50.00", "-50.00"))
+        self.assertEqual(self.not_final("Lazada"), {self.UNDECIDED: ("still in", 1, "50.00")})
+
+    def test_a_return_is_settled_while_lazadas_share_of_the_voucher_is_still_in(self):
+        """The item price is taken back, so the return is decided. What Lazada paid towards it can follow later."""
+        order = self.sold("Lazada", "BUYER_RETURN_ITEM", back=-5450, cofund=1090)
+        self.sale_row("Lazada", order, "IV-1", "2026-11-10", "discount", "ZD013", 1, "10.00")
+        self.run_sales()
+        self.assertEqual(self.result(order), (HalfShownReturnTest.MORE, "60.00", "-50.00"))
+        self.assertEqual(self.not_final("Lazada"), {HalfShownReturnTest.MORE: ("still in", 1, "5.00")})
+
+    def test_one_of_several_undecided_returns_is_settled(self):
+        order = self.LAZADA
+        self.lazada_row(order, price=10900, back=-3270)
+        self.invoice("Lazada", order, "IV-1", "2026-11-10", [("SKU-A", 1, 4360), ("SKU-B", 2, 6540)])
+        for number, item in (("R1", "SKU-A"), ("R2", "SKU-B"), ("R3", "SKU-B")):
+            self.came_back(order, item, platform="Lazada", status="BUYER_RETURN_ITEM", number=number)
+        self.run_sales()
+        self.assertEqual(self.result(order), ("return not booked", "70.00", "-30.00"))
+        self.assertEqual(self.not_final("Lazada"), {self.UNDECIDED: ("still in", 1, "70.00")})  # A and one B
+
+    def test_a_refund_of_another_item_does_not_settle_an_undecided_return(self):
+        order = self.LAZADA
+        self.lazada_row(order, price=10900, back=-7630)  # 70.00 went back, and the list only has the return of 30.00
+        self.invoice("Lazada", order, "IV-1", "2026-11-10", [("SKU-A", 1, 7630), ("SKU-B", 1, 3270)])
+        self.came_back(order, "SKU-B", platform="Lazada", status="BUYER_RETURN_ITEM")
+        self.run_sales()
+        self.assertEqual(self.not_final("Lazada"), {self.UNDECIDED: ("still in", 1, "30.00")})
+
+    def test_an_undecided_return_that_cannot_be_valued_holds_the_whole_sale(self):
+        order = self.sold("Lazada", "SELLER_AGREE_RETURN", item="SKU-OTHER")
+        self.run_sales()
+        self.assertEqual(self.result(order), ("equal", "100.00", "0.00"))
+        self.assertEqual(self.not_final("Lazada"), {self.UNDECIDED: ("still in", 1, "100.00")})
+
+    def test_an_undecided_return_beside_an_accepted_one_on_shopee(self):
+        order = self.sold("Shopee", "ACCEPTED", item="SKU-A")
+        self.came_back(order, "SKU-B", status="PROCESSING", number="R2")
+        self.run_sales()
+        self.assertEqual(self.result(order), ("return not booked", "50.00", "-50.00"))
+        self.assertEqual(self.not_final("Shopee"), {
+            EstimateTest.WHAT: ("taken out", 1, "50.00"), self.UNDECIDED: ("still in", 1, "50.00")})
+        self.assertEqual(self.month_row("Shopee")["Orders not final"], "1")
+
+    def test_no_more_is_undecided_than_what_is_left_of_the_sale(self):
+        for refund, left in ((-7630, "30.00"), (-10898, None)):  # A was refunded for more than its share; 0.02 is only rounding
+            with self.subTest(refund=refund):
+                self.payments["Shopee"], self.sales, self.returns = [], [], []
+                order = self.sold("Shopee", "ACCEPTED", item="SKU-A", refund=refund)
+                self.came_back(order, "SKU-B", status="PROCESSING", number="R2")
+                self.run_sales(f"o{refund}")
+                self.assertEqual(self.not_final("Shopee"), {self.UNDECIDED: ("still in", 1, left)} if left else {})
+
+    def test_what_is_listed_as_returned_is_not_listed_as_undecided_too(self):
+        """The same item is on the list twice, but it was sold once: together they cannot be more than the sale."""
+        order = self.sold("Lazada", "REFUND_SUCCESS")
+        self.came_back(order, "SKU-B", platform="Lazada", status="SELLER_AGREE_RETURN", number="R2")
+        self.run_sales()
+        self.assertEqual(self.not_final("Lazada"), {
+            HalfShownReturnTest.MORE: ("still in", 1, "50.00"), self.UNDECIDED: ("still in", 1, "50.00")})
+
+    def test_an_undecided_return_of_an_order_without_amounts(self):
+        self.shopee_row(self.SHOPEE, 0, status="To Return")
+        self.invoice("Shopee", self.SHOPEE, "IV-1", "2026-11-10", [("SKU-A", 1, 10900)])
+        self.came_back(self.SHOPEE, "SKU-A", status="PROCESSING")
+        self.run_sales()
+        self.assertEqual(self.sale(self.SHOPEE)["Note"], "SiteGiant status: To Return; a return is not decided yet")
+
+    def test_a_refund_whose_return_is_undecided_is_on_the_list(self):
+        """The list has it, so it is complete: the run neither stops nor names the refund as missing there."""
+        self.sold("Shopee", "PROCESSING", refund=-5450)
+        self.sold("Lazada", "BUYER_RETURN_ITEM", back=-5450)
+        self.run_sales()
+        self.assertNotIn("on the return list", self.stdout)
+
+    def test_a_lazada_refund_without_a_return_is_named(self):
+        self.lazada_row(self.LAZADA, price=10900, back=-5450)
+        self.invoice("Lazada", self.LAZADA, "IV-1", "2026-11-10", [("SKU-A", 2, 10900)])
+        self.sold("Shopee", "ACCEPTED", refund=-5450)
+        for out, rejected in (("one", False), ("two", True)):  # a rejected return is not the reason for a refund
+            if rejected:
+                self.came_back(self.LAZADA, "SKU-A", platform="Lazada", status="REFUND_REJECT")
+            self.run_sales(out)
+            self.assertEqual(self.result(self.LAZADA), ("return not booked", "50.00", "-50.00"))
+            self.assertIn("this refund has no return on the return list", self.sale(self.LAZADA)["Note"])
+            self.assertIn("1 Lazada refund in the payment report is not on the return list: ..0001", self.stdout)
+            self.assertNotIn("return list", self.sale(self.SHOPEE)["Note"])
+
+
+class ShopeeOddAmountsTest(SalesCase):
+    ORDER = "2611FAKE000001"
+    ADJUSTED = "unknown adjustment in SiteGiant's report, counted as a charge: still in net sales"
+
+    def test_an_adjustment_that_is_not_the_handling_fee_is_named(self):
+        cases = ((-5897, "50.00 may be a refund", "-58.97", "54.10"), (-668, "an unusual size", "-6.68", "6.13"), (-894, "twice the fee", "-8.94", "8.20"),
+                 (1090, "money paid to us", "10.90", "-10.00"))
+        for n, (cents, why, shown, amount) in enumerate(cases):
+            with self.subTest(why):
+                self.payments["Shopee"], self.sales = [], []
+                self.shopee_sold(self.ORDER, 10900, adjustment=cents)
+                self.run_sales(f"o{n}")
+                self.assertEqual(self.result(self.ORDER), (self.ADJUSTED, "100.00", "0.00"))
+                self.assertIn(f"adjustment {shown} with GST is not the return handling fee; find out if it is a refund", self.sale(self.ORDER)["Note"])
+                self.assertEqual(self.not_final("Shopee"), {self.ADJUSTED: ("still in", 1, amount)})
+
+    def test_the_handling_fee_is_not_named(self):
+        self.shopee_sold(self.ORDER, 10900, refund=-10900, adjustment=-447)
+        self.run_sales()
+        self.assertEqual(self.sale(self.ORDER)["Note"], "refund -100.00")
+        self.assertEqual(self.not_final("Shopee"), {})
+
+    def test_an_unknown_adjustment_does_not_replace_another_reason(self):
+        self.shopee_sold(self.ORDER, 10900, refund=-10900, adjustment=-668)
+        self.run_sales()
+        self.assertEqual(self.result(self.ORDER)[0], "return not booked")
+        self.assertIn("adjustment -6.68", self.sale(self.ORDER)["Note"])
+        self.assertEqual(self.month_row("Shopee")["Orders not final"], "1")
+
+    def test_an_order_twice_in_one_file_counts_once_and_is_named(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.payments["Shopee"].append(dict(self.payments["Shopee"][0]))
+        self.run_sales()
+        self.assertEqual(self.result(self.ORDER), ("equal", "100.00", "0.00"))
+        self.assertEqual(self.sale(self.ORDER)["Note"], "twice in one payment file, counted once")
+        self.assertIn("CHECK: 1 order is twice in one payment file and counts once: Shopee ..0001", self.stdout)
+
+    def test_an_order_in_two_files_is_not_called_repeated(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.extra = [self.export("again", SHOPEE_HEADER, [dict(self.payments["Shopee"][0])])]
+        self.run_sales()
+        self.assertEqual(self.sale(self.ORDER)["Note"], "")
+        self.assertNotIn("twice in one payment file", self.stdout)
+
+    def test_an_order_twice_in_the_parts_of_one_zip_is_named(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.every_day()
+        part = self.export("part", SHOPEE_HEADER, self.payments["Shopee"])
+        both = self.dir / "both.zip"
+        with zipfile.ZipFile(both, "w") as archive:
+            archive.write(part, "a_1.xlsx")
+            archive.write(self.export("rest", SHOPEE_HEADER, self.payments["Shopee"][:1]), "a_2.xlsx")
+        read = sg.SiteGiantFiles([both], [self.export("none", RETURN_HEADER, [])]).read()
+        self.assertEqual(read.repeated, {("Shopee", self.ORDER)})
+
+    def test_an_order_twice_in_one_file_with_different_amounts_stops_the_run(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.payments["Shopee"].append({**self.payments["Shopee"][0], "Shopee Payout Amount (SGD)": "1.00"})
+        self.stops("order ..0001 is there twice with different amounts")
+
+    def test_buyer_shipping_of_an_order_without_a_sale_is_not_a_minus(self):
+        """The report shows the shipping that the buyer was asked for, but nothing was ever paid out."""
+        nothing_yet = "no amounts in SiteGiant's report and no invoice yet"
+        for n, (status, booked, result) in enumerate((
+                ("Cancelled", (), ("equal", "0.00", "0.00")), ("Cancelled", ("IV", "CN"), ("equal", "0.00", "0.00")),
+                ("Shipped", (), (nothing_yet, "0.00", "0.00")), ("Shipped", ("IV",), ("no amounts in SiteGiant's report yet", "0.00", "-100.00")))):
+            with self.subTest(status=status, booked=booked):
+                self.payments["Shopee"], self.sales = [], []
+                self.shopee_row(self.ORDER, 0, status=status, paid_shipping=199)["Shopee Payout Amount (SGD)"] = "0"
+                for doc_type in booked:
+                    self.invoice("Shopee", self.ORDER, f"{doc_type}-1", "2026-11-10", [("SKU-A", 1, 10900)], doc_type=doc_type)
+                self.run_sales(f"o{n}")
+                self.assertEqual(self.result(self.ORDER), result)
+                self.assertEqual((self.sale(self.ORDER)["Payout incl GST"], self.sale(self.ORDER)["Shipping incl GST"]), ("0.00", "0.00"))
+
+    def test_buyer_shipping_of_an_order_refunded_in_full(self):
+        """Shopee's refund can include that shipping or leave it out. The courier's charge is all that is left to pay."""
+        for n, refund in enumerate((-10900, -11099)):
+            with self.subTest(refund=refund):
+                self.payments["Shopee"], self.sales, self.returns = [], [], []
+                self.shopee_row(self.ORDER, 10900, paid_shipping=199, charge=-520, refund=refund)["Shopee Payout Amount (SGD)"] = "-5.20"
+                self.invoice("Shopee", self.ORDER, "IV-1", "2026-11-10", [("SKU-A", 1, 10900)])
+                self.came_back(self.ORDER, "SKU-A")
+                self.run_sales(f"o{n}")
+                self.assertEqual(self.result(self.ORDER), ("return not booked", "0.00", "-100.00"))
+                self.assertEqual((self.sale(self.ORDER)["Returns ex GST"], self.sale(self.ORDER)["Payout incl GST"]), ("100.00", "-5.20"))
+
+    def refund_before_the_voucher(self, left=1090, refund=-6540, sale=9810 + 1090):
+        """A 60.00 and B 60.00, a bundle discount of 10.00 and a seller voucher of 20.00: the sale is 90.00.
+
+        A came back. The refund column has its 60.00 before the voucher, so 10.00 of the voucher is still in the report.
+        """
+        self.shopee_row(self.ORDER, sale, refund=refund, voucher=left)
+        self.invoice("Shopee", self.ORDER, "IV-1", "2026-11-10", [("SKU-A", 1, 6540), ("SKU-B", 1, 6540)])
+        self.sale_row("Shopee", self.ORDER, "IV-1", "2026-11-10", "discount", "ZB002", 1, "-10.00")
+        self.sale_row("Shopee", self.ORDER, "IV-1", "2026-11-10", "discount", "ZD001", 1, "-20.00")
+        self.came_back(self.ORDER, "SKU-A")
+
+    def test_a_refund_shown_before_the_seller_voucher_matches_its_credit_note(self):
+        self.refund_before_the_voucher()
+        self.run_sales("one")
+        self.assertEqual(self.result(self.ORDER), ("return not booked", "40.00", "-50.00"))
+        self.assertEqual(self.sale(self.ORDER)["Returns ex GST"], "50.00")
+        self.assertEqual(self.sale(self.ORDER)["Note"], "refund -50.00; SiteGiant shows the refund before the seller voucher of 10.00")
+        self.invoice("Shopee", self.ORDER, "CN-1", "2026-12-15", [("SKU-A", 1, 5450)], doc_type="CN")
+        self.run_sales("two")
+        self.assertEqual(self.result(self.ORDER), ("equal", "40.00", "0.00"))
+
+    def test_a_whole_refund_before_the_voucher_and_buyer_shipping_together(self):
+        self.shopee_row(self.ORDER, 13080, refund=-13080, paid_shipping=199)["Shopee Payout Amount (SGD)"] = "0"
+        self.invoice("Shopee", self.ORDER, "IV-1", "2026-11-10", [("SKU-A", 1, 13080)])
+        self.sale_row("Shopee", self.ORDER, "IV-1", "2026-11-10", "discount", "ZD001", 1, "-20.00")
+        self.came_back(self.ORDER, "SKU-A")
+        self.run_sales()
+        self.assertEqual(self.result(self.ORDER), ("return not booked", "0.00", "-100.00"))
+
+    def test_a_surplus_that_is_not_the_voucher_still_has_no_reason(self):
+        self.refund_before_the_voucher(left=545)  # 15.00 of the voucher is gone, but the refund is only 10.00 too high
+        self.run_sales(expect=1)
+        self.assertEqual(self.result(self.ORDER)[0], "no reason found")
+
+
+class StillToComeTest(SalesCase):
+    """No line in not_final.csv means that nothing is open."""
+
+    SHOPEE, LAZADA = "2611FAKE000001", "900000000001"
+    NO_AMOUNTS = "no amounts in SiteGiant's report yet"
+
+    def test_a_sale_that_is_still_to_come_is_listed(self):
+        for n, status in enumerate(("Shipped", "Completed")):
+            self.shopee_row(f"2611FAKE00000{n}", 0, status=status)
+            self.invoice("Shopee", f"2611FAKE00000{n}", f"IV-{n}", "2026-11-10", [("SKU-A", 1, 10900)])
+        self.lazada_row(self.LAZADA, status="Shipped")  # not invoiced, so nobody knows how much
+        self.run_sales()
+        self.assertEqual(self.not_final("Shopee"), {self.NO_AMOUNTS: ("not in it yet", 2, "200.00")})
+        self.assertEqual(self.not_final("Lazada"), {"no amounts in SiteGiant's report and no invoice yet": ("not in it yet", 1, "")})
+        self.assertEqual([self.month_row(p)["Orders not final"] for p in ("Shopee", "Lazada")], ["2", "1"])
+
+    def test_a_cancelled_order_is_not_open(self):
+        self.shopee_row(self.SHOPEE, 0, status="Cancelled")
+        self.lazada_row(self.LAZADA, status="Lost Or Damaged")
+        self.invoice("Lazada", self.LAZADA, "IV-1", "2026-11-10", [("SKU-A", 1, 10900)])
+        self.run_sales()
+        self.assertEqual((self.not_final("Shopee"), self.not_final("Lazada")), ({}, {}))
+
+    def test_a_credit_note_ahead_of_the_report_is_listed(self):
+        self.lazada_row(self.LAZADA, price=10900, rebate=109)
+        self.invoice("Lazada", self.LAZADA, "IV-1", "2026-11-10", [("SKU-A", 1, 5450), ("SKU-B", 1, 5450)])
+        self.invoice("Lazada", self.LAZADA, "CN-1", "2026-12-02", [("SKU-B", 1, 5450)], doc_type="CN")
+        early = "credit note, return not in SiteGiant's report yet"
+        self.run_sales("one")
+        self.assertEqual(self.not_final("Lazada"), {early: ("still in", 1, "50.00")})
+        self.came_back(self.LAZADA, "SKU-B", platform="Lazada", status="SELLER_AGREE_RETURN")
+        self.run_sales("two")
+        self.assertEqual(self.result(self.LAZADA)[0], early)
+        self.assertEqual(self.not_final("Lazada"), {ReturnStatusTest.UNDECIDED: ("still in", 1, "50.50")})  # the same item, listed once
+
+
 class ReaderTest(SalesCase):
     def test_an_unknown_or_missing_column_stops_the_run(self):
         for name in ("Shopee", "Lazada", "returns"):
@@ -710,7 +1012,8 @@ class ReaderTest(SalesCase):
     def test_an_unknown_return_status_channel_or_number_of_units_stops_the_run(self):
         self.shopee_sold("2611FAKE000001", 10900)
         row = self.came_back("2611FAKE000001", "SKU-A")
-        for column, value, text in (("Return Order Status", "JUDGING", "unknown return status 'JUDGING'"), ("Channel", "Elsewhere", "unknown channel"),
+        for column, value, text in (("Return Order Status", "JUDGING", "unknown return status 'JUDGING' on Shopee"),
+                                    ("Return Order Status", "REFUND_SUCCESS", "unknown return status 'REFUND_SUCCESS' on Shopee"), ("Channel", "Elsewhere", "unknown channel"),
                                     ("Returned Quantity", "1.5", "not a number of units"), ("iSKU", "", "iSKU is empty")):
             with self.subTest(column=column):
                 kept, row[column] = row[column], value
@@ -769,7 +1072,7 @@ class AnotherSourceTest(SalesCase):
                 return sg.SalesData({key: sg.SiteGiantOrder(**vars(order)) for key, order in read.orders.items()}, read.newest_return)
 
         books = mm.read_sales_files(self.files()[2], {"Shopee", "Lazada"}, date(2026, 8, 1), date(2026, 12, 29)).orders
-        result = sales.MonthlySales(Elsewhere().read(), books, mm.Booked(), sales.Comparer(9, "ZF008"), sales.Month(2026, 11), sales.Reported(), ("Shopee", "Lazada"))
+        result = sales.MonthlySales(Elsewhere().read(), books, mm.Booked(), sales.Comparer(9, "ZF008", "ZB002"), sales.Month(2026, 11), sales.Reported(), ("Shopee", "Lazada"))
         for name, rows in sales.tables(result).items():
             self.assertEqual(mm._csv(rows[0], rows[1:]), (self.out / name).read_bytes(), name)
 
@@ -917,7 +1220,7 @@ class CompleteTest(SalesCase):
         whole_list = self.returns
         self.returns = whole_list[:1]  # it stops in the middle of the month
         self.stops("the return list lacks 1 Shopee refund of 2026-11 that the payment report has (..0002)", out="two")
-        self.returns = [whole_list[0], {**whole_list[1], "Return Order Status": "REQUEST_CANCEL"}]
+        self.returns = [whole_list[0], {**whole_list[1], "Return Order Status": "CANCELLED"}]
         self.stops("lacks 1 Shopee refund of 2026-11", out="two")
         self.returns = []
         self.stops("lacks 2 Shopee refunds of 2026-11 that the payment report has (..0001, ..0002)", out="two")
@@ -934,7 +1237,7 @@ class CompleteTest(SalesCase):
             if listed:
                 self.came_back(order, "SKU-A", platform="Lazada")
         self.run_sales()
-        self.assertIn("2 Lazada refunds in the payment report are not on the return list", self.stdout)
+        self.assertIn("2 Lazada refunds in the payment report are not on the return list: ..0002, ..0003", self.stdout)
         self.returns += [{**self.returns[0], "COID": f"90000000000{n}"} for n in (2, 3)]
         self.run_sales("two")
         self.assertNotIn("not on the return list", self.stdout)
