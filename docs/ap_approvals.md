@@ -108,8 +108,10 @@ AutoCount):
 
 A bill matches the rows of its source whose `match_value` equals its registration number or sender, or is empty.
 Exactly one matching row: the bill gets its codes. None: `NO_SUPPLIER (no_mapping)`. Two or more: nothing is
-written and the alert `AP_SUPPLIER_AMBIGUOUS` gives the bill's row id, last 3 characters only (it does not name the
-supplier-table rows: look for the rows of that source that match the bill); a damaged row a bill would match gives
+written and the alert is `AP_SUPPLIER_AMBIGUOUS`. From Sync the alert also gives the bill's row id, last 3 characters
+only; from Add Row it has the code only (the bill has no row yet). Neither names the supplier-table rows: look for the
+rows of that source that match the bill. Remember that a bill carries both its sender and its registration number, so
+a row that matches by sender and one that matches by registration number can both match it. A damaged row a bill would match gives
 `AP_SUPPLIERS_INVALID`. Format the code columns as plain text here too.
 
 `Lists` (written every hour at :45 by AP Approvals - Refresh Lists, never by people): `creditor_code`,
@@ -144,17 +146,20 @@ contract". The poster reads `approved/` and `undo/` and writes `results/`; n8n w
 - `pending/<row_id>.json` for a bill (v2): `{ schema: "xb.ap_posting.pending.v2", row_id, created_at, payload,
   payload_sha256 }`. The payload is the reader's bill request less its routing fields: `kind` `expense_ap`, `source`, `sender`, `reg_no`, `printed_supplier`, `invoice_no`, `invoice_date`, `due_date`, `currency` `SGD`,
   `lines` (`description`, `amount`, `taxable`), `subtotal`, `tax`, `total`, `pdf_sha256`, `check_flags` and the
-  Drive links. The codes are not in it: they live in the row until the tick.
+  one `drive_link` (the bill's PDF). The codes are not in it: they live in the row until the tick.
 - `approved/<row_id>.json` (Sync, on Approve): `{ schema: "xb.ap_posting.approved.v1", row_id, approved_at, payload,
   payload_sha256 }`, the stored payload unchanged. For a bill (v2): `{ schema: "xb.ap_posting.approved.v2", row_id,
   approved_at, kind: "expense_ap", codes: { creditor_code, account_code, tax_code, nontax_code }, payload,
   payload_sha256 }`: the stored payload unchanged, and the codes as they are in the row at the tick (plus the
   supplier table's `nontax_code`). A tick whose codes are not usable (not in the `Lists` tab, not active, or the
   supplier table no longer has exactly one row for the bill) writes nothing: the row stays `WAITING` with the note
-  `Not sent for posting: <problem>. ...`. Approve stays ticked, and the bill is sent at the next sync once the problem
-  is fixed, with no new tick (clear Approve in the Sheet to stop it). The page cannot change a ticked row, so a code of
-  the row is fixed in the Sheet (or added or reactivated in AutoCount); a supplier-table problem is fixed on the page's
-  supplier table or in the `Suppliers` tab. A new tick on a row back at `WAITING` (after a `Not posted` hold)
+  `Not sent for posting: <problem>. ...`. **That tick is used up:** the bill is never sent later by itself, even when
+  the problem is fixed and Approve is still ticked. Clear Approve in the Sheet and wait for the note to change to
+  `Ready to approve again (last tick not sent: ...)` (within about 15 minutes: Sync has to see the cleared box). Fix
+  the problem (a code of the row on the page once Approve is clear, or in the Sheet, or in AutoCount; a supplier-table
+  problem on the page's supplier table or in the `Suppliers` tab), then approve again. The same goes for a tick
+  refused because the `Suppliers` or `Lists` tab could not be read. One exception: `the stored invoice data is missing
+  or damaged` can be one passing Google error, so that tick stands and the next run tries it again. A new tick on a row back at `WAITING` (after a `Not posted` hold)
   writes a new `approved_at` (the poster posts each approval at most once).
 - `undo/<row_id>.json` (Sync, on Undo of a `POSTED` row): `{ schema: "xb.ap_posting.undo.v1", row_id, requested_at }`.
 - `results/<row_id>.json` (the poster): `status`, `ac2_doc_no`, `reason`, `at` and so on, plus the key of what it
@@ -232,13 +237,18 @@ v2 adds, for bills:
   accounts to create it.
 - On each waiting bill: three drop-downs (creditor, account, tax code). A change re-reads the row and writes that one
   cell only while the row is `WAITING` with both boxes clear and the cell is unchanged since the page read it. A
-  code that is not in the list or not active is shown as "(not usable)" and blocks Approve. The reader's flags show
+  code that is not in the list or not active is shown as "(not usable)" and blocks Approve. A bill whose last tick
+  was not sent shows "Not sent" while Approve is ticked, and its Approve button opens only after the next sync has seen
+  the cleared box (a tick before that would never be sent). The reader's flags show
   as red chips.
 - Approve on a bill also refuses when any of its three codes changed since the page read it ("its AutoCount codes
   changed since you looked"). **Approve all** leaves out bills whose codes are not usable.
 - A **Supplier table** section lists every row (with what is wrong with it), with **Edit** on `post` rows and **Add
   a supplier row**. Saving re-reads the tab and refuses when the edited row changed since the form opened, or when
-  another row of the same source would match the same bills (that would stop them: `AP_SUPPLIER_AMBIGUOUS`). It
+  another row of the same source would match the same bills (that would stop them: `AP_SUPPLIER_AMBIGUOUS`). A row
+  that matches by sender and one that matches by registration number clash on a bill that carries both: with the same
+  creditor the page refuses the second row, with another creditor it names the other rows and saves only after a yes
+  that they are different suppliers. It
   writes only that row's supplier-table cells (other cells untouched), under the last row for an add, then reads
   them back. Text starting with `=`, `+` or `@` is refused.
 - If the `Suppliers` or `Lists` tab cannot be read, the page says so, bills cannot be changed or approved there, and
@@ -248,7 +258,8 @@ v2 adds, for bills:
 
 Every failure sends one `XB Ops Alert Email` (system `CONSIGN-INV`, key `ap_approvals:<code>`, row ids by their
 last 3 characters only; never a supplier, invoice number or amount) and the run ends as failed. Ticks are not lost:
-the next run that works acts on them.
+the next run that works acts on them. Only a tick that Sync refused with the note `Not sent for posting: ...` needs a
+new one (see [the queue files](#the-queue-files-the-contract-with-the-autocount-ap-poster)).
 
 | Code | Cause | What to do |
 | --- | --- | --- |
@@ -269,18 +280,20 @@ the next run that works acts on them.
 | `AP_DOWNLOAD_COUNT` (Sync) | Sync got back fewer or more answers than the queue files it asked Google Drive for: a call got no answer (for example a time-out), or an answer was lost. It is not about access to the folders: when Google refuses a file, that is an answer, and other codes report it (`AP_PENDING_INVALID`, `AP_RESULT_FILE_INVALID`, `AP_RESULT_KEY_MISMATCH`). It saved no file and changed no row | leave the ticks as they are: the next run tries again. If it comes back, tell the automation owner |
 | `AP_LISTS_DOWNLOAD_COUNT` (v2, Refresh Lists) | Refresh Lists did not get back exactly three answers for the three AutoCount list files: a call got no answer (for example a time-out), or an answer was lost. It is not about access to the folder: a file Google refuses gives `AP_DRIVE_DOWNLOAD_FAILED`. It wrote nothing: the `Lists` tab keeps its last good copy | nothing at first: the next hour tries again. If it comes back, tell the automation owner |
 | `AP_DRIVE_*` (any other), `AP_QUEUE_FILE_NOT_SAVED` | a Drive call or read-back failed (for a folder just moved: a wrong folder id, or digital@ has no access to it) | check Drive and the folder ids; the next run tries again |
-| `AP_PENDING_MISSING` | the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill, is not in `pending/`. In Sync it can also be there twice: `AP_QUEUE_FILE_DUPLICATE` then comes with it | if it is there twice, move the older file out and leave the row. If it is gone, delete that row, then run its email again (a consignment invoice: in the consignment check): the row and its pending file are added again |
+| `AP_PENDING_MISSING` | the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill, is not in `pending/`. In Sync it can also be there twice: `AP_QUEUE_FILE_DUPLICATE` then comes with it | delete nothing at first. Check the row's status: a row that is approved or posted (`APPROVED`, `UNDO_REQUESTED`, `HELD`, `DRY_RUN`, `POSTED` or `CANCELLED` now or before) must stay, so tell the automation owner. Then check `pending_folder_id` and that digital@ can open that folder: with a wrong folder every file looks missing. If the file is there twice, move the older one out and leave the row. Only if the file is really gone and the row was never approved, delete that row, then run its email again (a consignment invoice: in the consignment check): the row and its pending file are added again. Running it again while the row is there changes nothing |
 | `AP_PENDING_INVALID` | Sync could not use the stored invoice file of a ticked row, or of a `NO_SUPPLIER` bill. Either Google did not give the file this once (a passing error), or the file is damaged. Nothing was sent for posting. (From Add Row the file was read, so it is damaged) | from Sync, delete nothing at first: leave the tick and look at the row again after the next run (15 minutes). After a passing Google error, that run approves the ticked row by itself. If the row still says `Not sent for posting: the stored invoice data is missing or damaged` (or the bill's alert keeps coming), check that digital@ can open its file in `pending/`. If it opens, it is damaged: delete that row and that file, then run its email again (a consignment invoice: in the consignment check): both are added again |
-| `AP_RESULT_FILE_INVALID` | a result file from the poster could not be read | check the poster on the AutoCount server |
-| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand); nothing was copied | check that PI in AutoCount and the poster version; the alert repeats every run until the next answer arrives |
+| `AP_RESULT_FILE_INVALID` | a result file from the poster could not be used: Google did not give it this once (a passing error), or the file is damaged. Nothing was copied | nothing at first: the next run (15 minutes) reads it again. If the alert comes back, check the poster on the AutoCount server |
+| `AP_RESULT_KEY_MISMATCH` | a poster result does not echo the row's current approval or undo (an older poster, or a file changed by hand), or Google did not give the row's approved or undo file this once (a passing error); nothing was copied | nothing at first: after a passing error the next run copies it. If the alert comes back, check that PI in AutoCount and the poster version; the alert repeats every run until the next answer arrives |
 | `AP_RESULT_POSTED_AFTER_UNDO` | the poster posted a new PI for a row that was cancelled | check that PI in AutoCount and cancel it there if it is not wanted; tell the automation owner (the poster should never do this) |
 | `AP_NOTICE_FAILED` | `XB Accounts Notice Email` did not send | check that workflow; tomorrow's run sends again |
 | `AP_SUPPLIER_AMBIGUOUS` (v2) | two or more supplier-table rows match one bill; nothing was written for it | change or clear the extra row (give each a different `match_value`) |
 | `AP_SUPPLIERS_INVALID` (v2) | a supplier-table row a bill would match is damaged (unknown source or handling, a bad code, an `ap_inbox` row without `match_value`) | fix that row; the page lists it with "Fix: ..." |
-| `AP_SUPPLIERS_COLUMNS`, `AP_LISTS_COLUMNS` (v2) | a header in row 1 of the `Suppliers` or `Lists` tab is missing, renamed or doubled; bills stop, consignment rows carry on | restore the header text |
+| `AP_SUPPLIERS_COLUMNS`, `AP_LISTS_COLUMNS` (v2) | a header in row 1 of the `Suppliers` or `Lists` tab is missing, renamed or doubled, or that tab has more than 2000 rows under the header, counted down to the last row that holds anything; bills stop, consignment rows carry on | restore the header text, or delete the spare rows (on the `Lists` tab also anything typed below the lists). Then clear and tick again each bill with the note `Not sent for posting: ...` |
 | `AP_LISTS_FILE_MISSING`, `AP_LISTS_FILE_DUPLICATE` (v2, Refresh Lists) | an AutoCount list file is not in the AR/AP export folder, or is there twice | check `ap_lists_status` of the AR/AP export (its runbook, "Lists for AP approvals"); the `Lists` tab keeps its last good copy |
 | `AP_LISTS_FILE_INVALID`, `AP_LISTS_TOO_LONG` (v2, Refresh Lists) | a list file has the wrong columns, a bad code, or more rows than the tab may hold | check the AutoCount list export; nothing was written |
+| `AP_LISTS_STALE` (v2, Refresh Lists) | the oldest of the three AutoCount list files was last written more than 3 hours ago, so an export on the AutoCount server has stopped (it writes all three every hour). The lists were still written to the `Lists` tab, but a new creditor, account or tax code may be missing from them. It comes every hour until the file is fresh | check the AR/AP export: its last run, and `ap_lists_status` ([Lists for AP approvals](autocount2-automation/arap_aging_runbook.md#lists-for-ap-approvals)). Bills can still be approved with the codes that are there |
 | `AP_LISTS_NOT_READ_BACK` (v2, Refresh Lists) | the `Lists` tab did not read back as written | check the tab's protection (only digital@ edits it); the next hour writes it again |
+| `ap_approvals:unexpected_error` (the alert's key; no `AP_...` code) | the run stopped on an error without a code of its own, for example Google or n8n did not answer at all. The alert gives the n8n execution number | nothing at first: the next run tries again, and ticks stay. If it comes back, tell the automation owner, who opens that execution in n8n |
 
 ### Approval row problems (from the consignment check)
 
@@ -519,8 +532,10 @@ both parts rendered by the real Render Email) and the alerts through the real `X
 validator, the real poster's result files (fake book and bridge) read by the real Sync and Daily Notices, and the consignment check's posting lines and approval row. v2: bill rows (no mapping gives `NO_SUPPLIER`, a
 tick on it is refused and writes no file; a mapping gives `WAITING` with the codes; a changed account at the tick goes
 into approved v2; two matching rows alert and write nothing; consignment unchanged), the supplier table moving a row
-from `NO_SUPPLIER` to `WAITING`, the `NO_SUPPLIER` notice rows, and Refresh Lists. The page tests add the bill
-sections in headless Chrome: add a mapping, change a code then approve, a row changed under the page refused, a
+from `NO_SUPPLIER` to `WAITING`, a refused tick that is never sent later, the `NO_SUPPLIER` notice rows, and Refresh
+Lists (old files included). The page tests add the bill
+sections in headless Chrome: add a mapping, change a code then approve, a row changed under the page refused, a sender row
+and a registration row that clash, a refused tick, a
 `NO_SUPPLIER` bill with no Approve, missing tabs. Shared drives: every Drive call carries the shared-drive parameters, and
 the four workflows that call Drive run step by step against a fake Drive, with the folders in a shared drive and in My
 Drive (a queue file is created once and then updated in place; an incomplete search creates nothing and gives

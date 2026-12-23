@@ -774,21 +774,33 @@ hourly export. **Off by default** (`ap_lists.enabled: false`).
   times (`dbo.ChangeCount` is not used: nobody has proved that it moves with `GLMast`). An empty list,
   a code that is empty, repeated or not plain ASCII, or an unknown mark stops both files. The last good
   files then stay, and the next hour tries again.
+- **After a failed copy to the drive, a list there can be damaged until the next good run.** Both files are
+  prepared before either is replaced, but each is then written over in place, so a write that stops halfway
+  (`delivery_failed`) can leave a new, an old or a half-written file. The next good run writes both again.
+  Until then do not use the drive files by hand; the archive copy is the good one.
 - **`ap_lists_status`** in `last_run_status.json`: `disabled`, `updated`, `read_failed` (AutoCount could
   not be read, or the lists kept changing), `not_usable` (a list failed the checks above),
-  `write_failed` (archive), `delivery_failed` (archive written, Drive copy failed), `error`
+  `write_failed` (archive), `delivery_failed` (archive written, Drive copy failed: see above), `error`
   (unexpected; report with the run id), `skipped_locked`, `skipped_config_invalid`.
   `ap_lists_rows` holds the two row counts after `updated`, else `null`.
 - **How a problem is noticed:** the 07:30 daily health email shows a WARN on the AR/AP export line
   (`ap_lists_failed`), once step HA2 of the [daily health check](../daily_health_check.md) is live. The
-  approval page also shows "AutoCount lists as at ...", the time of the oldest of the three files.
+  approval page also shows "AutoCount lists as at ...", the time of the oldest of the three files, and
+  Refresh Lists sends an alert (`AP_LISTS_STALE`) when that file is more than 3 hours old.
 
 ### Step AL1: switch the lists on (needs the owner's OK)
 
 Do step HA2 of the daily health check first, so that a problem is reported from the first day.
 
-1. **New clone and re-point.** Steps 1 and 2 of "Step T1", at the approved merge commit. The re-point
-   needs an Administrator window; it asks for no password. The settings file does not change yet.
+1. **New clone and re-point.** Steps 1 and 2 of "Step T1", at the approved merge commit, but not that
+   step's pass values for the tracker and the weekly summary: they date from before both were on.
+   Instead, first run `--dry-run-config` from the clone the task runs from now (the task's `python.exe`
+   and the absolute settings path) and keep the answer. Then run it from the new clone. Pass:
+   `"status": "valid"` and the same settings as in the first answer (`tracker_enabled`, `summary_enabled`,
+   `reminder_enabled`, `ap_scope_creditors`, the schedule and the sign-in), plus `"ap_lists_enabled": false`.
+   Two lines differ because the code is newer: `settings_sha256`, and `queries_sha256`, which gains
+   `ap_list_accounts` and `ap_list_tax_codes`. Any other difference: stop before the re-point. The
+   re-point needs an Administrator window; it asks for no password. The settings file does not change yet.
 2. **One run by hand, straight after,** at a minute clear of :30:
    `Start-ScheduledTask -TaskPath "\XB\" -TaskName "AC2 ARAP Aging"`. Pass: last result `0`,
    `status: success`, `delivery_status: handed_to_drive_sync_folder`, `ap_lists_status: disabled`.
