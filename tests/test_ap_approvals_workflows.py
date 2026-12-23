@@ -2296,6 +2296,33 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
         name = link["node"]
 
 
+class PretendHttpStepTests(unittest.TestCase):
+    """The pretend HTTP step stays as strict as n8n's own (#538 row 8: a kinder one hid the live AP_PENDING_READ_FAILED)."""
+
+    def answer(self, response: dict, text: str, status: int = 200) -> dict:
+        params = {"options": {"response": {"response": {"fullResponse": True, "neverError": True, **response}}}}
+        (item,) = received([{"http": {"params": params, "reply": {"statusCode": status, "text": text}}}])
+        return {k: v for k, v in item["json"].items() if k not in ("headers", "statusMessage")}
+
+    def test_each_response_setting_fills_the_field_n8n_fills(self) -> None:
+        text, named = {"responseFormat": "text"}, {"responseFormat": "text", "outputPropertyName": "body"}
+        as_json = {"responseFormat": "json"}
+        file = '{ "a": 1 }\n'
+        for label, response, content, status, expected in (
+                ("text without a field name is in data, never in body", text, file, 200, {"data": '{"a":1}', "statusCode": 200}),
+                ("text in the named field", named, file, 200, {"body": '{"a":1}', "statusCode": 200}),
+                ("text that is not JSON is unchanged but for its byte-order mark", named, "\ufeffcode,name\n1,a\n", 200,
+                 {"body": "code,name\n1,a\n", "statusCode": 200}),
+                ("an empty file has no field", named, "", 200, {"statusCode": 200}),
+                ("a refusal is an ordinary answer, as text", named, '{"error": {"code": 404}}', 404,
+                 {"body": '{"error":{"code":404}}', "statusCode": 404}),
+                ("JSON is parsed into body", as_json, file, 200, {"body": {"a": 1}, "statusCode": 200}),
+                ("an error page is not JSON", as_json, "<html></html>", 502,
+                 {"error": 'Response body is not valid JSON. Change "Response Format" to "Text"'})):
+            with self.subTest(label):
+                self.assertEqual(expected, self.answer(response, content, status))
+
+
 class SharedDriveTests(unittest.TestCase):
     """The queue folders and the AR/AP export folder in a shared drive (#538), and in My Drive as before."""
 
