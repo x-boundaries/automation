@@ -14,6 +14,7 @@ import io
 import json
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -117,6 +118,8 @@ class FakeSession:
             (account,) = params
             times = [t for t in self.source.created.get(account, []) if t is not None]
             return [{"LastCreated": max(times) if times else None}]
+        if key in ("cost_now", "pos_cost_now"):
+            return self.costs(key, *params)
         start, end, since = params[:3]
         self.source.test.assertEqual(tuple(params[3:]), (start, end, since))
         out = []
@@ -127,6 +130,16 @@ class FakeSession:
             out.append({"DocType": doc_type, "Documents": len(changed),
                         "LastChange": max(changed.values()) if changed else None})
         return out
+
+    def costs(self, key, start, end, *again):
+        """What AutoCount has now: one sum per document that is not cancelled."""
+        self.source.test.assertEqual(again, (start, end) if key == "cost_now" else ())
+        sums = {}
+        for r in self.source.rows:
+            if (r["DocType"] == "POS") == (key == "pos_cost_now") and start <= r["DocDate"] < end:
+                doc = (r["DocType"], r["DocNo"])
+                sums[doc] = sums.get(doc, Decimal(0)) + r["Cost"]
+        return [{"DocType": doc_type, "DocNo": doc_no, "Cost": cost} for (doc_type, doc_no), cost in sums.items()]
 
 
 class FakeSource:
@@ -758,7 +771,8 @@ class ChangedSinceFinalTests(unittest.TestCase):
         entry = manifest["months"]["2026-10"]["changed_since_read"]
         self.assertEqual(entry, {"checked": True, "since": "2027-01-10T02:40:00", "basis": ext.READ_AT_RECORDED,
                                  "documents": 68, "by_doc_type": {"CN": 1, "IV": 67},
-                                 "last_change": "2027-01-10T16:06:00"})
+                                 "last_change": "2027-01-10T16:06:00", "cost": entry["cost"]})
+        self.assertEqual(entry["cost"]["documents"], 67)  # the 67 invoices the kept file does not have
         self.assertEqual(manifest["changed_since_final"], {"2026-10": 68})
         self.assertTrue(any(w.startswith("2026-10: 68 document(s) changed") for w in manifest["warnings"]))
         # The feed marks the month and no figure moves.
@@ -866,6 +880,174 @@ class ChangedSinceFinalTests(unittest.TestCase):
         session = ext.SqlServerSession.__new__(ext.SqlServerSession)
         with self.assertRaises(ext.SourceReadError):
             session.read_check("changed_since_read", (1, 2, 3))
+
+
+class CostMovedTests(unittest.TestCase):
+    """#520 row 43: AutoCount works costs out again without saving the document. A kept (Final) month
+    then says so and keeps its figures."""
+
+    NOTE = "2026-10: AutoCount now has another cost for %d document(s) of this kept month"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "finance").mkdir()
+        self.settings = settings_for(self.tmp, finance_delivery_root=str(self.tmp / "finance"))
+        self.archive = Path(self.settings["output"]["archive_root"])
+
+    def source(self, day):
+        """The fixture with one till receipt moved into October, which has none."""
+        source = FakeSource(now=datetime(2027, 1, day, 2, 40, tzinfo=SGT))
+        receipt = next(r for r in source.rows if r["DocType"] == "POS")
+        source.rows.append(dict(receipt, DocKey=880001, DocNo="POS-FAKE-OCT", DocDate=datetime(2026, 10, 9)))
+        return source
+
+    def first(self, include_pos=False):
+        self.settings["extract"]["include_pos"] = include_pos
+        self.assertEqual(run(self.settings, self.source(10))["status"], "success")
+        self.before = self.october()
+
+    def again(self, change=None, day=11):
+        source = self.source(day)
+        if change:
+            change([r for r in source.rows if r["DocDate"].month == 10], source)
+        result = run(self.settings, source)
+        self.assertEqual((result["status"], "2026-10" in result["months_kept"]), ("success", True), result)
+        self.manifest = json.loads((self.archive / "latest_manifest.json").read_text(encoding="utf-8"))
+        return result
+
+    def october(self):
+        feed = json.loads((self.archive / "sales_margin_feed.json").read_text(encoding="utf-8"))
+        return next(m for m in feed["months"] if m["month"] == "2026-10")
+
+    def assert_nothing_moved(self, result):
+        self.assertEqual(result["cost_moved_since_final"], {})
+        self.assertFalse(any("another cost" in w for w in self.manifest["warnings"]))
+        cost = self.october()["changed_since_final"]["cost"]
+        self.assertEqual((cost["documents"], cost["change"], cost["then"]), (0, 0, cost["now"]))
+
+    def test_a_cost_worked_out_again_is_reported_and_changes_no_figure(self):
+        self.first()
+
+        def dearer(october, _source):
+            invoice = next(r for r in october if r["DocType"] == "IV" and r["Cost"] > 0)
+            for r in october:
+                if r["DocNo"] == invoice["DocNo"] and r["ItemCode"] == invoice["ItemCode"]:
+                    r["Cost"] += Decimal("1.25")
+
+        for day in (11, 12):  # said every night, not only the first
+            result = self.again(dearer, day)
+            self.assertEqual((result["cost_moved_since_final"], result["changed_since_final"]), ({"2026-10": 1}, {}))
+            self.assertEqual(self.manifest["cost_moved_since_final"], {"2026-10": 1})
+            self.assertTrue(any(w.startswith(self.NOTE % 1) for w in self.manifest["warnings"]))
+            now = self.october()
+            cost = now["changed_since_final"]["cost"]
+            self.assertEqual((cost["documents"], cost["change"]), (1, 1.25))
+            self.assertEqual(round(cost["now"] - cost["then"], 2), 1.25)
+            for key in ("status", "platforms", "whole", "items", "brands", "orders"):
+                self.assertEqual(now[key], self.before[key], key)
+
+    def test_an_untouched_month_has_not_moved(self):
+        self.first(include_pos=True)
+
+        def noise(october, _source):
+            october[0]["Cost"] += Decimal("0.00000004")  # less than AutoCount itself shows
+
+        self.assert_nothing_moved(self.again())
+        self.assert_nothing_moved(self.again(noise, 12))
+
+    def test_moves_that_cancel_out_are_still_counted(self):
+        self.first()
+
+        def swap(october, _source):
+            one, other = [next(r for r in october if r["DocNo"] == n) for n in sorted({r["DocNo"] for r in october if r["DocType"] == "IV"})[:2]]
+            one["Cost"] += 2
+            other["Cost"] -= 2
+
+        self.assertEqual(self.again(swap)["cost_moved_since_final"], {"2026-10": 2})
+        self.assertEqual(self.october()["changed_since_final"]["cost"]["change"], 0)
+
+    def test_a_document_that_left_the_month_counts(self):
+        self.first()
+
+        def cancel(october, source):
+            gone = next(r["DocNo"] for r in october if r["DocType"] == "IV" and r["Cost"] > 0)
+            source.rows = [r for r in source.rows if r["DocNo"] != gone]
+
+        self.assertEqual(self.again(cancel)["cost_moved_since_final"], {"2026-10": 1})
+
+    def test_till_receipts_count_only_when_the_kept_file_has_them(self):
+        def till(october, _source):
+            receipt = next(r for r in october if r["DocType"] == "POS")
+            receipt["Cost"] += 3
+
+        for include_pos, moved in ((False, {}), (True, {"2026-10": 1})):
+            with self.subTest(include_pos=include_pos):
+                shutil.rmtree(self.archive, ignore_errors=True)
+                self.first(include_pos)
+                self.settings["extract"]["include_pos"] = True  # switched on later in the first case
+                self.assertEqual(self.again(till)["cost_moved_since_final"], moved)
+
+    def test_a_month_without_a_known_read_time_is_checked_too(self):
+        body = ext.render_lines(ext.to_line_rows("2026-10", fixture_rows()[:1], []))
+        self.assertEqual(ext.cost_moved(body, [])["documents"], 1)
+        self.assertEqual(ext.cost_moved(ext.render_lines([]), []), {"documents": 0, "then": 0.0, "now": 0.0, "change": 0.0})
+        session = FakeSession(FakeSource())
+        checks = ext.SalesExtractRun._read_checks(session, lambda: {"2026-10": None})
+        self.assertEqual((checks["changed"], list(checks["costs"])), ({}, ["2026-10"]))
+
+    def test_the_queries_match_the_line_queries(self):
+        for part in ("SUM(t.LocalTotalCost)", "CAST(t.Qty * t.UnitCost AS decimal(25, 8))"):
+            self.assertIn(part, ext.COST_NOW_QUERY)
+        for name in ("cost_now", "pos_cost_now"):
+            text, markers = ext.CHECK_QUERIES[name]
+            ext.assert_read_only(text)
+            self.assertEqual((text.count("?"), text.count("Cancelled = N'F'")), (markers, markers // 2))
+        self.assertIn("-SUM(s.Qty * s.Cost)", ext.POS_COST_NOW_QUERY)
+        self.assertIn("s.DocType = N'OS'", ext.POS_COST_NOW_QUERY)
+
+    TABLES = {
+        "IV": ("DocKey DocNo DocDate Cancelled", [
+            (1, "IV-1", "2026-10-01", "F"), (2, "IV-2", "2026-10-31", "F"), (3, "IV-NEXT", "2026-11-01", "F"), (4, "IV-BEFORE", "2026-09-30", "F"),
+            (5, "IV-CANCELLED", "2026-10-15", "T")]),
+        "IVDTL": ("DocKey ItemCode Qty LocalSubTotalExTax LocalTotalCost", [
+            (1, "SKU-A", 2, 90, 40), (1, "SKU-B", 1, 50, 5), (2, "SKU-A", 1, 45, 21), (3, "SKU-A", 1, 45, 20), (4, "SKU-A", 1, 45, 20), (5, "SKU-A", 1, 45, 20)]),
+        "CN": ("DocKey DocNo DocDate Cancelled", [
+            (11, "CN-1", "2026-10-20", "F"), (12, "CN-NEXT", "2026-11-01", "F"), (13, "CN-CANCELLED", "2026-10-20", "T")]),
+        "CNDTL": ("DocKey ItemCode Qty LocalSubTotalExTax UnitCost", [(11, "SKU-A", 2, 90, 20), (12, "SKU-A", 1, 45, 20), (13, "SKU-A", 1, 45, 20)]),
+        "Pos": ("DocKey DocNo DocDate TerminalID Cancelled", [
+            (21, "POS-1", "2026-10-31", 1, "F"), (22, "POS-NEXT", "2026-11-01", 1, "F"), (23, "POS-CANCELLED", "2026-10-31", 1, "T")]),
+        "PosDtl": ("DocKey ItemCode Qty SubTotalExTax", [(21, "SKU-A", 1, 45), (22, "SKU-A", 1, 45), (23, "SKU-A", 1, 45)]),
+        # The till's stock ledger also has an item that is not on the receipt, and a row of another kind of document.
+        "StockDTL": ("DocKey DocType ItemCode Qty Cost", [
+            (21, "OS", "SKU-A", -1, 20), (21, "OS", "SKU-NOT-ON-RECEIPT", -1, 7), (21, "XX", "SKU-A", -1, 100), (22, "OS", "SKU-A", -1, 20), (23, "OS", "SKU-A", -1, 20)]),
+        "PosTerminal": ("TerminalID Outlet StockLocation", [(1, "FAKE-OUTLET", "FAKE-SHOP")]),
+        "Debtor": ("AccNo CompanyName", []), "Item": ("ItemCode Description ItemGroup ItemCategory ItemBrand", []),
+    }
+
+    def test_the_queries_give_the_costs_of_the_line_queries(self):
+        """Both pairs run on the same made-up tables: the sign of a credit note, the first and last day of the month,
+        cancelled documents, and what a till receipt does not have."""
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        for table, (columns, rows) in self.TABLES.items():
+            more = " LastModified DebtorCode UDF_OrderId UDF_MpOrderId" if table in ("IV", "CN") else " Location" if table in ("IVDTL", "CNDTL") else ""
+            db.execute(f"CREATE TABLE {table} ({', '.join((columns + more).split())})")
+            for row in rows:
+                db.execute(f"INSERT INTO {table} ({', '.join(columns.split())}) VALUES ({', '.join('?' * len(row))})", row)
+
+        def costs(query):
+            """{document: cost}. SQLite knows neither N'', dbo. nor COUNT_BIG."""
+            text = query.replace("N'", "'").replace("dbo.", "").replace("COUNT_BIG", "COUNT")
+            cursor = db.execute(text, ("2026-10-01", "2026-11-01") * (query.count("?") // 2))
+            names, sums = [column[0] for column in cursor.description], {}
+            for row in (dict(zip(names, values)) for values in cursor):
+                sums[row["DocNo"]] = sums.get(row["DocNo"], 0) + row["Cost"]
+            return sums
+
+        for lines, now, wanted in ((ext.INVOICE_LINES_QUERY, ext.COST_NOW_QUERY, {"IV-1": 45, "IV-2": 21, "CN-1": -40}),
+                                   (ext.POS_LINES_QUERY, ext.POS_COST_NOW_QUERY, {"POS-1": 20})):
+            self.assertEqual((costs(lines), costs(now)), (wanted, wanted))
 
 
 class ChannelArrivalTests(unittest.TestCase):

@@ -185,6 +185,16 @@ class EscapingTests(unittest.TestCase):
         self.assertEqual(got, [words[:31], words[:29] + " 2"])
         self.assertEqual(len(got[0]), 31)
 
+    def test_notes_stand_under_the_table_after_an_empty_row(self):
+        table = {"name": "A", "columns": [{"label": "x"}, {"label": "y"}], "rows": [[{"t": "s", "v": "1"}, None], [{"t": "s", "v": "2"}, None]]}
+        plain, noted = (zipfile.ZipFile(io.BytesIO(build({"sheets": [t]}))).read("xl/worksheets/sheet1.xml").decode("utf-8")
+                        for t in (table, {**table, "notes": ["=a <made-up> note", "another"]}))
+        sheet = ET.fromstring(noted)
+        cells = {c.get("r"): "".join(c.find("m:is", NS).itertext()) for c in sheet.iter("{%s}c" % NS["m"])}
+        self.assertEqual({k: v for k, v in cells.items() if int(k[1:]) > 3}, {"A5": "=a <made-up> note", "A6": "another"})
+        self.assertEqual(sheet.find("m:dimension", NS).get("ref"), "A1:B6")
+        self.assertEqual(sheet.find("m:cols", NS)[0].get("width"), ET.fromstring(plain).find("m:cols", NS)[0].get("width"))
+
     def test_bad_input_is_refused(self):
         self.assertEqual(build({"sheets": []}), {"error": "xlsx_empty"})
         self.assertEqual(build({"sheets": [{"name": "A", "columns": [{"label": "x"}], "rows": [[{"t": "n", "v": 1, "fmt": "0.000"}]]}]}), {"error": "xlsx_format"})

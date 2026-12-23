@@ -118,7 +118,13 @@
   /* sheet({name, columns: [{label, num}], rows: [[text or {text, v}]]}): a table as it shows on screen, as typed
    * cells for XBHubXlsx.build. A cell is its words, or {text, v} when the page gives it a sort value (cellValue's
    * sortAs). A number column writes numbers with their format; a date column writes days; text stays text. A blank
-   * keeps its words (n/a, Gap) as text; an empty cell is left empty. */
+   * keeps its words (n/a, Gap) as text; an empty cell is left empty.
+   * marginNote (optional): what a reader of a margin must know. It goes under the table when the table shows a
+   * margin or a profit (a column title or a row's first cell says so), and nowhere else. */
+  function showsMargin(cols, rows) {
+    return cols.map(function (c) { return c.label; }).concat(rows.map(function (r) { return r[0] && typeof r[0] === "object" ? r[0].text : r[0]; }))
+      .some(function (t) { return /\b(margins?|profits?|(before|after) fees)\b/i.test(String(t == null ? "" : t)); });
+  }
   function sheet(spec) {
     var cols = spec.columns || [], rows = spec.rows || [];
     rows.forEach(function (r) { if (!Array.isArray(r) || r.length !== cols.length) throw fail("sheet_shape", "a row does not match the columns"); });
@@ -128,6 +134,7 @@
     var kinds = cols.map(function (c, j) { return columnKind(!!c.num, parsed.map(function (r) { return r[j]; })); });
     return {
       name: String(spec.name || ""),
+      notes: spec.marginNote && showsMargin(cols, rows) ? [String(spec.marginNote)] : [],
       columns: cols.map(function (c) { return { label: String(c.label == null ? "" : c.label) }; }),
       rows: parsed.map(function (r) {
         return r.map(function (c, j) {

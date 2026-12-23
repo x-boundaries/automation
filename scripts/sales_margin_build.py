@@ -188,6 +188,9 @@ class SalesMarginBuild:
                 "Marketing spend outside AutoCount is not included.",
             ],
         }
+        if s.cost_note:
+            # Shown by every reader beside a margin; absent when there is nothing to say.
+            feed["cost_note"] = s.cost_note
         feed_path = finance / FEED_NAME
         feed_body = json.dumps(feed, indent=1, ensure_ascii=False).encode("utf-8")
         feed_path.write_bytes(feed_body)
@@ -228,9 +231,9 @@ class SalesMarginBuild:
         month_dir = finance / month
         month_dir.mkdir(parents=True, exist_ok=True)
         margin_name, expenses_name = outputs.workbook_names(month)
-        margin = outputs.margin_workbook(month_dir / margin_name, self.docs, month, platforms)
+        margin = outputs.margin_workbook(month_dir / margin_name, self.docs, month, platforms, s.cost_note)
         expenses = outputs.expenses_workbook(month_dir / expenses_name, self.docs, month, platforms,
-                                             margin["totals"])
+                                             margin["totals"], s.cost_note)
         figures = {p: model.platform_month_figures(self.docs, p, month) for p in platforms}
         # The workbooks and the feed must agree to the cent (they are built from the same lines).
         for p in platforms:
@@ -270,7 +273,8 @@ class SalesMarginBuild:
             "issues": self._issues(month),
             "workbooks": {"margin": margin_name, "expenses": expenses_name},
             # None when the month was read this run (nothing to compare); else the extract's count
-            # of documents changed in AutoCount after the month's lines were last read.
+            # of documents changed in AutoCount after the month's lines were last read, and under
+            # "cost" how far AutoCount's cost of the month has moved since then.
             "changed_since_final": self.changed_since_final.get(month),
         }
 

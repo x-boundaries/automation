@@ -45,13 +45,23 @@ The "last read" time, per kept month (`basis`):
 | `latest_change_in_file` | Older archives with no recorded time | The newest invoice or credit-note `last_modified` in the month's archived file, rounded up to the next whole second (the file keeps whole seconds, AutoCount keeps milliseconds, so without it the newest document would count as changed every night). A document saved later than that is a change. Missed: a change saved in the same second as the newest saved document, and a change that happened before the read but after the newest saved document |
 | `unknown` | Neither | Not checked (`checked: false`) |
 
-Not seen by this check: till receipts (the check reads invoices and credit notes only) and deleted documents (a deleted document leaves no row to count). Both stay in the month as last read.
+Not seen by this check: till receipts (the check reads invoices and credit notes only) and deleted documents (a deleted document leaves no row to count). Both stay in the month as last read. The cost check below sees both when they carry a cost.
 
-**To take a change in (owner OK):** set the month's archived line file `lines\ac2_sales_lines_<YYYY-MM>.csv.gz` aside (move it to a dated folder outside `lines\`; never delete it). The next night reads that month again as a month with no archived file, and the builder marks any change to a Final month under `restated` (the month stays Final).
+### Cost moved since Final
+
+AutoCount works out the cost of old documents again when stock entries before them change, and does not save the document. So `LastModified` stays the same and the check above cannot see it. Every night the job therefore also reads the cost AutoCount has **now** for each document of a kept month (queries `cost_now` and `pos_cost_now`) and compares it with the month's archived file, to the cent.
+
+- **What counts:** a document with another cost, and one that is only on one side (added, cancelled, deleted, or moved to another month). Till receipts count when the archived file has them.
+- **What you see:** a run warning (counts only), `cost_moved_since_final` in `last_run_status.json` and the manifest, and `months[].changed_since_final.cost` in the feed (`documents`, `then`, `now`, `change`). The Performance Hub shows it under Needs attention and on Data issues. The amount is all channels together.
+- **What does not happen:** no figure changes and the month is not read again.
+
+### Take a change in
+
+**With the owner's OK:** set the month's archived line file `lines\ac2_sales_lines_<YYYY-MM>.csv.gz` aside (move it to a dated folder outside `lines\`; never delete it). The next night reads that month again as a month with no archived file, and the builder marks any change to a Final month under `restated` (the month stays Final).
 
 ## What it reads
 
-Fixed `SELECT` texts. Their `?` parameter markers take only the month window and, in the check queries, a kept month's last read time (`changed_since_read`) and one customer account (`newest_invoice_created`). Their SHA-256s are in the manifest and in `--dry-run-config`.
+Fixed `SELECT` texts. Their `?` parameter markers take only the month window and, in the check queries, a kept month's window and last read time (`changed_since_read`, `cost_now`, `pos_cost_now`) and one customer account (`newest_invoice_created`). Their SHA-256s are in the manifest and in `--dry-run-config`.
 
 | Query | Source | Proven by |
 | --- | --- | --- |
@@ -59,6 +69,8 @@ Fixed `SELECT` texts. Their `?` parameter markers take only the month window and
 | `pos_lines` | Till receipts (`Pos`/`PosDtl`), `Cancelled = 'F'`, one row per receipt and item code; outlet and stock location from the till terminal (`PosTerminal`); cost from the till's stock-ledger rows (`StockDTL` DocType `OS`, same DocKey) as `-SUM(Qty * Cost)`. Read when `extract.include_pos` is `true` (the setting for install) | Outlet and `OS` link: read-only VM check of 1 Dec 2026. Line amount: the S2 dry run matched every receipt's ex-GST total to the cent, August to November 2026, on both tills |
 | `other_documents` | Counts of cash sales (`CS`) and debit notes (`DN`) in the month. None exist today; one appearing stops the run (`unsupported_documents`) rather than leaving sales out | Read-only VM check of 1 Dec 2026 |
 | `changed_since_read` (check) | Per kept month: the count and newest `LastModified` of invoices and credit notes (cancelled ones included) dated in the month and saved after the month was last read. See [Changed since Final](#changed-since-final). Read once, after the month reads are stable | Read-only VM check of 8 Dec 2026: invoices of a Final month re-saved weeks after the read |
+| `cost_now` (check) | Per kept month: the cost now of each invoice and credit note, with the same columns, signs and filters as `invoice_lines`. See [Cost moved since Final](#cost-moved-since-final) | Not run on the live database yet. On the first night after the update, compare a month whose cost did not change: it must show no moved cost |
+| `pos_cost_now` (check) | The same for till receipts, as in `pos_lines`. Only when `extract.include_pos` is `true` | Not run on the live database yet, as above |
 | `delivered_not_invoiced` (check) | Delivery orders (`DO`/`DODTL`, not cancelled) with units not yet carried to an invoice (`Qty - TransferedQty`), counted per DO month and stock location: documents, lines, units. A customer that trades on delivery orders only is not in sales until invoiced; this shows how much is waiting | Read-only VM check of 8 Dec 2026 |
 | `newest_invoice_created` (check) | Per customer account of Shopee, Lazada and Shopify (the builder settings' `platforms`, or the view named `shopify`): the newest `CreatedTimeStamp` of its invoices that are not cancelled. One time per channel, for the daily health check's "Marketplace orders (SiteGiant)" row | Read-only VM check of 22 Dec 2026: `CreatedTimeStamp` is filled on every invoice; `LastModified` moves again days later, so it cannot show when an order arrived |
 
@@ -86,7 +98,7 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 | `output.sales_delivery_root` | The sales Drive for desktop folder (sales lines, deductions, weekly store file: no cost). `null` = not delivered |
 | `extract.first_month` | The first month ever read (`YYYY-MM`) |
 | `extract.include_pos` | Read till receipts too. `true` for install (the dry run proved the till line amount); `false` leaves the store views without till sales |
-| `build.settings_path` | The builder's settings file on the VM ([sales margin runbook, Settings](sales_margin_runbook.md#settings)): real customer codes, fee codes, views. Its `discount_item_codes` must list `NO-ITEM-CODE` (the extract's placeholder for a line with no item code), or the settings check refuses it |
+| `build.settings_path` | The builder's settings file on the VM ([sales margin runbook, Settings](sales_margin_runbook.md#settings)): real customer codes, fee codes, views. Its `discount_item_codes` must list `NO-ITEM-CODE` (the extract's placeholder for a line with no item code), or the settings check refuses it. Its optional `cost_note` is one line shown beside every margin (the feed, both workbooks, the Hub and its Excel exports), for example while some costs are being corrected. Take it out when it no longer holds. The wording can be private, so it is never in this repository. Margins always use AutoCount's own cost as it is, moving average included; nothing is corrected here |
 | `build.timeout_seconds` | The builder's time limit (default 900, at most 1800: half the task's 60-minute limit, so a slow build is a failed run with a status and an alert, not a silent kill) |
 | `alert.*` | Error alerts, below. Off by default |
 
@@ -97,9 +109,9 @@ Example: [`config/autocount_sales_extract.example.json`](../../config/autocount_
 - `0`: success, and each configured Drive folder got its files.
 - `1`: anything else (failed run, or a Drive copy failed). Task Scheduler shows the code; `last_run_status.json` says why.
 
-`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `changed_since_final` (kept month -> documents changed since its last read; months with none are left out), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
+`last_run_status.json`: `status`, `failure_class`, `build_failure_class`, `build_warnings` (the builder's warnings: item codes only, for example a fee-group item nobody listed that was shared as a discount; also in the manifest's `warnings`), `message`, `as_of_local`, `months_read`, `months_kept`, `month_status` (the builder's reason text per month and platform), `changed_since_final` (kept month -> documents changed since its last read; months with none are left out), `cost_moved_since_final` (kept month -> documents with another cost now; months with none are left out), `delivery` (`finance`, `sales`), `delivery_status`, `files_written`, `alert_status`, `alert_http_status`.
 
-`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256, with `read_at_local` (or `"source": "kept"` with the carried `read_at_local` and `changed_since_read`: `checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`); `changed_since_final`; `data_checks` (`delivered_not_invoiced` rows, `customer_group_unmatched`, `placeholder_item_lines`: counts only; `channel_last_invoice`: when the newest `shopee`, `lazada` and `shopify` invoice was created, `null` when the settings name no account for it or it has none); the query and settings hashes; every output file's SHA-256.
+`latest_manifest.json`: per month, the rows, documents, source lines, qty, SubTotal and cost in all and per document type, the no-item-code row count and the line file's SHA-256, with `read_at_local` (or `"source": "kept"` with the carried `read_at_local` and `changed_since_read`: `checked`, `since`, `basis`, `documents`, `by_doc_type`, `last_change`, and `cost` with `documents`, `then`, `now`, `change`); `changed_since_final`; `cost_moved_since_final`; `data_checks` (`delivered_not_invoiced` rows, `customer_group_unmatched`, `placeholder_item_lines`: counts only; `channel_last_invoice`: when the newest `shopee`, `lazada` and `shopify` invoice was created, `null` when the settings name no account for it or it has none); the query and settings hashes; every output file's SHA-256.
 
 ### Failure classes
 

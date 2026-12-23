@@ -192,7 +192,7 @@ def _order_totals(rows, platforms):
 # Workbooks
 
 
-def margin_workbook(path, docs, month, platforms):
+def margin_workbook(path, docs, month, platforms, cost_note=""):
     """'Mkp Margin <Mon YY> - with totals.xlsx': Summary tab + the margin view (no fee lines)."""
     rows = report_rows(docs, month, include_fees=False, platform_order=platforms)
     wb = Workbook()
@@ -244,6 +244,8 @@ def margin_workbook(path, docs, month, platforms):
                         "(Company Name).", NOTE)
     s.set(check + 3, 1, "Includes credit notes (CN- returns/refunds) dated in the month. Marketplace fees are "
                         "NOT deducted - see the expenses file.", NOTE)
+    if cost_note:
+        s.set(check + 4, 1, cost_note, NOTE)
     s.width(1, 34)
     for col in range(2, 7):
         s.width(col, 16)
@@ -251,7 +253,7 @@ def margin_workbook(path, docs, month, platforms):
     return {"rows": rows, "totals": totals, "last_row": last}
 
 
-def expenses_workbook(path, docs, month, platforms, margin_totals):
+def expenses_workbook(path, docs, month, platforms, margin_totals, cost_note=""):
     """'Mkp Expenses <Mon YY> - with platform.xlsx': Expense Summary + all lines with Expense Type."""
     rows = report_rows(docs, month, include_fees=True, platform_order=platforms)
     wb = Workbook()
@@ -343,6 +345,8 @@ def expenses_workbook(path, docs, month, platforms, margin_totals):
                        "(Local SubTotal before fees).", NOTE)
     s.set(R[6] + 4, 1, f"Figures include credit notes (CN-) dated in {full_month}, so reversed fees on returns "
                        "appear as positive amounts.", NOTE)
+    if cost_note:
+        s.set(R[6] + 5, 1, cost_note, NOTE)
     s.width(1, 52)
     for i in range(n + 1):
         s.width(i + 2, 16)

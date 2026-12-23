@@ -333,6 +333,23 @@
 
   // ---- Margin feed: marketplace months per platform, checked to add up.
   var PLATFORM_KEYS = ["sales", "discounts", "cost", "profit_before_fees", "fees", "profit_after_fees"];
+  /* costMoved(entry, what): how far AutoCount's cost of a kept (Final) month has moved since it was read (#520
+   * row 43), or null when it has not or the month is still read every night. The whole month, every channel, in
+   * cents. The month's own figures stay as they were read. */
+  function costMoved(entry, what) {
+    var c = entry && entry.cost;
+    if (!c || number(c.documents, what + " cost documents") === 0) return null;
+    var out = { documents: c.documents, then: toCents(c.then, what + " cost then"), now: toCents(c.now, what + " cost now") };
+    if (toCents(c.change, what + " cost change") !== out.now - out.then) throw fail("feed_inconsistent", what + " cost change is not cost now - cost then");
+    out.change = out.now - out.then;
+    return out;
+  }
+  function costMovedText(m) {
+    var c = m.costMoved;
+    return "AutoCount now has another cost for " + plural(c.documents, "document", "documents") + " of " + m.label + ": " +
+      (c.change ? moneyText(Math.abs(c.change)) + (c.change > 0 ? " more" : " less") : "the same") + " in all, every channel together. Figures shown here stay as they were read.";
+  }
+
   function parseMarginFeed(raw) {
     if (!raw || raw.schema !== FEED_SCHEMA) throw fail("feed_schema");
     if (raw.version !== 1) throw fail("feed_version");
@@ -411,19 +428,22 @@
         feeLines: lines(m.fee_items, "fees", "fee"), discountLines: lines(m.discount_items, "discounts", "voucher"),
         brands: rowsOf(m.brands, "brand"), items: rowsOf(m.items, "item_code"),
         issues: { noFee: count("no_fee_orders"), unallocated: count("unallocated") },
+        costMoved: costMoved(m.changed_since_final, what),
         held: Object.keys(m.held_orders || {}).map(function (p) { var h = m.held_orders[p] || {}; return { platform: p, stored: h.stored !== false, orders: Array.isArray(h.orders) ? h.orders.length : 0, text: str(h.text) }; })
       };
     });
     // The writer sorts months; the latest month (target pace's as-of day) relies on that, so check it.
     months.forEach(function (m, i) { if (i && m.month <= months[i - 1].month) throw fail("feed_inconsistent", "feed months are not in order at " + m.month); });
-    return { asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, platforms: platforms, months: months };
+    // What a reader of a margin must know about the cost behind it (private wording from the builder's settings).
+    if (raw.cost_note !== undefined && typeof raw.cost_note !== "string") throw fail("shape", "feed cost note");
+    return { costNote: str(raw.cost_note), asOf: str(raw.as_of_local), dataFrom: raw.data_from ? dayNum(raw.data_from) : null, platforms: platforms, months: months };
   }
   /* dataChecks(feedMonth, platform): the one rule for the Hub's marketplace data checks (#292), so the Sales &
    * margin summary's "To check" and the Data issues view agree. feedMonth is one month of parseMarginFeed;
-   * platform is "all" (or empty) or one platform. Needs a check: a platform month restated after it was final,
+   * platform is "all" (or empty) or one platform. Needs a check: a platform month restated after it was final, a cost that moved after the month was final (every channel),
    * held orders, invoices with products but no fees, vouchers or fees on no item (the last three are Home's data
    * check). A held-orders check the feed could not store (no pending-orders file) is never clear: it is listed
-   * in `unconfirmed` with the feed's own text and is not counted. toCheck = restated platforms + platforms with
+   * in `unconfirmed` with the feed's own text and is not counted. toCheck = restated platforms + 1 for a moved cost + platforms with
    * held orders + 1 for any no-fee invoice + 1 for any unallocated line (one per item the Data issues view lists).
    * openOn = the one platform with an open check, else "all" (both or none): where the summary's "To check" link
    * opens Data issues, so the check it points at is on screen. */
@@ -442,7 +462,8 @@
     return {
       restated: restated, heldOrders: heldWith.reduce(function (n, h) { return n + h.orders; }, 0), noFee: noFee, unallocated: unallocated,
       unconfirmed: held.filter(function (h) { return !h.stored; }).map(function (h) { return { platform: h.platform, text: h.text }; }),
-      toCheck: restated.length + heldWith.length + (noFee ? 1 : 0) + (unallocated ? 1 : 0),
+      costMoved: m.costMoved || null,
+      toCheck: restated.length + (m.costMoved ? 1 : 0) + heldWith.length + (noFee ? 1 : 0) + (unallocated ? 1 : 0),
       openOn: openList.length === 1 ? openList[0] : "all"
     };
   }
@@ -867,6 +888,7 @@
       marketing: marketing, pace: pace,
       topBrands: topBy(m.brands, "key", top), topItems: topBy(m.items, "key", top),
       notes: [NOTE_SALES, "Margin = profit / sales (sales before fees).", "Figures include credit notes dated in the month, so reversed fees on returns appear as positive amounts."]
+        .concat(feed.costNote ? [feed.costNote] : [], m.costMoved ? [costMovedText(m)] : [])
     };
   }
 
@@ -1195,6 +1217,13 @@
             detail: "Margin after fees is overstated for orders whose fees have not arrived.", page: "checks", counts: { noFee: nf, unallocated: un, held: held }, how: dcHow }
         : { kind: "data_checks", level: "ok", word: "Data", title: "No open sales data checks for " + m.label, detail: "", page: "checks", counts: { noFee: 0, unallocated: 0, held: 0 }, how: dcHow });
     }
+    // A Final month whose cost has moved since (#520 row 43): any month, since nobody opens an old one to look.
+    var moved = input.feed ? input.feed.months.filter(function (x) { return x.costMoved; }) : [];
+    if (moved.length) {
+      out.push({ kind: "cost_moved", level: "warn", word: "Cost moved", title: "The cost of " + moved.map(function (x) { return x.label; }).join(", ") + " changed in AutoCount after the month was final",
+        detail: moved.map(costMovedText).join("\n"), page: "checks", month: moved[moved.length - 1].month, count: moved.length,
+        how: "Every night the cost AutoCount has now for each document of a Final month is compared with the cost the month was read with. AutoCount works costs out again when a goods receipt is entered late or costs are recalculated. The month is only read again after the owner's OK." });
+    }
     // 4. Lost demand.
     var sp = input.speed;
     if (!sp) out.push(notLoaded("lost_demand", "Lost demand", "buying"));
@@ -1303,6 +1332,7 @@
     data_checks: "Which sales data checks are open this month, and what needs fixing?",
     lost_demand: "Which items sold out fast and are still out, and what is on order?",
     stock: "Which top sellers are low, out or below zero, and what is on order?",
+    cost_moved: "Which final months have another cost in AutoCount now, and by how much?",
     files: "Which data files are late, and what does that mean for today's figures?",
     provisional: "Why are this month's figures still provisional, and when do they turn final?"
   };
@@ -1666,7 +1696,7 @@
     dayNum: dayNum, dayIso: dayIso, monthLabel: monthLabel,
     filterOptions: filterOptions, selection: selection, selectionLabel: selectionLabel,
     parseItemDays: parseItemDays, parseMarginFeed: parseMarginFeed, reconcile: reconcile,
-    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks,
+    groupOptions: groupOptions, groupLabel: groupLabel, monthPeriod: monthPeriod, totals: totals, seasonOf: seasonOf, seasonList: seasonList, dataChecks: dataChecks, costMovedText: costMovedText,
     homeTiles: homeTiles, channelGroupTable: channelGroupTable,
     budgetPace: budgetPace, targetPace: targetPace, monthlyReport: monthlyReport,
     topSellerStock: topSellerStock, rowName: rowName, homeAlerts: homeAlerts, homeSummary: homeSummary, homeAttention: homeAttention, orderPlan: orderPlan,
