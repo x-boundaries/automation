@@ -1199,6 +1199,392 @@ class StillToComeTest(SalesCase):
         self.assertEqual(self.not_final("Lazada"), {ReturnStatusTest.UNDECIDED: ("still in", 1, "50.50")})  # the same item, listed once
 
 
+class SmallCasesTest(SalesCase):
+    """Rare cases found in review: each says what is open or what to check, and changes no net sale."""
+
+    SHOPEE, LAZADA = "2611FAKE000001", "900000000001"
+    THREE = (("SKU-A", 1, 3270), ("SKU-B", 1, 9810), ("SKU-C", 1, 2180))  # 30.00, 90.00 and 20.00 without GST
+    TWO = (("SKU-A", 1, 5450), ("SKU-B", 1, 5450))
+    SHARE = "Lazada has not taken back its share of a refund yet: still in net sales"
+    SECOND = "several returns beside one refund, which may not be for all of them: still in net sales"
+    EARLY = "credit note, return not in SiteGiant's report yet"
+
+    def on_lazada(self, items=THREE, **amounts):
+        self.lazada_row(self.LAZADA, price=sum(cents for *_, cents in items), **amounts)
+        self.invoice("Lazada", self.LAZADA, "IV-1", "2026-11-10", list(items))
+
+    def listed(self, item, status="REFUND_SUCCESS", number="R1", units=1):
+        self.came_back(self.LAZADA, item, units, platform="Lazada", status=status, number=number)
+
+    # A closed or cancelled Shopee return with a refund in the report
+    def test_a_refund_of_a_closed_return_says_what_to_check(self):
+        self.shopee_row(self.SHOPEE, 10900, refund=-5450)
+        self.invoice("Shopee", self.SHOPEE, "IV-1", "2026-11-10", list(self.TWO))
+        for status in ("CLOSED", "CANCELLED"):
+            with self.subTest(status=status):
+                self.returns.clear()
+                self.came_back(self.SHOPEE, "SKU-A", status=status)
+                self.stops("a Shopee order whose return is closed or cancelled on the return list (..0001); look at the order in Shopee")
+                self.assertNotIn("press Sync", self.stderr)
+
+    def test_a_list_that_lacks_another_refund_must_be_exported_again_first(self):
+        for order, status in ((self.SHOPEE, "CLOSED"), ("2611FAKE000002", None)):
+            self.shopee_row(order, 10900, refund=-5450)
+            self.invoice("Shopee", order, f"IV-{order[-1]}", "2026-11-10", list(self.TWO))
+            if status:
+                self.came_back(order, "SKU-A", status=status)
+        self.stops("the return list lacks 1 Shopee refund of 2026-11 that the payment report has (..0002)")
+
+    # A credit note for more than the undecided return
+    def test_all_of_a_credit_note_for_more_than_the_return_is_open(self):
+        self.on_lazada(self.TWO)
+        self.invoice("Lazada", self.LAZADA, "CN-1", "2026-12-02", list(self.TWO), doc_type="CN")
+        self.listed("SKU-B", "SELLER_AGREE_RETURN")
+        self.run_sales()
+        self.assertEqual(self.not_final("Lazada"), {ReturnStatusTest.UNDECIDED: ("still in", 1, "50.00"), self.EARLY: ("still in", 1, "50.00")})
+
+    # One return number with several items
+    def test_a_return_with_an_item_that_is_still_open_stays_open(self):
+        """30.00 was refunded. B of 90.00 is under the same return number, and one item has a code the invoice does not have."""
+        for items in ((("SKU-A", "REFUND_SUCCESS"), ("SKU-OTHER", "BUYER_RETURN_ITEM")), (("SKU-OTHER", "REFUND_SUCCESS"), ("SKU-B", "REFUND_SUCCESS"))):
+            with self.subTest(items=items):
+                self.payments["Lazada"].clear(), self.returns.clear(), self.sales.clear(), self.payments["Shopee"].clear()
+                self.on_lazada(back=-3270)
+                for item, status in items:
+                    self.listed(item, status)
+                self.run_sales()
+                self.assertEqual(self.sale(self.LAZADA)["SiteGiant net sale ex GST"], "110.00")
+                self.assertEqual([amount for _, _, amount in self.not_final("Lazada").values()], ["110.00"])
+
+    def test_it_asks_for_the_item_code_when_that_is_not_known(self):
+        self.on_lazada(back=-3270)
+        self.listed("SKU-OTHER")
+        self.listed("SKU-B")
+        self.run_sales()
+        self.assertIn("returned item SKU-OTHER is not on the invoice in that number", self.sale(self.LAZADA)["Note"])
+
+    def test_a_refund_for_all_items_of_the_return_settles_it(self):
+        self.on_lazada(back=-3270 - 9810)
+        self.listed("SKU-OTHER")
+        self.listed("SKU-B")
+        self.run_sales()
+        self.assertEqual(self.not_final("Lazada"), {})
+
+    def test_the_price_of_more_or_fewer_units_does_not_settle_it(self):
+        self.on_lazada((("SKU-A", 1, 5450), ("SKU-B", 2, 5450), ("SKU-C", 1, 5450)), back=-5450)
+        self.listed("SKU-OTHER", units=3)  # 50.00 is A, C or both units of B, never three units
+        self.run_sales()
+        self.assertEqual(self.not_final("Lazada"), {HalfShownReturnTest.MORE: ("still in", 1, "100.00")})
+
+    # No invoice
+    def test_a_lazada_order_without_an_invoice_says_so(self):
+        for name, back, returns, open_amount in (
+                ("a refund and two returns", -5450, ("SKU-A", "SKU-B"), "50.00"), ("a refund and one return", -5450, ("SKU-A",), None),
+                ("a return and no refund yet", 0, ("SKU-A",), "100.00")):
+            with self.subTest(name):
+                self.payments["Lazada"].clear(), self.returns.clear(), self.payments["Shopee"].clear(), self.sales.clear()
+                self.invoice("Shopee", "2612FAKENEWEST", "IV-LAST", "2026-12-20", [("SKU-Z", 1, 1090)])
+                self.lazada_row(self.LAZADA, price=10900, back=back)
+                for n, item in enumerate(returns):
+                    self.listed(item, number=f"R{n}")
+                self.run_sales()
+                self.assertEqual(self.result(self.LAZADA)[0], "no invoice in AutoCount")
+                self.assertEqual([amount for _, _, amount in self.not_final("Lazada").values()], [open_amount] if open_amount else [])
+
+    # Several Shopee returns beside one refund
+    def shopee_returns(self, refund, *items):
+        self.shopee_row(self.SHOPEE, 10900, refund=refund)
+        self.invoice("Shopee", self.SHOPEE, "IV-1", "2026-11-10", [("SKU-A", 1, 8720), ("SKU-B", 1, 1635), ("SKU-C", 1, 545)])
+        for n, item in enumerate(items):
+            self.came_back(self.SHOPEE, item, number=f"R{n}")
+
+    def test_a_small_second_return_behind_a_larger_refund_is_named(self):
+        self.shopee_returns(-9265, "SKU-A", "SKU-C")  # 85.00 for A of 80.00, and C of 5.00
+        self.run_sales()
+        self.assertEqual(self.not_final("Shopee"), {self.SECOND: ("still in", 1, "5.00")})
+        self.assertEqual(self.result(self.SHOPEE), ("return not booked", "15.00", "-85.00"))
+        self.assertIn("2 returns beside one refund; find out in Shopee if 5.00 was refunded too", self.sale(self.SHOPEE)["Note"])
+
+    def test_one_return_or_a_whole_refund_is_not_named(self):
+        for refund, items in ((-9265, ("SKU-A",)), (-10900, ("SKU-A", "SKU-B", "SKU-C"))):
+            with self.subTest(refund=refund):
+                self.payments["Shopee"].clear(), self.returns.clear(), self.sales.clear(), self.payments["Lazada"].clear()
+                self.shopee_returns(refund, *items)
+                self.run_sales()
+                self.assertEqual(self.not_final("Shopee"), {})
+
+    # A credit note that has Lazada's share already
+    def credited_with_the_share(self, share="-5.00", **amounts):
+        self.on_lazada(self.TWO, cofund=1090, back=-5450, **amounts)
+        self.sale_row("Lazada", self.LAZADA, "IV-1", "2026-11-10", "discount", "ZD013", 1, "10.00")
+        self.invoice("Lazada", self.LAZADA, "CN-1", "2026-12-02", [("SKU-B", 1, 5450)], doc_type="CN")
+        self.sale_row("Lazada", self.LAZADA, "CN-1", "2026-12-02", "discount", "ZD013", 1, share, doc_type="CN")
+        self.listed("SKU-B")
+
+    def test_a_credit_note_ahead_of_lazadas_share_is_explained_by_it(self):
+        for rebate, difference in ((0, "5.00"), (218, "7.00")):
+            with self.subTest(rebate=rebate):
+                self.payments["Lazada"].clear(), self.returns.clear(), self.sales.clear(), self.payments["Shopee"].clear()
+                self.credited_with_the_share(**({"rebate": rebate} if rebate else {}))
+                self.run_sales()
+                self.assertEqual((self.result(self.LAZADA)[0], self.result(self.LAZADA)[2]), (self.SHARE, difference))
+
+    def test_another_difference_is_not_explained_by_the_share(self):
+        self.credited_with_the_share(share="-4.00")
+        self.run_sales(expect=1)
+        self.assertEqual(self.result(self.LAZADA)[0], "no reason found")
+
+    # An invoice without the discounts
+    def test_an_invoice_that_lacks_all_discounts_is_named(self):
+        self.on_lazada(self.TWO, voucher=-2180)
+        self.run_sales()
+        self.assertEqual(self.result(self.LAZADA), ("discounts missing on the AutoCount invoice", "80.00", "-20.00"))
+
+    def test_a_return_on_such_an_invoice_is_named_after_the_return(self):
+        self.on_lazada(self.TWO, voucher=-2180, back=-5450, voucher_back=1090)
+        self.listed("SKU-B")
+        self.run_sales()
+        self.assertEqual(self.result(self.LAZADA), ("return not booked", "40.00", "-60.00"))
+        self.assertEqual(self.sale(self.LAZADA)["Note"], "refund -40.00; discounts -20.00")
+
+    def test_an_invoice_with_another_discount_still_has_no_reason(self):
+        self.on_lazada(self.TWO, voucher=-2180)
+        self.sale_row("Lazada", self.LAZADA, "IV-1", "2026-11-10", "discount", "ZD003", 1, "-0.10")
+        self.run_sales(expect=1)
+        self.assertEqual(self.result(self.LAZADA)[0], "no reason found")
+
+
+class ConfirmedTest(SalesCase):
+    """Provisional or Confirmed, for an order, a day and a month. The filler orders of every_day() are equal."""
+
+    ORDER, LAZADA = "2611FAKE000001", "900000000001"
+    WAIT = "a return is still usual until 2026-12-15"
+
+    def setUp(self):
+        super().setUp()
+        self.read_on, self.month_end = "2027-01-31", "30"
+        self.invoice("Shopee", "2701FAKENEWEST", "IV-J", "2027-01-05", [("SKU-Z", 1, 1090)])
+        self.list_goes_to("2027-01-30")
+
+    def list_goes_to(self, day):
+        """A return of an order nobody sold here, so that the list reaches that day."""
+        self.returns = [r for r in self.returns if r["COID"] != "2608FAKE000009"]
+        self.came_back("2608FAKE000009", "SKU-Z", number="R9", day=day)
+
+    def mark(self, order=None):
+        row = self.sale(order or self.ORDER)
+        return row["Status"], row["Why provisional"]
+
+    def lines(self, file="net_sales.csv", channel="Shopee", key="Month", value="2026-11"):
+        return [(r["Line"], r["Amount ex GST"], r["Status"]) for r in self.table(file, None) if (r["Channel"], r[key]) == (channel, value)]
+
+    def test_a_month_is_confirmed_when_all_its_orders_are(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.run_sales()
+        self.assertEqual(self.mark(), ("Confirmed", ""))
+        self.assertEqual(self.lines(), [("Net sales", "200.00", "Confirmed")])
+        self.assertEqual(self.lines("net_sales_by_day.csv", key="Day", value="2026-11-10"), [("Net sales", "110.00", "Confirmed")])
+        self.assertEqual((self.month_row("Shopee")["Status"], self.month_row("Shopee")["Orders provisional"]), ("Confirmed", "0"))
+        self.assertIn("2026-11 Shopee: Confirmed\n", self.stdout)
+
+    def test_one_open_order_keeps_its_day_and_month_provisional_and_no_other_day(self):
+        self.shopee_sold(self.ORDER, 0, items=[("SKU-A", 1, 10900)])
+        self.payments["Shopee"][-1]["SiteGiant Order Status"] = "Shipped"
+        self.run_sales()
+        self.assertEqual(self.mark(), ("Provisional", "not paid out yet; no amounts in SiteGiant's report yet"))
+        self.assertEqual(self.lines(), [("Net sales", "100.00", "Provisional")])
+        self.assertEqual(self.lines(channel="Lazada")[0][2], "Confirmed")
+        days = {r["Day"]: r["Status"] for r in self.table("net_sales_by_day.csv", None) if r["Channel"] == "Shopee"}
+        self.assertEqual([day for day, status in days.items() if status == "Provisional"], ["2026-11-10"])
+
+    def test_each_condition_alone_keeps_an_order_provisional(self):
+        def undecided():
+            self.came_back(self.LAZADA, "SKU-A", platform="Lazada", status="SELLER_AGREE_RETURN")
+
+        def not_paid_out():
+            self.payments["Lazada"][0]["Sitegiant Order Status"] = "Shipped"
+
+        def no_reason():
+            self.sale_row("Lazada", self.LAZADA, "IV-1", "2026-11-10", "discount", "ZD003", 1, "-1.23")
+
+        def half_shown():
+            self.payments["Lazada"][0]["Sitegiant Order Status"] = "Returned"
+
+        for change, why, code in (
+                (undecided, "return not decided yet: still in net sales", 0), (not_paid_out, "not paid out yet", 0), (no_reason, "no reason found", 1),
+                (half_shown, HalfShownReturnTest.LEFT_OUT, 0)):
+            with self.subTest(change.__name__):
+                self.payments, self.sales = {"Shopee": [], "Lazada": []}, []
+                self.invoice("Shopee", "2701FAKENEWEST", "IV-J", "2027-01-05", [("SKU-Z", 1, 1090)])
+                self.returns.clear()
+                self.list_goes_to("2027-01-30")
+                self.lazada_row(self.LAZADA, price=10900)
+                self.invoice("Lazada", self.LAZADA, "IV-1", "2026-11-10", [("SKU-A", 1, 10900)])
+                change()
+                self.run_sales(expect=code)
+                self.assertEqual(self.mark(self.LAZADA), ("Provisional", why))
+                self.assertEqual(self.lines(channel="Lazada")[0][2], "Provisional")
+
+    def test_a_difference_with_a_reason_can_be_confirmed(self):
+        self.shopee_sold(self.ORDER, 10900, refund=-10900, fees=())
+        self.run_sales()
+        self.assertEqual((self.result(self.ORDER)[0], self.mark()), ("return not booked", ("Confirmed", "")))
+
+    def test_a_cancelled_order_waits_for_nothing_but_the_return_time(self):
+        self.shopee_row(self.ORDER, 0, status="Cancelled")
+        self.run_sales()
+        self.assertEqual(self.mark(), ("Confirmed", ""))
+
+    def test_the_return_time_is_counted_to_the_end_of_the_return_list(self):
+        """A list that ends early cannot show a later return, however new the AutoCount files are."""
+        self.shopee_sold(self.ORDER, 10900)
+        for day, status in (("2026-12-15", "Provisional"), ("2026-12-16", "Confirmed")):  # 35 and 36 days after the order
+            with self.subTest(day=day):
+                self.list_goes_to(day)
+                self.run_sales()
+                self.assertEqual(self.mark(), (status, self.WAIT if status == "Provisional" else ""))
+        self.returns.clear()
+        self.run_sales()
+        self.assertEqual(self.mark()[0], "Provisional")
+
+    def test_the_return_time_is_one_setting(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.list_goes_to("2026-12-15")
+        self.settings["return_days"] = 34
+        self.run_sales()
+        self.assertEqual(self.mark()[0], "Confirmed")
+        for bad in (0, "35", None, 1.5):
+            with self.subTest(bad=bad):
+                self.settings["return_days"] = bad
+                self.stops("settings file is incomplete", out="new")
+
+    def test_autocount_read_early_counts_too(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.read_on, self.month_end = "2026-12-15", "15"
+        self.sales = [r for r in self.sales if r[0] < "2026-12"]
+        self.run_sales()
+        self.assertEqual(self.mark(), ("Provisional", self.WAIT))
+
+    def test_a_month_that_still_runs_is_provisional(self):
+        """Every order so far is Confirmed, but the rest of the month is still to come."""
+        self.settings["return_days"] = 1
+        self.sales = [r for r in self.sales if r[0] < "2026-11"]
+        self.every_day()
+        for platform, rows in self.payments.items():
+            self.payments[platform] = [r for r in rows if r["Order Date"] < "2026-11-26"]
+        self.sales = [r for r in self.sales if r[0] < "2026-11-26"]
+        self.read_on = "2026-11-28"
+        self.list_goes_to("2026-11-28")
+        every_file = self.files
+
+        def files_so_far():
+            shopee, lazada, books, settings = every_file()
+            november = next(p for p in books if p.stem.endswith("2026-11"))
+            november.write_text(november.read_text(encoding="utf-8-sig").replace("2026-11-30,IV", "2026-11-28,IV"), encoding="utf-8")
+            return shopee, lazada, [p for p in books if "2026-12" not in p.stem], settings
+
+        self.files = files_so_far
+        self.run_sales(fill=False)
+        self.assertEqual({r["Status"] for r in self.table("net_sales_by_day.csv", None)}, {"Confirmed"})
+        self.assertEqual(self.lines(), [("Net sales", "90.00", "Provisional")])
+        self.assertIn("2026-11 Shopee: Provisional, the month is not over", self.stdout)
+
+    # --- after Confirmed
+    def confirmed_first(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.run_sales("one")
+        self.assertEqual(self.lines(), [("Net sales", "200.00", "Confirmed")])
+
+    def test_a_change_after_confirmed_is_a_line_of_its_own(self):
+        self.confirmed_first()
+        self.came_back(self.ORDER, "SKU-A")
+        self.run_sales("two", previous="one")
+        wanted = [("Net sales", "200.00", "Confirmed"), ("Changed after Confirmed", "-100.00", "Confirmed")]
+        self.assertEqual(self.lines(), wanted)
+        self.assertEqual(self.lines("net_sales_by_day.csv", key="Day", value="2026-11-10"),
+                         [("Net sales", "110.00", "Confirmed"), ("Changed after Confirmed", "-100.00", "Confirmed")])
+        changed = [["2026-11", "Shopee", self.ORDER, "2026-11-10", "100.00", "0.00", "-100.00"]]
+        self.assertEqual([list(r.values()) for r in self.table("changed_after_confirmed.csv", None)], changed)
+        self.assertEqual(self.month_row("Shopee")["SiteGiant net sales ex GST"], "100.00")  # this table compares today with AutoCount
+        self.assertIn("CHECK: 1 order changed after Confirmed", self.stdout)
+        self.run_sales("three", previous="two")  # it stays, although nothing changed since the last run
+        self.assertEqual((self.lines(), self.table("late_changes.csv", None)), (wanted, []))
+        self.assertEqual([list(r.values()) for r in self.table("changed_after_confirmed.csv", None)], changed)
+
+    def test_a_new_order_in_a_confirmed_month_is_a_change_too(self):
+        self.confirmed_first()
+        self.shopee_sold("2611FAKE000002", 1090, "2026-11-11")
+        self.run_sales("two", previous="one")
+        self.assertEqual(self.lines(), [("Net sales", "200.00", "Confirmed"), ("Changed after Confirmed", "10.00", "Confirmed")])
+        self.assertEqual(self.mark("2611FAKE000002")[0], "Confirmed")
+
+    def test_an_order_that_is_gone_after_confirmed_is_a_change_too(self):
+        self.confirmed_first()
+        self.payments["Shopee"] = [r for r in self.payments["Shopee"] if r["Shopee Order No"] != self.ORDER]
+        self.sales = [r for r in self.sales if r[4] != self.ORDER]
+        for out, before in (("two", "one"), ("three", "two")):
+            self.run_sales(out, previous=before)
+            self.assertEqual(self.lines(), [("Net sales", "200.00", "Confirmed"), ("Changed after Confirmed", "-100.00", "Confirmed")])
+            self.assertEqual([r["Now ex GST"] for r in self.table("changed_after_confirmed.csv", None)], [""])
+        self.assertEqual(self.table("late_changes.csv", None), [])  # said once, in the run that saw it
+
+    def test_a_confirmed_day_stays_when_its_only_order_is_gone(self):
+        """The month is still Provisional here, so only the day was Confirmed."""
+        self.shopee_sold(self.ORDER, 10900, "2026-11-11")
+        self.shopee_sold("2611FAKE000002", 0, "2026-11-20", items=[("SKU-A", 1, 10900)])
+        self.run_sales("one")
+        self.payments["Shopee"] = [r for r in self.payments["Shopee"] if r["Shopee Order No"] != self.ORDER]
+        self.sales = [r for r in self.sales if r[4] != self.ORDER]
+        self.run_sales("two", previous="one")
+        self.assertEqual(self.lines("net_sales_by_day.csv", key="Day", value="2026-11-11"),
+                         [("Net sales", "100.00", "Confirmed"), ("Changed after Confirmed", "-100.00", "Confirmed")])
+        self.assertEqual(self.lines(), [("Net sales", "100.00", "Provisional")])
+
+    def test_confirmed_stays_when_a_new_return_is_only_open(self):
+        self.lazada_row(self.LAZADA, price=10900)
+        self.invoice("Lazada", self.LAZADA, "IV-1", "2026-11-10", [("SKU-A", 1, 10900)])
+        self.run_sales("one")
+        self.came_back(self.LAZADA, "SKU-A", platform="Lazada", status="BUYER_RETURN_ITEM")
+        self.run_sales("two", previous="one")
+        self.assertEqual(self.mark(self.LAZADA)[0], "Confirmed")
+        self.assertEqual(self.month_row("Lazada")["Orders not final"], "1")  # said here, before any money moves
+
+    def test_an_old_payment_report_confirms_nothing_new(self):
+        self.shopee_sold(self.ORDER, 10900)
+        self.list_goes_to("2026-12-15")
+        self.run_sales("one")
+        old = (self.dir / "exports" / "shopee.zip").read_bytes()
+        self.list_goes_to("2027-01-30")
+        (self.dir / "old.zip").write_bytes(old)
+        self.extra = [self.dir / "old.zip"]
+        self.run_sales("two", previous="one")
+        self.assertEqual(self.mark(), ("Provisional", "a payment report of the last run was given again"))
+        self.assertEqual(self.mark("FAKES1101")[0], "Confirmed")  # it was before
+
+    def test_the_file_for_the_hub_has_the_same_figures(self):
+        self.confirmed_first()
+        self.came_back(self.ORDER, "SKU-A")
+        self.run_sales("two", previous="one")
+        data = json.loads((self.out / "marketplace_net_sales.json").read_text(encoding="utf-8"))
+        self.assertEqual({k: data[k] for k in ("schema", "version", "autocount_read_on", "returns_to", "return_days")}, {
+            "schema": "xb.marketplace.net_sales", "version": 1, "autocount_read_on": "2027-01-31", "returns_to": "2027-01-30", "return_days": 35})
+        shopee = next(m for m in data["months"] if m["platform"] == "Shopee")
+        self.assertEqual(shopee["figure"], [20000, "Confirmed", -10000])
+        self.assertIn(["2026-11-10", 11000, "Confirmed", -10000], shopee["days"])
+        self.assertIn([self.ORDER, "2026-11-10", 10000, "Confirmed", -10000, ""], shopee["orders"])
+        self.assertEqual((shopee["orders_count"], shopee["provisional"], shopee["no_reason"]), (11, 0, 0))
+
+    def test_one_table_has_every_month_reported_so_far(self):
+        self.months = ["2026-08"]
+        self.settings["created_from"] = "2026-08-01"
+        self.run_sales("august")
+        self.months = ["2026-09", "2026-10", "2026-11"]
+        self.payments = {"Shopee": [], "Lazada": []}
+        self.run_sales("november", previous="august")
+        self.assertEqual([(r["Month"], r["Channel"]) for r in self.table("net_sales.csv", None)],
+                         [(f"2026-{m}", p) for m in ("08", "09", "10", "11") for p in ("Shopee", "Lazada")])
+
+
 class ReaderTest(SalesCase):
     def test_an_unknown_or_missing_column_stops_the_run(self):
         for name in ("Shopee", "Lazada", "returns"):
@@ -1292,7 +1678,8 @@ class AnotherSourceTest(SalesCase):
                 return sg.SalesData({key: sg.SiteGiantOrder(**vars(order)) for key, order in read.orders.items()}, read.newest_return)
 
         books = mm.read_sales_files(self.files()[2], {"Shopee", "Lazada"}, date(2026, 8, 1), date(2026, 12, 29)).orders
-        result = sales.MonthlySales(Elsewhere().read(), books, mm.Booked(), sales.Comparer(9, "ZF008", "ZB002"), sales.Month(2026, 11), sales.Reported(), ("Shopee", "Lazada"))
+        result = sales.MonthlySales(Elsewhere().read(), books, mm.Booked(), sales.Comparer(9, "ZF008", "ZB002"), sales.Month(2026, 11), sales.Reported(), ("Shopee", "Lazada"),
+                                    sales.ConfirmRule(35, read.newest_return, date(2026, 12, 29)))
         for name, rows in sales.tables(result).items():
             self.assertEqual(mm._csv(rows[0], rows[1:]), (self.out / name).read_bytes(), name)
 
@@ -1392,7 +1779,7 @@ class LateChangeTest(SalesCase):
 
     def test_months_this_run_does_not_read_are_carried_over(self):
         reported = json.loads((self.dir / "october" / "reported.json").read_text(encoding="utf-8"))
-        reported["months"]["2026-08"] = {"Shopee": {"net_sales": 100, "autocount": 100, "orders": {"X": [100, 0]}}}
+        reported["months"]["2026-08"] = {"Shopee": json.loads(json.dumps(reported["months"]["2026-10"]["Shopee"]))}
         (self.dir / "october" / "reported.json").write_text(json.dumps(reported), encoding="utf-8")
         self.run_sales("november", previous="october")
         now = json.loads((self.out / "reported.json").read_text(encoding="utf-8"))["months"]
@@ -1402,9 +1789,18 @@ class LateChangeTest(SalesCase):
         self.run_sales("october", expect=2, previous="october")
         self.assertIn("folder of the last run", self.stderr)
         self.stops("last run cannot be read", out="new", previous="nowhere")
-        for text in ("{", "[]", '{"format": 2, "months": {}, "files": []}', '{"format": 1, "months": {"2026-10": {"Shopee": {"net_sales": 1}}}, "files": []}',
-                     '{"format": 1, "months": {"2026-13": {}}, "files": []}', '{"format": 1, "months": {}}', '{"format": 1, "months": {}, "files": [1]}',
-                     '{"format": 1, "months": {"2026-10": {"Shopee": {"net_sales": 1.5, "autocount": 1, "orders": {}}}}, "files": []}'):
+        good = json.loads((self.dir / "october" / "reported.json").read_text(encoding="utf-8"))
+
+        def broken(**change):
+            text = json.loads(json.dumps(good))
+            text["months"]["2026-10"]["Shopee"].update(change)
+            return json.dumps(text)
+
+        order = {"day": "2026-10-10", "net": 1, "refund": 0, "confirmed": None, "why": ""}
+        for text in ("{", "[]", '{"format": 1, "months": {}, "files": []}', '{"format": 2, "months": {"2026-10": {"Shopee": {"net_sales": 1}}}, "files": []}',
+                     '{"format": 2, "months": {"2026-13": {}}, "files": []}', '{"format": 2, "months": {}}', '{"format": 2, "months": {}, "files": [1]}',
+                     broken(net_sales=1.5), broken(confirmed="1"), broken(extra=1), broken(days={"2026-10-10": [1]}), broken(days={"day": [1, None]}),
+                     broken(orders={"X": {**order, "net": 1.5}}), broken(orders={"X": {**order, "day": "soon"}}), broken(orders={"X": {"net": 1}})):
             with self.subTest(text=text):
                 (self.dir / "october" / "reported.json").write_text(text, encoding="utf-8")
                 self.stops("cannot be read", out="new", previous="october")
@@ -1440,8 +1836,6 @@ class CompleteTest(SalesCase):
         whole_list = self.returns
         self.returns = whole_list[:1]  # it stops in the middle of the month
         self.stops("the return list lacks 1 Shopee refund of 2026-11 that the payment report has (..0002)", out="two")
-        self.returns = [whole_list[0], {**whole_list[1], "Return Order Status": "CANCELLED"}]
-        self.stops("lacks 1 Shopee refund of 2026-11", out="two")
         self.returns = []
         self.stops("lacks 2 Shopee refunds of 2026-11 that the payment report has (..0001, ..0002)", out="two")
         self.returns, self.months = whole_list, ["2026-10", "2026-11"]
@@ -1475,15 +1869,14 @@ class CompleteTest(SalesCase):
         self.assertIn("Newest return on SiteGiant's list: none\n  CHECK: that is old", self.stdout)
 
     def test_a_month_that_cannot_be_reported_stops_the_run(self):
-        self.stops("before 2026-12 had ended", month="2026-12")
         self.stops("not written as YYYY-MM", month="Nov 2026")
         self.stops("no SiteGiant orders for 2026-10", month="2026-10")
         self.settings["created_from"] = "2026-11-02"
         self.stops("AutoCount holds full orders from 2026-11-02 only")
         self.months, self.settings["created_from"] = ["2026-10", "2026-11"], "2026-10-02"  # an earlier month counts too
         self.stops("AutoCount holds full orders from 2026-10-02 only, so 2026-10 cannot be compared")
-        self.read_on = "2026-11-30"
-        self.stops("before 2026-11 had ended")
+        self.read_on = "2026-10-31"
+        self.stops("before 2026-11 had started")
 
     def test_orders_of_other_months_are_counted_and_not_used(self):
         self.shopee_row("2607FAKE000001", 10900, "2026-07-31")
@@ -1498,7 +1891,8 @@ class CompleteTest(SalesCase):
             self.assertNotIn(text, self.stdout)
         self.assertIn("2026-09: not checked, no payment reports for it", self.stdout)
         self.assertEqual(sorted(p.name for p in self.out.iterdir()),
-                         ["late_changes.csv", "monthly_sales.csv", "not_final.csv", "reported.json", "sitegiant_orders.csv", "why_different.csv"])
+                         ["changed_after_confirmed.csv", "late_changes.csv", "marketplace_net_sales.json", "monthly_sales.csv", "net_sales.csv",
+                          "net_sales_by_day.csv", "not_final.csv", "reported.json", "sitegiant_orders.csv", "why_different.csv"])
 
     def test_text_that_looks_like_a_formula_is_made_harmless(self):
         self.shopee_row("=1+1", 10900)

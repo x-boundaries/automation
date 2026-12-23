@@ -106,12 +106,13 @@ class Settings:
     created_from: date
     gst_percent: Decimal
     platforms: dict  # platform -> {setting: value}
+    return_days: int  # the usual return time, in days after the order
 
 
 def load_settings(raw):
     """AutoCount's item codes are private, so they come from a settings file, not from this repository."""
     try:
-        if set(raw) - {"notes"} != {"created_from", "gst_percent", "platforms"} or set(raw["platforms"]) != set(PLATFORM_KEYS):
+        if set(raw) - {"notes"} != {"created_from", "gst_percent", "platforms", "return_days"} or set(raw["platforms"]) != set(PLATFORM_KEYS):
             raise ValueError
         platforms = {}
         for name, keys in PLATFORM_KEYS.items():
@@ -123,7 +124,9 @@ def load_settings(raw):
         gst = Decimal(str(raw["gst_percent"]))
         if not 0 <= gst < 100:
             raise ValueError
-        return Settings(date.fromisoformat(raw["created_from"]), gst, platforms)
+        if type(raw["return_days"]) is not int or raw["return_days"] < 1:
+            raise ValueError
+        return Settings(date.fromisoformat(raw["created_from"]), gst, platforms, raw["return_days"])
     except (AttributeError, InvalidOperation, KeyError, TypeError, ValueError):
         raise MatchError("the settings file is incomplete or has an unknown key; compare it with "
                          "config/marketplace_match.example.json") from None
@@ -912,8 +915,8 @@ def run_sales(args):
     out = _private_folder(args.out)
     read_on = _parse(date.fromisoformat, args.autocount_read_on, "--autocount-read-on", "the day")
     month = marketplace_sales.Month.parse(args.month)
-    if read_on <= month.last:
-        raise MatchError(f"the AutoCount sales files were read on {read_on}, before {month} had ended")
+    if read_on < month.first:
+        raise MatchError(f"the AutoCount sales files were read on {read_on}, before {month} had started")
     reported = marketplace_sales.Reported()
     if args.previous:
         previous = Path(args.previous).resolve()
@@ -926,10 +929,13 @@ def run_sales(args):
     extract = read_sales_files(args.sales_lines, set(settings.platforms), settings.created_from, read_on)
     shopee = settings.platforms["Shopee"]
     comparer = marketplace_sales.Comparer(settings.gst_percent, shopee["refund_line_code"], shopee["bundle_code"])
-    sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS))
+    old_files = any(checksums[path] in reported.files for path in args.sitegiant_payments)
+    rule = marketplace_sales.ConfirmRule(settings.return_days, data.newest_return, read_on, old_files)
+    sales = marketplace_sales.MonthlySales(data, extract.orders, Booked(), comparer, month, reported, tuple(PLATFORM_KEYS), rule)
     if sales.months[0].first < settings.created_from:
         raise MatchError(f"AutoCount holds full orders from {settings.created_from} only, so {sales.months[0]} cannot be compared")
     files = {name: _csv(rows[0], rows[1:]) for name, rows in marketplace_sales.tables(sales).items()}
+    files[marketplace_sales.NET_SALES_FILE] = (json.dumps(marketplace_sales.net_sales_json(sales), indent=1) + "\n").encode("utf-8")
     files[marketplace_sales.REPORTED_FILE] = sales.to_report(checksums.values()).dump().encode("utf-8")
     _write(out, files)
     _print_sales(sales, data.newest_return, read_on, again)
@@ -947,11 +953,17 @@ def _print_sales(sales, newest_return, read_on, again):
     if sales.not_used:
         print(f"Orders of other months in the payment reports, not used: {sales.not_used}")
     for month, platform in sales.figures:
-        print(f"{month} {platform}:")
+        print(f"{month} {platform}: {sales.status(month, platform)}{'' if sales.is_over(month) else ', the month is not over'}")
         for reason, (orders, _) in sales.reasons(month, platform).items():
             print(f"  {orders:5d}  {reason}")
         for what, (orders, _) in sales.not_final(month, platform).items():
             print(f"         {orders} order{'' if orders == 1 else 's'} not final: {what}")
+        for why, orders in sales.why_provisional(month, platform).items():
+            if why not in marketplace_sales.NOT_FINAL:
+                print(f"         {orders} order{'' if orders == 1 else 's'} Provisional: {why}")
+        changed = sales.changed_after_confirmed(month, platform)
+        if changed:
+            print(f"  CHECK: {changed} order{'' if changed == 1 else 's'} changed after Confirmed; see changed_after_confirmed.csv")
         orders = sales.not_listed.get((month, platform))
         if orders:
             many = "s in the payment report are" if len(orders) > 1 else " in the payment report is"
@@ -1037,7 +1049,7 @@ def main(argv=None):
     sitegiant = parser.add_argument_group("monthly net sales from SiteGiant (instead of --shopee, --lazada and --statements-to)")
     sitegiant.add_argument("--sitegiant-payments", nargs="+", default=[], help="Shopee and Lazada payment reconciliation exports")
     sitegiant.add_argument("--sitegiant-returns", nargs="+", default=[], help="marketplace order return exports")
-    sitegiant.add_argument("--month", metavar="YYYY-MM", help="the closed month to report; the two before it are checked for late changes")
+    sitegiant.add_argument("--month", metavar="YYYY-MM", help="the month to report, which stays Provisional until it is over; the two before it are checked for late changes")
     sitegiant.add_argument("--previous", metavar="FOLDER", help="the result folder of the last run")
     sitegiant.add_argument("--first-run", action="store_true", help="there is no last run, so late changes cannot be shown")
     args = parser.parse_args(argv)

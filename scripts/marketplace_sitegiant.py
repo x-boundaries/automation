@@ -51,13 +51,21 @@ class SiteGiantOrder:
     items_back: int = 0  # Lazada only: the price of the refunded items before discounts, so it tells which items
     voucher: int = None  # the seller voucher the report still counts; None when the report does not say
     unpaid_shipping: int = 0  # asked from the buyer and never paid out, because no sale is left
+    discounts: int = 0  # Lazada only: what all discounts took off the sale before any refund, less Lazada's own part
     share_left: Fraction = Fraction(0)  # Lazada only: what it paid towards the refunded items and has not taken back yet
-    returned: Counter = field(default_factory=Counter)  # units given back by item, from the return list
+    rebate_left: Fraction = Fraction(0)  # the part of share_left that is LazCoins rebate, which AutoCount does not book
+    given_back: tuple = ()  # units by item of each return that was given back, one Counter for each
     undecided: Counter = field(default_factory=Counter)  # units of returns that can still go either way
     returns: int = 0  # how many returns those two are
+    refused: bool = False  # the list also has a return that was closed, cancelled or rejected
     # Lazada takes a return back in steps, so its report can hold a part of the sale for a while after the return.
     returned_whole: bool = False  # the whole order came back, even when some of the sale is still there
     return_started: bool = False  # small amounts are taken back, the item price is not
+
+    @property
+    def returned(self):
+        """Units given back by item, all returns together."""
+        return sum(self.given_back, Counter())
 
     @property
     def refund_shown(self):
@@ -313,15 +321,15 @@ def _check_columns(header, needed, allowed, name):
 
 
 def _units(returns, key):
-    """The returned units of one order, and in how many returns."""
-    units, numbers = {}, set()
-    for answer in (GIVEN_BACK, UNDECIDED):
-        lines = returns[answer].get(key, ())
-        units[answer] = Counter()
-        for number, item, n in lines:
-            units[answer][item] += n
-            numbers.add(number)
-    return {"returned": units[GIVEN_BACK], "undecided": units[UNDECIDED], "returns": len(numbers)}
+    """The returned units of one order, by return where the money went back, and in how many returns."""
+    given_back, undecided, numbers = {}, Counter(), set()
+    for number, item, n in returns[GIVEN_BACK].get(key, ()):
+        given_back.setdefault(number, Counter())[item] += n
+    for number, item, n in returns[UNDECIDED].get(key, ()):
+        undecided[item] += n
+        numbers.add(number)
+    return {"given_back": tuple(given_back.values()), "undecided": undecided, "returns": len(numbers | set(given_back)),
+            "refused": key in returns[STANDS]}
 
 
 def _shopee_order(row, returns):
@@ -361,10 +369,10 @@ def _lazada_order(row, returns):
     number, status = row.number(_LAZADA_ORDER), row.needed(_LAZADA_STATUS)
     sold, sold_back = amounts.get(ms.ITEM_SOLD, 0), amounts.get(ms.ITEM_RETURNED, 0)
     part = Fraction(-sold_back, sold) if sold else Fraction(0)  # of the goods that was refunded
-    share_left = sum(max(Fraction(0), part * amounts.get(paid, 0) + amounts.get(taken, 0)) for paid, taken in LAZADA_SHARE.items())
+    left = {taken: max(Fraction(0), part * amounts.get(paid, 0) + amounts.get(taken, 0)) for paid, taken in LAZADA_SHARE.items()}
     return SiteGiantOrder(
         LAZADA, number, row.day(_DAY), status, net, -back, rebate,
         net - affiliate - shipping - other - sum(amounts.values()), affiliate, shipping, other,
-        items_back=-sold_back, share_left=share_left, **_units(returns, (LAZADA, number)),
+        items_back=-sold_back, discounts=sold - total(lambda fee: fee in LAZADA_SALE), share_left=sum(left.values()), rebate_left=left[ms.REBATE_REVERSAL], **_units(returns, (LAZADA, number)),
         returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
         return_started=not sold_back and any(cents for fee, cents in amounts.items() if fee.startswith(("Reversal", "Reverse -"))))
