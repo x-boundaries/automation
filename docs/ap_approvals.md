@@ -28,7 +28,7 @@ every day 09:00           --> AP Approvals - Daily Notices --> accounts: what wa
 | `n8n-workflows/ap_approvals_save_queue_file.workflow.json` | AP Approvals - Save Queue File | called by Add Row and Sync | creates or replaces one queue file by name in its folder, reads it back (name, folder, size, SHA-256) |
 | `n8n-workflows/ap_approvals_sync.workflow.json` | AP Approvals - Sync Ticks And Results | every 15 minutes, or by hand | turns ticks into queue files and the poster's results into row statuses |
 | `n8n-workflows/ap_approvals_daily_notices.workflow.json` | AP Approvals - Daily Notices | every day at 09:00, or by hand | sends `AP_APPROVE` and `AP_POSTED` through `XB Accounts Notice Email` |
-| `n8n-workflows/ap_approvals_refresh_lists.workflow.json` | AP Approvals - Refresh Lists | every hour at :45, or by hand | copies the AutoCount creditors, GL accounts and tax codes from the AR/AP export folder into the `Lists` tab (read back) |
+| `n8n-workflows/ap_approvals_refresh_lists.workflow.json` | AP Approvals - Refresh Lists | every hour at :45, or by hand | copies the AutoCount creditors, ordinary accounts and purchase tax codes from the AR/AP export folder into the `Lists` tab (read back) |
 
 All five use the Google Drive OAuth2 credential of the intake account (digital@) for Drive and for the Sheets API
 (the Drive scope covers the Sheet's values; no separate Sheets credential). Every Drive call includes shared drives, so
@@ -117,7 +117,9 @@ supplier-table rows: look for the rows of that source that match the bill); a da
 `tax_rate`, `tax_description`, `as_at`. The three lists sit side by side, one code per row, from three CSV files in
 the AR/AP export folder (`ac2_folder_id`): `ap_parties_latest.csv` (code, name, active), `ac2_accounts_latest.csv`
 (code, name, type, active) and `ac2_tax_codes_latest.csv` (code, rate, description), each found by exact name,
-exactly one of each. The AutoCount side writes them (the AutoCount list export, plan slice R1). A creditor counts as active only when
+exactly one of each. The hourly AR/AP export on the AutoCount server writes all three
+([Lists for AP approvals](autocount2-automation/arap_aging_runbook.md#lists-for-ap-approvals)): every creditor,
+the ordinary accounts (no customer, supplier or header account) and the active purchase tax codes. A creditor counts as active only when
 `creditor_active` is `TRUE`.
 
 The `Lists` tab is what Add Row, Sync and the page check codes against. If its header is wrong, bills stop (no bill
@@ -270,7 +272,7 @@ the next run that works acts on them.
 | `AP_SUPPLIER_AMBIGUOUS` (v2) | two or more supplier-table rows match one bill; nothing was written for it | change or clear the extra row (give each a different `match_value`) |
 | `AP_SUPPLIERS_INVALID` (v2) | a supplier-table row a bill would match is damaged (unknown source or handling, a bad code, an `ap_inbox` row without `match_value`) | fix that row; the page lists it with "Fix: ..." |
 | `AP_SUPPLIERS_COLUMNS`, `AP_LISTS_COLUMNS` (v2) | a header in row 1 of the `Suppliers` or `Lists` tab is missing, renamed or doubled; bills stop, consignment rows carry on | restore the header text |
-| `AP_LISTS_FILE_MISSING`, `AP_LISTS_FILE_DUPLICATE` (v2, Refresh Lists) | an AutoCount list file is not in the AR/AP export folder, or is there twice | check the AutoCount list export (the AutoCount list export); the `Lists` tab keeps its last good copy |
+| `AP_LISTS_FILE_MISSING`, `AP_LISTS_FILE_DUPLICATE` (v2, Refresh Lists) | an AutoCount list file is not in the AR/AP export folder, or is there twice | check `ap_lists_status` of the AR/AP export (its runbook, "Lists for AP approvals"); the `Lists` tab keeps its last good copy |
 | `AP_LISTS_FILE_INVALID`, `AP_LISTS_TOO_LONG` (v2, Refresh Lists) | a list file has the wrong columns, a bad code, or more rows than the tab may hold | check the AutoCount list export; nothing was written |
 | `AP_LISTS_NOT_READ_BACK` (v2, Refresh Lists) | the `Lists` tab did not read back as written | check the tab's protection (only digital@ edits it); the next hour writes it again |
 
@@ -378,7 +380,7 @@ Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 b
    digital@ and check it reads all three tabs.
 4. **"OK AP approvals v2 workflows"**, in this order, each backed up first and read back after (private values,
    bindings and published state kept; Code nodes match the export):
-   1. import AP Approvals - Refresh Lists inactive (after the AutoCount list export, R1, writes its files); fill in
+   1. import AP Approvals - Refresh Lists inactive (after step AL1 of the AR/AP runbook: the export writes its files); fill in
       its Approval Settings; bind the credential; set its error alert workflow id; run it once by hand and read
       back the `Lists` tab; then activate it;
    2. update `XB Accounts Notice Email` and AP Approvals - Daily Notices together, back to back and not around

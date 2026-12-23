@@ -87,5 +87,8 @@
     "secret_env_var": null,
     "secret_credential_target": null,
     "timeout_seconds": 10
+  },
+  "ap_lists": {
+    "enabled": false
   }
 }

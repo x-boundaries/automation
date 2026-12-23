@@ -1368,6 +1368,18 @@ class JudgeTests(unittest.TestCase):
         self.assertRegex(decided["mail"]["subject"], r"^\[XB health\] [0-9]+ of [0-9]+ jobs need a look, Thu 19 Nov$")
         self.assertEqual(rendered(decided)[0], "")
 
+    def test_ap_lists_that_were_not_updated_are_one_warn_row(self):
+        """#197 row 26: the checker's event for a failed list step passes the closed event check and reads plainly."""
+        obs = healthy_obs()
+        obs["arap_status"]["ap_lists_status"] = "not_usable"
+        event = checker_event(obs)
+        (out,) = validate(event)
+        self.assertIs(out["valid"], True, out)
+        (line,) = job_lines(judge_plan(event), "AR/AP export")
+        self.assertIn("| WARN |", line)
+        self.assertIn("the account and tax code lists for AP approvals were not updated (the last good lists stay)",
+                      line.replace("The account", "the account"))
+
     def test_a_long_held_xt_till_ledger_is_one_warn_row(self):
         """#325 row 8: the checker's event for four busy XT till runs in a row passes the closed event check."""
         expected = dict(settings()["expected"], xt_till_status="on")
