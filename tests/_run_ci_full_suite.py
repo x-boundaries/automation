@@ -140,17 +140,19 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
 # Legs of the windows-full-suite workflow's full-offline-regression matrix (CI speed-up, owner
 # 18 Dec): the suite left after the targeted modules, legs 1-4 named, leg 5 (rest) taking every
 # other test, so a new module always runs. Split by hosted Windows per-module seconds (each leg's
-# log ends with them): the medians of seven main runs on 22 Dec, about 34 min of test time in all,
-# put about 6.7-7 min in each leg (#211 rows 6, 12 and 14). The two slowest whole modules, the
-# expiry probe and member sync, stay in different legs, because both vary most from run to run.
-# The AP poster bridge module (each test starts Windows PowerShell 5.1; about 8 min in all) is
-# split by test across legs 1 and 3.
+# log ends with them), about 34 min in all: the averages of eight runs on 22-23 Dec put about
+# 6.6-6.9 min in each leg (#211 rows 6, 12 and 14). The whole modules whose times swing most from run
+# to run (the expiry probe, stock balance, create-UAT approval and member sync) are in four
+# different legs, so one slow runner does not slow them all at once. The AP poster bridge module
+# (each test starts Windows PowerShell 5.1; about 7.3 min in all) is split by test across legs 1
+# and 3.
 _AP_BRIDGE = "test_autocount_ap_poster_bridge_ps.BridgeTests."
 FULL_OFFLINE_SHARDS = (
-    # About 292 s of AP bridge tests, then 64 + 51 s.
+    # About 271 s of AP bridge tests, then 60 + 49 + 32 s.
     (
         "test_member_tags",
         "test_ap_approvals_workflows",
+        "test_member_birthday_fill",
         *(
             _AP_BRIDGE + name
             for name in (
@@ -170,7 +172,7 @@ FULL_OFFLINE_SHARDS = (
             )
         ),
     ),
-    # About 246 + 86 s, then four modules of 15-29 s.
+    # About 232 + 84 s, then four modules of 14-27 s.
     (
         "test_ac2_member_expiry_capability_probe",
         "test_xt_trip_discount_codes_workflow",
@@ -179,13 +181,14 @@ FULL_OFFLINE_SHARDS = (
         "test_autocount_ap_poster_installer_ps",
         "test_sales_weekly",
     ),
-    # About 172 s of AP bridge tests, then 96 + 67 + 48 + 10 + 16 s.
+    # About 167 s of AP bridge tests, then 108 s of stock balance and 51 + 17 + 21 + 20 + 18 s.
     (
         "test_autocount_stock_balance_hourly",
-        "test_member_create_uat_approval",
         "test_pii_guard",
         "test_xt_till_moves",
         "test_write_proof_status",
+        "test_simba_invoice_intake_workflow",
+        "test_consignment_invoice_check_workflow",
         *(
             _AP_BRIDGE + name
             for name in (
@@ -206,7 +209,7 @@ FULL_OFFLINE_SHARDS = (
             )
         ),
     ),
-    # About 103 s of member sync, then mid-size modules of 12-57 s.
+    # About 120 s of member sync, then mid-size modules of 13-60 s.
     (
         "test_member_sync",
         "test_member_benefits",

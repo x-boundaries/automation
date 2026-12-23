@@ -116,12 +116,14 @@ reported the same ten check names. Now only this workflow runs them.
   target, so a fifth leg was added. Over the first seven main runs (22 Dec) the
   five legs took a median 6.7, 6.8, 7.3, 7.9 and 7.7 min a job (4.3-7.2,
   5.3-8.0, 5.8-11.0, 5.7-8.8 and 6.1-8.1), so on 23 Dec they were split again by
-  those runs' median per-module seconds: from 356, 367, 409, 437 and 472 s of
-  test time to about 407, 417, 409, 403 and 407 s, near 7.5 min a job. The
-  expiry probe and member sync no longer share a leg. Five legs cannot go below
-  about 6.8 min of test time each, so 5-7 min a job needs a sixth. The AP poster
-  bridge module (each test starts Windows PowerShell 5.1; about 8 min in all) is
-  split by test across legs 1 and 3.
+  the average per-module seconds of those runs and one more: from 332, 371, 446,
+  427 and 457 s of test time to about 413, 398, 400, 415 and 406 s, near 7.3 min
+  a job. The four whole modules whose times swing most (the expiry probe, stock
+  balance, create-UAT approval and member sync) are in four different legs. One
+  slow runner can still add 2 min to a leg, and five legs cannot go below about
+  6.8 min of test time each, so 5-7 min a job needs a sixth. The AP poster
+  bridge module (each test starts Windows PowerShell 5.1; about 7.3 min in all)
+  is split by test across legs 1 and 3.
   `tests/test_windows_full_suite_ci.py` proves the matrix equals the runner's
   legs and, test by test against a plain discover, that the targeted jobs plus
   the five legs run every accepted test exactly once.
