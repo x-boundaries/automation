@@ -717,7 +717,7 @@
       if (!retried) S.questions.push(q);
       try {
         var lim = await limits();
-        var useTools = !!(lim && lim.tools) && !S.noTools;
+        var useTools = !!(lim && lim.tools) && !S.noTools && !retried;
         var maxCount = useTools && lim.tools.maxCount > 0 ? lim.tools.maxCount : 0;
         var tools = useTools ? buildTools(cfg.views, cfg.viewParams, cfg.tools, record, maxCount) : null;
         var snap = useTools ? null : fitSnapshot(cfg.views, SNAPSHOT_MAX_BYTES.snapshot);
@@ -732,6 +732,9 @@
         var res = await cfg.sample(built.turns, opts);
         if (gen !== S.gen) return { text: "", meta: "", stale: true };
         var text = str(res && res.text);
+        // The snapshot was answered where the tools were refused: this chat stays in snapshot mode. A second try that
+        // failed too says nothing about the tools (the viewer's account, say), so the next question has them again.
+        if (retried && text) S.noTools = true;
         var check = checkAnswer(text, checkCtx());
         var who = answeredBy(res), cm = checkMeta(check);
         S.history.push({ role: "user", content: q }, { role: "assistant", content: text });
@@ -747,7 +750,7 @@
         var er = describeError(e, cfg.makeRef);
         if (e && (e.code === "invalid_request" || e.code === "tools_unavailable")) logRefusal(e, q);
         // Tools refused by the host: answer the same question once more, in snapshot mode.
-        if (er.noTools && useTools && !retried) { S.noTools = true; return send(question, o, true); }
+        if (er.noTools && useTools && !retried) return send(question, o, true);
         var partial = er.keep && e && typeof e.text === "string" ? e.text : "";
         // An interrupted answer is checked too: its figures reach the viewer like a whole answer's.
         var pc = partial ? checkAnswer(partial, checkCtx()) : null;

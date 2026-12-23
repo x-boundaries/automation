@@ -19,9 +19,12 @@
  *                     row on that page (Home). `chip: true`: at phone width the row folds into one
  *                     chip that reads every filter's value and opens the same controls in a sheet.
  *      mountFoot      the footer line: "Read from your Google Drive on <time>." and Reload.
- *   3. mountAskChat   Ask Claude (#292 row 39, owner 23 Dec 2026): one floating bubble at the bottom right of
- *                     every page. It opens one chat window over the dimmed page: 88% of its width and
- *                     height, the whole screen at 640px and under. A navy heading row with New chat and
+ *   3. mountAskChat   Ask Claude (#292 rows 39 and 50, owner 23 Dec 2026): one floating bubble at the bottom
+ *                     right of every page, just beside the page's own column (--xbt-page-w), or in the
+ *                     screen's corner when there is no room beside it. It opens one chat window over the
+ *                     dimmed page, right above the bubble: 88% of the page's width, the full width at 640px
+ *                     and under. The bubble stays in its place and closes the window again; a double click
+ *                     or a held Enter counts once. A navy heading row with New chat and
  *                     the X, the conversation, up to 3 starter questions while it is empty, then the
  *                     typing row (Send, or Stop while Claude works) and the status line (which model
  *                     answers: the page sets it) fixed at the bottom. The X, Esc and a click on the dimmed page close it,
@@ -1037,7 +1040,8 @@
   // own place, it moves up to the first clear spot. If the lower half of the screen has none (a column of
   // buttons, say), it stays where it is, and scrolling moves the page from under it.
   // Returns the function that looks again; it runs by itself on a scroll, a resize and a redraw of the page.
-  function keepBubbleClear(fab) {
+  // isOpen(): while the window is open the bubble rests at its own place, whatever the page behind draws there.
+  function keepBubbleClear(fab, isOpen) {
     var GAP = 8, queued = false;
     function mustShow(el) {
       if (el.closest(".xbt-chat-root")) return null;
@@ -1062,7 +1066,7 @@
     function look() {
       queued = false;
       var home = fab.offsetTop, size = fab.offsetHeight, top = home, at;
-      if (!size) return;                                   // hidden: the window is open, or the splash is up
+      if (!size || isOpen()) return;                       // no size: the splash is up
       while ((at = blockedAt(top - GAP / 2, fab.offsetLeft - GAP / 2, size + GAP)) !== null) {
         top = Math.min(top - 1, at - GAP - size);
         if (top < window.innerHeight / 2 - size) { top = home; break; }
@@ -1077,7 +1081,7 @@
   }
 
   // One press belongs to the control it started on. Some presses here put another control in that place, or move
-  // focus: Stop comes where Send was, the window opens over the bubble, Ask Claude why moves to the filled box.
+  // focus: Stop comes where Send was, the window opens over a bubble that had moved up, Ask Claude why moves to the filled box.
   // The second press of a double click, or the repeats of a held Enter, then do nothing, so they never stop the
   // question, close the window or send what nobody sent. The page's own double clicks and held keys are left
   // alone: it acts only when the control pressed first, or the one that came, is in `root`.
@@ -1102,7 +1106,7 @@
     }, true);
   }
 
-  // Ask Claude's bubble and chat window (#292 row 39, owner 23 Dec 2026).
+  // Ask Claude's bubble and chat window (#292 rows 39 and 50, owner 23 Dec 2026).
   // host: where they are added, at the end, so they come last in the focus order (default document.body).
   //   Both use position: fixed, so no ancestor of host may set transform, filter or contain.
   // cfg: every mountAsk setting, plus onOpen() and onClose().
@@ -1118,26 +1122,30 @@
     if (docEl.hasAttribute("data-xbt-ask")) fail("Ask Claude is already on this page; mount it once");
     var wrap = document.createElement("div");
     wrap.className = "xbt-chat-root";
-    wrap.innerHTML = fabHtml(cfg, idp) + '<div class="xbt-chat-back" data-xbt="chatback" hidden></div>' +
-      '<div class="xbt-chat" id="' + idp + '-chat" role="dialog" aria-modal="true" aria-labelledby="' + idp + '-askHead" tabindex="-1" hidden></div>';
+    // The bubble comes after the window, so Tab goes from Send to the bubble, as on the screen.
+    wrap.innerHTML = '<div class="xbt-chat-back" data-xbt="chatback" hidden></div>' +
+      '<div class="xbt-chat" id="' + idp + '-chat" tabindex="-1" hidden></div>' + fabHtml(cfg, idp);
     var fab = q(wrap, "fab"), back = q(wrap, "chatback"), panel = wrap.querySelector(".xbt-chat");
     var ask = mountAsk(panel, Object.assign({}, cfg, { idPrefix: idp }));
     var closeBtn = q(panel, "close"), input = q(panel, "input");
     var open = false, returnTo = null;
     docEl.setAttribute("data-xbt-ask", idp);
     (host || document.body).appendChild(wrap);
-    var lookAgain = keepBubbleClear(fab);
+    var lookAgain = keepBubbleClear(fab, function () { return open; });
     onePress(wrap);
 
+    // The open window and its bubble are one modal dialog: a screen reader leaves out all that is outside a
+    // modal dialog, and the bubble stays on the screen and works. Closed, the wrapper is a plain box.
+    var DIALOG = { role: "dialog", "aria-modal": "true", "aria-labelledby": idp + "-askHead" };
     function show(on) {
       open = on;
+      Object.keys(DIALOG).forEach(function (a) { if (on) wrap.setAttribute(a, DIALOG[a]); else wrap.removeAttribute(a); });
       // The page behind stops scrolling, and its scroll bar goes: the page keeps that room, so nothing jumps.
       if (on) docEl.style.setProperty("--xbt-bar-w", window.innerWidth - docEl.clientWidth + "px");
       else docEl.style.removeProperty("--xbt-bar-w");
       docEl.classList.toggle("xbt-chat-open", on);
       panel.hidden = back.hidden = !on;
-      // Hidden while the window is open, the bubble keeps aria-expanded="false" (a hidden control announces nothing).
-      fab.hidden = on;
+      fab.setAttribute("aria-expanded", on ? "true" : "false");
       document[on ? "addEventListener" : "removeEventListener"]("keydown", onKey);
     }
     function focusIn() { (input.getClientRects().length ? input : closeBtn).focus(); }
@@ -1164,21 +1172,26 @@
       lookAgain();
       if (cfg.onClose) cfg.onClose();
     }
-    // While open: Esc closes it, and Tab stays inside, wherever focus is (a click on the window's own
-    // background leaves focus on the window, not on a control). When the page locks itself, the window is
-    // hidden though still open: then every key belongs to the page, whose card offers Try again.
+    // While open: Esc closes it, and Tab goes round the window and the bubble, wherever focus is (a click on the
+    // window's own background leaves focus on the window, not on a control). When the page locks itself, the
+    // window is hidden though still open: then every key belongs to the page, whose card offers Try again.
     function onKey(ev) {
       if (ev.defaultPrevented || ev.isComposing || !panel.getClientRects().length) return;
       if (ev.key === "Escape") { ev.preventDefault(); doClose(); return; }
       if (ev.key !== "Tab") return;
-      var list = focusables(panel), at = list.indexOf(document.activeElement);
+      var list = focusables(wrap), at = list.indexOf(document.activeElement);
       if (at < 0 || at === (ev.shiftKey ? 0 : list.length - 1)) {
         ev.preventDefault();
         list[ev.shiftKey ? list.length - 1 : 0].focus();
       }
     }
 
-    fab.addEventListener("click", function () { doOpen(); });
+    // The bubble opens and closes the window. A double click or a held Enter counts once, so it never flickers,
+    // and the second press of a double click does not take focus from the typing box.
+    function toggle() { if (open) doClose(); else doOpen(); }
+    fab.addEventListener("mousedown", function (ev) { if (ev.detail > 1) ev.preventDefault(); });
+    fab.addEventListener("click", function (ev) { if (ev.detail < 2) toggle(); });
+    fab.addEventListener("keydown", function (ev) { if (ev.repeat && ev.key === "Enter") ev.preventDefault(); });
     closeBtn.addEventListener("click", doClose);
     // Only a click that starts and ends on the dimmed page: a text selection dragged out of the window is not one.
     back.addEventListener("click", doClose);
@@ -1186,7 +1199,7 @@
     return Object.assign({}, ask, {
       open: doOpen,
       close: doClose,
-      toggle: function () { if (open) doClose(); else doOpen(); },
+      toggle: toggle,
       isOpen: function () { return open; },
       panel: panel,
       bubble: fab

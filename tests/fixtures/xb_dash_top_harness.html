@@ -173,8 +173,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     var active = document.activeElement;
     return {
       label: label,
-      shown: visible(win), rect: rect(win), ariaModal: win.getAttribute("aria-modal"), role: win.getAttribute("role"),
-      send: rect(q('.xbt-chat [data-xbt="send"]')), labelledBy: document.getElementById(win.getAttribute("aria-labelledby")).textContent,
+      shown: visible(win), rect: rect(win), dialog: dialogSnap(),
+      send: rect(q('.xbt-chat [data-xbt="send"]')), bubble: rect(q(".xbt-fab")),
       bubbleShown: visible(q(".xbt-fab")), bubbleExpanded: q(".xbt-fab").getAttribute("aria-expanded"),
       focused: active ? name(active) : "", focusInChat: !!active && win.contains(active), focusTag: active ? active.tagName : "",
       htmlClass: document.documentElement.className, bodyOverflow: getComputedStyle(document.body).overflow,
@@ -191,10 +191,18 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       tabbables: tabbablesIn(win), breakers: layoutBreakers(win), targets: targets(win)
     };
   }
+  // The dialog a screen reader is told about: what it holds, and that nothing says "dialog" while it is closed.
+  function dialogSnap() {
+    var all = document.querySelectorAll('.xbt-chat-root[role="dialog"], .xbt-chat-root [role="dialog"], [aria-modal]'), d = all[0];
+    if (!d) return null;
+    var by = document.getElementById(d.getAttribute("aria-labelledby") || "");
+    return { count: all.length, role: d.getAttribute("role"), modal: d.getAttribute("aria-modal"), name: by ? by.textContent : "",
+             window: d.contains(q(".xbt-chat")), bubble: d.contains(q(".xbt-fab")), page: d.contains(q("#app")) };
+  }
 
   function closedSnap(label) {
     var active = document.activeElement;
-    return { label: label, chatShown: visible(q(".xbt-chat")), bubbleShown: visible(q(".xbt-fab")),
+    return { label: label, chatShown: visible(q(".xbt-chat")), dialog: dialogSnap(), bubbleShown: visible(q(".xbt-fab")),
              bubbleExpanded: q(".xbt-fab").getAttribute("aria-expanded"), focused: active ? name(active) : "",
              htmlClass: document.documentElement.className, wrap: rect(q(".wrap")), viewport: viewport() };
   }
@@ -212,8 +220,13 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       return visible(el) && !el.disabled;
     }).pop();
     lastEl.focus();
-    key(lastEl, "Tab");
-    res.tabFromLast = { from: name(lastEl), to: document.activeElement ? name(document.activeElement) : "", first: list.length ? list[0].name : "" };
+    // From the window's last control the browser's own Tab goes on, to the next control in the page's order. The
+    // bubble is the dialog's last control, and from there Tab goes back to the first; Shift+Tab the other way.
+    var root = tabbablesIn(document).map(function (t) { return t.name; });
+    res.tabs = { last: name(lastEl), held: key(lastEl, "Tab"), next: root[root.lastIndexOf(name(lastEl)) + 1] };
+    fab.focus(); key(fab, "Tab"); res.tabs.fromBubble = name(document.activeElement);
+    key(document.activeElement, "Tab", true); res.tabs.back = name(document.activeElement);
+    res.tabs.backHeld = key(fab, "Tab", true);
     // A short conversation with the shell's Copy and "Answered by" line, and a draft in the box.
     ask.addMessage({ role: "user", text: "Which example item sold best?" });
     var reply = ask.addMessage({ role: "assistant", text: "Example item one." });
@@ -308,8 +321,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     };
   }
 
+  // Returns true when the page took the key, false when it is left to the browser.
   function key(el, k, shift) {
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: k, shiftKey: !!shift, bubbles: true, cancelable: true }));
+    return !el.dispatchEvent(new KeyboardEvent("keydown", { key: k, shiftKey: !!shift, bubbles: true, cancelable: true }));
   }
 
   function fakeFiles(spec, log) {
@@ -615,6 +629,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     var win = q(".xbt-chat"), back = q(".xbt-chat-back"), fab = q(".xbt-fab"), input = part("input"), active = document.activeElement;
     return {
       label: label, viewport: viewport(), open: visible(win), rect: visible(win) ? rect(win) : null,
+      expanded: fab.getAttribute("aria-expanded"), overBubble: visible(fab) ? topAt((rect(fab).left + rect(fab).right) / 2, (rect(fab).top + rect(fab).bottom) / 2) : "",
       back: visible(back) ? rect(back) : null, backOpacity: getComputedStyle(back).opacity,
       bubbles: Array.prototype.filter.call(document.querySelectorAll(".xbt-fab"), visible).map(function (b) { return { name: name(b), rect: rect(b) }; }),
       scrollBar: window.innerWidth - document.documentElement.clientWidth, pageRight: rect(q("#main")).right,
@@ -648,6 +663,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     [q(".xbt-chat"), q(".xbt-chat-back")].forEach(function (e) { e.getAnimations().forEach(function (a) { a.finish(); }); });   // past the fade-in
     out.opened = windowSnap("opened");
     out.points = { corner: topAt(3, 3), edge: topAt(w - 3, h - 3), middle: topAt(w / 2, h / 2) };
+    // The same bubble closes it, and opens it again.
+    q(".xbt-fab").click(); out.toggledShut = windowSnap("closed by the bubble");
+    q(".xbt-fab").click(); out.toggledOpen = windowSnap("opened again by the bubble");
     // A starter never writes over a typed draft, and selects its <...> part.
     type("My own draft");
     q(".xbt-chat [data-starter]").click();
@@ -691,7 +709,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     // Tab stays inside, also when focus is on the window itself (a click on its background).
     q(".xbt-chat").focus(); key(document.activeElement, "Tab"); out.tabFromWindow = name(document.activeElement);
     if (document.activeElement) document.activeElement.blur();
-    key(document.body, "Tab", true); out.shiftTabFromPage = document.activeElement.closest(".xbt-chat") ? "inside" : "outside";
+    key(document.body, "Tab", true); out.shiftTabFromPage = name(document.activeElement);
     // A long conversation: the typing box does not move, and new text is scrolled into view.
     var before = rect(part("input"));
     type("long one"); press("send");
@@ -751,6 +769,41 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     out.unlocked = windowSnap("unlocked").bubbles.length;
   }
 
+  // A page with a column of its own width.
+  function pageWidthFlow() {
+    var m = mountWindow();
+    document.documentElement.style.setProperty("--xbt-page-w", "900px");
+    q(".wrap").style.maxWidth = "900px";
+    out.closed = windowSnap("closed");
+    m.ask.open();
+    out.opened = windowSnap("opened");
+  }
+
+  // A very short screen: what must stay on it, with the starter questions, a refused question and a long draft.
+  async function shortFlow() {
+    var m = mountWindow();
+    m.ask.setStatus("Example model 1.0, High reasoning, uses your Claude usage");
+    m.ask.open();
+    function boxes(label) {
+      var got = { label: label, window: rect(q(".xbt-chat")), bubble: rect(q(".xbt-fab")), viewport: viewport() };
+      ["new", "close", "input", "send", "status"].forEach(function (n) { got[n] = visible(part(n)) ? rect(part(n)) : null; });
+      // The status line's own text, not the room around it.
+      var r = document.createRange(); r.selectNodeContents(part("status")); got.statusText = rect(r);
+      got.reason = visible(part("reason")) ? rect(part("reason")) : null;
+      got.starters = visible(part("starters")) ? { rect: rect(part("starters")), sideways: part("starters").scrollWidth - part("starters").clientWidth, scrolls: part("starters").scrollHeight > part("starters").clientHeight + 1,
+                                                   can: getComputedStyle(part("starters")).overflowY } : null;
+      got.log = visible(part("log")) ? rect(part("log")) : null;
+      return got;
+    }
+    out.short = [boxes("starters")];
+    m.ask.showError("Example reason why the question was not sent.", "XB-TEST-1");
+    type(new Array(30).join("a long draft\n"));
+    out.short.push(boxes("starters, a reason and a long draft"));
+    type("");
+    type("one question"); press("send"); m.answer(new Array(60).join("Example line of a long answer.\n"));
+    out.short.push(boxes("an answer"));
+  }
+
   // The bubble against what a page draws at its bottom right: a table's last row, an export button.
   async function clearFlow() {
     var m = mountWindow(), main = q("#main"), fab = q(".xbt-fab"), W = document.documentElement.clientWidth;
@@ -776,6 +829,12 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
         window.scrollTo(0, rect(el).top + rect(el).height / 2 - home + d);
         window.dispatchEvent(new Event("scroll"));
         await settle();
+        // Pressed where it moved to, the window still opens with the bubble in its own place, under the window.
+        if (Math.round(window.innerHeight - rect(fab).bottom) !== 16) {
+          m.ask.open(); await settle();
+          out.raised = { gap: Math.round(rect(fab).top - rect(q(".xbt-chat")).bottom), bottom: Math.round(window.innerHeight - rect(fab).bottom) };
+          m.ask.close(); await settle();
+        }
         out.clear.push({ el: i ? "export" : "last row", offset: d, hit: hits(el), onScreen: rect(fab).top >= 0 && rect(fab).bottom <= window.innerHeight,
                          centred: Math.abs(rect(el).top + rect(el).height / 2 - home) < 40 });
       }
@@ -871,6 +930,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
   var scenarios = {
     chat: function () { return windowFlow(); },
     "chat-dark": function () { return windowFlow("dark"); },
+    "chat-page-width": pageWidthFlow,
+    "chat-short": shortFlow,
     "chat-clear": clearFlow,
     "chat-sheet": sheetFlow,
     "chat-sheet-widen": sheetWiden,
@@ -994,7 +1055,10 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       }
       function log() { return { open: ask.isOpen(), sent: m.log.sent.length, stops: m.log.stops, input: part("input").value }; }
       var fab = q(".xbt-fab"), back = q(".xbt-chat-back"), why = q("#main [data-why]");
-      click(fab, 1); click(back, 2); r.bubbleTwice = log();
+      // The second press lands on the bubble, or on what the window drew there when the bubble had moved up.
+      click(fab, 1); r.downTwice = click(fab, 2); r.bubbleTwice = log(); r.bubbleTwice.focusOnInput = document.activeElement === part("input");
+      click(fab, 1); click(fab, 2); r.bubbleTwiceOpen = log();
+      click(fab, 1); click(back, 2); r.bubbleThenPage = log();
       type("one question"); click(part("send"), 1); r.downOnStop = click(part("stop"), 2); r.sendTwice = log();
       click(part("stop"), 1); r.stopOwnPress = log();
       type("a draft"); click(part("stop"), 1); m.answer("", "Stopped."); click(part("send"), 2); r.stopTwice = log();
@@ -1004,6 +1068,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       m.answer("Example"); hold(part("close")); r.closeHeld = log();
       why = q("#main [data-why]"); hold(why); r.whyHeld = log();
       ask.close(); type("a draft"); hold(fab); r.bubbleHeld = log();
+      hold(fab); r.bubbleHeldOpen = log(); ask.open();
       // Closing with a double click presses nothing on the page underneath.
       var under = 0; why.addEventListener("click", function () { under++; });
       type(""); click(part("close"), 1); r.downUnder = click(why, 2); r.closeTwice = log(); r.under = under;
@@ -1238,6 +1303,8 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     switch (n) {
       case "chat": return scenarios.chat;
       case "chat-dark": return scenarios["chat-dark"];
+      case "chat-page-width": return scenarios["chat-page-width"];
+      case "chat-short": return scenarios["chat-short"];
       case "chat-clear": return scenarios["chat-clear"];
       case "chat-sheet": return scenarios["chat-sheet"];
       case "chat-sheet-widen": return scenarios["chat-sheet-widen"];
