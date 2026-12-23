@@ -2082,7 +2082,7 @@ def attach_link_voids_read_only(conn: sqlite3.Connection, root: str | Path) -> b
 # reason as the void sidecar: a reader on an older commit never opens it, so
 # it is made (the readers-ready mark) only once every member tool runs this
 # code, and ``link-pair --apply`` and ``--undo --apply`` refuse before then.
-# It holds one row per undone hand link (``link-pair`` links only) and the
+# It holds one row per undone link (of any kind since row 60) and the
 # pairs ``link-pair`` linked again after an undo (``pair_relinks``: the
 # ledger's ``links`` keeps its row and is never changed). Nothing in it is
 # ever changed or deleted. Missing file = no undos.
@@ -2103,7 +2103,7 @@ CREATE TABLE meta(
 CREATE TABLE link_undos(
   undo_id TEXT PRIMARY KEY, customer_gid TEXT NOT NULL, member_no TEXT NOT NULL, member_no_key TEXT NOT NULL,
   link_source TEXT NOT NULL CHECK (link_source IN ('links', 'relinks', 'pair_relinks')),
-  link_code TEXT NOT NULL CHECK (link_code IN ('owner_link_after_skip', 'older_member_phone_and_name')), link_created_at TEXT NOT NULL, created_at TEXT NOT NULL,
+  link_code TEXT NOT NULL CHECK (length(link_code) BETWEEN 1 AND 80), link_created_at TEXT NOT NULL, created_at TEXT NOT NULL,
   UNIQUE (customer_gid, link_source, link_created_at));
 CREATE TABLE pair_relinks(
   customer_gid TEXT NOT NULL UNIQUE, member_no TEXT NOT NULL, member_no_key TEXT NOT NULL,
@@ -2193,6 +2193,21 @@ def read_effective_links(conn: sqlite3.Connection, root: str | Path) -> list[tup
             conn.execute("DETACH DATABASE lv")
 
 
+def read_undone_pairs(conn: sqlite3.Connection, root: str | Path) -> list[tuple[str, str]]:
+    """Every pair whose link was undone, as ``(customer_gid, member_no_key)``,
+    from the same kind of connection as ``read_effective_links`` (a pair
+    linked again after its undo is in both answers). No undo sidecar: none."""
+
+    if not attach_link_undos_read_only(conn, root):
+        return []
+    try:
+        return [tuple(row) for row in conn.execute("SELECT DISTINCT customer_gid, member_no_key FROM lu.link_undos")]
+    except sqlite3.Error:
+        raise dl.DirectLocalError("link_undos_unreadable") from None
+    finally:
+        conn.execute("DETACH DATABASE lu")
+
+
 # #268 row 23 (owner INT-AUT268-008, 22 Dec 2026): missed matches. When the
 # sync finds the phone MemberNo of a sign-up in AutoCount but does not link
 # the two (the codes below), it keeps one case row in its own file
@@ -2201,31 +2216,53 @@ def read_effective_links(conn: sqlite3.Connection, root: str | Path) -> list[tup
 # ``missed-matches`` (read-only) and emails them to the owner; a case closes
 # when either side is linked (``link-pair`` or any other link) or the owner
 # dismisses it (``dismiss-missed-match``: not the same person). Rows are
-# never deleted, and changed only when the sign-up's own number turns up
-# while a near number's case is open: the same-number case takes its place,
-# or the owner would be told to correct a number that is right by now.
-# Missing file = no cases.
+# never changed or deleted. Missing file = no cases.
+#
+# Near numbers (rows 67, 71 and 73) are kept apart in ``near_numbers``: one
+# line per sign-up and member, each with a case ref of its own. So two
+# members near one sign-up are both shown, and an answer to an email about a
+# near number can only ever close that line, never the same-number case that
+# came after it. A same-number case closes the sign-up's near lines
+# (``replaced``), or the owner would be told to correct a number that is
+# right by now. A file made before these tables gets them on first use.
 MISSED_MATCHES_FILE = "missed_matches.sqlite3"
 MISSED_MATCHES_VERSION = 1
 # #268 row 23, near numbers: the one code whose MemberNo is not the phone.
 NEAR_NUMBER_CODE = "memberno_one_slip_away"
 MISSED_MATCH_CODES = ("memberno_exists_outside_window", "created_time_missing", "memberno_conflict", NEAR_NUMBER_CODE)
+NEAR_NUMBERS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS near_numbers(
+  customer_gid TEXT NOT NULL, member_no TEXT NOT NULL, member_no_key TEXT NOT NULL, signed_up_at TEXT, member_created_at TEXT,
+  names_match INTEGER NOT NULL CHECK (names_match IN (0, 1)), found_at TEXT NOT NULL, PRIMARY KEY (customer_gid, member_no_key));
+CREATE TABLE IF NOT EXISTS near_closures(
+  customer_gid TEXT NOT NULL, member_no_key TEXT NOT NULL, reason TEXT NOT NULL CHECK (reason IN ('not_same', 'replaced')), closed_at TEXT NOT NULL,
+  PRIMARY KEY (customer_gid, member_no_key),
+  FOREIGN KEY (customer_gid, member_no_key) REFERENCES near_numbers(customer_gid, member_no_key));
+CREATE TRIGGER IF NOT EXISTS near_numbers_immutable BEFORE UPDATE ON near_numbers BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS near_numbers_no_delete BEFORE DELETE ON near_numbers BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS near_closures_immutable BEFORE UPDATE ON near_closures BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER IF NOT EXISTS near_closures_no_delete BEFORE DELETE ON near_closures BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+"""
 MISSED_MATCHES_SCHEMA = """
 CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK (id = 1), sync_ledger_id TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE cases(
   customer_gid TEXT PRIMARY KEY, member_no TEXT NOT NULL, member_no_key TEXT NOT NULL,
-  code TEXT NOT NULL CHECK (code IN ('memberno_exists_outside_window', 'created_time_missing', 'memberno_conflict', 'memberno_one_slip_away')),
+  code TEXT NOT NULL CHECK (code IN ('memberno_exists_outside_window', 'created_time_missing', 'memberno_conflict')),
   signed_up_at TEXT, member_created_at TEXT, names_match INTEGER NOT NULL CHECK (names_match IN (0, 1)), found_at TEXT NOT NULL);
 CREATE TABLE dismissals(customer_gid TEXT PRIMARY KEY REFERENCES cases(customer_gid), dismissed_at TEXT NOT NULL);
 CREATE TRIGGER meta_immutable BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'meta_immutable'); END;
 CREATE TRIGGER meta_no_delete BEFORE DELETE ON meta BEGIN SELECT RAISE(ABORT, 'meta_immutable'); END;
-CREATE TRIGGER cases_immutable BEFORE UPDATE ON cases
-  WHEN NOT (OLD.code = 'memberno_one_slip_away' AND NEW.code <> OLD.code AND NEW.customer_gid = OLD.customer_gid
-            AND NOT EXISTS (SELECT 1 FROM dismissals d WHERE d.customer_gid = OLD.customer_gid)) BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
+CREATE TRIGGER cases_immutable BEFORE UPDATE ON cases BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER cases_no_delete BEFORE DELETE ON cases BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER dismissals_immutable BEFORE UPDATE ON dismissals BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
 CREATE TRIGGER dismissals_no_delete BEFORE DELETE ON dismissals BEGIN SELECT RAISE(ABORT, 'missed_match_immutable'); END;
-"""
+""" + NEAR_NUMBERS_SCHEMA.lstrip()
+CASES_SQL = ("SELECT c.customer_gid, c.member_no, c.member_no_key, c.code, c.signed_up_at, c.member_created_at, c.names_match, c.found_at, "
+             "CASE WHEN d.customer_gid IS NULL THEN NULL ELSE 'not_same' END AS closed FROM cases c "
+             "LEFT JOIN dismissals d ON d.customer_gid = c.customer_gid")
+NEAR_CASES_SQL = (f"SELECT n.customer_gid, n.member_no, n.member_no_key, '{NEAR_NUMBER_CODE}' AS code, n.signed_up_at, n.member_created_at, n.names_match, "
+                  "n.found_at, x.reason AS closed FROM near_numbers n "
+                  "LEFT JOIN near_closures x ON x.customer_gid = n.customer_gid AND x.member_no_key = n.member_no_key")
 MISSED_MATCH_MAX_LISTED = 200  # cases on screen; the count is always complete
 
 
@@ -2254,13 +2291,30 @@ def _sgt_day(text: str | None) -> str | None:
     return when.astimezone(SGT).strftime("%Y-%m-%d") if when is not None else None
 
 
+def missed_match_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every case and near-number line, oldest first, with ``closed``: None,
+    ``not_same`` (the owner's answer) or ``replaced``."""
+
+    near = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'near_numbers'").fetchone() is not None
+    return conn.execute(f"SELECT * FROM ({CASES_SQL}{' UNION ALL ' + NEAR_CASES_SQL if near else ''}) ORDER BY found_at, customer_gid, member_no_key").fetchall()
+
+
+def missed_match_ref(row: Mapping[str, Any], ref_key: str) -> str:
+    """The code the owner's email gives a case. A same-number case: the
+    customer's own ref. A near number: a ref of this customer and this
+    member together, so it fits no other case (row 71)."""
+
+    near = f"near:{row['customer_gid']}:{row['member_no_key']}"
+    return _keyed_ref(ref_key, "c", near if row["code"] == NEAR_NUMBER_CODE else row["customer_gid"])
+
+
 def _missed_match_view(row: Mapping[str, Any], ref_key: str) -> dict[str, Any]:
     """One case for the screen and the alert: keyed refs, masked numbers,
     days in Singapore time and the 2-word name rule's yes or no. Never a
     name, phone, email, customer GID or full MemberNo."""
 
     return {
-        "case_ref": _keyed_ref(ref_key, "c", row["customer_gid"]),
+        "case_ref": missed_match_ref(row, ref_key),
         "member_ref": _keyed_ref(ref_key, "m", row["member_no_key"]),
         "customer_masked": customer_masked(row["customer_gid"]),
         "member_no_masked": mask_last3(row["member_no"]),
@@ -2276,7 +2330,9 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
     """Read-only, as the digest (no lock, no migration, no login, no write):
     the open missed matches, oldest first. Open = not dismissed and neither
     the customer nor the member is linked (the effective links, so a link
-    made later by any route closes the case)."""
+    made later by any route closes the case). A near number also stays closed
+    after the link was undone (row 73): the sync holds both sides then, so
+    correcting the number would link nothing."""
 
     path = Path(root) / LEDGER_FILE
     conn = _open_read_only(path, "sync_ledger_missing", "sync_ledger_unreadable")
@@ -2288,6 +2344,7 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
             raise dl.DirectLocalError("sync_ledger_not_initialised")
         check_binding(meta, config)
         links = read_effective_links(conn, root)
+        undone = read_undone_pairs(conn, root)
     finally:
         conn.close()
     result: dict[str, Any] = {"status": "ok", "open_count": 0, "open": [], "dismissed": 0, "closed_by_link": 0}
@@ -2298,20 +2355,21 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
     try:
         _check_missed_matches(mm, meta["ledger_id"])
         try:
-            rows = mm.execute(
-                "SELECT c.*, d.customer_gid IS NOT NULL AS dismissed FROM cases c LEFT JOIN dismissals d ON d.customer_gid = c.customer_gid "
-                "ORDER BY c.found_at, c.customer_gid").fetchall()
+            rows = missed_match_rows(mm)
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
     finally:
         mm.close()
-    gids = {link[0] for link in links}
-    keys = {link[2] for link in links}
+    gids, keys = {link[0] for link in links}, {link[2] for link in links}
+    undone_gids, undone_keys = {gid for gid, _ in undone}, {key for _, key in undone}
     open_rows = []
     for row in rows:
-        if row["dismissed"]:
+        gid, key = row["customer_gid"], row["member_no_key"]
+        if row["closed"] == "not_same":
             result["dismissed"] += 1
-        elif row["customer_gid"] in gids or row["member_no_key"] in keys:
+        elif row["closed"] == "replaced":
+            continue  # its same-number case is counted instead
+        elif gid in gids or key in keys or (row["code"] == NEAR_NUMBER_CODE and (gid in undone_gids or key in undone_keys)):
             result["closed_by_link"] += 1
         else:
             open_rows.append(row)
@@ -2611,11 +2669,12 @@ class SyncLedger:
         return self.conn.execute(f"SELECT * FROM ({self.reader_links_sql()}) WHERE {column} = ?", (value,)).fetchone()
 
     def undo_file_takes(self, link_code: str) -> bool:
-        """The attached undo file can hold an undo of this link code (one
-        made before the code existed cannot, and is never changed)."""
+        """The attached undo file can hold an undo of this link code: any
+        code, or, in a file made before row 60, only the codes it names (such
+        a file is never changed)."""
 
         row = self.conn.execute("SELECT sql FROM lu.sqlite_master WHERE type = 'table' AND name = 'link_undos'").fetchone()
-        return row is not None and f"'{link_code}'" in row[0]
+        return row is not None and ("length(link_code)" in row[0] or f"'{link_code}'" in row[0])
 
     def voided_link(self, gid: str, key: str) -> bool:
         """An import link of either side was voided (its customer was deleted)."""
@@ -2624,7 +2683,7 @@ class SyncLedger:
             "SELECT 1 FROM lv.link_voids WHERE customer_gid = ? OR member_no_key = ? LIMIT 1", (gid, key)).fetchone() is not None
 
     def undone_links(self, gid: str, key: str) -> list[sqlite3.Row]:
-        """Undone hand links of this customer or this member (either side)."""
+        """Undone links of this customer or this member (either side)."""
 
         if not self.undos_attached:
             return []
@@ -2736,75 +2795,102 @@ class SyncLedger:
 
     def record_missed_match(self, gid: str, member_no: str, code: str, *, signed_up: datetime | None,
                             member_created: datetime | None, names_match: bool) -> bool:
-        """One case per customer. The first one found stays, but a
-        same-number case replaces a near number's while that one is not
-        dismissed. True when new or replaced."""
+        """One same-number case per customer (the first one found stays; it
+        closes the customer's near lines), and one line per near number. True
+        when new. A case that is not kept raises: never silently."""
 
         if code not in MISSED_MATCH_CODES:
             raise dl.DirectLocalError("missed_match_code_invalid")
         conn = self._missed_matches(create=True)
-        values = (member_no, member_no_key(member_no), code, dl.ts(signed_up) if signed_up else None,
-                  dl.ts(member_created) if member_created else None, 1 if names_match else 0, dl.ts(self.now()), gid)
+        key, now = member_no_key(member_no), dl.ts(self.now())
+        values = (gid, member_no, key, dl.ts(signed_up) if signed_up else None, dl.ts(member_created) if member_created else None,
+                  1 if names_match else 0, now)
         try:
-            cursor = conn.execute(
-                "INSERT OR IGNORE INTO cases(member_no, member_no_key, code, signed_up_at, member_created_at, names_match, found_at, "
-                "customer_gid) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", values)
-            if cursor.rowcount != 1 and code != NEAR_NUMBER_CODE:
-                cursor = conn.execute(
-                    "UPDATE cases SET member_no = ?, member_no_key = ?, code = ?, signed_up_at = ?, member_created_at = ?, names_match = ?, "
-                    "found_at = ? WHERE customer_gid = ? AND code = ? AND customer_gid NOT IN (SELECT customer_gid FROM dismissals)",
-                    (*values, NEAR_NUMBER_CODE))
-            if cursor.rowcount != 1:
-                kept = conn.execute("SELECT member_no_key, code FROM cases WHERE customer_gid = ?", (gid,)).fetchone()
-                if kept is None or (NEAR_NUMBER_CODE in (code, kept["code"]) and kept["member_no_key"] != member_no_key(member_no)):
-                    # Never silently not kept: OR IGNORE also drops a code that
-                    # a file made before the code existed does not take, and a
-                    # near number holds the sign-up, so an earlier case about
-                    # another member must not stand in for it. Nor may a near
-                    # number answered NOT SAME stand in for the right number.
-                    raise dl.DirectLocalError("missed_match_code_not_kept")
+            conn.execute("BEGIN IMMEDIATE")
+            for statement in dl._split_sql(NEAR_NUMBERS_SCHEMA):
+                conn.execute(statement)  # a file made before these tables
+            if code == NEAR_NUMBER_CODE:
+                added = conn.execute("INSERT OR IGNORE INTO near_numbers(customer_gid, member_no, member_no_key, signed_up_at, member_created_at, "
+                                     "names_match, found_at) VALUES (?, ?, ?, ?, ?, ?, ?)", values).rowcount == 1
+                if conn.execute("SELECT 1 FROM near_closures WHERE customer_gid = ? AND member_no_key = ?", (gid, key)).fetchone() is not None:
+                    raise dl.DirectLocalError("missed_match_code_not_kept")  # closed, but the sign-up is held for it again
+                conn.execute("COMMIT")
+                return added
+            added = conn.execute("INSERT OR IGNORE INTO cases(customer_gid, member_no, member_no_key, signed_up_at, member_created_at, names_match, "
+                                 "found_at, code) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*values, code)).rowcount == 1
+            kept = conn.execute("SELECT member_no_key FROM cases WHERE customer_gid = ?", (gid,)).fetchone()
+            near = "customer_gid = ? AND member_no_key NOT IN (SELECT member_no_key FROM near_closures WHERE customer_gid = ?)"
+            if kept is None or (kept["member_no_key"] != key and conn.execute(f"SELECT 1 FROM near_numbers WHERE {near}", (gid, gid)).fetchone()):
+                # An earlier case about another member must not stand in for
+                # this one while the owner is still told to correct a number.
+                raise dl.DirectLocalError("missed_match_code_not_kept")
+            conn.execute(f"INSERT INTO near_closures(customer_gid, member_no_key, reason, closed_at) SELECT customer_gid, member_no_key, 'replaced', ? "
+                         f"FROM near_numbers WHERE {near}", (now, gid, gid))
+            conn.execute("COMMIT")
+            return added
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
-        return cursor.rowcount == 1
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
 
-    def missed_match_case(self, customer_ref: str) -> sqlite3.Row | None:
-        """The case whose keyed customer ref is ``customer_ref`` (None when
-        there is none), with its ``dismissed`` flag."""
+    def missed_match_case(self, case_ref: str) -> sqlite3.Row | None:
+        """The case or near-number line with this ref (None when there is
+        none), with ``closed``."""
 
         conn = self._missed_matches(create=False)
         if conn is None:
             return None
-        rows = conn.execute("SELECT c.*, d.customer_gid IS NOT NULL AS dismissed FROM cases c "
-                            "LEFT JOIN dismissals d ON d.customer_gid = c.customer_gid").fetchall()
-        return next((row for row in rows if hmac.compare_digest(self.ref("c", row["customer_gid"]), customer_ref)), None)
+        ref_key = self.meta()["ref_key"]
+        return next((row for row in missed_match_rows(conn) if hmac.compare_digest(missed_match_ref(row, ref_key), case_ref)), None)
 
     def missed_match_dismissed(self, gid: str) -> bool:
+        """The owner said NOT SAME to this customer's same-number case."""
+
         conn = self._missed_matches(create=False)
         return conn is not None and conn.execute("SELECT 1 FROM dismissals WHERE customer_gid = ?", (gid,)).fetchone() is not None
 
-    def dismiss_missed_match(self, customer_ref: str, *, apply: bool) -> dict[str, Any]:
-        """The owner's "not the same person": the case closes for good (the
-        pair is never offered again and ``link-pair`` refuses it). Dry run
-        by default; ``apply`` adds the dismissal and reads it back."""
+    def near_numbers_not_same(self, gid: str) -> set[str]:
+        """The member keys the owner answered NOT SAME for this sign-up."""
 
-        if not isinstance(customer_ref, str) or not re.fullmatch(r"c-[0-9a-f]{%d}" % dl.MEMBER_REF_HEX, customer_ref):
+        conn = self._missed_matches(create=False)
+        try:
+            rows = [] if conn is None else missed_match_rows(conn)
+        except sqlite3.Error:
+            raise dl.DirectLocalError("missed_matches_unreadable") from None
+        return {row["member_no_key"] for row in rows
+                if row["customer_gid"] == gid and row["code"] == NEAR_NUMBER_CODE and row["closed"] == "not_same"}
+
+    def dismiss_missed_match(self, case_ref: str, *, apply: bool) -> dict[str, Any]:
+        """The owner's "not the same person" to the case with this ref: it
+        closes for good (a same-number pair is never offered again and
+        ``link-pair`` refuses it). Dry run by default; ``apply`` adds the
+        answer and reads it back."""
+
+        if not isinstance(case_ref, str) or not re.fullmatch(r"c-[0-9a-f]{%d}" % dl.MEMBER_REF_HEX, case_ref):
             raise dl.DirectLocalError("missed_match_ref_invalid")
-        row = self.missed_match_case(customer_ref)
+        row = self.missed_match_case(case_ref)
         if row is None:
             raise dl.DirectLocalError("missed_match_unknown")
-        if row["dismissed"]:
+        if row["closed"] == "replaced":
+            raise dl.DirectLocalError("missed_match_replaced")  # a late answer about a near number; the right number has its own case
+        if row["closed"] is not None:
             raise dl.DirectLocalError("missed_match_already_dismissed")
-        if self.reader_link_for(gid=row["customer_gid"]) is not None or self.reader_link_for(key=member_no_key(row["member_no"])) is not None:
+        gid, key, near = row["customer_gid"], row["member_no_key"], row["code"] == NEAR_NUMBER_CODE
+        if self.reader_link_for(gid=gid) is not None or self.reader_link_for(key=key) is not None or (near and self.undone_links(gid, key)):
             raise dl.DirectLocalError("missed_match_already_linked")
         case = _missed_match_view(row, self.meta()["ref_key"])
         if not apply:
             return {"status": "ok", "mode": "dry_run", "case": case}
         conn = self._missed_matches(create=False)
         try:
-            conn.execute("INSERT INTO dismissals(customer_gid, dismissed_at) VALUES (?, ?)", (row["customer_gid"], dl.ts(self.now())))
+            if near:
+                conn.execute("INSERT INTO near_closures(customer_gid, member_no_key, reason, closed_at) VALUES (?, ?, 'not_same', ?)", (gid, key, dl.ts(self.now())))
+            else:
+                conn.execute("INSERT INTO dismissals(customer_gid, dismissed_at) VALUES (?, ?)", (gid, dl.ts(self.now())))
         except sqlite3.Error:
             raise dl.DirectLocalError("missed_matches_unreadable") from None
-        return {"status": "ok", "mode": "applied", "case": case, "dismissed": self.missed_match_dismissed(row["customer_gid"])}
+        return {"status": "ok", "mode": "applied", "case": case, "dismissed": self.missed_match_case(case_ref)["closed"] == "not_same"}
 
     def watermark(self, name: str) -> str | None:
         row = self.conn.execute("SELECT value FROM watermarks WHERE name = ?", (name,)).fetchone()
@@ -2899,19 +2985,24 @@ class SyncEngine:
         # XT till status slice S4: the records the XT tool created, read once
         # per run (None: not read yet).
         self._xt_made: frozenset[tuple[str, str]] | None = None
+        self._changelog_read: bool | None = None  # row 68: what an early read in this run answered
 
     def _older_member_links(self, customer: ShopifyCustomer, digits: str, member: Ac2Member | None, candidates: Iterable[Ac2Member],
                             ref: str | None) -> bool:
         """#268 row 53: whether this sign-up links to this older member by
-        itself. False leaves the path the sync takes without the rule; the
-        doubt is counted (``older_member_doubt_<why>``, never a value)."""
+        itself. False leaves the path the sync takes without the rule."""
 
-        if member is None:
-            return False
+        return member is not None and self._older_member_doubt(customer, digits, member, candidates, ref) is None
+
+    def _older_member_doubt(self, customer: ShopifyCustomer, digits: str, member: Ac2Member, candidates: Iterable[Ac2Member],
+                            ref: str | None) -> str | None:
+        """The rule's first doubt, counted (``older_member_doubt_<why>``,
+        never a value)."""
+
         doubt = older_link_doubt(self.ledger, customer, digits, member, candidates, claims=lambda: load_claim_links(self.config))
         if doubt is not None:
             self.summary.count(f"older_member_doubt_{doubt}", ref)
-        return doubt is None
+        return doubt
 
     def _made_by_xt(self, gid: str, member_no: str) -> bool:
         """XT till status slice S4: the XT till status tool created this
@@ -3054,6 +3145,10 @@ class SyncEngine:
             self._prune_hold_clocks()
         if direction in ("both", "shopify_to_ac2"):
             self._resolve_uncertain("shopify_to_ac2")
+            if self.config.near_number_check_enabled:
+                # #268 row 68: a till member keyed since the last run must be
+                # known before a sign-up gets a member of its own.
+                self._changelog_read = self._read_changelog()
             self.shopify_to_ac2(started)
         if direction in ("both", "ac2_to_shopify"):
             self._resolve_uncertain("ac2_to_shopify")
@@ -4073,12 +4168,15 @@ class SyncEngine:
             (*LINK_PAIR_SKIP_CODES, mark, OLDER_MEMBER_RECHECKS_PER_RUN)).fetchall()
         for row in rows:
             self.summary.count("older_member_rechecked")
-            state, code = self._recheck_older_skip(row["customer_gid"], row["code"])
-            self._shopify_pending(row["customer_gid"], state, code)  # its new time: never looked at again
+            looked = self._recheck_older_skip(row["customer_gid"], row["code"])
+            if looked is None:
+                self.summary.count("older_member_recheck_postponed")
+                continue  # #268 row 69: not every check could be read; the next run looks again
+            self._shopify_pending(row["customer_gid"], *looked)  # its new time: never looked at again
 
-    def _recheck_older_skip(self, gid: str, code: str) -> tuple[str, str]:
+    def _recheck_older_skip(self, gid: str, code: str) -> tuple[str, str] | None:
         """One earlier skip; its new state and code (the old ones when
-        nothing changes)."""
+        nothing changes). None when the member core could not be read."""
 
         if self.ledger.link_for_gid(gid) is not None:
             return "DONE", "already_linked"
@@ -4096,7 +4194,10 @@ class SyncEngine:
         if self.ledger.reader_link_for(key=member_no_key(member.member_no)) is not None:
             self.summary.alert("member_linked_to_other_customer", ref, member_no=member.member_no)
             return "SKIPPED", "member_linked_to_other_customer"
-        if not self._older_member_links(customer, digits, member, candidates, ref):
+        doubt = self._older_member_doubt(customer, digits, member, candidates, ref)
+        if doubt == MEMBER_CORE_UNREADABLE:
+            return None
+        if doubt is not None:
             self._record_missed_match(customer, member, member.member_no, code, customer.registration_at or customer.created_at, ref)
             return "SKIPPED", code
         with self.ledger.tx() as conn:
@@ -4104,26 +4205,30 @@ class SyncEngine:
         self.summary.count(OLDER_MEMBER_LINK_CODE, self.ledger.ref("m", member_no_key(member.member_no)), "link")
         return "DONE", OLDER_MEMBER_LINK_CODE
 
-    def _near_number_member(self, customer: ShopifyCustomer, digits: str, signed_up: datetime) -> Ac2Member | None:
-        """#268 row 23: the till member whose MemberNo is one slip away from
+    def _near_number_members(self, customer: ShopifyCustomer, digits: str, signed_up: datetime) -> list[Ac2Member]:
+        """#268 row 23: the till members whose MemberNo is one slip away from
         this sign-up's number, keyed at most ``NEAR_NUMBER_WINDOW`` before or
         after it, active, in no link or open write, with partly the same name
-        (the nearest in time). Till members are known from the ChangeLog
+        and no NOT SAME from the owner (nearest in time first). Till members are known from the ChangeLog
         queue; AutoCount is read only for the few numbers that are near."""
 
         rows = self.ledger.conn.execute("SELECT member_no FROM ac2_pending WHERE updated_at >= ? ORDER BY updated_at DESC",
                                         (dl.ts(signed_up - NEAR_NUMBER_WINDOW),)).fetchall()
-        numbers = [row["member_no"] for row in rows if near_member_no(row["member_no"], digits)
+        try:
+            not_same = self.ledger.near_numbers_not_same(customer.gid)
+        except dl.DirectLocalError:
+            not_same = set()  # hold rather than create; recording the case raises the alert
+        numbers = [row["member_no"] for row in rows if near_member_no(row["member_no"], digits) and member_no_key(row["member_no"]) not in not_same
                    and self.ledger.link_for_member(row["member_no"]) is None and self.ledger.open_write_for_member(row["member_no"]) is None]
         if not numbers:
-            return None
+            return []
         numbers = numbers[:PENDING_LOOKUP_BATCH]
         keys = {member_no_key(number) for number in numbers}
         full_name = shopify_full_name(customer.first_name, customer.last_name)
         found = [m for m in self.ac2.lookup(None, numbers)
                  if member_no_key(m.member_no) in keys and (m.is_active or "").strip() == "T" and m.created_at is not None
                  and abs(m.created_at - signed_up) <= NEAR_NUMBER_WINDOW and names_partly_match(full_name, m.name)]
-        return min(found, key=lambda m: abs(m.created_at - signed_up), default=None)
+        return sorted(found, key=lambda m: abs(m.created_at - signed_up))
 
     def _watch_sync_created_members(self) -> None:
         """Round 6: a member staff make by hand AFTER the sync created one for
@@ -4194,6 +4299,13 @@ class SyncEngine:
             # tool created for this very customer (a traveller who signs up
             # later): linked, not left for an operator.
             decision = Decision("LINK", XT_CREATED_LINK_CODE, decision.member_no)
+        if self.config.older_member_link_enabled and decision.action == "LINK" and decision.code == "phone_and_name_match":
+            # #268 row 70 (INT-AUT268-027): the name alone no longer links an
+            # older member; the older-member rule below decides, or the owner.
+            member = next(r for r in candidates if member_no_key(r.member_no) == member_no_key(decision.member_no))
+            gap = self._outside_window(member, instant)
+            if gap is not None and not self._made_by_xt(gid, decision.member_no):
+                decision = Decision("SKIP", gap, decision.member_no)
         if self.config.older_member_link_enabled and decision.action == "SKIP" and decision.code in LINK_PAIR_SKIP_CODES:
             if self.ledger.reader_link_for(key=member_no_key(decision.member_no)) is not None:
                 # #268 row 53: already someone's. A case would count as closed
@@ -4224,16 +4336,18 @@ class SyncEngine:
             else:
                 self.summary.count(decision.code, ref)
             return
-        if self.config.near_number_check_enabled and decision.action == "CREATE" and digits is not None and not self.ledger.missed_match_dismissed(gid):
-            near = self._near_number_member(customer, digits, instant)
-            if near is not None:
+        if self.config.near_number_check_enabled and decision.action == "CREATE" and digits is not None:
+            near = self._near_number_members(customer, digits, instant)
+            if near:
                 # #268 row 23: probably this person, keyed with a slip. Never
                 # linked and no second member made while the owner's case is
                 # open: it ends when staff correct the number (the normal match
-                # links it) or the owner says NOT SAME (created as usual).
+                # links it) or the owner says NOT SAME to each such member
+                # (created as usual).
                 self._shopify_pending(gid, "PENDING", "near_number_waiting")
                 self.summary.count("near_number_waiting", ref)
-                self._record_missed_match(customer, near, near.member_no, NEAR_NUMBER_CODE, instant, ref)
+                for member in near:
+                    self._record_missed_match(customer, member, member.member_no, NEAR_NUMBER_CODE, instant, ref)
                 return
         immediate = False
         if decision.action == "CREATE" and self.ledger.now() < deferred_create_cutoff(instant, self.config.deferred_create_local_time):
@@ -4296,6 +4410,14 @@ class SyncEngine:
             self.summary.count("member_no_held_by_open_write", ref)
             return
         self._create_in_ac2(customer, digits, decision, member_ref, immediate=immediate, signed_up=instant)
+
+    def _outside_window(self, member: Ac2Member, signed_up: datetime | None) -> str | None:
+        """Why this member's created time does not show it is the sign-up's
+        (a ``LINK_PAIR_SKIP_CODES`` code), or None inside the window."""
+
+        if member.created_at is None or signed_up is None:
+            return "created_time_missing"
+        return "memberno_exists_outside_window" if abs(member.created_at - signed_up) > timedelta(minutes=self.config.memberno_link_window_minutes) else None
 
     def _member_no_taken(self, numbers: list[str]) -> set[str]:
         """Keys of the numbers held in AC2 (trimmed, case-insensitive) or by
@@ -4458,15 +4580,23 @@ class SyncEngine:
 
     # -- AC2 -> Shopify ----------------------------------------------------------
     def ac2_to_shopify(self) -> None:
+        if self._read_changelog() if self._changelog_read is None else self._changelog_read:
+            self._process_ac2_pending()
+
+    def _read_changelog(self) -> bool:
+        """Queue the members inserted in AutoCount since the last read. False
+        when the queue is not to be decided this run (reads are off, the
+        first run, or the numbering went backwards)."""
+
         column = self.config.changelog_xml_column
         if column is None:
             self.summary.count("changelog_column_unconfigured")
-            return
+            return False
         overlap = self.config.changelog_overlap
         watermark = self.ledger.watermark("ac2_changelog_id")
         if watermark is None:
             self._initialise_changelog(column, overlap)
-            return
+            return False
         current = int(watermark)
         self._baseline_overlap(column, current, overlap)
         after = max(current - overlap, 0) if overlap else current
@@ -4475,7 +4605,7 @@ class SyncEngine:
             # ChangeLog numbering went backwards (reseed or restore): refuse,
             # never reset the watermark automatically.
             self.summary.alert("changelog_id_reset_detected")
-            return
+            return False
         unparsed = 0
         for row_id, xml_text in sorted(rows, key=lambda item: item[0]):
             if self.ledger.conn.execute("SELECT 1 FROM changelog_seen WHERE id = ?", (row_id,)).fetchone() is not None:
@@ -4528,7 +4658,7 @@ class SyncEngine:
                     current = row_id
         with self.ledger.tx() as conn:
             conn.execute("DELETE FROM changelog_seen WHERE id <= ?", (current - overlap,))  # never re-read again
-        self._process_ac2_pending()
+        return True
 
     def _initialise_changelog(self, column: str, overlap: int) -> None:
         """First run: start from the current highest ID (history is the
@@ -4734,6 +4864,10 @@ class SyncEngine:
                         self.summary.alert("shopify_customer_linked_to_other_member", ref, member_no=member.member_no)
                 elif self._held_by_open_write(customer.gid, member, key, ref):
                     pass
+                elif self.config.older_member_link_enabled:
+                    # #268 row 70: as the sign-up side; the name alone links
+                    # only a member keyed within the window.
+                    self._ac2_member_by_time(row, member, customer, key, ref, code="shopify_phone_and_name_match")
                 else:
                     with self.ledger.tx() as conn:
                         self.ledger.add_link(conn, customer.gid, member.member_no, "matched", "shopify_phone_and_name_match")
@@ -4824,7 +4958,8 @@ class SyncEngine:
             return True
         return False
 
-    def _ac2_member_by_time(self, row: sqlite3.Row, member: Ac2Member, customer: ShopifyCustomer, key: str, ref: str) -> None:
+    def _ac2_member_by_time(self, row: sqlite3.Row, member: Ac2Member, customer: ShopifyCustomer, key: str, ref: str,
+                            code: str = "memberno_and_created_time_match") -> None:
         """Round 8 (G2 H1): an AC2 member whose MemberNo is exactly the phone
         of a Shopify customer is never created in Shopify and never judged by
         name (staff typing is unreliable). The Shopify -> AC2 rule decides:
@@ -4832,7 +4967,8 @@ class SyncEngine:
         the window apart; otherwise held with an alert. A sign-up whose
         start_date metafield is not readable yet is held (alert) for the same
         bounded wait as Shopify -> AC2, after which Customer.createdAt stands
-        in, as it does there."""
+        in, as it does there. ``code``: the link's code inside the window
+        (#268 row 70: also for a member that holds the phone and the name)."""
 
         if (link := self.ledger.link_for_gid(customer.gid)) is not None:
             code = "possible_duplicate_member" if link["origin"] == "created_in_ac2" else "shopify_customer_linked_to_other_member"
@@ -4850,9 +4986,8 @@ class SyncEngine:
             return
         signed_up = signed_up or full.created_at
         digits = phone_member_no(full.phone)[0]
-        if (self.config.older_member_link_enabled and digits is not None
-                and (member.created_at is None or signed_up is None
-                     or abs(member.created_at - signed_up) > timedelta(minutes=self.config.memberno_link_window_minutes))
+        gap = self._outside_window(member, signed_up)
+        if (self.config.older_member_link_enabled and digits is not None and gap is not None
                 and not self._made_by_xt(customer.gid, member.member_no)
                 and self._older_member_links(full, digits, member, self.ac2.lookup(digits, []), ref)):
             # #268 row 53: keyed days after the sign-up, and the same person.
@@ -4861,17 +4996,11 @@ class SyncEngine:
             self._ac2_done(key, "DONE", OLDER_MEMBER_LINK_CODE)
             self.summary.count(OLDER_MEMBER_LINK_CODE, ref, "link")
             return
-        if member.created_at is None or signed_up is None:
-            self._ac2_done(key, "SKIPPED", "created_time_missing")
-            self.summary.alert("created_time_missing", ref, member_no=member.member_no)
-            self._record_missed_match(full, member, member.member_no, "created_time_missing", signed_up, ref)
-            return
-        code = "memberno_and_created_time_match"
-        if abs(member.created_at - signed_up) > timedelta(minutes=self.config.memberno_link_window_minutes):
-            if not self._made_by_xt(customer.gid, member.member_no):
-                self._ac2_done(key, "SKIPPED", "memberno_exists_outside_window")
-                self.summary.alert("memberno_exists_outside_window", ref, member_no=member.member_no)
-                self._record_missed_match(full, member, member.member_no, "memberno_exists_outside_window", signed_up, ref)
+        if gap is not None:
+            if gap == "created_time_missing" or not self._made_by_xt(customer.gid, member.member_no):
+                self._ac2_done(key, "SKIPPED", gap)
+                self.summary.alert(gap, ref, member_no=member.member_no)
+                self._record_missed_match(full, member, member.member_no, gap, signed_up, ref)
                 return
             code = XT_CREATED_LINK_CODE  # XT till status slice S4, as in _register
         with self.ledger.tx() as conn:
@@ -4991,6 +5120,12 @@ def _ac2_phone(member: Ac2Member) -> str | None:
     return digits
 
 
+# Row 63: what else staff put inside a "+" number: long dashes, square
+# brackets, more pluses, and a slash between groups of 2 or more digits (one
+# digit after a slash is a second person or number, never part of this one).
+_PLUS_NUMBER_EXTRA_RE = re.compile(r"[\u2013\u2014\[\]+]|/(?=[0-9]{2})")
+
+
 # A foreign number in full: "+" and 9-15 digits, or 10-15 digits alone. 9
 # digits alone are not read: till generator numbers and Singapore numbers
 # with one digit too many look the same. Digits only, so a number with
@@ -5010,10 +5145,11 @@ def _plus_member_no(member: Ac2Member) -> str | None:
     """#268 row 43: the number a ``+`` MemberNo holds, whatever MobilePhone
     says. Only for "is this member's number that phone?", so it also reads
     the shapes the import never sends (spaces, brackets, also around the
-    ``+``, 8 digits)."""
+    ``+``, 8 digits; #268 row 63: the ones above and a ``(0)`` after the
+    country code). The bridge's lookup tidies a MemberNo the same way."""
 
-    number = _PHONE_SEPARATORS_RE.sub("", member.member_no)
-    return phone_member_no(number)[0] if number.startswith("+") else None
+    number = _PHONE_SEPARATORS_RE.sub("", member.member_no.replace("(0)", "", 1).replace("[", "(").replace("]", ")"))
+    return phone_member_no("+" + _PLUS_NUMBER_EXTRA_RE.sub("", number))[0] if number.startswith("+") else None
 
 
 # A Singapore number at the start of a MemberNo, however staff typed it: an
@@ -5034,7 +5170,9 @@ def _typed_sg_member_no(member: Ac2Member) -> str | None:
     known = _plus_member_no(member) or _foreign_member_no(member)
     if known is None:
         text = "".join("-" if unicodedata.category(ch) == "Pd" or ch == "\u2212" else ch for ch in unicodedata.normalize("NFKC", member.member_no)).strip()
-        tidy = _PHONE_SEPARATORS_RE.sub("", text)
+        # Row 61: a number with a word after it is read as the number alone.
+        number = re.split(r"[^\W\d_]", text, maxsplit=1)[0]
+        tidy = _PHONE_SEPARATORS_RE.sub("", number if any(ch.isdigit() for ch in number) else text)
         known = phone_member_no("+" + tidy[2:] if tidy.startswith("00") else tidy)[0]
         if known is None or (len(known) == 9 and not tidy.startswith(("+", "00"))):
             # Not one number (or 9 digits alone: a Singapore number and one
@@ -6524,14 +6662,15 @@ LINK_PAIR_SKIP_CODES = ("memberno_exists_outside_window", "created_time_missing"
 LINK_UNDONE_CODE = "link_undone"
 # #268 row 53: the sync's own link of a sign-up to an older member.
 OLDER_MEMBER_LINK_CODE = "older_member_phone_and_name"
+MEMBER_CORE_UNREADABLE = "member_core_unreadable"  # the one doubt that passes by itself
 OLDER_MEMBER_RECHECK_MARK = "older_member_recheck_from"
 OLDER_MEMBER_RECHECKS_PER_RUN = 20
-# The links ``link-pair --undo`` takes back.
-UNDO_LINK_CODES = (LINK_PAIR_CODE, OLDER_MEMBER_LINK_CODE)
 NEAR_NUMBER_WINDOW = timedelta(days=1)
 # What an undo cannot take back: the tools act on a link in their own
-# systems, and the undo only removes the link from every tool's view.
-LINK_UNDO_NOT_TAKEN_BACK = ("shopify_customer_tags", "member_discount", "autocount_member_type")
+# systems, and the undo only removes the link from every tool's view. The two
+# customer tags, and with them the member and birthday discounts, do come off:
+# the tags tool reads the undo (``tags_and_discount`` in the undo's answer).
+LINK_UNDO_NOT_TAKEN_BACK = ("autocount_member_type",)
 _REF_RE = {kind: re.compile(r"%s-[0-9a-f]{%d}" % (kind, dl.MEMBER_REF_HEX)) for kind in ("c", "m")}
 
 
@@ -6588,7 +6727,7 @@ def older_link_doubt(ledger: SyncLedger, customer: ShopifyCustomer, digits: str,
     if not ledger.undo_file_takes(OLDER_MEMBER_LINK_CODE):
         return "undo_file_old"
     gid, key = customer.gid, member_no_key(member.member_no)
-    if ledger.missed_match_dismissed(gid):
+    if ledger.missed_match_dismissed(gid) or ledger.near_numbers_not_same(gid):
         return "dismissed"
     if ledger.undone_links(gid, key):
         return "undone"
@@ -6599,7 +6738,7 @@ def older_link_doubt(ledger: SyncLedger, customer: ShopifyCustomer, digits: str,
     except (dl.DirectLocalError, OSError, sqlite3.Error):
         known = None
     if known is None:
-        return "member_core_unreadable"
+        return MEMBER_CORE_UNREADABLE
     return link_blocker(ledger, known, gid, member.member_no, same_claim_ok=True)
 
 
@@ -6609,7 +6748,8 @@ def link_pair(ledger: SyncLedger, config: SyncConfig, *, shopify: Any, ac2: Any,
     ``customer_ref`` (keyed refs, as the missed-match email and the digest
     show them) that the sync skipped with ``memberno_exists_outside_window``
     or ``created_time_missing``. Refused unless the customer's mobile number
-    is exactly the member's MemberNo (one form only in AutoCount), neither
+    is exactly the member's MemberNo (one form only in AutoCount) or, for a
+    pair kept as such a case, its own mobile number, neither
     side is linked in this ledger or in the member core's active claim
     links, staff never unlinked the pair, the owner did not dismiss it and
     no write is open for either. Dry run by default; ``apply`` adds the one
@@ -6653,18 +6793,20 @@ def link_pair(ledger: SyncLedger, config: SyncConfig, *, shopify: Any, ac2: Any,
         raise dl.DirectLocalError("link_pair_phone_missing")
     candidates = ac2.lookup(digits, [])
     exact = list({member_no_key(r.member_no): r for r in phone_member_rows(candidates, digits)}.values())
-    if not exact:
-        raise dl.DirectLocalError("link_pair_phone_not_member_no")
     if len(exact) > 1:
         raise dl.DirectLocalError("link_pair_memberno_conflict")  # both number forms are MemberNos: staff fix AutoCount first
-    member = exact[0]
+    # #268 row 70: or the named member holds the number in its mobile box; that
+    # one only when the skip, the case or the undone link is about this member.
+    member = next((r for r in [*exact, *(r for r in candidates if phone_member_no(r.mobile_phone)[0] == digits)]
+                   if hmac.compare_digest(ledger.ref("m", member_no_key(r.member_no)), member_ref)), None)
+    if member is None:
+        raise dl.DirectLocalError("link_pair_member_mismatch" if exact else "link_pair_phone_not_member_no")
     key = member_no_key(member.member_no)
-    if not hmac.compare_digest(ledger.ref("m", key), member_ref):
-        raise dl.DirectLocalError("link_pair_member_mismatch")
     shopify_row = conn.execute("SELECT state, code FROM shopify_pending WHERE customer_gid = ?", (gid,)).fetchone()
     ac2_row = conn.execute("SELECT state, code FROM ac2_pending WHERE member_no_key = ?", (key,)).fetchone()
     case = mm.execute("SELECT code, member_no_key FROM cases WHERE customer_gid = ?", (gid,)).fetchone() if mm is not None else None
-    skipped = [row["code"] for row in (shopify_row, ac2_row) if row is not None and row["state"] == "SKIPPED"]
+    own_number = any(member_no_key(r.member_no) == key for r in exact)
+    skipped = [row["code"] for row in (shopify_row if own_number else None, ac2_row) if row is not None and row["state"] == "SKIPPED"]
     if case is not None and case["member_no_key"] == key:
         skipped.append(case["code"])
     undone = ledger.undone_links(gid, key)
@@ -6721,14 +6863,15 @@ def link_pair(ledger: SyncLedger, config: SyncConfig, *, shopify: Any, ac2: Any,
 
 
 def undo_link_pair(ledger: SyncLedger, *, claims: ClaimLinks | None, customer_ref: str, member_ref: str, apply: bool) -> dict[str, Any]:
-    """Undo one hand link (``link-pair``'s own, code ``owner_link_after_skip``)
-    or one link of the older-member rule (``older_member_phone_and_name``):
-    one undo record, after which every reader treats both sides as unlinked
-    and the sync keeps both held (only another ``link-pair`` links them
-    again). Dry run by default and at any time; ``apply`` only after the
-    undo readers-ready mark, under the ledger lock, read back. It cannot
-    take back what a tool already did from the link (tags, a discount, an
-    AutoCount change): it lists what it can see of those for a hand check."""
+    """Undo one link of any kind (#268 row 60: a match by time, by name or by
+    the first-link pass, a create, a hand link, the older-member rule): one
+    undo record, after which every reader treats both sides as unlinked and
+    the sync keeps both held (only another ``link-pair`` links them again).
+    Dry run by default and at any time; ``apply`` only after the undo
+    readers-ready mark, under the ledger lock, read back. The tags tool takes
+    the customer's member tags off at its next run, and the discount with
+    them, unless the member core still claims a member for the customer. An
+    AutoCount change is not taken back: it is listed for a hand check."""
 
     if not isinstance(customer_ref, str) or not _REF_RE["c"].fullmatch(customer_ref) \
             or not isinstance(member_ref, str) or not _REF_RE["m"].fullmatch(member_ref):
@@ -6746,8 +6889,8 @@ def undo_link_pair(ledger: SyncLedger, *, claims: ClaimLinks | None, customer_re
             raise dl.DirectLocalError("link_pair_undo_link_unknown")  # no link (or already undone) for this customer
         if not hmac.compare_digest(ledger.ref("m", row["member_no_key"]), member_ref):
             raise dl.DirectLocalError("link_pair_member_mismatch")
-        if row["code"] not in UNDO_LINK_CODES:
-            raise dl.DirectLocalError("link_pair_undo_not_hand_link")  # a match by time, an import or a create is not undone here
+        if ledger.undos_attached and not ledger.undo_file_takes(row["code"]):
+            raise dl.DirectLocalError("link_pair_undo_file_old")  # made by a copy that undid only hand and older-member links
         if conn.execute("SELECT 1 FROM writes WHERE (customer_gid = ? OR member_no_key = ?) AND state IN ('INTENT', 'UNCERTAIN') LIMIT 1",
                         (row["customer_gid"], row["member_no_key"])).fetchone() is not None:
             raise dl.DirectLocalError("link_pair_open_write")
@@ -6761,6 +6904,8 @@ def undo_link_pair(ledger: SyncLedger, *, claims: ClaimLinks | None, customer_re
         "status": "ok", "mode": "apply" if apply else "dry_run", "result": "would_undo",
         "customer_ref": customer_ref, "member_ref": member_ref, "customer_masked": customer_masked(gid),
         "member_no_masked": mask_last3(row["member_no"]), "linked_day": _sgt_day(row["created_at"]),
+        "link_code": row["code"], "link_origin": row["origin"],
+        "tags_and_discount": "kept_by_member_core_claim" if claims.by_gid.get(gid) is not None else "come_off_at_next_tags_run",
         "not_taken_back": list(LINK_UNDO_NOT_TAKEN_BACK),
         "seen": {"member_core_claim": claims.by_gid.get(gid) is not None or claims.by_key.get(key) is not None,
                  "sync_writes_since_link": writes},
@@ -6931,11 +7076,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--until", help="backfill-members-report: a sitting's end, YYYY-MM-DDTHH:MM:SSZ")
     # #268 rows 22 and 23: the keyed member ref (m-...) of link-pair.
     parser.add_argument("--member-ref", help="link-pair: the AutoCount member's keyed ref (m-..., from the missed-match email)")
-    parser.add_argument("--undo", action="store_true", help="link-pair: undo the hand link or older-member link of this pair instead (dry run unless --apply)")
+    parser.add_argument("--undo", action="store_true", help="link-pair: undo the link of this pair instead, however it was made (dry run unless --apply)")
     parser.add_argument("--out", help="backfill-members-report: the report's file name inside the state root's import_reports folder (never a path or stdout)")
     # #268 PR-B (I3).
     parser.add_argument("--customer-ref", help="void-import-link: the c-... ref of one created customer, from backfill-members-report's screen; "
-                        "dismiss-missed-match and link-pair: the case's customer ref (c-..., from the missed-match email)")
+                        "dismiss-missed-match and link-pair: the case's ref (c-..., from the missed-match email)")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)

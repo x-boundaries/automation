@@ -194,8 +194,8 @@ $script:XbDlLookupSqlPrefix = "SELECT (SELECT TOP 50 MemberNo AS member_no, Name
 $script:XbDlLookupSqlSuffix = " ORDER BY MemberNo FOR JSON PATH, INCLUDE_NULL_VALUES)"
 $script:XbDlLookupKey = "UPPER(LTRIM(RTRIM(MemberNo))) = ?"
 $script:XbDlLookupMobile = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(MobilePhone, ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '') = ?"
-# #268 row 56: the third condition of the phone block, a MemberNo tidied as MobilePhone is.
-$script:XbDlLookupTyped = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(MemberNo, ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '') = ?"
+# #268 rows 56 and 63: the third condition of the phone block, a MemberNo tidied of what staff type around a number.
+$script:XbDlLookupTyped = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(MemberNo, '(0)', ''), '/', ''), '[', ''), ']', ''), CHAR(9), ''), NCHAR(160), ''), NCHAR(8211), ''), NCHAR(8212), ''), ' ', ''), '-', ''), '+', ''), '(', ''), ')', ''), '.', '') = ?"
 $script:XbDlLookupEmbedded = "CHARINDEX(?, MemberNo) > 0"
 $script:XbDlLookupNumber = "UPPER(LTRIM(RTRIM(MemberNo))) = UPPER(LTRIM(RTRIM(?)))"
 $script:XbDlLookupEmail = "LOWER(LTRIM(RTRIM(EmailAddress))) = LOWER(?)"

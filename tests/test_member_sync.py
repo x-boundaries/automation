@@ -243,7 +243,7 @@ class FakeAc2:
         for m in self.members:
             key = sync.member_no_key(m.member_no)
             mobile = "".join(ch for ch in (m.mobile_phone or "") if ch.isdigit())
-            typed = "".join(ch for ch in m.member_no if ch not in " -+().")  # the bridge's REPLACE list
+            typed = "".join(ch for ch in m.member_no.replace("(0)", "") if ch not in " -+()./[]\t\u00a0\u2013\u2014")  # the bridge's REPLACE list
             if (phone_digits and (key in {phone_digits, local_digits} or mobile in {phone_digits, local_digits} or typed == phone_digits)) or (
                     local_digits and local_digits in m.member_no) or key in keys:
                 found.append(m)
@@ -2548,7 +2548,10 @@ class PlusMemberNoSignUpTests(SyncTestCase):
     def typed_with_gaps(digits: str) -> tuple[str, ...]:
         code, rest = digits[:2], digits[2:]
         return (f"+{code} {rest}", f"+{code}-{rest}", f"+{code} {rest[:4]} {rest[4:]}", f"+{code}-{rest[:4]}-{rest[4:]}",
-                f"+{code}.{rest[:4]}.{rest[4:]}", f"+({code}) {rest[:4]}-{rest[4:]}", f"(+{code}) {rest[:4]} {rest[4:]}", f"+ {code} ({rest})")
+                f"+{code}.{rest[:4]}.{rest[4:]}", f"+({code}) {rest[:4]}-{rest[4:]}", f"(+{code}) {rest[:4]} {rest[4:]}", f"+ {code} ({rest})",
+                # row 63
+                f"+{code}\u2013{rest[:4]}\u2014{rest[4:]}", f"+{code}\u00a0{rest}", f"+{code}\t{rest}", f"+{code}/{rest[:4]}/{rest[4:]}", f"+{code} [{rest}]",
+                f"[+{code}] {rest}", f"+{code}(0){rest}", f"+{code} (0) {rest}", f"++{code}{rest}", f"+{code} +{rest}")
 
     def test_no_second_member_when_the_plus_number_is_typed_with_gaps(self):
         # PR 596 review M1: the reviewer's 32 cases (the first four shapes), and dots and brackets.
@@ -2575,7 +2578,7 @@ class PlusMemberNoSignUpTests(SyncTestCase):
 
     def test_a_number_that_only_looks_alike_when_tidied_is_another_person(self):
         # The lookup finds these; the rule reads the number itself. No "+": as before, a new member.
-        for typed in ("60-12000000-1", "(60) 120 000 001"):
+        for typed in ("60-12000000-1", "(60) 120 000 001", plus(FOREIGN_DIGITS) + "/2", plus(FOREIGN_DIGITS[:-2]) + "/" + FOREIGN_DIGITS[-2:] + "/3"):
             with self.subTest(shape=re.sub("[0-9]", "9", typed)):
                 self.fresh()
                 self.sign_up(typed, plus(FOREIGN_DIGITS), first="Bravo", last="Other")
@@ -10149,6 +10152,16 @@ class ImportTypedSingaporeNumberTests(ImportTestCase):
                     self.import_call(apply=True)
                     self.assertEqual([c["phone"] for c in self.shopify.created], [plus(digits)])
 
+    def test_a_foreign_number_in_fours_with_a_word_after_it_is_not_a_singapore_number(self):  # row 61
+        head = "86" + "12" + "0000"  # the first 8 digits read alone are a Singapore number
+        for word in ("AT", " AT", " (AT)", "-AT"):
+            with self.subTest(word=word):
+                self.fresh()
+                self.add(f"{head[:4]} {head[4:]} 0001{word}", "Bravo Other", phone=None, email=None)
+                self.add(head + "0002", phone=None, email=em(1))
+                self.import_call(apply=True)
+                self.assertEqual([item["phone"] for item in self.shopify.created], [plus(head + "0002")])
+
     def test_a_foreign_number_typed_with_gaps_is_not_a_singapore_number(self):
         # Two foreign numbers with the same first 8 digits, one of them typed with gaps, brackets or words.
         head, tail = FOREIGN_DIGITS[:8], FOREIGN_DIGITS[8:]
@@ -11737,7 +11750,8 @@ class LinkUndoTests(SyncTestCase):
         dry = self.undo()
         self.assertEqual(dry, {"status": "ok", "mode": "dry_run", "result": "would_undo", "customer_ref": self.cref, "member_ref": self.mref,
                                "customer_masked": "***020", "member_no_masked": "*******" + sg(20)[-3:], "linked_day": "2026-10-24",
-                               "not_taken_back": ["shopify_customer_tags", "member_discount", "autocount_member_type"],
+                               "link_code": "owner_link_after_skip", "link_origin": "matched", "tags_and_discount": "come_off_at_next_tags_run",
+                               "not_taken_back": ["autocount_member_type"],
                                "seen": {"member_core_claim": False, "sync_writes_since_link": 0}})
         self.assert_no_pii(dry)
         result = self.undo(apply=True)
@@ -11761,7 +11775,8 @@ class LinkUndoTests(SyncTestCase):
             conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
                          "VALUES ('w-9', 'ac2_to_shopify', ?, ?, ?, 'RESOLVED', NULL, ?, ?)",
                          (gid(20), sg(20), sync.member_no_key(sg(20)), dl.ts(self.now + timedelta(hours=1)), dl.ts(self.now)))
-        self.assertEqual(self.undo()["seen"], {"member_core_claim": True, "sync_writes_since_link": 1})
+        dry = self.undo()
+        self.assertEqual((dry["seen"], dry["tags_and_discount"]), ({"member_core_claim": True, "sync_writes_since_link": 1}, "kept_by_member_core_claim"))
 
     def test_the_sync_never_links_or_creates_an_undone_pair_by_itself(self):
         self.linked_and_undone()
@@ -11805,14 +11820,56 @@ class LinkUndoTests(SyncTestCase):
         self.assertEqual(self.code(lambda: self.undo(cref="c-" + "0" * 20)), "link_pair_undo_link_unknown")
         self.assertEqual(self.code(lambda: self.undo(mref="m-" + "0" * 20)), "link_pair_member_mismatch")
         with self.ledger.tx() as conn:
-            self.ledger.add_link(conn, gid(25), sg(25), "matched", "memberno_and_created_time_match")
-        self.assertEqual(self.code(lambda: self.undo(self.ledger.ref("c", gid(25)), self.ledger.ref("m", sync.member_no_key(sg(25))))),
-                         "link_pair_undo_not_hand_link")
-        with self.ledger.tx() as conn:
             conn.execute("INSERT INTO writes(write_id, direction, customer_gid, member_no, member_no_key, state, code, created_at, updated_at) "
                          "VALUES ('w-1', 'ac2_to_shopify', NULL, ?, ?, 'UNCERTAIN', NULL, 'x', 'x')", (sg(20), sync.member_no_key(sg(20))))
         self.assertEqual(self.code(lambda: self.undo(apply=True)), "link_pair_open_write")
         self.assertEqual(self.reader_links()[gid(20)], sg(20))
+
+    def test_a_link_of_any_kind_is_undone_by_the_one_command(self):  # row 60
+        self.ledger.mark_undo_readers_ready()
+        kinds = (("matched", "memberno_and_created_time_match"), ("matched", "phone_and_name_match"), ("matched", "shopify_phone_and_name_match"),
+                 ("matched", "initial_link_member_no"), ("matched", "linked_existing_shopify_customer_by_email"), ("matched", sync.XT_CREATED_LINK_CODE),
+                 ("matched", sync.OLDER_MEMBER_LINK_CODE), ("matched", sync.LINK_PAIR_CODE), ("created_in_ac2", "new_member_phone"),
+                 ("created_in_shopify", "bf2_created"))
+        for n, (origin, code) in enumerate(kinds, start=40):
+            with self.subTest(code=code):
+                with self.ledger.tx() as conn:
+                    self.ledger.add_link(conn, gid(n), sg(n), origin, code)
+                refs = (self.ledger.ref("c", gid(n)), self.ledger.ref("m", sync.member_no_key(sg(n))))
+                dry = self.undo(*refs)
+                self.assertEqual((dry["result"], dry["link_origin"], dry["link_code"]), ("would_undo", origin, code))
+                self.assertIn(gid(n), self.reader_links())  # a dry run changes nothing
+                self.assertEqual(self.undo(*refs, apply=True)["result"], "undone")
+                self.assertNotIn(gid(n), self.reader_links())
+                self.assertIsNotNone(self.ledger.link_for_gid(gid(n)))  # the sync still holds both sides
+                self.assertEqual(self.code(lambda: self.undo(*refs, apply=True)), "link_pair_undo_link_unknown")
+
+    def test_a_link_by_the_window_and_by_the_first_link_pass_undone_stays_undone(self):  # row 60
+        self.ledger.mark_undo_readers_ready()
+        self.shopify.add(replace(customer(41), created_at=self.now))
+        self.shopify.customers[gid(41)] = replace(self.shopify.customers[gid(41)], registration_at=self.now)
+        self.ac2.add(sync.Ac2Member(sg(41), "SOMEONE ELSE", None, created_at=self.now))
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.ledger.link_for_gid(gid(41))["code"], "memberno_and_created_time_match")
+        refs = (self.ledger.ref("c", gid(41)), self.ledger.ref("m", sync.member_no_key(sg(41))))
+        self.undo(*refs, apply=True)
+        for _ in range(2):
+            self.now += timedelta(days=1)
+            self.run_sync("both")
+            self.assertEqual((self.reader_links(), self.ac2.creates, self.shopify.created), ({}, [], []))
+        self.assertEqual(self.link(*refs, apply=True)["result"], "linked")  # the undo itself was the mistake
+
+    def test_an_undo_file_made_before_row_60_refuses_the_links_it_cannot_hold(self):
+        old = sync.LINK_UNDOS_SCHEMA.replace("length(link_code) BETWEEN 1 AND 80", "link_code IN ('owner_link_after_skip', 'older_member_phone_and_name')")
+        self.assertNotEqual(old, sync.LINK_UNDOS_SCHEMA)
+        with mock.patch.object(sync, "LINK_UNDOS_SCHEMA", old):
+            self.ledger.mark_undo_readers_ready()
+        with self.ledger.tx() as conn:
+            self.ledger.add_link(conn, gid(25), sg(25), "matched", "memberno_and_created_time_match")
+        self.assertEqual(self.code(lambda: self.undo(self.ledger.ref("c", gid(25)), self.ledger.ref("m", sync.member_no_key(sg(25))))),
+                         "link_pair_undo_file_old")
+        self.link(apply=True)
+        self.assertEqual(self.undo(apply=True)["result"], "undone")
 
     def test_undo_records_are_never_changed_or_deleted(self):
         self.linked_and_undone()
@@ -11898,8 +11955,8 @@ class OlderMemberTestCase(SyncTestCase):
 
     def case_code(self, n: int) -> str | None:
         conn = self.ledger._missed_matches(create=False)
-        row = conn.execute("SELECT code FROM cases WHERE customer_gid = ?", (gid(n),)).fetchone() if conn is not None else None
-        return None if row is None else row[0]
+        rows = sync.missed_match_rows(conn) if conn is not None else []
+        return next((row["code"] for row in rows if row["customer_gid"] == gid(n) and row["closed"] != "replaced"), None)
 
     def claims(self) -> sync.ClaimLinks:
         return sync.read_claim_links(self.core, make_config())
@@ -12121,7 +12178,7 @@ class OlderMemberUndoMarkTests(OlderMemberTestCase):
         self.assertEqual((list(self.doubts(result).values()), self.links(), self.case_code(1)), (["undo_not_ready"], {}, "memberno_exists_outside_window"))
 
     def test_an_undo_file_made_before_this_rule_is_a_doubt_not_a_crash(self):
-        old = sync.LINK_UNDOS_SCHEMA.replace("link_code IN ('owner_link_after_skip', 'older_member_phone_and_name')", "link_code = 'owner_link_after_skip'")
+        old = sync.LINK_UNDOS_SCHEMA.replace("length(link_code) BETWEEN 1 AND 80", "link_code = 'owner_link_after_skip'")
         self.assertNotEqual(old, sync.LINK_UNDOS_SCHEMA)
         with mock.patch.object(sync, "LINK_UNDOS_SCHEMA", old):
             self.ledger.mark_undo_readers_ready()
@@ -12211,6 +12268,98 @@ class OlderMemberOtherRouteTests(OlderMemberTestCase):
             self.assertEqual(self.run_sync("shopify_to_ac2")["alerts"], alerts)
         self.assertEqual((self.links(), self.ac2.creates), ({gid(50): sg(1)}, []))
 
+    def test_the_look_back_is_not_used_up_while_the_member_core_cannot_be_read(self):  # row 69
+        self.member(sg(1))
+        self.sign_up(1)
+        with mock.patch.object(self.ledger, "record_missed_match"):
+            self.run_sync("shopify_to_ac2", older_member_link_enabled=False)
+        path = self.core / sync.MEMBER_CORE_LEDGER_FILE
+        good = path.read_bytes()
+        path.write_bytes(b"not a database" * 50)
+        self.now += timedelta(minutes=15)
+        result = self.run_sync("shopify_to_ac2")
+        self.assertEqual((result["counts"]["older_member_recheck_postponed"], self.links(), self.case_code(1)), (1, {}, None))
+        path.write_bytes(good)
+        self.now += timedelta(minutes=15)
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual(self.links(), {gid(1): sg(1)})
+
+    #: Row 70: an older member with the number in its mobile box and two equal words of the name.
+    #: (what, the member's fields, the sign-up's fields, linked)
+    BY_NAME = (("another email and month", dict(email_address="other@example.com", dob="1990-06-17"), {}, False),
+               ("no email, another month", dict(dob="1990-06-17"), {}, False),
+               ("no email, no month", dict(dob=None), {}, False),
+               ("no email, the same month", {}, {}, True),
+               ("the same email, another month", dict(email_address="same", dob="1990-06-17"), {}, True))
+
+    def test_a_name_and_a_mobile_box_alone_never_link_an_older_member(self):
+        for made in ("old", None):
+            for what, fields, typed, linked in self.BY_NAME:
+                with self.subTest(what=what, made=made):
+                    self.tearDown()
+                    self.setUp()
+                    fields = dict(fields, **({"email_address": em(1)} if fields.get("email_address") == "same" else {}))
+                    self.member("M000101", phone=local(1), at=made, **fields)
+                    self.sign_up(1, **typed)
+                    result = self.run_sync("shopify_to_ac2")
+                    self.assertEqual(self.links(), {gid(1): "M000101"} if linked else {})
+                    self.assertEqual(self.ac2.creates, [])  # never a second member
+                    if linked:
+                        self.assertEqual((self.ledger.link_for_gid(gid(1))["code"], self.case_code(1)), ("older_member_phone_and_name", None))
+                        continue
+                    code = "created_time_missing" if made is None else "memberno_exists_outside_window"
+                    self.assertEqual((result["alerts"], self.case_code(1), self.pending(1)), ([code], code, ("SKIPPED", code)))
+                    refs = self.refs(1, "M000101")
+                    (case,) = sync.missed_matches_report(self.temp, make_config())["open"]
+                    self.assertEqual((case["case_ref"], case["member_ref"], case["names_match"]), (*refs.values(), True))
+                    # The LINK that the owner's email offers works, and so do its undo and the link after it.
+                    pair = lambda: sync.link_pair(self.ledger, make_config(**self.settings()), shopify=self.shopify, ac2=self.ac2, claims=self.claims(),
+                                                  **refs, apply=True)["result"]
+                    self.assertEqual(pair(), "linked")
+                    self.assertEqual(sync.undo_link_pair(self.ledger, claims=self.claims(), **refs, apply=True)["result"], "undone")
+                    self.assertEqual(pair(), "linked")
+
+    def test_the_name_still_links_inside_the_window_and_with_the_switch_off(self):
+        for at, settings in ((T0 + timedelta(hours=2), {}), ("old", {"older_member_link_enabled": False})):
+            with self.subTest(settings=settings):
+                self.tearDown()
+                self.setUp()
+                self.member("M000101", phone=local(1), at=at, email_address="other@example.com", dob="1990-06-17")
+                self.sign_up(1)
+                self.run_sync("shopify_to_ac2", **settings)
+                self.assertEqual((self.links(), self.ledger.link_for_gid(gid(1))["code"]), ({gid(1): "M000101"}, "phone_and_name_match"))
+
+    def test_the_autocount_side_follows_the_same_rule(self):  # row 70
+        rows = [(what, fields, linked, 5, {}) for what, fields, _, linked in self.BY_NAME]
+        rows += [("keyed within the window", dict(email_address="other@example.com", dob="1990-06-17"), True, 0, {}),
+                 ("switch off", dict(email_address="other@example.com", dob="1990-06-17"), True, 5, {"older_member_link_enabled": False})]
+        for what, fields, linked, days, settings in rows:
+            with self.subTest(what=what):
+                self.tearDown()
+                self.setUp()
+                self.now = T0 - timedelta(days=2)
+                self.run_sync("ac2_to_shopify", **settings)
+                self.sign_up(1)
+                self.now = T0 + timedelta(days=days, hours=1)
+                fields = dict(fields, **({"email_address": em(1)} if fields.get("email_address") == "same" else {}))
+                self.member("M000101", phone=local(1), at=self.now, log=True, **fields)
+                result = self.run_sync("ac2_to_shopify", **settings)
+                self.assertEqual((self.links(), self.shopify.created), ({gid(1): "M000101"} if linked else {}, []))
+                self.assertEqual((result["alerts"], self.case_code(1)), ([], None) if linked else (["memberno_exists_outside_window"], "memberno_exists_outside_window"))
+                if linked:
+                    self.assertEqual(self.ledger.link_for_gid(gid(1))["code"],
+                                     "older_member_phone_and_name" if days and not settings else "shopify_phone_and_name_match")
+
+    def test_link_pair_takes_a_mobile_box_only_for_the_member_the_case_names(self):  # row 70
+        self.member("M000101", phone=local(1), dob=None)
+        self.sign_up(1)
+        self.run_sync("shopify_to_ac2")
+        self.member("M000102", "ALPHA TESTER", phone=local(1))  # another record on the same mobile since
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            sync.link_pair(self.ledger, make_config(**self.settings()), shopify=self.shopify, ac2=self.ac2, claims=self.claims(),
+                           **self.refs(1, "M000102"), apply=False)
+        self.assertEqual(caught.exception.code, "link_pair_not_skipped")
+
     def test_the_look_back_waits_for_the_undo_mark_and_the_switch(self):
         self.member(sg(1))
         self.sign_up(1)
@@ -12233,7 +12382,7 @@ class OlderMemberClosureTests(OlderMemberTestCase):
         "doubt": ("held", "ok", "link_pair_undo_link_unknown", "ok"),
         "switch_off": ("held", "ok", "link_pair_undo_link_unknown", "ok"),
         "linked_by_hand": ("linked", "link_pair_customer_linked", "ok", "missed_match_already_linked"),
-        "linked_by_window": ("linked", "link_pair_not_skipped", "link_pair_undo_not_hand_link", "missed_match_unknown"),
+        "linked_by_window": ("linked", "link_pair_not_skipped", "ok", "missed_match_unknown"),
         "undone": ("free_for_readers", "ok", "link_pair_undo_link_unknown", "missed_match_unknown"),
         "not_same": ("held", "link_pair_dismissed", "link_pair_undo_link_unknown", "missed_match_already_dismissed"),
         "open_create": ("held", "link_pair_open_write", "link_pair_undo_link_unknown", "ok"),
@@ -12359,6 +12508,46 @@ class NearNumberTests(SyncTestCase):
     def report(self) -> dict:
         return sync.missed_matches_report(self.temp, make_config())
 
+    def near_ref(self, member_no: str = TYPED) -> str:
+        return self.ledger.ref("c", f"near:{gid(12)}:{sync.member_no_key(member_no)}")
+
+    def test_two_members_one_slip_away_are_both_shown_and_each_is_answered(self):  # row 67
+        other = sg(12)[:-1] + "3"
+        self.till(self.TYPED)
+        self.till(other, at=T0 + timedelta(minutes=30))
+        for _ in range(3):
+            result = self.run_twice()
+            self.assertEqual((result["alerts"], self.pending()[1]), ([], "near_number_waiting"))
+            self.assertEqual({case["case_ref"] for case in self.report()["open"]}, {self.near_ref(), self.near_ref(other)})
+        self.assertEqual({case["member_no_masked"][-3:] for case in self.report()["open"]}, {self.TYPED[-3:], other[-3:]})
+        self.ledger.dismiss_missed_match(self.near_ref(other), apply=True)
+        self.after_the_cutoff()  # the other member may still be this person
+        self.assertEqual((self.ac2.creates, self.report()["open_count"], self.pending()[1]), ([], 1, "near_number_waiting"))
+        self.ledger.dismiss_missed_match(self.near_ref(), apply=True)
+        self.run_sync("both")
+        self.assertEqual([member_no for member_no, _ in self.ac2.creates], [sg(12)])
+
+    def test_a_first_run_after_the_cutoff_knows_the_till_member(self):  # row 68
+        for direction in ("both", "shopify_to_ac2"):
+            with self.subTest(direction=direction):
+                self.tearDown()
+                self.setUp()
+                self.till(self.TYPED)
+                self.now = T0 + timedelta(days=1)  # no run since the member was keyed
+                result = self.run_sync(direction)
+                self.assertEqual((self.ac2.creates, self.pending()[1], self.report()["open_count"]), ([], "near_number_waiting", 1))
+                self.assertEqual(result["alerts"], [])
+
+    def test_the_changes_are_read_once_a_run_and_in_todays_order_without_the_setting(self):  # row 68
+        for on, order in ((True, ["changes", "customers"]), (False, ["customers", "changes"])):
+            with self.subTest(on=on):
+                calls = []
+                engine = self.engine(near_number_check_enabled=on)
+                with mock.patch.object(self.ac2, "changelog_inserts", side_effect=lambda *a: calls.append("changes") or ([], 0)), \
+                        mock.patch.object(self.shopify, "registrations", side_effect=lambda *a: calls.append("customers") or ([], True)):
+                    engine.run(direction="both")
+                self.assertEqual(calls, order)
+
     def test_one_slip_only(self):
         for a, b, near in (("70012", "70021", True), ("70012", "70013", True), ("70012", "90012", True), ("70012", "70012", False),
                            ("70012", "70023", False), ("70012", "71002", False), ("70012", "7012", False), ("71200", "72100", True),
@@ -12373,7 +12562,7 @@ class NearNumberTests(SyncTestCase):
         self.assertEqual((result["alerts"], result["counts"]["near_number_waiting"], self.pending()), ([], 1, ("PENDING", "near_number_waiting")))
         (case,) = self.report()["open"]
         self.assertEqual(case, {
-            "case_ref": self.ledger.ref("c", gid(12)), "member_ref": self.ledger.ref("m", sync.member_no_key(self.TYPED)),
+            "case_ref": self.near_ref(), "member_ref": self.ledger.ref("m", sync.member_no_key(self.TYPED)),
             "customer_masked": "***012", "member_no_masked": "*******" + self.TYPED[-3:], "code": "memberno_one_slip_away",
             "signed_up_day": "2026-10-21", "member_created_day": "2026-10-21", "names_match": True, "found_day": "2026-10-21"})
         for day in (1, 2, 9):  # held for as long as the case is open: no GUEST, no link
@@ -12391,7 +12580,7 @@ class NearNumberTests(SyncTestCase):
     def test_not_same_lets_the_guest_be_made_as_today(self):
         self.till(self.TYPED)
         self.run_twice()
-        self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(12)), apply=True)
+        self.ledger.dismiss_missed_match(self.near_ref(), apply=True)
         self.after_the_cutoff()
         self.assertEqual([member_no for member_no, _ in self.ac2.creates], [sg(12)])
         self.assertEqual(self.links(), {gid(12): sg(12)})
@@ -12457,14 +12646,26 @@ class NearNumberTests(SyncTestCase):
         self.ledger.record_missed_match(gid(12), sg(77), "memberno_conflict", signed_up=T0, member_created=None, names_match=False)
         self.till(self.TYPED)
         result = self.run_twice()
-        self.assertEqual((result["alerts"], self.pending()[1]), (["missed_match_unrecorded"], "near_number_waiting"))
+        self.assertEqual((result["alerts"], self.pending()[1]), ([], "near_number_waiting"))
+        self.assertEqual({case["case_ref"] for case in self.report()["open"]}, {self.ledger.ref("c", gid(12)), self.near_ref()})
+        # The right number must not vanish behind that earlier case either, while the near line stays open.
+        with self.assertRaises(dl.DirectLocalError) as caught:
+            self.ledger.record_missed_match(gid(12), sg(12), "created_time_missing", signed_up=T0, member_created=None, names_match=True)
+        self.assertEqual((caught.exception.code, self.report()["open_count"]), ("missed_match_code_not_kept", 2))
+
+    def test_a_case_file_made_before_near_numbers_takes_them(self):
+        old = sync.MISSED_MATCHES_SCHEMA.replace(sync.NEAR_NUMBERS_SCHEMA.lstrip(), "")
+        self.assertNotEqual(old, sync.MISSED_MATCHES_SCHEMA)
+        with mock.patch.object(sync, "MISSED_MATCHES_SCHEMA", old):
+            self.ledger._missed_matches(create=True)
+        self.assertEqual(self.report()["open_count"], 0)
+        self.till(self.TYPED)
+        self.assertEqual((self.run_twice()["alerts"], self.report()["open"][0]["case_ref"]), ([], self.near_ref()))
 
     def test_a_case_that_cannot_be_kept_still_holds_the_create_and_alerts(self):
-        old = sync.MISSED_MATCHES_SCHEMA.replace(", 'memberno_one_slip_away'", "")
-        self.assertNotEqual(old, sync.MISSED_MATCHES_SCHEMA)
-        with mock.patch.object(sync, "MISSED_MATCHES_SCHEMA", old):  # a file made by a copy older than this check
-            self.ledger._missed_matches(create=True)
         self.till(self.TYPED)
+        self.ledger._missed_matches(create=True).execute("DROP TABLE near_closures")
+        self.ledger._missed_matches(create=True).execute("CREATE TABLE near_closures(x)")
         result = self.run_twice()
         self.assertEqual((result["alerts"], self.pending()[1]), (["missed_match_unrecorded"], "near_number_waiting"))
         self.after_the_cutoff()
@@ -12491,6 +12692,7 @@ class NearCaseReplacedTests(OlderMemberTestCase):
             self.run_sync("both", **settings)
             self.now += timedelta(minutes=15)
         self.assertEqual(self.case_code(12), "memberno_one_slip_away")
+        self.near_ref = self.open_cases()[0]["case_ref"]  # the code in the first email
 
     def open_cases(self) -> list[dict]:
         return sync.missed_matches_report(self.temp, make_config())["open"]
@@ -12519,6 +12721,10 @@ class NearCaseReplacedTests(OlderMemberTestCase):
                         self.assertEqual((case["case_ref"], case["member_ref"], case["member_no_masked"][-3:]),
                                          (*self.refs(12).values(), sg(12)[-3:]))
                         self.assertEqual((self.links(), self.ac2.creates), ({}, []))
+                        # Row 71: a late NOT SAME to the first email never closes the right number's case.
+                        self.assertNotEqual(self.near_ref, case["case_ref"])
+                        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.near_ref, apply=True)), "missed_match_replaced")
+                        self.assertEqual(self.open_cases(), [case])
                         found = case["found_day"]
                         self.now += timedelta(days=1)
                         self.run_sync("both", **settings)
@@ -12532,27 +12738,46 @@ class NearCaseReplacedTests(OlderMemberTestCase):
         self.run_sync("shopify_to_ac2")
         self.assertEqual(self.case_code(12), "memberno_conflict")
 
-    def test_a_near_case_answered_not_same_is_never_replaced_and_never_silent(self):
+    def test_after_a_near_case_answered_not_same_the_right_number_is_a_case_of_its_own(self):
         self.open_near_case()
-        self.ledger.dismiss_missed_match(self.ledger.ref("c", gid(12)), apply=True)
-        self.member(sg(12))
+        self.ledger.dismiss_missed_match(self.near_ref, apply=True)
+        self.shopify.customers[gid(12)] = replace(self.shopify.customers[gid(12)], birthday_value="5")
+        self.member(sg(12))  # every check of the older-member rule passes, but the owner said NOT SAME before
         result = self.run_sync("shopify_to_ac2")
-        self.assertIn("missed_match_unrecorded", result["alerts"])
-        self.assertEqual((self.case_code(12), self.open_cases(), self.links()), ("memberno_one_slip_away", [], {}))
-        self.assertEqual(self.code(lambda: self.ledger.record_missed_match(gid(12), sg(12), "memberno_conflict", signed_up=T0, member_created=None,
-                                                                           names_match=True)), "missed_match_code_not_kept")
+        self.assertEqual((result["alerts"], list(self.doubts(result).values())), (["memberno_exists_outside_window"], ["dismissed"]))
+        (case,) = self.open_cases()
+        self.assertEqual((case["case_ref"], case["code"], self.links()), (self.refs(12)["customer_ref"], "memberno_exists_outside_window", {}))
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.near_ref, apply=True)), "missed_match_already_dismissed")
+        self.assertEqual(self.pair(12, apply=True, near_number_check_enabled=False)["result"], "linked")
+
+    def test_an_undone_link_does_not_bring_the_near_case_back(self):  # row 73
+        self.open_near_case()
+        self.shopify.customers[gid(12)] = replace(self.shopify.customers[gid(12)], birthday_value="5")
+        self.ac2.members.clear()
+        self.member(sg(12))
+        self.run_sync("shopify_to_ac2")
+        self.assertEqual((self.ledger.link_for_gid(gid(12))["code"], self.open_cases()), ("older_member_phone_and_name", []))
+        self.undo(12, apply=True)
+        self.assertEqual(self.open_cases(), [])  # its email said that correcting the number links them, and it would not
+        self.assertEqual(self.code(lambda: self.ledger.dismiss_missed_match(self.near_ref, apply=True)), "missed_match_already_linked")
+        self.now += timedelta(minutes=15)
+        self.run_sync("both")
+        self.assertEqual((self.open_cases(), self.ac2.creates), ([], []))
 
     def test_no_other_case_can_be_changed_or_deleted(self):
         self.open_near_case()
         self.ledger.record_missed_match(gid(30), sg(30), "created_time_missing", signed_up=T0, member_created=None, names_match=True)
         self.assertFalse(self.ledger.record_missed_match(gid(30), sg(31), "memberno_conflict", signed_up=T0, member_created=None, names_match=True))
         self.assertEqual(self.case_code(30), "created_time_missing")  # a same-number case stays the first one found
+        self.ledger.record_missed_match(gid(12), sg(12), "created_time_missing", signed_up=T0, member_created=None, names_match=True)  # replaces the near line
         conn = self.ledger._missed_matches(create=False)
         for statement, n in (("UPDATE cases SET code = 'memberno_conflict' WHERE customer_gid = ?", 30),
                              ("UPDATE cases SET code = 'memberno_one_slip_away' WHERE customer_gid = ?", 30),
-                             ("UPDATE cases SET member_no = 'X' WHERE customer_gid = ?", 12),
-                             ("UPDATE cases SET customer_gid = 'X', code = 'memberno_conflict' WHERE customer_gid = ?", 12),
-                             ("DELETE FROM cases WHERE customer_gid = ?", 12)):
+                             ("DELETE FROM cases WHERE customer_gid = ?", 30),
+                             ("UPDATE near_numbers SET member_no = 'X' WHERE customer_gid = ?", 12),
+                             ("DELETE FROM near_numbers WHERE customer_gid = ?", 12),
+                             ("UPDATE near_closures SET reason = 'not_same' WHERE customer_gid = ?", 12),
+                             ("DELETE FROM near_closures WHERE customer_gid = ?", 12)):
             with self.subTest(statement=statement), self.assertRaises(sync.sqlite3.IntegrityError):
                 conn.execute(statement, (gid(n),))
 
