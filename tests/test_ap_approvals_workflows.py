@@ -169,9 +169,14 @@ def j(value) -> dict:
     return {"json": value}
 
 
+def run_items(workflow: Path, node: str, items: list[dict], refs: dict, now_ms: int | None = NOW_MS) -> dict:
+    """One Code node on whole n8n items: { json, binary }."""
+    return run_cases([{"workflow": str(workflow), "node": node, "input": items, "refs": refs, "now_ms": now_ms}])[0]
+
+
 def run(workflow: Path, node: str, input_items=None, refs=None, now_ms: int | None = NOW_MS) -> dict:
-    return run_cases([{"workflow": str(workflow), "node": node, "input": [j(i) for i in input_items or []],
-                       "refs": {k: [j(i) for i in v] for k, v in (refs or {}).items()}, "now_ms": now_ms}])[0]
+    return run_items(workflow, node, [j(i) for i in input_items or []],
+                     {k: [j(i) for i in v] for k, v in (refs or {}).items()}, now_ms)
 
 
 def out(workflow: Path, node: str, input_items=None, refs=None, now_ms: int | None = NOW_MS) -> list[dict]:
@@ -2044,18 +2049,57 @@ process.stdout.write(JSON.stringify(c.values.map((value) => {
 """
 
 
-def evaluate(values: list, item: dict, refs: dict) -> list:
-    """The committed n8n expressions (`={{ ... }}`) with $json, $('Node') and $execution, run by Node."""
+# The body n8n's HTTP Request step (4.2) really sends, from n8n's source at tag n8n@3.6.4 (the same at n8n@2.48.5):
+# HttpRequestV3.node.ts hands `raw` over as text and `binaryData` as the file's bytes, buildAxiosConfigFromLegacyRequest
+# passes either on unchanged, and axios 1.20.0 (lib/defaults/index.js, transformRequest) leaves bytes alone but TRIMS a
+# text that is valid JSON when the content type is application/json. The live run of 23 Dec 2026 stored 1147 of 1148 bytes.
+HTTP_BODY = r"""
+const [path] = process.argv.slice(2);
+const { type, body, content_type: contentType, file } = JSON.parse(require('fs').readFileSync(path, 'utf8'));
+const axiosBody = (data, header) => {
+  if (Buffer.isBuffer(data)) return data;
+  if (typeof data === 'string' && !header.includes('application/json')) return Buffer.from(data, 'utf8');
+  if (typeof data === 'string') {
+    try { JSON.parse(data); return Buffer.from(data.trim(), 'utf8'); } catch (error) { /* not JSON: sent as a JSON string */ }
+  }
+  return Buffer.from(JSON.stringify(data), 'utf8');
+};
+let sent;
+if (type === 'raw') sent = axiosBody(body, contentType);
+else if (type === 'binaryData') {
+  if (!file) throw new Error('This operation expects the input data to contain a binary file');
+  sent = axiosBody(Buffer.from(file.data, 'base64'), file.mimeType || 'application/octet-stream');
+} else if (type === 'json') sent = axiosBody(JSON.parse(body), 'application/json');
+else throw new Error('unsupported body: ' + type);
+process.stdout.write(sent.toString('base64'));
+"""
+
+
+def run_script(source: str, case: dict) -> str:
     with tempfile.TemporaryDirectory() as temp:
-        script, case = Path(temp) / "expressions.js", Path(temp) / "case.json"
-        script.write_text(EXPRESSIONS, encoding="utf-8")
-        case.write_text(json.dumps({"values": values, "item": item,
-                                    "refs": {k: [j(i) for i in v] for k, v in refs.items()}}), encoding="utf-8")
-        done = subprocess.run([shutil.which("node") or "node", str(script), str(case)], capture_output=True, text=True,
+        script, path = Path(temp) / "script.js", Path(temp) / "case.json"
+        script.write_text(source, encoding="utf-8")
+        path.write_text(json.dumps(case), encoding="utf-8")
+        done = subprocess.run([shutil.which("node") or "node", str(script), str(path)], capture_output=True, text=True,
                               timeout=60, check=False)
     if done.returncode != 0:
         raise AssertionError(done.stderr[-2000:])
-    return json.loads(done.stdout)
+    return done.stdout
+
+
+def evaluate(values: list, item: dict, refs: dict) -> list:
+    """The committed n8n expressions (`={{ ... }}`) with $json, $('Node') and $execution, run by Node. refs: whole items."""
+    return json.loads(run_script(EXPRESSIONS, {"values": values, "item": item, "refs": refs}))
+
+
+def sent_body(params: dict, item: dict, refs: dict) -> bytes | None:
+    """The bytes the committed HTTP Request step puts on the wire for one whole item."""
+    if not params.get("sendBody"):
+        return None
+    (body,) = evaluate([params.get("jsonBody", params.get("body"))], item["json"], refs)
+    return base64.b64decode(run_script(HTTP_BODY, {
+        "type": params["contentType"], "body": body, "content_type": params.get("rawContentType", ""),
+        "file": item.get("binary", {}).get(params.get("inputDataFieldName"))}))
 
 
 class FakeDrive:
@@ -2072,8 +2116,8 @@ class FakeDrive:
         self.calls: list[tuple[str, str]] = []
 
     def add(self, file_id: str, name: str, folder: str, content: str = "", modified_ms: int = NOW_MS) -> None:
-        self.files[file_id] = {"id": file_id, "name": name, "parents": [folder], "content": content, "trashed": False,
-                               "modifiedTime": iso_z(modified_ms)}
+        self.files[file_id] = {"id": file_id, "name": name, "parents": [folder], "content": content.encode("utf-8"),
+                               "trashed": False, "modifiedTime": iso_z(modified_ms)}
 
     def named(self, name: str) -> list[dict]:
         return [f for f in self.files.values() if f["name"] == name]
@@ -2081,7 +2125,7 @@ class FakeDrive:
     def writes(self) -> list[tuple[str, str]]:
         return [call for call in self.calls if call[0] != "GET"]
 
-    def request(self, method: str, url: str, query: dict, body) -> dict:
+    def request(self, method: str, url: str, query: dict, body: bytes | None) -> dict:
         self.calls.append((method, url))
         all_drives = query.get("supportsAllDrives") == "true"
         missing = {"statusCode": 404, "body": {"error": {"code": 404}}}
@@ -2102,8 +2146,8 @@ class FakeDrive:
             return {"statusCode": 200, "body": {"id": file["id"]}}
         assert method == "GET", method
         if query.get("alt") == "media":
-            return {"statusCode": 200, "body": file["content"]}
-        content = file["content"].encode("utf-8")
+            return {"statusCode": 200, "body": file["content"].decode("utf-8")}
+        content = file["content"]
         return {"statusCode": 200, "body": {**{k: file[k] for k in ("id", "name", "parents", "trashed")},
                                             "size": str(len(content)), "sha256Checksum": hashlib.sha256(content).hexdigest()}}
 
@@ -2125,39 +2169,42 @@ class FakeDrive:
 def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: FakeDrive) -> tuple[str, list[dict]]:
     """Runs the committed workflow from one node along its own connections: Code nodes, IF and Set nodes and their
     expressions for real, Drive calls against the fake Drive. Stops at the end of a branch, or before a node that
-    would leave Drive (a Sheets call or another workflow). Returns that node's name and its items."""
+    would leave Drive (a Sheets call or another workflow). Items keep their files (binary) as in n8n: a Code node
+    returns its own, an IF passes them on, a Set or HTTP step drops them. Returns that node's name and its items."""
     workflow = json.loads(path.read_text(encoding="utf-8"))
     nodes = {node["name"]: node for node in workflow["nodes"]}
-    refs, name = dict(refs), start
+    refs, name = {k: [j(i) for i in v] for k, v in refs.items()}, start
+    items = [j(i) for i in items]
     while True:
         node = nodes[name]
         params, kind, branch = node["parameters"], node["type"].rsplit(".", 1)[1], 0
         if kind == "code":
-            result = run(path, name, items, refs)
+            result = run_items(path, name, items, refs)
             # An error leaves through the node's error output as { error: <message> }.
-            items = [i["json"] for i in result["output"]] if result["ok"] else [{"error": result["error"]}]
+            items = result["output"] if result["ok"] else [j({"error": result["error"]})]
             branch = 0 if result["ok"] else 1
         elif kind == "if":
             (condition,) = params["conditions"]["conditions"]
-            branch = 0 if evaluate([condition["leftValue"]], items[0], refs) == [True] else 1
+            branch = 0 if evaluate([condition["leftValue"]], items[0]["json"], refs) == [True] else 1
         elif kind == "set":
             fields = params["assignments"]["assignments"]
-            items = [dict(zip([f["name"] for f in fields], evaluate([f["value"] for f in fields], items[0], refs)))]
+            values = evaluate([f["value"] for f in fields], items[0]["json"], refs)
+            items = [j(dict(zip([f["name"] for f in fields], values)))]
         elif kind == "httpRequest" and "/drive/v3/files" in params["url"]:
             sent = params["queryParameters"]["parameters"]
             answers = []
             for item in items:
-                url, body, *values = evaluate([params["url"], params.get("jsonBody", params.get("body")),
-                                               *(q["value"] for q in sent)], item, refs)
-                answers.append(drive.request(params["method"], url, dict(zip([q["name"] for q in sent], values)), body))
+                url, *values = evaluate([params["url"], *(q["value"] for q in sent)], item["json"], refs)
+                answers.append(j(drive.request(params["method"], url, dict(zip([q["name"] for q in sent], values)),
+                                               sent_body(params, item, refs))))
             items = answers
         else:
-            return name, items
+            return name, [i["json"] for i in items]
         refs[name] = items
         outputs = workflow["connections"].get(name, {"main": []})["main"]
         following = outputs[branch] if branch < len(outputs) else []
         if not following:
-            return name, items
+            return name, [i["json"] for i in items]
         (link,) = following
         name = link["node"]
 
@@ -2204,7 +2251,7 @@ class SharedDriveTests(unittest.TestCase):
                 self.assertEqual(saved, first)
                 self.assertEqual(saved, self.save(drive, '{"a":2}\n'))
                 (file,) = drive.named(self.ROW + ".json")  # still one file, with the new content
-                self.assertEqual((made["id"], '{"a":2}\n'), (file["id"], file["content"]))
+                self.assertEqual((made["id"], b'{"a":2}\n'), (file["id"], file["content"]))
                 self.assertEqual(["POST", "PATCH", "PATCH"], [method for method, _ in drive.writes()])
 
     def test_add_row_finds_the_pending_file_of_a_row_already_there(self) -> None:
@@ -2249,6 +2296,71 @@ class SharedDriveTests(unittest.TestCase):
         step, (answer,) = self.save(drive, '{"a":1}\n')
         self.assertEqual(("Return Failed", "AP_DRIVE_SEARCH_INCOMPLETE"), (step, answer["reason"]))
         self.assertEqual([], drive.writes())
+
+
+class StoredBytesTests(unittest.TestCase):
+    """The file Drive stores is byte for byte the text that was hashed (#538 row 8), for every caller of Save Queue File."""
+
+    def save(self, caller: Path, step: str, item: dict, drive: FakeDrive) -> tuple[str, dict]:
+        """Calls Save Queue File with what the caller's own Execute Workflow step maps from its item."""
+        nodes = {node["name"]: node for node in json.loads(caller.read_text(encoding="utf-8"))["nodes"]}
+        inputs = nodes[step]["parameters"]["workflowInputs"]["value"]
+        request = dict(zip(inputs, evaluate(list(inputs.values()), item, {})))
+        end, (answer,) = run_branch(SAVE, "Validate Save Request", [request],
+                                    {"When Called By Another Workflow": [request]}, drive)
+        return end, answer
+
+    @staticmethod
+    def drive() -> FakeDrive:
+        return FakeDrive({folder: False for folder in FOLDERS.values()})
+
+    def stored(self, caller: Path, step: str, item: dict, name: str, content: str) -> bytes:
+        self.assertTrue(content.endswith("}\n"), "the callers end their files with a line break")
+        drive = self.drive()
+        end, answer = self.save(caller, step, item, drive)
+        (file,) = drive.named(name)
+        self.assertEqual(content.encode("utf-8"), file["content"])
+        self.assertEqual(("Check File Saved", {"outcome": "saved", "reason": "", "file_id": file["id"]}), (end, answer))
+        return file["content"]
+
+    def test_add_row_goes_on_to_the_sheet_after_its_pending_file_is_stored(self) -> None:
+        request = out(ADD, "Validate Row Request", [], {"Approval Settings": [ADD_SETTINGS],
+                                                        "When Called By Another Workflow": [row_request()]})[0]
+        (found,) = out(ADD, "Find Existing Row", [batch([])], {"Validate Row Request": [request]})
+        drive = self.drive()
+        _, answer = self.save(ADD, "Save Pending File", found, drive)
+        step, (row,) = run_branch(ADD, "Check Pending Saved", [answer], {"Find Existing Row": [found]}, drive)
+        self.assertEqual(("Write Approval Row", request["row_id"]), (step, row.get("row_id")), row)
+        stored = self.stored(ADD, "Save Pending File", found, found["pending_name"], found["pending_content"])
+        assert_poster_accepts_payload(self, json.loads(stored)["payload"])
+
+    def test_the_real_poster_reads_the_stored_approved_and_undo_files(self) -> None:
+        row, undo_row = "consign-0123456789ab0001", "consign-0123456789ab0002"
+        pending = queue_file("pending", row, NOW_MS - 90 * MINUTE)
+        sync = SyncRound([sheet_row(row, approve=True),
+                          sheet_row(undo_row, status="POSTED", ac2_doc_no="PI-00123", approve=True, undo=True)],
+                         [pending], {pending["id"]: pending_for(row)})
+        self.assertEqual(["approved", "undo"], sorted(write["kind"] for write in sync.writes))
+        with tempfile.TemporaryDirectory() as temp:
+            for write in sync.writes:
+                (Path(temp) / write["kind"]).mkdir()
+                stored = self.stored(SYNC, "Save Queue File", write, write["file_name"], write["content"])
+                (Path(temp) / write["kind"] / write["file_name"]).write_bytes(stored)
+            queue = poster_tests.ap.QueueFolder(Path(temp))
+            ((approved_row, approval),) = queue.approvals()
+            ((undone_row, undo),) = queue.undos()
+        self.assertEqual((row, pending_for(row)["payload_sha256"]), (approved_row, getattr(approval, "payload_sha256", approval)))
+        self.assertEqual((undo_row, sgt(NOW_MS)), (undone_row, getattr(undo, "requested_at", undo)))
+
+    def test_a_file_stored_without_its_last_line_break_is_still_refused(self) -> None:
+        class LosesLastByte(FakeDrive):
+            def request(self, method: str, url: str, query: dict, body: bytes | None) -> dict:
+                return super().request(method, url, query, body.rstrip(b"\n") if method == "PATCH" and body else body)
+
+        end, answer = self.save(ADD, "Save Pending File", {
+            "pending_folder_id": FOLDERS["pending"], "pending_name": "consign-0123456789abcdef.json",
+            "pending_content": '{"a":1}\n'}, LosesLastByte({FOLDERS["pending"]: False}))
+        self.assertEqual(("Return Failed", "failed", "AP_DRIVE_VERIFY_FAILED"), (end, answer["outcome"], answer["reason"]))
 
 
 if __name__ == "__main__":

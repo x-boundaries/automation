@@ -259,7 +259,8 @@ the next run that works acts on them.
 | `AP_SHEET_ROW_MOVED`, `AP_SHEET_WRITE_NOT_READ_BACK` | rows moved while the sync wrote, or the protection blocks digital@ | check those rows; the next run sets them again |
 | `AP_QUEUE_FILE_DUPLICATE` | two files with the same name in one queue folder | move the older one out of the folder |
 | `AP_QUEUE_TOO_MANY_FILES` | more than 1000 files in the queue folders | archive old files of finished rows (`POSTED` or `CANCELLED` long ago) into a subfolder |
-| `AP_DRIVE_SEARCH_INCOMPLETE` | Google answered a file search without looking in every drive, so "not found" proves nothing; the run stopped before it created, changed or copied any file | nothing at first: Sync and Refresh Lists try again on their next run; for a consignment invoice, run its email again. If it keeps coming, tell the automation owner |
+| `AP_DRIVE_SEARCH_INCOMPLETE` | Google answered a file search without looking in every drive, so "not found" proves nothing; the run stopped before it created, changed or copied any file | nothing at first: Sync and Refresh Lists try again on their next run; for a consignment invoice, run its email again (a **new** invoice shows `AP_PENDING_NOT_SAVED` instead, next line). If it keeps coming, tell the automation owner |
+| `AP_PENDING_NOT_SAVED` | Add Row could not save a new invoice's queue file, so it added no row. It can mean an incomplete Google search or a wrong pending folder (a wrong id, or digital@ has no access to it): then no file was created either. It can also mean two files with that name, or an upload that failed or did not read back as sent (a file may then be left in `pending/`; the next good run fills that same file) | delete nothing. Check `pending_folder_id` and that digital@ can open the folder, then run that email again. If it comes back, tell the automation owner |
 | `AP_DRIVE_*` (any other), `AP_QUEUE_FILE_NOT_SAVED` | a Drive call or read-back failed (for a folder just moved: a wrong folder id, or digital@ has no access to it) | check Drive and the folder ids; the next run tries again |
 | `AP_PENDING_MISSING`, `AP_PENDING_INVALID` | an approved row's stored invoice data is gone or damaged | delete that row (and any damaged pending file), then run its email again in the consignment check: the row and its pending file are added again |
 | `AP_RESULT_FILE_INVALID` | a result file from the poster could not be read | check the poster on the AutoCount server |
@@ -284,7 +285,7 @@ The consignment check never stops a batch for an approval row. After the batch i
 | `REPORT_NUMBER_NOT_EXACT`, `REPORT_ITEM_CODE_INVALID`, `TOO_MANY_LINES` | the report's quantities, costs or codes cannot be posted exactly | post this invoice by hand |
 | `AP_ROW_PAYLOAD_CHANGED` | the same invoice came again with different data | compare the pending file with the new check note; a person decides (delete the row and its pending file to add it again) |
 | `AP_ROW_TOTAL`, `AP_ROW_LINES_NOT_SUBTOTAL` and other `AP_ROW_*` | the invoice data breaks a poster rule | post this invoice by hand |
-| `AP_SHEET_*`, `AP_DRIVE_*`, `AP_PENDING_*` | as in the table above | fix the cause, then run that email again from Run Again For One Email |
+| `AP_SHEET_*`, `AP_DRIVE_*`, `AP_PENDING_*` | as in the table above (for a new invoice, most Drive problems show as `AP_PENDING_NOT_SAVED`) | fix the cause, then run that email again from Run Again For One Email |
 
 Running the email again files nothing twice, sends no second notice, and adds the row once.
 
@@ -320,21 +321,25 @@ Running the email again files nothing twice, sends no second notice, and adds th
    each viewer's Google Drive); open it as digital@ and check it finds the Sheet by itself and lists the empty Sheet.
    Put its link in Daily Notices `page_url`.
 4. **"OK AP approvals on"**, in this order (n8n refuses to publish a workflow whose Execute Workflow target is not
-   published):
+   published). **Before 4.1, two things must be done:** the version 2 Sheet step ("OK AP approvals v2 sheet", step 1 of
+   [v2: supplier bills](#v2-supplier-bills)), because the merged Sync reads the `Suppliers` and `Lists` tabs and without
+   them every run stops with `AP_SHEET_READ_FAILED`; and [the update of Save Queue File and Add
+   Row](#shared-drives-update-the-live-copies), because the older Save Queue File cannot save any file. Read back that
+   both tabs are there under their exact names, with their headers. Then:
    1. update the live copies from the merged exports: `XB Accounts Notice Email` first (it rebuilds and checks the
       notices Daily Notices sends), then `AP Approvals - Sync Ticks And Results` and `AP Approvals - Daily Notices`.
-      The copies imported in step 2 (10 Dec 2026) run older code: without this, a refused approval gets a note
-      saying the poster tries it again, a `CANCELLED` row goes back to `WAITING`, the daily email promises a retry
-      that never comes, and the notice email refuses the table-first notices (or the old notices, once it is
-      updated alone). For each: back up first; keep every private value (settings, workflow ids), the credential
-      bindings and the state (Sync and Daily Notices inactive; the notice email with its `test_mode` and
-      `live_kinds`); read back that the Code nodes and notes match the export and nothing else changed. The notice
-      email is published, so `PUT` it and then `POST /workflows/<id>/activate`, and read back `active` true and
-      `activeVersionId` equal to the new `versionId`: after a `PUT` alone, callers keep running the old version and
-      the first Daily Notices run fails with `AP_NOTICE_FAILED`. AP Approvals - Save Queue File and the Drive steps of
-      AP Approvals - Add Row have their own update, [Shared drives](#shared-drives-update-the-live-copies): do it before
-      this step if it has not been done. The rest of Add Row's newer export is v2 (its own steps below) and the
-      held-note helpers, which Add Row never calls;
+      The copies imported in step 2 (10 Dec 2026) run older code: without this, a refused approval gets a note saying
+      the poster tries it again, a `CANCELLED` row goes back to `WAITING`, the daily email promises a retry that never
+      comes, and the notice email refuses the table-first notices (or the old notices, once it is updated alone). In
+      Sync's Approval Settings add `suppliers_tab` (`Suppliers`) and `lists_tab` (`Lists`): the older copy has
+      neither, and without them it stops with `AP_SETTINGS_INVALID`. For each: back up first; keep every private value
+      (settings, workflow ids), the credential bindings and the state (Sync and Daily Notices inactive; the notice
+      email with its `test_mode` and `live_kinds`); read back that the Code nodes and notes match the export and
+      nothing else changed. The notice email is published, so `PUT` it and then `POST /workflows/<id>/activate`, and
+      read back `active` true and `activeVersionId` equal to the new `versionId`: after a `PUT` alone, callers keep
+      running the old version and the first Daily Notices run fails with `AP_NOTICE_FAILED`. AP Approvals - Save Queue
+      File and the Drive steps of AP Approvals - Add Row have their own update (above, before 4.1). The rest of Add
+      Row's newer export is v2 (its own steps below) and the held-note helpers, which Add Row never calls;
    2. publish AP Approvals - Save Queue File, then AP Approvals - Add Row (skip any already published in step 2;
       both run only when called);
    3. activate Sync and Daily Notices;
@@ -358,7 +363,8 @@ Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 b
 (the page, the poster, Sync, Daily Notices and the notice email) reads v2, and the v2 writers fire only on an
 `expense_ap` request, which only the reader (R5) sends. Each step needs its own owner OK through the Controller.
 
-1. **"OK AP approvals v2 sheet"**: as digital@, add the four new headers (`creditor_code`, `account_code`,
+1. **"OK AP approvals v2 sheet"** (done already if "OK AP approvals on" has been run: it comes before step 4.1 there): as
+   digital@, add the four new headers (`creditor_code`, `account_code`,
    `tax_code`, `check_flags`) to the right of `note` in `Approvals`; add the tabs `Suppliers` and `Lists` with their
    headers; format every code column as plain text; protect `Lists` and the new `check_flags` column so only
    digital@ edits them (leave the three code columns and `Suppliers` editable by approvers). Add the known payables
@@ -377,7 +383,7 @@ Plan r2 (slices R1 to R5). Readers go live before writers: nothing writes a v2 b
    2. update `XB Accounts Notice Email` and AP Approvals - Daily Notices together, back to back and not around
       09:00 (the notice check now knows `NO_SUPPLIER`);
    3. update AP Approvals - Add Row (re-publish it; add `suppliers_tab` and `lists_tab` to its settings);
-   4. update AP Approvals - Sync Ticks And Results (same settings).
+   4. update AP Approvals - Sync Ticks And Results (same settings), if step 4.1 of the live steps has not done it.
 5. **The reader (R5)** last: its own switch-on, which is the first time an `expense_ap` request is sent.
 
 Rollback for v2: deactivate Refresh Lists, and stop the reader (R5) from calling Add Row. Bill rows already in the
@@ -386,9 +392,18 @@ Sheet stay; the v1 copies of Add Row, Sync, Daily Notices and the notice email (
 
 ### Shared drives: update the live copies
 
-The copies imported in step 2 do not tell Google to include shared drives. Google then leaves out the files of a folder
-in a shared drive and answers "not found" for them, so an invoice's queue file is missed or not saved. Do this step
-**before** any AP folder moves into a shared drive. It is safe to do early: for folders in My Drive nothing changes.
+One live step brings two fixes to the copies imported in step 2:
+
+- **Saving a queue file.** The older Save Queue File sends the file as text, and n8n's HTTP step drops the line break at
+  the end of a JSON text (checked in n8n's source at 2.48.5 and 3.6.4). The stored file is then one byte shorter than
+  the text that was hashed, so `Check File Saved` refuses it and every new invoice ends as `AP_PENDING_NOT_SAVED` with no
+  row. The merged copy sends the hashed bytes themselves. The check is unchanged. Sync saves its approved and undo files
+  through the same workflow, so this one update covers both.
+- **Shared drives.** The older copies do not tell Google to include shared drives. Google then leaves out the files of a
+  folder in a shared drive and answers "not found" for them.
+
+Do this step **before** "OK AP approvals on" and before any AP folder moves into a shared drive. It is safe to do early:
+nothing calls these workflows until `approval_rows` is `true` or Sync is on.
 
 Two workflows are live (published, run only when called): AP Approvals - Save Queue File and AP Approvals - Add Row.
 
@@ -397,15 +412,17 @@ sheet step every row would stop with `AP_SHEET_READ_FAILED`. Replace only the st
 
 | Workflow | Steps to take from the merged export |
 | --- | --- |
-| AP Approvals - Save Queue File | `Find File By Name`, `Decide Create Or Update`, `Create Empty File`, `Write File Content`, `Read File Back`, and the note `Start Here` |
+| AP Approvals - Save Queue File | `Validate Save Request`, `Find File By Name`, `Decide Create Or Update`, `Create Empty File`, `Keep New File Id`, `Write File Content`, `Read File Back`, and the note `Start Here` |
 | AP Approvals - Add Row | `Look For Pending File`, `Pick Pending File`, `Download Pending File`, and the note `Start Here` |
 
 1. **Check first (read only).** `approval_rows` is `false` in the consignment check, Sync is off, the `pending/` folder
    and the Sheet have no made-up row left from an earlier try. In both workflows the steps in the table match the merged
-   export except for this change (the shared-drive parameters, `incompleteSearch` and its stop, the note's text). Anything else that
-   differs: stop and report.
+   export except for these two changes: the shared-drive parameters, `incompleteSearch` and its stop, and the note's text;
+   and, in Save Queue File, the file carried as `binary` instead of `content` in the three Code steps, and `Write File
+   Content` sending `binaryData` (field `file`) instead of `raw`. Anything else that differs: stop and report.
 2. **Back up.** Export both live workflows with the date in the file name, outside this repository.
-3. **Update** Save Queue File, then Add Row: replace the `parameters` of the steps in the table and nothing else. Keep
+3. **Update** Save Queue File, then Add Row: replace the whole `parameters` of the steps in the table and nothing else (do
+   not merge them: the old `rawContentType` and `body` of `Write File Content` must be gone). Keep
    each step's id and credential, all settings, workflow ids and connections. Both are published, so `PUT` each one and
    then `POST /workflows/<id>/activate`: after a `PUT` alone, callers keep running the old version.
 4. **Read back** each workflow: `active` is true, `activeVersionId` equals the new `versionId`, every step in the table
@@ -416,24 +433,52 @@ sheet step every row would stop with `AP_SHEET_READ_FAILED`. Replace only the st
 
    | Run | Do first | Must give |
    | --- | --- | --- |
-   | 1 | - | `added`; one `WAITING` row; one file in `pending/` |
+   | 1 | - | `added`; one `WAITING` row; one file in `pending/`, whose last byte is a line break |
    | 2 | - | `exists`; still one row and one file |
    | 3 | delete the made-up row from the Sheet, leave its file | `added`; one row; still **one** file, with the **same file id** as in run 1 |
 
-   Run 3 proves that a file is updated in place and not doubled. Do not tick Approve.
+   Run 3 proves that a file is updated in place and not doubled. Do not tick Approve. Any other answer: stop, clean up
+   (step 6), undo (below) and report.
 6. **Clean up.** Delete the made-up row, move its file to the bin (that file only, by its id), and archive the throwaway
-   workflow.
+   workflow. Read back that the Sheet and `pending/` are empty of made-up data.
 
 The other AP workflows need no live step now. Sync is imported but off, and its copy is as old: update it (step 4.1 of
-the live steps) before it is switched on. Refresh Lists is not imported yet, and Daily Notices makes no Drive call.
+the live steps, after the v2 Sheet step) before it is switched on or its folders move. Refresh Lists is not imported yet,
+and Daily Notices makes no Drive call.
 
-When the queue folders move into a shared drive: put the new folder ids in Approval Settings (Add Row and Sync), publish
-Add Row again, then repeat steps 5 and 6 there. A wrong or unreachable folder stops with an `AP_DRIVE_*` code; nothing
-is ever written to the old folder instead.
+**Undo:** `PUT` both backups and activate each again, Add Row first, then read back as in step 4. The older Save Queue
+File cannot save a file, so after this undo keep `approval_rows` `false` and Sync off.
 
-**Undo:** `PUT` both backups and activate each again, Add Row first, then read back as in step 4. The old copies work only
-with folders in My Drive. If the queue folders have already moved, first check that no file waits in the new folders; the
-Add Row backup brings its old folder id back.
+### When the queue folders move into a shared drive
+
+Only after the step above has passed and Sync has been updated (step 4.1). Keep `approval_rows` `false` and Sync off until
+these checks pass. A wrong or unreachable folder stops with an `AP_DRIVE_*` code (`AP_PENDING_NOT_SAVED` for a new
+invoice), and nothing is written to the old folder instead. But a result file that Google does not show to digital@ gives
+**no alert**: the row just stays `APPROVED`. So the result files are checked too.
+
+1. **Write down the old folder ids** (Add Row: `pending_folder_id`; Sync: `pending_folder_id`, `approved_folder_id`,
+   `undo_folder_id`, `results_folder_id`) in the private report, and back up both workflows.
+2. **Put in the new ids:** one in Add Row, then publish it again; four in Sync (it stays off). Read back all five: Add
+   Row's equals Sync's `pending_folder_id`, and Sync's four are the ids of the new `pending`, `approved`, `undo` and
+   `results` folders. No test here writes an undo file, so compare that id with its folder by hand. The poster's
+   `queue_root` must point at the same new folder (its own step on the AutoCount server).
+3. **Add Row:** repeat step 5 above there. Leave the made-up row and its file for the next check.
+4. **Sync, only while the poster is in dry run** (`dry_run` true in its settings; never tick a made-up row otherwise):
+
+   | Do | Must give |
+   | --- | --- |
+   | tick Approve on the made-up row, run Sync by hand | row `APPROVED`; one file in the new `approved/` |
+   | wait for the poster's next dry run, then run Sync by hand again | a file in the new `results/`; row `DRY_RUN` with the poster's note (a hold is fine: the supplier is made up) |
+
+   Still `APPROVED` while the file is in `results/`: Sync cannot see it. Stop and undo. If the poster does not run yet, this
+   check waits, and Sync stays off until it has passed.
+5. **Clean up** as in step 6 above, also the made-up row's files in `approved/` and `results/` (each by its id).
+6. **When the AR/AP export folder moves:** put its new id in Refresh Lists (`ac2_folder_id`), run it once by hand and read
+   back that `as_at` in the `Lists` tab is new.
+
+**Undo of the move:** switch Sync off if it is on. Check that no file waits in the new folders; one that does is moved back
+by hand first. Put back the old id in Add Row and publish it again, put back **all four** old ids in Sync, and set the
+poster's `queue_root` back. Read back the five ids. If Refresh Lists was changed, put its old id back too.
 
 ### Rollback
 
@@ -461,5 +506,6 @@ sections in headless Chrome: add a mapping, change a code then approve, a row ch
 `NO_SUPPLIER` bill with no Approve, missing tabs. Shared drives: every Drive call carries the shared-drive parameters, and
 the four workflows that call Drive run step by step against a fake Drive, with the folders in a shared drive and in My
 Drive (a queue file is created once and then updated in place; an incomplete search creates nothing and gives
-`AP_DRIVE_SEARCH_INCOMPLETE`). `.github/workflows/ap-approvals-tests.yml`
+`AP_DRIVE_SEARCH_INCOMPLETE`). Stored bytes: each upload is sent the way n8n's HTTP step really sends it, and the pending,
+approved and undo files that Drive stores must equal the hashed text byte for byte and be read by the real poster. `.github/workflows/ap-approvals-tests.yml`
 runs it with the validator and the shared-code drift check.
