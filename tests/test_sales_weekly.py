@@ -24,7 +24,7 @@ import tempfile
 import unittest
 from collections import defaultdict
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from unittest import mock
 
@@ -398,6 +398,11 @@ class Base(unittest.TestCase):
             if is_fee == fee:
                 total += Decimal(r["subtotal"])
         return total
+
+
+def whole(cell):
+    """A money cell as the brand table shows it."""
+    return "{:,.0f}".format(Decimal(cell.replace(",", "")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def section(report, heading):
@@ -1225,6 +1230,11 @@ class MonthlyReportTests(Base):
         self.assertEqual(report["period"], "Nov 2026 - S$ ex-GST - AutoCount - compared with Oct 2026")
         self.assertEqual([k["label"] for k in report["kpis"]],
                          ["All channels", "Stores (MG + JBM)", "Online (Shopify + marketplace)", "Online share"])
+        # Each tile's change is against October.
+        groups = (["Total"], ["MG POS", "JBM POS"], ["Shopify", "Shopee", "Lazada"])
+        changes = [sum(nov[k] for k in g) * 100 / sum(octo[k] for k in g) - 100 for g in groups]
+        self.assertGreater(min(changes), 1)  # so none is shown as "= flat"
+        self.assertEqual([k.get("delta") for k in report["kpis"]], ["+%.1f%%" % c for c in changes] + [None])
 
     def test_the_target_columns_show_a_dash(self):
         # INT-AUT292-010: no target source yet, so never a figure.
@@ -1256,7 +1266,39 @@ class MonthlyReportTests(Base):
         table = section(report, "By brand")
         self.assertEqual([c["label"] for c in table["columns"]], ["Brand", "Nov 2026", "Oct 2026", "Change"])
         self.assertEqual({r["cells"][0] for r in table["rows"]}, {"ZZ", "Total"})
-        self.assertEqual(table["rows"][-1]["cells"], section(report, "By channel")["rows"][-1]["cells"])
+        label, this, prior, change = section(report, "By channel")["rows"][-1]["cells"]
+        self.assertEqual(table["rows"][-1]["cells"], [label, whole(this), whole(prior), change])
+
+    def test_a_discount_on_no_item_has_its_own_row_and_stays_in_the_total(self):
+        def take_five_dollars_off_an_item(data):
+            channel = [c["name"] for c in data["channels"]].index("shopify")
+            day, at, net = (data["row_fields"].index(f) for f in ("day", "channel", "net_sale"))
+            next(r for r in data["rows"] if r[day] == 40 and r[at] == channel)[net] += 500
+            month, at, discounts = (data["unallocated_fields"].index(f) for f in ("month", "channel", "discounts"))
+            next(r for r in data["unallocated"] if r[month] == NOV and r[at] == channel)[discounts] -= 500
+
+        plain = section(self.real()[0]["report"], "By brand")["rows"]
+        self.f.edit_item_days(take_five_dollars_off_an_item)
+        rows = section(self.real()[0]["report"], "By brand")["rows"]
+        self.assertEqual(rows[-2]["cells"], ["Not on an item (discounts)", "-5", "0", "-"])
+        self.assertEqual(rows[-1]["cells"], plain[-1]["cells"])
+
+    def test_the_brand_table_is_kept_narrow_for_a_phone(self):
+        # Whole dollars, and a long all-capitals word in title case; a name that may be initials stays as it is.
+        names = {"FAKEWOODLANDS GEAR": "Fakewoodlands Gear", "O'FAKELANDER-X": "O'Fakelander-X", "FAKE CO": "FAKE CO",
+                 "XYZ": "XYZ", "FakeWoodlandsCo": "FakeWoodlandsCo"}
+        brands = {k: {n: Decimal("123456.50") - i for i, n in enumerate(names)} for k in ("2026-12", "2026-11")}
+        brands["2026-12"][None] = Decimal("-0.30")
+        table = section(self.made_up("2026-12", {"2026-11": "1.00", "2026-12": "2.00"}, brands), "By brand")
+        self.assertEqual([r["cells"][0] for r in table["rows"][:5]], list(names.values()))
+        self.assertEqual(table["rows"][0]["cells"][1:], ["123,457", "123,457", "0.0%"])
+        self.assertEqual(table["rows"][5]["cells"][1:], ["0", "0", "-"])  # never "-0"
+        for this, prior, shown in (("150", "100", "+50.0%"), ("250.4", "100", "+150%"), ("5000", "1", ">999%"),
+                                   ("-50", "100", "-150%"), ("-5000", "1", "<-999%"), ("100.01", "100", "0.0%"),
+                                   ("5", "0", "new"), ("1099.4", "100", "+999%"), ("1099.6", "100", ">999%")):
+            with self.subTest(this=this, prior=prior):
+                self.assertEqual(sw.change_narrow(Decimal(this), Decimal(prior)), shown)
+        self.assertEqual(table["intro"], "Whole dollars, so rows may not add up exactly to the Total.")
 
     def test_top_twenty_brands_then_the_rest_then_what_is_on_no_item(self):
         now = {"BRAND %02d" % i: Decimal(1000 - i) for i in range(23)}
@@ -1265,12 +1307,12 @@ class MonthlyReportTests(Base):
         report = self.made_up("2026-12", {"2026-11": "1.00", "2026-12": "2.00"}, {"2026-12": now, "2026-11": before})
         rows = section(report, "By brand")["rows"]
         self.assertEqual([r["cells"][0] for r in rows[:20]], ["BRAND %02d" % i for i in range(20)])
-        self.assertEqual(rows[0]["cells"], ["BRAND 00", "1,000.00", "2,000.00", "-50.0%"])
+        self.assertEqual(rows[0]["cells"], ["BRAND 00", "1,000", "2,000", "-50.0%"])
         self.assertEqual(rows[1]["cells"][3], "new")
         # BRAND 20-22, GONE and BACK; a brand with nothing in either month is not counted.
-        self.assertEqual(rows[20]["cells"], ["Other brands (5)", m(980 + 979 + 978 - 5), "310.00", "+845.8%"])
-        self.assertEqual(rows[21]["cells"], ["Not on an item (discounts)", "-2.50", "0.00", "-"])
-        self.assertEqual(rows[22]["cells"][:3], ["Total", m(sum(now.values())), m(sum(before.values()))])
+        self.assertEqual(rows[20]["cells"], ["Other brands (5)", "2,932", "310", "+846%"])
+        self.assertEqual(rows[21]["cells"], ["Not on an item (discounts)", "-3", "0", "-"])
+        self.assertEqual(rows[22]["cells"][:3], ["Total", whole(m(sum(now.values()))), whole(m(sum(before.values())))])
         self.assertEqual((len(rows), rows[22]["style"]), (23, "total"))
 
     def test_also_this_month_names_what_can_still_change_and_what_did(self):
@@ -1367,11 +1409,34 @@ class MonthlyRunTests(Base):
             target = next(r for r in data["rows"] if r[first[0]] == 40)  # 10 Nov
             target[first[1]] -= 1
 
+        def move_between_channels(data):  # 5.00 on 10 Nov: the month's total is still right
+            day, channel, net = (data["row_fields"].index(f) for f in ("day", "channel", "net_sale"))
+            rows = {r[channel]: r for r in data["rows"] if r[day] == 40}
+            a, b = sorted(rows)[:2]
+            rows[a][net] -= 500
+            rows[b][net] += 500
+
+        def cut_a_cent_the_month_before(data):
+            day, net = data["row_fields"].index("day"), data["row_fields"].index("net_sale")
+            next(r for r in data["rows"] if r[day] == 9)[net] -= 1  # 10 Oct
+
+        def not_in_the_manifest():
+            manifest = self.f.load(sw.MANIFEST_FILE)
+            del manifest["outputs"]["finance"]["sales_item_days.json.gz"]
+            self.f.save(sw.MANIFEST_FILE, manifest)
+
+        def odd_change_count():
+            feed = self.f.load(sw.FEED_FILE)
+            feed["months"][0]["changed_since_final"] = {"documents": "many"}
+            self.f.save(sw.FEED_FILE, feed)
+
         def rename_channel(data):
             data["channels"][0]["name"] = "kiosk"
 
         cases = (
             (lambda: self.f.edit_item_days(cut_a_cent), sw.HOLD_TIE_OUT, "brands"),
+            (lambda: self.f.edit_item_days(move_between_channels), sw.HOLD_TIE_OUT, "brands"),
+            (lambda: self.f.edit_item_days(cut_a_cent_the_month_before), sw.HOLD_TIE_OUT, "brands"),
             (lambda: self.f.edit_item_days(lambda d: d.update(as_of_local="2026-12-06T02:40:00")), sw.HOLD_STALE, "files"),
             (lambda: self.f.edit_item_days(lambda d: None, refresh_manifest=False), sw.HOLD_TIE_OUT, "files"),
             (lambda: self.f.edit_item_days(lambda d: d.pop("items")), sw.HOLD_UNREADABLE, "files"),
@@ -1379,6 +1444,8 @@ class MonthlyRunTests(Base):
             (lambda: self.f.edit_item_days(lambda d: d.update(schema="other")), sw.HOLD_UNREADABLE, "files"),
             (lambda: self.f.edit_item_days(rename_channel), sw.HOLD_UNREADABLE, "files"),
             (lambda: (self.f.finance / "sales_item_days.json.gz").unlink(), sw.HOLD_FILES_MISSING, "files"),
+            (not_in_the_manifest, sw.HOLD_FILES_MISSING, "files"),
+            (odd_change_count, sw.HOLD_UNREADABLE, "files"),
         )
         for number, (break_it, code, part) in enumerate(cases):
             with self.subTest(case=number):
@@ -1408,7 +1475,10 @@ class MonthlyRunTests(Base):
                          [("sales_weekly", "held"), ("sales_monthly", "held")])
 
     def test_a_month_not_finished_when_the_files_were_read_is_held(self):
-        # By hand on Tue 1 Dec 01:00 with files read on Mon 30 Nov: good for the week, not for November.
+        # By hand on Tue 1 Dec 01:00 with files read on Mon 30 Nov: good for the week, not for November. The files
+        # on disk carry the same read time, so only the check of the month's last day can hold it.
+        self.f.set_as_of("2026-11-30T02:40:00")
+        self.f.edit_item_days(lambda data: data.update(as_of_local="2026-11-30T02:40:00"))
         snap = sw.Snapshot(datetime(2026, 11, 30, 2, 40), date(2026, 11, 29), DATA_FROM, {c: [] for c in sw.CHANNELS}, [],
                            {}, ("2026-10", NOV), {})
         job = self.job(datetime(2026, 12, 1, 1, 0), month=NOV)
@@ -1416,6 +1486,16 @@ class MonthlyRunTests(Base):
         code, summary = job.run()
         self.assertEqual((summary["month"], summary["outcome"], summary["hold_code"], summary["held_channel"]),
                          (NOV, "held", sw.HOLD_STALE, "files"))
+
+    def test_a_delivery_that_arrives_between_the_two_reads_is_held(self):
+        # The manifest is read again with the per-item file: a newer one means the sales lines are now old.
+        snap = self.snapshot()
+        manifest = self.f.load(sw.MANIFEST_FILE)
+        manifest["as_of_local"] = "2026-12-07T08:40:00"
+        self.f.save(sw.MANIFEST_FILE, manifest)
+        with self.assertRaises(sw.Hold) as caught:
+            sw.read_brand_months(self.f.settings(), snap, ("2026-10", NOV))
+        self.assertEqual((caught.exception.code, caught.exception.channel), (sw.HOLD_STALE, "files"))
 
     def test_a_month_the_feed_does_not_hold_is_held(self):
         # Without the feed's month row nothing tied the month's channels to it.

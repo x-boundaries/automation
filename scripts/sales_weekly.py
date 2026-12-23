@@ -139,6 +139,8 @@ STATE_WEEKS_KEPT = 12
 STATE_MONTHS_KEPT = 13
 MONTHLY_MONTHS = 12
 MONTHLY_BRANDS = 20
+# Letters from which a word in capitals is too wide for the brand table on a phone.
+LONG_WORD = 9
 # A scheduled run sends the monthly report on a Monday from `monthly_from_day` to this day, so a held month is
 # tried again the next Monday, and a task first moved to this version late in a month sends no old report.
 MONTHLY_FROM_DAY = 3
@@ -275,6 +277,11 @@ def money_whole(value):
     return "{}S${:,.0f}".format("-" if whole < 0 else "", abs(whole))
 
 
+def money_narrow(value):
+    """Table money in whole dollars, for a table that must stay narrow. Never "-0"."""
+    return "{:,.0f}".format(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP) + 0)
+
+
 def money_sgd(value):
     """A sentence amount: S$ and cents, the sign in front ("-S$12.50")."""
     value = cents(value)
@@ -304,6 +311,15 @@ def change_cell(this, prior):
         return "new" if (prior == 0 and this > 0) else "-"
     # Under 0.05% either way rounds to zero: no sign (a tiny fall is Decimal("-0.0")).
     return "0.0%" if p == 0 else "{}{}%".format("+" if p > 0 else "", p)
+
+
+def change_narrow(this, prior):
+    """change_cell for a table that must stay narrow: no decimal from 100%, and nothing longer than 999%."""
+    p = pct(this, prior)
+    if p is None or abs(p) < 100:
+        return change_cell(this, prior)
+    whole = int(p.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return ">999%" if whole > 999 else "<-999%" if whole < -999 else "%+d%%" % whole
 
 
 def change_delta(this, prior):
@@ -373,8 +389,7 @@ def monthly_due(day, from_day):
     """The month a scheduled run on `day` also reports, or None. It goes by that week's Monday, so a run by
     hand later in the week does what Monday's run did."""
     monday = last_sunday(day) + timedelta(days=1)
-    due = monday.month == day.month and from_day <= monday.day <= MONTHLY_LAST_DAY
-    return month_before(day) if due else None
+    return month_before(monday) if from_day <= monday.day <= MONTHLY_LAST_DAY else None
 
 
 def months_between(first, last):
@@ -754,9 +769,8 @@ def _bullets(heading, texts):
             "rows": [{"cells": [ascii_text(t, R_MAX_CELL)]} for t in texts[:5]]}
 
 
-def _figure_row(label, this, prior, style=None, money_value=True):
-    fmt = money if money_value else qty_text
-    row = {"cells": [label, fmt(this), fmt(prior), change_cell(this, prior)]}
+def _figure_row(label, this, prior, style=None, fmt=money, change=change_cell):
+    row = {"cells": [label, fmt(this), fmt(prior), change(this, prior)]}
     if style:
         row["style"] = style
     return row
@@ -988,11 +1002,11 @@ def build_store(ctx, kind, view, name):
         rows.append(_figure_row("Other adjustments", this["qty_zero"], prior["qty_zero"]))
     rows += [
         _figure_row("Net sales", this["net"], prior["net"], style="total"),
-        _figure_row("Receipts", Decimal(this["documents"]), Decimal(prior["documents"]), money_value=False),
+        _figure_row("Receipts", Decimal(this["documents"]), Decimal(prior["documents"]), fmt=qty_text),
         {"cells": ["Average sale", money(this["average"]) if this["average"] is not None else "-",
                    money(prior["average"]) if prior["average"] is not None else "-",
                    change_cell(this["average"] or ZERO, prior["average"] or ZERO)]},
-        _figure_row("Units", this["units"], prior["units"], money_value=False),
+        _figure_row("Units", this["units"], prior["units"], fmt=qty_text),
         {"cells": ["Days with no sale", str(no_sale_days), str(7 - prior["sale_days"]), "-"]},
     ]
     if kind == KIND_MG:
@@ -1092,7 +1106,7 @@ def build_shopify(ctx):
         _figure_row("Net sales", this["net"], prior["net"], style="total"),
         _figure_row("Shipping", this["fees"], prior["fees"]),
         _figure_row("Net receipts", receipts(this), receipts(prior), style="total"),
-        _figure_row("Orders", Decimal(this["documents"]), Decimal(prior["documents"]), money_value=False),
+        _figure_row("Orders", Decimal(this["documents"]), Decimal(prior["documents"]), fmt=qty_text),
         {"cells": ["Average order", money(aov(this)) if aov(this) is not None else "-",
                    money(aov(prior)) if aov(prior) is not None else "-",
                    change_cell(aov(this) or ZERO, aov(prior) or ZERO)]},
@@ -1148,7 +1162,7 @@ def build_marketplace(ctx):
         _figure_row("Net sales", this["net"], prior["net"], style="total"),
         _figure_row("Platform fees", this["fees"], prior["fees"]),
         _figure_row("After fees", this["net"] + this["fees"], prior["net"] + prior["fees"], style="total"),
-        _figure_row("Orders", Decimal(this["documents"]), Decimal(prior["documents"]), money_value=False),
+        _figure_row("Orders", Decimal(this["documents"]), Decimal(prior["documents"]), fmt=qty_text),
         {"cells": ["Average order", money(this["average"]) if this["average"] is not None else "-",
                    money(prior["average"]) if prior["average"] is not None else "-",
                    change_cell(this["average"] or ZERO, prior["average"] or ZERO)]},
@@ -1324,8 +1338,17 @@ def _monthly_months_section(ctx):
     return _table(heading, [_col("Month", "left"), _col("Stores"), _col("Online"), _col("All")], rows, intro=intro)
 
 
+def brand_label(brand):
+    """The brand as shown. A name in capitals with a long word goes to title case, or that one word makes the
+    table wider than a phone. Short names stay as they are: they may be initials."""
+    if not brand.isupper() or max(map(len, brand.split())) < LONG_WORD:
+        return brand
+    return re.sub(r"[A-Z0-9]+('S\b)?", lambda word: word.group().capitalize(), brand)
+
+
 def _brand_section(ctx, brands):
-    """The month's top brands, the rest in one row and the Total, which equals By channel's."""
+    """The month's top brands, the rest in one row and the Total, which equals By channel's. Whole dollars and
+    brand_label keep it within a phone's 360 px (measured with six-figure amounts; docs/sales_weekly.md)."""
     this, prior = brands[ctx.month], brands[ctx.prior_month]
     pairs = {b: (this.get(b, ZERO), prior.get(b, ZERO)) for b in set(this) | set(prior)}
     off_item = pairs.pop(None, (ZERO, ZERO))
@@ -1335,14 +1358,17 @@ def _brand_section(ctx, brands):
     def total(names):
         return [sum((pairs[b][i] for b in names), ZERO) for i in (0, 1)]
 
-    rows = [_figure_row(b, *pairs[b]) for b in ranked[:MONTHLY_BRANDS]]
+    def row(label, nets, style=None):
+        return _figure_row(label, *nets, style=style, fmt=money_narrow, change=change_narrow)
+
+    rows = [row(brand_label(b), pairs[b]) for b in ranked[:MONTHLY_BRANDS]]
     if rest:
-        rows.append(_figure_row("Other brands (%d)" % len(rest), *total(rest), style="muted"))
+        rows.append(row("Other brands (%d)" % len(rest), total(rest), "muted"))
     if any(off_item):
-        rows.append(_figure_row("Not on an item (discounts)", *off_item, style="muted"))
-    rows.append(_figure_row("Total", *(a + b for a, b in zip(total(ranked), off_item)), style="total"))
+        rows.append(row("Not on an item (discounts)", off_item, "muted"))
+    rows.append(row("Total", [a + b for a, b in zip(total(ranked), off_item)], "total"))
     return _table("By brand", [_col("Brand", "left"), _col(month_label(ctx.month)), _col(month_label(ctx.prior_month)),
-                               _col("Change")], rows)
+                               _col("Change")], rows, intro="Whole dollars, so rows may not add up exactly to the Total.")
 
 
 def build_monthly(ctx, brands):
