@@ -38,7 +38,7 @@ ZERO = Decimal("0")
 SETTINGS_KEYS = {
     "notes", "platforms", "fee_item_codes", "fee_item_group", "discount_item_groups", "discount_item_codes", "views",
     "double_count_guard", "final_rules", "pending_orders", "weekly_report_views", "sales_feed", "top_n",
-    "customer_groups", "placeholder_item_codes",
+    "customer_groups", "placeholder_item_codes", "cost_note",
 }
 VIEW_KEYS = {"name", "label", "group", "match", "doc_types", "debtor_codes", "locations", "outlets", "allocate"}
 FINAL_RULE_KEYS = {
@@ -115,6 +115,9 @@ class Settings:
     customer_groups: dict = field(default_factory=dict)
     # Item codes the order sync uses when it cannot match a SKU (for example "Default Item").
     placeholder_item_codes: frozenset = frozenset()
+    # What a reader of a margin must know about the cost behind it, shown beside every margin. Private
+    # wording: it lives in the VM settings only. Empty when there is nothing to say.
+    cost_note: str = ""
 
     @property
     def platform_names(self):
@@ -274,6 +277,9 @@ def load_settings(raw):
         raise BuildError("settings", "top_n must be a positive whole number")
     customer_groups = _customer_groups(raw.get("customer_groups"), views)
     placeholders = frozenset(_str_list(raw.get("placeholder_item_codes", []), "placeholder_item_codes"))
+    cost_note = raw.get("cost_note", "")
+    if not isinstance(cost_note, str) or cost_note != " ".join(cost_note.split()) or len(cost_note) > 400:
+        raise BuildError("settings", "cost_note must be one line of at most 400 characters")
     digest = hashlib.sha256(json.dumps(raw, sort_keys=True).encode("utf-8")).hexdigest()
     return Settings(
         platforms=dict(platforms),
@@ -291,6 +297,7 @@ def load_settings(raw):
         digest=digest,
         customer_groups=customer_groups,
         placeholder_item_codes=placeholders,
+        cost_note=cost_note,
     )
 
 

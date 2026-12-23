@@ -58,7 +58,7 @@ LAZADA_HEADER = [
 ]
 SETTINGS = {
     "created_from": "2026-08-01",
-    "gst_percent": 9,
+    "gst_percent": 9, "return_days": 35,
     "platforms": {
         "Shopee": {"refund_line_code": "ZF008", "affiliate_code": "ZF001", "bundle_code": "ZB002"},
         "Lazada": {"affiliate_code": "ZF011", "customer_shipping_code": "ZF021", "lump_fee_code": "ZA003", "lump_fee_until": "2026-08-10"},

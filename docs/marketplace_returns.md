@@ -11,7 +11,7 @@
 
 ## Monthly sales from SiteGiant
 
-AutoCount misses many marketplace returns, so its marketplace sales are too high. SiteGiant's payment reports have the right net sale per order. This check gives one figure per channel and month from SiteGiant, names a reason for every order where AutoCount differs, and shows what changed in the two months before. Nobody has to type credit notes for it (owner decision, 23 December 2026).
+AutoCount misses many marketplace returns, so its marketplace sales are too high. SiteGiant's payment reports have the right net sale per order. This check gives one figure per channel and month from SiteGiant, marks it [Provisional or Confirmed](#provisional-or-confirmed), names a reason for every order where AutoCount differs, and shows what changed in the two months before. Nobody has to type credit notes for it (owner decision, 23 December 2026).
 
 It is offline and read only: it reads files you exported and writes into one new local folder.
 
@@ -20,11 +20,11 @@ It is offline and read only: it reads files you exported and writes into one new
 1. In SiteGiant, press **Sync Customer Return Order** on the marketplace return list first. Without it, later returns are missing.
    - The box takes at most 30 days at a time and goes by the day the return was made. Cover every day since the last run, in several syncs if needed.
 2. Export these:
-   - Shopee Payment Reconciliation V2, General Report, for the month that has ended **and for each of the two months before it**. Use the whole month, by order date.
+   - Shopee Payment Reconciliation V2, General Report, for the month you report **and for each of the two months before it**. Use the whole month, by order date. The month may still be running: then export it up to today, and it stays Provisional.
    - Lazada Payment Reconciliation V2, Detail Report, for the same three months.
    - Marketplace Order Return Management (customer returns): **the whole list, once, without a date filter**. SiteGiant's date filter goes by order date, so a filtered list misses later returns of earlier orders. Check that the file has as many returns as the tab.
 3. Copy the nightly `sales_lines_<YYYY-MM>.csv` files, one for every month from the start date in the settings to the day they were made, all on the same day.
-4. Run it (one line) with the same private settings file as the other check. It uses the start date, the GST rate, and Shopee's `refund_line_code` and `bundle_code`:
+4. Run it (one line) with the same private settings file as the other check. It uses the start date, the GST rate, `return_days` (see [Provisional or Confirmed](#provisional-or-confirmed)), and Shopee's `refund_line_code` and `bundle_code`:
 
    ```powershell
    python scripts\marketplace_match.py --settings C:\private\marketplace_match.json --out C:\private\sales_2026-11 --previous C:\private\sales_2026-10 --month 2026-11 --autocount-read-on 2026-12-22 --sitegiant-payments C:\private\shopee_09.zip C:\private\shopee_10.zip C:\private\shopee_11.zip C:\private\lazada_09.zip C:\private\lazada_10.zip C:\private\lazada_11.zip --sitegiant-returns C:\private\returns_all.xlsx --sales-lines C:\private\sales_lines_2026-08.csv C:\private\sales_lines_2026-09.csv C:\private\sales_lines_2026-10.csv C:\private\sales_lines_2026-11.csv C:\private\sales_lines_2026-12.csv
@@ -40,14 +40,45 @@ The zip files can be used as downloaded. They and the results hold real orders, 
 
 | File | What it holds |
 | --- | --- |
-| `monthly_sales.csv` | One row per month and channel: SiteGiant's net sales, AutoCount's, the difference, and the change since the last run |
+| `net_sales.csv` | **The table for finance.** Net sales of every month reported so far, by channel, each Provisional or Confirmed. A change after Confirmed is a line of its own |
+| `net_sales_by_day.csv` | The same per day |
+| `changed_after_confirmed.csv` | Every order that changed after it was Confirmed: the Confirmed amount, the amount now and the change |
+| `monthly_sales.csv` | One row per month and channel: SiteGiant's net sales, AutoCount's, the difference, the change since the last run, and Provisional or Confirmed |
 | `why_different.csv` | The difference split by reason. The lines add up to it exactly |
-| `sitegiant_orders.csv` | Every order: net sale on both sides, reason, returns, fees, affiliate commission, shipping and payout |
+| `sitegiant_orders.csv` | Every order: net sale on both sides, reason, returns, fees, affiliate commission, shipping and payout, Provisional or Confirmed, and what is still open |
 | `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
-| `reported.json` | What this run reported and a checksum of each SiteGiant file it read, for the next run. Do not edit it |
+| `marketplace_net_sales.json` | The same figures and marks for the Performance Hub, page Sales & margin, view Marketplace net sales. Copy it into the finance folder that the Hub reads; the tool does not copy it. It has order numbers, so finance only |
+| `reported.json` | What this run reported, what is Confirmed, and a checksum of each SiteGiant file it read, for the next run. Do not edit it |
 
 The screen shows counts and dates only. Exit codes are the same as for the other check: 0 every order has a reason, 1 at least one has none, 2 stopped and nothing written.
+
+### Provisional or Confirmed
+
+Every order, day and month says one of the two (owner decision, 23 December 2026). A Provisional figure can still change.
+
+An order is **Confirmed** when all of these hold:
+
+- **Paid out:** the platform's report shows it as finished and with its amounts, or it was cancelled or lost and nothing is left of the sale.
+- **No open return:** no return of it is undecided, and nothing of it is in `not_final.csv`.
+- **The usual return time is over:** more than `return_days` days have passed since the order, and the return list and the AutoCount files both reach past that day.
+- **AutoCount agrees, or the difference has a reason.** `no reason found` and `not in SiteGiant's report` keep it Provisional.
+- **Fresh files:** no payment report of the last run was given again.
+
+A **day** becomes Confirmed when none of its orders is open. A **month** becomes Confirmed when none of its orders is open and the month is over.
+
+**An order can be open again** after it was Confirmed, for example when a new return is on its way. It keeps its Confirmed amount, and `sitegiant_orders.csv` says in `Still open` what is open. Until that is settled, its day and its month do not become Confirmed. A day or month that was Confirmed before stays so.
+
+**Confirmed stays Confirmed.** The figure keeps its amount. When it changes later, the change is a line of its own, `Changed after Confirmed`, and the screen shows a `CHECK` line. Today's figure is the two lines added.
+
+- **An order that turns up later** in a Confirmed day or month was not in that figure, so all of it is a change.
+- **An order that is gone** from the report after it was Confirmed stays in the count of `net_sales.csv`, because its change is still shown. `monthly_sales.csv` counts only the orders of this run.
+- **`--previous` carries this.** With `--first-run`, or the folder of an older run, the tool does not know what was Confirmed since.
+- **Days and months:** each is rounded to the cent on its own, so the days can add up to a few cents more or less than the month.
+
+**`return_days`** is the usual return time in days, one number in the settings. It was set from the returns on file: the days from the order to the start of its return, for every return where the money went back. The number covers all of them on Shopee and Lazada, plus a few days. Look at it again when many `Changed after Confirmed` lines appear. A larger number is safer and confirms later.
+
+**A month can wait for a few orders for a long time**, for example for a Lazada share that is never taken back, or for a refund that is only an estimate. `Orders still open` in `net_sales.csv` shows how many orders the month waits for, and `sitegiant_orders.csv` shows which ones and why. When that is 0 and the month is over but still Provisional, a payment report of the last run was given again: the screen has a `CHECK` line for it. The tool never confirms an order because of its age alone.
 
 ### What the figures mean
 
@@ -92,6 +123,7 @@ The screen shows counts and dates only. Exit codes are the same as for the other
 | `return started in SiteGiant's report, sale not taken back yet: still in net sales` | Lazada only. Small amounts are taken back, the item price is not. Look at the order in Lazada: its sale is probably about to drop |
 | `more came back on the return list than SiteGiant's report shows: still in net sales` | Lazada only. The report has no refund for this return yet, or only one for other goods. The amount shown is still counted |
 | `unknown adjustment in SiteGiant's report, counted as a charge: still in net sales` | Shopee only. The adjustment is not the return handling fee of 4.47. It may be a refund, so look at the order in Shopee. An order with another reason keeps that one, and its note has the adjustment. When a return of the order is already taken out as an estimate, the adjustment may be its refund, so only what it has on top is in `not_final.csv` |
+| `discounts missing on the AutoCount invoice` | Lazada only. The invoice lacks exactly the discounts of the order, so AutoCount is too high. The note has the amount |
 | `cancelled or lost, invoice not credited` | No sale in SiteGiant, but the invoice still stands |
 | `no amounts in SiteGiant's report yet` | The order is not finished, so its sale is missing from the figure until a later run |
 | `no amounts in SiteGiant's report and no invoice yet` | The order is still open on both sides |
@@ -111,8 +143,10 @@ An order with several causes is named after its return, and the note lists each 
 - **In two files with different amounts:** an old and a new export of the same month were both given. Keep only the newest.
 - **`is there twice with different amounts`:** one payment file has the order twice. Find out in SiteGiant which row is right.
 
-Four `CHECK` lines on the screen do not stop the run:
+These `CHECK` lines on the screen do not stop the run:
 
+- **`CHECK: <n> orders changed after Confirmed`:** see `changed_after_confirmed.csv`. Tell finance, because the Confirmed figure was already in use.
+- **`CHECK: <n> orders of <month> have a new return on the list, but this run does not read that month`:** a run reads only its month and the two before it, so the figure of that older month does not show the return. Run the older month again with `--month <month>`: give its payment reports, those of the two months before it when they were reported, the newest return list, and the newest result folder as `--previous`. Use the new folder as `--previous` in the next run.
 - **`CHECK: that is old`:** the newest return on the list is more than 3 days older than the AutoCount files.
 - **`CHECK: ... the same file as in the last run`:** an old export was given again, so it cannot show a later change. Export that month again.
 - **`CHECK: <n> orders are twice in one payment file and count once`:** the two rows are the same. If they were two real payments, the order's sale is too low: compare it with the order in SiteGiant.

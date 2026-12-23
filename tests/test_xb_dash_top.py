@@ -483,6 +483,29 @@ def run_chrome(page_html, tmp, frames=FRAMES, name="runner", flags=(), bars=Fals
 
 
 class LayoutAsserts:
+    # Where the bubble and the window belong (#292 row 50, owner 23 Dec 2026). page: the page's own column.
+    def assert_bubble_place(self, b, v, where, page=1200):
+        w = v["clientWidth"]
+        beside = (w - page) / 2 - 12 - 56            # 12px outside the column's right edge, and 56px wide
+        self.near(w - b["right"], max(16, beside), f"{where}: beside the page's column, or 16px from the screen's edge")
+        self.near(v["innerHeight"] - b["bottom"], 16, f"{where}: at the bottom")
+        self.near(b["width"], 56, f"{where}: 56px wide")
+        self.near(b["height"], 56, f"{where}: and round")
+
+    def assert_window_place(self, win, b, v, where, page=1200):
+        w = v["clientWidth"]
+        self.near(b["top"] - win["bottom"], 12, f"{where}: the window ends right above the bubble")
+        self.assertGreaterEqual(win["top"], -0.01, f"{where}: on the screen")
+        if w <= 640:
+            self.near(win["left"], 0, f"{where}: the full width on a phone")
+            self.near(win["right"], w, f"{where}: the full width on a phone")
+            self.near(win["top"], 0, f"{where}: from the top of a phone")
+        else:
+            self.near(win["width"], 0.88 * min(page, w - 32), f"{where}: 88% of the page's column")
+            self.near(win["right"], b["right"], f"{where}: lined up with the bubble's right edge")
+            self.assertGreaterEqual(win["left"], 16, f"{where}: clear of the left edge")
+            self.assertLessEqual(win["top"], 0.06 * v["innerHeight"] + TOL, f"{where}: from near the top")
+
     def near(self, a, b, msg):
         self.assertLessEqual(abs(a - b), TOL, f"{msg}: {a} vs {b}")
 
@@ -554,10 +577,10 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
 
     def test_desktop_text_stays_left(self):
         o = self.r[("top", 1400)]["chat"]["open"]
-        # On a wide window the content keeps to a centred column of 1100px.
+        # The content keeps to one column: the window, less its 1px line and 24px at each side.
         head, inbox = o["ask"]["head"], o["ask"]["inBox"]
-        self.near(head["left"], (1400 - 1100) / 2, "the heading row's content starts at the column's left edge")
-        self.near(head["right"], 1400 - (1400 - 1100) / 2, "and ends at its right edge")
+        self.near(head["left"], o["rect"]["left"] + 25, "the heading row's content starts at the column's left edge")
+        self.near(head["right"], o["rect"]["right"] - 25, "and ends at its right edge")
         self.near(inbox["left"], head["left"], "the question box keeps to the same column")
         self.near(inbox["right"], head["right"], "the question box keeps to the same column")
         for key in ("h2", "subline"):
@@ -624,23 +647,33 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
             self.assertTrue(b["shown"])
             self.assertEqual((b["tag"], b["type"], b["name"]), ("BUTTON", "button", "Ask Claude"), "a real button with a label")
             self.assertEqual((b["expanded"], b["controls"]), ("false", "h-chat"))
-            self.near(b["rect"]["right"], v["clientWidth"] - 16, f"bubble at the right edge at {w}px")
-            self.near(b["rect"]["bottom"], v["innerHeight"] - 16, f"bubble at the bottom at {w}px")
+            self.assert_bubble_place(b["rect"], v, f"{w}px")
             self.assertTrue(b["lastInBody"], "the bubble and window are added at the end of the page")
+        t = self.r[("top", 1400)]["top"]
+        self.near(t["bubble"]["rect"]["left"] - t["wrap"]["right"], 12, "with room beside the page, just outside its column")
 
     def test_the_open_window_is_a_modal_dialog(self):
         for w in (1400, 680, 375, 360):
             d = self.r[("top", w)]["chat"]
             o, v = d["open"], d["open"]["viewport"]
             self.assertTrue(o["shown"])
-            self.assertEqual((o["role"], o["ariaModal"], o["labelledBy"]), ("dialog", "true", "Ask Claude"))
+            # One modal dialog, and the bubble is inside it: a screen reader leaves out all that is outside a modal
+            # dialog, and the bubble must stay reachable. Closed, nothing says dialog.
+            self.assertEqual(o["dialog"], {"count": 1, "role": "dialog", "modal": "true", "name": "Ask Claude",
+                                           "window": True, "bubble": True, "page": False})
+            for step in d["steps"]:
+                if step["label"] != "reopened":
+                    self.assertIsNone(step["dialog"], f"{step['label']} at {w}px")
             self.assertEqual(o["bodyOverflow"], "hidden", "the page behind does not scroll")
             self.assertLessEqual(v["scrollWidth"], v["clientWidth"], "no horizontal scroll with the window open")
             self.near(o["wrap"]["right"], d["steps"][0]["wrap"]["right"], "the page behind keeps its width")
-            self.assertFalse(o["bubbleShown"])
-            self.assertEqual(o["bubbleExpanded"], "false", "the hidden bubble does not claim to be expanded")
+            self.assertTrue(o["bubbleShown"], "the bubble stays while the window is open")
+            self.assertEqual(o["bubbleExpanded"], "true", "and says that it is open")
+            self.assert_bubble_place(o["bubble"], v, f"open at {w}px")
+            self.assert_window_place(o["rect"], o["bubble"], v, f"{w}px")
             self.assertTrue(o["focusInChat"] and o["focusTag"] == "TEXTAREA", "focus moves to the typing box")
-            self.assertEqual((d["tabFromLast"]["from"], d["tabFromLast"]["to"]), ("Send", "New chat"), "Tab stays inside the window")
+            self.assertEqual(d["tabs"], {"last": "Send", "held": False, "next": "Ask Claude", "fromBubble": "New chat",
+                                         "back": "Ask Claude", "backHeld": False}, "Tab goes round the window and the bubble, never to the page")
         for key in (("top", 1400), ("top-dark", 1400)):
             ask = self.r[key]["chat"]["open"]["ask"]
             self.assertEqual((ask["headBg"], ask["headColor"]), ("rgb(15, 30, 61)", "rgb(255, 255, 255)"), "a navy heading row in light and dark")
@@ -735,7 +768,10 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
 
     def test_one_press_never_reaches_the_control_that_takes_its_place(self):
         r = self.r[("chat-press", 1400)]["press"]
-        self.assertTrue(r["bubbleTwice"]["open"], "a double click on the bubble does not close the window")
+        self.assertTrue(r["bubbleTwice"]["open"], "a double click on the bubble opens the window and does not close it")
+        self.assertEqual((r["downTwice"], r["bubbleTwice"]["focusOnInput"]), (False, True), "and leaves the typing box ready")
+        self.assertFalse(r["bubbleTwiceOpen"]["open"], "a double click on it while open closes the window, once")
+        self.assertTrue(r["bubbleThenPage"]["open"], "nor does one that ends on the dimmed page")
         self.assertEqual((r["sendTwice"]["sent"], r["sendTwice"]["stops"]), (1, 0), "a double click on Send does not stop it")
         self.assertEqual(r["stopOwnPress"]["stops"], 1, "a press of its own stops")
         self.assertEqual((r["stopTwice"]["sent"], r["stopTwice"]["input"]), (1, "a draft"), "a double click on Stop does not send the draft")
@@ -745,6 +781,7 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertFalse(r["closeHeld"]["open"], "Enter held on the X does not open it again")
         self.assertEqual((r["whyHeld"]["open"], r["whyHeld"]["sent"], r["whyHeld"]["input"]), (True, 4, WHY_Q), "Enter held on Ask Claude why never sends")
         self.assertEqual((r["bubbleHeld"]["open"], r["bubbleHeld"]["sent"], r["bubbleHeld"]["input"]), (True, 4, "a draft"), "nor on the bubble")
+        self.assertFalse(r["bubbleHeldOpen"]["open"], "Enter held on the bubble of an open window closes it once")
         self.assertEqual((r["closeTwice"]["open"], r["under"]), (False, 0), "a double click on the X presses nothing under it")
         self.assertEqual((r["downOnStop"], r["downUnder"]), (False, False), "nor may it take focus or open a list as the mouse goes down")
         self.assertEqual(r["selects"], [True, True, True], "a double click still selects a word in a question, an answer and the box")
@@ -1149,14 +1186,17 @@ class ShellLayout(LayoutAsserts, unittest.TestCase):
             self.assertEqual(self.s(key)["log"]["changes"], [["month", "2029-12"], ["cmp", "full"], ["channel", ["c2"]]], f"{key}")
 
 
-# The chat (#292 row 39, owner 23 Dec 2026): one floating bubble on every page opens one window that takes most
-# of the page (the whole screen on a phone), with one conversation throughout. Frames are real screen sizes.
+# The chat (#292 rows 39 and 50, owner 23 Dec 2026): one floating bubble on every page, just beside the page's column,
+# opens and closes one window right above it (88% of the page's width; the full width on a phone), with one
+# conversation throughout. Frames are real screen sizes.
 CHAT_WIDE = [("chat", 1280), ("chat", 1920), ("chat", 768), ("chat-dark", 1280)]
 CHAT_PHONES = [("chat", 375), ("chat", 360), ("chat-dark", 375)]
 CHATS = CHAT_WIDE + CHAT_PHONES
 CHAT_HEIGHTS = {1280: 720, 1920: 1080, 768: 1024, 375: 667, 360: 640}
 SHEET_PHONES = [("chat-sheet", 375), ("chat-sheet", 360)]
 CLEARS = [("chat-clear", 1280), ("chat-clear", 375)]
+# Very short screens (row 40): phones on their side, and laptops at 200% zoom.
+SHORTS = {844: 390, 667: 375, 568: 320, 683: 300, 640: 280}
 WHY_Q = "Why is example item one low on stock, and what is on order?"
 
 
@@ -1170,14 +1210,15 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
                 return [(n, w, CHAT_HEIGHTS[w]) for n, w in keys]
             # Separate Chromes, side by side: the frame that changes its width needs one of its own (headless
             # Chrome sends a frame only its first width change, and other frames would take the page's focus).
-            runs = [("chat", frames(CHATS), ()), ("clear", frames(CLEARS + SHEET_PHONES), ()),
+            runs = [("chat", frames(CHATS), ()), ("clear", frames(CLEARS + SHEET_PHONES) + [("chat-page-width", 1280, 720), ("chat-wide-table", 1280, 720), ("chat-wide-table", 375, 667)] + [("chat-short", w, h) for w, h in SHORTS.items()], ()),
                     ("widen", frames([("chat-sheet-widen", 375)]), ()),
                     ("still", frames([("chat", 1280)]), ("--force-prefers-reduced-motion",)),
-                    ("moving", frames([("chat", 1280)]), ("--force-prefers-no-reduced-motion",))]
+                    ("moving", frames([("chat", 1280), ("chat", 768)]), ("--force-prefers-no-reduced-motion",))]
             with ThreadPoolExecutor(len(runs)) as pool:
                 got = list(pool.map(lambda r: run_chrome(page, tmp, r[1], r[0], r[2], bars=r[0] == "moving"), runs))
         cls.r = {(f["scenario"], f["width"]): f["result"] for run in got[:3] for f in run}
         cls.motion = {"still": got[3][0]["result"], "moving": got[4][0]["result"]}
+        cls.bars = [f["result"] for f in got[4]]
 
     def s(self, key):
         res = self.r.get(key)
@@ -1196,36 +1237,75 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
                 (b,) = p["bubbles"]
                 v = p["viewport"]
                 self.assertEqual(b["name"], "Ask Claude")
-                self.near(b["rect"]["right"], v["clientWidth"] - 16, f"{key} {p['label']}: at the right")
-                self.near(b["rect"]["bottom"], v["innerHeight"] - 16, f"{key} {p['label']}: at the bottom")
-                self.near(b["rect"]["width"], b["rect"]["height"], "a round bubble")
-                self.assertGreaterEqual(b["rect"]["height"], 44)
+                self.assert_bubble_place(b["rect"], v, f"{key} {p['label']}")
                 self.assertFalse(p["open"], "the window starts closed")
                 self.assertEqual(p["asks"], 1, f"{key} {p['label']}: one chat on the page")
                 self.assertEqual(p["overflow"], [], f"{key} {p['label']}: nothing past the right edge")
 
-    def test_the_window_takes_most_of_the_page_and_dims_the_rest(self):
+    def test_the_window_is_88_percent_of_the_page_above_its_bubble_and_dims_the_rest(self):
         for key in CHATS:
             r = self.s(key)
             o, v = r["opened"], r["opened"]["viewport"]
             self.assertTrue(o["open"], key)
-            wide, high = o["rect"]["width"] / v["clientWidth"], o["rect"]["height"] / v["innerHeight"]
-            self.near(o["rect"]["left"], v["clientWidth"] - o["rect"]["right"], f"{key}: centred")
+            (b,) = o["bubbles"]
+            self.assert_bubble_place(b["rect"], v, f"{key}, open")
+            self.assertEqual(o["overBubble"], "bubble", f"{key}: nothing is drawn over it")
+            self.assert_window_place(o["rect"], b["rect"], v, f"{key}")
             self.near(o["back"]["width"], v["clientWidth"], f"{key}: the whole page is dimmed")
             self.near(o["back"]["height"], v["innerHeight"], f"{key}: the whole page is dimmed")
             self.assertTrue(0.4 <= float(o["backOpacity"]) < 1, "dimmed, not hidden")
             self.assertEqual(o["overflow"], [], key)
             self.near(o["wrap"]["left"], r["closed"]["wrap"]["left"], f"{key}: the page behind does not jump")
             if key in CHAT_PHONES:
-                self.assertEqual((round(wide, 3), round(high, 3)), (1, 1), f"{key}: the whole screen on a phone")
-                self.assertEqual(r["points"], {"corner": "chat window", "edge": "chat window", "middle": "chat window"})
+                self.assertEqual(r["points"], {"corner": "chat window", "edge": "dimmed page", "middle": "chat window"})
                 for t in o["targets"]:
                     self.assertGreaterEqual(t["height"], 44 - 0.01, f"{key}: touch target {t['name']!r}")
             else:
-                self.assertTrue(0.85 <= wide <= 0.9, f"{key}: {wide:.2f} of the width")
-                self.assertTrue(0.85 <= high <= 0.9, f"{key}: {high:.2f} of the height")
                 self.assertEqual(r["points"], {"corner": "dimmed page", "edge": "dimmed page", "middle": "chat window"})
         self.assertNotEqual(self.s(("chat", 1280))["opened"]["bg"], self.s(("chat-dark", 1280))["opened"]["bg"], "dark follows the page")
+
+    def test_the_bubble_opens_and_closes_the_window_from_one_place(self):
+        for key in CHATS:
+            r = self.s(key)
+            shut, again = r["toggledShut"], r["toggledOpen"]
+            self.assertEqual((r["opened"]["expanded"], shut["open"], shut["expanded"]), ("true", False, "false"), key)
+            self.assertEqual(shut["focused"], "Ask Claude", f"{key}: focus stays on the bubble")
+            self.assertEqual((again["open"], again["expanded"], again["focusOnInput"]), (True, "true", True), key)
+            self.assertEqual(shut["bubbles"], again["bubbles"], f"{key}: the bubble never moves")
+        for key in CLEARS:
+            r = self.s(key)
+            self.assertEqual(r["raised"], {"gap": 12, "bottom": 16}, f"{key}: also when it had moved up to keep clear of the page")
+
+    def test_a_page_with_its_own_width_moves_both(self):
+        r = self.s(("chat-page-width", 1280))
+        (b,) = r["opened"]["bubbles"]
+        self.assertEqual(r["closed"]["bubbles"], [b])
+        self.assert_bubble_place(b["rect"], r["opened"]["viewport"], "a 900px page", page=900)
+        self.assert_window_place(r["opened"]["rect"], b["rect"], r["opened"]["viewport"], "a 900px page", page=900)
+        self.near(b["rect"]["left"] - r["opened"]["wrap"]["right"], 12, "just outside its column")
+
+    def test_a_very_short_screen_keeps_the_status_line_the_typing_box_and_send(self):
+        for w, h in SHORTS.items():
+            for x in self.s(("chat-short", w))["short"]:
+                where = f"{w}x{h}, {x['label']}"
+                self.assertEqual(x["viewport"]["innerHeight"], h)
+                self.assert_window_place(x["window"], x["bubble"], x["viewport"], where)
+                floor = x["window"]["bottom"] + 0.5
+                for part in ("new", "close", "input", "send", "statusText", *(["reason"] if x["reason"] else [])):
+                    self.assertIsNotNone(x[part], f"{where}: {part} is shown")
+                    self.assertGreaterEqual(x[part]["top"], x["window"]["top"] - 0.5, f"{where}: {part}")
+                    self.assertLessEqual(x[part]["bottom"], floor, f"{where}: {part} is on the screen")
+                self.assertGreaterEqual(x["input"]["height"], 44 - 0.01, where)
+                self.assertGreaterEqual(x["send"]["height"], 44 - 0.01, where)
+                over = x["starters"]["rect"] if x["starters"] else x["log"]
+                self.assertLessEqual(over["bottom"], x["input"]["top"] + 0.5, f"{where}: nothing over the typing box")
+                self.assertGreaterEqual(over["top"], x["close"]["bottom"] - 0.5, f"{where}: nor over the heading row")
+                if x["starters"]:
+                    self.assertLessEqual(x["starters"]["sideways"], 0, f"{where}: they scroll down, never sideways")
+                    self.assertTrue(not x["starters"]["scrolls"] or x["starters"]["can"] == "auto", f"{where}: cut starter questions scroll")
+            first, _, answer = self.s(("chat-short", w))["short"]
+            self.assertGreaterEqual(first["starters"]["rect"]["height"], 40, f"{w}x{h}: a starter question can be read")
+            self.assertGreaterEqual(answer["log"]["bottom"] - answer["log"]["top"], 40, f"{w}x{h}: and so can an answer")
 
     def test_a_question_and_its_answer_in_turn_with_a_clear_working_state(self):
         for key in CHATS:
@@ -1306,7 +1386,18 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
     def test_keyboard_focus_stays_inside_the_window(self):
         for key in CHATS:
             r = self.s(key)
-            self.assertEqual((r["tabFromWindow"], r["shiftTabFromPage"]), ("New chat", "inside"), key)
+            self.assertEqual((r["tabFromWindow"], r["shiftTabFromPage"]), ("New chat", "Ask Claude"), f"{key}: round the window and its bubble")
+
+    def test_tab_goes_on_past_a_table_wider_than_the_window(self):
+        # #292, review of 23 Dec 2026: Tab went from such a table back to New chat, never to the typing box.
+        browser = {"on": True, "taken": False, "focused": "same"}
+        for w in (1280, 375):
+            r = self.s(("chat-wide-table", w))
+            self.assertTrue(r["wide"]["scrolls"], w)
+            self.assertEqual((r["wide"]["tab"], r["wide"]["shiftTab"]), (browser, browser), f"{w}: the browser's own Tab goes on from the table")
+            self.assertEqual((r["wide"]["last"], r["wide"]["first"]), ({"on": True, "taken": True, "focused": "New chat"}, {"on": True, "taken": True, "focused": "Ask Claude"}), f"{w}: still round at both ends")
+            self.assertEqual(r["off"], {"disabled": True, "on": True, "taken": True, "focused": "Ask Claude"},
+                             f"{w}: Shift+Tab from a first control that just went off stays in the window")
 
     def test_the_bubble_never_covers_a_last_row_or_an_export_button(self):
         for key in CLEARS:
@@ -1327,7 +1418,8 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
             r = self.motion[name]
             self.assertFalse(r.get("error"), r.get("error"))
             self.assertEqual(r["opened"]["animation"] != "none", moves, name)
-            self.assertEqual(any(float(t.strip().rstrip("s")) for t in r["opened"]["fabMoves"].split(",")), moves, name)
+            self.assertEqual(any(float(t.strip().rstrip("s")) for t in r["closed"]["fabMoves"].split(",")), moves, name)
+            self.assertEqual(r["opened"]["fabMoves"], "0s", f"{name}: under the open window the bubble is in its place at once")
 
     def test_no_chat_text_is_kept_in_the_browser(self):
         for key in CHATS:
@@ -1342,11 +1434,19 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
                 self.assertEqual(got, {"page": True, "bubble": False, "chat": False, "back": False}, f"{key}: {name}")
 
     def test_the_page_behind_does_not_move_when_its_scroll_bar_goes(self):
-        opened, closed = self.motion["moving"]["opened"], self.motion["moving"]["closed"]
-        self.assertGreater(closed["scrollBar"], 0, "this run shows scroll bars")
-        self.assertEqual(opened["scrollBar"], 0, "open, the page behind has none")
-        self.assertEqual(opened["pageRight"], closed["pageRight"])
-        self.assertEqual(opened["back"]["right"], opened["viewport"]["innerWidth"], "the dimming covers the bar's room")
+        # On a page wider than its column and on one narrower, where the bar takes room from the page itself.
+        for r in self.bars:
+            self.assertFalse(r.get("error"), r.get("error"))
+            opened, closed, shut = r["opened"], r["closed"], r["toggledShut"]
+            self.assertGreater(closed["scrollBar"], 0, "this run shows scroll bars")
+            self.assertEqual(opened["scrollBar"], 0, "open, the page behind has none")
+            self.assertEqual(opened["pageRight"], closed["pageRight"])
+            self.assertEqual(opened["back"]["right"], opened["viewport"]["innerWidth"], "the dimming covers the bar's room")
+            self.assertGreater(shut["scrollBar"], 0)
+            self.assertEqual(opened["bubbles"], shut["bubbles"], "nor does the bubble")
+            # The window is measured on the page's own room, without the bar's.
+            room = dict(opened["viewport"], clientWidth=shut["viewport"]["clientWidth"])
+            self.assert_window_place(opened["rect"], opened["bubbles"][0]["rect"], room, "with a scroll bar")
 
     def test_splash_hides_the_bubble_until_every_file_has_loaded(self):
         for key in CHATS:

@@ -171,11 +171,13 @@ async function run(s, job, blocks) {
       (s.snapCalls || []).forEach((k) => results.push(snap.views[k].data));
     }
     if (opts.onText) opts.onText({ text: 'partial' });
-    return { text: fill(s.answer || '', results), modelApplied: s.fallback ? undefined : opts.model, modelTierApplied: s.fallback ? 'default' : undefined };
+    // answers: one text for each call, where the calls need different ones.
+    const said = s.answers ? s.answers[rec.calls - 1] : s.answer;
+    return { text: fill(said || '', results), modelApplied: s.fallback ? undefined : opts.model, modelTierApplied: s.fallback ? 'default' : undefined };
   };
   if (limits) sample.limits = async () => limits;
   const ask = A.createAsk(Object.assign({ sample, today: () => '8 Dec 2026', viewNow: () => ({ tab: s.view, filters: { month: 'Nov 2026' } }) }, pg));
-  if (s.history) for (const h of s.history) await ask.send(h.q, {});
+  if (s.history) for (const h of s.history) { await ask.send(h.q, {}); if (h.thenNewChat) ask.clear(); }
   const res = await ask.send(s.question, {});
   return {
     calls: rec.calls, lead: (rec.turns[rec.turns.length - 1] || [{ content: '' }])[0].content, turns: rec.turns[rec.turns.length - 1] || [],
@@ -861,11 +863,22 @@ class TestTools(T):
             self.assertIn(f"{key}: {view['label']}{self.LONG}", r["lead"], "the first message says in full what each page holds")
 
     def test_the_view_list_fits_at_any_length(self):
-        for n in (1, 13, 40, 120):
-            views = [f"fake_view_{i}" for i in range(n)]
-            t = unit({"fn": "buildTools", "views": views, "labelNote": " \u00b7 " + self.LONG[2:], "tools": [], "maxCount": 0})[0][0]
-            self.assertLessEqual(t["textBytes"], 1000, f"{n} views, counted in bytes")
-            self.assertEqual(t["enumv"], views, "the form still names every view")
+        # One page more at a time, each with a short name, so that a list ends close to the limit on either side of it.
+        lists = [[f"v{i:03d}" for i in range(n)] for n in [*range(1, 100), 120]]
+        got = [r[0] for r in unit(*({"fn": "buildTools", "views": v, "tools": [], "maxCount": 0} for v in lists))]
+        named = [t for v, t in zip(lists, got) if f"{v[-1]} ({v[-1]})" in t["text"]]
+        for v, t in zip(lists, got):
+            self.assertLessEqual(t["textBytes"], 1000, f"{len(v)} views, counted in bytes")
+            self.assertEqual(t["enumv"], v, "the form still names every view")
+        step = named[-1]["textBytes"] - named[-2]["textBytes"]
+        self.assertEqual([t["text"] for t in got[:len(named)]], [t["text"] for t in named], "named up to a length, then not at all")
+        self.assertLess(len(named), len(got))
+        self.assertGreater(named[-1]["textBytes"] + step, 1000, "the names go only when they no longer fit")
+        # Long page names: only their short part counts.
+        views = [f"fake_view_{i}" for i in range(13)]
+        t = unit({"fn": "buildTools", "views": views, "labelNote": " \u00b7 " + self.LONG[2:], "tools": [], "maxCount": 0})[0][0]
+        self.assertLessEqual(t["textBytes"], 1000)
+        self.assertEqual(t["enumv"], views)
         # Bytes, not letters: 13 Chinese page names are short in letters and over the limit in bytes.
         t = unit({"fn": "buildTools", "views": [f"v{i}" for i in range(13)], "labelNote": "\u9500" * 25, "tools": [], "maxCount": 0})[0][0]
         self.assertLessEqual(t["textBytes"], 1000)
@@ -900,6 +913,51 @@ class TestTools(T):
         # Text already on screen is kept, not asked for again; and with no tools sent there is nothing to fall back from.
         self.assertEqual((late["calls"], late["res"]["text"]), (1, "Half an answer"))
         self.assertEqual(plain["calls"], 1)
+
+    def test_snapshot_mode_stays_only_when_the_snapshot_got_an_answer(self):
+        # #292 row 46: a refusal that has nothing to do with the tools (the viewer's account, say) refuses both tries.
+        refused = {"code": "invalid_request", "message": "fake: not for this account"}
+        limited = {"code": "rate_limited", "message": "fake: slow down"}
+        cut = {"code": "cancelled", "message": "fake: stopped", "text": "Half an answer"}
+        base = {"page": "hub", "view": "top", "history": [{"q": "first fake question"}], "question": "second fake question", "answer": "No figures."}
+        worked, both, busy, stopped, unavailable, empty, blank, fresh = scenarios(
+            dict(base, fails=[refused]), dict(base, fails=[refused, refused]), dict(base, fails=[refused, limited]),
+            dict(base, fails=[refused, cut]), dict(base, fails=[{"code": "tools_unavailable", "message": "fake: no tools here"}]),
+            dict(base, fails=[refused], answers=[None, "", "No figures."]), dict(base, fails=[refused], answers=[None, " \n", "No figures."]),
+            dict(base, fails=[refused], history=[{"q": "first fake question", "thenNewChat": True}]))
+        for r in (worked, unavailable):
+            self.assertEqual([o["tools"] for o in r["opts"]], [True, False, False], "the snapshot answered, so it stays")
+            self.assertIn("snapshot mode", r["status"])
+            self.assertTrue(r["res"]["snapshotMode"])
+        for name, r in {"refused": both, "busy": busy, "stopped": stopped, "empty": empty, "blank": blank, "New chat": fresh}.items():
+            self.assertEqual([o["tools"] for o in r["opts"]], [True, False, True], f"{name}: the next question has the tools again")
+            self.assertNotIn("snapshot mode", r["status"])
+            self.assertFalse(r["res"]["snapshotMode"])
+            self.assertNotIn("Snapshot mode", r["res"]["meta"])
+            self.assertEqual(r["res"]["text"], "No figures.", f"{name}: and it is answered")
+            self.assertTrue(all(t["content"].strip() for t in r["turns"]), f"{name}: Claude refuses a chat with an empty turn")
+
+    def test_the_snapshots_figures_count_as_given_only_when_claude_answered_from_it(self):
+        # #292, review of 23 Dec 2026: after a second try that failed, a figure Claude was never given passed the check.
+        refused = {"code": "invalid_request", "message": "fake: not for this account"}
+        limited = {"code": "rate_limited", "message": "fake: slow down"}
+        figure = "The first fake store sold S$15,320.40."   # in the stores view only; Claude reads the data checks view
+        ask = {"page": "hub", "view": "top", "question": "How did the first fake store do?", "answer": figure,
+               "calls": [{"tool": "get_view", "input": {"view": "issues"}}]}
+        before = dict(ask, history=[{"q": "first fake question"}])
+        clean, failed, empty, answered = scenarios(ask, dict(before, fails=[refused, limited]),
+                                                   dict(before, fails=[refused], answers=[None, "", figure]), dict(before, fails=[refused]))
+        for name, r in {"a clean chat": clean, "a failed second try": failed, "an empty second answer": empty}.items():
+            self.assertTrue(r["opts"][-1]["tools"], name)
+            self.assertEqual(r["res"]["text"], figure, name)
+            self.assertFalse(r["res"]["check"]["ok"], f"{name}: Claude was not given this figure")
+            self.assertTrue(r["res"]["warn"], name)
+        self.assertFalse(answered["opts"][-1]["tools"])
+        self.ok(answered)
+        # An answer cut short is checked against the snapshot it came from.
+        cut = [scenarios(dict(ask, fails=[refused, {"code": "cancelled", "message": "fake: stopped", "text": t}]))[0]["res"]
+               for t in (figure, "The first fake store sold S$99,111.40.")]
+        self.assertEqual([(r["error"], r["check"]["ok"]) for r in cut], [("cancelled", True), ("cancelled", False)])
 
     def test_big_view_result_fails_with_a_plain_error(self):
         r = scenarios({"page": "hub", "view": "top", "question": "q", "bigView": "top", "calls": [{"tool": "get_view", "input": {"view": "top"}}], "answer": "Nothing."})[0]
