@@ -17,8 +17,9 @@ What it does, in order:
 4. If the fetched commit equals the commit in the target's ``_MIRROR_INFO.txt``, it exits 0 and
    changes nothing in the target.
 5. Otherwise it exports the commit with ``git archive`` (no ``.git``, honours export-ignore) into a
-   staging folder next to the cache, re-runs the whole target guard (marker, identity), marks the
-   run ``running`` in the target, then syncs staging into the target: adds and replaces changed
+   staging folder next to the cache, re-runs the whole target guard (marker, identity), clears an
+   empty folder at the status file's name (one that holds anything stops the run, untouched), marks
+   the run ``running`` in the target, then syncs staging into the target: adds and replaces changed
    files, deletes files that are no longer in ``main`` (re-checking the marker and folder
    identity before every delete), removes links without following them, never deletes the
    marker, and never touches anything outside the target. Every file in the target is written in
@@ -128,6 +129,12 @@ MESSAGES = {
     "EXPORT_FAILED": "Could not export main. Nothing was changed in the target.",
     "SYNC_FAILED": "Copy into the target folder failed part way. The next run retries.",
     "UNEXPECTED": "Unexpected error. See the runbook, section Reading the status.",
+}
+# Reasons with their own message, because a person has to act before the next run can work.
+REASON_MESSAGES = {
+    "status_name_is_folder": ("A folder named last_run_status.json is in the target folder, with something "
+                              "in it or in use. Move it out of the target folder, then run again. "
+                              "The last copy was not changed."),
 }
 EXIT_CODES = {
     None: EXIT_OK,
@@ -758,13 +765,7 @@ def prune_target(target: str, rel_dir: str, files: dict, folders: set, confirm) 
             removed += 1
             continue
         if not rel_dir and name.casefold() in reserved:
-            if name.casefold() == MARKER_NAME.casefold():
-                continue  # the marker is never deleted
-            if stat.S_ISREG(st.st_mode):
-                continue  # info and status files are rewritten by this run
-            confirm()
-            removed += remove_tree(path, target)
-            continue
+            continue  # the marker is never deleted; this run rewrites the info and status files
         if stat.S_ISDIR(st.st_mode):
             if rel in folders:
                 removed += prune_target(target, rel, files, folders, confirm)
@@ -869,7 +870,7 @@ def build_status(status, failure_class, reason, sha=None, commit_date=None, coun
         "status": status,
         "failure_class": failure_class,
         "reason": reason,
-        "message": MESSAGES[failure_class],
+        "message": REASON_MESSAGES.get(reason, MESSAGES[failure_class]),
         "commit": sha,
         "commit_date": commit_date,
         "time": now_sgt(),
@@ -911,6 +912,23 @@ def write_target_status(target: str, record: dict) -> bool:
         return True
     except OSError:
         return False
+
+
+def clear_status_name(target: str, confirm) -> None:
+    """Remove an empty folder that sits at the status file's name in the target.
+
+    The mirror never makes a folder there, so one that holds anything is somebody's: ``rmdir``
+    refuses it, and the run stops before the copy with a reason that names the fix.
+    """
+    path = os.path.join(target, STATUS_NAME)
+    st = lstat_or_none(path)
+    if st is None or is_link_stat(st) or not stat.S_ISDIR(st.st_mode):
+        return  # a file is written again; a link is removed by the writer, never followed
+    confirm()
+    try:
+        os.rmdir(path)
+    except OSError:
+        raise MirrorError("SYNC_FAILED", "status_name_is_folder") from None
 
 
 def append_log(log_dir, record: dict) -> None:
@@ -1034,6 +1052,7 @@ def run(config_path: str) -> dict:
             raise MirrorError("TARGET_GUARD", "target_changed")
         confirm = make_confirm(target, identity)
         try:
+            clear_status_name(target, confirm)
             save_adopted(settings)
             if not write_target_status(target, build_running(sha, commit_date)):
                 raise MirrorError("SYNC_FAILED", "status_write_failed")
