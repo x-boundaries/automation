@@ -463,7 +463,8 @@ Every `customerCreate` (S6 and `backfill-members`) sends exactly
 trimmed; refused before the send without one), `phone` (E.164, only when the
 member has a usable phone), the tags (`ac2-member`, plus `ac2-backfill` in
 the backfill only) and the metafields: `custom.ac2_member_no` holding the
-AC2 MemberNo (Owner round 2, Q2), plus the birthday month when AC2 has a DOB.
+AC2 MemberNo (Owner round 2, Q2), plus the birthday month when AC2 has a real
+DOB (a date before 1901-01-01 is a placeholder and gives none).
 #155 BF2a: the birthday month is the English month NAME (`January` ..
 `December`, the store's choice list) when the configured type is
 `single_line_text_field` (live: `membership.birthday_month`), the number for
@@ -741,6 +742,10 @@ example) is `membership.birthday_month` / `single_line_text_field` (13 Nov
   | A Singapore phone + a suffix digit 2-9 | none |
   | `65` + 8 digits starting with another digit | none |
   | A leading `0`, or a phone + initials | none |
+
+  The member import also reads a foreign number in full (see
+  [AutoCount member import](#autocount-member-import-clean-matches-only)); the
+  live run does not.
 
   A member with no phone is skipped and counted (`ac2_member_without_phone`).
 - A number without `+` that is not a Singapore number is sent to Shopify as
@@ -1362,7 +1367,7 @@ created, a link is permanent):
 | A5 | No usable phone and no usable email | person | `bf2_no_contact` |
 | A6 | Email shared with another member (trim + casefold) | person | `bf2_email_shared_in_ac2` |
 | A8 | Both forms of the number are MemberNos (or two MemberNos with the same key) | person | `bf2_memberno_conflict` |
-| A7 | Phone shared with another member (the sync's phone rule) | person | `bf2_phone_shared_in_ac2` |
+| A7 | Phone shared with another member (the sync's phone rule), or a foreign member number that is another member's phone with a digit 2-9 added (member import) | person | `bf2_phone_shared_in_ac2` |
 | A9 | Name blank, over 255 characters or with a control character | person | `bf2_no_name` |
 | H7 | A `MEMBER` whose expiry is blank, not a date, or before 2020-01-01 (member import; checked right after the type and active checks, before the expiry rule) | person | `bf2_member_expiry_unreadable` |
 | H5 | A placeholder email: local part (any case) `na`, `nil`, `none`, `no`, `noemail`, `nomail`, `null`, `test`, `xxx`, `abc`, `-` or `.`, or a domain listed in `import_refused_email_domains` (member import) | person; never linked or created on it | `bf2_email_placeholder` |
@@ -1381,7 +1386,7 @@ created, a link is permanent):
 | D1 | Nobody found, no usable email | count, never created (owner 12 Nov) | `bf2_phone_only_not_created` |
 | D2 | Nobody found, decline marker (or the row did not say) | never created | `bf2_declined_not_created` |
 | D3 | Nobody found, the member's uncertain create was settled in this call | wait for the next call | `bf2_member_linked_elsewhere` |
-| D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created` |
+| D4 | Nobody found, usable email | **create** | dry run `bf2_would_create`, apply `bf2_created`; plus the count `bf2_dob_placeholder` when the birth date gives no month (member import) |
 | D5 | Shopify refused the create (nothing made) | hold, the call stops (exit 3); later calls hold it (A10) | `bf2_create_rejected` |
 | D6 | Outcome unknown | UNCERTAIN, never re-sent, the call stops (exit 3) | `bf2_create_uncertain` |
 | C1 (consent) | After a create is DONE (or an uncertain create is found by the settle at the start of a call), one read of the new customer's email and SMS marketing state shows anything but `NOT_SUBSCRIBED` (SMS: absent is fine when no phone was sent), or the read fails (member import) | the customer stays (linked, on the undo list); the call stops (exit 3). The next daily summary stops too (`shopify_write`, shown as `backfill_members_consent_unexpected`) only once the summary's own clone runs the import commit or later (see "Which clone the daily summary reads" below) | `bf2_created_consent_unexpected`, class `bf2_consent_email_unexpected`, `bf2_consent_sms_unexpected` or `bf2_consent_read_failed` |
@@ -1563,6 +1568,39 @@ import's G0 design of 1 Dec 2026. This first slice adds to the BF2 command; noth
   `backfill-members --apply` is refused (`import_refused_email_domains_unset`)
   until the key is stated; `[]` states "none".
 
+**Birth date and foreign number guard (22 Dec 2026)**
+
+- **Birth date.** 1753-01-01 and 1900-01-01 are placeholders, not
+  birthdays. A birth date before 1901-01-01 gives
+  the new customer **no** birthday month, so nobody gets a birthday benefit in
+  January by mistake. The customer is still created. Each one is counted as
+  `bf2_dob_placeholder`, in a dry run too (a count only; no name or number).
+  2000-01-01 still gives January: the sync itself writes `2000-MM-01`. No
+  other year is checked: only the month matters (owner, 22 Dec 2026), so a
+  birth date typed with a year in the future still gives its month.
+- **Foreign mobile kept only in the member number.** When MobilePhone gives no
+  phone, the import also reads these member numbers as the phone, looks for
+  that customer in Shopify, and sends the number with `+`:
+
+  | Member number | Phone |
+  |---|---|
+  | `+` and 9-15 digits (`+65` needs a Singapore mobile after it) | the number in full |
+  | 10-15 digits, not starting with `0` or `65` | the number in full |
+  | 9 digits alone | none: till generator numbers and Singapore numbers with one digit too many look the same |
+  | Letters, spaces or `-` in or after the number | none |
+  | Another member's number with a digit 2-9 added | held for a person (`bf2_phone_shared_in_ac2`) |
+
+  A member with such a number and no email is now looked up by phone and is
+  linked, held or counted (`bf2_phone_only_not_created`), no longer
+  `bf2_no_contact`. If Shopify refuses a number, the call stops
+  (`bf2_create_rejected`, exit 3) and that member is held until staff correct
+  the number; run the next call to go on.
+- **The live 15-minute run** still reads no phone from a foreign member number.
+  It can settle an import create whose outcome was unknown. A live clone from
+  before this change leaves such a create with a foreign member number open
+  (`uncertain_write_identity_changed`) when Shopify has no customer with that
+  email; the next import call settles it.
+
 **Separate Shopify app.** The import uses its own app ("XB Member Import",
 `read_customers` and `write_customers`), created and installed by the owner
 (step O1), never `write_customers` on the live sync app: the live run's scope
@@ -1693,11 +1731,13 @@ ledger found without its sidecar reads as "no voids" with no refusal, so
 voided links would come back and relinks would disappear.
 
 **R1: readers' move and the readers-ready mark (after the slice merges;
-its own owner OK; before L2).** Readers before writers: move the live
-member-sync clone (the `XB-MemberSync` task and the daily summary run it),
-the tags tool's clone and the member core's clone to the merge commit (the
-member-removals tool, not installed yet, also reads the links through the
-member core: install it at or after this commit), each
+its own owner OK; before L2).** Readers before writers: every live tool that
+reads the sync's links must run the link-void commit (a63bf74) or later. As
+of 22 Dec 2026 the live sync (06423e8), the member core (509f121) and the
+member removals (6b0d02c) do; **only the tags tool (4494807) is left to
+move**, and the daily summary task is switched off (move its clone before it
+is switched on again, if it is older). Check each clone's commit again on the
+day. Move the tags tool's clone
 after the usual full-diff check and two clean scheduled runs; then
 `link-void-readers-ready --config <live config> --apply`. Rollback before
 any void: move the clones back (the sidecar then sits unread). After a
