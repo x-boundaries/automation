@@ -4,7 +4,7 @@ For people, and for their Claude Code or other AI agents. Point your agent at th
 
 A copy of this guide lives at the top of the Drive `Automation/Report` folder as `README - for AI agents.md`. The repository version (`docs/autocount2-automation/AC2_DATA_GUIDE.md` in the automation repository) is the source; if the two differ, the repository wins. A PR that changes AC2 data (files, fields, schedules or switches) updates this guide in the same PR, and the Drive copy is updated in place after it merges (it is kept, never replaced: it may carry private detail this public file cannot).
 
-**Status (2 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026; the first nightly run is 3 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet.
+**Status (2 Dec 2026):** hourly stock balance, daily close, buying analysis, the purchasing file and AR/AP aging are all live. The purchasing file has been on since 22 Nov 2026 (see [section 4](#4-purchasing-file-292)). The nightly sales and margin files went live on 2 Dec 2026; the first nightly run is 3 Dec 2026 (see [section 7](#7-sales-and-margin)). The [consignment and stock issue months](#consignment-and-stock-issue-months) are built but not switched on yet. So is the hourly [open purchase order file](#open-purchase-orders-hourly).
 
 Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Example Vendor`). This repository is public: never add real figures, names, codes or folder IDs to it.
 
@@ -28,6 +28,7 @@ Every example value in this guide is fake (`FAKE-0201`, `LOC-A`, `C-001`, `Examp
 | [Daily close](#2-daily-close-history-245) (#245) | same, `daily/<YYYY-MM>/` | Once a day, just after midnight | `stock_close_<YYYY-MM-DD>.csv` | Stock at the end of any day since 1 Aug 2026 |
 | [Buying analysis](#3-buying-analysis-files-292) (#292) | same, top level | Nightly, just after midnight | `analysis_*.json.gz`, `analysis_manifest.json` | Units sold by item, outlet, day and channel; stock-outs; placement gaps; size mix; slow sellers |
 | [Purchasing file](#4-purchasing-file-292) (#292) | same, top level | Nightly, with the buying files, **only if switched on** | `analysis_purchasing.json.gz` | Open PO units, goods received, vendor lead days |
+| [Open purchase orders](#open-purchase-orders-hourly) | same, top level | Every hour at :00, **only if switched on** | `purchase_orders_open.json.gz`, `purchase_orders_manifest.json` | What is still to arrive, per order and item; when goods of an order arrived |
 | [Consignment and stock issue months](#consignment-and-stock-issue-months) | same, top level | Nightly, with the buying files; each closed month is written once. **Only if switched on** | `consignment_<YYYY-MM>.json.gz`, `consignment_mtd.json.gz`, `stock_issues_<YYYY-MM>.json.gz` | Units sold and issued per consignment vendor and item; items with no clear vendor; stock issues by reason |
 | [AC1 sales history](#5-ac1-sales-history-one-off-292) (#292) | same, top level | One-off; republished by hand | `ac1_sales_monthly.json.gz` | Units sold per item per month before AC2 go-live |
 | [AC1 money history](#ac1-money-history) (Performance Hub) | `AC2 Sales Margin - finance (cost)`, top level | One-off; copied in by hand with the owner's OK (first on 15 Dec 2026) | `ac1_sales_monthly_money.json.gz` | Sales, cost and margin per item per month, Feb 2023 to Jul 2026 |
@@ -189,6 +190,28 @@ So an unknown customer's sale counts as `wholesale`, not `other`.
 - **No supplier ETA exists in AutoCount**, and no PO status: "open" is computed from line quantities; `stale` is the warning.
 - **Live figures move.** A goods receipt keyed today changes `transferred` and `open` for older PO months in tomorrow's file.
 - Lead days count only GR lines copied from a PO (`linked`); lines with 0 or fewer days are counted apart (`le0_lines`) and left out of the spread.
+- **A renumbered order's receipt reads as unlinked here.** This nightly file matches receipts to orders by order number, and AutoCount keeps the old number on the receipt. `transferred` and `open` are not affected; `linked` and the lead days are. For one order, use the [hourly file](#open-purchase-orders-hourly), which links by key.
+
+### Open purchase orders (hourly)
+
+**Answers:** what is still to arrive on each open purchase order, by item; what an order has received and when.
+
+**Where:** `purchase_orders_open.json.gz`, with `purchase_orders_manifest.json`. **Only if switched on** (`purchase_orders.enabled`; built, off). Use it only if the manifest has `status: published` and lists the file, and quote the file's `as_of_local` (stale after 70 minutes).
+
+**Contents:** each list has its columns in `<list>_fields`.
+
+- `orders` (`key, no, vendor, day, state`): every order in the book. `vendor` is an index into `vendors`. `state` is `open`, `received` (in full, recently), `closed` (in full longer ago, or no lines) or `cancelled`;
+- `lines` (`order, item, ordered, received, lines`): `order` is the order's `key`. Only for `open` and `received` orders. Still to arrive = `ordered` minus `received`, never below 0;
+- `receipts` (`order, item, kind, day, units`): `GR` is a goods receipt, `PI` a purchase invoice made straight from the order, with the invoice's own date;
+- `unlinked` (`item, vendor, day, units`): goods receipts AutoCount did not link to any order;
+- `items`: description, brand, size, colour.
+
+**Traps:**
+
+- **Match orders by `key`, never by `no`.** Numbers have no fixed format and can be changed after goods arrived.
+- **`received` is AutoCount's count** and leaves out `unlinked` receipts. The [delivery tracker page](../delivery_tracker.md) gives those to the oldest open order of the same item and vendor, so it can show less still to arrive than this file.
+- **No expected date is in AutoCount**, and nothing there marks an order as closed short. Expected dates and "not coming" are entered on the delivery tracker page and kept in its own Google Sheet.
+- Units, order numbers and vendor names only: no price, amount, supplier code or receipt number.
 
 ### Consignment and stock issue months
 
@@ -383,6 +406,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 | 9 | Which outlets are out of an item that another location holds? | `analysis_placement.json.gz` or highlights `open_placement` (S) | Rows with `open_now` true; `sold_at_zero_loc_90` shows demand. |
 | 10 | Is our size mix of men's pants in line with what sells? | `analysis_highlights.json.gz` (S) | `size_drift` lines with that `group` and `brand`; `category`, `gender`, `size` and `flags` sit inside each line's `inputs` (check `inputs.flags` for net returns). |
 | 11 | How many units are still open on POs to `Example Vendor`, and which are stale? | `analysis_purchasing.json.gz` (S), if published | `po_rows` for that vendor: sum `open`; `stale` true = open over 60 days. |
+| 11a | What is still to arrive on order `PO-FAKE-01`? | `purchase_orders_open.json.gz` (S), if published | Find the order's `key` by its `no` in `orders`; its `lines`: `ordered` minus `received`, never below 0. |
 | 12 | How long does `Example Vendor` usually take to deliver? | `analysis_purchasing.json.gz` (S), if published | `lead_rows` for that vendor: one row per group and brand. Per brand, quote that row's `median` (and `p25` / `p75`). For the vendor overall, add up the rows' `hist` counts, keep lead days above 0, and take the median of the combined lines; never average the rows' medians. |
 | 13 | What did `FAKE-0201` sell per month in 2025? | `ac1_sales_monthly.json.gz` (S) | `sold` per `month`; report `gaps` and `partial_months`; label "AC1 history (channel mix unconfirmed)". |
 | 14 | How much does customer `C-001` owe, and how much is overdue? | `ar_parties_latest.csv` (A) | `outstanding`, `overdue`, `unapplied`, `oldest_overdue_days`. |
@@ -410,6 +434,7 @@ Always check freshness first ([rule 1](#rules-for-reading)) and quote the data's
 - [ ] Days in stock from `zero_intervals_ex_adjust` when present (stock-take write-offs and corrections out left out), with a large `adjust_units` called out.
 - [ ] AC1 history (units and money) kept as its own series; gaps are not zero; AC1 money only from folder F.
 - [ ] Buying analysis used only if `analysis_status` is not `disabled` and `analysis_manifest.json` exists; purchasing only if that manifest lists it.
+- [ ] Open purchase orders used only if `purchase_orders_manifest.json` says `published`; orders matched by `key`; `unlinked` receipts mentioned.
 - [ ] Consignment: file listed in that manifest; closed month, not month to date, for anything sent out; sold and issued shown apart; to-fix units stated.
 - [ ] An unmatched customer's sales count as `wholesale` (the default channel), not `other`.
 - [ ] AP figures: `ap_payments_recorded` false = every supplier invoice reads unpaid. Purchase Invoices with `RefNo2` `AUTO-...` come from the AP poster, not a person.

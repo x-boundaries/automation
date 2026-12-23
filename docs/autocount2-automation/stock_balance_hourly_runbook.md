@@ -50,9 +50,11 @@ How it reads:
 | `scripts/install_autocount_stock_balance_hourly_task.ps1` | Task Scheduler installer. Not run by the build; step V7 only. |
 | `sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql` | Owner-run read-only live check (step V3). Aggregates only. |
 | `scripts/autocount_stock_analysis.py` | #292 S2: pure builders for the nightly analysis files, the analysis settings check, the size and gender normalisation and the SELECT-only analysis read. No I/O. |
+| `scripts/autocount_purchase_orders.py` | The [hourly purchase order file](#hourly-purchase-order-file): its three fixed SELECTs, the builder and its small manifest. No I/O. |
 | `scripts/autocount_consignment_month.py` | The monthly consignment and stock issue units: its SELECT-only reads, the counting rules, the closed months' files and their local record. |
 | `tests/test_autocount_consignment_month.py` | Offline tests of it: the real reads on an in-memory fake book, through to files in temp folders. |
 | `tests/test_autocount_stock_balance_hourly.py` | Offline tests with in-memory fakes and temp folders. |
+| `tests/test_autocount_purchase_orders.py` | Offline tests of the purchase order reads (on an in-memory fake book) and builder. |
 | `tests/test_autocount_stock_analysis.py` | Offline tests of the analysis builders on fake rows. |
 | `n8n-workflows/ac2_stock_alert.workflow.json` | The inactive n8n workflow that turns an alert event into one alert email (see [Error alerts](#error-alerts-email-through-n8n)). |
 | `n8n-workflows/ops_alert_email.workflow.json` | The inactive shared `XB Ops Alert Email` sub-workflow that sends it (#288): the only Gmail send, the recipient, the subject format, and the fold and flood rules. |
@@ -139,6 +141,8 @@ Every business choice is a setting. The owner said answers may still change, so 
 | `alert.timeout_seconds` | `10` | One POST per run at most, 1 to 30 s. No retry inside the run. |
 | `alert.repeat_hours` | `24` | A problem that is still there is repeated after this many hours (1 to 168). |
 | `analysis.*` | off | #292 S2 nightly buying-analysis files and item attributes. See [Analysis settings](#analysis-settings). The example file holds fake codes only; the real channel, debtor, pool and placement values are filled in the VM's local settings file at VM proof step P1. |
+| `purchase_orders.enabled` | `false` | `true` publishes the [hourly purchase order file](#hourly-purchase-order-file) for the delivery tracker page. Off: nothing is read, and every file, status and the `settings_sha256` are as before. |
+| `purchase_orders.recent_days` | `30` | Whole number, 1 to 366. How long an order received in full stays in that file with its items. |
 
 ## Outputs and folder layout
 
@@ -157,6 +161,7 @@ Every business choice is a setting. The owner said answers may still change, so 
   consignment_reported\<YYYY-MM>.json     (consignment on only: what each closed month reported; local only, never pruned)
   consignment_status.json                 (consignment on only: which items are consignment and since when; local only, never pruned)
   analysis_build_history.jsonl            (analysis.enabled only: one line per nightly build attempt; local only, never in Drive; keeps 60 days)
+  purchase_orders_open.json.gz, purchase_orders_manifest.json  (purchase_orders.enabled only: every successful run)
   hourly\<YYYY-MM-DD>\ac2_stockbal_<YYYYMMDDTHHMMSS+0800>_<run_id first 8>\
       stock_balance.csv                   (success only; kept 48 h when pruning is on)
       manifest.json                       (every outcome; kept 48 h when pruning is on)
@@ -173,6 +178,7 @@ Every business choice is a setting. The owner said answers may still change, so 
   analysis_*.json.gz, analysis_manifest.json  (analysis.enabled only: replaced nightly, as one verified set)
   consignment_mtd.json.gz                 (consignment on only: replaced nightly)
   consignment_<YYYY-MM>.json.gz, stock_issues_<YYYY-MM>.json.gz  (consignment on only: written once per month, never pruned)
+  purchase_orders_open.json.gz, purchase_orders_manifest.json  (purchase_orders.enabled only: replaced every run)
   last_run_status.json                    (replaced every run)
   daily\<YYYY-MM>\stock_close_<YYYY-MM-DD>.csv            (one per day, never pruned)
   daily\<YYYY-MM>\stock_close_<YYYY-MM-DD>.manifest.json
@@ -379,6 +385,29 @@ The analysis manifest gains a `purchasing` block (only while purchasing is on): 
 
 **Failure handling.** A purchasing read failure (`purchasing_read_failed`: a missing column, a lock or SQL error) or build failure (`purchasing_build_failed`) leaves the purchasing file **out of that night's set**: the buying files and the manifest still publish, the manifest's `purchasing.status` is `failed` with its class, `last_run_status.json` shows `analysis_purchasing_status: failed` and `analysis_purchasing_failure_class`, and the exit code is `1`. The old purchasing file may stay in the folder, but the new manifest does not list it, so the page does not read it. While purchasing is on, the set stays due until a purchasing block is published, so the next hourly run tries again (the same self-healing rule as the rest of the analysis set). A failure still in `last_run_status.json` at 07:30 shows as WARN `analysis_failed` for the AC2 stock export in the XB Daily Health email (`docs/daily_health_check.md`); the hourly AC2-STOCK alert has no purchasing condition yet (tracked in #288). With purchasing off, nothing is read, `last_run_status.json` has no purchasing fields, the manifest has no `purchasing` block and the analysis files are byte-for-byte what they were before this change.
 
+### Hourly purchase order file
+
+For the [delivery tracker page](../delivery_tracker.md). Off by default (`purchase_orders.enabled`). Unlike the purchasing file above it is written **every hour**, does not need the buying analysis, and holds the order key and order number, because people date single orders.
+
+**How it reads.** After the hourly files are in place, on its own connection with the read identity checked again, three fixed `SELECT`s under the job's normal read settings:
+
+- **Orders and their lines**: `dbo.PO` with `dbo.PODTL`, per order key (`PO.DocKey`) and item: ordered (`Qty`) and received (`TransferedQty`, AutoCount's own count; it includes purchase invoices made straight from an order). An order without lines still gives a row.
+- **Receipts of an order**, for their dates: through `dbo.DocTransfer`, by document and line key, to `dbo.GR` or `dbo.PI` (with the invoice's own date).
+- **Receipts with no order**: goods received lines with no such link.
+
+The live book was checked on 23 Dec 2026: `TransferedQty` equals the linked units on every order line. Order numbers have no fixed format, can hold a line break (taken out for display) and can be changed after goods arrived. **So nothing is matched by order number here.** The nightly purchasing file above still links receipts by `GRDTL.FromDocNo`: there, the receipt of a renumbered order counts as unlinked.
+
+| File | Schema | Content |
+| --- | --- | --- |
+| `purchase_orders_open.json.gz` | `xb.ac2.purchase_orders_open` v1 | `as_of_local`, `stale_after_minutes`, `vendors` (names). Each list has its columns in `<list>_fields`. `orders`: every order (`key, no, vendor, day, state`; `vendor` is an index into `vendors`; `state` is `open`, `received` (in full, within `recent_days`), `closed` or `cancelled`). `lines`: units per item of `open` and `received` orders. `receipts`: date, kind (`GR` or `PI`) and units of those lines. `unlinked`: receipts with no order since the oldest open order's date. `items`: description, brand, size, colour. `counts`. |
+| `purchase_orders_manifest.json` | `xb.ac2.purchase_orders_manifest` v1 | Written last: `status`, `failure_class`, and the file with its sha256, size and counts. A failed hour lists no file. |
+
+`counts.receipt_gaps` is the number of order items whose linked receipts do not add up to `TransferedQty`; it should be 0. Items that are not stock-controlled and `analysis.exclude_item_codes` are left out (`left_out_rows`). No price, cost, amount, tax, creditor code, receipt number or invoice number is written.
+
+**If it fails** (`po_read_failed`, `po_build_failed`, `po_publish_failed`): the hourly files are already published and stay so. `last_run_status.json` shows `po_status: failed` with the class, the exit code is `1`, the last good order file stays, and the next hour tries again. After 70 minutes the page warns that its data is old. There is no alert email or daily health warning for it yet.
+
+Switching it on: steps V2 and V3 in the [delivery tracker runbook](../delivery_tracker.md#live-steps).
+
 ### Consignment and stock issue month files
 
 Built by `scripts/autocount_consignment_month.py` for purchasing's monthly consignment report. Off by default. Units only: no price, cost, amount, document number, creditor code, customer or issue text is ever written.
@@ -519,6 +548,7 @@ One exception: a run that fails only at its own manifest write (`write_failed` a
 | `feed_publish_failed` (in the manifest `feed`; `feed_status: failed`) | The feed could not be built, written to the archive, or delivered to Drive. The previous feed stays where it was not replaced (see [Dashboard feed](#dashboard-feed-schema-v1)). | Report the run reference. |
 | `analysis_read_failed`, `analysis_build_failed`, `analysis_publish_failed` (in `analysis_failure_class`; `status` stays `success`) | The nightly analysis set could not be read, built or published (see [Buying analysis files](#buying-analysis-files-292-s2)). The hourly files are published; the previous analysis set stays. | The next run retries. If it repeats, report the run reference. |
 | `consignment_read_failed`, `consignment_build_failed`, `consignment_record_failed`, `consignment_publish_failed` (in `analysis_consignment_failure_class`; `status` stays `success`) | The month files could not be read, built, matched to their record, or written. The buying files and the hourly files are published. | See [Consignment and stock issue month files](#consignment-and-stock-issue-month-files). |
+| `po_read_failed`, `po_build_failed`, `po_publish_failed` (in `po_failure_class`; `status` stays `success`) | The hourly purchase order file could not be read, built or written (see [Hourly purchase order file](#hourly-purchase-order-file)). The hourly files are published; the previous order file stays. | The next run retries. If it repeats, report the run reference. For `po_read_failed`, run step 13a of the live check. |
 | `sync_read_failed` | SyncRegistration read failed (for example the wrong time column). | Check `source.sync_registration_time_column`. |
 | `source_error` | Connection or other read failure. | Check SQL Server and the driver. |
 | `write_failed` | The hourly CSV or manifest could not be written or re-read. | Check disk space and folder permissions. |

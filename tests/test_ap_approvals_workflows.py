@@ -683,6 +683,27 @@ class SaveQueueFileTests(unittest.TestCase):
                          out(SAVE, "Check File Saved", [{"statusCode": 200, "body": back}], refs))
         self.assertIn("checksum", error(SAVE, "Check File Saved", [{"statusCode": 200, "body": dict(back, sha256Checksum="0" * 64)}], refs))
 
+    def test_a_read_back_without_a_checksum_is_refused(self) -> None:
+        # Google may answer without sha256Checksum: the stored bytes are then not proven, so the file is not "saved".
+        class LeavesOutTheChecksum(FakeDrive):
+            answer: dict = {}
+
+            def request(self, method: str, url: str, query: dict, body: bytes | None) -> dict:
+                reply = super().request(method, url, query, body)
+                if "sha256Checksum" in query.get("fields", ""):
+                    del reply["body"]["sha256Checksum"]
+                    reply["body"].update(self.answer)
+                return reply
+
+        request = self.request()
+        for label, answer in (("no field", {}), ("null", {"sha256Checksum": None}), ("empty", {"sha256Checksum": ""})):
+            with self.subTest(label):
+                drive = LeavesOutTheChecksum({FOLDERS["approved"]: False})
+                drive.answer = answer
+                end, (item,) = run_branch(SAVE, "Validate Save Request", [request],
+                                          {"When Called By Another Workflow": [request]}, drive)
+                self.assertEqual(("Return Failed", "failed", "AP_DRIVE_VERIFY_FAILED"), (end, item["outcome"], item["reason"]))
+
 
 # ------------------------------------------------------------------------------------------------ Sync
 SYNC_SETTINGS = {"spreadsheet_id": SHEET_ID, "sheet_tab": "Approvals", "suppliers_tab": "Suppliers", "lists_tab": "Lists",
@@ -2475,6 +2496,90 @@ class StoredBytesTests(unittest.TestCase):
             "pending_folder_id": FOLDERS["pending"], "pending_name": "consign-0123456789abcdef.json",
             "pending_content": '{"a":1}\n'}, LosesLastByte({FOLDERS["pending"]: False}))
         self.assertEqual(("Return Failed", "failed", "AP_DRIVE_VERIFY_FAILED"), (end, answer["outcome"], answer["reason"]))
+
+
+class CountCheckTests(unittest.TestCase):
+    """Each AP step that pairs answers with what it asked for stops when their number differs (#538 row 15). n8n can
+    lose an item (a call that fails leaves by the error output, or not at all), and the answers left would then be
+    read as the answers to other files."""
+
+    ROWS = ("consign-0123456789ab0001", "consign-0123456789ab0002")
+
+    def assert_only_the_full_count_passes(self, code: str, workflow: Path, node: str, answers: list[dict], refs: dict) -> None:
+        out(workflow, node, answers, refs)  # one answer for each: passes
+        for label, wrong in (("the first answer is lost", answers[1:]), ("the last answer is lost", answers[:-1]),
+                             ("no answer", []), ("one answer too many", [*answers, answers[-1]])):
+            with self.subTest(label):
+                self.assertEqual(code, error(workflow, node, wrong, refs))
+
+    def two_approvals(self) -> SyncRound:
+        files = [queue_file("pending", row, NOW_MS - 90 * MINUTE) for row in self.ROWS]
+        return SyncRound([sheet_row(row, approve=True) for row in self.ROWS], files,
+                         {file["id"]: pending_for(row) for file, row in zip(files, self.ROWS)})
+
+    def test_sync_marks_no_row_when_a_save_answer_is_missing(self) -> None:
+        # Without the check, a lost first answer marks the first bill APPROVED with no file stored for the poster.
+        sync = self.two_approvals()
+        self.assertEqual(list(self.ROWS), [write["row_id"] for write in sync.writes])
+        self.assert_only_the_full_count_passes(
+            "AP_SAVE_COUNT", SYNC, "Build Sheet Update",
+            [{"outcome": "saved", "reason": "", "file_id": "FILE_SAVED_%04d" % index} for index in range(2)],
+            {"Decide Changes": [sync.decided], "One Item Per File Write": sync.writes})
+
+    def test_sync_decides_nothing_when_a_download_is_missing(self) -> None:
+        rows = [sheet_row(row, approve=True) for row in self.ROWS]
+        downloads = self.two_approvals().plan["downloads"]
+        self.assertEqual(list(self.ROWS), [wanted["row_id"] for wanted in downloads])
+        self.assert_only_the_full_count_passes(
+            "AP_DOWNLOAD_COUNT", SYNC, "Decide Changes",
+            [{"statusCode": 200, "body": json.dumps(pending_for(row))} for row in self.ROWS],
+            {"Approval Settings": [SYNC_SETTINGS], "Read Approval Sheet": [batch(rows)],
+             "Plan Sync": [self.two_approvals().plan], "One Item Per Download": downloads})
+
+    def test_refresh_lists_writes_nothing_when_a_download_is_missing(self) -> None:
+        listing = {"statusCode": 200, "body": {"files": [
+            {"id": "FILE_LIST_%04d" % index, "name": name, "parents": [LISTS_SETTINGS["ac2_folder_id"]],
+             "modifiedTime": iso_z(NOW_MS)} for index, name in enumerate(LIST_FILES)]}}
+        settings = {"Approval Settings": [LISTS_SETTINGS]}
+        self.assert_only_the_full_count_passes(
+            "AP_LISTS_DOWNLOAD_COUNT", LISTS, "Build Lists Update",
+            [{"statusCode": 200, "body": CSV[name]} for name in LIST_FILES],
+            {**settings, "Pick AC2 Files": out(LISTS, "Pick AC2 Files", [listing], settings),
+             "Read Lists Tab": [{"statusCode": 200, "body": {}}]})
+
+    def test_a_notice_without_an_answer_is_not_counted_as_sent(self) -> None:
+        self.assert_only_the_full_count_passes(
+            "AP_NOTICE_FAILED: count", NOTICES, "Check Notices Sent", [{"outcome": "sent", "reason": "RENDER_OK"}] * 2,
+            {"Build Daily Notices": [{"kind": "AP_APPROVE"}, {"kind": "AP_POSTED"}]})
+
+    def test_add_row_and_save_queue_file_take_exactly_one_request(self) -> None:
+        # Both answer for one request only: a second one would be dropped without a word.
+        save = {"folder_id": FOLDERS["approved"], "file_name": self.ROWS[0] + ".json", "content": "{}\n"}
+        for code, workflow, node, request, refs in (
+                ("AP_ROW_ITEM_COUNT", ADD, "Validate Row Request", row_request(), {"Approval Settings": [ADD_SETTINGS]}),
+                ("AP_SAVE_ITEM_COUNT", SAVE, "Validate Save Request", save, {})):
+            with self.subTest(code):
+                def answer(requests: list[dict]) -> dict:
+                    (item,) = out(workflow, node, [], {**refs, "When Called By Another Workflow": requests})
+                    return item
+
+                self.assertTrue(answer([request])["valid"])
+                self.assertEqual({"valid": False, "reason": code}, answer([request, request]))
+
+    def test_the_three_sheet_tabs_must_all_be_answered(self) -> None:
+        # The tabs are read by position: with one missing, Lists would be read as Suppliers.
+        listing = {"statusCode": 200, "body": {"files": []}}
+        request = validate_row(row_request())["output"][0]["json"]
+        for workflow, node, items, refs in (
+                (SYNC, "Plan Sync", lambda sheets: [listing], {"Approval Settings": [SYNC_SETTINGS]}),
+                (ADD, "Find Existing Row", lambda sheets: [sheets], {"Validate Row Request": [request]})):
+            with self.subTest(node):
+                sheets = batch([])
+                out(workflow, node, items(sheets), {**refs, "Read Approval Sheet": [sheets]})
+                short = batch([])
+                short["body"]["valueRanges"].pop()
+                self.assertEqual("AP_SHEET_READ_FAILED: HTTP 200",
+                                 error(workflow, node, items(short), {**refs, "Read Approval Sheet": [short]}))
 
 
 if __name__ == "__main__":
