@@ -199,6 +199,19 @@ class Booked:
         documents = {l.doc_no for l in self.of("CN") if l.kind == "product" and l.code in items}
         return Booked([l for l in self.lines if l.doc_type != "CN" or l.doc_no not in documents])
 
+    @property
+    def credited_at_its_own_price(self):
+        """Every credit note names an item, at the unit price it has on this invoice, and no discount the invoice lacks."""
+        value, invoiced, credited = Counter(), self.units("IV"), self.units("CN")
+        for l in self.lines:
+            if l.kind != "fee":
+                value[(l.doc_type, l.kind, l.code)] += abs(l.cents)
+        named = {l.doc_no for l in self.of("CN") if l.kind == "product" and l.qty}
+        return named == set(self.documents("CN")) and all(  # one cent of rounding for each unit
+            abs(value[("CN", "product", code)] * invoiced[code] - value[("IV", "product", code)] * n) <= n * invoiced[code]
+            for code, n in credited.items()) and all(
+            cents <= value[("IV", kind, code)] for (doc_type, kind, code), cents in value.items() if (doc_type, kind) == ("CN", "discount"))
+
     def code_cents(self, code):
         return sum(l.cents for l in self.of("IV") if l.code == code)
 
@@ -491,9 +504,9 @@ class Matcher:
                 return found[0] if len(found) == 1 else None
         return None
 
-    def _credited_amounts(self, booked):
-        """GST-inclusive amounts that some of the credited items add up to: which ones, only the total can tell."""
-        return _sums(self.with_gst(-l.cents) for l in booked.of("CN") if l.kind == "product")
+    def _credited(self, booked):
+        """What each item and discount line of the credit notes gives back, with GST. A discount line takes a part off again."""
+        return [self.with_gst(-l.cents) for l in booked.of("CN") if l.kind != "fee"]
 
     def _leftover(self, order, booked, rest):
         """Name a rest that only an order with a part credit note can have. Empty when no rule fits."""
@@ -563,8 +576,15 @@ class Matcher:
         if REFUND in result.missing or LATER_REFUND in result.missing:
             result.missing_return = self._shopee_missing(order, booked, price, result)
             # The statement names no item, so a credit note that leaves a refund open may belong to another order.
-            result.stray_credit = bool(booked.of("CN"))
+            # When every unit came back, this order needs a credit note for each of them itself.
+            result.stray_credit = bool(booked.of("CN")) and not (
+                self._all_came_back(order, booked, price, refund, later) and booked.credited_at_its_own_price)
         return result
+
+    def _all_came_back(self, order, booked, price, refund, later):
+        """Every unit came back. A refund line on the invoice covers a part that nobody can name."""
+        on_invoice = booked.has(self.settings.platforms["Shopee"]["refund_line_code"])
+        return bool(price) and not on_invoice and price in (refund, refund + later)
 
     @staticmethod
     def _after_the_payout(order):
@@ -582,9 +602,9 @@ class Matcher:
         return max(0, sum(l.cents for l in order.named(ms.SHOPEE_LATER_REFUND)))
 
     def _partly_credited(self, booked, missing):
-        """The refund less every amount the credited items can add up to, earlier refund first."""
+        """The refund less every amount the credited items and discounts can add up to, earlier refund first. The total tells which."""
         refund, later = -missing[REFUND], -missing[LATER_REFUND]
-        for credited in self._credited_amounts(booked):
+        for credited in _sums(self._credited(booked)):
             if 0 < credited < refund + later:
                 first = min(credited, refund)
                 yield Counter({**missing, REFUND: first - refund, LATER_REFUND: credited - first - later})
@@ -609,6 +629,7 @@ class Matcher:
         if booked.of("CN"):
             held.append("part of the invoice already has a credit note")
         paid_to_us = self._after_the_payout(order)[ms.COMPENSATION]
+        fees = price - whole[0] - max(0, whole[1]) + paid_to_us - order.total()  # what the payout lacks beside all refunds
         if paid_to_us:
             held.append("Shopee paid us compensation for this order")
         if result.reason == NO_REASON:
@@ -618,7 +639,7 @@ class Matcher:
             GROUP_PART if part else GROUP_A if full else GROUP_C if refund else GROUP_LATER, held,
             min(l.day for n in names for l in order.named(n)),
             booked.units("IV") - booked.units("CN") if full else Counter(), refund + later,
-            paid_to_us - order.total() if full else 0)
+            fees if full else 0)
 
     def _shopee_not_paid_out(self, order, booked, later):
         """Shopee already lists an adjustment, but the sale itself is on none of the statements."""
@@ -629,11 +650,13 @@ class Matcher:
             result.stray_credit = bool(booked.of("CN"))
             return self._lost_its_fees(result)
         # No total can decide here, so only the refund's own amount counts as booked.
-        line = booked.code_cents(self.settings.platforms["Shopee"]["refund_line_code"])
-        if line and abs(line + self.ex(later)) <= 1:
-            result.note = "The refund line on the invoice covers the refund"
-        elif any(abs(cents - later) <= 1 for cents in self._credited_amounts(booked)):
-            result.note = "The credit note covers the refund"
+        line, credited = booked.code_cents(self.settings.platforms["Shopee"]["refund_line_code"]), self._credited(booked)
+        by_line = bool(line) and abs(line + self.ex(later)) <= 1
+        if by_line or any(abs(cents - later) <= 1 for cents in _sums(credited)):
+            result.note = f"The {'refund line on the invoice' if by_line else 'credit note'} covers the refund"
+            if booked.of("CN") and (by_line or sum(credited) > later + 1):
+                result.note += ". More than that is credited, so a credit note may belong to another order"
+                result.stray_credit = True
         else:
             held = ["the sale is not on a statement yet, so only the refund is known"]
             if line:
