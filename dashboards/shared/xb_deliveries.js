@@ -186,11 +186,7 @@
     }
 
     apply(e) {
-      let d = this.deliveries.get(e.id);
-      if (!d) {
-        d = { id: e.id, poKey: e.poKey, seq: this.deliveries.size, heads: [], versions: new Map(), events: new Map(), arrived: new Map(), left: new Map(), now: null };
-        this.deliveries.set(e.id, d);
-      }
+      // First what arrived before this save, off the deliveries as they were then. A new delivery joins them after that.
       for (const [item, i] of e.items) {
         const level = this.level(e.poKey, item);
         if (!level) { this.levels.set(e.poKey + "|" + item, { at: i.at, asOf: e.asOf }); continue; }
@@ -198,6 +194,7 @@
         else if (e.asOf >= level.asOf) level.at = i.at;         // a receipt was reversed and this save restates the rest
         level.asOf = Math.max(level.asOf, e.asOf);              // a page that still held an older file changes nothing
       }
+      const d = this.deliveries.get(e.id) || { id: e.id, poKey: e.poKey, seq: this.deliveries.size, heads: [], versions: new Map(), events: new Map(), arrived: new Map() };
       const base = e.basedOn.find((c) => d.versions.has(c));
       const before = base ? { date: d.events.get(base).date, units: total(d.versions.get(base)), note: d.events.get(base).note } : null;
       d.left = e.itemRows ? new Map([...e.items].map(([item, i]) => [item, i.units])) : new Map(d.versions.get(base));
@@ -205,6 +202,7 @@
       d.events.set(e.change, e);
       d.heads = d.heads.filter((c) => !e.basedOn.includes(c)).concat(e.change);
       d.now = e;
+      this.deliveries.set(e.id, d);
       this.history.unshift({ id: e.id, poKey: e.poKey, poNo: e.poNo, vendor: e.vendor, by: e.by, at: e.at, before,
         what: e.state === "removed" ? "removed" : e.state === "not_coming" ? "not_coming" : before ? "changed" : "added",
         after: e.state === "removed" ? null : { date: e.date, units: total(d.left), note: e.note } });
@@ -217,8 +215,26 @@
     return null;
   }
 
-  /* position(book, sheet, day): everything the page shows on that day. Totals leave out cancelled and removed orders. */
+  /* position(book, sheet, day): everything the page shows on that day. Totals leave out cancelled and removed orders.
+   * One order that cannot be worked out must not stop the page for everyone: it is left out of every count and listed in
+   * faults (poKey, no, vendor), which the page shows. Orders never depend on each other, so the others stay right. */
   function position(book, sheet, day) {
+    const only = (keep) => workOut(Object.assign({}, book, { orders: new Map([...book.orders].filter(([key]) => keep(key))) }),
+      Object.assign({}, sheet, { events: sheet.events.filter((e) => keep(e.poKey)) }), day);
+    try { return Object.assign(workOut(book, sheet, day), { faults: [] }); } catch (err) {
+      const faults = [];
+      for (const key of new Set([...book.orders.keys(), ...sheet.events.map((e) => e.poKey)])) {
+        try { only((k) => k === key); } catch (e) {
+          const o = book.orders.get(key) || {}, last = sheet.events.filter((x) => x.poKey === key).pop() || {};
+          faults.push({ poKey: key, no: o.no || last.poNo || key, vendor: o.vendor || last.vendor || "" });
+        }
+      }
+      if (!faults.length) throw err;                          // not the fault of one order: the page says so and stops
+      return Object.assign(only((k) => !faults.some((f) => f.poKey === k)), { faults });
+    }
+  }
+
+  function workOut(book, sheet, day) {
     const ledger = new Ledger();
     sheet.events.forEach((e) => ledger.apply(e));
     const saved = new Map([...ledger.levels].map(([k, l]) => [k, l.at]));
@@ -362,7 +378,15 @@
       add("gap", view.gaps.map((g) => g.tab + " row " + g.row + " is empty, with rows below it").join("; ") + ". A save could write over those rows. Ask the automation owner to delete the empty row, then save again.");
       return errors;
     }
-    if (draft.id && (!own || own.heads.slice().sort().join(" ") !== (draft.basedOn || []).slice().sort().join(" "))) {
+    if (view.faults.some((f) => f.poKey === draft.poKey)) {
+      add("fault", "The page could not work out the counts of this order, so nothing can be saved for it. Tell the automation owner.");
+      return errors;
+    }
+    if (draft.id && !own) {
+      add("gone", "This delivery is no longer in the Sheet, or its row there was changed by hand. Select Cancel, then Reload.");
+      return errors;
+    }
+    if (draft.id && own.heads.slice().sort().join(" ") !== (draft.basedOn || []).slice().sort().join(" ")) {
       add("newer", "Someone changed this delivery after you opened it. Check their version below, then save again.");
       return errors;
     }
@@ -411,10 +435,12 @@
 
   /* outcome(view, rows): what happened to a save, from the Sheet as read back. result: saved; two_changes (someone
    * saved the same delivery in the same moment, both are kept); over (someone else's save in the same moment makes
-   * the entries, dates and "not coming" together, cover more than is open; items lists which); missing (it is not in the Sheet); changed_by_sheet (the
-   * Sheet holds other values than were written, for example a code read as a number). */
+   * the entries, dates and "not coming" together, cover more than is open; items lists which); missing (it is not in
+   * the Sheet); fault (the counts of its order cannot be worked out); changed_by_sheet (the Sheet holds other values
+   * than were written, for example a code read as a number). */
   function outcome(view, rows) {
     const cell = (name) => text(rows.delivery[DELIVERY_HEADERS.indexOf(name)]), change = cell("change_id"), e = view.byChange[change];
+    if (view.faults.some((f) => f.poKey === cell("po_key"))) return { result: "fault" };
     if (!e) return { result: view.problems.some((p) => p.change === change) ? "changed_by_sheet" : "missing" };
     const kept = e.date === cell("expected_date") && e.state === cell("state") && e.poKey === cell("po_key") && e.note === cell("note")
       && e.basedOn.join(" ") === cell("based_on") && e.items.size === rows.items.length

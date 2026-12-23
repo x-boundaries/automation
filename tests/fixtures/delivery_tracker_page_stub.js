@@ -16,7 +16,7 @@
     var pool = window.parent.__xd_groups = window.parent.__xd_groups || {};
     shared = pool[S.group] = pool[S.group] || shared;
   }
-  var tabs = shared.tabs, calls = [], saved = null, steps = {}, shots = {}, store = {}, file = S.files[0], held = !!S.meet;
+  var worlds = [], tabs = shared.tabs, calls = [], saved = null, steps = {}, shots = {}, store = {}, file = S.files[0], held = !!S.meet;
   if (S.store) store["xb-deliveries-pick"] = S.store;
   Object.defineProperty(window, "localStorage", { configurable: true, value: {
     getItem: function (k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
@@ -61,6 +61,21 @@
     }
     throw { code: "not_in_manifest" };
   } };
+  // fault: {from, what}: from the nth read on, the page's own rules or drawing fail, as a programming fault would. order:
+  // the count of order 101 only; all: every count; draw: the view cannot be drawn.
+  if (S.fault) {
+    var api, reads = 0;
+    Object.defineProperty(window, "XBDeliveries", { configurable: true, get: function () { return api; }, set: function (real) {
+      var on = function (what) { return S.fault.what === what && reads >= S.fault.from; };
+      api = Object.assign({}, real, {
+        readOrderFile: function (payload) { reads++; var book = real.readOrderFile(payload); if (on("order")) book.orders.get("101").lines = null; if (on("all")) book.orders = null; return book; },
+        position: function (book, sheet, day) { var view = real.position(book, sheet, day); if (on("draw")) view.totals = null; return view; }
+      });
+    } });
+  }
+  var broken = [];
+  window.addEventListener("error", function (e) { broken.push(String(e.message)); });
+  window.addEventListener("unhandledrejection", function (e) { broken.push(String(e.reason && e.reason.message || JSON.stringify(e.reason))); });
   var names = { "u-ann": "Ann Example", "u-ben": "Ben Example" };
   var user = { id: async function () { return S.me || "u-ann"; }, profiles: async function (ids) {
     return Object.fromEntries(ids.map(function (i) { return [i, { name: names[i] || "" }]; })); } };
@@ -85,6 +100,31 @@
     choose: async function (sel, value) { set(sel, value, "change"); await sleep(5); },
     open: async function () { document.querySelectorAll("details").forEach(function (d) { d.open = true; }); await sleep(30); },
     file: async function (n) { file = S.files[n]; },
+    // Someone edits the Sheet by hand: takes `cut` rows out at a row number and puts empty rows in.
+    byhand: async function (tab, row, cut, put) { tabs[tab].splice.apply(tabs[tab], [row - 1, cut].concat(Array.from({ length: put || 0 }, function () { return []; }))); },
+    // Opens made-up Sheets and order files one after the other, looks at each view and opens every form.
+    worlds: async function (list) {
+      for (var i = 0; i < list.length; i++) {
+        file = list[i].file;
+        Object.keys(list[i].tabs).forEach(function (t) { tabs[t] = list[i].tabs[t]; });
+        q("#reloadBtn").click();
+        await settle();
+        var world = { phase: phase(), msg: seen("#pageMsg"), notices: seen("#notices"), forms: 0, views: [] };
+        for (var t of ["vendor", "order", "history"]) {
+          if (world.phase !== "ready") break;
+          q("[data-tab=" + t + "]").click();
+          world.views.push(text(q("#view")).length);
+          if (t !== "order") continue;
+          for (var n of Array.prototype.slice.call(document.querySelectorAll("[data-change], [data-add], [data-drop], [data-remove]"))) {
+            if (n.hidden || n.disabled) continue;
+            n.click();
+            q(n.hasAttribute("data-remove") ? "#askCancel" : "#formCancel").click();
+            world.forms++;
+          }
+        }
+        worlds.push(world);
+      }
+    },
     meet: meet,
     shot: async function (name) { shots[name] = snapshot(); }
   };
@@ -111,7 +151,7 @@
       for (var i = 0; i < (S.steps || []).length; i++) {
         try { await steps[S.steps[i][0]].apply(null, S.steps[i].slice(1)); } catch (e) { throw new Error(JSON.stringify(S.steps[i]) + ": " + (e && e.message || JSON.stringify(e))); }
       }
-      window.__xd_result = Object.assign(snapshot(), { shots: shots, calls: calls, saved: saved, tabs: JSON.parse(JSON.stringify(tabs)), store: store });
+      window.__xd_result = Object.assign(snapshot(), { shots: shots, worlds: worlds, broken: broken, calls: calls, saved: saved, tabs: JSON.parse(JSON.stringify(tabs)), store: store });
     } catch (e) { window.__xd_result = { error: String(e && e.message || e) }; }
     window.__xd_done = true;
   });

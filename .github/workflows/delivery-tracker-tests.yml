@@ -15,6 +15,7 @@ on:
       - "tests/test_xb_deliveries.py"
       - "tests/test_delivery_tracker_page.py"
       - "tests/fixtures/delivery_tracker_page_stub.js"
+      - "tests/fixtures/delivery_tracker_random_play.js"
       - "docs/delivery_tracker.md"
       - ".github/workflows/delivery-tracker-tests.yml"
   workflow_dispatch:

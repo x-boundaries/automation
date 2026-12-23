@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "dashboards" / "shared" / "xb_deliveries.js"
+RANDOM_PLAY = ROOT / "tests" / "fixtures" / "delivery_tracker_random_play.js"
 TODAY = "2026-12-22"
 
 DRIVER = r"""
@@ -23,15 +24,22 @@ process.stdin.on('end', () => {
   const s = JSON.parse(buf);
   let file = s.file, today = s.today, n = 0;
   const sheet = { deliveries: [D.DELIVERY_HEADERS.slice()], items: [D.ITEM_HEADERS.slice()] };
-  const look = () => D.position(D.readOrderFile(file), D.parseSheet(sheet.deliveries, sheet.items), today);
+  let broken = null;   // an order whose count fails, as a fault in the rules would
+  const look = () => {
+    const book = D.readOrderFile(file);
+    if (broken) book.orders.get(broken).lines = null;
+    return D.position(book, D.parseSheet(sheet.deliveries, sheet.items), today);
+  };
   const seen = {};   // what each person has on screen
   const out = [];
   const plain = (v) => ({ totals: v.totals, vendors: v.vendors, orders: v.orders, deliveries: v.deliveries,
-    history: v.history, problems: v.problems, noOrder: v.noOrder });
+    history: v.history, problems: v.problems, faults: v.faults, noOrder: v.noOrder });
   for (const step of s.steps) {
     if (step.do === 'file') file = step.file;
+    else if (step.do === 'break') broken = step.order;
     else if (step.do === 'today') today = step.today;
     else if (step.do === 'open') seen[step.who] = look();
+    else if (step.do === 'empty') { sheet.deliveries.length = 1; sheet.items.length = 1; }
     else if (step.do === 'raw') { sheet[step.tab].push(step.row); }
     else if (step.do === 'view') out.push(plain(look()));
     else if (step.do === 'sheet') out.push(JSON.parse(JSON.stringify(sheet)));
@@ -412,6 +420,56 @@ class TwoPeopleTests(unittest.TestCase):
                    {"do": "open", "who": "ann"}, edit("d-1", who="ann", date="2026-12-23", items={"FAKE-A": 6}), VIEW)
         self.assertTrue(got[3]["saved"], got[3])
         self.assertEqual((delivery(got[4], "d-1")["date"], delivery(got[4], "d-1")["choices"]), ("2026-12-23", []))
+
+
+class NeverStopsTests(unittest.TestCase):
+    """No saved row, arrival or order change may stop the page for everyone."""
+
+    def test_the_rest_of_a_part_arrived_item_can_be_entered(self):
+        file = book([("101", "FAKE-A", 10, 0)])
+        up, later = arrive(file, {"FAKE-A": 4})
+        more, _ = arrive(later, {"FAKE-A": 7}, hour=17)
+        rest = add("2027-01-20", {"FAKE-A": 4}, id="d-rest")
+        drop = dict(rest, draft={"state": "not_coming", "poKey": "101", "date": "", "note": "Discontinued", "items": {"FAKE-A": 4}})
+        for name, save, counts, then in (("a date", rest, (6, 0, 0), (0, 3)), ("not coming", drop, (2, 0, 4), (0, 4))):
+            got = play(file, add("2027-01-05", {"FAKE-A": 6}, id="d-soon"), up, save, VIEW, more, VIEW)
+            with self.subTest(name):
+                self.assertEqual(got[1]["outcome"], {"result": "saved"})
+                self.assertEqual((delivery(got[2], "d-soon")["left"], delivery(got[2], "d-soon")["arrived"], delivery(got[2], "d-rest")["left"]), (2, 4, 4))
+                self.assertEqual(tuple(line(got[2])[k] for k in ("dated", "undated", "notComing")), counts)
+                self.assertEqual((delivery(got[3], "d-soon")["left"], delivery(got[3], "d-rest")["left"]), then, "3 more arrive")
+
+    def test_random_play_never_stops_the_page_or_loses_count(self):
+        proc = subprocess.run(["node", str(RANDOM_PLAY), str(MODULE), "3000"], capture_output=True, text=True, timeout=120, encoding="utf-8")
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        got = json.loads(proc.stdout)
+        self.assertEqual(got["bad"], [], json.dumps(got["bad"][:2], indent=1))
+        for what in ("date", "not coming", "new date", "new units", "remove", "keep", "date, same moment", "arrive", "arrive, no order link",
+                     "receipt reversed", "quantity cut", "item taken off the order", "order renumbered", "order cancelled or back",
+                     "order removed or back", "order closed or back", "row deleted by hand", "cell changed by hand", "empty row", "refused: changed"):
+            self.assertGreater(got["did"].get(what, 0), 20, what)
+
+    def test_a_fault_in_one_order_leaves_only_that_order_out_and_says_so(self):
+        file = book([("101", "FAKE-A", 10, 0), ("102", "FAKE-A", 7, 0)], orders=[["101", "PO-FAKE-01", 0, "2026-11-17", "open"], ["102", "PO-FAKE-02", 0, "2026-12-01", "open"]])
+        got = play(file, add("2027-01-05", {"FAKE-A": 6}), add("2027-01-06", {"FAKE-A": 5}, order="102"), VIEW, {"do": "open", "who": "ann"},
+                   {"do": "break", "order": "101"}, VIEW, edit("d-1", who="ann", date="2027-01-09", items={"FAKE-A": 6}),
+                   add("2027-01-09", {"FAKE-A": 2}, order="102"), VIEW)
+        self.assertEqual(got[2]["faults"], [])
+        self.assertEqual(got[3]["faults"], [{"poKey": "101", "no": "PO-FAKE-01", "vendor": "Vendor A"}])
+        self.assertEqual(([o["key"] for o in got[3]["orders"]], [d["id"] for d in got[3]["deliveries"]]), (["102"], ["d-2"]))
+        self.assertEqual(got[3]["totals"], {"open": 7, "dated": 5, "undated": 2, "late": 0, "notComing": 0})
+        self.assertEqual([e["code"] for e in got[4]["errors"]], ["fault"], "nothing is saved for an order that cannot be counted")
+        self.assertEqual((got[5]["outcome"]["result"], got[6]["totals"]["dated"]), ("saved", 7), "the other orders go on")
+
+    def test_a_save_whose_order_fails_right_after_is_not_called_missing(self):
+        got = play(book([("101", "FAKE-A", 10, 0)]), {"do": "open", "who": "ann"}, {"do": "break", "order": "101"},
+                   add("2027-01-05", {"FAKE-A": 6}, who="ann", blind=True))
+        self.assertEqual(got[0]["outcome"], {"result": "fault"}, "or the person would enter it again")
+
+    def test_a_delivery_whose_rows_were_deleted_by_hand_is_refused(self):
+        got = play(book([("101", "FAKE-A", 10, 0)]), add("2027-01-05", {"FAKE-A": 6}), {"do": "open", "who": "ann"}, {"do": "empty"},
+                   edit("d-1", who="ann", date="2027-01-09", items={"FAKE-A": 6}))
+        self.assertEqual([e["code"] for e in got[1]["errors"]], ["gone"])
 
 
 class SheetRowTests(unittest.TestCase):

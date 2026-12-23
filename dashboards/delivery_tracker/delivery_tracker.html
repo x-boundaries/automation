@@ -366,6 +366,11 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
   // A stop the person can act on: {title, detail, list, next}.
   class Stop extends Error { constructor(kind, message) { super(message.title); this.kind = kind; this.parts = message; } }
   function errorParts(err) {
+    // A connection fails with a code. An Error without one was thrown by this page's own rules or drawing.
+    if (err instanceof Error && !err.code) {
+      console.error(err);
+      return { title: 'The page could not work out the counts.', detail: 'This is a fault of the page, not of your connection. Tell the automation owner.', code: 'Code: page_fault' };
+    }
     const code = (err && err.code) || 'upstream_error', svc = (err && err.svc) || 'The connection';
     const map = {
       needs_reauth: [svc + ' needs to be reconnected.', 'Reconnect ' + svc + ' in claude.ai Settings > Connectors, then select Reload.'],
@@ -607,6 +612,11 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         out.push(msgBox('warn', { title: 'You can look, but not save.', detail: this.refused ? 'Google Sheets refused your save. Ask the automation owner to share the Sheet with you as an editor, then select Reload.'
           : 'This view cannot tell who you are, and every date is saved under a name. Open the page on claude.ai while signed in.' }));
       }
+      if (v.faults.length) {
+        out.push(msgBox('crit', { title: count(v.faults.length, 'order is', 'orders are') + ' left out: the page could not work out ' + (v.faults.length === 1 ? 'its' : 'their') + ' counts.',
+          detail: 'Every number here is without ' + (v.faults.length === 1 ? 'it' : 'them') + '. The other orders are right, and nothing in the Sheet is lost. Tell the automation owner.',
+          list: v.faults.slice(0, 10).map((f) => f.no + ' · ' + f.vendor).concat(v.faults.length > 10 ? ['and ' + (v.faults.length - 10) + ' more'] : []) }));
+      }
       if (v.gaps.length) {
         out.push(msgBox('warn', { title: 'Saving is off: the Sheet has an empty row between its rows.', detail: 'A save could write over the rows below it. Ask the automation owner to delete the empty row, then select Reload.',
           list: v.gaps.map((g) => g.tab + ' row ' + g.row + ' is empty') }));
@@ -825,6 +835,8 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       this.drawPicks();
     }
     // After a refused save the form shows the counts just read: units nobody typed follow them, typed ones stay.
+    // Only a refusal that names the new counts settles them: after any other one the next save is still checked
+    // against the counts this person last saw.
     followCounts(moved) {
       const f = this.form;
       for (const m of moved) {
@@ -833,7 +845,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         const now = own ? m.now.left : D.roomFor(this.view, f.poKey, m.item, f.id);
         if (now > 0) f.picks.set(m.item, now); else f.picks.delete(m.item);
       }
-      f.seen = D.shown(this.view, f.poKey, f.id);
+      if (moved.length) f.seen = D.shown(this.view, f.poKey, f.id);
       this.formRows();
     }
     shownPicks() {
@@ -873,11 +885,11 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       const errors = await this.save(draft);
       if (!errors) { this.hide('formOverlay'); this.form = null; return; }
       const newer = errors.some((e) => e.code === 'newer'), theirs = newer ? this.view.byId[f.id] : null;
-      this.formError({ title: newer ? 'Someone changed this delivery after you opened it. Nothing was saved.' : 'Not saved yet.',
+      this.formError({ title: newer ? 'Someone changed this delivery after you opened it. Nothing was saved.' : errors[0].title || 'Not saved yet.',
         list: newer ? [el('span', null, ['Now: ' + (theirs.state === 'removed' ? 'removed' : (theirs.date ? day(theirs.date) + ', ' : '') + count(theirs.left, 'unit', 'units') + (theirs.note ? ', "' + theirs.note + '"' : '')) + ', saved by ', this.people.node(theirs.by), ' at ' + time(theirs.at)])]
           : this.errorLines(errors),
         next: newer && theirs.state !== 'removed' && theirs.left > 0 && theirs.status !== 'gone' ? [button('Load their version', 'quiet', () => this.openForm({ id: f.id, state: theirs.state, poKey: f.poKey }), { id: 'loadTheirs' })] : [] });
-      if (!newer) this.followCounts(errors.flatMap((e) => (e.code === 'changed' ? e.items : [])));
+      if (!newer && errors[0].code !== 'page_fault') this.followCounts(errors.flatMap((e) => (e.code === 'changed' ? e.items : [])));
       this.people.fill();
     }
     errorLines(errors) {
@@ -900,8 +912,8 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     async direct(draft) {
       const errors = await this.save(draft);
       if (!errors) return;
-      this.notice = ['crit', { title: 'Nothing was saved.', list: this.errorLines(errors) }];
-      this.render();
+      this.notice = ['crit', { title: errors[0].title || 'Nothing was saved.', list: this.errorLines(errors) }];
+      this.notices();
       this.top();
     }
 
@@ -909,6 +921,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     async save(draft) {
       if (this.busy) return [{ code: 'busy', message: 'The last save is still running.' }];
       this.setBusy(true);
+      let sent = false;
       try {
         try { await this.refresh(); } catch (err) {
           return [{ code: 'read', message: 'The orders and dates could not be read again, so nothing was saved. ' + (err instanceof Stop ? err.parts.title : errorParts(err).title) }];
@@ -917,10 +930,11 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         if (errors.length) { this.render(); return errors; }
         const rows = D.draftRows(this.view, draft, { by: this.people.me, at: D.stamp(Date.now()), change: newId('c'), id: newId('d') });
         let failed = null;
+        sent = true;
         try { await this.sheet.add(rows); } catch (err) { failed = err; }
-        let read = true;
-        try { await this.refresh(); } catch (err) { read = false; }
-        const result = read ? D.outcome(this.view, rows) : { result: 'unknown' };
+        let result;
+        try { await this.refresh(); } catch (err) { result = { result: 'unknown', why: err instanceof Stop ? err.parts.title : errorParts(err).title }; }
+        result = result || D.outcome(this.view, rows);
         if (result.result === 'missing' && failed && failed.code === 'tool_error') this.refused = true;
         this.notice = this.outcomeNotice(result, failed, draft);
         this.render();
@@ -928,6 +942,9 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         if (result.result === 'missing') return [{ code: 'missing', message: this.notice[1].title + ' ' + this.notice[1].detail }].concat(D.changed(this.view, draft));
         this.top();
         return null;
+      } catch (err) {
+        return [{ code: 'page_fault', title: sent ? 'The save was sent, but could not be checked.' : 'Nothing was saved.',
+          message: errorParts(err).title + (sent ? ' Select Cancel, then Reload to see whether it is there before you enter it again.' : ' Tell the automation owner.') }];
       } finally { this.setBusy(false); }
     }
     outcomeNotice(o, failed, draft) {
@@ -935,7 +952,8 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       if (o.result === 'two_changes') return ['warn', { title: 'Two changes at once.', detail: 'Someone changed the same delivery in the same moment. Both are kept. Open By order and pick the right one.' }];
       if (o.result === 'over') return ['warn', { title: 'Saved, but the entries for these items now cover more than is still open.', detail: 'Someone saved for the same items in the same moment. Dates and "not coming" count together. Check these items and change or remove one entry.', list: o.items.slice(0, 10) }];
       if (o.result === 'changed_by_sheet') return ['crit', { title: 'The Sheet changed what was saved.', detail: 'Tell the automation owner: both tabs must be formatted as plain text. Remove this delivery and enter it again after that.' }];
-      if (o.result === 'unknown') return ['crit', { title: 'The save was sent, but could not be checked.', detail: 'Select Reload to see whether it is there before you enter it again.' }];
+      if (o.result === 'unknown') return ['crit', { title: 'The save was sent, but could not be checked.', detail: o.why + ' Select Reload to see whether it is there before you enter it again.' }];
+      if (o.result === 'fault') return ['crit', { title: 'The save was sent, but the page could not work out the counts of this order.', detail: 'Do not enter it again. Tell the automation owner.' }];
       return ['crit', { title: 'Not saved.', detail: failed && failed.code === 'tool_error' ? 'Google Sheets refused it. You may only be able to view the Sheet.' : 'It did not reach the Sheet. Try again.', code: failed ? 'Code: ' + (failed.code || 'upstream_error') : '' }];
     }
     setBusy(on) {

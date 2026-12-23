@@ -38,6 +38,7 @@ from scripts import dashboard_embed  # noqa: E402
 PAGE = ROOT / "dashboards" / "delivery_tracker" / "delivery_tracker.html"
 STUB = ROOT / "tests" / "fixtures" / "delivery_tracker_page_stub.js"
 MODULE = ROOT / "dashboards" / "shared" / "xb_deliveries.js"
+RANDOM_PLAY = ROOT / "tests" / "fixtures" / "delivery_tracker_random_play.js"
 DOC = ROOT / "docs" / "delivery_tracker.md"
 
 SHEET, OTHER, PICKED = ("FAKEsheet" + n + "0" * 24 for n in ("ONE", "TWO", "PICK"))
@@ -72,7 +73,7 @@ def order_file(book=BOOK, master=MASTER, receipts=((103, "0012", "PI", date(2026
     attributes = orders.analysis.DEFAULT_ANALYSIS["attributes"]
     payload = orders.build(rows, master, lambda code: False, set(), lambda item: orders.analysis.item_attributes(item, attributes),
                            date(2026, 12, 22), 30, 70, {"job": "fake", "run_id": "0" * 32, "as_of_local": as_of, "timezone": "Asia/Singapore"})
-    return base64.b64encode(gzip.compress(json.dumps(payload).encode("utf-8"))).decode("ascii")
+    return packed(payload)
 
 
 def change(delivery, n, key, day, items, by="u-ann", based="", state="active", note="", at="2026-12-10T10:00:00+08:00"):
@@ -106,6 +107,18 @@ SIX = tabs(change("d-one", 1, 101, "2027-01-08", {"TEE-S": (6, 0)}))
 CLASH = tabs(change("d-one", 1, 101, "2027-01-08", {"TEE-S": (10, 0)}), change("d-one", 2, 101, "2027-01-12", {"TEE-S": (10, 0)}, based="c-one-1"),
              change("d-one", 3, 101, "2027-01-20", {"TEE-S": (6, 0)}, by="u-ben", based="c-one-1"))
 MARKUP = "<img src=x onerror=\"window.__xss=1\"><b>x</b>"
+
+
+def packed(payload):
+    return base64.b64encode(gzip.compress(json.dumps(payload).encode("utf-8"))).decode("ascii")
+
+
+def random_worlds():
+    """End states of random games, as the page would read them."""
+    proc = subprocess.run(["node", str(RANDOM_PLAY), str(MODULE), "400", "1", "10"], capture_output=True, text=True, timeout=120, encoding="utf-8")
+    if proc.returncode != 0:
+        raise AssertionError("the random play failed: " + proc.stderr[-2000:])
+    return [{"file": packed(k["file"]), "tabs": k["tabs"]} for k in json.loads(proc.stdout)["kept"]]
 
 
 def scenarios():
@@ -159,6 +172,22 @@ def scenarios():
         rows = {k: list(v) for k, v in gap.items()}
         rows[tab].insert(2, [""] * 5)
         plain[name] = {"tabs": rows, "steps": [order, *FILL, ["click", "#pickAll"], SAVE]}
+    # 10 ordered, 6 have a date, 4 arrive and the page is loaded again. Then someone enters the other 4.
+    fresh, rest = [["file", 1], ["click", "#reloadBtn"], order], [["set", "[data-units='TEE-S']", "4"], SAVE, ["shot", "after"], ["click", "#reloadBtn"]]
+    plain["rest-date"] = {"files": [now, later], "tabs": SIX, "steps": [*fresh, *FILL, *rest]}
+    plain["rest-drop"] = {"files": [now, later], "tabs": SIX, "steps": [*fresh, ["click", "[data-drop='101']"], ["set", "#fNote", "Discontinued"], *rest]}
+    # A form is open, 4 arrive, and an empty row stops the first save. The row is deleted and the person saves again, twice.
+    two = tabs(change("d-one", 1, 101, "2027-01-08", {"TEE-S": (6, 0)}), change("d-two", 1, 102, "2027-01-09", {"TEE-M": (12, 0)}, by="u-ben"))
+    plain["gap-resend"] = {"files": [now, later], "tabs": two, "steps": [order, ["click", "[data-change='d-one']"], ["file", 1], ["byhand", "Deliveries", 3, 0, 1], ["set", "#fDate", "2027-01-20"],
+                           SAVE, ["shot", "gap"], ["byhand", "Deliveries", 3, 1], SAVE, ["shot", "again"], SAVE]}
+    plain["deleted"] = {"tabs": two, "steps": [order, ["click", "[data-change='d-one']"], ["byhand", "Deliveries", 2, 1], ["byhand", "Delivery items", 2, 1], ["set", "#fDate", "2027-01-20"], SAVE]}
+    # Faults of the page itself, at the first read, at the check before a save and right after it.
+    entry = [order, ["click", "[data-add='101']"], ["set", "#fDate", "2027-01-15"], ["click", "#pickAll"], SAVE]
+    for name, what, at, steps in (("load", "all", 1, []), ("check", "all", 2, entry), ("after", "all", 3, entry), ("draw", "draw", 1, []), ("draw-after", "draw", 3, entry),
+                                  ("order", "order", 1, [["shot", "first"], order, ["click", "[data-add='103']"], ["set", "#fDate", "2027-01-15"], ["click", "#pickAll"], SAVE]),
+                                  ("draw-remove", "draw", 3, [order, ["click", "[data-remove='d-one']"], ["click", "#askOk"]]), ("order-check", "order", 2, entry), ("order-after", "order", 3, entry)):
+        plain["fault-" + name] = {"tabs": two, "fault": {"what": what, "from": at}, "steps": steps}
+    plain["worlds"] = {"steps": [["worlds", random_worlds()]]}
     landed = change("d-new", 1, 102, "2027-01-09", {"TEE-M": (12, 0)}, by="u-ben")
     plain["between"] = {"between": {"Delivery items": landed[1], "Deliveries": [landed[0]]}, "steps": [["shot", "first"], ["click", "#reloadBtn"]]}
     plain["many"] = {"files": plain["big"]["files"], "steps": [order, *FILL, ["click", "#pickAll"], SAVE]}
@@ -346,6 +375,77 @@ class PageInChrome(unittest.TestCase):
                 self.assertIn("TEE-S: received was 0, now 4", r["shots"]["refused"]["form"]["err"])
                 self.assertEqual(r["shots"]["refused"]["form"]["count"], count)
                 self.assertEqual({i[2]: i[3] for i in r["tabs"]["Delivery items"][1:]}, saved)
+
+    def test_a_save_sent_again_after_an_empty_row_was_deleted_does_not_put_arrived_units_back(self):
+        r = self.one("gap-resend")
+        self.assertIn("Deliveries row 3 is empty", r["shots"]["gap"]["form"]["err"])
+        again = r["shots"]["again"]
+        self.assertIn("TEE-S: received was 0, now 4; to come on this delivery was 6, now 2", again["form"]["err"])
+        self.assertEqual(again["form"]["count"], "1 item picked, 2 units")
+        self.assertEqual([row[9] for row in r["tabs"]["Deliveries"][1:]], [6, 12, 2], "only the save with the new count is there")
+        self.assertIn("20 Jan 2027 Part arrived 2 units to come, 4 arrived", r["deliveries"])
+
+    # ---- nothing stops the page for everyone
+    def test_the_rest_of_a_part_arrived_item_can_be_entered(self):
+        for name, tiles in (("rest-date", ["100", "6", "94", "0", "0"]), ("rest-drop", ["100", "2", "94", "0", "4"])):
+            r = self.one(name)
+            with self.subTest(name):
+                self.assertIn("Saved.", r["shots"]["after"]["notices"])
+                self.assertEqual((r["phase"], r["msg"], r["tiles"]), ("ready", "", tiles))
+                self.assertIn("8 Jan 2027 Part arrived 2 units to come, 4 arrived", r["deliveries"])
+
+    def test_every_view_and_form_opens_on_randomly_played_sheets(self):
+        worlds = self.one("worlds")["worlds"]
+        self.assertEqual(len(worlds), 40)
+        for n, w in enumerate(worlds):
+            with self.subTest(n):
+                self.assertEqual((w["phase"], w["msg"], len(w["views"])), ("ready", "", 3))
+                self.assertNotIn("left out", w["notices"].replace("They are left out here.", ""))
+        self.assertGreater(sum(w["forms"] for w in worlds), 100)
+
+    def test_nothing_fails_unseen(self):
+        for key, r in self.r.items():
+            with self.subTest(key):
+                self.assertEqual(r["broken"], [])
+
+    def test_a_fault_of_the_page_is_never_called_a_connection_problem(self):
+        fault = "The page could not work out the counts."
+        for name in ("fault-load", "fault-draw"):
+            r = self.one(name)
+            with self.subTest(name):
+                self.assertEqual((r["phase"], r["work"]), ("stopped", False))
+                self.assertIn(fault, r["msg"])
+                self.assertIn("Code: page_fault", r["msg"])
+                self.assertIn("Tell the automation owner", r["msg"])
+        check, after, drawn = self.one("fault-check"), self.one("fault-after"), self.one("fault-draw-after")
+        self.assertIn("nothing was saved. " + fault, check["form"]["err"])
+        self.assertEqual(self.appends("fault-check"), [])
+        self.assertIn("The save was sent, but could not be checked. " + fault, after["notices"])
+        self.assertIn("The save was sent, but could not be checked. " + fault, drawn["form"]["err"])
+        self.assertIn("The save was sent, but could not be checked. " + fault, self.one("fault-draw-remove")["notices"])
+        self.assertEqual((len(self.appends("fault-after")), len(self.appends("fault-draw-after"))), (2, 2))
+        for name in ("load", "check", "after", "draw", "draw-after", "draw-remove"):
+            r = self.one("fault-" + name)
+            self.assertNotIn("could not be reached", r["msg"] + r["notices"] + (r["form"] or {"err": ""})["err"])
+
+    def test_a_fault_in_one_order_leaves_the_others_in_use(self):
+        r = self.one("fault-order")
+        first = r["shots"]["first"]
+        self.assertEqual((first["phase"], first["tiles"][:2]), ("ready", ["44", "12"]))
+        self.assertIn("1 order is left out: the page could not work out its counts.", first["notices"])
+        self.assertIn("PO-FAKE-01 · Example Outdoor Co", first["notices"])
+        self.assertIn("Saved.", r["notices"])
+        self.assertEqual(r["tiles"][:2], ["44", "44"])
+        refused, after = self.one("fault-order-check"), self.one("fault-order-after")
+        self.assertIn("The page could not work out the counts of this order", refused["form"]["err"])
+        self.assertEqual(self.appends("fault-order-check"), [])
+        self.assertIn("The save was sent, but the page could not work out the counts of this order", after["notices"])
+        self.assertNotIn("Not saved", after["notices"])
+
+    def test_a_delivery_deleted_from_the_sheet_by_hand_is_refused_in_the_form(self):
+        r = self.one("deleted")
+        self.assertIn("This delivery is no longer in the Sheet", r["form"]["err"])
+        self.assertEqual(self.appends("deleted"), [])
 
     # ---- the Sheet
     def test_nothing_is_saved_while_a_tab_has_an_empty_row_above_data(self):

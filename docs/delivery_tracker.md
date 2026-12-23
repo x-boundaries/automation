@@ -22,7 +22,7 @@ Google Sheets connections in claude.ai. Nothing is ever written to AutoCount.
 | `dashboards/delivery_tracker/delivery_tracker.html` | The page. Holds no Sheet id, order or vendor. Fill its `EMBED` lines before publishing (step P1). |
 | `dashboards/shared/xb_deliveries.js` | The rules: units open, what a receipt comes off, the check before a save, two changes at once. Pure functions. |
 | `scripts/autocount_purchase_orders.py` | The order file: three fixed SELECTs and the builder. Run by the hourly stock export, see [Hourly purchase order file](autocount2-automation/stock_balance_hourly_runbook.md#hourly-purchase-order-file). |
-| `tests/test_xb_deliveries.py`, `tests/test_delivery_tracker_page.py`, `tests/test_autocount_purchase_orders.py` | Offline tests with fake data. The page tests run two real copies of the page saving to one fake Sheet at the same moment. |
+| `tests/test_xb_deliveries.py`, `tests/test_delivery_tracker_page.py`, `tests/test_autocount_purchase_orders.py` | Offline tests with fake data. The page tests run two real copies of the page saving to one fake Sheet at the same moment. `tests/fixtures/delivery_tracker_random_play.js` plays thousands of made-up sequences of saves, arrivals, order changes and hand edits, and checks that the page always opens and every count adds up. |
 
 ## The page
 
@@ -57,6 +57,7 @@ Nothing is ever overwritten: each save adds rows. Before a save the page reads t
 - The units no longer fit in what is open: the save is refused, item by item.
 - Goods arrived after the screen was opened: a save that rests on the old count is refused, and both counts are shown.
   This covers **Change**, **Keep this**, **Remove** and units typed for a new delivery. The form then holds the new count.
+  A save sent again after another refusal is still checked against the count the person last saw.
 - Both changed one delivery in the same moment: both versions stay. The page says "Two changes at once", the later one
   counts, and either person picks the right one.
 - Both saved separate entries for the same units in the same moment (two dates, a date and "not coming", or "not coming"
@@ -102,6 +103,9 @@ change_id	delivery_id	item	units	received_at_save
 | You can look, but not save | The person is not an editor of the Sheet, or is not signed in to claude.ai. |
 | Sheet rows were changed by hand | Restore the named rows from the version history. |
 | Saving is off: the Sheet has an empty row | Delete the whole empty row it names (right-click the row number > Delete row), then select **Reload**. |
+| This delivery is no longer in the Sheet | Someone deleted or changed its row by hand. Restore it from the version history, then select **Reload**. |
+| Orders are left out: the page could not work out their counts | A fault of the page, for the named orders only. The other orders are right and can be used. Nothing can be saved for a named order until it is fixed; its rows stay in the Sheet. Send the order numbers to whoever maintains the page. |
+| The page could not work out the counts | A fault of the page, not of a connection. Reloading and reconnecting do not help. The browser console names the line. If it began after a new version was published, publish the version before it. |
 | The Sheet changed what was saved | Set both tabs to plain text, remove that delivery and enter it again. |
 
 ## Live steps
@@ -111,7 +115,7 @@ Do them in this order, each with its own owner OK. V1 (the read-only check of th
 - [ ] **V2 Pull the code on the AC2 server, still off.** Re-point the stock export's pinned clone to the merged commit, with no `purchase_orders` block in the settings file. Pass: `--dry-run-config` prints the same `settings_sha256` as before, and the next hourly run has every status as before and no `po_status`. Undo: point back to the previous clone.
 - [ ] **V3 Switch the order file on.** Run step 13 of `sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql`: no NULL in 13a, only `F`, `T` or NULL in 13b, `DifferentLines` 0 in 13c. Back up the settings file, add `"purchase_orders": {"enabled": true, "recent_days": 30}` (not between :55 and :05), then one supervised run. Pass: `po_status: published`, every other status as before, `po_seconds` under 2, and `open_orders` and `open_units` in `purchase_orders_manifest.json` equal to step 13d run straight after. Undo: set `enabled` to `false`. The last order file stays in Drive but goes stale; delete it only with the owner's OK.
 - [ ] **S1 Make the Sheet.** As digital@, create `Expected deliveries` with the two tabs and headers above, both tabs as plain text, shared with nobody. Make a test copy titled `Expected deliveries TEST`. Undo: move both to the bin, with the owner's OK.
-- [ ] **P1 Publish the page privately.** Fill the embeds: `python scripts/dashboard_embed.py dashboards/delivery_tracker/delivery_tracker.html --out <folder outside the repository>/index.html`. Publish that file as a private claude.ai artifact and declare its capabilities: connectors Google Drive (`search_files`, `download_file_content`) and Google Sheets (`get_values`, `append_values`), `user` with the `profile` scope, and `downloads`. Choose the test copy with **Use a different Sheet**, enter one fake delivery with a code that starts with 0, change it, remove it. Pass: each save says "Saved." or "Removed.", the rows are in the test copy as written, and the totals equal the manifest. Then test the empty row on the test copy, once per tab: insert an empty row between two rows and try to save; the save is refused, names the row, and no row is added or changed. Delete the empty row, save again, and check that the new rows are at the very end and no other row changed. Then choose **Find it automatically again**. Undo: unpublish the page.
+- [ ] **P1 Publish the page privately.** Fill the embeds: `python scripts/dashboard_embed.py dashboards/delivery_tracker/delivery_tracker.html --out <folder outside the repository>/index.html`. Publish that file as a private claude.ai artifact and declare its capabilities: connectors Google Drive (`search_files`, `download_file_content`) and Google Sheets (`get_values`, `append_values`), `user` with the `profile` scope, and `downloads`. Choose the test copy with **Use a different Sheet**, enter one fake delivery with a code that starts with 0, change it, remove it. Pass: each save says "Saved." or "Removed.", the rows are in the test copy as written, and the totals equal the manifest. Then test the empty row on the test copy, once per tab: insert an empty row between two rows and try to save; the save is refused, names the row, and no row is added or changed. Delete the empty row, save again, and check that the new rows are at the very end and no other row changed. Then test a part delivery on the test copy: enter a delivery for some units of an item that already has goods received, lower `received_at_save` of its row on the `Delivery items` tab by 1 and select **Reload** (1 unit comes off it), then add a date for some of the other units and mark some as not coming. Both say "Saved." and the page still opens after **Reload**. Then choose **Find it automatically again**. Undo: unpublish the page.
 - [ ] **P2 Share with purchasing.** The owner names the people. Give each: the page (viewer), the Sheet (editor), the folder `AC2 Stock Balance (daily)` (viewer; it also holds the stock files). Undo: remove those shares.
 
 Not built yet: emails about late deliveries, and a daily health check warning for `po_status` (until then a failed order file
@@ -124,5 +128,6 @@ shows as a failed task run and as the "old data" warning on the page).
 3. Add a second delivery on the same order with more units than are left. It is refused and names the item.
 4. A colleague and you open the same delivery and change it. The second to save is told and sees the first one's version.
 5. After a goods receipt is keyed in AutoCount, wait for the next hour and select **Reload**. The units came off the earliest date.
-6. A date that has passed with units still to come shows "Late".
-7. History shows each change with the right name.
+6. On that same item, add a second delivery for some of the units with no date, and mark some as not coming. Both say "Saved.", and after **Reload** the page still opens with all three entries.
+7. A date that has passed with units still to come shows "Late".
+8. History shows each change with the right name.
