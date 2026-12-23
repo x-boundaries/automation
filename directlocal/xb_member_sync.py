@@ -2326,6 +2326,45 @@ def _missed_match_view(row: Mapping[str, Any], ref_key: str) -> dict[str, Any]:
     }
 
 
+def _read_links(root: Path, config: SyncConfig) -> tuple[sqlite3.Row, list[tuple], list[tuple[str, str]]]:
+    """``(meta, links in use, undone pairs)`` from this config's ledger,
+    read-only as the digest: no lock, no migration, no login, no write."""
+
+    conn = _open_read_only(Path(root) / LEDGER_FILE, "sync_ledger_missing", "sync_ledger_unreadable")
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] not in (2, SCHEMA_VERSION):
+            raise dl.DirectLocalError("sync_ledger_schema_unsupported")
+        meta = conn.execute("SELECT ledger_id, autocount_book, store_gid, shop_domain, ref_key FROM meta WHERE id = 1").fetchone()
+        if meta is None:
+            raise dl.DirectLocalError("sync_ledger_not_initialised")
+        check_binding(meta, config)
+        return meta, read_effective_links(conn, root), read_undone_pairs(conn, root)
+    finally:
+        conn.close()
+
+
+LINKS_MAX_LISTED = 200  # links on screen; the count is always complete
+
+
+def list_links(root: Path, config: SyncConfig, *, last3: str | None = None) -> dict[str, Any]:
+    """The links in use, newest first, each with the two codes that
+    ``link-pair --undo`` asks for, how it was made and its day. ``last3``:
+    only links whose member number or Shopify customer ID ends in these three
+    characters. Never a name, phone, email, customer GID or full MemberNo."""
+
+    if last3 is not None and not re.fullmatch(r"[0-9A-Za-z]{3}", last3):
+        raise dl.DirectLocalError("links_last3_invalid")
+    meta, links, _undone = _read_links(root, config)
+    if last3 is not None:
+        links = [link for link in links if link[1].strip().upper().endswith(last3.upper()) or link[0].endswith(last3)]
+    links.sort(key=lambda link: (link[5], link[0]), reverse=True)
+    return {"status": "ok", "count": len(links), "links": [
+        {"customer_ref": _keyed_ref(meta["ref_key"], "c", gid), "member_ref": _keyed_ref(meta["ref_key"], "m", key),
+         "customer_masked": customer_masked(gid), "member_no_masked": mask_last3(member_no),
+         "link_origin": origin, "link_code": code, "linked_day": _sgt_day(created_at)}
+        for gid, member_no, key, origin, code, created_at in links[:LINKS_MAX_LISTED]]}
+
+
 def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
     """Read-only, as the digest (no lock, no migration, no login, no write):
     the open missed matches, oldest first. Open = not dismissed and neither
@@ -2334,19 +2373,7 @@ def missed_matches_report(root: Path, config: SyncConfig) -> dict[str, Any]:
     after the link was undone (row 73): the sync holds both sides then, so
     correcting the number would link nothing."""
 
-    path = Path(root) / LEDGER_FILE
-    conn = _open_read_only(path, "sync_ledger_missing", "sync_ledger_unreadable")
-    try:
-        if conn.execute("PRAGMA user_version").fetchone()[0] not in (2, SCHEMA_VERSION):
-            raise dl.DirectLocalError("sync_ledger_schema_unsupported")
-        meta = conn.execute("SELECT ledger_id, autocount_book, store_gid, shop_domain, ref_key FROM meta WHERE id = 1").fetchone()
-        if meta is None:
-            raise dl.DirectLocalError("sync_ledger_not_initialised")
-        check_binding(meta, config)
-        links = read_effective_links(conn, root)
-        undone = read_undone_pairs(conn, root)
-    finally:
-        conn.close()
+    meta, links, undone = _read_links(root, config)
     result: dict[str, Any] = {"status": "ok", "open_count": 0, "open": [], "dismissed": 0, "closed_by_link": 0}
     mm_path = Path(root) / MISSED_MATCHES_FILE
     if not mm_path.is_file():
@@ -2547,18 +2574,17 @@ class SyncLedger:
             return self.conn.execute("SELECT * FROM links WHERE member_no_key = ?", (member_no_key(member_no),)).fetchone()
         return self.conn.execute(f"SELECT * FROM ({EFFECTIVE_LINKS_SQL}) WHERE member_no_key = ?", (member_no_key(member_no),)).fetchone()
 
-    def open_write_for_member(self, member_no: str) -> sqlite3.Row | None:
-        if not self.voids_attached:
-            return self.conn.execute(
-                "SELECT * FROM writes WHERE member_no_key = ? AND state IN ('INTENT', 'UNCERTAIN', 'DONE') ORDER BY created_at DESC LIMIT 1",
-                (member_no_key(member_no),),
-            ).fetchone()
+    def open_write_for_member(self, member_no: str, *, besides_done_for: str | None = None) -> sqlite3.Row | None:
+        """The newest write that holds this member. ``besides_done_for``: a
+        finished create for this customer does not count."""
+
         # A DONE create whose customer was deleted and voided no longer holds
         # the member (an INTENT or UNCERTAIN write always does).
+        voided = "AND NOT (state = 'DONE' AND customer_gid IN (SELECT customer_gid FROM lv.link_voids)) " if self.voids_attached else ""
         return self.conn.execute(
             "SELECT * FROM writes WHERE member_no_key = ? AND state IN ('INTENT', 'UNCERTAIN', 'DONE') "
-            "AND NOT (state = 'DONE' AND customer_gid IN (SELECT customer_gid FROM lv.link_voids)) ORDER BY created_at DESC LIMIT 1",
-            (member_no_key(member_no),),
+            f"AND NOT (state = 'DONE' AND customer_gid IS NOT NULL AND customer_gid IS ?) {voided}ORDER BY created_at DESC LIMIT 1",
+            (member_no_key(member_no), besides_done_for),
         ).fetchone()
 
     def open_write_for_customer(self, gid: str) -> sqlite3.Row | None:
@@ -6670,7 +6696,7 @@ NEAR_NUMBER_WINDOW = timedelta(days=1)
 # systems, and the undo only removes the link from every tool's view. The two
 # customer tags, and with them the member and birthday discounts, do come off:
 # the tags tool reads the undo (``tags_and_discount`` in the undo's answer).
-LINK_UNDO_NOT_TAKEN_BACK = ("autocount_member_type", "autocount_member_email")
+LINK_UNDO_NOT_TAKEN_BACK = ("autocount_member_type", "autocount_member_email", "shopify_birthday_month")
 _REF_RE = {kind: re.compile(r"%s-[0-9a-f]{%d}" % (kind, dl.MEMBER_REF_HEX)) for kind in ("c", "m")}
 
 
@@ -6705,7 +6731,12 @@ def link_blocker(ledger: SyncLedger, claims: ClaimLinks, gid: str, member_no: st
     if (gid, key) in claims.voided:
         return "unlinked_by_staff"
     if ledger.conn.execute("SELECT 1 FROM writes WHERE (customer_gid = ? OR member_no_key = ?) AND state IN ('INTENT', 'UNCERTAIN') LIMIT 1",
-                           (gid, key)).fetchone() is not None or ledger.open_write_for_member(member_no) is not None:
+                           (gid, key)).fetchone() is not None:
+        return "open_write"
+    # A finished create holds its member for good, except for the customer it
+    # was made with once the owner undid that link: only they link again.
+    undone = any(row["customer_gid"] == gid and row["member_no_key"] == key for row in ledger.undone_links(gid, key))
+    if ledger.open_write_for_member(member_no, besides_done_for=gid if undone else None) is not None:
         return "open_write"
     return None
 
@@ -6769,7 +6800,8 @@ def link_pair(ledger: SyncLedger, config: SyncConfig, *, shopify: Any, ac2: Any,
     conn = ledger.conn
     mm = ledger._missed_matches(create=False)
     case_gids = [row[0] for row in mm.execute("SELECT customer_gid FROM cases")] if mm is not None else []
-    gid = _ref_match(ledger, "c", [row[0] for row in conn.execute("SELECT customer_gid FROM shopify_pending")] + case_gids, customer_ref)
+    undone_gids = [row[0] for row in conn.execute("SELECT customer_gid FROM lu.link_undos")] if ledger.undos_attached else []
+    gid = _ref_match(ledger, "c", [row[0] for row in conn.execute("SELECT customer_gid FROM shopify_pending")] + case_gids + undone_gids, customer_ref)
     if gid is None:
         # A customer this ledger never registered (an older sign-up the AC2
         # side found by phone): look for it by the member's phone.
@@ -7053,7 +7085,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("command", choices=("check-config", "init", "run", "status", "check-credential", "initial-link", "digest", "probe",
                                             "backfill-registrations", "coverage", "backfill-members", "backfill-members-report",
                                             "link-void-readers-ready", "void-import-link", "missed-matches", "dismiss-missed-match",
-                                            "link-pair", "link-undo-readers-ready", "member-number-count",
+                                            "links", "link-pair", "link-undo-readers-ready", "member-number-count",
                                             "import-sitting", "import-sitting-status", "import-sitting-end"))
     parser.add_argument("--config", required=True)
     parser.add_argument("--apply", action="store_true", help="initial-link (needs initial_link_enabled), backfill-registrations (needs "
@@ -7075,12 +7107,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--since", help="backfill-members-report: a sitting's start, YYYY-MM-DDTHH:MM:SSZ (with --until; at most 31 days)")
     parser.add_argument("--until", help="backfill-members-report: a sitting's end, YYYY-MM-DDTHH:MM:SSZ")
     # #268 rows 22 and 23: the keyed member ref (m-...) of link-pair.
-    parser.add_argument("--member-ref", help="link-pair: the AutoCount member's keyed ref (m-..., from the missed-match email)")
+    parser.add_argument("--member-ref", help="link-pair: the AutoCount member's keyed ref (m-..., from the missed-match email or links)")
+    parser.add_argument("--last3", help="links: only links whose member number or Shopify customer ID ends in these 3 characters")
     parser.add_argument("--undo", action="store_true", help="link-pair: undo the link of this pair instead, however it was made (dry run unless --apply)")
     parser.add_argument("--out", help="backfill-members-report: the report's file name inside the state root's import_reports folder (never a path or stdout)")
     # #268 PR-B (I3).
     parser.add_argument("--customer-ref", help="void-import-link: the c-... ref of one created customer, from backfill-members-report's screen; "
-                        "dismiss-missed-match and link-pair: the case's ref (c-..., from the missed-match email)")
+                        "dismiss-missed-match and link-pair: the case's ref (c-..., from the missed-match email); link-pair --undo: from links")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config)
@@ -7124,6 +7157,12 @@ def main(argv: list[str] | None = None) -> int:
             root = dl.validate_state_root(config.state_root)
             dl.verify_private_state(root)
             _emit(missed_matches_report(root, config))
+            return 0
+        if args.command == "links":
+            # Read-only, as missed-matches: the two codes of any link, for link-pair --undo.
+            root = dl.validate_state_root(config.state_root)
+            dl.verify_private_state(root)
+            _emit(list_links(root, config, last3=args.last3))
             return 0
         if args.command == "member-number-count":
             # #268 row 44: the ledgers read-only, one AutoCount read

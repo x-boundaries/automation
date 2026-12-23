@@ -1080,7 +1080,7 @@ steps below with the new codes in them, so **step P2 (`link-undo-readers-ready
 | O2 | Repin every member tool to the merged commit: the sync and its alert wrapper, the tags tool, the member core, the removals tool and XT till status, and the daily summary if it is on (step P1) | Each task's action points at the merged clone; the next run ends `completed` or `completed_with_alerts` with no new refusal | Repin back to the previous commit, only before O4: an older member tool still acts on an undone link |
 | O3 | n8n, server PC: import the updated `member_sync_error_alert.workflow.json` over the live workflow (dated backup first) | The live Code node lists `memberno_one_slip_away`; path and sub-workflow ID as before | Re-import the backup, only with O6 off and no open wrong-number case: check that `missed-matches` lists no `memberno_one_slip_away`. The older workflow refuses the whole missed-match email while one is open |
 | O4 | Step P2: `link-undo-readers-ready --config <live> --apply`, with `member_core_state_root` set | `readers_ready` true; `check-config` shows `member_core_state_root_set: true` | None needed for the mark |
-| O5 | Dated config backup, then `"older_member_link_enabled": true` | `check-config` prints it true; the next runs count `older_member_rechecked` until every earlier skip was looked at once; read each `older_member_phone_and_name` link back in both systems | Remove the line. Undo a wrong link with `link-pair --undo --apply`; the next tags run takes the customer's member tags, and so the discount, off (read it back), and check what the undo lists under `not_taken_back` |
+| O5 | Dated config backup, then `"older_member_link_enabled": true` | `check-config` prints it true; the next runs count `older_member_rechecked` until every earlier skip was looked at once; read each `older_member_phone_and_name` link back in both systems | Remove the line. Undo a wrong link with `link-pair --undo --apply` (`links` gives its two refs); the next tags run takes the customer's member tags, and so the discount, off (read it back), and check what the undo lists under `not_taken_back` |
 | O6 | Dated config backup, then `"near_number_check_enabled": true`. Done first: O3, and W1 and W2 (the match window is 1 day). `changelog_xml_column` is set | `check-config` prints it true and `memberno_link_window_minutes` 1440; the next runs end without a new refusal | Remove the line: waiting sign-ups go on as before at the next run. An open wrong-number case stays listed until the sign-up is linked or the owner says NOT SAME |
 | O7 | Read back the next day | No `missed_match_unrecorded` and no `missed_matches_failed`; each new link is one person | As O5 and O6 |
 
@@ -1200,7 +1200,7 @@ Refusals, each with its own code (exit 2):
 | `link_pair_customer_linked`, `link_pair_member_linked` | either side is already linked in this ledger |
 | `link_pair_claim_linked` | either side has an active claim link in the member core |
 | `link_pair_unlinked_by_staff` | staff unlinked this pair in the member core before |
-| `link_pair_open_write` | a write for either side may still land |
+| `link_pair_open_write` | a write for either side may still land, or the sync made this member for a link that was not undone |
 | `link_pair_link_conflict` | the link cannot be added (for example a customer whose link was voided) |
 | `link_pair_read_back_failed` | the link was not read back as written |
 
@@ -1218,8 +1218,14 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
 
 - Any link is undone this way, however it was made: by the match window, by a
   name, by the first-link pass, by a create, by the older-member rule or by
-  hand. The output shows how (`link_code`, `link_origin`). The two refs are in
-  the email, the digest or `missed-matches`.
+  hand. The output shows how (`link_code`, `link_origin`).
+- **Where the two refs are:** `links` lists every link in use, newest first,
+  with both refs, the last 3 characters of the member number and of the
+  Shopify customer ID, how the link was made and its day. Add `--last3 123` to
+  see only the links whose member number or customer ID ends in those 3
+  characters. It is read-only (no lock, no login), lists at most 200 and
+  always gives the full `count`. Match the day and both endings before an
+  undo, and keep the undo's output: it shows the refs that link the pair again.
 - Dry run any time (`would_undo`); `--apply` only after the
   readers-ready mark, under the writer lock, read back (`result` `undone`).
   Refusals: `link_pair_ref_invalid`, `link_pair_member_core_unset`,
@@ -1231,20 +1237,31 @@ python directlocal\xb_member_sync.py link-pair --config <config> --undo --custom
   either again, never creates a member for the customer and never decides
   the pair again. If the pair had a same-number case, it opens again (the
   owner can then reply NOT SAME); a pair skipped before cases were kept has
-  none, so its undo opens no case and sends no email. Only another explicit `link-pair` links the pair again
+  none, so its undo opens no case and sends no email. In the sync, only another
+  explicit `link-pair` links the pair again
   (skip code `link_undone`), at most once more; that link can be undone too. It
   needs the sign-up's mobile number: a link made by email alone, of a customer
   with no mobile number, cannot be made again this way.
+- **The member core can still claim the pair by itself:** when the customer
+  later places an order of S$300 or more and the number and the name match. The
+  tags and the discount then come back. If staff know the pair is wrong, tell
+  the Controller at the undo.
 - **The tags and the discount come off by themselves:** the next `apply` run of
   the tags tool takes both member tags off the customer, and the online
   discounts follow the tags. The output says so (`tags_and_discount`:
   `come_off_at_next_tags_run`), or `kept_by_member_core_claim` when the member
   core still holds a claim for the customer: unlink that there first.
+- **Undo the birthday month first.** If the birthday fill tool wrote the month
+  on the Shopify customer, undo that month before the link
+  ([its runbook](member_birthday_fill_runbook.md), section 5). After the link is
+  undone that tool no longer touches the customer, and the month must be
+  cleared by hand in the Shopify admin.
 - **What an undo does not take back** (listed in its output as
   `not_taken_back`): anything a tool already did from the link in its own
   system, namely a claim in the member core and any AutoCount change
   (MemberType, or the sign-up's email: the member core takes that one back
-  itself on its next run when its email step is on, else with `email-undo`). The
+  itself on its next run when its email step is on, else with `email-undo`), and
+  the birthday month in Shopify (above). The
   output's `seen` shows what the sync can see of those: whether the member
   core holds a claim for either side, and the sync's own writes for either
   side since the link. Check and reverse those by hand.
@@ -3352,6 +3369,7 @@ python directlocal\xb_member_sync.py coverage --config <config>
 python directlocal\xb_member_sync.py backfill-members --config <config> [--apply] [--max N]
 python directlocal\xb_member_sync.py member-number-count --config <config>
 python directlocal\xb_member_sync.py missed-matches --config <config>
+python directlocal\xb_member_sync.py links --config <config> [--last3 123]
 python directlocal\xb_member_sync.py dismiss-missed-match --config <config> --customer-ref c-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --customer-ref c-... --member-ref m-... [--apply]
 python directlocal\xb_member_sync.py link-pair --config <config> --undo --customer-ref c-... --member-ref m-... [--apply]
@@ -3360,7 +3378,7 @@ python directlocal\xb_member_sync.py link-undo-readers-ready --config <config> [
 
 `missed-matches`, `dismiss-missed-match` and `link-pair` (owner, 22 Dec
 2026) are described in "Missed matches" and "Linking a skipped pair" above.
-`missed-matches` is read-only like `digest` (no lock, no login) and exits 0,
+`missed-matches` and `links` are read-only like `digest` (no lock, no login) and exit 0,
 or 2 when refused; the others exit 0, or 2 when refused. `link-pair --undo`
 and `link-undo-readers-ready` need no login.
 

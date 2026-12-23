@@ -697,6 +697,18 @@ class MissedMatchTests(WrapperTestCase):
                         sender(body)
                 self.assertEqual(mailed, [case(1)["case_ref"], case(2)["case_ref"]])
 
+    def test_an_answered_email_leaves_nothing_for_a_later_one_to_repeat(self):  # row 74
+        def cases_sent(answer, now, poster=None):
+            _c, _s, _o, _e, poster = self.go(FakeRunner(missed_answer=missed(*answer)), poster=poster, now=now)
+            return [[c["case_ref"] for c in body["cases"]] for body in self.missed_posts(poster)]
+
+        one, two, three = (case(n) for n in (1, 2, 3))
+        refs = [item["case_ref"] for item in (one, two, three)]
+        cases_sent([one], TUE, FakePoster(OSError("no answer")))
+        self.assertEqual(cases_sent([one], TUE), [refs[:1]])  # the retry is answered
+        self.assertEqual(cases_sent([two], TUE), [refs[1:2]])  # case 1 was linked
+        self.assertEqual(cases_sent([one, two, three], TUE_LATER), [[refs[0], refs[2]]])  # and undone: one email, not two
+
     def test_a_missed_match_bug_never_changes_the_exit(self):
         runner = FakeRunner(3, completed("completed_with_alerts", ["memberno_conflict"]), missed_answer=missed(case(1)))
         original = alert.build_missed_event
