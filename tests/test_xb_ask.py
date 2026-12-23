@@ -320,7 +320,7 @@ class TestPlanReplay(T):
         self.assertTrue(c["firstLine"].startswith("Yes, partly"))
         self.assertGreaterEqual(len(c["figures"]["verified"]), 12, c["figures"])
         self.assertFalse(r["res"]["warn"])
-        self.assertEqual(r["res"]["meta"], "Answered by Opus 5.6, High reasoning.")
+        self.assertRegex(r["res"]["meta"], r"^Answered by Opus [\d.]+, High reasoning\.$")
         # Every tool result carries its source files and period (ruling 1).
         for res in r["results"]:
             self.assertTrue(res["source"]["files"] and res["source"]["period"], res)
@@ -496,7 +496,7 @@ class TestHallucination(T):
         c = self.ok(r)
         self.assertEqual(sum(len(v) for v in c["figures"].values()), 0)
         self.assertEqual(c["firstLine"], "Marketing spend is not in the data: AutoCount does not hold it. Tell me the figure and I will use it, labelled.")
-        self.assertEqual(r["res"]["meta"], "Answered by Opus 5.6, High reasoning.")
+        self.assertRegex(r["res"]["meta"], r"^Answered by Opus [\d.]+, High reasoning\.$")
 
     def test_h3_not_in_the_data_without_a_hint_fails(self):
         r = scenarios({"page": "hub", "view": "home", "question": self.Q, "answer": "Marketing spend is not in the data."})[0]
@@ -1044,20 +1044,23 @@ class TestTurnsAndSession(T):
         self.assertIn("REF-weird", unit({"fn": "err", "code": "weird"})[0]["text"])
         r = scenarios({"page": "hub", "view": "top", "question": "q", "answer": "No figures.", "fallback": True})[0]
         self.assertTrue(r["res"]["warn"])
-        self.assertIn("Opus 5.6 was not available for this answer", r["res"]["meta"])
+        self.assertRegex(r["res"]["meta"], r"Opus [\d.]+ was not available for this answer")
 
     def test_every_question_uses_the_one_model_at_high(self):
-        # Owner, 23 Dec 2026 (INT-AUT292-013): no Model or Reasoning choice; one name, in one place.
+        # Owner, 23 Dec 2026 (INT-AUT292-013): no Model or Reasoning choice; one name, in one place. The version is
+        # read from MODEL, so a newer Opus is a one-line change; the name shown must match the model asked for.
         model = unit({"fn": "model"})[0]
-        self.assertEqual((model["id"], model["tier"], model["effort"]), ("claude-opus-5-6", "complex", "high"))
+        label = model["label"]
+        self.assertRegex(label, r"^Opus \d+(\.\d+)?$")
+        self.assertEqual((model["id"], model["tier"], model["effort"]), ("claude-" + re.sub(r"[ .]", "-", label.lower()), "complex", "high"))
         r = scenarios({"page": "hub", "view": "top", "question": "q", "answer": "No figures."})[0]
-        self.assertEqual(r["opts"], [{"model": "claude-opus-5-6", "modelTier": "complex", "effort": "high", "tools": True}])
-        self.assertEqual(r["status"], "Opus 5.6, High reasoning, uses your Claude usage")
-        self.assertIn("Answered by Opus 5.6, High reasoning.", r["res"]["meta"])
+        self.assertEqual(r["opts"], [{"model": model["id"], "modelTier": "complex", "effort": "high", "tools": True}])
+        self.assertEqual(r["status"], label + ", High reasoning, uses your Claude usage")
+        self.assertIn(f"Answered by {label}, High reasoning.", r["res"]["meta"])
         self.assertFalse(r["res"]["warn"])
         for f in (ROOT / "dashboards" / "shared").glob("*.js"):
             names = re.findall(r"claude-(?:opus|sonnet|haiku|fable)-[\d-]+|(?:Opus|Sonnet|Haiku|Fable) \d[\d.]*", f.read_text(encoding="utf-8"))
-            self.assertEqual(names, ["Opus 5.6", "claude-opus-5-6"] if f == MODULE else [], f"{f.name}: the model is named once, in MODEL")
+            self.assertEqual(names, [label, model["id"]] if f == MODULE else [], f"{f.name}: the model is named once, in MODEL")
 
     def test_an_interrupted_answer_is_checked_too(self):
         # G2 round 1 L5: the partial text came back with check: null.
