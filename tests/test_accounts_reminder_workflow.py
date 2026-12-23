@@ -195,7 +195,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assertEqual(notice["report"], body["report"], "the sender gets the report unchanged")
         self.assertEqual((notice["system"], notice["key"], notice["to"]),
                          ("ACCOUNTS-TEST", "AP_DUE:apdue:2026-11-17", "ops@example.com"))
-        self.assertEqual(notice["mail"]["subject"], "[XB accounts TEST] Supplier payment due 2026-11-17")
+        self.assertEqual(notice["mail"]["subject"], "[ Accounts Test ] Supplier Payments Due, 17 Nov 2026")
         self.assertNotIn("FAKE-SECRET", json.dumps(result))
 
     def test_a_v1_event_from_the_older_exporter_is_still_one_lines_notice(self):

@@ -15,12 +15,17 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.email_subjects import alert_subject  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "xt_trip_discount_codes.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 HEALTH = ROOT / "n8n-workflows" / "xb_daily_health.workflow.json"
@@ -460,7 +465,7 @@ class XtBase(unittest.TestCase):
                          + ["Next: Forward this email to Claude."])
         sent = self.send(alert)
         self.assertIs(sent["checked"].get("valid"), True, sent["checked"])
-        self.assertEqual(sent["subject"], "[XB alert] " + title)
+        self.assertEqual(sent["subject"], alert_subject("XT-CODES", title))
         self.assertEqual(sent["render_code"], "", sent)
         return report, section["rows"]
 

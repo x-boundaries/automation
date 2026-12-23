@@ -22,6 +22,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.email_subjects import alert_subject  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "xt_till_status_alert.workflow.json"
 TEMPLATE = ROOT / "n8n-workflows" / "member_pos_exceptions_alert.workflow.json"
 SUB_WORKFLOW = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
@@ -287,7 +291,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         sub = result["sub"]
         self.assertIs(sub["checked"]["valid"], True, sub)
         self.assertEqual(sub["checked"]["system"], SYSTEM)
-        self.assertEqual(sub["subject"], "[XB alert] " + report["title"])
+        self.assertEqual(sub["subject"], alert_subject(SYSTEM, report["title"]))
         self.assertEqual(sub["render_code"], "", sub)
         return report, rows
 
@@ -392,7 +396,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         for body, res in zip(cases, self.run_cases(cases)):
             with self.subTest(failure_code=body["failure_code"]):
                 report, rows = self.assert_email(res, "ERROR", "failed:" + body["failure_code"])
-                self.assertEqual(res["sub"]["subject"], "[XB alert] " + subjects[body["failure_code"]])
+                self.assertEqual(res["sub"]["subject"], alert_subject(SYSTEM, subjects[body["failure_code"]]))
                 self.assertTrue(report["headline"].startswith("The hourly run failed. "), report["headline"])
                 self.assertGreater(len(report["headline"]), 50)
                 self.assertEqual(rows, [{"cells": ["The hourly run stopped before finishing", "FAIL",

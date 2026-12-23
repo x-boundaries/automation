@@ -64,7 +64,8 @@ RESPONSE_CODES = {
     "Respond Email Failed": 502,
 }
 NOW = datetime(2026, 11, 6, 22, 40, 0, tzinfo=timezone.utc)  # 7 Nov 2026 06:40 SGT
-SUBJECT_RE = re.compile(r"^\[XB daily\] MEMBER-SYNC (CLEAN|STOP) \d{4}-\d{2}-\d{2}$")
+DAY_WORDS = {"CLEAN": "Daily Check OK", "WARN": "Daily Check Needs a Look", "STOP": "Daily Check Stopped"}
+SUBJECT_RE = re.compile(r"^\[ Member Sync \] Daily Check (OK|Stopped), \d{1,2} [A-Z][a-z]{2} \d{4}$")
 FAKE_PHONE = "65" + "8000" + "0042"
 
 # Runs the summary Code node on each body; a valid result is handed to the sub-workflow's
@@ -227,7 +228,7 @@ class WorkflowShapeTests(unittest.TestCase):
     def test_notes_and_readme(self):
         notes = "\n".join(n["parameters"]["content"] for n in self.workflow["nodes"] if n["type"] == "n8n-nodes-base.stickyNote")
         for text in ("Required manual configuration", "REPLACE_WITH_MEMBER_SYNC_SUMMARY_WEBHOOK_PATH",
-                     "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "XB Ops Alert Email", "[XB daily] MEMBER-SYNC CLEAN", "observe mode"):
+                     "REPLACE_WITH_OPS_ALERT_EMAIL_WORKFLOW_ID", "XB Ops Alert Email", "[ Member Sync ] Daily Check OK", "observe mode"):
             self.assertIn(text, notes)
         readme = README.read_text(encoding="utf-8")
         self.assertIn("member_sync_daily_summary.workflow.json", readme)
@@ -269,7 +270,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
 
     def test_clean_event_renders_a_daily_clean_email(self):
         (result,) = self.run_cases([build()])
-        text = self.assert_sent(result, "[XB daily] MEMBER-SYNC CLEAN 2026-11-07")
+        text = self.assert_sent(result, "[ Member Sync ] Daily Check OK, 7 Nov 2026")
         for line in ("MEMBER-SYNC daily summary 2026-11-07: CLEAN", "No stop condition found.",
                      "Auto off (observe mode, nothing was switched): no action",
                      "Sync task: state=Ready last_run=2026-11-07 06:30 last_result=0", "member_type=GUEST",
@@ -328,7 +329,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
             expected.append(code)
         for code, result in zip(expected, self.run_cases(bodies)):
             with self.subTest(code=code):
-                text = self.assert_sent(result, "[XB daily] MEMBER-SYNC STOP 2026-11-07")
+                text = self.assert_sent(result, "[ Member Sync ] Daily Check Stopped, 7 Nov 2026")
                 self.assertIn("STOP reasons: ", text)
                 self.assertIn(code, text.splitlines()[1])
                 self.assertIn("Members per type: not available (permission_denied)", text)
@@ -354,8 +355,8 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         summary.check_event(event)
         self.assertEqual(event["stop_reasons"], ["config_unexpected"])
         clean_result, stop_result = self.run_cases([body, json.loads(json.dumps(event))])
-        self.assertIn(" state_root_as_in_settings=yes", self.assert_sent(clean_result, "[XB daily] MEMBER-SYNC CLEAN 2026-11-07"))
-        text = self.assert_sent(stop_result, "[XB daily] MEMBER-SYNC STOP 2026-11-07")
+        self.assertIn(" state_root_as_in_settings=yes", self.assert_sent(clean_result, "[ Member Sync ] Daily Check OK, 7 Nov 2026"))
+        text = self.assert_sent(stop_result, "[ Member Sync ] Daily Check Stopped, 7 Nov 2026")
         self.assertIn("STOP reasons: config_unexpected. Next: forward this email to Claude.\n", text)
         self.assertIn(" state_root_as_in_settings=no", text)
 
@@ -363,20 +364,20 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         body = build(digest={"runs": {"completed": 4, "unfinished": 0}, "counts": {"shopify_customer_created": 1}, "alerts": {"possible_duplicate_member": 1},
                              "alert_refs": [], "open": {"uncertain_writes": 1}, "creates": {"writes_per_hour_max": 1}})
         (result,) = self.run_cases([body])
-        text = self.assert_sent(result, "[XB daily] MEMBER-SYNC STOP 2026-11-07")
+        text = self.assert_sent(result, "[ Member Sync ] Daily Check Stopped, 7 Nov 2026")
         self.assertIn("Auto off (observe mode, nothing was switched): would switch creates off (shopify_write_while_disabled, "
                       "uncertain_writes, possible_duplicate_member)", text)
 
     def test_first_create_and_failed_parts(self):
         body = build(first_create=True)
         (result,) = self.run_cases([body])
-        self.assertIn("first create=yes (FIRST CREATE: S5 Part B is due). Next: forward this email to Claude.", self.assert_sent(result, "[XB daily] MEMBER-SYNC CLEAN 2026-11-07"))
+        self.assertIn("first create=yes (FIRST CREATE: S5 Part B is due). Next: forward this email to Claude.", self.assert_sent(result, "[ Member Sync ] Daily Check OK, 7 Nov 2026"))
 
     def test_a_daily_summary_is_never_folded_and_never_held_by_a_flood(self):
         # A summary sent minutes ago (a manual re-run) and a full alert flood of this system.
         rows = [daily_row(5)] + [daily_row(m, key="possible_duplicate_member") for m in range(1, 12)]
         (result,) = self.run_cases([build()], rows=rows)
-        self.assert_sent(result, "[XB daily] MEMBER-SYNC CLEAN 2026-11-07")
+        self.assert_sent(result, "[ Member Sync ] Daily Check OK, 7 Nov 2026")
 
     def test_worst_case_event_fits_the_sub_workflow_limits(self):
         # Every list at its bound with codes at their 64-character maximum and counts at COUNT_MAX.
@@ -408,7 +409,7 @@ class WorkflowCodeExecutionTests(unittest.TestCase):
         self.assertLessEqual(len(lines), 30)
         self.assertLessEqual(len("\n".join(lines)), 4000)
         self.assertTrue(all(len(line) <= 300 for line in lines))
-        self.assert_sent(result, "[XB daily] MEMBER-SYNC STOP 2026-11-07")
+        self.assert_sent(result, "[ Member Sync ] Daily Check Stopped, 7 Nov 2026")
 
     def test_schema_rejects_any_extra_or_unknown_field(self):
         base = build()
@@ -493,7 +494,7 @@ class Bf2bWorkflowTests(unittest.TestCase):
                                     first_create=False, expected_member_type="GUEST", creates=creates)
         summary.check_event(event)
         (result,) = self.run_cases([json.loads(json.dumps(event))])
-        text = self.assert_sent(result, "[XB daily] MEMBER-SYNC CLEAN 2026-11-07")
+        text = self.assert_sent(result, "[ Member Sync ] Daily Check OK, 7 Nov 2026")
         for line in ("shopify_create=yes", "Shopify writes=41", "backfill_members_creates=40", "No stop condition found."):
             self.assertIn(line, text)
 
@@ -502,7 +503,7 @@ class Bf2bWorkflowTests(unittest.TestCase):
 # #288 member email wiring: the v2 event (member core and tags) in the same Code node
 # ------------------------------------------------------------------------------------------------
 
-SUBJECT_V2_RE = re.compile(r"^\[XB daily\] MEMBER-SYNC (CLEAN|WARN|STOP) \d{4}-\d{2}-\d{2}$")
+SUBJECT_V2_RE = re.compile(r"^\[ Member Sync \] Daily Check (OK|Needs a Look|Stopped), \d{1,2} [A-Z][a-z]{2} \d{4}$")
 FAKE_AT = "x@example.com"
 MORE_RE = re.compile(r"\+\d+ more \(see the VM record\)")
 # SHA-256 of the Code node's output for every body of v1_golden_bodies(), made with the
@@ -520,7 +521,8 @@ V1_LINES_GOLDEN_SHA256 = "e22df68631580ab204dc649c69b0ccbc44d587b287be00f4c432ee
 # Respond Clean Logged (and the moved email path); the Code node itself is pinned by the golden digests.
 # #288 fix 1: re-pinned after the Start Here sticky's Errors only, Subject and Failures bullets changed
 # (action alerts, the fixed Next, the health check as the signal); no other node or connection changed.
-WORKFLOW_REST_SHA256 = "c4893bf5c4188080548561f0888bda03b30af704188e4bf972b6f2e14c8b9e1f"
+# Readable subjects (#325 row 16): re-pinned after only the Start Here Subject bullet changed.
+WORKFLOW_REST_SHA256 = "7a2f2aae18df50443ca88cf231dbcc19d97733bcea2059aa1f154f9913964936"
 
 
 def core_raw(alerts=None, runs=None, opened=None, **overrides):
@@ -677,7 +679,7 @@ class WiringWorkflowShapeTests(unittest.TestCase):
         content = note["parameters"]["content"]
         self.assertTrue(content.isascii())
         for text in ("`xb.member_sync.daily_summary.v1` (both member tools off on the VM)", "`xb.member_sync.daily_summary.v2`",
-                     "`member_tools`", "`... WARN <date>`", "WARN comes only from a tool"):
+                     "`member_tools`", "`... Daily Check Needs a Look, ...`", "WARN comes only from a tool"):
             self.assertIn(text, content)
         self.assertEqual(note["parameters"]["height"], 600)
 
@@ -701,7 +703,7 @@ class WiringWorkflowTests(unittest.TestCase):
     assert_sent = WorkflowCodeExecutionTests.assert_sent
 
     def sent_v2(self, result, word):
-        text = self.assert_sent(result, "[XB daily] MEMBER-SYNC %s 2026-11-07" % word, SUBJECT_V2_RE)
+        text = self.assert_sent(result, "[ Member Sync ] %s, 7 Nov 2026" % DAY_WORDS[word], SUBJECT_V2_RE)
         self.assertEqual(result["out"][0]["json"]["severity"], "INFO" if word == "CLEAN" else "WARN")
         return text
 
@@ -855,7 +857,7 @@ class WiringWorkflowTests(unittest.TestCase):
                 self.assertTrue(all(len(line) <= 300 for line in lines), max(len(line) for line in lines))
                 self.assertLessEqual(len("\n".join(lines)), 4000)
                 word = "STOP"
-                text = self.assert_sent(result, "[XB daily] MEMBER-SYNC %s 2026-11-07" % word, SUBJECT_V2_RE)
+                text = self.assert_sent(result, "[ Member Sync ] %s, 7 Nov 2026" % DAY_WORDS[word], SUBJECT_V2_RE)
                 # The never-cut lines are whole.
                 self.assertTrue(lines[0].startswith("MEMBER-SYNC daily summary 2026-11-07: STOP"))
                 self.assertTrue(lines[1].startswith("STOP reasons: " if tools is None else "Sync STOP: "))
@@ -912,7 +914,7 @@ class WiringWorkflowTests(unittest.TestCase):
                     " (refs: digest on the VM)" if label.startswith("Member core") else "")), cut[0])
                 self.assertLessEqual(len(cut[0]), 300)
                 self.assertFalse(any(line.startswith(other) and MORE_RE.search(line) for line in lines))
-                self.assert_sent(result, "[XB daily] MEMBER-SYNC WARN 2026-11-07", SUBJECT_V2_RE)
+                self.assert_sent(result, "[ Member Sync ] Daily Check Needs a Look, 7 Nov 2026", SUBJECT_V2_RE)
 
     def test_the_cut_order_is_members_refs_tags_core_then_sync_alerts(self):
         core, tags = worst_tools()
@@ -1117,7 +1119,7 @@ class ErrorsOnlyCodeTests(unittest.TestCase):
         (result,) = self.run_cases([build(task=stop_sync_task())], rows=rows)
         (plan,) = result["plan"]
         self.assertIsNone(plan["json"]["held_outcome"])
-        self.assertEqual(plan["json"]["mail"]["subject"], "[XB daily] MEMBER-SYNC STOP 2026-11-07")
+        self.assertEqual(plan["json"]["mail"]["subject"], "[ Member Sync ] Daily Check Stopped, 7 Nov 2026")
 
 
 if __name__ == "__main__":

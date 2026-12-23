@@ -318,17 +318,32 @@ class _Workbook:
         return self._shared[int(value.text)] if cell.get("t") == "s" else value.text
 
 
-def _workbook_rows(path, pick):
+def _workbook_rows(path, pick, name=None):
     """Rows of the sheet `pick(workbook)` names. Any structural fault is one clear error."""
+    name = name or Path(path).name
     try:
         with zipfile.ZipFile(path) as archive:
             book = _Workbook(archive)
             sheet = pick(book)
             if sheet is None:
-                raise StatementError(f"{Path(path).name}: no statement sheet found")
+                raise StatementError(f"{name}: no statement sheet found")
             yield from book.rows(sheet)
     except (zipfile.BadZipFile, OSError, KeyError, IndexError, ValueError, ET.ParseError):
-        raise StatementError(f"{Path(path).name}: not a readable workbook") from None
+        raise StatementError(f"{name}: not a readable workbook") from None
+
+
+def export_tables(path):
+    """Yield (file name, rows) for a workbook with one sheet, or for each such workbook inside a zip file."""
+    only_sheet = lambda book: next(iter(book.sheets)) if len(book.sheets) == 1 else None  # noqa: E731
+    name = Path(path).name
+    try:
+        with zipfile.ZipFile(path) as archive:
+            files = archive.namelist()
+            inside = [] if "xl/workbook.xml" in files else [(f"{name}, {n}", io.BytesIO(archive.read(n))) for n in files]
+    except (zipfile.BadZipFile, OSError):
+        raise StatementError(f"{name}: not a readable workbook or zip file") from None
+    for label, source in inside or [(name, path)]:
+        yield label, _workbook_rows(source, only_sheet, label)
 
 
 # ---------------------------------------------------------------------------------------------
