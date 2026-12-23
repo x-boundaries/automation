@@ -51,7 +51,7 @@ Not seen by this check: till receipts (the check reads invoices and credit notes
 
 ## What it reads
 
-Fixed `SELECT` texts with `?` parameter markers for the month window only. Their SHA-256s are in the manifest and in `--dry-run-config`.
+Fixed `SELECT` texts. Their `?` parameter markers take only the month window and, in the check queries, a kept month's last read time (`changed_since_read`) and one customer account (`newest_invoice_created`). Their SHA-256s are in the manifest and in `--dry-run-config`.
 
 | Query | Source | Proven by |
 | --- | --- | --- |
