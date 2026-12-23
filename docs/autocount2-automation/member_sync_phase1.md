@@ -3003,7 +3003,7 @@ python directlocal\xb_member_sync.py link-undo-readers-ready --config <config> [
 or 2 when refused; the others exit 0, or 2 when refused. `link-pair --undo`
 and `link-undo-readers-ready` need no login.
 
-`member-number-count` (#268) is described in "AutoCount member import" above.
+`member-number-count` is described in "AutoCount member import" above.
 It is read-only (one AutoCount read, no lock, no Shopify) and exits 0, or 2
 when refused.
 

@@ -36,6 +36,7 @@ import xb_directlocal as dl  # noqa: E402
 import xb_member_sync  # noqa: E402
 import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
+import xb_write_proof_status  # noqa: E402
 import xb_xt_till_status as xt  # noqa: E402
 
 STORE_GID = "gid://shopify/Shop/1"
@@ -559,7 +560,7 @@ class CountingTests(unittest.TestCase):
     def setUp(self):
         self.book = FakeBook()
         self.code = make_code(1)
-        self.person = xt.Traveller(sg(1), "GUEST", None, "matched")
+        self.person = xt.Traveller(sg(1), "GUEST", xt.MemberDays(), "matched")
 
     def count(self, codes=None, people=None):
         codes = codes or [self.code]
@@ -586,7 +587,7 @@ class CountingTests(unittest.TestCase):
     def test_t3_remark_code_counts_without_member_no(self):
         self.book.remark(code_name(1) + " paid", date(2026, 11, 20))
         self.book.remark(code_name(1).lower(), date(2026, 11, 21))
-        self.assertEqual(self.count(people={self.code.gid: xt.Traveller(None, None, None, "no_till_record")}), {self.code.gid: 2})
+        self.assertEqual(self.count(people={self.code.gid: xt.Traveller(None, None, xt.MemberDays(), "no_till_record")}), {self.code.gid: 2})
 
     def test_remark_token_must_be_the_whole_code(self):
         for text in (code_name(1) + "5", code_name(1) + "-0", code_name(1) + "x", "XT-INV", code_name(11)):
@@ -608,14 +609,14 @@ class CountingTests(unittest.TestCase):
 
     def test_t6_member_record_receipts_are_never_xt_uses(self):
         self.book.receipt(sg(1), date(2026, 11, 20))
-        member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 1), "member")
+        member = xt.Traveller(sg(1), "MEMBER", xt.MemberDays(((date(2026, 11, 1), None),)), "member")
         self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 0})
 
     def test_became_member_counts_receipts_before_that_day_only(self):
         """T11 (S1 form): the day the tool first saw MEMBER ends (b) counting."""
         self.book.receipt(sg(1), date(2026, 11, 20))
         self.book.receipt(sg(1), date(2026, 11, 28))
-        member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 28), "member")
+        member = xt.Traveller(sg(1), "MEMBER", xt.MemberDays(((date(2026, 11, 28), None),)), "member")
         self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 1})
 
     # #355 slice B: the receipt day is the day it was rung at the till
@@ -630,13 +631,13 @@ class CountingTests(unittest.TestCase):
         self.book.receipt(sg(1), date(2027, 11, 2), doc_day=date(2027, 10, 31))
         self.assertEqual(self.count(), {self.code.gid: 0})
 
-    def test_b2_member_rate_rung_after_member_since_but_dated_before_is_not_a_use(self):
+    def test_b2_member_rate_rung_on_a_member_day_but_dated_before_is_not_a_use(self):
         """The over-count the G0 plan found: a traveller who became MEMBER on
         28 Nov and bought at the member rate on 30 Nov, on a counter opened
         25 Nov, is a member sale, never an XT use. A sale rung on 27 Nov is."""
         self.book.receipt(sg(1), date(2026, 11, 30), doc_day=date(2026, 11, 25))
         self.book.receipt(sg(1), date(2026, 11, 27), doc_day=date(2026, 11, 25))
-        member = xt.Traveller(sg(1), "MEMBER", date(2026, 11, 28), "member")
+        member = xt.Traveller(sg(1), "MEMBER", xt.MemberDays(((date(2026, 11, 28), None),)), "member")
         self.assertEqual(self.count(people={self.code.gid: member}), {self.code.gid: 1})
 
     def test_ring_time_is_taken_in_singapore_time(self):
@@ -656,7 +657,7 @@ class CountingTests(unittest.TestCase):
 
     def test_unknown_type_is_never_counted_by_member_no(self):
         self.book.receipt(sg(1), date(2026, 11, 20))
-        other = xt.Traveller(sg(1), "OTHER", None, "type_other")
+        other = xt.Traveller(sg(1), "OTHER", xt.MemberDays(), "type_other")
         self.assertEqual(self.count(people={self.code.gid: other}), {self.code.gid: 0})
 
     def test_t19_two_codes_one_person(self):
@@ -809,7 +810,7 @@ class EngineTests(Base):
         self.assertEqual(result["counts"]["till_status:member"], 1)
         self.assertEqual(self.shopify.writes, [])
 
-    def test_t11_became_member_is_remembered_and_one_way(self):
+    def test_t11_a_day_seen_as_member_stays_a_member_day_and_the_next_day_counts(self):
         code, member_no = self.guest_code(1)
         self.book.receipt(member_no, date(2026, 11, 20))
         self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 1)
@@ -819,9 +820,12 @@ class EngineTests(Base):
         self.book.sync = [{"Location": o, "LastSyncTime": FRESH_SYNC + timedelta(days=1)} for o in ("OUT01", "OUT02")]
         self.book.receipt(member_no, date(2026, 12, 2))  # a member-rate sale on the day it was first seen as MEMBER
         self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 1)
-        self.book.members[member_no] = "GUEST"  # expired member moved back: still not counted after that day
+        self.book.members[member_no] = "GUEST"  # the membership ended: that day stays a member day
         self.book.receipt(member_no, date(2026, 12, 2))
         self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 1)
+        self.now += timedelta(days=1)
+        self.book.receipt(member_no, date(2026, 12, 3))
+        self.assertEqual(self.run_engine()["counts"]["in_store_uses"], 2)
 
     def test_link_conflict_is_never_matched(self):
         self.guest_code(1)
@@ -1339,7 +1343,11 @@ class LedgerTests(Base):
         other = raw_config(self.root, self.sync_root, self.core_root)
         other["shopify"] = dict(other["shopify"], store_gid="gid://shopify/Shop/2")
         self.assertEqual(self.code(lambda: ledger.check_binding(xt.parse_config(other))), "xt_ledger_binding_mismatch")
-        self.assertEqual(ledger.traveller(code_gid(1), sg(1), "MEMBER", TODAY, date(2026, 11, 1)), date(2026, 11, 1))
+        self.assertEqual(ledger.traveller(code_gid(1), sg(1), "MEMBER", TODAY, date(2026, 11, 1), xt_type="TREKKERS"),
+                         (xt.MemberDays(((None, None),)), False))
+        self.assertEqual(ledger.traveller(code_gid(1), sg(1), "GUEST", TODAY + timedelta(days=1), date(2026, 11, 1), xt_type="TREKKERS"),
+                         (xt.MemberDays(((None, TODAY + timedelta(days=1)),)), True))
+        self.assertEqual(ledger.conn.execute("SELECT member_since FROM travellers").fetchone()[0], "2026-11-01")  # for older code
         with self.assertRaises(sqlite3.DatabaseError):
             with ledger.tx() as conn:
                 conn.execute("UPDATE travellers SET member_since = NULL")
@@ -2540,18 +2548,25 @@ class AddUseTests(Base):
         old = xt.XtLedger(self.root, clock=lambda: self.now)
         with old.tx() as conn:
             conn.execute("DROP TABLE added_uses")  # a ledger made before #508
+            conn.execute("DROP TABLE type_spans")  # and before the type history (#355 row 21)
         old.init_meta(self.cfg())
         old.close()
         code = self.no_phone_code(1)
         self.use("add-use", code.name, self.walk_in())
+        self.guest_code(2, member_type="MEMBER")
+        self.run_engine()
         conn = self.ledgers[0].conn
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual((self.table("added_uses"), self.table("type_spans")), (1, 1))
         self.assertEqual(xb_member_sync.XT_LEDGER_VERSION, xt.SCHEMA_VERSION)
         config = self.cfg()
         binding = mock.Mock(autocount_book=config.autocount_book, shopify=mock.Mock(store_gid=config.shopify.store_gid,
                                                                                     shop_domain=config.shopify.shop_domain))
         self.assertEqual(xb_member_sync.read_xt_created(self.root, binding), frozenset())
         self.assertEqual(xt.ledger_digest(self.root, hours=24, now=self.now, config=config)["status"], "ok")
+        spec = xb_write_proof_status.TOOLS["xt_till"]  # the write proof reads the same ledger
+        self.assertIn(xt.SCHEMA_VERSION, spec.versions)
+        self.assertEqual(conn.execute(spec.query).fetchall(), [])
 
     def test_status_shows_added_uses(self):
         code = self.no_phone_code(1)
@@ -2560,6 +2575,406 @@ class AddUseTests(Base):
         self.use("remove-use", code.name, receipt)
         self.use("add-use", code.name, receipt)
         self.assertEqual(self.ledgers[0].status(self.cfg())["added_uses"], {"active": 1, "removed": 1})
+
+
+# --------------------------------------------------------------------------
+# Uses after a membership ended (#355 row 21, owner rule INT-AUT355-007)
+# --------------------------------------------------------------------------
+
+def day(n: int) -> date:
+    """Day ``n`` of the fake calendar: day 0 is ``TODAY``."""
+    return TODAY + timedelta(days=n)
+
+
+class MemberDaysTests(Base):
+    """A sale on a day the traveller was seen as MEMBER never counts; a sale
+    after the membership ended (the record's type is GUEST, Default or the
+    trip type again) counts. The end is a type change only."""
+
+    def on(self, n: int, member_type: str | None = None, *, person: int = 1, hour: int = 12, apply: bool = False) -> dict:
+        """One run on day ``n`` at ``hour`` Singapore time, after the
+        person's AutoCount record was set to ``member_type`` (None: as is)."""
+        if member_type is not None:
+            self.book.members[sg(person)] = member_type
+        self.book.clock = datetime.combine(day(n), datetime.min.time()) + timedelta(hours=hour)
+        self.now = (self.book.clock - timedelta(hours=8)).replace(tzinfo=timezone.utc)
+        self.book.sync = [{"Location": o, "LastSyncTime": self.book.clock - timedelta(minutes=10)} for o in ("OUT01", "OUT02")]
+        return self.run_engine(apply=apply)
+
+    def uses(self, result: dict) -> int:
+        return result["counts"]["in_store_uses"]
+
+    def uses_by_code(self, result: dict) -> dict[str, int]:
+        """In-store uses per code name, from the plans of a run on codes whose limit is still 3."""
+        return {ref["xt_code"]: ref["in_store"] for ref in result["refs"] if ref["code"].startswith("would_") and "in_store" in ref}
+
+    def sale(self, n: int, person: int = 1) -> int:
+        return self.book.receipt(sg(person), day(n))
+
+    def spans(self) -> list[tuple]:
+        return [tuple(row) for row in self.ledgers[0].conn.execute(
+            "SELECT code_gid, member_no, kind, first_day, last_day FROM type_spans ORDER BY span_id")]
+
+    def test_sales_after_the_membership_ended_count_again(self):
+        code, member_no = self.guest_code(1)
+        self.on(0)
+        self.on(1, "MEMBER")
+        self.sale(3)
+        self.assertEqual(self.uses(self.on(5)), 0)
+        self.sale(6)
+        ended = self.on(6, "GUEST")
+        self.assertEqual(self.uses(ended), 1)
+        self.assertEqual(ended["counts"]["membership_ended"], 1)
+        self.assertIn({"code": "membership_ended", "xt_code": code.name, "member_no_masked": xt.mask(member_no)}, ended["refs"])
+        self.assertEqual(ended["alerts"], [])  # shown in the run, nothing to do: no email
+        self.sale(7)
+        later = self.on(7, "TREKKERS")  # the trip type is not a membership either
+        self.assertEqual(self.uses(later), 2)
+        self.assertNotIn("membership_ended", later["counts"])  # said once, by the run that saw it
+
+    def test_a_sale_on_the_end_day_never_counts_and_the_next_day_does(self):
+        self.guest_code(1, member_type="MEMBER")
+        self.on(0)
+        self.on(5)
+        self.sale(5)  # the last day of the membership
+        self.assertEqual(self.uses(self.on(6, "GUEST")), 0)
+        self.sale(6)
+        self.assertEqual(self.uses(self.on(6, hour=14)), 1)
+
+    def test_a_lapse_then_renewal_counts_only_the_days_between(self):
+        self.guest_code(1, member_type="MEMBER")
+        self.on(0)
+        self.on(5)
+        self.on(6, "GUEST")
+        self.sale(7)
+        self.on(8)
+        for n in (2, 9, 10):
+            self.sale(n)
+        self.assertEqual(self.uses(self.on(9, "MEMBER")), 1)
+        self.assertEqual(self.uses(self.on(10)), 1)
+
+    def test_a_second_lapse_counts_again(self):
+        self.guest_code(1, member_type="MEMBER")
+        for n, member_type in ((0, "MEMBER"), (1, "GUEST"), (2, "MEMBER"), (3, "MEMBER")):
+            self.on(n, member_type)
+        self.sale(3)
+        self.sale(4)
+        result = self.on(4, "GUEST")
+        self.assertEqual((self.uses(result), result["counts"].get("membership_ended")), (1, 1))
+
+    def test_tool_off_over_the_end_counts_from_the_first_run_that_sees_it(self):
+        self.guest_code(1, member_type="MEMBER")
+        self.on(5)
+        self.sale(6)  # may be a member sale: nobody saw the record on day 6 or 7
+        self.sale(7)
+        self.sale(8)
+        self.assertEqual(self.uses(self.on(8, "GUEST")), 1)
+
+    def test_a_type_changed_mid_day_keeps_that_day_a_member_day(self):
+        self.guest_code(1, member_type="MEMBER")
+        self.on(5, hour=11)
+        self.sale(5)
+        self.assertEqual(self.uses(self.on(5, "GUEST", hour=20)), 0)
+        self.sale(6)
+        self.assertEqual(self.uses(self.on(6)), 1)
+
+    def test_one_hour_typed_member_by_mistake_loses_only_that_day(self):
+        self.guest_code(1)
+        self.sale(0)
+        self.on(0)
+        self.sale(3)
+        self.on(3, hour=11)
+        self.on(3, "MEMBER", hour=12)
+        self.assertEqual(self.uses(self.on(3, "GUEST", hour=13)), 1)
+        self.sale(4)
+        self.assertEqual(self.uses(self.on(4)), 2)
+
+    def test_tool_off_then_member_leaves_the_unseen_days_uncounted(self):
+        """Nobody saw the record on days 1 to 3, so a 15% line there may be the
+        member rate: only an under-count is accepted."""
+        self.guest_code(1)
+        self.on(0)
+        self.sale(2)
+        self.sale(3)
+        self.assertEqual(self.uses(self.on(4, "MEMBER")), 0)
+
+    def test_two_codes_keep_their_own_member_days(self):
+        first, _ = self.guest_code(1, ends=date(2027, 1, 31))
+        self.on(0)
+        self.on(1, "MEMBER")
+        self.on(5)
+        self.on(6, "GUEST")
+        second = self.shopify.add(make_code(2, created=day(7), customer_n=1))
+        for n in (3, 7, 8, 9, 10):
+            self.sale(n)
+        result = self.on(10)
+        self.assertEqual(self.uses_by_code(result), {first.name: 3, second.name: 1})
+        self.assertNotIn("over_three_uses", result["alerts"])
+
+    def test_add_use_takes_a_receipt_from_after_the_end_and_refuses_a_member_day(self):
+        code, _ = self.guest_code(1, member_type="MEMBER")
+        self.on(0)
+        self.on(5)
+        member_day, after = (self.book.doc_no(self.book.receipt(None, day(n))) for n in (3, 6))
+
+        def add(receipt, apply=True):
+            return self.engine().add_use(code_name=code.name, receipt=receipt, by=JOB, apply=apply)
+
+        self.on(6, "GUEST")
+        self.assertEqual(self.code(lambda: add(member_day)), "traveller_member")
+        self.assertEqual(add(after)["in_store_uses_after"], 1)
+        self.assertEqual(self.uses(self.on(7)), 1)
+
+    def test_a_void_after_the_end_gives_the_use_back(self):
+        code, _ = self.guest_code(1, member_type="MEMBER")
+        self.on(0)
+        self.on(5)
+        sold = self.sale(6)
+        self.on(6, "GUEST", apply=True)
+        self.assertEqual(self.shopify.store[code.gid].usage_limit, 2)
+        self.book.void(sold)
+        self.on(7, apply=True)
+        self.assertEqual(self.shopify.writes, [("limit", code.gid, 2), ("limit", code.gid, 3)])
+
+    def test_member_days_table(self):
+        """The G0 closure matrix (event x state) on the pure rule. A state is
+        what runs saw up to day 10; an event is what the run on ``today`` saw
+        (kind None: an unknown type, or no record). Expected: the member days
+        among days 0 to 20; one still open reaches day 20."""
+        me, other = sg(1), sg(2)
+        states = {  # (kind, first day, last day) per row
+            "never a member": [("other", 0, 10)],
+            "member now": [("other", 0, 3), ("member", 4, 10)],
+            "membership ended": [("other", 0, 3), ("member", 4, 6), ("other", 7, 10)],
+            "member again": [("other", 0, 3), ("member", 4, 6), ("other", 7, 8), ("member", 9, 10)],
+            "never seen": [],
+        }
+        d = lambda *ranges: {n for low, high in ranges for n in range(low, high + 1)}  # noqa: E731
+        ended, again = (4, 6), (9, 20)
+        cases = [
+            # (event, member number, kind, today, {state: member days})
+            ("run sees MEMBER", me, "member", 11, {"never a member": d((11, 20)), "member now": d((4, 20)),
+                                                   "membership ended": d(ended, (11, 20)), "member again": d(ended, again),
+                                                   "never seen": d((0, 20))}),
+            ("run sees a type that is no membership", me, "other", 11,
+             {"never a member": d(), "member now": d((4, 10)), "membership ended": d(ended), "member again": d(ended, (9, 10)),
+              "never seen": d()}),
+            ("unknown type or no record", me, None, 11, {"never a member": d(), "member now": d((4, 20)), "membership ended": d(ended),
+                                                         "member again": d(ended, again), "never seen": d()}),
+            ("another member number, not MEMBER", other, "other", 11,
+             {"never a member": d(), "member now": d((4, 20)), "membership ended": d(ended), "member again": d(ended, again)}),
+            ("another member number, MEMBER", other, "member", 11,
+             {"never a member": d((11, 20)), "member now": d((4, 20)), "membership ended": d(ended, (11, 20)),
+              "member again": d(ended, again)}),
+            ("tool off days 11 to 14, then MEMBER", me, "member", 15,
+             {"never a member": d((11, 20)), "member now": d((4, 20)), "membership ended": d(ended, (11, 20)),
+              "member again": d(ended, again)}),
+            ("tool off days 11 to 14, then no membership", me, "other", 15,
+             {"never a member": d(), "member now": d((4, 14)), "membership ended": d(ended), "member again": d(ended, (9, 14))}),
+            ("later the same day, MEMBER", me, "member", 10,
+             {"never a member": d((10, 20)), "member now": d((4, 20)), "membership ended": d(ended, (10, 20)),
+              "member again": d(ended, again)}),
+            ("later the same day, no membership", me, "other", 10,
+             {"never a member": d(), "member now": d((4, 10)), "membership ended": d(ended), "member again": d(ended, (9, 10))}),
+        ]
+        for event, member_no, kind, today, expected in cases:
+            for state, want in expected.items():
+                with self.subTest(event=event, state=state):
+                    before = tuple(xt.TypeSpan(k, me, day(first), day(last)) for k, first, last in states[state])
+                    after = xt.see_type(before, member_no, kind, day(today))
+                    member_days = xt.member_days(after)
+                    self.assertEqual({n for n in range(21) if member_days.covers(day(n))}, want)
+                    # History only grows: only the newest row's last day may move, and only later.
+                    self.assertGreaterEqual(len(after), len(before))
+                    self.assertEqual(after[:len(before)][:-1], before[:-1])
+                    if before:
+                        kept = after[len(before) - 1]
+                        self.assertEqual(dataclasses.replace(kept, last_day=before[-1].last_day), before[-1])
+                        self.assertGreaterEqual(kept.last_day, before[-1].last_day)
+
+    def old_ledger(self, rows) -> None:
+        """A version 2 ledger as made before the type history: the ``travellers`` rows only."""
+        conn = sqlite3.connect(self.root / xt.LEDGER_FILE)
+        for schema in (xt.LEDGER_SCHEMA, xt.LEDGER_SCHEMA_S2, xt.LEDGER_SCHEMA_ADDED):
+            for statement in dl._split_sql(schema):
+                conn.execute(statement)
+        conn.executemany("INSERT INTO travellers(code_gid, member_no, first_type, first_seen_at, member_since) VALUES (?, ?, ?, ?, ?)", rows)
+        conn.execute("PRAGMA user_version=2")
+        conn.commit()
+        conn.close()
+
+    def test_an_old_ledger_gets_its_history_and_the_same_count_on_the_first_run(self):
+        """The first run counts each code as the old code did (receipts before
+        ``member_since``), whatever the record's type is by then; from the
+        next day an ended membership counts again."""
+        seen = "2026-11-10T04:00:00Z"
+        people = {  # person: (first type seen, member_since, type today, uses on the first run, uses the next day)
+            1: ("MEMBER", "2026-11-01", "MEMBER", 0, 0),  # a member from the start
+            2: ("GUEST", "2026-11-20", "MEMBER", 1, 1),  # became one on 20 Nov
+            3: ("GUEST", None, "GUEST", 2, 3),  # never one
+            4: ("GUEST", "2026-11-20", "GUEST", 1, 2),  # became one, and it ended before the update
+            5: ("Default", None, "MEMBER", 2, 2),  # first seen as MEMBER by the first run after the update
+            6: ("OTHER", None, "MEMBER", 0, 0),  # the one exception: first seen with an unknown type, so its 2 uses go
+        }
+        self.old_ledger([(code_gid(n), sg(n), first, seen, since) for n, (first, since, _t, _a, _b) in people.items()])
+        for n, (_first, _since, member_type, _a, _b) in people.items():
+            self.guest_code(n, member_type=member_type)
+            for sold in (date(2026, 11, 12), date(2026, 11, 25)):
+                self.book.receipt(sg(n), sold)
+        result = self.on(0)
+        self.assertEqual(self.uses_by_code(result), {code_name(n): p[3] for n, p in people.items() if p[3]})
+        self.assertEqual(result["alerts"], [])
+        self.assertEqual(self.uses_by_code(self.on(0, hour=18)), {code_name(n): p[3] for n, p in people.items() if p[3]})
+        for n in people:
+            self.sale(1, person=n)
+        self.assertEqual(self.uses_by_code(self.on(1)), {code_name(n): p[4] for n, p in people.items() if p[4]})
+        conn = self.ledgers[0].conn
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual([row[0] for row in conn.execute("SELECT member_since FROM travellers ORDER BY rowid")],
+                         ["2026-11-01", "2026-11-20", None, "2026-11-20", TODAY.isoformat(), TODAY.isoformat()])  # as the old code writes it
+
+    def test_a_member_whose_number_changed_can_still_end(self):
+        """The code's link moves to another record that is a MEMBER too; that
+        record's end is then the membership's end."""
+        self.guest_code(1, member_type="MEMBER")
+        self.on(0)
+        self.sync_links[:] = [(customer_gid(1), sg(9))]
+        self.on(1, "MEMBER", person=9)
+        self.sale(2, person=9)
+        self.assertEqual(self.uses(self.on(2)), 0)
+        self.sale(3, person=9)
+        ended = self.on(3, "GUEST", person=9)
+        self.assertEqual((self.uses(ended), ended["counts"].get("membership_ended")), (1, 1))
+
+    def test_an_older_record_keeps_its_own_member_number(self):
+        """The older code saw record 1 as MEMBER. The first run finds the code
+        on record 9, a GUEST: that is another record, so it ends nothing."""
+        self.old_ledger([(code_gid(1), sg(1), "MEMBER", "2026-11-10T04:00:00Z", "2026-11-01")])
+        self.guest_code(1, member_type="MEMBER")
+        self.sync_links[:] = [(customer_gid(1), sg(9))]
+        for n in (0, 1):
+            self.sale(n, person=9)
+            result = self.on(n, "GUEST", person=9)
+            self.assertEqual((self.uses(result), result["counts"].get("membership_ended")), (0, None))
+        self.assertEqual({row[1] for row in self.spans()}, {sg(1)})
+
+    # -- guards: true before the type history too, and must stay so ----------
+    def test_only_a_known_type_on_the_same_record_ends_a_membership(self):
+        """An unknown type, a missing record or another member number changes
+        nothing: sales in that time and after stay member sales."""
+        for case in ("unknown type", "no record", "another record"):
+            with self.subTest(case=case):
+                self.tearDown()
+                self.setUp()
+                self.guest_code(1, member_type="MEMBER")
+                self.on(0)
+                if case == "unknown type":
+                    self.on(1, "OTHER")
+                elif case == "no record":
+                    del self.book.members[sg(1)]
+                    self.on(1)
+                else:
+                    self.sync_links[:] = [(customer_gid(1), sg(9))]
+                    self.on(1, "GUEST", person=9)
+                    self.sale(1, person=9)
+                    self.assertEqual(self.uses(self.on(1)), 0)
+                    self.sync_links[:] = [(customer_gid(1), sg(1))]
+                self.sale(1)
+                self.sale(2)
+                result = self.on(2, "MEMBER")
+                self.assertEqual(self.uses(result), 0)
+                self.assertNotIn("membership_ended", result["counts"])
+
+    def test_a_closed_or_ended_code_is_never_reopened_by_a_membership_end(self):
+        closed, _ = self.guest_code(1, online=2)
+        ended, _ = self.guest_code(2, ends=day(3))
+        self.sale(0)
+        self.on(0, apply=True)
+        self.assertEqual(self.shopify.writes, [("close", closed.gid, None)])
+        for person in (1, 2):
+            self.book.members[sg(person)] = "MEMBER"
+        self.on(1, apply=True)
+        self.shopify.store[ended.gid] = dataclasses.replace(ended, status="EXPIRED")
+        self.sale(6)
+        self.sale(6, person=2)
+        for person in (1, 2):
+            self.book.members[sg(person)] = "GUEST"
+        result = self.on(6, apply=True)
+        self.assertEqual(self.shopify.writes, [("close", closed.gid, None)])
+        self.assertEqual((result["alerts"], result["counts"].get("codes_open")), ([], None))
+
+    def test_voids_in_every_member_state(self):
+        """Closure matrix, "Receipt voided": a sale that counted gives its use
+        back; a member day's sale never counted, so nothing changes."""
+        timeline = ((0, "GUEST"), (1, "MEMBER"), (2, "MEMBER"), (3, "GUEST"), (4, "GUEST"), (5, "MEMBER"))
+        for state, last, sold, before in (("never a member", 0, 0, 1), ("member now", 2, 2, 0), ("membership ended", 4, 4, 1),
+                                          ("member again", 5, 4, 1), ("member again, member day", 5, 5, 0)):
+            with self.subTest(state=state):
+                self.tearDown()
+                self.setUp()
+                self.guest_code(1)
+                receipt = self.sale(sold)
+                for n, member_type in timeline[:last + 1]:
+                    result = self.on(n, member_type)
+                self.assertEqual(self.uses(result), before)
+                self.book.void(receipt)
+                self.assertEqual(self.uses(self.on(last, hour=15)), 0)
+
+    def test_add_use_reads_the_history_and_never_writes_it(self):
+        code, _ = self.guest_code(1, member_type="MEMBER")
+        self.on(0)
+        member_day, after = (self.book.doc_no(self.book.receipt(None, day(n))) for n in (0, 2))
+        self.on(1)
+        before = self.spans()
+        self.assertEqual([row[2:] for row in before], [("member", day(0).isoformat(), day(1).isoformat())])
+        self.book.members[sg(1)] = "GUEST"
+        self.now += timedelta(days=1)  # day 2: no run has seen the end yet
+        add = self.engine().add_use
+        self.assertEqual(self.code(lambda: add(code_name=code.name, receipt=member_day, by=JOB, apply=True)), "traveller_member")
+        self.assertEqual(add(code_name=code.name, receipt=after, by=JOB, apply=False)["in_store_uses_after"], 1)
+        self.assertEqual(add(code_name=code.name, receipt=after, by=JOB, apply=True)["in_store_uses_after"], 1)
+        self.assertEqual(self.spans(), before)
+
+    def test_the_history_only_grows(self):
+        self.guest_code(1)
+        for n, member_type in ((0, "GUEST"), (1, "GUEST"), (2, "MEMBER"), (3, "MEMBER")):
+            self.on(n, member_type)
+        rows = self.spans()
+        self.assertEqual([row[2:] for row in rows], [("other", day(0).isoformat(), day(1).isoformat()),
+                                                     ("member", day(2).isoformat(), day(3).isoformat())])
+        self.on(3, hour=15)
+        self.assertEqual(self.spans(), rows)  # nothing new that day: nothing written
+        for statement in ("DELETE FROM type_spans",
+                          "DELETE FROM type_spans WHERE kind = 'member'",
+                          f"UPDATE type_spans SET last_day = '{day(2).isoformat()}' WHERE kind = 'member'",  # earlier
+                          f"UPDATE type_spans SET last_day = '{day(9).isoformat()}' WHERE kind = 'other'",  # not the newest row
+                          "UPDATE type_spans SET kind = 'other' WHERE kind = 'member'",
+                          f"UPDATE type_spans SET first_day = '{day(0).isoformat()}' WHERE kind = 'member'",
+                          f"UPDATE type_spans SET member_no = '{sg(2)}'",
+                          f"UPDATE type_spans SET code_gid = '{code_gid(2)}'",
+                          f"INSERT INTO type_spans(code_gid, member_no, kind, first_day, last_day) VALUES ('{code_gid(1)}', '{sg(1)}', "
+                          f"'lapsed', '{day(3).isoformat()}', '{day(3).isoformat()}')",
+                          f"INSERT INTO type_spans(code_gid, member_no, kind, first_day, last_day) VALUES ('{code_gid(1)}', '{sg(1)}', "
+                          f"'other', '{day(4).isoformat()}', '{day(3).isoformat()}')",
+                          f"INSERT INTO type_spans(code_gid, member_no, kind, first_day, last_day) VALUES ('{code_gid(1)}', '{sg(1)}', "
+                          "'other', 'today', 'today')"):
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                with self.ledgers[0].tx() as conn:
+                    conn.execute(statement)
+        self.assertEqual(self.spans(), rows)
+
+    def test_a_membership_only_the_older_code_saw_is_taken_over(self):
+        """After a rollback the older code keeps only ``member_since``. Back on
+        this code, that day and the days after it to the first run are member
+        days; before it, sales count as the older code counted them."""
+        code, _ = self.guest_code(1)
+        self.on(0)
+        for n in (1, 3, 5, 6):
+            self.sale(n)
+        with self.ledgers[0].tx() as conn:  # what the older code writes on day 3; the type is GUEST again by day 5
+            conn.execute("UPDATE travellers SET member_since = ? WHERE code_gid = ?", (day(3).isoformat(), code.gid))
+        self.assertEqual(self.uses(self.on(5, "GUEST")), 1)
+        self.assertEqual(self.uses(self.on(6)), 2)
 
 
 class AddUseReadTests(unittest.TestCase):
