@@ -72,7 +72,11 @@ EXPECTED_EDGES = {
 HEALTH_WORKFLOW = Path(__file__).resolve().parents[1] / "n8n-workflows" / "xb_daily_health.workflow.json"
 SYSTEMS = ("AC2-STOCK", "AC2-ARAP", "ENERGYGRID", "MEMBER-SYNC", "KIT-RETAG", "MEMBER-POS", "XT-CODES", "AC2-SALES", "XT-TILL",
            "TC-NOTICE", "CONSIGN-INV", "SIMBA-INV", "COURIER")
-SUBJECT_RE = re.compile(r"^\[XB alert\] (AC2-STOCK|AC2-ARAP|ENERGYGRID|MEMBER-SYNC|KIT-RETAG|MEMBER-POS|XT-CODES|AC2-SALES|XT-TILL|TC-NOTICE|CONSIGN-INV|SIMBA-INV|COURIER) (ERROR|WARN|INFO) [A-Za-z0-9_:+.-]{1,120}$")
+# The house style (docs/email_subjects.md): the system's plain name, then words; never a code, an underscore or a raw date.
+SUBJECT_RE = re.compile(r"^\[ (Stock Export|AR/AP Export|EnergyGrid|Member Sync|Kit Tags|Member Discounts|XT Trip Codes|"
+                        r"Sales Extract|XT Till Status|Town Council Notices|Consignment Check|SIMBA Bills|Courier Statements) \] "
+                        r"[A-Z][A-Za-z0-9 ,-]{1,118}$")
+FLOOD_WORDS = "Too Many Alerts, the Rest Are Held Back"
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 CANARY = "CANARY-NOTE-0001-XYZ"
 # Markup, template and quote strings a caller's report could carry; each must reach the email as plain text.
@@ -278,7 +282,7 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("generate_email_render", GENERATOR)
         generator = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(generator)
-        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {VALIDATE: ["report-check"], RENDER: ["render"]})
+        self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"], {VALIDATE: ["report-check"], "Decide Fold Or Send": ["subject"], RENDER: ["render"]})
 
     def test_render_failed_reaches_the_log_row_and_never_the_answer(self):
         code = self.nodes["Log Email Sent"]["parameters"]["columns"]["value"]["code"]
@@ -365,8 +369,8 @@ class OpsAlertEmailShapeTests(unittest.TestCase):
         readme = README.read_text(encoding="utf-8")
         self.assertIn("ops_alert_email.workflow.json", readme)
         self.assertIn(RECIPIENT_PLACEHOLDER, readme)
-        self.assertIn("[XB daily]", readme)
-        self.assertIn("[XB health]", readme)
+        self.assertIn("[ Member Sync ]", readme)
+        self.assertIn("[ Daily Health ]", readme)
         self.assertIn("HEALTH", notes)
         self.assertIn("AC2-ARAP", notes)
         self.assertIn("`AC2-ARAP`", readme)
@@ -467,12 +471,15 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
     def test_subject_format(self):
         plan = self.decide([])
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
-        for system, severity, short in (("ENERGYGRID", "WARN", "bill_pending"),
-                                        ("MEMBER-SYNC", "INFO", "possible_duplicate_member"),
-                                        ("AC2-STOCK", "WARN", "large_balance+late_change")):
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
+        # A code without words of its own gets the words of its severity: the code stays in the small print.
+        for system, severity, short, subject in (
+                ("ENERGYGRID", "WARN", "bill_pending", "[ EnergyGrid ] Needs a Look"),
+                ("MEMBER-SYNC", "INFO", "possible_duplicate_member", "[ Member Sync ] Update"),
+                ("AC2-STOCK", "WARN", "large_balance+late_change", "[ Stock Export ] Needs a Look")):
             plan = self.decide([], validated(system=system, severity=severity, key=short, short=short))
-            self.assertEqual(plan["mail"]["subject"], "[XB alert] %s %s %s" % (system, severity, short))
+            self.assertEqual(plan["mail"]["subject"], subject)
+            self.assertIn(short, plan["mail"]["text"])
             self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
             self.assertNotRegex(plan["mail"]["subject"], r"\d\d:\d\d|2026", "no time in the subject")
 
@@ -524,7 +531,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         plan = self.decide(busy)
         self.assertEqual(plan["held_outcome"], "folded_flood")
         self.assertEqual(plan["held_row"]["outcome"], "folded_flood")
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK WARN alert_flood")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Too Many Alerts, the Rest Are Held Back")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         self.assertIn("First held back: AC2-STOCK ERROR run_failed:ledger_mismatch", plan["mail"]["text"])
         self.assertEqual({k: plan["mail_row"][k] for k in ("system", "key", "severity")},
@@ -535,20 +542,24 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertIsNone(plan["mail"])
         # The previous notice is older than 60 minutes: one new notice.
         plan = self.decide(busy + [row(61, key="alert_flood", row_id=1)])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK WARN alert_flood")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Too Many Alerts, the Rest Are Held Back")
         # Another system's recent flood notice does not stand in for this system's notice.
         plan = self.decide(busy + [row(20, system="ENERGYGRID", key="alert_flood", row_id=201)])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK WARN alert_flood")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Too Many Alerts, the Rest Are Held Back")
 
     def test_flood_mail_names_the_flooding_system_never_all(self):
+        subjects = set()
         for system in SYSTEMS:
             busy = [row(5 * i + 1, system=system, key="k%d" % i) for i in range(10)]
             plan = self.decide(busy, validated(system=system, key="k99", short="k99", lines=["fake alert"]))
             subject = plan["mail"]["subject"]
-            self.assertEqual(subject, "[XB alert] %s WARN alert_flood" % system)
+            self.assertRegex(subject, SUBJECT_RE)
+            self.assertTrue(subject.endswith(" ] " + FLOOD_WORDS), subject)
+            subjects.add(subject)
             self.assertNotIn("ALL", subject.split())
             self.assertEqual(plan["mail_row"]["system"], system)
             self.assertEqual(plan["held_row"]["system"], system)
+        self.assertEqual(len(subjects), len(SYSTEMS), "every system has its own name")
 
     def test_a_flood_in_one_system_never_holds_back_another(self):
         # 11 ENERGYGRID sends in the last hour plus its flood notice: an AC2-STOCK alert, even with the
@@ -558,7 +569,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                   row(3, system="ENERGYGRID", outcome="folded_flood"), row(2, system="ENERGYGRID", outcome="folded")]
         plan = self.decide(flood)
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
         self.assertNotIn("folded since", plan["mail"]["text"])
         self.assertEqual(plan["mail_row"]["folded_count"], 0)
         # And the other way round: AC2-STOCK at its cap never delays a MEMBER-SYNC alert.
@@ -566,7 +577,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         plan = self.decide(ac2, validated(system="MEMBER-SYNC", severity="WARN", key="possible_duplicate_member",
                                           short="possible_duplicate_member", lines=["fake member-sync alert"]))
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] MEMBER-SYNC WARN possible_duplicate_member")
+        self.assertEqual(plan["mail"]["subject"], "[ Member Sync ] Needs a Look")
 
     def test_no_email_ever_names_two_systems(self):
         others = lambda own: [s for s in SYSTEMS if s != own]
@@ -605,7 +616,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                      nine + [row(3, key="alert_flood")], nine + [row(3, system="ENERGYGRID", key="k9")]):
             plan = self.decide(rows)
             self.assertIsNone(plan["held_outcome"])
-            self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+            self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
 
     def test_fold_wins_over_flood_and_a_held_key_reports_its_flood_folds_later(self):
         busy = [row(5 * i + 1, key="k%d" % i) for i in range(10)]
@@ -653,7 +664,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                 else:
                     # No usable history: decided as new, so exactly one email goes out.
                     self.assertIsNone(plan["held_outcome"])
-                    self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+                    self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
                     self.assertNotIn("folded since", plan["mail"]["text"])
 
     def test_failed_sends_are_not_counted_in_the_fold_note(self):
@@ -673,7 +684,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         busy = [row(5 * i + 1, key="k%d" % i) for i in range(10)]
         plan = self.decide(busy + [row(10, key="alert_flood", outcome="send_failed")])
         self.assertEqual(plan["held_outcome"], "folded_flood")
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK WARN alert_flood")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Too Many Alerts, the Rest Are Held Back")
 
     def test_future_dated_rows_never_count(self):
         # G2 L2, mutant M9: a row dated after now (a clock that ran ahead) neither folds nor floods.
@@ -682,7 +693,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertIsNotNone(plan["mail"])
         plan = self.decide([row(-5 - i, key="k%d" % i) for i in range(10)])
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
         # A future-dated send must not hide a real send 10 minutes ago: still folded.
         plan = self.decide([row(10, row_id=1), row(-5, row_id=2)])
         self.assertEqual(plan["held_outcome"], "folded")
@@ -729,7 +740,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
     def test_daily_summary_subject_and_body(self):
         plan = self.decide([], self.daily())
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB daily] MEMBER-SYNC CLEAN 2026-11-07")
+        self.assertEqual(plan["mail"]["subject"], "[ Member Sync ] Daily Check OK, 7 Nov 2026")
         self.assertEqual(plan["mail_row"]["key"], "daily_summary")
         self.assertEqual(plan["mail_row"]["folded_count"], 0)
         text = plan["mail"]["text"]
@@ -737,7 +748,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertTrue(text.endswith("\n--\nMEMBER-SYNC | Daily summary | XB automation: never folded"), text)
         self.assertNotIn("folded since", text)
         plan = self.decide([], self.daily(severity="WARN", short="STOP 2026-11-07"))
-        self.assertEqual(plan["mail"]["subject"], "[XB daily] MEMBER-SYNC STOP 2026-11-07")
+        self.assertEqual(plan["mail"]["subject"], "[ Member Sync ] Daily Check Stopped, 7 Nov 2026")
         self.assertEqual(plan["mail_row"]["severity"], "WARN")
 
     def test_daily_summary_is_never_folded(self):
@@ -745,7 +756,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         rows.append(row(2, system="MEMBER-SYNC", key="daily_summary", outcome="folded"))
         plan = self.decide(rows, self.daily())
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB daily] MEMBER-SYNC CLEAN 2026-11-07")
+        self.assertEqual(plan["mail"]["subject"], "[ Member Sync ] Daily Check OK, 7 Nov 2026")
         self.assertEqual(plan["mail_row"]["folded_count"], 0)
 
     def test_daily_summary_is_never_held_by_a_flood_and_never_counts_toward_one(self):
@@ -753,7 +764,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         for rows in (flood, flood + [row(3, system="MEMBER-SYNC", key="alert_flood")]):
             plan = self.decide(rows, self.daily())
             self.assertIsNone(plan["held_outcome"])
-            self.assertEqual(plan["mail"]["subject"], "[XB daily] MEMBER-SYNC CLEAN 2026-11-07")
+            self.assertEqual(plan["mail"]["subject"], "[ Member Sync ] Daily Check OK, 7 Nov 2026")
         # The flood still holds back this system's alerts: the daily path changes nothing for them.
         alert = validated(system="MEMBER-SYNC", severity="ERROR", key="uncertain_writes", short="uncertain_writes", lines=["x"])
         self.assertEqual(self.decide(flood, alert)["held_outcome"], "folded_flood")
@@ -761,7 +772,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         dailies = [row(m, system="MEMBER-SYNC", key="daily_summary") for m in range(1, 12)]
         plan = self.decide(dailies, alert)
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] MEMBER-SYNC ERROR uncertain_writes")
+        self.assertEqual(plan["mail"]["subject"], "[ Member Sync ] Something Failed")
 
     def test_daily_key_and_short_are_closed(self):
         bad = [request(system="MEMBER-SYNC", key="daily_summary", short=short, lines=["x"])
@@ -792,7 +803,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         (out,) = self.validate(self.arap())
         self.assertEqual(out, {"valid": True, **self.arap()})
         plan = self.decide([], {"valid": True, **self.arap()})
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-ARAP ERROR run_failed:outstanding_mismatch")
+        self.assertEqual(plan["mail"]["subject"], "[ AR/AP Export ] Run Failed")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         self.assertTrue(plan["mail"]["text"].endswith(
             "\n--\nAC2-ARAP | ERROR | run_failed:outstanding_mismatch | " + FOLD_RULE), plan["mail"]["text"])
@@ -815,13 +826,13 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                                                                            row(4, key="alert_flood")]
         plan = self.decide(stock_rows, {"valid": True, **self.arap(key=same_key, short=same_key)})
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-ARAP ERROR " + same_key)
+        self.assertEqual(plan["mail"]["subject"], "[ AR/AP Export ] Run Failed")
         self.assertNotIn("folded since", plan["mail"]["text"])
         arap_rows = [row(5 * i + 1, system="AC2-ARAP", key="k%d" % i) for i in range(11)]
         arap_rows += [row(5, system="AC2-ARAP", key=same_key)]
         plan = self.decide(arap_rows, validated(key=same_key, short=same_key))
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR " + same_key)
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
 
     # ---- KIT-RETAG (#269): the kit re-tagger, an ordinary system ---- #
     def test_validator_allows_exactly_the_ten_systems(self):
@@ -843,7 +854,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         (out,) = self.validate(alert)
         self.assertEqual(out, {"valid": True, **alert})
         plan = self.decide([], {"valid": True, **alert})
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] KIT-RETAG ERROR stopped_unusual_removals")
+        self.assertEqual(plan["mail"]["subject"], "[ Kit Tags ] Something Failed")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         failed = request(system="KIT-RETAG", severity="ERROR", key="some_updates_failed", short="some_updates_failed",
                          lines=["Kit tags on the website: tonight's run could not update some products.",
@@ -870,7 +881,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         (out,) = self.validate(alert)
         self.assertEqual(out, {"valid": True, **alert})
         plan = self.decide([], {"valid": True, **alert})
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] MEMBER-POS WARN exceptions_2026-11")
+        self.assertEqual(plan["mail"]["subject"], "[ Member Discounts ] Needs a Look")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="MEMBER-POS", key="run_failed:x", short="x", lines=["see MEMBER-SYNC"]),
                   request(system="MEMBER-SYNC", key="x", short="x", lines=["see MEMBER-POS"])]
@@ -887,7 +898,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         (out,) = self.validate(alert)
         self.assertEqual(out, {"valid": True, **alert})
         plan = self.decide([], {"valid": True, **alert})
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] XT-CODES ERROR lookup_failed")
+        self.assertEqual(plan["mail"]["subject"], "[ XT Trip Codes ] Something Failed")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="XT-CODES", key="x", short="x", lines=["see KIT-RETAG"]),
                   request(system="KIT-RETAG", key="x", short="x", lines=["see XT-CODES"])]
@@ -905,7 +916,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         (out,) = self.validate(alert)
         self.assertEqual(out, {"valid": True, **alert})
         plan = self.decide([], {"valid": True, **alert})
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] XT-TILL WARN alerts:pos_sync_stale")
+        self.assertEqual(plan["mail"]["subject"], "[ XT Till Status ] Needs a Look")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="XT-TILL", key="x", short="x", lines=["see XT-CODES"]),
                   request(system="XT-CODES", key="x", short="x", lines=["see XT-TILL"])]
@@ -927,7 +938,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         (out,) = self.validate(alert)
         self.assertEqual(out, {"valid": True, **alert})
         plan = self.decide([], {"valid": True, **alert})
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-SALES ERROR run_failed:source_error")
+        self.assertEqual(plan["mail"]["subject"], "[ Sales Extract ] Run Failed")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="AC2-SALES", key="x", short="x", lines=["see AC2-ARAP"]),
                   request(system="AC2-ARAP", key="x", short="x", lines=["see AC2-SALES"])]
@@ -944,7 +955,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         (out,) = self.validate(alert)
         self.assertEqual(out, {"valid": True, **alert})
         plan = self.decide([], {"valid": True, **alert})
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] TC-NOTICE ERROR run_failed:drive_readback_mismatch")
+        self.assertEqual(plan["mail"]["subject"], "[ Town Council Notices ] Run Failed")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="TC-NOTICE", key="x", short="x", lines=["see AC2-SALES"]),
                   request(system="AC2-SALES", key="x", short="x", lines=["see TC-NOTICE"])]
@@ -963,7 +974,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         (out,) = self.validate(alert)
         self.assertEqual(out, {"valid": True, **alert})
         plan = self.decide([], {"valid": True, **alert})
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] CONSIGN-INV ERROR consign_drive_upload_failed")
+        self.assertEqual(plan["mail"]["subject"], "[ Consignment Check ] Run Failed")
         self.assertRegex(plan["mail"]["subject"], SUBJECT_RE)
         bodies = [request(system="CONSIGN-INV", key="x", short="x", lines=["see AC2-SALES"]),
                   request(system="AC2-SALES", key="x", short="x", lines=["see CONSIGN-INV"])]
@@ -1054,7 +1065,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
     def test_every_email_keeps_its_text_exactly_and_gains_an_html_part(self):
         fixtures = self.fixtures()
         self.assertIn("(+2 folded since ", fixtures["fold"]["mail"]["text"])
-        self.assertEqual(fixtures["flood"]["mail"]["subject"], "[XB alert] AC2-STOCK WARN alert_flood")
+        self.assertEqual(fixtures["flood"]["mail"]["subject"], "[ Stock Export ] Too Many Alerts, the Rest Are Held Back")
         for name, plan in fixtures.items():
             with self.subTest(email=name):
                 out = self.render(plan)
@@ -1188,14 +1199,14 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
     def test_daily_health_subject_and_footer(self):
         plan = self.decide([], {"valid": True, **self.health()})
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB health] FAIL 3 jobs 2026-11-19")
+        self.assertEqual(plan["mail"]["subject"], "[ Daily Health ] 3 Jobs Need a Look, 19 Nov 2026")
         self.assertEqual(plan["mail_row"], {"system": "HEALTH", "key": "daily_health", "severity": "ERROR",
                                             "folded_count": 0, "code": "", "sent_at": "2026-11-06T06:30:00.000Z"})
         text = plan["mail"]["text"]
         self.assertTrue(text.startswith("\n".join(self.health()["lines"]) + "\n\n--\n"), text)
         self.assertTrue(text.endswith("\n--\nHEALTH | Daily health check | XB automation: never folded"), text)
         plan = self.decide([], {"valid": True, **self.health(severity="INFO", short="OK 10 jobs 2026-11-23")})
-        self.assertEqual(plan["mail"]["subject"], "[XB health] OK 10 jobs 2026-11-23")
+        self.assertEqual(plan["mail"]["subject"], "[ Daily Health ] All 10 Jobs OK, 23 Nov 2026")
 
     def test_daily_health_is_never_folded_never_held_and_never_counted(self):
         same = [row(m, system="HEALTH", key="daily_health") for m in (1, 5, 30)]
@@ -1203,13 +1214,13 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         for rows in (same, flood, flood + [row(3, system="HEALTH", key="alert_flood")]):
             plan = self.decide(rows, {"valid": True, **self.health()})
             self.assertIsNone(plan["held_outcome"])
-            self.assertEqual(plan["mail"]["subject"], "[XB health] FAIL 3 jobs 2026-11-19")
+            self.assertEqual(plan["mail"]["subject"], "[ Daily Health ] 3 Jobs Need a Look, 19 Nov 2026")
             self.assertEqual(plan["mail_row"]["folded_count"], 0)
         # Health rows are their own system and never push another system's alerts into a flood.
         health_rows = [row(m, system="HEALTH", key="daily_health") for m in range(1, 12)]
         plan = self.decide(health_rows)
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
 
     # ---- off-PC heartbeat (#325 row 5) ---- #
     def heartbeat(self, **overrides):
@@ -1247,14 +1258,14 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         plan = self.decide([], {"valid": True, **self.heartbeat()})
         self.assertIsNone(plan["held_outcome"])
         # The exact subject apps-script/xb_heartbeat_watch/Code.js searches for.
-        self.assertEqual(plan["mail"]["subject"], "[XB heartbeat] OK 2026-12-21")
+        self.assertEqual(plan["mail"]["subject"], "[ XB Heartbeat ] Server PC Is Running, 21 Dec 2026")
         self.assertIsNone(plan["mail"]["report"])
         self.assertEqual(plan["mail_row"], {"system": "HEALTH", "key": "heartbeat", "severity": "INFO",
                                             "folded_count": 0, "code": "", "sent_at": "2026-11-06T06:30:00.000Z"})
         self.assertTrue(plan["mail"]["text"].endswith("\n--\nHEALTH | Off-PC heartbeat | XB automation: never folded"),
                         plan["mail"]["text"])
         script = (ROOT / "apps-script" / "xb_heartbeat_watch" / "Code.js").read_text(encoding="utf-8")
-        self.assertIn("const SUBJECT_TAG = '[XB heartbeat]';", script)
+        self.assertIn("const SUBJECT_TAG = '[ XB Heartbeat ]';", script)
 
     def test_heartbeat_is_never_folded_never_held_and_never_counted(self):
         same = [row(m, system="HEALTH", key="heartbeat") for m in (1, 5, 30)]
@@ -1262,11 +1273,11 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         for rows in (same, flood, flood + [row(3, system="HEALTH", key="alert_flood")]):
             plan = self.decide(rows, {"valid": True, **self.heartbeat()})
             self.assertIsNone(plan["held_outcome"])
-            self.assertEqual(plan["mail"]["subject"], "[XB heartbeat] OK 2026-12-21")
+            self.assertEqual(plan["mail"]["subject"], "[ XB Heartbeat ] Server PC Is Running, 21 Dec 2026")
         # Heartbeat rows are their own system and never push another system's alerts into a flood.
         plan = self.decide([row(m, system="HEALTH", key="heartbeat") for m in range(1, 12)])
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
 
     # ---- table-first report input (email tables E1) ---- #
     def test_a_report_request_is_accepted_and_its_lines_may_be_empty(self):
@@ -1319,7 +1330,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
 
     def test_a_report_subject_is_the_outcome_after_the_same_tag(self):
         plan = self.decide([], validated(report=brief()))
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] Stock export: ledger check failed")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Ledger Check Failed")
         self.assertEqual(plan["mail"]["report"], brief())
         # The system code goes to the one small-print line.
         self.assertEqual(plan["mail"]["small"], "AC2-STOCK | ERROR | run_failed:ledger_mismatch | " + FOLD_RULE)
@@ -1327,14 +1338,14 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         self.assertEqual(plan["mail"]["text"], "\n".join([brief()["title"], brief()["headline"], *request()["lines"], "",
                                                           "--", plan["mail"]["small"]]))
         daily = self.decide([], self.daily(report=brief(status="OK", title="Member sync: clean")))
-        self.assertEqual(daily["mail"]["subject"], "[XB daily] Member sync: clean")
+        self.assertEqual(daily["mail"]["subject"], "[ Member Sync ] Clean")
         self.assertEqual(daily["mail"]["small"], "MEMBER-SYNC | Daily summary | XB automation: never folded")
         health = self.decide([], {"valid": True, **self.health(report=brief(title="2 of 12 jobs need a look"))})
-        self.assertEqual(health["mail"]["subject"], "[XB health] 2 of 12 jobs need a look")
+        self.assertEqual(health["mail"]["subject"], "[ Daily Health ] 2 of 12 Jobs Need a Look")
         self.assertEqual(health["mail"]["small"], "HEALTH | Daily health check | XB automation: never folded")
         # A lines request keeps its subject and carries no report.
         lines_plan = self.decide([])
-        self.assertEqual(lines_plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+        self.assertEqual(lines_plan["mail"]["subject"], "[ Stock Export ] Run Failed")
         self.assertIsNone(lines_plan["mail"]["report"])
 
     def test_fold_flood_daily_and_health_rules_are_unchanged_for_a_report(self):
@@ -1349,7 +1360,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         busy = [row(5 * i + 1, key="k%d" % i, row_id=100 + i) for i in range(10)]
         plan = self.decide(busy, req)
         self.assertEqual(plan["held_outcome"], "folded_flood")
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK WARN alert_flood")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Too Many Alerts, the Rest Are Held Back")
         self.assertIsNone(plan["mail"]["report"])
         # Daily and health reports are never folded or held, and never counted.
         for rows, body in (([row(1, system="MEMBER-SYNC", key="daily_summary")] * 3,
@@ -1371,7 +1382,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         out = self.render(self.decide([], validated(report=brief())))
         self.assertEqual(out["render_code"], "")
         message, text, html = self.parts(out)
-        self.assertEqual(message["Subject"], "[XB alert] Stock export: ledger check failed")
+        self.assertEqual(message["Subject"], "[ Stock Export ] Ledger Check Failed")
         lines = text.replace("\r\n", "\n").split("\n")
         # A blank period shows the sent time in SGT; ERROR without its own Next gets the fixed one.
         self.assertEqual(lines[:7], ["STOCK EXPORT: LEDGER CHECK FAILED", "FAIL | 6 Nov 2026 14:30 SGT", "",
@@ -1419,7 +1430,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
                        .replace("'", "&#39;"))
             self.assertIn(escaped, html, value)
             self.assertTrue(value in text or value.upper() in text, value)
-        self.assertEqual(message["Subject"], "[XB alert] " + HOSTILE[0])
+        self.assertEqual(message["Subject"], "[ Stock Export ] Export <script>alert(1)</script>")
 
     def test_a_report_render_failure_sends_the_fallback_text_alone(self):
         plan = self.decide([], validated(report=brief()))
@@ -1457,7 +1468,7 @@ class OpsAlertEmailCodeTests(unittest.TestCase):
         # ...and a request of another system is never held back by ACCOUNTS volume.
         plan = self.decide(accounts)
         self.assertIsNone(plan["held_outcome"])
-        self.assertEqual(plan["mail"]["subject"], "[XB alert] AC2-STOCK ERROR run_failed:ledger_mismatch")
+        self.assertEqual(plan["mail"]["subject"], "[ Stock Export ] Run Failed")
 
 
 if __name__ == "__main__":

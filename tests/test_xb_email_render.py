@@ -723,7 +723,7 @@ class EmailRenderTests(unittest.TestCase):
     # ---- MIME ---- #
     def mime(self, **overrides):
         value = {"to": "director@example.com", "cc": "accounts-lead@example.com", "replyTo": "accounts@example.com",
-                 "subject": "[XB accounts] Overdue customers 2026-12-07", "date": "Mon, 07 Dec 2026 01:30:00 +0000",
+                 "subject": "[ Accounts ] Overdue Customers, Week of 7 Dec 2026", "date": "Mon, 07 Dec 2026 01:30:00 +0000",
                  "text": "Line one\n\n- 300-T001 Example Customer: SGD 12,345.67\n" + "x" * 300,
                  "html": "<!doctype html><html><body><p>Hi</p></body></html>"}
         value.update(overrides)
@@ -736,7 +736,7 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(msg.get_content_type(), "multipart/alternative")
         self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]),
                          ("director@example.com", "accounts-lead@example.com", "accounts@example.com"))
-        self.assertEqual(msg["Subject"], "[XB accounts] Overdue customers 2026-12-07")
+        self.assertEqual(msg["Subject"], "[ Accounts ] Overdue Customers, Week of 7 Dec 2026")
         self.assertEqual(msg["Date"].datetime.isoformat(), "2026-12-07T01:30:00+00:00")
         self.assertIsNone(msg["Bcc"])
         parts = list(msg.iter_parts())
@@ -827,18 +827,21 @@ class EmailRenderTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         generator = load_generator()
         blocks = generator.source_blocks()
-        self.assertEqual(set(blocks), {"report-check", "render", "brief"})
+        self.assertEqual(set(blocks), {"report-check", "render", "brief", "subject"})
         used = {name for nodes in generator.TARGETS.values() for names in nodes.values() for name in names}
         # "brief" (xbBrief) is the caller helper: the generator copies it into each caller listed in TARGETS
-        # (the daily health check, email tables E2, and the three AC2 alerts, E3a). The senders use the other two;
+        # (the daily health check, email tables E2, and the three AC2 alerts, E3a). The senders use the others;
         # no block is shipped unused.
         self.assertEqual(used, set(blocks), "every block is used by some Code node")
-        self.assertEqual(used, {"report-check", "render", "brief"}, "every block is used by some workflow")
+        self.assertEqual(used, {"report-check", "render", "brief", "subject"}, "every block is used by some workflow")
         self.assertEqual(generator.TARGETS["xb_daily_health.workflow.json"], {"Judge And Build Email": ["brief"]})
         for name in ("ac2_stock_alert.workflow.json", "ac2_arap_alert.workflow.json", "ac2_sales_alert.workflow.json"):
             self.assertEqual(generator.TARGETS[name], {"Validate Alert Event": ["brief"]}, name)
         self.assertEqual(generator.TARGETS["ops_alert_email.workflow.json"],
-                         {"Validate Alert Request": ["report-check"], "Render Email": ["render"]})
+                         {"Validate Alert Request": ["report-check"], "Decide Fold Or Send": ["subject"],
+                          "Render Email": ["render"]})
+        self.assertEqual(generator.TARGETS["accounts_notice_email.workflow.json"],
+                         {"Validate Notice Request": ["report-check", "subject"], "Render Email": ["render"]})
         # "brief" (xbBrief) is the caller helper (#117 email tables E3b): only alert callers carry it, never a
         # sender, and every node that carries it calls it.
         for file_name, nodes in generator.TARGETS.items():

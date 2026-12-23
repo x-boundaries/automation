@@ -17,12 +17,17 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from tests.email_subjects import alert_subject  # noqa: E402
+
 WORKFLOW = ROOT / "n8n-workflows" / "xb_kit_retagger.workflow.json"
 SENDER = ROOT / "n8n-workflows" / "ops_alert_email.workflow.json"
 RULES_FIXTURE = ROOT / "tests" / "fixtures" / "xb_kit_rules_v1.fixture"
@@ -277,7 +282,7 @@ class KitRetaggerBase(unittest.TestCase):
         self.assertIsNone(JARGON.search(json.dumps(alert)), alert)
         sent = self.send(alert)
         self.assertIs(sent["checked"].get("valid"), True, (sent["checked"], alert))
-        self.assertEqual(sent["subject"], "[XB alert] " + TITLES[alert["key"]])
+        self.assertEqual(sent["subject"], alert_subject("KIT-RETAG", TITLES[alert["key"]]))
         self.assertEqual(sent["render_code"], "", sent)
         return report, rows
 
