@@ -140,15 +140,17 @@ MEMBER_GATEWAY_TARGETED_SHARDS = {
 # Legs of the windows-full-suite workflow's full-offline-regression matrix (CI speed-up, owner
 # 18 Dec): the suite left after the targeted modules, legs 1-4 named, leg 5 (rest) taking every
 # other test, so a new module always runs. Split by hosted Windows per-module seconds (each leg's
-# log ends with them): six main runs on 18-21 Dec put the four old legs at 6-10.8 min a job and
-# about 30.5 min of test time in all, so a fifth leg holds about 6.1 min of test time per leg
-# (#211 row 6). The AP poster bridge module (each test starts Windows PowerShell 5.1; about
-# 8 min in all) is split by test across legs 1 and 3.
+# log ends with them): the medians of seven main runs on 22 Dec, about 34 min of test time in all,
+# put about 6.7-7 min in each leg (#211 rows 6, 12 and 14). The two slowest whole modules, the
+# expiry probe and member sync, stay in different legs, because both vary most from run to run.
+# The AP poster bridge module (each test starts Windows PowerShell 5.1; about 8 min in all) is
+# split by test across legs 1 and 3.
 _AP_BRIDGE = "test_autocount_ap_poster_bridge_ps.BridgeTests."
 FULL_OFFLINE_SHARDS = (
-    # About 313 s of AP bridge tests and 52 s of member tags.
+    # About 292 s of AP bridge tests, then 64 + 51 s.
     (
         "test_member_tags",
+        "test_ap_approvals_workflows",
         *(
             _AP_BRIDGE + name
             for name in (
@@ -168,14 +170,16 @@ FULL_OFFLINE_SHARDS = (
             )
         ),
     ),
-    # About 242 + 105 + 18 s.
+    # About 246 + 86 s, then four modules of 15-29 s.
     (
         "test_ac2_member_expiry_capability_probe",
-        "test_member_sync",
+        "test_xt_trip_discount_codes_workflow",
+        "test_task_run_status_ps",
+        "test_autocount_sales_extract",
         "test_autocount_ap_poster_installer_ps",
+        "test_sales_weekly",
     ),
-    # About 174 s of AP bridge tests, then 88 + 63 + 41 s, then two modules whose class setup
-    # made the rest leg the slowest on the first five-leg run (about 35 + 16 s with setup).
+    # About 172 s of AP bridge tests, then 96 + 67 + 48 + 10 + 16 s.
     (
         "test_autocount_stock_balance_hourly",
         "test_member_create_uat_approval",
@@ -202,15 +206,14 @@ FULL_OFFLINE_SHARDS = (
             )
         ),
     ),
-    # About 362 s: mid-size modules, five of them the slowest of the old rest leg.
+    # About 103 s of member sync, then mid-size modules of 12-57 s.
     (
-        "test_xt_trip_discount_codes_workflow",
+        "test_member_sync",
         "test_member_benefits",
         "test_mirror_main_to_drive",
         "test_xb_daily_health_workflow",
         "test_xb_pinned_clone_ps",
         "test_autocount_arap_aging",
-        "test_ap_approvals_workflows",
         "test_autocount_arap_tracking",
         "test_ops_alert_email_workflow",
         "test_town_council_notice_intake_workflow",
@@ -294,40 +297,37 @@ def leg_tests(tests, named, leg, label):
     return selected, problems
 
 
-class _TimedResult(unittest.TextTestResult):
-    """Text result that also adds up each module's seconds, class and module fixtures included.
+class _ModuleTimedSuite(unittest.TestSuite):
+    """A flat suite that also adds up each module's seconds, class and module fixtures included.
 
-    Each test is charged the time since the previous test ended, so a class's ``setUpClass``
-    (and ``setUpModule``) counts toward the module of the test that follows it; the time after
-    the last test (its ``tearDownClass``) goes to that test's module. The module seconds thus
-    add up to the leg's whole test run, the numbers the legs are rebalanced from (#211 row 6).
+    The clock is read only where unittest moves from one module to the next, after the old
+    module's ``tearDownClass`` and ``tearDownModule`` and before the new one's ``setUpModule``
+    (and once more after the last module), so every fixture counts toward its own module
+    (#211 row 11). The module seconds add up to the leg's whole test run: the numbers the legs
+    are rebalanced from. The two overridden methods are unittest internals; a Python that
+    renames them leaves the seconds empty, which tests/test_member_gateway_ci.py fails on.
     """
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, tests=()):
+        super().__init__(tests)
         self.module_seconds = defaultdict(float)
         self._mark = None
-        self._last_module = None
+        self._module = None
 
-    def _charge(self, module):
-        now = time.perf_counter()
-        if self._mark is not None and module is not None:
-            self.module_seconds[module] += now - self._mark
-        self._mark = now
-
-    def startTestRun(self):
-        super().startTestRun()
+    def run(self, result, debug=False):
         self._mark = time.perf_counter()
+        return super().run(result, debug)
 
-    def stopTest(self, test):
-        super().stopTest(test)
-        self._last_module = module_name(test)
-        self._charge(self._last_module)
+    def _handleModuleFixture(self, test, result):
+        super()._handleModuleFixture(test, result)
+        self._module = module_name(test)
 
-    def stopTestRun(self):
-        # The fixtures that run after the last test (its tearDownClass and tearDownModule).
-        self._charge(self._last_module)
-        super().stopTestRun()
+    def _handleModuleTearDown(self, result):
+        super()._handleModuleTearDown(result)
+        now = time.perf_counter()
+        if self._module is not None:
+            self.module_seconds[self._module] += now - self._mark
+        self._mark = now
 
 
 def run_full_offline_leg(argv):
@@ -359,9 +359,10 @@ def run_full_offline_leg(argv):
         f"the other legs run the rest on this exact head",
         flush=True,
     )
-    result = unittest.TextTestRunner(verbosity=1, resultclass=_TimedResult).run(unittest.TestSuite(selected))
+    suite = _ModuleTimedSuite(selected)
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
     # Per-module seconds, so the legs can be rebalanced from this log (CI status doc).
-    seconds = sorted(result.module_seconds.items(), key=lambda item: -item[1])
+    seconds = sorted(suite.module_seconds.items(), key=lambda item: -item[1])
     print("CI suite: seconds per module, slowest first: " + json.dumps({name: round(value, 1) for name, value in seconds}))
     if missing or problems:
         print(f"CI suite: failing closed; full-offline-regression leg {leg}: {problems + missing}")

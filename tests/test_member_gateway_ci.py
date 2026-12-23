@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -506,6 +507,42 @@ class MemberGatewayCiTests(unittest.TestCase):
         seconds = json.loads(line.split("slowest first: ", 1)[1])
         self.assertEqual(list(seconds), ["test_xb211_fake_slow"])
         self.assertGreaterEqual(seconds["test_xb211_fake_slow"], 0.8)
+
+    def test_seconds_per_module_charge_fixtures_to_their_own_module(self):
+        # #211 row 11: unittest runs a class's or module's teardown just before the next module's
+        # first test, so it must not be charged to that next module. A fake clock that only the
+        # fixtures and tests below move makes every module's seconds exact.
+        clock = types.SimpleNamespace(now=0.0)
+
+        def tick(seconds):
+            clock.now += seconds
+
+        clock.tick = tick
+        fixtures = (
+            "import unittest\nfrom xb211_fake_clock import tick\n\n\n"
+            "def setUpModule():\n    tick(%d)\n\n\ndef tearDownModule():\n    tick(%d)\n\n\n"
+            "class Case(unittest.TestCase):\n"
+            "    @classmethod\n    def setUpClass(cls):\n        tick(%d)\n        %s\n\n"
+            "    @classmethod\n    def tearDownClass(cls):\n        tick(%d)\n\n"
+            "    def test_body(self):\n        tick(%d)\n"
+        )
+        files = {
+            "test_xb211_fake_targeted": "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_t(self):\n        pass\n",
+            "test_xb211_fake_a": fixtures % (1, 2, 4, "pass", 8, 16),
+            # Its class setup fails, so its test never runs: the setup time is still its own.
+            "test_xb211_fake_b": fixtures % (100, 200, 400, "raise RuntimeError('xb211 class setup boom')", 800, 1600),
+            "test_xb211_fake_c": fixtures % (1000, 2000, 4000, "pass", 8000, 16000),
+        }
+        with mock.patch.dict(sys.modules, {"xb211_fake_clock": clock}), mock.patch.object(time, "perf_counter", lambda: clock.now):
+            code, stdout, stderr = self._run_fake_full_offline_leg(files, (), 1)
+        self.assertEqual(code, 1, stdout)
+        self.assertIn("xb211 class setup boom", stderr)
+        self.assertIn("Ran 2 tests", stderr)
+        line = next(line for line in stdout.splitlines() if "seconds per module, slowest first: " in line)
+        self.assertEqual(
+            json.loads(line.split("slowest first: ", 1)[1]),
+            {"test_xb211_fake_a": 31.0, "test_xb211_fake_b": 700.0, "test_xb211_fake_c": 31000.0},
+        )
 
     def test_full_suite_runner_reports_targeted_import_failure_and_still_fails_closed(self):
         files = {
