@@ -237,8 +237,9 @@ class S2Folders:
         self.sales = self.root / "s2" / "sales"
         self.record = self.root / "record"
 
-    def settings(self, channel_emails=None, **send):
-        """The parsed settings. channel_emails None leaves the optional key out, as the live file does."""
+    def settings(self, channel_emails=None, monthly_from_day=14, **send):
+        """The parsed settings. None leaves an optional key out, as the live file does. The weekly tests run on
+        Monday 7 Dec, so by default the monthly email waits for the 14th; MonthlyRunTests leave the key out."""
         s = {"enabled": True, "webhook_url": "http://127.0.0.1:5678/webhook/sales-weekly-test-0001",
              "auth_header_name": "X-Fake-Auth", "secret_credential_target": "xb-fake-target", "timeout_seconds": 10}
         s.update(send)
@@ -249,6 +250,8 @@ class S2Folders:
         }
         if channel_emails is not None:
             raw["channel_emails"] = channel_emails
+        if monthly_from_day is not None:
+            raw["monthly_from_day"] = monthly_from_day
         return sw.parse_settings(raw)
 
     def load(self, name):
@@ -277,6 +280,17 @@ class S2Folders:
             data = self.load(name)
             data["as_of_local"] = value
             self.save(name, data)
+
+    def edit_item_days(self, edit, refresh_manifest=True):
+        """Change the per-item file (gzip JSON) with edit(data), keeping its hash in the manifest in step."""
+        path = self.finance / "sales_item_days.json.gz"
+        data = json.loads(gzip.decompress(path.read_bytes()))
+        edit(data)
+        path.write_bytes(gzip.compress(json.dumps(data).encode("utf-8"), mtime=0))
+        if refresh_manifest:
+            manifest = self.load(sw.MANIFEST_FILE)
+            manifest["outputs"]["finance"][path.name] = sha(path)
+            self.save(sw.MANIFEST_FILE, manifest)
 
     def csv_rows(self, month):
         text = (self.sales / ("sales_lines_%s.csv" % month)).read_text(encoding="utf-8")
@@ -572,6 +586,15 @@ class FiguresTests(Base):
         self.assertEqual(sw.change_cell(D("-11"), D("-30")), "-63.3%")  # negatives compare by size
         self.assertEqual(sw.change_cell(D("-20"), D("0")), "-")
 
+    def test_a_change_under_a_twentieth_of_a_percent_has_no_sign(self):
+        # PR 555 G2 L3: a tiny fall printed as "+-0.0%" in the Change column, the headline and the subject.
+        D = Decimal
+        for this in ("66990", "67010", "67000", "66966.51", "67033.49"):  # -0.015%, +0.015%, equal, just under 0.05%
+            with self.subTest(this=this):
+                self.assertEqual(sw.change_cell(D(this), D("67000")), "0.0%")
+        self.assertEqual(sw.change_cell(D("67034"), D("67000")), "+0.1%")
+        self.assertEqual(sw.change_cell(D("66966"), D("67000")), "-0.1%")
+
 
 class TieTests(Base):
     """T2 / C2: break each tie in turn: held with the right code and channel, no notice."""
@@ -808,7 +831,7 @@ class RendererContractTests(Base):
         for kind, name in ((sw.KIND_SHOPIFY, "Shopify"), (sw.KIND_MARKETPLACE, "Shopee and Lazada"),
                            (sw.KIND_ALL, "All channels")):
             self.assertRegex(notices[kind]["report"]["title"],
-                             r"^%s week to 6 Dec: S\$[0-9,]+ net sales(, ([+-][0-9.]+%%|new))?$" % name)
+                             r"^%s week to 6 Dec: S\$[0-9,]+ net sales(, ([+-][0-9.]+%%|0\.0%%|new))?$" % name)
 
     def test_reports_are_table_first_with_one_note_and_no_repeated_figures(self):
         # Decision 2A: no "What happened" list repeating the tiles, one note naming the definitions doc,
@@ -1107,6 +1130,13 @@ class AllChannelsLayoutTests(Base):
         self.assertEqual(bullet, "Not final yet and may change: Lazada Nov 2026, Lazada Dec 2026, Shopee Dec 2026, "
                                  "Lazada Jan 2027, Shopee Jan 2027.")
 
+    def test_a_tiny_change_has_no_sign_in_the_table_headline_and_subject(self):
+        # PR 555 G2 L3, through the built email: 6 x 66,990 against 6 x 67,000.
+        report = self.report(date(2026, 12, 20), {date(2026, 12, 20): "66990.00", date(2026, 12, 13): "67000.00"})
+        self.assertEqual({r["cells"][3] for r in section(report, "By channel")["rows"]}, {"0.0%"})
+        self.assertEqual(report["headline"], "All channels net sales S$401,940.00, 0.0% on the prior week.")
+        self.assertEqual(report["title"], "All channels week to 20 Dec: S$401,940 net sales, 0.0%")
+
     def test_no_also_list_when_nothing_applies(self):
         report = self.report(date(2026, 12, 20), {date(2026, 12, 20): "1.00"})
         self.assertNotIn(sw.ALSO, [s["heading"] for s in report["sections"]])
@@ -1114,6 +1144,351 @@ class AllChannelsLayoutTests(Base):
     def test_the_note_does_not_point_to_emails_that_are_off(self):
         (note,) = self.notices()[sw.KIND_ALL]["report"]["notes"]
         self.assertTrue(note.startswith("Ex-GST, AutoCount, all channels, as read at"), note)
+
+
+NOV = "2026-11"
+
+
+class MonthlyDueTests(unittest.TestCase):
+    """Issue 292 slice C: the monthly email goes with the weekly run of the first Monday from the 3rd."""
+
+    def test_due_on_the_first_monday_from_the_third_for_the_month_before(self):
+        for day, want in (
+                (date(2027, 1, 4), "2026-12"),    # the first live email
+                (date(2027, 1, 5), "2026-12"),    # that week's run, a day late (the PC was off on Monday)
+                (date(2027, 1, 11), "2026-12"),   # the next Monday tries again while it is unsent
+                (date(2026, 12, 28), None),       # past the 20th: a late December move of the task sends no November email
+                (date(2027, 1, 2), None),         # Saturday: that week's Monday was in December
+                (date(2027, 2, 1), None), (date(2027, 2, 6), None), (date(2027, 2, 8), "2027-01"),
+                (date(2027, 5, 3), "2027-04"), (date(2027, 6, 21), None)):
+            with self.subTest(day=day):
+                self.assertEqual(sw.monthly_due(day, 3), want)
+        self.assertIsNone(sw.monthly_due(date(2027, 1, 4), 5))
+        self.assertEqual(sw.monthly_due(date(2027, 1, 11), 5), "2026-12")
+        # The latest setting still leaves a Monday in every month.
+        for month in range(1, 13):
+            self.assertTrue(any(sw.monthly_due(date(2027, month, d), 14) for d in range(1, 29)), month)
+
+
+class MonthlyReportTests(Base):
+    """The monthly All channels email from the real S2 files (November against October) and from small made-up months."""
+
+    LABELS = AllChannelsLayoutTests.LABELS
+    CELLS = AllChannelsLayoutTests.CELLS
+
+    def real(self, shown=None):
+        snap = self.snapshot()
+        brands = sw.read_brand_months(self.f.settings(), snap, ("2026-10", NOV))
+        notice, net = sw.build_monthly_notice(snap, NOV, brands, shown)
+        self.assertEqual(sw.notice_problem(notice), "")
+        return notice, net
+
+    def made_up(self, month, sales, brands=None, data_from=date(2026, 8, 1), status=None, changed=None):
+        """The report for {YYYY-MM: amount per channel}, one sale on the month's last day."""
+        lines = {c: [] for c in sw.CHANNELS}
+        for m_, amount in sales.items():
+            day = sw.month_bounds(m_)[1]
+            for channel, platform in self.CELLS:
+                lines[channel].append(sw.Line(day, "IV", "IV-%s-%s" % (m_, platform), "", channel, platform, "ZP001",
+                                              "product", Decimal(1), Decimal(amount)))
+        now = sw.month_bounds(month)[1] + timedelta(days=4)
+        snap = sw.Snapshot(datetime(now.year, now.month, now.day, 2, 40), sw.last_sunday(now), data_from, lines, [],
+                           status or {}, tuple(sales), changed or {})
+        brands = brands or {m_: {"ZZ": Decimal(a) * 6} for m_, a in sales.items()}
+        notice, _ = sw.build_monthly_notice(snap, month, brands, None)
+        self.assertEqual(sw.notice_problem(notice), "")
+        return notice["report"]
+
+    def by_channel(self, start, end):
+        return {"MG POS": self.expected(outlet="FAKE-OUTLET-MG", start=start, end=end),
+                "JBM POS": self.expected(outlet="FAKE-OUTLET-JBM", start=start, end=end),
+                "Shopify": self.expected(debtor="FAKE-DEBTOR-SHOPIFY", start=start, end=end),
+                "Shopee": self.expected(debtor="FAKE-DEBTOR-SHOPEE", start=start, end=end),
+                "Lazada": self.expected(debtor="FAKE-DEBTOR-LAZADA", start=start, end=end),
+                "Other / wholesale": self.expected(debtor="FAKE-DEBTOR-TRADE", start=start, end=end),
+                "Total": self.expected(start=start, end=end)}
+
+    def test_the_month_against_the_month_before_by_channel(self):
+        notice, net = self.real()
+        report = notice["report"]
+        nov = self.by_channel(date(2026, 11, 1), date(2026, 11, 30))
+        octo = self.by_channel(date(2026, 10, 1), date(2026, 10, 31))
+        table = section(report, "By channel")
+        self.assertEqual([c["label"] for c in table["columns"]], ["Channel", "Nov 2026", "Oct 2026", "Change"])
+        self.assertEqual([r["cells"][:3] for r in table["rows"]], [[k, m(nov[k]), m(octo[k])] for k in self.LABELS])
+        self.assertEqual((notice["kind"], notice["ref"], net), ("SALES_MONTHLY_ALL", "month:2026-11", nov["Total"]))
+        change = table["rows"][-1]["cells"][3]
+        whole = "{:,.0f}".format(nov["Total"].quantize(Decimal("1")))
+        self.assertEqual(report["title"], "All channels Nov 2026: S$%s net sales, %s" % (whole, change))
+        self.assertEqual(notice["short"], report["title"])
+        self.assertEqual(report["headline"], "All channels net sales S$%s, %s on Oct 2026." % (m(nov["Total"]), change))
+        self.assertEqual(report["period"], "Nov 2026 - S$ ex-GST - AutoCount - compared with Oct 2026")
+        self.assertEqual([k["label"] for k in report["kpis"]],
+                         ["All channels", "Stores (MG + JBM)", "Online (Shopify + marketplace)", "Online share"])
+
+    def test_the_target_columns_show_a_dash(self):
+        # INT-AUT292-010: no target source yet, so never a figure.
+        report = self.real()[0]["report"]
+        table = section(report, "Against target")
+        self.assertEqual([c["label"] for c in table["columns"]], ["Channel", "Nov 2026", "Nov target", "Of target"])
+        self.assertEqual([r["cells"][0] for r in table["rows"]], self.LABELS)
+        self.assertEqual({tuple(r["cells"][2:]) for r in table["rows"]}, {("-", "-")})
+        self.assertEqual([r["cells"][1] for r in table["rows"]],
+                         [r["cells"][1] for r in section(report, "By channel")["rows"]])
+
+    def test_months_are_newest_first_up_to_twelve_with_a_bar_and_a_summary(self):
+        months = ["2026-%02d" % n for n in range(8, 13)] + ["2027-%02d" % n for n in range(1, 10)]  # Aug 2026-Sep 2027
+        sales = {m_: "%d.00" % (100 + i) for i, m_ in enumerate(months)}
+        sales["2027-10"] = "9000.00"  # the current month's days are in the files, never in the email
+        table = section(self.made_up("2027-09", sales), "Last 12 months")
+        self.assertEqual([c["label"] for c in table["columns"]], ["Month", "Stores", "Online", "All"])
+        self.assertEqual(len(table["rows"]), 12)
+        self.assertEqual((table["rows"][0]["cells"], table["rows"][0]["bar"]), (["Sep 2027", "226.00", "339.00", "678.00"], 100))
+        self.assertEqual(table["rows"][-1]["cells"][0], "Oct 2026")
+        self.assertEqual(table["rows"][-1]["bar"], 90)  # 102 against 113
+        self.assertEqual(table["intro"], "Newest first; the bar shows All against the largest month. Sep 2027 ranks 1st of 12.")
+        short = section(self.made_up("2026-12", {k: sales[k] for k in months[:6]}), "Month by month since Aug 2026")
+        self.assertEqual([r["cells"][0] for r in short["rows"]], ["Dec 2026", "Nov 2026", "Oct 2026", "Sep 2026", "Aug 2026"])
+        self.assertTrue(short["intro"].endswith("Dec 2026 ranks 1st of 5. 12 months from the Jul 2027 report."), short["intro"])
+
+    def test_brands_from_the_real_files_add_up_to_all_channels(self):
+        report = self.real()[0]["report"]
+        table = section(report, "By brand")
+        self.assertEqual([c["label"] for c in table["columns"]], ["Brand", "Nov 2026", "Oct 2026", "Change"])
+        self.assertEqual({r["cells"][0] for r in table["rows"]}, {"ZZ", "Total"})
+        self.assertEqual(table["rows"][-1]["cells"], section(report, "By channel")["rows"][-1]["cells"])
+
+    def test_top_twenty_brands_then_the_rest_then_what_is_on_no_item(self):
+        now = {"BRAND %02d" % i: Decimal(1000 - i) for i in range(23)}
+        now.update({"GONE": Decimal(0), "BACK": Decimal("-5.00"), None: Decimal("-2.50")})
+        before = {"BRAND 00": Decimal(2000), "BRAND 21": Decimal(10), "GONE": Decimal(300), "OLD AND QUIET": Decimal(0)}
+        report = self.made_up("2026-12", {"2026-11": "1.00", "2026-12": "2.00"}, {"2026-12": now, "2026-11": before})
+        rows = section(report, "By brand")["rows"]
+        self.assertEqual([r["cells"][0] for r in rows[:20]], ["BRAND %02d" % i for i in range(20)])
+        self.assertEqual(rows[0]["cells"], ["BRAND 00", "1,000.00", "2,000.00", "-50.0%"])
+        self.assertEqual(rows[1]["cells"][3], "new")
+        # BRAND 20-22, GONE and BACK; a brand with nothing in either month is not counted.
+        self.assertEqual(rows[20]["cells"], ["Other brands (5)", m(980 + 979 + 978 - 5), "310.00", "+845.8%"])
+        self.assertEqual(rows[21]["cells"], ["Not on an item (discounts)", "-2.50", "0.00", "-"])
+        self.assertEqual(rows[22]["cells"][:3], ["Total", m(sum(now.values())), m(sum(before.values()))])
+        self.assertEqual((len(rows), rows[22]["style"]), (23, "total"))
+
+    def test_also_this_month_names_what_can_still_change_and_what_did(self):
+        report = self.made_up(
+            "2026-12", {"2026-10": "1.00", "2026-11": "1.00", "2026-12": "1.00", "2027-01": "1.00"},
+            status={"2026-11": {"Lazada": "provisional", "Shopee": "final"},
+                    "2026-12": {"Lazada": "provisional", "Shopee": "provisional"},
+                    "2027-01": {"Lazada": "provisional", "Shopee": "provisional"}},
+            changed={"2026-10": {"documents": 3}, "2026-11": {"documents": 0}, "2026-12": None})
+        self.assertEqual([r["cells"][0] for r in section(report, "Also this month")["rows"]], [
+            "Not final yet and may change: Lazada Nov 2026, Lazada Dec 2026, Shopee Dec 2026.",
+            "Documents changed in AutoCount later and not in these figures: Oct 2026 (3)."])
+        quiet = self.made_up("2026-12", {"2026-11": "1.00", "2026-12": "1.00"})
+        self.assertEqual([s["heading"] for s in quiet["sections"]],
+                         ["By channel", "Against target", "Month by month since Aug 2026", "By brand"])
+
+    def test_a_long_list_of_changed_months_says_how_many_more(self):
+        # A bullet holds 120 characters: the list is never cut in the middle.
+        months = ["2026-%02d" % n for n in range(8, 13)] + ["2027-01", "2027-02"]
+        report = self.made_up("2027-02", {k: "1.00" for k in months}, changed={k: {"documents": 12} for k in months})
+        (row,) = section(report, "Also this month")["rows"]
+        self.assertEqual(row["cells"], ["Documents changed in AutoCount later and not in these figures: "
+                                        "Aug 2026 (12), Sep 2026 (12), Oct 2026 (12) and 4 more."])
+
+    def test_last_months_figure_revised_since_it_was_sent(self):
+        october = self.expected(start=date(2026, 10, 1), end=date(2026, 10, 31))
+        for shown, said in ((october - Decimal("12.50"), True), (october - Decimal("0.99"), False), (None, False)):
+            with self.subTest(shown=shown):
+                text = json.dumps(self.real(shown)[0]["report"])
+                line = "Oct 2026 was revised from S$%s to S$%s since last month's email." % (m(shown or 0), m(october))
+                self.assertEqual(line in text, said)
+                self.assertEqual("revised" in text, said)
+
+    def test_sales_only_and_no_private_field(self):
+        text = json.dumps(self.real()[0])
+        for bad in PrivacyTests.FORBIDDEN + ["cost", "margin", "profit", "SGD", "#8", "#9"]:
+            with self.subTest(forbidden=bad):
+                self.assertNotIn(bad, text)
+        (note,) = self.real()[0]["report"]["notes"]
+        self.assertEqual(note, "Ex-GST, AutoCount, all channels, as read at 02:40 on Mon 7 Dec. Definitions: sales_weekly.md")
+
+
+class MonthlyRunTests(Base):
+    """The monthly email's checks, sending, retries and holds, on Monday 7 Dec (due for November)."""
+
+    def job(self, now=NOW, poster=None, month=None, monthly_from_day=None, **kw):
+        return sw.SalesWeeklyRun(self.f.settings(monthly_from_day=monthly_from_day, **kw), now,
+                                 poster=poster or FakePoster(), cred_reader=fake_cred, month=month)
+
+    def state(self):
+        return json.loads((self.f.record / sw.STATE_FILE).read_text(encoding="utf-8"))
+
+    def test_one_read_sends_the_weekly_then_the_monthly_once(self):
+        poster, reads = FakePoster(), []
+        job = self.job(poster=poster)
+        job.reader = lambda *a: reads.append(1) or sw.read_snapshot(*a)
+        code, summary = job.run()
+        self.assertEqual((code, summary["sent"], summary["monthly"]["sent"]), (0, ["SALES_WEEKLY_ALL"], ["SALES_MONTHLY_ALL"]))
+        self.assertEqual(len(reads), 1)
+        weekly, monthly = (c["event"] for c in poster.calls)
+        self.assertEqual((weekly["schema"], weekly["notices"][0]["kind"]), ("xb.sales_weekly.v1", "SALES_WEEKLY_ALL"))
+        self.assertEqual({k: v for k, v in monthly.items() if k not in ("notices", "run_id")},
+                         {"schema": "xb.sales_monthly.v1", "event": "sales_monthly", "month": NOV, "outcome": "send",
+                          "hold_code": None, "held_channel": None})
+        self.assertRegex(monthly["run_id"], r"^sm-20261207T090000-[0-9a-f]{6}$")
+        self.assertEqual([n["ref"] for n in monthly["notices"]], ["month:2026-11"])
+        net = self.expected(start=date(2026, 11, 1), end=date(2026, 11, 30))
+        self.assertEqual(Decimal(self.state()["months"][NOV]["sent"]["SALES_MONTHLY_ALL"]["net"]), net)
+        record = json.loads((self.f.record / "sales_monthly_2026-11.json").read_text(encoding="utf-8"))
+        self.assertEqual((record["month"], record["outcome"], record["posts"]),
+                         (NOV, "send", [{"post": "SALES_MONTHLY_ALL", "result": "posted"}]))
+        again = FakePoster()
+        code, summary = self.job(datetime(2026, 12, 14, 9, 0), again, month=NOV).run()
+        self.assertEqual((code, summary["outcome"], again.calls), (0, "already_sent", []))
+
+    def test_a_failed_monthly_post_is_retried_alone(self):
+        code, summary = self.job(poster=FakePoster([200, 400])).run()
+        self.assertEqual((code, summary["sent"], summary["monthly"]["failed"]),
+                         (sw.EXIT_POST_FAILED, ["SALES_WEEKLY_ALL"], ["SALES_MONTHLY_ALL"]))
+        poster = FakePoster()
+        code, summary = self.job(datetime(2026, 12, 7, 10, 0), poster).run()
+        self.assertEqual((code, summary["outcome"], summary["monthly"]["sent"]), (0, "already_sent", ["SALES_MONTHLY_ALL"]))
+        self.assertEqual([c["event"]["schema"] for c in poster.calls], ["xb.sales_monthly.v1"])
+
+    def test_not_due_leaves_no_trace(self):
+        code, summary = self.job(monthly_from_day=8).run()
+        self.assertEqual((code, summary["sent"]), (0, ["SALES_WEEKLY_ALL"]))
+        self.assertNotIn("monthly", summary)
+        self.assertNotIn("months", self.state())
+
+    def test_a_fault_in_the_item_file_holds_only_the_monthly(self):
+        def cut_a_cent(data):
+            first = data["row_fields"].index("day"), data["row_fields"].index("net_sale")
+            target = next(r for r in data["rows"] if r[first[0]] == 40)  # 10 Nov
+            target[first[1]] -= 1
+
+        def rename_channel(data):
+            data["channels"][0]["name"] = "kiosk"
+
+        cases = (
+            (lambda: self.f.edit_item_days(cut_a_cent), sw.HOLD_TIE_OUT, "brands"),
+            (lambda: self.f.edit_item_days(lambda d: d.update(as_of_local="2026-12-06T02:40:00")), sw.HOLD_STALE, "files"),
+            (lambda: self.f.edit_item_days(lambda d: None, refresh_manifest=False), sw.HOLD_TIE_OUT, "files"),
+            (lambda: self.f.edit_item_days(lambda d: d.pop("items")), sw.HOLD_UNREADABLE, "files"),
+            (lambda: self.f.edit_item_days(lambda d: d["rows"][0].__setitem__(2, -1)), sw.HOLD_UNREADABLE, "files"),
+            (lambda: self.f.edit_item_days(lambda d: d.update(schema="other")), sw.HOLD_UNREADABLE, "files"),
+            (lambda: self.f.edit_item_days(rename_channel), sw.HOLD_UNREADABLE, "files"),
+            (lambda: (self.f.finance / "sales_item_days.json.gz").unlink(), sw.HOLD_FILES_MISSING, "files"),
+        )
+        for number, (break_it, code, part) in enumerate(cases):
+            with self.subTest(case=number):
+                self.f = S2Folders(self.s2, tempfile.mkdtemp(dir=self.tmp))
+                break_it()
+                early = FakePoster()
+                exit_code, summary = self.job(datetime(2026, 12, 7, 11, 0), early).run()
+                self.assertEqual((exit_code, summary["outcome"], summary["sent"]), (0, "send", ["SALES_WEEKLY_ALL"]))
+                self.assertEqual((summary["monthly"]["outcome"], summary["monthly"]["hold_code"],
+                                  summary["monthly"]["held_channel"]), ("held", code, part))
+                self.assertEqual(len(early.calls), 1)
+                final = FakePoster()
+                self.job(datetime(2026, 12, 7, 12, 0), final).run()
+                (held,) = [c["event"] for c in final.calls]
+                self.assertEqual((held["schema"], held["month"], held["outcome"], held["hold_code"], held["held_channel"],
+                                  held["notices"]), ("xb.sales_monthly.v1", NOV, "held", code, part, []))
+                again = FakePoster()
+                self.job(datetime(2026, 12, 14, 12, 0), again, month=NOV).run()
+                self.assertNotIn(code, [c["event"]["hold_code"] for c in again.calls])  # alerted once per code
+
+    def test_a_weekly_fault_holds_both(self):
+        self.f.set_as_of("2026-12-06T23:00:00")
+        poster = FakePoster()
+        code, summary = self.job(datetime(2026, 12, 7, 12, 0), poster).run()
+        self.assertEqual((code, summary["hold_code"], summary["monthly"]["hold_code"]), (0, sw.HOLD_STALE, sw.HOLD_STALE))
+        self.assertEqual([(c["event"]["event"], c["event"]["outcome"]) for c in poster.calls],
+                         [("sales_weekly", "held"), ("sales_monthly", "held")])
+
+    def test_a_month_not_finished_when_the_files_were_read_is_held(self):
+        # By hand on Tue 1 Dec 01:00 with files read on Mon 30 Nov: good for the week, not for November.
+        snap = sw.Snapshot(datetime(2026, 11, 30, 2, 40), date(2026, 11, 29), DATA_FROM, {c: [] for c in sw.CHANNELS}, [],
+                           {}, ("2026-10", NOV), {})
+        job = self.job(datetime(2026, 12, 1, 1, 0), month=NOV)
+        job.reader = lambda *a: snap
+        code, summary = job.run()
+        self.assertEqual((summary["month"], summary["outcome"], summary["hold_code"], summary["held_channel"]),
+                         (NOV, "held", sw.HOLD_STALE, "files"))
+
+    def test_a_month_the_feed_does_not_hold_is_held(self):
+        # Without the feed's month row nothing tied the month's channels to it.
+        for month in ("2026-10", NOV):
+            with self.subTest(month=month):
+                self.f = S2Folders(self.s2, tempfile.mkdtemp(dir=self.tmp))
+                feed = self.f.load(sw.FEED_FILE)
+                feed["stores"]["months"] = [r for r in feed["stores"]["months"] if r["month"] != month]
+                self.f.save(sw.FEED_FILE, feed)
+                _, summary = self.job().run()
+                self.assertEqual((summary["outcome"], summary["monthly"]["hold_code"], summary["monthly"]["held_channel"]),
+                                 ("send", sw.HOLD_FILES_MISSING, "files"))
+
+    def test_the_revised_figure_comes_from_last_months_state(self):
+        self.f.record.mkdir(parents=True)
+        months = {"2026-10": {"sent": {"SALES_MONTHLY_ALL": {"at": "2026-11-09T09:00:00", "net": "1.00"}}, "held_posted": []}}
+        (self.f.record / sw.STATE_FILE).write_text(json.dumps({"schema": sw.STATE_SCHEMA, "weeks": {}, "months": months}),
+                                                   encoding="utf-8")
+        poster = FakePoster()
+        self.job(poster=poster).run()
+        bullets = [r["cells"][0] for r in section(poster.calls[1]["event"]["notices"][0]["report"], "Also this month")["rows"]]
+        self.assertTrue(any(b.startswith("Oct 2026 was revised from S$1.00 to S$") for b in bullets), bullets)
+
+    def test_state_keeps_thirteen_months_and_a_damaged_one_is_never_overwritten(self):
+        self.f.record.mkdir(parents=True)
+        slot = {"sent": {}, "held_posted": []}
+        months = {"20%02d-%02d" % (25 + n // 12, n % 12 + 1): slot for n in range(9, 22)}  # Oct 2025 - Oct 2026
+        path = self.f.record / sw.STATE_FILE
+        path.write_text(json.dumps({"schema": sw.STATE_SCHEMA, "weeks": {}, "months": months}), encoding="utf-8")
+        self.job().run()
+        kept = sorted(self.state()["months"])
+        self.assertEqual((len(kept), kept[0], kept[-1]), (13, "2025-11", NOV))
+        for bad in ([], {"2026-10": {"sent": []}}, {"2026-10": 1}):
+            with self.subTest(bad=bad):
+                text = json.dumps({"schema": sw.STATE_SCHEMA, "weeks": {}, "months": bad})
+                path.write_text(text, encoding="utf-8")
+                poster = FakePoster()
+                _, summary = self.job(datetime(2026, 12, 7, 12, 0), poster).run()
+                self.assertEqual((summary["hold_code"], summary["held_channel"]), (sw.HOLD_UNREADABLE, "state"))
+                self.assertEqual([c["event"]["event"] for c in poster.calls], ["sales_weekly"])  # one alert, one cause
+                self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+    def test_commands_by_hand(self):
+        from contextlib import redirect_stdout
+        config = Path(self.tmp) / "settings.json"
+        raw = SettingsTests.raw(SettingsTests(), finance_folder=str(self.f.finance), sales_folder=str(self.f.sales),
+                                record_dir=str(self.f.record))
+        config.write_text(json.dumps(raw), encoding="utf-8")
+        event = Path(self.tmp) / "event.json"
+        poster = FakePoster()
+
+        def main(*args, now=NOW):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = sw.main([args[0], "--config", str(config), *args[1:]], now=now, poster=poster, cred_reader=fake_cred)
+            self.assertNotRegex(out.getvalue(), r"\d+\.\d\d")
+            return code, json.loads(out.getvalue())
+
+        code, both = main("check")
+        self.assertEqual((code, both["outcome"], both["monthly"]["outcome"]), (0, "send", "send"))
+        # By hand, any day of the next month, before or after the scheduled Monday.
+        code, one = main("check", "--month", NOV, "--write-event", str(event), now=datetime(2026, 12, 7, 10, 0))
+        self.assertEqual((code, one["month"], [n["kind"] for n in one["notices"]]), (0, NOV, ["SALES_MONTHLY_ALL"]))
+        self.assertEqual(json.loads(event.read_text(encoding="utf-8"))["schema"], "xb.sales_monthly.v1")
+        self.assertFalse(self.f.record.exists())
+        self.assertEqual(poster.calls, [])
+        for bad in ("2026-10", "2026-12", "2026-11-01", "11-2026", "x"):
+            with self.subTest(bad=bad):
+                self.assertEqual(main("run", "--month", bad), (sw.EXIT_SETTINGS, {"ok": False, "code": "month_not_last_month"}))
+        self.assertEqual(poster.calls, [])
+        code, sent = main("run", "--month", NOV)
+        self.assertEqual((code, sent["sent"]), (0, ["SALES_MONTHLY_ALL"]))
+        self.assertEqual([c["event"]["event"] for c in poster.calls], ["sales_monthly"])
 
 
 class RunTests(Base):
@@ -1400,6 +1775,14 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(self.code(self.raw(channel_emails=bad)), "settings_channel_emails_invalid")
 
+    def test_monthly_from_day_is_optional_and_starts_on_the_third(self):
+        self.assertEqual(json.loads(EXAMPLE.read_text(encoding="utf-8"))["monthly_from_day"], 3)
+        self.assertEqual(sw.parse_settings(self.raw())["monthly_from_day"], 3)
+        self.assertEqual(sw.parse_settings(self.raw(monthly_from_day=14))["monthly_from_day"], 14)
+        for bad in (1, 15, "3", True, None):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.code(self.raw(monthly_from_day=bad)), "settings_monthly_from_day_invalid")
+
     def test_record_dir_inside_the_repository_is_refused(self):
         # G2 round 1 L4: the record holds the full reports.
         self.assertEqual(self.code(self.raw(record_dir=str(ROOT / ".tmp" / "sales-record"))),
@@ -1683,6 +2066,12 @@ class RendererParityTests(Base):
         self.assertEqual(self.js_problems(reports), [""] * 5)
         self.assertEqual([sw.report_problem(r) for r in reports], [""] * 5)
 
+    def test_the_monthly_report_passes_the_real_renderer(self):
+        snap = self.snapshot()
+        brands = sw.read_brand_months(self.f.settings(), snap, ("2026-10", NOV))
+        notice, _ = sw.build_monthly_notice(snap, NOV, brands, Decimal("1.00"))
+        self.assertEqual(self.js_problems([notice["report"]]), [""])
+
     def test_broken_reports_are_refused_by_both(self):
         base = self.notices()[sw.KIND_SHOPIFY]["report"]
         broken = []
@@ -1860,6 +2249,13 @@ class InstallerStaticTests(unittest.TestCase):
         self.assertRegex(self.text, r'\[string\]\$TaskPath = "\\XB\\"')
         self.assertIn('Join-Path $RepoRoot "scripts\\sales_weekly.py"', self.code)
         self.assertIn("separate owner OK", self.text)
+
+    def test_the_task_description_says_what_a_run_sends(self):
+        # PR 555 G2 L2: it still said the task posts five reports.
+        (description,) = re.findall(r'^\$description = "(.*)"$', self.text, re.MULTILINE)
+        self.assertNotIn("five", description)
+        for words in ("weekly All channels report", "monthly one", "Created disabled; see docs/sales_weekly.md."):
+            self.assertIn(words, description)
 
     def test_monday_hourly_to_noon_disabled_from_a_pinned_clone(self):
         self.assertIn("New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At $startAt", self.code)

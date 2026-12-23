@@ -88,8 +88,10 @@ KINDS = {
     "SALES_WEEKLY_JBM": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
     "SALES_WEEKLY_MARKETPLACE": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
     "SALES_WEEKLY_ALL": ("Weekly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
+    # The monthly All channels report (#292), same roles.
+    "SALES_MONTHLY_ALL": ("Monthly sales", ["DIRECTOR", "SALES_LEAD"], ["OWNER"]) + SALES,
 }
-SALES_KINDS = [k for k in KINDS if k.startswith("SALES_WEEKLY_")]
+SALES_KINDS = [k for k in KINDS if k.startswith("SALES_")]
 ACCOUNT_KINDS = [k for k in KINDS if k not in SALES_KINDS]
 TEST_INBOX = "ops-inbox@example.com"
 ROLE_ADDRESS = {
@@ -471,7 +473,7 @@ class AccountsNoticeEmailShapeTests(unittest.TestCase):
         for text in list(KINDS) + list(SETTING_PLACEHOLDERS.values()) + [
                 TABLE_PLACEHOLDER, "NOTICE_DUPLICATE", "NOTICE_FLOOD", "NOTICE_SETTINGS", "NOTICE_LOG_READ_FAILED",
                 "NOTICE_INTERNAL", "Rollback", "test_mode", "live_kinds", "[XB sales TEST]",
-                "Sales Weekly - Send Report", "INTAKE_TRIAL", "Intake trial copy", "trial:<source>-"]:
+                "Sales Reports - Send", "INTAKE_TRIAL", "Intake trial copy", "trial:<source>-"]:
             self.assertIn(text, runbook)
         doc = TABLE_DOC.read_text(encoding="utf-8")
         for text in ("`ACCOUNTS`", "`ACCOUNTS-TEST`", "`held`", "NOTICE_DUPLICATE"):

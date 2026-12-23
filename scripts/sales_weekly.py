@@ -1,4 +1,4 @@
-"""Weekly sales-by-channel reports from the nightly AC2 sales files (#246 slice SW1).
+"""Weekly and monthly sales-by-channel reports from the nightly AC2 sales files (#246 slice SW1, #292).
 
 Runs on the server PC as the scheduled task \\XB\\XB-SalesWeekly (Monday 09:00, again hourly to
 12:00). It only READS the files the nightly AC2 sales extract (S2) delivers through Google Drive
@@ -9,6 +9,9 @@ for desktop:
                    as_of_local, data_from, stores and each month's platform status are used; no
                    cost or margin field is ever read into an output)
   sales folder:    sales_lines_<YYYY-MM>.csv, every month listed in the manifest
+
+For the monthly report only, also sales_item_days.json.gz (finance folder): each item's brand and its net
+sales per day. That file holds cost; no cost field is read.
 
 It checks that the data is fresh and complete (freshness, run status, file hashes against the
 manifest, and every channel's weekly and monthly totals against the S2 feed, to the cent). If any
@@ -22,10 +25,16 @@ secret from Windows Credential Manager). Python never sends email; n8n hands eac
 shared accounts notice sender.
 A notice whose POST fails is retried on the next run; notices already accepted are not resent.
 
+The monthly All channels report (`xb.sales_monthly.v1`) covers the month just closed. It goes with the weekly
+report on the first Monday from the setting `monthly_from_day` (the 3rd), from the same read. It has its own
+extra checks and its own place in the state file, so a fault in it never holds the weekly report.
+
 Commands:
   check-settings --config FILE             validate the settings file only
-  check --config FILE [--write-event FILE]  read and check, print the verdict; posts and records nothing
-  run --config FILE                        the scheduled run
+  check --config FILE [--month YYYY-MM] [--write-event FILE]
+                                           read and check, print the verdict; posts and records nothing
+  run --config FILE [--month YYYY-MM]      the scheduled run; --month (last month only) does just that
+                                           month's report, by hand, on any day
   recon --sales-folder DIR --week-end YYYY-MM-DD --shopify-orders FILE [--apps-script FILE]
         --adjustment-code CODE --out FILE   offline Shopify reconciliation (private report)
 
@@ -60,6 +69,7 @@ SGT = timezone(timedelta(hours=8))
 
 SETTINGS_SCHEMA = "xb.sales_weekly.settings.v1"
 EVENT_SCHEMA = "xb.sales_weekly.v1"
+MONTHLY_EVENT_SCHEMA = "xb.sales_monthly.v1"
 STATE_SCHEMA = "xb.sales_weekly.state.v1"
 RECORD_SCHEMA = "xb.sales_weekly.record.v1"
 RECON_ORDERS_SCHEMA = "xb.shopify_orders_week.v1"
@@ -71,6 +81,9 @@ FEED_FILE = "sales_margin_feed.json"
 # The same feed gzipped (#246 L8-B). Read first when the manifest lists it; the .json stays the
 # fallback for runs that wrote only the .json.
 FEED_GZ_FILE = FEED_FILE + ".gz"
+# Per item and day, with each item's brand (docs/autocount2-automation/sales_margin_runbook.md).
+ITEM_DAYS_FILE = "sales_item_days.json.gz"
+ITEM_DAYS_SCHEMA = "xb.ac2.sales_item_days"
 STATE_FILE = "sales_weekly_state.json"
 SALES_CSV_RE = re.compile(r"^sales_lines_(\d{4}-\d{2})\.csv$")
 SALES_LINE_FIELDS = (
@@ -95,6 +108,7 @@ KIND_ALL = "SALES_WEEKLY_ALL"
 KINDS = (KIND_SHOPIFY, KIND_MG, KIND_JBM, KIND_MARKETPLACE, KIND_ALL)
 # What a run builds and sends unless the `channel_emails` setting is true (owner decision INT-AUT292-010).
 DEFAULT_KINDS = (KIND_ALL,)
+KIND_MONTHLY = "SALES_MONTHLY_ALL"
 
 # Hold codes (closed list; the n8n send workflow checks them).
 HOLD_FILES_MISSING = "files_missing"
@@ -104,8 +118,8 @@ HOLD_STALE = "stale_data"
 HOLD_TIE_OUT = "tie_out"
 HOLD_REPORT_INVALID = "report_invalid"
 HOLD_CODES = (HOLD_FILES_MISSING, HOLD_UNREADABLE, HOLD_RUN_FAILED, HOLD_STALE, HOLD_TIE_OUT, HOLD_REPORT_INVALID)
-# held_channel values: a channel, "files" (manifest, hashes, status), "state" or "report".
-HELD_CHANNELS = CHANNELS + ("files", "state", "report")
+# held_channel values: a channel, "files" (manifest, hashes, status), "state", "report" or "brands" (monthly).
+HELD_CHANNELS = CHANNELS + ("files", "state", "report", "brands")
 
 EXIT_OK = 0
 EXIT_POST_FAILED = 1
@@ -122,6 +136,13 @@ REFUND_ROWS = 24
 MONTH_ROWS = 24
 ITEM_CHARS = 60
 STATE_WEEKS_KEPT = 12
+STATE_MONTHS_KEPT = 13
+MONTHLY_MONTHS = 12
+MONTHLY_BRANDS = 20
+# A scheduled run sends the monthly report on a Monday from `monthly_from_day` to this day, so a held month is
+# tried again the next Monday, and a task first moved to this version late in a month sends no old report.
+MONTHLY_FROM_DAY = 3
+MONTHLY_LAST_DAY = 20
 
 # --------------------------------------------------------------------------------------------- #
 # Settings (default-deny: exact keys, every value checked)
@@ -129,8 +150,8 @@ STATE_WEEKS_KEPT = 12
 
 SETTINGS_KEYS = {"schema", "finance_folder", "sales_folder", "record_dir", "max_data_age_hours",
                  "final_attempt_hour", "shopify_adjustment_item_codes", "send"}
-# Optional, so a settings file written before the key existed stays valid. Missing means false.
-OPTIONAL_SETTINGS_KEYS = {"channel_emails"}
+# Optional, so a settings file written before the key existed stays valid. Missing means false and the 3rd.
+OPTIONAL_SETTINGS_KEYS = {"channel_emails", "monthly_from_day"}
 SEND_KEYS = {"enabled", "webhook_url", "auth_header_name", "secret_credential_target", "timeout_seconds"}
 # Loopback only: the request carries the webhook secret, so it must never leave this PC.
 WEBHOOK_RE = re.compile(r"^http://(127\.0\.0\.1|localhost):[0-9]{2,5}/webhook/[A-Za-z0-9_-]{8,128}$")
@@ -183,6 +204,9 @@ def parse_settings(raw):
     channel_emails = raw.get("channel_emails", False)
     _require(isinstance(channel_emails, bool), "settings_channel_emails_invalid")
     s["kinds"] = KINDS if channel_emails else DEFAULT_KINDS
+    s["monthly_from_day"] = raw.get("monthly_from_day", MONTHLY_FROM_DAY)
+    # Up to the 14th: the first Monday from then is always on or before MONTHLY_LAST_DAY.
+    _require(_int_in(s["monthly_from_day"], 2, 14), "settings_monthly_from_day_invalid")
     send = raw["send"]
     _require(isinstance(send, dict) and set(send) == SEND_KEYS, "settings_send_keys")
     _require(isinstance(send["enabled"], bool), "settings_send_enabled")
@@ -278,7 +302,8 @@ def change_cell(this, prior):
     p = pct(this, prior)
     if p is None:
         return "new" if (prior == 0 and this > 0) else "-"
-    return "{}{}%".format("+" if p >= 0 else "", p)
+    # Under 0.05% either way rounds to zero: no sign (a tiny fall is Decimal("-0.0")).
+    return "0.0%" if p == 0 else "{}{}%".format("+" if p > 0 else "", p)
 
 
 def change_delta(this, prior):
@@ -333,6 +358,23 @@ def month_bounds(month):
     first = date(int(month[:4]), int(month[5:7]), 1)
     nxt = date(first.year + (first.month == 12), first.month % 12 + 1, 1)
     return first, nxt - timedelta(days=1)
+
+
+def month_before(day):
+    """The calendar month before the one `day` is in, as YYYY-MM."""
+    return (day.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+
+
+def month_label(month):
+    return month_bounds(month)[0].strftime("%b %Y")
+
+
+def monthly_due(day, from_day):
+    """The month a scheduled run on `day` also reports, or None. It goes by that week's Monday, so a run by
+    hand later in the week does what Monday's run did."""
+    monday = last_sunday(day) + timedelta(days=1)
+    due = monday.month == day.month and from_day <= monday.day <= MONTHLY_LAST_DAY
+    return month_before(day) if due else None
 
 
 def months_between(first, last):
@@ -402,7 +444,10 @@ class Hold(Exception):
         self.channel = channel
 
 
-Snapshot = namedtuple("Snapshot", "as_of week_end data_from lines feed_weeks month_status")
+# feed_months: the months whose store figures the lines were tied to. changed: {month: the feed's
+# changed_since_final, unchecked} (monthly report only, so an odd value never holds the weekly one).
+Snapshot = namedtuple("Snapshot", "as_of week_end data_from lines feed_weeks month_status feed_months changed",
+                      defaults=((), {}))
 
 
 def _read_bytes(path):
@@ -425,8 +470,11 @@ def read_feed(fin, finance_outputs):
 
 def feed_text(published, name):
     """The feed's JSON bytes: the .gz decompressed (bounded), the .json as is."""
-    if name != FEED_GZ_FILE:
-        return published
+    return gunzip(published) if name == FEED_GZ_FILE else published
+
+
+def gunzip(published):
+    """The decompressed bytes, bounded; Hold when damaged or too big."""
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(published)) as fh:
             data = fh.read(MAX_FILE_BYTES + 1)
@@ -615,7 +663,74 @@ def read_snapshot(settings, now):
             first, last = month_bounds(row["month"])
             if not _tie(lines_by_channel, first, last, dict(row["views"][name], name=name)):
                 raise Hold(HOLD_TIE_OUT, name)
-    return Snapshot(as_of, week_end, data_from, lines_by_channel, feed_weeks, month_status)
+    return Snapshot(as_of, week_end, data_from, lines_by_channel, feed_weeks, month_status,
+                    tuple(row["month"] for row in feed_months),
+                    {entry["month"]: entry.get("changed_since_final") for entry in feed["months"]})
+
+
+def read_brand_months(settings, snap, months):
+    """{month: {brand: net sales}} for `months`, from the per-item file of the same nightly run as `snap`.
+    The key None holds what is on no item (discounts on a document without a product). Raises Hold unless every
+    month and channel adds up to the checked sales lines to the cent."""
+    fin = Path(settings["finance_folder"])
+    manifest = _json(_read_bytes(fin / MANIFEST_FILE))
+    outputs = manifest.get("outputs")
+    listed = outputs.get("finance") if isinstance(outputs, dict) else None
+    if not isinstance(listed, dict) or ITEM_DAYS_FILE not in listed:
+        raise Hold(HOLD_FILES_MISSING, "files")
+    published = _read_bytes(fin / ITEM_DAYS_FILE)
+    if hashlib.sha256(published).hexdigest() != listed[ITEM_DAYS_FILE]:
+        raise Hold(HOLD_TIE_OUT, "files")
+    data = _json(gunzip(published))
+    if {_as_of(manifest.get("as_of_local")), _as_of(data.get("as_of_local"))} != {snap.as_of}:
+        raise Hold(HOLD_STALE, "files")
+    try:
+        by_brand, by_channel = _brand_cents(data, months)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, OverflowError):
+        raise Hold(HOLD_UNREADABLE, "files") from None
+    for month in months:
+        nets = [figures(snap.lines[c], *month_bounds(month))["net"] for c in CHANNELS]
+        if [cents(n) for n in nets] != [Decimal(by_channel[(month, c)]).scaleb(-2) for c in CHANNELS]:
+            raise Hold(HOLD_TIE_OUT, "brands")
+    return {month: {brand: Decimal(v).scaleb(-2) for brand, v in by_brand[month].items()} for month in months}
+
+
+def _whole(value, low=None):
+    if isinstance(value, bool) or not isinstance(value, int) or (low is not None and value < low):
+        raise ValueError
+    return value
+
+
+def _brand_cents(data, months):
+    """({month: {brand: cents}}, {(month, channel): cents}) from the per-item file. Columns are found by name;
+    only the item's brand, a row's day, channel, item and net sale, and the unallocated discounts are read."""
+    if data["schema"] != ITEM_DAYS_SCHEMA:
+        raise ValueError
+    channels = [c["name"] for c in data["channels"]]
+    if not set(channels) <= set(CHANNELS):
+        raise ValueError
+    brand_at = data["item_fields"].index("brand")
+    brands = [ascii_text(item[brand_at], ITEM_CHARS) or "(no brand)" for item in data["items"]]
+    start = date.fromisoformat(data["data_from"])
+    month_of_day = {(first + timedelta(days=n) - start).days: month for month in months
+                    for first, last in (month_bounds(month),) for n in range((last - first).days + 1)}
+    by_brand, by_channel = {month: defaultdict(int) for month in months}, defaultdict(int)
+
+    def add(month, channel, brand, amount):
+        by_brand[month][brand] += _whole(amount)
+        by_channel[(month, channels[_whole(channel, 0)])] += amount
+
+    day_at, channel_at, item_at, net_at = (data["row_fields"].index(f) for f in ("day", "channel", "item", "net_sale"))
+    for row in data["rows"]:
+        month = month_of_day.get(_whole(row[day_at], 0))
+        brand = brands[_whole(row[item_at], 0)]
+        if month:
+            add(month, row[channel_at], brand, row[net_at])
+    month_at, channel_at, off_item_at = (data["unallocated_fields"].index(f) for f in ("month", "channel", "discounts"))
+    for row in data["unallocated"]:
+        if row[month_at] in by_brand:
+            add(row[month_at], row[channel_at], None, row[off_item_at])
+    return by_brand, by_channel
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -715,6 +830,9 @@ class ReportContext:
         return "Last week's figure was revised from %s to %s after later documents reached AutoCount." % (
             money_sgd(shown), money_sgd(prior_net))
 
+    def when(self):
+        return "week to %s" % short_day(self.end)
+
     def period(self):
         return "Week to %s - S$ ex-GST - AutoCount - compared with the week to %s" % (
             day_label(self.end), short_day(self.prior_end))
@@ -725,9 +843,9 @@ class ReportContext:
         return "as read at %s on %s %d %s" % (a.strftime("%H:%M"), a.strftime("%a"), a.day, a.strftime("%b"))
 
     def title(self, name, this, prior):
-        """The outcome in plain words with the week's date (G2 L1): the report title and the subject tail.
+        """The outcome in plain words with the period (G2 L1): the report title and the subject tail.
         "Shopify week to 6 Dec: S$12,341 net sales, +8.1%"; "JBM store week to 6 Dec: no sales"."""
-        when = "%s week to %s" % (name, short_day(self.end))
+        when = "%s %s" % (name, self.when())
         if this["net"] == 0 and not this["documents"]:
             return when + ": no sales"
         change = change_cell(this["net"], prior["net"])
@@ -736,6 +854,42 @@ class ReportContext:
     def note(self, basis):
         """The report's one small-print line (G2 L2): the basis, the real read time and the definitions doc."""
         return "%s, %s. Definitions: %s" % (basis, self.read_at(), DEFINITIONS)
+
+
+class MonthReportContext(ReportContext):
+    """The same lookups for one closed month against the month before."""
+
+    def __init__(self, snap, month, shown):
+        super().__init__(snap, (), {KIND_MONTHLY: shown})
+        self.month = month
+        self.start, self.end = month_bounds(month)
+        self.prior_month = month_before(self.start)
+
+    def when(self):
+        return month_label(self.month)
+
+    def period(self):
+        return "%s - S$ ex-GST - AutoCount - compared with %s" % (month_label(self.month), month_label(self.prior_month))
+
+    def restated(self, kind, prior_net):
+        shown = self.shown.get(kind)
+        if shown is None or abs(prior_net - shown) < RESTATED_MIN:
+            return None
+        return "%s was revised from %s to %s since last month's email." % (
+            month_label(self.prior_month), money_sgd(shown), money_sgd(prior_net))
+
+    def changed_later(self, months):
+        """["Oct 2026 (3)"]: months the nightly job no longer re-reads, with documents changed in AutoCount since."""
+        found = []
+        for m in months:
+            entry = self.snap.changed.get(m)
+            if entry is None:
+                continue
+            if not isinstance(entry, dict) or not _int_in(entry.get("documents"), 0, 10 ** 7):
+                raise Hold(HOLD_UNREADABLE, "files")
+            if entry["documents"]:
+                found.append("%s (%d)" % (month_label(m), entry["documents"]))
+        return found
 
 
 def _trend_section(ctx, channels, heading="Last 8 weeks"):
@@ -805,11 +959,22 @@ def _kpi(label, value, this=None, prior=None, tone=None, note=None):
 STATUS = "INFO"
 DEFINITIONS = "sales_weekly.md"
 ALSO = "Also this week"
+NOT_FINAL = "Not final yet and may change: %s."
 
 
-def _also(facts):
-    """The "Also this week" bullets, or no section when the tables already show everything."""
-    return [_bullets(ALSO, facts)] if facts else []
+def _listed(sentence, items):
+    """`sentence` with the items, as many as fit one bullet, then "and N more"."""
+    text = sentence % ", ".join(items)
+    for n in range(len(items) - 1, 0, -1):
+        if len(text) <= R_MAX_CELL:
+            break
+        text = sentence % ("%s and %d more" % (", ".join(items[:n]), len(items) - n))
+    return text
+
+
+def _also(facts, heading=ALSO):
+    """The "Also this week" (or month) bullets, or no section when the tables already show everything."""
+    return [_bullets(heading, facts)] if facts else []
 
 
 def build_store(ctx, kind, view, name):
@@ -1036,68 +1201,80 @@ STORES = ("mg_pos", "jbm_pos")
 ONLINE = ("shopify", "marketplace")
 
 
+def _all_nets(ctx, first, last):
+    """{ALL_ROWS label: net sales from first to last}."""
+    return {label: figures(ctx.lines(c, p), first, last)["net"] for label, c, p in ALL_ROWS}
+
+
+def _split(nets):
+    """(stores, online, all) of {ALL_ROWS label: net}; all also holds Other / wholesale."""
+    def part(channels):
+        return sum((nets[label] for label, c, _ in ALL_ROWS if c in channels), ZERO)
+    return part(STORES), part(ONLINE), sum(nets.values(), ZERO)
+
+
+def _channel_section(this, prior, this_label, prior_label):
+    rows = [_figure_row(label, this[label], prior[label]) for label, _, _ in ALL_ROWS]
+    rows.append(_figure_row("Total", _split(this)[2], _split(prior)[2], style="total"))
+    return _table("By channel", [_col("Channel", "left"), _col(this_label), _col(prior_label), _col("Change")], rows)
+
+
+def _target_section(heading, nets, label, month):
+    """Net sales against the month's target. There is no target source yet, so both target columns show "-"
+    (owner decision INT-AUT292-010)."""
+    rows = [{"cells": [name, money(nets[name]), "-", "-"]} for name, _, _ in ALL_ROWS]
+    rows.append({"cells": ["Total", money(_split(nets)[2]), "-", "-"], "style": "total"})
+    return _table(heading, [_col("Channel", "left"), _col(label), _col("%s target" % month_bounds(month)[0].strftime("%b")),
+                            _col("Of target")], rows)
+
+
+def _percent_of(part, whole):
+    return "%s%%" % (part * 100 / whole).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) if whole > 0 else "-"
+
+
+def _all_kpis(this, prior):
+    (stores, online, total), (prior_stores, prior_online, prior_total) = _split(this), _split(prior)
+    return [
+        _kpi("All channels", money_whole(total), total, prior_total),
+        _kpi("Stores (MG + JBM)", money_whole(stores), stores, prior_stores),
+        _kpi("Online (Shopify + marketplace)", money_whole(online), online, prior_online),
+        _kpi("Online share", _percent_of(online, total), tone="none"),
+    ]
+
+
+def _all_documents(ctx):
+    """All channels has no document count of its own: a period with net 0 but sales on both sides is not "no sales"."""
+    return sum(figures(ctx.lines(c), ctx.start, ctx.end)["documents"] for c in CHANNELS)
+
+
 def _month_to_date_section(ctx):
-    """The month the week ends in, from its 1st to that Sunday. There is no target source yet, so both
-    target columns show "-" (owner decision INT-AUT292-010)."""
+    """The month the week ends in, from its 1st to that Sunday."""
     month, first, last, partial = ctx.months()[-1]
-    nets = [figures(ctx.lines(c, p), first, last)["net"] for _, c, p in ALL_ROWS]
-    rows = [{"cells": [label, money(net), "-", "-"]} for (label, _, _), net in zip(ALL_ROWS, nets)]
-    rows.append({"cells": ["Total", money(sum(nets, ZERO)), "-", "-"], "style": "total"})
-    name = month_bounds(month)[0].strftime("%b")
-    to_date = "%s to %s" % (name, ordinal(last.day)) if partial else "%s %s" % (name, month[:4])
-    return _table("Month to date by channel", [_col("Channel", "left"), _col(to_date), _col("%s target" % name),
-                                               _col("Of target")], rows)
+    label = "%s to %s" % (first.strftime("%b"), ordinal(last.day)) if partial else month_label(month)
+    return _target_section("Month to date by channel", _all_nets(ctx, first, last), label, month)
 
 
 def build_all(ctx):
-    this = {label: ctx.week(c, platform=p)["net"] for label, c, p in ALL_ROWS}
-    prior = {label: ctx.prior(c, platform=p)["net"] for label, c, p in ALL_ROWS}
-    total, prior_total = sum(this.values(), ZERO), sum(prior.values(), ZERO)
-    stores = this["MG POS"] + this["JBM POS"]
-    online = this["Shopify"] + this["Shopee"] + this["Lazada"]
-    rows = [{"cells": [label, money(this[label]), money(prior[label]), change_cell(this[label], prior[label])]}
-            for label, _, _ in ALL_ROWS]
-    rows.append({"cells": ["Total", money(total), money(prior_total), change_cell(total, prior_total)], "style": "total"})
-
-    def three(nets_by_channel):
-        s = sum((nets_by_channel[c] for c in STORES), ZERO)
-        o = sum((nets_by_channel[c] for c in ONLINE), ZERO)
-        return s, o, sum(nets_by_channel.values(), ZERO)
-
+    this, prior = _all_nets(ctx, ctx.start, ctx.end), _all_nets(ctx, week_start(ctx.prior_end), ctx.prior_end)
+    total, prior_total = _split(this)[2], _split(prior)[2]
     ends = ctx.trend_ends()
-    trend = [three({c: ctx.week(c, e)["net"] for c in CHANNELS}) for e in ends]
+    trend = [_split(_all_nets(ctx, week_start(e), e)) for e in ends]
     top = max((t[2] for t in trend), default=ZERO)
     trend_rows = []
     for i, e in enumerate(ends):
-        row = {"cells": [short_day(e), money(trend[i][0]), money(trend[i][1]), money(trend[i][2])],
-               "bar": _bar(trend[i][2], top)}
+        row = {"cells": [short_day(e)] + [money(v) for v in trend[i]], "bar": _bar(trend[i][2], top)}
         if i == 0:
             row["style"] = "band_navy"
         trend_rows.append(row)
     month_rows = []
     for m, first, last, partial in ctx.months():
-        s, o, a = three({c: ctx.month_net([c], first, last) for c in CHANNELS})
-        label = month_bounds(m)[0].strftime("%b %Y")
-        if partial:
-            label = "%s (to %s)" % (month_bounds(m)[0].strftime("%b"), ordinal(last.day))
-        row = {"cells": [label, money(s), money(o), money(a)]}
+        label = "%s (to %s)" % (first.strftime("%b"), ordinal(last.day)) if partial else month_label(m)
+        row = {"cells": [label] + [money(v) for v in _split(_all_nets(ctx, first, last))]}
         if partial:
             row["style"] = "muted"
         month_rows.append(row)
-    share_rows = []
-    for label, _, _ in ALL_ROWS:
-        share = (this[label] * 100 / total).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) if total > 0 else None
-        share_rows.append({"cells": [label, "%s%%" % share if share is not None else "-", money(this[label])],
-                           "bar": _bar(this[label], max(this.values()))})
-    online_share = (online * 100 / total).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP) if total > 0 else None
-    prior_stores = prior["MG POS"] + prior["JBM POS"]
-    prior_online = prior["Shopify"] + prior["Shopee"] + prior["Lazada"]
-    kpis = [
-        _kpi("All channels", money_whole(total), total, prior_total),
-        _kpi("Stores (MG + JBM)", money_whole(stores), stores, prior_stores),
-        _kpi("Online (Shopify + marketplace)", money_whole(online), online, prior_online),
-        _kpi("Online share", "%s%%" % online_share if online_share is not None else "-", tone="none"),
-    ]
+    share_rows = [{"cells": [label, _percent_of(this[label], total), money(this[label])],
+                   "bar": _bar(this[label], max(this.values()))} for label, _, _ in ALL_ROWS]
     headline = "All channels net sales %s, %s on the prior week." % (money_sgd(total), change_cell(total, prior_total))
     also = [x for x in (ctx.restated(KIND_ALL, prior_total),) if x]
     # Two facts the Shopify and Marketplace emails tell: said here too, as those emails are normally off.
@@ -1107,25 +1284,92 @@ def build_all(ctx):
                     "same amount)." % len(flagged))
     provisional = ctx.provisional([m for m, _, _, _ in ctx.months()])
     if provisional:
-        also.append("Not final yet and may change: %s." % ", ".join(provisional))
-    # All channels has no document count of its own: a week with net 0 but sales on both sides is not "no sales".
-    documents = sum(ctx.week(c)["documents"] for c in CHANNELS)
+        also.append(_listed(NOT_FINAL, provisional))
     report = {
-        "title": ctx.title("All channels", {"net": total, "documents": documents}, {"net": prior_total}),
+        "title": ctx.title("All channels", {"net": total, "documents": _all_documents(ctx)}, {"net": prior_total}),
         "status": STATUS,
         "period": ctx.period(),
         "headline": headline,
-        "kpis": kpis,
+        "kpis": _all_kpis(this, prior),
         "sections": [
-            _table("By channel", [_col("Channel", "left"), _col(range_label(ctx.start, ctx.end)),
-                                  _col(range_label(week_start(ctx.prior_end), ctx.prior_end)), _col("Change")], rows),
+            _channel_section(this, prior, range_label(ctx.start, ctx.end),
+                             range_label(week_start(ctx.prior_end), ctx.prior_end)),
             _month_to_date_section(ctx),
             _table("Last 8 weeks", [_col("Week to", "left"), _col("Stores"), _col("Online"), _col("All")], trend_rows,
                    intro="Newest first; the bar shows All against the largest week."),
-            _table("Month by month since %s" % month_bounds(ctx.months()[0][0])[0].strftime("%b %Y"),
+            _table("Month by month since %s" % month_label(ctx.months()[0][0]),
                    [_col("Month", "left"), _col("Stores"), _col("Online"), _col("All")], month_rows),
             _table("Share of sales this week", [_col("Channel", "left"), _col("Share"), _col("Net (S$)")], share_rows),
         ] + _also(also),
+        "notes": [ctx.note("Ex-GST, AutoCount, all channels")],
+    }
+    return report, total
+
+
+def _monthly_months_section(ctx):
+    """Up to 12 closed months, newest first. AutoCount 2 starts in Aug 2026; older AC1 sales have no channel and
+    are never added in."""
+    months = [(m, _split(_all_nets(ctx, first, last))) for m, first, last, _ in ctx.months()[-MONTHLY_MONTHS:]][::-1]
+    alls = [split[2] for _, split in months]
+    rows = [{"cells": [month_label(m)] + [money(v) for v in split], "bar": _bar(split[2], max(alls))} for m, split in months]
+    rows[0]["style"] = "band_navy"
+    intro = "Newest first; the bar shows All against the largest month. %s ranks %s of %d." % (
+        month_label(ctx.month), ordinal(1 + sum(1 for v in alls if v > alls[0])), len(alls))
+    heading = "Last 12 months"
+    if len(months) < MONTHLY_MONTHS:
+        since = ctx.snap.data_from
+        full = month_before(date(since.year + 1, since.month, 1))
+        heading = "Month by month since %s" % since.strftime("%b %Y")
+        intro += " 12 months from the %s report." % month_label(full)
+    return _table(heading, [_col("Month", "left"), _col("Stores"), _col("Online"), _col("All")], rows, intro=intro)
+
+
+def _brand_section(ctx, brands):
+    """The month's top brands, the rest in one row and the Total, which equals By channel's."""
+    this, prior = brands[ctx.month], brands[ctx.prior_month]
+    pairs = {b: (this.get(b, ZERO), prior.get(b, ZERO)) for b in set(this) | set(prior)}
+    off_item = pairs.pop(None, (ZERO, ZERO))
+    ranked = sorted((b for b, nets in pairs.items() if any(nets)), key=lambda b: (-pairs[b][0], -pairs[b][1], b))
+    rest = ranked[MONTHLY_BRANDS:]
+
+    def total(names):
+        return [sum((pairs[b][i] for b in names), ZERO) for i in (0, 1)]
+
+    rows = [_figure_row(b, *pairs[b]) for b in ranked[:MONTHLY_BRANDS]]
+    if rest:
+        rows.append(_figure_row("Other brands (%d)" % len(rest), *total(rest), style="muted"))
+    if any(off_item):
+        rows.append(_figure_row("Not on an item (discounts)", *off_item, style="muted"))
+    rows.append(_figure_row("Total", *(a + b for a, b in zip(total(ranked), off_item)), style="total"))
+    return _table("By brand", [_col("Brand", "left"), _col(month_label(ctx.month)), _col(month_label(ctx.prior_month)),
+                               _col("Change")], rows)
+
+
+def build_monthly(ctx, brands):
+    this = _all_nets(ctx, ctx.start, ctx.end)
+    prior = _all_nets(ctx, *month_bounds(ctx.prior_month))
+    total, prior_total = _split(this)[2], _split(prior)[2]
+    label, prior_label = month_label(ctx.month), month_label(ctx.prior_month)
+    shown_months = [m for m, _, _, _ in ctx.months()[-MONTHLY_MONTHS:]]
+    also = [x for x in (ctx.restated(KIND_MONTHLY, prior_total),) if x]
+    provisional = ctx.provisional(shown_months)
+    if provisional:
+        also.append(_listed(NOT_FINAL, provisional))
+    changed = ctx.changed_later(shown_months)
+    if changed:
+        also.append(_listed("Documents changed in AutoCount later and not in these figures: %s.", changed))
+    report = {
+        "title": ctx.title("All channels", {"net": total, "documents": _all_documents(ctx)}, {"net": prior_total}),
+        "status": STATUS,
+        "period": ctx.period(),
+        "headline": "All channels net sales %s, %s on %s." % (money_sgd(total), change_cell(total, prior_total), prior_label),
+        "kpis": _all_kpis(this, prior),
+        "sections": [
+            _channel_section(this, prior, label, prior_label),
+            _target_section("Against target", this, label, ctx.month),
+            _monthly_months_section(ctx),
+            _brand_section(ctx, brands),
+        ] + _also(also, "Also this month"),
         "notes": [ctx.note("Ex-GST, AutoCount, all channels")],
     }
     return report, total
@@ -1165,12 +1409,21 @@ def build_notices(snap, adjustment_codes, shown, kinds=DEFAULT_KINDS):
     out = []
     for kind in kinds:
         report, net = BUILDERS[kind](ctx)
-        # The subject tail is the report's title (decision 1A: the subject states the outcome), so the
-        # sender's subject reads "[XB sales] Weekly sales <title>".
-        notice = {"kind": kind, "ref": "week:%s" % snap.week_end.isoformat(), "short": report["title"],
-                  "lines": report_lines(report), "report": report}
-        out.append((kind, notice, net))
+        out.append((kind, _notice(kind, "week:%s" % snap.week_end.isoformat(), report), net))
     return out
+
+
+def build_monthly_notice(snap, month, brands, shown):
+    """(notice, net shown) of the monthly report. `brands` as read_brand_months gives them; `shown` is the net
+    last month's email showed for the month before, or None. Pure."""
+    report, net = build_monthly(MonthReportContext(snap, month, shown), brands)
+    return _notice(KIND_MONTHLY, "month:%s" % month, report), net
+
+
+def _notice(kind, ref, report):
+    # The subject tail is the report's title (decision 1A: the subject states the outcome), so the
+    # sender's subject reads "[XB sales] Weekly sales <title>".
+    return {"kind": kind, "ref": ref, "short": report["title"], "lines": report_lines(report), "report": report}
 
 
 # --------------------------------------------------------------------------------------------- #
@@ -1320,7 +1573,7 @@ def notice_problem(notice):
     """'' when the notice fits the sender's input rules, else a closed code."""
     if set(notice) != {"kind", "ref", "short", "lines", "report"}:
         return "NOTICE_KEYS"
-    if notice["kind"] not in KINDS:
+    if notice["kind"] not in KINDS + (KIND_MONTHLY,):
         return "NOTICE_KIND"
     if not isinstance(notice["ref"], str) or not REF_RE.fullmatch(notice["ref"]):
         return "NOTICE_REF"
@@ -1444,13 +1697,61 @@ class StateUnreadable(Exception):
     pass
 
 
+class WeeklyEdition:
+    """The report of the week to `week_end`: its place in the state file, its event fields and its build."""
+
+    bucket, kept = "weeks", STATE_WEEKS_KEPT
+    schema, name, field, run_prefix = EVENT_SCHEMA, "sales_weekly", "week_end", "sw"
+
+    def __init__(self, settings, week_end):
+        self.settings = settings
+        self.week_end = week_end
+        self.key = week_end.isoformat()
+        self.kinds = settings["kinds"]
+
+    def build(self, snap, state):
+        """[(kind, notice, net shown)] or Hold."""
+        prior = state["weeks"].get((self.week_end - timedelta(days=7)).isoformat(), {}).get("sent", {})
+        shown = {kind: _shown(prior, kind) for kind in KINDS}
+        return build_notices(snap, self.settings["shopify_adjustment_item_codes"], shown, self.kinds)
+
+
+class MonthlyEdition:
+    """The report of one closed month (YYYY-MM), with the checks only it needs."""
+
+    bucket, kept = "months", STATE_MONTHS_KEPT
+    schema, name, field, run_prefix = MONTHLY_EVENT_SCHEMA, "sales_monthly", "month", "sm"
+    kinds = (KIND_MONTHLY,)
+
+    def __init__(self, settings, month):
+        self.settings = settings
+        self.key = month
+        self.prior = month_before(month_bounds(month)[0])
+
+    def build(self, snap, state):
+        if snap.as_of.date() <= month_bounds(self.key)[1]:
+            raise Hold(HOLD_STALE, "files")  # read before the month ended
+        if not {self.key, self.prior} <= set(snap.feed_months):
+            raise Hold(HOLD_FILES_MISSING, "files")  # a month nothing tied to the feed
+        brands = read_brand_months(self.settings, snap, (self.prior, self.key))
+        shown = _shown(state.get("months", {}).get(self.prior, {}).get("sent", {}), KIND_MONTHLY)
+        notice, net = build_monthly_notice(snap, self.key, brands, shown)
+        return [(KIND_MONTHLY, notice, net)]
+
+
+def _shown(sent, kind):
+    """The net an earlier email showed (from the state file), or None."""
+    return to_decimal(str(sent[kind].get("net"))) if kind in sent else None
+
+
 class SalesWeeklyRun:
-    """One scheduled (or by-hand) run. Owns the state file (what was sent or alerted per week),
-    the week's record and the POSTs, in this order: read and check, build, post each unsent kind,
-    mark it sent only after a 2xx answer, save the state after every accepted POST."""
+    """One scheduled (or by-hand) run. Owns the state file (what was sent or alerted per week and month), the
+    records and the POSTs. It reads and checks the files once, then for the weekly report and, when due, the
+    monthly one: build, post each unsent kind, mark it sent only after a 2xx answer, save the state after every
+    accepted POST. With `month` it does only that month's report, due or not."""
 
     def __init__(self, settings, now, *, reader=read_snapshot, poster=post_event,
-                 cred_reader=read_credential_secret, run_id=None):
+                 cred_reader=read_credential_secret, run_id=None, month=None):
         self.settings = settings
         self.now = now  # local Singapore time, no zone
         self.reader = reader
@@ -1459,6 +1760,13 @@ class SalesWeeklyRun:
         self.run_id = run_id or "sw-%s-%s" % (now.strftime("%Y%m%dT%H%M%S"), uuid.uuid4().hex[:6])
         self.week_end = last_sunday(now.date())
         self.record_dir = Path(settings["record_dir"])
+        self._read = None  # (Snapshot or None, Hold or None) once read
+        self.weekly = WeeklyEdition(settings, self.week_end)
+        if month:
+            self.editions = [MonthlyEdition(settings, month)]
+        else:
+            due = monthly_due(now.date(), settings["monthly_from_day"])
+            self.editions = [self.weekly] + ([MonthlyEdition(settings, due)] if due else [])
 
     # -- state ------------------------------------------------------------------------------
     def load_state(self):
@@ -1469,36 +1777,30 @@ class SalesWeeklyRun:
             state = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             raise StateUnreadable() from None
-        if not isinstance(state, dict) or state.get("schema") != STATE_SCHEMA or not isinstance(state.get("weeks"), dict):
+        if not isinstance(state, dict) or state.get("schema") != STATE_SCHEMA:
             raise StateUnreadable()
-        for week in state["weeks"].values():
-            if (not isinstance(week, dict) or not isinstance(week.get("sent"), dict)
-                    or not isinstance(week.get("held_posted"), list)):
+        # `months` is absent in a file from before the monthly report.
+        for slots in (state.get("weeks"), state.get("months", {})):
+            if not isinstance(slots, dict) or not all(
+                    isinstance(slot, dict) and isinstance(slot.get("sent"), dict)
+                    and isinstance(slot.get("held_posted"), list) for slot in slots.values()):
                 raise StateUnreadable()
         return state
 
     def save_state(self, state):
-        weeks = state["weeks"]
-        for old in sorted(weeks)[:-STATE_WEEKS_KEPT]:
-            del weeks[old]
+        for edition in (WeeklyEdition, MonthlyEdition):
+            slots = state.get(edition.bucket, {})
+            for old in sorted(slots)[:-edition.kept]:
+                del slots[old]
         _write_json_atomic(self.record_dir / STATE_FILE, state)
 
-    def week_state(self, state, end=None):
-        return state["weeks"].setdefault((end or self.week_end).isoformat(), {"sent": {}, "held_posted": []})
-
-    def shown_last_week(self, state):
-        prior = state["weeks"].get((self.week_end - timedelta(days=7)).isoformat(), {}).get("sent", {})
-        out = {}
-        for kind in KINDS:
-            value = to_decimal(str(prior.get(kind, {}).get("net"))) if kind in prior else None
-            out[kind] = value
-        return out
-
     # -- events -----------------------------------------------------------------------------
-    def event(self, outcome, notices=(), hold=None):
+    def event(self, outcome, notices=(), hold=None, edition=None):
+        edition = edition or self.weekly
         return {
-            "schema": EVENT_SCHEMA, "event": "sales_weekly", "run_id": self.run_id,
-            "week_end": self.week_end.isoformat(), "outcome": outcome,
+            # One run id for the whole run; its first two letters name the report.
+            "schema": edition.schema, "event": edition.name, "run_id": edition.run_prefix + self.run_id[2:],
+            edition.field: edition.key, "outcome": outcome,
             "hold_code": hold.code if hold else None, "held_channel": hold.channel if hold else None,
             "notices": list(notices),
         }
@@ -1525,11 +1827,22 @@ class SalesWeeklyRun:
         return "posted" if isinstance(status, int) and 200 <= status < 300 else "http_status"
 
     # -- verdict ----------------------------------------------------------------------------
-    def verdict(self, shown):
-        """(notices, hold): the checked notices of the kinds switched on, or None and the Hold."""
+    def snapshot(self):
+        """The checked files, read once for the whole run; the same Hold again when the read failed."""
+        if self._read is None:
+            try:
+                self._read = (self.reader(self.settings, self.now), None)
+            except Hold as hold:
+                self._read = (None, hold)
+        snap, hold = self._read
+        if hold:
+            raise hold
+        return snap
+
+    def verdict(self, edition, state):
+        """(notices, hold): the edition's checked notices, or None and the Hold."""
         try:
-            snap = self.reader(self.settings, self.now)
-            built = build_notices(snap, self.settings["shopify_adjustment_item_codes"], shown, self.settings["kinds"])
+            built = edition.build(self.snapshot(), state)
         except Hold as hold:
             return None, hold
         for kind, notice, _ in built:
@@ -1537,55 +1850,74 @@ class SalesWeeklyRun:
                 return None, Hold(HOLD_REPORT_INVALID, "report")
         return built, None
 
+    def _join(self, results):
+        """One summary for the run: the first report's, with the monthly one inside it when both ran."""
+        summary = results[0]
+        if len(results) > 1:
+            summary["monthly"] = results[1]
+        return summary
+
     def check(self):
-        """Read and check only: no POST, no state or record write."""
+        """Read and check only: no POST, no state or record write. Returns the summary and the first report's
+        event (None when held)."""
         try:
-            shown = self.shown_last_week(self.load_state())
+            state, unreadable = self.load_state(), None
         except StateUnreadable:
-            return {"week_end": self.week_end.isoformat(), "outcome": "held", "hold_code": HOLD_UNREADABLE,
-                    "held_channel": "state", "notices": []}, None
-        built, hold = self.verdict(shown)
-        if hold:
-            return {"week_end": self.week_end.isoformat(), "outcome": "held", "hold_code": hold.code,
-                    "held_channel": hold.channel, "notices": []}, None
-        summary = {"week_end": self.week_end.isoformat(), "outcome": "send", "hold_code": None, "held_channel": None,
-                   "notices": [{"kind": k, "ref": n["ref"], "short": n["short"]} for k, n, _ in built]}
-        return summary, self.event("send", [n for _, n, _ in built])
+            state, unreadable = None, Hold(HOLD_UNREADABLE, "state")
+        results, events = [], []
+        for edition in self.editions:
+            built, hold = (None, unreadable) if unreadable else self.verdict(edition, state)
+            results.append({edition.field: edition.key, "outcome": "held" if hold else "send",
+                            "hold_code": hold.code if hold else None, "held_channel": hold.channel if hold else None,
+                            "notices": [{"kind": k, "ref": n["ref"], "short": n["short"]} for k, n, _ in built or ()]})
+            events.append(None if hold else self.event("send", [n for _, n, _ in built], edition=edition))
+        return self._join(results), events[0]
 
     def run(self):
         """(exit code, summary). The summary carries codes and kinds only, never figures."""
-        summary = {"week_end": self.week_end.isoformat(), "outcome": None, "hold_code": None, "held_channel": None,
-                   "sent": [], "failed": [], "final_attempt": self.final_attempt()}
         try:
             state = self.load_state()
         except StateUnreadable:
-            # Never overwrite a state file we cannot read: it may hold what was already sent.
-            hold = Hold(HOLD_UNREADABLE, "state")
+            # Never overwrite a state file we cannot read: it may hold what was already sent. One alert covers
+            # the run, as the monthly report would only repeat it.
+            edition, hold = self.editions[0], Hold(HOLD_UNREADABLE, "state")
+            summary = self._summary(edition)
             summary.update(outcome="held", hold_code=hold.code, held_channel=hold.channel)
             if self.final_attempt() and self.settings["send"]["enabled"]:
-                result = self.post(self.event("held", hold=hold))
+                result = self.post(self.event("held", hold=hold, edition=edition))
                 summary["held_post"] = result
                 return (EXIT_OK if result == "posted" else EXIT_POST_FAILED), summary
             return EXIT_OK, summary
-        week = self.week_state(state)
-        if all(kind in week["sent"] for kind in self.settings["kinds"]):
+        done = [self.deliver(edition, state) for edition in self.editions]
+        return max(code for code, _ in done), self._join([summary for _, summary in done])
+
+    def _summary(self, edition):
+        return {edition.field: edition.key, "outcome": None, "hold_code": None, "held_channel": None,
+                "sent": [], "failed": [], "final_attempt": self.final_attempt()}
+
+    def deliver(self, edition, state):
+        """Build and post one report: (exit code, summary)."""
+        summary = self._summary(edition)
+        slot = state.get(edition.bucket, {}).get(edition.key) or {"sent": {}, "held_posted": []}
+        if all(kind in slot["sent"] for kind in edition.kinds):
             summary["outcome"] = "already_sent"
             return EXIT_OK, summary
+        state.setdefault(edition.bucket, {})[edition.key] = slot
 
-        built, hold = self.verdict(self.shown_last_week(state))
-        record = {"schema": RECORD_SCHEMA, "week_end": self.week_end.isoformat(), "run_id": self.run_id,
+        built, hold = self.verdict(edition, state)
+        record = {"schema": RECORD_SCHEMA, edition.field: edition.key, "run_id": self.run_id,
                   "run_at": self.now.isoformat(), "outcome": None, "hold_code": None, "held_channel": None,
                   "posts": [], "notices": []}
         exit_code = EXIT_OK
         if hold:
             summary.update(outcome="held", hold_code=hold.code, held_channel=hold.channel)
             record.update(outcome="held", hold_code=hold.code, held_channel=hold.channel)
-            if self.final_attempt() and self.settings["send"]["enabled"] and hold.code not in week["held_posted"]:
-                result = self.post(self.event("held", hold=hold))
+            if self.final_attempt() and self.settings["send"]["enabled"] and hold.code not in slot["held_posted"]:
+                result = self.post(self.event("held", hold=hold, edition=edition))
                 record["posts"].append({"post": "held", "result": result})
                 summary["held_post"] = result
                 if result == "posted":
-                    week["held_posted"].append(hold.code)
+                    slot["held_posted"].append(hold.code)
                 else:
                     exit_code = EXIT_POST_FAILED
             if hold.code == HOLD_REPORT_INVALID:
@@ -1594,22 +1926,22 @@ class SalesWeeklyRun:
             summary["outcome"] = "send"
             record.update(outcome="send", notices=[n for _, n, _ in built])
             for kind, notice, net in built:
-                if kind in week["sent"]:
+                if kind in slot["sent"]:
                     continue
                 if not self.settings["send"]["enabled"]:
                     record["posts"].append({"post": kind, "result": "send_disabled"})
                     continue
-                result = self.post(self.event("send", [notice]))
+                result = self.post(self.event("send", [notice], edition=edition))
                 record["posts"].append({"post": kind, "result": result})
                 if result == "posted":
-                    week["sent"][kind] = {"at": self.now.isoformat(), "net": str(cents(net))}
+                    slot["sent"][kind] = {"at": self.now.isoformat(), "net": str(cents(net))}
                     summary["sent"].append(kind)
                     self.save_state(state)
                 else:
                     summary["failed"].append(kind)
                     exit_code = EXIT_POST_FAILED
         self.save_state(state)
-        _write_json_atomic(self.record_dir / ("sales_weekly_%s.json" % self.week_end.isoformat()), record)
+        _write_json_atomic(self.record_dir / ("%s_%s.json" % (edition.name, edition.key)), record)
         return exit_code, summary
 
 
@@ -1948,11 +2280,13 @@ def _print(value):
 
 
 def main(argv=None, *, now=None, **hooks):
-    parser = argparse.ArgumentParser(description="Weekly sales-by-channel reports (#246 SW1).")
+    parser = argparse.ArgumentParser(description="Weekly and monthly sales-by-channel reports (#246 SW1, #292).")
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("check-settings", "check", "run"):
         p = sub.add_parser(name)
         p.add_argument("--config", required=True)
+        if name != "check-settings":
+            p.add_argument("--month", help="only the monthly report of this month (YYYY-MM, last month)")
         if name == "check":
             p.add_argument("--write-event", help="write the built event (with the reports) to this private file")
     r = sub.add_parser("recon")
@@ -1976,7 +2310,11 @@ def main(argv=None, *, now=None, **hooks):
     if args.command == "check-settings":
         _print({"ok": True})
         return EXIT_OK
-    job = SalesWeeklyRun(settings, now or local_now(), **hooks)
+    now = now or local_now()
+    if args.month is not None and args.month != month_before(now.date()):
+        _print({"ok": False, "code": "month_not_last_month"})
+        return EXIT_SETTINGS
+    job = SalesWeeklyRun(settings, now, month=args.month, **hooks)
     try:
         if args.command == "check":
             summary, event = job.check()
