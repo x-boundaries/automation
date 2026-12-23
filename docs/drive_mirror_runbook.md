@@ -1,6 +1,6 @@
 # Drive mirror of `main` (weekly, read-only)
 
-Issues: #273 (parent #117); #538 row 9 (in-place writing, move to the shared drive).
+Issue: #273 (parent #117).
 
 ## What it does
 
@@ -113,7 +113,7 @@ To check the whole copy even though `main` has not moved, delete `_MIRROR_INFO.t
 folder, then do a manual run: it compares every file by its bytes and rewrites only the ones that
 differ (`files_written` in the status says how many).
 
-## Moving the copy to another Drive folder (#538 row 9)
+## Moving the copy to another Drive folder
 
 For example from `G:\My Drive\<old folder>` to a folder in the shared drive. Needs the owner's OK,
 because it writes to Drive and changes live settings. Do it on a day other than Sunday, with no
