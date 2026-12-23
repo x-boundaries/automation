@@ -41,11 +41,21 @@
     if (server === "Google Drive" && tool === "download_file_content" && input.fileId === FILE) return answer({ content: file, mimeType: "application/gzip" });
     var m = /^'(Deliveries|Delivery items)'(!A1)?$/.exec(input.range || "");
     if (server !== "Google Sheets" || !m) throw { code: "not_in_manifest" };
-    if (tool === "get_values" && !m[2]) return answer({ range: input.range, values: tabs[m[1]] });
+    if (tool === "get_values" && !m[2]) {
+      var got = JSON.parse(JSON.stringify(tabs[m[1]]));
+      // between: a colleague's whole save lands after this page read its first tab.
+      if (S.between) { Object.keys(S.between).forEach(function (t) { S.between[t].forEach(function (r) { tabs[t].push(r); }); }); S.between = null; }
+      return answer({ range: input.range, values: got });
+    }
     if (tool === "append_values" && m[2]) {
       if (S.refuse) throw { code: "tool_error" };
+      if (S.loseFirst) { S.loseFirst = false; file = S.files[1]; throw { code: "server_unavailable" }; }   // never lands, and goods arrive meanwhile
       if (held) { held = false; await meet("append"); }
-      input.values.forEach(function (r) { tabs[m[1]].push(r.slice()); });
+      // Where Google documents an append to a range like Tab!A1: right after the table that holds A1, over whatever is
+      // there (https://developers.google.com/workspace/sheets/api/guides/values, "Append values").
+      var tab = tabs[m[1]], at = 0;
+      while (at < tab.length && tab[at].some(function (c) { return c !== "" && c !== null; })) at++;
+      input.values.forEach(function (r, i) { tab[at + i] = r.slice(); });
       if (S.dropAnswer && m[1] === "Deliveries") throw { code: "server_unavailable", retryable: true };
       return answer({ updates: { updatedRows: input.values.length } });
     }

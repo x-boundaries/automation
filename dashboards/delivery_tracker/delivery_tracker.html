@@ -503,7 +503,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
 
   const STATUS = { upcoming: ['Upcoming', 'info'], part: ['Part arrived', 'info'], arrived: ['Arrived', 'good'], early: ['Arrived early', 'good'],
     late: ['Late', 'crit'], not_coming: ['Not coming', 'warn'], gone: ['Order cancelled or removed in AutoCount', 'warn'] };
-  const CHECKS = { over: 'Dates cover more than is still open: check', reversed: 'Receipt reversed in AutoCount: check' };
+  const CHECKS = { over: 'Entries cover more than is still open: check', reversed: 'Receipt reversed in AutoCount: check' };
   function statusChip(d) { return chip(d.status === 'late' ? 'Late ' + count(d.lateDays, 'day', 'days') : STATUS[d.status][0], STATUS[d.status][1]); }
 
   /* A sortable table. columns: {label, num, cell(row) -> node or text, value(row) -> what it sorts and exports by}. */
@@ -607,6 +607,10 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         out.push(msgBox('warn', { title: 'You can look, but not save.', detail: this.refused ? 'Google Sheets refused your save. Ask the automation owner to share the Sheet with you as an editor, then select Reload.'
           : 'This view cannot tell who you are, and every date is saved under a name. Open the page on claude.ai while signed in.' }));
       }
+      if (v.gaps.length) {
+        out.push(msgBox('warn', { title: 'Saving is off: the Sheet has an empty row between its rows.', detail: 'A save could write over the rows below it. Ask the automation owner to delete the empty row, then select Reload.',
+          list: v.gaps.map((g) => g.tab + ' row ' + g.row + ' is empty') }));
+      }
       if (v.problems.length) {
         out.push(msgBox('warn', { title: count(v.problems.length, 'Sheet row was', 'Sheet rows were') + ' changed by hand and cannot be read.',
           detail: 'They are left out here. Restore them from the Sheet\'s version history.',
@@ -695,7 +699,8 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       const pager = this.pager(list.length, ORDERS_PER_PAGE, 'Orders');
       const itemColumns = this.itemColumns();
       const lines = list.flatMap((o) => o.lines.filter((l) => this.lineMatches(l, f, [o.no])).map((l) => Object.assign({ vendor: o.vendor, no: o.no }, l)));
-      this.exportRows = lines.length ? { name: 'By order', columns: [{ label: 'Vendor', value: (l) => l.vendor }, { label: 'Order', value: (l) => l.no }].concat(itemColumns), rows: lines } : null;
+      this.exportRows = lines.length ? { name: 'By order', columns: [{ label: 'Vendor', value: (l) => l.vendor }, { label: 'Order', value: (l) => l.no }].concat(itemColumns,
+        [{ label: 'Received with no order link', num: true, value: (l) => units(l.unlinked) }, { label: 'Received by invoice', num: true, value: (l) => units(l.invoiced) }]), rows: lines } : null;
       const cards = list.slice(this.page * ORDERS_PER_PAGE, (this.page + 1) * ORDERS_PER_PAGE).map((o) => this.orderCard(o, f, itemColumns));
       if (!cards.length) cards.push(el('p', { class: 'card empty', text: 'No order matches.' }));
       if (gone.length && !f.brand && !f.show) {
@@ -709,22 +714,24 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       return [
         { label: 'Item', value: (l) => l.item }, { label: 'Description', value: (l) => l.description }, { label: 'Size', value: (l) => l.size }, { label: 'Colour', value: (l) => l.colour },
         { label: 'Ordered', num: true, value: (l) => units(l.ordered) },
-        { label: 'Received', num: true, value: (l) => units(l.received), cell: (l) => [units(l.received), this.lastReceipt(l)] },
+        { label: 'Received', num: true, value: (l) => units(l.received), cell: (l) => [units(l.received), ...this.receivedNotes(l)] },
         { label: 'Still to arrive', num: true, value: (l) => units(l.open) }, { label: 'With a date', num: true, value: (l) => units(l.dated) },
         { label: 'No date yet', num: true, value: (l) => units(l.undated) },
         { label: 'Next date', value: (l) => (l.next ? day(l.next) : ''), cell: (l) => [l.next ? day(l.next) : '', l.check ? el('div', null, [chip(CHECKS[l.check], 'warn')]) : null] },
       ];
     }
-    lastReceipt(l) {
-      const r = l.receipts[l.receipts.length - 1];
-      return r ? el('div', { class: 'sub', text: 'last ' + day(r.day) + (r.kind === 'PI' ? ', by invoice' : r.kind === 'unlinked' ? ', not linked to an order' : '') }) : null;
+    // Units placed on an order by a rule, not by AutoCount, are always named, so staff can see when the rule is wrong.
+    receivedNotes(l) {
+      const last = l.receipts[l.receipts.length - 1];
+      return [last ? 'last ' + day(last.day) : '', l.unlinked ? units(l.unlinked) + ' with no order link' : '', l.invoiced ? units(l.invoiced) + ' by invoice' : '']
+        .filter(Boolean).map((text) => el('div', { class: 'sub', text }));
     }
     orderCard(o, f, columns) {
       const mine = this.view.deliveries.filter((d) => d.poKey === o.key), room = o.undated > 0;
       const rows = o.lines.filter((l) => this.lineMatches(l, f, [o.no]));
       const more = el('details', null, [el('summary', { text: 'Items on this order (' + rows.length + ')' })]);
       more.addEventListener('toggle', () => { if (more.open && more.children.length === 1) more.appendChild(tableNode(columns, rows)); });
-      const checks = [...new Set(o.lines.map((l) => l.check).filter(Boolean))];
+      const checks = [...new Set(o.lines.map((l) => l.check).filter(Boolean))], unlinked = o.lines.reduce((n, l) => n + l.unlinked, 0);
       return el('section', { class: 'card', 'data-order': o.key }, [
         el('div', { class: 'card-head' }, [
           el('div', null, [el('h2', { text: o.no }), el('p', { class: 'sub', text: o.vendor + ' · ordered ' + day(o.day) })]),
@@ -732,6 +739,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
             button('Mark as not coming', 'quiet', () => this.openForm({ state: 'not_coming', poKey: o.key }), { 'data-write': '', 'data-drop': o.key }),
             button('Add expected delivery', '', () => this.openForm({ state: 'active', poKey: o.key }), { 'data-write': '', 'data-add': o.key })]) : null]),
         el('p', { text: units(o.open) + ' still to arrive · ' + units(o.dated) + ' with a date · ' + units(o.undated) + ' no date yet' + (o.notComing ? ' · ' + units(o.notComing) + ' not coming' : '') }),
+        unlinked ? el('p', { class: 'sub', text: count(unlinked, 'unit', 'units') + ' received with no order link ' + (unlinked === 1 ? 'is' : 'are') + ' counted on this order, the oldest open one for the item.' }) : null,
         checks.length ? el('div', null, checks.map((c) => chip(CHECKS[c], 'warn'))) : null,
         mine.length ? el('div', { class: 'deliveries' }, mine.map((d) => this.deliveryRow(d))) : el('p', { class: 'empty', text: 'No expected delivery entered yet.' }),
         more]);
@@ -796,7 +804,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       const own = target.id ? this.view.byId[target.id] : null, order = this.view.orders.find((o) => o.key === target.poKey);
       const coming = target.state === 'active';
       const mine = new Map(own ? own.items.filter((i) => i.left > 0).map((i) => [i.item, i.left]) : []);
-      this.form = { id: target.id || null, basedOn: own ? own.heads : [], poKey: target.poKey, state: target.state, picks: new Map(mine) };
+      this.form = { id: target.id || null, basedOn: own ? own.heads : [], poKey: target.poKey, state: target.state, picks: new Map(mine), seen: D.shown(this.view, target.poKey, target.id) };
       $('formTitle').textContent = !coming ? (own ? 'Change what is not coming' : 'Mark as not coming') : own ? 'Change expected delivery' : 'Add expected delivery';
       $('formIntro').textContent = order.no + ' · ' + order.vendor + (coming ? '' : ' · These units leave "No date yet" and are shown apart. AutoCount is not changed.');
       $('dateBox').hidden = !coming;
@@ -815,6 +823,18 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
       const f = this.form, order = this.view.orders.find((o) => o.key === f.poKey);
       f.rows = (order ? order.lines : []).map((l) => ({ line: l, room: D.roomFor(this.view, f.poKey, l.item, f.id) })).filter((r) => r.room > 0 || f.picks.has(r.line.item));
       this.drawPicks();
+    }
+    // After a refused save the form shows the counts just read: units nobody typed follow them, typed ones stay.
+    followCounts(moved) {
+      const f = this.form;
+      for (const m of moved) {
+        const units = f.picks.get(m.item), row = f.rows.find((r) => r.line.item === m.item), own = units === m.was.left;
+        if (units === undefined || (!own && !(row && units === row.room))) continue;
+        const now = own ? m.now.left : D.roomFor(this.view, f.poKey, m.item, f.id);
+        if (now > 0) f.picks.set(m.item, now); else f.picks.delete(m.item);
+      }
+      f.seen = D.shown(this.view, f.poKey, f.id);
+      this.formRows();
     }
     shownPicks() {
       const text = $('pickText').value.trim().toLowerCase();
@@ -848,32 +868,39 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     }
     async saveForm() {
       const f = this.form;
-      const draft = { id: f.id, basedOn: f.basedOn, poKey: f.poKey, state: f.state, date: f.state === 'active' ? $('fDate').value : '', note: $('fNote').value.trim(), items: Object.fromEntries(f.picks) };
+      const draft = { id: f.id, basedOn: f.basedOn, seen: f.seen, poKey: f.poKey, state: f.state, date: f.state === 'active' ? $('fDate').value : '', note: $('fNote').value.trim(), items: Object.fromEntries(f.picks) };
       this.formError();
       const errors = await this.save(draft);
       if (!errors) { this.hide('formOverlay'); this.form = null; return; }
       const newer = errors.some((e) => e.code === 'newer'), theirs = newer ? this.view.byId[f.id] : null;
       this.formError({ title: newer ? 'Someone changed this delivery after you opened it. Nothing was saved.' : 'Not saved yet.',
         list: newer ? [el('span', null, ['Now: ' + (theirs.state === 'removed' ? 'removed' : (theirs.date ? day(theirs.date) + ', ' : '') + count(theirs.left, 'unit', 'units') + (theirs.note ? ', "' + theirs.note + '"' : '')) + ', saved by ', this.people.node(theirs.by), ' at ' + time(theirs.at)])]
-          : errors.flatMap((e) => [e.message].concat((e.items || []).slice(0, 10).map((i) => i.item + (i.max === undefined ? '' : ': ' + units(i.units) + ' entered, ' + units(i.max) + ' can still be dated')))),
+          : this.errorLines(errors),
         next: newer && theirs.state !== 'removed' && theirs.left > 0 && theirs.status !== 'gone' ? [button('Load their version', 'quiet', () => this.openForm({ id: f.id, state: theirs.state, poKey: f.poKey }), { id: 'loadTheirs' })] : [] });
-      if (!newer) this.formRows();
+      if (!newer) this.followCounts(errors.flatMap((e) => (e.code === 'changed' ? e.items : [])));
       this.people.fill();
     }
+    errorLines(errors) {
+      const say = (i) => i.item + (i.was ? ': received was ' + units(i.was.received) + ', now ' + units(i.now.received)
+        + (i.was.left === i.now.left ? '' : '; to come on this delivery was ' + units(i.was.left) + ', now ' + units(i.now.left))
+        : i.max === undefined ? '' : ': ' + units(i.units) + ' entered, ' + units(i.max) + ' can still be dated');
+      return errors.flatMap((e) => [e.message].concat((e.items || []).slice(0, 10).map(say), (e.items || []).length > 10 ? ['and ' + (e.items.length - 10) + ' more items'] : []));
+    }
     askRemove(d, label) {
+      const draft = { id: d.id, basedOn: d.heads, seen: D.shown(this.view, d.poKey, d.id), poKey: d.poKey, state: 'removed' };
       $('askText').textContent = label + ': ' + count(d.left, 'unit goes', 'units go') + ' back to "No date yet". History keeps the entry.';
-      $('askOk').onclick = () => { this.hide('askOverlay'); this.direct({ id: d.id, basedOn: d.heads, poKey: d.poKey, state: 'removed' }); };
+      $('askOk').onclick = () => { this.hide('askOverlay'); this.direct(draft); };
       this.show('askOverlay', 'askCancel');
     }
     keep(d, c) {
       const items = Object.fromEntries(Object.entries(c.items).filter(([, n]) => n > 0));
-      return this.direct({ id: d.id, basedOn: d.heads, poKey: d.poKey, state: c.state, date: c.date, note: c.note, items });
+      return this.direct({ id: d.id, basedOn: d.heads, seen: D.shown(this.view, d.poKey, d.id, c.change), pick: c.change, poKey: d.poKey, state: c.state, date: c.date, note: c.note, items });
     }
     // A save without the form: what is wrong is said at the top of the page.
     async direct(draft) {
       const errors = await this.save(draft);
       if (!errors) return;
-      this.notice = ['crit', { title: 'Nothing was saved.', list: errors.map((e) => e.message) }];
+      this.notice = ['crit', { title: 'Nothing was saved.', list: this.errorLines(errors) }];
       this.render();
       this.top();
     }
@@ -898,7 +925,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
         this.notice = this.outcomeNotice(result, failed, draft);
         this.render();
         // Not in the Sheet: keep the form open, so nothing typed is lost.
-        if (result.result === 'missing') return [{ code: 'missing', message: this.notice[1].title + ' ' + this.notice[1].detail }];
+        if (result.result === 'missing') return [{ code: 'missing', message: this.notice[1].title + ' ' + this.notice[1].detail }].concat(D.changed(this.view, draft));
         this.top();
         return null;
       } finally { this.setBusy(false); }
@@ -906,7 +933,7 @@ summary { cursor: pointer; min-height: 44px; display: flex; align-items: center;
     outcomeNotice(o, failed, draft) {
       if (o.result === 'saved') return ['good', { title: draft.state === 'removed' ? 'Removed.' : 'Saved.' }];
       if (o.result === 'two_changes') return ['warn', { title: 'Two changes at once.', detail: 'Someone changed the same delivery in the same moment. Both are kept. Open By order and pick the right one.' }];
-      if (o.result === 'over') return ['warn', { title: 'Saved, but the dates now cover more than is still open.', detail: 'Someone saved for the same items in the same moment. Check these items and change one delivery.', list: o.items.slice(0, 10) }];
+      if (o.result === 'over') return ['warn', { title: 'Saved, but the entries for these items now cover more than is still open.', detail: 'Someone saved for the same items in the same moment. Dates and "not coming" count together. Check these items and change or remove one entry.', list: o.items.slice(0, 10) }];
       if (o.result === 'changed_by_sheet') return ['crit', { title: 'The Sheet changed what was saved.', detail: 'Tell the automation owner: both tabs must be formatted as plain text. Remove this delivery and enter it again after that.' }];
       if (o.result === 'unknown') return ['crit', { title: 'The save was sent, but could not be checked.', detail: 'Select Reload to see whether it is there before you enter it again.' }];
       return ['crit', { title: 'Not saved.', detail: failed && failed.code === 'tool_error' ? 'Google Sheets refused it. You may only be able to view the Sheet.' : 'It did not reach the Sheet. Try again.', code: failed ? 'Code: ' + (failed.code || 'upstream_error') : '' }];

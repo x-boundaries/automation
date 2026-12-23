@@ -102,6 +102,9 @@ ONE = tabs(change("d-one", 1, 101, "2027-01-08", {"TEE-S": (10, 0)}))
 FILL = [["click", "[data-add='101']"], ["set", "#fDate", "2027-01-15"]]
 EDIT = [["click", "[data-tab=order]"], ["click", "[data-change='d-one']"]]
 SAVE = ["click", "#formSave"]
+SIX = tabs(change("d-one", 1, 101, "2027-01-08", {"TEE-S": (6, 0)}))
+CLASH = tabs(change("d-one", 1, 101, "2027-01-08", {"TEE-S": (10, 0)}), change("d-one", 2, 101, "2027-01-12", {"TEE-S": (10, 0)}, based="c-one-1"),
+             change("d-one", 3, 101, "2027-01-20", {"TEE-S": (6, 0)}, by="u-ben", based="c-one-1"))
 MARKUP = "<img src=x onerror=\"window.__xss=1\"><b>x</b>"
 
 
@@ -140,12 +143,40 @@ def scenarios():
         "layout": {"tabs": {"Deliveries": [HEAD[1:]], "Delivery items": [ITEM_HEAD]}},
         "picked": {"sheets": [SHEET, OTHER], "steps": [["click", "#pickBtn"], ["set", "#pickInput", "https://docs.google.com/spreadsheets/d/%s/edit" % PICKED], ["click", "#pickForm [type=submit]"]]},
     }
+    # A screen opened before the last hourly file: 4 of the TEE-S arrive while it is open.
+    old = {
+        "old-change": (SIX, [["click", "[data-change='d-one']"], ["file", 1], ["set", "#fDate", "2027-01-20"], SAVE, ["shot", "refused"], SAVE]),
+        "old-keep": (CLASH, [["file", 1], ["click", "[data-keep='c-one-2']"], ["shot", "refused"], ["click", "[data-keep='c-one-2']"]]),
+        "old-remove": (SIX, [["click", "[data-remove='d-one']"], ["file", 1], ["click", "#askOk"]]),
+        "old-add": (tabs(), [*FILL, ["click", "#pickAll"], ["set", "[data-units='TEE-M']", "5"], ["file", 1], SAVE, ["shot", "refused"], SAVE]),
+        "old-typed": (tabs(), [*FILL, ["set", "[data-units='TEE-S']", "5"], ["file", 1], SAVE, ["shot", "refused"], SAVE]),
+        "old-lost": (SIX, [["click", "[data-change='d-one']"], ["set", "#fDate", "2027-01-20"], SAVE, ["shot", "refused"], SAVE]),
+    }
+    for name, (rows, steps) in old.items():
+        plain[name] = {"files": [now, later], "tabs": rows, "steps": [order, *steps], "loseFirst": name == "old-lost"}
+    gap = tabs(change("d-aa", 1, 101, "2027-01-08", {"TEE-S": (10, 0)}), change("d-bb", 1, 102, "2027-01-09", {"TEE-M": (12, 0)}, by="u-ben"))
+    for name, tab in (("gap-items", "Delivery items"), ("gap-deliveries", "Deliveries")):
+        rows = {k: list(v) for k, v in gap.items()}
+        rows[tab].insert(2, [""] * 5)
+        plain[name] = {"tabs": rows, "steps": [order, *FILL, ["click", "#pickAll"], SAVE]}
+    landed = change("d-new", 1, 102, "2027-01-09", {"TEE-M": (12, 0)}, by="u-ben")
+    plain["between"] = {"between": {"Delivery items": landed[1], "Deliveries": [landed[0]]}, "steps": [["shot", "first"], ["click", "#reloadBtn"]]}
+    plain["many"] = {"files": plain["big"]["files"], "steps": [order, *FILL, ["click", "#pickAll"], SAVE]}
+    # TEE-S: 3 with no order link, then a linked receipt. 0012: an invoice for 6, then a goods receipt.
+    plain["kinds"] = {"files": [order_file(
+        [(k, no, d, v, c, dict(lines, **({"TEE-S": (10, 2)} if k == 101 else {"0012": (30, 8)} if k == 103 else {}))) for k, no, d, v, c, lines in BOOK],
+        receipts=((101, "TEE-S", "GR", date(2026, 12, 20), 2), (103, "0012", "PI", date(2026, 12, 18), 6), (103, "0012", "GR", date(2026, 12, 21), 2)),
+        unlinked=[("TEE-S", "Example Outdoor Co", date(2026, 12, 5), 3)])], "steps": [order, ["open"], ["click", "#exportBtn"]]}
     # Two real pages on one Sheet. "meet" holds each page's first row until the other page has also read and checked.
     for name, me in (("a", "u-ann"), ("b", "u-ben")):
         units = "7" if name == "a" else "8"
         plain["race-edit-" + name] = {"group": "edit", "me": me, "meet": True, "tabs": ONE,
                                       "steps": [*EDIT, ["set", "[data-units='TEE-S']", units], SAVE, ["shot", "after"], ["meet", "end"], ["click", "#reloadBtn"]]}
         plain["race-add-" + name] = {"group": "add", "me": me, "meet": True, "steps": [order, *FILL, ["click", "#pickAll"], SAVE, ["shot", "after"], ["meet", "end"], ["click", "#reloadBtn"]]}
+        drop = [["click", "[data-drop='103']"], ["set", "#fNote", "Discontinued"]]
+        for group, enter in (("mix", drop if name == "b" else [["click", "[data-add='103']"], ["set", "#fDate", "2027-01-15"]]), ("drops", drop)):
+            plain["race-%s-%s" % (group, name)] = {"group": group, "me": me, "meet": True, "steps": [
+                order, *enter, ["click", "#pickAll"], SAVE, ["shot", "after"], ["meet", "end"], ["click", "#reloadBtn"]]}
         mine = [["meet", "opened"], ["set", "[data-units='TEE-S']", units], SAVE, ["meet", "first saved"]] if name == "a" else \
             [["meet", "opened"], ["meet", "first saved"], ["set", "[data-units='TEE-S']", units], SAVE, ["shot", "refused"], ["click", "#loadTheirs"], ["shot", "theirs"], SAVE]
         plain["turns-" + name] = {"group": "turns", "me": me, "tabs": ONE, "steps": EDIT + mine}
@@ -279,9 +310,61 @@ class PageInChrome(unittest.TestCase):
     def test_two_people_dating_the_same_units_in_the_same_moment_are_told(self):
         a, b = self.one("race-add-a"), self.one("race-add-b")
         self.assertEqual(len(a["tabs"]["Deliveries"]), 3, "nothing is lost")
-        self.assertIn("the dates now cover more than is still open", a["shots"]["after"]["notices"] + b["shots"]["after"]["notices"])
+        self.assertIn("now cover more than is still open", a["shots"]["after"]["notices"] + b["shots"]["after"]["notices"])
         for page in (a, b):
-            self.assertIn("Dates cover more than is still open: check", page["view"])
+            self.assertIn("Entries cover more than is still open: check", page["view"])
+
+    def test_dating_or_dropping_units_someone_else_drops_in_the_same_moment_is_flagged(self):
+        for group in ("mix", "drops"):
+            a, b = self.one("race-%s-a" % group), self.one("race-%s-b" % group)
+            with self.subTest(group):
+                self.assertEqual(len(a["tabs"]["Deliveries"]), 3, "nothing is lost")
+                self.assertIn("cover more than is still open", a["shots"]["after"]["notices"] + b["shots"]["after"]["notices"])
+                for page in (a, b):
+                    self.assertIn("cover more than is still open: check", page["view"])
+
+    # ---- a screen from before the last hourly file
+    def test_an_old_screen_never_puts_arrived_units_back(self):
+        for name, now in (("old-change", ["d-one", 2, 2]), ("old-lost", ["d-one", 2, 2]), ("old-keep", ["d-one", 4, 6])):
+            r = self.one(name)
+            with self.subTest(name):
+                refused, row = r["shots"]["refused"], r["tabs"]["Deliveries"][-1]
+                told = (refused["form"] or {"err": refused["notices"]})["err"]
+                self.assertIn("TEE-S: received was 0, now 4", told)
+                self.assertEqual([row[0], row[1], row[9]], now, "the second save, with the new count shown")
+                self.assertEqual(r["tabs"]["Delivery items"][-1][2:], ["TEE-S", now[2], 4])
+                self.assertIn("%d units to come, 4 arrived" % now[2], r["deliveries"][0])
+        self.assertEqual(self.one("old-change")["shots"]["refused"]["form"]["count"], "1 item picked, 2 units")
+        r = self.one("old-remove")
+        self.assertIn("to come on this delivery was 6, now 2", r["notices"])
+        self.assertEqual(len(r["tabs"]["Deliveries"]), 2, "the dialog said 6 units, so nothing is removed yet")
+
+    def test_a_new_delivery_from_an_old_screen_is_checked_too(self):
+        for name, count, saved in (("old-add", "4 items picked, 41 units", {"TEE-S": 6, "TEE-M": 5, "TEE-L": 20, "TEE-XL": 10}), ("old-typed", "1 item picked, 5 units", {"TEE-S": 5})):
+            r = self.one(name)
+            with self.subTest(name):
+                self.assertIn("TEE-S: received was 0, now 4", r["shots"]["refused"]["form"]["err"])
+                self.assertEqual(r["shots"]["refused"]["form"]["count"], count)
+                self.assertEqual({i[2]: i[3] for i in r["tabs"]["Delivery items"][1:]}, saved)
+
+    # ---- the Sheet
+    def test_nothing_is_saved_while_a_tab_has_an_empty_row_above_data(self):
+        for name, tab in (("gap-items", "Delivery items"), ("gap-deliveries", "Deliveries")):
+            r = self.one(name)
+            with self.subTest(tab):
+                self.assertEqual(self.appends(name), [])
+                self.assertIn(tab + " row 3 is empty", r["form"]["err"])
+                self.assertIn(tab + " row 3 is empty", r["notices"])
+
+    def test_a_colleagues_save_landing_while_the_page_reads_is_not_called_damaged(self):
+        r = self.one("between")
+        self.assertEqual((r["shots"]["first"]["notices"], r["shots"]["first"]["tiles"][1], r["tiles"][1]), ("", "0", "12"))
+
+    def test_a_large_order_is_written_in_parts_and_in_full(self):
+        r = self.one("many")
+        self.assertEqual([len(a["values"]) for a in self.appends("many")], [500, 150, 1])
+        self.assertEqual((len(r["tabs"]["Delivery items"]), r["tabs"]["Deliveries"][-1][10], r["tiles"][1]), (651, 650, "1,300"))
+        self.assertIn("Saved.", r["notices"])
 
     def test_the_second_person_is_refused_shown_the_newer_version_and_can_go_on_from_it(self):
         b = self.one("turns-b")
@@ -353,9 +436,21 @@ class PageInChrome(unittest.TestCase):
                              "4 Jan 2027 Part arrived 24 units to come, 6 arrived", "Not coming 3 units"):
                     self.assertIn(text, order["deliveries"])
                 self.assertIn("Order cancelled or removed in AutoCount", order["view"])
-                self.assertIn("last 18 Dec 2026, by invoice", order["view"])
+                self.assertIn("last 18 Dec 2026 6 by invoice", order["view"])
                 self.assertIn("Saved by Ben Example", order["view"])
                 self.assertEqual(len(r["rows"]), 8)
+
+    def test_units_with_no_order_link_and_by_invoice_are_shown_whatever_came_last(self):
+        r = self.one("kinds")
+        for text in ("last 20 Dec 2026 3 with no order link", "last 21 Dec 2026 6 by invoice", "3 units received with no order link are counted on this order"):
+            self.assertIn(text, r["view"])
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(r["saved"]["data"]))) as book:
+            sheet = book.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        rows = [re.findall(r"<t[^>]*>([^<]*)</t>|<v>([^<]*)</v>", x) for x in re.findall(r"<row .*?</row>", sheet, re.S)]
+        rows = [[a or b for a, b in x] for x in rows]
+        self.assertEqual(rows[0][-2:], ["Received with no order link", "Received by invoice"])
+        tail = {x[2]: x[-2:] for x in rows[1:]}
+        self.assertEqual((tail["TEE-S"], tail["0012"]), (["3", "0"], ["0", "6"]))
 
     def test_phone_and_desktop_layout(self):
         for key, r in self.r.items():

@@ -61,7 +61,8 @@
   }
 
   /* readOrderFile(payload): the hourly file as {asOf, staleAfter, orders: Map key -> order, noOrder}. Each order's
-   * lines is a Map item -> {ordered, received, unlinked, open, receipts}. */
+   * lines is a Map item -> {ordered, received, unlinked, invoiced, open, receipts}; received includes the units of
+   * receipts with no order link (unlinked) and of purchase invoices (invoiced). */
   function readOrderFile(payload) {
     if (!payload || payload.schema !== FILE_SCHEMA || payload.schema_version !== 1) throw fail("file_schema", "not an order file this page can read");
     if (isNaN(Date.parse(payload.as_of_local)) || !(payload.stale_after_minutes > 0)) throw fail("file_schema", "the file has no time");
@@ -75,9 +76,13 @@
       key: String(o.key), no: o.no, vendor: payload.vendors[o.vendor], day: o.day, state: o.state, lines: new Map() }]));
     for (const l of records(payload, "lines")) {
       orders.get(String(l.order)).lines.set(l.item, Object.assign(about(l.item), {
-        ordered: l.ordered, received: l.received, unlinked: 0, open: Math.max(l.ordered - l.received, 0), receipts: [] }));
+        ordered: l.ordered, received: l.received, unlinked: 0, invoiced: 0, open: Math.max(l.ordered - l.received, 0), receipts: [] }));
     }
-    for (const r of records(payload, "receipts")) orders.get(String(r.order)).lines.get(r.item).receipts.push({ day: r.day, units: r.units, kind: r.kind });
+    for (const r of records(payload, "receipts")) {
+      const line = orders.get(String(r.order)).lines.get(r.item);
+      line.receipts.push({ day: r.day, units: r.units, kind: r.kind });
+      if (r.kind === "PI") line.invoiced += r.units;
+    }
 
     // Receipts with no order link, oldest first, to the oldest order that was already placed by then.
     const byAge = [...orders.values()].sort((a, b) => compare(a.day, b.day) || compare(a.no, b.no) || compare(a.key, b.key));
@@ -100,31 +105,35 @@
   }
 
   // ---------- the Sheet
-  function table(values, headers, tab) {
+  function table(values, headers, tab, gaps) {
     const head = (values && values[0] || []).map(text);
     // New rows are added in this order, so the columns must be in this order too.
     if (headers.some((h, i) => head[i] !== h)) throw fail("sheet_layout", "Row 1 of the " + tab + " tab must be: " + headers.join(", "));
-    return values.slice(1).map((cells, i) => {
+    const rows = values.slice(1).map((cells, i) => {
       const r = { row: i + 2, blank: !(cells || []).some((c) => text(c) !== "") };
       headers.forEach((h, j) => { r[h] = text((cells || [])[j]); });
       return r;
-    }).filter((r) => !r.blank);
+    });
+    const gap = rows.findIndex((r) => r.blank);
+    if (gap >= 0 && rows.slice(gap).some((r) => !r.blank)) gaps.push({ tab, row: rows[gap].row });
+    return rows.filter((r) => !r.blank);
   }
 
-  /* parseSheet(deliveryRows, itemRows): {events, problems}. A row that was damaged by hand is listed in problems
+  /* parseSheet(deliveryRows, itemRows): {events, problems, gaps}. gaps: the first empty row of a tab that has rows below
+   * it. Google Sheets adds new rows after the first block of rows, so a save would write over the rows below the gap. A row that was damaged by hand is listed in problems
    * (tab, row, why) and left out, so the change before it counts. Item rows without their delivery row (a save that
    * stopped half way) are ignored. */
   function parseSheet(deliveryValues, itemValues) {
-    const problems = [], events = [], items = new Map(), changes = new Map(), orderOf = new Map();
+    const problems = [], events = [], gaps = [], items = new Map(), changes = new Map(), orderOf = new Map();
     const problem = (tab, r, why) => { problems.push({ tab, row: r.row, why, change: r.change_id }); };
-    for (const r of table(itemValues, ITEM_HEADERS, "Delivery items")) {
+    for (const r of table(itemValues, ITEM_HEADERS, "Delivery items", gaps)) {
       const units = number(r.units), at = number(r.received_at_save);
       if (!ID.test(r.change_id) || r.item === "" || units === null || at === null) { problem("Delivery items", r, "a value is missing or not a number"); continue; }
       const rows = items.get(r.change_id) || new Map(), had = rows.get(r.item);
       if (had && (had.units !== units || had.at !== at)) { problem("Delivery items", r, "the same item twice in one change"); continue; }
       items.set(r.change_id, rows.set(r.item, { units, at }));
     }
-    for (const r of table(deliveryValues, DELIVERY_HEADERS, "Deliveries")) {
+    for (const r of table(deliveryValues, DELIVERY_HEADERS, "Deliveries", gaps)) {
       if (changes.has(r.change_id)) continue;                 // the same change written twice counts once
       const units = number(r.units), count = number(r.item_rows), based = r.based_on.split(/\s+/).filter(Boolean);
       const own = items.get(r.change_id) || new Map();
@@ -146,7 +155,7 @@
       orderOf.set(e.id, e.poKey);
       events.push(e);
     }
-    return { events, problems };
+    return { events, problems, gaps };
   }
 
   // ---------- replay
@@ -251,27 +260,35 @@
     for (const o of book.orders.values()) {
       if (o.state !== "open" && o.state !== "received") continue;
       const mine = deliveries.filter((d) => d.poKey === o.key), coming = mine.filter((d) => d.state === "active");
-      const lines = new Map([...o.lines].map(([item, l]) => [item, Object.assign({}, l, { dated: 0, late: 0, dropped: 0, next: null })]));
+      const lines = new Map([...o.lines].map(([item, l]) => [item, Object.assign({}, l, { dated: 0, late: 0, dropped: 0, entries: 0, next: null })]));
       const lineOf = (item) => {                              // an item taken off the order still shows its dates
         if (!lines.has(item)) lines.set(item, { item, description: "", brand: "", size: "", sizeOrder: null, colour: "", ordered: 0, received: 0,
-          unlinked: 0, open: 0, receipts: [], dated: 0, late: 0, dropped: 0, next: null });
+          unlinked: 0, invoiced: 0, open: 0, receipts: [], dated: 0, late: 0, dropped: 0, entries: 0, next: null });
         return lines.get(item);
       };
       for (const d of coming) for (const i of d.items) {
         if (i.left <= 0) continue;
         const l = lineOf(i.item);
         l.dated += i.left;
+        l.entries += 1;
         if (d.lateDays) l.late += i.left;
         if (!l.next || d.date < l.next) l.next = d.date;
       }
-      for (const d of mine) if (d.state === "not_coming") for (const i of d.items) lineOf(i.item).dropped += i.left;
+      for (const d of mine) if (d.state === "not_coming") for (const i of d.items) {
+        if (i.left <= 0) continue;
+        const l = lineOf(i.item);
+        l.dropped += i.left;
+        l.entries += 1;
+      }
       for (const l of lines.values()) {
         const key = o.key + "|" + l.item;
         l.notComing = Math.min(l.dropped, Math.max(l.open - l.dated, 0));
         l.undated = Math.max(l.open - l.dated - l.notComing, 0);
-        l.check = reversed.has(key) ? "reversed" : l.dated > l.open ? "over" : "";
+        // One "not coming" entry may be more than is open: its units came after all. Several entries may not.
+        l.check = reversed.has(key) ? "reversed" : l.dated > l.open || (l.entries > 1 && l.dated + l.dropped > l.open) ? "over" : "";
         l.savedLevel = saved.has(key) ? saved.get(key) : null;
         delete l.dropped;
+        delete l.entries;
       }
       const list = [...lines.values()].sort((a, b) => compare(a.item, b.item));
       orders.push(Object.assign({ key: o.key, no: o.no, vendor: o.vendor, day: o.day, state: o.state, lines: list }, totals(list)));
@@ -293,7 +310,7 @@
     const vendorRows = [...vendors.values()].map((v) => { const list = [...v.items.values()].sort((a, b) => compare(a.item, b.item));
       return Object.assign({ name: v.name, items: list }, totals(list)); });
     return { day, asOf: book.asOf, totals: totals(vendorRows), vendors: vendorRows, orders, deliveries, byId, byChange,
-      history: ledger.history, problems: sheet.problems, noOrder: book.noOrder };
+      history: ledger.history, problems: sheet.problems, gaps: sheet.gaps, noOrder: book.noOrder };
   }
   function totals(rows) {
     return { open: sum(rows, (r) => r.open), dated: sum(rows, (r) => r.dated), undated: sum(rows, (r) => r.undated),
@@ -311,18 +328,52 @@
     return Math.max(line.open - dated - dropped, 0);
   }
 
+  /* shown(view, poKey, id, change): what a screen shows that a save rests on, {item: {left, received}}. left: the units
+   * to come on delivery id (null: a new one), or on its version `change` when someone picks one of two. received:
+   * AutoCount's count of that order item. A draft carries it as `seen`, taken when the person started. */
+  function shown(view, poKey, id, change) {
+    const own = id ? view.byId[id] : null, order = view.orders.find((o) => o.key === poKey), out = {};
+    const version = own && change ? own.choices.find((c) => c.change === change) : null;
+    for (const l of order ? order.lines : []) out[l.item] = { left: 0, received: l.received };
+    for (const [item, left] of version ? Object.entries(version.items) : own ? own.items.map((i) => [i.item, i.left]) : []) {
+      out[item] = { left, received: out[item] ? out[item].received : 0 };
+    }
+    return out;
+  }
+
+  /* changed(view, draft): [] or one error that lists the items whose counts moved since `seen`: units came off (or
+   * back to) this delivery, or AutoCount received some of an item whose units the person entered. Saving such a draft
+   * would put arrived units back. */
+  function changed(view, draft) {
+    const now = shown(view, draft.poKey, draft.id, draft.pick), seen = draft.seen, items = draft.items || {}, none = { left: 0, received: 0 };
+    const list = [...new Set([...Object.keys(seen), ...Object.keys(now), ...Object.keys(items)])].sort().map((item) => ({ item, was: seen[item] || none, now: now[item] || none }));
+    const moved = list.filter((m) => m.was.left !== m.now.left
+      || (draft.state !== "removed" && (items[m.item] || 0) !== m.was.left && m.was.received !== m.now.received));
+    return moved.length ? [{ code: "changed", message: "The received count in AutoCount changed after you opened this. Check the units, then save again.", items: moved }] : [];
+  }
+
   /* checkDraft(view, draft): [] when it can be saved, else {code, message, items?} each. draft: {id (none: new),
-   * basedOn (the heads the person had open), poKey, state, date, note, items: {code: units}}. */
+   * basedOn (the heads the person had open), seen (from shown), pick (the version chosen, when settling two changes),
+   * poKey, state, date, note, items: {code: units}}. */
   function checkDraft(view, draft) {
     const errors = [], own = draft.id ? view.byId[draft.id] : null;
     const add = (code, message, items) => errors.push(items ? { code, message, items } : { code, message });
+    if (view.gaps.length) {
+      add("gap", view.gaps.map((g) => g.tab + " row " + g.row + " is empty, with rows below it").join("; ") + ". A save could write over those rows. Ask the automation owner to delete the empty row, then save again.");
+      return errors;
+    }
     if (draft.id && (!own || own.heads.slice().sort().join(" ") !== (draft.basedOn || []).slice().sort().join(" "))) {
       add("newer", "Someone changed this delivery after you opened it. Check their version below, then save again.");
       return errors;
     }
-    if (draft.state === "removed") return errors;
+    if (draft.state === "removed") return changed(view, draft);
     const order = view.orders.find((o) => o.key === draft.poKey), note = text(draft.note);
-    if (!order || order.state !== "open") add("order", "This order has nothing left to come in AutoCount.");
+    if (!order || order.state !== "open") {
+      add("order", "This order has nothing left to come in AutoCount.");
+      return errors;
+    }
+    errors.push(...changed(view, draft));
+    if (errors.length) return errors;
     if (draft.state === "active") {
       if (!validDay(text(draft.date))) add("date", "Pick the expected date.");
       else if (draft.date < view.day && !(own && (own.date === draft.date || own.choices.some((c) => c.date === draft.date)))) add("date_past", "The expected date has passed. Pick today or later.");
@@ -360,7 +411,7 @@
 
   /* outcome(view, rows): what happened to a save, from the Sheet as read back. result: saved; two_changes (someone
    * saved the same delivery in the same moment, both are kept); over (someone else's save in the same moment makes
-   * the dates cover more than is open; items lists which); missing (it is not in the Sheet); changed_by_sheet (the
+   * the entries, dates and "not coming" together, cover more than is open; items lists which); missing (it is not in the Sheet); changed_by_sheet (the
    * Sheet holds other values than were written, for example a code read as a number). */
   function outcome(view, rows) {
     const cell = (name) => text(rows.delivery[DELIVERY_HEADERS.indexOf(name)]), change = cell("change_id"), e = view.byChange[change];
@@ -372,10 +423,10 @@
     const d = view.byId[e.id];
     if (d.heads.length > 1) return { result: "two_changes" };
     const order = view.orders.find((o) => o.key === e.poKey), mine = new Set(d.items.map((i) => i.item));
-    const over = d.state === "active" && order ? order.lines.filter((l) => l.check === "over" && mine.has(l.item)).map((l) => l.item) : [];
+    const over = order ? order.lines.filter((l) => l.check === "over" && mine.has(l.item)).map((l) => l.item) : [];
     return over.length ? { result: "over", items: over } : { result: "saved" };
   }
 
-  return { DELIVERY_HEADERS, ITEM_HEADERS, NOTE_MAX, readOrderFile, parseSheet, position, roomFor, checkDraft, draftRows, outcome,
+  return { DELIVERY_HEADERS, ITEM_HEADERS, NOTE_MAX, readOrderFile, parseSheet, position, roomFor, shown, changed, checkDraft, draftRows, outcome,
     isStale, today, stamp };
 });

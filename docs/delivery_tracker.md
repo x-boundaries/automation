@@ -40,8 +40,9 @@ Google Sheets connections in claude.ai. Nothing is ever written to AutoCount.
 | --- | --- |
 | Still to arrive | Ordered minus received, per order and item, never below 0. Received is AutoCount's own count on the order line (`PODTL.TransferedQty`), which includes purchase invoices made straight from an order. |
 | Which order | An order is known by its AutoCount key, never by its number. A renumbered order keeps its dates, and its receipt is not counted twice. |
-| Receipt with no order | A goods receipt AutoCount did not link to an order goes to the oldest open order of the same item and vendor dated on or before the receipt. What no order can take is listed once under "Received with no order" and changes nothing. |
+| Receipt with no order | A goods receipt AutoCount did not link to an order goes to the oldest open order of the same item and vendor dated on or before the receipt. The order and its item say how many units were counted this way, also in the Excel file, so a wrong match can be seen. What no order can take is listed once under "Received with no order" and changes nothing. |
 | Which delivery | Units received after a delivery was saved come off the earliest expected date of that order (same date: the one saved first), then the next, then the units with no date. Units that came off a delivery stay with it when someone later changes or removes a delivery. |
+| Invoices | Units from a purchase invoice are named on the item and in the Excel file. |
 | Late | From the day after the expected date, Singapore time, with no grace, while units are still to come. |
 | Not coming | Recorded on this page only, with a reason. AutoCount has no usable "closed short" mark. The units leave "No date yet" and are shown apart. |
 | Order cancelled or removed | Its dates count nowhere. They stay listed until someone removes them; History keeps them. |
@@ -54,8 +55,13 @@ Nothing is ever overwritten: each save adds rows. Before a save the page reads t
 - Someone else saved a newer version of the same delivery: the save is refused, their version is shown, and the person can
   load it and go on.
 - The units no longer fit in what is open: the save is refused, item by item.
-- Both saved in the same moment: both versions stay. The page says "Two changes at once", the later one counts, and
-  either person picks the right one. Two new deliveries for the same units show "Dates cover more than is still open".
+- Goods arrived after the screen was opened: a save that rests on the old count is refused, and both counts are shown.
+  This covers **Change**, **Keep this**, **Remove** and units typed for a new delivery. The form then holds the new count.
+- Both changed one delivery in the same moment: both versions stay. The page says "Two changes at once", the later one
+  counts, and either person picks the right one.
+- Both saved separate entries for the same units in the same moment (two dates, a date and "not coming", or "not coming"
+  twice): both stay. The item and the order show "Entries cover more than is still open: check", and the later save says so.
+  While a date and "not coming" clash, the date counts.
 - After every save the page reads the Sheet back and says whether the save is really there.
 
 ## The Sheet `Expected deliveries`
@@ -81,6 +87,8 @@ change_id	delivery_id	item	units	received_at_save
   `received_at_save` is what AutoCount had received by then.
 - `saved_by` is an id, not a name. The page looks the name up each time.
 - The item rows are written first and the `Deliveries` row last. Item rows without it (a save that broke off) do not count.
+- **Never leave an empty row between rows.** Google Sheets adds new rows after the first block of rows, so they would land
+  on other people's rows. The page refuses to save while a tab has such a row, and names it.
 - **Do not edit rows by hand.** A row that no longer adds up is left out and named on the page. To repair it, restore it from
   the Sheet's version history.
 
@@ -93,6 +101,7 @@ change_id	delivery_id	item	units	received_at_save
 | The folder or the file is not in your Google Drive | Share the folder `AC2 Stock Balance (daily)` with the person as a viewer. The file is `purchase_orders_open.json.gz`. |
 | You can look, but not save | The person is not an editor of the Sheet, or is not signed in to claude.ai. |
 | Sheet rows were changed by hand | Restore the named rows from the version history. |
+| Saving is off: the Sheet has an empty row | Delete the whole empty row it names (right-click the row number > Delete row), then select **Reload**. |
 | The Sheet changed what was saved | Set both tabs to plain text, remove that delivery and enter it again. |
 
 ## Live steps
@@ -102,7 +111,7 @@ Do them in this order, each with its own owner OK. V1 (the read-only check of th
 - [ ] **V2 Pull the code on the AC2 server, still off.** Re-point the stock export's pinned clone to the merged commit, with no `purchase_orders` block in the settings file. Pass: `--dry-run-config` prints the same `settings_sha256` as before, and the next hourly run has every status as before and no `po_status`. Undo: point back to the previous clone.
 - [ ] **V3 Switch the order file on.** Run step 13 of `sql/autocount2/stock_balance_hourly_live_check.readonly.template.sql`: no NULL in 13a, only `F`, `T` or NULL in 13b, `DifferentLines` 0 in 13c. Back up the settings file, add `"purchase_orders": {"enabled": true, "recent_days": 30}` (not between :55 and :05), then one supervised run. Pass: `po_status: published`, every other status as before, `po_seconds` under 2, and `open_orders` and `open_units` in `purchase_orders_manifest.json` equal to step 13d run straight after. Undo: set `enabled` to `false`. The last order file stays in Drive but goes stale; delete it only with the owner's OK.
 - [ ] **S1 Make the Sheet.** As digital@, create `Expected deliveries` with the two tabs and headers above, both tabs as plain text, shared with nobody. Make a test copy titled `Expected deliveries TEST`. Undo: move both to the bin, with the owner's OK.
-- [ ] **P1 Publish the page privately.** Fill the embeds: `python scripts/dashboard_embed.py dashboards/delivery_tracker/delivery_tracker.html --out <folder outside the repository>/index.html`. Publish that file as a private claude.ai artifact and declare its capabilities: connectors Google Drive (`search_files`, `download_file_content`) and Google Sheets (`get_values`, `append_values`), `user` with the `profile` scope, and `downloads`. Choose the test copy with **Use a different Sheet**, enter one fake delivery with a code that starts with 0, change it, remove it. Pass: each save says "Saved." or "Removed.", the rows are in the test copy as written, and the totals equal the manifest. Then choose **Find it automatically again**. Undo: unpublish the page.
+- [ ] **P1 Publish the page privately.** Fill the embeds: `python scripts/dashboard_embed.py dashboards/delivery_tracker/delivery_tracker.html --out <folder outside the repository>/index.html`. Publish that file as a private claude.ai artifact and declare its capabilities: connectors Google Drive (`search_files`, `download_file_content`) and Google Sheets (`get_values`, `append_values`), `user` with the `profile` scope, and `downloads`. Choose the test copy with **Use a different Sheet**, enter one fake delivery with a code that starts with 0, change it, remove it. Pass: each save says "Saved." or "Removed.", the rows are in the test copy as written, and the totals equal the manifest. Then test the empty row on the test copy, once per tab: insert an empty row between two rows and try to save; the save is refused, names the row, and no row is added or changed. Delete the empty row, save again, and check that the new rows are at the very end and no other row changed. Then choose **Find it automatically again**. Undo: unpublish the page.
 - [ ] **P2 Share with purchasing.** The owner names the people. Give each: the page (viewer), the Sheet (editor), the folder `AC2 Stock Balance (daily)` (viewer; it also holds the stock files). Undo: remove those shares.
 
 Not built yet: emails about late deliveries, and a daily health check warning for `po_status` (until then a failed order file

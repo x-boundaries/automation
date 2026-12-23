@@ -42,6 +42,7 @@ process.stdin.on('end', () => {
       const draft = Object.assign({}, step.draft);
       if (draft.ref) { draft.id = draft.ref; delete draft.ref; }
       if (draft.id) draft.basedOn = mine.byId[draft.id].heads;
+      draft.seen = D.shown(mine, draft.poKey, draft.id, draft.pick);
       const errors = D.checkDraft(now, draft);
       if (errors.length) { out.push({ saved: false, errors }); continue; }
       n += 1;
@@ -368,6 +369,38 @@ class TwoPeopleTests(unittest.TestCase):
                    old, add("2027-01-20", {"FAKE-B": 5}), edit("d-1", date="2027-01-12", items={"FAKE-A": 6}), up, VIEW)
         self.assertEqual(delivery(got[-1], "d-1")["left"], 6, "the 4 units come off once")
 
+    def test_a_save_from_before_a_receipt_is_refused_only_where_the_count_matters(self):
+        # d-1 is due before d-2: 4 of FAKE-A arrive and come off d-1. ann looks at the page from before that.
+        up, _ = arrive(self.FILE, {"FAKE-A": 4})
+        start = [add("2027-01-05", {"FAKE-A": 6}, id="d-1"), add("2027-01-09", {"FAKE-A": 4}, id="d-2"), {"do": "open", "who": "ann"}, up]
+        for name, save, refused in (
+                ("date of the one it came off", edit("d-1", who="ann", date="2027-01-06", items={"FAKE-A": 6}), True),
+                ("removing the one it came off", edit("d-1", who="ann", state="removed"), True),
+                ("date of another", edit("d-2", who="ann", date="2027-01-12", items={"FAKE-A": 4}), False),
+                ("typed units of another", edit("d-2", who="ann", date="2027-01-09", items={"FAKE-A": 2}), True),
+                ("a new one with another item", add("2027-01-09", {"FAKE-B": 5}, who="ann"), False)):
+            got = play(self.FILE, *start, save, VIEW)
+            with self.subTest(name):
+                self.assertEqual(got[2].get("errors", [{}])[0].get("code"), "changed" if refused else None)
+                self.assertEqual(delivery(got[3], "d-1")["left"], 2)
+        (e,) = play(self.FILE, *start, edit("d-1", who="ann", date="2027-01-06", items={"FAKE-A": 6}))[2]["errors"]
+        self.assertEqual(e["items"], [{"item": "FAKE-A", "was": {"left": 6, "received": 0}, "now": {"left": 2, "received": 4}}])
+
+    def test_dates_and_not_coming_together_are_checked_but_late_arrivals_are_not(self):
+        def drop(units, who):
+            return dict(add("", {"FAKE-A": units}, who=who, note="Discontinued", blind=True), draft={
+                "state": "not_coming", "poKey": "101", "date": "", "note": "Discontinued", "items": {"FAKE-A": units}})
+        both = [{"do": "open", "who": "ann"}, {"do": "open", "who": "ben"}]
+        got = play(self.FILE, *both, drop(6, "ann"), add("2027-01-09", {"FAKE-A": 6}, who="ben", blind=True), VIEW)
+        self.assertEqual((got[1]["outcome"], line(got[2])["check"]), ({"result": "over", "items": ["FAKE-A"]}, "over"))
+        got = play(self.FILE, *both, add("2027-01-09", {"FAKE-A": 6}, who="ann", blind=True), drop(6, "ben"), VIEW)
+        self.assertEqual((got[1]["outcome"], line(got[2])["check"]), ({"result": "over", "items": ["FAKE-A"]}, "over"))
+        got = play(self.FILE, *both, drop(6, "ann"), drop(6, "ben"), VIEW)
+        self.assertEqual((got[1]["outcome"]["result"], line(got[2])["check"]), ("over", "over"))
+        up, _ = arrive(self.FILE, {"FAKE-A": 8})
+        got = play(self.FILE, drop(4, "ann"), add("2027-01-09", {"FAKE-A": 6}, who="ben"), VIEW, up, VIEW)
+        self.assertEqual([line(v)["check"] for v in got[2:]], ["", ""], "4 were not coming, 8 of 10 came: nothing clashes")
+
     def test_a_save_that_never_landed_is_reported(self):
         got = play(self.FILE, add("2027-01-05", {"FAKE-A": 1}, lost=True))
         self.assertEqual(got[0]["outcome"]["result"], "missing")
@@ -404,6 +437,14 @@ class SheetRowTests(unittest.TestCase):
                 self.assertTrue(all(p["row"] >= 2 and p["tab"] for p in view["problems"]))
         view = play(self.FILE, good_item, row(), row(), {"do": "raw", "tab": "deliveries", "row": ["", None]}, VIEW)[0]
         self.assertEqual((len(view["deliveries"]), view["totals"]["dated"], view["problems"]), (1, 4, []))
+        self.assertEqual(view["deliveries"][0]["choices"], [], "one change written twice is not two changes")
+
+    def test_an_empty_row_stops_saving_only_when_rows_follow_it(self):
+        blank = {"do": "raw", "tab": "deliveries", "row": [""] * 15}
+        self.assertTrue(play(self.FILE, blank, add("2027-01-05", {"FAKE-A": 1}))[0]["saved"])
+        got = play(self.FILE, blank, {"do": "raw", "tab": "deliveries", "row": self.GOOD}, add("2027-01-05", {"FAKE-A": 1}))[0]
+        self.assertEqual([e["code"] for e in got["errors"]], ["gap"])
+        self.assertIn("Deliveries row 2 is empty", got["errors"][0]["message"])
 
     def test_numbers_that_the_sheet_returns_as_text_or_the_other_way_round_still_read(self):
         row = list(self.GOOD)
