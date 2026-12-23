@@ -635,7 +635,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     };
   }
   async function windowFlow(theme) {
-    var databases = [];
+    // Writes are recorded, not read back: a page opened from a file keeps no cookies, so document.cookie is always empty here.
+    var databases = [], cookies = [];
+    Object.defineProperty(document, "cookie", { configurable: true, get: function () { return ""; }, set: function (v) { cookies.push(v); } });
     IDBFactory.prototype.open = function (n) { databases.push(n); throw new Error("no database is expected"); };
     var m = mountWindow(theme), ask = m.ask, w = window.innerWidth, h = window.innerHeight;
     out.pages = PAGES.map(function (p) { q('[data-xbt-tab="' + p.id + '"]').click(); return windowSnap(p.id); });
@@ -736,7 +738,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     out.sent = m.log.sent;
     // What a chat leaves in the browser: nothing.
     type("a draft being typed");
-    out.kept = { local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage), cookie: document.cookie, state: history.state, databases: databases };
+    out.kept = { local: Object.assign({}, localStorage), session: Object.assign({}, sessionStorage), cookies: cookies, state: history.state, databases: databases };
     type("");
     // Printed, open or closed: the page prints and the chat does not. The print rules are switched on to look.
     out.printed = printed(); press("close"); out.printedClosed = printed(); q(".xbt-fab").click();
@@ -978,8 +980,9 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
     "chat-press": async function () {
       var m = mountWindow(), ask = m.ask, r = out.press = {};
       // A real press: the browser counts the clicks of a double click in detail, whatever is under the second one.
+      // Returns whether the browser may still act on the mouse going down: take focus, open a list, select a word.
       function click(el, n) {
-        ["mousedown", "mouseup", "click"].forEach(function (t) { el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, detail: n })); });
+        return ["mousedown", "mouseup", "click"].map(function (t) { return el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, detail: n })); })[0];
       }
       // Enter held on el: each keydown goes to whatever has focus, and presses it when it is a button (the browser's own default).
       function hold(el) {
@@ -992,7 +995,7 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       function log() { return { open: ask.isOpen(), sent: m.log.sent.length, stops: m.log.stops, input: part("input").value }; }
       var fab = q(".xbt-fab"), back = q(".xbt-chat-back"), why = q("#main [data-why]");
       click(fab, 1); click(back, 2); r.bubbleTwice = log();
-      type("one question"); click(part("send"), 1); click(part("stop"), 2); r.sendTwice = log();
+      type("one question"); click(part("send"), 1); r.downOnStop = click(part("stop"), 2); r.sendTwice = log();
       click(part("stop"), 1); r.stopOwnPress = log();
       type("a draft"); click(part("stop"), 1); m.answer("", "Stopped."); click(part("send"), 2); r.stopTwice = log();
       m.answer("Example"); type("held on Send"); hold(part("send")); r.sendHeld = log();
@@ -1003,7 +1006,11 @@ body { background: var(--bg); color: var(--ink); font-family: var(--font-body); 
       ask.close(); type("a draft"); hold(fab); r.bubbleHeld = log();
       // Closing with a double click presses nothing on the page underneath.
       var under = 0; why.addEventListener("click", function () { under++; });
-      type(""); click(part("close"), 1); click(why, 2); r.closeTwice = log(); r.under = under;
+      type(""); click(part("close"), 1); r.downUnder = click(why, 2); r.closeTwice = log(); r.under = under;
+      // A double click on one thing is that thing's own: it selects a word in a question, an answer or the box.
+      ask.open(); type("two words");
+      r.selects = [q(".xbt-chat .xbt-user .xbt-body"), q(".xbt-chat .xbt-assistant .xbt-body"), part("input")].map(function (el) { return click(el, 1) && click(el, 2); });
+      ask.close();
       // The page's own controls keep their double clicks, also when a redraw puts a new control there.
       var a = document.createElement("button"), b = document.createElement("button"), got = 0;
       q("#main").append(a, b); b.addEventListener("click", function () { got++; });

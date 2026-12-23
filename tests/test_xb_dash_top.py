@@ -746,6 +746,8 @@ class BrowserLayout(LayoutAsserts, unittest.TestCase):
         self.assertEqual((r["whyHeld"]["open"], r["whyHeld"]["sent"], r["whyHeld"]["input"]), (True, 4, WHY_Q), "Enter held on Ask Claude why never sends")
         self.assertEqual((r["bubbleHeld"]["open"], r["bubbleHeld"]["sent"], r["bubbleHeld"]["input"]), (True, 4, "a draft"), "nor on the bubble")
         self.assertEqual((r["closeTwice"]["open"], r["under"]), (False, 0), "a double click on the X presses nothing under it")
+        self.assertEqual((r["downOnStop"], r["downUnder"]), (False, False), "nor may it take focus or open a list as the mouse goes down")
+        self.assertEqual(r["selects"], [True, True, True], "a double click still selects a word in a question, an answer and the box")
         self.assertEqual(r["pageOwn"], 1, "the page's own double clicks are left alone")
 
     # ---- multi-select filter
@@ -1330,7 +1332,7 @@ class ChatWindow(LayoutAsserts, unittest.TestCase):
     def test_no_chat_text_is_kept_in_the_browser(self):
         for key in CHATS:
             kept = self.s(key)["kept"]
-            self.assertEqual((kept["local"], kept["session"], kept["cookie"], kept["state"], kept["databases"]), ({}, {}, "", None, []), key)
+            self.assertEqual((kept["local"], kept["session"], kept["cookies"], kept["state"], kept["databases"]), ({}, {}, [], None, []), key)
 
     def test_the_chat_does_not_print(self):
         for key in CHATS:

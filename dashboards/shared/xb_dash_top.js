@@ -1092,6 +1092,7 @@
     }
     function start(ev) { var el = control(ev.target); return { el: el, ours: root.contains(el) }; }
     // detail counts the clicks of a double click: 1, then 2. A press from the keyboard counts 0.
+    // mousedown is watched too: a list opens and a box takes focus then, before any click.
     function onMouse(ev) { if (ev.detail < 2) clicked = start(ev); else stray(clicked, ev); }
     document.addEventListener("mousedown", onMouse, true);
     document.addEventListener("click", onMouse, true);
