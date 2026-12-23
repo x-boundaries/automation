@@ -30,7 +30,10 @@ What one run does (``observe`` or ``apply``)
    placeholder or already past on the order date gets order date + 24
    months (``would_extend``; owner decision INT-AUT268-011, 22 Dec 2026).
    ``Default``, held and every other type are counted and never written.
-5. ``apply`` only (switch ``benefits_write_enabled``, per-run cap): one
+5. ``apply`` only, and only while ``email_fill.json`` in the state root says
+   so: the email step (``xb_member_email_fill.py``, #268 row 57), before any
+   upgrade. A linked member with no email in AutoCount gets the sign-up's.
+6. ``apply`` only (switch ``benefits_write_enabled``, per-run cap): one
    ``SaveMember`` per decision through profile ``benefit_p1`` of the #268
    write path (``ac2_member_benefits_bridge.ps1``): INTENT before the child,
    DONE / SKIPPED / NOT_WRITTEN / UNCERTAIN / HELD after; UNCERTAIN is
@@ -59,8 +62,8 @@ import secrets
 import sqlite3
 import sys
 import uuid
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -72,6 +75,7 @@ if str(_HERE) not in sys.path:
     sys.path.append(str(_HERE))
 
 import xb_directlocal as dl  # noqa: E402
+import xb_member_email_fill as ef  # noqa: E402
 import xb_member_sync as sync  # noqa: E402
 import xb_member_type_move as tm  # noqa: E402
 import xb_shopify_direct as direct  # noqa: E402
@@ -81,6 +85,8 @@ CONFIG_SCHEMA = "xb.directlocal.member_benefits.config.v1"
 LEDGER_FILE = "member_benefits.sqlite3"
 LOCK_FILE = "member_benefits.lock"
 STOP_FILE = "STOP"
+# #268 row 57: stops only the S$300 saves; the email step goes on.
+STOP_UPGRADES_FILE = "STOP_UPGRADES"
 TOOL = "xb268_member_benefits"
 SCHEMA_VERSION = 2  # slice B1: ledger v2 (claim unlinks, write releases, rule fingerprint); no migration
 # #355 slice S3: the writes table's upgrade CHECK, before and after. A ledger
@@ -229,9 +235,12 @@ BENEFIT_CHILD_CODES = frozenset({
     # type move helpers reused by the child
     "member_no_invalid",
 })
-CHILD_ERROR_CODES = dl.BRIDGE_CHILD_ERROR_CODES | BENEFIT_CHILD_CODES
+CHILD_ERROR_CODES = dl.BRIDGE_CHILD_ERROR_CODES | BENEFIT_CHILD_CODES | ef.CHILD_CODES
 REFUSALS_BEFORE_CLAIM = frozenset({"member_type_unknown", "production_book_not_authorised", "benefit_type_not_allowed",
                                    "benefit_request_invalid", "benefit_expiry_not_later", "benefit_member_still_valid"})
+# The read-back checks of one save: the child's flag and the code when it is false.
+UPGRADE_READBACK = (("readback_type_match", "readback_type_mismatch"), ("readback_expiry_match", "readback_expiry_mismatch"))
+EMAIL_READBACK = (("readback_email_match", "readback_email_mismatch"),)
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -346,6 +355,10 @@ class BenefitsConfig:
         }
         text = json.dumps(value, sort_keys=True, separators=(",", ":"))
         return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    @property
+    def binding(self) -> ef.Binding:
+        return self.autocount_book, self.shopify.store_gid, self.shopify.shop_domain
 
     def summary(self) -> dict[str, Any]:
         """PII-free view for ``check-config``."""
@@ -1172,12 +1185,25 @@ class BenefitsLedger:
 
     def pair_unlinked(self, gid: str, member_no: str) -> bool:
         """Slice B1 (G0 1.6): this customer and this member were linked once
-        and the link was voided. The one reader of ``claim_links`` outside
-        the schema: a voided link is history, never an active link."""
+        and the link was voided."""
 
-        return self.conn.execute("SELECT 1 FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id "
-                                 "WHERE c.customer_gid = ? AND c.member_no_key = ? LIMIT 1",
-                                 (gid, sync.member_no_key(member_no))).fetchone() is not None
+        return (gid, sync.member_no_key(member_no)) in self.unlinked_pairs()
+
+    def unlinked_pairs(self) -> set[ef.Pair]:
+        """Every (customer, MemberNo key) whose claim link was voided. The one
+        reader of ``claim_links`` outside the schema: a voided link is
+        history, never an active link."""
+
+        return {tuple(row) for row in self.conn.execute(
+            "SELECT c.customer_gid, c.member_no_key FROM claim_links c JOIN claim_unlinks u ON u.link_id = c.link_id")}
+
+    def upgraded_since(self, cutoff: datetime) -> frozenset[str]:
+        """MemberNo keys of upgrades that landed or may have landed, for an
+        order made after ``cutoff``."""
+
+        return frozenset(sync.member_no_key(row["member_no"]) for row in self.conn.execute(
+            "SELECT w.member_no, r.order_created_at FROM writes w JOIN receipts r ON r.order_gid = w.order_gid "
+            "WHERE w.kind = 'upgrade' AND w.state IN ('INTENT', 'DONE', 'UNCERTAIN', 'HELD')") if dl.parse_ts(row["order_created_at"]) > cutoff)
 
     def active_claims(self) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM active_claim_links ORDER BY link_id").fetchall()
@@ -1277,32 +1303,15 @@ class SyncLinks:
 
     @classmethod
     def load(cls, root: str | Path, config: BenefitsConfig) -> "SyncLinks":
-        path = Path(root) / sync.LEDGER_FILE
-        if not path.is_file():
-            raise dl.DirectLocalError("sync_ledger_missing")
-        try:
-            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
-        except sqlite3.Error:
-            raise dl.DirectLocalError("sync_ledger_unreadable") from None
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only=ON")
-            meta = conn.execute("SELECT autocount_book, store_gid, shop_domain FROM meta WHERE id = 1").fetchone()
-            if meta is None or (meta["autocount_book"], meta["store_gid"], meta["shop_domain"]) != (
-                    config.autocount_book, config.shopify.store_gid, config.shopify.shop_domain):
-                raise dl.DirectLocalError("sync_ledger_binding_mismatch")
-            by_gid: dict[str, str] = {}
-            by_key: dict[str, str] = {}
+        by_gid: dict[str, str] = {}
+        by_key: dict[str, str] = {}
+        with ef.open_sync_ledger(root, config.binding) as conn:
             # #268 PR-B: the sync's own reader (a voided import link is out, a
             # relink is in; no void sidecar = the links table as it is).
             for gid, member_no, key, *_rest in sync.read_effective_links(conn, root):
                 by_gid[gid] = member_no
                 by_key[key] = gid
-            return cls(by_gid, by_key)
-        except sqlite3.Error:
-            raise dl.DirectLocalError("sync_ledger_unreadable") from None
-        finally:
-            conn.close()
+        return cls(by_gid, by_key)
 
 
 def link_conflicts(sync_links: SyncLinks, claims: Iterable[sqlite3.Row]) -> tuple[set[str], set[str]]:
@@ -1356,6 +1365,10 @@ ORDERS_QUERY = """query XbMemberBenefitsOrders($first: Int!, $after: String, $se
 CUSTOMER_QUERY = """query XbMemberBenefitsCustomer($id: ID!) {
   customer(id: $id) { """ + _CUSTOMER_FIELDS + """ }
 }"""
+CONTACT_QUERY = """query XbMemberBenefitsContact($id: ID!, $birthdayNamespace: String!, $birthdayKey: String!) {
+  customer(id: $id) { firstName lastName defaultEmailAddress { emailAddress }
+    birthday: metafield(namespace: $birthdayNamespace, key: $birthdayKey) { value } }
+}"""
 PHONE_LOOKUP_QUERY = """query XbMemberBenefitsPhoneLookup($search: String!) {
   customers(first: 5, query: $search) { pageInfo { hasNextPage } nodes { id firstName lastName defaultPhoneNumber { phoneNumber } } }
 }"""
@@ -1367,7 +1380,7 @@ class PhoneCandidatesTruncated(dl.DirectLocalError):
 
     def __init__(self) -> None:
         super().__init__("claim_phone_not_unique")
-READ_QUERIES = frozenset({direct.SESSION_QUERY, ORDERS_QUERY, CUSTOMER_QUERY, PHONE_LOOKUP_QUERY})
+READ_QUERIES = frozenset({direct.SESSION_QUERY, ORDERS_QUERY, CUSTOMER_QUERY, CONTACT_QUERY, PHONE_LOOKUP_QUERY})
 
 
 def _shape(ok: bool) -> None:
@@ -1545,6 +1558,17 @@ class BenefitsShopifyClient(direct.ShopifyDirectClient):
         node = self.execute(CUSTOMER_QUERY, {"id": gid}).get("customer")
         return None if node is None else customer_from_node(node)
 
+    def contact(self, gid: str, birthday: Mapping[str, str]) -> ef.Contact | None:
+        """#268 row 57: the customer's name, email and birthday month now."""
+
+        node = self.execute(CONTACT_QUERY, {"id": gid, "birthdayNamespace": birthday["namespace"], "birthdayKey": birthday["key"]}).get("customer")
+        if node is None:
+            return None
+        _shape(isinstance(node, dict))
+        email, month = (node.get(key) if isinstance(node.get(key), dict) else {} for key in ("defaultEmailAddress", "birthday"))
+        values = (node.get("firstName"), node.get("lastName"), email.get("emailAddress"), month.get("value"))
+        return ef.Contact(*(value if isinstance(value, str) else None for value in values))
+
     def find_by_phone(self, digits: str) -> list[Customer]:
         """Customers whose own phone is this phone. The search is only a
         candidate list: every node goes through the #155 phone rule, and a
@@ -1693,9 +1717,10 @@ def child_refusal(stdout: Any) -> str | None:
     return code if code in CHILD_ERROR_CODES else None
 
 
-def classify_save(run: dl.WriteRun, *, claim_exists: bool) -> SaveOutcome:
-    """Outcome of one benefit-save child. Absence of the claim file is the
-    only proof that SaveMember was never reached."""
+def classify_save(run: dl.WriteRun, *, claim_exists: bool, readback: tuple[tuple[str, str], ...] = UPGRADE_READBACK,
+                  skip_codes: frozenset[str] = SAVE_SKIP_CODES, refusals: frozenset[str] = REFUSALS_BEFORE_CLAIM) -> SaveOutcome:
+    """Outcome of one save child (S$300 or email). Absence of the claim file
+    is the only proof that SaveMember was never reached."""
 
     if not run.started:
         return SaveOutcome("UNCERTAIN", "claim_without_writer_start") if claim_exists else SaveOutcome("NOT_WRITTEN", "writer_start_failed")
@@ -1709,7 +1734,7 @@ def classify_save(run: dl.WriteRun, *, claim_exists: bool) -> SaveOutcome:
         if claim_exists:
             return SaveOutcome("UNCERTAIN", "writer_failed_after_claim")
         refusal = child_refusal(run.stdout)
-        return SaveOutcome("NOT_WRITTEN", refusal if refusal in REFUSALS_BEFORE_CLAIM else "writer_failed_before_claim")
+        return SaveOutcome("NOT_WRITTEN", refusal if refusal in refusals else "writer_failed_before_claim")
     try:
         outcome = json.loads(run.stdout.strip().splitlines()[-1])
     except (json.JSONDecodeError, IndexError, RecursionError, AttributeError):
@@ -1717,7 +1742,7 @@ def classify_save(run: dl.WriteRun, *, claim_exists: bool) -> SaveOutcome:
     if not isinstance(outcome, dict):
         return SaveOutcome("UNCERTAIN", "writer_outcome_invalid")
     if outcome.get("status") == "skipped":
-        if set(outcome) == {"status", "code"} and outcome["code"] in SAVE_SKIP_CODES and not claim_exists:
+        if set(outcome) == {"status", "code"} and outcome["code"] in skip_codes and not claim_exists:
             return SaveOutcome("SKIPPED", outcome["code"])
         return SaveOutcome("UNCERTAIN", "writer_outcome_invalid")
     changed = outcome.get("changed_fields")
@@ -1725,7 +1750,7 @@ def classify_save(run: dl.WriteRun, *, claim_exists: bool) -> SaveOutcome:
     post = outcome.get("post_last_modified_local")
     valid = (
         outcome.get("status") == "saved" and outcome.get("save_invocation_count") == 1 and claim_exists
-        and all(isinstance(outcome.get(k), bool) for k in ("readback_found", "readback_type_match", "readback_expiry_match", "fields_unchanged", "outbound_queue_changed"))
+        and all(isinstance(outcome.get(k), bool) for k in ("readback_found", *(flag for flag, _ in readback), "fields_unchanged", "outbound_queue_changed"))
         and isinstance(changed, list) and all(isinstance(c, str) and _COLUMN_RE.fullmatch(c) for c in changed)
         and (post is None or (isinstance(post, str) and _LOCAL_STORED_RE.fullmatch(post)))
     )
@@ -1734,10 +1759,9 @@ def classify_save(run: dl.WriteRun, *, claim_exists: bool) -> SaveOutcome:
     fields = tuple(sorted(changed))[:20]
     if not outcome["readback_found"]:
         return SaveOutcome("UNCERTAIN", "readback_absent")
-    if not outcome["readback_type_match"]:
-        return SaveOutcome("HELD", "readback_type_mismatch", post, fields)
-    if not outcome["readback_expiry_match"]:
-        return SaveOutcome("HELD", "readback_expiry_mismatch", post, fields)
+    for flag, mismatch in readback:
+        if not outcome[flag]:
+            return SaveOutcome("HELD", mismatch, post, fields)
     if not outcome["fields_unchanged"]:
         return SaveOutcome("HELD", "readback_fields_changed", post, fields)
     if outcome["outbound_queue_changed"]:
@@ -1807,15 +1831,47 @@ class BenefitsBridgeClient(tm.TypeMoveBridgeClient):
     def save(self, payload: Mapping[str, Any], *, move_id: str, deadline: datetime,
              on_started: Callable[[int, str | None], None] = lambda pid, created: None) -> SaveOutcome:
         check_save_payload(payload, self.traveller_type)
+        run, claimed = self._fenced_save("benefit-save", payload, move_id=move_id, deadline=deadline, on_started=on_started)
+        return classify_save(run, claim_exists=claimed)
+
+    def _fenced_save(self, operation: str, payload: Mapping[str, Any], *, move_id: str, deadline: datetime,
+                     on_started: Callable[[int, str | None], None]) -> tuple[dl.WriteRun, bool]:
+        """One save child, and whether it made its claim file."""
+
         fence_id = "fence-" + move_id.removeprefix("write-")
         salt = secrets.token_hex(16)
         text = dl.canonical_payload(payload)
         stdin = {"fence_id": fence_id, "payload_canonical": text, "payload_digest": dl.payload_digest(salt, text), "digest_salt": salt}
-        arguments = ["-Operation", "benefit-save", "-EnableProductionAdapter", "-FenceId", fence_id,
+        arguments = ["-Operation", operation, "-EnableProductionAdapter", "-FenceId", fence_id,
                      "-ClaimDirectory", str(self.claims), "-WriteDeadlineUtc", deadline.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")]
         wait = (deadline - dl.utc_now()).total_seconds() + dl.WRITER_GRACE_SECONDS
         run = self._write(arguments, stdin, wait_seconds=wait, on_started=on_started)
-        return classify_save(run, claim_exists=(self.claims / f"{fence_id}.claim").exists())
+        return run, (self.claims / f"{fence_id}.claim").exists()
+
+    # -- #268 row 57: the email step's reads and its one save -------------------
+    lookups: sync.SyncBridgeClient | None = None  # the sync's own read-only member lookup; set by build_real_engine
+
+    def lookup(self, phone_digits: str | None, member_nos: list[str], *, email: str | None = None) -> list[sync.Ac2Member]:
+        if self.lookups is None:
+            raise dl.DirectLocalError("benefit_operation_not_offered")
+        return self.lookups.lookup(phone_digits, member_nos, email=email)
+
+    def email_member(self, member_no: str, salt: str) -> ef.EmailRead:
+        result = self._read("benefit-email-member", {"member_no": member_no, "salt": salt})
+        if result.get("found") is False:
+            return ef.EmailRead(False)
+        text = {k: result.get(k) if isinstance(result.get(k), str) else None for k in ("member_type", "is_active", "last_modified_local")}
+        blank, email_digest, fields_digest = (result.get(k) for k in ("email_blank", "email_digest", "fields_digest"))
+        if not (result.get("found") is True and isinstance(blank, bool) and isinstance(fields_digest, str) and _DIGEST_RE.fullmatch(fields_digest)
+                and (email_digest is None if blank else isinstance(email_digest, str) and _DIGEST_RE.fullmatch(email_digest))):
+            raise dl.BridgeError("bridge_output_invalid")
+        return ef.EmailRead(True, email_blank=blank, email_digest=email_digest, fields_digest=fields_digest, **text)
+
+    def email_save(self, payload: Mapping[str, Any], *, move_id: str, deadline: datetime,
+                   on_started: Callable[[int, str | None], None] = lambda pid, created: None) -> SaveOutcome:
+        ef.check_save_payload(payload)
+        run, claimed = self._fenced_save("benefit-email-save", payload, move_id=move_id, deadline=deadline, on_started=on_started)
+        return classify_save(run, claim_exists=claimed, readback=EMAIL_READBACK, skip_codes=ef.SAVE_SKIP_CODES, refusals=ef.REFUSALS_BEFORE_CLAIM)
 
 
 # --------------------------------------------------------------------------
@@ -1908,6 +1964,9 @@ class BenefitsEngine:
 
     def _stop_requested(self) -> bool:
         return (self.ledger.root / STOP_FILE).exists()
+
+    def _upgrades_stopped(self) -> bool:
+        return self._stop_requested() or (self.ledger.root / STOP_UPGRADES_FILE).exists()
 
     def _read_member(self, member_no: str) -> MemberRead:
         # Slice NF2: the one way to the bridge's member read for the receipt
@@ -2208,18 +2267,33 @@ class BenefitsEngine:
 
     # -- 2. decide and write --------------------------------------------------
     def run(self, *, apply: bool) -> dict[str, Any]:
-        command = "apply" if apply else "observe"
-        if apply and not self.config.benefits_write_enabled:
+        if not apply:
+            return self._run(apply=False)
+        self._require_write_switch()
+        settings = ef.load_settings(self.ledger.root)
+        with self._email_record(create=settings.mode == ef.MODE_ON) as record:
+            return self._run(apply=True, emails=None if record is None else (
+                lambda summary, run_id: self._run_emails(settings, record, summary, run_id)))
+
+    def _require_write_switch(self) -> None:
+        if not self.config.benefits_write_enabled:
             raise dl.DirectLocalError("benefits_write_disabled")
+
+    def _refuse_unsettled_writes(self) -> None:
+        if self.ledger.open_writes():
+            raise dl.DirectLocalError("benefit_uncertain_unresolved")
+        if self.ledger.held_writes():
+            raise dl.DirectLocalError("benefit_held_rows_present")
+
+    def _run(self, *, apply: bool, emails: Callable[[RunSummary, str], dl.DirectLocalError | None] | None = None) -> dict[str, Any]:
+        command = "apply" if apply else "observe"
         self.ledger.check_binding(self.config)
         # Slice B1: before the Shopify session check, any read, any ledger
         # write or run row.
         self.ledger.check_rule_settings(self.config)
         if apply:
-            if self.ledger.open_writes():
-                raise dl.DirectLocalError("benefit_uncertain_unresolved")
-            if self.ledger.held_writes():
-                raise dl.DirectLocalError("benefit_held_rows_present")
+            self._refuse_unsettled_writes()
+        email_failure = None
         # Scope and store identity first (Q34), then every order page; any
         # failure refuses the run before anything is recorded (Q22).
         self.shopify.verify_session(store_gid=self.config.shopify.store_gid)
@@ -2246,7 +2320,13 @@ class BenefitsEngine:
                 # have reached this order's newest facts; re-open next time.
                 summary.count("claim_reopen_deferred")
             self._recheck_signups(summary)
+            # #268 row 57: before any upgrade, so an upgrade's own save stays
+            # the record's last change (member removals can then undo it).
+            if emails is not None:
+                email_failure = emails(summary, run_id)
             self._decide_all(summary, run_id=run_id, apply=apply)
+        except ef.RunEnds:
+            pass  # an email save's result is unknown or wrong: ``stopped`` and one alert say so
         except _Budget:
             summary.alert("member_reads_capped")  # G2 B2: an alert, not only a count
         except dl.DirectLocalError as exc:
@@ -2256,7 +2336,163 @@ class BenefitsEngine:
                 self.ledger.finish_run(run_id, summary.result(run_id))
                 raise
         self.ledger.finish_run(run_id, summary.result(run_id))
+        if email_failure is not None:
+            raise email_failure  # the upgrades had their turn; the run still ends as failed
         return summary.result(run_id)
+
+    # -- emails of linked members (#268 row 57, xb_member_email_fill.py) -------
+    @contextmanager
+    def _email_record(self, *, create: bool, held_ok: bool = False) -> Iterator[ef.EmailRecord | None]:
+        """The step's record file, or None when none was made. A held email
+        save refuses the run whatever the mode, as a held upgrade does."""
+
+        record = ef.EmailRecord.open(self.ledger.root, self.config.binding, clock=self.ledger.now, create=create)
+        try:
+            if record is not None and not held_ok and record.held_writes():
+                raise dl.DirectLocalError("email_fill_held_rows_present")
+            yield record
+        finally:
+            if record is not None:
+                record.close()
+
+    def _email_links(self) -> ef.Links:
+        links, undone = ef.read_sync_links(self.config.member_sync_state_root, self.config.binding)
+        claims = [ef.Link(row["customer_gid"], row["member_no"], "claim", ef.CLAIM_LINK_CODE, row["created_at"]) for row in self.ledger.active_claims()]
+        return ef.Links.of(links + claims, undone | self.ledger.unlinked_pairs())
+
+    def _email_step(self, settings: ef.Settings, record: ef.EmailRecord | None, summary: RunSummary, run_id: str, *, apply: bool = True,
+                    named: bool = False) -> ef.EmailFill:
+        return ef.EmailFill(ef.StepContext(
+            root=self.ledger.root, settings=settings, record=record, ac2=self.ac2,
+            contact=lambda gid: self.shopify.contact(gid, settings.birthday_month_metafield), load_links=self._email_links,
+            conflicts=lambda pair: pair[0] in self.conflict_gids or pair[1] in self.conflict_keys,
+            recent_upgrades=self.ledger.upgraded_since(self.now() - ef.UPGRADE_WAIT), ref=lambda gid: self.ledger.ref("c", gid), summary=summary,
+            stop=self._stop_requested, writer_probe=self.writer_probe, now=self.now, new_salt=lambda: secrets.token_hex(16), run_id=run_id,
+            write_deadline_seconds=self.config.write_deadline_seconds, apply=apply, named=named))
+
+    def _run_emails(self, settings: ef.Settings, record: ef.EmailRecord, summary: RunSummary, run_id: str) -> dl.DirectLocalError | None:
+        """The step in a scheduled run. A failed read is returned, so the
+        upgrades still run; while a save is unsettled nothing else does."""
+
+        step = self._email_step(settings, record, summary, run_id)
+        try:
+            step.settle()
+            if settings.mode == ef.MODE_ON:
+                step.take_back_undone()
+                step.fill()
+            return None
+        except (dl.DirectLocalError, sqlite3.Error) as exc:
+            failure = exc if isinstance(exc, dl.DirectLocalError) else dl.DirectLocalError("email_fill_record_unreadable")
+            if step.unsettled:
+                raise failure from None
+            summary.alert("email_fill_failed")
+            return failure
+
+    @staticmethod
+    def _email_pair_named(customer_ref: Any, member_last3: Any) -> bool:
+        if customer_ref is None and member_last3 is None:
+            return False
+        if not (isinstance(customer_ref, str) and _CUSTOMER_REF_RE.fullmatch(customer_ref) and isinstance(member_last3, str)
+                and _LAST3_RE.fullmatch(member_last3)):
+            raise dl.DirectLocalError("email_fill_arguments_invalid")
+        return True
+
+    def _email_pair_matches(self, gid: str, member_no: str, customer_ref: str, member_last3: str) -> bool:
+        return self.ledger.ref("c", gid) == customer_ref and member_no[-3:] == member_last3
+
+    def email_fill(self, *, customer_ref: Any, member_last3: Any, apply: bool, max_members: int) -> dict[str, Any]:
+        """The step by hand: a dry run over the links (at most
+        ``max_members``) or for one named pair; ``apply`` writes."""
+
+        named = self._email_pair_named(customer_ref, member_last3)
+        settings = ef.load_settings(self.ledger.root)
+        if not settings.shop_email_domains:
+            raise dl.DirectLocalError("email_fill_settings_missing")
+        if apply and (settings.mode == ef.MODE_OFF or (settings.mode == ef.MODE_ATTENDED and not named)):
+            raise dl.DirectLocalError("email_fill_mode_not_allowed")
+        if not 1 <= max_members <= INDEX_MAX_LIMIT:
+            raise dl.DirectLocalError("email_fill_max_invalid")
+
+        def work(step: ef.EmailFill) -> None:
+            step.settle()
+            self.shopify.verify_session(store_gid=self.config.shopify.store_gid)
+            self._load_links()
+            only = None
+            if named:
+                only = next((pair for pair, links in step.links.in_use.items()
+                             if self._email_pair_matches(pair[0], links[0].member_no, customer_ref, member_last3)), None)
+                if only is None:
+                    raise dl.DirectLocalError("email_fill_pair_not_linked")
+            step.fill(only=only, limit=ef.LOOKUPS_PER_RUN if apply else max_members)
+        return self._email_command("email_fill", settings, work, apply=apply, named=named, create=apply, settles=apply)
+
+    def email_undo(self, *, customer_ref: Any, member_last3: Any, everything: bool, apply: bool) -> dict[str, Any]:
+        """Take back emails this tool wrote and nobody changed since, for one
+        named pair or all of them; the link stays. In any mode, also off."""
+
+        named = self._email_pair_named(customer_ref, member_last3)
+        if named == everything:
+            raise dl.DirectLocalError("email_fill_arguments_invalid")
+        settings = replace(ef.load_settings(self.ledger.root), max_saves_per_run=ef.UNDO_ALL_MAX)
+
+        def work(step: ef.EmailFill) -> None:
+            rows = [] if step.c.record is None else [
+                row for row in step.c.record.pairs().values() if row["state"] == "filled"
+                and (everything or self._email_pair_matches(row["customer_gid"], row["member_no"], customer_ref, member_last3))]
+            if named and not rows:
+                raise dl.DirectLocalError("email_undo_not_ours")
+            for row in rows:
+                step.take_back(row)
+        return self._email_command("email_undo", settings, work, apply=apply, named=named, create=False, settles=False)
+
+    def _email_command(self, command: str, settings: ef.Settings, work: Callable[[ef.EmailFill], None], *, apply: bool, named: bool,
+                       create: bool, settles: bool) -> dict[str, Any]:
+        self.ledger.check_binding(self.config)
+        if apply:
+            self._require_write_switch()
+            self._refuse_unsettled_writes()
+        with self._email_record(create=create) as record:
+            if record is not None and record.open_writes() and not settles:
+                raise dl.DirectLocalError("email_fill_uncertain_unresolved")
+            summary = RunSummary(command if apply else f"{command}_dry_run")
+            run_id = self.ledger.start_run(summary.command)
+            try:
+                work(self._email_step(settings, record, summary, run_id, apply=apply, named=named))
+            except ef.RunEnds:
+                pass
+            except dl.DirectLocalError as exc:
+                summary.stopped = exc.code
+                summary.alert(exc.code)
+                raise
+            finally:
+                self.ledger.finish_run(run_id, summary.result(run_id))
+            return summary.result(run_id)
+
+    def release_held_email(self, *, customer_ref: Any, member_last3: Any, finding: Any, apply: bool) -> dict[str, Any]:
+        """As ``release_held``, for a held email save: one read proves what
+        the owner saw, nothing is sent, and the pair is settled."""
+
+        if not self._email_pair_named(customer_ref, member_last3) or finding not in RELEASE_FINDINGS:
+            raise dl.DirectLocalError("release_arguments_invalid")
+        self.ledger.check_binding(self.config)
+        with self._email_record(create=False, held_ok=True) as record:
+            held = [] if record is None else [row for row in record.held_writes()
+                                              if self._email_pair_matches(row["customer_gid"], row["member_no"], customer_ref, member_last3)]
+            if not held:
+                raise dl.DirectLocalError("release_no_held_write")
+            write = held[0]
+            self._writers_settled([write])
+            read = self.ac2.email_member(write["member_no"], write["salt"])
+            if ef.shows_intended(write, read) != (finding == "as_intended"):
+                raise dl.DirectLocalError("release_finding_not_proven")
+            pair_now = ef.released_state(write, finding)
+            result = {"status": "ok", "command": "release_held_email" if apply else "release_held_email_dry_run",
+                      "run_id": f"run-{uuid.uuid4().hex}" if apply else None, "finding": finding, "pair_now": pair_now,
+                      "held_writes_left": len(record.held_writes()) - 1, "counts": {"email_write_released": 1},
+                      "refs": [{"ref": customer_ref, "code": "email_write_released", "member_no_masked": mask(write["member_no"])}], "alerts": []}
+            if apply:
+                record.release(write, finding, pair_now, result["run_id"])
+            return result
 
     def _pending(self, states: Iterable[str]) -> list[sqlite3.Row]:
         marks = ",".join("?" for _ in states)
@@ -2490,7 +2726,7 @@ class BenefitsEngine:
             self.ledger.update_receipt(order_gid, state="ready", observed=verdict.code, observed_at=dl.ts(self.now()), **common)
             summary.count(verdict.code, ref, member_no)
             return False
-        if self._stop_requested():
+        if self._upgrades_stopped():
             summary.stopped = "stop_file_present"
             summary.count(verdict.code, ref, member_no)
             return True
@@ -2850,7 +3086,10 @@ class BenefitsEngine:
         observed = {row[0]: row[1] for row in conn.execute("SELECT observed, COUNT(*) FROM receipts WHERE state = 'ready' AND observed IS NOT NULL GROUP BY observed")}
         writes = {f"{row[0]}:{row[1]}": row[2] for row in conn.execute("SELECT kind, state, COUNT(*) FROM writes GROUP BY kind, state")}
         active, voided = self.ledger.claim_counts()
+        with self._email_record(create=False, held_ok=True) as record:
+            emails = {"mode": ef.load_settings(self.ledger.root).mode, **(record.totals() if record is not None else {})}
         return {"status": "ok", "command": "status", "receipts": receipts, "observed": observed, "writes": writes,
+                "email_fill": emails, "stop_upgrades_file_present": (self.ledger.root / STOP_UPGRADES_FILE).exists(),
                 "held_writes": self.ledger.held_writes(),
                 "claim_links": active, "claim_links_voided": voided, "rule_settings_match": self.ledger.rule_settings_match(self.config),
                 "reviews": conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0],
@@ -2887,6 +3126,18 @@ DIGEST_SCHEMA = "xb.directlocal.member_benefits.digest.v1"
 _DIGEST_CODE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _DIGEST_REF_RE = re.compile(r"^[ocm]-[0-9a-f]{1,64}$")
 _DIGEST_DIGITS_RE = re.compile(r"[0-9]{4}")  # slice B2 (B2-6): a gateway name with a run of 4 digits is shown as "other"
+
+
+def _email_totals(root: Path, config: BenefitsConfig) -> dict[str, Any]:
+    """The email step's totals, read only; empty when it never ran."""
+
+    record = ef.EmailRecord.open(root, config.binding, read_only=True)
+    if record is None:
+        return {}
+    try:
+        return record.totals()
+    finally:
+        record.close()
 
 
 def ledger_digest(root: Path, *, hours: int, now: datetime, config: BenefitsConfig) -> dict[str, Any]:
@@ -2956,7 +3207,9 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: BenefitsConf
             for name in {n if isinstance(n, str) and _DIGEST_CODE_RE.fullmatch(n) and not _DIGEST_DIGITS_RE.search(n) else "other"
                          for n in (names if isinstance(names, list) else [])}:
                 gateways[name] = gateways.get(name, 0) + 1
+        emails = _email_totals(root, config)
         return {
+            **({"email_fill": emails} if emails else {}),
             "schema": DIGEST_SCHEMA, "status": "ok", "autocount_book": meta["autocount_book"], "hours": hours,
             "rule_settings_match": hmac.compare_digest(meta["rule_fingerprint"], config.rule_fingerprint()),
             "runs": {"completed": completed, "unfinished": unfinished}, "counts": dict(sorted(counts.items())),
@@ -2967,8 +3220,9 @@ def ledger_digest(root: Path, *, hours: int, now: datetime, config: BenefitsConf
                 "gateways_seen": dict(sorted(gateways.items())),
             },
             "open": {
-                "uncertain_writes": conn.execute("SELECT COUNT(*) FROM writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0],
-                "held_writes": conn.execute("SELECT COUNT(*) FROM writes w WHERE w.state = 'HELD' AND NOT EXISTS "
+                "uncertain_writes": conn.execute("SELECT COUNT(*) FROM writes WHERE state IN ('INTENT', 'UNCERTAIN')").fetchone()[0]
+                + emails.get("uncertain_writes", 0),  # with the email saves: the daily check reads these two
+                "held_writes": emails.get("held_writes", 0) + conn.execute("SELECT COUNT(*) FROM writes w WHERE w.state = 'HELD' AND NOT EXISTS "
                                             "(SELECT 1 FROM write_releases r WHERE r.write_id = w.write_id)").fetchone()[0],
                 "waiting_member": receipts.get("waiting_member", 0),
                 "claim_links": conn.execute("SELECT COUNT(*) FROM active_claim_links").fetchone()[0],
@@ -3127,11 +3381,12 @@ def build_real_engine(config: BenefitsConfig, ledger: BenefitsLedger, *, environ
     ac2 = BenefitsBridgeClient(dl.default_bridge_command(BRIDGE_SCRIPT), autocount_book=config.autocount_book, claims=ledger.root / "claims",
                                env=env, deadline_seconds=config.write_deadline_seconds)
     ac2.traveller_type = config.traveller_type
+    ac2.lookups = sync.SyncBridgeClient(dl.default_bridge_command(), autocount_book=config.autocount_book, claims=ledger.root / "claims", env=env)
     return BenefitsEngine(config, ledger, shopify=shopify, ac2=ac2)
 
 
 COMMANDS = ("check-config", "init", "status", "observe", "apply", "resolve", "index", "digest", "release-held", "unlink", "claim-links",
-            "held")
+            "held", "email-fill", "email-undo")
 
 
 def main(argv: list[str] | None = None, *, engine_factory: Callable[[BenefitsConfig, BenefitsLedger], BenefitsEngine] | None = None,
@@ -3139,14 +3394,17 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[BenefitsCon
     parser = argparse.ArgumentParser(description="#268 member core: S$300 online order -> AC2 MEMBER + 2-year expiry; claim links")
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--config", required=True)
-    parser.add_argument("--apply", action="store_true", help="index, release-held, unlink: record in this tool's ledger (default: dry run)")
-    parser.add_argument("--max", type=int, default=200, help="index only: members examined this run (1-1000)")
+    parser.add_argument("--apply", action="store_true", help="index, release-held, unlink: record in this tool's ledger; "
+                                                              "email-fill, email-undo: write to AutoCount (default: dry run)")
+    parser.add_argument("--max", type=int, default=200, help="index, email-fill dry run: members examined this run (1-1000)")
     parser.add_argument("--hours", type=int, default=24, help="digest only: the last N hours of runs (1-720)")
     parser.add_argument("--order-ref", help="release-held: the o- keyed ref of the order whose HELD write is released; "
                                             "unlink: the o- keyed ref of a receipt whose customer's claim link is voided")
-    parser.add_argument("--member-last3", help="release-held, unlink: the last 3 characters of the MemberNo")
-    parser.add_argument("--customer-ref", help="unlink only: the c- keyed ref of the customer whose claim link is voided "
-                                               "(exactly one of --customer-ref and --order-ref)")
+    parser.add_argument("--member-last3", help="release-held, unlink, email-fill, email-undo: the last 3 characters of the MemberNo")
+    parser.add_argument("--customer-ref", help="unlink: the c- keyed ref of the customer whose claim link is voided "
+                                               "(exactly one of --customer-ref and --order-ref); release-held of an email save, "
+                                               "email-fill, email-undo: the customer the c- ref names")
+    parser.add_argument("--all", action="store_true", help="email-undo only: every email this tool wrote")
     parser.add_argument("--reason", help="unlink only: wrong_person, customers_merged, member_renumbered or other")
     parser.add_argument("--accept-applied", action="store_true", help="unlink only: void even when a receipt through the link is applied")
     parser.add_argument("--finding", help="release-held only: as_intended or not_as_intended (what the owner saw in AutoCount)")
@@ -3156,10 +3414,10 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[BenefitsCon
         config = load_config(args.config)
         if args.command == "check-config":
             check_type_move_ledger(config)
-            _emit({"status": "ok", **config.summary()})
+            _emit({"status": "ok", **config.summary(), "email_fill": ef.load_settings(config.state_root).summary()})
             return 0
         # The write switch is refused before any login, read or ledger write.
-        if args.command == "apply" and not config.benefits_write_enabled:
+        if (args.command == "apply" or (args.command in ("email-fill", "email-undo") and args.apply)) and not config.benefits_write_enabled:
             raise dl.DirectLocalError("benefits_write_disabled")
         root = state_root(config)
         if args.command == "digest":
@@ -3191,6 +3449,13 @@ def main(argv: list[str] | None = None, *, engine_factory: Callable[[BenefitsCon
                     result = engine.run(apply=True)
             elif args.command == "resolve":
                 result = engine.resolve()
+            elif args.command in ("email-fill", "email-undo"):
+                with type_move_lock(config) if args.apply else nullcontext():
+                    pair = {"customer_ref": args.customer_ref, "member_last3": args.member_last3, "apply": args.apply}
+                    result = (engine.email_fill(**pair, max_members=args.max) if args.command == "email-fill"
+                              else engine.email_undo(**pair, everything=args.all))
+            elif args.command == "release-held" and args.customer_ref is not None and args.order_ref is None:
+                result = engine.release_held_email(customer_ref=args.customer_ref, member_last3=args.member_last3, finding=args.finding, apply=args.apply)
             elif args.command == "release-held":
                 result = engine.release_held(order_ref=args.order_ref, member_last3=args.member_last3, finding=args.finding, apply=args.apply)
             elif args.command == "unlink":
