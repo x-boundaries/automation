@@ -1,0 +1,23 @@
+{
+  "schema": "xb.item_probe.settings.v1",
+  "book": "AED_TESTINGAPI",
+  "state_root": "C:\\example\\item-probe-state",
+  "ac2": {
+    "assembly_root": "C:\\Program Files\\AutoCount\\Accounting 2.2",
+    "server": "(local)\\EXAMPLE",
+    "credential_target": "XB-AC2-ItemProbe-Test",
+    "assembly_pins": {},
+    "bridge_timeout_seconds": 300
+  },
+  "sql": {
+    "server": "localhost\\EXAMPLE",
+    "odbc_driver": "ODBC Driver 17 for SQL Server",
+    "encrypt": false,
+    "trust_server_certificate": true,
+    "query_timeout_seconds": 60,
+    "identity": {
+      "auth_mode": "windows_integrated",
+      "allow_privileged_identity": false
+    }
+  }
+}

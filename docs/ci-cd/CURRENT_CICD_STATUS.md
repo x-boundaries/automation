@@ -10,6 +10,7 @@ runs only when a listed path changes. Main only requires the `personal-data`,
 |---|---|---|
 | `ap-approvals-tests.yml` | Pull request (paths), manual | AP approvals n8n Code-node contracts and export validation |
 | `autocount-ap-poster-tests.yml` | Pull request (paths), manual | AP poster engine with a fake book (Linux); Windows bridge tests and task installer dry runs |
+| `autocount-item-probe-tests.yml` | Pull request (paths), manual | AutoCount item probe engine with a fake test book (Linux); its bridge against stand-in DLLs (Windows) |
 | `consignment-invoice-check-tests.yml` | Pull request (paths), manual | Consignment invoice check n8n Code-node contracts and export validation |
 | `courier-statement-downloader-tests.yml` | Pull request (paths), manual | Courier statement downloader on Windows: unit, synthetic browser and set-up script tests, sign-in alert contract |
 | `dependency-auto-merge.yml` | Pull request | Toolkit template: turns on auto-merge for Dependabot patch and minor updates when the binding allows it |

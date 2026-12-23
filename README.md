@@ -366,6 +366,7 @@ Raw CSVs and member browse extracts stay local and must not be committed. Member
 - [Weekly sales by channel](docs/sales_weekly.md) (task runs every Monday; n8n send workflow live in test mode)
 - [Consignment invoice check runbook](docs/consignment_invoice_check.md) (not live yet)
 - [AutoCount AP poster runbook](autocount-ap-poster/README.md) (built, off; approved consignment invoices to Purchase Invoices)
+- [AutoCount item create runbook](docs/autocount2-automation/item_create_runbook.md) (a probe for the test book only, run by hand; the product sheet to AutoCount item sync itself is not built)
 - [AP approvals runbook](docs/ap_approvals.md) (not live yet)
 - [Ops alert email log table](docs/ops_alert_email_log.md) (#288)
 - [Accounts notice email](docs/accounts_notice_email.md) (AR/AP accounts notices and the weekly sales reports)

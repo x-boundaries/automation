@@ -248,6 +248,46 @@ def _iso_date(value: Any, code: str) -> date:
         raise PosterError(code) from None
 
 
+def parse_ac2(ac2: Any, assemblies: Iterable[str]) -> dict[str, Any]:
+    """The settings' ac2 block; pins may name only the bridge's own assemblies. Shared with the item probe."""
+
+    if not isinstance(ac2, dict) or set(ac2) - _AC2_KEYS:
+        raise PosterError("settings_ac2_keys_invalid")
+    ac2 = dict(ac2)
+    _text(ac2.get("assembly_root"), "settings_ac2_assembly_root_invalid")
+    _text(ac2.get("server"), "settings_ac2_server_invalid", 128)
+    target = ac2.get("credential_target")
+    if not isinstance(target, str) or not CRED_TARGET_RE.match(target):
+        raise PosterError("settings_ac2_credential_target_invalid")
+    pins = ac2.get("assembly_pins", {})
+    if not isinstance(pins, dict) or set(pins) - set(assemblies) or not all(isinstance(v, str) and SHA_RE.match(v) for v in pins.values()):
+        raise PosterError("settings_ac2_assembly_pins_invalid")
+    ac2["assembly_pins"] = dict(pins)
+    ac2["bridge_timeout_seconds"] = _int(ac2.get("bridge_timeout_seconds", 300), "settings_ac2_bridge_timeout_invalid", 30, 1800)
+    # The AutoCount rights (CmdIDs) the posting user must hold exactly; read by check-rights.
+    rights = ac2.get("expected_rights", [])
+    if (not isinstance(rights, list) or not all(isinstance(r, str) and CMD_ID_RE.match(r) for r in rights)
+            or len({r.upper() for r in rights}) != len(rights)):
+        raise PosterError("settings_ac2_expected_rights_invalid")
+    ac2["expected_rights"] = list(rights)
+    return ac2
+
+
+def parse_sql(sql: Any) -> dict[str, Any]:
+    """The settings' sql block. Shared with the item probe."""
+
+    if not isinstance(sql, dict) or set(sql) - _SQL_KEYS:
+        raise PosterError("settings_sql_keys_invalid")
+    sql = {"encrypt": False, "trust_server_certificate": True, "query_timeout_seconds": 60, **sql}
+    _text(sql.get("server"), "settings_sql_server_invalid", 128)
+    _text(sql.get("odbc_driver"), "settings_sql_odbc_driver_invalid", 128)
+    _bool(sql["encrypt"], "settings_sql_encrypt_invalid")
+    _bool(sql["trust_server_certificate"], "settings_sql_trust_server_certificate_invalid")
+    _int(sql["query_timeout_seconds"], "settings_sql_query_timeout_invalid", 1, 600)
+    sql["identity"] = _sql_identity(sql.get("identity", {}))
+    return sql
+
+
 def parse_settings(value: Any) -> Settings:
     """Default-deny reader: unknown keys, wrong types and unsafe combinations
     are refused with a fixed code."""
@@ -272,37 +312,8 @@ def parse_settings(value: Any) -> Settings:
     queue_root = Path(_text(value.get("queue_root"), "settings_queue_root_invalid"))
     state_root = Path(_text(value.get("state_root"), "settings_state_root_invalid"))
 
-    ac2 = value.get("ac2")
-    if not isinstance(ac2, dict) or set(ac2) - _AC2_KEYS:
-        raise PosterError("settings_ac2_keys_invalid")
-    ac2 = dict(ac2)
-    _text(ac2.get("assembly_root"), "settings_ac2_assembly_root_invalid")
-    _text(ac2.get("server"), "settings_ac2_server_invalid", 128)
-    target = ac2.get("credential_target")
-    if not isinstance(target, str) or not CRED_TARGET_RE.match(target):
-        raise PosterError("settings_ac2_credential_target_invalid")
-    pins = ac2.get("assembly_pins", {})
-    if not isinstance(pins, dict) or set(pins) - set(BRIDGE_ASSEMBLIES) or not all(isinstance(v, str) and SHA_RE.match(v) for v in pins.values()):
-        raise PosterError("settings_ac2_assembly_pins_invalid")
-    ac2["assembly_pins"] = dict(pins)
-    ac2["bridge_timeout_seconds"] = _int(ac2.get("bridge_timeout_seconds", 300), "settings_ac2_bridge_timeout_invalid", 30, 1800)
-    # The AutoCount rights (CmdIDs) the posting user must hold exactly; read by check-rights.
-    rights = ac2.get("expected_rights", [])
-    if (not isinstance(rights, list) or not all(isinstance(r, str) and CMD_ID_RE.match(r) for r in rights)
-            or len({r.upper() for r in rights}) != len(rights)):
-        raise PosterError("settings_ac2_expected_rights_invalid")
-    ac2["expected_rights"] = list(rights)
-
-    sql = value.get("sql")
-    if not isinstance(sql, dict) or set(sql) - _SQL_KEYS:
-        raise PosterError("settings_sql_keys_invalid")
-    sql = {"encrypt": False, "trust_server_certificate": True, "query_timeout_seconds": 60, **sql}
-    _text(sql.get("server"), "settings_sql_server_invalid", 128)
-    _text(sql.get("odbc_driver"), "settings_sql_odbc_driver_invalid", 128)
-    _bool(sql["encrypt"], "settings_sql_encrypt_invalid")
-    _bool(sql["trust_server_certificate"], "settings_sql_trust_server_certificate_invalid")
-    _int(sql["query_timeout_seconds"], "settings_sql_query_timeout_invalid", 1, 600)
-    sql["identity"] = _sql_identity(sql.get("identity", {}))
+    ac2 = parse_ac2(value.get("ac2"), BRIDGE_ASSEMBLIES)
+    sql = parse_sql(value.get("sql"))
 
     raw_suppliers = value.get("suppliers")
     if not isinstance(raw_suppliers, dict) or not raw_suppliers:
@@ -878,7 +889,12 @@ def _odbc_value(value: str) -> str:
 class SqlReader:
     """Read-only AutoCount reads (ApplicationIntent=ReadOnly) as the login sql.identity names: the task's
     Windows login, or a SQL login whose password is read from Windows Credential Manager. Each connection's
-    identity is checked before any other query on it (check_sql_identity)."""
+    identity is checked before any other query on it (check_sql_identity). The item probe reads through a
+    subclass with its own pinned texts."""
+
+    app = "xb_ap_poster"
+    texts: Mapping[str, str] = SQL
+    required_columns: Mapping[str, tuple[str, ...]] = REQUIRED_COLUMNS
 
     def __init__(self, settings: Settings, connect: Callable[[str], Any] | None = None,
                  cred_read: Callable[[str], tuple[str, str] | None] | None = None):
@@ -903,7 +919,7 @@ class SqlReader:
         if self._conn is None:
             s = self.settings.sql
             parts = [
-                "DRIVER={%s}" % s["odbc_driver"], "SERVER=%s" % s["server"], "DATABASE=%s" % self.settings.book, "APP=xb_ap_poster",
+                "DRIVER={%s}" % s["odbc_driver"], "SERVER=%s" % s["server"], "DATABASE=%s" % self.settings.book, "APP=%s" % self.app,
                 "ApplicationIntent=ReadOnly", "Encrypt=%s" % ("yes" if s["encrypt"] else "no"),
                 "TrustServerCertificate=%s" % ("yes" if s["trust_server_certificate"] else "no"),
             ]
@@ -939,7 +955,7 @@ class SqlReader:
         return self._conn
 
     def _rows(self, name: str, *params: Any, conn: Any = None) -> list[dict[str, Any]]:
-        sql = SQL[name]
+        sql = self.texts[name]
         assert_read_only(sql)
         conn = self._connection() if conn is None else conn
         try:
@@ -964,7 +980,7 @@ class SqlReader:
     def missing_columns(self) -> list[str]:
         self._connection()
         have = {(r["t"], r["c"]) for r in self._rows("columns")}
-        return [f"{t}.{c}" for t, cols in REQUIRED_COLUMNS.items() for c in cols if (t, c) not in have]
+        return [f"{t}.{c}" for t, cols in self.required_columns.items() for c in cols if (t, c) not in have]
 
     def creditor_active(self, creditor_code: str) -> bool | None:
         rows = self._rows("creditor", creditor_code)
