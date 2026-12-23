@@ -955,7 +955,7 @@ def _print_sales(sales, newest_return, read_on, again):
         orders = sales.not_listed.get((month, platform))
         if orders:
             many = "s in the payment report are" if len(orders) > 1 else " in the payment report is"
-            print(f"         {len(orders)} {platform} refund{many} not on the return list: {', '.join(orders)}")
+            print(f"  CHECK: {len(orders)} {platform} refund{many} not on the return list: {', '.join(orders)}")
         if sales.reported_before(month, platform) is None:
             print("         not reported before, so no late change can be shown")
     changes = Counter((month, platform) for month, platform, *_ in sales.late_changes())

@@ -8,7 +8,7 @@ the source can change without touching them. marketplace_match.py runs them. See
 - A month's figure is rounded once, from the exact sum. AutoCount rounds every line, so an order may differ
   by up to ROUNDING cents and still be equal.
 - Lazada's payment report decides whether money went back, and how much. What only the return list has stays
-  in net sales and is listed as not final.
+  in net sales and is listed as not final. So is Lazada's own share of a refund until Lazada has taken it back.
 - Shopee's payment report cannot decide that: it leaves out what was taken back after the payout. So an
   accepted return it does not show is taken off at the price on the AutoCount invoice, after the order's
   discounts, because the return list only shows what the buyer got back. That is exact when all that was
@@ -28,11 +28,11 @@ from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from decimal import Decimal
 from fractions import Fraction
-from itertools import combinations, product
+from itertools import combinations
 
 import marketplace_statements as ms
 from csv_safety import coerce_csv_cell
-from marketplace_sitegiant import LAZADA
+from marketplace_sitegiant import HANDLING_FEE, LAZADA, SHOPEE
 
 ROUNDING = 3  # cents without GST
 QUIET_DAYS = 3  # each channel has orders almost every day; a longer silence means a part of the month is missing
@@ -52,15 +52,16 @@ NOT_IN_REPORT = "not in SiteGiant's report"
 NO_REASON = "no reason found"
 FAILING = (NO_REASON, NOT_IN_REPORT)
 
-# What is not final yet, and where its amount is now. ESTIMATE and UNDECIDED are never the order's reason.
+# What is not final yet, and where its amount is now. SHARE, ESTIMATE and UNDECIDED are never the order's reason.
 LEFT_OUT = "returned, not all taken back in SiteGiant's report yet: taken out of net sales"
 STARTED = "return started in SiteGiant's report, sale not taken back yet: still in net sales"
 MORE_ON_LIST = "more came back on the return list than SiteGiant's report shows: still in net sales"
 ESTIMATE = "part of an order returned after the payout, valued by estimate: taken out of net sales"
+SHARE = "Lazada has not taken back its share of a refund yet: still in net sales"
 UNDECIDED = "return not decided yet: still in net sales"
 ADJUSTED = "unknown adjustment in SiteGiant's report, counted as a charge: still in net sales"
 NOT_FINAL = {
-    LEFT_OUT: "taken out", STARTED: "still in", MORE_ON_LIST: "still in", ESTIMATE: "taken out", UNDECIDED: "still in",
+    LEFT_OUT: "taken out", STARTED: "still in", MORE_ON_LIST: "still in", SHARE: "still in", ESTIMATE: "taken out", UNDECIDED: "still in",
     ADJUSTED: "still in", CREDIT_EARLY: "still in", NO_AMOUNTS: "not in it yet", NOTHING_YET: "not in it yet"}
 
 ENDED = ("cancelled", "lost or damaged")
@@ -114,6 +115,7 @@ class Compared:
     reason: str
     note: str = ""
     not_final: dict = field(default_factory=dict)  # one of NOT_FINAL -> cents that can still move, None when not known
+    refund_not_listed: bool = False  # the report has a refund that no return on the list explains
 
     @property
     def autocount(self):
@@ -122,6 +124,27 @@ class Compared:
     @property
     def difference(self):
         return self.net - self.autocount
+
+
+@dataclass
+class Returns:
+    """What the return list adds to an order's report."""
+
+    later: Fraction = Fraction(0)  # cents with GST to take off, because the report does not have them
+    not_final: dict = field(default_factory=dict)
+    problem: str = ""  # why it cannot be worked out
+    refund_not_listed: bool = False
+
+
+@dataclass(frozen=True)
+class Refunded:
+    """The goods a refund in Lazada's report was for, told by their price."""
+
+    lines: list  # of AutoCount, for what was sold
+    left: Fraction  # price of the goods that did not come back
+    returned: Counter  # units the list calls given back that the refund does not have
+    undecided: Counter  # the same for returns that are not decided
+    more: bool  # it has goods that are not on the list, or fits no goods at all
 
 
 class Comparer:
@@ -134,53 +157,49 @@ class Comparer:
         return Fraction(cents) * 100 / (100 + self._gst_percent)
 
     def compare(self, order, booked):
-        order, fitted = self._fit_refund(self._settle(order, booked), booked)
-        later, not_final, problem = self._returned_later(order, booked)
+        order, fitted = self._fit_refund(order, booked)
+        returns = self._returns(order, booked)
+        later, not_final, problem = returns.later, returns.not_final, returns.problem
         if order.net_sale and (order.returned_whole or order.return_started and not not_final and not problem):
             result = self._half_shown(order, booked)
         else:
             net, refund = self._ex(order.net_sale - later), self._ex(order.refund + later)
             reason, note = (NO_REASON, problem) if problem else self._reason(order, booked, net, later)
-            not_final.update(self._still_to_come(order, booked, reason, not_final))
+            not_final.update(self._still_to_come(order, booked, reason, returns))
             if ESTIMATE in not_final:
                 note = _join(note, "the return is an estimate")
             if MORE_ON_LIST in not_final:
                 note = _join(f"still in net sales {cash(not_final[MORE_ON_LIST])}", "" if reason == EQUAL else reason, note)
                 reason = reason if reason in FAILING else MORE_ON_LIST
+            if SHARE in not_final:
+                note = _join(note, f"Lazada still has to take back {cash(not_final[SHARE])} of what it paid")
             if UNDECIDED in not_final:
                 note = _join(note, f"a return is not decided yet, still in net sales {cash(not_final[UNDECIDED])}")
             elif order.undecided and not _has_amounts(order):
                 note = _join(note, "a return is not decided yet")
-            if ADJUSTED in not_final:
-                note = _join(note, f"adjustment {cash(-order.unknown_charge)} with GST is not the return handling fee; find out if it is a refund")
-                reason = ADJUSTED if reason == EQUAL else reason
+            if order.unknown_charge:
+                what = "it may be the refund of this return" if later and order.unknown_charge > 0 else "find out if it is a refund"
+                note = _join(note, f"adjustment {cash(-order.unknown_charge)} with GST is not the return handling fee; {what}")
+            if ADJUSTED in not_final and reason == EQUAL:
+                reason = ADJUSTED
             result = Compared(order.platform, order.number, Month.of(order.day), order, booked, net, refund, reason, note, not_final)
-        result.note = _join(result.note, fitted, "this refund has no return on the return list" if order.refund_not_listed else "")
+        result.refund_not_listed = returns.refund_not_listed
+        result.note = _join(result.note, fitted, "this refund has no return on the return list" if result.refund_not_listed else "")
         return result
 
     def _still_to_come(self, order, booked, reason, returns):
-        """What is not final about an order apart from its returns, which are in `returns`."""
-        found = {}
-        if order.unknown_charge:
-            found[ADJUSTED] = self._ex(order.unknown_charge)
+        """What is not final about an order apart from its returns."""
+        found, charge = {}, order.unknown_charge
+        if returns.later and charge > 0:  # it may be the refund of that return, with the handling fee. That is taken out already
+            left = order.net_sale - returns.later
+            charge = max(0, min(charge - returns.later + HANDLING_FEE, left))
+        if charge:
+            found[ADJUSTED] = self._ex(charge)
         if not _has_amounts(order) and order.status.casefold() not in ENDED:
             found.update({NO_AMOUNTS: booked.sales()} if booked.of("IV") else {NOTHING_YET: None})
-        if reason == CREDIT_EARLY and not returns:  # a return on the list is the same goods, so do not list them twice
+        if reason == CREDIT_EARLY and not returns.not_final:  # a return on the list is the same goods, so do not list them twice
             found[CREDIT_EARLY] = -booked.sales("CN")
         return found
-
-    def _settle(self, order, booked):
-        """Lazada's report settles an undecided return once it has taken back the price of exactly those items."""
-        if not order.items_back or not order.undecided:
-            return order
-        items = sorted(order.undecided)
-        for lines in list(self._sold_lines(order, booked)) or [booked.of("IV")]:
-            for units in product(*(range(order.undecided[item] + 1) for item in items)):  # none of them first
-                settled = +Counter(dict(zip(items, units)))
-                price = _price(lines, order.returned + settled)
-                if price is not None and abs(price - self._ex(order.items_back)) <= ROUNDING:
-                    return replace(order, returned=order.returned + settled, undecided=order.undecided - settled)
-        return order
 
     def _fit_refund(self, order, booked):
         """Take off Shopee's refund what never was a part of the sale, so that refund and net sale make up the sale again.
@@ -230,42 +249,97 @@ class Comparer:
             reason = EQUAL
         return Compared(*key, Month.of(booked.first_day), None, booked, zero, zero, reason)
 
-    def _returned_later(self, order, booked):
-        """What the return list has and the report does not.
-
-        Returns the cents with GST to take off, what is not final about it, and why it cannot be worked out.
-        """
-        if not (order.returned or order.undecided) or not _has_amounts(order):
-            return 0, {}, ""
-        kept = list(self._sold_lines(order, booked))
-        later, not_final, problem = self._given_back(order, booked, kept) if order.returned else (0, {}, "")
-        if not problem and order.undecided:
-            left = self._ex(order.net_sale - later) - not_final.get(MORE_ON_LIST, 0)
+    def _returns(self, order, booked):
+        """What the return list has and the report does not."""
+        if not _has_amounts(order):
+            return Returns()
+        listed = order.returned + order.undecided
+        kept = list(self._sold_lines(order, booked)) if listed or order.refund_shown else []
+        if order.platform == LAZADA and order.refund_shown:
+            return self._after_refund(order, kept or [booked.of("IV")])
+        found = self._given_back(order, booked, kept) if order.returned else Returns()
+        if not found.problem and order.undecided:
+            left = self._ex(order.net_sale - found.later) - found.not_final.get(MORE_ON_LIST, 0)
             worth = self._undecided(order, kept or [booked.of("IV")], left)
             if worth:
-                not_final[UNDECIDED] = worth
-        return later, not_final, problem
+                found.not_final[UNDECIDED] = worth
+        return found
+
+    def _after_refund(self, order, choices):
+        """What is still open on a Lazada order after the refund in the report.
+
+        The refund tells which goods it was for, so the other returns on the list are still to come. A single return
+        under an item code the invoice does not have is taken as the refunded goods.
+        """
+        share = min(self._ex(order.share_left), self._ex(order.net_sale))
+        found = Returns(not_final={SHARE: share} if share > ROUNDING else {}, refund_not_listed=order.refund_not_listed)
+        listed = order.returned + order.undecided
+        known = [lines for lines in choices if _price(lines, listed) is not None]
+        if not listed or not known and order.returns == 1:
+            return found
+        left = max(Fraction(0), self._ex(order.net_sale) - share)
+        refund = self._refunded(order, known or choices)
+        worth = lambda units: _price(refund.lines, units) * left / refund.left if refund.left > 0 else Fraction(0)  # noqa: E731
+        if _price(refund.lines, order.returned) is None:
+            found.problem = _no_price(order, [refund.lines]) if left > ROUNDING else ""
+            return found
+        found.refund_not_listed = bool(known) and refund.more
+        returned = worth(refund.returned)
+        undecided = worth(refund.undecided) if known else left - returned
+        found.not_final.update({what: cents for what, cents in ((MORE_ON_LIST, returned), (UNDECIDED, undecided)) if cents > ROUNDING})
+        return found
+
+    def _refunded(self, order, choices):
+        """Find the goods whose price is what Lazada took back.
+
+        When several fit, the ones with the fewest units that are not on the list count, then the ones with the most
+        units given back, then the closest price.
+        """
+        back, best = self._ex(order.items_back), None
+        for lines in choices:
+            sums = {Fraction(0): ((0, 0), Counter())}  # price -> the best units with that price, and how they rank
+            for item, (units, value) in _goods(lines).items():
+                grown = {}
+                for price, (rank, chosen) in sums.items():
+                    for n in range(units + 1):
+                        total = price + Fraction(value * n, units)
+                        if total > back + ROUNDING:
+                            break
+                        returned = min(n, order.returned[item])
+                        undecided = min(n - returned, order.undecided[item])
+                        ranked = (rank[0] + n - returned - undecided, rank[1] - returned)
+                        if total not in grown or ranked < grown[total][0]:
+                            grown[total] = ranked, chosen + Counter({item: n})
+                sums = grown
+            for price, (rank, chosen) in sums.items():
+                if chosen and abs(price - back) <= ROUNDING and (best is None or (rank, abs(price - back)) < best[0]):
+                    best = (rank, abs(price - back)), lines, chosen, price
+        if best is None:
+            return Refunded(choices[0], _total(choices[0]), order.returned, order.undecided, True)
+        _, lines, chosen, price = best
+        rest = chosen - order.returned
+        return Refunded(lines, _total(lines) - price, order.returned - chosen, order.undecided - rest, bool(rest - order.undecided))
 
     def _given_back(self, order, booked, kept):
-        """The returns the list calls given back, with the same three answers as `_returned_later`."""
+        """The returns the list calls given back, where the report has no refund yet or is Shopee's."""
         if not kept and not order.refund_shown:
-            return 0, {}, "the sale in the report is neither the invoice nor what a credit note leaves of it, so a return cannot be valued"
-        shares = _shares(kept or [booked.of("IV")], order.returned)
+            return Returns(problem="the sale in the report is neither the invoice nor what a credit note leaves of it, so a return cannot be valued")
+        choices = kept or [booked.of("IV")]
+        shares = _shares(choices, order.returned)
         if order.refund_shown:
-            missing = self._not_refunded(order, max(shares, default=0))
-            if missing <= ROUNDING:
-                return 0, {}, ""
-            if order.platform == LAZADA:
-                return 0, {MORE_ON_LIST: self._ex(missing)}, ""
-            return 0, {}, "more items came back than the refund in the report covers, so a second refund may be missing"
+            if not shares and order.returns > 1 and order.net_sale > ROUNDING:
+                return Returns(problem=_no_price(order, choices))
+            if self._not_refunded(order, max(shares, default=0)) <= ROUNDING:
+                return Returns()
+            return Returns(problem="more items came back than the refund in the report covers, so a second refund may be missing")
         if not shares:
-            return 0, {}, f"returned item {', '.join(sorted(order.returned))} is not on the invoice in that number, so its price is not known"
+            return Returns(problem=_no_price(order, choices))
         if (max(shares) - min(shares)) * order.net_sale > ROUNDING:
-            return 0, {}, "it is not clear which credit note is for a cancelled item, so the return cannot be valued"
+            return Returns(problem="it is not clear which credit note is for a cancelled item, so the return cannot be valued")
         value = shares[0] * order.net_sale
         if order.platform == LAZADA:  # its report decides, and it has no refund yet
-            return 0, {MORE_ON_LIST: self._ex(value)}, ""
-        return value, {} if shares[0] == 1 else {ESTIMATE: self._ex(value)}, ""
+            return Returns(not_final={MORE_ON_LIST: self._ex(value)})
+        return Returns(value, {} if shares[0] == 1 else {ESTIMATE: self._ex(value)})
 
     def _undecided(self, order, choices, left):
         """What can still go back for the returns that are not decided. `left` is the rest of the sale after the other returns.
@@ -281,7 +355,7 @@ class Comparer:
 
     @staticmethod
     def _not_refunded(order, share):
-        """That share of the sale less the refund in the report. The refund leaves out the rebate, so the sale does too."""
+        """That share of the sale less the refund in Shopee's report. The refund leaves out the rebate, so the sale does too."""
         return share * (order.net_sale + order.refund - order.rebate) - order.refund
 
     def _is_sale(self, lines, order):
@@ -360,22 +434,37 @@ def _shares(choices, returned):
     return [share for lines in choices if (share := _share(lines, returned)) is not None]
 
 
-def _price(lines, returned):
-    """The price of the returned items before the order's discounts, or None when they are not on the lines in that number."""
+def _goods(lines):
+    """{item: (units, price of all of them)}, less what credit notes in the lines took off."""
     units, value = Counter(), Counter()
     for line in lines:
         if line.kind == "product":
             units[line.code] += abs(line.qty) if line.doc_type == "IV" else -abs(line.qty)
             value[line.code] += line.cents
-    if any(n > units[item] for item, n in returned.items()):
+    return {item: (n, value[item]) for item, n in units.items() if n > 0}
+
+
+def _total(lines):
+    return sum(line.cents for line in lines if line.kind == "product")
+
+
+def _price(lines, returned):
+    """The price of the returned items before the order's discounts, or None when they are not on the lines in that number."""
+    goods = _goods(lines)
+    if any(n > goods.get(item, (0, 0))[0] for item, n in returned.items()):
         return None
-    return sum(Fraction(value[item] * n, units[item]) for item, n in returned.items())
+    return sum((Fraction(goods[item][1] * n, goods[item][0]) for item, n in returned.items() if n), Fraction(0))
 
 
 def _share(lines, returned):
     """The returned items' part of the product value of the lines, or None when they are not on them in that number."""
-    price, total = _price(lines, returned), sum(line.cents for line in lines if line.kind == "product")
+    price, total = _price(lines, returned), _total(lines)
     return None if price is None or total <= 0 else price / total
+
+
+def _no_price(order, choices):
+    unknown = [item for item, n in sorted(order.returned.items()) if all(_price(lines, {item: n}) is None for lines in choices)]
+    return f"returned item {', '.join(unknown or sorted(order.returned))} is not on the invoice in that number, so its price is not known"
 
 
 def _join(*notes):
@@ -413,18 +502,19 @@ class MonthlySales:
         self._check_complete(data)
         self.repeated = sorted(key for key in data.repeated if Month.of(data.orders[key].day) in self.months)
         self.compared = self._compare(data, booked_orders, nothing_booked, comparer)
+        self.not_listed = self._refunds_not_listed()
         self.figures = {(m, p): self._figure(m, p) for m in self.months for p in platforms}
 
     def _check_complete(self, data):
         for month in self.left_out:
             if month == self.month or month in self._reported.months:
                 raise ms.StatementError(f"no SiteGiant orders for {month}; add its payment reports")
-        days, not_listed = defaultdict(set), defaultdict(list)
+        days, not_listed = defaultdict(set), defaultdict(list)  # of Shopee
         for order in data.orders.values():
-            key = (Month.of(order.day), order.platform)
-            days[key].add(order.day)
-            if order.refund_not_listed:
-                not_listed[key].append(f"..{order.number[-4:]}")
+            month = Month.of(order.day)
+            days[(month, order.platform)].add(order.day)
+            if order.platform == SHOPEE and order.refund_not_listed:
+                not_listed[month].append(f"..{order.number[-4:]}")
         for month in self.months:
             for platform in self.platforms:
                 covered = tuple((day, day) for day in days[(month, platform)])
@@ -432,12 +522,19 @@ class MonthlySales:
                 if gaps:
                     text = ", ".join(f"{a} to {b}" for a, b in gaps)
                     raise ms.StatementError(f"{platform}: the payment report has no order for {text}; export the whole month")
-            lacks = not_listed[(month, "Shopee")]
+            lacks = not_listed[month]
             if lacks:  # then later refunds, which only the list can show, are missing too
                 raise ms.StatementError(
                     f"the return list lacks {len(lacks)} Shopee refund{'' if len(lacks) == 1 else 's'} of {month} that the payment report has "
                     f"({', '.join(sorted(lacks))}); press Sync in SiteGiant's return list and export the whole list again")
-        self.not_listed = {key: sorted(orders) for key, orders in not_listed.items()}
+
+    def _refunds_not_listed(self):
+        """{(month, platform): the orders with a refund that no return on the list explains}"""
+        found = defaultdict(list)
+        for c in self.compared:
+            if c.refund_not_listed:
+                found[(c.month, c.platform)].append(f"..{c.number[-4:]}")
+        return {key: sorted(orders) for key, orders in found.items()}
 
     def _compare(self, data, booked_orders, nothing_booked, comparer):
         compared = []

@@ -46,7 +46,7 @@ LAZADA_FEES = [
     "Commission", "Payment Fee", "Item Price Credit", "Promotional Charges Vouchers", "Sponsored Affiliates",
     "Reversal of Seller Virtual Credit-LazCoins Discount Rebate", "Reversal Commission", "Reversal Item Price",
     "Reversal Promotional Charges Vouchers", "Lost Claim",
-    "Reverse - Seller Virtual Credit - Co-fund Voucher",
+    "Reverse - Seller Virtual Credit - Co-fund Voucher", "Seller Virtual Credit - Co-fund Price Cut",
 ]
 RETURN_HEADER = [
     "No.", "Return SN", "Order ID", "COID", "Channel", "Return Tracking No", "Total Refund Amount", "Order Date", "Create Time",
@@ -509,6 +509,7 @@ class HalfShownReturnTest(SalesCase):
     LEFT_OUT = "returned, not all taken back in SiteGiant's report yet: taken out of net sales"
     STARTED = "return started in SiteGiant's report, sale not taken back yet: still in net sales"
     MORE = "more came back on the return list than SiteGiant's report shows: still in net sales"
+    SHARE = "Lazada has not taken back its share of a refund yet: still in net sales"
 
     def sold(self, items=(("SKU-A", 1, 10900),), **amounts):
         self.lazada_row(self.ORDER, **{"price": 10900, **amounts})
@@ -636,12 +637,12 @@ class HalfShownReturnTest(SalesCase):
         self.assertEqual(self.not_final("Lazada"), {self.MORE: ("still in", 1, "1.00")})
 
     def test_the_rebate_does_not_look_like_a_second_return(self):
-        """Lazada's refund leaves the LazCoins rebate out, so half of a sale with its rebate is more than the refund."""
+        """Lazada takes the item price back first and its rebate later: that is open, but it is not another return."""
         self.sold([("SKU-A", 1, 5450), ("SKU-B", 1, 5450)], back=-5450, rebate=218)
         self.came_back(self.ORDER, "SKU-A", platform="Lazada")
         self.run_sales()
         self.assertEqual(self.result(self.ORDER)[0], "return not booked")
-        self.assertEqual(self.not_final("Lazada"), {})
+        self.assertEqual(self.not_final("Lazada"), {self.SHARE: ("still in", 1, "1.00")})
 
 
 class EstimateTest(SalesCase):
@@ -750,8 +751,8 @@ class ReturnStatusTest(SalesCase):
         order = self.sold("Lazada", "BUYER_RETURN_ITEM", back=-5450, cofund=1090)
         self.sale_row("Lazada", order, "IV-1", "2026-11-10", "discount", "ZD013", 1, "10.00")
         self.run_sales()
-        self.assertEqual(self.result(order), (HalfShownReturnTest.MORE, "60.00", "-50.00"))
-        self.assertEqual(self.not_final("Lazada"), {HalfShownReturnTest.MORE: ("still in", 1, "5.00")})
+        self.assertEqual(self.result(order), ("return not booked", "60.00", "-50.00"))
+        self.assertEqual(self.not_final("Lazada"), {HalfShownReturnTest.SHARE: ("still in", 1, "5.00")})
 
     def test_one_of_several_undecided_returns_is_settled(self):
         order = self.LAZADA
@@ -827,8 +828,172 @@ class ReturnStatusTest(SalesCase):
             self.run_sales(out)
             self.assertEqual(self.result(self.LAZADA), ("return not booked", "50.00", "-50.00"))
             self.assertIn("this refund has no return on the return list", self.sale(self.LAZADA)["Note"])
-            self.assertIn("1 Lazada refund in the payment report is not on the return list: ..0001", self.stdout)
+            self.assertIn("  CHECK: 1 Lazada refund in the payment report is not on the return list: ..0001", self.stdout)
             self.assertNotIn("return list", self.sale(self.SHOPEE)["Note"])
+
+
+class LazadaRefundTest(SalesCase):
+    """What a refund in Lazada's report was for, and what of it Lazada still has to take back."""
+
+    ORDER = "900000000001"
+    MORE, SHARE = HalfShownReturnTest.MORE, HalfShownReturnTest.SHARE
+
+    def sold(self, items=(("SKU-A", 1, 5450), ("SKU-B", 1, 5450)), **amounts):
+        self.lazada_row(self.ORDER, price=sum(cents for _, _, cents in items), **amounts)
+        self.invoice("Lazada", self.ORDER, "IV-1", "2026-11-10", list(items))
+        for name, code in (("voucher", "ZD003"), ("cofund", "ZD013")):
+            if amounts.get(name):
+                self.sale_row("Lazada", self.ORDER, "IV-1", "2026-11-10", "discount", code, 1, base.money(round(amounts[name] / 1.09)))
+
+    def listed(self, *returns):
+        for n, (item, status) in enumerate(returns):
+            self.came_back(self.ORDER, item, platform="Lazada", status=status, number=f"R{n}")
+
+    def open(self, out="out", **options):
+        self.run_sales(out, **options)
+        return {what: amount for what, (_, _, amount) in self.not_final("Lazada").items()}
+
+    def test_lazadas_share_is_open_until_it_is_taken_back(self):
+        """Half of the order came back. Lazada paid 10.00 towards the voucher and a rebate of 10.00, so half of each follows."""
+        self.sold(voucher=-2180, voucher_back=1090, cofund=1090, rebate=1090, back=-5450)
+        self.listed(("SKU-B", "REFUND_PENDING"))
+        self.assertEqual(self.open("one"), {self.SHARE: "10.00"})
+        self.assertEqual(self.result(self.ORDER), ("return not booked", "60.00", "-30.00"))
+        self.assertIn("Lazada still has to take back 10.00 of what it paid", self.sale(self.ORDER)["Note"])
+        self.payments["Lazada"][0]["Reverse - Seller Virtual Credit - Co-fund Voucher"] = "-5.45"
+        self.assertEqual(self.open("two", previous="one"), {self.SHARE: "5.00"})
+        self.payments["Lazada"][0]["Reversal of Seller Virtual Credit-LazCoins Discount Rebate"] = "-5.45"
+        self.assertEqual(self.open("three", previous="two"), {})
+        self.assertEqual((self.sale(self.ORDER)["SiteGiant net sale ex GST"], self.month_row("Lazada")["Orders not final"]), ("50.00", "0"))
+
+    def test_the_share_of_a_refund_that_is_not_on_the_list_is_open_too(self):
+        self.sold(cofund=1090, back=-5450)
+        self.assertEqual(self.open(), {self.SHARE: "5.00"})
+        self.assertIn("this refund has no return on the return list", self.sale(self.ORDER)["Note"])
+
+    def test_a_discount_that_belongs_to_the_returned_item_leaves_nothing_open(self):
+        """The seller's discount can go back whole with one item. Lazada has nothing left to take back then."""
+        self.sold(voucher=-1090, voucher_back=1090, back=-5450)
+        self.listed(("SKU-B", "REFUND_SUCCESS"))
+        self.assertEqual(self.open(), {})
+
+    def test_a_refund_without_a_return_does_not_hide_a_listed_return(self):
+        """A of 70.00 was refunded without a return. B of 30.00 is on the list, and its refund is not in the report yet."""
+        for status, what in (("REFUND_SUCCESS", self.MORE), ("BUYER_RETURN_ITEM", ReturnStatusTest.UNDECIDED)):
+            with self.subTest(status=status):
+                self.payments["Lazada"], self.sales, self.returns = [], [], []
+                self.sold((("SKU-A", 1, 7630), ("SKU-B", 1, 3270)), back=-7630)
+                self.listed(("SKU-B", status))
+                self.assertEqual(self.open(status), {what: "30.00"})
+                self.assertIn("this refund has no return on the return list", self.sale(self.ORDER)["Note"])
+                self.assertIn("CHECK: 1 Lazada refund in the payment report is not on the return list: ..0001", self.stdout)
+
+    def test_a_refund_for_a_listed_and_an_unlisted_item_is_named_and_nothing_is_open(self):
+        self.sold((("SKU-A", 1, 7630), ("SKU-B", 1, 3270), ("SKU-C", 1, 5450)), back=-10900)
+        self.listed(("SKU-B", "REFUND_SUCCESS"))
+        self.assertEqual(self.open(), {})
+        self.assertIn("is not on the return list: ..0001", self.stdout)
+
+    def test_a_refund_of_another_item_with_nearly_the_same_price_settles_nothing(self):
+        self.sold((("SKU-A", 1, 5341), ("SKU-B", 1, 5559)), back=-5559)
+        self.listed(("SKU-A", "BUYER_RETURN_ITEM"))
+        self.assertEqual(self.open(), {ReturnStatusTest.UNDECIDED: "49.00"})
+
+    def test_a_refund_that_fits_no_goods_settles_nothing(self):
+        self.sold(back=-3000)
+        self.listed(("SKU-B", "REFUND_SUCCESS"))
+        self.assertEqual(self.open(), {self.MORE: "36.24"})  # half of what is left
+        self.assertIn("this refund has no return on the return list", self.sale(self.ORDER)["Note"])
+
+    def test_a_return_under_another_item_code(self):
+        self.sold(back=-5450)
+        self.listed(("SKU-OTHER", "REFUND_SUCCESS"))  # one refund, one return: the same goods
+        self.assertEqual(self.open("one"), {})
+        self.assertNotIn("return list", self.sale(self.ORDER)["Note"])
+        self.returns.clear()
+        self.listed(("SKU-B", "REFUND_SUCCESS"), ("SKU-OTHER", "REFUND_PENDING"))  # the refund is for B, so what is the other one?
+        self.open("two", expect=1)
+        self.assertEqual(self.result(self.ORDER)[0], "no reason found")
+        self.assertIn("returned item SKU-OTHER is not on the invoice in that number", self.sale(self.ORDER)["Note"])
+
+    def test_an_undecided_return_under_another_item_code(self):
+        self.sold(back=-5450)
+        self.listed(("SKU-OTHER", "BUYER_RETURN_ITEM"))
+        self.assertEqual(self.open("one"), {})
+        self.returns.clear()
+        self.listed(("SKU-B", "REFUND_SUCCESS"), ("SKU-OTHER", "BUYER_RETURN_ITEM"))
+        self.assertEqual(self.open("two"), {ReturnStatusTest.UNDECIDED: "50.00"})
+
+    def test_an_undecided_return_of_an_unknown_item_beside_another_refund(self):
+        """A was refunded. Is that the other return? Nobody can tell, so all that is left of the sale is open, once."""
+        self.sold((("SKU-A", 1, 7630), ("SKU-B", 1, 3270)), back=-7630)
+        self.listed(("SKU-B", "REFUND_SUCCESS"), ("SKU-OTHER", "BUYER_RETURN_ITEM"))
+        self.assertEqual(self.open(), {self.MORE: "30.00"})
+        self.assertNotIn("CHECK", self.stdout)
+
+    def test_all_came_back_in_two_returns_with_an_unknown_item(self):
+        self.sold(back=-10900)
+        self.listed(("SKU-B", "REFUND_SUCCESS"), ("SKU-OTHER", "REFUND_SUCCESS"))
+        self.assertEqual(self.open(), {})
+        self.assertEqual(self.result(self.ORDER), ("return not booked", "0.00", "-100.00"))
+
+    def test_an_open_return_beside_an_open_share_adds_up_to_what_is_left(self):
+        """A was refunded and Lazada still has to take back 5.00 for it. The rest of the 60.00 is B with its own 5.00."""
+        self.sold(cofund=1090, back=-5450)
+        self.listed(("SKU-A", "REFUND_SUCCESS"), ("SKU-B", "BUYER_RETURN_ITEM"))
+        self.assertEqual(self.open(), {self.SHARE: "5.00", ReturnStatusTest.UNDECIDED: "55.00"})
+
+    def test_each_part_of_lazadas_share_counts_by_itself(self):
+        """Too much of one part taken back does not hide that another part is still open."""
+        self.sold(rebate=1090, cofund=1090, cofund_back=-1090, back=-5450)
+        self.listed(("SKU-B", "REFUND_SUCCESS"))
+        self.assertEqual(self.open("one"), {self.SHARE: "5.00"})
+        self.payments["Lazada"][0]["Reversal of Seller Virtual Credit-LazCoins Discount Rebate"] = "-5.45"
+        self.payments["Lazada"][0]["Seller Virtual Credit - Co-fund Price Cut"] = "10.90"
+        self.sale_row("Lazada", self.ORDER, "IV-1", "2026-11-10", "discount", "ZD013", 1, "10.00")
+        self.assertEqual(self.open("two", previous="one"), {self.SHARE: "5.00"})
+
+    def test_autocounts_rounding_does_not_hide_the_refunded_item(self):
+        self.sold((("SKU-A", 1, 3333), ("SKU-B", 1, 5450)), back=-3333)  # 30.578 on Lazada, 30.58 on the invoice
+        self.listed(("SKU-A", "REFUND_SUCCESS"))
+        self.assertEqual(self.open(), {})
+        self.assertNotIn("CHECK", self.stdout)
+
+    def test_a_listed_item_counts_before_one_that_is_not_listed(self):
+        """The refund is A and X, or Y alone. A is on the list, so it is A and X."""
+        self.sold((("SKU-A", 1, 5450), ("SKU-X", 1, 5450), ("SKU-Y", 1, 10900)), back=-10900)
+        self.listed(("SKU-A", "REFUND_SUCCESS"))
+        self.assertEqual(self.open(), {})
+        self.assertIn("is not on the return list: ..0001", self.stdout)
+
+    def test_goods_on_the_list_alone_count_before_goods_that_are_not_on_it(self):
+        """The refund is Y, which the buyer sent back, or A and X. Only Y needs nothing the list does not have."""
+        self.sold((("SKU-A", 1, 5450), ("SKU-X", 1, 5450), ("SKU-Y", 1, 10900)), back=-10900)
+        self.listed(("SKU-A", "REFUND_SUCCESS"), ("SKU-Y", "BUYER_RETURN_ITEM"))
+        self.assertEqual(self.open(), {self.MORE: "50.00"})
+        self.assertNotIn("CHECK", self.stdout)
+
+    def test_a_refund_after_an_item_was_cancelled_before_delivery(self):
+        self.lazada_row(self.ORDER, price=10900, back=-5450)
+        self.invoice("Lazada", self.ORDER, "IV-1", "2026-11-10", [("SKU-A", 1, 5450), ("SKU-B", 1, 5450), ("SKU-C", 1, 2180)])
+        self.invoice("Lazada", self.ORDER, "CN-1", "2026-11-11", [("SKU-C", 1, 2180)], doc_type="CN")
+        self.listed(("SKU-A", "REFUND_SUCCESS"), ("SKU-B", "BUYER_RETURN_ITEM"))
+        self.assertEqual(self.open(), {ReturnStatusTest.UNDECIDED: "50.00"})
+
+    def test_two_credit_notes_of_one_amount(self):
+        """One is for B, cancelled before delivery, and one for C, credited before its return is decided."""
+        self.lazada_row(self.ORDER, price=10900, back=-5450)
+        self.invoice("Lazada", self.ORDER, "IV-1", "2026-11-10", [(f"SKU-{x}", 1, 5450) for x in "ABC"])
+        self.invoice("Lazada", self.ORDER, "CN-1", "2026-11-20", [("SKU-C", 1, 5450)], doc_type="CN")
+        self.invoice("Lazada", self.ORDER, "CN-2", "2026-11-11", [("SKU-B", 1, 5450)], doc_type="CN")
+        self.listed(("SKU-A", "REFUND_SUCCESS"), ("SKU-C", "BUYER_RETURN_ITEM"))
+        self.assertEqual(self.open(), {ReturnStatusTest.UNDECIDED: "50.00"})
+
+    def test_a_refunded_order_without_an_invoice(self):
+        self.lazada_row(self.ORDER, price=10900, back=-5450)
+        self.listed(("SKU-B", "REFUND_SUCCESS"))
+        self.run_sales()
+        self.assertEqual(self.result(self.ORDER), ("no invoice in AutoCount", "50.00", "50.00"))
 
 
 class ShopeeOddAmountsTest(SalesCase):
@@ -846,6 +1011,51 @@ class ShopeeOddAmountsTest(SalesCase):
                 self.assertEqual(self.result(self.ORDER), (self.ADJUSTED, "100.00", "0.00"))
                 self.assertIn(f"adjustment {shown} with GST is not the return handling fee; find out if it is a refund", self.sale(self.ORDER)["Note"])
                 self.assertEqual(self.not_final("Shopee"), {self.ADJUSTED: ("still in", 1, amount)})
+
+    def test_a_second_return_of_an_unknown_item_beside_a_refund_fails_the_run(self):
+        items = [("SKU-A", 1, 5450), ("SKU-B", 1, 5450)]
+        self.shopee_sold(self.ORDER, 10900, refund=-5450, items=items)  # its return of SKU-A is on the list
+        self.came_back(self.ORDER, "SKU-OTHER", number="R2")
+        self.run_sales(expect=1)
+        self.assertEqual(self.result(self.ORDER)[0], "no reason found")
+        self.assertIn("returned item SKU-OTHER is not on the invoice in that number", self.sale(self.ORDER)["Note"])
+
+    def test_one_refunded_return_under_another_item_code_is_fine(self):
+        items = [("SKU-A", 1, 5450), ("SKU-B", 1, 5450)]
+        self.shopee_row(self.ORDER, 10900, refund=-5450)
+        self.invoice("Shopee", self.ORDER, "IV-1", "2026-11-10", items)
+        for item in ("SKU-OTHER", "SKU-MORE"):  # two items of one return
+            self.came_back(self.ORDER, item)
+        self.shopee_sold("2611FAKE000002", 10900, refund=-10900, items=items)  # all of it came back, in two returns
+        self.came_back("2611FAKE000002", "SKU-OTHER", number="R2")
+        self.run_sales()
+        self.assertEqual(self.result(self.ORDER), ("return not booked", "50.00", "-50.00"))
+        self.assertEqual(self.result("2611FAKE000002"), ("return not booked", "0.00", "-100.00"))
+
+    def test_an_adjustment_that_is_the_refund_of_a_listed_return_is_not_listed_twice(self):
+        """B of 50.00 came back after the payout. It is taken out already, so only what the adjustment has on top can still move."""
+        for n, (cents, extra) in enumerate(((-5897, None), (-5000, None), (-6987, "10.00"), (1090, "-10.00"))):  # 58.97 is 54.50 and the handling fee
+            with self.subTest(adjustment=cents):
+                self.payments["Shopee"], self.sales, self.returns = [], [], []
+                self.shopee_sold(self.ORDER, 10900, items=[("SKU-A", 1, 5450), ("SKU-B", 1, 5450)], adjustment=cents)
+                self.came_back(self.ORDER, "SKU-B")
+                self.run_sales(f"o{n}")
+                self.assertEqual(self.result(self.ORDER), ("return not booked", "50.00", "-50.00"))
+                self.assertEqual(self.not_final("Shopee"), {
+                    EstimateTest.WHAT: ("taken out", 1, "50.00"), **({self.ADJUSTED: ("still in", 1, extra)} if extra else {})})
+                self.assertIn(f"adjustment {base.money(cents)} with GST is not the return handling fee", self.sale(self.ORDER)["Note"])
+                self.assertEqual("it may be the refund of this return" in self.sale(self.ORDER)["Note"], cents < 0)
+
+    def test_an_adjustment_cannot_take_more_than_what_is_left_of_the_sale(self):
+        self.shopee_sold(self.ORDER, 10900, adjustment=-12000)
+        self.came_back(self.ORDER, "SKU-A")
+        self.run_sales()
+        self.assertEqual((self.result(self.ORDER)[1], self.not_final("Shopee")), ("0.00", {}))
+
+    def test_a_minus_sale_that_is_not_the_buyers_shipping_stays_a_minus(self):
+        self.shopee_row(self.ORDER, 0, paid_shipping=199)["Shopee Payout Amount (SGD)"] = "-5.00"
+        self.run_sales()
+        self.assertEqual(self.result(self.ORDER), ("no invoice in AutoCount", "-6.41", "-6.41"))
 
     def test_the_handling_fee_is_not_named(self):
         self.shopee_sold(self.ORDER, 10900, refund=-10900, adjustment=-447)
@@ -1019,6 +1229,16 @@ class ReaderTest(SalesCase):
                 kept, row[column] = row[column], value
                 self.stops(text)
                 row[column] = kept
+
+    def test_a_return_without_a_number_stops_the_run(self):
+        self.lazada_row("900000000001", price=10900)
+        self.came_back("900000000001", "SKU-A", platform="Lazada", number="")
+        self.stops("Return SN is empty")
+
+    def test_a_status_of_the_other_platform_stops_the_run(self):
+        self.lazada_row("900000000001", price=10900)
+        self.came_back("900000000001", "SKU-A", platform="Lazada", status="ACCEPTED")
+        self.stops("unknown return status 'ACCEPTED' on Lazada")
 
     def test_the_same_order_in_two_files(self):
         self.shopee_sold("2611FAKE000001", 10900)
@@ -1237,7 +1457,7 @@ class CompleteTest(SalesCase):
             if listed:
                 self.came_back(order, "SKU-A", platform="Lazada")
         self.run_sales()
-        self.assertIn("2 Lazada refunds in the payment report are not on the return list: ..0002, ..0003", self.stdout)
+        self.assertIn("  CHECK: 2 Lazada refunds in the payment report are not on the return list: ..0002, ..0003", self.stdout)
         self.returns += [{**self.returns[0], "COID": f"90000000000{n}"} for n in (2, 3)]
         self.run_sales("two")
         self.assertNotIn("not on the return list", self.stdout)

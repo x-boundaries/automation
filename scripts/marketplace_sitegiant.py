@@ -25,6 +25,7 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
+from fractions import Fraction
 
 import marketplace_statements as ms
 
@@ -50,8 +51,10 @@ class SiteGiantOrder:
     items_back: int = 0  # Lazada only: the price of the refunded items before discounts, so it tells which items
     voucher: int = None  # the seller voucher the report still counts; None when the report does not say
     unpaid_shipping: int = 0  # asked from the buyer and never paid out, because no sale is left
+    share_left: Fraction = Fraction(0)  # Lazada only: what it paid towards the refunded items and has not taken back yet
     returned: Counter = field(default_factory=Counter)  # units given back by item, from the return list
     undecided: Counter = field(default_factory=Counter)  # units of returns that can still go either way
+    returns: int = 0  # how many returns those two are
     # Lazada takes a return back in steps, so its report can hold a part of the sale for a while after the return.
     returned_whole: bool = False  # the whole order came back, even when some of the sale is still there
     return_started: bool = False  # small amounts are taken back, the item price is not
@@ -141,6 +144,12 @@ LAZADA_SALE_BACK = (
     "Reversal of LazCoins Discount", "Reversal Price Cut Discount", "Reverse - Seller Virtual Credit - Co-fund Voucher",
     "Reverse - Seller Virtual Credit - Co-fund Price Cut",
 )
+# What Lazada pays towards a sale, and what takes it back. It takes this back later than the item price.
+LAZADA_SHARE = {
+    "Seller Virtual Credit - Co-fund Voucher": "Reverse - Seller Virtual Credit - Co-fund Voucher",
+    "Seller Virtual Credit - Co-fund Price Cut": "Reverse - Seller Virtual Credit - Co-fund Price Cut",
+    "Seller Virtual Credit-LazCoins Discount Rebate": ms.REBATE_REVERSAL,
+}
 
 _CHANNEL, _RETURN_ORDER, _RETURN_STATUS, _RETURN_ITEM, _RETURN_UNITS, _RETURN_DAY = (
     "Channel", "COID", "Return Order Status", "iSKU", "Returned Quantity", "Create Time")
@@ -225,7 +234,7 @@ class SiteGiantFiles(SalesSource):
                         _check_columns(header, RETURN_COLUMNS, (), name)
                     elif any(text.strip() for text in cells.values()):
                         row = _Row(cells, header, f"{name} row {n}")
-                        key = (row.channel(), row.number(_RETURN_ORDER), row.text("Return SN"), row.needed(_RETURN_ITEM))
+                        key = (row.channel(), row.number(_RETURN_ORDER), row.needed("Return SN"), row.needed(_RETURN_ITEM))
                         seen[key] += 1
                         line = (row.answer(), row.units(), row.day(_RETURN_DAY))
                         if lines.setdefault((*key, seen[key]), line) != line:
@@ -233,8 +242,8 @@ class SiteGiantFiles(SalesSource):
                 if header is None:
                     raise ms.StatementError(f"{name}: the file is empty")
         returns = {GIVEN_BACK: {}, STANDS: {}, UNDECIDED: {}}  # one rejected return says nothing about the next one
-        for (platform, number, _, item, _), (answer, units, _) in lines.items():
-            returns[answer].setdefault((platform, number), Counter())[item] += units
+        for (platform, number, return_number, item, _), (answer, units, _) in lines.items():
+            returns[answer].setdefault((platform, number), []).append((return_number, item, units))
         return returns, max((day for _, _, day in lines.values()), default=None)
 
 
@@ -304,7 +313,15 @@ def _check_columns(header, needed, allowed, name):
 
 
 def _units(returns, key):
-    return {"returned": returns[GIVEN_BACK].get(key, Counter()), "undecided": returns[UNDECIDED].get(key, Counter())}
+    """The returned units of one order, and in how many returns."""
+    units, numbers = {}, set()
+    for answer in (GIVEN_BACK, UNDECIDED):
+        lines = returns[answer].get(key, ())
+        units[answer] = Counter()
+        for number, item, n in lines:
+            units[answer][item] += n
+            numbers.add(number)
+    return {"returned": units[GIVEN_BACK], "undecided": units[UNDECIDED], "returns": len(numbers)}
 
 
 def _shopee_order(row, returns):
@@ -343,9 +360,11 @@ def _lazada_order(row, returns):
     other = -total(lambda fee: ms.LAZADA_FEES[fee] in (ms.CORRECTION, ms.OTHER, ms.BOOST))
     number, status = row.number(_LAZADA_ORDER), row.needed(_LAZADA_STATUS)
     sold, sold_back = amounts.get(ms.ITEM_SOLD, 0), amounts.get(ms.ITEM_RETURNED, 0)
+    part = Fraction(-sold_back, sold) if sold else Fraction(0)  # of the goods that was refunded
+    share_left = sum(max(Fraction(0), part * amounts.get(paid, 0) + amounts.get(taken, 0)) for paid, taken in LAZADA_SHARE.items())
     return SiteGiantOrder(
         LAZADA, number, row.day(_DAY), status, net, -back, rebate,
         net - affiliate - shipping - other - sum(amounts.values()), affiliate, shipping, other,
-        items_back=-sold_back, **_units(returns, (LAZADA, number)),
+        items_back=-sold_back, share_left=share_left, **_units(returns, (LAZADA, number)),
         returned_whole=status.casefold() == "returned" or bool(sold) and sold == -sold_back,
         return_started=not sold_back and any(cents for fee, cents in amounts.items() if fee.startswith(("Reversal", "Reverse -"))))

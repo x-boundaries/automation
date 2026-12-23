@@ -24,7 +24,7 @@ It is offline and read only: it reads files you exported and writes into one new
    - Lazada Payment Reconciliation V2, Detail Report, for the same three months.
    - Marketplace Order Return Management (customer returns): **the whole list, once, without a date filter**. SiteGiant's date filter goes by order date, so a filtered list misses later returns of earlier orders. Check that the file has as many returns as the tab.
 3. Copy the nightly `sales_lines_<YYYY-MM>.csv` files, one for every month from the start date in the settings to the day they were made, all on the same day.
-4. Run it (one line) with the same private settings file as the other check. It uses the start date, the GST rate and Shopee's `refund_line_code`:
+4. Run it (one line) with the same private settings file as the other check. It uses the start date, the GST rate, and Shopee's `refund_line_code` and `bundle_code`:
 
    ```powershell
    python scripts\marketplace_match.py --settings C:\private\marketplace_match.json --out C:\private\sales_2026-11 --previous C:\private\sales_2026-10 --month 2026-11 --autocount-read-on 2026-12-22 --sitegiant-payments C:\private\shopee_09.zip C:\private\shopee_10.zip C:\private\shopee_11.zip C:\private\lazada_09.zip C:\private\lazada_10.zip C:\private\lazada_11.zip --sitegiant-returns C:\private\returns_all.xlsx --sales-lines C:\private\sales_lines_2026-08.csv C:\private\sales_lines_2026-09.csv C:\private\sales_lines_2026-10.csv C:\private\sales_lines_2026-11.csv C:\private\sales_lines_2026-12.csv
@@ -43,7 +43,7 @@ The zip files can be used as downloaded. They and the results hold real orders, 
 | `monthly_sales.csv` | One row per month and channel: SiteGiant's net sales, AutoCount's, the difference, and the change since the last run |
 | `why_different.csv` | The difference split by reason. The lines add up to it exactly |
 | `sitegiant_orders.csv` | Every order: net sale on both sides, reason, returns, fees, affiliate commission, shipping and payout |
-| `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means nothing is open, as long as the screen shows no `CHECK` line and the exit code is 0 |
+| `not_final.csv` | What can still move, per month and channel: the number of orders, the amount, and whether it is `taken out` of the net sales figure, `still in` it or `not in it yet`. No line means that these exports show nothing open, as long as the screen shows no `CHECK` line and the exit code is 0. A buyer can still start a new return, so it does not mean that the month can never change |
 | `late_changes.csv` | Every order whose net sale is not what the last run reported, and what changed |
 | `reported.json` | What this run reported and a checksum of each SiteGiant file it read, for the next run. Do not edit it |
 
@@ -56,7 +56,8 @@ The screen shows counts and dates only. Exit codes are the same as for the other
 - **Difference:** SiteGiant minus AutoCount. A minus means that AutoCount is too high.
 - **Refunds after the payout:** Shopee's payment report does not show them. They come from the return list. That list shows only what the buyer got back, so the item is valued at its price on the AutoCount invoice after the order's discounts. An item that was cancelled and credited before delivery is left out of that sum.
 - **Estimates:** that value is exact when everything that was sold came back. When only a part came back it is an **estimate**: Shopee seems to share the discounts out in another way, so the real refund can differ. `not_final.csv` shows how many orders and how much. The exact refund is only in Shopee's own statement. If AutoCount gets a credit note for the exact refund, and it differs from the estimate, the order ends as `no reason found` and a person must check it.
-- **Returns on Lazada:** Lazada's payment report decides whether money went back, and how much. What only the return list has stays in net sales and is shown in `not_final.csv`.
+- **Returns on Lazada:** Lazada's payment report decides whether money went back, and how much. What only the return list has stays in net sales and is shown in `not_final.csv`. The price of the refund tells which goods it was for. When goods with the same price fit, the ones on the return list count.
+- **Lazada's share of a refund:** Lazada pays a part of some vouchers, price cuts and LazCoins discounts. It takes back the item price first and its own part later. Until then that part is still in net sales, and it is in `not_final.csv`.
 - **Returns that are not decided:** see [What a return status means](#what-a-return-status-means). The sale stays in net sales, and the order is in `not_final.csv` until the return ends one way or the other.
 - **Sales still to come:** an order without amounts is in `not_final.csv` too, with its AutoCount amount. Without an invoice nobody knows the amount, so that cell is empty.
 - **Refund shown before the seller voucher:** Shopee sometimes shows a refund at the price before the seller's voucher. When the voucher that is gone from the report explains it exactly, the refund is shown after the voucher, and the note says so. Net sales are the same either way.
@@ -89,14 +90,14 @@ The screen shows counts and dates only. Exit codes are the same as for the other
 | `credit note, return not in SiteGiant's report yet` | AutoCount is ahead. SiteGiant's figure still has the sale, and drops once its report shows the return |
 | `returned, not all taken back in SiteGiant's report yet: taken out of net sales` | Lazada only. The order came back, so it is not a sale. The note says how much the report still holds, and whether AutoCount has the credit note |
 | `return started in SiteGiant's report, sale not taken back yet: still in net sales` | Lazada only. Small amounts are taken back, the item price is not. Look at the order in Lazada: its sale is probably about to drop |
-| `more came back on the return list than SiteGiant's report shows: still in net sales` | Lazada only. The report does not have the refund yet, or has it for less than the item's price, for example because Lazada has not taken back its share of the voucher. The amount shown is still counted |
-| `unknown adjustment in SiteGiant's report, counted as a charge: still in net sales` | Shopee only. The adjustment is not the return handling fee of 4.47. It may be a refund, so look at the order in Shopee. An order with another reason keeps that one, and its note has the adjustment |
+| `more came back on the return list than SiteGiant's report shows: still in net sales` | Lazada only. The report has no refund for this return yet, or only one for other goods. The amount shown is still counted |
+| `unknown adjustment in SiteGiant's report, counted as a charge: still in net sales` | Shopee only. The adjustment is not the return handling fee of 4.47. It may be a refund, so look at the order in Shopee. An order with another reason keeps that one, and its note has the adjustment. When a return of the order is already taken out as an estimate, the adjustment may be its refund, so only what it has on top is in `not_final.csv` |
 | `cancelled or lost, invoice not credited` | No sale in SiteGiant, but the invoice still stands |
 | `no amounts in SiteGiant's report yet` | The order is not finished, so its sale is missing from the figure until a later run |
 | `no amounts in SiteGiant's report and no invoice yet` | The order is still open on both sides |
 | `no invoice in AutoCount`, `credit note without an invoice` | One side is missing |
 | `not in SiteGiant's report` | **Fails the run.** The export is not complete, or Lazada cancelled the order and its invoice was not credited |
-| `no reason found` | **Fails the run.** No rule explains the difference. The note says what was tried |
+| `no reason found` | **Fails the run.** No rule explains the difference. The note says what was tried. It also covers an order with several returns where one names an item that is not on the invoice: correct the item code, or look at the order on the platform |
 
 An order with several causes is named after its return, and the note lists each part.
 
@@ -110,12 +111,12 @@ An order with several causes is named after its return, and the note lists each 
 - **In two files with different amounts:** an old and a new export of the same month were both given. Keep only the newest.
 - **`is there twice with different amounts`:** one payment file has the order twice. Find out in SiteGiant which row is right.
 
-Four lines on the screen do not stop the run:
+Four `CHECK` lines on the screen do not stop the run:
 
 - **`CHECK: that is old`:** the newest return on the list is more than 3 days older than the AutoCount files.
 - **`CHECK: ... the same file as in the last run`:** an old export was given again, so it cannot show a later change. Export that month again.
 - **`CHECK: <n> orders are twice in one payment file and count once`:** the two rows are the same. If they were two real payments, the order's sale is too low: compare it with the order in SiteGiant.
-- **`<n> Lazada refunds in the payment report are not on the return list`:** the refunds are in the figure, because Lazada's report shows them. SiteGiant's list is known to miss some. The screen names the orders by their last 4 characters, and their note says it too.
+- **`CHECK: <n> Lazada refunds in the payment report are not on the return list`:** the refunds are in the figure, because Lazada's report shows them. SiteGiant's list is known to miss some, but many of them mean that the export lacks its Lazada rows: press Sync and export the whole list again. An order is also named when it has returns on the list and the refund fits none of them. The screen names the orders by their last 4 characters, and their note says it too.
 
 ### Adding another source later
 
