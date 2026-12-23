@@ -20,6 +20,7 @@ import base64
 import datetime as dt
 import email
 import email.policy
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -110,7 +111,38 @@ def assert_poster_accepts_approved(test: unittest.TestCase, approved: dict) -> N
     assert_poster_accepts_payload(test, approved["payload"])
 
 
-HARNESS = r"""
+# What n8n's HTTP Request step (4.2) hands to the next step, from n8n's source at tag n8n@3.6.4. A test only says what
+# Google answers ({ statusCode, body }); the committed step's own response settings decide which field it lands in.
+# - The request (legacy-request.ts, axios/legacy.ts, axios 1.20.0 lib/adapters/http.js and lib/defaults/index.js): for a
+#   text response as for a JSON one, the answer is read as UTF-8 without its byte-order mark and parsed when it is JSON;
+#   an empty answer is undefined. Never Error keeps an error status as an ordinary answer.
+# - The step (HttpRequestV3.node.ts, execute): a text response goes into the field `outputPropertyName` names, `data`
+#   when it is not set, and never into `body`; a parsed JSON text is written out again (toText), so spacing and the last
+#   line break are not the file's own. A JSON response goes into `body`, and text that is not JSON is an error.
+# Every AP step asks for text or JSON, the full response and Never Error; any other setting stops the test.
+HTTP_ANSWER = r"""
+const httpItem = ({ params, reply }) => {
+  const { responseFormat, fullResponse, neverError, outputPropertyName = 'data' } = params.options.response.response;
+  if (!['text', 'json'].includes(responseFormat) || fullResponse !== true || neverError !== true || params.contentType === 'raw') {
+    throw new Error('response settings this pretend HTTP step does not know');
+  }
+  const rest = { headers: {}, statusCode: reply.statusCode, statusMessage: '' };
+  let body = reply.text.replace(/^\uFEFF/, '');
+  try { body = JSON.parse(body); } catch (error) { /* not JSON: it stays text */ }
+  if (body === '') body = undefined;
+  if (responseFormat === 'text') {
+    return { json: { [outputPropertyName]: typeof body === 'object' && body !== null ? JSON.stringify(body) : body, ...rest } };
+  }
+  if (typeof body === 'string') {
+    if (body.trim() !== '') return { json: { error: 'Response body is not valid JSON. Change "Response Format" to "Text"' } };
+    body = {};
+  }
+  return { json: { body, ...rest } };
+};
+const received = (item) => (item && item.http ? httpItem(item.http) : item);
+"""
+
+HARNESS = HTTP_ANSWER + r"""
 const fs = require('fs');
 const [casesPath] = process.argv.slice(2);
 const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
@@ -122,12 +154,12 @@ const RealDate = Date;
   const results = [];
   for (const c of cases) {
     const node = load(c.workflow).nodes.find((n) => n.name === c.node);
-    const refs = c.refs || {};
+    const refs = Object.fromEntries(Object.entries(c.refs || {}).map(([name, items]) => [name, items.map(received)]));
     const $ = (name) => {
       if (!(name in refs)) throw new Error('node not executed: ' + name);
       return { first: () => refs[name][0], all: () => refs[name] };
     };
-    const input = c.input || [];
+    const input = (c.input || []).map(received);
     if (c.now_ms) {
       globalThis.Date = class extends RealDate {
         constructor(...args) { if (args.length === 0) super(c.now_ms); else super(...args); }
@@ -174,9 +206,38 @@ def run_items(workflow: Path, node: str, items: list[dict], refs: dict, now_ms: 
     return run_cases([{"workflow": str(workflow), "node": node, "input": items, "refs": refs, "now_ms": now_ms}])[0]
 
 
+@functools.lru_cache(maxsize=None)
+def export(workflow: Path) -> dict:
+    return json.loads(workflow.read_text(encoding="utf-8"))
+
+
+def http_steps(workflow: Path) -> dict[str, dict]:
+    """The parameters of the workflow's HTTP Request steps, by name."""
+    return {n["name"]: n["parameters"] for n in export(workflow)["nodes"] if n["type"] == "n8n-nodes-base.httpRequest"}
+
+
+def http_before(workflow: Path, node: str) -> str | None:
+    """The HTTP Request step whose answer the node gets as its input, if there is one."""
+    steps = http_steps(workflow)
+    found = [name for name, links in export(workflow)["connections"].items() if name in steps
+             and any(link["node"] == node for link in links["main"][0])]
+    assert len(found) <= 1, (node, found)
+    return found[0] if found else None
+
+
+def step_item(workflow: Path, step: str | None, value: dict) -> dict:
+    """One item of a step. Google's answer { statusCode, body } becomes what the committed HTTP step makes of it."""
+    if "statusCode" not in value:
+        return j(value)
+    assert step in http_steps(workflow) and set(value) == {"statusCode", "body"}, (step, "is not an HTTP step's answer")
+    text = value["body"] if isinstance(value["body"], str) else json.dumps(value["body"])
+    return {"http": {"params": http_steps(workflow)[step], "reply": {"statusCode": value["statusCode"], "text": text}}}
+
+
 def run(workflow: Path, node: str, input_items=None, refs=None, now_ms: int | None = NOW_MS) -> dict:
-    return run_items(workflow, node, [j(i) for i in input_items or []],
-                     {k: [j(i) for i in v] for k, v in (refs or {}).items()}, now_ms)
+    before = http_before(workflow, node)
+    return run_items(workflow, node, [step_item(workflow, before, i) for i in input_items or []],
+                     {k: [step_item(workflow, k, i) for i in v] for k, v in (refs or {}).items()}, now_ms)
 
 
 def out(workflow: Path, node: str, input_items=None, refs=None, now_ms: int | None = NOW_MS) -> list[dict]:
@@ -226,10 +287,7 @@ def validate_row(request: dict, settings: dict | None = None) -> dict:
 
 def sheet(rows: list[dict], headers: list[str] = HEADERS) -> dict:
     """A Sheets values.get answer (UNFORMATTED_VALUE): row 1 headers, then each row's cells in header order."""
-    values = [list(headers)]
-    for row in rows:
-        values.append([row.get(name, "") for name in headers])
-    return {"statusCode": 200, "body": {"range": "'Approvals'!A1:Z1000", "majorDimension": "ROWS", "values": values}}
+    return {"statusCode": 200, "body": value_range("Approvals", table(headers, rows))}
 
 
 def sheet_row(row_id: str, status: str = "WAITING", status_at: str | None = None, approve=False, undo=False,
@@ -249,15 +307,27 @@ def table(headers: list[str], rows: list[dict]) -> list[list]:
     return [list(headers)] + [[row.get(name, "") for name in headers] for row in rows]
 
 
+def value_range(tab: str, values: list[list]) -> dict:
+    """A Sheets ValueRange. Google leaves out the empty cells at the end of a row, the empty rows at the end of the
+    range, and `values` itself when the range is empty."""
+    rows = [list(row) for row in values]
+    for row in rows:
+        while row and row[-1] == "":
+            row.pop()
+    while rows and not rows[-1]:
+        rows.pop()
+    return {"range": tab + "!A1:Z1000", "majorDimension": "ROWS", **({"values": rows} if rows else {})}
+
+
 def batch(rows: list[dict], headers: list[str] = HEADERS, suppliers: list[dict] | None = None,
           lists: list[dict] | None = None, tab_values: dict | None = None) -> dict:
     """A Sheets values.batchGet answer of the Approvals, Suppliers and Lists tabs (Add Row and Sync read all three).
     tab_values replaces a tab's raw values (a damaged header)."""
     raw = tab_values or {}
     return {"statusCode": 200, "body": {"spreadsheetId": SHEET_ID, "valueRanges": [
-        {"range": "'Approvals'!A1:Z1000", "values": sheet(rows, headers)["body"]["values"]},
-        {"range": "'Suppliers'!A1:Z1000", "values": raw.get("Suppliers", table(SUPPLIER_HEADERS, suppliers or []))},
-        {"range": "'Lists'!A1:Z1000", "values": raw.get("Lists", table(LISTS_HEADERS, lists or []))}]}}
+        value_range("Approvals", table(headers, rows)),
+        value_range("Suppliers", raw.get("Suppliers", table(SUPPLIER_HEADERS, suppliers or []))),
+        value_range("Lists", raw.get("Lists", table(LISTS_HEADERS, lists or [])))]}}
 
 
 class GeneratedCodeTests(unittest.TestCase):
@@ -2075,7 +2145,7 @@ process.stdout.write(sent.toString('base64'));
 """
 
 
-def run_script(source: str, case: dict) -> str:
+def run_script(source: str, case: dict | list) -> str:
     with tempfile.TemporaryDirectory() as temp:
         script, path = Path(temp) / "script.js", Path(temp) / "case.json"
         script.write_text(source, encoding="utf-8")
@@ -2100,6 +2170,16 @@ def sent_body(params: dict, item: dict, refs: dict) -> bytes | None:
     return base64.b64decode(run_script(HTTP_BODY, {
         "type": params["contentType"], "body": body, "content_type": params.get("rawContentType", ""),
         "file": item.get("binary", {}).get(params.get("inputDataFieldName"))}))
+
+
+def received(items: list[dict]) -> list[dict]:
+    """The whole items as the next step gets them: each pretend HTTP answer worked out."""
+    if not any("http" in item for item in items):
+        return items
+    return json.loads(run_script(HTTP_ANSWER + r"""
+const items = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+process.stdout.write(JSON.stringify(items.map(received)));
+""", items))
 
 
 class FakeDrive:
@@ -2137,19 +2217,25 @@ class FakeDrive:
                 return missing
             file_id = "FILE_NEW_%05d" % (len(self.files) + 1)
             self.add(file_id, wanted["name"], wanted["parents"][0])
-            return {"statusCode": 200, "body": {"id": file_id}}
+            return {"statusCode": 200, "body": self.shown(self.files[file_id], query["fields"])}
         file = self.files.get(url.rsplit("/", 1)[1])
         if file is None or (self.folders[file["parents"][0]] and not all_drives):
             return missing
         if method == "PATCH" and url.startswith(self.UPLOAD):
             file["content"] = body
-            return {"statusCode": 200, "body": {"id": file["id"]}}
+            return {"statusCode": 200, "body": self.shown(file, query["fields"])}
         assert method == "GET", method
         if query.get("alt") == "media":
             return {"statusCode": 200, "body": file["content"].decode("utf-8")}
+        return {"statusCode": 200, "body": self.shown(file, query["fields"])}
+
+    @staticmethod
+    def shown(file: dict, fields: str) -> dict:
+        """Google answers only the fields a call asks for."""
         content = file["content"]
-        return {"statusCode": 200, "body": {**{k: file[k] for k in ("id", "name", "parents", "trashed")},
-                                            "size": str(len(content)), "sha256Checksum": hashlib.sha256(content).hexdigest()}}
+        known = {**{k: file[k] for k in ("id", "name", "parents", "trashed", "modifiedTime")},
+                 "size": str(len(content)), "sha256Checksum": hashlib.sha256(content).hexdigest()}
+        return {name: known[name] for name in fields.split(",")}
 
     def search(self, query: dict) -> dict:
         every_drive = (query.get("corpora"), query.get("includeItemsFromAllDrives"), query.get("supportsAllDrives")) \
@@ -2157,7 +2243,8 @@ class FakeDrive:
         folders = re.findall(r"'([^']+)' in parents", query["q"])
         names = re.findall(r"name = '([^']+)'", query["q"])
         assert folders and "trashed = false" in query["q"], query["q"]
-        found = [{k: f[k] for k in ("id", "name", "parents", "modifiedTime")} for f in self.files.values()
+        fields = re.search(r"files\(([^)]+)\)", query["fields"]).group(1)
+        found = [self.shown(f, fields) for f in self.files.values()
                  if f["parents"][0] in folders and (not names or f["name"] in names)
                  and (every_drive or not self.folders[f["parents"][0]])]
         body = {"files": found}
@@ -2171,9 +2258,9 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
     expressions for real, Drive calls against the fake Drive. Stops at the end of a branch, or before a node that
     would leave Drive (a Sheets call or another workflow). Items keep their files (binary) as in n8n: a Code node
     returns its own, an IF passes them on, a Set or HTTP step drops them. Returns that node's name and its items."""
-    workflow = json.loads(path.read_text(encoding="utf-8"))
+    workflow = export(path)
     nodes = {node["name"]: node for node in workflow["nodes"]}
-    refs, name = {k: [j(i) for i in v] for k, v in refs.items()}, start
+    refs, name = {k: received([step_item(path, k, i) for i in v]) for k, v in refs.items()}, start
     items = [j(i) for i in items]
     while True:
         node = nodes[name]
@@ -2195,9 +2282,9 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
             answers = []
             for item in items:
                 url, *values = evaluate([params["url"], *(q["value"] for q in sent)], item["json"], refs)
-                answers.append(j(drive.request(params["method"], url, dict(zip([q["name"] for q in sent], values)),
-                                               sent_body(params, item, refs))))
-            items = answers
+                answers.append(step_item(path, name, drive.request(
+                    params["method"], url, dict(zip([q["name"] for q in sent], values)), sent_body(params, item, refs))))
+            items = received(answers)
         else:
             return name, [i["json"] for i in items]
         refs[name] = items
@@ -2207,6 +2294,33 @@ def run_branch(path: Path, start: str, items: list[dict], refs: dict, drive: Fak
             return name, [i["json"] for i in items]
         (link,) = following
         name = link["node"]
+
+
+class PretendHttpStepTests(unittest.TestCase):
+    """The pretend HTTP step stays as strict as n8n's own (#538 row 8: a kinder one hid the live AP_PENDING_READ_FAILED)."""
+
+    def answer(self, response: dict, text: str, status: int = 200) -> dict:
+        params = {"options": {"response": {"response": {"fullResponse": True, "neverError": True, **response}}}}
+        (item,) = received([{"http": {"params": params, "reply": {"statusCode": status, "text": text}}}])
+        return {k: v for k, v in item["json"].items() if k not in ("headers", "statusMessage")}
+
+    def test_each_response_setting_fills_the_field_n8n_fills(self) -> None:
+        text, named = {"responseFormat": "text"}, {"responseFormat": "text", "outputPropertyName": "body"}
+        as_json = {"responseFormat": "json"}
+        file = '{ "a": 1 }\n'
+        for label, response, content, status, expected in (
+                ("text without a field name is in data, never in body", text, file, 200, {"data": '{"a":1}', "statusCode": 200}),
+                ("text in the named field", named, file, 200, {"body": '{"a":1}', "statusCode": 200}),
+                ("text that is not JSON is unchanged but for its byte-order mark", named, "\ufeffcode,name\n1,a\n", 200,
+                 {"body": "code,name\n1,a\n", "statusCode": 200}),
+                ("an empty file has no field", named, "", 200, {"statusCode": 200}),
+                ("a refusal is an ordinary answer, as text", named, '{"error": {"code": 404}}', 404,
+                 {"body": '{"error":{"code":404}}', "statusCode": 404}),
+                ("JSON is parsed into body", as_json, file, 200, {"body": {"a": 1}, "statusCode": 200}),
+                ("an error page is not JSON", as_json, "<html></html>", 502,
+                 {"error": 'Response body is not valid JSON. Change "Response Format" to "Text"'})):
+            with self.subTest(label):
+                self.assertEqual(expected, self.answer(response, content, status))
 
 
 class SharedDriveTests(unittest.TestCase):

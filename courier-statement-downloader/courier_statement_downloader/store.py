@@ -16,6 +16,8 @@ Session state (times, codes and counts only, never a token):
   and ``shown`` by the sign-in console, so the next daily run still emails).
 * ``runs``: each run's day, action, code and whether the portal was opened and
   answered with a live session (``alive``), for the keep-alive spacing.
+* ``refused_requests``: for a run the guard stopped, each request that stopped
+  it: method, host, path shape and query keys, never a value or a body.
 
 The ``attempts`` table of the old password-login version is left untouched in
 an existing state file and no longer written.
@@ -30,8 +32,10 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+from typing import Iterable, Mapping
 
 from .errors import CourierError
+from .guard import STOP_SHAPE_KEYS
 
 LOCK_FILENAME = "courier.run.lock"
 STATE_FILENAME = "courier_state.sqlite3"
@@ -77,6 +81,16 @@ CREATE TABLE IF NOT EXISTS runs (
     reason TEXT,
     alive INTEGER NOT NULL DEFAULT 0,
     at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS refused_requests (
+    run_id INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    method TEXT NOT NULL,
+    host TEXT NOT NULL,
+    path TEXT NOT NULL,
+    query TEXT NOT NULL,
+    count INTEGER NOT NULL
 );
 """
 
@@ -224,6 +238,18 @@ class StatementStore:
             row = db.execute("SELECT MAX(day) FROM runs WHERE alive = 1").fetchone()
         return date.fromisoformat(row[0]) if row and row[0] else None
 
+    def last_guard_stop(self) -> dict[str, object] | None:
+        """The newest run that kept a refused request: its day, code and the requests' shapes."""
+        columns = ", ".join(STOP_SHAPE_KEYS)
+        with self._connect() as db:
+            run = db.execute("SELECT id, day, code FROM runs WHERE id = (SELECT MAX(run_id) FROM refused_requests)"
+                             ).fetchone()
+            if run is None:
+                return None
+            rows = db.execute(f"SELECT {columns} FROM refused_requests WHERE run_id = ? ORDER BY rowid",
+                              (run[0],)).fetchall()
+        return {"day": run[1], "code": run[2], "requests": [dict(zip(STOP_SHAPE_KEYS, row)) for row in rows]}
+
     # --- writes ----------------------------------------------------------
 
     def record_sign_in(self, day: date) -> int:
@@ -244,12 +270,16 @@ class StatementStore:
             db.execute("INSERT INTO alerts (event_id, outcome, at) VALUES (?, ?, ?)", (event_id, outcome, _now()))
 
     def record_run(self, day: date, command: str, action: str, month: str | None, code: str,
-                   reason: str | None, alive: bool) -> None:
+                   reason: str | None, alive: bool, refused: Iterable[Mapping[str, object]] = ()) -> None:
+        """``refused``: the shapes of the requests that stopped the run (ReadOnlyGuard.stop_shapes)."""
         with self._connect() as db:
-            db.execute(
+            cursor = db.execute(
                 "INSERT INTO runs (day, command, action, month, code, reason, alive, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (day.isoformat(), command, action, month, code, reason, 1 if alive else 0, _now()),
             )
+            db.executemany(
+                f"INSERT INTO refused_requests (run_id, {', '.join(STOP_SHAPE_KEYS)}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [(cursor.lastrowid, *(shape[key] for key in STOP_SHAPE_KEYS)) for shape in refused])
 
     def stage(self, month: str, kind: str, filename: str, data: bytes) -> str:
         """File one statement. Returns 'filed' or 'already_filed'; never replaces."""
